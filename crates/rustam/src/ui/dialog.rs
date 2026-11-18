@@ -37,6 +37,8 @@ pub enum DialogAct {
     Rename(Target),
     /// Move the conversation of a row of the session column to the trash.
     DeleteSession(Target),
+    /// Delete the project of this id (`delete.rs`).
+    DeleteProject(u64),
     /// Start the session the form describes (the checks and the start are `Ui::submit_new_session`; the dialog stays open on an error).
     NewSession,
     /// Empty the hub's trash (the page of settings stays open: see `settings_dialog.rs`).
@@ -97,7 +99,7 @@ pub fn button_index(key: Key) -> Option<usize> { (0..8).find(|k| button_key(*k) 
 fn first_line(text: &str) -> &str { text.split(['\r', '\n']).next().unwrap_or("") }
 fn byte_of(line: &str, col: usize) -> usize { line.grapheme_indices(true).nth(col).map_or(line.len(), |(i, _)| i) }
 fn spec(value: &str) -> TextSpec {
-    TextSpec { spans: vec![Span { text: value.to_string(), color: Color { r: 225, g: 235, b: 240, a: 255 }, size: 13.0, weight: 400, italic: false, image: None }], ..TextSpec::default() }
+    TextSpec { spans: vec![Span { text: value.to_string(), color: Color { r: 225, g: 235, b: 240, a: 255 }, size: 13.0, weight: 400, italic: false, image: None, family: None }], ..TextSpec::default() }
 }
 
 impl Dialog {
@@ -136,7 +138,7 @@ impl Dialog {
         if let Dialog::NewProject(form) = self { form.sync(); }
     }
 
-    fn activate(&self) -> Reaction {
+    fn activate(&mut self) -> Reaction {
         match self {
             Dialog::Alert { buttons, focus, .. } => match buttons.get(*focus) {
                 Some(b) if b.act != DialogAct::Close => Reaction::Run(b.act, None),
@@ -153,11 +155,8 @@ impl Dialog {
                 _ if form.denied.is_some() => Reaction::Stay(false),
                 _ => Reaction::Run(DialogAct::NewProject, None),
             },
-            Dialog::Settings(page) => match page.focus {
-                0 if page.can_empty() => Reaction::Run(DialogAct::EmptyTrash, None),
-                0 => Reaction::Stay(false),
-                _ => Reaction::Close,
-            },
+            // "Empty…" asks first; the question's Cancel goes back to the page (see `settings_dialog.rs`).
+            Dialog::Settings(page) => page.activate(),
         }
     }
     /// A click on button `k` (the buttons are in the order they are drawn: Cancel, OK for a `Prompt`; Cancel, Start, Claude Code,
@@ -195,7 +194,8 @@ impl Dialog {
     /// A key press (the dialog takes every key: Esc cancels, Enter presses the focused button, Tab walks the buttons).
     pub fn key(&mut self, keysym: u32, unshifted: u32, mods: Modifiers, text: Option<&str>, cx: &mut Cx) -> Reaction {
         match keysym {
-            0xff1b => return Reaction::Close,
+            // Esc on the question of the settings page answers Cancel: the page stays.
+            0xff1b => return if let Dialog::Settings(page) = self && page.cancel_question() { Reaction::Stay(true) } else { Reaction::Close },
             0xff09 | 0xfe20 => {
                 let back = keysym == 0xfe20 || mods.shift;
                 let n = self.slots();
@@ -398,7 +398,7 @@ fn chooser_row(f: &Field, focus: usize, k: usize) -> Node {
 }
 /// The dialog as a modal branch over the root, in the upper third of the window, centred across.
 pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
-    let width = if matches!(dialog, Dialog::Form(_) | Dialog::Settings(_) | Dialog::NewProject(_)) { FORM_WIDTH } else { WIDTH };
+    let width = if matches!(dialog, Dialog::Form(_) | Dialog::NewProject(_)) || matches!(dialog, Dialog::Settings(page) if page.asking.is_none()) { FORM_WIDTH } else { WIDTH };
     let mut col = Node::new(dialog_key(), Kind::Col);
     col.size.w = fixed(width);
     col.flex = Flex { gap: 12.0, align: Align::Stretch, justify: Justify::Start, wrap: None };
@@ -423,12 +423,17 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             buttons.push(button(0, "Cancel", false, *focus == 1));
             buttons.push(button(1, ok_label, false, *focus == 2));
         }
-        Dialog::Settings(page) => {
+        // The question "Empty the hub trash?" stands in the page's place until it is answered.
+        Dialog::Settings(page) => if let Some(sizes) = &page.asking {
+            col.children.extend(super::settings_dialog::question(sizes));
+            buttons.push(button(0, "Cancel", false, page.focus == 0));
+            buttons.push(button(1, "Empty", true, page.focus == 1));
+        } else {
             col.children.extend(super::settings_dialog::content(page));
-            let empty = button(0, "Empty", true, page.focus == 0);
+            let empty = button(0, "Empty…", true, page.focus == 0);
             buttons.push(if page.can_empty() { empty } else { super::view::dimmed(empty) });
             buttons.push(button(1, "Close", false, page.focus == 1));
-        }
+        },
         Dialog::Form(form) => {
             col.children.push(text(dialog_key().child_text("title"), "New session", rgba(240, 245, 248), 16.0, false));
             for (k, f) in form.fields.iter().enumerate() {
@@ -452,7 +457,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
                 col.children.push(e);
             }
             buttons.push(button(0, "Cancel", false, form.focus == 3));
-            buttons.push(button(1, "Start", false, form.focus == 4));
+            buttons.push(button(1, form.start_label(), false, form.focus == 4));
         }
         Dialog::NewProject(form) => {
             col.children.push(text(dialog_key().child_text("title"), "New project", rgba(240, 245, 248), 16.0, false));
@@ -506,7 +511,8 @@ impl Ui {
     fn dialog_reacted(&mut self, reaction: Reaction, cx: &mut Cx) {
         match reaction {
             Reaction::Stay(false) => {}
-            Reaction::Stay(true) => { self.rebuild(cx); }
+            // An edit of the new session's form: the window's checks join the form's (once per texts).
+            Reaction::Stay(true) => { self.recheck_new_session(); self.rebuild(cx); }
             Reaction::Close => { self.close_dialog(cx); self.rebuild(cx); }
             // The form checks first: on an error it stays open with the message, so it is not closed before.
             Reaction::Run(DialogAct::NewSession, _) => self.submit_new_session(cx),
@@ -522,6 +528,7 @@ impl Ui {
             DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::NewProject | DialogAct::Choose => {}
             DialogAct::Rename(target) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.rename_conversation(target, name.trim().to_owned(), cx); },
             DialogAct::DeleteSession(target) => self.delete_conversation(target, cx),
+            DialogAct::DeleteProject(id) => self.delete_project_now(id, cx),
         }
     }
     /// A click on the button `k` of the dialog.

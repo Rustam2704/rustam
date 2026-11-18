@@ -8,7 +8,12 @@
 //! - on screen: `branch` makes the toast a branch "over" the root (a plain overlay of the tree, no surface of its own,
 //!   it does not dim the window and takes no keys);
 //! - the width: it is measured when the window is rebuilt (`fit`) because the toast is centred over the work area;
-//! - going away: by the moment, or by a click on the toast; at once, with no frames of fading.
+//! - going away: by the moment, or by a click on the toast; at once, with no frames of fading;
+//! - a button (optional, the old hub's `toast_with_action`): its caption and action travel with the toast in the queue;
+//!   such a toast stays 8 s; a click on the button takes the action out (`Toasts::press`), the toast goes and `Ui` runs
+//!   the action. The config problem of the start is one ("OK", `Ui::config_problem`);
+//! - over what: the window's dialogs cover the toast, except the settings page — the old hub said the trash's result on
+//!   the Settings dialog itself, so there the toast is drawn over the page (`Ui::compose`).
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Key, Kind, Measure, Node, Overlay, Point, RectPx, Side, Span, Stroke, TextSpec, logical_px};
@@ -17,37 +22,60 @@ use super::widgets::text;
 
 /// How long a plain toast stays: the old hub's inventory gives no number (libadwaita's default), so 3 s.
 pub const PLAIN: Duration = Duration::from_secs(3);
-/// An error stays longer: the old hub's only number in the inventory is 8 s (the config problem toast).
+/// An error and a toast with a button stay longer: the old hub's `toast_with_action` sets 8 s (the config problem toast).
 pub const ERROR: Duration = Duration::from_secs(8);
 const PAD_X: f32 = 16.0;
 const PAD_Y: f32 = 9.0;
+/// The button of a toast: its inner padding across and the gap between it and the text.
+const BUTTON_PAD: f32 = 10.0;
+const BUTTON_GAP: f32 = 12.0;
 /// The gap between the toast and the bottom edge of the work area.
 const MARGIN: f32 = 24.0;
 const MAX_CHARS: usize = 160;
 
 pub fn toast_key() -> Key { Key::from_text("toast") }
+/// The button of the shown toast.
+pub fn toast_button_key() -> Key { toast_key().child_text("button") }
 
-struct Entry { text: String, error: bool }
+/// What the button of a toast does (after the toast has gone).
+pub type ToastAction = Box<dyn FnOnce(&mut super::Ui, &mut crate::app::Cx)>;
+/// The button of a toast: its caption and its action (the old hub's `set_button_label` and `connect_button_clicked`).
+pub struct ToastButton { pub label: String, pub action: ToastAction }
+
+struct Entry { text: String, error: bool, button: Option<ToastButton> }
 struct Shown { entry: Entry, until: Instant, width_px: i32 }
 
 #[derive(Default)]
 pub struct Toasts { queue: VecDeque<Entry>, shown: Option<Shown> }
 
 impl Toasts {
-    /// A new toast: shown at once when nothing is shown, otherwise it waits. True when the screen changed.
-    pub fn push(&mut self, text: impl Into<String>, error: bool, now: Instant) -> bool {
+    /// A new toast without a button (the window's own toasts go through `push_with`).
+    #[cfg(test)]
+    pub fn push(&mut self, text: impl Into<String>, error: bool, now: Instant) -> bool { self.push_with(text, error, None, now) }
+    /// A new toast, with a button or without: shown at once when nothing is shown, otherwise it waits. True when the
+    /// screen changed.
+    pub fn push_with(&mut self, text: impl Into<String>, error: bool, button: Option<ToastButton>, now: Instant) -> bool {
         let mut text: String = text.into();
         if text.chars().count() > MAX_CHARS { text = text.chars().take(MAX_CHARS - 1).collect::<String>() + "…"; }
-        self.queue.push_back(Entry { text, error });
+        self.queue.push_back(Entry { text, error, button });
         if self.shown.is_some() { return false; }
         self.show_next(now); true
     }
     fn show_next(&mut self, now: Instant) {
         self.shown = self.queue.pop_front().map(|entry| {
-            let until = now + if entry.error { ERROR } else { PLAIN };
+            let until = now + if entry.error || entry.button.is_some() { ERROR } else { PLAIN };
             Shown { entry, until, width_px: 0 }
         });
     }
+    /// A click on the button of the shown toast: the toast goes (the next one starts) and its action is handed back to
+    /// be run. `None`: no toast with a button is shown.
+    pub fn press(&mut self, now: Instant) -> Option<ToastAction> {
+        let button = self.shown.as_mut()?.entry.button.take()?;
+        self.show_next(now);
+        Some(button.action)
+    }
+    #[cfg(test)]
+    pub fn button(&self) -> Option<&str> { self.shown.as_ref()?.entry.button.as_ref().map(|b| b.label.as_str()) }
     /// The moment the shown toast goes away; `None` when nothing is shown (so nothing is asked of the loop).
     pub fn due(&self) -> Option<Instant> { self.shown.as_ref().map(|s| s.until) }
     pub fn is_shown(&self) -> bool { self.shown.is_some() }
@@ -68,7 +96,10 @@ impl Toasts {
     /// Measure the shown toast (device pixels): the layout needs its width to put it in the middle.
     pub fn fit(&mut self, measure: &impl Measure, scale120: u32) {
         let Some(shown) = self.shown.as_mut() else { return };
-        let inner = measure.text(&spec(&shown.entry.text), None, scale120).w;
+        let mut inner = measure.text(&spec(&shown.entry.text), None, scale120).w;
+        if let Some(button) = &shown.entry.button {
+            inner += measure.text(&spec(&button.label), None, scale120).w + logical_px(2.0 * BUTTON_PAD + BUTTON_GAP, scale120);
+        }
         shown.width_px = inner + 2 * logical_px(PAD_X, scale120);
     }
     /// The toast as a branch over the root, centred over `work` at its bottom edge; `None` when nothing is shown.
@@ -83,13 +114,25 @@ impl Toasts {
         n.style.stroke = Some(Stroke { color: edge, width: 1.0 });
         n.behave = Behave { click: true, cursor: Cursor::Hand, ..Behave::default() };
         n.children.push(text(toast_key().child_text("label"), shown.entry.text.as_str(), rgba(232, 238, 242), 13.0, false));
+        if let Some(button) = &shown.entry.button {
+            n.flex.gap = BUTTON_GAP;
+            let mut b = Node::new(toast_button_key(), Kind::Row);
+            b.flex.align = Align::Center;
+            b.style.radius = 6.0;
+            b.style.padding = Edges { left: BUTTON_PAD, top: 4.0, right: BUTTON_PAD, bottom: 4.0 };
+            let white = |a: u8| Color { r: 255, g: 255, b: 255, a };
+            b.style.fill = Some(Fills { normal: white(24), hover: Some(white(44)), pressed: Some(white(64)), disabled: None, selected: None });
+            b.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+            b.children.push(text(toast_button_key().child_text("label"), button.label.as_str(), rgba(232, 238, 242), 13.0, false));
+            n.children.push(b);
+        }
         let anchor = Point { x: work.x + (work.w - shown.width_px) / 2, y: work.bottom() - logical_px(MARGIN, scale120) };
         n.overlay = Some(Overlay { anchor: Anchor::Point(anchor), min_width_of_anchor: false, prefer: Side::Above, modal: false });
         Some(n)
     }
 }
 fn spec(value: &str) -> TextSpec {
-    TextSpec { spans: vec![Span { text: value.to_string(), color: Color { r: 232, g: 238, b: 242, a: 255 }, size: 13.0, weight: 400, italic: false, image: None }], ..TextSpec::default() }
+    TextSpec { spans: vec![Span { text: value.to_string(), color: Color { r: 232, g: 238, b: 242, a: 255 }, size: 13.0, weight: 400, italic: false, image: None, family: None }], ..TextSpec::default() }
 }
 
 impl super::Ui {
@@ -97,13 +140,27 @@ impl super::Ui {
     pub fn toast(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) { self.toast_with(text, false, cx); }
     /// The same, for the error of an action (another colour, stays longer).
     pub fn toast_error(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) { self.toast_with(text, true, cx); }
-    fn toast_with(&mut self, text: impl Into<String>, error: bool, cx: &mut crate::app::Cx) {
-        if self.toasts.push(text, error, Instant::now()) { self.request_dues(cx); self.rebuild(cx); }
+    fn toast_with(&mut self, text: impl Into<String>, error: bool, cx: &mut crate::app::Cx) { self.toast_button_with(text, error, None, cx); }
+    /// A toast with a button (`label`, `action`): it stays 8 s, a click on the button runs the action and closes it.
+    pub fn toast_button_with(&mut self, text: impl Into<String>, error: bool, button: Option<ToastButton>, cx: &mut crate::app::Cx) {
+        if self.toasts.push_with(text, error, button, Instant::now()) { self.request_dues(cx); self.rebuild(cx); }
+    }
+    /// A problem of the hub's `config.toml` (at the start, and when a new load brings a new one): a toast with "OK", as
+    /// the old hub's `config_problem`.
+    pub fn config_problem(&mut self, problem: impl Into<String>, cx: &mut crate::app::Cx) {
+        self.toast_button_with(problem, true, Some(ToastButton { label: "OK".into(), action: Box::new(|_, _| {}) }), cx);
+    }
+    /// A click on the button of the toast (the script's `toast-button`): the toast goes, its action runs.
+    pub(super) fn toast_button(&mut self, cx: &mut crate::app::Cx) -> bool {
+        let Some(action) = self.toasts.press(Instant::now()) else { return false };
+        self.request_dues(cx);
+        action(self, cx);
+        true
     }
     /// The exact times of the four owners of the loop's one slot — the script, the terminal node, the toasts, the
     /// finger's long touch — are asked together, so whoever asks last does not wipe the others out.
     pub(super) fn request_dues(&self, cx: &mut crate::app::Cx) {
-        for due in self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).chain(self.touch.due()) { cx.request_timer_at(due); }
+        for due in self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).chain(self.touch.due()).chain(self.tip.due()) { cx.request_timer_at(due); }
     }
     /// A click on the toast closes it at once.
     pub(super) fn toast_clicked(&mut self, cx: &mut crate::app::Cx) -> bool {
@@ -212,5 +269,49 @@ mod tests {
         assert!(matches!(&list[0], ScriptAction::Toast(t) if t == "Done it"));
         ui.run_script(list[0].clone(), &mut cx);
         assert_eq!(ui.toasts.waiting(), 1, "the second waits for the first");
+    }
+    fn press_at(ui: &mut Ui, cx: &mut Cx, key: Key) {
+        let r = ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect;
+        let (x, y) = (f64::from(r.x + r.w / 2), f64::from(r.y + r.h / 2));
+        ui.event(InputEvent::PointerMove { x, y }, cx);
+        ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, cx);
+        ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, cx);
+    }
+    #[test]
+    fn a_click_on_the_button_runs_its_action_and_closes_the_toast_and_the_next_one_comes() {
+        let (mut ui, mut cx) = ui();
+        let ran = std::rc::Rc::new(std::cell::Cell::new(0));
+        let r2 = ran.clone();
+        ui.toast_button_with("It runs in another terminal", false, Some(ToastButton { label: "Show".into(), action: Box::new(move |ui, cx| { r2.set(r2.get() + 1); ui.toast("shown", cx); }) }), &mut cx);
+        ui.toast("next", &mut cx);
+        assert_eq!((ui.toasts.button(), ui.toasts.waiting()), (Some("Show"), 1));
+        let (toast, button) = (ui.laid.get(toast_key()).unwrap().rect, ui.laid.get(toast_button_key()).expect("the button is laid out").rect);
+        assert!(button.x > toast.x && button.right() <= toast.right() && button.y >= toast.y && button.bottom() <= toast.bottom(), "{button:?} in {toast:?}");
+        press_at(&mut ui, &mut cx, toast_button_key());
+        assert_eq!(ran.get(), 1, "the action ran once");
+        assert_eq!((ui.toasts.current(), ui.toasts.waiting()), (Some(("next", false)), 1), "the toast went, the next came, the action's own waits");
+        assert!(ui.toasts.press(Instant::now()).is_none(), "a toast without a button has nothing to press");
+        // The script's word presses it too.
+        ui.toast_button_with("again", false, Some(ToastButton { label: "OK".into(), action: Box::new(|_, _| {}) }), &mut cx);
+        ui.toasts.dismiss(Instant::now());
+        ui.toasts.dismiss(Instant::now());
+        assert_eq!(ui.toasts.button(), Some("OK"));
+        ui.run_script(parse_script("toast-button").unwrap().remove(0), &mut cx);
+        assert!(!ui.toasts.is_shown());
+    }
+    #[test]
+    fn a_config_problem_is_a_toast_with_ok_for_eight_seconds() {
+        let (mut ui, mut cx) = ui();
+        let t0 = Instant::now();
+        ui.config_problem("/x/config.toml is not used — built-in defaults apply: line 2", &mut cx);
+        assert_eq!((ui.toasts.current(), ui.toasts.button()), (Some(("/x/config.toml is not used — built-in defaults apply: line 2", true)), Some("OK")));
+        let due = ui.toasts.due().unwrap();
+        assert!(due >= t0 + ERROR && due <= Instant::now() + ERROR && ERROR == secs(8));
+        let mut t = Toasts::default();
+        t.push_with("plain with a button", false, Some(ToastButton { label: "OK".into(), action: Box::new(|_, _| {}) }), t0);
+        assert_eq!(t.due(), Some(t0 + ERROR), "a button keeps any toast 8 s");
+        assert!(matches!(parse_script("toast-ok Some problem;toast-button").unwrap().as_slice(), [ScriptAction::ToastOk(t), ScriptAction::ToastButton] if t == "Some problem"));
+        ui.run_script(ScriptAction::ToastOk("p".into()), &mut cx);
+        assert_eq!(ui.toasts.waiting(), 1);
     }
 }

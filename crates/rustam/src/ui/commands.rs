@@ -44,10 +44,16 @@ impl Ui {
         if changed { self.sync_pane(false); self.rebuild(cx); }
     }
     /// True when something changed on screen.
+    /// As the old hub's `apply_actions`: `--select` empties the search of projects first, whether the project is known or
+    /// not; `--open-new` makes its folder (with the folders above it) when there is none.
     fn run_command(&mut self, command: Command) -> bool {
+        let mut cleared = false;
         let (path, start) = match command {
-            Command::Select(path) => (path, None),
-            Command::OpenNew(path) => (path, Some(None)),
+            Command::Select(path) => { cleared = self.search_clear(); (path, None) }
+            Command::OpenNew(path) => {
+                if let Err(error) = std::fs::create_dir_all(&path) { eprintln!("rustam: --open-new {}: {error}", path.display()); }
+                (path, Some(None))
+            }
             Command::OpenResume(path, id) => (path, Some(Some(id))),
         };
         let before = self.state.note.clone();
@@ -58,9 +64,56 @@ impl Ui {
         };
         self.set_command_note(None);
         self.link.cancel_restore();
-        let mut changed = self.select_project(id);
+        let mut changed = self.select_project(id) | cleared;
         if changed { self.persist_project(); }
         if let Some(resume) = start { changed |= self.begin(path, id, &name, None, resume, None); }
         changed || self.state.note != before
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use rustam_instance::{Command, Request};
+    use crate::app::{Content, Cx, Size};
+    use super::super::{ScriptAction, Ui, UiStats};
+    use super::super::model::Model;
+
+    fn window() -> (Ui, Cx) {
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        (ui, cx)
+    }
+    fn run(ui: &mut Ui, cx: &mut Cx, command: Command) {
+        ui.submit(Request { commands: vec![command], activation_token: None });
+        ui.run_commands(cx);
+    }
+    #[test]
+    fn select_empties_the_search_of_projects_whether_the_project_is_known_or_not() {
+        let (mut ui, mut cx) = window();
+        let known = ui.model.projects[1].dir.clone();
+        ui.run_script(ScriptAction::Search("zz".into()), &mut cx);
+        assert_eq!(ui.search.editor.text(), "zz");
+        run(&mut ui, &mut cx, Command::Select(known.clone()));
+        assert_eq!(ui.state.note, None);
+        assert_eq!(ui.model.projects.iter().find(|p| p.id == ui.state.selected_project).map(|p| &p.dir), Some(&known));
+        assert!(ui.search.editor.text().is_empty());
+        ui.run_script(ScriptAction::Search("zz".into()), &mut cx);
+        run(&mut ui, &mut cx, Command::Select(std::env::temp_dir().join("rustam-u-k1-no-such-project")));
+        assert!(ui.search.editor.text().is_empty() && ui.state.note.as_deref().is_some_and(|n| n.contains("проект не найден")));
+        // Only `--select` does it.
+        ui.run_script(ScriptAction::Search("zz".into()), &mut cx);
+        run(&mut ui, &mut cx, Command::OpenResume(std::env::temp_dir().join("rustam-u-k1-no-such-project"), "id".into()));
+        assert_eq!(ui.search.editor.text(), "zz");
+    }
+    #[test]
+    fn open_new_makes_its_folder_when_there_is_none() {
+        let (mut ui, mut cx) = window();
+        let root = std::env::temp_dir().join(format!("rustam-u-k1-open-new-{}", std::process::id()));
+        let dir = root.join("a").join("b");
+        assert!(!dir.exists());
+        run(&mut ui, &mut cx, Command::OpenNew(dir.clone()));
+        assert!(dir.is_dir(), "made with the folders above it, as the old hub's create_dir_all");
     }
 }

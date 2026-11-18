@@ -58,6 +58,52 @@ fn access_rule() {
     assert_eq!(access(&around, false), Access::Granted(Why::Copy));
 }
 
+/// Set (to the copy's root) only in the child process of `a_project_newer_than_the_open_copy_is_found`.
+const NEWER: &str = "RUSTAM_TEST_NEWER_PROJECT_COPY";
+
+/// A project that appears while a registry is open, with no settings file changed (here a new folder under a root of
+/// the copy's `config.toml`; in the window, a new conversation in a new folder): the open registry pins it, instead of
+/// "project not found" until a restart. Run in a child process whose folders are the copy's, so the environment of
+/// this process is not changed.
+#[test]
+fn a_project_newer_than_the_open_copy_is_found() {
+    let (root, paths) = sandbox("newer");
+    let work = root.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let work = fs::canonicalize(work).unwrap();
+    fs::write(paths.config.join("config.toml"), format!("roots = [{:?}]\ndepth = 1\n", work.display().to_string())).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["newer_project_in_the_copy", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+        .env(NEWER, &root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_DATA_HOME", root.join("data")).env("CLAUDE_HUB_CLAUDE_DIR", &paths.claude)
+        .output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && stdout.contains("1 passed"), "in the copy:\n{stdout}\n{stderr}");
+}
+#[test]
+#[ignore = "run by a_project_newer_than_the_open_copy_is_found in a child process with copied folders"]
+fn newer_project_in_the_copy() {
+    let Some(root) = std::env::var_os(NEWER).map(PathBuf::from) else { return };
+    let paths = Paths::from_env();
+    assert!(paths.config.starts_with(&root) && paths.cache.starts_with(&root) && paths.claude.starts_with(&root), "only the copy is written");
+    let alpha = project_dir(&root, "alpha");
+    let mut registry = Registry::open(&paths, &access(&paths, false)).expect("open on a copy");
+    registry.set_pinned(&alpha, true).unwrap();
+    let settings = || fs::read(paths.config.join("projects.json")).unwrap();
+    let before = settings();
+    // A new folder under the root: a project of the folders, not of the open copy; the settings files stay as they are.
+    let beta = project_dir(&root, "beta");
+    assert_eq!(settings(), before);
+    registry.set_pinned(&beta, true).expect("the new project is found");
+    registry.set_title(&beta, Some("Бета".into())).unwrap();
+    let loaded = load_readonly(&paths);
+    assert!(find(&loaded, &alpha).pinned && find(&loaded, &beta).pinned);
+    assert_eq!(find(&loaded, &beta).title.as_deref(), Some("Бета"));
+    // A folder that is no project stays not found (after its one new reading).
+    let nowhere = root.join("nowhere");
+    assert_eq!(registry.set_pinned(&nowhere, true).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+}
+
 #[test]
 fn denied_open_changes_nothing() {
     let (root, paths) = sandbox("denied");

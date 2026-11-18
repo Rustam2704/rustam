@@ -7,7 +7,7 @@ use std::ops::Range;
 mod draw;
 mod input;
 pub use draw::{anim_rects, diff, paint, Painter};
-pub use input::{hit, reconcile, Action, Button, KeyInput, Outcome, OverlayId, TreeState};
+pub use input::{hit, reconcile, tooltip_at, Action, Button, KeyInput, Outcome, OverlayId, TreeState};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Key(pub u64);
@@ -258,6 +258,14 @@ pub struct Span {
     pub weight: u16,
     pub italic: bool,
     pub image: Option<ImageRef>,
+    /// The font family of the piece, a fontconfig name ("Consolas", "monospace"); `None`: the window's interface font.
+    pub family: Option<std::sync::Arc<str>>,
+}
+impl Span {
+    /// A piece of plain text in the interface font: regular, upright, no picture.
+    pub fn plain(text: impl Into<String>, color: Color, size: f32) -> Self {
+        Self { text: text.into(), color, size, weight: 400, italic: false, image: None, family: None }
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextSpec {
@@ -314,6 +322,8 @@ pub enum Kind {
 pub enum Anchor {
     Point(Point),
     NodeRect(Key),
+    /// A rectangle the builder knows (a tooltip's: the pointer and the cursor under it); it flips as a node's does.
+    Rect(RectPx),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Side {
@@ -380,6 +390,8 @@ pub struct Item {
     pub key: Key,
     pub parent: Option<usize>,
     pub rect: RectPx,
+    /// The content box: `rect` less the node's padding. A leaf's text or picture is drawn here.
+    pub inner: RectPx,
     pub clip: RectPx,
     pub depth: usize,
     pub kind_tag: KindTag,
@@ -653,10 +665,12 @@ impl Context<'_> {
         path: &mut Vec<usize>,
     ) {
         let own = rect.intersect(clip);
+        let inner = self.inner(node, rect);
         let index = self.add(Item {
             key: node.key,
             parent,
             rect,
+            inner,
             clip,
             depth: path.len(),
             kind_tag: Self::tag(&node.kind),
@@ -683,7 +697,6 @@ impl Context<'_> {
             hover_paints: false,
             pressed_paints: false,
         });
-        let inner = self.inner(node, rect);
         let child_clip = if matches!(node.kind, Kind::Clip | Kind::Scroll(_)) {
             clip.intersect(rect)
         } else {
@@ -726,6 +739,7 @@ impl Context<'_> {
                             w: 0,
                             h: 0,
                         },
+                        Anchor::Rect(r) => r,
                         Anchor::NodeRect(key) => {
                             self.laid.get(key).map(|item| item.rect).unwrap_or(RectPx {
                                 x: inner.x,
@@ -773,11 +787,15 @@ impl Context<'_> {
             Side::Right => Side::Left,
             Side::Left => Side::Right,
         };
+        // Only the axis of the side decides the flip: across it the box is moved inside the window below anyway, so a
+        // box too wide for the right edge still goes above an anchor at the bottom edge.
+        let vertical = matches!(preferred, Side::Below | Side::Above);
         let fits = |(x, y): (i32, i32)| {
-            x >= self.window.x
-                && y >= self.window.y
-                && x.saturating_add(size.w) <= self.window.right()
-                && y.saturating_add(size.h) <= self.window.bottom()
+            if vertical {
+                y >= self.window.y && y.saturating_add(size.h) <= self.window.bottom()
+            } else {
+                x >= self.window.x && x.saturating_add(size.w) <= self.window.right()
+            }
         };
         let first = positioned(preferred);
         let (x, y) = if fits(first) {
@@ -931,7 +949,11 @@ impl Context<'_> {
             let cross_rule = if row { child.size.h } else { child.size.w };
             let natural = self.intrinsic(child, if row { Some(lengths[i]) } else { Some(cross) });
             let natural_cross = if row { natural.h } else { natural.w };
-            let extent = if matches!(node.flex.align, Align::Stretch) {
+            // Stretch fills the cross axis only where the child did not give its own size (as CSS flex does with a
+            // definite cross size): a fixed size wins over the stretch.
+            let extent = if matches!(node.flex.align, Align::Stretch)
+                && !matches!(cross_rule.rule, SizeRule::Fixed(_))
+            {
                 self.resolved(cross_rule, natural_cross, cross)
                     .max(cross.min(self.limits(cross_rule).1))
             } else {
@@ -1051,10 +1073,11 @@ impl Context<'_> {
         path.push(0);
         self.place(child, child_rect, clip.intersect(inner), Some(index), path);
         path.pop();
-        if spec.bar {
-            let vertical = !matches!(spec.axis, ScrollAxis::Horizontal);
-            let viewport = if vertical { inner.h } else { inner.w };
-            let total = if vertical { content.h } else { content.w };
+        let vertical = !matches!(spec.axis, ScrollAxis::Horizontal);
+        let viewport = if vertical { inner.h } else { inner.w };
+        let total = if vertical { content.h } else { content.w };
+        // The bar is there only when there is something to scroll (GTK's automatic scrollbar of the old hub).
+        if spec.bar && total > viewport {
             let pos = if vertical { offset.y } else { offset.x };
             let track = if vertical {
                 RectPx {
@@ -1106,6 +1129,7 @@ impl Context<'_> {
                     key: node.key.service(suffix),
                     parent: Some(index),
                     rect,
+                    inner: rect,
                     clip: clip.intersect(inner),
                     depth: path.len() + 1,
                     kind_tag: tag,

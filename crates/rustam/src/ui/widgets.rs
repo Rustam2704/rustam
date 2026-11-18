@@ -1,17 +1,20 @@
-use rustam_tree::{Align, AnimSpec, AxisRule, Behave, Color, Cursor, Edges, Fills, Flex, ImageSource, ImageSpec, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Span, TextSpec, visible_range};
+use rustam_tree::{Align, AnimSpec, AxisRule, Behave, Color, Cursor, Edges, Fills, Flex, ImageSource, ImageSpec, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Span, Stroke, TextSpec, visible_range};
 use super::model::Status;
 use super::text::rgba;
 
 pub const BG: Color = Color { r: 0, g: 0, b: 0, a: 255 };
 pub const PANEL_BG: Color = Color { r: 14, g: 17, b: 20, a: 255 };
-pub const ACCENT: Color = Color { r: 13, g: 142, b: 203, a: 255 };
+/// The accent of the old hub (`style.css`: selected row, suggested button, usage bar: `#1ba7e9`).
+pub const ACCENT: Color = Color { r: 0x1b, g: 0xa7, b: 0xe9, a: 255 };
+/// The text of the old hub's window (`style.css`: `window { color: #d8d8d8 }`).
+pub const TEXT: Color = Color { r: 0xd8, g: 0xd8, b: 0xd8, a: 255 };
 pub const MUTED: Color = Color { r: 145, g: 157, b: 166, a: 255 };
 const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 };
 
 pub fn fixed(n: f32) -> AxisRule { AxisRule::new(SizeRule::Fixed(n)) }
 pub fn fill() -> AxisRule { AxisRule::new(SizeRule::Fill(1)) }
 pub fn text(key: Key, value: impl Into<String>, color: Color, size: f32, ellipsis: bool) -> Node {
-    let mut n = Node::new(key, Kind::Leaf(Leaf::Text(TextSpec { spans: vec![Span { text: value.into(), color, size, weight: 400, italic: false, image: None }], ellipsis, ..TextSpec::default() })));
+    let mut n = Node::new(key, Kind::Leaf(Leaf::Text(TextSpec { spans: vec![Span::plain(value, color, size)], ellipsis, ..TextSpec::default() })));
     if ellipsis { n.size.w = fill(); }
     n
 }
@@ -40,7 +43,7 @@ pub fn icon_button(key: Key, label: &str) -> Node {
     n.style.radius = 6.0;
     n.style.fill = Some(Fills { normal: CLEAR, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(label.into()), ..Behave::default() };
-    n.children.push(text(key.child_text("label"), label, rgba(225, 235, 240), 13.0, false)); n
+    n.children.push(text(key.child_text("label"), label, TEXT, 13.0, false)); n
 }
 /// A labelled button for the work area (the icon button is a 40 px square).
 pub fn text_button(key: Key, label: &str) -> Node {
@@ -81,12 +84,26 @@ pub fn rail_badge(key: Key, title: &str, status: Status, selected: bool) -> Node
     let mut icon = Node::new(key.child_text("icon"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Theme(title.into()), tint: None, round: true })));
     icon.size.w = fixed(32.0); icon.size.h = fixed(32.0);
     n.children.push(icon);
-    if status != Status::Gone {
-        let mut dot = Node::new(key.child_text("dot"), Kind::Col);
-        dot.style.fill = Some(Fills { normal: status_color(status), hover: None, pressed: None, disabled: None, selected: None });
-        dot.style.radius = 5.0; dot.size.w = fixed(10.0); dot.size.h = fixed(10.0);
-        n.children.push(dot);
-    }
+    if status != Status::Gone { n.children.push(dot(key.child_text("dot"), Dot::Disc(status_color(status)))); }
+    n
+}
+/// The side of every status mark of a row (the still dot, the blinking one, the ring, the stop).
+pub const DOT: f32 = 10.0;
+/// What a status mark is: a disc, the film of the blinking dot of a working session (from its TGS file), a ring or a
+/// stop square.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Dot { Disc(Color), Blink, Ring(Color), Stop(Color) }
+/// A status mark `DOT` × `DOT`: its shape is the node's fill, stroke and radius; the film plays in the same square.
+/// The parent places it (a column stretching its children across would make it a bar: `row_item` centres it).
+pub fn dot(key: Key, look: Dot) -> Node {
+    let plain = |color: Color| Some(Fills { normal: color, hover: None, pressed: None, disabled: None, selected: None });
+    let mut n = match look {
+        Dot::Blink => Node::new(key, Kind::Leaf(Leaf::Anim(AnimSpec { asset: 1, running: true, fps: 5 }))),
+        Dot::Disc(color) => { let mut n = Node::new(key, Kind::Col); n.style.fill = plain(color); n.style.radius = DOT / 2.0; n }
+        Dot::Ring(color) => { let mut n = Node::new(key, Kind::Col); n.style.stroke = Some(Stroke { color, width: 1.0 }); n.style.radius = DOT / 2.0; n }
+        Dot::Stop(color) => { let mut n = Node::new(key, Kind::Col); n.style.fill = plain(color); n }
+    };
+    n.size.w = fixed(DOT); n.size.h = fixed(DOT);
     n
 }
 /// A session in the rail: two or three letters of its name, in the colour of its status.
@@ -115,7 +132,7 @@ pub fn row_item(key: Key, title: &str, subtitle: &str, trailing: &str, status: S
     n.children.push(icon);
     let mut labels = Node::new(key.child_text("labels"), Kind::Col);
     labels.size.w = fill(); labels.size.h = fixed(34.0);
-    labels.children.push(text(key.child_text("title"), title, rgba(230, 237, 241), 13.0, true));
+    labels.children.push(text(key.child_text("title"), title, TEXT, 13.0, true));
     labels.children.push(text(key.child_text("subtitle"), subtitle, MUTED, 11.0, true));
     n.children.push(labels);
     let mut right = Node::new(key.child_text("right"), Kind::Col);
@@ -124,16 +141,27 @@ pub fn row_item(key: Key, title: &str, subtitle: &str, trailing: &str, status: S
         right.children.push(text(key.child_text("time"), trailing, MUTED, 11.0, false));
         n.children.push(right); return n;
     }
-    let color = status_color(status);
-    let mut dot = if animated && status == Status::Working {
-        Node::new(key.child_text("dot"), Kind::Leaf(Leaf::Anim(AnimSpec { asset: 1, running: true, fps: 5 })))
-    } else {
-        let mut dot = Node::new(key.child_text("dot"), Kind::Col);
-        dot.style.fill = Some(Fills { normal: color, hover: None, pressed: None, disabled: None, selected: None });
-        dot.style.radius = 5.0; dot
+    let look = if animated && status == Status::Working { Dot::Blink } else { Dot::Disc(status_color(status)) };
+    // Centred across the column: a column stretches its children across otherwise, and the dot was drawn 27 px wide.
+    right.flex.align = Align::Center;
+    right.children.push(dot(key.child_text("dot"), look)); n.children.push(right); n
+}
+
+/// The mark in place of a row's status dot: a tab whose program ended (the old hub's `media-playback-stop` icon of the
+/// page) or a tab that came back without a session (the dormant tab's ring).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark { Stop, Ring }
+/// The row of `row_item` with `mark` in its right column (instead of the dot or the time) and `tip` as its tooltip.
+pub fn with_mark(mut row: Node, mark: Mark, tip: &str) -> Node {
+    let key = row.key;
+    let node = match mark {
+        Mark::Stop => dot(key.child_text("stop"), Dot::Stop(MUTED)),
+        Mark::Ring => dot(key.child_text("ring"), Dot::Ring(MUTED)),
     };
-    dot.size.w = fixed(10.0); dot.size.h = fixed(10.0);
-    right.children.push(dot); n.children.push(right); n
+    // Centred across the column, as the dot of `row_item` is.
+    if let Some(right) = row.children.iter_mut().find(|c| c.key == key.child_text("right")) { right.flex.align = Align::Center; right.children = vec![node]; }
+    row.behave.tooltip = Some(tip.to_string());
+    row
 }
 
 // Fixed-height rows permit a small overscan. Spacers preserve full scroll extent.
@@ -153,4 +181,38 @@ pub fn vscroll(key: Key, entries: Vec<(f32, Node)>, offset_px: i32, viewport_px:
     if end < prefix.len() - 1 { let mut space = Node::new(key.child_text("after"), Kind::Col); space.size.h = fixed((prefix[prefix.len()-1] - prefix[end]) as f32 * 120.0 / scale120 as f32); content.children.push(space); }
     let mut scroll = Node::new(key, Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
     scroll.size.w = fill(); scroll.size.h = fill(); scroll.children.push(content); scroll
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use rustam_tree::{Key, Kind, Leaf};
+    use crate::app::{Content, Cx, Size};
+    use super::super::model::{Model, Status};
+    use super::super::view::{project_key, session_key};
+    use super::super::{Ui, UiStats};
+
+    /// Every kind of status mark in the session column and the project list (the sample: working sessions blink, then a
+    /// blocked, a done and an idle one, the stop of the ended tab 14 and the ring of the dormant tab 15) is laid out as
+    /// the same square, inside its row's right column.
+    #[test]
+    fn every_status_mark_is_the_same_square() {
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        let marks = [(session_key(0), "dot"), (session_key(3), "dot"), (session_key(4), "dot"), (session_key(7), "dot"), (session_key(14), "stop"), (session_key(15), "ring"), (project_key(0), "dot"), (project_key(1), "dot")];
+        let blinking = find(&ui.root, session_key(0).child_text("dot"));
+        assert!(matches!(blinking.map(|n| &n.kind), Some(Kind::Leaf(Leaf::Anim(_)))), "session 1 works: its dot is the film");
+        assert!(ui.model.sessions.iter().any(|s| s.id == 0 && s.status == Status::Working));
+        for (row, name) in marks {
+            let mark = ui.laid.get(row.child_text(name)).unwrap_or_else(|| panic!("{row:?} has no {name}")).rect;
+            let right = ui.laid.get(row.child_text("right")).unwrap().rect;
+            assert_eq!((mark.w, mark.h), (10, 10), "{row:?} {name}");
+            assert!(mark.x > right.x && mark.x + mark.w < right.x + right.w, "{row:?} {name} lies inside its column: {mark:?} in {right:?}");
+        }
+    }
+    fn find(node: &rustam_tree::Node, key: Key) -> Option<&rustam_tree::Node> {
+        if node.key == key { return Some(node); }
+        node.children.iter().find_map(|c| find(c, key))
+    }
 }

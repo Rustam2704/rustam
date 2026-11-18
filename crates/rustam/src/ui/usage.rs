@@ -11,6 +11,8 @@
 //!   The 5-minute re-read of the old hub is not carried over: nothing is read on a timer;
 //! - the footer of the window: "Refreshing…" while a reading goes, else "Updated HH:MM" — the wall-clock time the
 //!   last reading came back (good or failed, as in the old hub) — or "Not updated yet";
+//! - the sections: only the sources that have answered have one (a source being read for the first time has none, the
+//!   footer says "Refreshing…"); before any has answered the window says "Open to load usage", as the old hub's `render`;
 //! - the ring: `Picture` keeps the arcs made from Claude's week and the picture made from them. The picture is made
 //!   again only when the arcs (or the size on the screen) change;
 //! - the sample window (`--sample`) has two made-up limits and reads nothing.
@@ -90,8 +92,11 @@ impl Source {
 
 type Done = (Source, Result<Vec<Pool>, String>);
 
+/// What one source shows. `at`: when its last good reading came (a failed one leaves it, as the old hub's `claude_at` and
+/// `flow_at`, so a source refused for a while is asked again at the next opening). `answered`: a reading came back, good
+/// or failed; only then has the source a section in the window (the old hub's `sections`).
 #[derive(Default)]
-struct Slot { pools: Vec<Pool>, error: Option<String>, at: Option<Instant>, reading: bool }
+struct Slot { pools: Vec<Pool>, error: Option<String>, at: Option<Instant>, reading: bool, answered: bool }
 
 /// A piece of the ring in thousandths of the circle, clockwise from the top.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,8 +192,14 @@ impl Usage {
     /// The `--sample` window: two made-up limits of Claude, nothing is read.
     pub fn sample() -> Self {
         let mut usage = Self::default();
-        let pool = |name: &str, short: &str, percent: f64, detail: &str| Pool { name: name.into(), short: short.into(), used_percent: Some(percent), detail: detail.into(), resets_at: None, week_share: None };
-        usage.slots[0].pools = vec![pool("Claude — 5 hours", "5h", 23.0, "resets 18:40"), pool(CLAUDE_WEEK, "Week", 41.0, "resets Thu 09:00")];
+        let now = Local::now();
+        let pool = |name: &str, short: &str, percent: f64, resets: chrono::Duration| {
+            let at = now + resets;
+            let detail = format!("resets {}", store::reset_label(at, now));
+            Pool { name: name.into(), short: short.into(), used_percent: Some(percent), detail, resets_at: Some(at), week_share: None }
+        };
+        usage.slots[0].pools = vec![pool("Claude — 5 hours", "5h", 23.0, chrono::Duration::minutes(160)), pool(CLAUDE_WEEK, "Week", 41.0, chrono::Duration::days(3))];
+        usage.slots[0].answered = true;
         usage.picture.set(arcs_of(&usage.slots[0].pools));
         usage
     }
@@ -254,8 +265,8 @@ impl Usage {
     pub fn finish(&mut self, source: Source, result: Result<Vec<Pool>, String>, now: Instant) -> bool {
         self.updated = Some(self.wall(now));
         let slot = &mut self.slots[source.index()];
-        slot.reading = false; slot.at = Some(now);
-        match result { Ok(pools) => { slot.pools = pools; slot.error = None; } Err(error) => slot.error = Some(error) }
+        slot.reading = false; slot.answered = true;
+        match result { Ok(pools) => { slot.pools = pools; slot.error = None; slot.at = Some(now); } Err(error) => slot.error = Some(error) }
         if source == Source::Claude { self.picture.set(arcs_of(&self.slots[0].pools)); }
         true
     }
@@ -297,9 +308,12 @@ impl Usage {
         button
     }
 
+    /// A line of a section (an error, the empty window's line), at the left edge of the section's title: the text's own
+    /// padding, as the title's row has.
     fn message(key: Key, value: &str, color: Color) -> (f32, Node) {
         let mut line = text(key, value, color, 11.0, true);
-        line.size.h = fixed(22.0); line.style.padding = Edges { left: 10.0, top: 4.0, right: 10.0, bottom: 0.0 };
+        line.size.h = fixed(22.0);
+        line.style.padding = Edges { left: 10.0, top: 4.0, right: 10.0, bottom: 0.0 };
         (22.0, line)
     }
     fn row(key: Key, pool: &Pool) -> (f32, Node) {
@@ -334,15 +348,22 @@ impl Usage {
         let mut percent = text(key.child_text("percent"), pool.used_percent.map(|n| format!("{n:.0}%")).unwrap_or_default(), rgba(230, 237, 241), 12.0, true);
         percent.size.w = fixed(40.0);
         row.children.push(percent);
-        let reset = if pool.detail.is_empty() { pool.resets_at.map(|at| store::reset_label(at, Local::now())).unwrap_or_default() } else { pool.detail.clone() };
+        // The reset column is the time of the reset (`HH:MM` within a day, else the day), as the old hub's `pool_row`.
+        let reset = pool.resets_at.map(|at| store::reset_label(at, Local::now())).unwrap_or_default();
         row.children.push(text(key.child_text("detail"), reset, MUTED, 11.0, true));
         (24.0, row)
     }
-    /// The sections of the window: Loading…, the rows of the limits, or the error of the source.
+    /// The sections of the window: one for each source that has answered (the rows of its limits, or its error), as the
+    /// old hub's `render`; while none has, the line "Open to load usage".
     fn entries(&self) -> Vec<(f32, Node)> {
         let mut out = Vec::new();
+        if !self.slots.iter().any(|s| s.answered) {
+            out.push(Self::message(Key::from_text("usage-empty"), "Open to load usage", MUTED));
+            return out;
+        }
         for source in Source::ALL {
             let slot = &self.slots[source.index()];
+            if !slot.answered { continue; }
             let key = Key::from_text("usage-section").child_number(source.index() as u64);
             let mut head = Node::new(key.child_text("head"), Kind::Row);
             head.size.w = fill(); head.size.h = fixed(26.0);
@@ -362,10 +383,6 @@ impl Usage {
                 let mut message = Self::message(note, &line, rgba(240, 106, 96));
                 message.1.behave.tooltip = Some(line);
                 out.push(message);
-            } else if slot.reading && slot.pools.is_empty() {
-                out.push(Self::message(note, "Loading…", MUTED));
-            } else if slot.pools.is_empty() {
-                out.push(Self::message(note, "Not read yet", MUTED));
             }
         }
         out

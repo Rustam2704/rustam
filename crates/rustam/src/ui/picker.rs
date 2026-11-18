@@ -109,8 +109,18 @@ impl Ui {
         self.picker.next += 1;
         (self.link.hooks.pick)(request, Reply { id, tx });
     }
-    /// The answer to request `id`: taken by the form that waits for it, dropped otherwise.
+    /// Ask the chooser `request` over this window (the icon chooser's "Image file…"); the request's number, or `None`
+    /// when the window is not attached to its loop (no answer could come).
+    pub(super) fn pick_ask(&mut self, request: Request) -> Option<u64> {
+        let tx = self.picker.tx.clone()?;
+        let id = self.picker.next;
+        self.picker.next += 1;
+        (self.link.hooks.pick)(Request { parent_window: self.picker.parent.clone(), ..request }, Reply { id, tx });
+        Some(id)
+    }
+    /// The answer to request `id`: taken by the form (or the icon chooser) that waits for it, dropped otherwise.
     pub(super) fn picked(&mut self, id: u64, answer: Answer, cx: &mut Cx) {
+        if self.icon_picker.waits_for(id) { return self.icon_answer(answer, cx); }
         let Some(form) = chooser(self.dialog.as_mut()) else { return };
         if *form.choosing() != Some(id) { return; }
         *form.choosing() = None;

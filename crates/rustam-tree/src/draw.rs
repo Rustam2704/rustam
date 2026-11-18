@@ -225,7 +225,10 @@ pub fn diff(old: &Laid, new: &Laid) -> Vec<RectPx> {
     for item in &old.items {
         let other = new.get(item.key);
         if other.is_none_or(|b| {
-            b.rect != item.rect || b.clip != item.clip || b.paint_hash != item.paint_hash
+            b.rect != item.rect
+                || b.inner != item.inner
+                || b.clip != item.clip
+                || b.paint_hash != item.paint_hash
         }) {
             let r = visible(item);
             if area(r) > 0 {
@@ -312,9 +315,15 @@ pub fn paint(laid: &Laid, root: &Node, damage: &[RectPx], painter: &mut dyn Pain
                     if let Some(stroke) = &node.style.stroke {
                         painter.stroke(item.rect, stroke, node.style.radius, opacity);
                     }
+                    // A text or a picture sits in the content box (inside the padding); a text is cut at the
+                    // node's own edge, as CSS cuts an overflow at the padding box.
                     match &node.kind {
-                        Kind::Leaf(Leaf::Text(spec)) => painter.text(item.rect, spec, opacity),
-                        Kind::Leaf(Leaf::Image(spec)) => painter.image(item.rect, spec, opacity),
+                        Kind::Leaf(Leaf::Text(spec)) => {
+                            painter.push_clip(item.rect, None);
+                            painter.text(item.inner, spec, opacity);
+                            painter.pop_clip();
+                        }
+                        Kind::Leaf(Leaf::Image(spec)) => painter.image(item.inner, spec, opacity),
                         Kind::Leaf(Leaf::Anim(spec)) => painter.anim(item.rect, spec, item.key),
                         Kind::Leaf(Leaf::Term(spec)) => painter.term(item.rect, spec, seen),
                         _ => {}

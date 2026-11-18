@@ -17,10 +17,12 @@ use rustam_proto::{Alive, End, EndMode, ProgramState};
 use rustam_tree::{Align, Edges, Fills, Flex, Key, Kind, Node};
 use super::Ui;
 use super::data::program_words;
+use super::menu::{self, Target};
 use super::model::{OwnState, SessionRow};
 use super::text::rgba;
 use super::view::{dimmed, selected_terminal};
-use super::widgets::{MUTED, fill, fixed, text, text_button};
+use super::widgets::{MUTED, fill, fixed, icon_button, text, text_button};
+use crate::app::Cx;
 
 /// One thing the bar or the choice can do. The same ones are run by the buttons and by the script.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +40,76 @@ impl Act {
     fn width(self) -> f32 {
         match self { Act::Who | Act::Close | Act::Remove => 86.0, Act::Cancel => 80.0, Act::EndAll => 130.0, Act::CloseProgram => 150.0, Act::StopUnit => 160.0 }
     }
+}
+
+/// The icon buttons of the bar (the old hub's `sessions.rs:840-853`) and the two buttons of the strip "Session ended"
+/// (`terminal.rs:244-259`). The icon buttons run the acts of the row's menu (`menu::Act`), not copies of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool { CopyReference, Read, ShowLocation, Rename, EndedResume, EndedClose }
+impl Tool {
+    const ALL: [Tool; 6] = [Tool::CopyReference, Tool::Read, Tool::ShowLocation, Tool::Rename, Tool::EndedResume, Tool::EndedClose];
+    pub const ICONS: [Tool; 4] = [Tool::CopyReference, Tool::Read, Tool::ShowLocation, Tool::Rename];
+    /// The name of the key and of the script step `bar <name>`.
+    pub fn name(self) -> &'static str {
+        match self { Tool::CopyReference => "copy-reference", Tool::Read => "read", Tool::ShowLocation => "show-location", Tool::Rename => "rename", Tool::EndedResume => "ended-resume", Tool::EndedClose => "ended-close" }
+    }
+    pub fn from_name(name: &str) -> Option<Tool> { Tool::ALL.into_iter().find(|t| t.name() == name) }
+    pub fn key(self) -> Key { Key::from_text("bar-tool").child_text(self.name()) }
+    fn from_key(key: Key) -> Option<Tool> { Tool::ALL.into_iter().find(|t| t.key() == key) }
+    /// The tooltip of an icon button, the label of a strip button.
+    fn text(self) -> &'static str {
+        match self { Tool::CopyReference => "Copy reference", Tool::Read => "Read transcript", Tool::ShowLocation => "Show location", Tool::Rename => "Rename…", Tool::EndedResume => "Resume", Tool::EndedClose => "Close" }
+    }
+    /// What stands for the old hub's symbolic icon (the window has no icon theme): a glyph of the bar's font.
+    fn glyph(self) -> &'static str {
+        match self { Tool::CopyReference => "❐", Tool::Read => "☰", Tool::ShowLocation => "⌂", Tool::Rename => "✎", Tool::EndedResume | Tool::EndedClose => "" }
+    }
+    /// The menu act an icon button runs.
+    fn act(self) -> Option<menu::Act> {
+        match self { Tool::CopyReference => Some(menu::Act::CopyReference), Tool::Read => Some(menu::Act::Read), Tool::ShowLocation => Some(menu::Act::ShowLocation), Tool::Rename => Some(menu::Act::Rename), Tool::EndedResume | Tool::EndedClose => None }
+    }
+    /// The icon button works for this row by the rules of the same items of the session menu.
+    fn works(self, row: &SessionRow) -> bool {
+        match self { Tool::CopyReference => row.claude.is_some(), Tool::Read | Tool::ShowLocation => row.transcript.is_some(), Tool::Rename => true, Tool::EndedResume | Tool::EndedClose => false }
+    }
+}
+fn tool_button(tool: Tool, row: &SessionRow) -> Node {
+    let mut n = icon_button(tool.key(), tool.glyph());
+    n.size.w = fixed(26.0); n.size.h = fixed(22.0); n.style.radius = 4.0;
+    n.behave.tooltip = Some(tool.text().into());
+    if tool.works(row) { n } else { dimmed(n) }
+}
+/// The width of the terminal's scrollbar at the right of its rectangle (`term/scrollbar.rs`, `WIDTH`, private there).
+const SCROLLBAR: f32 = 15.0;
+/// The key of the strip "Session ended" (the terminal does not take the pointer over it).
+pub fn ended_key() -> Key { Key::from_text("session-ended") }
+/// The terminal with the strip "Session ended — Resume Close" over its bottom (the old hub's overlay: 12 px from the edges,
+/// over the last screen). It stands above the node's own status line (24 px) and leaves the scrollbar free.
+pub fn with_ended_strip(term: Node, can_resume: bool) -> Node {
+    let mut strip = Node::new(ended_key(), Kind::Row);
+    strip.size.w = fill(); strip.size.h = fixed(34.0);
+    strip.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
+    strip.style.fill = Some(Fills { normal: rgba(28, 36, 44), hover: None, pressed: None, disabled: None, selected: None });
+    strip.style.radius = 6.0;
+    strip.style.padding = Edges { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 };
+    let mut label = text(ended_key().child_text("label"), "Session ended —", rgba(231, 238, 242), 13.0, false);
+    label.size.w = fixed(112.0);
+    strip.children.push(label);
+    for tool in [Tool::EndedResume, Tool::EndedClose] {
+        let mut b = text_button(tool.key(), tool.text());
+        b.size.w = fixed(80.0); b.size.h = fixed(26.0);
+        strip.children.push(if tool == Tool::EndedResume && !can_resume { dimmed(b) } else { b });
+    }
+    let mut room = Node::new(ended_key().child_text("room"), Kind::Col);
+    room.size.w = fill(); room.size.h = fill();
+    room.style.padding = Edges { left: 12.0, top: 0.0, right: 12.0 + SCROLLBAR, bottom: 12.0 + 24.0 };
+    let mut space = Node::new(ended_key().child_text("space"), Kind::Col);
+    space.size.w = fill(); space.size.h = fill();
+    room.children = vec![space, strip];
+    let mut stack = Node::new(ended_key().child_text("stack"), Kind::Stack);
+    stack.size.w = fill(); stack.size.h = fill();
+    stack.children = vec![term, room];
+    stack
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -145,16 +217,33 @@ fn list(entry: &Entry, alive: &Alive, choice: &[Act]) -> Node {
     }
     panel
 }
-/// The work area of a live rustam session: the bar (28 high), the list when shown, the terminal for the rest.
-pub fn work_column(row: &SessionRow, entry: Option<&Entry>, term: Node) -> Node {
-    let Some(own) = &row.own else { return term };
+/// The bar of a tab (28 high): the row's name with what its program does, then the four icon buttons.
+fn name_bar(row: &SessionRow, state: Option<&ProgramState>) -> Node {
     let mut bar = Node::new(Key::from_text("bar"), Kind::Row);
     bar.size.w = fill(); bar.size.h = fixed(28.0);
     bar.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
     bar.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
     bar.style.padding = Edges { left: 10.0, top: 3.0, right: 6.0, bottom: 3.0 };
-    bar.children.push(text(Key::from_text("bar-name"), format!("{} · {}", row.name, program_words(own.state.as_ref())), MUTED, 12.0, true));
+    bar.children.push(text(Key::from_text("bar-name"), format!("{} · {}", row.name, program_words(state)), MUTED, 12.0, true));
+    bar.children.extend(Tool::ICONS.into_iter().map(|tool| tool_button(tool, row)));
+    bar
+}
+/// The work area of a tab whose session ended while its last screen was shown (the screen is held, `ViewState::held`): the
+/// bar with the name of the row that stands for the tab now and the four icon buttons (the old hub keeps the bar), the last
+/// screen with the strip "Session ended" under it. The buttons follow the rules of that row.
+pub fn held_column(row: &SessionRow, term: Node, can_resume: bool) -> Node {
+    let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
+    column.size.w = fill(); column.size.h = fill();
+    column.children = vec![name_bar(row, Some(&ProgramState::Exited { code: None, signal: None })), with_ended_strip(term, can_resume)];
+    column
+}
+/// The work area of a live rustam session: the bar (28 high), the list when shown, the terminal for the rest.
+pub fn work_column(row: &SessionRow, entry: Option<&Entry>, term: Node) -> Node {
+    let Some(own) = &row.own else { return term };
+    let mut bar = name_bar(row, own.state.as_ref());
     bar.children.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)));
+    // The program ended and the session keeps its screen: the strip "Session ended" over the last screen.
+    let term = if super::view::ended(row) { with_ended_strip(term, row.claude.is_some()) } else { term };
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
     column.children.push(bar);
@@ -174,6 +263,26 @@ impl Ui {
     }
     /// A click on a key: `None` when it is not a button of the bar.
     pub(super) fn bar_click(&mut self, key: Key) -> Option<bool> { Act::from_key(key).map(|act| self.bar_do(act)) }
+    /// A click on an icon button of the bar or a button of the strip "Session ended": `None` when it is neither.
+    pub(super) fn bar_tool_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> { Tool::from_key(key).map(|tool| self.bar_tool(tool, cx)) }
+    /// Run one tool on the selected row, when it is offered now (the same check as the button's dimming). True when
+    /// something changed on screen.
+    pub(super) fn bar_tool(&mut self, tool: Tool, cx: &mut Cx) -> bool {
+        match tool {
+            Tool::EndedResume => self.ended_resume(),
+            Tool::EndedClose => self.ended_close(),
+            _ => {
+                // The row of the bar: the live session's, or the one that stands for a held last screen.
+                let live = self.bar_target().and_then(|(id, _)| self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id.as_str())).map(|s| s.id));
+                let Some(row_id) = live.or_else(|| self.held_selected().and(self.state.selected_session)) else { return false };
+                let Some(row) = self.model.sessions.iter().find(|s| s.id == row_id) else { return false };
+                let (row_id, works) = (row.id, tool.works(row));
+                let Some(act) = tool.act().filter(|_| works) else { return false };
+                self.run_act(act, Target::Session(row_id), cx);
+                true
+            }
+        }
+    }
     /// Run one act on the selected session, when it is offered now. True when something changed on screen.
     pub(super) fn bar_do(&mut self, act: Act) -> bool {
         let Some((id, _)) = self.bar_target() else { return false };
@@ -190,7 +299,8 @@ impl Ui {
             Act::Close => self.bar_ask(&id, Then::Close),
             Act::CloseProgram => { self.state.bars.hide(&id); self.bar_send(&id, Message::End(End { mode: EndMode::Close })); true }
             Act::EndAll => { self.state.bars.hide(&id); self.bar_send(&id, Message::End(End { mode: EndMode::All })); true }
-            Act::Cancel => self.state.bars.hide(&id),
+            // The close is refused: a deletion waiting for this session's end waits no more.
+            Act::Cancel => { self.after_close_dropped(&id); self.state.bars.hide(&id) }
             Act::StopUnit => {
                 let result = (self.link.hooks.stop)(&id);
                 self.set_command_note(result.err().map(|e| format!("единица {id} не остановлена: {e}")));
@@ -210,7 +320,7 @@ impl Ui {
         if !self.bar_send(id, Message::WhoIsAlive) { self.state.bars.unasked(id); }
         true
     }
-    fn bar_send(&mut self, id: &str, message: Message) -> bool {
+    pub(super) fn bar_send(&mut self, id: &str, message: Message) -> bool {
         let result = match (&mut self.link.hooks.send, &self.data) {
             (Some(send), _) => send(id, message),
             (None, Some(data)) => data.send(id, message),
@@ -222,7 +332,8 @@ impl Ui {
     }
     /// The answer of a session to `WhoIsAlive`. True when the picture changes.
     pub(super) fn bar_alive(&mut self, id: &str, alive: Alive) -> bool {
-        if let Some(close) = self.state.bars.answered(id, alive) { self.bar_send(id, close); }
+        // A close that could not be sent is a close that will not come: a deletion waiting for it waits no more.
+        if let Some(close) = self.state.bars.answered(id, alive) && !self.bar_send(id, close) { self.after_close_dropped(id); }
         true
     }
     /// The program's state came in the news: entering "остались процессы" asks for the list.
@@ -296,7 +407,7 @@ mod tests {
         assert_eq!(term.y, bar.bottom(), "the terminal takes the rest under the bar");
         assert!(shown(&ui, Act::Who) && shown(&ui, Act::Close) && !shown(&ui, Act::Remove));
         // A dead tab (card), and a stored row without a terminal: no bar.
-        let card = SessionRow { terminal: None, own: None, card: Some(Card { session: "s1".into(), title: "t".into(), lines: vec![], can_resume: false }), ..own_row(ProgramState::Running) };
+        let card = SessionRow { terminal: None, own: None, card: Some(Card { session: "s1".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: false, tip: String::new() }), ..own_row(ProgramState::Running) };
         let stored = SessionRow { id: 6, terminal: None, own: None, card: None, ..own_row(ProgramState::Running) };
         for row in [card, stored] {
             let id = row.id;
@@ -405,6 +516,99 @@ mod tests {
         assert!(shown(&ui, Act::Remove) && !shown(&ui, Act::Who) && !shown(&ui, Act::Close));
         click(&mut ui, &mut cx, Act::Remove.key());
         assert_eq!(what(&log), ["remove"]);
+    }
+    fn disabled(ui: &Ui, key: Key) -> bool { find(&ui.root, key).unwrap_or_else(|| panic!("no node {key:?}")).behave.disabled }
+    fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+    #[test]
+    fn the_four_icon_buttons_run_the_menu_acts_and_are_dimmed_by_its_rules() {
+        let mut row = own_row(ProgramState::Running);
+        row.claude = Some("c1".into());
+        let (mut ui, mut cx, _, _) = window(vec![row.clone()], 5);
+        let asked: Rc<RefCell<usize>> = Rc::default();
+        let a = asked.clone();
+        ui.link.hooks.reference = Box::new(move |_| { *a.borrow_mut() += 1; Ok("ref".into()) });
+        let spawned: Rc<RefCell<Vec<String>>> = Rc::default();
+        let s = spawned.clone();
+        ui.link.hooks.spawn = Box::new(move |_, c| { s.borrow_mut().push(format!("{} {}", c.get_program().to_string_lossy(), c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" "))); Ok(1) });
+        let tips: Vec<_> = Tool::ICONS.iter().map(|t| find(&ui.root, t.key()).and_then(|n| n.behave.tooltip.clone()).unwrap()).collect();
+        assert_eq!(tips, ["Copy reference", "Read transcript", "Show location", "Rename…"]);
+        let bar = ui.laid.get(Key::from_text("bar")).unwrap().rect;
+        assert!(Tool::ICONS.iter().all(|t| { let r = ui.laid.get(t.key()).unwrap().rect; r.y >= bar.y && r.bottom() <= bar.bottom() }), "in the bar");
+        // The open session's menu: Copy reference with a conversation, Rename always; Read and Show location with a transcript.
+        assert!(!disabled(&ui, Tool::CopyReference.key()) && !disabled(&ui, Tool::Rename.key()));
+        assert!(disabled(&ui, Tool::Read.key()) && disabled(&ui, Tool::ShowLocation.key()));
+        click(&mut ui, &mut cx, Tool::CopyReference.key());
+        assert_eq!(*asked.borrow(), 1, "the menu's Copy reference asked for the reference");
+        assert!(!ui.bar_tool(Tool::ShowLocation, &mut cx) && spawned.borrow().is_empty(), "dimmed: nothing runs");
+        click(&mut ui, &mut cx, Tool::Rename.key());
+        assert!(ui.dialog.is_some(), "the menu's Rename… opened its dialog");
+        // With a transcript Show location opens its folder; without a conversation Copy reference is dimmed.
+        let mut row = own_row(ProgramState::Running);
+        row.transcript = Some("/t/dir/c1.jsonl".into());
+        let (mut ui, mut cx, _, _) = window(vec![row], 5);
+        let spawned: Rc<RefCell<Vec<String>>> = Rc::default();
+        let s = spawned.clone();
+        ui.link.hooks.spawn = Box::new(move |_, c| { s.borrow_mut().push(format!("{} {}", c.get_program().to_string_lossy(), c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" "))); Ok(1) });
+        assert!(disabled(&ui, Tool::CopyReference.key()) && !disabled(&ui, Tool::ShowLocation.key()) && !disabled(&ui, Tool::Read.key()));
+        click(&mut ui, &mut cx, Tool::ShowLocation.key());
+        assert_eq!(*spawned.borrow(), ["xdg-open /t/dir"]);
+        // No bar, no buttons: a stored row.
+        let stored = SessionRow { id: 6, terminal: None, own: None, ..own_row(ProgramState::Running) };
+        let (ui, _, _, _) = window(vec![stored], 6);
+        assert!(Tool::ICONS.iter().all(|t| ui.laid.get(t.key()).is_none()));
+        use crate::ui::ScriptAction;
+        let parsed = parse_script("bar copy-reference;bar read;bar show-location;bar rename;bar ended-resume;bar ended-close").unwrap();
+        assert!(matches!(parsed.as_slice(), [ScriptAction::BarTool(Tool::CopyReference), ScriptAction::BarTool(Tool::Read), ScriptAction::BarTool(Tool::ShowLocation), ScriptAction::BarTool(Tool::Rename), ScriptAction::BarTool(Tool::EndedResume), ScriptAction::BarTool(Tool::EndedClose)]));
+        assert!(parse_script("bar nothing").is_err());
+    }
+    #[test]
+    fn an_ended_program_keeps_the_terminal_with_the_strip_and_the_row_its_stop_mark() {
+        let mut row = own_row(ProgramState::Exited { code: Some(0), signal: None });
+        row.claude = Some("c1".into());
+        let (mut ui, mut cx, log, _) = window(vec![row], 5);
+        let (term, strip) = (ui.laid.get(crate::ui::view::TERM_VIEW).unwrap().rect, ui.laid.get(ended_key()).unwrap().rect);
+        assert!(strip.x >= term.x + 12 && strip.right() <= term.right() - 15 - 12, "inside, the scrollbar left free");
+        assert!(strip.bottom() <= term.bottom() - 24 - 12 && strip.y > term.y + term.h / 2, "over the bottom, above the node's status line");
+        assert!(!disabled(&ui, Tool::EndedResume.key()) && !disabled(&ui, Tool::EndedClose.key()));
+        let mark = find(&ui.root, session_key(5)).unwrap();
+        assert!(find(mark, session_key(5).child_text("stop")).is_some() && mark.behave.tooltip.as_deref() == Some("/p\nc1"), "{:?}", mark.behave.tooltip);
+        // Close: the session is told to go, the selection leaves the row.
+        click(&mut ui, &mut cx, Tool::EndedClose.key());
+        assert_eq!(what(&log), ["remove"]);
+        assert_eq!(ui.state.selected_session, None);
+        // Without a conversation Resume is dimmed.
+        let (ui, _, _, _) = live(ProgramState::Exited { code: Some(0), signal: None });
+        assert!(disabled(&ui, Tool::EndedResume.key()));
+    }
+    #[test]
+    fn a_dormant_card_has_the_three_buttons_read_opens_the_transcript_and_the_row_a_ring() {
+        let file = std::env::temp_dir().join(format!("rustam-u-t3-{}.jsonl", std::process::id()));
+        std::fs::write(&file, "{}\n").unwrap();
+        let card = Card { session: "s9".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: false, tip: "/p".into() };
+        let row = |transcript: Option<std::path::PathBuf>| SessionRow { id: 9, terminal: None, own: None, card: Some(card.clone()), transcript, ..own_row(ProgramState::Running) };
+        let (mut ui, mut cx, _, _) = window(vec![row(None)], 9);
+        let labels: Vec<String> = ["resume-tab", "read-tab", "drop-tab"].iter().map(|k| {
+            let n = find(&ui.root, Key::from_text(k)).unwrap();
+            match &n.children[0].kind { Kind::Leaf(rustam_tree::Leaf::Text(t)) => t.spans[0].text.clone(), _ => String::new() }
+        }).collect();
+        assert_eq!(labels, ["Resume session", "Read transcript", "Discard"]);
+        assert!(disabled(&ui, Key::from_text("resume-tab")) && disabled(&ui, Key::from_text("read-tab")) && !disabled(&ui, Key::from_text("drop-tab")));
+        assert_eq!(find(&ui.root, Key::from_text("resume-tab")).unwrap().behave.tooltip.as_deref(), Some("No conversation id was recorded for this tab"));
+        assert!(!ui.read_tab(), "no transcript: nothing to read");
+        let mark = find(&ui.root, session_key(9)).unwrap();
+        assert!(find(mark, session_key(9).child_text("ring")).is_some() && find(mark, session_key(9).child_text("stop")).is_none());
+        // With a transcript file "Read transcript" opens the reader of the row.
+        let (mut ui, _, _, _) = window(vec![row(Some(file.clone()))], 9);
+        assert!(!disabled(&ui, Key::from_text("read-tab")));
+        ui.run_script(crate::ui::ScriptAction::ReadTab, &mut cx);
+        assert_eq!(ui.state.reading, Some(9));
+        assert!(crate::ui::view::selected_reader(&ui.model, &ui.state).is_some_and(|(id, p)| id == 9 && p == file));
+        assert_eq!(ui.reader.row(), Some(9), "the reader follows the row");
+        // An ended tab's card has the stop mark.
+        let ended = SessionRow { card: Some(Card { ended: true, ..card.clone() }), ..row(None) };
+        let (ui, _, _, _) = window(vec![ended], 9);
+        assert!(find(&ui.root, session_key(9)).and_then(|m| find(m, session_key(9).child_text("stop"))).is_some());
+        let _ = std::fs::remove_file(&file);
     }
     #[test]
     fn script_actions_take_the_same_paths_as_the_buttons() {

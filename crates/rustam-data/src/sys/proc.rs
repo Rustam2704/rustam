@@ -149,10 +149,11 @@ pub fn run_bounded(mut command: Command, input: Option<&[u8]>, timeout: Duration
     command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     let mut child = command.spawn()?;
     let group = child.id() as i32;
+    running().push(group);
     if let (Some(mut stdin), Some(bytes)) = (child.stdin.take(), input) { let _ = stdin.write_all(bytes); }
     let mut pipes = [Pipe::new(child.stdout.take()), Pipe::new(child.stderr.take())];
     let stop = |signal: i32| unsafe { libc::killpg(group, signal); }; // SAFETY: plain syscall; the group is the helper's own
-    let Some(process) = pidfd(group) else { stop(libc::SIGKILL); let _ = child.wait(); return Err(io::Error::other("no handle on the helper process")); };
+    let Some(process) = pidfd(group) else { stop(libc::SIGKILL); let _ = reap(&mut child, group); return Err(io::Error::other("no handle on the helper process")); };
     #[derive(PartialEq)]
     enum Stage { Running, Asked, Killed }
     let (mut stage, mut deadline) = (Stage::Running, Instant::now() + timeout);
@@ -164,7 +165,7 @@ pub fn run_bounded(mut command: Command, input: Option<&[u8]>, timeout: Duration
         if ready < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted { continue; }
-            stop(libc::SIGKILL); let _ = child.wait();
+            stop(libc::SIGKILL); let _ = reap(&mut child, group);
             return Err(error);
         }
         // one read per pipe and turn: poll reports a pipe that still holds data again at once, and the time limit
@@ -182,7 +183,7 @@ pub fn run_bounded(mut command: Command, input: Option<&[u8]>, timeout: Duration
     // A helper that was told to stop has left; what it started may have ignored the request. The group is killed
     // before the helper is collected: until then its number — the group's — cannot name anything else.
     if stage != Stage::Running { stop(libc::SIGKILL); }
-    let status = child.wait()?;
+    let status = reap(&mut child, group)?;
     for pipe in &mut pipes { pipe.drain(cap); }
     if stage != Stage::Running {
         let [out, err] = pipes;
@@ -191,6 +192,27 @@ pub fn run_bounded(mut command: Command, input: Option<&[u8]>, timeout: Duration
     if pipes.iter().any(|p| p.over) { return Err(io::Error::new(io::ErrorKind::InvalidData, "the helper wrote more than expected")); }
     let [out, err] = pipes;
     Ok(Finished { status, stdout: out.bytes, stderr: err.bytes })
+}
+
+/// The process groups of the helpers `run_bounded` is waiting for now. A group is put here when its helper has started
+/// and taken out (under the same lock) just before the helper is collected: until then the number cannot name anything
+/// else, so `stop_helpers` never signals a stranger.
+static RUNNING: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+fn running() -> std::sync::MutexGuard<'static, Vec<i32>> { RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+/// Collect the helper of `group`; the group leaves the list first.
+fn reap(child: &mut std::process::Child, group: i32) -> io::Result<ExitStatus> {
+    running().retain(|g| *g != group);
+    child.wait()
+}
+/// The process that started the helpers is leaving: every helper of `run_bounded` that is still running goes now, with
+/// its whole group (SIGKILL: nobody is left to read what it writes, and the leaving process waits for nothing). The
+/// worker that waits for it sees it gone and ends as it ends after any helper. Programs started with `spawn_detached`
+/// (what the owner opened, a session's launcher) are not touched. Returns how many groups were told.
+pub fn stop_helpers() -> usize {
+    let groups = running();
+    // SAFETY: plain syscall; each group is a helper's own and is not collected while it is in the list (the lock is held).
+    for group in groups.iter() { unsafe { libc::killpg(*group, libc::SIGKILL); } }
+    groups.len()
 }
 
 

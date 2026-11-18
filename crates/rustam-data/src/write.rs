@@ -105,6 +105,26 @@ fn delete_guard_for(paths: &Paths, owns_hub_name: bool, trash: &Path) -> io::Res
     Ok(())
 }
 
+/// The whole rule of deleting a project, with every folder given: the right to delete a conversation
+/// (`delete_guard_for`), and the home folder of the process (`home`, where the store lets a project folder lie) must not
+/// be the real home: the project's folder goes to the system Trash, and a copy of the settings may still list the
+/// owner's real folders. Takes nothing from the process environment.
+fn project_delete_guard_for(paths: &Paths, owns_hub_name: bool, trash: &Path, home: Option<&Path>) -> io::Result<()> {
+    delete_guard_for(paths, owns_hub_name, trash)?;
+    match (home, real_home()) {
+        (Some(home), Some(real)) if !same_folder(home, &real) => Ok(()),
+        _ => Err(io::Error::new(io::ErrorKind::PermissionDenied, DELETE_DENIED)),
+    }
+}
+
+const MOVE_DENIED: &str = "Moving is available after the old hub is replaced";
+
+/// The whole rule of moving a conversation to another project: the right to delete (`delete_guard_for`), because the
+/// move leaves a copy in the hub's trash and changes Claude Code's folder; refused with its own phrase.
+fn move_guard_for(paths: &Paths, owns_hub_name: bool, trash: &Path) -> io::Result<()> {
+    delete_guard_for(paths, owns_hub_name, trash).map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, MOVE_DENIED))
+}
+
 const EMPTY_DENIED: &str = "Emptying is available after the old hub is replaced";
 
 /// The whole rule of emptying the hub's trash, with the folder given: it must not be the real one,
@@ -140,14 +160,61 @@ pub fn empty_trash() -> io::Result<store::sessions_fs::TrashUsage> {
     empty_trash_guarded(&store::sessions_fs::trash_root(), store::sessions_fs::empty_trash)
 }
 
+/// One settings file as the store last saw it: which file (device and inode: an atomic save is a new inode), its
+/// length and its times. `None`: the file was not there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp { dev: u64, ino: u64, len: u64, mtime: (i64, i64), ctime: (i64, i64) }
+fn stamp_of(path: &Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(path).ok()?;
+    Some(Stamp { dev: m.dev(), ino: m.ino(), len: m.len(), mtime: (m.mtime(), m.mtime_nsec()), ctime: (m.ctime(), m.ctime_nsec()) })
+}
+/// The files of the settings folder the store is made from: the registry (`projects.json`) and `config.toml`.
+fn settings_stamps(config: &Path) -> [Option<Stamp>; 2] { [stamp_of(&config.join("projects.json")), stamp_of(&config.join("config.toml"))] }
+
 pub struct Registry {
     store: store::Store,
     /// The folders the registry was opened for, kept for the deletion's own check.
     paths: Paths,
     owns_hub_name: bool,
+    /// The settings files as the store read them or as its own last write left them. The store writes the WHOLE
+    /// registry from its copy in memory, so a copy older than the file would erase what another writer (a second
+    /// window, the old hub on a copy) put there: every call first compares the files with this and reads the store
+    /// again when they differ.
+    read: [Option<Stamp>; 2],
 }
 
 impl Registry {
+    /// The store as the files are now: read again when somebody else changed them since this registry last read or
+    /// wrote them. Asked at every call, not on a timer: a stat per call, a new load only after a change of another
+    /// writer.
+    fn current(&mut self) {
+        if settings_stamps(&self.paths.config) != self.read { self.reload(); }
+    }
+    fn reload(&mut self) {
+        self.store = store::Store::load();
+        self.read = settings_stamps(&self.paths.config);
+    }
+    /// A call of the store on the current copy; what the call wrote is the copy's from now on.
+    fn write<T>(&mut self, call: impl FnOnce(&mut store::Store) -> io::Result<T>) -> io::Result<T> {
+        self.current();
+        let result = call(&mut self.store);
+        self.read = settings_stamps(&self.paths.config);
+        result
+    }
+    /// The copy lists `project` (found as the store finds it: by the canonical path).
+    fn knows(&self, project: &Path) -> bool {
+        let path = fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+        self.store.projects().iter().any(|p| p.path == path)
+    }
+    /// `write` of a call about `project`. A project is also made by what changes no settings file — a new conversation
+    /// in a new folder, a new folder under a root — so `current` cannot see it; the copy not finding the project is the
+    /// event that tells the copy is older than the folders: the store is read again, once, and the call goes to it.
+    fn write_project<T>(&mut self, project: &Path, call: impl FnOnce(&mut store::Store) -> io::Result<T>) -> io::Result<T> {
+        self.current();
+        if !self.knows(project) { self.reload(); }
+        self.write(call)
+    }
     /// `Store::load` takes its folders from the process environment (`dirs::config_dir`, `dirs::cache_dir`,
     /// `CLAUDE_HUB_CLAUDE_DIR`), not from an argument; they must be the folders of `paths`. The environment is not
     /// changed here. Loading writes in the config folder (`config.toml` when missing, `projects.json` when missing,
@@ -162,7 +229,10 @@ impl Registry {
         if !same_folder(&seen.config, &paths.config) || !same_folder(&seen.cache, &paths.cache) || !same_folder(&seen.claude, &paths.claude) {
             return Err(DENIED_ENV.to_owned());
         }
-        Ok(Registry { store: store::Store::load(), paths: paths.clone(), owns_hub_name: matches!(access, Access::Granted(Why::Owner)) })
+        let store = store::Store::load();
+        // Taken after the load: a missing `projects.json` or `config.toml` is written by it.
+        let read = settings_stamps(&paths.config);
+        Ok(Registry { store, paths: paths.clone(), owns_hub_name: matches!(access, Access::Granted(Why::Owner)), read })
     }
 
     /// The right to delete is checked again at the call, before anything is looked up or touched. The trash folder
@@ -171,53 +241,114 @@ impl Registry {
         delete_guard_for(&self.paths, self.owns_hub_name, &store::sessions_fs::trash_root())
     }
     /// Move the transcript of the conversation `session` (Claude Code's id) to the hub's trash and drop its name.
-    /// `closed`: the hub itself just closed the session. Refused, with nothing touched, unless `delete_access`
-    /// grants it for the folders this registry was opened for.
-    pub fn delete_session(&mut self, session: &str, closed: bool) -> io::Result<PathBuf> {
+    /// `closed`: the hub itself just closed the session. `bg`: the background jobs alive now, as the window knows them
+    /// (the store loaded here has no list of its own): the store refuses a conversation one of them holds. Refused, with
+    /// nothing touched, unless `delete_access` grants it for the folders this registry was opened for.
+    pub fn delete_session(&mut self, session: &str, closed: bool, bg: &[store::BgSession]) -> io::Result<PathBuf> {
         self.delete_guard()?;
+        // A conversation the copy does not list may be newer than the copy (see `write_project`).
+        self.current();
+        if !self.store.projects().iter().any(|p| p.sessions.iter().any(|s| s.id == session)) { self.reload(); }
+        self.write(|store| {
+            store.bg = bg.to_vec();
+            let found = store.projects().iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == session).cloned();
+            let Some(found) = found else { return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation is not in the list")) };
+            store.delete_session(&found, closed)
+        })
+    }
+    /// Why the project `project` may not be deleted now (the store's `project_delete_blocker`: home, roots, standard
+    /// and temporary folders, a running claude or background agent, other projects inside), or `None`. `bg`: the
+    /// background jobs alive now, as the window knows them.
+    pub fn project_delete_blocker(&mut self, project: &Path, bg: &[store::BgSession]) -> Option<String> {
+        self.current();
+        if !self.knows(project) { self.reload(); }
+        self.store.bg = bg.to_vec();
+        self.store.project_delete_blocker(project)
+    }
+    /// Delete the project `project` by the store's own `delete_project`: every conversation is checked first, the
+    /// folder goes to the system Trash (`trash::trash`, recoverable), the conversations to the hub's trash, and the
+    /// project leaves the registry. A delete that stops at a conversation leaves the project with what is left; the same
+    /// call again finishes it. The number of conversations moved. The right is checked again here, before anything is
+    /// looked up or touched: the right to delete, and a home folder that is not the real one.
+    pub fn delete_project(&mut self, project: &Path, bg: &[store::BgSession]) -> io::Result<usize> {
+        project_delete_guard_for(&self.paths, self.owns_hub_name, &store::sessions_fs::trash_root(), dirs::home_dir().as_deref())?;
+        self.current();
+        if !self.knows(project) { self.reload(); }
+        self.write(|store| {
+            store.bg = bg.to_vec();
+            store.delete_project(project, |folder| crate::trash::trash(folder).map(|_| ())
+                .map_err(|e| io::Error::other(format!("Could not move {} to the Trash: {e}", folder.display()))))
+        })
+    }
+    /// Move the conversation `session` (Claude Code's id) to the project folder `target`: the store's own
+    /// `move_to_with_bg` (a copy goes to the hub's trash first; the lines whose `cwd` is the old project get the new one;
+    /// the conversation's folder goes along). `bg_ids`: the conversations background agents hold now, as the window
+    /// knows them (the store loaded here has no list of its own). Refused by the store with its texts: the same project
+    /// ("Choose another project"), a conversation that runs or that a background agent holds ("Close the session
+    /// first"). The right is the right to delete, checked again here before anything is looked up or touched.
+    pub fn move_session(&mut self, session: &str, target: &Path, bg_ids: &[String]) -> io::Result<PathBuf> {
+        move_guard_for(&self.paths, self.owns_hub_name, &store::sessions_fs::trash_root())?;
+        self.current();
+        if !self.store.projects().iter().any(|p| p.sessions.iter().any(|s| s.id == session)) { self.reload(); }
         let found = self.store.projects().iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == session).cloned();
         let Some(found) = found else { return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation is not in the list")) };
-        self.store.delete_session(&found, closed)
+        let moved = store::sessions_fs::move_to_with_bg(&found, target, bg_ids);
+        // The copy lists the conversations by their folders: after a move (a half-done one too) it is read again, so
+        // the next call finds the conversation where it is now.
+        self.reload();
+        moved
     }
 
     pub fn set_pinned(&mut self, project: &Path, value: bool) -> io::Result<()> {
-        self.store.set_pinned(project, value)
+        self.write_project(project, |store| store.set_pinned(project, value))
     }
     pub fn move_pinned(&mut self, project: &Path, to_index: usize) -> io::Result<()> {
-        self.store.move_pinned(project, to_index)
+        self.write_project(project, |store| store.move_pinned(project, to_index))
     }
     pub fn set_archived(&mut self, project: &Path, value: bool) -> io::Result<()> {
-        self.store.set_archived(project, value)
+        self.write_project(project, |store| store.set_archived(project, value))
     }
     pub fn set_title(&mut self, project: &Path, value: Option<String>) -> io::Result<()> {
-        self.store.set_title(project, value)
+        self.write_project(project, |store| store.set_title(project, value))
     }
     pub fn set_icon(&mut self, project: &Path, icon: Option<String>) -> io::Result<()> {
-        self.store.set_project_icon(project, icon)
+        self.write_project(project, |store| store.set_project_icon(project, icon))
     }
     pub fn set_summary(&mut self, project: &Path, value: String) -> io::Result<()> {
-        self.store.set_summary(project, value)
+        self.write_project(project, |store| store.set_summary(project, value))
     }
     /// A summary Claude generated, while the summary field shows `shown`: the store's rule (text the owner typed is
     /// never replaced, the generated text goes in front of it). True when it went in front of the owner's text.
     pub fn apply_generated_summary(&mut self, project: &Path, shown: &str, generated: &str) -> io::Result<bool> {
-        self.store.apply_generated_summary(project, shown, generated)
+        self.write_project(project, |store| store.apply_generated_summary(project, shown, generated))
+    }
+    /// A summary Claude generated for the batch of "Generate missing summaries": the store's `set_claude_summary`, as
+    /// the old hub's batch writes it (the text replaces the summary, its source is "claude").
+    pub fn set_claude_summary(&mut self, project: &Path, value: String) -> io::Result<()> {
+        self.write_project(project, |store| store.set_claude_summary(project, value))
+    }
+    /// The projects with no summary of their own (empty, or the seed), by the store's rule, as the files are now.
+    pub fn missing_summaries(&mut self) -> Vec<PathBuf> {
+        self.current();
+        self.store.missing_summaries()
     }
     pub fn register_project(&mut self, project: &Path) -> io::Result<()> {
-        self.store.register_project(project)
+        self.write(|store| store.register_project(project))
     }
-    /// Why a folder at this path could not be a project (`None`: it can): asked before the folder is created.
-    pub fn registration_blocker(&self, project: &Path) -> Option<String> {
+    /// Why a folder at this path could not be a project (`None`: it can): asked before the folder is created, of the
+    /// store as the files are now.
+    pub fn registration_blocker(&mut self, project: &Path) -> Option<String> {
+        self.current();
         self.store.registration_blocker(project)
     }
     pub fn touch_opened(&mut self, project: &Path) -> io::Result<()> {
-        self.store.touch_opened(project)
+        self.write_project(project, |store| store.touch_opened(project))
     }
     pub fn set_session_name(&mut self, id: &str, name: String) -> io::Result<()> {
-        self.store.set_session_name(id, name)
+        self.write(|store| store.set_session_name(id, name))
     }
     pub fn record_started_name(&mut self, cwd: &Path, name: &str) -> io::Result<()> {
-        self.store.record_started_name(cwd, name)
+        self.write(|store| store.record_started_name(cwd, name))
     }
 }
 
@@ -283,6 +414,46 @@ mod tests {
         }
         assert!(delete_guard_for(&copies, false, &copy_trash).is_ok(), "copies of all three: allowed");
         assert!(!copy_trash.exists(), "the guard makes no trash");
+    }
+
+    /// The first line of `Registry::delete_project`: the right to delete, and a home folder that is a copy.
+    #[test]
+    fn the_project_delete_guard_also_needs_a_home_that_is_not_the_real_one() {
+        let root = temp("project");
+        let real = real_paths();
+        let home = real_home().expect("a home folder");
+        let copy_trash = root.join("data/claude-hub/trash");
+        let copies = Paths { config: root.join("config/claude-hub"), cache: root.join("cache/claude-hub"), claude: root.join("claude") };
+        for result in [
+            project_delete_guard_for(&copies, false, &copy_trash, Some(&home)),
+            project_delete_guard_for(&copies, false, &copy_trash, Some(&home.join("."))),
+            project_delete_guard_for(&copies, false, &copy_trash, None),
+            project_delete_guard_for(&real, true, &copy_trash, Some(&root)),
+        ] {
+            let error = result.expect_err("refused");
+            assert_eq!((error.kind(), error.to_string().as_str()), (io::ErrorKind::PermissionDenied, DELETE_DENIED));
+        }
+        assert!(project_delete_guard_for(&copies, false, &copy_trash, Some(&root)).is_ok(), "copies and a copied home: allowed");
+    }
+
+    /// The first line of `Registry::move_session`: the right to delete, with the move's own phrase.
+    #[test]
+    fn the_move_guard_is_the_delete_right_with_its_own_phrase() {
+        let root = temp("move");
+        let real = real_paths();
+        let home = real_home().expect("a home folder");
+        let real_trash = home.join(".local").join("share").join("claude-hub").join("trash");
+        let copy_trash = root.join("data/claude-hub/trash");
+        let copies = Paths { config: root.join("config/claude-hub"), cache: root.join("cache/claude-hub"), claude: root.join("claude") };
+        for result in [
+            move_guard_for(&real, true, &copy_trash),
+            move_guard_for(&Paths { claude: real.claude.clone(), ..copies.clone() }, false, &copy_trash),
+            move_guard_for(&copies, false, &real_trash),
+        ] {
+            let error = result.expect_err("refused");
+            assert_eq!((error.kind(), error.to_string().as_str()), (io::ErrorKind::PermissionDenied, MOVE_DENIED));
+        }
+        assert!(move_guard_for(&copies, false, &copy_trash).is_ok());
     }
 
     #[test]

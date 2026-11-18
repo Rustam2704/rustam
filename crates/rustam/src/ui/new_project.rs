@@ -9,17 +9,14 @@
 //! Who owns what:
 //! - the form (the texts, the focus, the flag, the line under the fields): `Form`, held by `Dialog::NewProject` in
 //!   `Ui.dialog`. The live checks run on every edit (`Form::sync`, called by the dialog after an edit), never on a timer;
-//! - the right to write: `Gate`, made once at start from `rustam_data::write::access` (`Ui::live_data`). Without it
-//!   Create is dimmed and the dialog says why. The registry is opened at Create and let go after it (`Registry::open`
-//!   loads it from the file, so it starts from what is written now);
+//! - the right to write and the registry open for writing: the window's one owner, `Ui.registry` (`registry.rs`); Create
+//!   writes through it like every other writer, so a project it adds is in the one copy the next write saves. Without
+//!   the right Create is dimmed and the dialog says the owner's reason;
 //! - Create itself: `Ui::submit_new_project` — a failed step stays in the dialog's line, a passed one closes it;
 //! - the selection of the new project: `NewProject.want`, resolved by the first model that holds the folder
 //!   (`Ui::resolve_new_project`, called from `apply_model`): the registry's file changes, the window's watch brings
 //!   the new model, the project is chosen.
-use std::io;
 use std::path::{Path, PathBuf};
-use rustam_data::load::Paths;
-use rustam_data::write::{self, Access, Registry};
 use rustam_edit::Editor;
 use super::Ui;
 use super::dialog::{Dialog, Geom};
@@ -55,50 +52,12 @@ pub fn target_path(parent: &str, name: &str) -> PathBuf {
     parent.join(name.trim())
 }
 
-/// The calls of the registry Create makes.
-pub trait Registrar {
-    /// Why a folder at this path could not be a project (`None`: it can).
-    fn blocker(&self, path: &Path) -> Option<String>;
-    fn register(&mut self, path: &Path) -> io::Result<()>;
-}
-impl Registrar for Registry {
-    fn blocker(&self, path: &Path) -> Option<String> { Registry::registration_blocker(self, path) }
-    fn register(&mut self, path: &Path) -> io::Result<()> { Registry::register_project(self, path) }
-}
-/// Opens the registry for writing; called at every Create.
-pub type Opener = Box<dyn FnMut() -> Result<Box<dyn Registrar>, String>>;
-
-/// The right to add a project to the registry.
-pub struct Gate { off: Option<String>, opener: Opener }
-impl Gate {
-    /// No right: `phrase` says why.
-    pub fn off(phrase: &str) -> Self {
-        let phrase = phrase.to_owned();
-        Self { off: Some(phrase.clone()), opener: Box::new(move || Err(phrase.clone())) }
-    }
-    pub fn granted(opener: Opener) -> Self { Self { off: None, opener } }
-    /// The right for the settings folder of `paths` (this window does not own the old hub's name yet).
-    pub fn real(paths: Paths) -> Self {
-        match write::access(&paths, false) {
-            Access::Denied(phrase) => Self::off(phrase),
-            access @ Access::Granted(_) => Self::granted(Box::new(move || Registry::open(&paths, &access).map(|r| Box::new(r) as Box<dyn Registrar>))),
-        }
-    }
-    pub fn why_off(&self) -> Option<&str> { self.off.as_deref() }
-    fn open(&mut self) -> Result<Box<dyn Registrar>, String> {
-        if let Some(phrase) = &self.off { return Err(phrase.clone()); }
-        (self.opener)()
-    }
-}
-
 /// The project the dialog made, chosen when a model holds it; `from`: the project selected at Create (another choice of
 /// the owner in between drops the wish).
 pub struct Want { pub dir: PathBuf, pub from: u64 }
 
-pub struct NewProject { pub gate: Gate, pub want: Option<Want> }
-impl Default for NewProject {
-    fn default() -> Self { Self { gate: Gate::off("sample data"), want: None } }
-}
+#[derive(Default)]
+pub struct NewProject { pub want: Option<Want> }
 
 /// The line under the fields: an error (red) or a remark ("Folder already exists" of an existing folder).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,7 +141,7 @@ impl Ui {
     /// the home folder. True: something changed on screen.
     pub(super) fn open_new_project(&mut self, parent: Option<PathBuf>, cx: &mut Cx) -> bool {
         let parent = parent.or_else(|| self.settings.first_root.clone()).unwrap_or_else(home);
-        let form = Form::new(&parent, self.new_project.gate.why_off().map(str::to_owned));
+        let form = Form::new(&parent, self.registry.why_off().map(str::to_owned));
         self.open_dialog(Dialog::NewProject(Box::new(form)), cx);
         true
     }
@@ -202,12 +161,12 @@ impl Ui {
         validate_name(name)?;
         let target = target_path(parent, name);
         if !target.parent().is_some_and(Path::is_dir) { return Err("Parent folder does not exist".into()); }
-        let mut registry = self.new_project.gate.open().map_err(|e| format!("Could not register project: {e}"))?;
-        if let Some(reason) = registry.blocker(&target) { return Err(format!("Cannot be a project: {reason}")); }
+        let registry = self.registry.sink().map_err(|e| format!("Could not register project: {e}"))?;
+        if let Some(reason) = registry.registration_blocker(&target) { return Err(format!("Cannot be a project: {reason}")); }
         if target.exists() && !target.is_dir() { return Err("Folder already exists".into()); }
         std::fs::create_dir_all(&target).map_err(|e| format!("Could not create folder: {e}"))?;
         let path = std::fs::canonicalize(&target).unwrap_or(target);
-        registry.register(&path).map_err(|e| format!("Could not register project: {e}"))?;
+        registry.register_project(&path).map_err(|e| format!("Could not register project: {e}"))?;
         Ok(path)
     }
     /// Create (the button, Enter in a field): a failed step stays in the dialog, a passed one closes it, the project is
@@ -251,21 +210,35 @@ mod tests {
     use super::super::foreign::tests::{Rig, click, rig};
     use super::super::model::{ProjectRow, Status};
     use super::super::{ScriptAction, parse_script};
+    use super::super::registry::{Gate, Sink};
     use super::*;
+    use std::io;
     use crate::app::Content;
     use crate::wl::input::{InputEvent, Modifiers};
 
-    /// The registry's copy: the registered folders, and the folders it refuses.
+    /// The registry's copy: the registered folders, and the folders it refuses (the other calls are not this dialog's).
     #[derive(Clone, Default)]
     struct Copy { registered: Rc<RefCell<Vec<PathBuf>>>, refused: Rc<RefCell<Vec<PathBuf>>> }
-    impl Registrar for Copy {
-        fn blocker(&self, path: &Path) -> Option<String> { self.refused.borrow().iter().any(|r| path.starts_with(r)).then(|| "this folder is hidden by `exclude` in config.toml".into()) }
-        fn register(&mut self, path: &Path) -> io::Result<()> { self.registered.borrow_mut().push(path.to_path_buf()); Ok(()) }
+    impl Sink for Copy {
+        fn set_pinned(&mut self, _: &Path, _: bool) -> io::Result<()> { Ok(()) }
+        fn set_archived(&mut self, _: &Path, _: bool) -> io::Result<()> { Ok(()) }
+        fn set_title(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
+        fn set_summary(&mut self, _: &Path, _: String) -> io::Result<()> { Ok(()) }
+        fn move_pinned(&mut self, _: &Path, _: usize) -> io::Result<()> { Ok(()) }
+        fn set_session_name(&mut self, _: &str, _: String) -> io::Result<()> { Ok(()) }
+        fn delete_session(&mut self, _: &str, _: bool, _: &[rustam_data::store::BgSession]) -> io::Result<PathBuf> { Ok(PathBuf::new()) }
+        fn project_delete_blocker(&mut self, _: &Path, _: &[rustam_data::store::BgSession]) -> Option<String> { None }
+        fn delete_project(&mut self, _: &Path, _: &[rustam_data::store::BgSession]) -> io::Result<usize> { Ok(0) }
+        fn move_session(&mut self, _: &str, _: &Path, _: &[String]) -> io::Result<PathBuf> { Ok(PathBuf::new()) }
+        fn apply_generated_summary(&mut self, _: &Path, _: &str, _: &str) -> io::Result<bool> { Ok(false) }
+        fn registration_blocker(&mut self, path: &Path) -> Option<String> { self.refused.borrow().iter().any(|r| path.starts_with(r)).then(|| "this folder is hidden by `exclude` in config.toml".into()) }
+        fn register_project(&mut self, path: &Path) -> io::Result<()> { self.registered.borrow_mut().push(path.to_path_buf()); Ok(()) }
+        fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
     }
     fn granted(r: &mut Rig) -> Copy {
         let copy = Copy::default();
         let c = copy.clone();
-        r.ui.new_project.gate = Gate::granted(Box::new(move || Ok(Box::new(c.clone()) as Box<dyn Registrar>)));
+        r.ui.registry = Gate::granted(Box::new(move || Ok(Box::new(c.clone()) as Box<dyn Sink>)));
         copy
     }
     fn form(r: &Rig) -> &Form { match r.ui.dialog.as_ref() { Some(Dialog::NewProject(f)) => f, other => panic!("no form: {other:?}") } }
@@ -348,7 +321,7 @@ mod tests {
     #[test]
     fn without_the_right_create_is_dimmed_and_nothing_is_made() {
         let mut r = rig("np-denied");
-        r.ui.new_project.gate = Gate::off("no right here");
+        r.ui.registry = Gate::off("no right here");
         let p = parent(&r);
         run(&mut r, &format!("new-project;dialog-field 0 {};dialog-field 1 nope", p.display()));
         assert_eq!(form(&r).denied.as_deref(), Some("no right here"));

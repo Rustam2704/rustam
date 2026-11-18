@@ -48,7 +48,7 @@ impl<'a, 'b> CanvasPainter<'a, 'b> {
             IconPicture::Plate { color: [r, g, b], letters } => self.canvas.with_clip(clip, |canvas| {
                 let plate = [*r, *g, *b, (255.0 * opacity).round() as u8];
                 canvas.rounded_rect(Rect::new(x0, y0, x0 + side, y0 + side), (side / 2) as u32, plate, plate, 0);
-                let st = TextStyle { family: "DejaVu Sans".into(), size_px: side as f32 * 0.4, colour: [255, 255, 255, 255], tabular_figures: false, bold: true, dpr: 1.0, opacity: f64::from(opacity) };
+                let st = TextStyle { family: crate::fonts::UI.into(), size_px: side as f32 * 0.4, colour: [255, 255, 255, 255], tabular_figures: false, bold: true, dpr: 1.0, opacity: f64::from(opacity) };
                 let glyph = canvas.measure_text(letters, &st);
                 canvas.draw_text(x0 + (side - glyph.w as i32) / 2, y0 + (side - glyph.h as i32) / 2, letters, &st);
             }),
@@ -75,8 +75,10 @@ impl Painter for CanvasPainter<'_, '_> {
         let (radius, width) = (self.device(radius), self.device(stroke.width).max(1));
         self.canvas.with_clip(clip, |canvas| canvas.rounded_rect(app_rect(rect), radius, transparent, color(stroke.color, opacity), width));
     }
+    /// `rect` is the content box of the leaf; the tree has already cut the drawing at the leaf's own edge (its padding
+    /// stays drawable, as a CSS overflow is cut at the padding box).
     fn text(&mut self, rect: RectPx, spec: &TextSpec, opacity: f32) {
-        let clip = self.clip().intersect(app_rect(rect));
+        let clip = self.clip();
         let lines = layout(spec, Some(rect.w), self.scale120, |s, st| self.canvas.measure_text(s, st));
         let (thumbs, scale120) = (self.thumbs, self.scale120);
         self.canvas.with_clip(clip, |canvas| {
@@ -129,7 +131,7 @@ impl Painter for CanvasPainter<'_, '_> {
         // Placeholder plate: raster and SVG icons arrive in a later step.
         self.canvas.with_clip(clip, |canvas| {
             canvas.rounded_rect(app_rect(rect), radius, color(bg, opacity), color(bg, opacity), 0);
-            let st = TextStyle { family: "DejaVu Sans".into(), size_px: 13.0, colour: [227, 239, 245, 255], tabular_figures: false, bold: true, dpr: 1.0, opacity: opacity as f64 };
+            let st = TextStyle { family: crate::fonts::UI.into(), size_px: 13.0, colour: [227, 239, 245, 255], tabular_figures: false, bold: true, dpr: 1.0, opacity: opacity as f64 };
             let glyph = canvas.measure_text(&initial, &st);
             canvas.draw_text(rect.x + (rect.w - glyph.w as i32) / 2, rect.y + (rect.h - glyph.h as i32) / 2, &initial, &st);
         });

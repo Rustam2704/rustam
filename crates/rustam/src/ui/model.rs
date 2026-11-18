@@ -59,6 +59,13 @@ pub struct Card {
     pub title: String,
     pub lines: Vec<String>,
     pub can_resume: bool,
+    /// No Claude Code conversation is known for the tab: "Resume session" says so (the old hub's tooltip).
+    pub no_id: bool,
+    /// The tab ended while this window ran (its row has the "stop" mark); otherwise it came back without a live session
+    /// at the start (a dormant tab: the ring).
+    pub ended: bool,
+    /// The row's tooltip: the folder and the conversation (the old hub's page tooltip "cwd\nid").
+    pub tip: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -142,6 +149,15 @@ impl Model {
         // One saved conversation whose transcript is made in memory (`reader::sample_transcript`), for the reader.
         let mut sessions = sessions;
         sessions.push(SessionRow { id: 12, project_id: 0, name: "Sample conversation".into(), subtitle: "Reader sample".into(), live: false, status: Status::Gone, time: "1d".into(), terminal: None, card: None, own: None, claude: None, transcript: Some(super::reader::sample_path()), foreign_pid: None });
+        // Three tabs of rustam sessions without a process behind them: a running one (the bar over its terminal), one whose
+        // program ended while its session keeps the screen (the "Session ended" strip, the stop mark) and a dormant one
+        // that came back without a session (its card, the ring).
+        // The running one has the sample's transcript, so its "Read transcript" opens a reader tab.
+        let own = |state| Some(OwnState { state: Some(state), agents: 0, tasks: 0 });
+        sessions.push(SessionRow { id: 13, project_id: 0, name: "Sample tab".into(), subtitle: "Работает".into(), live: true, status: Status::Idle, time: String::new(), terminal: Some("sample-tab".into()), card: None, own: own(rustam_proto::ProgramState::Running), claude: Some("sample-conversation-13".into()), transcript: Some(super::reader::sample_path()), foreign_pid: None });
+        sessions.push(SessionRow { id: 14, project_id: 0, name: "Ended tab".into(), subtitle: "Завершилась".into(), live: true, status: Status::Gone, time: String::new(), terminal: Some("sample-ended".into()), card: None, own: own(rustam_proto::ProgramState::Exited { code: Some(0), signal: None }), claude: Some("sample-conversation-14".into()), transcript: None, foreign_pid: None });
+        let card = Card { session: "sample-dormant".into(), title: "Dormant tab".into(), lines: vec!["программа: claude".into(), "каталог: ~/work/project-1".into(), "в журнале записей нет".into()], can_resume: false, no_id: true, ended: false, tip: "~/work/project-1".into() };
+        sessions.push(SessionRow { id: 15, project_id: 0, name: "Dormant tab".into(), subtitle: "завершена".into(), live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(card), own: None, claude: None, transcript: None, foreign_pid: None });
         let background = (0..2).map(|i| BgRow {
             id: i,
             project_id: 0,

@@ -59,6 +59,7 @@ fn text_node(n: u64, chars: usize, wrap: bool, ellipsis: bool) -> Node {
             weight: 400,
             italic: false,
             image: None,
+            family: None,
         }],
         wrap,
         ellipsis,
@@ -172,14 +173,27 @@ fn all_align_and_justify_variants() {
     ] {
         let mut root = node(0, Kind::Row);
         root.flex.align = align;
-        root.children = vec![fixed(node(1, Kind::Stack), 10.0, 10.0)];
+        // A child with a size of its own across, and one that takes its content's: only the second is stretched.
+        let mut free = node(2, Kind::Stack);
+        free.size.w = AxisRule::new(SizeRule::Fixed(10.0));
+        root.children = vec![fixed(node(1, Kind::Stack), 10.0, 10.0), free];
         let laid = layout_at(&root, 100, 30);
         assert_eq!(rect(&laid, 1).y, y);
+        assert_eq!(rect(&laid, 1).h, 10, "a fixed size wins over {align:?}");
         assert_eq!(
-            rect(&laid, 1).h,
-            if align == Align::Stretch { 30 } else { 10 }
+            rect(&laid, 2).h,
+            if align == Align::Stretch { 30 } else { 0 }
         );
     }
+    // Across a column: the fixed width stays, a content width is stretched, a fill width fills.
+    let mut col = node(0, Kind::Col);
+    let mut content = node(2, Kind::Stack);
+    content.size.h = AxisRule::new(SizeRule::Fixed(10.0));
+    let mut fill = node(3, Kind::Stack);
+    fill.size.w = AxisRule::new(SizeRule::Fill(1));
+    col.children = vec![fixed(node(1, Kind::Stack), 10.0, 10.0), content, fill];
+    let laid = layout_at(&col, 100, 30);
+    assert_eq!([rect(&laid, 1).w, rect(&laid, 2).w, rect(&laid, 3).w], [10, 100, 100]);
     for (justify, xs) in [
         (Justify::Start, [0, 10]),
         (Justify::Center, [40, 50]),
@@ -257,7 +271,7 @@ fn overlay_flips_and_min_width() {
     });
     root.children.push(popup);
     let laid = layout_at(&root, 100, 100);
-    assert_eq!(rect(&laid, 3).w, 100); // anchor stretched by column
+    assert_eq!(rect(&laid, 3).w, 20); // as wide as the anchor (its fixed width is not stretched by the column)
     assert_eq!(rect(&laid, 3).y, 50);
     assert_eq!(laid.items.last().unwrap().key, key(3));
 
@@ -323,6 +337,19 @@ fn scroll_clamps_reports_size_and_thumb() {
             .count(),
         2
     );
+    // All of it fits: no bar, and it comes back when the content grows past the viewport.
+    let mut short = scroll.clone();
+    short.children[0] = fixed(node(1, Kind::Stack), 20.0, 100.0);
+    let bars = |root: &Node| {
+        layout(root, SizePx { w: 100, h: 100 }, 120, &TestMeasure, &ScrollOffsets::new())
+            .items
+            .iter()
+            .filter(|i| matches!(i.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb))
+            .count()
+    };
+    assert_eq!(bars(&short), 0, "nothing to scroll, no bar");
+    short.children[0] = fixed(node(1, Kind::Stack), 20.0, 101.0);
+    assert_eq!(bars(&short), 2);
 
     let mut external = scroll.clone();
     external.kind = Kind::Scroll(ScrollSpec {

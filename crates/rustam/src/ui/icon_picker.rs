@@ -1,0 +1,652 @@
+//! "Icon…" of a project's menu: the old hub's icon chooser (`sidebar.rs`, `icon_picker`) — the search field "Search
+//! icons or emoji", the pages "Icons" and "Emoji" of the old hub's sets (the same lists in the same order, the same
+//! filter), the field "Paste an emoji and press Enter", "Image file…" and "Reset to initials".
+//!
+//! Who owns what:
+//! - "the chooser is open, for this project": `IconPicker.open`, one field; the branch over the window is made from it
+//!   at every rebuild (`icon_branch`), so there is no second copy to forget. It closes with Esc, a click outside, the
+//!   window losing the keyboard, and a badge written;
+//! - "the system's file chooser was asked for this project's picture": `IconPicker.waiting` (the request's number and
+//!   the project's folder). It is apart from `open` on purpose: the file chooser takes the keyboard and the popup closes,
+//!   as the old hub's popover did, and the answer still writes the badge (`picker.rs` hands it over by its number);
+//! - the badge itself: the registry, through its one owner in the window (`Ui.registry`, `Sink::set_icon`); the list
+//!   shows the new badge when the window's watch brings the new model. The right to write and the folder the pictures are
+//!   copied to (`Gate::icons_dir`) are the gate's.
+use std::path::{Path, PathBuf};
+use rustam_client::portal::{Answer, Filter, Pattern, Request};
+use rustam_edit::Editor;
+use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, ImageSpec, Justify, Key, Kind, Leaf, Node, Overlay, Point, ScrollAxis, ScrollSpec, Side, Span, Stroke, TextSpec, logical_px};
+use super::Ui;
+use super::icons;
+use super::overview::{edit_key, edit_spans_with};
+use super::text::rgba;
+use super::view::project_key;
+use super::widgets::{ACCENT, MUTED, fixed, text_button};
+use crate::app::{Cx, ImeArea, Pasted, Rect};
+use crate::wl::input::InputEvent;
+
+// Verified with ls /usr/share/icons/Adwaita/symbolic/*/<name>.svg for every entry (81 found). — the old hub's set.
+pub const PROJECT_ICONS: &[&str] = &[
+    "folder-symbolic", "folder-projects-symbolic", "folder-documents-symbolic", "folder-download-symbolic",
+    "folder-pictures-symbolic", "folder-music-symbolic", "folder-videos-symbolic", "folder-templates-symbolic",
+    "user-home-symbolic", "user-desktop-symbolic", "user-bookmarks-symbolic", "document-new-symbolic",
+    "document-open-symbolic", "document-save-symbolic", "document-edit-symbolic", "document-properties-symbolic",
+    "document-print-symbolic", "text-x-generic-symbolic", "image-x-generic-symbolic", "audio-x-generic-symbolic",
+    "video-x-generic-symbolic", "application-x-executable-symbolic", "applications-engineering-symbolic",
+    "applications-games-symbolic", "applications-graphics-symbolic", "applications-multimedia-symbolic",
+    "applications-science-symbolic", "applications-system-symbolic", "applications-utilities-symbolic",
+    "computer-symbolic", "network-server-symbolic", "network-workgroup-symbolic", "drive-harddisk-symbolic",
+    "drive-removable-media-symbolic", "camera-photo-symbolic", "camera-video-symbolic", "camera-web-symbolic",
+    "audio-headphones-symbolic", "audio-input-microphone-symbolic", "media-playback-start-symbolic",
+    "media-playback-pause-symbolic", "media-optical-symbolic", "mail-message-new-symbolic", "mail-read-symbolic",
+    "mail-send-symbolic", "mail-attachment-symbolic", "bookmark-new-symbolic", "emblem-important-symbolic",
+    "emblem-system-symbolic", "dialog-information-symbolic", "dialog-warning-symbolic", "dialog-question-symbolic",
+    "help-about-symbolic", "help-browser-symbolic", "font-x-generic-symbolic", "font-select-symbolic",
+    "insert-image-symbolic", "insert-link-symbolic", "insert-object-symbolic", "insert-text-symbolic",
+    "edit-find-symbolic", "edit-copy-symbolic", "edit-paste-symbolic", "edit-undo-symbolic",
+    "view-list-symbolic", "view-grid-symbolic", "view-refresh-symbolic", "system-search-symbolic",
+    "system-run-symbolic", "system-file-manager-symbolic", "security-high-symbolic", "network-wireless-symbolic",
+    "network-wired-symbolic", "weather-clear-symbolic", "weather-few-clouds-symbolic", "star-new-symbolic",
+    "x-office-calendar-symbolic", "x-office-document-symbolic", "x-office-spreadsheet-symbolic",
+    "x-office-presentation-symbolic", "package-x-generic-symbolic",
+];
+pub const PROJECT_EMOJI: &[(&str, &str)] = &[
+    ("💻","laptop code"),("🖥️","desktop computer"),("⌨️","keyboard"),("🖱️","mouse"),
+    ("🛠️","tools build"),("🔧","wrench fix"),("⚙️","gear settings"),("🧪","test science"),
+    ("🔬","microscope research"),("🤖","robot ai"),("🧠","brain ideas"),("💡","idea light"),
+    ("🚀","rocket launch"),("🛰️","satellite"),("🌐","web globe"),("📱","phone app"),
+    ("📦","package"),("🗂️","files folder"),("📁","folder"),("📄","document"),
+    ("📝","notes writing"),("📚","books study"),("📖","book read"),("🔖","bookmark"),
+    ("📌","pin"),("📅","calendar"),("⏰","clock time"),("🗓️","schedule"),
+    ("📊","chart data"),("📈","growth chart"),("🧮","math calculator"),("💰","money finance"),
+    ("🎨","art design"),("🖌️","paint brush"),("📷","camera photo"),("🎬","movie video"),
+    ("🎵","music"),("🎧","audio headphones"),("🎮","game controller"),("🕹️","joystick game"),
+    ("🏠","home"),("🏢","office"),("🏗️","construction"),("🌱","plant growth"),
+    ("🌳","tree"),("🌻","flower"),("⭐","star"),("🔥","fire"),
+    ("⚡","lightning energy"),("☀️","sun"),("🌙","moon"),("☁️","cloud"),
+    ("🐱","cat"),("🐶","dog"),("🦊","fox"),("🐻","bear"),
+    ("🐼","panda"),("🐢","turtle"),("🦉","owl"),("🐙","octopus"),
+    ("🦋","butterfly"),("🐝","bee"),("🐧","penguin"),("🐲","dragon"),
+];
+
+/// The texts of the old hub.
+const SEARCH_PLACEHOLDER: &str = "Search icons or emoji";
+const CUSTOM_PLACEHOLDER: &str = "Paste an emoji and press Enter";
+/// The custom emoji field holds at most this many characters (`set_max_length(12)`).
+const CUSTOM_MAX: usize = 12;
+const NOT_LOCAL: &str = "Choose a local image file";
+const READ_ONLY: &str = "Registry is read-only";
+const NOT_IMAGE: &str = "Choose a PNG, SVG, or JPEG image";
+
+/// The sizes of the old hub's popover: 12 px around, 8 between the parts, a grid of 8 per line in 390 x 310 with 4
+/// between the buttons, 34 px icons.
+const PAD: f32 = 12.0;
+const GAP: f32 = 8.0;
+const GRID_W: f32 = 390.0;
+const GRID_H: f32 = 310.0;
+const COLS: usize = 8;
+const CELL_GAP: f32 = 4.0;
+const CELL: f32 = (GRID_W - CELL_GAP * (COLS as f32 - 1.0)) / COLS as f32;
+const ICON_PX: f32 = 34.0;
+const EMOJI_PX: f32 = 24.0;
+const LINE: f32 = 30.0;
+const TAB_W: f32 = 80.0;
+const WIDTH: f32 = GRID_W + 2.0 * PAD;
+const HEIGHT: f32 = 2.0 * PAD + 4.0 * LINE + GRID_H + 4.0 * GAP;
+
+/// The two pages of the grid (the old hub's stack and its switcher).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page { #[default] Icons, Emoji }
+/// Which field has the keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Field { #[default] Search, Custom }
+
+/// The open chooser.
+pub struct Popup { dir: PathBuf, at: Point, search: Editor, custom: Editor, field: Field, page: Page }
+#[derive(Default)]
+pub struct IconPicker { open: Option<Popup>, waiting: Option<(u64, PathBuf)> }
+impl IconPicker {
+    pub fn is_open(&self) -> bool { self.open.is_some() }
+    /// The file chooser's answer `id` is this chooser's.
+    pub fn waits_for(&self, id: u64) -> bool { self.waiting.as_ref().is_some_and(|(w, _)| *w == id) }
+}
+
+/// One choice of a page: its value as the registry writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice { pub index: usize, pub value: String }
+/// The choices of `page` the query keeps, in the set's order: the old hub's filter — the query trimmed and lowercased;
+/// empty keeps all; otherwise the choice's keyword (an icon's name, an emoji's words) must hold it.
+pub fn choices(page: Page, query: &str) -> Vec<Choice> {
+    let q = query.trim().to_lowercase();
+    let keep = |keyword: &str| q.is_empty() || keyword.to_lowercase().contains(&q);
+    match page {
+        Page::Icons => PROJECT_ICONS.iter().enumerate().filter(|(_, n)| keep(n)).map(|(index, n)| Choice { index, value: format!("icon:{n}") }).collect(),
+        Page::Emoji => PROJECT_EMOJI.iter().enumerate().filter(|(_, (_, k))| keep(k)).map(|(index, (e, _))| Choice { index, value: format!("emoji:{e}") }).collect(),
+    }
+}
+
+pub fn popup_key() -> Key { Key::from_text("icon-picker") }
+pub fn search_key() -> Key { Key::from_text("icon-search") }
+pub fn custom_key() -> Key { Key::from_text("icon-custom") }
+pub fn grid_key() -> Key { Key::from_text("icon-grid") }
+pub fn tab_key(page: Page) -> Key { Key::from_text("icon-tab").child_number(page as u64) }
+pub fn cell_key(page: Page, index: usize) -> Key { Key::from_text("icon-cell").child_number(page as u64).child_number(index as u64) }
+pub fn file_key() -> Key { Key::from_text("icon-file") }
+pub fn reset_key() -> Key { Key::from_text("icon-reset") }
+
+/// The file name of a picture copied for the project in `project`: the folder's name, its letters and digits kept
+/// (lowercased), `-` and `_` kept, anything else `-`; with nothing left, "project". The old hub's rule.
+pub fn base_name(project: &Path) -> String {
+    let name = project.file_name().map(|v| v.to_string_lossy().into_owned()).unwrap_or_else(|| "project".into());
+    let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c.to_ascii_lowercase() } else { '-' }).collect();
+    let trimmed = name.trim_matches('-');
+    if trimmed.is_empty() { "project".into() } else { trimmed.into() }
+}
+/// The kinds the old hub takes, by the file's extension (lowercased).
+pub fn image_ext(source: &Path) -> Option<String> {
+    let ext = source.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
+    ["png", "svg", "jpg", "jpeg"].contains(&ext.as_str()).then_some(ext)
+}
+/// The picture copied into `dir` as `<name>-<stamp>.<ext>`: written as `.<name>-<stamp>.<ext>.part` first and renamed
+/// whole, so a badge never names half a file; a new name per pick, so the badge's value changes and the rows redraw.
+pub fn copy_picture(dir: &Path, project: &Path, source: &Path, ext: &str, stamp: u128) -> std::io::Result<PathBuf> {
+    let name = base_name(project);
+    let target = dir.join(format!("{name}-{stamp}.{ext}"));
+    let partial = dir.join(format!(".{name}-{stamp}.{ext}.part"));
+    let copied = std::fs::create_dir_all(dir).and_then(|_| std::fs::copy(source, &partial)).and_then(|_| std::fs::rename(&partial, &target));
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&partial);
+        return Err(e);
+    }
+    Ok(target)
+}
+
+/// A field of the popup: the label while it is empty and has no keyboard, the text and the caret otherwise.
+fn field(key: Key, editor: &Editor, focused: bool, placeholder: &str) -> Node { text_field(key, GRID_W, editor, focused, placeholder) }
+/// The same field `width` wide: the search field of the other choosers of a row ("Move to project…").
+pub(super) fn text_field(key: Key, width: f32, editor: &Editor, focused: bool, placeholder: &str) -> Node {
+    let mut n = Node::new(key, Kind::Row);
+    n.size.w = fixed(width); n.size.h = fixed(LINE);
+    n.flex.align = Align::Center;
+    n.style.radius = 5.0;
+    n.style.padding = Edges { left: 7.0, top: 0.0, right: 7.0, bottom: 0.0 };
+    n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: Some(rgba(20, 24, 28)), pressed: None, disabled: None, selected: None });
+    if focused { n.style.stroke = Some(Stroke { color: ACCENT, width: 1.0 }); }
+    n.behave = Behave { click: true, hover: true, cursor: Cursor::Text, ..Behave::default() };
+    // An empty field shows its label, with the caret before it while it has the keyboard (a GTK entry's placeholder).
+    let mut spans = if focused || !editor.text().is_empty() || editor.preedit().is_some() {
+        edit_spans_with(editor, 11.0, if focused { ACCENT } else { Color { r: 0, g: 0, b: 0, a: 0 } })
+    } else { Vec::new() };
+    if editor.text().is_empty() && editor.preedit().is_none() {
+        spans.push(Span { text: placeholder.into(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None, family: None });
+    }
+    let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, ..TextSpec::default() })));
+    body.size.w = super::widgets::fill();
+    n.children.push(body);
+    n
+}
+fn tab(page: Page, label: &str, shown: Page) -> Node {
+    let key = tab_key(page);
+    let mut n = Node::new(key, Kind::Row);
+    n.size.w = fixed(TAB_W); n.size.h = fixed(LINE);
+    n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
+    n.style.radius = 5.0;
+    n.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: Some(rgba(13, 52, 73)) });
+    n.behave = Behave { hover: true, click: true, selected: page == shown, cursor: Cursor::Hand, ..Behave::default() };
+    n.children.push(super::widgets::text(key.child_text("label"), label, rgba(225, 235, 240), 13.0, false));
+    n
+}
+fn cell(page: Page, choice: &Choice) -> Node {
+    let key = cell_key(page, choice.index);
+    let mut n = Node::new(key, Kind::Row);
+    n.size.w = fixed(CELL); n.size.h = fixed(CELL);
+    n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
+    n.style.radius = 5.0;
+    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+    let side = if page == Page::Icons { ICON_PX } else { EMOJI_PX };
+    let mut image = Node::new(key.child_text("image"), Kind::Leaf(Leaf::Image(ImageSpec { source: icons::grid_source(&choice.value), tint: None, round: false })));
+    image.size.w = fixed(side); image.size.h = fixed(side);
+    n.children.push(image);
+    n
+}
+fn grid(page: Page, query: &str) -> Node {
+    let mut content = Node::new(grid_key().child_text("content"), Kind::Col);
+    content.size.w = fixed(GRID_W);
+    content.flex.gap = CELL_GAP;
+    for (i, line) in choices(page, query).chunks(COLS).enumerate() {
+        let mut row = Node::new(grid_key().child_text("line").child_number(i as u64), Kind::Row);
+        row.size.w = fixed(GRID_W); row.size.h = fixed(CELL);
+        row.flex.gap = CELL_GAP;
+        row.children = line.iter().map(|c| cell(page, c)).collect();
+        content.children.push(row);
+    }
+    let mut scroll = Node::new(grid_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
+    scroll.size.w = fixed(GRID_W); scroll.size.h = fixed(GRID_H);
+    scroll.children.push(content);
+    scroll
+}
+/// The popup over the window, under the project's row (the old hub's popover at the row).
+fn branch(p: &Popup) -> Node {
+    let mut col = Node::new(popup_key(), Kind::Col);
+    col.size.w = fixed(WIDTH); col.size.h = fixed(HEIGHT);
+    col.flex.gap = GAP;
+    col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
+    col.style.radius = 8.0;
+    col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
+    col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
+    col.overlay = Some(Overlay { anchor: Anchor::Point(p.at), min_width_of_anchor: false, prefer: Side::Below, modal: true });
+    col.children.push(field(search_key(), &p.search, p.field == Field::Search, SEARCH_PLACEHOLDER));
+    let mut tabs = Node::new(Key::from_text("icon-tabs"), Kind::Row);
+    tabs.size.w = fixed(GRID_W); tabs.size.h = fixed(LINE);
+    tabs.flex = Flex { justify: Justify::Center, ..Flex::default() };
+    tabs.children = vec![tab(Page::Icons, "Icons", p.page), tab(Page::Emoji, "Emoji", p.page)];
+    col.children.push(tabs);
+    col.children.push(grid(p.page, &p.search.text()));
+    col.children.push(field(custom_key(), &p.custom, p.field == Field::Custom, CUSTOM_PLACEHOLDER));
+    let mut actions = Node::new(Key::from_text("icon-actions"), Kind::Row);
+    actions.size.w = fixed(GRID_W); actions.size.h = fixed(LINE);
+    actions.flex.gap = 6.0;
+    for (key, label) in [(file_key(), "Image file…"), (reset_key(), "Reset to initials")] {
+        let mut b = text_button(key, label);
+        b.size.w = fixed(150.0); b.size.h = fixed(LINE);
+        actions.children.push(b);
+    }
+    col.children.push(actions);
+    col
+}
+
+/// A step of the script.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    /// `icon-open N`: the chooser of the N-th project of the list (from 0). It opens on the sample data too, to be
+    /// looked at; a choice there is refused by the registry's owner with its reason.
+    Open(usize),
+    /// `icon-search TEXT` (`icon-search` alone empties the field).
+    Search(String),
+    /// `icon-page icons|emoji`.
+    Page(Page),
+    /// `icon-pick K`: the K-th choice (from 0) the shown page shows now.
+    Pick(usize),
+    /// `icon-emoji TEXT`: TEXT in the field "Paste an emoji…", then Enter.
+    Emoji(String),
+    /// `icon-reset`: "Reset to initials".
+    Reset,
+    /// `icon-file PATH`: as if the system's file chooser answered PATH.
+    File(PathBuf),
+    /// `icon-close`: Esc.
+    Close,
+}
+/// The step of a script part, when it is one of the chooser's.
+pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
+    let part = part.trim();
+    let (word, rest) = part.split_once(' ').map_or((part, ""), |(w, r)| (w, r));
+    let rest_trimmed = rest.trim();
+    Some(match word {
+        "icon-open" => rest_trimmed.parse().map(Step::Open).map_err(|_| format!("invalid project number: {rest_trimmed}")),
+        "icon-search" => Ok(Step::Search(rest.to_owned())),
+        "icon-page" => match rest_trimmed { "icons" => Ok(Step::Page(Page::Icons)), "emoji" => Ok(Step::Page(Page::Emoji)), other => Err(format!("invalid icon page: {other}")) },
+        "icon-pick" => rest_trimmed.parse().map(Step::Pick).map_err(|_| format!("invalid choice number: {rest_trimmed}")),
+        "icon-emoji" => Ok(Step::Emoji(rest_trimmed.to_owned())),
+        "icon-reset" if rest_trimmed.is_empty() => Ok(Step::Reset),
+        "icon-file" if !rest_trimmed.is_empty() => Ok(Step::File(rest_trimmed.into())),
+        "icon-close" if rest_trimmed.is_empty() => Ok(Step::Close),
+        _ => return None,
+    })
+}
+
+fn first_line(text: &str) -> &str { text.split(['\r', '\n']).next().unwrap_or("") }
+
+impl Ui {
+    /// "Icon…" of the project `id`: the chooser opens under its row, the search field has the keyboard. Nothing opens
+    /// for a project whose folder is not known. True when it opened.
+    pub(super) fn icon_open(&mut self, id: u64, cx: &mut Cx) -> bool { self.icon_open_for(id, false, cx) }
+    /// `look`: the script's `icon-open` on data that may not be written (the sample's projects have no folder): the
+    /// chooser opens to be looked at; every choice is refused by the registry's owner with its reason.
+    fn icon_open_for(&mut self, id: u64, look: bool, cx: &mut Cx) -> bool {
+        let look = look && !self.registry_writable();
+        let Some(dir) = self.model.projects.iter().find(|p| p.id == id).map(|p| p.dir.clone()).filter(|d| look || !d.as_os_str().is_empty()) else { return false };
+        let at = self.laid.get(project_key(id)).map_or(Point { x: self.state.viewport.w / 4, y: self.state.viewport.h / 8 }, |row| Point { x: row.rect.x, y: row.rect.y + row.rect.h });
+        self.close_menu();
+        self.end_edit(true, cx);
+        self.search_blur(cx);
+        // The modal branch dims the window by default; this one does not (a popover).
+        self.state.tree.set_overlay_dim(popup_key(), Color { r: 0, g: 0, b: 0, a: 0 });
+        self.state.tree.scroll.remove(&grid_key());
+        self.icon_picker.open = Some(Popup { dir, at, search: Editor::new(), custom: Editor::new(), field: Field::Search, page: Page::Icons });
+        true
+    }
+    /// The chooser closes (true when it was open); the input method is let go.
+    pub(super) fn icon_close(&mut self, cx: &mut Cx) -> bool {
+        if self.icon_picker.open.take().is_none() { return false; }
+        cx.ime(None);
+        true
+    }
+    /// For `compose`: the popup when it is open.
+    pub(super) fn icon_branch(&self) -> Option<Node> { self.icon_picker.open.as_ref().map(branch) }
+    /// The badge `icon` written for the project in `dir`; written, the chooser closes. An error is the old hub's
+    /// message "Could not set icon: …" and the chooser stays.
+    fn icon_apply(&mut self, dir: &Path, icon: Option<String>, cx: &mut Cx) -> bool {
+        if self.registry_call("Could not set icon", cx, |sink| sink.set_icon(dir, icon)) { self.icon_close(cx); }
+        true
+    }
+    /// A click in the popup; `None` when the key is not one of its parts.
+    pub(super) fn icon_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        let p = self.icon_picker.open.as_mut()?;
+        if key == search_key() || key == custom_key() {
+            let field = if key == search_key() { Field::Search } else { Field::Custom };
+            return Some(std::mem::replace(&mut p.field, field) != field);
+        }
+        if let Some(page) = [Page::Icons, Page::Emoji].into_iter().find(|pg| tab_key(*pg) == key) {
+            if p.page == page { return Some(false); }
+            p.page = page;
+            self.state.tree.scroll.remove(&grid_key());
+            return Some(true);
+        }
+        let dir = p.dir.clone();
+        if key == reset_key() { return Some(self.icon_apply(&dir, None, cx)); }
+        if key == file_key() { self.icon_ask_file(dir, cx); return Some(true); }
+        let page = p.page;
+        let choice = choices(page, &p.search.text()).into_iter().find(|c| cell_key(page, c.index) == key)?;
+        Some(self.icon_apply(&dir, Some(choice.value), cx))
+    }
+    /// "Image file…": the system's file chooser (the old hub's title and filter); its answer comes to `icon_answer`.
+    fn icon_ask_file(&mut self, dir: PathBuf, cx: &mut Cx) {
+        let filter = Filter { name: "Images (PNG, SVG, JPEG)".into(), patterns: ["image/png", "image/svg+xml", "image/jpeg"].into_iter().map(|m| Pattern::Mime(m.into())).collect() };
+        match self.pick_ask(Request::file("Choose project icon", None, vec![filter])) {
+            Some(id) => self.icon_picker.waiting = Some((id, dir)),
+            None => self.toast_error("Could not open the file chooser: the window is not attached to its loop", cx),
+        }
+    }
+    /// The file chooser's answer to the request this chooser waits for (see `picker.rs`).
+    pub(super) fn icon_answer(&mut self, answer: Answer, cx: &mut Cx) {
+        let Some((_, dir)) = self.icon_picker.waiting.take() else { return };
+        self.icon_file(&dir, answer, cx);
+        self.rebuild(cx);
+    }
+    /// The old hub's steps after the file chooser: a cancel does nothing; a file that is not local, a registry that may
+    /// not be written, a kind that is not PNG, SVG or JPEG, a copy that failed — each says its message; otherwise the
+    /// picture is copied into the settings' `icons` and the badge `file:<copy>` is written.
+    fn icon_file(&mut self, dir: &Path, answer: Answer, cx: &mut Cx) {
+        let source = match answer {
+            Answer::Cancelled => return,
+            Answer::Failed(error) if error.starts_with("not a file URI") => return self.toast_error(NOT_LOCAL, cx),
+            Answer::Failed(error) => return self.toast_error(format!("Could not open the file chooser: {error}"), cx),
+            Answer::Chosen(path) => path,
+        };
+        let Some(icons) = self.registry.icons_dir().map(Path::to_path_buf).filter(|_| self.registry_writable()) else { return self.toast_error(READ_ONLY, cx) };
+        let Some(ext) = image_ext(&source) else { return self.toast_error(NOT_IMAGE, cx) };
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        match copy_picture(&icons, dir, &source, &ext, stamp) {
+            Ok(target) => { self.icon_apply(dir, Some(format!("file:{}", target.display())), cx); }
+            Err(e) => self.toast_error(format!("Could not copy image: {e}"), cx),
+        }
+    }
+    /// Enter in the custom field: a value with no blank is written as an emoji (the old hub's rule).
+    fn icon_custom_enter(&mut self, cx: &mut Cx) {
+        let Some(p) = self.icon_picker.open.as_ref() else { return };
+        let value = p.custom.text().trim().to_string();
+        if value.is_empty() || value.chars().any(char::is_whitespace) { return; }
+        let dir = p.dir.clone();
+        self.icon_apply(&dir, Some(format!("emoji:{value}")), cx);
+    }
+    /// While the chooser is open it takes the keyboard and the input method whole: Esc closes it, Enter in the custom
+    /// field writes the emoji, the rest edits the field that has the keyboard. The pointer goes to the tree (the modal
+    /// branch: a click outside closes it). True when the event was taken.
+    pub(super) fn icon_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        let Some(p) = self.icon_picker.open.as_mut() else { return false };
+        let before = p.search.text();
+        let custom_before = p.custom.text();
+        let editor = match p.field { Field::Search => &mut p.search, Field::Custom => &mut p.custom };
+        match ev {
+            InputEvent::Key { keysym: 0xff1b, pressed: true, .. } => { self.icon_close(cx); self.rebuild(cx); return true; }
+            InputEvent::Key { keysym: 0xff0d | 0xff8d, pressed: true, .. } => {
+                if p.field == Field::Custom { self.icon_custom_enter(cx); }
+                self.rebuild(cx);
+                return true;
+            }
+            InputEvent::Key { keysym, unshifted, mods, text, pressed: true, .. } => { edit_key(editor, *keysym, *unshifted, *mods, text.as_deref(), false, cx); }
+            InputEvent::Key { .. } => return true,
+            InputEvent::Pasted { content: Pasted::Text(t), .. } => editor.insert(first_line(t)),
+            InputEvent::Pasted { .. } => return true,
+            InputEvent::Preedit { text, cursor } => { if text.is_empty() { editor.clear_preedit(); } else { editor.set_preedit(text, cursor.map(|c| c.0)); } }
+            InputEvent::Commit(t) => editor.commit_preedit(first_line(t)),
+            _ => return false,
+        }
+        if p.custom.text().chars().count() > CUSTOM_MAX { p.custom.set_text(&custom_before); }
+        if p.search.text() != before { self.state.tree.scroll.remove(&grid_key()); }
+        self.rebuild(cx);
+        true
+    }
+    /// After every layout: the input method stands at the start of the field that has the keyboard.
+    pub(super) fn icon_ime(&self, cx: &mut Cx) {
+        let Some(p) = self.icon_picker.open.as_ref() else { return };
+        let Some(field) = self.laid.get(if p.field == Field::Search { search_key() } else { custom_key() }) else { return };
+        let scale = self.state.scale120;
+        let (left, top) = (field.rect.x + logical_px(7.0, scale), field.rect.y + logical_px(6.0, scale));
+        cx.ime(Some(ImeArea { rect: Rect::new(left, top, left + 1, top + logical_px(18.0, scale).max(1)) }));
+    }
+    /// The script's steps.
+    pub(super) fn script_icon(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {
+        let changed = match step {
+            Step::Open(n) => match self.model.projects.get(n).map(|p| p.id) { Some(id) => self.icon_open_for(id, true, cx), None => false },
+            Step::Close => self.icon_close(cx),
+            Step::File(path) => {
+                // The request it waits for is answered by it; with none, the open chooser's project.
+                let dir = self.icon_picker.waiting.take().map(|(_, d)| d).or_else(|| self.icon_picker.open.as_ref().map(|p| p.dir.clone()));
+                match dir { Some(dir) => { self.icon_file(&dir, Answer::Chosen(path), cx); true } None => false }
+            }
+            Step::Search(text) => match self.icon_picker.open.as_mut() {
+                Some(p) => { p.field = Field::Search; p.search.set_text(&text); self.state.tree.scroll.remove(&grid_key()); true }
+                None => false,
+            },
+            Step::Page(page) => match self.icon_picker.open.as_ref() { Some(_) => self.icon_click(tab_key(page), cx).unwrap_or(false), None => false },
+            Step::Pick(k) => {
+                let key = self.icon_picker.open.as_ref().and_then(|p| choices(p.page, &p.search.text()).get(k).map(|c| cell_key(p.page, c.index)));
+                match key { Some(key) => self.icon_click(key, cx).unwrap_or(false), None => false }
+            }
+            Step::Emoji(text) => match self.icon_picker.open.as_mut() {
+                Some(p) => { p.field = Field::Custom; p.custom.set_text(&text.chars().take(CUSTOM_MAX).collect::<String>()); self.icon_custom_enter(cx); true }
+                None => false,
+            },
+            Step::Reset => self.icon_click(reset_key(), cx).unwrap_or(false),
+        };
+        if changed { self.rebuild(cx) } else { (0, 0) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+    use calloop::channel;
+    use rustam_client::portal::{Answer, Pattern, Request};
+    use super::*;
+    use super::super::foreign::tests::{Rig, click, rig};
+    use super::super::menu::item_key;
+    use super::super::registry::{Gate, Sink};
+    use super::super::{ScriptAction, parse_script};
+    use crate::app::Content;
+
+    type Calls = Rc<RefCell<Vec<(PathBuf, Option<String>)>>>;
+    /// The registry replaced by a record of the badges written.
+    struct Rec(Calls);
+    impl Sink for Rec {
+        fn set_pinned(&mut self, _: &Path, _: bool) -> io::Result<()> { Ok(()) }
+        fn set_archived(&mut self, _: &Path, _: bool) -> io::Result<()> { Ok(()) }
+        fn set_title(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
+        fn set_summary(&mut self, _: &Path, _: String) -> io::Result<()> { Ok(()) }
+        fn move_pinned(&mut self, _: &Path, _: usize) -> io::Result<()> { Ok(()) }
+        fn set_session_name(&mut self, _: &str, _: String) -> io::Result<()> { Ok(()) }
+        fn delete_session(&mut self, _: &str, _: bool, _: &[rustam_data::store::BgSession]) -> io::Result<PathBuf> { Ok(PathBuf::new()) }
+        fn project_delete_blocker(&mut self, _: &Path, _: &[rustam_data::store::BgSession]) -> Option<String> { None }
+        fn delete_project(&mut self, _: &Path, _: &[rustam_data::store::BgSession]) -> io::Result<usize> { Ok(0) }
+        fn move_session(&mut self, _: &str, _: &Path, _: &[String]) -> io::Result<PathBuf> { Ok(PathBuf::new()) }
+        fn apply_generated_summary(&mut self, _: &Path, _: &str, _: &str) -> io::Result<bool> { Ok(false) }
+        fn registration_blocker(&mut self, _: &Path) -> Option<String> { None }
+        fn register_project(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
+        fn set_icon(&mut self, p: &Path, icon: Option<String>) -> io::Result<()> { self.0.borrow_mut().push((p.to_path_buf(), icon)); Ok(()) }
+    }
+    /// A window with the right to write: the badges go to the record, the pictures to `icons` of the test's folder.
+    fn writable(name: &str) -> (Rig, Calls, PathBuf) {
+        let mut r = rig(name);
+        let calls = Calls::default();
+        let sink = calls.clone();
+        let icons = r.dir.parent().unwrap().join("icons");
+        r.ui.registry = Gate::granted(Box::new(move || Ok(Box::new(Rec(sink.clone())) as Box<dyn Sink>))).with_icons(icons.clone());
+        r.ui.rebuild(&mut r.cx);
+        (r, calls, icons)
+    }
+    fn run(r: &mut Rig, line: &str) { for a in parse_script(line).unwrap() { r.ui.run_script(a, &mut r.cx); } }
+    /// The last message: the ones before it are dismissed (a message waits while another is shown).
+    fn toast(r: &mut Rig) -> Option<String> {
+        while r.ui.toasts.waiting() > 0 { r.ui.toasts.dismiss(std::time::Instant::now()); }
+        r.ui.toasts.current().map(|(t, _)| t.to_owned())
+    }
+    fn open(r: &Rig) -> bool { r.ui.icon_picker.is_open() }
+
+    #[test]
+    fn icon_works_only_with_the_right_to_write_and_opens_the_chooser_under_the_row() {
+        let mut r = rig("icon-right");
+        run(&mut r, "menu project 0");
+        assert!(r.ui.laid.get(item_key(6)).is_some_and(|i| i.behave.disabled), "sample data: Icon… is dimmed");
+        run(&mut r, "menu-item 6");
+        assert!(!open(&r), "a dimmed item opens nothing");
+        let (mut r, _, _) = writable("icon-right-w");
+        run(&mut r, "menu project 0");
+        assert!(r.ui.laid.get(item_key(6)).is_some_and(|i| !i.behave.disabled));
+        run(&mut r, "menu-item 6");
+        assert!(open(&r) && r.ui.menu.is_none(), "the menu gave way to the chooser");
+        let row = r.ui.laid.get(project_key(0)).unwrap().rect;
+        let popup = r.ui.laid.get(popup_key()).expect("the chooser is laid out").rect;
+        assert!(popup.y >= row.y + row.h - 1 || popup.y + popup.h <= row.y + 1, "under the row (or over it at the bottom edge): {popup:?} {row:?}");
+        assert!(r.ui.laid.get(cell_key(Page::Icons, 0)).is_some() && r.ui.laid.get(reset_key()).is_some() && r.ui.laid.get(file_key()).is_some());
+        // The keyboard is the search field's; Esc closes.
+        for c in "zz".chars() { r.ui.event(InputEvent::Key { raw: 3, keysym: c as u32, unshifted: c as u32, base: c as u32, keypad: false, text: Some(c.to_string()), mods: Default::default(), pressed: true, repeat: false }, &mut r.cx); }
+        assert_eq!(r.ui.icon_picker.open.as_ref().unwrap().search.text(), "zz");
+        r.ui.event(InputEvent::Key { raw: 4, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, &mut r.cx);
+        assert!(!open(&r) && !r.cx.take_quit());
+    }
+    #[test]
+    fn the_search_narrows_the_grid_by_the_old_rule() {
+        assert_eq!(choices(Page::Icons, "").len(), 81);
+        assert_eq!(choices(Page::Emoji, "").len(), 64);
+        let folders: Vec<String> = choices(Page::Icons, "  FOLDER-").into_iter().map(|c| c.value).collect();
+        assert_eq!(folders.len(), 8, "{folders:?}");
+        assert_eq!(folders[0], "icon:folder-symbolic", "the set's order");
+        let fire: Vec<String> = choices(Page::Emoji, "fire").into_iter().map(|c| c.value).collect();
+        assert_eq!(fire, ["emoji:🔥"]);
+        assert_eq!(choices(Page::Emoji, "game").into_iter().map(|c| c.value).collect::<Vec<_>>(), ["emoji:🎮", "emoji:🕹️"], "the words of an emoji");
+        assert!(choices(Page::Emoji, "🔥").is_empty(), "the emoji itself is not a keyword");
+        let mut r = rig("icon-search");
+        run(&mut r, "icon-open 0;icon-search camera");
+        assert!(r.ui.laid.get(cell_key(Page::Icons, 34)).is_some() && r.ui.laid.get(cell_key(Page::Icons, 0)).is_none(), "camera-photo shown, folder hidden");
+        run(&mut r, "icon-page emoji");
+        assert!(r.ui.laid.get(cell_key(Page::Emoji, 34)).is_some() && r.ui.laid.get(cell_key(Page::Icons, 34)).is_none(), "the emoji page with its own filter");
+    }
+    #[test]
+    fn a_named_icon_an_emoji_a_custom_emoji_and_reset_are_written_and_the_chooser_closes() {
+        let (mut r, calls, _) = writable("icon-pick");
+        let dir = r.dir.clone();
+        run(&mut r, "icon-open 0;icon-search camera;icon-pick 0");
+        assert!(!open(&r), "written: closed");
+        run(&mut r, "icon-open 0");
+        click(&mut r, tab_key(Page::Emoji));
+        click(&mut r, cell_key(Page::Emoji, 2));
+        run(&mut r, "icon-open 0;icon-page emoji;icon-search fox;icon-pick 0");
+        run(&mut r, "icon-open 0;icon-emoji has space;icon-emoji 🦀");
+        run(&mut r, "icon-open 0;icon-reset");
+        assert_eq!(*calls.borrow(), vec![
+            (dir.clone(), Some("icon:camera-photo-symbolic".into())),
+            (dir.clone(), Some("emoji:⌨️".into())),
+            (dir.clone(), Some("emoji:🦊".into())),
+            (dir.clone(), Some("emoji:🦀".into())),
+            (dir, None),
+        ], "a value with a blank is not written");
+        assert!(!open(&r));
+    }
+    #[test]
+    fn on_the_sample_data_the_chooser_opens_to_look_and_a_choice_says_why_it_is_refused() {
+        let mut r = rig("icon-sample");
+        run(&mut r, "icon-open 0;icon-pick 0");
+        assert!(open(&r), "refused: the chooser stays");
+        assert_eq!(toast(&mut r).as_deref(), Some("Could not set icon: sample data"));
+        run(&mut r, "icon-file /tmp/x.png");
+        assert_eq!(toast(&mut r).as_deref(), Some("Registry is read-only"));
+    }
+    #[test]
+    fn an_image_file_is_copied_into_the_icons_folder_and_its_copy_written() {
+        let (mut r, calls, icons) = writable("icon-file");
+        let (tx, _loop) = channel::channel();
+        r.ui.picker.tx = Some(tx);
+        let asked: Rc<RefCell<Vec<(Request, u64)>>> = Rc::default();
+        let log = asked.clone();
+        r.ui.link.hooks.pick = Box::new(move |request, reply| log.borrow_mut().push((request, reply.id())));
+        let source = r.dir.parent().unwrap().join("My Pic.PNG");
+        std::fs::write(&source, b"picture").unwrap();
+        run(&mut r, "icon-open 0");
+        click(&mut r, file_key());
+        let (request, id) = asked.borrow().last().cloned().expect("the chooser was asked");
+        assert_eq!((request.title.as_str(), request.folder, request.filters.len()), ("Choose project icon", false, 1));
+        assert_eq!(request.filters[0].name, "Images (PNG, SVG, JPEG)");
+        assert_eq!(request.filters[0].patterns, ["image/png", "image/svg+xml", "image/jpeg"].map(|m| Pattern::Mime(m.into())));
+        // The file chooser takes the keyboard: the popup closes, the answer still writes the badge.
+        r.ui.event(InputEvent::KeyboardFocus(false), &mut r.cx);
+        assert!(!open(&r));
+        r.ui.picked(id, Answer::Chosen(source.clone()), &mut r.cx);
+        let written = calls.borrow().last().cloned().expect("a badge was written");
+        let value = written.1.expect("a file badge");
+        let copy = PathBuf::from(value.strip_prefix("file:").expect("file:"));
+        assert_eq!(copy.parent(), Some(icons.as_path()));
+        let name = copy.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with("p-") && name.ends_with(".png"), "{name}");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"picture");
+        assert!(std::fs::read_dir(&icons).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().ends_with(".part")), "no half file is left");
+        assert!(!r.ui.icon_picker.waits_for(id), "answered");
+        r.ui.picked(id, Answer::Chosen(source), &mut r.cx);
+        assert_eq!(calls.borrow().len(), 1, "a second answer to the same request writes nothing");
+    }
+    #[test]
+    fn each_of_the_four_file_errors_says_the_old_hubs_text() {
+        let (mut r, calls, icons) = writable("icon-errors");
+        let text = r.dir.parent().unwrap().join("notes.txt");
+        std::fs::write(&text, b"x").unwrap();
+        run(&mut r, "icon-open 0");
+        r.ui.icon_file(&r.dir.clone(), Answer::Failed("not a file URI: https://x/y.png".into()), &mut r.cx);
+        assert_eq!(toast(&mut r).as_deref(), Some("Choose a local image file"));
+        run(&mut r, &format!("icon-file {}", text.display()));
+        assert_eq!(toast(&mut r).as_deref(), Some("Choose a PNG, SVG, or JPEG image"));
+        // The folder of the pictures is a file: the copy fails.
+        std::fs::write(&icons, b"in the way").unwrap();
+        let png = r.dir.parent().unwrap().join("a.png");
+        std::fs::write(&png, b"x").unwrap();
+        run(&mut r, &format!("icon-file {}", png.display()));
+        assert!(toast(&mut r).is_some_and(|t| t.starts_with("Could not copy image: ")), "{:?}", toast(&mut r));
+        assert!(calls.borrow().is_empty());
+        r.ui.registry = Gate::off("the reason");
+        run(&mut r, &format!("icon-file {}", png.display()));
+        assert_eq!(toast(&mut r).as_deref(), Some("Registry is read-only"));
+        std::fs::remove_file(&icons).unwrap();
+        let mut cancelled = rig("icon-cancel");
+        cancelled.ui.icon_file(&PathBuf::from("/p"), Answer::Cancelled, &mut cancelled.cx);
+        assert_eq!(toast(&mut cancelled), None, "a cancel says nothing");
+    }
+    #[test]
+    fn the_names_of_the_copies_follow_the_old_rule() {
+        assert_eq!(base_name(Path::new("/w/Dr Manhattan.v2")), "dr-manhattan-v2");
+        assert_eq!(base_name(Path::new("/w/мой")), "project");
+        assert_eq!(base_name(Path::new("/w/a_b-C")), "a_b-c");
+        assert_eq!(image_ext(Path::new("/x/a.JPEG")).as_deref(), Some("jpeg"));
+        assert_eq!(image_ext(Path::new("/x/a.gif")), None);
+        assert_eq!(image_ext(Path::new("/x/a")), None);
+    }
+    #[test]
+    fn the_script_steps_parse() {
+        let steps = parse_script("icon-open 2;icon-search Camera Web;icon-page emoji;icon-pick 3;icon-emoji 🦀;icon-reset;icon-file /a b.png;icon-close;icon-search").unwrap();
+        let steps: Vec<Step> = steps.into_iter().map(|s| match s { ScriptAction::Icon(step) => step, other => panic!("{other:?}") }).collect();
+        assert_eq!(steps, vec![Step::Open(2), Step::Search("Camera Web".into()), Step::Page(Page::Emoji), Step::Pick(3), Step::Emoji("🦀".into()), Step::Reset, Step::File("/a b.png".into()), Step::Close, Step::Search(String::new())]);
+        assert!(parse_script("icon-open x").is_err() && parse_script("icon-page other").is_err() && parse_script("icon-file").is_err());
+    }
+}

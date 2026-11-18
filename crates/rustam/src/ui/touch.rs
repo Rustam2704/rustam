@@ -39,6 +39,9 @@ struct Finger {
     long_due: Option<Instant>,
     /// The long touch fired: the rest of this finger's life does nothing.
     long_done: bool,
+    /// It came down on a divider of the columns: the whole life of this finger is the pointer's press, moves and
+    /// release there (the width changes by the pointer's own drag, and is written when the finger lifts).
+    divider: bool,
     tracker: Tracker,
 }
 
@@ -81,13 +84,19 @@ impl Ui {
                 self.touch.stop_glide();
                 let mut tracker = Tracker::new();
                 tracker.push(time_ms, y);
-                let due = now + LONG_PRESS;
-                self.touch.finger = Some(Finger { id, down: (x, y), down_ms: time_ms, at: (x, y), last_y: y, scrolling: false, long_due: Some(due), long_done: false, tracker });
-                cx.request_timer_at(due);
+                let divider = self.on_divider(x, y);
+                let due = (!divider).then_some(now + LONG_PRESS);
+                self.touch.finger = Some(Finger { id, down: (x, y), down_ms: time_ms, at: (x, y), last_y: y, scrolling: false, long_due: due, long_done: false, divider, tracker });
+                if divider {
+                    self.event_inner(InputEvent::PointerMove { x, y }, cx);
+                    self.event_inner(InputEvent::PointerButton { x, y, button: LEFT, pressed: true }, cx);
+                }
+                if let Some(due) = due { cx.request_timer_at(due); }
             }
             TouchPhase::Move => {
                 let Some(finger) = self.touch.finger.as_mut().filter(|f| f.id == id) else { return };
                 finger.at = (x, y);
+                if finger.divider { self.event_inner(InputEvent::PointerMove { x, y }, cx); return; }
                 finger.tracker.push(time_ms, y);
                 if finger.long_done { return; }
                 if !finger.scrolling {
@@ -103,6 +112,7 @@ impl Ui {
             TouchPhase::Up => {
                 if self.touch.finger.as_ref().is_none_or(|f| f.id != id) { return; }
                 let Some(finger) = self.touch.finger.take() else { return };
+                if finger.divider { self.divider_lift(finger.at, cx); return; }
                 if finger.long_done { return; }
                 if finger.scrolling {
                     if let Some(fling) = Fling::start(-finger.tracker.velocity(time_ms), now) {
@@ -116,7 +126,8 @@ impl Ui {
             }
             TouchPhase::Cancel => {
                 if self.touch.finger.as_ref().is_some_and(|f| f.id == id) {
-                    self.touch.finger = None;
+                    // a divider held by a cancelled finger is let go where it was last: the width it reached stays
+                    if let Some(finger) = self.touch.finger.take().filter(|f| f.divider) { self.divider_lift(finger.at, cx); }
                     self.touch.rest = 0.0;
                 }
             }
@@ -168,6 +179,18 @@ impl Ui {
         moved
     }
 
+    /// The point (points of the window) is on one of the dividers of the columns.
+    fn on_divider(&self, x: f64, y: f64) -> bool {
+        let p = self.point(x, y);
+        ["project-divider", "session-divider"].into_iter().filter_map(|k| self.laid.get(rustam_tree::Key::from_text(k)))
+            .any(|i| p.x >= i.rect.x && p.x < i.rect.right() && p.y >= i.rect.y && p.y < i.rect.bottom())
+    }
+    /// The finger on a divider lifts: the pointer's release there (the drag ends and the width is written), and the hover
+    /// the finger left is let go.
+    fn divider_lift(&mut self, (x, y): (f64, f64), cx: &mut Cx) {
+        self.event_inner(InputEvent::PointerButton { x, y, button: LEFT, pressed: false }, cx);
+        self.event_inner(InputEvent::PointerLeave, cx);
+    }
     /// The press and the release of a button at the point, by the pointer's own route; the hover the touch left is let go.
     fn pointer_click(&mut self, (x, y): (f64, f64), button: u32, cx: &mut Cx) {
         self.event_inner(InputEvent::PointerMove { x, y }, cx);
@@ -385,6 +408,41 @@ mod tests {
         assert!(ui.touch.finger.is_none());
         ui.event(InputEvent::Touch { id: 7, phase: TouchPhase::Up, x, y: y - 120.0, time_ms: 30 }, &mut cx);
         assert!(ui.touch_term.is_empty() && ui.touch.glide.is_none());
+    }
+    #[test]
+    fn a_finger_on_a_divider_drags_it_as_the_pointer_does_and_the_width_is_written_on_the_lift() {
+        let (mut ui, mut cx) = fresh();
+        let path = std::env::temp_dir().join(format!("rustam-u-s2-touch-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        ui.open_state(path);
+        ui.rebuild(&mut cx);
+        let key = rustam_tree::Key::from_text("project-divider");
+        let d = ui.laid.get(key).unwrap().rect;
+        let (x, y) = (f64::from(d.x) + f64::from(d.w) / 2.0, 400.0);
+        let kept = |ui: &Ui| ui.link.store().unwrap().state().project_width;
+        let (before, selected) = (kept(&ui), ui.state.selected_project);
+        let t0 = Instant::now();
+        finger(&mut ui, &mut cx, TouchPhase::Down, (x, y), 0, t0);
+        assert!(ui.touch.due().is_none(), "a divider has no menu: no long touch waits");
+        finger(&mut ui, &mut cx, TouchPhase::Move, (x + 60.0, y + 5.0), 20, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Move, (x + 60.0, y + 5.0), 40, t0);
+        assert_eq!(ui.laid.get(key).unwrap().rect.x, d.x + 60, "the column follows the finger");
+        assert!(ui.drag.is_some() && kept(&ui) == before, "nothing is written while the finger holds the divider");
+        assert_eq!(offset(&ui), 0, "nothing scrolled");
+        finger(&mut ui, &mut cx, TouchPhase::Up, (x + 60.0, y + 5.0), 60, t0);
+        assert!(ui.drag.is_none() && ui.touch.finger.is_none());
+        assert_eq!(kept(&ui), ui.state.project_width, "the lift writes the width");
+        assert_ne!(kept(&ui), before);
+        assert_eq!(ui.state.selected_project, selected, "no click");
+        // the script's finger takes the same route
+        let d = ui.laid.get(key).unwrap().rect;
+        let (x, y) = (f64::from(d.x) + f64::from(d.w) / 2.0, 400.0);
+        ui.run_script(ScriptAction::Touch(TouchPhase::Down, Some((x, y))), &mut cx);
+        ui.run_script(ScriptAction::Touch(TouchPhase::Move, Some((x - 40.0, y))), &mut cx);
+        ui.run_script(ScriptAction::Touch(TouchPhase::Move, Some((x - 40.0, y))), &mut cx);
+        ui.run_script(ScriptAction::Touch(TouchPhase::Up, None), &mut cx);
+        assert_eq!(ui.laid.get(key).unwrap().rect.x, d.x - 40);
+        assert_eq!(kept(&ui), ui.state.project_width);
     }
     #[test]
     fn the_scripts_finger_goes_the_real_route() {

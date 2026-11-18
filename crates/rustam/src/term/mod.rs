@@ -126,6 +126,9 @@ pub struct Pane {
     font_scale: f64,
     /// The claude of this node takes the redo key (the input-redo plugin).
     redo: bool,
+    /// The window around the node shows the end of the program itself (the hub's strip "Session ended"): the node does
+    /// not say it again in its status line. The `--attach` window has nothing else to say it.
+    end_shown_outside: bool,
     look: Look,
     core: TermCore,
     image: Image,
@@ -185,6 +188,11 @@ impl Pane {
         Self::with_look(id, take, stats, Look::default())
     }
 
+    /// The window shows the end of the program itself (see `end_shown_outside`).
+    pub fn set_end_shown_outside(&mut self, shown: bool) {
+        self.end_shown_outside = shown;
+    }
+
     /// The same with the font and the history of the owner's config.
     pub fn with_look(id: String, take: bool, stats: Stats, look: Look) -> Result<Self, String> {
         let glyphs = glyphs_at(&look, 120, 1.0)?;
@@ -198,6 +206,7 @@ impl Pane {
             scale120: 120,
             font_scale: 1.0,
             redo: false,
+            end_shown_outside: false,
             core: TermCore::new(cols, rows, look.scrollback, palette::palette()),
             look,
             image,
@@ -783,7 +792,7 @@ impl Content for Pane {
         if self.rect.empty() {
             return;
         }
-        let status = status_text(&self.state);
+        let status = status_text(&self.state, self.end_shown_outside);
         for &d in damage {
             let clip = d.intersect(self.rect);
             if clip.empty() {

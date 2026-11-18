@@ -8,10 +8,13 @@
 //!   (name, badge) pair (`Cache::retain`). The scale is part of the size, so a change of scale makes new pictures;
 //! - the node in the tree only says which badge it is (`source`): the painter asks the cache for the picture.
 //!
-//! The named badge (`icon:<theme name>`) has no themes behind it in this window yet: it shows the initials.
-use std::collections::HashMap;
+//! - the named badge (`icon:<name>`): the file of that name is found once per name by `Themes` (the rule of GTK's icon
+//!   lookup the old hub used, see `Themes`) and kept in `Cache.found`; it is drawn light on clear, at 5/8 of the side
+//!   as the old hub's tile shows it (`project_icon`). A name with no file is the initials, as in the old hub.
+//! - the pictures of the icon chooser's grid are kept here too, under the name `GRID` (drawn the whole side).
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use tiny_skia::{IntSize, Pixmap};
+use tiny_skia::{IntSize, Pixmap, PixmapPaint, Transform};
 use rustam_tree::ImageSource;
 use super::model::ProjectRow;
 
@@ -68,21 +71,55 @@ pub enum Picture {
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Key { name: String, icon: Option<String>, size: u32 }
 
-/// The pictures made so far, and how many files were opened to make them.
+/// The name the icon chooser's grid draws its choices under: a named badge fills the whole side there (the old hub's
+/// 34 px image in a grid button), not 5/8 of it.
+pub const GRID: &str = "\u{2}grid";
+/// The image source of one choice of the chooser's grid (`icon:<name>` or `emoji:<value>`).
+pub fn grid_source(icon: &str) -> ImageSource { source(GRID, Some(icon)) }
+
+/// The colour a symbolic badge is drawn in (the text of the menus).
+const SYMBOLIC: [u8; 3] = [225, 235, 240];
+
+/// The pictures made so far, the files found for the names, and how many files were opened to make them.
 #[derive(Default)]
-pub struct Cache { entries: HashMap<Key, Picture>, reads: usize }
+pub struct Cache { entries: HashMap<Key, Picture>, reads: usize, themes: Option<Themes>, found: HashMap<String, Option<PathBuf>> }
 impl Cache {
+    /// A cache that looks the named badges up in `themes` (and not in the folders of the environment).
+    #[cfg(test)]
+    pub fn with_themes(themes: Themes) -> Self { Self { themes: Some(themes), ..Self::default() } }
     /// The picture of badge `icon` of project `name` at `size` device pixels; made now when it is not there yet.
     pub fn picture(&mut self, name: &str, icon: Option<&str>, size: u32) -> &Picture {
-        use std::collections::hash_map::Entry;
-        match self.entries.entry(Key { name: name.to_owned(), icon: icon.map(str::to_owned), size }) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(v) => v.insert(make(name, icon, size, &mut self.reads)),
+        let key = Key { name: name.to_owned(), icon: icon.map(str::to_owned), size };
+        if !self.entries.contains_key(&key) {
+            let made = self.make(name, icon, size);
+            self.entries.insert(key.clone(), made);
         }
+        &self.entries[&key]
     }
-    /// A new model came: only the pictures of (name, badge) pairs the projects no longer have are dropped.
+    /// A new model came: only the pictures of (name, badge) pairs the projects no longer have are dropped (the grid's
+    /// stay: they belong to no project).
     pub fn retain(&mut self, projects: &[ProjectRow]) {
-        self.entries.retain(|k, _| projects.iter().any(|p| p.name == k.name && p.icon == k.icon));
+        self.entries.retain(|k, _| k.name == GRID || projects.iter().any(|p| p.name == k.name && p.icon == k.icon));
+    }
+    /// The file of the named badge `name`, looked up once (the themes are read at the first name asked).
+    pub fn named_file(&mut self, name: &str) -> Option<PathBuf> {
+        if let Some(found) = self.found.get(name) { return found.clone(); }
+        let found = self.themes.get_or_insert_with(Themes::from_env).find(name);
+        self.found.insert(name.to_owned(), found.clone());
+        found
+    }
+    fn make(&mut self, name: &str, icon: Option<&str>, size: u32) -> Picture {
+        let pixels = match parse(icon) {
+            Icon::Emoji(value) => emoji(&value, size),
+            Icon::File(path) => { self.reads += 1; file(&path, size) }
+            Icon::Named(theme_name) => self.named_file(&theme_name).and_then(|path| {
+                self.reads += 1;
+                let side = if name == GRID { size } else { (size * 5 / 8).max(1) };
+                named(&path, theme_name.ends_with("-symbolic"), side, size)
+            }),
+            Icon::Initials => None,
+        };
+        pixels.map_or_else(|| Picture::Plate { color: plate_color(name), letters: initials(name) }, Picture::Pixels)
     }
     /// How many badge files were opened (a picture read from the cache opens none).
     #[cfg(test)]
@@ -91,13 +128,100 @@ impl Cache {
     pub fn len(&self) -> usize { self.entries.len() }
 }
 
-fn make(name: &str, icon: Option<&str>, size: u32, reads: &mut usize) -> Picture {
-    let pixels = match parse(icon) {
-        Icon::Emoji(value) => emoji(&value, size),
-        Icon::File(path) => { *reads += 1; file(&path, size) }
-        Icon::Named(_) | Icon::Initials => None,
+/// Where the named badges are found: the old hub asked GTK (`gtk::Image::from_icon_name`), and this is GTK's lookup
+/// as far as these names need it:
+/// - the folders searched, in order: `$XDG_DATA_HOME/icons` (`~/.local/share/icons`), `~/.icons`, then
+///   `<each of $XDG_DATA_DIRS>/icons` (`/usr/local/share/icons`, `/usr/share/icons`);
+/// - the themes, in order: the theme GTK is set to (`gtk-icon-theme-name` of `gtk-4.0/settings.ini`, then of
+///   `gtk-3.0/settings.ini`, in `$XDG_CONFIG_HOME`), then the themes it inherits (`Inherits=` of its `index.theme`, depth
+///   first, each once), then `hicolor`, then `Adwaita` (the theme the old hub's set was checked against);
+/// - in a theme: every folder of every root that holds it, the subfolders in the order of `Directories=` of the first
+///   `index.theme` found; the first `<name>.svg` is the badge. Only SVG files are taken.
+pub struct Themes { order: Vec<(PathBuf, Vec<String>)> }
+impl Themes {
+    /// The themes of this machine and of the GTK setting of this user.
+    pub fn from_env() -> Self {
+        let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let home = var("HOME");
+        let data_home = var("XDG_DATA_HOME").or_else(|| home.as_ref().map(|h| h.join(".local/share")));
+        let mut roots: Vec<PathBuf> = data_home.into_iter().map(|d| d.join("icons")).collect();
+        roots.extend(home.as_ref().map(|h| h.join(".icons")));
+        let dirs = std::env::var("XDG_DATA_DIRS").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+        roots.extend(dirs.split(':').filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("icons")));
+        let config = var("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
+        let start = config.and_then(|c| ["gtk-4.0", "gtk-3.0"].iter().find_map(|v| gtk_theme(&c.join(v).join("settings.ini"))));
+        Self::new(&roots, start.as_deref())
+    }
+    /// The themes found under `roots`, starting from the theme `start`.
+    pub fn new(roots: &[PathBuf], start: Option<&str>) -> Self {
+        let mut names: Vec<String> = Vec::new();
+        // Depth first: a theme, then what it inherits, before the next theme it was inherited beside.
+        let mut stack: VecDeque<String> = start.map(str::to_owned).into_iter().collect();
+        while let Some(theme) = stack.pop_front() {
+            if theme == "hicolor" || names.contains(&theme) { continue; }
+            let inherits = index(roots, &theme).map(|i| i.0).unwrap_or_default();
+            names.push(theme);
+            for parent in inherits.into_iter().rev() { stack.push_front(parent); }
+        }
+        for last in ["hicolor", "Adwaita"] { if !names.iter().any(|n| n == last) { names.push(last.to_owned()); } }
+        let mut order = Vec::new();
+        for theme in names {
+            let Some((_, dirs)) = index(roots, &theme) else { continue };
+            order.extend(roots.iter().map(|r| r.join(&theme)).filter(|d| d.is_dir()).map(|d| (d, dirs.clone())));
+        }
+        Self { order }
+    }
+    /// The file of the named badge `name`, or `None`.
+    pub fn find(&self, name: &str) -> Option<PathBuf> {
+        if name.is_empty() || name.contains('/') { return None; }
+        let file = format!("{name}.svg");
+        self.order.iter().find_map(|(theme, dirs)| dirs.iter().map(|d| theme.join(d).join(&file)).find(|p| p.is_file()))
+    }
+}
+/// `Inherits=` and `Directories=` (with `ScaledDirectories=`) of the first `index.theme` of `theme` under `roots`.
+fn index(roots: &[PathBuf], theme: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let text = roots.iter().find_map(|r| std::fs::read_to_string(r.join(theme).join("index.theme")).ok())?;
+    let list = |key: &str| -> Vec<String> {
+        text.lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| k.trim() == key)
+            .flat_map(|(_, v)| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>()).collect()
     };
-    pixels.map_or_else(|| Picture::Plate { color: plate_color(name), letters: initials(name) }, Picture::Pixels)
+    let mut dirs = list("Directories");
+    dirs.extend(list("ScaledDirectories").into_iter().filter(|d| !dirs.contains(d)).collect::<Vec<_>>());
+    Some((list("Inherits"), dirs))
+}
+/// `gtk-icon-theme-name` of a GTK `settings.ini`.
+fn gtk_theme(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "gtk-icon-theme-name").map(|(_, v)| v.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+/// An SVG drawn into a square of `side` pixels: whole and centred (`cover` false), or filling it (`cover` true).
+fn svg(bytes: &[u8], side: u32, cover: bool) -> Option<Pixmap> {
+    let tree = resvg::usvg::Tree::from_data(bytes, &resvg::usvg::Options::default()).ok()?;
+    let (w, h) = (tree.size().width(), tree.size().height());
+    if w <= 0.0 || h <= 0.0 { return None; }
+    let scale = side as f32 / if cover { w.min(h) } else { w.max(h) };
+    let (dx, dy) = ((side as f32 - w * scale) / 2.0, (side as f32 - h * scale) / 2.0);
+    let mut pixmap = Pixmap::new(side, side)?;
+    resvg::render(&tree, Transform::from_row(scale, 0.0, 0.0, scale, dx, dy), &mut pixmap.as_mut());
+    Some(pixmap)
+}
+
+/// The named badge's file drawn `glyph` pixels wide in the middle of a clear square of `size`; a symbolic one is
+/// drawn in one light colour (GTK colours symbolic icons with the text colour). `None` when nothing was drawn.
+fn named(path: &Path, symbolic: bool, glyph: u32, size: u32) -> Option<Pixmap> {
+    let mut drawn = svg(&std::fs::read(path).ok()?, glyph.min(size), false)?;
+    if symbolic {
+        for px in drawn.data_mut().as_chunks_mut::<4>().0 {
+            let a = u32::from(px[3]);
+            for (k, c) in SYMBOLIC.iter().enumerate() { px[k] = (u32::from(*c) * a / 255) as u8; }
+        }
+    }
+    if drawn.pixels().iter().all(|p| p.alpha() == 0) { return None; }
+    let mut out = Pixmap::new(size, size)?;
+    let at = ((size - drawn.width()) / 2) as i32;
+    out.draw_pixmap(at, at, drawn.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    Some(out)
 }
 
 /// The main character of an emoji (a variation selector, a joiner or a keycap mark is not one), drawn in colour.
@@ -107,11 +231,12 @@ fn emoji(value: &str, size: u32) -> Option<Pixmap> {
     Pixmap::from_vec(picture.rgba, IntSize::from_wh(picture.size, picture.size)?)
 }
 
-/// A PNG or JPEG file as a round picture, cut from the middle like an avatar.
+/// A PNG, JPEG or SVG file (the kinds the old hub's chooser takes) as a round picture, cut from the middle like an avatar.
 fn file(path: &Path, size: u32) -> Option<Pixmap> {
     let bytes = std::fs::read(path).ok()?;
-    let (w, h, rgba) = decode_picture(&bytes)?;
-    circle(w, h, &rgba, size)
+    if let Some((w, h, rgba)) = decode_picture(&bytes) { return circle(w, h, &rgba, size); }
+    let square = svg(&bytes, size, true)?;
+    circle(size as usize, size as usize, square.data(), size)
 }
 
 /// The bytes of a PNG or a JPEG (told by their first bytes) as width, height and premultiplied RGBA; the one decoder of
@@ -247,7 +372,9 @@ mod tests {
         let mut cache = Cache::default();
         let Picture::Plate { letters, color } = cache.picture("dr-manhattan", Some("file:/nonexistent/rustam/none.png"), 32) else { panic!("a missing file shows the plate") };
         assert_eq!((letters.as_str(), *color), ("DM", plate_color("dr-manhattan")));
-        let Picture::Plate { .. } = cache.picture("n", Some("icon:folder"), 32) else { panic!("a named badge shows the plate for now") };
+        let mut cache = Cache::with_themes(Themes::new(&[], None));
+        let Picture::Plate { letters, .. } = cache.picture("n", Some("icon:folder-symbolic"), 32) else { panic!("a name with no file shows the plate") };
+        assert_eq!(letters, "N");
         let Picture::Plate { letters, .. } = cache.picture("Viksa_notebook", None, 32) else { panic!("no badge shows the plate") };
         assert_eq!(letters, "VN");
     }
@@ -277,5 +404,70 @@ mod tests {
         // A project that is gone loses its picture too.
         cache.retain(&[row("c", None)]);
         assert_eq!(cache.len(), 1);
+    }
+
+    const SQUARE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="#2e3436" d="M2 2h12v12H2z"/></svg>"##;
+    /// Two icon roots of a test: theme `T` (set by GTK) inherits `U`; `U` has the file in one root, `hicolor` in the other.
+    fn themes(test: &str) -> (Vec<PathBuf>, PathBuf) {
+        let base = std::env::temp_dir().join(format!("rustam-icons-themes-{test}-{}", std::process::id()));
+        let (a, b) = (base.join("a"), base.join("b"));
+        let put = |path: PathBuf, text: &str| { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, text).unwrap(); };
+        put(a.join("T/index.theme"), "[Icon Theme]\nName=T\nInherits=U,hicolor\nDirectories=16/actions\n");
+        put(b.join("U/index.theme"), "[Icon Theme]\nInherits=hicolor\nDirectories=scalable/places,16/places\n");
+        put(b.join("U/16/places/folder-symbolic.svg"), SQUARE);
+        put(b.join("hicolor/index.theme"), "[Icon Theme]\nDirectories=scalable/apps\n");
+        put(b.join("hicolor/scalable/apps/folder-symbolic.svg"), SQUARE);
+        put(b.join("hicolor/scalable/apps/only-here.svg"), SQUARE);
+        (vec![a, b.clone()], b)
+    }
+    #[test]
+    fn a_name_is_found_along_the_set_theme_what_it_inherits_and_hicolor() {
+        let (roots, b) = themes("find");
+        let t = Themes::new(&roots, Some("T"));
+        assert_eq!(t.find("folder-symbolic"), Some(b.join("U/16/places/folder-symbolic.svg")), "the inherited theme comes before hicolor");
+        assert_eq!(t.find("only-here"), Some(b.join("hicolor/scalable/apps/only-here.svg")));
+        assert_eq!(t.find("no-such-name"), None);
+        assert_eq!(t.find("../U/16/places/folder-symbolic"), None, "a name is not a path");
+        assert_eq!(Themes::new(&roots, None).find("folder-symbolic"), Some(b.join("hicolor/scalable/apps/folder-symbolic.svg")), "no setting: hicolor");
+    }
+    #[test]
+    fn a_named_badge_is_a_light_symbol_at_five_eighths_and_the_grid_draws_it_whole() {
+        let (roots, _) = themes("draw");
+        let mut cache = Cache::with_themes(Themes::new(&roots, Some("T")));
+        let Picture::Pixels(p) = cache.picture("x", Some("icon:folder-symbolic"), 32) else { panic!("the file is drawn") };
+        assert_eq!((p.width(), p.height()), (32, 32));
+        // 20 px of a 16-unit square with 12 units drawn: the symbol spans about 15 px in the middle, the edges are clear.
+        assert_eq!((alpha(p, 1, 16), alpha(p, 16, 1)), (0, 0));
+        let middle = p.pixel(16, 16).map(|c| c.demultiply()).map(|c| (c.red(), c.green(), c.blue(), c.alpha()));
+        assert_eq!(middle, Some((225, 235, 240, 255)), "symbolic: drawn in the light text colour, not the file's dark grey");
+        let Picture::Pixels(g) = cache.picture(GRID, Some("icon:folder-symbolic"), 32) else { panic!("the grid draws it") };
+        assert!(alpha(g, 4, 16) > 200, "the grid's picture fills the side");
+        assert_eq!(cache.reads(), 2);
+        let Picture::Plate { letters, .. } = cache.picture("dr-manhattan", Some("icon:unknown-name-symbolic"), 32) else { panic!("an unknown name is the plate") };
+        assert_eq!(letters, "DM");
+        // The grid's pictures are no project's and stay when a model comes.
+        cache.retain(&[]);
+        assert_eq!(cache.len(), 1);
+    }
+    #[test]
+    fn every_name_of_the_old_hubs_set_has_a_file_on_this_machine_and_a_picture() {
+        let usr = PathBuf::from("/usr/share/icons");
+        if !usr.join("Adwaita/index.theme").is_file() { eprintln!("skipped: no Adwaita theme here"); return; }
+        let mut cache = Cache::with_themes(Themes::new(&[usr], None));
+        for name in super::super::icon_picker::PROJECT_ICONS {
+            assert!(cache.named_file(name).is_some(), "{name}");
+            let Picture::Pixels(p) = cache.picture("x", Some(&format!("icon:{name}")), 40) else { panic!("{name} is drawn") };
+            assert_eq!((p.width(), p.height()), (40, 40));
+            assert!(p.pixels().iter().filter(|c| c.alpha() > 0).count() > 20, "{name}: the picture is not empty");
+        }
+    }
+    #[test]
+    fn an_svg_file_badge_is_a_circle_too() {
+        let path = std::env::temp_dir().join(format!("rustam-icons-svg-{}.svg", std::process::id()));
+        std::fs::write(&path, SQUARE.replace("M2 2h12v12H2z", "M0 0h16v16H0z")).unwrap();
+        let mut cache = Cache::default();
+        let Picture::Pixels(p) = cache.picture("x", Some(&format!("file:{}", path.display())), 32) else { panic!("the SVG is read") };
+        assert_eq!((alpha(p, 0, 0), alpha(p, 16, 16)), (0, 255));
+        std::fs::remove_file(&path).unwrap();
     }
 }

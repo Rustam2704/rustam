@@ -111,6 +111,19 @@ pub fn hit(laid: &Laid, point: Point) -> Vec<Key> {
     }
     Vec::new()
 }
+/// The tooltip of the chain under the pointer: the nearest node that has one. A disabled node takes no hover, press or
+/// focus, but says what it is (and why it does nothing), as any node does.
+fn tooltip_of(laid: &Laid, chain: &[Key]) -> Option<(Key, String)> {
+    chain
+        .iter()
+        .filter_map(|key| laid.get(*key))
+        .find_map(|i| i.behave.tooltip.as_ref().map(|s| (i.key, s.clone())))
+}
+/// The tooltip at a point (what `Outcome::tooltip` of a pointer event there says), for a window that reads the pointer
+/// before the tree's own handling of it.
+pub fn tooltip_at(laid: &Laid, point: Point) -> Option<(Key, String)> {
+    tooltip_of(laid, &hit(laid, point))
+}
 fn active<'a>(laid: &'a Laid, chain: &[Key], test: impl Fn(&Item) -> bool) -> Option<&'a Item> {
     chain
         .iter()
@@ -137,9 +150,7 @@ impl TreeState {
         if let Some(item) = active(laid, chain, |i| i.behave.cursor != Cursor::Arrow) {
             out.cursor = item.behave.cursor;
         }
-        if let Some(item) = active(laid, chain, |i| i.behave.tooltip.is_some()) {
-            out.tooltip = item.behave.tooltip.as_ref().map(|s| (item.key, s.clone()));
-        }
+        out.tooltip = tooltip_of(laid, chain);
         out
     }
     pub fn pointer_move(&mut self, laid: &Laid, point: Point) -> Outcome {

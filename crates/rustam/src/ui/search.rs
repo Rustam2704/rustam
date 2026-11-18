@@ -166,7 +166,7 @@ pub fn field_node(search: &Search) -> Node {
     if search.focused { n.style.stroke = Some(Stroke { color: ACCENT, width: 1.0 }); }
     n.behave.click = true; n.behave.hover = true; n.behave.cursor = rustam_tree::Cursor::Text;
     let spans = if search.editor.text().is_empty() && !search.focused && search.editor.preedit().is_none() {
-        vec![Span { text: PLACEHOLDER.into(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None }]
+        vec![Span { text: PLACEHOLDER.into(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None, family: None }]
     } else {
         edit_spans_with(&search.editor, 11.0, if search.focused { ACCENT } else { Color { r: 0, g: 0, b: 0, a: 0 } })
     };

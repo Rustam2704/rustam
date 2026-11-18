@@ -25,6 +25,7 @@ fn row(key: u64, text: &str) -> Node {
                 weight: 400,
                 italic: false,
                 image: None,
+                family: None,
             }],
             ..TextSpec::default()
         })),
@@ -100,6 +101,28 @@ fn hover_without_distinct_fill_has_no_damage() {
     assert!(!out.changed);
     let b = layout_with_state(&root, SizePx { w: 100, h: 10 }, 120, &MeasureStub, &state);
     assert!(diff(&a, &b).is_empty());
+}
+/// A dimmed button (disabled, no hover, no click) inside a row with a tooltip of its own: the pointer over the button
+/// shows the button's tooltip (it says why it does nothing), a press does nothing, and the button is not hovered.
+#[test]
+fn a_disabled_node_shows_its_tooltip_but_takes_no_press() {
+    let mut root = Node::new(Key::from_number(10), Kind::Row);
+    fixed(&mut root, 100.0, 10.0);
+    root.behave.tooltip = Some("the row".into());
+    let mut button = row(11, "b");
+    fixed(&mut button, 20.0, 10.0);
+    button.behave = Behave { disabled: true, click: false, hover: false, tooltip: Some("why it is off".into()), ..Behave::default() };
+    root.children.push(button);
+    let mut state = TreeState::default();
+    let a = layout_with_state(&root, SizePx { w: 100, h: 10 }, 120, &MeasureStub, &state);
+    let out = state.pointer_move(&a, Point { x: 5, y: 5 });
+    assert_eq!(out.tooltip, Some((Key::from_number(11), "why it is off".into())));
+    assert_eq!(state.hover, None);
+    let now = Duration::from_secs(1);
+    assert!(state.button(&a, true, Point { x: 5, y: 5 }, Button::Primary, now).actions.is_empty());
+    assert!(state.button(&a, false, Point { x: 5, y: 5 }, Button::Primary, now).actions.is_empty());
+    // Beside the button the row's own tooltip.
+    assert_eq!(state.pointer_move(&a, Point { x: 50, y: 5 }).tooltip, Some((Key::from_number(10), "the row".into())));
 }
 #[test]
 fn hover_with_fill_damages_node() {
@@ -236,6 +259,96 @@ fn paint_only_intersections_in_order_and_background() {
         &mut painter,
     );
     assert_eq!(painter.events, vec!["fill:0", "text:10"]);
+}
+/// Where a padded text and a padded picture are drawn: in the content box, shifted by the padding, while the node keeps
+/// its whole rectangle (and a change of padding alone marks the node).
+#[test]
+fn a_padded_text_is_drawn_inside_its_padding() {
+    #[derive(Default)]
+    struct At {
+        text: Vec<RectPx>,
+        image: Vec<RectPx>,
+        clips: Vec<RectPx>,
+    }
+    impl Painter for At {
+        fn push_clip(&mut self, r: RectPx, _: Option<f32>) {
+            self.clips.push(r);
+        }
+        fn pop_clip(&mut self) {}
+        fn fill(&mut self, _: RectPx, _: Color, _: f32, _: f32) {}
+        fn stroke(&mut self, _: RectPx, _: &Stroke, _: f32, _: f32) {}
+        fn text(&mut self, r: RectPx, _: &TextSpec, _: f32) {
+            self.text.push(r);
+        }
+        fn image(&mut self, r: RectPx, _: &ImageSpec, _: f32) {
+            self.image.push(r);
+        }
+        fn anim(&mut self, _: RectPx, _: &AnimSpec, _: Key) {}
+        fn term(&mut self, _: RectPx, _: &TermSpec, _: RectPx) {}
+    }
+    let mut root = Node::new(Key::from_number(1), Kind::Col);
+    root.flex.align = Align::Start;
+    let mut text = row(2, "t");
+    text.size.w.rule = SizeRule::Content;
+    text.size.h.rule = SizeRule::Content;
+    text.style.padding = Edges { left: 10.0, top: 4.0, right: 6.0, bottom: 2.0 };
+    let mut picture = Node::new(
+        Key::from_number(3),
+        Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Raster(1), tint: None, round: false })),
+    );
+    picture.style.padding = Edges { left: 3.0, top: 5.0, right: 0.0, bottom: 0.0 };
+    root.children = vec![text.clone(), picture];
+    let a = laid(&root);
+    let item = a.get(Key::from_number(2)).unwrap();
+    assert_eq!(item.rect, RectPx { x: 0, y: 0, w: 116, h: 16 });
+    assert_eq!(item.inner, RectPx { x: 10, y: 4, w: 100, h: 10 });
+    let mut painter = At::default();
+    paint(&a, &root, &[RectPx { x: 0, y: 0, w: 100, h: 2000 }], &mut painter);
+    assert_eq!(painter.text, vec![RectPx { x: 10, y: 4, w: 100, h: 10 }]);
+    assert!(painter.clips.contains(&item.rect), "the text is cut at its own edge, not at the content box");
+    assert_eq!(painter.image, vec![RectPx { x: 3, y: 21, w: 10, h: 10 }]);
+    // The same rectangle with another padding: the node is marked.
+    root.children[0].style.padding.left = 2.0;
+    root.children[0].style.padding.right = 14.0;
+    let b = laid(&root);
+    assert_eq!(b.get(Key::from_number(2)).unwrap().rect, item.rect);
+    assert!(!diff(&a, &b).is_empty());
+}
+/// The tooltip at a point is the one `pointer_move` reports there, a dimmed node's included.
+#[test]
+fn tooltip_at_is_what_the_pointer_move_says() {
+    let mut root = Node::new(Key::from_number(10), Kind::Row);
+    fixed(&mut root, 100.0, 10.0);
+    let mut button = row(11, "b");
+    fixed(&mut button, 20.0, 10.0);
+    button.behave = Behave { disabled: true, tooltip: Some("why it is off".into()), ..Behave::default() };
+    root.children.push(button);
+    let mut state = TreeState::default();
+    let a = layout_with_state(&root, SizePx { w: 100, h: 10 }, 120, &MeasureStub, &state);
+    for p in [Point { x: 5, y: 5 }, Point { x: 50, y: 5 }] {
+        assert_eq!(tooltip_at(&a, p), state.pointer_move(&a, p).tooltip);
+    }
+    assert_eq!(tooltip_at(&a, Point { x: 5, y: 5 }), Some((Key::from_number(11), "why it is off".into())));
+    assert_eq!(tooltip_at(&a, Point { x: 50, y: 5 }), None);
+}
+/// An overlay anchored to a rectangle goes below it, and above it when it does not fit below.
+#[test]
+fn an_overlay_at_a_rectangle_flips_above_it() {
+    for (y, expect) in [(10, 30), (85, 75)] {
+        let mut root = Node::new(Key(500), Kind::Stack);
+        let mut tip = row(1, "x");
+        fixed(&mut tip, 10.0, 10.0);
+        tip.overlay = Some(Overlay {
+            anchor: Anchor::Rect(RectPx { x: 95, y, w: 1, h: 20 }),
+            min_width_of_anchor: false,
+            prefer: Side::Below,
+            modal: false,
+        });
+        root.children.push(tip);
+        let laid = layout(&root, SizePx { w: 100, h: 100 }, 120, &MeasureStub, &ScrollOffsets::default());
+        let rect = laid.get(Key::from_number(1)).unwrap().rect;
+        assert_eq!((rect.x, rect.y), (90, expect), "anchor y {y}");
+    }
 }
 #[test]
 fn hit_clips_scrolls_and_modal() {

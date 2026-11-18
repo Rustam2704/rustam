@@ -35,9 +35,11 @@ pub enum Act {
     Attach, StopJob, Delete,
     /// One live session of the page's "Send to session" list (its row): the reference of the menu's project goes there.
     SendTo(u64),
+    /// The items of the menu of the window's header (`header_menu.rs`).
+    GenerateSummaries, CancelSummaries, Quit,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Target { Project(u64), Session(u64), Background(u64) }
+pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of the window's header. */ Window }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub label: &'static str, pub act: Option<Act>, pub danger: bool,
@@ -65,8 +67,10 @@ pub fn item_key(k: usize) -> Key { Key::from_text("menu-item").child_number(k as
 pub fn item_index(key: Key) -> Option<usize> { (0..16).find(|k| item_key(*k) == key) }
 
 fn item(label: &'static str, act: Act, works: bool) -> Item { Item { label, act: works.then_some(act), danger: false, why: None, shown: None } }
-/// The dangerous item, in red; it waits for the registry and the dialogs.
-fn danger(label: &'static str) -> Item { Item { label, act: None, danger: true, why: None, shown: None } }
+/// The red "Delete…": it works when `works` and the right to delete is given; without the right it says why.
+fn delete_item(works: bool, rights: Rights) -> Item {
+    Item { label: "Delete…", act: (works && rights.delete).then_some(Act::Delete), danger: true, why: (!rights.delete).then_some(NO_DELETE), shown: None }
+}
 /// The list of the page's "Send to session" when several sessions run (original `project_page.rs:551`): one item per
 /// live session, "name — folder". `targets` are `Ui::live_targets`.
 fn send_items(targets: Vec<(u64, String, String)>) -> Vec<Item> {
@@ -74,15 +78,25 @@ fn send_items(targets: Vec<(u64, String, String)>) -> Vec<Item> {
 }
 /// "Delete…" of a saved conversation: it works only with the right to delete and with a known transcript; without the
 /// right it says why.
-fn delete_conversation(s: &SessionRow, rights: Rights) -> Item {
-    let works = rights.delete && s.claude.is_some() && s.transcript.is_some();
-    Item { label: "Delete…", act: works.then_some(Act::Delete), danger: true, why: (!rights.delete).then_some(NO_DELETE), shown: None }
+fn delete_conversation(s: &SessionRow, rights: Rights) -> Item { delete_item(s.claude.is_some() && s.transcript.is_some(), rights) }
+
+/// The original's tooltip of "Move to project…" while the conversation runs (`workspace.rs:587`, `:624`).
+pub const CLOSE_FIRST: &str = "Close the session first";
+/// Why "Move to project…" is off without the right to delete (the move leaves a copy in the trash and changes Claude
+/// Code's folder: the same right).
+pub const NO_MOVE: &str = "Moving is available after the old hub is replaced";
+/// "Move to project…": the conversation must be known and not run (an open session whose program runs, a conversation
+/// running in another terminal), and the right to delete must be given; each refusal says why.
+fn move_to(s: &SessionRow, rights: Rights) -> Item {
+    let runs = s.foreign_pid.is_some() || (s.terminal.is_some() && !super::view::ended(s));
+    let why = if runs { Some(CLOSE_FIRST) } else if !rights.delete { Some(NO_MOVE) } else { None };
+    Item { label: "Move to project…", act: (why.is_none() && s.claude.is_some()).then_some(Act::MoveTo), danger: false, why, shown: None }
 }
 
 /// What the window can do now: a project folder is known; a running session of ours can be asked to close;
 /// the conversation of a saved row is known; a background job has its id.
-fn project_items(p: &ProjectRow, writable: bool) -> Vec<Item> {
-    let known = !p.dir.as_os_str().is_empty();
+fn project_items(p: &ProjectRow, rights: Rights) -> Vec<Item> {
+    let (known, writable) = (!p.dir.as_os_str().is_empty(), rights.write);
     vec![
         item(if p.pinned { "Unpin" } else { "Pin" }, Act::Pin, writable),
         item(if p.archived { "Unarchive" } else { "Archive" }, Act::Archive, writable),
@@ -90,8 +104,8 @@ fn project_items(p: &ProjectRow, writable: bool) -> Vec<Item> {
         item("New project here…", Act::NewProjectHere, known),
         item("Copy path", Act::CopyPath, known),
         item("Copy reference", Act::CopyReference, known),
-        item("Icon…", Act::Icon, false),
-        danger("Delete…"),
+        item("Icon…", Act::Icon, writable && known),
+        delete_item(known, rights),
     ]
 }
 fn session_items(s: &SessionRow, rights: Rights) -> Option<Vec<Item>> {
@@ -100,35 +114,41 @@ fn session_items(s: &SessionRow, rights: Rights) -> Option<Vec<Item>> {
         vec![
             item("Close", Act::Close, s.own.is_some()),
             item("Copy reference", Act::CopyReference, s.claude.is_some()),
-            item("Continue in new session…", Act::ContinueNew, false),
+            item("Continue in new session…", Act::ContinueNew, s.claude.is_some()),
             item("Rename…", Act::Rename, true),
-            item("Move to project…", Act::MoveTo, false),
-            danger("Delete…"),
+            move_to(s, rights),
+            // An open session: its conversation must be known (the original's menu has it for a row with an id).
+            delete_item(s.claude.is_some(), rights),
         ]
     } else {
-        vec![
+        // A reader tab (the open row that says "Read-only") has "Close", then the saved conversation's menu (the old hub's
+        // open row of a reader, `workspace.rs:575-577`).
+        let close = (s.subtitle == super::launch::READ_ONLY).then(|| item("Close", Act::Close, true));
+        close.into_iter().chain([
             item("Resume", Act::Resume, s.claude.is_some()),
             item("Read", Act::Read, s.transcript.is_some()),
             item("Fork", Act::Fork, s.claude.is_some()),
             item("Copy reference", Act::CopyReference, s.claude.is_some()),
             item("Send reference to current session", Act::SendReference, s.claude.is_some()),
-            item("Continue in new session…", Act::ContinueNew, false),
+            item("Continue in new session…", Act::ContinueNew, s.claude.is_some()),
             item("Rename…", Act::Rename, true),
             item("Show location", Act::ShowLocation, s.transcript.is_some()),
-            item("Move to project…", Act::MoveTo, false),
+            move_to(s, rights),
             delete_conversation(s, rights),
-        ]
+        ]).collect()
     })
 }
 fn background_items(b: &BgRow) -> Vec<Item> {
-    vec![item("Attach", Act::Attach, !b.job.is_empty()), item("Stop background job", Act::StopJob, false)]
+    vec![item("Attach", Act::Attach, !b.job.is_empty()), item("Stop background job", Act::StopJob, !b.job.is_empty())]
 }
 /// The items of the row `target` stands for in `model`; `None` when the row is not there (or has no menu).
 pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Item>> {
     match target {
-        Target::Project(id) => model.projects.iter().find(|p| p.id == id).map(|p| project_items(p, rights.write)),
+        Target::Project(id) => model.projects.iter().find(|p| p.id == id).map(|p| project_items(p, rights)),
         Target::Session(id) => model.sessions.iter().find(|s| s.id == id).and_then(|s| session_items(s, rights)),
         Target::Background(id) => model.background.iter().find(|b| b.id == id).map(background_items),
+        // Made by its owner from the window's state (`header_items`), not from the model.
+        Target::Window => None,
     }
 }
 /// The items of the reader's "Actions" menu, in this order. They are taken from the saved conversation's own menu, so the acts and the
@@ -221,14 +241,17 @@ impl Ui {
         true
     }
     /// What the registry gate says the owner may do now.
-    fn rights(&self) -> Rights { Rights { write: self.registry_writable(), delete: self.overview.gate.why_delete_off().is_none() } }
+    fn rights(&self) -> Rights { Rights { write: self.registry_writable(), delete: self.registry.why_delete_off().is_none() } }
     /// True when a menu was open.
     pub(super) fn close_menu(&mut self) -> bool { self.menu.take().is_some() }
     /// Before every layout: the menu is what the model says of its row, or it is gone with the row.
     pub(super) fn refresh_menu(&mut self) {
         let rights = self.rights();
         let targets = self.live_targets();
+        let header = self.header_items();
         let Some(menu) = self.menu.as_mut() else { return };
+        // The header's menu follows the window's state (the right to write, a batch that runs).
+        if menu.target == Target::Window { menu.items = header; return; }
         // The list of sessions follows the sessions that run; it closes when none is left.
         if menu.sends {
             let items = send_items(targets);
@@ -268,30 +291,42 @@ impl Ui {
                 }
             }
             (Act::NewProjectHere, Target::Project(id)) => { self.open_new_project_here(id, cx); }
+            (Act::Icon, Target::Project(id)) => { self.icon_open(id, cx); }
             (Act::CopyReference, Target::Project(_) | Target::Session(_)) => self.copy_reference(target, cx),
             (Act::SendReference, Target::Session(_)) => self.send_reference(target, cx),
             (Act::SendTo(row), Target::Project(id)) => self.send_project_to(id, row, cx),
             (Act::Fork, Target::Session(id)) => self.fork_conversation(id),
+            (Act::ContinueNew, Target::Session(id)) => self.continue_new(id, cx),
+            (Act::MoveTo, Target::Session(id)) => { self.move_open(id, false, cx); }
             (Act::ShowLocation, Target::Session(id)) => self.show_location(id),
             (Act::Delete, Target::Session(_)) => self.ask_delete(target, cx),
+            (Act::Delete, Target::Project(id)) => { self.ask_delete_project(id, false, cx); }
+            (Act::StopJob, Target::Background(id)) => self.stop_background(id, cx),
             (Act::Rename, Target::Session(id)) => {
                 let Some(name) = self.model.sessions.iter().find(|s| s.id == id).map(|s| s.name.clone()) else { return };
                 self.open_dialog(Dialog::prompt("Rename session", "Name", &name, "Rename", DialogAct::Rename(Target::Session(id))), cx);
             }
             (Act::Close, Target::Session(id)) => {
                 let terminal = self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.terminal.clone());
-                if let Some(terminal) = terminal { self.bar_do_on(&terminal, bar::Act::Close); }
+                // A running tab is asked to close; a reader tab closes (`launch.rs`).
+                if let Some(terminal) = terminal { self.bar_do_on(&terminal, bar::Act::Close); } else { self.close_reader(id, cx); }
             }
             (Act::Resume, Target::Session(id)) => {
                 let Some((project_id, conversation)) = self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.claude.clone().map(|c| (s.project_id, c))) else { return };
                 if let Some((dir, name)) = self.project_dir(project_id) { self.begin(dir, project_id, &name, None, Some(conversation), None); }
             }
             (Act::Read, Target::Session(id)) => {
-                // The same steps as a click on the row: the reader opens in the work area.
+                // A running tab's conversation opens in its reader tab (`launch.rs`, the old hub's `open_transcript`); over
+                // a held last screen the reader takes its place; otherwise the same steps as a click on the row: the reader
+                // opens in the work area.
                 self.link.cancel_restore();
+                if self.read_live(id) || self.read_held(id) { return; }
                 if self.select_session(id) { self.persist_tab(); self.sync_pane(true); }
             }
             (Act::Attach, Target::Background(id)) => { self.attach_background(id); }
+            (Act::GenerateSummaries, Target::Window) => { self.generate_summaries(cx); }
+            (Act::CancelSummaries, Target::Window) => self.cancel_summaries(),
+            (Act::Quit, Target::Window) => cx.quit(),
             _ => {}
         }
     }
@@ -453,9 +488,9 @@ mod tests {
         open_at(&mut r, project_key(0), 100, 100);
         r.ui.event(InputEvent::KeyboardFocus(false), &mut r.cx);
         assert!(r.ui.menu.is_none() && r.ui.laid.get(menu_key()).is_none());
-        // Esc with no menu is what it was.
+        // Esc with no menu does nothing: the hub closes by Ctrl+Q.
         r.ui.event(esc(true), &mut r.cx);
-        assert!(r.cx.take_quit());
+        assert!(!r.cx.take_quit());
     }
     #[test]
     fn a_second_menu_replaces_the_first_and_a_right_click_outside_opens_the_next() {
@@ -576,7 +611,7 @@ mod tests {
 
     // ---- the items of step 6: references, fork, location, name, deletion ----
     use crate::ui::conversation::Subject;
-    use crate::ui::overview::{Gate, Sink};
+    use crate::ui::registry::{Gate, Sink};
 
     type Calls = Rc<RefCell<Vec<String>>>;
     /// The registry as a record of the calls made to it.
@@ -588,7 +623,14 @@ mod tests {
         fn set_summary(&mut self, p: &std::path::Path, v: String) -> std::io::Result<()> { self.0.borrow_mut().push(format!("summary {} {v:?}", p.display())); Ok(()) }
         fn move_pinned(&mut self, p: &std::path::Path, to: usize) -> std::io::Result<()> { self.0.borrow_mut().push(format!("move {} {to}", p.display())); Ok(()) }
         fn set_session_name(&mut self, id: &str, n: String) -> std::io::Result<()> { self.0.borrow_mut().push(format!("name {id} {n:?}")); Ok(()) }
-        fn delete_session(&mut self, id: &str, closed: bool) -> std::io::Result<std::path::PathBuf> { self.0.borrow_mut().push(format!("delete {id} {closed}")); Ok("/trash".into()) }
+        fn delete_session(&mut self, id: &str, closed: bool, bg: &[rustam_data::store::BgSession]) -> std::io::Result<std::path::PathBuf> { self.0.borrow_mut().push(format!("delete {id} {closed}{}", bg.iter().map(|b| format!(" bg:{}", b.id)).collect::<String>())); Ok("/trash".into()) }
+        fn project_delete_blocker(&mut self, p: &std::path::Path, _: &[rustam_data::store::BgSession]) -> Option<String> { (p == std::path::Path::new("/tmp/blocked")).then(|| "Temporary folders are not deleted as projects".to_owned()) }
+        fn delete_project(&mut self, p: &std::path::Path, _: &[rustam_data::store::BgSession]) -> std::io::Result<usize> { self.0.borrow_mut().push(format!("delete-project {}", p.display())); Ok(1) }
+        fn move_session(&mut self, id: &str, p: &std::path::Path, bg: &[String]) -> std::io::Result<std::path::PathBuf> { self.0.borrow_mut().push(format!("move-to {id} {} {bg:?}", p.display())); Ok(p.join(format!("{id}.jsonl"))) }
+        fn apply_generated_summary(&mut self, p: &std::path::Path, _: &str, generated: &str) -> std::io::Result<bool> { self.0.borrow_mut().push(format!("generated {} {generated:?}", p.display())); Ok(false) }
+        fn registration_blocker(&mut self, _: &std::path::Path) -> Option<String> { None }
+        fn register_project(&mut self, p: &std::path::Path) -> std::io::Result<()> { self.0.borrow_mut().push(format!("register {}", p.display())); Ok(()) }
+        fn set_icon(&mut self, p: &std::path::Path, icon: Option<String>) -> std::io::Result<()> { self.0.borrow_mut().push(format!("icon {} {icon:?}", p.display())); Ok(()) }
     }
     /// A window whose open session 1 and saved conversation 2 know their conversations, with the registry recorded.
     /// `write` / `delete`: what the gate lets through.
@@ -598,7 +640,7 @@ mod tests {
         r.ui.model.sessions[1].transcript = Some("/tmp/c/dir/conv-2.jsonl".into());
         let calls: Calls = Rc::default();
         let log = calls.clone();
-        r.ui.overview.gate = if write {
+        r.ui.registry = if write {
             let gate = Gate::granted(Box::new(move || Ok(Box::new(Rec(log.clone())))));
             if delete { gate.with_delete() } else { gate }
         } else { Gate::off("old hub") };
@@ -733,7 +775,7 @@ mod tests {
         left_click(&mut r, x, y);
         assert!(r.ui.dialog.is_none());
         assert_eq!(*calls.borrow(), vec!["delete conv-2 false".to_string()]);
-        assert_eq!(toast_of(&r), Some(("Moved to the trash".to_string(), false)));
+        assert_eq!(toast_of(&r), Some(("Moved to /trash".to_string(), false)));
     }
     #[test]
     fn delete_without_the_right_is_dimmed_says_why_and_calls_nothing() {
@@ -750,13 +792,77 @@ mod tests {
         }
     }
     #[test]
-    fn the_other_deletes_stay_dimmed_even_with_every_right() {
+    fn the_other_deletes_work_with_the_right_and_say_why_without_it() {
         let (mut r, calls) = conversations("delete-others", true, true);
         open_at(&mut r, project_key(0), 100, 100);
-        assert!(r.ui.menu.as_ref().unwrap().items[7].act.is_none());
+        assert_eq!(r.ui.menu.as_ref().unwrap().items[7].act, Some(Act::Delete), "a project");
         open_at(&mut r, session_key(1), 300, 200);
-        assert!(r.ui.menu.as_ref().unwrap().items[5].act.is_none(), "an open session");
+        assert_eq!(r.ui.menu.as_ref().unwrap().items[5].act, Some(Act::Delete), "an open session");
         r.ui.run_script(ScriptAction::MenuItem(5), &mut r.cx);
-        assert!(r.ui.dialog.is_none() && calls.borrow().is_empty());
+        assert!(r.ui.dialog.is_some() && calls.borrow().is_empty(), "the question first");
+        let (mut r, _) = conversations("delete-others-off", true, false);
+        for (row, k) in [(project_key(0), 7), (session_key(1), 5)] {
+            open_at(&mut r, row, 100, 100);
+            let item = r.ui.menu.as_ref().unwrap().items[k].clone();
+            assert!(item.act.is_none() && item.why == Some(NO_DELETE));
+        }
+    }
+
+    // ---- "Continue in new session…" ----
+    /// "Continue in new session…" from the menu of the open session, of the saved conversation and from the reader's
+    /// "Actions": the same dialog on the conversation's folder, the same start there, and once the session is up the
+    /// same text for its input box, asked to wait for it.
+    #[test]
+    fn continue_from_each_place_opens_the_dialog_on_the_folder_and_pastes_the_text_when_the_session_is_up() {
+        use rustam_proto::{Agents, Welcome};
+        let welcome = || Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("claude".into()), cwd: None, title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, cols: None, rows: None };
+        for (name, place) in [("cont-open", 0), ("cont-saved", 1), ("cont-reader", 2)] {
+            let (mut r, _) = conversations(name, false, false);
+            let folder = std::env::temp_dir().join(format!("rustam-m4-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            r.ui.model.projects[0].dir = folder.clone();
+            let asked: Rc<RefCell<Vec<String>>> = Rc::default();
+            let (log, at) = (asked.clone(), folder.clone());
+            r.ui.link.hooks.continued = Box::new(move |id| { log.borrow_mut().push(id.to_owned()); Ok((at.clone(), format!("Continue from {id}. Task: "))) });
+            let conversation = match place {
+                0 => { choose(&mut r, session_key(1), 2); "conv-1" }
+                1 => { choose(&mut r, session_key(2), 5); "conv-2" }
+                _ => {
+                    assert!(r.ui.open_actions(2, Point { x: 300, y: 200 }));
+                    assert_eq!(r.ui.menu.as_ref().unwrap().items[3].label, "Continue in new session…");
+                    r.ui.run_script(ScriptAction::MenuItem(3), &mut r.cx);
+                    "conv-2"
+                }
+            };
+            assert_eq!(*asked.borrow(), [conversation], "{name}");
+            let Some(Dialog::Form(form)) = r.ui.dialog.as_ref() else { panic!("{name}: the new-session dialog opens") };
+            assert_eq!(form.text(0), folder.display().to_string(), "{name}: on the conversation's folder");
+            assert!(form.text(1).starts_with("p-r"), "{name}: with the folder's next name: {}", form.text(1));
+            r.ui.run_script(ScriptAction::DialogKey(0xff0d), &mut r.cx);
+            assert!(r.ui.dialog.is_none(), "{name}: Start");
+            assert_eq!(r.started.borrow().len(), 1);
+            assert_eq!((r.started.borrow()[0].project_dir.clone(), r.started.borrow()[0].resume.clone()), (folder.clone(), None), "{name}: a new conversation there");
+            r.sent.borrow_mut().clear();
+            r.ui.session_event(rustam_client::sessions::SessionEvent::Added("n1".into(), welcome()), &mut r.cx);
+            let pasted: Vec<_> = r.sent.borrow().iter().filter_map(|m| match m { Message::Paste(p) => Some((p.text.clone(), p.wait)), _ => None }).collect();
+            assert_eq!(pasted, [(format!("Continue from {conversation}. Task: "), true)], "{name}: the text waits for the input box");
+        }
+    }
+    #[test]
+    fn continue_needs_a_known_conversation_and_its_text_is_the_originals() {
+        let (r, _) = conversations("cont-rule", false, false);
+        let mut r = r;
+        r.ui.model.sessions[0].claude = None;
+        open_at(&mut r, session_key(1), 300, 200);
+        assert!(r.ui.menu.as_ref().unwrap().items[2].act.is_none(), "an open session with no conversation yet");
+        open_at(&mut r, session_key(2), 300, 200);
+        assert_eq!(r.ui.menu.as_ref().unwrap().items[5].act, Some(Act::ContinueNew));
+        assert_eq!(crate::ui::conversation::continue_text("Mine", "abc-1", std::path::Path::new("/c/p/abc-1.jsonl")),
+            "Continue from session \"Mine\" (id abc-1, transcript /c/p/abc-1.jsonl). Read its last messages before acting. Task: ");
+        // The lookup failed (the conversation is not in the store's list): a message, no dialog.
+        r.ui.link.hooks.continued = Box::new(|_| Err("the conversation is not in the list".into()));
+        choose(&mut r, session_key(2), 5);
+        assert!(r.ui.dialog.is_none());
+        assert_eq!(toast_of(&r), Some(("Could not continue: the conversation is not in the list".to_string(), true)));
     }
 }

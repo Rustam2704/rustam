@@ -2,6 +2,7 @@
 mod app;
 mod anim;
 mod demo;
+mod fonts;
 mod kinetic;
 mod term;
 mod ui;
@@ -69,7 +70,7 @@ fn parse(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<Option<Op
             "--help" | "-h" => {
                 println!(
                     "rustam — Wayland window\n\nUsage: rustam [--attach ID [--take]] [--sample] [--freeze-anim] [--demo] [--instance NAME] [--tray] [--select DIR] [--open-new DIR] [--open-resume DIR ID] [--script ACTIONS] [--exit-after S] [--stats]\n\nOptions:\n  --attach ID       Show one terminal view of the session\n  --take            Take the terminal view from another window\n  --instance NAME   A separate window of its own: its own name on the bus and window-NAME.json instead of window.json (for tests)\n  --tray            Put an icon in the tray that glows while a session works (not in the --sample, --demo and --attach modes)
-  --select DIR      Show the project of DIR (an open window takes it; so do --open-new and --open-resume)\n  --open-new DIR    Select the project of DIR and start a session in it, as the + button does\n  --open-resume DIR ID  Select the project of DIR and start a session that resumes the Claude conversation ID\n  --sample          Show built-in sample projects instead of the hub data\n  --freeze-anim     Draw status dots as a still first frame; no animation clock\n  --demo            Show the old animation demo\n  --script ACTIONS  Semicolon-separated actions: select-project N;select-session N;scroll-projects DY;hover X,Y;new-session;type TEXT (\\n is Enter);resume-tab;drop-tab;wait MS (N is zero-based)\n  --exit-after S    Exit after S seconds\n  --stats           Print statistics\n  --blink N         Demo animation ticks per second (default: 5)\n  --blink-on-start  Start demo animations immediately\n  --help            Show this help"
+  --select DIR      Show the project of DIR (an open window takes it; so do --open-new and --open-resume)\n  --open-new DIR    Select the project of DIR and start a session in it, as the + button does\n  --open-resume DIR ID  Select the project of DIR and start a session that resumes the Claude conversation ID\n  --sample          Show built-in sample projects instead of the hub data\n  --freeze-anim     Draw status dots as a still first frame; no animation clock\n  --demo            Show the old animation demo\n  --script ACTIONS  Semicolon-separated actions: select-project N;select-session N;scroll-projects DY;hover X,Y;new-session;type TEXT (\\n is Enter);resume-tab;drop-tab;wait MS (N is zero-based)\n  --exit-after S    Exit after S seconds\n  --stats           Print statistics\n  --blink N         Demo animation ticks per second (default: 5)\n  --blink-on-start  Start demo animations immediately\n  --help            Show this help\n  --version, -V     Print the name and the version"
                 );
                 return Ok(None);
             }
@@ -99,12 +100,17 @@ fn parse(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<Option<Op
                 }
                 out.exit_after = Some(Duration::from_secs_f64(secs));
             }
-            _ => return Err(format!("unknown option: {arg}")),
+            // As in the old hub: a key it does not know is passed over.
+            _ => {}
         }
     }
     if out.take && out.attach.is_none() { return Err("--take needs --attach".into()); }
     Ok(Some(out))
 }
+/// `--version` or `-V` anywhere among the keys: the name and the version are printed and nothing else is done (as in
+/// the old hub, before any other key is read and before the display is reached).
+fn wants_version(args: &[String]) -> bool { args.iter().any(|arg| arg == "--version" || arg == "-V") }
+fn version() -> String { format!("rustam {}", env!("CARGO_PKG_VERSION")) }
 /// The token that the launcher gave this process to ask for the focus. It is taken out of the environment, so the
 /// programs that this process starts do not inherit it.
 fn take_activation_token() -> Option<String> {
@@ -124,9 +130,14 @@ fn single_instance(instance: Option<String>, own: Request, inbox: ui::Inbox) -> 
     })
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if wants_version(&args) {
+        println!("{}", version());
+        return Ok(());
+    }
     let token = take_activation_token();
     let cwd = std::env::current_dir()?;
-    let Some(options) = parse(std::env::args().skip(1), &cwd).map_err(|e| format!("{e}; try --help"))? else {
+    let Some(options) = parse(args, &cwd).map_err(|e| format!("{e}; try --help"))? else {
         return Ok(());
     };
     let render_stats = Arc::new(RenderStats::default());
@@ -192,9 +203,19 @@ mod tests {
         assert!(parse(args(&["--open-resume", "beta"]), &cwd).is_err());
         assert!(parse(args(&["--instance", "bad-name"]), &cwd).is_err());
         assert!(parse(args(&["--take"]), &cwd).is_err());
-        assert!(parse(args(&["--select", "a", "--wat"]), &cwd).is_err());
+        assert!(parse(args(&["--select"]), &cwd).is_err(), "a key without its value is still an error");
         let attach = parse(args(&["--attach", "s1", "--take", "--instance", "x"]), &cwd).unwrap().unwrap();
         assert_eq!((attach.attach.as_deref(), attach.take, attach.instance.as_deref()), (Some("s1"), true, Some("x")));
+    }
+    #[test]
+    fn version_keys_are_found_anywhere_and_unknown_keys_are_passed_over() {
+        assert!(wants_version(&args(&["--version"])) && wants_version(&args(&["--select", "a", "-V"])));
+        assert!(!wants_version(&args(&["--select", "a"])) && !wants_version(&args(&["-v"])));
+        assert_eq!(version(), format!("rustam {}", env!("CARGO_PKG_VERSION")));
+        let cwd = std::env::temp_dir();
+        let options = parse(args(&["--wat", "--select", "rustam-no-such-folder-u-k1", "-x", "--sample"]), &cwd).unwrap().unwrap();
+        assert!(options.sample && options.commands == vec![Command::Select(cwd.join("rustam-no-such-folder-u-k1"))]);
+        assert!(parse(args(&["--wat", "--select"]), &cwd).is_err(), "--select without its value is an error");
     }
     #[test]
     fn the_tray_is_off_unless_the_key_is_given() {

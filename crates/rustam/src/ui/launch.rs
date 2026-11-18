@@ -29,7 +29,7 @@ use super::Ui;
 use super::columns::Column;
 use super::data::stable_id;
 use super::model::{Card, Model, SessionRow, Status};
-use super::view::{SESSION_SCROLL, selected_card, selected_terminal};
+use super::view::{Held, SESSION_SCROLL, selected_card, selected_terminal};
 use crate::app::Cx;
 use crate::wl::Win;
 use calloop::LoopHandle;
@@ -38,11 +38,13 @@ use calloop::LoopHandle;
 const DEFAULT_SIZE: (u16, u16, u16, u16) = (138, 53, 10, 20);
 /// How long after the last change the state file is written (the old hub's `schedule_save`: 500 ms, moved by each change).
 pub const SAVE_DELAY: Duration = Duration::from_millis(500);
+/// What the row of a dead tab's reader says under its name (the old hub's reader tab).
+pub const READ_ONLY: &str = "Read-only";
 /// The smallest window the window itself allows (`set_min_size` of `wl/window.rs`).
 const MIN_WINDOW: [u32; 2] = [640, 400];
 
 /// The calls to the outside world, replaceable in tests.
-pub struct Hooks { pub plugin: PluginFn, pub start: StartFn, pub trust: TrustFn, pub journal: JournalFn, pub send: Option<SendFn>, pub stop: StopFn, pub spawn: SpawnFn, pub reference: super::conversation::ReferenceFn, pub focus: FocusFn, pub pick: super::picker::PickFn }
+pub struct Hooks { pub plugin: PluginFn, pub start: StartFn, pub trust: TrustFn, pub journal: JournalFn, pub send: Option<SendFn>, pub stop: StopFn, pub spawn: SpawnFn, pub reference: super::conversation::ReferenceFn, pub focus: FocusFn, pub pick: super::picker::PickFn, pub continued: super::conversation::ContinueFn }
 /// Bring the window of a foreign terminal forward: takes the process and its ancestors (the terminal is one of them).
 pub type FocusFn = Box<dyn FnMut(&[u32]) -> Result<(), String>>;
 /// The folder of the input-redo plugin when it is there (never written by the window itself).
@@ -59,6 +61,7 @@ impl Default for Hooks {
     fn default() -> Self {
         Self { plugin: Box::new(rustam_data::load::existing_input_redo), start: Box::new(rustam_client::launch::start_session_nowait), trust: Box::new(rustam_data::store::trust::ensure_trusted), journal: Box::new(rustam_client::journal::read_session), send: None, stop: Box::new(rustam_client::units::stop_session),
             reference: Box::new(|_| Err("the window has no data source".to_owned())),
+            continued: Box::new(|_| Err("the window has no data source".to_owned())),
             focus: Box::new(rustam_client::focus::activate_window_for),
             pick: Box::new(super::picker::portal_pick),
             spawn: Box::new(|handle, command| match handle { Some(handle) => rustam_data::sys::proc::spawn_detached(handle, command), None => Err(io::Error::other("the window is not attached to its loop")) }) }
@@ -67,9 +70,11 @@ impl Default for Hooks {
 
 /// A session started from this window that has not shown up yet.
 /// `replaces`: the dead tabs of the same conversation, which leave the file when this one is up (the old hub's "replaced").
-struct Waiting { id: String, job: u32, dir: PathBuf, launch_name: String, project_id: u64, program: Vec<String>, resume: Option<String>, replaces: Vec<String>, kind: TabKind }
+/// `paste`: the text the session's input box gets once it is up ("Continue in new session…", `paste_when_up`).
+struct Waiting { id: String, job: u32, dir: PathBuf, launch_name: String, project_id: u64, program: Vec<String>, resume: Option<String>, replaces: Vec<String>, kind: TabKind, paste: Option<String> }
 /// A tab of the file without a live session, with what the journal said about it (read once, when it died).
-struct Dead { tab: Tab, record: Result<Option<SessionRecord>, String> }
+/// `ended`: the session was `Removed` while this window ran (otherwise the tab came back dormant at the start).
+struct Dead { tab: Tab, record: Result<Option<SessionRecord>, String>, ended: bool }
 impl Dead {
     /// The Claude Code conversation to continue: the last one the journal saw, else the tab's.
     fn resume_id(&self) -> Option<String> {
@@ -93,8 +98,12 @@ impl Dead {
             Ok(None) => lines.push("в журнале записей нет".into()),
             Err(error) => lines.push(format!("в журнале записей нет (журнал не прочитан: {error})")),
         }
-        Card { session: tab.session.clone(), title: tab.launch_name.clone(), lines, can_resume: tab.program.split(' ').next().is_some_and(rustam_client::launch::is_claude) && self.resume_id().is_some() }
+        let id = self.resume_id();
+        Card { session: tab.session.clone(), title: tab.launch_name.clone(), lines, can_resume: self.can_resume(), no_id: id.is_none(), ended: self.ended,
+            tip: format!("{}{}", tab.project.display(), id.map(|id| format!("\n{id}")).unwrap_or_default()) }
     }
+    /// A `claude` tab with a known conversation can be resumed.
+    fn can_resume(&self) -> bool { self.tab.program.split(' ').next().is_some_and(rustam_client::launch::is_claude) && self.resume_id().is_some() }
 }
 fn clock(time: SystemTime) -> String { chrono::DateTime::<chrono::Local>::from(time).format("%d.%m %H:%M:%S").to_string() }
 fn reason_words(reason: &str, state: Option<&ProgramState>) -> String {
@@ -135,6 +144,9 @@ pub struct Link {
     save_due: Option<Instant>,
     /// The last size of the window that was neither maximized nor fullscreen (the first one is the start's own).
     size_seen: Option<[u32; 2]>,
+    /// The message of a reader went into the input box of the tab that runs its conversation and the session has not
+    /// answered yet: (that session, the reader's row). Set by the reader's Send, cleared by the session's `Pasted`.
+    reader_sent: Option<(String, u64)>,
 }
 impl Link {
     /// The size of the last terminal node, for the next session to start with.
@@ -160,6 +172,24 @@ impl Link {
 /// The stored row of a conversation in a project, when the store has its transcript: what the reader of the work area reads.
 fn reader_row<'a>(model: &'a Model, project_id: u64, conversation: &str) -> Option<&'a SessionRow> {
     model.sessions.iter().find(|s| s.project_id == project_id && s.terminal.is_none() && s.card.is_none() && s.transcript.is_some() && s.claude.as_deref() == Some(conversation))
+}
+/// The session id of the reader tab of a conversation (the old hub's tab of kind `reader`): one per transcript.
+pub fn reader_session(conversation: &str) -> String { format!("reader-{conversation}") }
+/// The row of the reader tab of a conversation that runs in a tab of this window (the store's row of that conversation
+/// stands for the running tab, so its reader is a row of its own).
+fn live_reader_row<'a>(model: &'a Model, conversation: &str) -> Option<&'a SessionRow> {
+    let id = stable_id(&reader_session(conversation));
+    model.sessions.iter().find(|s| s.id == id && s.terminal.is_none() && s.card.is_none())
+}
+/// A row the dead list made (`inject_dead`), told by its id: a dead tab's card (the id of its session) or the reader of a
+/// running conversation (the id of its reader tab). The rows from the data never have these ids.
+fn made_by_dead_list(s: &SessionRow) -> bool {
+    if s.terminal.is_some() { return false; }
+    match (&s.card, &s.claude) {
+        (Some(card), _) => s.id == stable_id(&card.session),
+        (None, Some(conversation)) => s.id == stable_id(&reader_session(conversation)),
+        (None, None) => false,
+    }
 }
 
 impl Ui {
@@ -196,18 +226,28 @@ impl Ui {
         let live: BTreeSet<String> = live.iter().cloned().collect();
         let dead: Vec<Tab> = split_tabs(&store.state().tabs, &live).1.into_iter().cloned().collect();
         self.link.dead_checked = true;
-        for tab in dead { let record = (self.link.hooks.journal)(&tab.session); self.link.dead.push(Dead { tab, record }); }
+        for tab in dead { let record = (self.link.hooks.journal)(&tab.session); self.link.dead.push(Dead { tab, record, ended: false }); }
     }
     /// The rows and cards of the dead tabs go into a model that came from the data (and replace the ones it had), and the
     /// rows of the tabs take the order of the file. A dead tab whose conversation the store has comes back as that
     /// conversation's reader (the old hub's restored tab); without a transcript it is a card.
     pub fn inject_dead(&self, model: &mut Model) {
-        model.sessions.retain(|s| s.card.is_none());
+        model.sessions.retain(|s| !made_by_dead_list(s));
         if model.loading { return; }
         for dead in &self.link.dead {
             let Some(project) = model.projects.iter().find(|p| p.dir == dead.tab.project) else { continue };
             if model.sessions.iter().any(|s| s.terminal.as_deref() == Some(dead.tab.session.as_str())) { continue; }
-            if dead.resume_id().is_some_and(|c| reader_row(model, project.id, &c).is_some()) { continue; }
+            let conversation = dead.resume_id();
+            if conversation.as_deref().is_some_and(|c| reader_row(model, project.id, c).is_some()) { continue; }
+            // The conversation runs in a tab of this window: the reader reads the running tab's transcript, under its name
+            // (the old hub's reader tab of a live session). One row per transcript.
+            if let Some(c) = conversation.as_deref() {
+                if live_reader_row(model, c).is_some() { continue; }
+                let reader = model.sessions.iter().find(|s| s.terminal.is_some() && s.claude.as_deref() == Some(c) && s.transcript.is_some()).map(|live| SessionRow {
+                    id: stable_id(&reader_session(c)), project_id: live.project_id, name: live.name.clone(), subtitle: READ_ONLY.into(), live: true, status: Status::Gone,
+                    time: String::new(), terminal: None, card: None, own: None, transcript: live.transcript.clone(), claude: Some(c.to_string()), foreign_pid: None });
+                if let Some(reader) = reader { model.sessions.push(reader); continue; }
+            }
             model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name: dead.tab.launch_name.clone(), subtitle: "завершена".into(),
                 live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(dead.card()), own: None, transcript: None, claude: None, foreign_pid: None });
         }
@@ -226,24 +266,61 @@ impl Ui {
             *slot = (*slot).min(at);
         }
         let rank: HashMap<u64, usize> = model.projects.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
-        let mut keyed: Vec<((usize, u8, u32, usize), SessionRow)> = std::mem::take(&mut model.sessions).into_iter().enumerate().map(|(i, row)| {
+        let mut keyed: Vec<((usize, u8, u32, usize), SessionRow)> = std::mem::take(&mut model.sessions).into_iter().enumerate().map(|(i, mut row)| {
             let own = row.terminal.as_deref().or(row.card.as_ref().map(|c| c.session.as_str())).and_then(|s| place.get(s).copied());
-            let read = || (row.terminal.is_none() && row.card.is_none() && row.transcript.is_some()).then_some(row.claude.as_ref()).flatten()
+            let read = (row.terminal.is_none() && row.card.is_none() && row.transcript.is_some()).then_some(row.claude.as_ref()).flatten()
                 .and_then(|c| reader_place.get(&(row.project_id, c.clone())).copied());
+            // The reader of a dead tab is that tab: an open row, "Read-only" under its name (the old hub's reader tab,
+            // `workspace.rs:415`).
+            if own.is_none() && read.is_some() { row.live = true; row.subtitle = READ_ONLY.into(); }
             let project = rank.get(&row.project_id).copied().unwrap_or(usize::MAX);
-            let key = match own.or_else(read) { Some((position, index)) => (project, 0, position, index), None => (project, 1, 0, i) };
+            let key = match own.or(read) { Some((position, index)) => (project, 0, position, index), None => (project, 1, 0, i) };
             (key, row)
         }).collect();
         keyed.sort_by_key(|(key, _)| *key);
         model.sessions = keyed.into_iter().map(|(_, row)| row).collect();
+    }
+    /// The tab of the file a row stands for: its terminal's or its card's session, or (the reader of a dead tab's
+    /// conversation) the first dead tab of that conversation by place. `None` without a state file.
+    fn row_tab(&self, row: &SessionRow) -> Option<String> {
+        let store = self.link.store.as_ref()?;
+        let tabs = &store.state().tabs;
+        if let Some(session) = row.terminal.as_deref().or(row.card.as_ref().map(|c| c.session.as_str())) {
+            return tabs.iter().any(|t| t.session == session).then(|| session.to_string());
+        }
+        let conversation = row.claude.as_deref().filter(|_| row.transcript.is_some())?;
+        let place = |session: &str| tabs.iter().position(|t| t.session == session).map(|i| (tabs[i].position, i));
+        self.link.dead.iter().filter(|d| d.resume_id().as_deref() == Some(conversation) && place(&d.tab.session).is_some())
+            .min_by_key(|d| place(&d.tab.session)).map(|d| d.tab.session.clone())
+    }
+    /// An open row whose place in the column can be kept, so it may be dragged to a new one: with a state file, the row
+    /// of one of its tabs; without one (the sample) the shown model is the only order there is, so every open row.
+    pub(super) fn keeps_place(&self, row: &SessionRow) -> bool { self.link.store.is_none() || self.row_tab(row).is_some() }
+    /// The open rows `ids` of the selected project dragged into this order: the shown rows take their slots in the new
+    /// order at once, and their tabs take the places those tabs had, in the new order (the places of the other tabs stay);
+    /// the file gets them at the save time. True when the order changed.
+    pub(super) fn place_open(&mut self, ids: &[u64]) -> bool {
+        let project = self.state.selected_project;
+        let slots: Vec<usize> = self.model.sessions.iter().enumerate().filter(|(_, s)| s.project_id == project && ids.contains(&s.id)).map(|(i, _)| i).collect();
+        let Some(rows) = ids.iter().map(|id| self.model.sessions.iter().find(|s| s.project_id == project && s.id == *id).cloned()).collect::<Option<Vec<_>>>() else { return false };
+        if slots.len() != rows.len() || slots.iter().zip(&rows).all(|(&i, r)| self.model.sessions[i].id == r.id) { return false; }
+        let tabs: Vec<String> = rows.iter().filter_map(|r| self.row_tab(r)).collect();
+        for (slot, row) in slots.into_iter().zip(rows) { self.model.sessions[slot] = row; }
+        self.write(|w| {
+            let mut places: Vec<u32> = tabs.iter().filter_map(|s| w.tabs.iter().find(|t| t.session == *s).map(|t| t.position)).collect();
+            places.sort_unstable();
+            for (session, place) in tabs.iter().zip(places) { if let Some(t) = w.tabs.iter_mut().find(|t| t.session == *session) { t.position = place; } }
+        });
+        true
     }
     /// The row that stands for a tab of the file now: its terminal's, its card's, or the reader of a dead tab's conversation.
     fn tab_row(&self, session: &str) -> Option<&SessionRow> {
         let own = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(session) || s.card.as_ref().is_some_and(|c| c.session == session));
         own.or_else(|| {
             let dead = self.link.dead.iter().find(|d| d.tab.session == session)?;
-            let project = self.model.projects.iter().find(|p| p.dir == dead.tab.project)?.id;
-            reader_row(&self.model, project, &dead.resume_id()?)
+            let conversation = dead.resume_id()?;
+            let project = self.model.projects.iter().find(|p| p.dir == dead.tab.project).map(|p| p.id);
+            project.and_then(|p| reader_row(&self.model, p, &conversation)).or_else(|| live_reader_row(&self.model, &conversation))
         })
     }
     /// The tab that the selected row stands for: its terminal's session, the dead session of its card, or the dead tab
@@ -256,10 +333,10 @@ impl Ui {
         let place = |session: &str| self.link.store.as_ref().and_then(|s| s.state().tabs.iter().position(|t| t.session == session).map(|i| (s.state().tabs[i].position, i)));
         self.link.dead.iter().filter(|d| d.resume_id().as_deref() == Some(conversation)).min_by_key(|d| place(&d.tab.session)).map(|d| d.tab.session.clone())
     }
-    /// The tab where this conversation runs now: a row with a terminal that continues it.
+    /// The tab where this conversation runs now: a row with a terminal that continues it (not one whose program ended).
     fn live_tab_of(&self, conversation: &str) -> Option<String> {
         let in_file = |session: &str| self.link.store.as_ref().is_some_and(|s| s.state().tabs.iter().any(|t| t.session == session && t.claude_session_id.as_deref() == Some(conversation)));
-        self.model.sessions.iter().filter_map(|r| r.terminal.as_deref().map(|t| (r, t)))
+        self.model.sessions.iter().filter(|r| !super::view::ended(r)).filter_map(|r| r.terminal.as_deref().map(|t| (r, t)))
             .find(|(r, t)| r.claude.as_deref() == Some(conversation) || in_file(t)).map(|(_, t)| t.to_string())
     }
     /// The dead list changed without a new model: the shown one gets the new rows.
@@ -391,21 +468,189 @@ impl Ui {
     }
     /// "Возобновить" on the card of the selected dead tab: the same launch as "+", with the tab's name and its conversation.
     pub fn resume_tab(&mut self) -> bool {
-        let Some(card) = selected_card(&self.model, &self.state).filter(|c| c.can_resume) else { return false };
-        let Some(dead) = self.link.dead.iter().find(|d| d.tab.session == card.session) else { return false };
+        let Some(session) = selected_card(&self.model, &self.state).filter(|c| c.can_resume).map(|c| c.session.clone()) else { return false };
+        self.resume_dead(&session)
+    }
+    /// Resume a dead tab's conversation in a new tab that replaces it (the card's button, the strip over a held screen).
+    fn resume_dead(&mut self, session: &str) -> bool {
+        let Some(dead) = self.link.dead.iter().find(|d| d.tab.session == session).filter(|d| d.can_resume()) else { return false };
         let (dir, name, id, session) = (dead.tab.project.clone(), dead.tab.launch_name.clone(), dead.resume_id(), dead.tab.session.clone());
         let Some(project_id) = self.model.projects.iter().find(|p| p.dir == dir).map(|p| p.id) else { return false };
         self.begin(dir, project_id, "", Some(name), id, Some(session))
     }
-    /// "Убрать" on the card of the selected dead tab: the tab leaves the file, the row and the card go, the project summary shows.
+    /// "Discard" on the card of the selected dead tab: the tab leaves the file, the row and the card go, the project summary shows.
     pub fn drop_tab(&mut self) -> bool {
         let Some(session) = selected_card(&self.model, &self.state).map(|c| c.session.clone()) else { return false };
-        self.write(|w| w.remove_tab(&session));
+        self.drop_dead(&session)
+    }
+    fn drop_dead(&mut self, session: &str) -> bool {
+        self.write(|w| w.remove_tab(session));
         self.link.dead.retain(|d| d.tab.session != session);
+        if self.state.held.as_ref().is_some_and(|h| h.session == session) { self.state.held = None; }
         self.state.selected_session = None;
         self.reinject_dead();
         self.persist_tab();
         true
+    }
+    /// Take away the tabs of a conversation that run nothing (the old hub's `close_nonlive_session`, called after a
+    /// deletion and after a move): its dead tabs (a card, a last screen held after the end), its reader tab, and the
+    /// sessions of this window whose program ended (they are told to go, `Remove`). `session`: a tab that goes whatever
+    /// its conversation (the session just closed for a deletion). A running tab is never touched. The selection is
+    /// dropped when it stood for a tab that went. True when a tab went.
+    pub(super) fn close_nonlive(&mut self, conversation: Option<&str>, session: Option<&str>, cx: &mut Cx) -> bool {
+        let ours = |c: Option<&str>, s: &str| (conversation.is_some() && c == conversation) || Some(s) == session;
+        let ended: Vec<String> = self.model.sessions.iter().filter(|r| super::view::ended(r))
+            .filter_map(|r| r.terminal.clone().filter(|t| ours(r.claude.as_deref(), t))).collect();
+        let dead: Vec<String> = self.link.dead.iter().filter(|d| ours(d.resume_id().as_deref(), &d.tab.session)).map(|d| d.tab.session.clone()).collect();
+        if ended.is_empty() && dead.is_empty() { return false; }
+        let gone = |s: &String| ended.contains(s) || dead.contains(s);
+        let shown_goes = self.selected_tab_session().is_some_and(|s| gone(&s));
+        for s in ended.iter().chain(&dead) { self.write(|w| w.remove_tab(s)); }
+        for s in &ended { self.bar_send(s, Message::Remove); }
+        self.link.dead.retain(|d| !dead.contains(&d.tab.session));
+        if self.state.held.as_ref().is_some_and(|h| gone(&h.session)) { self.state.held = None; }
+        if shown_goes { self.state.selected_session = None; }
+        // A stored row made a reader by `order_tabs` goes back to what the data says of it (as `close_reader`).
+        let model = self.data.as_ref().map_or_else(|| self.model.clone(), super::data::Data::model_now);
+        self.apply_model(model, cx);
+        self.persist_tab();
+        self.sync_pane(false);
+        true
+    }
+    /// "Read transcript" on the card of the selected dead tab: its row's transcript opens in the reader (dimmed without one).
+    pub fn read_tab(&mut self) -> bool {
+        let Some(row) = self.state.selected_session.and_then(|id| self.model.sessions.iter().find(|s| s.id == id && s.project_id == self.state.selected_project)) else { return false };
+        if row.card.is_none() || row.transcript.is_none() { return false; }
+        self.state.reading = Some(row.id);
+        self.sync_pane(true);
+        true
+    }
+    /// "Resume" of the strip "Session ended". Over a session that keeps its screen after its program ended: its conversation
+    /// in a new tab that replaces it. Over a held last screen: the dead tab's resume.
+    pub fn ended_resume(&mut self) -> bool {
+        if let Some(session) = self.held_selected() { return self.resume_dead(&session); }
+        let Some(row) = self.ended_row() else { return false };
+        let (session, project_id, conversation) = (row.terminal.clone().unwrap_or_default(), row.project_id, row.claude.clone());
+        let Some(conversation) = conversation else { return false };
+        let name = self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == session).map(|t| t.launch_name.clone()));
+        let Some((dir, project)) = self.project_dir(project_id) else { return false };
+        let waiting = self.link.waiting.is_some();
+        let changed = self.begin(dir, project_id, &project, name, Some(conversation), Some(session.clone()));
+        // The new tab is on its way: the session that keeps the old screen is told to go (its tab stays in the file until
+        // the new one is up and replaces it).
+        if !waiting && self.link.waiting.is_some() { self.bar_send(&session, Message::Remove); }
+        changed
+    }
+    /// "Close" of the strip "Session ended": the tab leaves the file (so the session going away leaves no card) and the
+    /// session that keeps the screen is told to go (`Remove`); over a held last screen, the dead tab is dropped.
+    pub fn ended_close(&mut self) -> bool {
+        if let Some(session) = self.held_selected() { return self.drop_dead(&session); }
+        let Some(session) = self.ended_row().and_then(|r| r.terminal.clone()) else { return false };
+        self.write(|w| w.remove_tab(&session));
+        self.bar_send(&session, Message::Remove);
+        self.state.selected_session = None;
+        self.persist_tab();
+        self.sync_pane(false);
+        true
+    }
+    /// The selected row when it is a rustam session whose program ended and whose session keeps the screen.
+    fn ended_row(&self) -> Option<&SessionRow> {
+        let id = self.state.selected_session?;
+        self.model.sessions.iter().find(|s| s.id == id && s.project_id == self.state.selected_project && s.terminal.is_some()).filter(|r| super::view::ended(r))
+    }
+    /// "Read transcript" of a running tab (the bar's button, the script's `bar read`): the old hub's `open_transcript`. Its
+    /// conversation's reader tab is selected when there is one (one per transcript); otherwise a tab of kind `reader` is
+    /// made: into the dead list (it never has a session) and the state file (after the last tab, as the old hub appends its
+    /// page), and its row ("Read-only", the running tab's transcript) is selected. False when the row is no running tab
+    /// with a known conversation and a transcript.
+    pub(super) fn read_live(&mut self, id: u64) -> bool {
+        let Some((project_id, name, conversation)) = self.model.sessions.iter().find(|s| s.id == id && s.terminal.is_some() && s.transcript.is_some())
+            .and_then(|s| s.claude.clone().map(|c| (s.project_id, s.name.clone(), c))) else { return false };
+        let open = self.link.dead.iter().filter(|d| d.resume_id().as_deref() == Some(conversation.as_str())).find_map(|d| self.tab_row(&d.tab.session)).map(|r| r.id);
+        let reader = match open {
+            Some(reader) => reader,
+            None => {
+                let dir = self.model.projects.iter().find(|p| p.id == project_id).map(|p| p.dir.clone()).unwrap_or_default();
+                let tab = Tab { session: reader_session(&conversation), project: dir, launch_name: name, program: self.settings.claude_bin.clone(),
+                    claude_session_id: Some(conversation.clone()), kind: TabKind::Reader, position: 0 };
+                self.write(|w| w.put_tab(tab.clone()));
+                self.link.dead.retain(|d| d.tab.session != tab.session);
+                self.link.dead.push(Dead { tab, record: Ok(None), ended: false });
+                self.reinject_dead();
+                let Some(reader) = live_reader_row(&self.model, &conversation).map(|r| r.id) else { return false };
+                reader
+            }
+        };
+        self.state.selected_session = Some(reader);
+        self.state.reading = None;
+        self.persist_tab();
+        self.sync_pane(true);
+        true
+    }
+    /// "Read transcript" over a held last screen whose row is the reader of its conversation: the screen goes and the reader
+    /// shows in its place. False when the row holds no screen.
+    pub(super) fn read_held(&mut self, id: u64) -> bool {
+        if self.state.selected_session != Some(id) || self.held_selected().is_none() { return false; }
+        self.state.held = None;
+        self.sync_pane(true);
+        true
+    }
+    /// "Close" of a reader tab (its menu, Ctrl+W): the tabs of the file whose conversation the row reads leave the file and
+    /// the dead list, and the row goes back to what the data says of it (a saved conversation, or nothing when the
+    /// conversation runs in a tab). False when the row reads for no tab.
+    pub(super) fn close_reader(&mut self, id: u64, cx: &mut Cx) -> bool {
+        let Some(conversation) = self.model.sessions.iter().find(|s| s.id == id && s.terminal.is_none() && s.card.is_none()).and_then(|s| s.claude.clone()) else { return false };
+        let tabs: Vec<String> = self.link.dead.iter().filter(|d| d.resume_id().as_deref() == Some(conversation.as_str())).map(|d| d.tab.session.clone()).collect();
+        if tabs.is_empty() { return false; }
+        for session in &tabs { self.write(|w| w.remove_tab(session)); }
+        self.link.dead.retain(|d| !tabs.contains(&d.tab.session));
+        if self.state.selected_session == Some(id) { self.state.selected_session = None; }
+        // The shown row of a saved conversation was made a reader ("Read-only", open) by `order_tabs`: the data's own row
+        // comes back from the data (the sample has no data: its shown model is all there is).
+        let model = self.data.as_ref().map_or_else(|| self.model.clone(), super::data::Data::model_now);
+        self.apply_model(model, cx);
+        self.persist_tab();
+        self.sync_pane(false);
+        true
+    }
+    /// The selected row, when it is a reader tab: Ctrl+W closes it (the old hub's `close-tab`).
+    pub(super) fn close_selected_reader(&mut self, cx: &mut Cx) -> bool {
+        let Some(id) = self.state.selected_session.filter(|id| self.model.sessions.iter().any(|s| s.id == *id && s.project_id == self.state.selected_project)) else { return false };
+        self.close_reader(id, cx)
+    }
+    /// The reader's Send when a tab of this window runs its conversation (the old hub's `resume_reader`, its live branch):
+    /// the text goes into that session's input box now (`Paste`, refused at once when the box is not there); no second
+    /// process starts. `None`: no tab runs the conversation.
+    pub(super) fn reader_send_live(&mut self, reader: u64, conversation: &str, text: String, cx: &mut Cx) -> Option<bool> {
+        let session = self.live_tab_of(conversation)?;
+        if self.link.reader_sent.is_some() { return Some(false); }
+        let name = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(session.as_str())).map(|s| s.name.clone()).unwrap_or_default();
+        match self.paste_to(&session, &name, text, false) {
+            Ok(()) => { self.reader.compose_sent(); self.link.reader_sent = Some((session, reader)); }
+            Err(why) => self.toast_error(why, cx),
+        }
+        Some(true)
+    }
+    /// The answer of a session to the reader's message: taken, the reader tab closes and the running tab is selected (the
+    /// old hub: "the reader, and the message in it, go only when the message is in claude's input box"); refused, the text
+    /// stays in the reader (the refusal is told by `paste_answered`).
+    fn reader_sent_answered(&mut self, session: &str, refused: bool, cx: &mut Cx) {
+        let Some((_, reader)) = self.link.reader_sent.take_if(|(s, _)| s == session) else { return };
+        if refused {
+            if self.reader.row() == Some(reader) { self.reader.compose_failed(); }
+            return;
+        }
+        self.close_reader(reader, cx);
+        self.link.want = Some(Want { session: session.to_string(), by_owner: true, project_id: None });
+        if let Some(by_owner) = self.resolve_want() { self.sync_pane(by_owner); }
+        self.rebuild(cx);
+    }
+    /// The held session, when the selected row stands for it.
+    pub(super) fn held_selected(&self) -> Option<String> {
+        let id = self.state.selected_session?;
+        let row = self.model.sessions.iter().find(|s| s.id == id && s.project_id == self.state.selected_project)?;
+        if row.terminal.is_some() || !super::view::holds(&self.state, row) { return None; }
+        self.state.held.as_ref().map(|h| h.session.clone())
     }
     /// Start a session: from "+" (`launch_name` is counted from the project's name) or to resume a dead tab.
     pub(super) fn begin(&mut self, dir: PathBuf, project_id: u64, project_name: &str, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>) -> bool {
@@ -415,6 +660,11 @@ impl Ui {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn begin_program(&mut self, program: Vec<String>, dir: PathBuf, project_id: u64, project_name: &str, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>) -> bool {
         self.launch_program(program, dir, project_id, project_name, launch_name, resume, replaces, false, None)
+    }
+    /// The start just asked for (`link.waiting`) gets `text` for its input box, pasted once the session is up
+    /// ("Continue in new session…"). Nothing without a start on its way.
+    pub(super) fn paste_when_up(&mut self, text: String) {
+        if let Some(waiting) = self.link.waiting.as_mut() { waiting.paste = Some(text); }
     }
     /// The start itself. `fork`: `resume` is the conversation to branch from (`--fork-session`): a new conversation, so the
     /// launch name goes to Claude Code and the tab does not take the old conversation's id. `prompt`: the first message of a
@@ -457,7 +707,7 @@ impl Ui {
             colors: crate::term::palette::hello_colors(), plugin_dirs, fullscreen, resume: resume.clone(), fork, prompt };
         // The call to the session bus waits for systemd's answer (milliseconds) with the window's loop stopped.
         match (self.link.hooks.start)(request) {
-            Ok(PendingSession { id, job }) => { self.link.waiting = Some(Waiting { id, job, dir, launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind }); self.state.launching = true; }
+            Ok(PendingSession { id, job }) => { self.link.waiting = Some(Waiting { id, job, dir, launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind, paste: None }); self.state.launching = true; }
             Err(error) => self.link.notes.launch = Some(format!("запуск сессии не удался: {error}")),
         }
         self.refresh_note();
@@ -478,8 +728,16 @@ impl Ui {
             None => {}
         }
         for a in absorbed { self.settle(a, cx, &before); }
+        // A session that ended while its conversation waited for that to be deleted (`delete.rs`).
+        self.after_close_news(&events, cx);
         // The sessions' answers to the texts this window asked them to paste: a message each (`conversation.rs`).
-        for event in events { if let SessionEvent::Pasted(id, answer) = event { self.paste_answered(&id, answer, cx); } }
+        for event in events {
+            if let SessionEvent::Pasted(id, answer) = event {
+                let refused = answer.refused.is_some();
+                self.paste_answered(&id, answer, cx);
+                self.reader_sent_answered(&id, refused, cx);
+            }
+        }
     }
     /// One piece of news on its own (the model is the one already shown).
     #[cfg(test)]
@@ -492,6 +750,7 @@ impl Ui {
                 out.changed |= self.bar_state(id, welcome.state.as_ref());
                 let before = self.link.dead.len();
                 self.link.dead.retain(|d| d.tab.session != *id);
+                if self.state.held.as_ref().is_some_and(|h| h.session == *id) { self.state.held = None; }
                 out.changed |= self.link.dead.len() != before;
                 if let Some(waiting) = self.link.waiting.take_if(|w| w.id == *id) {
                     self.state.launching = false;
@@ -503,6 +762,8 @@ impl Ui {
                     // A new tab takes the place after the last one (`put_tab`), as the old hub appends its page.
                     self.write(|w| w.put_tab(tab));
                     self.link.want = Some(Want { session: id.clone(), by_owner: true, project_id: Some(waiting.project_id) });
+                    // "Continue in new session…": the session is up and connected; it keeps the text until its input box is ready.
+                    if let Some(text) = waiting.paste && let Err(why) = self.paste_when_ready(id, text) { self.link.notes.launch = Some(why); }
                     out.changed = true; out.came_up = true;
                 }
             }
@@ -529,7 +790,14 @@ impl Ui {
                 let tab = self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == *id)).cloned();
                 if let Some(tab) = tab.filter(|t| self.link.dead.iter().all(|d| d.tab.session != t.session)) {
                     let record = (self.link.hooks.journal)(id);
-                    self.link.dead.push(Dead { tab, record });
+                    let dead = Dead { tab, record, ended: true };
+                    // The terminal node of this session keeps its last screen: the tab shows it with the strip "Session
+                    // ended" until another row is chosen, and the row that stands for the tab now is chosen in its place.
+                    if self.pane.as_ref().is_some_and(|open| open.session == *id) {
+                        self.state.held = Some(Held { session: id.clone(), conversation: dead.resume_id(), can_resume: dead.can_resume() });
+                        self.link.want = Some(Want { session: id.clone(), by_owner: false, project_id: None });
+                    }
+                    self.link.dead.push(dead);
                     out.changed = true;
                 }
             }
@@ -631,6 +899,35 @@ mod tests {
         assert!(super::super::view::selected_reader(&ui.model, &ui.state).is_some_and(|(_, p)| p.is_file()));
         assert_eq!(ui.tab_row("t-reader").map(|r| r.id), Some(stable_id("c-b")), "a tab opened only to read is the reader again");
     }
+    /// The readers of dead tabs are open rows that say "Read-only"; dragging an open row moves the places of the tabs in
+    /// the file (the other tabs' numbers are reused, nothing else changes), Ctrl+Tab follows, and a new model keeps it.
+    #[test]
+    fn an_open_row_dragged_moves_the_places_of_the_tabs_and_readers_say_read_only() {
+        let (mut ui, mut cx, _, path) = window("u-s2-reorder", |_| {});
+        let open = |ui: &Ui| super::super::view::column_groups(&ui.model, &ui.state).0.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        assert_eq!(open(&ui), ["c-a", "t-card-name", "t-live", "c-b"], "the readers of dead tabs stand with the open rows");
+        let subtitle = |ui: &Ui, name: &str| ui.model.sessions.iter().find(|s| s.name == name).map(|s| s.subtitle.clone()).unwrap();
+        assert_eq!((subtitle(&ui, "c-a"), subtitle(&ui, "c-b")), (READ_ONLY.to_string(), READ_ONLY.to_string()));
+        assert_ne!(subtitle(&ui, "c-z"), READ_ONLY, "a stored conversation that is no tab is not a reader tab");
+        assert_ne!(subtitle(&ui, "t-live"), READ_ONLY);
+        // a live row that is no tab of the file (a conversation in another terminal) has no place to keep
+        let foreign = SessionRow { terminal: None, foreign_pid: Some(9), transcript: None, ..live_row("x", "c-x2") };
+        assert!(!ui.keeps_place(&foreign) && ui.keeps_place(&ui.model.sessions[0]));
+        ui.flush_state();
+        ui.run_script(super::super::ScriptAction::DragOpen(0, 2), &mut cx);
+        assert_eq!(open(&ui), ["t-card-name", "t-live", "c-a", "c-b"]);
+        let ring: Vec<u64> = super::super::view::session_ring(&ui.model, &ui.state);
+        assert_eq!(&ring[..3], &[stable_id("t-card"), stable_id("t-live"), stable_id("c-a")], "Ctrl+Tab walks the new order");
+        let places = |w: &WindowState| w.tabs.iter().map(|t| (t.session.clone(), t.position)).collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(places(&saved(&path))["t-read"], 0, "not written before the save time");
+        assert!(ui.flush_state());
+        let file = places(&saved(&path));
+        assert_eq!((file["t-card"], file["t-live"], file["t-read"], file["t-reader"]), (0, 1, 2, 3));
+        // the next model from the data is put in the order of the file
+        let again = ui.model.clone();
+        ui.apply_model(again, &mut cx);
+        assert_eq!(open(&ui), ["t-card-name", "t-live", "c-a", "c-b"]);
+    }
     #[test]
     fn the_overview_comes_back_and_is_written_with_the_tab_kept() {
         let (mut ui, mut cx, _, path) = window("overview", |w| { w.selected_tab.insert(P.into(), "t-live".into()); w.overview_active = true; });
@@ -670,6 +967,167 @@ mod tests {
         ui.fork_conversation(stable_id("t-live"));
         assert_eq!(starts.borrow().len(), 2);
         assert!(starts.borrow()[1].fork);
+    }
+    type Sent = Rc<RefCell<Vec<(String, Message)>>>;
+    /// The window of `window` with the live tab's program ended (its session keeps the screen), that row chosen, and the
+    /// messages to the sessions recorded.
+    fn ended_window(name: &str) -> (Ui, Cx, Starts, PathBuf, Sent) {
+        let (mut ui, mut cx, starts, path) = window(name, |_| {});
+        let sent: Sent = Rc::default();
+        let log = sent.clone();
+        ui.link.hooks.send = Some(Box::new(move |id, m| { log.borrow_mut().push((id.to_string(), m)); Ok(()) }));
+        let mut model = ui.model.clone();
+        model.sessions.retain(|s| s.card.is_none());
+        let row = model.sessions.iter_mut().find(|s| s.terminal.as_deref() == Some("t-live")).unwrap();
+        row.own = Some(super::super::model::OwnState { state: Some(ProgramState::Exited { code: Some(0), signal: None }), agents: 0, tasks: 0 });
+        ui.apply_model(model, &mut cx);
+        ui.state.selected_session = Some(stable_id("t-live"));
+        ui.rebuild(&mut cx);
+        (ui, cx, starts, path, sent)
+    }
+    #[test]
+    fn the_strip_of_an_ended_program_resumes_its_conversation_in_a_new_tab_and_closes_the_tab() {
+        let (mut ui, mut cx, starts, path, sent) = ended_window("ended-resume");
+        assert!(ui.laid.get(super::super::bar::ended_key()).is_some() && ui.laid.get(super::super::view::TERM_VIEW).is_some());
+        ui.run_script(super::super::ScriptAction::BarTool(super::super::bar::Tool::EndedResume), &mut cx);
+        assert_eq!(starts.borrow().iter().map(|r| (r.resume.clone(), r.launch_name.clone())).collect::<Vec<_>>(), [(Some("c-live".to_string()), "t-live-name".to_string())],
+            "the conversation of the ended tab, its name (the ended tab is not taken for a running one)");
+        assert_eq!(sent.borrow().as_slice(), [("t-live".to_string(), Message::Remove)], "the session that keeps the old screen is told to go");
+        ui.session_news(None, vec![SessionEvent::Removed("t-live".into(), None), SessionEvent::Added("n1".into(), welcome())], &mut cx);
+        ui.flush_state();
+        let file = saved(&path);
+        assert!(file.tabs.iter().all(|t| t.session != "t-live") && file.tabs.iter().any(|t| t.session == "n1" && t.claude_session_id.as_deref() == Some("c-live")), "replaced");
+        // Close: the tab leaves the file and the session is told to go; its going leaves no card.
+        let (mut ui, mut cx, starts, path, sent) = ended_window("ended-close");
+        ui.run_script(super::super::ScriptAction::BarTool(super::super::bar::Tool::EndedClose), &mut cx);
+        assert!(starts.borrow().is_empty());
+        assert_eq!(sent.borrow().as_slice(), [("t-live".to_string(), Message::Remove)]);
+        ui.flush_state();
+        assert!(saved(&path).tabs.iter().all(|t| t.session != "t-live"));
+        let mut model = ui.model.clone();
+        model.sessions.retain(|s| s.terminal.as_deref() != Some("t-live") && s.card.is_none());
+        ui.session_news(Some(model), vec![SessionEvent::Removed("t-live".into(), None)], &mut cx);
+        assert!(ui.model.sessions.iter().all(|s| s.id != stable_id("t-live")) && ui.link.dead_sessions().iter().all(|s| *s != "t-live"));
+        // A tab whose session goes while another row is shown: its card, with the stop mark.
+        let (mut ui, mut cx, _, _) = window("ended-card", |_| {});
+        let mut model = ui.model.clone();
+        model.sessions.retain(|s| s.terminal.is_none() && s.card.is_none());
+        ui.session_news(Some(model), vec![SessionEvent::Removed("t-live".into(), None)], &mut cx);
+        let card = ui.model.sessions.iter().find(|s| s.id == stable_id("t-live")).and_then(|s| s.card.clone()).unwrap();
+        assert!(card.ended && card.tip == format!("{P}\nc-live"), "{card:?}");
+        let dormant = ui.model.sessions.iter().find(|s| s.id == stable_id("t-card")).and_then(|s| s.card.clone()).unwrap();
+        assert!(!dormant.ended);
+    }
+    /// The window of `window` whose live tab `t-live` (conversation `c-live`) has the transcript the store found, that tab
+    /// chosen; sends to the sessions recorded. (u-t4)
+    fn reading_window(name: &str) -> (Ui, Cx, Starts, PathBuf, Sent, PathBuf) {
+        let (mut ui, mut cx, starts, path) = window(name, |_| {});
+        let file = dir(name).join("c-live.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let sent: Sent = Rc::default();
+        let log = sent.clone();
+        ui.link.hooks.send = Some(Box::new(move |id, m| { log.borrow_mut().push((id.to_string(), m)); Ok(()) }));
+        let mut model = ui.model.clone();
+        let live = model.sessions.iter_mut().find(|s| s.terminal.as_deref() == Some("t-live")).unwrap();
+        live.transcript = Some(file.clone());
+        live.own = Some(super::super::model::OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 });
+        ui.apply_model(model, &mut cx);
+        ui.state.selected_session = Some(stable_id("t-live"));
+        ui.rebuild(&mut cx);
+        (ui, cx, starts, path, sent, file)
+    }
+    fn node(n: &rustam_tree::Node, key: rustam_tree::Key) -> Option<&rustam_tree::Node> { if n.key == key { Some(n) } else { n.children.iter().find_map(|c| node(c, key)) } }
+    fn readers(w: &WindowState) -> Vec<(String, u32)> { w.tabs.iter().filter(|t| t.kind == TabKind::Reader && t.claude_session_id.as_deref() == Some("c-live")).map(|t| (t.session.clone(), t.position)).collect() }
+    #[test]
+    fn read_transcript_of_a_running_tab_opens_one_reader_tab_that_comes_back_at_the_start_and_close_and_ctrl_w_remove_it() {
+        use super::super::bar::Tool;
+        use super::super::menu::{self, Target};
+        let (mut ui, mut cx, starts, path, _, file) = reading_window("u-t4-read");
+        for tool in [Tool::Read, Tool::ShowLocation, Tool::CopyReference] { assert!(!node(&ui.root, tool.key()).unwrap().behave.disabled, "{tool:?} works for an open session with a transcript"); }
+        ui.run_script(super::super::ScriptAction::BarTool(Tool::Read), &mut cx);
+        let reader = stable_id(&reader_session("c-live"));
+        assert_eq!(ui.state.selected_session, Some(reader));
+        assert_eq!(super::super::view::selected_reader(&ui.model, &ui.state), Some((reader, file.as_path())), "the reader reads the running tab's transcript");
+        let row = ui.model.sessions.iter().find(|s| s.id == reader).unwrap();
+        assert_eq!((row.subtitle.as_str(), row.live, row.name.as_str()), (READ_ONLY, true, "t-live"));
+        let open = |ui: &Ui| super::super::view::column_groups(&ui.model, &ui.state).0.iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(open(&ui).last(), Some(&reader), "after the last tab, as the old hub appends its page");
+        let items = menu::items_of(&ui.model, Target::Session(reader), menu::Rights { write: false, delete: false }).unwrap();
+        assert_eq!(items[0].label, "Close");
+        assert!(starts.borrow().is_empty(), "nothing starts");
+        ui.flush_state();
+        assert_eq!(readers(&saved(&path)), [(reader_session("c-live"), 4)]);
+        assert_eq!(saved(&path).selected_tab.get(Path::new(P)).map(String::as_str), Some(reader_session("c-live").as_str()));
+        // Again from the running tab: the same reader is chosen, no second one.
+        ui.state.selected_session = Some(stable_id("t-live"));
+        ui.rebuild(&mut cx);
+        ui.run_script(super::super::ScriptAction::BarTool(Tool::Read), &mut cx);
+        assert_eq!(ui.state.selected_session, Some(reader));
+        assert_eq!(ui.model.sessions.iter().filter(|s| s.id == reader).count(), 1);
+        ui.flush_state();
+        assert_eq!(readers(&saved(&path)).len(), 1);
+        // The next start: the reader tab comes back as the reader, chosen.
+        let mut next = Ui::new(Model::loading(), Arc::default(), Arc::default(), Vec::new());
+        next.link.hooks.journal = Box::new(|_| Ok(None));
+        next.open_state(path.clone());
+        next.sessions_up(Some(vec!["t-live".into()]));
+        let d = dir("u-t4-read");
+        let live = SessionRow { transcript: Some(file.clone()), ..live_row("t-live", "c-live") };
+        next.apply_model(Model { projects: vec![project()], sessions: vec![live, stored_row("c-z", &d), stored_row("c-b", &d), stored_row("c-a", &d)], ..Model::default() }, &mut cx);
+        assert_eq!(next.state.selected_session, Some(reader));
+        assert!(super::super::view::selected_reader(&next.model, &next.state).is_some_and(|(id, p)| id == reader && p == file));
+        // Ctrl+W closes it there: out of the file, the row gone.
+        next.run_chord(super::super::Chord::CloseSession, &mut cx);
+        assert!(next.model.sessions.iter().all(|s| s.id != reader) && next.state.selected_session.is_none());
+        next.flush_state();
+        assert!(readers(&saved(&path)).is_empty());
+        // The menu's Close the same.
+        ui.run_act(menu::Act::Close, Target::Session(reader), &mut cx);
+        assert!(ui.model.sessions.iter().all(|s| s.id != reader) && ui.link.dead_sessions().iter().all(|s| *s != reader_session("c-live")));
+        ui.flush_state();
+        assert!(readers(&saved(&path)).is_empty());
+    }
+    #[test]
+    fn send_from_the_reader_of_a_running_conversation_goes_into_its_input_box_and_starts_no_second_process() {
+        use super::super::bar::Tool;
+        let (mut ui, mut cx, starts, path, sent, _) = reading_window("u-t4-send");
+        ui.run_script(super::super::ScriptAction::BarTool(Tool::Read), &mut cx);
+        let reader = stable_id(&reader_session("c-live"));
+        assert!(ui.reader.compose_type("go on"));
+        assert!(ui.reader_send(&mut cx));
+        assert!(starts.borrow().is_empty() && !ui.link.is_waiting(), "no `--resume` of a second process");
+        let ask = match sent.borrow().as_slice() {
+            [(to, Message::Paste(p))] if to == "t-live" && p.text == "go on" && !p.wait => p.id,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(ui.state.selected_session, Some(reader), "the reader waits for the answer");
+        // Refused: the text stays in the reader.
+        ui.session_news(None, vec![SessionEvent::Pasted("t-live".into(), rustam_proto::Pasted { id: ask, refused: Some("not at the input box".into()) })], &mut cx);
+        assert_eq!((ui.state.selected_session, ui.reader.compose_value().as_deref()), (Some(reader), Some("go on")));
+        // Taken: the reader tab closes and the running tab is chosen.
+        assert!(ui.reader_send(&mut cx));
+        let ask = match sent.borrow().last() { Some((_, Message::Paste(p))) => p.id, other => panic!("{other:?}") };
+        ui.session_news(None, vec![SessionEvent::Pasted("t-live".into(), rustam_proto::Pasted { id: ask, refused: None })], &mut cx);
+        assert_eq!(ui.state.selected_session, Some(stable_id("t-live")));
+        assert!(ui.model.sessions.iter().all(|s| s.id != reader) && starts.borrow().is_empty());
+        ui.flush_state();
+        assert!(readers(&saved(&path)).is_empty());
+    }
+    /// The last screen held after its session ended keeps the bar with the name and the four icon buttons (rules of the row
+    /// that stands for the tab now); its "Read transcript" shows the reader in the screen's place.
+    #[test]
+    fn a_held_last_screen_has_the_bar_with_the_four_buttons() {
+        use super::super::bar::{Tool, ended_key};
+        let (mut ui, mut cx, _, _) = window("u-t4-held", |_| {});
+        ui.state.selected_session = Some(stable_id("c-a"));
+        ui.state.held = Some(Held { session: "t-read".into(), conversation: Some("c-a".into()), can_resume: true });
+        ui.rebuild(&mut cx);
+        let (bar, term) = (ui.laid.get(rustam_tree::Key::from_text("bar")).unwrap().rect, ui.laid.get(super::super::view::TERM_VIEW).unwrap().rect);
+        assert!(bar.h == 28 && term.y == bar.bottom() && ui.laid.get(ended_key()).is_some(), "the bar over the held screen, the strip on it");
+        for tool in Tool::ICONS { assert!(!node(&ui.root, tool.key()).unwrap().behave.disabled, "{tool:?}: the saved conversation has an id and a transcript"); }
+        assert!(ui.bar_tool(Tool::Read, &mut cx));
+        assert!(ui.state.held.is_none());
+        assert_eq!(super::super::view::selected_reader(&ui.model, &ui.state).map(|(id, _)| id), Some(stable_id("c-a")));
     }
     #[test]
     fn a_run_of_resizes_is_written_once_after_the_delay_a_close_writes_at_once_and_the_start_takes_the_size() {

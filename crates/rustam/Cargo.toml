@@ -31,6 +31,8 @@ freetype-rs.workspace = true
 tlottie.workspace = true
 flate2.workspace = true
 zune-jpeg = "0.5"
+# The named badges (`icon:<name>`) and SVG badge files: drawn on tiny-skia, without text or system fonts.
+resvg = { version = "0.48", default-features = false }
 
 [build-dependencies]
 flate2.workspace = true

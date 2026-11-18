@@ -6,6 +6,7 @@ mod chrome_tests;
 mod columns;
 mod icons;
 mod conversation;
+mod delete;
 mod dialog;
 mod foreign;
 mod new_session;
@@ -17,13 +18,19 @@ mod menu;
 mod overview;
 mod painter;
 mod picker;
+mod icon_picker;
+mod move_picker;
+mod header_menu;
+mod quick_ref;
 mod reader;
+mod registry;
 mod reorder;
 mod search;
 mod settings;
 mod settings_dialog;
 mod text;
 mod toast;
+mod tooltip;
 mod touch;
 pub mod tray;
 mod usage;
@@ -49,11 +56,13 @@ use self::columns::Column;
 use self::painter::{CanvasPainter, app_rect, tree_rect};
 use self::text::{MeasureCache, TextMeasure};
 use self::reader::READER_TOOLS;
-use self::view::{DROP_TAB, FOREIGN_MONITOR, FOREIGN_READ, FOREIGN_SHOW, READER_SCROLL, RESUME_TAB, ViewState, background_key, PROJECT_SCROLL, TERM_VIEW, project_key, selected_reader, selected_terminal, session_key, view_with};
+use self::view::{DROP_TAB, FOREIGN_MONITOR, FOREIGN_READ, FOREIGN_SHOW, READER_SCROLL, RESUME_TAB, ViewState, background_key, PROJECT_SCROLL, TERM_VIEW, project_key, selected_reader, session_key, view_with};
 
 #[derive(Default)]
 pub struct UiStats {
     pub rebuilds: AtomicU64, pub layouts: AtomicU64, pub marked_area: AtomicU64,
+    /// The rectangles the rebuilds marked (with `marked_area`: what a step of the script changed on the screen).
+    pub marks: AtomicU64,
     /// Events of each kind taken from the data sources, and full loads started.
     pub records: AtomicU64, pub gone: AtomicU64, pub bg_changed: AtomicU64, pub bg: AtomicU64, pub tasks: AtomicU64, pub loads: AtomicU64,
 }
@@ -64,7 +73,7 @@ impl UiStats {
 }
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, Bar(bar::Act), Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf) }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), HeaderMenu, Delete(delete::Step) }
 /// The two side columns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side { Projects, Sessions }
@@ -73,14 +82,19 @@ pub enum Side { Projects, Sessions }
 struct Drag { side: Side, start: Column, down_x: i32 }
 /// A key combination the window keeps for itself, even when the terminal has the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Chord { TogglePanel, Step(i32), Number(usize), FocusSearch, NewSession, NewProject }
+enum Chord { TogglePanel, Step(i32), Number(usize), FocusSearch, NewSession, NewProject, CloseSession, Quit, QuickReference }
 fn chord(keysym: u32, unshifted: u32, mods: Modifiers) -> Option<Chord> {
     if mods.alt || mods.logo { return None; }
     match keysym {
+        // As in the old hub: Ctrl+W closes the selected open session, Ctrl+Q quits.
+        _ if mods.ctrl && !mods.shift && unshifted == 0x77 => Some(Chord::CloseSession),
+        _ if mods.ctrl && !mods.shift && unshifted == 0x71 => Some(Chord::Quit),
         // As in the old hub: Ctrl+N a new session, Ctrl+Shift+N a new project.
         _ if mods.ctrl && !mods.shift && unshifted == 0x6e => Some(Chord::NewSession),
         _ if mods.ctrl && mods.shift && unshifted == 0x6e => Some(Chord::NewProject),
         _ if mods.ctrl && mods.shift && unshifted == 0x66 => Some(Chord::FocusSearch),
+        // As in the old hub: Ctrl+Shift+R the "Quick reference" popup.
+        _ if mods.ctrl && mods.shift && unshifted == 0x72 => Some(Chord::QuickReference),
         0xffc6 if !mods.ctrl => Some(Chord::TogglePanel),
         0xff09 | 0xfe20 if mods.ctrl => Some(Chord::Step(if mods.shift || keysym == 0xfe20 { -1 } else { 1 })),
         _ if mods.ctrl && (0x31..=0x39).contains(&unshifted) => Some(Chord::Number((unshifted - 0x31) as usize)),
@@ -94,6 +108,15 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
     raw.split(';').filter(|part| !part.trim().is_empty()).map(|part| {
         // `type TEXT`: the rest of the part is typed as it is; `\n` is the Enter key.
         if let Some(text) = part.trim().strip_prefix("type ") { return Ok(ScriptAction::Type(text.replace("\\n", "\n"))); }
+        // `icon-open N`, `icon-search TEXT`, `icon-page icons|emoji`, `icon-pick K`, `icon-emoji TEXT`, `icon-reset`,
+        // `icon-file PATH`, `icon-close`: the icon chooser (see `icon_picker.rs`).
+        if let Some(step) = icon_picker::parse_step(part) { return step.map(ScriptAction::Icon); }
+        // `move-open N`, `move-search TEXT`, `move-pick K`: the chooser of "Move to project…" (see `move_picker.rs`).
+        if let Some(step) = move_picker::parse_step(part) { return step.map(ScriptAction::Move); }
+        // `overview-delete`, `delete-open project`, `delete-open session N`: deleting (see `delete.rs`).
+        if let Some(step) = delete::parse_step(part) { return step.map(ScriptAction::Delete); }
+        // `quick-open`, `quick-search TEXT`, `quick-pick K`: the "Quick reference" popup (see `quick_ref.rs`).
+        if let Some(step) = quick_ref::parse_step(part) { return step.map(ScriptAction::Quick); }
         // `reader-search TEXT`: the rest of the part is the search text.
         if let Some(text) = part.trim().strip_prefix("reader-search ") { return Ok(ScriptAction::ReaderSearch(text.to_string())); }
         // `compose TEXT`: the composer of the reader takes the keyboard and the rest of the part is typed into it (`\n` is a new line).
@@ -102,6 +125,7 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
         if let Some(path) = part.trim().strip_prefix("compose-attach ") { return Ok(ScriptAction::ComposeAttach(path.trim().into())); }
         // `toast TEXT` / `dialog-type TEXT`: the rest of the part is the text.
         if let Some(text) = part.trim().strip_prefix("toast ") { return Ok(ScriptAction::Toast(text.to_string())); }
+        if let Some(text) = part.trim().strip_prefix("toast-ok ") { return Ok(ScriptAction::ToastOk(text.to_string())); }
         if let Some(text) = part.trim().strip_prefix("dialog-type ") { return Ok(ScriptAction::DialogType(text.replace("\\n", "\n"))); }
         // `dialog-choose PATH`: as if the folder chooser of the open form answered PATH.
         if let Some(path) = part.trim().strip_prefix("dialog-choose ").map(str::trim).filter(|p| !p.is_empty()) { return Ok(ScriptAction::DialogChoose(path.into())); }
@@ -129,7 +153,10 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["usage-refresh"] => Ok(ScriptAction::UsageRefresh),
             ["settings-open"] => Ok(ScriptAction::SettingsOpen),
             ["settings-empty"] => Ok(ScriptAction::SettingsEmpty),
+            ["toast-button"] => Ok(ScriptAction::ToastButton),
             ["account-menu"] => Ok(ScriptAction::AccountMenu),
+            // `header-menu`: the click on the header's menu button; then `menu-item K` (see `header_menu.rs`).
+            ["header-menu"] => Ok(ScriptAction::HeaderMenu),
             ["search"] => Ok(ScriptAction::Search(String::new())),
             ["delegates-toggle"] => Ok(ScriptAction::DelegatesToggle),
             ["search-delegates"] => Ok(ScriptAction::SearchDelegates),
@@ -138,6 +165,12 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
                 (Ok(from), Ok(to)) => Ok(ScriptAction::DragPinned(from, to)),
                 _ => Err(format!("invalid pinned row numbers: {from} {to}")),
             },
+            // `drag-open FROM TO`: the FROM-th draggable open row of the session column (from 0) to the place of the TO-th.
+            ["drag-open", from, to] => match (from.parse(), to.parse()) {
+                (Ok(from), Ok(to)) => Ok(ScriptAction::DragOpen(from, to)),
+                _ => Err(format!("invalid open row numbers: {from} {to}")),
+            },
+            ["sessions-toggle"] => Ok(ScriptAction::SessionsToggle),
             ["search-pick", n] => n.parse().map(ScriptAction::SearchPick).map_err(|_| format!("invalid result number: {n}")),
             ["select-project", n] => n.parse().map(ScriptAction::SelectProject).map_err(|_| format!("invalid project number: {n}")),
             ["select-session", n] => n.parse().map(ScriptAction::SelectSession).map_err(|_| format!("invalid session number: {n}")),
@@ -166,10 +199,16 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["drop-tab"] => Ok(ScriptAction::DropTab),
             ["who-alive"] => Ok(ScriptAction::Bar(bar::Act::Who)),
             ["close-session"] => Ok(ScriptAction::Bar(bar::Act::Close)),
+            // `quit`: Ctrl+Q — the window leaves as by its close button.
+            ["quit"] => Ok(ScriptAction::Quit),
             ["close-program"] => Ok(ScriptAction::Bar(bar::Act::CloseProgram)),
             ["end-all"] => Ok(ScriptAction::Bar(bar::Act::EndAll)),
             ["stop-unit"] => Ok(ScriptAction::Bar(bar::Act::StopUnit)),
             ["remove-session"] => Ok(ScriptAction::Bar(bar::Act::Remove)),
+            // `bar copy-reference|read|show-location|rename|ended-resume|ended-close`: an icon button of the bar over the
+            // terminal, or a button of the strip "Session ended".
+            ["bar", name] => bar::Tool::from_name(name).map(ScriptAction::BarTool).ok_or_else(|| format!("unknown bar button: {name}")),
+            ["read-tab"] => Ok(ScriptAction::ReadTab),
             ["fold-projects"] => Ok(ScriptAction::Fold(Side::Projects)),
             ["fold-sessions"] => Ok(ScriptAction::Fold(Side::Sessions)),
             ["toggle-projects"] => Ok(ScriptAction::TogglePanel),
@@ -301,12 +340,25 @@ pub struct Ui {
     dialog: Option<Dialog>,
     /// The toasts: the queue, the one shown and its time (see `toast.rs`).
     toasts: toast::Toasts,
-    /// The right to write to the registry and the field of the overview page that has the keyboard (see `overview.rs`).
+    /// The one owner of the project registry: the right to write and to delete, and the registry open for writing that
+    /// every writer of the window goes through (see `registry.rs`).
+    registry: registry::Gate,
+    /// The field of the overview page that has the keyboard and the summaries Claude is writing (see `overview.rs`).
     overview: overview::Overview,
-    /// The right to add a project and the project the dialog made, until the model shows it (see `new_project.rs`).
+    /// The project the dialog made, until the model shows it (see `new_project.rs`).
     new_project: new_project::NewProject,
     /// The way to the system's folder chooser and back (see `picker.rs`).
     picker: picker::Picker,
+    /// The icon chooser of "Icon…" and the file it waits for (see `icon_picker.rs`).
+    icon_picker: icon_picker::IconPicker,
+    /// The project chooser of "Move to project…" (see `move_picker.rs`).
+    move_picker: move_picker::MovePicker,
+    /// The deletion that waits for a session's end, and the stops of background jobs in flight (`delete.rs`).
+    deleting: delete::Deleting,
+    /// The "Quick reference" popup (see `quick_ref.rs`).
+    quick: quick_ref::QuickRef,
+    /// The batch of "Generate missing summaries" while it runs (see `header_menu.rs`).
+    batch: Option<header_menu::Batch>,
     /// What the window takes from the hub's config (see `settings.rs`): the last load's, until the next one.
     settings: settings::Settings,
     /// The tray item asked for with `--tray` (until `attach` puts it up) and the one that is up (see `tray.rs`).
@@ -324,19 +376,21 @@ pub struct Ui {
     reorder: reorder::Reorder,
     /// The pictures of the project badges, made at their first showing (see `icons.rs`).
     icons: icons::Cache,
+    /// The tooltip that waits or is shown: the only copy of that fact (see `tooltip.rs`).
+    tip: tooltip::Tip,
 }
 impl Ui {
     pub fn new(model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>) -> Self {
         let now = Instant::now();
         let state = ViewState::default();
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, touch_term: Vec::new(), touch: touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, grab: false, over_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, tree_grab: false, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default() }
+        Self { win_focus: false, pane_focus_told: false, touch_term: Vec::new(), touch: touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, grab: false, over_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, tree_grab: false, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         if let Some(due) = self.schedule.start(Instant::now()) { cx.request_timer_at(due); }
     }
     /// Take the data from the hub's store and watch it for changes (joins the loop in `attach`).
-    pub fn live_data(&mut self, paths: rustam_data::load::Paths) { self.link.hooks.reference = conversation::reference_lookup(paths.clone()); self.overview.gate = overview::Gate::real(paths.clone()); self.new_project.gate = new_project::Gate::real(paths.clone());self.data =Some(Data::new(paths, self.stats.clone())); self.model = Model::loading(); self.account = account::Strip::default(); self.usage.go_live(); self.trash.go_live(&rustam_data::write::empty_trash_access(&rustam_data::store::sessions_fs::trash_root())); self.root = self.compose(self.work_rect(&self.laid)); }
+    pub fn live_data(&mut self, paths: rustam_data::load::Paths) { self.link.hooks.reference = conversation::reference_lookup(paths.clone()); self.link.hooks.continued = conversation::continue_lookup(paths.clone());self.registry = registry::Gate::real(paths.clone()); self.data =Some(Data::new(paths, self.stats.clone())); self.model = Model::loading(); self.account = account::Strip::default(); self.usage.go_live(); self.trash.go_live(&rustam_data::write::empty_trash_access(&rustam_data::store::sessions_fs::trash_root())); self.root = self.compose(self.work_rect(&self.laid)); }
     /// Show a new model: rebuild only when it differs from the shown one.
     pub fn apply_model(&mut self, mut next: Model, cx: &mut Cx) -> bool {
         self.inject_dead(&mut next);
@@ -377,14 +431,18 @@ impl Ui {
     /// The reader follows the same row: a saved conversation has one, a row with a terminal or none has not.
     fn sync_pane(&mut self, by_owner: bool) {
         self.reader.sync(selected_reader(&self.model, &self.state));
-        let wanted = selected_terminal(&self.model, &self.state).map(str::to_string);
+        // A held last screen (the session ended while it was shown) keeps its node; with the node it goes for good.
+        let wanted = view::selected_screen(&self.model, &self.state).map(str::to_string);
         if self.pane.as_ref().map(|o| &o.session) == wanted.as_ref() { return; }
+        self.state.held = None;
         self.pane = None; self.pane_due = None; self.touch_term.clear(); self.grab = false; self.over_term = false; self.focus_term = false; self.pane_focus_told = false;
         let Some(session) = wanted else { return };
         let redo = self.redo_for(&session);
         match Pane::with_look(session.clone(), by_owner, self.term_stats.clone(), self.settings.look.clone()) {
             Ok(mut pane) => {
                 pane.set_redo(redo);
+                // The window's strip "Session ended" says that the program exited (`bar::with_ended_strip`).
+                pane.set_end_shown_outside(true);
                 if let Some(handle) = &self.handle { pane.attach(handle); }
                 self.focus_term = by_owner;
                 self.selected_live(&session);
@@ -405,18 +463,32 @@ impl Ui {
     fn in_term(&self, x: f64, y: f64) -> bool {
         let (Some(_), Some(item)) = (&self.pane, self.laid.get(TERM_VIEW)) else { return false };
         let (r, p) = (item.rect, self.point(x, y));
-        p.x >= r.x && p.x < r.right() && p.y >= r.y && p.y < r.bottom()
+        let inside = |r: RectPx| p.x >= r.x && p.x < r.right() && p.y >= r.y && p.y < r.bottom();
+        // The strip "Session ended" over the terminal's bottom takes the pointer for its buttons.
+        inside(r) && !self.laid.get(bar::ended_key()).is_some_and(|strip| inside(strip.rect))
     }
     /// The tree of the window: the model's view, and over it the open menu, the toast and the dialog (in that order).
     /// `work` is the work area the toast is centred over.
     fn compose(&self, work: RectPx) -> Node {
         let (search_field, search_rows) = self.search_parts();
-        let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lane() };
+        let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), header_menu: Some(header_menu::button()) };
         let mut tree = menu::wrap(view_with(&self.model, &self.state, self.reader.node(&self.state, self.reader_head().as_ref()).or_else(|| self.overview_node()), chrome), self.menu.as_ref(), self.state.viewport, self.state.scale120);
+        // The picture of a row in the hand, over the lists and under the windows that come after it.
+        tree.children.extend(self.reorder_ghost());
+        tree.children.extend(self.icon_branch());
+        tree.children.extend(self.move_branch());
+        tree.children.extend(self.quick_branch());
         tree.children.extend(self.usage.popup(self.state.tree.scroll.get(&usage::USAGE_SCROLL).copied().unwrap_or_default().y, self.state.scale120));
         tree.children.extend(self.account.menu_branch());
-        tree.children.extend(self.toasts.branch(work, self.state.scale120));
+        // The settings page has the toast over it (the old hub said the trash's result on the Settings dialog itself). The
+        // pointer stays the page's (the tree hits only inside the top modal branch): that toast goes by its time.
+        let toast = self.toasts.branch(work, self.state.scale120);
+        let (under, over) = if matches!(self.dialog, Some(dialog::Dialog::Settings(_))) { (None, toast) } else { (toast, None) };
+        tree.children.extend(under);
         tree.children.extend(self.dialog.as_ref().map(|d| dialog::branch(d, self.state.viewport, self.state.scale120)));
+        tree.children.extend(over);
+        // The tooltip over everything.
+        tree.children.extend(self.tip.branch(self.state.scale120));
         tree
     }
     /// The work area of the last layout (the whole window before there is one).
@@ -424,7 +496,7 @@ impl Ui {
     fn rebuild(&mut self, cx: &mut Cx) -> (usize, u64) {
         self.overview_leave(cx);
         self.refresh_menu();
-        self.reader.prepare(&mut self.state, cx, &self.measures, self.settings.look.pt);
+        self.reader.prepare(&mut self.state, cx, &self.measures, &self.settings.look);
         {
             let measure = TextMeasure::new(cx, &self.measures);
             self.toasts.fit(&measure, self.state.scale120);
@@ -444,6 +516,7 @@ impl Ui {
         let dirty = diff(&self.laid, &next);
         let area: u64 = dirty.iter().map(|r| (r.w.max(0) as u64) * (r.h.max(0) as u64)).sum();
         self.stats.marked_area.fetch_add(area, Ordering::Relaxed);
+        self.stats.marks.fetch_add(dirty.len() as u64, Ordering::Relaxed);
         for &r in &dirty { cx.mark(app_rect(r)); }
         self.laid = next;
         reconcile(&mut self.state.tree, &self.laid);
@@ -452,6 +525,9 @@ impl Ui {
         self.dialog_ime(cx);
         self.overview_ime(cx);
         self.search_ime(cx);
+        self.icon_ime(cx);
+        self.move_ime(cx);
+        self.quick_ime(cx);
         let placements: Vec<_> = anim_rects(&self.laid).into_iter().map(|(key, _, rect, fps)| (key.0, STATUS_WORKING, app_rect(rect), f64::from(fps), !self.freeze_anim)).collect();
         self.players.sync(&placements, Instant::now(), cx);
         (dirty.len(), area)
@@ -478,12 +554,20 @@ impl Ui {
             match action {
                 Action::SecondaryClick(key, point) => changed |= self.open_menu(key, point),
                 Action::DismissOverlay(id) if id == menu::menu_key() => changed |= self.close_menu(),
+                Action::DismissOverlay(id) if id == icon_picker::popup_key() => changed |= self.icon_close(cx),
+                Action::DismissOverlay(id) if id == move_picker::popup_key() => changed |= self.move_close(cx),
+                Action::DismissOverlay(id) if id == quick_ref::popup_key() => changed |= self.quick_close(cx),
                 Action::DismissOverlay(id) if id == usage::popup_key() => changed |= self.usage.close(),
                 Action::DismissOverlay(id) if id == account::menu_key() => changed |= self.account.close(),
                 Action::Click(key) | Action::DoubleClick(key) => {
                     if let Some(k) = dialog::button_index(key) { changed |= self.dialog_button(k, cx); }
                     else if let Some(k) = dialog::field_index(key) { changed |= self.dialog_field_clicked(k); }
+                    else if key == toast::toast_button_key() { changed |= self.toast_button(cx); }
                     else if key == toast::toast_key() { changed |= self.toast_clicked(cx); }
+                    else if let Some(done) = self.icon_click(key, cx) { changed |= done; }
+                    else if let Some(done) = self.move_click(key, cx) { changed |= done; }
+                    else if let Some(done) = self.quick_click(key, cx) { changed |= done; }
+                    else if key == header_menu::button_key() { changed |= self.open_header_menu(); }
                     else if let Some(done) = self.chrome_click(key, cx) { changed |= done; }
                     else if let Some(k) = menu::item_index(key) { changed |= self.choose_item(k, cx); }
                     else if let Some(done) = self.overview_click(key, cx) { changed |= done; }
@@ -522,11 +606,14 @@ impl Ui {
                     else if key == Key::from_text(FOREIGN_READ) { changed |= self.foreign_read(); }
                     else if key == Key::from_text(RESUME_TAB) { changed |= self.resume_tab(); }
                     else if key == Key::from_text(DROP_TAB) { changed |= self.drop_tab(); }
+                    else if key == Key::from_text(view::READ_TAB) { changed |= self.read_tab(); }
+                    else if let Some(done) = self.bar_tool_click(key, cx) { changed |= done; }
                     else if let Some(done) = self.bar_click(key) { changed |= done; }
                     else if let Some(i) = (0..4).find(|i| Key::from_text("section").child_number(*i as u64) == key) { self.state.collapsed[i] = !self.state.collapsed[i]; changed = true; self.persist_collapsed(); }
                     else if key == view::delegates_key() { self.state.delegates_open = !self.state.delegates_open; changed = true; }
+                    else if key == view::sessions_header_key() { self.state.sessions_open = !self.state.sessions_open; changed = true; }
                 }
-                Action::DragStart(key, point) => if !self.reorder_start(key) {
+                Action::DragStart(key, point) => if !self.reorder_start(key, point) {
                     let side = if key == Key::from_text("project-divider") { Some(Side::Projects) } else if key == Key::from_text("session-divider") { Some(Side::Sessions) } else { None };
                     self.drag = side.map(|side| Drag { side, start: self.column(side), down_x: point.x });
                 },
@@ -586,13 +673,28 @@ impl Ui {
             Chord::TogglePanel => { self.toggle_panel(); self.rebuild(cx) }
             Chord::Step(delta) => self.step_session(delta, cx),
             Chord::FocusSearch => self.search_chord(cx),
+            Chord::QuickReference => self.quick_chord(cx),
             Chord::NewSession => { self.open_new_dialog(cx); (0, 0) }
             Chord::NewProject => { self.open_new_project(None, cx); (0, 0) }
+            // The old hub's `close-tab`: the selected open session is closed as by the bar's close button (with its
+            // question "who is alive" when it asks one); a reader tab closes; a saved conversation or an overview: nothing.
+            Chord::CloseSession => if self.bar_do(bar::Act::Close) || self.close_selected_reader(cx) { self.rebuild(cx) } else { (0, 0) },
+            Chord::Quit => { cx.quit(); (0, 0) }
             Chord::Number(n) => match view::session_ring(&self.model, &self.state).get(n) { Some(&id) => self.choose_session(id, cx), None => (0, 0) },
         }
     }
     fn set_cursor(&self, _cursor: Cursor) { /* Wayland cursor adapter is installed in a later step. */ }
     fn point(&self, x: f64, y: f64) -> Point { let s = self.state.scale120 as f64 / 120.0; Point { x: (x * s).floor() as i32, y: (y * s).floor() as i32 } }
+    /// One step of the script and what it changed on the screen: the rectangles and the area every rebuild of the step
+    /// marked, whoever made it. A step that opens a dialog, presses the pointer or shows a toast rebuilds inside the act it
+    /// calls, and its branch of `run_script` has no rebuild of its own to return.
+    fn run_step(&mut self, action: ScriptAction, cx: &mut Cx) -> (u64, u64) {
+        let seen = |s: &UiStats| (s.marks.load(Ordering::Relaxed), s.marked_area.load(Ordering::Relaxed));
+        let before = seen(&self.stats);
+        let _ = self.run_script(action, cx);
+        let after = seen(&self.stats);
+        (after.0 - before.0, after.1 - before.1)
+    }
     fn run_script(&mut self, action: ScriptAction, cx: &mut Cx) -> (usize, u64) {
         match action {
             // Script numbers are positions in the lists, as the help says; row ids are hashes with real data.
@@ -624,20 +726,30 @@ impl Ui {
             ScriptAction::NewDialog => { self.open_new_dialog(cx); (0, 0) }
             ScriptAction::DialogField(n, text) => if self.dialog_set_field(n, &text) || self.project_set_field(n, &text) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::NewProject => { self.open_new_project(None, cx); (0, 0) }
+            ScriptAction::Quit => self.run_chord(Chord::Quit, cx),
             ScriptAction::NewProjectHere(n) => { if let Some(id) = self.model.projects.get(n).map(|p| p.id) { self.open_new_project_here(id, cx); } (0, 0) }
             ScriptAction::DialogProgram(program) => if self.dialog_set_program(program) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::DialogChoose(path) => if self.dialog_choose_answer(path) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::Icon(step) => self.script_icon(step, cx),
+            ScriptAction::Move(step) => self.script_move(step, cx),
+            ScriptAction::Delete(step) => self.script_delete(step, cx),
+            ScriptAction::Quick(step) => self.script_quick(step, cx),
+            ScriptAction::HeaderMenu => self.script_header_menu(cx),
             ScriptAction::ResumeTab => if self.resume_tab() { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::DropTab => if self.drop_tab() { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
             ScriptAction::Bar(act) => if self.bar_do(act) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::BarTool(tool) => if self.bar_tool(tool, cx) { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ReadTab => if self.read_tab() { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ScrollProjects(dy) => {
                 let Some(item) = self.laid.get(PROJECT_SCROLL) else { return (0, 0) };
                 let p = Point { x: item.rect.x + 8, y: item.rect.y + 8 };
                 let out = self.state.tree.wheel(&self.laid, p, 0, dy);
                 self.apply(out, cx)
             }
-            ScriptAction::Hover(x, y) => { let out = self.state.tree.pointer_move(&self.laid, self.point(f64::from(x), f64::from(y))); self.apply(out, cx) }
+            ScriptAction::Hover(x, y) => { let p = self.point(f64::from(x), f64::from(y)); self.tip_moved(p, cx); let out = self.state.tree.pointer_move(&self.laid, p); self.apply(out, cx) }
             ScriptAction::Toast(text) => { self.toast(text, cx); (0, 0) }
+            ScriptAction::ToastOk(text) => { self.config_problem(text, cx); (0, 0) }
+            ScriptAction::ToastButton => { if self.toast_button(cx) { self.rebuild(cx); } (0, 0) }
             ScriptAction::DialogKey(keysym) => {
                 for ev in dialog_key_events(keysym) { self.event(ev, cx); }
                 (0, 0)
@@ -685,7 +797,9 @@ impl Ui {
             ScriptAction::SearchPick(n) => self.script_search_pick(n, cx),
             ScriptAction::DelegatesToggle => { self.state.delegates_open = !self.state.delegates_open; self.rebuild(cx) }
             ScriptAction::SearchDelegates => self.script_search_delegates(cx),
-            ScriptAction::DragPinned(from, to) => self.script_drag_pinned(from, to, cx),
+            ScriptAction::DragPinned(from, to) => self.script_drag(reorder::List::Pinned, from, to, cx),
+            ScriptAction::DragOpen(from, to) => self.script_drag(reorder::List::Open, from, to, cx),
+            ScriptAction::SessionsToggle => { self.state.sessions_open = !self.state.sessions_open; self.rebuild(cx) }
             ScriptAction::Wait(_) => (0, 0),
             ScriptAction::Touch(phase, at) => { self.script_touch(phase, at, cx); (0, 0) }
             ScriptAction::Pointer(step, x, y) => {
@@ -722,6 +836,8 @@ impl Ui {
         // event as the compositor gave it (`for_pane`) — its encoder needs the real letter of the active layout.
         let for_pane = ev.clone();
         let ev = latin_for_window(ev);
+        // The tooltip sees every input first and takes none (see `tooltip.rs`).
+        self.tip_event(&ev, cx);
         // Any other input ends the glide of the finger on the lists.
         if matches!(ev, InputEvent::PointerButton { .. } | InputEvent::Wheel { .. } | InputEvent::Key { .. }) { self.touch.stop_glide(); }
         // An open menu takes the keyboard whole (Esc closes it) and the pointer: nothing goes through it to the terminal
@@ -729,6 +845,9 @@ impl Ui {
         // An open dialog takes the keyboard and the input method whole, and the pointer too (see `dialog.rs`).
         if self.dialog_event(&ev, cx) { return; }
         if self.chrome_event(&ev, cx) { return; }
+        if self.icon_event(&ev, cx) { return; }
+        if self.move_event(&ev, cx) { return; }
+        if self.quick_event(&ev, cx) { return; }
         if self.menu.is_some() {
             match &ev {
                 InputEvent::Key { keysym, pressed, .. } => { if *pressed && *keysym == 0xff1b { self.close_menu(); self.rebuild(cx); } return; }
@@ -752,7 +871,7 @@ impl Ui {
         if self.overview_event(&ev, cx) { return; }
         if self.search_event(&ev, cx) { return; }
         if self.reader_key(&ev, cx) { return; }
-        let menu = self.menu.is_some() || self.dialog.is_some() || self.chrome_open();
+        let menu = self.menu.is_some() || self.dialog.is_some() || self.chrome_open() || self.icon_picker.is_open() || self.move_picker.is_open() || self.quick.is_open();
         let to_pane = match &ev {
             // Window focus never comes here: `event` turns it into the node's focus through `sync_pane_focus`.
             InputEvent::KeyboardFocus(_) => false,
@@ -791,7 +910,11 @@ impl Ui {
             // Leaving the window also clears the tree's hover.
             if !matches!(ev, InputEvent::PointerLeave) { return; }
         }
-        if matches!(ev, InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. }) { self.over_term = false; }
+        // The pointer went from the terminal to the window's own nodes (or under a menu or a dialog): the node is told it
+        // left, as when the pointer leaves the window, so what it shows under the pointer (the slider's highlight) goes.
+        if matches!(ev, InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. }) && std::mem::take(&mut self.over_term) {
+            self.with_pane(cx, |pane, cx| pane.event(InputEvent::PointerLeave, cx));
+        }
         let out = match ev {
             InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => self.state.tree.pointer_move(&self.laid, self.point(x, y)),
             // The pointer left the window: a row in the hand is let go with nothing asked of the registry.
@@ -806,8 +929,9 @@ impl Ui {
             InputEvent::Touch { .. } if to_pane => Outcome::default(),
             InputEvent::Touch { id, phase, x, y, time_ms } => { self.finger_event(touch::Sample { id, phase, x, y, time_ms }, Instant::now(), cx); return; }
             InputEvent::Key { keysym, pressed: true, .. } => {
-                // Escape folds the open list first, then clears a query that is there; with neither it quits as before.
-                if keysym == 0xff1b { if self.bar_fold() || self.search_clear() { self.rebuild(cx); } else { cx.quit(); } }
+                // Escape folds the open list first, then clears a query that is there. It never quits (the old hub's Esc
+                // does not close it either; Ctrl+Q does).
+                if keysym == 0xff1b && (self.bar_fold() || self.search_clear()) { self.rebuild(cx); }
                 self.state.tree.key(&self.laid, match keysym { 0xff09 => KeyInput::Tab, 0xfe20 => KeyInput::BackTab, 0xff1b => KeyInput::Escape, _ => KeyInput::Other(keysym) })
             }
             _ => Outcome::default(),
@@ -834,7 +958,7 @@ impl Content for Ui {
     fn event(&mut self, ev: InputEvent, cx: &mut Cx) {
         if let InputEvent::KeyboardFocus(focused) = ev {
             self.win_focus = focused;
-            if !focused && (self.close_menu() | self.close_chrome() | self.end_edit(true, cx) | self.search_blur(cx)) { self.rebuild(cx); }
+            if !focused && (self.close_menu() | self.close_chrome() | self.icon_close(cx) | self.move_close(cx) | self.quick_close(cx) | self.end_edit(true, cx) | self.search_blur(cx)) { self.rebuild(cx); }
         } else { self.event_inner(ev, cx); }
         self.sync_pane_focus(cx);
         self.ask_save_time(cx);
@@ -844,13 +968,25 @@ impl Content for Ui {
         self.window_size(logical.w, logical.h);
         self.ask_save_time(cx);
     }
-    fn close(&mut self) { self.flush_state(); }
+    /// The window is leaving (`wl::window::leave`, whichever door was taken). In order:
+    /// 1. what is not written yet is written now (`flush_state`), not at its 500 ms time;
+    /// 2. the sessions are let go, never ended: the terminal view (`pane`) and the observer connections with the unit
+    ///    watcher, the file watch and the load channel (`data`) are closed and no message is sent — each session lives
+    ///    on in its own process and the next window finds it;
+    /// 3. the tray item leaves the bus (`tray`).
+    fn close(&mut self) {
+        self.flush_state();
+        self.pane = None;
+        self.data = None;
+        self.tray = None;
+    }
     fn attach(&mut self, handle: &LoopHandle<'static, Win>) {
         self.handle = Some(handle.clone());
         self.reader.attach(handle);
         self.overview.summaries.attach(handle);
         self.account.attach(handle); self.usage.attach(handle); self.trash.attach(handle);
         self.picker.attach(handle);
+        self.deleting.stops.attach(handle);
         if self.data.is_some() { self.account.ask(); self.usage.startup(Instant::now()); }
         if let Some(data) = &mut self.data { data.attach(handle); }
         self.start_tray(handle);
@@ -861,12 +997,14 @@ impl Content for Ui {
         let model = self.data.as_mut().and_then(Data::pump);
         let events = self.data.as_mut().map(Data::take_events).unwrap_or_default();
         if let Some(config) = self.data.as_mut().and_then(Data::take_config) { self.settings = settings::Settings::from_config(&config); }
+        if let Some(problem) = self.data.as_mut().and_then(Data::take_config_problem) { self.config_problem(problem, cx); }
         self.take_inbox();
         self.reader_wake(cx);
         if self.account.take() | self.usage.take(Instant::now()) { self.rebuild(cx); }
         self.take_trash(cx);
         self.take_picks(cx);
         self.take_summaries(cx);
+        self.take_stops(cx);
         self.session_news(model, events, cx);
         self.run_commands(cx);
         self.sync_pane_focus(cx);
@@ -884,7 +1022,7 @@ impl Content for Ui {
     /// and the later time of the other is asked for again.
     fn timer(&mut self, now: Instant, cx: &mut Cx) {
         if let Some(action) = self.schedule.take_due(now) {
-            let (count, area) = self.run_script(action.clone(), cx);
+            let (count, area) = self.run_step(action.clone(), cx);
             eprintln!("script {:?}: marks={} area={}", action, count, area);
             self.sync_pane_focus(cx);
         }
@@ -894,6 +1032,7 @@ impl Content for Ui {
         }
         if self.toasts.expire(now) { self.rebuild(cx); }
         self.touch_timer(now, cx);
+        if self.tip.expire(now, &self.laid) { self.rebuild(cx); }
         if self.save_timer(now) { self.rebuild(cx); }
         self.sync_pane_focus(cx);
         self.request_dues(cx);
@@ -1265,15 +1404,17 @@ mod tests {
     #[test]
     fn ctrl_tab_goes_round_and_ctrl_number_picks_even_with_the_terminal_focused() {
         let (mut ui, mut cx, _) = with_state("keys");
+        // "Sessions" open: the saved rows are in the ring (u-s2).
+        ui.state.sessions_open = true;
         let ring = view::session_ring(&ui.model, &ui.state);
-        assert_eq!(ring.len(), 13);
+        assert_eq!(ring.len(), 16, "the sample's 13 rows and its three tabs (u-t3)");
         tap(&mut ui, &mut cx, 23, 0xff09, true, false);
         assert_eq!(ui.state.selected_session, Some(ring[0]));
         tap(&mut ui, &mut cx, 23, 0xff09, true, false);
         assert_eq!(ui.state.selected_session, Some(ring[1]));
         tap(&mut ui, &mut cx, 23, 0xfe20, true, true);
         tap(&mut ui, &mut cx, 23, 0xff09, true, true);
-        assert_eq!(ui.state.selected_session, Some(ring[12]), "backwards from the first goes to the last");
+        assert_eq!(ui.state.selected_session, ring.last().copied(), "backwards from the first goes to the last");
         tap(&mut ui, &mut cx, 23, 0xff09, true, false);
         assert_eq!(ui.state.selected_session, Some(ring[0]), "forwards from the last goes to the first");
         ui.focus_term = true;
@@ -1326,6 +1467,102 @@ mod tests {
         assert_eq!(read(key(0xff0d, 0xff0d)), 0xff0d, "a key with no letter stays as it is");
         assert_eq!(read(key(cyrillic_a, cyrillic_a)), cyrillic_a, "no Latin layout at all: nothing to read");
         assert!(matches!(chord(cyrillic_a, read(key(cyrillic_a, 0x66)), crate::wl::input::Modifiers { ctrl: true, shift: true, ..Default::default() }), Some(Chord::FocusSearch)));
+    }
+
+    // ---- Ctrl+W, Ctrl+Q, Esc and leaving the window ----
+    type Sent = std::rc::Rc<std::cell::RefCell<Vec<rustam_proto::frame::Message>>>;
+    /// A window with one open session of rustam (`s1`, row 5) and a recorder in place of the messages to sessions.
+    fn with_session() -> (Ui, Cx, Sent) {
+        use model::{OwnState, ProjectRow, SessionRow, Status};
+        let project = ProjectRow { id: 0, name: "p".into(), path: "/p".into(), dir: "/p".into(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: None };
+        let mut rows = vec![SessionRow { id: 5, project_id: 0, name: "работа".into(), subtitle: String::new(), live: true, status: Status::Idle, time: String::new(), terminal: Some("s1".into()), card: None,
+            own: Some(OwnState { state: Some(rustam_proto::ProgramState::Running), agents: 0, tasks: 0 }), transcript: None, claude: None, foreign_pid: None }];
+        rows.push(SessionRow { id: 6, terminal: None, own: None, live: false, name: "старый разговор".into(), ..rows[0].clone() });
+        let mut ui = Ui::new(Model { projects: vec![project], sessions: rows, ..Model::default() }, Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        ui.state.selected_session = Some(5);
+        let sent: Sent = Default::default();
+        let log = sent.clone();
+        ui.link.hooks.send = Some(Box::new(move |_, message| { log.borrow_mut().push(message); Ok(()) }));
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        (ui, cx, sent)
+    }
+    #[test]
+    fn ctrl_w_closes_the_selected_open_session_as_the_bar_does_and_nothing_else() {
+        let (mut ui, mut cx, sent) = with_session();
+        ui.focus_term = true;
+        ui.event(key(25, 0x77, true, false, true), &mut cx);
+        assert!(matches!(sent.borrow().as_slice(), [rustam_proto::frame::Message::WhoIsAlive]), "the bar's close asks who is alive first");
+        assert_eq!(ui.swallowed, vec![25], "the key is the window's, not the terminal's");
+        ui.event(key(25, 0x77, true, false, false), &mut cx);
+        assert!(ui.swallowed.is_empty());
+        // A saved conversation (the reader) and the overview of the project are not sessions: nothing is asked.
+        let (mut ui, mut cx, sent) = with_session();
+        ui.state.selected_session = Some(6);
+        tap(&mut ui, &mut cx, 25, 0x77, true, false);
+        ui.state.selected_session = None;
+        tap(&mut ui, &mut cx, 25, 0x77, true, false);
+        assert!(sent.borrow().is_empty() && !cx.take_quit());
+        assert_eq!(chord(0x77, 0x77, Modifiers { ctrl: true, shift: true, ..Modifiers::default() }), None, "Ctrl+Shift+W is not the window's");
+    }
+    #[test]
+    fn ctrl_q_quits_and_esc_never_does() {
+        let (mut ui, mut cx, _) = with_state("quit");
+        tap(&mut ui, &mut cx, 26, 0x71, true, false);
+        assert!(cx.take_quit());
+        // Esc with nothing open: no quit. It still closes a menu and empties the search.
+        tap(&mut ui, &mut cx, 9, 0xff1b, false, false);
+        assert!(!cx.take_quit());
+        ui.run_script(ScriptAction::Search("alpha".into()), &mut cx);
+        tap(&mut ui, &mut cx, 9, 0xff1b, false, false);
+        tap(&mut ui, &mut cx, 9, 0xff1b, false, false);
+        assert!(ui.search.editor.text().is_empty() && !ui.search.focused && !cx.take_quit());
+        ui.run_script(ScriptAction::Menu(RowKind::Project, 0), &mut cx);
+        assert!(ui.menu.is_some());
+        tap(&mut ui, &mut cx, 9, 0xff1b, false, false);
+        assert!(ui.menu.is_none() && !cx.take_quit());
+        assert!(matches!(parse_script("quit").as_deref(), Ok([ScriptAction::Quit])));
+        ui.run_script(ScriptAction::Quit, &mut cx);
+        assert!(cx.take_quit());
+    }
+    #[test]
+    fn leaving_writes_the_state_and_lets_the_sessions_go_without_a_word() {
+        let (mut ui, mut cx, sent) = with_session();
+        let path = state_path("leave");
+        ui.open_state(path.clone());
+        ui.floating_size(Size { w: 1405, h: 942 }, &mut cx);
+        ui.floating_size(Size { w: 1000, h: 700 }, &mut cx);
+        assert!(!path.exists(), "the change waits for its time");
+        let dir = std::env::temp_dir().join(format!("rustam-u-k1-leave-{}", std::process::id()));
+        ui.data = Some(Data::new(rustam_data::load::Paths { config: dir.join("config"), cache: dir.join("cache"), claude: dir.join("claude") }, Arc::new(UiStats::default())));
+        ui.close();
+        let file = rustam_state::Store::open(path).0.state().clone();
+        assert_eq!(file.window_size, Some([1000, 700]), "written at once, not at its time");
+        assert!(sent.borrow().is_empty(), "no End, no Remove: the sessions live on");
+        assert!(ui.data.is_none() && ui.pane.is_none() && ui.tray.is_none(), "the connections, the watch and the load channel are closed");
+    }
+    #[test]
+    fn a_step_that_opens_a_dialog_reports_what_its_rebuild_marked() {
+        let (mut ui, _, mut cx) = fresh();
+        let (marks, area) = ui.run_step(ScriptAction::NewProject, &mut cx);
+        assert!(ui.dialog.is_some() && marks > 0 && area > 0, "the dialog is open and the step says so: {marks} {area}");
+        assert_eq!(ui.run_step(ScriptAction::Wait(1), &mut cx), (0, 0), "a step that changes nothing: nothing");
+    }
+    #[test]
+    fn the_terminal_is_told_the_pointer_went_to_the_columns_and_its_slider_goes_dark() {
+        let (mut ui, mut cx, _) = with_session();
+        ui.sync_pane(false);
+        ui.rebuild(&mut cx);
+        let term = ui.laid.get(TERM_VIEW).expect("the terminal is laid out").rect;
+        let strip = |m: &Rect| m.x1 > term.right() - 15 && m.x0 < term.right();
+        let full = Rect::new(0, 0, 1405, 942);
+        let _ = cx.take_marks(full);
+        ui.event(InputEvent::PointerMove { x: f64::from(term.right() - 6), y: f64::from(term.y + term.h / 2) }, &mut cx);
+        assert!(cx.take_marks(full).iter().any(strip), "over the slider: it lights up");
+        ui.event(InputEvent::PointerMove { x: 100.0, y: 300.0 }, &mut cx);
+        assert!(cx.take_marks(full).iter().any(strip), "on the column: the node was told and its slider goes dark");
+        ui.event(InputEvent::PointerMove { x: 110.0, y: 300.0 }, &mut cx);
+        assert!(!cx.take_marks(full).iter().any(strip), "told once");
     }
 
 }

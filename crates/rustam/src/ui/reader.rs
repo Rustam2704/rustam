@@ -20,7 +20,8 @@
 //!   points of the screen, so scrolling, zoom and a new layout keep it; a reading of the same file keeps it when the paragraphs it
 //!   covers did not change, another conversation has none. A press of the left button on a paragraph begins it (`Ready.drag`), the
 //!   moves of the pointer carry it (above or below the text they scroll the reader, one step a move), the release puts it in the
-//!   primary selection; Ctrl+C copies it. Its text is made from the conversation, never from the screen;
+//!   primary selection; Ctrl+C copies it; Ctrl+A in the text selects all that is shown, Esc in the text lets it go (before
+//!   Esc clears the search). Its text is made from the conversation, never from the screen;
 //! - the size of the text: the config's `font` size (`Settings`, given to every layout) times the zoom; the tool output is 0.9 of it;
 //! - the message being written: `Reader.compose` (`Composer`: the `rustam_edit::Editor`, the scroll of the field, whether the
 //!   message is on its way). It lives as long as the reader is open. Sending asks `Ui` to start a session that resumes the
@@ -45,7 +46,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration as Interval, Instant, SystemTime};
+use crate::term::Look;
 use calloop::{LoopHandle, channel};
 use unicode_segmentation::UnicodeSegmentation;
 use chrono::{Duration, Local, Utc};
@@ -154,17 +157,18 @@ const TOOL_SCALE: f32 = 0.9;
 fn text_px(pt: f64, zoom: f32) -> f32 { (pt * 96.0 / 72.0) as f32 * zoom }
 /// The text of a paragraph at the size `size` (logical px): the label line (role and local time; none for a tool call) and the
 /// text, both of the paragraph's size, as one tag of the old hub covers both. The second number is where the text begins in the
-/// joined string (what the hits count from).
-fn spec_of(block: &Block, size: f32) -> (TextSpec, usize) {
+/// joined string (what the hits count from). `family`: the config's font family (the old hub's text view is monospace in it); `None`:
+/// the interface font.
+fn spec_of(block: &Block, size: f32, family: Option<&Arc<str>>) -> (TextSpec, usize) {
     let size = if block.role == Role::ToolResult { size * TOOL_SCALE } else { size };
     let mut spans = Vec::new();
     let mut body_at = 0;
     if let Some(line) = label_of(block) {
         body_at = line.len();
-        spans.push(Span { text: line, color: label_color(block.role), size, weight: 700, italic: false, image: None });
+        spans.push(Span { text: line, color: label_color(block.role), size, weight: 700, italic: false, image: None, family: family.cloned() });
     }
     let color = match block.role { Role::User => rgba(230, 238, 243), Role::Assistant => rgba(216, 216, 216), _ => rgba(138, 138, 138) };
-    spans.push(Span { text: block.text.clone(), color, size, weight: 400, italic: matches!(block.role, Role::System | Role::Summary), image: None });
+    spans.push(Span { text: block.text.clone(), color, size, weight: 400, italic: matches!(block.role, Role::System | Role::Summary), image: None, family: family.cloned() });
     (TextSpec { spans, wrap: true, ellipsis: false, selectable: false }, body_at)
 }
 
@@ -313,6 +317,8 @@ struct Ready {
     clicks: Option<Clicks>,
     /// The size of the config's font the heights were measured at, pt.
     pt: f64,
+    /// The family of the config's font the heights were measured at.
+    family: Option<Arc<str>>,
     /// What the pager was made for (0: not yet).
     scale: u32,
     width: i32,
@@ -329,8 +335,8 @@ struct Ready {
     measured: u64,
 }
 impl Ready {
-    fn new(t: Transcript, zoom: f32, pt: f64) -> Self {
-        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), chosen: None, drag: None, clicks: None, pt, scale: 0, width: 0, viewport: 0, to_end: true, frame: Frame::default(), previous: t.previous, zoom, measured: 0 };
+    fn new(t: Transcript, zoom: f32, (pt, family): (f64, Option<Arc<str>>)) -> Self {
+        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, to_end: true, frame: Frame::default(), previous: t.previous, zoom, measured: 0 };
         ready.reshow();
         ready
     }
@@ -438,7 +444,26 @@ impl Ready {
         }
         let (Some(a), Some(b)) = (from, to) else { return false };
         self.chosen = Some((a, b));
+        // The words counted from the beginning are mostly far above the end, where the reader stands: the selection made is
+        // brought on the screen (its beginning at a third of it, as a hit of the search), else nothing it did is seen.
+        if let Some(index) = self.shown.iter().position(|&block| block == a.block) {
+            let target = self.pager.y_of(index) - i64::from(self.viewport.max(0)) / 3;
+            self.pager.scroll_by(target - self.pager.offset(), self.viewport);
+        }
         true
+    }
+    /// Ctrl+A in the text: the whole conversation shown is selected (the paragraphs the "Tool output" switch hides are not
+    /// shown and are not copied). False when there is nothing to select.
+    fn select_all(&mut self) -> bool {
+        let (Some(&first), Some(&last)) = (self.shown.first(), self.shown.last()) else { return false };
+        self.drag = None;
+        self.chosen = Some((Spot { block: first, at: 0 }, Spot { block: last, at: full_of(&self.blocks[last]).len() }));
+        true
+    }
+    /// Esc in the text: the selection goes. True when there was a selection to see (else Esc goes on to the search).
+    fn unselect(&mut self) -> bool {
+        self.drag = None;
+        self.chosen.take().is_some_and(|(a, b)| a != b)
     }
     /// The search text follows the field: when the first line of the field changed, the hits are found again and the first one shown.
     fn sync_query(&mut self, m: &dyn Measure, scale: u32) {
@@ -463,13 +488,13 @@ impl Ready {
     fn step(&mut self, dir: i32, m: &dyn Measure, scale: u32) {
         let found = if dir >= 0 { self.pager.next_hit().is_some() } else { self.pager.prev_hit().is_some() };
         let Some(hit) = self.pager.current_hit().filter(|_| found) else { return };
-        let (blocks, size) = (&self.blocks, self.size());
-        let mut measure = |item: &Item, w: i32| m.text(&spec_of(&blocks[item.id as usize], size).0, Some(w), scale).h;
+        let (blocks, size, family) = (&self.blocks, self.size(), self.family.as_ref());
+        let mut measure = |item: &Item, w: i32| m.text(&spec_of(&blocks[item.id as usize], size, family).0, Some(w), scale).h;
         self.pager.reveal_hit(hit, self.viewport, &mut measure);
     }
     fn counter(&self) -> String { format!("{} из {}", self.pager.current_hit().map_or(0, |c| c + 1), self.pager.hits().len()) }
     /// Everything that depends on the window: scale, width, the font, the position, the paragraphs of the view.
-    fn prepare(&mut self, state: &mut ViewState, cx: &Cx, cache: &MeasureCache, composer: i32, (zoom, pt): (f32, f64)) {
+    fn prepare(&mut self, state: &mut ViewState, cx: &Cx, cache: &MeasureCache, composer: i32, (zoom, pt, family): (f32, f64, &Option<Arc<str>>)) {
         let scale = state.scale120.max(1);
         if self.scale != scale {
             self.scale = scale;
@@ -477,9 +502,10 @@ impl Ready {
             self.width = 0; self.to_end = true;
             self.reshow();
         }
-        if self.zoom != zoom || self.pt != pt {
-            // A text of another size has other heights at the same width: the pager forgets them and keeps the first visible paragraph.
-            self.zoom = zoom; self.pt = pt;
+        if self.zoom != zoom || self.pt != pt || self.family != *family {
+            // A text of another size or font has other heights at the same width: the pager forgets them and keeps the first visible
+            // paragraph.
+            self.zoom = zoom; self.pt = pt; self.family.clone_from(family);
             self.pager.forget_heights();
         }
         let size = self.size();
@@ -490,8 +516,8 @@ impl Ready {
         self.viewport = viewport;
         if std::mem::take(&mut self.to_end) { self.pager.scroll_to_end(viewport); }
         let m = TextMeasure::new(cx, cache);
-        let (blocks, mut asked) = (&self.blocks, 0u64);
-        let mut measure = |item: &Item, w: i32| { asked += 1; m.text(&spec_of(&blocks[item.id as usize], size).0, Some(w), scale).h };
+        let (blocks, mut asked, family) = (&self.blocks, 0u64, self.family.as_ref());
+        let mut measure = |item: &Item, w: i32| { asked += 1; m.text(&spec_of(&blocks[item.id as usize], size, family).0, Some(w), scale).h };
         let window = self.pager.window(viewport, px(MARGIN, scale), &mut measure);
         self.measured += asked;
         state.tree.scroll.insert(READER_SCROLL, Offset { x: 0, y: i32::try_from(window.offset).unwrap_or(i32::MAX) });
@@ -500,7 +526,7 @@ impl Ready {
         let paras = window.items.iter().map(|p| {
             let item = self.pager.item(p.index);
             let block = item.id as usize;
-            let (spec, body_at) = spec_of(&self.blocks[block], size);
+            let (spec, body_at) = spec_of(&self.blocks[block], size, self.family.as_ref());
             let hits = self.pager.hits_in(p.index);
             let first = self.pager.hits().partition_point(|h| h.item < p.index);
             let boxes = if hits.is_empty() { Vec::new() } else { hit_boxes(&spec, body_at, (width, scale), cx, hits, (first, current)) };
@@ -633,7 +659,7 @@ impl Composer {
         place_images(edit_spans_with(&self.editor, size, caret), (at, 1 + usize::from(self.editor.preedit().is_some())), &self.marks())
     }
     fn wrapped(spans: Vec<Span>) -> TextSpec { TextSpec { spans, wrap: true, ellipsis: false, selectable: false } }
-    fn plain(text: String, size: f32) -> Vec<Span> { vec![Span { text, color: super::overview::TEXT, size, weight: 400, italic: false, image: None }] }
+    fn plain(text: String, size: f32) -> Vec<Span> { vec![Span { text, color: super::overview::TEXT, size, weight: 400, italic: false, image: None, family: None }] }
     /// Measure the field for this window: the height of the box, the scroll that keeps the caret in view and the caret's line.
     /// Returns the height of the whole composer, device pixels.
     fn fit(&mut self, state: &mut ViewState, m: &dyn Measure) -> i32 {
@@ -842,7 +868,7 @@ fn changed(old: &str, new: &str) -> (usize, usize, isize) {
     (p, old.len() - s, new.len() as isize - old.len() as isize)
 }
 /// A picture as a piece of text: no characters, the size of the picture.
-fn image_span(like: &Span, image: ImageRef) -> Span { Span { text: String::new(), color: CLEAR, size: like.size, weight: 400, italic: false, image: Some(image) } }
+fn image_span(like: &Span, image: ImageRef) -> Span { Span { text: String::new(), color: CLEAR, size: like.size, weight: 400, italic: false, image: Some(image), family: like.family.clone() } }
 /// The spans of a text with the pictures put in front of the characters at their offsets (`marks`, in order). `ghosts`: at this
 /// offset so many spans are not the text's (the caret and the input method's preview) and do not count.
 fn place_images(spans: Vec<Span>, (ghost_at, mut ghosts): (usize, usize), marks: &[(usize, ImageRef)]) -> Vec<Span> {
@@ -907,6 +933,8 @@ pub struct Host {
     zoom: Zoom,
     /// The size of the config's font (pt), as the last layout was told it (`Settings`, the one owner of it, gives it every layout).
     pt: f64,
+    /// The family of the config's font, as the last layout was told it (the same owner); the text of the conversation is in it.
+    family: Option<Arc<str>>,
     /// The modifiers held now (a Shift+click carries the selection).
     mods: Modifiers,
     /// The composer's work done on workers (pictures saved, thumbnails made) for a row, as the readings come.
@@ -1031,7 +1059,7 @@ impl Host {
         let same = reader.shown == path;
         reader.shown = path;
         match result {
-            Ok(t) => if let (true, Body::Ready(ready)) = (same, &mut reader.body) { ready.update(t); } else { reader.body = Body::Ready(Box::new(Ready::new(t, zoom, self.pt))); },
+            Ok(t) => if let (true, Body::Ready(ready)) = (same, &mut reader.body) { ready.update(t); } else { reader.body = Body::Ready(Box::new(Ready::new(t, zoom, (self.pt, self.family.clone())))); },
             Err(e) => reader.body = Body::Failed(e),
         }
         true
@@ -1093,14 +1121,16 @@ impl Host {
     pub fn is_ready(&self) -> bool { self.ready().is_some() }
     /// The row of the open reader.
     pub fn row(&self) -> Option<u64> { self.open.as_ref().map(|r| r.row) }
-    /// Before every layout: the paragraphs of the view and the scroll offset of the tree. `pt`: the size of the config's font.
-    pub fn prepare(&mut self, state: &mut ViewState, cx: &Cx, cache: &MeasureCache, pt: f64) {
+    /// Before every layout: the paragraphs of the view and the scroll offset of the tree. `look`: the config's font (its size and
+    /// family; the old hub's text view takes only these two of the font description, not its weight or style).
+    pub fn prepare(&mut self, state: &mut ViewState, cx: &Cx, cache: &MeasureCache, look: &Look) {
         let zoom = self.zoom.0;
-        self.pt = pt;
+        self.pt = look.pt;
+        self.family = look.family.split(':').next().filter(|f| !f.is_empty()).map(Arc::<str>::from);
         let Some(reader) = self.open.as_mut() else { return };
         reader.compose.zoom = zoom;
         let composer = reader.compose.fit(state, &TextMeasure::new(cx, cache));
-        if let Body::Ready(ready) = &mut reader.body { ready.prepare(state, cx, cache, composer, (zoom, pt)); }
+        if let Body::Ready(ready) = &mut reader.body { ready.prepare(state, cx, cache, composer, (zoom, self.pt, &self.family)); }
     }
     pub fn is_open(&self) -> bool { self.open.is_some() }
     pub fn focus(&self) -> Focus { self.open.as_ref().map_or(Focus::Text, |r| r.focus) }
@@ -1515,6 +1545,10 @@ impl Ui {
                 }
                 // Ctrl+C and Ctrl+Shift+C in the text copy its selection.
                 else if !searching && plain_ctrl && *unshifted == 0x63 { self.reader_copy(cx) }
+                // Ctrl+A in the text selects the whole conversation shown, as the old hub's text view does.
+                else if !searching && plain_ctrl && !mods.shift && *unshifted == 0x61 { self.reader_select_all(cx) }
+                // Esc in the text lets its selection go first; the next Esc clears the search (below).
+                else if !searching && *keysym == 0xff1b && self.reader.ready_mut().is_some_and(Ready::unselect) { true }
                 else {
                     let done = self.reader.key(*keysym, *unshifted, *mods, text.as_deref(), cx);
                     let m = TextMeasure::new(cx, &self.measures);
@@ -1609,9 +1643,12 @@ impl Ui {
     /// "Resume" item, with a message and without a new name). Nothing is sent while the text is blank or an earlier start is
     /// awaited. The text stays in the field until the session comes up. True when something changed on screen.
     pub(super) fn reader_send(&mut self, cx: &mut Cx) -> bool {
-        if self.link.is_waiting() { return false; }
         let Some(text) = self.reader.compose_text() else { return false };
         let Some(row) = self.reader.row() else { return false };
+        // A tab of this window runs the conversation: the text goes into its input box, nothing starts (`launch.rs`).
+        let running = self.model.sessions.iter().find(|s| s.id == row).and_then(|s| s.claude.clone());
+        if let Some(done) = running.and_then(|c| self.reader_send_live(row, &c, text.clone(), cx)) { return done; }
+        if self.link.is_waiting() { return false; }
         let Some((project_id, conversation)) = self.model.sessions.iter().find(|s| s.id == row).and_then(|s| s.claude.clone().map(|c| (s.project_id, c))) else {
             self.toast_error("This conversation has no id to resume", cx);
             return true;
@@ -1681,6 +1718,13 @@ impl Ui {
         if let Some(text) = self.reader.text_selection() { cx.copy(Board::Primary, text); }
         true
     }
+    /// Ctrl+A in the text: everything shown is selected and goes to the primary selection (as a selection made by the
+    /// pointer does). True when the reader is ready (the key is the reader's).
+    fn reader_select_all(&mut self, cx: &mut Cx) -> bool {
+        let Some(ready) = self.reader.ready_mut() else { return false };
+        if ready.select_all() && let Some(text) = ready.selected_text() { cx.copy(Board::Primary, text); }
+        true
+    }
     /// The script's `reader-copy`: Ctrl+C in the text.
     pub(super) fn reader_copy_script(&mut self, cx: &mut Cx) -> bool { self.reader.set_focus(Focus::Text); self.reader_copy(cx) }
     /// Ctrl+Shift+O: the selected text of the composer (trimmed, `@` and quotes taken off) is opened with open-path, with its menu
@@ -1721,7 +1765,7 @@ impl Ui {
                 let lines = ready.find.lines();
                 let head = lines.join("\n");
                 let head = head.get(..text_offset(lines, ready.find.caret()).min(head.len())).unwrap_or_default();
-                let st = text::style(&Span { text: String::new(), color: CLEAR, size: FIND_SIZE, weight: 400, italic: false, image: None }, 1.0);
+                let st = text::style(&Span { text: String::new(), color: CLEAR, size: FIND_SIZE, weight: 400, italic: false, image: None, family: None }, 1.0);
                 let left = t.rect.x + cx.measure_text(head, &st).w as i32;
                 Rect::new(left, t.rect.y, left + 1, t.rect.bottom().max(t.rect.y + 1))
             }),
@@ -1901,7 +1945,7 @@ mod tests {
         assert!(ui.laid.get(Key::from_text("reader-count")).is_none());
         assert!(!cx.take_quit(), "Esc cleared the search and did not quit the window");
         press(&mut ui, &mut cx, 0xff1b, false);
-        assert!(cx.take_quit(), "Esc with an empty search is what it was");
+        assert!(!cx.take_quit(), "Esc with an empty search does nothing: the hub closes by Ctrl+Q");
     }
     #[test]
     fn a_cut_conversation_says_so() {
@@ -2564,7 +2608,7 @@ mod tests {
     #[test]
     fn a_point_of_a_laid_out_paragraph_is_a_place_in_its_text_and_words_and_lines_are_found() {
         fn stub(s: &str, _: &TextStyle) -> crate::app::Size { crate::app::Size { w: s.chars().count() as u32 * 8, h: 16 } }
-        let spec = spec_of(&Block { role: Role::User, time: None, text: "hello world\nnext".into() }, 13.0).0;
+        let spec = spec_of(&Block { role: Role::User, time: None, text: "hello world\nnext".into() }, 13.0, None).0;
         let full: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
         assert_eq!(full, "You\nhello world\nnext");
         let lines = text::layout(&spec, Some(1000), 120, stub);
@@ -2580,7 +2624,7 @@ mod tests {
     }
     #[test]
     fn a_drag_selects_in_one_paragraph_and_across_three_two_clicks_a_word_three_a_line() {
-        let mut r = Ready::new(transcript(), 1.0, 11.0);
+        let mut r = Ready::new(transcript(), 1.0, (11.0, None));
         assert_eq!(full_of(&r.blocks[1]), "Claude\nmessage 1");
         r.press(spot(1, 7), 1, false);
         assert!(r.drag_to(spot(1, 14)));
@@ -2725,6 +2769,23 @@ mod tests {
         let other = ui.reader.paragraphs().into_iter().find(|id| id % 3 != 2).unwrap();
         assert!(near(size_of(&ui, other), big * 1.2), "the zoom multiplies it");
     }
+    /// The old hub's text view is monospace in the family of the config's `font` (its weight and style are not taken): the
+    /// label and the text of every paragraph are in it, and another family measures the paragraphs again.
+    #[test]
+    fn the_conversation_is_in_the_family_of_the_config_font() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let last = *ui.reader.paragraphs().last().unwrap();
+        let families = |ui: &Ui| ready_of(ui).frame.paras.iter().find(|p| p.id == last).map(|p| p.spec.spans.iter().map(|s| s.family.as_deref().map(str::to_string)).collect::<Vec<_>>()).unwrap();
+        assert_eq!(families(&ui), vec![Some("monospace".to_string()); 2], "the built-in `monospace 11`");
+        let before = ready_of(&ui).measured;
+        ui.settings.look.family = "Consolas:bold".into();
+        ui.rebuild(&mut cx);
+        assert_eq!(families(&ui), vec![Some("Consolas".to_string()); 2], "`Consolas Bold 10`: the family alone");
+        assert!(ready_of(&ui).measured > before, "measured again in the new family");
+        let laid = find(&ui.root, para_key(last).child_text("text")).map(|n| matches!(&n.kind, Kind::Leaf(Leaf::Text(s)) if s.spans.iter().all(|s| s.family.as_deref() == Some("Consolas"))));
+        assert_eq!(laid, Some(true), "the tree draws it in that family");
+    }
     #[test]
     fn the_search_field_edits_like_a_field_and_ctrl_f_selects_its_text() {
         let (mut ui, mut cx, _) = compose_rig("find");
@@ -2805,5 +2866,42 @@ mod tests {
         assert_eq!(thumbs_of(&ui)[0].size, Some((18, 36)), "a box of 24×36, the picture inside it");
         assert!(composer_spans(&ui).iter().any(|s| s.image.is_some()), "the thumbnail is in the text");
         tidy(&dir);
+    }
+    #[test]
+    fn the_scripts_selection_far_above_the_end_is_brought_on_the_screen_and_drawn() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        assert!(!laid(&ui, 0), "the reader stands at the end");
+        let _ = cx.take_marks(Rect::new(0, 0, 1405, 942));
+        let (marks, area) = ui.run_script(ScriptAction::ReaderSelect(3, 5), &mut cx);
+        assert!(marks > 0 && area > 0, "the step changed the screen: {marks} {area}");
+        let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
+        let chosen = ui.laid.get(para_key(0).child_text("chosen-box").child_number(0)).map(|i| i.rect);
+        assert!(chosen.is_some_and(|r| r.y >= scroll.y && r.bottom() <= scroll.bottom()), "the selection is drawn inside the visible text: {chosen:?} in {scroll:?}");
+    }
+    #[test]
+    fn escape_in_the_text_lets_the_selection_go_before_the_search_and_ctrl_a_selects_all_shown() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        ui.run_script(ScriptAction::ReaderSearch("needle".into()), &mut cx);
+        ui.run_script(ScriptAction::ReaderSelect(1, 2), &mut cx);
+        assert!(chosen_text(&ui).is_some() && ui.laid.get(para_key(0).child_text("chosen")).is_some());
+        press(&mut ui, &mut cx, 0xff1b, false);
+        assert_eq!((chosen_text(&ui), ui.reader.query()), (None, Some("needle")), "the first Esc: the selection goes, the search stays");
+        assert!(ui.laid.get(para_key(0).child_text("chosen")).is_none(), "and its boxes");
+        press(&mut ui, &mut cx, 0xff1b, false);
+        assert_eq!(ui.reader.query(), Some(""), "the second Esc: the search");
+        assert!(!cx.take_quit());
+        let _ = cx.take_copies();
+        chord(&mut ui, &mut cx, 'a', false);
+        let r = ready_of(&ui);
+        let shown: Vec<String> = r.blocks.iter().filter(|b| b.role != Role::ToolResult).map(full_of).collect();
+        let all = shown.join("\n\n");
+        assert_eq!(chosen_text(&ui).as_deref(), Some(all.as_str()), "every paragraph shown, the hidden tool outputs left out");
+        assert_eq!(cx.take_copies(), vec![(Board::Primary, all)], "the selection is the primary selection");
+        let last = *ui.reader.paragraphs().last().unwrap();
+        assert!(ui.laid.get(para_key(last).child_text("chosen")).is_some(), "drawn on the paragraphs on screen");
+        press(&mut ui, &mut cx, 0xff1b, false);
+        assert!(chosen_text(&ui).is_none());
     }
 }

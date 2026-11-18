@@ -106,18 +106,20 @@ fn opening_asks_for_the_sources_that_are_due_and_never_twice_at_once() {
     assert!(!ui.usage.open_window(after(602)), "an open window is not opened again");
 }
 #[test]
-fn a_reading_shows_loading_and_a_failed_source_shows_its_text() {
+fn a_source_has_a_section_once_it_answered_and_a_failed_source_shows_its_text() {
     let (mut ui, mut cx) = rig();
     ui.run_script(ScriptAction::UsageOpen, &mut cx);
     assert!(ui.usage.open && ui.laid.get(usage::popup_key()).is_some());
-    for title in ["Claude", "Codex", "Antigravity · second", "Antigravity · main", "Flow · second", "Flow · main"] { assert!(has(&ui, title), "{title}"); }
-    assert!(has(&ui, "Loading…"));
+    // The old hub's `render`: no source has answered — one line, no sections, nothing "loading" (the footer says it).
+    for title in ["Claude", "Codex", "Antigravity · second", "Antigravity · main", "Flow · second", "Flow · main"] { assert!(!has(&ui, title), "{title}"); }
+    assert!(has(&ui, "Open to load usage") && has(&ui, "Refreshing…") && !has(&ui, "Loading…") && !has(&ui, "Not read yet"));
     let now = Instant::now();
     ui.usage.finish(Source::AgyMain, Err("agy: not signed in".into()), now);
     ui.usage.finish(Source::Claude, Ok(vec![pool("Claude — 5 hours", "5h", 30.0, None), pool(CLAUDE_WEEK, "Week", 41.0, None)]), now);
     ui.rebuild(&mut cx);
+    assert!(has(&ui, "Claude") && has(&ui, "Antigravity · main") && !has(&ui, "Codex") && !has(&ui, "Open to load usage"), "the sources that answered");
     assert!(has(&ui, "agy: not signed in"), "the error text stands instead of rows");
-    assert!(has(&ui, "5h") && has(&ui, "Week") && has(&ui, "41%") && has(&ui, "resets Week"));
+    assert!(has(&ui, "5h") && has(&ui, "Week") && has(&ui, "41%") && !has(&ui, "resets Week"), "the reset column is not the detail");
     ui.usage.finish(Source::Claude, Err("429".into()), now);
     ui.rebuild(&mut cx);
     assert!(has(&ui, "Not updated — the last read failed: 429") && has(&ui, "Week"), "old rows stay, the failure is a line");
@@ -177,7 +179,7 @@ fn esc_and_a_click_outside_close_the_window_and_no_key_reaches_the_terminal() {
     click_at(&mut ui, &mut cx, 1300.0, 900.0);
     assert!(!ui.usage.open && ui.laid.get(usage::popup_key()).is_none());
     ui.event(key(0xff1b, true), &mut cx);
-    assert!(cx.take_quit(), "with nothing open Esc is what it was");
+    assert!(!cx.take_quit(), "with nothing open Esc does not close the hub (as in the old hub; Ctrl+Q does)");
 }
 #[test]
 fn the_account_menu_opens_upward_and_only_quit_works() {
@@ -267,4 +269,54 @@ fn a_disabled_limit_says_off_and_flow_is_one_line_and_the_sample_reads_nothing()
     assert!(has(&sample, "Not updated yet"));
     click(&mut sample, &mut cx, usage::refresh_key());
     assert!(sample.usage.asked.is_empty(), "the sample reads nothing");
+}
+#[test]
+fn a_failed_reading_does_not_count_as_fresh_and_claude_is_asked_again_at_the_next_opening() {
+    let (mut ui, _) = rig();
+    let t0 = Instant::now();
+    let after = |s: u64| t0 + Duration::from_secs(s);
+    let claude_asked = |ui: &mut Ui| std::mem::take(&mut ui.usage.asked).contains(&Source::Claude);
+    ui.usage.open_window(t0);
+    for source in Source::ALL { ui.usage.finish(source, if source == Source::Claude { Err("HTTP 429".into()) } else { Ok(Vec::new()) }, t0); }
+    ui.usage.asked.clear();
+    ui.usage.close();
+    ui.usage.open_window(after(10));
+    assert!(claude_asked(&mut ui), "a 429 is no reading: the next opening asks again, as the old hub's `claude_at`");
+    ui.usage.finish(Source::Claude, Ok(vec![pool(CLAUDE_WEEK, "Week", 40.0, None)]), after(20));
+    for source in [Source::Codex, Source::AgySecond, Source::AgyMain] { ui.usage.finish(source, Ok(Vec::new()), after(20)); }
+    ui.usage.close();
+    ui.usage.open_window(after(30));
+    assert!(!claude_asked(&mut ui), "a good reading 10 s old is kept");
+    for source in [Source::Codex, Source::AgySecond, Source::AgyMain] { ui.usage.finish(source, Ok(Vec::new()), after(30)); }
+    ui.usage.close();
+    ui.usage.open_window(after(200));
+    assert!(claude_asked(&mut ui));
+    ui.usage.finish(Source::Claude, Err("HTTP 429".into()), after(201));
+    for source in [Source::Codex, Source::AgySecond, Source::AgyMain] { ui.usage.finish(source, Ok(Vec::new()), after(201)); }
+    ui.usage.close();
+    ui.usage.open_window(after(210));
+    assert!(claude_asked(&mut ui), "the failure at 201 s left the good reading of 20 s as the last one");
+}
+#[test]
+fn the_reset_column_is_the_time_of_the_reset_and_a_sections_line_stands_under_its_title() {
+    let (mut ui, mut cx) = rig();
+    ui.run_script(ScriptAction::UsageOpen, &mut cx);
+    let now = chrono::Local::now();
+    let soon = now + chrono::Duration::minutes(90);
+    let later = now + chrono::Duration::days(3);
+    let mut five = pool("Claude — 5 hours", "5h", 20.0, None);
+    five.resets_at = Some(soon);
+    let mut week = pool(CLAUDE_WEEK, "Week", 40.0, None);
+    week.resets_at = Some(later);
+    ui.usage.finish(Source::Claude, Ok(vec![five, week]), Instant::now());
+    ui.usage.finish(Source::Codex, Err("codex: no session file".into()), Instant::now());
+    ui.rebuild(&mut cx);
+    assert!(has(&ui, &soon.format("%H:%M").to_string()) && has(&ui, &later.format("%a").to_string()), "HH:MM within a day, else the day: {:?}", shown(&ui));
+    assert!(!has(&ui, "resets 5h") && !has(&ui, "resets Week"), "not the detail");
+    let codex = Key::from_text("usage-section").child_number(1);
+    let title = ui.laid.get(codex.child_text("title")).unwrap().rect;
+    // The text of the line is drawn in its content box (inside its own padding).
+    let line = ui.laid.get(codex.child_text("note")).unwrap().inner;
+    assert_eq!(line.x, title.x, "the error line begins where the title of its section does");
+    assert!(line.y > title.y);
 }

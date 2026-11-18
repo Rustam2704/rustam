@@ -4,7 +4,7 @@ use super::model::{Card, Model, SessionRow, Status, split_sections};
 use super::text::rgba;
 use super::data::stable_id;
 use super::columns::{Column, DIVIDER};
-use super::widgets::{BG, ACCENT, MUTED, divider, fill, fixed, icon_button, panel, rail_badge, rail_letters, row_item, section_header, text, text_button, vscroll, with_badge};
+use super::widgets::{BG, ACCENT, MUTED, Mark, divider, fill, fixed, icon_button, panel, rail_badge, rail_letters, row_item, section_header, text, text_button, vscroll, with_badge, with_mark};
 
 pub const PROJECT_SCROLL: Key = Key(101);
 pub const SESSION_SCROLL: Key = Key(102);
@@ -43,9 +43,19 @@ pub struct ViewState {
     /// The fold "Delegate runs (N)" of the session column is open. Folded at start and whenever another project is chosen
     /// (the old hub's `delegates_expanded`, a field in memory: not kept in the state file).
     pub delegates_open: bool,
+    /// The header "Sessions" of the session column is open: the saved conversations and the fold of the delegates' runs
+    /// are listed. Folded at start, kept when another project is chosen (the old hub's `sessions_expanded`, a field in
+    /// memory: not kept in the state file).
+    pub sessions_open: bool,
+    /// The last screen of a session that ended while its terminal was shown: the node keeps it (see `launch.rs`).
+    pub held: Option<Held>,
 }
+/// A session whose unit is gone while the window's terminal node still shows its last screen. Set when the session of
+/// the node is `Removed`, cleared when the node goes (another row is chosen): from then on the tab is its card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, held: None } }
 }
 impl ViewState {
     pub fn projects_column(&self) -> Column { Column { width: self.project_width, folded: self.project_folded } }
@@ -89,7 +99,7 @@ fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
             let p = &model.projects[i];
             let mut row = with_badge(row_item(project_key(p.id), &p.name, &p.subtitle, &p.time, p.status, state.selected_project == p.id, false), &p.name, p.icon.as_deref());
             // Only the pinned rows are dragged (to reorder them); the line shows where a drop would put the row.
-            if section == 0 && lane.draggable { row.behave.drag = true; }
+            if section == 0 && lane.drags(p.id) { row.behave.drag = true; }
             let line = lane.line.filter(|slot| section == 0 && slot.row == p.id);
             out.push((40.0, match line { Some(slot) => super::reorder::mark(row, slot.after), None => row }));
         }
@@ -120,16 +130,20 @@ fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
     for b in model.background.iter().filter(|b| b.project_id == state.selected_project) { out.push((40.0, rail_letters(background_key(b.id), &b.name, b.status, false))); }
     out
 }
-/// The sessions of the selected project in the order of the column (open, then saved, then the delegates' runs while
-/// their fold is open): what Ctrl+Tab and Ctrl+1..9 walk and the rail shows. A folded delegate row is in neither.
+/// The sessions of the selected project in the order of the column (open, then saved while "Sessions" is open, then the
+/// delegates' runs while their fold is open too): what Ctrl+Tab and Ctrl+1..9 walk and the rail shows. A folded row is
+/// in neither.
 pub fn session_ring(model: &Model, state: &ViewState) -> Vec<u64> {
     let (open, saved, delegates) = column_groups(model, state);
-    let delegates = if state.delegates_open { delegates } else { Vec::new() };
+    let saved = if state.sessions_open { saved } else { Vec::new() };
+    let delegates = if state.sessions_open && state.delegates_open { delegates } else { Vec::new() };
     open.into_iter().chain(saved).chain(delegates).map(|s| s.id).collect()
 }
+/// The key of the header "Sessions" of the session column (its fold).
+pub fn sessions_header_key() -> Key { Key::from_text("sessions-header") }
 /// The rows of the selected project as the column groups them (the old hub's rule): the open ones (a delegate's run that
 /// is open stands with them), the saved conversations, and the saved delegates' runs.
-fn column_groups<'a>(model: &'a Model, state: &ViewState) -> (Vec<&'a SessionRow>, Vec<&'a SessionRow>, Vec<&'a SessionRow>) {
+pub(super) fn column_groups<'a>(model: &'a Model, state: &ViewState) -> (Vec<&'a SessionRow>, Vec<&'a SessionRow>, Vec<&'a SessionRow>) {
     let mine = model.sessions.iter().filter(|s| s.project_id == state.selected_project);
     let (open, closed): (Vec<_>, Vec<_>) = mine.partition(|s| s.live);
     let (delegates, saved) = closed.into_iter().partition(|s| model.delegates.contains(&s.id));
@@ -154,21 +168,30 @@ fn note_row(key: Key, label: &str) -> Node {
     n.size.h = fixed(40.0); n.style.padding = Edges { left: 12.0, top: 12.0, right: 8.0, bottom: 0.0 };
     n
 }
-fn session_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
+fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     let mut out = Vec::new();
     out.push((40.0, row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false)));
     let (open, saved, delegates) = column_groups(model, state);
-    let row = |s: &SessionRow| (40.0, row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true));
+    let row = |s: &SessionRow| {
+        let item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
+        (40.0, match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item })
+    };
     if !open.is_empty() {
         out.push((48.0, section_header(Key::from_text("open-header"), "Open", true)));
-        out.extend(open.into_iter().map(&row));
+        // The open rows are dragged to a new place (the order of the tabs); the line shows where a drop would put the row.
+        out.extend(open.into_iter().map(|s| {
+            let (h, mut item) = row(s);
+            if lane.drags(s.id) { item.behave.drag = true; }
+            (h, match lane.line.filter(|slot| slot.row == s.id) { Some(slot) => super::reorder::mark(item, slot.after), None => item })
+        }));
     }
-    // The saved delegates' runs stand under the saved conversations, behind their fold (folded until it is clicked).
+    // "Sessions" folds the saved conversations and the delegates' runs with their own fold (the old hub's rule: the fold
+    // of the runs is there only while "Sessions" is open); both are folded until clicked.
     if !saved.is_empty() || !delegates.is_empty() {
-        out.push((48.0, section_header(Key::from_text("sessions-header"), "Sessions", true)));
-        out.extend(saved.into_iter().map(&row));
+        out.push((48.0, section_header(sessions_header_key(), "Sessions", state.sessions_open)));
+        if state.sessions_open { out.extend(saved.into_iter().map(&row)); }
     }
-    if !delegates.is_empty() {
+    if state.sessions_open && !delegates.is_empty() {
         let label = format!("{} Delegate runs ({})", if state.delegates_open { "▾" } else { "▸" }, delegates.len());
         out.push((40.0, plain_row(delegates_key(), &label, None)));
         if state.delegates_open { out.extend(delegates.into_iter().map(&row)); }
@@ -184,11 +207,43 @@ pub fn selected_terminal<'a>(model: &'a Model, state: &ViewState) -> Option<&'a 
     let id = state.selected_session?;
     model.sessions.iter().find(|s| s.id == id && s.project_id == state.selected_project)?.terminal.as_deref()
 }
-/// The saved conversation the work area reads: the selected row when it has no terminal and no dead-tab card, but a transcript file.
+/// The program of this rustam session's row has ended while its session keeps the screen.
+pub fn ended(row: &SessionRow) -> bool { matches!(row.own.as_ref().and_then(|o| o.state.as_ref()), Some(rustam_proto::ProgramState::Exited { .. })) }
+/// The row stands for the session whose last screen the terminal node holds: its card, or the stored row of its conversation.
+pub fn holds(state: &ViewState, row: &SessionRow) -> bool {
+    let Some(held) = &state.held else { return false };
+    row.card.as_ref().is_some_and(|c| c.session == held.session)
+        || (row.terminal.is_none() && row.card.is_none() && row.transcript.is_some() && held.conversation.is_some() && row.claude == held.conversation)
+}
+/// The session whose terminal fills the work area: the selected row's live one, or the held last screen the row stands for.
+pub fn selected_screen<'a>(model: &'a Model, state: &'a ViewState) -> Option<&'a str> {
+    if let Some(id) = selected_terminal(model, state) { return Some(id); }
+    let row = selected_row(model, state)?;
+    holds(state, row).then(|| state.held.as_ref().map(|h| h.session.as_str())).flatten()
+}
+/// The mark of a session row and its tooltip: the stop of an ended tab (its program ended, its unit gone in this run, or its
+/// last screen held), the ring of a dormant one (back from the last run without a session).
+fn row_mark(model: &Model, state: &ViewState, row: &SessionRow) -> Option<(Mark, String)> {
+    let mark = match &row.card {
+        Some(card) => if card.ended || holds(state, row) { Mark::Stop } else { Mark::Ring },
+        None if ended(row) || holds(state, row) => Mark::Stop,
+        None => return None,
+    };
+    let tip = match &row.card {
+        Some(card) => card.tip.clone(),
+        None => {
+            let dir = model.projects.iter().find(|p| p.id == row.project_id).map(|p| p.dir.display().to_string()).unwrap_or_default();
+            format!("{dir}{}", row.claude.as_ref().map(|c| format!("\n{c}")).unwrap_or_default())
+        }
+    };
+    Some((mark, tip))
+}
+/// The saved conversation the work area reads: the selected row when it has no terminal and no dead-tab card, but a transcript
+/// file; a card's row once its "Read transcript" was pressed. Not the row whose held last screen is shown.
 pub fn selected_reader<'a>(model: &'a Model, state: &ViewState) -> Option<(u64, &'a std::path::Path)> {
     let id = state.selected_session?;
     let row = model.sessions.iter().find(|s| s.id == id && s.project_id == state.selected_project)?;
-    if row.terminal.is_some() || row.card.is_some() { return None; }
+    if row.terminal.is_some() || holds(state, row) || (row.card.is_some() && state.reading != Some(row.id)) { return None; }
     // A conversation that runs in another terminal shows its card until "Read" is pressed.
     if row.foreign_pid.is_some() && state.reading != Some(row.id) { return None; }
     row.transcript.as_deref().map(|path| (row.id, path))
@@ -225,18 +280,26 @@ pub fn selected_card<'a>(model: &'a Model, state: &ViewState) -> Option<&'a Card
     model.sessions.iter().find(|s| s.id == id && s.project_id == state.selected_project)?.card.as_ref()
 }
 pub const RESUME_TAB: &str = "resume-tab";
+pub const READ_TAB: &str = "read-tab";
 pub const DROP_TAB: &str = "drop-tab";
-fn dead_card(card: &Card) -> Node {
+/// The card of a tab without a session (the old hub's dormant card): its title, what is known of it, and "Resume session",
+/// "Read transcript" (the reader of the row's transcript, when there is one) and "Discard".
+fn dead_card(card: &Card, row: &SessionRow) -> Node {
     let mut work = panel(Key::from_text("dead-card"), None, Vec::new());
     work.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
     work.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
+    // The buttons keep their width (the column would stretch them across the work area).
+    work.flex.gap = 6.0; work.flex.align = Align::Start;
     work.children.push(text(Key::from_text("dead-title"), card.title.as_str(), rgba(231, 238, 242), 20.0, true));
     for (i, line) in card.lines.iter().enumerate() {
         work.children.push(text(Key::from_text("dead-line").child_number(i as u64), line.as_str(), MUTED, 13.0, true));
     }
-    let resume = text_button(Key::from_text(RESUME_TAB), "Возобновить");
+    let mut resume = text_button(Key::from_text(RESUME_TAB), "Resume session");
+    if card.no_id { resume.behave.tooltip = Some("No conversation id was recorded for this tab".into()); }
     work.children.push(if card.can_resume { resume } else { dimmed(resume) });
-    work.children.push(text_button(Key::from_text(DROP_TAB), "Убрать"));
+    let read = text_button(Key::from_text(READ_TAB), "Read transcript");
+    work.children.push(if row.transcript.is_some() { read } else { dimmed(read) });
+    work.children.push(text_button(Key::from_text(DROP_TAB), "Discard"));
     work
 }
 #[cfg(test)]
@@ -247,8 +310,10 @@ pub struct Chrome {
     pub strip: Option<Node>, pub ring: Option<Node>,
     /// The search field and, while it holds a query, the rows of the results (made by `search.rs`).
     pub search_field: Option<Node>, pub search_rows: Option<Vec<(f32, Node)>>,
-    /// Whether the pinned rows may be dragged and where the line of a drag shows (made by `reorder.rs`).
-    pub reorder: super::reorder::Lane,
+    /// Which pinned and open rows may be dragged and where the line of a drag shows (made by `reorder.rs`).
+    pub reorder: super::reorder::Lanes,
+    /// The menu button of the header, after the ring (made by `header_menu.rs`).
+    pub header_menu: Option<Node>,
 }
 /// The window; `reader` is the work area of the open reader (made by `reader.rs` for the selected saved conversation).
 pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: Chrome) -> Node {
@@ -283,7 +348,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let strip_height = if chrome.strip.is_some() { super::account::BAR } else { 0.0 };
     let project_height = (state.viewport.h - rustam_tree::logical_px(head + strip_height, scale)).max(0);
     // With a query the results take the place of the sections; the rail ignores the query.
-    let project_entries = if state.project_folded { project_rail_entries(model, state) } else { chrome.search_rows.take().unwrap_or_else(|| section_entries(model, state, &chrome.reorder)) };
+    let project_entries = if state.project_folded { project_rail_entries(model, state) } else { chrome.search_rows.take().unwrap_or_else(|| section_entries(model, state, &chrome.reorder.pinned)) };
     project_children.push(vscroll(list_key, project_entries, project_offset, project_height, scale));
     project_children.extend(chrome.strip);
     if !state.projects_hidden {
@@ -300,23 +365,28 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
         session_top.children.push(if state.launching { dimmed(plus) } else { plus });
         session_top.children.push(text(Key::from_text("sessions-label"), "Sessions", MUTED, 11.0, true));
         session_top.children.extend(chrome.ring);
+        session_top.children.extend(chrome.header_menu);
     }
-    let session_entries = if state.session_folded { session_rail_entries(model, state) } else { session_entries(model, state) };
+    let session_entries = if state.session_folded { session_rail_entries(model, state) } else { session_entries(model, state, &chrome.reorder.open) };
     let session_offset = state.tree.scroll.get(&SESSION_SCROLL).copied().unwrap_or_default().y;
     let session_height = (state.viewport.h - rustam_tree::logical_px(52.0, scale)).max(0);
     root.children.push(panel(Key::from_text("sessions-panel"), Some(state.sessions_column().shown()), vec![session_top, vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale)]));
     root.children.push(divider(Key::from_text("session-divider")));
 
-    if let Some(id) = selected_terminal(model, state) {
+    if let Some(id) = selected_screen(model, state) {
         // The terminal takes the whole work area, with no panel padding.
         let mut term = Node::new(TERM_VIEW, Kind::Leaf(Leaf::Term(TermSpec { id: stable_id(id) })));
         term.size.w = fill(); term.size.h = fill();
-        // A live rustam session has its bar over the terminal.
-        root.children.push(match selected_row(model, state) { Some(row) => bar::work_column(row, state.bars.get(id), term), None => term });
+        // A live rustam session has its bar over the terminal; a held last screen has the strip "Session ended" over it.
+        root.children.push(match (selected_row(model, state), &state.held) {
+            (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, held.can_resume),
+            (Some(row), _) => bar::work_column(row, state.bars.get(id), term),
+            (None, _) => term,
+        });
         return root;
     }
     if let Some(node) = reader { root.children.push(node); return root; }
-    if let Some(card) = selected_card(model, state) { root.children.push(dead_card(card)); return root; }
+    if let Some((card, row)) = selected_row(model, state).and_then(|row| row.card.as_ref().map(|c| (c, row))) { root.children.push(dead_card(card, row)); return root; }
     if let Some((row, pid)) = selected_foreign(model, state).and_then(|row| row.foreign_pid.map(|pid| (row, pid))) { root.children.push(foreign_card(row, pid)); return root; }
     let selected = model.projects.iter().find(|p| p.id == state.selected_project);
     let mut work = panel(Key::from_text("work-panel"), None, Vec::new());
@@ -325,8 +395,9 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     work.children.push(text(Key::from_text("work-title"), selected.map_or("Project", |p| &p.name), rgba(231, 238, 242), 20.0, true));
     work.children.push(text(Key::from_text("work-path"), selected.map_or("", |p| &p.path), ACCENT, 13.0, true));
     work.children.push(text(Key::from_text("work-summary"), selected.map_or("", |p| &p.subtitle), MUTED, 13.0, true));
-    let count = |live: bool| model.sessions.iter().filter(|s| s.project_id == state.selected_project && s.live == live).count();
-    let counts = if selected.is_some() { format!("{} open, {} saved sessions", count(true), count(false)) } else { String::new() };
+    // The groups of the column (the old hub's `workspace.rs:447`): a saved session is no delegate's run.
+    let (open, saved, _) = column_groups(model, state);
+    let counts = if selected.is_some() { format!("{} open, {} saved sessions", open.len(), saved.len()) } else { String::new() };
     work.children.push(text(Key::from_text("work-counts"), counts, MUTED, 13.0, true));
     work.children.push(text(Key::from_text("work-placeholder"), "Terminal and pages are coming in the next steps", MUTED, 13.0, true));
     root.children.push(work); root
@@ -361,6 +432,8 @@ pub(super) mod delegate_tests {
     struct Rig { ui: Ui, cx: Cx }
     fn rig(model: Model) -> Rig {
         let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        // "Sessions" open: the saved rows and the fold of the runs are listed.
+        ui.state.sessions_open = true;
         let mut cx = Cx::default();
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         Rig { ui, cx }
@@ -376,33 +449,83 @@ pub(super) mod delegate_tests {
     #[test]
     fn delegates_stand_under_their_fold_folded_and_an_open_one_stands_with_the_open_rows() {
         let model = with_delegates();
-        let state = ViewState::default();
-        let entries = session_entries(&model, &state);
+        let lane = crate::ui::reorder::Lane::default();
+        let state = ViewState { sessions_open: true, ..ViewState::default() };
+        let entries = session_entries(&model, &state, &lane);
         let ks = keys(&entries);
         let at = |k: Key| ks.iter().position(|x| *x == k);
         assert!(at(session_key(100)).is_none() && at(session_key(101)).is_none(), "folded: the saved runs are not listed");
         assert!(at(session_key(102)).unwrap() < at(Key::from_text("sessions-header")).unwrap(), "the open run stands with the open rows");
         assert!(at(session_key(12)).unwrap() < at(delegates_key()).unwrap(), "the fold comes after the saved conversations");
         assert_eq!(label(&entries, delegates_key()).as_deref(), Some("▸ Delegate runs (2)"), "N counts the saved runs");
-        let open = ViewState { delegates_open: true, ..ViewState::default() };
-        let entries = session_entries(&model, &open);
+        let open = ViewState { delegates_open: true, sessions_open: true, ..ViewState::default() };
+        let entries = session_entries(&model, &open, &lane);
         let ks = keys(&entries);
         assert_eq!(label(&entries, delegates_key()).as_deref(), Some("▾ Delegate runs (2)"));
         let fold = ks.iter().position(|k| *k == delegates_key()).unwrap();
         assert_eq!(&ks[fold + 1..fold + 3], &[session_key(100), session_key(101)], "open: the runs follow the fold");
         // No saved run: no fold. The sample (no delegates) and another project.
-        assert!(!keys(&session_entries(&Model::sample(), &open)).contains(&delegates_key()));
-        let other = ViewState { selected_project: 1, delegates_open: true, ..ViewState::default() };
-        assert!(!keys(&session_entries(&model, &other)).contains(&delegates_key()));
+        assert!(!keys(&session_entries(&Model::sample(), &open, &lane)).contains(&delegates_key()));
+        let other = ViewState { selected_project: 1, delegates_open: true, sessions_open: true, ..ViewState::default() };
+        assert!(!keys(&session_entries(&model, &other, &lane)).contains(&delegates_key()));
+    }
+    /// The old hub's `header:sessions` (`workspace.rs:448-459`): folded, it hides the saved conversations and the fold of
+    /// the delegates' runs (even an open fold), and they leave the ring and the rail; the open rows stay.
+    #[test]
+    fn the_sessions_header_folds_the_saved_rows_and_the_delegates_runs() {
+        let model = with_delegates();
+        let lane = crate::ui::reorder::Lane::default();
+        let folded = ViewState { delegates_open: true, ..ViewState::default() };
+        let ks = keys(&session_entries(&model, &folded, &lane));
+        assert!(ks.contains(&sessions_header_key()) && ks.contains(&session_key(0)) && ks.contains(&session_key(102)));
+        for id in [6, 12, 100, 101] { assert!(!ks.contains(&session_key(id)), "{id} is folded"); }
+        assert!(!ks.contains(&delegates_key()), "no fold of the runs while \"Sessions\" is folded");
+        assert_eq!(label(&session_entries(&model, &folded, &lane), sessions_header_key()).as_deref(), Some("▸  Sessions"));
+        let ring = session_ring(&model, &folded);
+        assert!(ring.contains(&102) && ring.iter().all(|id| ![6, 12, 100, 101].contains(id)), "{ring:?}");
+        assert!(!keys(&session_rail_entries(&model, &folded)).contains(&session_key(12)));
+        let open = ViewState { sessions_open: true, ..ViewState::default() };
+        assert_eq!(label(&session_entries(&model, &open, &lane), sessions_header_key()).as_deref(), Some("▾  Sessions"));
+        assert_eq!(&session_ring(&model, &open)[ring.len()..], &[6, 12], "open: the saved rows follow the open ones");
+    }
+    #[test]
+    fn a_click_on_sessions_and_the_script_step_fold_it_and_another_project_keeps_it() {
+        assert!(matches!(parse_script("sessions-toggle").unwrap()[..], [ScriptAction::SessionsToggle]));
+        let mut r = rig(with_delegates());
+        r.ui.state.sessions_open = false;
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(session_key(12)).is_none());
+        press(&mut r, sessions_header_key(), 0x110);
+        assert!(r.ui.state.sessions_open && r.ui.laid.get(session_key(12)).is_some() && r.ui.laid.get(delegates_key()).is_some());
+        press(&mut r, sessions_header_key(), 0x110);
+        assert!(!r.ui.state.sessions_open && r.ui.laid.get(session_key(12)).is_none() && r.ui.laid.get(delegates_key()).is_none());
+        r.ui.run_script(ScriptAction::SessionsToggle, &mut r.cx);
+        assert!(r.ui.state.sessions_open && r.ui.laid.get(session_key(12)).is_some());
+        r.ui.run_script(ScriptAction::SelectProject(1), &mut r.cx);
+        assert!(r.ui.state.sessions_open, "the fold is the column's, not the project's (the old hub keeps it)");
+    }
+    /// "N open, M saved sessions" counts as the column groups: the delegates' saved runs are no saved sessions (the old
+    /// hub's `workspace.rs:447`), an open run is open. Project 0 of the sample: 15 open rows (one a run), 2 saved.
+    #[test]
+    fn the_counts_leave_the_delegates_runs_out_of_the_saved_sessions() {
+        fn counts(node: &Node) -> Option<String> {
+            if node.key == Key::from_text("work-counts") && let Kind::Leaf(Leaf::Text(spec)) = &node.kind { return Some(spec.spans.iter().map(|s| s.text.as_str()).collect()); }
+            node.children.iter().find_map(counts)
+        }
+        let model = with_delegates();
+        let (open, saved, runs) = column_groups(&model, &ViewState::default());
+        assert_eq!((open.len(), saved.len(), runs.len()), (15, 2, 2));
+        assert_eq!(counts(&view(&model, &ViewState::default())).as_deref(), Some("15 open, 2 saved sessions"));
     }
     #[test]
     fn the_ring_and_the_rail_leave_folded_runs_out() {
         let model = with_delegates();
-        let folded = session_ring(&model, &ViewState::default());
+        let sessions = ViewState { sessions_open: true, ..ViewState::default() };
+        let folded = session_ring(&model, &sessions);
         assert!(folded.contains(&102) && !folded.contains(&100) && !folded.contains(&101));
-        let open = ViewState { delegates_open: true, ..ViewState::default() };
+        let open = ViewState { delegates_open: true, sessions_open: true, ..ViewState::default() };
         assert_eq!(&session_ring(&model, &open)[folded.len()..], &[100, 101], "open: the runs end the ring");
-        let rail = keys(&session_rail_entries(&model, &ViewState::default()));
+        let rail = keys(&session_rail_entries(&model, &sessions));
         assert!(rail.contains(&session_key(102)) && !rail.contains(&session_key(100)));
     }
     #[test]

@@ -81,10 +81,13 @@ pub fn enter_action(state: &PaneState) -> Option<bool> {
     }
 }
 
-/// The label for the state; `None` when nothing needs saying.
-pub fn status_text(state: &PaneState) -> Option<String> {
+/// The label for the state; `None` when nothing needs saying. `end_shown_outside`: the window shows the end of the
+/// program itself (the hub's strip "Session ended" stands over the screen of an exited program), so an exit is not
+/// said again here; the other ends (asked to close, processes left) and a lost connection are the node's to say.
+pub fn status_text(state: &PaneState, end_shown_outside: bool) -> Option<String> {
     use PaneState as S;
     Some(match state {
+        S::Ended(ProgramState::Exited { .. }) if end_shown_outside => return None,
         S::Connecting => "Подключение…".into(),
         S::Snapshot => "Загрузка…".into(),
         S::Live => return None,
@@ -177,10 +180,23 @@ mod tests {
         assert_eq!(enter_action(&S::Closed("a".into())), Some(false));
         assert_eq!(enter_action(&S::Live), None);
         assert_eq!(enter_action(&S::Refused("r".into())), None);
-        assert!(status_text(&S::Live).is_none());
-        assert!(status_text(&S::Ended(exited(7))).unwrap().contains("кодом 7"));
-        assert!(status_text(&S::Ended(ProgramState::CloseRequested)).unwrap().contains("закрыться"));
-        assert!(status_text(&S::Ended(ProgramState::Leftover)).unwrap().contains("процессы"));
-        assert!(status_text(&S::PeerNewer).unwrap().contains("более новой версией"));
+        assert!(status_text(&S::Live, false).is_none());
+        assert!(status_text(&S::Ended(exited(7)), false).unwrap().contains("кодом 7"));
+        assert!(status_text(&S::Ended(ProgramState::CloseRequested), false).unwrap().contains("закрыться"));
+        assert!(status_text(&S::Ended(ProgramState::Leftover), false).unwrap().contains("процессы"));
+        assert!(status_text(&S::PeerNewer, false).unwrap().contains("более новой версией"));
+    }
+
+    /// In the hub the strip "Session ended" says that the program exited: the node's line does not say it twice. A lost
+    /// connection to a living session and the other ends are still the node's line.
+    #[test]
+    fn an_exit_shown_by_the_window_is_not_said_again() {
+        assert_eq!(status_text(&S::Ended(exited(0)), true), None);
+        assert_eq!(status_text(&S::Ended(ProgramState::Exited { code: None, signal: Some(9) }), true), None);
+        assert!(status_text(&S::Closed("eof".into()), true).unwrap().starts_with("Отключено: eof"));
+        assert!(status_text(&S::TooSlow, true).unwrap().starts_with("Отключено"));
+        assert!(status_text(&S::Ended(ProgramState::Leftover), true).unwrap().contains("процессы"));
+        assert!(status_text(&S::Ended(ProgramState::CloseRequested), true).unwrap().contains("закрыться"));
+        assert!(status_text(&S::Ended(exited(3)), false).unwrap().contains("кодом 3"), "the --attach window says it");
     }
 }

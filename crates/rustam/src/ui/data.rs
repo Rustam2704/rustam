@@ -85,6 +85,9 @@ pub struct World {
     note: Option<String>,
     /// The hub's config of the last load, and whether the window has not yet taken it (`take_config`).
     config: Option<(rustam_data::store::projects::Config, bool)>,
+    /// A problem of `config.toml` the window has not said yet: the first load's, and a later load's that differs from
+    /// the load before it (the old hub's rule); said once, as a toast (`take_config_problem`).
+    config_problem: Option<String>,
     loaded: bool,
     /// Status of every live session at the previous read, to tell a new or changed unknown session from a repeat.
     seen: HashMap<String, String>,
@@ -122,9 +125,9 @@ impl World {
     pub fn sessions_failed(&mut self, error: &str) { self.sessions_error = Some(format!("сессии rustam недоступны: {error}")); }
     pub fn replace(&mut self, l: Loaded) {
         self.seen = l.live.iter().map(|s| (s.session_id.clone(), s.status.clone())).collect();
-        let registry = l.registry_unreadable.map(|e| format!("реестр не читается: {e}"));
-        let config = l.config.load_error.as_ref().map(|e| format!("config.toml не используется: {e}"));
-        self.note = match (registry, config) { (Some(r), Some(c)) => Some(format!("{r}; {c}")), (r, c) => r.or(c) };
+        self.note = l.registry_unreadable.map(|e| format!("реестр не читается: {e}"));
+        let before = self.config.as_ref().and_then(|(c, _)| c.load_error.as_ref());
+        if let Some(problem) = l.config.load_error.as_ref().filter(|p| before != Some(*p)) { self.config_problem = Some(problem.clone()); }
         self.config = Some((l.config, true));
         self.projects = l.projects;
         self.live = l.live;
@@ -134,6 +137,8 @@ impl World {
     pub fn take_config(&mut self) -> Option<rustam_data::store::projects::Config> {
         self.config.as_mut().filter(|(_, fresh)| *fresh).map(|(config, fresh)| { *fresh = false; config.clone() })
     }
+    /// The problem of `config.toml` not said yet, once.
+    pub fn take_config_problem(&mut self) -> Option<String> { self.config_problem.take() }
     pub fn failed(&mut self, error: &str) { self.note = Some(format!("загрузка не удалась: {error}")); self.loaded = true; }
     pub fn loaded(&self) -> bool { self.loaded }
     pub fn live(&self) -> &[LiveSession] { &self.live }
@@ -216,7 +221,8 @@ impl World {
                     Some(rid) => {
                         let info = self.rustam.get(rid);
                         let subtitle = match info { Some(i) => with_marks(Some(subtitle), i), None => subtitle };
-                        SessionRow { id: stable_id(rid), project_id: id, name: session_name(s, live), subtitle, live: true, status, time: String::new(), terminal: Some(rid.to_string()), card: None, own: info.map(own_state), transcript: None, claude: Some(s.id.clone()), foreign_pid: None }
+                        // The tab runs a conversation of the store: its transcript is the store's (read and shown by "Read transcript").
+                        SessionRow { id: stable_id(rid), project_id: id, name: session_name(s, live), subtitle, live: true, status, time: String::new(), terminal: Some(rid.to_string()), card: None, own: info.map(own_state), transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: None }
                     }
                     None => SessionRow { id: stable_id(&s.id), project_id: id, name: session_name(s, live), subtitle, live: live.is_some(), status,
                         time: if live.is_some() { String::new() } else { ago(now, s.last_activity) }, terminal: None, card: None, own: None, transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: live.map(|l| l.pid) },
@@ -317,12 +323,21 @@ impl Data {
     }
     /// The sessions the window is connected to; `None` when the session bus could not be reached (nothing can be judged dead then).
     pub fn live_ids(&self) -> Option<Vec<String>> { self.sessions.as_ref().map(Sessions::live_ids) }
+    /// The conversations a running background agent holds (the original's `running_bg_ids`: the list keeps only the jobs
+    /// that are alive, `set_bg`).
+    pub fn running_bg_ids(&self) -> Vec<String> { self.world.bg.iter().filter_map(|b| b.session_id.clone()).collect() }
+    /// The background jobs alive now (the original's `store.bg`): the store's rules of deleting are given this list.
+    pub fn running_bg(&self) -> Vec<BgSession> { self.world.bg.clone() }
     /// Send a message to a session through the window's observer connection.
     pub fn send(&self, id: &str, message: rustam_proto::frame::Message) -> Result<(), String> {
         self.sessions.as_ref().ok_or_else(|| "сессии недоступны".to_string())?.send(id, message)
     }
     /// The config of the last load, once (`None`: no new load since the last call).
     pub fn take_config(&mut self) -> Option<rustam_data::store::projects::Config> { self.world.take_config() }
+    /// The problem of `config.toml` the window has not said yet (a toast with "OK"), once.
+    pub fn take_config_problem(&mut self) -> Option<String> { self.world.take_config_problem() }
+    /// The model of what the data holds now (the one `pump` gives when the data changes).
+    pub fn model_now(&self) -> Model { self.world.model(Utc::now()) }
     /// The session news taken by `pump` since the last call.
     pub fn take_events(&mut self) -> Vec<SessionEvent> { std::mem::take(&mut self.events) }
     /// Join the window's loop: the load result and every watch event land in the inbox and wake the loop.
@@ -753,6 +768,8 @@ mod ui_tests {
         let terminals: Vec<_> = m.sessions.iter().filter(|s| s.terminal.is_some()).collect();
         assert_eq!(terminals.len(), 1);
         assert_eq!((terminals[0].id, terminals[0].terminal.as_deref(), terminals[0].name.as_str()), (stable_id("r1"), Some("r1"), "title a2"), "the key is the session's, the name is the stored row's");
+        let stored = base.sessions.iter().find(|s| s.claude.as_deref() == Some("a2")).and_then(|s| s.transcript.clone());
+        assert!(stored.is_some() && terminals[0].transcript == stored, "the transcript of the conversation is the tab's (u-t4)");
     }
     #[test]
     fn a_session_outside_every_project_gives_no_row() {
@@ -1196,9 +1213,14 @@ mod ui_tests {
         assert!(ui.pane.is_some() && ui.focus_term);
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")), "the selection stays on the row");
-        assert!(ui.pane.is_none() && !ui.focus_term, "the node is gone");
+        assert!(ui.pane.is_some(), "the node keeps the last screen (u-t3: the old hub's ended tab)");
         let row = row_of(&ui, stable_id("n1")).unwrap();
         assert_eq!((row.subtitle.as_str(), row.terminal.as_deref()), ("завершена", None));
+        assert!(ui.laid.get(super::super::bar::ended_key()).is_some() && ui.laid.get(TERM_VIEW).is_some() && ui.laid.get(Key::from_text("dead-card")).is_none());
+        // Another row and back: the node is gone with its screen, the tab is its card.
+        click(&mut ui, &mut cx, Key::from_text("overview"));
+        click(&mut ui, &mut cx, session_key(stable_id("n1")));
+        assert!(ui.pane.is_none() && !ui.focus_term, "the node is gone");
         assert!(ui.laid.get(Key::from_text("dead-card")).is_some() && ui.laid.get(TERM_VIEW).is_none());
         assert_eq!(*reads.borrow(), ["n1"]);
         assert_eq!(stored(&mut ui, &path).tabs.len(), 1, "the tab stays in the file");
@@ -1270,7 +1292,7 @@ mod ui_tests {
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
         assert!(row_of(&ui, stable_id("n1")).is_some_and(|r| r.card.as_ref().is_some_and(|c| !c.can_resume)));
-        assert!(find(&ui.root, Key::from_text("resume-tab")).unwrap().behave.disabled);
+        assert!(find(&ui.root, super::super::bar::Tool::EndedResume.key()).unwrap().behave.disabled, "the held screen's strip: Resume dimmed");
         assert_eq!(ui.run_script(ScriptAction::ResumeTab, &mut cx), (0, 0));
         assert_eq!(requests.borrow().len(), 1);
     }
@@ -1281,7 +1303,9 @@ mod ui_tests {
         tab_up(&mut ui, &mut cx, &mut w);
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
-        click(&mut ui, &mut cx, Key::from_text("drop-tab"));
+        // The last screen is held: the strip's Close is the card's "Discard".
+        click(&mut ui, &mut cx, super::super::bar::Tool::EndedClose.key());
+        assert!(ui.pane.is_none());
         assert!(stored(&mut ui, &path).tabs.is_empty());
         assert!(stored(&mut ui, &path).selected_tab.is_empty());
         assert_eq!(ui.state.selected_session, None);
@@ -1457,16 +1481,24 @@ mod ui_tests {
         assert!(!ui.redo_for("c1"), "no plugin folder: no redo");
     }
     #[test]
-    fn the_config_of_a_load_reaches_the_settings_once_and_its_error_the_note() {
+    fn the_config_of_a_load_reaches_the_settings_once_and_its_error_a_toast_once() {
         let mut w = World::default();
-        let mut l = loaded(vec![], None);
-        l.config = config_with("Iosevka 13", 5, "claude", false);
-        l.config.load_error = Some("line 2: bad".into());
-        w.replace(l);
-        assert_eq!(w.model(now()).note.as_deref(), Some("config.toml не используется: line 2: bad"));
+        let with_error = |e: Option<&str>| { let mut l = loaded(vec![], None); l.config = config_with("Iosevka 13", 5, "claude", false); l.config.load_error = e.map(String::from); l };
+        w.replace(with_error(Some("line 2: bad")));
+        assert!(w.model(now()).note.is_none(), "the problem is no longer a note");
+        assert_eq!(w.take_config_problem().as_deref(), Some("line 2: bad"), "the first load's problem is said");
+        assert!(w.take_config_problem().is_none(), "once");
         let config = w.take_config().unwrap();
         assert_eq!(crate::ui::settings::Settings::from_config(&config).look.scrollback, 5);
         assert!(w.take_config().is_none(), "the same load is not taken twice");
+        w.replace(with_error(Some("line 2: bad")));
+        assert!(w.take_config_problem().is_none(), "the same problem again is not said again");
+        w.replace(with_error(Some("line 3: worse")));
+        w.replace(with_error(Some("line 3: worse")));
+        assert_eq!(w.take_config_problem().as_deref(), Some("line 3: worse"), "a new one is said, and a repeat before the window took it does not lose it");
+        w.replace(with_error(None));
+        w.replace(with_error(Some("line 3: worse")));
+        assert_eq!(w.take_config_problem().as_deref(), Some("line 3: worse"), "back after a good load: said again");
         w.replace(loaded(vec![], Some("bad json")));
         assert_eq!(w.model(now()).note.as_deref(), Some("реестр не читается: bad json"));
         assert!(w.take_config().is_some());

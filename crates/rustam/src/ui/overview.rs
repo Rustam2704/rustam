@@ -4,8 +4,8 @@
 //! - what the page shows (title, pinned, archived, summary, key files): the model, i.e. the registry's file. The page
 //!   keeps no copy of it: a write goes to the registry and the page changes when the window's watch brings the new
 //!   model;
-//! - the right to write: `Gate`, made once at start from `rustam_data::write::access`. With no right every control of
-//!   the registry is dimmed and one line says why. The registry itself is opened at the first write;
+//! - the right to write and the registry open for writing: the window's one owner, `Ui.registry` (`registry.rs`); this
+//!   page is one of its writers. With no right every control of the registry is dimmed and one line says why;
 //! - the field being edited (the title or the summary): `Ui.overview.edit`, one field. Its editor holds the text while
 //!   the field has the keyboard, so a new model does not touch it. The field is left (and saved) by Enter (title),
 //!   a click elsewhere, another selection or the window losing the keyboard; Esc leaves the title as it was.
@@ -15,13 +15,10 @@
 //!   of the loop (`Ui::summary_done`), whatever page is shown then. The button of a folder in the list is dimmed.
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use calloop::{LoopHandle, channel};
-use rustam_data::load::Paths;
 use rustam_data::store::{SUMMARY_GAP, summary};
-use rustam_data::write::{self, Access, Registry};
 use rustam_edit::{Editor, Move, Pos};
 use rustam_tree::{Align, Color, Edges, Fills, Flex, ImageSpec, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, Span, Stroke, TextSpec, logical_px};
 use unicode_segmentation::UnicodeSegmentation;
@@ -36,89 +33,17 @@ use crate::wl::Win;
 use crate::wl::input::{InputEvent, Modifiers};
 
 pub(super) const TEXT: Color = Color { r: 225, g: 235, b: 240, a: 255 };
-/// Why deleting is off when only writing is on.
-const NO_DELETE: &str = "Deleting is available after the old hub is replaced";
 const WARN: Color = Color { r: 240, g: 138, b: 60, a: 255 };
 /// The caret drawn inside the text (the page needs no measuring of the text to place it).
 pub(super) const CARET: &str = "▏";
-
-/// The calls of the registry this page makes.
-pub trait Sink {
-    fn set_pinned(&mut self, project: &Path, value: bool) -> io::Result<()>;
-    fn set_archived(&mut self, project: &Path, value: bool) -> io::Result<()>;
-    fn set_title(&mut self, project: &Path, value: Option<String>) -> io::Result<()>;
-    fn set_summary(&mut self, project: &Path, value: String) -> io::Result<()>;
-    /// Put the pinned project at `to_index` among the shown pinned projects.
-    fn move_pinned(&mut self, project: &Path, to_index: usize) -> io::Result<()>;
-    fn set_session_name(&mut self, id: &str, name: String) -> io::Result<()>;
-    /// Move the transcript of the conversation `id` to the hub's trash; the registry itself re-checks the right.
-    fn delete_session(&mut self, id: &str, closed: bool) -> io::Result<PathBuf>;
-    /// A summary Claude generated arrives while the field shows `shown`: the store decides by its own rule
-    /// (`apply_generated_summary`) whether it replaces the summary or goes in front of the owner's text (`true`).
-    /// Only the store knows who wrote the stored summary, so a registry that is not the store cannot take it.
-    fn apply_generated_summary(&mut self, _project: &Path, _shown: &str, _generated: &str) -> io::Result<bool> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "this registry does not take generated summaries"))
-    }
-}
-impl Sink for Registry {
-    fn set_pinned(&mut self, project: &Path, value: bool) -> io::Result<()> { Registry::set_pinned(self, project, value) }
-    fn set_archived(&mut self, project: &Path, value: bool) -> io::Result<()> { Registry::set_archived(self, project, value) }
-    fn set_title(&mut self, project: &Path, value: Option<String>) -> io::Result<()> { Registry::set_title(self, project, value) }
-    fn set_summary(&mut self, project: &Path, value: String) -> io::Result<()> { Registry::set_summary(self, project, value) }
-    fn move_pinned(&mut self, project: &Path, to_index: usize) -> io::Result<()> { Registry::move_pinned(self, project, to_index) }
-    fn set_session_name(&mut self, id: &str, name: String) -> io::Result<()> { Registry::set_session_name(self, id, name) }
-    fn delete_session(&mut self, id: &str, closed: bool) -> io::Result<PathBuf> { Registry::delete_session(self, id, closed) }
-    fn apply_generated_summary(&mut self, project: &Path, shown: &str, generated: &str) -> io::Result<bool> { Registry::apply_generated_summary(self, project, shown, generated) }
-}
-
-/// Opens the registry for writing; called once, at the first write.
-pub type Opener = Box<dyn FnMut() -> Result<Box<dyn Sink>, String>>;
-
-/// The right to write to the registry and the registry once it is open.
-pub struct Gate { off: Option<String>, delete_off: Option<String>, opener: Opener, open: Option<Box<dyn Sink>> }
-impl Gate {
-    /// No right to write (and none to delete): `phrase` says why.
-    pub fn off(phrase: &str) -> Self {
-        let phrase = phrase.to_owned();
-        Self { off: Some(phrase.clone()), delete_off: Some(phrase.clone()), opener: Box::new(move || Err(phrase.clone())), open: None }
-    }
-    /// The right to write is given; `opener` opens the registry when the first write comes. Deleting is a separate
-    /// right (`write::delete_access`): it stays off here until `with_delete` or `real` gives it.
-    pub fn granted(opener: Opener) -> Self { Self { off: None, delete_off: Some(NO_DELETE.to_owned()), opener, open: None } }
-    /// The right to delete too, as a test gives it.
-    #[cfg(test)]
-    pub fn with_delete(mut self) -> Self { self.delete_off = None; self }
-    /// The right for the settings folder of `paths`, asked once (this window does not own the old hub's name yet).
-    pub fn real(paths: Paths) -> Self {
-        let delete = write::delete_access(&paths, false);
-        match write::access(&paths, false) {
-            Access::Denied(phrase) => Self::off(phrase),
-            access @ Access::Granted(_) => {
-                let mut gate = Self::granted(Box::new(move || Registry::open(&paths, &access).map(|r| Box::new(r) as Box<dyn Sink>)));
-                gate.delete_off = match delete { Access::Granted(_) => None, Access::Denied(phrase) => Some(phrase.to_owned()) };
-                gate
-            }
-        }
-    }
-    /// Why deleting a conversation is off, or `None` when it is allowed.
-    pub fn why_delete_off(&self) -> Option<&str> { self.delete_off.as_deref() }
-    /// Why writing is off, or `None` when it is allowed.
-    pub fn why_off(&self) -> Option<&str> { self.off.as_deref() }
-    fn sink(&mut self) -> Result<&mut dyn Sink, String> {
-        if self.open.is_none() { self.open = Some((self.opener)()?); }
-        match self.open.as_deref_mut() { Some(sink) => Ok(sink), None => Err("the registry is not open".to_owned()) }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field { Title, Summary }
 /// The field that has the keyboard: whose project, the editor and the text the field started with.
 pub struct Edit { field: Field, project: PathBuf, editor: Editor, base: String }
 
-pub struct Overview { pub gate: Gate, edit: Option<Edit>, pub summaries: Summaries }
-impl Default for Overview {
-    fn default() -> Self { Self { gate: Gate::off("sample data"), edit: None, summaries: Summaries::default() } }
-}
+#[derive(Default)]
+pub struct Overview { edit: Option<Edit>, pub summaries: Summaries }
 
 /// A generated summary as it comes back: the project's folder and Claude's text, or why there is none.
 pub type Generated = (PathBuf, Result<String, String>);
@@ -185,6 +110,7 @@ pub fn off_key() -> Key { Key::from_text("ov-off") }
 pub fn regenerate_key() -> Key { Key::from_text("ov-regenerate") }
 pub fn reference_key() -> Key { Key::from_text("ov-reference") }
 pub fn send_key() -> Key { Key::from_text("ov-send") }
+pub fn delete_key() -> Key { Key::from_text("ov-delete") }
 pub fn file_key(i: usize) -> Key { Key::from_text("ov-file").child_number(i as u64) }
 fn field_key(field: Field) -> Key { match field { Field::Title => title_key(), Field::Summary => summary_key() } }
 
@@ -206,7 +132,7 @@ pub(super) fn edit_spans_with(editor: &Editor, size: f32, caret_color: Color) ->
     let full = lines.join("\n");
     let caret = offset(lines, editor.caret()).min(full.len());
     let selection = editor.selection().map(|(a, b)| { let (x, y) = (offset(lines, a).min(full.len()), offset(lines, b).min(full.len())); (x.min(y), x.max(y)) }).filter(|(a, b)| b > a);
-    let span = |text: &str, color: Color| Span { text: text.to_string(), color, size, weight: 400, italic: false, image: None };
+    let span = |text: &str, color: Color| Span { text: text.to_string(), color, size, weight: 400, italic: false, image: None, family: None };
     let mut cuts = vec![0, full.len(), caret];
     if let Some((a, b)) = selection { cuts.extend([a, b]); }
     cuts.sort_unstable(); cuts.dedup();
@@ -261,9 +187,8 @@ fn framed(key: Key, spans: Vec<Span>, wrap: bool, focused: bool, enabled: bool) 
     n
 }
 
-/// The page of `project`.
-pub fn page(p: &ProjectRow, ov: &Overview) -> Node {
-    let off = ov.gate.why_off();
+/// The page of `project`; `off`: why the registry may not be written (the registry's owner says it).
+pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option<&str>) -> Node {
     let writable = off.is_none();
     let editing = |field: Field| ov.edit.as_ref().filter(|e| e.field == field && e.project == p.dir);
     let mut col = Node::new(Key::from_text("overview-content"), Kind::Col);
@@ -286,8 +211,16 @@ pub fn page(p: &ProjectRow, ov: &Overview) -> Node {
     });
     head.children.push(button(pin_key(), if p.pinned { "Unpin" } else { "Pin" }, p.pinned, writable));
     head.children.push(button(archive_key(), if p.archived { "Unarchive" } else { "Archive" }, p.archived, writable));
-    // Deleting a project waits for its own part: the dialog and the Trash.
-    head.children.push(dimmed(button(Key::from_text("ov-delete"), "Delete", false, false)));
+    // "Delete" (`delete.rs`): without the right to delete it is dimmed and still takes the click, to say why.
+    head.children.push(match delete_off {
+        None => button(delete_key(), "Delete", false, true),
+        Some(why) => {
+            let mut b = dimmed(button(delete_key(), "Delete", false, true));
+            b.behave.disabled = false; b.behave.click = true;
+            b.behave.tooltip = Some(why.into());
+            b
+        }
+    });
     col.children.push(head);
     if let Some(phrase) = off { col.children.push(wrapped(off_key(), phrase, WARN, 12.0)); }
 
@@ -301,8 +234,8 @@ pub fn page(p: &ProjectRow, ov: &Overview) -> Node {
     col.children.push(label("ov-summary-label", "Summary"));
     col.children.push(match editing(Field::Summary) {
         Some(e) => framed(summary_key(), edit_spans(&e.editor, 13.0), true, true, true),
-        None if p.summary.is_empty() => framed(summary_key(), vec![Span { text: "No summary yet".into(), color: MUTED, size: 13.0, weight: 400, italic: true, image: None }], true, false, writable),
-        None => framed(summary_key(), vec![Span { text: p.summary.clone(), color: if writable { TEXT } else { rgba(200, 210, 216) }, size: 13.0, weight: 400, italic: false, image: None }], true, false, writable),
+        None if p.summary.is_empty() => framed(summary_key(), vec![Span { text: "No summary yet".into(), color: MUTED, size: 13.0, weight: 400, italic: true, image: None, family: None }], true, false, writable),
+        None => framed(summary_key(), vec![Span { text: p.summary.clone(), color: if writable { TEXT } else { rgba(200, 210, 216) }, size: 13.0, weight: 400, italic: false, image: None, family: None }], true, false, writable),
     });
     let mut tools = row("ov-tools", 8.0);
     // While Claude writes this project's summary the button is held down and dimmed (the old hub: insensitive, with a
@@ -367,26 +300,12 @@ pub(super) fn edit_key(editor: &mut Editor, keysym: u32, unshifted: u32, mods: M
 }
 
 impl Ui {
-    /// Whether the registry may be written (the controls are dimmed when it may not).
-    pub(super) fn registry_writable(&self) -> bool { self.overview.gate.why_off().is_none() }
     /// The page for the work area: the selected project, when the Overview row is the selected one.
     pub(super) fn overview_node(&self) -> Option<Node> {
         if self.state.selected_session.is_some() { return None; }
-        self.model.projects.iter().find(|p| p.id == self.state.selected_project).map(|p| page(p, &self.overview))
+        self.model.projects.iter().find(|p| p.id == self.state.selected_project).map(|p| page(p, &self.overview, self.registry.why_off(), self.registry.why_delete_off()))
     }
     fn selected_row(&self) -> Option<&ProjectRow> { self.model.projects.iter().find(|p| p.id == self.state.selected_project) }
-    /// A call of the registry; an error is shown as a message "Could not save the {what}: …".
-    pub(super) fn registry_write(&mut self, what: &str, cx: &mut Cx, call: impl FnOnce(&mut dyn Sink) -> io::Result<()>) -> bool {
-        self.registry_call(&format!("Could not save the {what}"), cx, call)
-    }
-    /// A call of the registry; an error is shown as a message "{failure}: …".
-    pub(super) fn registry_call(&mut self, failure: &str, cx: &mut Cx, call: impl FnOnce(&mut dyn Sink) -> io::Result<()>) -> bool {
-        let result = match self.overview.gate.sink() { Ok(sink) => call(sink).map_err(|e| e.to_string()), Err(e) => Err(e) };
-        match result {
-            Ok(()) => true,
-            Err(why) => { self.toast_error(format!("{failure}: {why}"), cx); false }
-        }
-    }
     /// Pin or unpin project `id` (the menu's item and the page's button).
     pub(super) fn toggle_pinned(&mut self, id: u64, cx: &mut Cx) {
         if !self.registry_writable() { return; }
@@ -452,6 +371,7 @@ impl Ui {
         if key == regenerate_key() { self.regenerate_selected(cx); return Some(false); }
         if key == reference_key() { self.copy_project_reference(cx); return Some(false); }
         if key == send_key() { return Some(self.send_project_reference(cx)); }
+        if key == delete_key() { return Some(self.ask_delete_project(id, false, cx)); }
         let i = (0..self.selected_row()?.key_files.len()).find(|i| file_key(*i) == key)?;
         let file = self.selected_row()?.key_files.get(i)?.clone();
         self.open_with_desktop(file);
@@ -492,12 +412,17 @@ impl Ui {
     /// worker thread and its result comes back as an event (`summary_done`). Nothing is started without the right to
     /// write, for a project with no folder, or when it runs for that folder already. True when it started.
     pub(super) fn generate_summary(&mut self, dir: PathBuf, cx: &mut Cx) -> bool {
-        if !self.registry_writable() || dir.as_os_str().is_empty() { return false; }
-        let binary = self.settings.claude_bin.clone();
-        match self.overview.summaries.begin(&binary, &dir) {
+        match self.start_summary(&dir) {
             Ok(started) => { if started { self.rebuild(cx); } started }
             Err(why) => { self.toast_error(why, cx); false }
         }
+    }
+    /// The start itself: `Ok(true)` started, `Ok(false)` nothing started (no right, no folder, or it runs for that
+    /// folder already — its result will come all the same), `Err` the start that failed.
+    pub(super) fn start_summary(&mut self, dir: &Path) -> Result<bool, String> {
+        if !self.registry_writable() || dir.as_os_str().is_empty() { return Ok(false); }
+        let binary = self.settings.claude_bin.clone();
+        self.overview.summaries.begin(&binary, dir)
     }
     /// Take the generated summaries from the loop.
     pub(super) fn take_summaries(&mut self, cx: &mut Cx) {
@@ -509,6 +434,8 @@ impl Ui {
     /// result of a project that is not shown is written without a word on the screen.
     pub(super) fn summary_done(&mut self, dir: &Path, result: Result<String, String>, cx: &mut Cx) {
         if !self.overview.summaries.end(dir) { return; }
+        // The project the batch "Generate missing summaries" waits for: written by the batch's rule, the batch goes on.
+        if self.batch_waits_for(dir) { self.batch_result(dir, result, cx); return; }
         let on_screen = self.state.selected_session.is_none() && self.selected_row().is_some_and(|p| p.dir == dir);
         let typing = |edit: &Edit| edit.field == Field::Summary && edit.project == dir;
         let shown = match self.overview.edit.as_ref().filter(|e| typing(e)) {
@@ -516,7 +443,7 @@ impl Ui {
             None => self.model.projects.iter().find(|p| p.dir == dir).map(|p| p.summary.clone()).unwrap_or_default(),
         };
         let applied = result.and_then(|text| {
-            let sink = self.overview.gate.sink()?;
+            let sink = self.registry.sink()?;
             sink.apply_generated_summary(dir, &shown, &text).map(|typed| (text, typed)).map_err(|e| e.to_string())
         });
         match applied {
@@ -614,9 +541,11 @@ fn multiline_of(field: Field) -> bool { field == Field::Summary }
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::io;
     use std::rc::Rc;
     use std::sync::Arc;
     use crate::app::{Content, Size};
+    use crate::ui::registry::{Gate, Sink};
     use crate::ui::menu::{item_key, menu_key};
     use crate::ui::model::{Model, Status};
     use crate::ui::view::project_key;
@@ -635,13 +564,19 @@ mod tests {
         fn set_summary(&mut self, p: &Path, v: String) -> io::Result<()> { self.0.borrow_mut().push(format!("summary {} {v:?}", p.display())); Ok(()) }
         fn move_pinned(&mut self, p: &Path, to: usize) -> io::Result<()> { self.0.borrow_mut().push(format!("move {} {to}", p.display())); Ok(()) }
         fn set_session_name(&mut self, id: &str, n: String) -> io::Result<()> { self.0.borrow_mut().push(format!("name {id} {n:?}")); Ok(()) }
-        fn delete_session(&mut self, id: &str, closed: bool) -> io::Result<PathBuf> { self.0.borrow_mut().push(format!("delete {id} {closed}")); Ok(PathBuf::from("/trash")) }
+        fn delete_session(&mut self, id: &str, closed: bool, _: &[rustam_data::store::BgSession]) -> io::Result<PathBuf> { self.0.borrow_mut().push(format!("delete {id} {closed}")); Ok(PathBuf::from("/trash")) }
+        fn project_delete_blocker(&mut self, _: &Path, _: &[rustam_data::store::BgSession]) -> Option<String> { None }
+        fn delete_project(&mut self, p: &Path, _: &[rustam_data::store::BgSession]) -> io::Result<usize> { self.0.borrow_mut().push(format!("delete-project {}", p.display())); Ok(2) }
+        fn move_session(&mut self, id: &str, p: &Path, _: &[String]) -> io::Result<PathBuf> { self.0.borrow_mut().push(format!("move-to {id} {}", p.display())); Ok(p.to_path_buf()) }
         /// The store's rule for a stored summary Claude wrote earlier ("old summary"): only a shown text that is not
         /// empty and differs from it is the owner's.
         fn apply_generated_summary(&mut self, p: &Path, shown: &str, generated: &str) -> io::Result<bool> {
             self.0.borrow_mut().push(format!("generated {} {shown:?} {generated:?}", p.display()));
             Ok(!shown.trim().is_empty() && shown != "old summary")
         }
+        fn registration_blocker(&mut self, _: &Path) -> Option<String> { None }
+        fn register_project(&mut self, p: &Path) -> io::Result<()> { self.0.borrow_mut().push(format!("register {}", p.display())); Ok(()) }
+        fn set_icon(&mut self, p: &Path, icon: Option<String>) -> io::Result<()> { self.0.borrow_mut().push(format!("icon {} {icon:?}", p.display())); Ok(()) }
     }
     type Started = Rc<RefCell<Vec<(String, PathBuf)>>>;
     /// The generator replaced: it records what it was asked to start and gives nothing back by itself.
@@ -662,8 +597,8 @@ mod tests {
         let mut ui = Ui::new(Model { projects: vec![project(false, "old summary")], ..Model::default() }, Arc::new(UiStats::default()), Arc::default(), Vec::new());
         let calls: Calls = Rc::default();
         let spawned: Spawned = Rc::default();
-        if granted { let c = calls.clone(); ui.overview.gate = Gate::granted(Box::new(move || Ok(Box::new(Rec(c.clone()))))); }
-        else { ui.overview.gate = Gate::off("Реестр проектов сейчас ведёт старый хаб: изменения из этого окна выключены, пока оно не заменит его."); }
+        if granted { let c = calls.clone(); ui.registry = Gate::granted(Box::new(move || Ok(Box::new(Rec(c.clone()))))); }
+        else { ui.registry = Gate::off("Реестр проектов сейчас ведёт старый хаб: изменения из этого окна выключены, пока оно не заменит его."); }
         let log = spawned.clone();
         ui.link.hooks.spawn = Box::new(move |_, command| {
             log.borrow_mut().push((command.get_program().to_string_lossy().into_owned(), command.get_args().map(|a| a.to_string_lossy().into_owned()).collect()));
@@ -697,7 +632,9 @@ mod tests {
         }
         assert!(r.ui.laid.get(off_key()).is_none(), "with the right to write there is no line of explanation");
         for key in [regenerate_key(), reference_key(), send_key()] { assert!(!disabled(&r, key), "{key:?} is live"); }
-        assert!(disabled(&r, Key::from_text("ov-delete")), "delete waits for its part");
+        // Writing is given here, deleting is not: the button looks dimmed, says why and still takes the click.
+        let delete = r.ui.laid.get(delete_key()).unwrap();
+        assert!(!delete.behave.disabled && delete.behave.click && delete.behave.tooltip.as_deref() == Some("Deleting is available after the old hub is replaced"));
         assert!(!disabled(&r, pin_key()) && !disabled(&r, archive_key()));
         let mut next = r.ui.model.clone();
         next.sessions.push(crate::ui::model::SessionRow { id: 1, project_id: 0, name: "s".into(), subtitle: String::new(), live: false, status: Status::Gone, time: String::new(), terminal: None, card: None, own: None, claude: None, transcript: None, foreign_pid: None });
@@ -720,7 +657,7 @@ mod tests {
         assert!(calls(&r).is_empty() && !r.ui.toasts.is_shown());
         // The sample data has the same state with its own phrase.
         let sample = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
-        assert_eq!(sample.overview.gate.why_off(), Some("sample data"));
+        assert_eq!(sample.registry.why_off(), Some("sample data"));
         // Path and key files need no right.
         click(&mut r, path_key()); click(&mut r, file_key(0));
         assert_eq!(r.spawned.borrow().len(), 1);
@@ -749,7 +686,7 @@ mod tests {
     #[test]
     fn the_registry_error_is_a_message() {
         let mut r = rig(true);
-        r.ui.overview.gate = Gate::granted(Box::new(|| Err("boom".to_string())));
+        r.ui.registry = Gate::granted(Box::new(|| Err("boom".to_string())));
         click(&mut r, title_key());
         r.ui.event(InputEvent::Key { raw: 1, keysym: 0x78, unshifted: 0x78, base: 0x78, keypad: false, text: Some("x".into()), mods: Modifiers::default(), pressed: true, repeat: false }, &mut r.cx);
         press(&mut r, 0xff0d, None);

@@ -6,6 +6,7 @@ use std::rc::Rc;
 use calloop::LoopHandle;
 use tiny_skia::Pixmap;
 
+use crate::fonts::Fonts;
 use crate::panel_render::{frame, text};
 use crate::wl::Win;
 use crate::wl::input::InputEvent;
@@ -162,11 +163,11 @@ pub struct Cx {
     timer: Option<Instant>,
     quit: bool,
     hide_pointer: Option<Rect>,
-    text: Option<Rc<RefCell<text::TextEngine>>>,
+    text: Option<Rc<RefCell<Fonts>>>,
     scale120: u32,
 }
 impl Cx {
-    pub fn with_text(text: Rc<RefCell<text::TextEngine>>, scale120: u32) -> Self {
+    pub fn with_text(text: Rc<RefCell<Fonts>>, scale120: u32) -> Self {
         Self { text: Some(text), scale120, ..Self::default() }
     }
     pub fn measure_text(&self, value: &str, style: &text::TextStyle) -> Size {
@@ -250,14 +251,14 @@ pub enum PixelOrder {
 
 pub struct Canvas<'a> {
     pub(crate) frame: &'a mut frame::Canvas,
-    pub(crate) text: &'a mut text::TextEngine,
+    pub(crate) text: &'a mut Fonts,
     clip: Rect,
     scale120: u32,
 }
 impl<'a> Canvas<'a> {
     pub fn new(
         frame: &'a mut frame::Canvas,
-        text: &'a mut text::TextEngine,
+        text: &'a mut Fonts,
         scale120: u32,
     ) -> Self {
         let clip = Rect::full(Size {
@@ -309,26 +310,18 @@ impl<'a> Canvas<'a> {
         if r.empty() {
             return;
         }
-        let inner = Rect::new(
-            rect.x0 + stroke_width as i32,
-            rect.y0 + stroke_width as i32,
-            rect.x1 - stroke_width as i32,
-            rect.y1 - stroke_width as i32,
-        );
         let width = self.frame.pixmap.width() as usize;
         let data = self.frame.pixmap.data_mut();
         for y in r.y0..r.y1 {
             for x in r.x0..r.x1 {
-                if !inside_round(x, y, rect, radius) {
-                    continue;
-                }
-                let color = if inside_round(x, y, inner, radius.saturating_sub(stroke_width)) {
-                    fill
-                } else {
-                    stroke
-                };
+                let (inside, line) = round_cover(rect, radius, stroke_width, x, y);
                 let i = (y as usize * width + x as usize) * 4;
-                blend(&mut data[i..i + 4], color);
+                if inside > 0.0 {
+                    blend(&mut data[i..i + 4], covered(fill, inside));
+                }
+                if line > 0.0 {
+                    blend(&mut data[i..i + 4], covered(stroke, line));
+                }
             }
         }
     }
@@ -369,8 +362,7 @@ impl<'a> Canvas<'a> {
         let Some(mut pixmap) = Pixmap::new(w.max(1), h.max(1)) else {
             return;
         };
-        self.text
-            .draw(&mut pixmap, &run, &style, 0.0, 0.0, text::Raster::Freetype);
+        self.text.draw(&mut pixmap, &run, &style);
         let r = Rect::new(x, y, x + w as i32, y + h as i32).intersect(self.clip);
         if r.empty() {
             return;
@@ -393,35 +385,40 @@ impl<'a> Canvas<'a> {
         }
     }
 }
-fn measure_text(engine: &mut text::TextEngine, value: &str, style: &text::TextStyle, scale120: u32) -> Size {
+fn measure_text(engine: &mut Fonts, value: &str, style: &text::TextStyle, scale120: u32) -> Size {
     let mut style = style.clone();
     style.dpr = scale120 as f64 / 120.0;
     let run = engine.shape(value, &style);
     Size { w: (run.width * style.dpr).ceil() as u32, h: (run.height * style.dpr).ceil() as u32 }
 }
-fn inside_round(x: i32, y: i32, r: Rect, radius: u32) -> bool {
-    if r.empty() || x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 {
-        return false;
+/// How far the centre of pixel (`x`, `y`) lies outside the rectangle `r` with corners of `radius` (negative: inside),
+/// in pixels. Measured from the pixel's centre to the true edge (corner arcs centred `radius` in from the sides), so
+/// the shape is symmetric: a square with half its side as the radius is a circle.
+fn round_distance(x: i32, y: i32, r: Rect, radius: u32) -> f32 {
+    if r.empty() {
+        return f32::INFINITY;
     }
-    let rad = radius.min(r.width().min(r.height()) as u32 / 2) as i32;
-    if rad == 0 {
-        return true;
+    let (w, h) = (r.width() as f32, r.height() as f32);
+    let rad = (radius as f32).min(w / 2.0).min(h / 2.0);
+    let (cx, cy) = (r.x0 as f32 + w / 2.0, r.y0 as f32 + h / 2.0);
+    let qx = (x as f32 + 0.5 - cx).abs() - (w / 2.0 - rad);
+    let qy = (y as f32 + 0.5 - cy).abs() - (h / 2.0 - rad);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad
+}
+/// The share of pixel (`x`, `y`) that the fill and the stroke of `rounded_rect` cover (one pixel of soft edge): the
+/// fill is the shape less a line of `stroke_width` along its edge, the stroke is that line.
+fn round_cover(rect: Rect, radius: u32, stroke_width: u32, x: i32, y: i32) -> (f32, f32) {
+    let outer = (0.5 - round_distance(x, y, rect, radius)).clamp(0.0, 1.0);
+    if stroke_width == 0 || outer == 0.0 {
+        return (outer, 0.0);
     }
-    let cx = if x < r.x0 + rad {
-        r.x0 + rad
-    } else if x >= r.x1 - rad {
-        r.x1 - rad - 1
-    } else {
-        x
-    };
-    let cy = if y < r.y0 + rad {
-        r.y0 + rad
-    } else if y >= r.y1 - rad {
-        r.y1 - rad - 1
-    } else {
-        y
-    };
-    (x - cx).pow(2) + (y - cy).pow(2) <= rad.pow(2)
+    let w = stroke_width as i32;
+    let inner = Rect::new(rect.x0 + w, rect.y0 + w, rect.x1 - w, rect.y1 - w);
+    let inside = (0.5 - round_distance(x, y, inner, radius.saturating_sub(stroke_width))).clamp(0.0, outer);
+    (inside, outer - inside)
+}
+fn covered([r, g, b, a]: [u8; 4], share: f32) -> [u8; 4] {
+    [r, g, b, (f32::from(a) * share).round() as u8]
 }
 fn blend(dst: &mut [u8], src: [u8; 4]) {
     let a = src[3] as u16;
@@ -447,6 +444,31 @@ mod tests {
             vec![Rect::new(0, 0, 20, 20)]
         );
         assert!(merge_damage([Rect::new(4, 4, 4, 10)], b).is_empty());
+    }
+    /// A 10 px square with a radius of 5 and a 1 px stroke (the dormant tab's ring): its corners are empty, the middle
+    /// of each side is the line, the centre is the fill; drawn as a whole it is round and the same on all four sides.
+    #[test]
+    fn a_small_stroked_circle_is_round_not_square() {
+        let rect = Rect::new(20, 30, 30, 40);
+        let at = |x: i32, y: i32| round_cover(rect, 5, 1, 20 + x, 30 + y);
+        for (x, y) in [(0, 0), (9, 0), (0, 9), (9, 9), (1, 0), (0, 1), (8, 9)] {
+            assert_eq!(at(x, y), (0.0, 0.0), "corner pixel {x},{y} is outside the circle");
+        }
+        for (x, y) in [(0, 4), (0, 5), (9, 4), (4, 0), (5, 9)] {
+            assert!(at(x, y).1 > 0.6 && at(x, y).0 < 0.1, "{x},{y} is on the line: {:?}", at(x, y));
+        }
+        assert_eq!(at(4, 4), (1.0, 0.0), "the centre is fill");
+        for i in 0..10 {
+            for j in 0..10 {
+                let a = at(i, j);
+                for b in [at(9 - i, j), at(i, 9 - j), at(j, i)] {
+                    assert!((a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4, "{i},{j}: {a:?} vs {b:?}");
+                }
+            }
+        }
+        // A plain rectangle keeps its hard edges.
+        assert_eq!(round_cover(rect, 0, 0, 20, 30), (1.0, 0.0));
+        assert_eq!(round_cover(rect, 0, 0, 30, 30), (0.0, 0.0));
     }
     #[test]
     fn adjacent_edges_have_no_gaps() {

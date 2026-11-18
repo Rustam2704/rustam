@@ -1,10 +1,10 @@
 use std::error::Error;
-use std::path::Path;
 use std::time::{Duration, Instant};
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use calloop::EventLoop;
+use calloop::signals::{Signal, Signals};
 use smithay_client_toolkit::activation::{ActivationHandler, ActivationState, RequestData};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use smithay_client_toolkit::dispatch2::Dispatch2;
@@ -58,7 +58,7 @@ use super::clock::Clock;
 use super::input::{InputEvent, Modifiers as InputMods, TouchTable};
 use super::text_input::TextInput;
 use crate::app::{Board, Canvas, Content, Cx, Pasted, Rect, Size, device_size};
-use crate::panel_render::{frame, text};
+use crate::panel_render::frame;
 
 struct Plain;
 impl<I: Proxy> Dispatch2<I, Win> for Plain {
@@ -127,7 +127,7 @@ pub struct Win {
     _fractional: Option<WpFractionalScaleV1>,
     pool: SlotPool,
     frame: Option<frame::Canvas>,
-    text: Rc<RefCell<text::TextEngine>>,
+    text: Rc<RefCell<crate::fonts::Fonts>>,
     qh: QueueHandle<Win>,
     loop_handle: LoopHandle<'static, Win>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
@@ -420,6 +420,62 @@ fn next_wake(tick: Option<Instant>, timer: Option<Instant>, exit_at: Option<Inst
     [tick, timer, exit_at].into_iter().flatten().min()
 }
 
+/// The size of a window the owner has not sized yet: the old hub's `default_width(1100)` / `default_height(740)`.
+const DEFAULT_SIZE: Size = Size { w: 1100, h: 740 };
+/// The size the window starts with: the one the owner left (the content keeps it), else the default; the compositor may still
+/// choose another.
+fn start_size(saved: Option<Size>) -> Size { saved.unwrap_or(DEFAULT_SIZE) }
+
+/// The old hub's icon (`data/icons/app-icon-96.png`, the picture its `app_icon.rs` draws for the app).
+const ICON_PNG: &[u8] = include_bytes!("/home/user/ai/claude/claude-hub/app/data/icons/app-icon-96.png");
+/// The side of the icon and its pixels as `wl_shm` ARGB8888 wants them: little-endian words, B G R A bytes, colour multiplied
+/// by alpha (tiny-skia's pixels are multiplied already).
+fn icon_argb(png: &[u8]) -> Option<(i32, Vec<u8>)> {
+    let picture = tiny_skia::Pixmap::decode_png(png).ok().filter(|p| p.width() == p.height())?;
+    let bytes = picture.data().as_chunks::<4>().0.iter().flat_map(|&[r, g, b, a]| [b, g, r, a]).collect();
+    Some((picture.width() as i32, bytes))
+}
+/// The window's icon given to the compositor as pixels (xdg-toplevel-icon), so nothing has to be installed: the compositor
+/// copies it when it is set, then the icon object and its buffer go. A compositor without the protocol shows its own.
+fn set_icon(globals: &wayland_client::globals::GlobalList, qh: &QueueHandle<Win>, shm: &Shm, window: &Window) {
+    use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+    let Ok(manager) = globals.bind::<XdgToplevelIconManagerV1, _, _>(qh, 1..=1, Plain) else { return };
+    let given = (|| {
+        let (side, pixels) = icon_argb(ICON_PNG)?;
+        let mut pool = SlotPool::new(pixels.len(), shm).ok()?;
+        let (buffer, canvas) = pool.create_buffer(side, side, side * 4, wayland_client::protocol::wl_shm::Format::Argb8888).ok()?;
+        canvas.copy_from_slice(&pixels);
+        let icon = manager.create_icon(qh, Plain);
+        icon.add_buffer(buffer.wl_buffer(), 1);
+        manager.set_icon(window.xdg_toplevel(), Some(&icon));
+        // the toplevel keeps its icon; the buffer may go once the icon object is gone
+        icon.destroy();
+        drop(buffer);
+        Some(())
+    })();
+    if given.is_none() { eprintln!("rustam: the window icon could not be made"); }
+    manager.destroy();
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+    #[test]
+    fn the_default_size_is_the_old_hubs_and_the_saved_one_wins() {
+        assert_eq!(start_size(None), Size { w: 1100, h: 740 });
+        assert_eq!(start_size(Some(Size { w: 1405, h: 942 })), Size { w: 1405, h: 942 });
+    }
+    #[test]
+    fn the_icon_is_the_old_hubs_picture_in_shm_byte_order() {
+        let (side, bytes) = icon_argb(ICON_PNG).expect("the icon decodes");
+        assert_eq!((side, bytes.len()), (96, 96 * 96 * 4));
+        let png = tiny_skia::Pixmap::decode_png(ICON_PNG).unwrap();
+        let at = png.data().as_chunks::<4>().0.iter().position(|p| p[3] == 255 && p[0] != p[2]).expect("an opaque coloured pixel");
+        let (rgba, bgra) = (&png.data()[at * 4..at * 4 + 4], &bytes[at * 4..at * 4 + 4]);
+        assert_eq!([bgra[2], bgra[1], bgra[0], bgra[3]], [rgba[0], rgba[1], rgba[2], rgba[3]]);
+    }
+}
+
 #[cfg(test)]
 mod wake_tests {
     use super::*;
@@ -473,7 +529,13 @@ pub fn run(
 ) -> Result<Stats, Box<dyn Error>> {
     let mut event_loop: EventLoop<Win> = EventLoop::try_new()?;
     let handle = event_loop.handle();
-    let Some(_guard) = before_window(&handle)? else {
+    // SIGTERM and SIGINT are one more door out (`kill`, Ctrl+C in the terminal that started the window): they come as
+    // events of the loop and end it as the close button does, so the window leaves through `leave`. The source blocks
+    // them for this thread before the bus and the workers start their threads (they inherit the mask); a program the
+    // window starts does not keep it: the standard library clears the mask in the child.
+    handle.insert_source(Signals::new(&[Signal::SIGTERM, Signal::SIGINT])?, |_, _, win: &mut Win| win.exit = true)
+        .map_err(|e| e.error)?;
+    let Some(guard) = before_window(&handle)? else {
         return Ok(Stats::default());
     };
     let conn = Connection::connect_to_env()?;
@@ -512,10 +574,11 @@ pub fn run(
     if let Ok(exporter) = globals.bind::<ZxdgExporterV2, _, _>(&qh, 1..=1, Plain) {
         exporter.export_toplevel(window.wl_surface(), &qh, Exported);
     }
-    let font = Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf");
-    let text = text::TextEngine::new(&[font])?;
-    // The size the content asks for (the one the owner left), else the default; the compositor may still choose another.
-    let start_size = content.initial_size().unwrap_or(Size { w: 1405, h: 942 });
+    set_icon(&globals, &qh, &shm, &window);
+    // The interface font the desktop names (read once: the window has no event of changed desktop settings).
+    let ui_family = crate::fonts::config_home().and_then(|home| crate::fonts::desktop_ui_family(&home));
+    let text = crate::fonts::Fonts::new(ui_family.as_deref())?;
+    let start_size = start_size(content.initial_size());
     let pool = SlotPool::new(start_size.w as usize * start_size.h as usize * 4, &shm)?;
     let mut win = Win {
         registry_state: RegistryState::new(&globals),
@@ -582,10 +645,31 @@ pub fn run(
         }
         Ok(())
     })();
-    // The content keeps what it has not written yet until here, whether the loop ended by a close, the exit time or an error.
-    win.content.close();
+    let stats = leave(win, guard);
     outcome?;
-    Ok(win.stats)
+    Ok(stats)
+}
+
+/// The one way out of the window, whichever door was taken: Ctrl+Q and «Quit» of the account menu ask for it through
+/// `Cx::quit`, the frame's close button through `request_close`, SIGTERM/SIGINT through the signal source of `run`
+/// (and `--exit-after` or an error of the loop end the loop too). The loop has ended; in this order:
+/// 1. the content writes what it has not written yet and lets go of what it holds (`Content::close`: the state file,
+///    the sessions — let go, never ended —, the tray item);
+/// 2. the helpers the process still waits for go with their groups (`stop_helpers`): nobody is left to read them;
+/// 3. the window and its Wayland connection go;
+/// 4. the single-instance claim goes: the bus name is free for the next launch.
+///
+/// The loop goes last, when `run` returns: with it the channels of the workers close, and a worker that is still
+/// reading finds nobody to give its answer to.
+fn leave(win: Win, guard: Guard) -> Stats {
+    let stats = {
+        let mut win = win;
+        win.content.close();
+        rustam_data::sys::proc::stop_helpers();
+        win.stats
+    };
+    drop(guard);
+    stats
 }
 
 impl CompositorHandler for Win {
