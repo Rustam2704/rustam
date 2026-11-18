@@ -49,11 +49,10 @@ pub trait Sink {
     /// (`apply_generated_summary`) whether it replaces the summary or goes in front of the owner's text (`true`).
     fn apply_generated_summary(&mut self, project: &Path, shown: &str, generated: &str) -> io::Result<bool>;
     /// A summary of the batch "Generate missing summaries": it replaces the summary, its source is "claude" (the
-    /// store's `set_claude_summary`, as the old hub's batch). The writers of the tests that make no batch keep the
-    /// default.
-    fn set_claude_summary(&mut self, _project: &Path, _value: String) -> io::Result<()> { Err(io::Error::from(io::ErrorKind::Unsupported)) }
+    /// store's `set_claude_summary`, as the old hub's batch).
+    fn set_claude_summary(&mut self, project: &Path, value: String) -> io::Result<()>;
     /// The projects with no summary of their own, by the store's rule (`missing_summaries`).
-    fn missing_summaries(&mut self) -> io::Result<Vec<PathBuf>> { Err(io::Error::from(io::ErrorKind::Unsupported)) }
+    fn missing_summaries(&mut self) -> io::Result<Vec<PathBuf>>;
     /// Why a folder at this path could not be a project (`None`: it can); asked before the dialog makes the folder.
     fn registration_blocker(&mut self, path: &Path) -> Option<String>;
     /// Add the folder (made or existing) to the registry.

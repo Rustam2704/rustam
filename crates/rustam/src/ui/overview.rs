@@ -32,7 +32,8 @@ use crate::app::{Board, Cx, ImeArea, Pasted, Rect};
 use crate::wl::Win;
 use crate::wl::input::{InputEvent, Modifiers};
 
-pub(super) const TEXT: Color = Color { r: 225, g: 235, b: 240, a: 255 };
+/// The text of the page: the window's own (`widgets::TEXT`, the old hub's `#d8d8d8`); the reader takes it from here.
+pub(super) use super::widgets::TEXT;
 const WARN: Color = Color { r: 240, g: 138, b: 60, a: 255 };
 /// The caret drawn inside the text (the page needs no measuring of the text to place it).
 pub(super) const CARET: &str = "▏";
@@ -159,13 +160,20 @@ fn wrapped(key: Key, value: impl Into<String>, color: Color, size: f32) -> Node 
     n
 }
 fn label(key: &str, value: &str) -> Node { text(Key::from_text(key), value, MUTED, 12.0, false) }
-fn button(key: Key, value: &str, on: bool, enabled: bool) -> Node {
+/// A button of the page; `off`: why it is dimmed now (`None`: it works). A dimmed button says that reason as its tooltip,
+/// so the pointer on it tells what the line under the title (or the menu's item, when clicked) tells.
+fn button(key: Key, value: &str, on: bool, off: Option<&str>) -> Node {
     let mut n = text_button(key, value);
     n.size.w = fixed(28.0 + value.chars().count() as f32 * 7.5); n.size.h = fixed(34.0);
     n.style.fill = Some(Fills { normal: if on { rgba(13, 52, 73) } else { rgba(18, 28, 34) }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
     n.behave.selected = on;
-    if enabled { n } else { dimmed(n) }
+    match off {
+        None => n,
+        Some(why) => { let mut n = dimmed(n); n.behave.tooltip = Some(why.to_owned()); n }
+    }
 }
+/// Why a project with no folder cannot do what needs one (the reference's own words, `conversation.rs`).
+const NO_FOLDER: &str = "the project has no folder";
 fn row(key: &str, gap: f32) -> Node {
     let mut n = Node::new(Key::from_text(key), Kind::Row);
     n.size.w = fill();
@@ -209,18 +217,12 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
             title
         }
     });
-    head.children.push(button(pin_key(), if p.pinned { "Unpin" } else { "Pin" }, p.pinned, writable));
-    head.children.push(button(archive_key(), if p.archived { "Unarchive" } else { "Archive" }, p.archived, writable));
-    // "Delete" (`delete.rs`): without the right to delete it is dimmed and still takes the click, to say why.
-    head.children.push(match delete_off {
-        None => button(delete_key(), "Delete", false, true),
-        Some(why) => {
-            let mut b = dimmed(button(delete_key(), "Delete", false, true));
-            b.behave.disabled = false; b.behave.click = true;
-            b.behave.tooltip = Some(why.into());
-            b
-        }
-    });
+    head.children.push(button(pin_key(), if p.pinned { "Unpin" } else { "Pin" }, p.pinned, off));
+    head.children.push(button(archive_key(), if p.archived { "Unarchive" } else { "Archive" }, p.archived, off));
+    // "Delete" (`delete.rs`): without the right to delete it is dimmed, says why and still takes the click, to say why.
+    let mut delete = button(delete_key(), "Delete", false, delete_off);
+    if delete_off.is_some() { delete.behave.disabled = false; delete.behave.click = true; }
+    head.children.push(delete);
     col.children.push(head);
     if let Some(phrase) = off { col.children.push(wrapped(off_key(), phrase, WARN, 12.0)); }
 
@@ -228,7 +230,8 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     let mut path = text(path_key(), p.path.as_str(), ACCENT, 13.0, true);
     path.behave.click = true; path.behave.hover = true; path.behave.cursor = rustam_tree::Cursor::Hand;
     place.children.push(path);
-    place.children.push(button(folder_key(), "Open folder", false, !p.dir.as_os_str().is_empty()));
+    let no_folder = p.dir.as_os_str().is_empty().then_some(NO_FOLDER);
+    place.children.push(button(folder_key(), "Open folder", false, no_folder));
     col.children.push(place);
 
     col.children.push(label("ov-summary-label", "Summary"));
@@ -241,14 +244,16 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     // While Claude writes this project's summary the button is held down and dimmed (the old hub: insensitive, with a
     // spinner); without the right to write it is dimmed and the line above says why.
     let running = ov.summaries.is_running(&p.dir);
-    tools.children.push(button(regenerate_key(), "Regenerate with Claude", running, writable && !running && !p.dir.as_os_str().is_empty()));
-    tools.children.push(button(reference_key(), "Copy reference", false, true));
-    tools.children.push(button(send_key(), "Send to session", false, true));
+    // Held down while Claude writes, the button says what it is (the old hub's tooltip of every button: its label).
+    let regenerate_off = off.or(no_folder).or(running.then_some("Regenerate with Claude"));
+    tools.children.push(button(regenerate_key(), "Regenerate with Claude", running, regenerate_off));
+    tools.children.push(button(reference_key(), "Copy reference", false, None));
+    tools.children.push(button(send_key(), "Send to session", false, None));
     col.children.push(tools);
 
     col.children.push(label("ov-actions-label", "Actions"));
     let mut actions = row("ov-actions", 8.0);
-    actions.children.push(button(new_key(), "New session", false, true));
+    actions.children.push(button(new_key(), "New session", false, None));
     col.children.push(actions);
 
     if !p.key_files.is_empty() {
@@ -258,7 +263,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
         files.flex = Flex { gap: 6.0, align: Align::Start, ..Flex::default() };
         for (i, file) in p.key_files.iter().enumerate() {
             let name = file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned());
-            files.children.push(button(file_key(i), &name, false, true));
+            files.children.push(button(file_key(i), &name, false, None));
         }
         col.children.push(files);
     }
@@ -574,6 +579,8 @@ mod tests {
             self.0.borrow_mut().push(format!("generated {} {shown:?} {generated:?}", p.display()));
             Ok(!shown.trim().is_empty() && shown != "old summary")
         }
+        fn set_claude_summary(&mut self, p: &Path, v: String) -> io::Result<()> { self.0.borrow_mut().push(format!("claude-summary {} {v:?}", p.display())); Ok(()) }
+        fn missing_summaries(&mut self) -> io::Result<Vec<PathBuf>> { Ok(Vec::new()) }
         fn registration_blocker(&mut self, _: &Path) -> Option<String> { None }
         fn register_project(&mut self, p: &Path) -> io::Result<()> { self.0.borrow_mut().push(format!("register {}", p.display())); Ok(()) }
         fn set_icon(&mut self, p: &Path, icon: Option<String>) -> io::Result<()> { self.0.borrow_mut().push(format!("icon {} {icon:?}", p.display())); Ok(()) }
@@ -661,6 +668,28 @@ mod tests {
         // Path and key files need no right.
         click(&mut r, path_key()); click(&mut r, file_key(0));
         assert_eq!(r.spawned.borrow().len(), 1);
+    }
+    #[test]
+    fn a_dimmed_button_says_its_reason_and_the_page_has_the_old_hubs_colours() {
+        let r = rig(false);
+        let why = r.ui.registry.why_off().map(str::to_owned);
+        assert!(why.is_some());
+        for key in [pin_key(), archive_key(), regenerate_key()] {
+            assert_eq!(r.ui.laid.get(key).and_then(|i| i.behave.tooltip.clone()), why, "{key:?} says why it is dimmed");
+        }
+        // A project with no folder: "Open folder" says so.
+        let mut p = r.ui.model.projects[0].clone();
+        p.dir = PathBuf::new();
+        fn find(n: &Node, key: Key) -> Option<&Node> { if n.key == key { Some(n) } else { n.children.iter().find_map(|c| find(c, key)) } }
+        let colour = |n: &Node| match &n.kind { Kind::Leaf(Leaf::Text(spec)) => spec.spans[0].color, _ => panic!("not a text") };
+        let page_node = page(&p, &r.ui.overview, None, None);
+        assert_eq!(find(&page_node, folder_key()).and_then(|n| n.behave.tooltip.as_deref()), Some(NO_FOLDER));
+        assert!(find(&page_node, pin_key()).is_some_and(|n| n.behave.tooltip.is_none() && !n.behave.disabled), "a working button has no reason");
+        // The summary's text is the window's (#d8d8d8), the labels the old hub's dimmed grey (#8a8a8a).
+        p.summary = "s".into();
+        let page_node = page(&p, &r.ui.overview, None, None);
+        assert_eq!(find(&page_node, summary_key().child_text("text")).map(colour), Some(Color { r: 0xd8, g: 0xd8, b: 0xd8, a: 255 }));
+        assert_eq!(find(&page_node, Key::from_text("ov-summary-label")).map(colour), Some(Color { r: 0x8a, g: 0x8a, b: 0x8a, a: 255 }));
     }
     #[test]
     fn pin_and_archive_call_the_registry_with_the_other_value_each_time_the_model_changes() {

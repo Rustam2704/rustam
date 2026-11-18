@@ -72,6 +72,19 @@ fn descendant(laid: &Laid, mut index: usize, parent: usize) -> bool {
         }
     }
 }
+/// The item or one of the nodes it lies in takes no pointer (`Behave::no_pointer`).
+fn takes_no_pointer(laid: &Laid, mut index: usize) -> bool {
+    loop {
+        let item = &laid.items[index];
+        if item.behave.no_pointer {
+            return true;
+        }
+        match item.parent {
+            Some(next) => index = next,
+            None => return false,
+        }
+    }
+}
 fn top_modal(laid: &Laid) -> Option<usize> {
     laid.modal_top
 }
@@ -98,7 +111,7 @@ pub fn hit(laid: &Laid, point: Point) -> Vec<Key> {
         {
             continue;
         }
-        if modal.is_some_and(|m| !descendant(laid, index, m)) {
+        if modal.is_some_and(|m| !descendant(laid, index, m)) || takes_no_pointer(laid, index) {
             continue;
         }
         let mut path = Vec::with_capacity(item.depth + 1);

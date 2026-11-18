@@ -39,15 +39,17 @@ impl Ui {
             let starts = match self.commands.front() { Some(Command::Select(_)) | None => false, Some(_) => true };
             if self.commands.is_empty() || (starts && self.state.launching) { break; }
             let Some(command) = self.commands.pop_front() else { break };
-            changed |= self.run_command(command);
+            changed |= self.run_command(command, cx);
         }
         if changed { self.sync_pane(false); self.rebuild(cx); }
     }
     /// True when something changed on screen.
     /// As the old hub's `apply_actions`: `--select` empties the search of projects first, whether the project is known or
-    /// not; `--open-new` makes its folder (with the folders above it) when there is none.
-    fn run_command(&mut self, command: Command) -> bool {
+    /// not; `--open-new` makes its folder (with the folders above it) when there is none, and a folder that is no project
+    /// yet becomes one (the registry's owner registers it, as the dialog of a new project does) before its session starts.
+    fn run_command(&mut self, command: Command, cx: &mut Cx) -> bool {
         let mut cleared = false;
+        let new = matches!(command, Command::OpenNew(_));
         let (path, start) = match command {
             Command::Select(path) => { cleared = self.search_clear(); (path, None) }
             Command::OpenNew(path) => {
@@ -58,16 +60,40 @@ impl Ui {
         };
         let before = self.state.note.clone();
         let path: PathBuf = path.canonicalize().unwrap_or(path);
-        let Some((id, name)) = self.model.projects.iter().find(|p| p.dir == path).map(|p| (p.id, p.name.clone())) else {
-            self.set_command_note(Some(format!("проект не найден: {}", path.display())));
-            return true;
+        let known = self.model.projects.iter().find(|p| p.dir == path).map(|p| (p.id, p.name.clone()));
+        let (id, name, registered) = match known {
+            Some((id, name)) => (id, name, false),
+            None if new => match self.register_folder(&path) {
+                Ok(id) => (id, path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()), true),
+                // Without the right (or a folder the store refuses) the reason is told and no session starts.
+                Err(why) => { self.toast_error(why, cx); return true; }
+            },
+            None => {
+                self.set_command_note(Some(format!("проект не найден: {}", path.display())));
+                return true;
+            }
         };
         self.set_command_note(None);
         self.link.cancel_restore();
-        let mut changed = self.select_project(id) | cleared;
-        if changed { self.persist_project(); }
+        let mut changed = cleared;
+        if registered {
+            // The model holds the project once the watch brings the registry's change: it is chosen then.
+            self.new_project.want = Some(super::new_project::Want { dir: path.clone(), from: self.state.selected_project });
+            self.resolve_new_project();
+        } else {
+            changed |= self.select_project(id);
+            if changed { self.persist_project(); }
+        }
         if let Some(resume) = start { changed |= self.begin(path, id, &name, None, resume, None); }
         changed || self.state.note != before
+    }
+    /// Register the folder of `--open-new` with the window's one registry owner, as the dialog of a new project does (its
+    /// texts); the id the project gets in the model (`data::stable_id` of the canonical path), or why it cannot be one.
+    fn register_folder(&mut self, path: &std::path::Path) -> Result<u64, String> {
+        let registry = self.registry.sink().map_err(|e| format!("Could not register project: {e}"))?;
+        if let Some(reason) = registry.registration_blocker(path) { return Err(format!("Cannot be a project: {reason}")); }
+        registry.register_project(path).map_err(|e| format!("Could not register project: {e}"))?;
+        Ok(super::data::stable_id(&path.display().to_string()))
     }
 }
 
@@ -78,6 +104,11 @@ mod tests {
     use crate::app::{Content, Cx, Size};
     use super::super::{ScriptAction, Ui, UiStats};
     use super::super::model::Model;
+    use super::super::foreign::tests::rig;
+    use super::super::registry::{Gate, Sink};
+    use std::cell::RefCell;
+    use std::io;
+    use std::path::{Path, PathBuf};
 
     fn window() -> (Ui, Cx) {
         let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
@@ -115,5 +146,45 @@ mod tests {
         assert!(!dir.exists());
         run(&mut ui, &mut cx, Command::OpenNew(dir.clone()));
         assert!(dir.is_dir(), "made with the folders above it, as the old hub's create_dir_all");
+    }
+
+    type Registered = std::rc::Rc<RefCell<Vec<PathBuf>>>;
+    struct Rec(Registered);
+    impl Sink for Rec {
+        fn set_pinned(&mut self, _: &Path, _: bool) -> io::Result<()> { Ok(()) }
+        fn set_archived(&mut self, _: &Path, _: bool) -> io::Result<()> { Ok(()) }
+        fn set_title(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
+        fn set_summary(&mut self, _: &Path, _: String) -> io::Result<()> { Ok(()) }
+        fn move_pinned(&mut self, _: &Path, _: usize) -> io::Result<()> { Ok(()) }
+        fn set_session_name(&mut self, _: &str, _: String) -> io::Result<()> { Ok(()) }
+        fn delete_session(&mut self, _: &str, _: bool, _: &[rustam_data::store::BgSession]) -> io::Result<PathBuf> { Ok(PathBuf::new()) }
+        fn project_delete_blocker(&mut self, _: &Path, _: &[rustam_data::store::BgSession]) -> Option<String> { None }
+        fn delete_project(&mut self, _: &Path, _: &[rustam_data::store::BgSession]) -> io::Result<usize> { Ok(0) }
+        fn move_session(&mut self, _: &str, _: &Path, _: &[String]) -> io::Result<PathBuf> { Ok(PathBuf::new()) }
+        fn apply_generated_summary(&mut self, _: &Path, _: &str, _: &str) -> io::Result<bool> { Ok(false) }
+        fn set_claude_summary(&mut self, _: &Path, _: String) -> io::Result<()> { Ok(()) }
+        fn missing_summaries(&mut self) -> io::Result<Vec<PathBuf>> { Ok(Vec::new()) }
+        fn registration_blocker(&mut self, _: &Path) -> Option<String> { None }
+        fn register_project(&mut self, p: &Path) -> io::Result<()> { self.0.borrow_mut().push(p.to_path_buf()); Ok(()) }
+        fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
+    }
+    #[test]
+    fn open_new_in_a_folder_that_is_no_project_registers_it_and_starts_the_session_or_says_why_not() {
+        let mut r = rig("u-f3-open-new");
+        let dir = r.dir.join("fresh");
+        let registered = Registered::default();
+        let log = registered.clone();
+        r.ui.registry = Gate::granted(Box::new(move || Ok(Box::new(Rec(log.clone())) as Box<dyn Sink>)));
+        run(&mut r.ui, &mut r.cx, Command::OpenNew(dir.clone()));
+        let made = dir.canonicalize().expect("the folder was made");
+        assert_eq!(*registered.borrow(), vec![made.clone()], "registered by the one owner of the registry");
+        assert_eq!(r.started.borrow().iter().map(|s| s.project_dir.clone()).collect::<Vec<_>>(), vec![made.clone()], "its session starts");
+        assert!(r.ui.state.note.is_none() && !r.ui.toasts.is_shown());
+        // Without the right: the reason, no session.
+        let mut r = rig("u-f3-open-new-off");
+        r.ui.registry = Gate::off("the one reason");
+        run(&mut r.ui, &mut r.cx, Command::OpenNew(r.dir.join("fresh")));
+        assert!(r.started.borrow().is_empty(), "no session without a project");
+        assert_eq!(r.ui.toasts.current(), Some(("Could not register project: the one reason", true)));
     }
 }

@@ -46,7 +46,45 @@ const FONT_SCALE_MAX: f64 = 4.0;
 const REDO_KEY: char = '\u{E01A}';
 
 pub(super) const BTN_LEFT: u32 = 0x110;
+const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
+
+/// Ctrl+Shift+A found the input box with nothing typed in it. (original `select_input_box`, :311)
+pub const INPUT_BOX_EMPTY: &str = "The input box is empty";
+
+/// The items of the terminal's context menu. (original `show_context_menu`, :451-487)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAct {
+    /// `open-path --reveal` with the menu's target.
+    ShowLocation,
+    /// `open-path` with the menu's target.
+    Open,
+    Copy,
+    Paste,
+    /// `open-path --menu` with the selected text (Ctrl+Shift+Alt+O).
+    OpenSelection,
+    SelectAll,
+}
+
+/// What the node asks of the window around it: what only the window can show. The window takes them after every call
+/// it makes on the node (`Pane::take_asks`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ask {
+    /// A message of the window (its toast).
+    Toast(&'static str),
+    /// The context menu at a point (device pixels of the window): each item's label, act and whether it works.
+    Menu { at: (i32, i32), items: Vec<(&'static str, MenuAct, bool)> },
+}
+
+/// The path of a `file://` link, whatever its host (`ls --hyperlink` writes the machine's name there), as the original
+/// took it from GIO (`gio::File::for_uri(..).path()`, :432).
+fn file_uri_path(uri: &str) -> Option<String> {
+    use std::os::unix::ffi::OsStringExt;
+    let rest = uri.strip_prefix("file://")?;
+    let path = &rest[rest.find('/')?..];
+    let bytes = crate::wl::clipboard::percent_decode(path);
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)).to_string_lossy().into_owned())
+}
 
 const KEY_RETURN: u32 = 0xff0d;
 const KEY_KP_ENTER: u32 = 0xff8d;
@@ -239,6 +277,10 @@ pub(super) struct Local {
     pub(super) cwd: Option<PathBuf>,
     /// The number of the last text this node asked its session to paste (`Message::Paste`).
     pub(super) pastes: u64,
+    /// The target of the context menu the node asked for last ("Show location", "Open"): set when it is asked for.
+    menu_target: Option<String>,
+    /// What the node asks of the window and the window has not taken yet.
+    asks: Vec<Ask>,
     #[cfg(test)]
     pub(super) launched: Vec<(String, Vec<String>)>,
 }
@@ -317,7 +359,7 @@ impl Pane {
         let rows = self.screen_rows();
         match inputbox::select_box(&rows) {
             SelectBox::SendCtrlA => self.send_input(CTRL_A.to_vec(), cx),
-            SelectBox::Empty => eprintln!("rustam: the input box is empty"),
+            SelectBox::Empty => self.local.asks.push(Ask::Toast(INPUT_BOX_EMPTY)),
             SelectBox::Rows { first, last, draft } => {
                 let cols = self.core.size().0;
                 self.core.select_start(first as u16, 0, false, SelectKind::Line);
@@ -492,10 +534,11 @@ impl Pane {
         self.send(rustam_proto::frame::Message::Paste(rustam_proto::Paste { id, text, wait: false }), cx);
     }
 
-    /// The node has one kind of term: the end of a synchronized-output block. When the timer comes, `timer` serves it
-    /// and asks again.
+    /// The node's terms: the end of a synchronized-output block and the long touch of a finger. Every request names all
+    /// of them (the window keeps one slot for the node, the last request's); when the timer comes, `timer` serves the
+    /// due ones and asks again.
     pub(super) fn request_timer(&self, cx: &mut Cx) {
-        if let Some(at) = self.core.sync_deadline() {
+        for at in [self.core.sync_deadline(), self.touch_due()].into_iter().flatten() {
             cx.request_timer_at(at);
         }
     }
@@ -562,8 +605,97 @@ impl Pane {
                 true
             }
             (BTN_MIDDLE, false) => true,
+            // right button: the context menu, whatever the program asked of the mouse and with Shift too — the
+            // original's click gesture runs in the capture phase and claims the press, so VTE never reports it (:124-127)
+            (BTN_RIGHT, true) => {
+                self.context_menu();
+                true
+            }
+            (BTN_RIGHT, false) => true,
             _ => false,
         }
+    }
+
+    // ---- the context menu (right button, long touch) ----
+
+    /// What the menu acts on, from the cell under the pointer: an OSC 8 `file://` link's path, else a path word that is
+    /// not a web address. (original `context_menu`, :429-439)
+    fn pointer_target(&self, row: u16, col: u16) -> Option<String> {
+        if let Some(url) = self.explicit_link_at(row, col) {
+            return file_uri_path(&url);
+        }
+        self.word_at(row, col).filter(|w| !w.starts_with("http://") && !w.starts_with("https://"))
+    }
+
+    /// The menu at the pointer: the target under it ("Show location" and "Open"), else the selected text ("Show
+    /// location" only), else none; then Copy, Paste, Open selection…, Select all. (original :429-487)
+    pub(super) fn context_menu(&mut self) {
+        // any press takes the input box highlight away (:161-162); it is not a selection of the original
+        self.drop_box_selection();
+        let ((col, row), _) = self.cell_and_half(self.pointer);
+        let from_pointer = self.pointer_target(row as u16, col as u16);
+        let selected = self.core.has_selection();
+        let mut items = Vec::new();
+        self.local.menu_target = if let Some(target) = from_pointer {
+            items.extend([("Show location", MenuAct::ShowLocation, true), ("Open", MenuAct::Open, true)]);
+            Some(target)
+        } else {
+            let text = self.core.selection_text().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+            if text.is_some() {
+                items.push(("Show location", MenuAct::ShowLocation, true));
+            }
+            text
+        };
+        items.extend([
+            ("Copy", MenuAct::Copy, selected),
+            ("Paste", MenuAct::Paste, true),
+            ("Open selection…", MenuAct::OpenSelection, selected),
+            ("Select all", MenuAct::SelectAll, true),
+        ]);
+        let at = (self.pointer.0.round() as i32, self.pointer.1.round() as i32);
+        self.local.asks.push(Ask::Menu { at, items });
+    }
+
+    /// An item of the menu: each runs the action the node already has for it.
+    pub fn menu_act(&mut self, act: MenuAct, cx: &mut Cx) {
+        match act {
+            MenuAct::ShowLocation => {
+                if let Some(target) = self.local.menu_target.clone() {
+                    self.launch(OPEN_PATH, &["--reveal", &target]);
+                }
+            }
+            MenuAct::Open => {
+                if let Some(target) = self.local.menu_target.clone() {
+                    self.launch(OPEN_PATH, &[&target]);
+                }
+            }
+            MenuAct::Copy => {
+                self.run_chord(Chord::Copy, cx);
+            }
+            MenuAct::Paste => {
+                self.run_chord(Chord::Paste, cx);
+            }
+            MenuAct::OpenSelection => {
+                self.run_chord(Chord::OpenSelection { menu: true }, cx);
+            }
+            MenuAct::SelectAll => {
+                self.drop_box_selection();
+                self.core.select_all();
+                self.unconsumed = true;
+            }
+        }
+        self.frame_step(cx);
+    }
+
+    /// The script's `term-text`: bytes on the screen as if the session had printed them (the stand has no session).
+    pub fn script_output(&mut self, bytes: &[u8], cx: &mut Cx) {
+        self.feed(bytes, cx);
+        self.frame_step(cx);
+    }
+
+    /// What the node asked of the window since the last call.
+    pub fn take_asks(&mut self) -> Vec<Ask> {
+        std::mem::take(&mut self.local.asks)
     }
 
     fn left_press(&mut self) -> bool {

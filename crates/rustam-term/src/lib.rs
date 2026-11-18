@@ -504,6 +504,18 @@ impl TermCore {
         self.term.selection = None;
     }
 
+    /// Selects everything the terminal holds: the history and the screen (VTE's `select_all`).
+    pub fn select_all(&mut self) {
+        if self.rows == 0 || self.cols == 0 {
+            return;
+        }
+        let grid = self.term.grid();
+        let (top, bottom, last) = (grid.topmost_line(), grid.bottommost_line(), grid.last_column());
+        let mut selection = Selection::new(SelectionType::Simple, Point::new(top, Column(0)), Side::Left);
+        selection.update(Point::new(bottom, last), Side::Right);
+        self.term.selection = Some(selection);
+    }
+
     pub fn has_selection(&self) -> bool {
         self.term
             .selection
@@ -1028,6 +1040,20 @@ mod tests {
         term.scroll(1);
         assert_eq!(term.row_text(0), "L02");
         assert_eq!(term.selection_text().as_deref(), Some("L03\nL04"));
+    }
+
+    #[test]
+    fn select_all_takes_the_history_and_the_screen() {
+        let mut term = core(12, 4);
+        for i in 0..10 {
+            term.feed(format!("L{i:02}").as_bytes());
+            if i < 9 {
+                term.feed(b"\r\n");
+            }
+        }
+        term.select_all();
+        let all: Vec<String> = (0..10).map(|i| format!("L{i:02}")).collect();
+        assert_eq!(term.selection_text().as_deref(), Some(all.join("\n").as_str()));
     }
 
     #[test]

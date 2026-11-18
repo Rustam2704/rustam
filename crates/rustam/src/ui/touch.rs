@@ -21,7 +21,7 @@ const SLOP: f64 = 8.0;
 /// A touch that ends sooner than this (ms), without scrolling, is a click.
 const TAP_MS: u32 = 500;
 /// A finger that stands this long without leaving the slop asks for the menu of the row.
-pub(super) const LONG_PRESS: Duration = Duration::from_millis(500);
+pub(super) const LONG_PRESS: Duration = crate::term::LONG_PRESS;
 const LEFT: u32 = 0x110;
 const RIGHT: u32 = 0x111;
 

@@ -106,7 +106,8 @@ impl Tip {
         n.style.padding = Edges { left: PAD_X, top: PAD_Y, right: PAD_X, bottom: PAD_Y };
         n.style.fill = Some(Fills { normal: rgba(32, 40, 46), hover: None, pressed: None, disabled: None, selected: None });
         n.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
-        n.behave = Behave::default();
+        // The plate takes no pointer: a pointer that comes onto it still points at what lies below.
+        n.behave = Behave { no_pointer: true, ..Behave::default() };
         n.children.push(text(tip_key().child_text("text"), t.text.as_str(), rgba(232, 238, 242), 12.0, false));
         let cursor = RectPx { x: t.point.x, y: t.point.y, w: 0, h: logical_px(CURSOR, scale120) };
         n.overlay = Some(Overlay { anchor: Anchor::Rect(cursor), min_width_of_anchor: false, prefer: Side::Below, modal: false });
@@ -133,9 +134,8 @@ impl super::Ui {
         if changed { self.rebuild(cx); }
     }
     /// The pointer is at `p` (device pixels) over the window's own nodes.
+    /// The plate takes no pointer (`Behave::no_pointer`): a pointer on it points at the node below, as anywhere else.
     pub(super) fn tip_moved(&mut self, p: Point, cx: &mut crate::app::Cx) {
-        // The plate itself is under the pointer (it moved down onto it): the tooltip stays as it is.
-        if rustam_tree::hit(&self.laid, p).contains(&tip_key()) { return; }
         let under = rustam_tree::tooltip_at(&self.laid, p);
         if self.tip.moved(under, p, Instant::now()) { self.rebuild(cx); }
         self.request_dues(cx);
@@ -236,6 +236,22 @@ mod tests {
         ui.event(InputEvent::PointerMove { x: f64::from(other.x + 1), y: f64::from(other.y + other.h / 2) }, &mut cx);
         assert!(ui.tip.shown().is_some_and(|t| !t.is_empty()), "browsing: the next one at once");
         assert_ne!(ui.laid.get(tip_key()).map(|i| i.rect), None);
+    }
+    #[test]
+    fn the_plate_takes_no_pointer_what_lies_below_it_does() {
+        let (mut ui, mut cx) = ui();
+        let (key, _, x, y) = tipped(&ui);
+        ui.event(InputEvent::PointerMove { x, y }, &mut cx);
+        let due = ui.tip.due().unwrap();
+        ui.timer(due, &mut cx);
+        let plate = ui.laid.get(tip_key()).expect("shown").rect;
+        let inside = Point { x: plate.x + plate.w / 2, y: plate.y + plate.h / 2 };
+        let hit = rustam_tree::hit(&ui.laid, inside);
+        assert!(!hit.contains(&tip_key()), "the plate is looked through");
+        // The pointer on the plate is on whatever is below it: the tooltip follows that, not the plate.
+        let below = rustam_tree::tooltip_at(&ui.laid, inside).map(|(k, _)| k);
+        ui.event(InputEvent::PointerMove { x: f64::from(inside.x), y: f64::from(inside.y) }, &mut cx);
+        assert_eq!(ui.tip.shown().is_some(), below.is_some(), "the plate does not hold the pointer for {key:?}: below it is {below:?}");
     }
     #[test]
     fn after_a_press_the_node_stays_quiet_until_the_pointer_leaves_it() {

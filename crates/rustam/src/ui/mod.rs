@@ -73,7 +73,7 @@ impl UiStats {
 }
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), HeaderMenu, Delete(delete::Step) }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), HeaderMenu, Delete(delete::Step), TermMenu(f64, f64), TermText(String) }
 /// The two side columns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side { Projects, Sessions }
@@ -108,6 +108,9 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
     raw.split(';').filter(|part| !part.trim().is_empty()).map(|part| {
         // `type TEXT`: the rest of the part is typed as it is; `\n` is the Enter key.
         if let Some(text) = part.trim().strip_prefix("type ") { return Ok(ScriptAction::Type(text.replace("\\n", "\n"))); }
+        // `term-text TEXT`: the terminal node shows TEXT as if its session had printed it (`\n` is a new line): the stand
+        // has no session behind the node.
+        if let Some(text) = part.trim().strip_prefix("term-text ") { return Ok(ScriptAction::TermText(text.replace("\\n", "\r\n"))); }
         // `icon-open N`, `icon-search TEXT`, `icon-page icons|emoji`, `icon-pick K`, `icon-emoji TEXT`, `icon-reset`,
         // `icon-file PATH`, `icon-close`: the icon chooser (see `icon_picker.rs`).
         if let Some(step) = icon_picker::parse_step(part) { return step.map(ScriptAction::Icon); }
@@ -224,6 +227,7 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             }
             ["menu-item", k] => k.parse().map(ScriptAction::MenuItem).map_err(|_| format!("invalid item number: {k}")),
             ["menu-close"] => Ok(ScriptAction::MenuClose),
+            ["term-menu", x, y] => Ok(ScriptAction::TermMenu(x.parse().map_err(|_| format!("invalid term-menu X: {x}"))?, y.parse().map_err(|_| format!("invalid term-menu Y: {y}"))?)),
             ["dialog-key", name] => match name.to_ascii_lowercase().as_str() {
                 "enter" => Ok(ScriptAction::DialogKey(0xff0d)),
                 "esc" | "escape" => Ok(ScriptAction::DialogKey(0xff1b)),
@@ -424,6 +428,9 @@ impl Ui {
         let out = f(&mut open.pane, cx);
         if let Some(at) = cx.take_timer() { self.pane_due = Some(at); }
         for at in others.into_iter().chain(self.pane_due) { cx.request_timer_at(at); }
+        // What the node asked of the window meanwhile (its toast, its context menu: `term::Ask`).
+        let asks = self.pane.as_mut().map(|open| open.pane.take_asks()).unwrap_or_default();
+        for ask in asks { self.pane_asked(ask, cx); }
         Some(out)
     }
     /// The node follows the selected row: a row with a terminal has exactly one node, any other row has none.
@@ -761,6 +768,8 @@ impl Ui {
             ScriptAction::Menu(kind, n) => self.script_menu(kind, n, cx),
             ScriptAction::MenuItem(k) => self.script_menu_item(k, cx),
             ScriptAction::MenuClose => self.script_menu_close(cx),
+            ScriptAction::TermMenu(x, y) => self.script_term_menu(x, y, cx),
+            ScriptAction::TermText(text) => { self.with_pane(cx, |pane, cx| pane.script_output(text.as_bytes(), cx)); (0, 0) }
             ScriptAction::ReaderSearch(text) => { let m = TextMeasure::new(cx, &self.measures); let done = self.reader.search(&text, &m, self.state.scale120); if done { self.rebuild(cx) } else { (0, 0) } }
             ScriptAction::ReaderStep(dir) => { let m = TextMeasure::new(cx, &self.measures); let done = self.reader.step(dir, &m, self.state.scale120); if done { self.rebuild(cx) } else { (0, 0) } }
             ScriptAction::ReaderTools => if self.reader.tools() { self.rebuild(cx) } else { (0, 0) },

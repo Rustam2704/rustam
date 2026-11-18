@@ -458,6 +458,30 @@ fn oversized_overlay_is_clipped_to_window() {
 }
 
 #[test]
+fn a_fixed_width_overlay_measures_its_wrapped_text_in_its_own_width() {
+    // A dialog: a column 100 wide with a padding of 10, over the root, asked for its size with no width offered.
+    let mut root = node(0, Kind::Stack);
+    let mut dialog = node(1, Kind::Col);
+    dialog.size.w = AxisRule::new(SizeRule::Fixed(100.0));
+    dialog.style.padding = Edges { left: 10.0, top: 10.0, right: 10.0, bottom: 10.0 };
+    let mut body = text_node(2, 40, true, false);
+    body.size.w = AxisRule::new(SizeRule::Fill(1));
+    dialog.children = vec![body, fixed(node(3, Kind::Stack), 20.0, 10.0)];
+    dialog.overlay = Some(Overlay {
+        anchor: Anchor::Point(Point { x: 0, y: 0 }),
+        min_width_of_anchor: false,
+        prefer: Side::Below,
+        modal: true,
+    });
+    root.children.push(dialog);
+    let laid = layout_at(&root, 400, 400);
+    // 40 characters of 7 = 280 in 80: four lines of 16.
+    assert_eq!(rect(&laid, 2).h, 64, "the text keeps all its lines");
+    assert_eq!(rect(&laid, 1).h, 10 + 64 + 10 + 10, "the dialog holds them all");
+    assert_eq!(rect(&laid, 3).y, 10 + 64, "the row under the text comes after its last line");
+}
+
+#[test]
 fn same_tree_same_layout() {
     let mut root = node(0, Kind::Col);
     root.children = (1..=30)

@@ -17,9 +17,8 @@
 //!   (`Ui::resolve_new_project`, called from `apply_model`): the registry's file changes, the window's watch brings
 //!   the new model, the project is chosen.
 use std::path::{Path, PathBuf};
-use rustam_edit::Editor;
 use super::Ui;
-use super::dialog::{Dialog, Geom};
+use super::dialog::Dialog;
 use super::new_session::Field;
 use crate::app::Cx;
 
@@ -81,16 +80,12 @@ pub struct Form {
     seen: [String; 2],
 }
 
-fn field(label: &'static str, text: &str) -> Field {
-    let mut editor = Editor::new();
-    editor.set_text(text);
-    Field { label, editor, geom: Geom::default() }
-}
+fn field(label: &'static str, placeholder: &'static str, text: &str) -> Field { Field::new(label, placeholder, text) }
 
 impl Form {
     pub fn new(parent: &Path, denied: Option<String>) -> Self {
         let parent = parent.display().to_string();
-        let mut form = Form { fields: [field("Parent folder", &parent), field("Folder name", "")], start_session: true, focus: 1, preview: String::new(), note: None, exists: false, denied, choosing: None, seen: [parent, String::new()] };
+        let mut form = Form { fields: [field("Parent folder", "/path/to/parent", &parent), field("Folder name", "project-folder", "")], start_session: true, focus: 1, preview: String::new(), note: None, exists: false, denied, choosing: None, seen: [parent, String::new()] };
         form.check();
         form
     }
@@ -231,6 +226,8 @@ mod tests {
         fn delete_project(&mut self, _: &Path, _: &[rustam_data::store::BgSession]) -> io::Result<usize> { Ok(0) }
         fn move_session(&mut self, _: &str, _: &Path, _: &[String]) -> io::Result<PathBuf> { Ok(PathBuf::new()) }
         fn apply_generated_summary(&mut self, _: &Path, _: &str, _: &str) -> io::Result<bool> { Ok(false) }
+        fn set_claude_summary(&mut self, _: &Path, _: String) -> io::Result<()> { Ok(()) }
+        fn missing_summaries(&mut self) -> io::Result<Vec<PathBuf>> { Ok(Vec::new()) }
         fn registration_blocker(&mut self, path: &Path) -> Option<String> { self.refused.borrow().iter().any(|r| path.starts_with(r)).then(|| "this folder is hidden by `exclude` in config.toml".into()) }
         fn register_project(&mut self, path: &Path) -> io::Result<()> { self.registered.borrow_mut().push(path.to_path_buf()); Ok(()) }
         fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }

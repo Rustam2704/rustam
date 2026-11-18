@@ -350,6 +350,23 @@ fn an_overlay_at_a_rectangle_flips_above_it() {
         assert_eq!((rect.x, rect.y), (90, expect), "anchor y {y}");
     }
 }
+/// A plate that takes no pointer over a row: the search under the pointer looks through the plate and its text.
+#[test]
+fn an_overlay_that_takes_no_pointer_is_looked_through() {
+    let mut root = Node::new(Key(500), Kind::Stack);
+    let mut under = row(1, "under");
+    fixed(&mut under, 100.0, 100.0);
+    root.children.push(under);
+    let mut plate = row(2, "plate");
+    fixed(&mut plate, 40.0, 20.0);
+    plate.behave.no_pointer = true;
+    plate.overlay = Some(Overlay { anchor: Anchor::Point(Point { x: 10, y: 10 }), min_width_of_anchor: false, prefer: Side::Below, modal: false });
+    root.children.push(plate);
+    let laid = layout(&root, SizePx { w: 100, h: 100 }, 120, &MeasureStub, &ScrollOffsets::default());
+    let chain = hit(&laid, Point { x: 12, y: 12 });
+    assert!(laid.get(Key::from_number(2)).is_some() && !chain.contains(&Key::from_number(2)), "{chain:?}");
+    assert_eq!(chain.first(), Some(&Key::from_number(1)), "the row below takes it");
+}
 #[test]
 fn hit_clips_scrolls_and_modal() {
     let mut root = Node::new(Key(100), Kind::Stack);

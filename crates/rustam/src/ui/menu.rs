@@ -37,9 +37,13 @@ pub enum Act {
     SendTo(u64),
     /// The items of the menu of the window's header (`header_menu.rs`).
     GenerateSummaries, CancelSummaries, Quit,
+    /// An item of the terminal's menu: the node runs it (`Pane::menu_act`).
+    Term(crate::term::MenuAct),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of the window's header. */ Window }
+pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of the window's header. */ Window,
+    /// The menu of the terminal node shown in the work area (right button, long touch); its target text is the node's.
+    Terminal }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub label: &'static str, pub act: Option<Act>, pub danger: bool,
@@ -149,6 +153,8 @@ pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Ite
         Target::Background(id) => model.background.iter().find(|b| b.id == id).map(background_items),
         // Made by its owner from the window's state (`header_items`), not from the model.
         Target::Window => None,
+        // Made by the node from what is under the pointer and its selection when the menu is asked for (`open_term_menu`).
+        Target::Terminal => None,
     }
 }
 /// The items of the reader's "Actions" menu, in this order. They are taken from the saved conversation's own menu, so the acts and the
@@ -249,9 +255,12 @@ impl Ui {
         let rights = self.rights();
         let targets = self.live_targets();
         let header = self.header_items();
+        let term = self.pane.is_some();
         let Some(menu) = self.menu.as_mut() else { return };
         // The header's menu follows the window's state (the right to write, a batch that runs).
         if menu.target == Target::Window { menu.items = header; return; }
+        // The terminal's menu keeps the items it was opened with (the original's popover too); it goes with its node.
+        if menu.target == Target::Terminal { if !term { self.menu = None; } return; }
         // The list of sessions follows the sessions that run; it closes when none is left.
         if menu.sends {
             let items = send_items(targets);
@@ -327,8 +336,37 @@ impl Ui {
             (Act::GenerateSummaries, Target::Window) => { self.generate_summaries(cx); }
             (Act::CancelSummaries, Target::Window) => self.cancel_summaries(),
             (Act::Quit, Target::Window) => cx.quit(),
+            (Act::Term(act), Target::Terminal) => { self.with_pane(cx, |pane, cx| pane.menu_act(act, cx)); }
             _ => {}
         }
+    }
+    /// What the terminal node asked of the window during a call on it (`with_pane`): a message, or its context menu at
+    /// the point (a menu already open is replaced, as for the rows).
+    pub(super) fn pane_asked(&mut self, ask: crate::term::Ask, cx: &mut Cx) {
+        match ask {
+            crate::term::Ask::Toast(text) => self.toast(text, cx),
+            crate::term::Ask::Menu { at, items } => {
+                let items = items.into_iter().map(|(label, act, works)| item(label, Act::Term(act), works)).collect();
+                self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
+                self.menu = Some(Menu { anchor: Point { x: at.0, y: at.1 }, target: Target::Terminal, items, actions: false, sends: false });
+                // The press that asked for it was the terminal's; its release is the menu's (the open menu takes the
+                // pointer), so the terminal holds no button any more.
+                self.grab = false;
+                self.rebuild(cx);
+            }
+        }
+    }
+    /// The script's `term-menu X Y`: the right button at the point (X, Y) of the terminal (points from its top left
+    /// corner), by the pointer's own route.
+    pub(super) fn script_term_menu(&mut self, x: f64, y: f64, cx: &mut Cx) -> (usize, u64) {
+        let Some(r) = self.laid.get(super::view::TERM_VIEW).map(|i| i.rect) else { return (0, 0) };
+        let k = f64::from(self.state.scale120) / 120.0;
+        let (x, y) = (f64::from(r.x) / k + x, f64::from(r.y) / k + y);
+        use crate::wl::input::InputEvent;
+        for ev in [InputEvent::PointerMove { x, y }, InputEvent::PointerButton { x, y, button: 0x111, pressed: true }, InputEvent::PointerButton { x, y, button: 0x111, pressed: false }] {
+            crate::app::Content::event(self, ev, cx);
+        }
+        (0, 0)
     }
     /// "Attach" of a background row (the menu item and a click on the row): `claude attach <job>` in a new session of the
     /// row's project. Nothing starts while an earlier launch is unresolved. True when something changed on screen.
@@ -628,6 +666,8 @@ mod tests {
         fn delete_project(&mut self, p: &std::path::Path, _: &[rustam_data::store::BgSession]) -> std::io::Result<usize> { self.0.borrow_mut().push(format!("delete-project {}", p.display())); Ok(1) }
         fn move_session(&mut self, id: &str, p: &std::path::Path, bg: &[String]) -> std::io::Result<std::path::PathBuf> { self.0.borrow_mut().push(format!("move-to {id} {} {bg:?}", p.display())); Ok(p.join(format!("{id}.jsonl"))) }
         fn apply_generated_summary(&mut self, p: &std::path::Path, _: &str, generated: &str) -> std::io::Result<bool> { self.0.borrow_mut().push(format!("generated {} {generated:?}", p.display())); Ok(false) }
+        fn set_claude_summary(&mut self, p: &std::path::Path, v: String) -> std::io::Result<()> { self.0.borrow_mut().push(format!("claude-summary {} {v:?}", p.display())); Ok(()) }
+        fn missing_summaries(&mut self) -> std::io::Result<Vec<std::path::PathBuf>> { Ok(Vec::new()) }
         fn registration_blocker(&mut self, _: &std::path::Path) -> Option<String> { None }
         fn register_project(&mut self, p: &std::path::Path) -> std::io::Result<()> { self.0.borrow_mut().push(format!("register {}", p.display())); Ok(()) }
         fn set_icon(&mut self, p: &std::path::Path, icon: Option<String>) -> std::io::Result<()> { self.0.borrow_mut().push(format!("icon {} {icon:?}", p.display())); Ok(()) }
@@ -865,4 +905,91 @@ mod tests {
         assert!(r.ui.dialog.is_none());
         assert_eq!(toast_of(&r), Some(("Could not continue: the conversation is not in the list".to_string(), true)));
     }
+
+    // ---- the terminal's menu (right button, long touch) and its message ----
+    /// The sample's tab with a terminal node (`select-session 13`), and the node's rectangle.
+    fn with_term() -> (Ui, Cx, rustam_tree::RectPx) {
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        ui.run_script(ScriptAction::SelectSession(13), &mut cx);
+        assert!(ui.pane.is_some(), "the sample's session 13 has a terminal");
+        let rect = ui.laid.get(crate::ui::view::TERM_VIEW).expect("the terminal is laid out").rect;
+        (ui, cx, rect)
+    }
+    fn press(ui: &mut Ui, cx: &mut Cx, (x, y): (f64, f64), button: u32, pressed: bool) {
+        ui.event(InputEvent::PointerMove { x, y }, cx);
+        ui.event(InputEvent::PointerButton { x, y, button, pressed }, cx);
+    }
+    fn term_labels(ui: &Ui) -> Vec<(&'static str, bool)> { ui.menu.as_ref().map(|m| m.items.iter().map(|i| (i.label, i.act.is_some())).collect()).unwrap_or_default() }
+
+    #[test]
+    fn the_right_button_in_the_terminal_opens_its_menu_at_the_point_and_the_release_runs_nothing() {
+        let (mut ui, mut cx, t) = with_term();
+        let at = (f64::from(t.x + 40), f64::from(t.y + 40));
+        press(&mut ui, &mut cx, at, 0x111, true);
+        assert!(matches!(ui.menu.as_ref().map(|m| m.target), Some(Target::Terminal)));
+        assert_eq!(term_labels(&ui), [("Copy", false), ("Paste", true), ("Open selection…", false), ("Select all", true)]);
+        let m = ui.laid.get(menu_key()).expect("a branch of the tree").rect;
+        assert_eq!((m.x, m.y), (t.x + 40, t.y + 40));
+        // the release lands on the first item's corner: it is no click on it
+        press(&mut ui, &mut cx, at, 0x111, false);
+        assert!(ui.menu.is_some() && cx.take_pastes().is_empty() && cx.take_copies().is_empty());
+        // the pointer moves over the terminal under the open menu: it does not reach the node (no held button)
+        ui.event(InputEvent::PointerMove { x: at.0 + 300.0, y: at.1 + 300.0 }, &mut cx);
+        assert!(!ui.grab);
+        // "Paste": the same as Ctrl+Shift+V
+        let (x, y) = { let b = ui.laid.get(item_key(1)).unwrap().rect; (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2)) };
+        press(&mut ui, &mut cx, (x, y), 0x110, true);
+        press(&mut ui, &mut cx, (x, y), 0x110, false);
+        assert_eq!(cx.take_pastes(), [Board::Clipboard]);
+        assert!(ui.menu.is_none());
+    }
+    #[test]
+    fn the_terminals_menu_turns_at_the_edges_and_goes_with_its_node() {
+        let (mut ui, mut cx, t) = with_term();
+        // the script's right button, near the bottom right corner of the terminal (points from its top left)
+        let (x, y) = (f64::from(t.w - 20), f64::from(t.h - 10));
+        ui.run_script(ScriptAction::TermMenu(x, y), &mut cx);
+        let m = ui.laid.get(menu_key()).expect("open").rect;
+        let (cx_, cy) = (t.x + t.w - 20, t.y + t.h - 10);
+        assert!(m.right() <= cx_ && m.bottom() <= cy && m.x >= 0 && m.y >= 0, "{m:?} at {cx_},{cy}");
+        ui.run_script(ScriptAction::MenuItem(3), &mut cx);
+        assert!(ui.menu.is_none(), "Select all ran and the menu closed");
+        ui.run_script(ScriptAction::TermMenu(x, y), &mut cx);
+        assert!(ui.menu.is_some());
+        ui.state.selected_session = None;
+        ui.sync_pane(false);
+        ui.rebuild(&mut cx);
+        assert!(ui.menu.is_none() && ui.laid.get(menu_key()).is_none(), "no node, no menu");
+        assert!(parse_script("term-menu 10 20").is_ok_and(|s| matches!(s[0], ScriptAction::TermMenu(x, y) if x == 10.0 && y == 20.0)));
+        assert!(parse_script("term-menu 10").is_err() && parse_script("term-menu a 2").is_err());
+        assert!(parse_script("term-text a /b\\nc").is_ok_and(|s| matches!(&s[0], ScriptAction::TermText(t) if t == "a /b\r\nc")));
+    }
+    #[test]
+    fn a_long_touch_in_the_terminal_opens_the_same_menu_by_the_windows_timer() {
+        let (mut ui, mut cx, t) = with_term();
+        let at = (f64::from(t.x + 60), f64::from(t.y + 60));
+        ui.event(InputEvent::Touch { id: 3, phase: crate::wl::input::TouchPhase::Down, x: at.0, y: at.1, time_ms: 100 }, &mut cx);
+        let due = ui.pane_due.expect("the node's one-shot time");
+        ui.timer(due - std::time::Duration::from_millis(1), &mut cx);
+        assert!(ui.menu.is_none());
+        ui.timer(due, &mut cx);
+        assert!(matches!(ui.menu.as_ref().map(|m| m.target), Some(Target::Terminal)));
+        assert_eq!(term_labels(&ui).len(), 4);
+        ui.event(InputEvent::Touch { id: 3, phase: crate::wl::input::TouchPhase::Up, x: at.0, y: at.1, time_ms: 900 }, &mut cx);
+        assert!(ui.menu.is_some() && ui.touch_term.is_empty());
+    }
+    #[test]
+    fn ctrl_shift_a_on_an_empty_input_box_is_a_toast() {
+        let (mut ui, mut cx, _) = with_term();
+        let border = "─".repeat(40);
+        let screen = format!("\x1b[2J\x1b[Houtput\r\n{border}\r\n\u{276F} \r\n{border}\r\n");
+        ui.run_script(ScriptAction::TermText(screen), &mut cx);
+        ui.focus_term = true;
+        let mods = Modifiers { ctrl: true, shift: true, ..Modifiers::default() };
+        ui.event(InputEvent::Key { raw: 30, keysym: 0x41, unshifted: 0x61, base: 0x61, keypad: false, text: None, mods, pressed: true, repeat: false }, &mut cx);
+        assert_eq!(toast_of_ui(&ui), Some(("The input box is empty".to_string(), false)));
+    }
+    fn toast_of_ui(ui: &Ui) -> Option<(String, bool)> { ui.toasts.current().map(|(t, e)| (t.to_owned(), e)) }
 }

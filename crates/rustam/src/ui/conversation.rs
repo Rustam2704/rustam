@@ -80,6 +80,7 @@ impl Ui {
             }
             Target::Background(_) => Err("a background job has no reference".to_owned()),
             Target::Window => Err("the window has no reference".to_owned()),
+            Target::Terminal => Err("the terminal has no reference".to_owned()),
         }
     }
     /// "Copy reference": the text goes to the clipboard.
@@ -128,19 +129,20 @@ impl Ui {
         if self.live_targets().iter().any(|(_, t, _)| t == session) { self.sending.last_live = Some(session.to_owned()); }
     }
     /// Ask session `session` to paste `text` into its input box now (the original `send_to` → `paste_into_input`): the
-    /// session owns the screen and decides; its answer comes back as `Pasted` (`paste_answered`). `Err` when the
-    /// request could not be sent.
-    pub(super) fn paste_to(&mut self, session: &str, name: &str, text: String, announce: bool) -> Result<(), String> {
+    /// session owns the screen and decides; its answer comes back as `Pasted` (`paste_answered`). `Ok` carries the
+    /// number of the request: the session's answer carries it back, so a caller that waits for it knows its own answer
+    /// from the answer to another paste into the same session. `Err` when the request could not be sent.
+    pub(super) fn paste_to(&mut self, session: &str, name: &str, text: String, announce: bool) -> Result<u64, String> {
         self.ask_paste(session, name, text, announce, false)
     }
     /// The text of "Continue in new session…" for the session `session` that has just come up (`launch.rs`, `Added`):
     /// the session keeps it until its input box is ready (`wait: true`, the original's `paste_when_input_ready`). Like
-    /// the original, an acceptance says nothing; a refusal comes back with the session's reason.
-    pub(super) fn paste_when_ready(&mut self, session: &str, text: String) -> Result<(), String> {
+    /// the original, an acceptance says nothing; a refusal comes back with the session's reason. `Ok`: the request's number.
+    pub(super) fn paste_when_ready(&mut self, session: &str, text: String) -> Result<u64, String> {
         self.ask_paste(session, session, text, false, true)
     }
-    /// One request to paste; `wait`: the session waits for its input box instead of refusing at once.
-    fn ask_paste(&mut self, session: &str, name: &str, text: String, announce: bool, wait: bool) -> Result<(), String> {
+    /// One request to paste; `wait`: the session waits for its input box instead of refusing at once. `Ok`: its number.
+    fn ask_paste(&mut self, session: &str, name: &str, text: String, announce: bool, wait: bool) -> Result<u64, String> {
         self.sending.next += 1;
         let id = self.sending.next;
         let ask = rustam_proto::frame::Message::Paste(rustam_proto::Paste { id, text, wait });
@@ -151,13 +153,13 @@ impl Ui {
         };
         sent.map_err(|why| format!("{NO_SESSION}: {why}"))?;
         self.sending.asks.push(Ask { id, session: session.to_owned(), name: name.to_owned(), announce });
-        Ok(())
+        Ok(id)
     }
     /// The page's "Send to session" for one live session (the only one, or the one chosen from the list): the project's
     /// reference goes to it, "Sent to {name — folder}" when it took it. (original `project_page.rs:547-558`)
     pub(super) fn send_project_to(&mut self, project: u64, row: u64, cx: &mut Cx) {
         let Some((_, session, label)) = self.live_targets().into_iter().find(|(r, ..)| *r == row) else { self.toast_error(NO_SESSION, cx); return };
-        let sent = self.reference_of(Target::Project(project)).map_err(|why| format!("No reference: {why}")).and_then(|text| self.paste_to(&session, &label, text, true));
+        let sent = self.reference_of(Target::Project(project)).map_err(|why| format!("No reference: {why}")).and_then(|text| self.paste_to(&session, &label, text, true).map(drop));
         if let Err(why) = sent { self.toast_error(why, cx); }
     }
     /// A session's answer to a text this window asked it to paste: a refusal is shown with the session's reason (the

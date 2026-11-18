@@ -177,7 +177,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         (40.0, match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item })
     };
     if !open.is_empty() {
-        out.push((48.0, section_header(Key::from_text("open-header"), "Open", true)));
+        out.push((48.0, super::widgets::section_title(Key::from_text("open-header"), "Open")));
         // The open rows are dragged to a new place (the order of the tabs); the line shows where a drop would put the row.
         out.extend(open.into_iter().map(|s| {
             let (h, mut item) = row(s);
@@ -446,6 +446,17 @@ pub(super) mod delegate_tests {
         r.ui.event(InputEvent::PointerButton { x, y, button, pressed: false }, &mut r.cx);
     }
 
+    #[test]
+    fn the_open_heading_has_no_arrow_no_hover_and_no_click() {
+        let model = Model::sample();
+        let entries = session_entries(&model, &ViewState::default(), &crate::ui::reorder::Lane::default());
+        let key = Key::from_text("open-header");
+        assert_eq!(label(&entries, key).as_deref(), Some("Open"), "no arrow: it does not fold");
+        let head = entries.iter().map(|(_, n)| n).find(|n| n.key == key).unwrap();
+        assert!(!head.behave.hover && !head.behave.click && head.style.fill.as_ref().is_some_and(|f| f.hover.is_none()), "no action, no highlight");
+        // The folding headings keep theirs.
+        assert!(label(&entries, Key::from_text("sessions-header")).is_some_and(|l| l.starts_with('▸')));
+    }
     #[test]
     fn delegates_stand_under_their_fold_folded_and_an_open_one_stands_with_the_open_rows() {
         let model = with_delegates();

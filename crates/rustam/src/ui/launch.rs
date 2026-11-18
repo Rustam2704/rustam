@@ -145,8 +145,9 @@ pub struct Link {
     /// The last size of the window that was neither maximized nor fullscreen (the first one is the start's own).
     size_seen: Option<[u32; 2]>,
     /// The message of a reader went into the input box of the tab that runs its conversation and the session has not
-    /// answered yet: (that session, the reader's row). Set by the reader's Send, cleared by the session's `Pasted`.
-    reader_sent: Option<(String, u64)>,
+    /// answered yet: (that session, the number of the request, the reader's row). Set by the reader's Send, cleared by
+    /// the session's `Pasted` of that number (an answer to another paste into the same session is not the reader's).
+    reader_sent: Option<(String, u64, u64)>,
 }
 impl Link {
     /// The size of the last terminal node, for the next session to start with.
@@ -626,7 +627,7 @@ impl Ui {
         if self.link.reader_sent.is_some() { return Some(false); }
         let name = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(session.as_str())).map(|s| s.name.clone()).unwrap_or_default();
         match self.paste_to(&session, &name, text, false) {
-            Ok(()) => { self.reader.compose_sent(); self.link.reader_sent = Some((session, reader)); }
+            Ok(ask) => { self.reader.compose_sent(); self.link.reader_sent = Some((session, ask, reader)); }
             Err(why) => self.toast_error(why, cx),
         }
         Some(true)
@@ -634,8 +635,8 @@ impl Ui {
     /// The answer of a session to the reader's message: taken, the reader tab closes and the running tab is selected (the
     /// old hub: "the reader, and the message in it, go only when the message is in claude's input box"); refused, the text
     /// stays in the reader (the refusal is told by `paste_answered`).
-    fn reader_sent_answered(&mut self, session: &str, refused: bool, cx: &mut Cx) {
-        let Some((_, reader)) = self.link.reader_sent.take_if(|(s, _)| s == session) else { return };
+    fn reader_sent_answered(&mut self, session: &str, answer: u64, refused: bool, cx: &mut Cx) {
+        let Some((_, _, reader)) = self.link.reader_sent.take_if(|(s, ask, _)| s == session && *ask == answer) else { return };
         if refused {
             if self.reader.row() == Some(reader) { self.reader.compose_failed(); }
             return;
@@ -733,9 +734,9 @@ impl Ui {
         // The sessions' answers to the texts this window asked them to paste: a message each (`conversation.rs`).
         for event in events {
             if let SessionEvent::Pasted(id, answer) = event {
-                let refused = answer.refused.is_some();
+                let (ask, refused) = (answer.id, answer.refused.is_some());
                 self.paste_answered(&id, answer, cx);
-                self.reader_sent_answered(&id, refused, cx);
+                self.reader_sent_answered(&id, ask, refused, cx);
             }
         }
     }
@@ -1101,6 +1102,9 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert_eq!(ui.state.selected_session, Some(reader), "the reader waits for the answer");
+        // The answer to another paste into the same session (another number) is not the reader's: it stays and waits.
+        ui.session_news(None, vec![SessionEvent::Pasted("t-live".into(), rustam_proto::Pasted { id: ask + 100, refused: None })], &mut cx);
+        assert!(ui.state.selected_session == Some(reader) && ui.model.sessions.iter().any(|s| s.id == reader), "another request's answer closed the reader");
         // Refused: the text stays in the reader.
         ui.session_news(None, vec![SessionEvent::Pasted("t-live".into(), rustam_proto::Pasted { id: ask, refused: Some("not at the input box".into()) })], &mut cx);
         assert_eq!((ui.state.selected_session, ui.reader.compose_value().as_deref()), (Some(reader), Some("go on")));

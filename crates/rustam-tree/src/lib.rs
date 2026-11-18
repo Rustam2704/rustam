@@ -235,6 +235,9 @@ pub struct Behave {
     pub cursor: Cursor,
     pub modal: bool,
     pub tab_stop: bool,
+    /// The node and everything in it take no pointer: the search for the node under the pointer looks through them to
+    /// what lies below (a tooltip's plate over the window must not hold the pointer that comes onto it).
+    pub no_pointer: bool,
 }
 
 pub type AssetId = u64;
@@ -547,6 +550,12 @@ impl Context<'_> {
         }
     }
     fn intrinsic(&self, node: &Node, width: Option<i32>) -> SizePx {
+        // A node of a fixed width is that wide whatever its parent offers (an overlay is asked with no width at all):
+        // its children, a wrapped text among them, are measured in that width, or their height is one line's.
+        let width = match node.size.w.rule {
+            SizeRule::Fixed(_) => Some(self.resolved(node.size.w, 0, 0)),
+            _ => width,
+        };
         let (l, t, r, b) = self.padding(node);
         let child_w = width.map(|w| w.saturating_sub(l).saturating_sub(r).max(0));
         let gap = self.px(node.flex.gap);

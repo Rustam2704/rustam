@@ -15,6 +15,8 @@ mod touch;
 mod tests;
 #[cfg(test)]
 mod tests_bar;
+#[cfg(test)]
+mod tests_menu;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -36,6 +38,8 @@ use crate::wl::keys::key_event;
 use image::{Image, Preedit};
 use input::{WheelPlan, button_index, cell_at, wheel_plan};
 pub use state::{Ev, PaneState, enter_action, next, status_text};
+pub use behave::{Ask, MenuAct};
+pub use touch::LONG_PRESS;
 pub(crate) use behave::OPEN_PATH;
 
 /// What the owner's config says about a terminal node: the font, the lines of history. A node keeps the look it was
@@ -411,8 +415,8 @@ impl Pane {
         self.core.feed(bytes);
         self.drop_box_selection();
         self.unconsumed = true;
-        if let Some(deadline) = self.core.sync_deadline() {
-            cx.request_timer_at(deadline);
+        if self.core.sync_deadline().is_some() {
+            self.request_timer(cx);
         }
     }
 
@@ -821,9 +825,11 @@ impl Content for Pane {
         self.sync_ime(cx);
     }
 
-    /// The end of a synchronized-output block (the core checks its own deadline); a block still open is asked for
-    /// again. Texts for the input box wait in the session, not here (`rustam-session/src/paste.rs`).
-    fn timer(&mut self, _now: Instant, cx: &mut Cx) {
+    /// The end of a synchronized-output block (the core checks its own deadline) and the long touch of a finger; what
+    /// is still waiting is asked for again. Texts for the input box wait in the session, not here
+    /// (`rustam-session/src/paste.rs`).
+    fn timer(&mut self, now: Instant, cx: &mut Cx) {
+        self.touch_timer(now);
         self.core.expire_sync();
         self.unconsumed = true;
         self.frame_step(cx);

@@ -485,6 +485,8 @@ mod tests {
         fn delete_project(&mut self, _: &Path, _: &[rustam_data::store::BgSession]) -> io::Result<usize> { Ok(0) }
         fn move_session(&mut self, _: &str, _: &Path, _: &[String]) -> io::Result<PathBuf> { Ok(PathBuf::new()) }
         fn apply_generated_summary(&mut self, _: &Path, _: &str, _: &str) -> io::Result<bool> { Ok(false) }
+        fn set_claude_summary(&mut self, _: &Path, _: String) -> io::Result<()> { Ok(()) }
+        fn missing_summaries(&mut self) -> io::Result<Vec<PathBuf>> { Ok(Vec::new()) }
         fn registration_blocker(&mut self, _: &Path) -> Option<String> { None }
         fn register_project(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
         fn set_icon(&mut self, p: &Path, icon: Option<String>) -> io::Result<()> { self.0.borrow_mut().push((p.to_path_buf(), icon)); Ok(()) }

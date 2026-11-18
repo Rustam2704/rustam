@@ -327,7 +327,8 @@ fn bar(key: Key, w: f32, color: Color) -> Node {
     n.style.fill = Some(Fills { normal: color, hover: None, pressed: None, disabled: None, selected: None });
     n
 }
-fn field(key: Key, focused: bool, geom: &Geom) -> Node {
+/// A one-line field; `placeholder`: the grey text shown while the field is empty, focused or not (as GTK's entry).
+fn field(key: Key, focused: bool, geom: &Geom, placeholder: &str) -> Node {
     let mut n = Node::new(key, Kind::Stack);
     n.size.w = fill(); n.size.h = fixed(FIELD_H);
     n.style.radius = 6.0;
@@ -337,7 +338,8 @@ fn field(key: Key, focused: bool, geom: &Geom) -> Node {
     n.behave = Behave { click: true, ..Behave::default() };
     let (from, to) = geom.selection.unwrap_or((0.0, 0.0));
     n.children.push(wrapper(key.child_text("selection-row"), from, bar(key.child_text("selection"), to - from, rgba(13, 82, 118))));
-    n.children.push(wrapper(key.child_text("text-row"), 0.0, text(key.child_text("text"), geom.shown.as_str(), rgba(225, 235, 240), 13.0, false)));
+    let (shown, color) = if geom.shown.is_empty() { (placeholder, MUTED) } else { (geom.shown.as_str(), rgba(225, 235, 240)) };
+    n.children.push(wrapper(key.child_text("text-row"), 0.0, text(key.child_text("text"), shown, color, 13.0, false)));
     if focused { n.children.push(wrapper(key.child_text("caret-row"), geom.caret, bar(key.child_text("caret"), 1.0, rgba(225, 235, 240)))); }
     n
 }
@@ -392,7 +394,7 @@ fn chooser_row(f: &Field, focus: usize, k: usize) -> Node {
     let mut row = Node::new(dialog_key().child_text("field-row").child_number(0), Kind::Row);
     row.size.w = fill(); row.size.h = fixed(FIELD_H);
     row.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: None };
-    row.children.push(field(field_n_key(0), focus == 0, &f.geom));
+    row.children.push(field(field_n_key(0), focus == 0, &f.geom, f.placeholder));
     row.children.push(button(k, "Choose…", false, focus == FOCUS_CHOOSE));
     row
 }
@@ -419,7 +421,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
         Dialog::Prompt { title, label, ok_label, focus, geom, .. } => {
             col.children.push(text(dialog_key().child_text("title"), title.as_str(), rgba(240, 245, 248), 16.0, false));
             col.children.push(text(dialog_key().child_text("label"), label.as_str(), MUTED, 12.0, false));
-            col.children.push(field(field_key(), *focus == 0, geom));
+            col.children.push(field(field_key(), *focus == 0, geom, ""));
             buttons.push(button(0, "Cancel", false, *focus == 1));
             buttons.push(button(1, ok_label, false, *focus == 2));
         }
@@ -439,8 +441,9 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             for (k, f) in form.fields.iter().enumerate() {
                 col.children.push(text(dialog_key().child_text("label").child_number(k as u64), f.label, MUTED, 12.0, false));
                 // The folder and its "Choose…" (button 4) stand in one row.
-                if k == 0 { col.children.push(chooser_row(f, form.focus, 4)); } else { col.children.push(field(field_n_key(k), form.focus == k, &f.geom)); }
+                if k == 0 { col.children.push(chooser_row(f, form.focus, 4)); } else { col.children.push(field(field_n_key(k), form.focus == k, &f.geom, f.placeholder)); }
             }
+            col.children.push(wrapped(dialog_key().child_text("hint"), super::new_session::HINT, MUTED));
             col.children.push(text(dialog_key().child_text("label-program"), "Program", MUTED, 12.0, false));
             let mut choices = Node::new(dialog_key().child_text("program"), Kind::Row);
             choices.size.w = fill(); choices.size.h = fixed(34.0);
@@ -467,7 +470,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
                 let mut row = Node::new(dialog_key().child_text("field-row").child_number(k as u64), Kind::Row);
                 row.size.w = fill(); row.size.h = fixed(FIELD_H);
                 row.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: None };
-                row.children.push(field(field_n_key(k), form.focus == k, &f.geom));
+                row.children.push(field(field_n_key(k), form.focus == k, &f.geom, f.placeholder));
                 if k == 0 { row.children.push(button(3, "Choose…", false, form.focus == FOCUS_CHOOSE)); }
                 col.children.push(row);
             }
@@ -742,6 +745,32 @@ mod tests {
         assert_eq!(r3.0.dialog.as_ref().map(Dialog::focus), Some(1));
         press(&mut r3, 0xff0d);
         assert!(r3.0.dialog.is_none() && !r3.0.toasts.is_shown());
+    }
+    fn find(n: &Node, key: Key) -> Option<&Node> { if n.key == key { Some(n) } else { n.children.iter().find_map(|c| find(c, key)) } }
+    fn spans(n: &Node) -> (String, Color) { match &n.kind { Kind::Leaf(Leaf::Text(s)) => (s.spans.iter().map(|s| s.text.as_str()).collect(), s.spans[0].color), _ => panic!("not a text") } }
+    #[test]
+    fn an_empty_field_of_a_form_shows_its_placeholder_and_the_new_session_has_the_old_hubs_hint() {
+        let mut r = rig();
+        r.0.open_new_dialog(&mut r.1);
+        let Some(Dialog::Form(form)) = r.0.dialog.as_mut() else { panic!("no form") };
+        form.fields[1].editor.set_text("");
+        form.fields[1].geom = Geom::default();
+        form.focus = 1;
+        let view = SizePx { w: 1405, h: 942 };
+        let node = branch(r.0.dialog.as_ref().unwrap(), view, 120);
+        assert_eq!(find(&node, field_n_key(1).child_text("text")).map(spans), Some(("session name (for @mentions)".to_string(), MUTED)), "shown while empty, in focus too");
+        assert!(find(&node, field_n_key(1).child_text("caret")).is_some());
+        assert_eq!(find(&node, dialog_key().child_text("hint")).map(|n| spans(n).0).as_deref(), Some(super::super::new_session::HINT));
+        // A field with text shows the text.
+        r.0.dialog = None;
+        r.0.open_new_project(None, &mut r.1);
+        let node = branch(r.0.dialog.as_ref().unwrap(), view, 120);
+        assert_eq!(find(&node, field_n_key(1).child_text("text")).map(|n| spans(n).0).as_deref(), Some("project-folder"));
+        let Some(Dialog::NewProject(form)) = r.0.dialog.as_ref() else { panic!("no form") };
+        assert_eq!((form.fields[0].placeholder, form.fields[1].placeholder), ("/path/to/parent", "project-folder"));
+        let parent = form.fields[0].geom.shown.clone();
+        assert!(!parent.is_empty());
+        assert_eq!(find(&node, field_n_key(0).child_text("text")).map(|n| spans(n).0), Some(parent));
     }
     #[test]
     fn the_script_drives_toasts_and_dialogs() {

@@ -30,14 +30,17 @@ pub enum Program { Claude, Codex }
 
 /// One line of the form: its caption, its text and where the caret is (measured when the window is rebuilt).
 #[derive(Clone, Debug)]
-pub struct Field { pub label: &'static str, pub editor: Editor, pub geom: Geom }
+/// `placeholder`: the grey text the field shows while it is empty (the old hub's `set_placeholder_text`).
+pub struct Field { pub label: &'static str, pub placeholder: &'static str, pub editor: Editor, pub geom: Geom }
 impl Field {
-    fn new(label: &'static str, text: &str) -> Self {
+    pub(super) fn new(label: &'static str, placeholder: &'static str, text: &str) -> Self {
         let mut editor = Editor::new();
         editor.set_text(text);
-        Field { label, editor, geom: Geom::default() }
+        Field { label, placeholder, editor, geom: Geom::default() }
     }
 }
+/// The line under the fields of a new session (the old hub's `hint`, `new_session.rs:61`).
+pub const HINT: &str = "The session starts in the folder; the name is passed as `claude --name` and is used to @-mention this session from other sessions.";
 
 /// `focus`: 0 the folder, 1 the name, 2 the program, 3 Cancel, 4 Start, `dialog::FOCUS_CHOOSE` "Choose…" of the folder.
 #[derive(Clone, Debug)]
@@ -77,7 +80,7 @@ pub fn expand(raw: &str) -> PathBuf {
 
 impl Form {
     pub fn new(folder: String, projects: Vec<(PathBuf, String)>, counters: BTreeMap<String, u32>) -> Self {
-        let mut form = Form { fields: [Field::new("Folder", &folder), Field::new("Name", "")], program: Program::Claude, error: None, focus: 1, choosing: None, last_auto: String::new(), seen: [folder.clone(), String::new()], projects, counters, armed: None, checked: None, paste: None };
+        let mut form = Form { fields: [Field::new("Folder", "/path/to/project", &folder), Field::new("Name", "session name (for @mentions)", "")], program: Program::Claude, error: None, focus: 1, choosing: None, last_auto: String::new(), seen: [folder.clone(), String::new()], projects, counters, armed: None, checked: None, paste: None };
         let name = form.default_name(&folder);
         form.fields[1].editor.set_text(&name);
         form.fields[1].editor.select_all();

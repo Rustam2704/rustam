@@ -37,6 +37,8 @@ impl Sink for Rec {
     fn delete_project(&mut self, p: &Path, _: &[BgSession]) -> io::Result<usize> { self.calls.borrow_mut().push(format!("delete-project {}", p.display())); Ok(1) }
     fn move_session(&mut self, _: &str, p: &Path, _: &[String]) -> io::Result<PathBuf> { Ok(p.to_path_buf()) }
     fn apply_generated_summary(&mut self, _: &Path, _: &str, _: &str) -> io::Result<bool> { Ok(false) }
+    fn set_claude_summary(&mut self, _: &Path, _: String) -> io::Result<()> { Ok(()) }
+    fn missing_summaries(&mut self) -> io::Result<Vec<PathBuf>> { Ok(Vec::new()) }
     fn registration_blocker(&mut self, _: &Path) -> Option<String> { None }
     fn register_project(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
     fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }

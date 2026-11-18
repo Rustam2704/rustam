@@ -5,7 +5,7 @@
 //! The old hub's rule (terminal.rs :69-86) is kept: a touch gives the terminal focus (the window does that) and
 //! never reaches a mouse selection of its own.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::behave::BTN_LEFT;
 use super::input::{WheelPlan, wheel_plan};
@@ -18,6 +18,9 @@ use crate::wl::input::TouchPhase;
 const SCROLL_SLOP: f64 = 8.0;
 /// A touch that ends sooner than this (ms), without scrolling, is a click.
 const TAP_MS: u32 = 500;
+/// A finger that stands this long without leaving the slop asks for the context menu: in the terminal (the original's
+/// `long_press`, `context.rs:24`) and on the rows of the lists (`ui/touch.rs`).
+pub const LONG_PRESS: Duration = Duration::from_millis(500);
 
 struct Finger {
     id: i32,
@@ -27,6 +30,10 @@ struct Finger {
     /// The vertical position (points) up to which the movement is already turned into lines.
     last_y: f64,
     scrolling: bool,
+    /// When the long touch is due (the loop's clock); `None` once the finger scrolls or the menu was asked for.
+    long_due: Option<Instant>,
+    /// The long touch fired: the rest of this finger's life is neither a scroll nor a click.
+    long_done: bool,
     tracker: Tracker,
 }
 
@@ -71,17 +78,26 @@ impl Pane {
                 self.stop_fling();
                 let mut tracker = Tracker::new();
                 tracker.push(time_ms, y);
-                self.touch.finger = Some(Finger { id, down: (x, y), down_ms: time_ms, last_y: y, scrolling: false, tracker });
+                let long_due = Some(Instant::now() + LONG_PRESS);
+                self.touch.finger =
+                    Some(Finger { id, down: (x, y), down_ms: time_ms, last_y: y, scrolling: false, long_due, long_done: false, tracker });
                 self.touch.applied_px = 0.0;
                 self.touch.rest_px = 0.0;
                 self.touch.at = self.device(x, y);
+                self.request_timer(cx);
             }
             TouchPhase::Move => {
                 let Some(finger) = self.touch.finger.as_mut().filter(|f| f.id == id) else { return };
                 finger.tracker.push(time_ms, y);
+                if finger.long_done {
+                    return;
+                }
                 if !finger.scrolling {
                     let (dx, dy) = (x - finger.down.0, y - finger.down.1);
                     finger.scrolling = dx.hypot(dy) > SCROLL_SLOP;
+                    if finger.scrolling {
+                        finger.long_due = None;
+                    }
                 }
                 if !finger.scrolling {
                     return;
@@ -99,6 +115,9 @@ impl Pane {
                     return;
                 }
                 let Some(finger) = self.touch.finger.take() else { return };
+                if finger.long_done {
+                    return;
+                }
                 if finger.scrolling {
                     let now = Instant::now();
                     self.touch.fling = Fling::start(finger.tracker.velocity(time_ms), now);
@@ -116,6 +135,22 @@ impl Pane {
                 }
             }
         }
+    }
+
+    /// The time of the long touch, if a finger waits for it.
+    pub(super) fn touch_due(&self) -> Option<Instant> {
+        self.touch.finger.as_ref().and_then(|f| f.long_due)
+    }
+
+    /// The node's timer: when the long touch is due, the finger asks for the context menu at the point where it came
+    /// down, as the right button would there. The time is one-shot and the finger's own.
+    pub(super) fn touch_timer(&mut self, now: Instant) {
+        let Some(finger) = self.touch.finger.as_mut().filter(|f| f.long_due.is_some_and(|due| due <= now)) else { return };
+        finger.long_due = None;
+        finger.long_done = true;
+        let down = finger.down;
+        self.pointer = self.device(down.0, down.1);
+        self.context_menu();
     }
 
     /// A short touch: the press and the release of the left button, no modifiers, at the point of the touch.
