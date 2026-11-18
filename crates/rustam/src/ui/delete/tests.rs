@@ -42,6 +42,7 @@ impl Sink for Rec {
     fn registration_blocker(&mut self, _: &Path) -> Option<String> { None }
     fn register_project(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
     fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
+    fn touch_opened(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
 }
 type Sent = Rc<RefCell<Vec<(String, Message)>>>;
 /// The window of `foreign.rs` (open session 1 "s1" running conversation c1, saved conversation 3 = c3), its registry

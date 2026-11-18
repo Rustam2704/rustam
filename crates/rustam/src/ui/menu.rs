@@ -39,11 +39,15 @@ pub enum Act {
     GenerateSummaries, CancelSummaries, Quit,
     /// An item of the terminal's menu: the node runs it (`Pane::menu_act`).
     Term(crate::term::MenuAct),
+    /// The items of the menu of the reader's text (`Target::Reader`): its selection to the clipboard, all of it selected.
+    ReaderCopy, ReaderSelectAll,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of the window's header. */ Window,
     /// The menu of the terminal node shown in the work area (right button, long touch); its target text is the node's.
-    Terminal }
+    Terminal,
+    /// The menu of the text of the conversation the reader shows (right button on it): Copy, Select All.
+    Reader }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub label: &'static str, pub act: Option<Act>, pub danger: bool,
@@ -155,6 +159,8 @@ pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Ite
         Target::Window => None,
         // Made by the node from what is under the pointer and its selection when the menu is asked for (`open_term_menu`).
         Target::Terminal => None,
+        // Made by the reader from its selection when the menu is asked for (`open_reader_menu`).
+        Target::Reader => None,
     }
 }
 /// The items of the reader's "Actions" menu, in this order. They are taken from the saved conversation's own menu, so the acts and the
@@ -190,7 +196,7 @@ fn item_node(k: usize, it: &Item) -> Node {
     n.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
-    let color = if it.danger { rgba(240, 106, 96) } else { rgba(225, 235, 240) };
+    let color = if it.danger { rgba(240, 106, 96) } else { super::widgets::TEXT };
     n.children.push(text(key.child_text("label"), it.shown.as_deref().unwrap_or(it.label), color, 13.0, false));
     if it.act.is_some() { return n; }
     // Dimmed to the eye. An item that knows why it is off still takes the click, to say so (`choose_item`).
@@ -256,7 +262,10 @@ impl Ui {
         let targets = self.live_targets();
         let header = self.header_items();
         let term = self.pane.is_some();
+        let text = self.reader_menu_holds();
         let Some(menu) = self.menu.as_mut() else { return };
+        // The text's menu keeps its items too; it goes with the text it was opened on.
+        if menu.target == Target::Reader { if !text { self.menu = None; } return; }
         // The header's menu follows the window's state (the right to write, a batch that runs).
         if menu.target == Target::Window { menu.items = header; return; }
         // The terminal's menu keeps the items it was opened with (the original's popover too); it goes with its node.
@@ -337,6 +346,7 @@ impl Ui {
             (Act::CancelSummaries, Target::Window) => self.cancel_summaries(),
             (Act::Quit, Target::Window) => cx.quit(),
             (Act::Term(act), Target::Terminal) => { self.with_pane(cx, |pane, cx| pane.menu_act(act, cx)); }
+            (Act::ReaderCopy | Act::ReaderSelectAll, Target::Reader) => self.reader_menu_act(act, cx),
             _ => {}
         }
     }
@@ -355,6 +365,14 @@ impl Ui {
                 self.rebuild(cx);
             }
         }
+    }
+    /// The menu of the reader's text at the point `at` (device pixels), as the GTK view of the old hub's reader had it: Copy
+    /// (dimmed without a selection), Select All. A menu already open is replaced, as for the rows.
+    pub(super) fn open_reader_menu(&mut self, at: Point, copy: bool, cx: &mut Cx) {
+        self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
+        let items = vec![item("Copy", Act::ReaderCopy, copy), item("Select All", Act::ReaderSelectAll, true)];
+        self.menu = Some(Menu { anchor: at, target: Target::Reader, items, actions: false, sends: false });
+        self.rebuild(cx);
     }
     /// The script's `term-menu X Y`: the right button at the point (X, Y) of the terminal (points from its top left
     /// corner), by the pointer's own route.
@@ -671,6 +689,7 @@ mod tests {
         fn registration_blocker(&mut self, _: &std::path::Path) -> Option<String> { None }
         fn register_project(&mut self, p: &std::path::Path) -> std::io::Result<()> { self.0.borrow_mut().push(format!("register {}", p.display())); Ok(()) }
         fn set_icon(&mut self, p: &std::path::Path, icon: Option<String>) -> std::io::Result<()> { self.0.borrow_mut().push(format!("icon {} {icon:?}", p.display())); Ok(()) }
+        fn touch_opened(&mut self, p: &std::path::Path) -> std::io::Result<()> { self.0.borrow_mut().push(format!("touch {}", p.display())); Ok(()) }
     }
     /// A window whose open session 1 and saved conversation 2 know their conversations, with the registry recorded.
     /// `write` / `delete`: what the gate lets through.

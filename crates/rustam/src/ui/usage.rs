@@ -29,7 +29,7 @@ use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Transform};
 use crate::wl::Win;
 use super::account::pipe;
 use super::text::rgba;
-use super::widgets::{MUTED, fill, fixed, text, vscroll};
+use super::widgets::{MUTED, TEXT, fill, fixed, text, vscroll};
 
 /// The image of the ring in the tree.
 pub const RING_ASSET: u64 = 0x5249_4e47;
@@ -321,7 +321,7 @@ impl Usage {
         row.size.w = fill(); row.size.h = fixed(24.0);
         row.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
         row.style.padding = Edges { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 };
-        let mut short = text(key.child_text("short"), pool.short.as_str(), rgba(230, 237, 241), 12.0, true);
+        let mut short = text(key.child_text("short"), pool.short.as_str(), TEXT, 12.0, true);
         short.size.w = fixed(96.0);
         row.children.push(short);
         if pool.used_percent.is_none() {
@@ -345,7 +345,7 @@ impl Usage {
             }
         }
         row.children.push(track);
-        let mut percent = text(key.child_text("percent"), pool.used_percent.map(|n| format!("{n:.0}%")).unwrap_or_default(), rgba(230, 237, 241), 12.0, true);
+        let mut percent = text(key.child_text("percent"), pool.used_percent.map(|n| format!("{n:.0}%")).unwrap_or_default(), TEXT, 12.0, true);
         percent.size.w = fixed(40.0);
         row.children.push(percent);
         // The reset column is the time of the reset (`HH:MM` within a day, else the day), as the old hub's `pool_row`.
@@ -369,10 +369,10 @@ impl Usage {
             head.size.w = fill(); head.size.h = fixed(26.0);
             head.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
             head.style.padding = Edges { left: 10.0, top: 8.0, right: 10.0, bottom: 0.0 };
-            head.children.push(text(key.child_text("title"), source.title(), rgba(230, 237, 241), 12.0, true));
+            head.children.push(text(key.child_text("title"), source.title(), TEXT, 12.0, true));
             let credits = slot.pools.first().filter(|_| source.one_line());
             if let Some(pool) = credits {
-                head.children.push(text(key.child_text("credits"), pool.short.as_str(), rgba(230, 237, 241), 12.0, false));
+                head.children.push(text(key.child_text("credits"), pool.short.as_str(), TEXT, 12.0, false));
                 head.behave.tooltip = Some(tooltip(pool));
             }
             out.push((26.0, head));
@@ -420,7 +420,7 @@ impl Usage {
         button.style.radius = 6.0;
         button.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
         button.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
-        button.children.push(text(refresh_key().child_text("label"), "Refresh", rgba(225, 235, 240), 12.0, false));
+        button.children.push(text(refresh_key().child_text("label"), "Refresh", TEXT, 12.0, false));
         row.children.push(button);
         row
     }

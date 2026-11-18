@@ -26,8 +26,7 @@ use rustam_tree::{Key, Kind, Leaf, Node};
 use crate::wl::Win;
 use super::account::pipe;
 use super::dialog::{Dialog, DialogAct, Reaction, dialog_key};
-use super::text::rgba;
-use super::widgets::{MUTED, fill, text};
+use super::widgets::{MUTED, TEXT, fill, text};
 
 const COUNT_FAILED: &str = "Could not count the trash";
 const WORKER_STOPPED: &str = "the worker stopped";
@@ -171,9 +170,9 @@ fn wrapped(key: Key, value: &str, size: f32) -> Node {
 pub fn content(page: &Page) -> Vec<Node> {
     let key = dialog_key();
     let mut out = vec![
-        text(key.child_text("title"), "Settings", rgba(240, 245, 248), 16.0, false),
+        text(key.child_text("title"), "Settings", TEXT, 16.0, false),
         text(key.child_text("group"), "Trash", MUTED, 12.0, false),
-        text(key.child_text("row"), "Deleted and moved sessions", rgba(225, 235, 240), 13.0, false),
+        text(key.child_text("row"), "Deleted and moved sessions", TEXT, 13.0, false),
         wrapped(key.child_text("caption"), &page.caption(), 12.0),
     ];
     if let (Some(phrase), false) = (page.denied, page.state == State::Sample) { out.push(wrapped(key.child_text("denied"), phrase, 12.0)); }
@@ -182,10 +181,10 @@ pub fn content(page: &Page) -> Vec<Node> {
 /// The lines of the question asked by "Empty…" (the old hub's `AlertDialog`).
 pub fn question(sizes: &Sizes) -> Vec<Node> {
     let key = dialog_key();
-    let mut body = text(key.child_text("body"), format!("{} copies ({}) are removed for good.", sizes.entries, human_size(sizes.bytes)), rgba(200, 210, 216), 13.0, false);
+    let mut body = text(key.child_text("body"), format!("{} copies ({}) are removed for good.", sizes.entries, human_size(sizes.bytes)), TEXT, 13.0, false);
     if let Kind::Leaf(Leaf::Text(spec)) = &mut body.kind { spec.wrap = true; }
     body.size.w = fill();
-    vec![text(key.child_text("title"), "Empty the hub trash?", rgba(240, 245, 248), 16.0, false), body]
+    vec![text(key.child_text("title"), "Empty the hub trash?", TEXT, 16.0, false), body]
 }
 
 impl super::Ui {

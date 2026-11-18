@@ -166,7 +166,7 @@ mod tests {
         if !["/usr/share/fonts/TTF/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSansMono.ttf"].iter().all(|f| Path::new(f).is_file()) { eprintln!("skipped: DejaVu fonts missing"); return; }
         let fonts = Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap()));
         let cx = Cx::with_text(fonts.clone(), 120);
-        let piece = |text: &str, family: Option<&str>| Span { family: family.map(Into::into), ..Span::plain(text, rgba(216, 216, 216), 13.0) };
+        let piece = |text: &str, family: Option<&str>| Span { family: family.map(Into::into), ..Span::plain(text, crate::ui::widgets::TEXT, 13.0) };
         let mono = Some("DejaVu Sans Mono");
         let spec = TextSpec { spans: vec![piece("iiii", None), piece("WWWW", None), piece("iiii", mono), piece("WWWW", mono)], ..TextSpec::default() };
         let lines = layout(&spec, None, 120, |s, st| cx.measure_text(s, st));

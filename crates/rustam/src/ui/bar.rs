@@ -21,7 +21,7 @@ use super::menu::{self, Target};
 use super::model::{OwnState, SessionRow};
 use super::text::rgba;
 use super::view::{dimmed, selected_terminal};
-use super::widgets::{MUTED, fill, fixed, icon_button, text, text_button};
+use super::widgets::{MUTED, TEXT, fill, fixed, icon_button, text, text_button};
 use crate::app::Cx;
 
 /// One thing the bar or the choice can do. The same ones are run by the buttons and by the script.
@@ -92,7 +92,7 @@ pub fn with_ended_strip(term: Node, can_resume: bool) -> Node {
     strip.style.fill = Some(Fills { normal: rgba(28, 36, 44), hover: None, pressed: None, disabled: None, selected: None });
     strip.style.radius = 6.0;
     strip.style.padding = Edges { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 };
-    let mut label = text(ended_key().child_text("label"), "Session ended —", rgba(231, 238, 242), 13.0, false);
+    let mut label = text(ended_key().child_text("label"), "Session ended —", TEXT, 13.0, false);
     label.size.w = fixed(112.0);
     strip.children.push(label);
     for tool in [Tool::EndedResume, Tool::EndedClose] {
@@ -204,7 +204,7 @@ fn list(entry: &Entry, alive: &Alive, choice: &[Act]) -> Node {
     panel.style.fill = Some(Fills { normal: rgba(11, 15, 19), hover: None, pressed: None, disabled: None, selected: None });
     panel.style.padding = Edges { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 };
     for (i, line) in all.into_iter().enumerate() {
-        let mut t = text(Key::from_text("bar-line").child_number(i as u64), line, if entry.choice && i == 0 { rgba(231, 238, 242) } else { MUTED }, 12.0, true);
+        let mut t = text(Key::from_text("bar-line").child_number(i as u64), line, if entry.choice && i == 0 { TEXT } else { MUTED }, 12.0, true);
         t.size.h = fixed(LINE);
         panel.children.push(t);
     }

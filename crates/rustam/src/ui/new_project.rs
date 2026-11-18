@@ -231,6 +231,7 @@ mod tests {
         fn registration_blocker(&mut self, path: &Path) -> Option<String> { self.refused.borrow().iter().any(|r| path.starts_with(r)).then(|| "this folder is hidden by `exclude` in config.toml".into()) }
         fn register_project(&mut self, path: &Path) -> io::Result<()> { self.registered.borrow_mut().push(path.to_path_buf()); Ok(()) }
         fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
+        fn touch_opened(&mut self, path: &Path) -> io::Result<()> { self.registered.borrow_mut().push(path.to_path_buf()); Ok(()) }
     }
     fn granted(r: &mut Rig) -> Copy {
         let copy = Copy::default();
@@ -247,6 +248,35 @@ mod tests {
     fn note(r: &Rig) -> Option<(String, bool)> { form(r).note.as_ref().map(|n| (n.text.clone(), n.error)) }
     /// A parent folder of its own in the test's folder, the project's folder beside it.
     fn parent(r: &Rig) -> PathBuf { let d = r.dir.parent().unwrap().join("parent"); std::fs::create_dir_all(&d).unwrap(); d }
+
+    fn home_row(dir: &Path) -> ProjectRow {
+        ProjectRow { id: 77, name: "home".into(), path: "~".into(), dir: dir.to_path_buf(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: None }
+    }
+
+    #[test]
+    fn at_start_the_home_folder_is_registered_and_selected_as_the_old_hub_does() {
+        let mut r = rig("np-home");
+        let home = r.dir.parent().unwrap().join("home");
+        let first = r.ui.state.selected_project;
+        // Without the right nothing is written and nothing selected: home is not a project yet.
+        r.ui.start_home(&home, false, &mut r.cx);
+        assert_eq!((r.ui.state.selected_project, r.ui.new_project.want.is_none()), (first, true));
+        // With it the folder is registered; the selection waits for the model that holds it.
+        let copy = granted(&mut r);
+        r.ui.start_home(&home, false, &mut r.cx);
+        assert_eq!(*copy.registered.borrow(), vec![home.clone()]);
+        assert_eq!(r.ui.state.selected_project, first, "not selected before the model holds it");
+        let mut model = r.ui.model.clone();
+        model.projects.push(home_row(&home));
+        r.ui.apply_model(model, &mut r.cx);
+        assert_eq!(r.ui.state.selected_project, 77, "the home project, once listed");
+        // Listed already: not written again, selected at once; a project of the last run keeps its place.
+        r.ui.state.selected_project = first;
+        r.ui.start_home(&home, true, &mut r.cx);
+        assert_eq!((r.ui.state.selected_project, copy.registered.borrow().len()), (first, 1));
+        r.ui.start_home(&home, false, &mut r.cx);
+        assert_eq!((r.ui.state.selected_project, copy.registered.borrow().len()), (77, 1));
+    }
 
     #[test]
     fn every_check_says_its_own_text_and_an_existing_folder_is_registered() {

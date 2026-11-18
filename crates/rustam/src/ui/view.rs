@@ -4,7 +4,7 @@ use super::model::{Card, Model, SessionRow, Status, split_sections};
 use super::text::rgba;
 use super::data::stable_id;
 use super::columns::{Column, DIVIDER};
-use super::widgets::{BG, ACCENT, MUTED, Mark, divider, fill, fixed, icon_button, panel, rail_badge, rail_letters, row_item, section_header, text, text_button, vscroll, with_badge, with_mark};
+use super::widgets::{BG, ACCENT, MUTED, TEXT, Mark, divider, fill, fixed, icon_button, panel, rail_badge, rail_letters, row_item, section_header, text, text_button, vscroll, with_badge, with_mark};
 
 pub const PROJECT_SCROLL: Key = Key(101);
 pub const SESSION_SCROLL: Key = Key(102);
@@ -160,7 +160,7 @@ pub(super) fn plain_row(key: Key, label: &str, tooltip: Option<String>) -> Node 
     n.style.padding = Edges { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None });
     n.behave.click = true; n.behave.hover = true; n.behave.cursor = rustam_tree::Cursor::Hand; n.behave.tooltip = tooltip;
-    n.children.push(text(key.child_text("label"), label, rgba(230, 237, 241), 13.0, true));
+    n.children.push(text(key.child_text("label"), label, TEXT, 13.0, true));
     n
 }
 fn note_row(key: Key, label: &str) -> Node {
@@ -261,7 +261,7 @@ fn foreign_card(row: &SessionRow, pid: u32) -> Node {
     let mut work = panel(Key::from_text("foreign-card"), None, Vec::new());
     work.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
     work.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
-    work.children.push(text(Key::from_text("foreign-title"), row.name.as_str(), rgba(231, 238, 242), 20.0, true));
+    work.children.push(text(Key::from_text("foreign-title"), row.name.as_str(), TEXT, 20.0, true));
     work.children.push(text(Key::from_text("foreign-line"), format!("Running in another terminal · pid {pid}"), MUTED, 13.0, true));
     work.children.push(text_button(Key::from_text(FOREIGN_SHOW), "Show its window"));
     work.children.push(text_button(Key::from_text(FOREIGN_MONITOR), "Process monitor"));
@@ -290,7 +290,7 @@ fn dead_card(card: &Card, row: &SessionRow) -> Node {
     work.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
     // The buttons keep their width (the column would stretch them across the work area).
     work.flex.gap = 6.0; work.flex.align = Align::Start;
-    work.children.push(text(Key::from_text("dead-title"), card.title.as_str(), rgba(231, 238, 242), 20.0, true));
+    work.children.push(text(Key::from_text("dead-title"), card.title.as_str(), TEXT, 20.0, true));
     for (i, line) in card.lines.iter().enumerate() {
         work.children.push(text(Key::from_text("dead-line").child_number(i as u64), line.as_str(), MUTED, 13.0, true));
     }
@@ -315,6 +315,15 @@ pub struct Chrome {
     /// The menu button of the header, after the ring (made by `header_menu.rs`).
     pub header_menu: Option<Node>,
 }
+/// The tooltip of the session column's "+": the old hub's header button "New session" (`window.rs:117`), which this
+/// "+" stands in for (its own column "+" said only "New session", `workspace.rs:89`).
+pub(super) const NEW_SESSION_TIP: &str = "New session (Ctrl+N)";
+/// An icon button of a column head with the old hub's tooltip (`sidebar.rs:193-216`, `workspace.rs:86-122`), not its glyph.
+fn header_button(key: &str, glyph: &str, tip: &str) -> Node {
+    let mut n = icon_button(Key::from_text(key), glyph);
+    n.behave.tooltip = Some(tip.into());
+    n
+}
 /// The window; `reader` is the work area of the open reader (made by `reader.rs` for the selected saved conversation).
 pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: Chrome) -> Node {
     let mut root = Node::new(Key::from_text("root"), Kind::Row);
@@ -324,9 +333,9 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let mut project_top = Node::new(Key::from_text("project-top"), Kind::Row);
     project_top.size.w = fill(); project_top.size.h = fixed(52.0); project_top.flex.align = Align::Center;
     project_top.style.padding = Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 };
-    project_top.children.push(icon_button(Key::from_text("fold-projects"), if state.project_folded { "›" } else { "‹" }));
+    project_top.children.push(header_button("fold-projects", if state.project_folded { "›" } else { "‹" }, if state.project_folded { "Show project list" } else { "Hide project list" }));
     if !state.project_folded {
-        project_top.children.push(icon_button(Key::from_text("new-project"), "+"));
+        project_top.children.push(header_button("new-project", "+", "New project (Ctrl+Shift+N)"));
         // The field is made by its owner (`search.rs`); the label alone stands in where there is none.
         project_top.children.push(chrome.search_field.take().unwrap_or_else(|| {
             let mut search = text(Key::from_text("search-projects"), "Search projects and sessions", MUTED, 11.0, true);
@@ -359,9 +368,9 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let mut session_top = Node::new(Key::from_text("session-top"), Kind::Row);
     session_top.size.w = fill(); session_top.size.h = fixed(52.0); session_top.flex.align = Align::Center;
     session_top.style.padding = Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 };
-    session_top.children.push(icon_button(Key::from_text("fold-sessions"), if state.session_folded { "›" } else { "‹" }));
+    session_top.children.push(header_button("fold-sessions", if state.session_folded { "›" } else { "‹" }, if state.session_folded { "Show session list" } else { "Hide session list" }));
     if !state.session_folded {
-        let plus = icon_button(Key::from_text("new-session"), "+");
+        let plus = header_button("new-session", "+", NEW_SESSION_TIP);
         session_top.children.push(if state.launching { dimmed(plus) } else { plus });
         session_top.children.push(text(Key::from_text("sessions-label"), "Sessions", MUTED, 11.0, true));
         session_top.children.extend(chrome.ring);
@@ -392,7 +401,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let mut work = panel(Key::from_text("work-panel"), None, Vec::new());
     work.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
     work.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
-    work.children.push(text(Key::from_text("work-title"), selected.map_or("Project", |p| &p.name), rgba(231, 238, 242), 20.0, true));
+    work.children.push(text(Key::from_text("work-title"), selected.map_or("Project", |p| &p.name), TEXT, 20.0, true));
     work.children.push(text(Key::from_text("work-path"), selected.map_or("", |p| &p.path), ACCENT, 13.0, true));
     work.children.push(text(Key::from_text("work-summary"), selected.map_or("", |p| &p.subtitle), MUTED, 13.0, true));
     // The groups of the column (the old hub's `workspace.rs:447`): a saved session is no delegate's run.
@@ -582,5 +591,30 @@ pub(super) mod delegate_tests {
         r.ui.run_script(ScriptAction::SelectProject(1), &mut r.cx);
         r.ui.run_script(ScriptAction::SelectProject(0), &mut r.cx);
         assert!(!r.ui.state.delegates_open, "coming back finds the fold folded");
+    }
+}
+
+#[cfg(test)]
+mod header_tip_tests {
+    use super::*;
+
+    fn tip(node: &Node, key: Key) -> Option<String> {
+        if node.key == key { return node.behave.tooltip.clone(); }
+        node.children.iter().find_map(|c| tip(c, key))
+    }
+
+    #[test]
+    fn the_column_head_buttons_carry_the_old_hubs_tooltips_not_their_glyphs() {
+        let model = Model::sample();
+        let root = view(&model, &ViewState::default());
+        let at = |k: &str| tip(&root, Key::from_text(k));
+        assert_eq!(at("new-session").as_deref(), Some("New session (Ctrl+N)"));
+        assert_eq!(at("new-project").as_deref(), Some("New project (Ctrl+Shift+N)"));
+        assert_eq!(at("fold-projects").as_deref(), Some("Hide project list"));
+        assert_eq!(at("fold-sessions").as_deref(), Some("Hide session list"));
+        let folded = ViewState { project_folded: true, session_folded: true, ..ViewState::default() };
+        let root = view(&model, &folded);
+        assert_eq!(tip(&root, Key::from_text("fold-projects")).as_deref(), Some("Show project list"));
+        assert_eq!(tip(&root, Key::from_text("fold-sessions")).as_deref(), Some("Show session list"));
     }
 }

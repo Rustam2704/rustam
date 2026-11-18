@@ -32,8 +32,7 @@ use crate::app::{Board, Cx, ImeArea, Pasted, Rect};
 use crate::wl::Win;
 use crate::wl::input::{InputEvent, Modifiers};
 
-/// The text of the page: the window's own (`widgets::TEXT`, the old hub's `#d8d8d8`); the reader takes it from here.
-pub(super) use super::widgets::TEXT;
+use super::widgets::TEXT;
 const WARN: Color = Color { r: 240, g: 138, b: 60, a: 255 };
 /// The caret drawn inside the text (the page needs no measuring of the text to place it).
 pub(super) const CARET: &str = "▏";
@@ -212,7 +211,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     head.children.push(match editing(Field::Title) {
         Some(e) => framed(title_key(), edit_spans(&e.editor, 18.0), false, true, true),
         None => {
-            let mut title = text(title_key(), p.name.as_str(), rgba(231, 238, 242), 22.0, true);
+            let mut title = text(title_key(), p.name.as_str(), TEXT, 22.0, true);
             if writable { title.behave.click = true; title.behave.hover = true; title.behave.cursor = rustam_tree::Cursor::Hand; }
             title
         }
@@ -238,7 +237,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     col.children.push(match editing(Field::Summary) {
         Some(e) => framed(summary_key(), edit_spans(&e.editor, 13.0), true, true, true),
         None if p.summary.is_empty() => framed(summary_key(), vec![Span { text: "No summary yet".into(), color: MUTED, size: 13.0, weight: 400, italic: true, image: None, family: None }], true, false, writable),
-        None => framed(summary_key(), vec![Span { text: p.summary.clone(), color: if writable { TEXT } else { rgba(200, 210, 216) }, size: 13.0, weight: 400, italic: false, image: None, family: None }], true, false, writable),
+        None => framed(summary_key(), vec![Span { text: p.summary.clone(), color: if writable { TEXT } else { MUTED }, size: 13.0, weight: 400, italic: false, image: None, family: None }], true, false, writable),
     });
     let mut tools = row("ov-tools", 8.0);
     // While Claude writes this project's summary the button is held down and dimmed (the old hub: insensitive, with a
@@ -435,8 +434,9 @@ impl Ui {
     }
     /// A generated summary of `dir` came. It goes to the registry by the store's rule: what the owner typed stays, the
     /// generated text goes in front of it. When the owner is typing in that project's summary, the field follows: the
-    /// text goes in at the top and the caret stays in his text. The message is for the page of that project only: the
-    /// result of a project that is not shown is written without a word on the screen.
+    /// text goes in at the top and the caret stays in his text. The message of success is for the page of that project only:
+    /// the result of a project that is not shown is written without a word on the screen; its error is a message that
+    /// names the project ("Summary of {name}: …"), as the old hub's batch said its errors in a message.
     pub(super) fn summary_done(&mut self, dir: &Path, result: Result<String, String>, cx: &mut Cx) {
         if !self.overview.summaries.end(dir) { return; }
         // The project the batch "Generate missing summaries" waits for: written by the batch's rule, the batch goes on.
@@ -468,7 +468,10 @@ impl Ui {
                 if on_screen { self.toast(if typed { "Summary added above your text" } else { "Summary updated" }, cx); }
             }
             Err(why) if on_screen => self.toast_error(why, cx),
-            Err(why) => eprintln!("rustam: summary of {}: {why}", dir.display()),
+            Err(why) => {
+                let name = self.model.projects.iter().find(|p| p.dir == dir).map_or_else(|| dir.display().to_string(), |p| p.name.clone());
+                self.toast_error(format!("Summary of {name}: {why}"), cx);
+            }
         }
         self.rebuild(cx);
     }
@@ -584,6 +587,7 @@ mod tests {
         fn registration_blocker(&mut self, _: &Path) -> Option<String> { None }
         fn register_project(&mut self, p: &Path) -> io::Result<()> { self.0.borrow_mut().push(format!("register {}", p.display())); Ok(()) }
         fn set_icon(&mut self, p: &Path, icon: Option<String>) -> io::Result<()> { self.0.borrow_mut().push(format!("icon {} {icon:?}", p.display())); Ok(()) }
+        fn touch_opened(&mut self, p: &Path) -> io::Result<()> { self.0.borrow_mut().push(format!("touch {}", p.display())); Ok(()) }
     }
     type Started = Rc<RefCell<Vec<(String, PathBuf)>>>;
     /// The generator replaced: it records what it was asked to start and gives nothing back by itself.
@@ -952,6 +956,21 @@ mod tests {
         click(&mut r, regenerate_key());
         assert_eq!(toast_of(&r), Some(("Summary worker stopped".to_string(), true)));
         assert!(!running(&r) && !r.ui.overview.summaries.is_running(Path::new("/tmp/p")));
+    }
+    #[test]
+    fn a_generator_error_for_a_project_not_shown_is_a_message_with_its_name() {
+        let mut r = rig(true);
+        fake_generator(&mut r);
+        click(&mut r, regenerate_key());
+        let name = r.ui.model.projects.iter().find(|p| p.dir == Path::new("/tmp/p")).map(|p| p.name.clone()).unwrap();
+        let mut next = r.ui.model.clone();
+        next.projects.push(ProjectRow { id: 7, dir: "/tmp/q".into(), name: "q".into(), ..project(false, "q summary") });
+        r.ui.apply_model(next, &mut r.cx);
+        r.ui.state.selected_project = 7;
+        r.ui.rebuild(&mut r.cx);
+        r.ui.summary_done(Path::new("/tmp/p"), Err("Claude timed out".into()), &mut r.cx);
+        assert_eq!(toast_of(&r), Some((format!("Summary of {name}: Claude timed out"), true)));
+        assert!(calls(&r).is_empty(), "nothing is written");
     }
     #[test]
     fn the_result_for_a_project_not_shown_is_written_without_touching_the_shown_page() {

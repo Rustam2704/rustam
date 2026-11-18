@@ -73,7 +73,7 @@ impl UiStats {
 }
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), HeaderMenu, Delete(delete::Step), TermMenu(f64, f64), TermText(String) }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), HeaderMenu, Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64) }
 /// The two side columns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side { Projects, Sessions }
@@ -228,6 +228,7 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["menu-item", k] => k.parse().map(ScriptAction::MenuItem).map_err(|_| format!("invalid item number: {k}")),
             ["menu-close"] => Ok(ScriptAction::MenuClose),
             ["term-menu", x, y] => Ok(ScriptAction::TermMenu(x.parse().map_err(|_| format!("invalid term-menu X: {x}"))?, y.parse().map_err(|_| format!("invalid term-menu Y: {y}"))?)),
+            ["reader-menu", x, y] => Ok(ScriptAction::ReaderMenu(x.parse().map_err(|_| format!("invalid reader-menu X: {x}"))?, y.parse().map_err(|_| format!("invalid reader-menu Y: {y}"))?)),
             ["dialog-key", name] => match name.to_ascii_lowercase().as_str() {
                 "enter" => Ok(ScriptAction::DialogKey(0xff0d)),
                 "esc" | "escape" => Ok(ScriptAction::DialogKey(0xff1b)),
@@ -410,6 +411,8 @@ impl Ui {
             let restored = if first { self.restored_project() } else { None };
             let cwd = std::env::current_dir().unwrap_or_default();
             if let Some(id) = restored.or_else(|| initial_selection(&self.model, &cwd)) { self.state.selected_project = id; self.state.tree.scroll.remove(&view::SESSION_SCROLL); }
+            // The home project, as the old hub at start: registered when missing, selected without a project of the last run.
+            if first && let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) { self.start_home(&home, restored.is_some(), cx); }
         }
         // The project the dialog just made, once the model holds it.
         self.resolve_new_project();
@@ -769,6 +772,7 @@ impl Ui {
             ScriptAction::MenuItem(k) => self.script_menu_item(k, cx),
             ScriptAction::MenuClose => self.script_menu_close(cx),
             ScriptAction::TermMenu(x, y) => self.script_term_menu(x, y, cx),
+            ScriptAction::ReaderMenu(x, y) => self.script_reader_menu(x, y, cx),
             ScriptAction::TermText(text) => { self.with_pane(cx, |pane, cx| pane.script_output(text.as_bytes(), cx)); (0, 0) }
             ScriptAction::ReaderSearch(text) => { let m = TextMeasure::new(cx, &self.measures); let done = self.reader.search(&text, &m, self.state.scale120); if done { self.rebuild(cx) } else { (0, 0) } }
             ScriptAction::ReaderStep(dir) => { let m = TextMeasure::new(cx, &self.measures); let done = self.reader.step(dir, &m, self.state.scale120); if done { self.rebuild(cx) } else { (0, 0) } }

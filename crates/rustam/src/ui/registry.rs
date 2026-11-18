@@ -59,8 +59,11 @@ pub trait Sink {
     fn register_project(&mut self, path: &Path) -> io::Result<()>;
     /// The project's badge (`icon:…`, `emoji:…`, `file:…`), or none: the initials.
     fn set_icon(&mut self, project: &Path, icon: Option<String>) -> io::Result<()>;
+    /// Register the folder, or mark it opened when it is listed (the store's `touch_opened`): the home folder at start.
+    fn touch_opened(&mut self, project: &Path) -> io::Result<()>;
 }
 impl Sink for Registry {
+    fn touch_opened(&mut self, project: &Path) -> io::Result<()> { Registry::touch_opened(self, project) }
     fn set_pinned(&mut self, project: &Path, value: bool) -> io::Result<()> { Registry::set_pinned(self, project, value) }
     fn set_archived(&mut self, project: &Path, value: bool) -> io::Result<()> { Registry::set_archived(self, project, value) }
     fn set_title(&mut self, project: &Path, value: Option<String>) -> io::Result<()> { Registry::set_title(self, project, value) }
@@ -143,6 +146,20 @@ impl Ui {
         match result {
             Ok(()) => true,
             Err(why) => { self.toast_error(format!("{failure}: {why}"), cx); false }
+        }
+    }
+    /// At the first model, as the old hub at start (`window.rs:103-105, 536-538`): the home folder is made a project
+    /// when the registry lacks it (only with the right to write; the old hub did it on every start), and without a
+    /// project of the last run (`restored`) the home project is the one selected. Listed already, it is selected now;
+    /// just registered, it is selected when the model that holds it comes from the watch (`new_project.want`, the
+    /// same wait the dialog of a new project uses), unless the owner has picked another project by then.
+    pub(super) fn start_home(&mut self, home: &Path, restored: bool, cx: &mut Cx) {
+        let listed = self.model.projects.iter().find(|p| p.dir == home).map(|p| p.id);
+        if listed.is_none() && (!self.registry_writable() || !self.registry_call("Could not register the home folder", cx, |sink| sink.touch_opened(home))) { return; }
+        if restored { return; }
+        match listed {
+            Some(id) => { self.state.selected_project = id; self.state.tree.scroll.remove(&super::view::SESSION_SCROLL); }
+            None => self.new_project.want = Some(super::new_project::Want { dir: home.to_path_buf(), from: self.state.selected_project }),
         }
     }
 }

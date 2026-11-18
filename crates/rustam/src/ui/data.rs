@@ -94,6 +94,10 @@ pub struct World {
     pub stream_status: Option<HashMap<String, Status>>,
     /// Sessions run by rustam (systemd units), by their id. The session units are the source of truth; this is the window's copy.
     rustam: BTreeMap<String, SessionInfo>,
+    /// When each rustam session last changed as the window saw it, the old hub's `last_change` of a tab: set when the
+    /// session is first announced, when its title changes and when its program changes state (it ends); the time of
+    /// its row. Dropped with the session.
+    changed: HashMap<String, DateTime<Utc>>,
     /// The session bus could not be reached: shown as a note, the window works without rustam sessions.
     sessions_error: Option<String>,
 }
@@ -114,14 +118,25 @@ pub fn program_words(state: Option<&ProgramState>) -> String {
 }
 impl World {
     /// One news item from the sessions; whether the window's copy changed.
-    pub fn session_event(&mut self, event: SessionEvent) -> bool {
+    pub fn session_event(&mut self, event: SessionEvent) -> bool { self.session_event_at(event, Utc::now()) }
+    /// `session_event`, the news arriving at `now`.
+    pub fn session_event_at(&mut self, event: SessionEvent, now: DateTime<Utc>) -> bool {
         match event {
-            SessionEvent::Added(id, welcome) => { let info = SessionInfo::from(&welcome); self.rustam.insert(id, info.clone()) != Some(info) }
-            SessionEvent::Changed(id, info) => self.rustam.insert(id, info.clone()) != Some(info),
-            SessionEvent::Removed(id, _) => self.rustam.remove(&id).is_some(),
+            SessionEvent::Added(id, welcome) => { let info = SessionInfo::from(&welcome); self.store_info(id, info, now) }
+            SessionEvent::Changed(id, info) => self.store_info(id, info, now),
+            SessionEvent::Removed(id, _) => { self.changed.remove(&id); self.rustam.remove(&id).is_some() }
             SessionEvent::Bell(_) | SessionEvent::NewerPeer(_) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..) => false,
         }
     }
+    /// Keep the session's new state; its time of change moves when it is new, renamed or its program changed state (as
+    /// the old hub's `last_change`: opened, retitled, ended). Whether the window's copy changed.
+    fn store_info(&mut self, id: String, info: SessionInfo, now: DateTime<Utc>) -> bool {
+        let old = self.rustam.get(&id);
+        if old.is_none_or(|o| o.title != info.title || o.program_state != info.program_state) { self.changed.insert(id.clone(), now); }
+        self.rustam.insert(id, info.clone()) != Some(info)
+    }
+    /// The time of the row of the rustam session `id`: how long ago it last changed.
+    fn changed_ago(&self, id: &str, now: DateTime<Utc>) -> String { self.changed.get(id).map(|t| ago(now, *t)).unwrap_or_default() }
     pub fn sessions_failed(&mut self, error: &str) { self.sessions_error = Some(format!("сессии rustam недоступны: {error}")); }
     pub fn replace(&mut self, l: Loaded) {
         self.seen = l.live.iter().map(|s| (s.session_id.clone(), s.status.clone())).collect();
@@ -222,17 +237,17 @@ impl World {
                         let info = self.rustam.get(rid);
                         let subtitle = match info { Some(i) => with_marks(Some(subtitle), i), None => subtitle };
                         // The tab runs a conversation of the store: its transcript is the store's (read and shown by "Read transcript").
-                        SessionRow { id: stable_id(rid), project_id: id, name: session_name(s, live), subtitle, live: true, status, time: String::new(), terminal: Some(rid.to_string()), card: None, own: info.map(own_state), transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: None }
+                        SessionRow { id: stable_id(rid), project_id: id, name: session_name(s, live), subtitle, live: true, status, time: self.changed_ago(rid, now), terminal: Some(rid.to_string()), card: None, own: info.map(own_state), transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: None }
                     }
                     None => SessionRow { id: stable_id(&s.id), project_id: id, name: session_name(s, live), subtitle, live: live.is_some(), status,
-                        time: if live.is_some() { String::new() } else { ago(now, s.last_activity) }, terminal: None, card: None, own: None, transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: live.map(|l| l.pid) },
+                        time: ago(now, s.last_activity), terminal: None, card: None, own: None, transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: live.map(|l| l.pid) },
                 }
             };
             let (open, closed): (Vec<_>, Vec<_>) = p.sessions.iter().filter(|s| !lent.contains_key(s.id.as_str())).partition(|s| live_by_id.contains_key(s.id.as_str()));
             // The rows of rustam sessions come first, in the order of their ids.
             for (rid, info) in &self.rustam {
                 if let Some(meta) = info.claude_session_id.as_deref().filter(|c| lent.get(c) == Some(&rid.as_str())).and_then(|c| p.sessions.iter().find(|s| s.id == c)) { sessions.push(row(meta, Some(rid))); }
-                else if let Some((_, _, info)) = own.iter().find(|(pi, oid, _)| *pi == i && *oid == rid) { sessions.push(own_row(rid, info, id)); }
+                else if let Some((_, _, info)) = own.iter().find(|(pi, oid, _)| *pi == i && *oid == rid) { sessions.push(own_row(rid, info, id, self.changed_ago(rid, now))); }
             }
             sessions.extend(open.into_iter().chain(closed).map(|s| row(s, None)));
             // The search looks through the conversations of the store, the delegates' runs too (they are shown apart, under
@@ -256,14 +271,14 @@ impl World {
 }
 
 /// The row of a rustam session that has no transcript in the store (yet): its name is the title, else the program.
-fn own_row(id: &str, info: &SessionInfo, project_id: u64) -> SessionRow {
+fn own_row(id: &str, info: &SessionInfo, project_id: u64, time: String) -> SessionRow {
     let name = info.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).or(info.program.as_deref()).map_or_else(|| "session".to_string(), |n| clip(n, 80));
     let status = match (&info.stream_status, &info.program_state) {
         (Some(s), _) => stream_to_status(s),
         (None, Some(ProgramState::Exited { .. })) => Status::Gone,
         _ => Status::Idle,
     };
-    SessionRow { id: stable_id(id), project_id, name, subtitle: with_marks(None, info), live: true, status, time: String::new(), terminal: Some(id.to_string()), card: None, own: Some(own_state(info)), transcript: None, claude: None, foreign_pid: None }
+    SessionRow { id: stable_id(id), project_id, name, subtitle: with_marks(None, info), live: true, status, time, terminal: Some(id.to_string()), card: None, own: Some(own_state(info)), transcript: None, claude: None, foreign_pid: None }
 }
 fn own_state(info: &SessionInfo) -> OwnState { OwnState { state: info.program_state.clone(), agents: info.agents.by_id.len(), tasks: info.agents.tasks.len() } }
 /// The second line of a rustam session's row: its state (the words of the program; with the transcript's text the state
@@ -468,7 +483,7 @@ mod tests {
         assert_eq!(first.iter().map(|s| s.status).collect::<Vec<_>>(), [Status::Working, Status::Idle, Status::Gone]);
         assert!(first[0].live && !first[2].live);
         assert_eq!(first[2].time, "3h");
-        assert_eq!(first[0].time, "");
+        assert_eq!(first[0].time, "4h", "a conversation alive in another terminal shows its transcript's time (`history_spec`)");
         let waiting = of(1);
         assert_eq!(waiting[0].status, Status::Blocked);
         assert_eq!(waiting[0].subtitle, "needs-input");
@@ -770,6 +785,28 @@ mod ui_tests {
         assert_eq!((terminals[0].id, terminals[0].terminal.as_deref(), terminals[0].name.as_str()), (stable_id("r1"), Some("r1"), "title a2"), "the key is the session's, the name is the stored row's");
         let stored = base.sessions.iter().find(|s| s.claude.as_deref() == Some("a2")).and_then(|s| s.transcript.clone());
         assert!(stored.is_some() && terminals[0].transcript == stored, "the transcript of the conversation is the tab's (u-t4)");
+    }
+    #[test]
+    fn an_open_row_shows_how_long_ago_its_session_was_opened_retitled_or_ended() {
+        const NOW: u32 = 12;
+        let mut w = world(vec![]);
+        let time = |w: &World, h: u32, id: &str| w.model(at(h)).sessions.iter().find(|s| s.id == stable_id(id)).map(|s| s.time.clone()).unwrap();
+        let running = |title: &str, state: ProgramState| SessionInfo::from(&welcome("/w/plain", None, Some(title), Some(state)));
+        w.session_event_at(SessionEvent::Added("r1".into(), welcome("/w/plain", None, Some("T"), Some(ProgramState::Running))), at(9));
+        w.session_event_at(SessionEvent::Added("r2".into(), welcome("/w/pinned", Some("a2"), Some("x"), Some(ProgramState::Running))), at(8));
+        assert_eq!((time(&w, NOW, "r1"), time(&w, NOW, "r2")), ("3h".to_string(), "4h".to_string()), "a tab of its own and a tab of a stored conversation");
+        // A stream status is not a change of the tab; a new title and the end of the program are.
+        let mut busy = running("T", ProgramState::Running);
+        busy.stream_status = Some(working());
+        w.session_event_at(SessionEvent::Changed("r1".into(), busy), at(10));
+        assert_eq!(time(&w, NOW, "r1"), "3h");
+        w.session_event_at(SessionEvent::Changed("r1".into(), running("T2", ProgramState::Running)), at(10));
+        assert_eq!(time(&w, NOW, "r1"), "2h");
+        w.session_event_at(SessionEvent::Changed("r1".into(), running("T2", ProgramState::Exited { code: Some(0), signal: None })), at(11));
+        assert_eq!(time(&w, NOW, "r1"), "1h");
+        // A conversation alive in another terminal shows its transcript's time, as a stored row.
+        let w = world(vec![live("b1", 5, "busy", "/w/plain")]);
+        assert_eq!(time(&w, NOW, "b1"), "6h");
     }
     #[test]
     fn a_session_outside_every_project_gives_no_row() {

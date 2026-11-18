@@ -244,6 +244,7 @@ mod tests {
         fn registration_blocker(&mut self, _: &Path) -> Option<String> { None }
         fn register_project(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
         fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
+        fn touch_opened(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
     }
     struct Rig { ui: Ui, cx: Cx, calls: Calls }
     /// Four pinned projects (ids 0..3) and the rest unpinned, each with a folder.

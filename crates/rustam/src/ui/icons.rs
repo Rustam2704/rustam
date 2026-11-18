@@ -78,7 +78,7 @@ pub const GRID: &str = "\u{2}grid";
 pub fn grid_source(icon: &str) -> ImageSource { source(GRID, Some(icon)) }
 
 /// The colour a symbolic badge is drawn in (the text of the menus).
-const SYMBOLIC: [u8; 3] = [225, 235, 240];
+const SYMBOLIC: [u8; 3] = [super::widgets::TEXT.r, super::widgets::TEXT.g, super::widgets::TEXT.b];
 
 /// The pictures made so far, the files found for the names, and how many files were opened to make them.
 #[derive(Default)]
@@ -439,7 +439,7 @@ mod tests {
         // 20 px of a 16-unit square with 12 units drawn: the symbol spans about 15 px in the middle, the edges are clear.
         assert_eq!((alpha(p, 1, 16), alpha(p, 16, 1)), (0, 0));
         let middle = p.pixel(16, 16).map(|c| c.demultiply()).map(|c| (c.red(), c.green(), c.blue(), c.alpha()));
-        assert_eq!(middle, Some((225, 235, 240, 255)), "symbolic: drawn in the light text colour, not the file's dark grey");
+        assert_eq!(middle, Some((0xd8, 0xd8, 0xd8, 255)), "symbolic: drawn in the light text colour, not the file's dark grey");
         let Picture::Pixels(g) = cache.picture(GRID, Some("icon:folder-symbolic"), 32) else { panic!("the grid draws it") };
         assert!(alpha(g, 4, 16) > 200, "the grid's picture fills the side");
         assert_eq!(cache.reads(), 2);

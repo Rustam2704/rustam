@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Key, Kind, Measure, Node, Overlay, Point, RectPx, Side, Span, Stroke, TextSpec, logical_px};
 use super::text::rgba;
-use super::widgets::text;
+use super::widgets::{TEXT, text};
 
 /// How long a plain toast stays: the old hub's inventory gives no number (libadwaita's default), so 3 s.
 pub const PLAIN: Duration = Duration::from_secs(3);
@@ -113,7 +113,7 @@ impl Toasts {
         n.style.fill = Some(Fills { normal: fill, hover: None, pressed: None, disabled: None, selected: None });
         n.style.stroke = Some(Stroke { color: edge, width: 1.0 });
         n.behave = Behave { click: true, cursor: Cursor::Hand, ..Behave::default() };
-        n.children.push(text(toast_key().child_text("label"), shown.entry.text.as_str(), rgba(232, 238, 242), 13.0, false));
+        n.children.push(text(toast_key().child_text("label"), shown.entry.text.as_str(), TEXT, 13.0, false));
         if let Some(button) = &shown.entry.button {
             n.flex.gap = BUTTON_GAP;
             let mut b = Node::new(toast_button_key(), Kind::Row);
@@ -123,7 +123,7 @@ impl Toasts {
             let white = |a: u8| Color { r: 255, g: 255, b: 255, a };
             b.style.fill = Some(Fills { normal: white(24), hover: Some(white(44)), pressed: Some(white(64)), disabled: None, selected: None });
             b.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
-            b.children.push(text(toast_button_key().child_text("label"), button.label.as_str(), rgba(232, 238, 242), 13.0, false));
+            b.children.push(text(toast_button_key().child_text("label"), button.label.as_str(), TEXT, 13.0, false));
             n.children.push(b);
         }
         let anchor = Point { x: work.x + (work.w - shown.width_px) / 2, y: work.bottom() - logical_px(MARGIN, scale120) };
@@ -132,7 +132,7 @@ impl Toasts {
     }
 }
 fn spec(value: &str) -> TextSpec {
-    TextSpec { spans: vec![Span { text: value.to_string(), color: Color { r: 232, g: 238, b: 242, a: 255 }, size: 13.0, weight: 400, italic: false, image: None, family: None }], ..TextSpec::default() }
+    TextSpec { spans: vec![Span { text: value.to_string(), color: TEXT, size: 13.0, weight: 400, italic: false, image: None, family: None }], ..TextSpec::default() }
 }
 
 impl super::Ui {

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use rustam_tree::{Anchor, Behave, Edges, Fills, Key, Kind, Laid, Node, Overlay, Point, RectPx, Side, Stroke, logical_px};
 use crate::wl::input::InputEvent;
 use super::text::rgba;
-use super::widgets::text;
+use super::widgets::{TEXT, text};
 
 /// How long the pointer rests on a node before its tooltip shows (GTK's hover timeout).
 pub const DELAY: Duration = Duration::from_millis(500);
@@ -108,7 +108,7 @@ impl Tip {
         n.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
         // The plate takes no pointer: a pointer that comes onto it still points at what lies below.
         n.behave = Behave { no_pointer: true, ..Behave::default() };
-        n.children.push(text(tip_key().child_text("text"), t.text.as_str(), rgba(232, 238, 242), 12.0, false));
+        n.children.push(text(tip_key().child_text("text"), t.text.as_str(), TEXT, 12.0, false));
         let cursor = RectPx { x: t.point.x, y: t.point.y, w: 0, h: logical_px(CURSOR, scale120) };
         n.overlay = Some(Overlay { anchor: Anchor::Rect(cursor), min_width_of_anchor: false, prefer: Side::Below, modal: false });
         Some(n)

@@ -105,6 +105,12 @@ impl Dead {
     /// A `claude` tab with a known conversation can be resumed.
     fn can_resume(&self) -> bool { self.tab.program.split(' ').next().is_some_and(rustam_client::launch::is_claude) && self.resume_id().is_some() }
 }
+/// The background job a tab's program attaches (`claude attach <job>`, as the file keeps it: the words joined by spaces).
+fn attached_job(program: &str) -> Option<&str> {
+    let mut words = program.split(' ');
+    words.next();
+    words.next().filter(|w| *w == "attach").and_then(|_| words.next())
+}
 fn clock(time: SystemTime) -> String { chrono::DateTime::<chrono::Local>::from(time).format("%d.%m %H:%M:%S").to_string() }
 fn reason_words(reason: &str, state: Option<&ProgramState>) -> String {
     match reason {
@@ -339,6 +345,11 @@ impl Ui {
         let in_file = |session: &str| self.link.store.as_ref().is_some_and(|s| s.state().tabs.iter().any(|t| t.session == session && t.claude_session_id.as_deref() == Some(conversation)));
         self.model.sessions.iter().filter(|r| !super::view::ended(r)).filter_map(|r| r.terminal.as_deref().map(|t| (r, t)))
             .find(|(r, t)| r.claude.as_deref() == Some(conversation) || in_file(t)).map(|(_, t)| t.to_string())
+    }
+    /// The tab where the background job `job` is attached now (`claude attach <job>`, its program not ended).
+    fn live_attach_tab(&self, job: &str) -> Option<String> {
+        let attached = |session: &str| self.link.store.as_ref().is_some_and(|s| s.state().tabs.iter().any(|t| t.session == session && t.kind == TabKind::Attach && attached_job(&t.program) == Some(job)));
+        self.model.sessions.iter().filter(|r| !super::view::ended(r)).filter_map(|r| r.terminal.as_deref()).find(|t| attached(t)).map(str::to_string)
     }
     /// The dead list changed without a new model: the shown one gets the new rows.
     pub fn reinject_dead(&mut self) {
@@ -687,6 +698,18 @@ impl Ui {
                 if !replaces.contains(&dead.tab.session) { replaces.push(dead.tab.session.clone()); }
             }
         }
+        // The old hub's dedupe by `bg_id` (`sessions.rs:709-722`): a tab where the background job is attached now IS
+        // that session, so it is shown and nothing starts; its dead tabs are replaced by the new one once it is up.
+        if let Some(job) = program.get(1).filter(|a| *a == "attach").and_then(|_| program.get(2)) {
+            if let Some(session) = self.live_attach_tab(job) {
+                self.link.want = Some(Want { session, by_owner: true, project_id: None });
+                if let Some(by_owner) = self.resolve_want() { self.sync_pane(by_owner); }
+                return true;
+            }
+            for dead in self.link.dead.iter().filter(|d| d.tab.kind == TabKind::Attach && attached_job(&d.tab.program) == Some(job.as_str())) {
+                if !replaces.contains(&dead.tab.session) { replaces.push(dead.tab.session.clone()); }
+            }
+        }
         if self.link.waiting.is_some() || self.link.store.is_none() { return false; }
         self.link.notes.launch = None;
         let is_claude = program.first().is_some_and(|p| rustam_client::launch::is_claude(p));
@@ -945,6 +968,36 @@ mod tests {
         next.open_state(path);
         next.apply_model(Model { projects: vec![project()], ..Model::default() }, &mut cx);
         assert_eq!(next.state.selected_session, None);
+    }
+    /// The old hub's dedupe by `bg_id`: Attach of a job whose dead tab is in the file starts it in a new tab that replaces
+    /// the dead one; Attach of a job attached in a live tab selects that tab and starts nothing.
+    #[test]
+    fn attach_of_an_attached_job_selects_its_tab_and_a_dead_attach_tab_is_replaced() {
+        let attach = |job: &str| vec!["claude".to_string(), "attach".to_string(), job.to_string()];
+        let (mut ui, mut cx, starts, path) = window("attach-dedupe", |w| {
+            w.tabs.push(Tab { session: "t-a9".into(), project: P.into(), launch_name: "t-a9-name".into(), program: "claude attach bg-9".into(), claude_session_id: None, kind: TabKind::Attach, position: 4 });
+        });
+        assert_eq!(attached_job("claude attach bg-9"), Some("bg-9"));
+        assert_eq!(attached_job("claude --resume bg-9"), None);
+        assert!(ui.launch_program(attach("bg-9"), P.into(), stable_id(P), "p", None, None, None, false, None));
+        assert_eq!(starts.borrow().len(), 1);
+        assert_eq!(ui.link.waiting.as_ref().map(|w| w.replaces.clone()), Some(vec!["t-a9".to_string()]), "the dead tab of the job is replaced");
+        ui.session_news(None, vec![SessionEvent::Added("n1".into(), welcome())], &mut cx);
+        ui.flush_state();
+        let file = saved(&path);
+        assert!(file.tabs.iter().all(|t| t.session != "t-a9") && file.tabs.iter().any(|t| t.session == "n1" && t.kind == TabKind::Attach), "replaced");
+        // The job is attached in the live tab `n1`: a second Attach shows it.
+        let mut model = ui.model.clone();
+        model.sessions.retain(|s| s.terminal.as_deref() != Some("n1"));
+        model.sessions.push(live_row("n1", "c-n1"));
+        ui.apply_model(model, &mut cx);
+        ui.state.selected_session = Some(stable_id("c-z"));
+        assert!(ui.launch_program(attach("bg-9"), P.into(), stable_id(P), "p", None, None, None, false, None));
+        assert_eq!(starts.borrow().len(), 1, "nothing more starts");
+        assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
+        // Another job still starts.
+        assert!(ui.launch_program(attach("bg-8"), P.into(), stable_id(P), "p", None, None, None, false, None));
+        assert_eq!(starts.borrow().len(), 2);
     }
     #[test]
     fn resume_of_an_open_conversation_selects_its_tab_a_dead_one_is_replaced_and_fork_always_starts() {

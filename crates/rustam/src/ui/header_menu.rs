@@ -161,6 +161,7 @@ mod tests {
         fn registration_blocker(&mut self, _: &Path) -> Option<String> { None }
         fn register_project(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
         fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
+        fn touch_opened(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
     }
     /// The window with the right to write, three projects without a summary (`/a`, `/b`, `/c`) and the generator
     /// replaced by a record of the folders it was started for (no `claude` runs).

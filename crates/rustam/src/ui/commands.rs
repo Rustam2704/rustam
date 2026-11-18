@@ -167,6 +167,7 @@ mod tests {
         fn registration_blocker(&mut self, _: &Path) -> Option<String> { None }
         fn register_project(&mut self, p: &Path) -> io::Result<()> { self.0.borrow_mut().push(p.to_path_buf()); Ok(()) }
         fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
+        fn touch_opened(&mut self, p: &Path) -> io::Result<()> { self.0.borrow_mut().push(p.to_path_buf()); Ok(()) }
     }
     #[test]
     fn open_new_in_a_folder_that_is_no_project_registers_it_and_starts_the_session_or_says_why_not() {

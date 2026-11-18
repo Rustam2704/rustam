@@ -16,7 +16,7 @@ use super::Ui;
 use super::menu::Target;
 use super::new_session::{Field, Form, Program};
 use super::text::rgba;
-use super::widgets::{ACCENT, MUTED, fill, fixed, text};
+use super::widgets::{ACCENT, MUTED, TEXT, fill, fixed, text};
 use crate::app::{Board, Cx, ImeArea};
 use crate::wl::input::Modifiers;
 
@@ -99,7 +99,7 @@ pub fn button_index(key: Key) -> Option<usize> { (0..8).find(|k| button_key(*k) 
 fn first_line(text: &str) -> &str { text.split(['\r', '\n']).next().unwrap_or("") }
 fn byte_of(line: &str, col: usize) -> usize { line.grapheme_indices(true).nth(col).map_or(line.len(), |(i, _)| i) }
 fn spec(value: &str) -> TextSpec {
-    TextSpec { spans: vec![Span { text: value.to_string(), color: Color { r: 225, g: 235, b: 240, a: 255 }, size: 13.0, weight: 400, italic: false, image: None, family: None }], ..TextSpec::default() }
+    TextSpec { spans: vec![Span { text: value.to_string(), color: TEXT, size: 13.0, weight: 400, italic: false, image: None, family: None }], ..TextSpec::default() }
 }
 
 impl Dialog {
@@ -338,9 +338,9 @@ fn field(key: Key, focused: bool, geom: &Geom, placeholder: &str) -> Node {
     n.behave = Behave { click: true, ..Behave::default() };
     let (from, to) = geom.selection.unwrap_or((0.0, 0.0));
     n.children.push(wrapper(key.child_text("selection-row"), from, bar(key.child_text("selection"), to - from, rgba(13, 82, 118))));
-    let (shown, color) = if geom.shown.is_empty() { (placeholder, MUTED) } else { (geom.shown.as_str(), rgba(225, 235, 240)) };
+    let (shown, color) = if geom.shown.is_empty() { (placeholder, MUTED) } else { (geom.shown.as_str(), TEXT) };
     n.children.push(wrapper(key.child_text("text-row"), 0.0, text(key.child_text("text"), shown, color, 13.0, false)));
-    if focused { n.children.push(wrapper(key.child_text("caret-row"), geom.caret, bar(key.child_text("caret"), 1.0, rgba(225, 235, 240)))); }
+    if focused { n.children.push(wrapper(key.child_text("caret-row"), geom.caret, bar(key.child_text("caret"), 1.0, TEXT))); }
     n
 }
 fn button(k: usize, label: &str, danger: bool, focused: bool) -> Node {
@@ -354,7 +354,7 @@ fn button(k: usize, label: &str, danger: bool, focused: bool) -> Node {
     n.style.fill = Some(Fills { normal, hover: Some(hover), pressed: Some(pressed), disabled: None, selected: None });
     n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { rgba(58, 66, 73) }, width: if focused { 2.0 } else { 1.0 } });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
-    n.children.push(text(key.child_text("label"), label, if danger { rgba(240, 106, 96) } else { rgba(225, 235, 240) }, 13.0, false));
+    n.children.push(text(key.child_text("label"), label, if danger { rgba(240, 106, 96) } else { TEXT }, 13.0, false));
     n
 }
 /// One of two buttons of a choice (the program of a new session): the chosen one is filled.
@@ -386,7 +386,7 @@ fn check(k: usize, label: &str, on: bool, focused: bool) -> Node {
     mark.style.fill = Some(Fills { normal: if on { ACCENT } else { rgba(14, 17, 20) }, hover: None, pressed: None, disabled: None, selected: None });
     mark.style.stroke = Some(Stroke { color: if on { ACCENT } else { rgba(90, 100, 108) }, width: 1.0 });
     n.children.push(mark);
-    n.children.push(text(key.child_text("label"), label, rgba(225, 235, 240), 13.0, false));
+    n.children.push(text(key.child_text("label"), label, TEXT, 13.0, false));
     n
 }
 /// The first field of a form with its "Choose…" (button `k`) beside it.
@@ -411,15 +411,15 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
     let mut buttons: Vec<Node> = Vec::new();
     match dialog {
         Dialog::Alert { title, body, buttons: list, focus } => {
-            col.children.push(text(dialog_key().child_text("title"), title.as_str(), rgba(240, 245, 248), 16.0, false));
-            let mut b = text(dialog_key().child_text("body"), body.as_str(), rgba(200, 210, 216), 13.0, false);
+            col.children.push(text(dialog_key().child_text("title"), title.as_str(), TEXT, 16.0, false));
+            let mut b = text(dialog_key().child_text("body"), body.as_str(), TEXT, 13.0, false);
             if let Kind::Leaf(Leaf::Text(spec)) = &mut b.kind { spec.wrap = true; }
             b.size.w = fill();
             col.children.push(b);
             buttons.extend(list.iter().enumerate().map(|(k, b)| button(k, &b.label, b.danger, *focus == k)));
         }
         Dialog::Prompt { title, label, ok_label, focus, geom, .. } => {
-            col.children.push(text(dialog_key().child_text("title"), title.as_str(), rgba(240, 245, 248), 16.0, false));
+            col.children.push(text(dialog_key().child_text("title"), title.as_str(), TEXT, 16.0, false));
             col.children.push(text(dialog_key().child_text("label"), label.as_str(), MUTED, 12.0, false));
             col.children.push(field(field_key(), *focus == 0, geom, ""));
             buttons.push(button(0, "Cancel", false, *focus == 1));
@@ -437,7 +437,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             buttons.push(button(1, "Close", false, page.focus == 1));
         },
         Dialog::Form(form) => {
-            col.children.push(text(dialog_key().child_text("title"), "New session", rgba(240, 245, 248), 16.0, false));
+            col.children.push(text(dialog_key().child_text("title"), "New session", TEXT, 16.0, false));
             for (k, f) in form.fields.iter().enumerate() {
                 col.children.push(text(dialog_key().child_text("label").child_number(k as u64), f.label, MUTED, 12.0, false));
                 // The folder and its "Choose…" (button 4) stand in one row.
@@ -463,7 +463,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             buttons.push(button(1, form.start_label(), false, form.focus == 4));
         }
         Dialog::NewProject(form) => {
-            col.children.push(text(dialog_key().child_text("title"), "New project", rgba(240, 245, 248), 16.0, false));
+            col.children.push(text(dialog_key().child_text("title"), "New project", TEXT, 16.0, false));
             for (k, f) in form.fields.iter().enumerate() {
                 col.children.push(text(dialog_key().child_text("label").child_number(k as u64), f.label, MUTED, 12.0, false));
                 // Each field stands in a row of its own: "Choose…" of the parent folder goes beside it.
@@ -477,7 +477,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             col.children.push(wrapped(dialog_key().child_text("preview"), &form.preview, MUTED));
             col.children.push(check(2, "Start a session", form.start_session, form.focus == 2));
             if let Some(note) = &form.note {
-                col.children.push(wrapped(dialog_key().child_text("error"), &note.text, if note.error { rgba(240, 106, 96) } else { rgba(200, 210, 216) }));
+                col.children.push(wrapped(dialog_key().child_text("error"), &note.text, if note.error { rgba(240, 106, 96) } else { TEXT }));
             }
             if let Some(why) = &form.denied {
                 col.children.push(wrapped(dialog_key().child_text("denied"), why, rgba(240, 138, 60)));

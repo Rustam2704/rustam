@@ -18,7 +18,7 @@ use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Just
 use crate::wl::Win;
 use super::text::rgba;
 use super::view::dimmed;
-use super::widgets::{MUTED, fill, fixed, text};
+use super::widgets::{MUTED, TEXT, fill, fixed, text};
 
 /// The height of the bar (the rail's plate sits in a row of the same height).
 pub const BAR: f32 = 48.0;
@@ -103,7 +103,7 @@ impl Strip {
         badge.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
         badge.style.radius = side / 2.0;
         badge.style.fill = Some(Fills { normal: rgba(13, 52, 73), hover: None, pressed: None, disabled: None, selected: None });
-        badge.children.push(text(key.child_text("letter"), self.letter(), rgba(227, 239, 245), 13.0, false));
+        badge.children.push(text(key.child_text("letter"), self.letter(), TEXT, 13.0, false));
         badge
     }
     /// The bar of the project column: the plate, the name and the plan (the plan line is left out when there is none).
@@ -131,7 +131,7 @@ impl Strip {
         bar.children.push(self.badge(bar_key().child_text("badge"), 28.0));
         let mut labels = Node::new(bar_key().child_text("labels"), Kind::Col);
         labels.size.w = fill();
-        labels.children.push(text(bar_key().child_text("name"), self.name(), rgba(230, 237, 241), 13.0, true));
+        labels.children.push(text(bar_key().child_text("name"), self.name(), TEXT, 13.0, true));
         if !self.plan().is_empty() { labels.children.push(text(bar_key().child_text("plan"), self.plan(), MUTED, 11.0, true)); }
         bar.children.push(labels);
         bar
@@ -161,7 +161,7 @@ impl Strip {
             row.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
             row.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
             row.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
-            row.children.push(text(key.child_text("label"), *label, rgba(225, 235, 240), 13.0, false));
+            row.children.push(text(key.child_text("label"), *label, TEXT, 13.0, false));
             col.children.push(if *works { row } else { dimmed(row) });
         }
         Some(col)

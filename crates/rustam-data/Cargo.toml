@@ -11,3 +11,6 @@ dirs.workspace = true
 chrono.workspace = true
 libc.workspace = true
 calloop.workspace = true
+
+[lints]
+workspace = true

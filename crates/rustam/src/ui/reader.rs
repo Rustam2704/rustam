@@ -65,7 +65,7 @@ use super::menu::{Act, Target};
 use super::overview::{CARET, edit_spans_with, offset as text_offset};
 use super::text::{self, MeasureCache, TextMeasure, rgba};
 use super::view::{READER_SCROLL, ViewState, dimmed};
-use super::widgets::{ACCENT, MUTED, fill, fixed, panel, text as text_node, text_button};
+use super::widgets::{ACCENT, MUTED, TEXT, fill, fixed, panel, text as text_node, text_button};
 use crate::wl::input::{InputEvent, Modifiers};
 
 /// The key of the "Tool output" switch in the reader's bar.
@@ -138,7 +138,7 @@ fn name_of(role: Role) -> Option<&'static str> {
     match role { Role::User => Some("You"), Role::Assistant => Some("Claude"), Role::ToolResult => Some("Tool output"), Role::System => Some("System"), Role::Summary => Some("Summary"), Role::Tool => None }
 }
 fn label_color(role: Role) -> Color {
-    match role { Role::User => rgba(27, 167, 233), Role::Assistant => rgba(216, 216, 216), _ => rgba(138, 138, 138) }
+    match role { Role::User => ACCENT, Role::Assistant => TEXT, _ => MUTED }
 }
 /// The label line of a paragraph as the old hub's text has it: the role and the local time, then a new line; none for a tool call.
 fn label_of(block: &Block) -> Option<String> {
@@ -167,7 +167,7 @@ fn spec_of(block: &Block, size: f32, family: Option<&Arc<str>>) -> (TextSpec, us
         body_at = line.len();
         spans.push(Span { text: line, color: label_color(block.role), size, weight: 700, italic: false, image: None, family: family.cloned() });
     }
-    let color = match block.role { Role::User => rgba(230, 238, 243), Role::Assistant => rgba(216, 216, 216), _ => rgba(138, 138, 138) };
+    let color = match block.role { Role::User | Role::Assistant => TEXT, _ => MUTED };
     spans.push(Span { text: block.text.clone(), color, size, weight: 400, italic: matches!(block.role, Role::System | Role::Summary), image: None, family: family.cloned() });
     (TextSpec { spans, wrap: true, ellipsis: false, selectable: false }, body_at)
 }
@@ -659,7 +659,7 @@ impl Composer {
         place_images(edit_spans_with(&self.editor, size, caret), (at, 1 + usize::from(self.editor.preedit().is_some())), &self.marks())
     }
     fn wrapped(spans: Vec<Span>) -> TextSpec { TextSpec { spans, wrap: true, ellipsis: false, selectable: false } }
-    fn plain(text: String, size: f32) -> Vec<Span> { vec![Span { text, color: super::overview::TEXT, size, weight: 400, italic: false, image: None, family: None }] }
+    fn plain(text: String, size: f32) -> Vec<Span> { vec![Span { text, color: TEXT, size, weight: 400, italic: false, image: None, family: None }] }
     /// Measure the field for this window: the height of the box, the scroll that keeps the caret in view and the caret's line.
     /// Returns the height of the whole composer, device pixels.
     fn fit(&mut self, state: &mut ViewState, m: &dyn Measure) -> i32 {
@@ -1376,7 +1376,7 @@ fn header(head: &Head, ready: Option<&Ready>) -> Node {
         if let Some(time) = r.blocks.iter().rev().find_map(|b| b.time) { parts.push(time.with_timezone(&Local).format("%Y-%m-%d").to_string()); }
         parts.push(format!("{} messages", r.blocks.iter().filter(|b| matches!(b.role, Role::User | Role::Assistant)).count()));
     }
-    n.children.push(text_node(Key::from_text("reader-title"), head.title.clone(), rgba(230, 238, 243), 15.0, true));
+    n.children.push(text_node(Key::from_text("reader-title"), head.title.clone(), TEXT, 15.0, true));
     n.children.push(text_node(Key::from_text("reader-subtitle"), parts.join(" · "), MUTED, 11.0, true));
     n
 }
@@ -1388,7 +1388,7 @@ fn button(key: Key, label: &'static str, width: f32, selected: bool, works: bool
     button.style.radius = 6.0; button.style.padding.left = 12.0;
     button.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: Some(rgba(13, 52, 73)) });
     button.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Hand, ..Behave::default() };
-    button.children.push(text_node(key.child_text("label"), label, rgba(225, 235, 240), 12.0, false));
+    button.children.push(text_node(key.child_text("label"), label, TEXT, 12.0, false));
     if works { button } else { dimmed(button) }
 }
 fn bar(c: &Controls) -> Node {
@@ -1586,6 +1586,15 @@ impl Ui {
                 if moved || chose { self.rebuild(cx); }
                 return false;
             }
+            // The right button on the text: its menu (the GTK view's own in the old hub), the selection kept.
+            InputEvent::PointerButton { x, y, button: 0x111, pressed: true } if self.reader.ready().is_some() && !self.reader.dragging() => {
+                let point = self.point(*x, *y);
+                if !rustam_tree::hit(&self.laid, point).contains(&READER_SCROLL) { return false; }
+                self.reader.set_focus(Focus::Text);
+                let copy = self.reader.text_selection().is_some();
+                self.open_reader_menu(point, copy, cx);
+                return true;
+            }
             InputEvent::PointerMove { x, y } if self.reader.dragging() => { self.reader_drag(self.point(*x, *y), cx); return true; }
             InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.reader.dragging() => {
                 let (cleared, text) = self.reader.ready_mut().map_or((false, None), Ready::release);
@@ -1724,6 +1733,28 @@ impl Ui {
         let Some(ready) = self.reader.ready_mut() else { return false };
         if ready.select_all() && let Some(text) = ready.selected_text() { cx.copy(Board::Primary, text); }
         true
+    }
+    /// Whether the text the reader's menu (`Target::Reader`) was opened on is still shown.
+    pub(super) fn reader_menu_holds(&self) -> bool { self.reader.ready().is_some() }
+    /// An item of the text's menu: Copy is Ctrl+C, Select All is Ctrl+A.
+    pub(super) fn reader_menu_act(&mut self, act: Act, cx: &mut Cx) {
+        match act {
+            Act::ReaderCopy => { self.reader_copy(cx); }
+            Act::ReaderSelectAll if self.reader_select_all(cx) => { self.rebuild(cx); }
+            _ => {}
+        }
+    }
+    /// The script's `reader-menu X Y`: the right button at the point (X, Y) of the text (points from its top left corner),
+    /// by the pointer's own route.
+    pub(super) fn script_reader_menu(&mut self, x: f64, y: f64, cx: &mut Cx) -> (usize, u64) {
+        let Some(r) = self.laid.get(READER_SCROLL).map(|i| i.rect) else { return (0, 0) };
+        let k = f64::from(self.state.scale120) / 120.0;
+        let (x, y) = (f64::from(r.x) / k + x, f64::from(r.y) / k + y);
+        use crate::wl::input::InputEvent;
+        for ev in [InputEvent::PointerMove { x, y }, InputEvent::PointerButton { x, y, button: 0x111, pressed: true }, InputEvent::PointerButton { x, y, button: 0x111, pressed: false }] {
+            crate::app::Content::event(self, ev, cx);
+        }
+        (0, 0)
     }
     /// The script's `reader-copy`: Ctrl+C in the text.
     pub(super) fn reader_copy_script(&mut self, cx: &mut Cx) -> bool { self.reader.set_focus(Focus::Text); self.reader_copy(cx) }
@@ -2724,6 +2755,39 @@ mod tests {
         let list = crate::ui::parse_script("reader-select 3 7;reader-copy").unwrap();
         assert!(matches!(list.as_slice(), [ScriptAction::ReaderSelect(3, 7), ScriptAction::ReaderCopy]));
         assert!(crate::ui::parse_script("reader-select 4 2").is_err() && crate::ui::parse_script("reader-select 0 2").is_err());
+    }
+    /// The right button on the text opens its menu: Copy (dimmed without a selection) puts the selection on the clipboard,
+    /// Select All selects all of it; the menu goes with the text.
+    #[test]
+    fn the_right_button_on_the_text_gives_copy_and_select_all() {
+        let (mut ui, mut cx, _) = file_rig(&Rc::default(), None);
+        ui.reader.sync(None);
+        ui.reader.sync(Some((1, Path::new("/nowhere/a.jsonl"))));
+        assert!(ui.reader.finish(1, Ok(transcript())));
+        ui.rebuild(&mut cx);
+        let menu = |ui: &Ui| ui.menu.as_ref().map(|m| (m.target, m.items.iter().map(|i| (i.label, i.act)).collect::<Vec<_>>()));
+        ui.run_script(ScriptAction::ReaderMenu(20.0, 20.0), &mut cx);
+        assert_eq!(menu(&ui), Some((Target::Reader, vec![("Copy", None), ("Select All", Some(Act::ReaderSelectAll))])), "nothing selected: Copy is dimmed");
+        ui.run_script(ScriptAction::MenuClose, &mut cx);
+        ui.run_script(ScriptAction::ReaderSelect(1, 1), &mut cx);
+        let word = chosen_text(&ui).unwrap();
+        cx.take_copies();
+        ui.run_script(ScriptAction::ReaderMenu(20.0, 20.0), &mut cx);
+        assert_eq!(menu(&ui).map(|m| m.1[0]), Some(("Copy", Some(Act::ReaderCopy))));
+        assert_eq!(chosen_text(&ui).as_deref(), Some(word.as_str()), "the right button keeps the selection");
+        ui.run_script(ScriptAction::MenuItem(0), &mut cx);
+        assert!(ui.menu.is_none());
+        assert_eq!(cx.take_copies(), vec![(Board::Clipboard, word)]);
+        ui.run_script(ScriptAction::ReaderMenu(20.0, 20.0), &mut cx);
+        ui.run_script(ScriptAction::MenuItem(1), &mut cx);
+        assert!(chosen_text(&ui).is_some_and(|t| t.contains("message 0") && t.contains("message 1")), "{:?}", chosen_text(&ui));
+        // The menu goes with the text.
+        ui.run_script(ScriptAction::ReaderMenu(20.0, 20.0), &mut cx);
+        assert!(ui.menu.is_some());
+        ui.reader.sync(None);
+        ui.rebuild(&mut cx);
+        assert!(ui.menu.is_none());
+        assert!(matches!(crate::ui::parse_script("reader-menu 5 6").unwrap().as_slice(), [ScriptAction::ReaderMenu(5.0, 6.0)]));
     }
     #[test]
     fn ctrl_shift_o_takes_the_selection_of_the_conversation_when_the_composer_has_none() {

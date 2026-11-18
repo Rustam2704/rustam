@@ -193,7 +193,7 @@ fn tab(page: Page, label: &str, shown: Page) -> Node {
     n.style.radius = 5.0;
     n.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: Some(rgba(13, 52, 73)) });
     n.behave = Behave { hover: true, click: true, selected: page == shown, cursor: Cursor::Hand, ..Behave::default() };
-    n.children.push(super::widgets::text(key.child_text("label"), label, rgba(225, 235, 240), 13.0, false));
+    n.children.push(super::widgets::text(key.child_text("label"), label, super::widgets::TEXT, 13.0, false));
     n
 }
 fn cell(page: Page, choice: &Choice) -> Node {
@@ -490,6 +490,7 @@ mod tests {
         fn registration_blocker(&mut self, _: &Path) -> Option<String> { None }
         fn register_project(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
         fn set_icon(&mut self, p: &Path, icon: Option<String>) -> io::Result<()> { self.0.borrow_mut().push((p.to_path_buf(), icon)); Ok(()) }
+        fn touch_opened(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
     }
     /// A window with the right to write: the badges go to the record, the pictures to `icons` of the test's folder.
     fn writable(name: &str) -> (Rig, Calls, PathBuf) {
