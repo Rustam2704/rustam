@@ -54,7 +54,7 @@ const IMAGES: [&str; 6] = [
 pub enum Pick {
     /// `text/uri-list`.
     Files,
-    /// A picture and no text: not read.
+    /// A picture and no text: read only when the receiver asked for pictures (`Clipboard::paste_picture`).
     Image,
     /// Read this text type (spelled as the offer spelled it).
     Text(String),
@@ -134,19 +134,28 @@ pub fn offers_files(offer: &DragOffer) -> bool {
     offer.with_mime_types(|mimes| pick(mimes) == Pick::Files)
 }
 
+/// The picture type to read from an offer that holds a picture and no text: the first of `IMAGES` (the old hub's
+/// `IMAGE_MIMES`, in its order) that the offer has, spelled as the offer spelled it.
+pub fn picture_type(mimes: &[String]) -> Option<String> {
+    IMAGES.iter().find_map(|i| has(mimes, i))
+}
+
 /// What the bytes read from the pipe mean.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Kind {
     Text,
     Files,
+    /// A picture of this type.
+    Picture(String),
 }
 
-fn finish(kind: Kind, bytes: &[u8]) -> Pasted {
-    let text = String::from_utf8_lossy(bytes);
+fn finish(kind: &Kind, bytes: &[u8]) -> Pasted {
     match kind {
-        Kind::Text => Pasted::Text(text.into_owned()),
+        Kind::Picture(_) if bytes.is_empty() => Pasted::Empty,
+        Kind::Picture(mime) => Pasted::Picture { mime: mime.clone(), bytes: bytes.to_vec() },
+        Kind::Text => Pasted::Text(String::from_utf8_lossy(bytes).into_owned()),
         Kind::Files => {
-            let files = parse_uri_list(&text);
+            let files = parse_uri_list(&String::from_utf8_lossy(bytes));
             if files.is_empty() { Pasted::Empty } else { Pasted::Files(files) }
         }
     }
@@ -294,6 +303,13 @@ impl Clipboard {
     /// Ask for what lies in the board. `Some(answer)` is ready now; `None`: a pipe was started and the answer
     /// comes through `Win::deliver` when it is read.
     pub fn paste(&self, board: Board, handle: &LoopHandle<'static, Win>) -> Option<Pasted> {
+        self.read(board, handle, false)
+    }
+    /// The same, and a bare picture is read too (the answer is `Pasted::Picture`).
+    pub fn paste_picture(&self, board: Board, handle: &LoopHandle<'static, Win>) -> Option<Pasted> {
+        self.read(board, handle, true)
+    }
+    fn read(&self, board: Board, handle: &LoopHandle<'static, Win>, pictures: bool) -> Option<Pasted> {
         if let Some(text) = self.own_text(board) {
             return Some(Pasted::Text(text.to_string()));
         }
@@ -302,7 +318,10 @@ impl Clipboard {
         };
         let (mime, kind) = match pick(&mimes) {
             Pick::Empty => return Some(Pasted::Empty),
-            Pick::Image => return Some(Pasted::Image),
+            Pick::Image => match picture_type(&mimes).filter(|_| pictures) {
+                Some(m) => (m.clone(), Kind::Picture(m)),
+                None => return Some(Pasted::Image),
+            },
             Pick::Files => (URI_LIST.to_string(), Kind::Files),
             Pick::Text(m) => (m, Kind::Text),
         };
@@ -360,7 +379,7 @@ fn start_read(
             loop {
                 match file.read(&mut chunk) {
                     Ok(0) => {
-                        end(win, finish(kind, &bytes));
+                        end(win, finish(&kind, &bytes));
                         return PostAction::Remove;
                     }
                     Ok(n) => {
@@ -487,10 +506,21 @@ mod tests {
     #[test]
     fn uri_list_without_files_gives_nothing() {
         assert!(parse_uri_list("# only a comment\r\n").is_empty());
-        assert_eq!(finish(Kind::Files, b"https://x.y/z\n"), Pasted::Empty);
+        assert_eq!(finish(&Kind::Files, b"https://x.y/z\n"), Pasted::Empty);
         assert_eq!(
-            finish(Kind::Text, "привет".as_bytes()),
+            finish(&Kind::Text, "привет".as_bytes()),
             Pasted::Text("привет".into())
         );
+    }
+    #[test]
+    fn the_picture_type_is_the_first_of_the_old_hubs_list_and_its_bytes_are_the_paste() {
+        assert_eq!(picture_type(&v(&["image/webp", "image/JPEG", "image/png"])), Some("image/png".into()));
+        assert_eq!(picture_type(&v(&["image/webp", "image/JPEG"])), Some("image/JPEG".into()));
+        assert_eq!(picture_type(&v(&["text/plain"])), None);
+        assert_eq!(
+            finish(&Kind::Picture("image/png".into()), b"\x89PNG"),
+            Pasted::Picture { mime: "image/png".into(), bytes: b"\x89PNG".to_vec() }
+        );
+        assert_eq!(finish(&Kind::Picture("image/png".into()), b""), Pasted::Empty);
     }
 }

@@ -235,6 +235,27 @@ pub struct Refused {
     pub reason: String,
 }
 
+/// Text for Claude Code's input box, put in as a paste by the session from its own screen: the session owns the
+/// screen and the program, so it alone tells whether the box is there. A view and an observer alike may ask; the
+/// view keeps its screen. `wait: false` — now or never, at the caret (the old hub's `paste_into_input`); `wait: true`
+/// — once the box has been on screen `INPUT_SETTLE`, in front of the typed draft (`paste_when_input_ready`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Paste {
+    /// The asker's own number of the request, given back in `Pasted`.
+    pub id: u64,
+    pub text: String,
+    #[serde(default)]
+    pub wait: bool,
+}
+
+/// The session's answer to `Paste`: `refused` is `None` when the text went to the program, else why it did not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pasted {
+    pub id: u64,
+    #[serde(default)]
+    pub refused: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

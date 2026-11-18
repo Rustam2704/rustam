@@ -48,6 +48,18 @@ pub fn end(id: &str, all: bool) -> Result<i32, String> {
     Ok(0)
 }
 
+/// `paste ID TEXT`: the text into Claude Code's input box of the session, now or never — the same request the window
+/// sends (`Message::Paste`), asked as an observer, so a view keeps its screen. Exit code 3 when the session refused.
+pub fn paste(id: &str, text: &str) -> Result<i32, String> {
+    let ask = Message::Paste(rustam_proto::Paste { id: 1, text: text.to_owned(), wait: false });
+    let response = blocking::request_until(id, ask, Duration::from_secs(5), |message| matches!(message, Message::Pasted(_) | Message::Closing))?;
+    match response {
+        Message::Pasted(rustam_proto::Pasted { refused: None, .. }) => { println!("вставлено"); Ok(0) }
+        Message::Pasted(rustam_proto::Pasted { refused: Some(why), .. }) => say(3, &format!("не вставлено: {why}")),
+        _ => say(3, "не вставлено: сессия закрывается"),
+    }
+}
+
 /// What a terminal gets before `attach` lets go of it: out of the alternate screen, mouse reporting, bracketed
 /// paste, focus reports and synchronized output off, application cursor keys and keypad off, every level of the
 /// kitty keyboard stack popped, modifyOtherKeys reset, cursor shown, attributes reset.

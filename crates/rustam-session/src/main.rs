@@ -3,6 +3,7 @@ mod cgroup;
 mod conn;
 mod core;
 mod journal;
+mod paste;
 mod program;
 mod pty;
 mod rules;
@@ -122,6 +123,8 @@ enum Event {
     Term,
     Peer(u64),
     Sync,
+    /// The settle time of a text waiting for Claude Code's input box (`paste::Pastes`).
+    Paste,
 }
 
 struct App {
@@ -137,6 +140,10 @@ struct App {
     pty_token: Option<RegistrationToken>,
     sync_token: Option<RegistrationToken>,
     sync_deadline: Option<std::time::Instant>,
+    /// Texts for the input box: their owner, and the one-shot timer of the nearest settle time.
+    pastes: paste::Pastes,
+    paste_token: Option<RegistrationToken>,
+    paste_deadline: Option<std::time::Instant>,
     clipboard_loads: std::collections::VecDeque<core::ClipboardFormatter>,
     term: File,
     done: bool,
@@ -271,6 +278,28 @@ impl App {
                 app.pending.push(Event::Sync);
                 TimeoutAction::Drop
             }).map_err(|e| io::Error::other(format!("calloop: {}", e.error)))?);
+        }
+        Ok(())
+    }
+    /// The timer follows the nearest settle time of the waiting texts; run after every round of events.
+    fn paste_timer(&mut self, handle: &calloop::LoopHandle<'_, App>) -> io::Result<()> {
+        let deadline = self.pastes.deadline();
+        if deadline == self.paste_deadline { return Ok(()); }
+        if let Some(token) = self.paste_token.take() { handle.remove(token); }
+        self.paste_deadline = deadline;
+        if let Some(deadline) = deadline {
+            self.paste_token = Some(handle.insert_source(Timer::from_deadline(deadline), |_, _, app| {
+                app.pending.push(Event::Paste);
+                TimeoutAction::Drop
+            }).map_err(|e| io::Error::other(format!("calloop: {}", e.error)))?);
+        }
+        Ok(())
+    }
+    /// What the owner of the texts asked for: the bytes to the program, each answer to its asker while connected.
+    fn paste_step(&mut self, step: paste::Step) -> io::Result<()> {
+        self.pty.queue(step.bytes)?;
+        for (id, answer) in step.answers {
+            if self.conns.peers.contains_key(&id) { self.send(id, Message::Pasted(answer)); }
         }
         Ok(())
     }
@@ -429,6 +458,12 @@ impl App {
                 self.publish(outcome.update);
                 self.send(id, outcome.reply);
             }
+            // From the view or any observer: the view keeps its screen, the session decides from its own.
+            Message::Paste(paste) => {
+                let exited = self.session.rules.exit.is_some();
+                let step = self.pastes.ask(id, paste, &self.core, exited, std::time::Instant::now());
+                self.paste_step(step)?;
+            }
             Message::ClipboardData(data) if self.session.view == Some(id) => {
                 if let Some(formatter) = self.clipboard_loads.pop_front() {
                     self.pty.queue(formatter(&String::from_utf8_lossy(&data)).into_bytes())?;
@@ -466,6 +501,7 @@ impl App {
                         self.send(id, msg);
                     }
                 }
+                self.pastes.screen_changed(&self.core, std::time::Instant::now());
                 self.sync_timer(handle)?;
                 self.pty.flush()?;
                 if !open && let Some(token) = self.pty_token.take() {
@@ -486,6 +522,8 @@ impl App {
                     self.execute(actions, None)?;
                     let update = self.session.on_program_exit();
                     self.publish(update);
+                    let step = self.pastes.program_exited();
+                    self.paste_step(step)?;
                 }
             }
             Event::Job => {
@@ -504,7 +542,15 @@ impl App {
                 self.sync_deadline = None;
                 let actions = self.core.expire_sync();
                 self.core_actions(actions)?;
+                // The end of a synchronized block shows what the block held back.
+                self.pastes.screen_changed(&self.core, std::time::Instant::now());
                 self.sync_timer(handle)?;
+            }
+            Event::Paste => {
+                self.paste_token = None;
+                self.paste_deadline = None;
+                let step = self.pastes.serve(&self.core, std::time::Instant::now());
+                self.paste_step(step)?;
             }
             Event::Peer(id) => {
                 let messages = match self.conns.peers.get_mut(&id) {
@@ -619,6 +665,9 @@ fn run(args: Args) -> io::Result<()> {
         pty_token: None,
         sync_token: None,
         sync_deadline: None,
+        pastes: paste::Pastes::default(),
+        paste_token: None,
+        paste_deadline: None,
         clipboard_loads: std::collections::VecDeque::new(),
         term,
         done: false,
@@ -652,6 +701,7 @@ fn run(args: Args) -> io::Result<()> {
         for event in std::mem::take(&mut app.pending) {
             app.process(event, &handle)?;
         }
+        app.paste_timer(&handle)?;
         for token in std::mem::take(&mut app.to_remove) {
             handle.remove(token);
         }

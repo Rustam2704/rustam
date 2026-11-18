@@ -10,19 +10,29 @@
 //!   the field has the keyboard, so a new model does not touch it. The field is left (and saved) by Enter (title),
 //!   a click elsewhere, another selection or the window losing the keyboard; Esc leaves the title as it was.
 //!   Saving is an event of leaving: nothing waits on a timer.
+//! - the summaries Claude is writing: `Ui.overview.summaries`, the one list of the folders whose generator runs. A folder
+//!   enters it when its generator starts (`Ui::generate_summary`) and leaves it when the result comes back as an event
+//!   of the loop (`Ui::summary_done`), whatever page is shown then. The button of a folder in the list is dimmed.
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use calloop::{LoopHandle, channel};
 use rustam_data::load::Paths;
+use rustam_data::store::{SUMMARY_GAP, summary};
 use rustam_data::write::{self, Access, Registry};
 use rustam_edit::{Editor, Move, Pos};
 use rustam_tree::{Align, Color, Edges, Fills, Flex, ImageSpec, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, Span, Stroke, TextSpec, logical_px};
 use unicode_segmentation::UnicodeSegmentation;
 use super::Ui;
+use super::menu::Target;
 use super::model::ProjectRow;
 use super::text::rgba;
 use super::view::dimmed;
 use super::widgets::{ACCENT, MUTED, fill, fixed, panel, text, text_button};
 use crate::app::{Board, Cx, ImeArea, Pasted, Rect};
+use crate::wl::Win;
 use crate::wl::input::{InputEvent, Modifiers};
 
 pub(super) const TEXT: Color = Color { r: 225, g: 235, b: 240, a: 255 };
@@ -43,6 +53,12 @@ pub trait Sink {
     fn set_session_name(&mut self, id: &str, name: String) -> io::Result<()>;
     /// Move the transcript of the conversation `id` to the hub's trash; the registry itself re-checks the right.
     fn delete_session(&mut self, id: &str, closed: bool) -> io::Result<PathBuf>;
+    /// A summary Claude generated arrives while the field shows `shown`: the store decides by its own rule
+    /// (`apply_generated_summary`) whether it replaces the summary or goes in front of the owner's text (`true`).
+    /// Only the store knows who wrote the stored summary, so a registry that is not the store cannot take it.
+    fn apply_generated_summary(&mut self, _project: &Path, _shown: &str, _generated: &str) -> io::Result<bool> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "this registry does not take generated summaries"))
+    }
 }
 impl Sink for Registry {
     fn set_pinned(&mut self, project: &Path, value: bool) -> io::Result<()> { Registry::set_pinned(self, project, value) }
@@ -52,6 +68,7 @@ impl Sink for Registry {
     fn move_pinned(&mut self, project: &Path, to_index: usize) -> io::Result<()> { Registry::move_pinned(self, project, to_index) }
     fn set_session_name(&mut self, id: &str, name: String) -> io::Result<()> { Registry::set_session_name(self, id, name) }
     fn delete_session(&mut self, id: &str, closed: bool) -> io::Result<PathBuf> { Registry::delete_session(self, id, closed) }
+    fn apply_generated_summary(&mut self, project: &Path, shown: &str, generated: &str) -> io::Result<bool> { Registry::apply_generated_summary(self, project, shown, generated) }
 }
 
 /// Opens the registry for writing; called once, at the first write.
@@ -98,9 +115,63 @@ enum Field { Title, Summary }
 /// The field that has the keyboard: whose project, the editor and the text the field started with.
 pub struct Edit { field: Field, project: PathBuf, editor: Editor, base: String }
 
-pub struct Overview { pub gate: Gate, edit: Option<Edit> }
+pub struct Overview { pub gate: Gate, edit: Option<Edit>, pub summaries: Summaries }
 impl Default for Overview {
-    fn default() -> Self { Self { gate: Gate::off("sample data"), edit: None } }
+    fn default() -> Self { Self { gate: Gate::off("sample data"), edit: None, summaries: Summaries::default() } }
+}
+
+/// A generated summary as it comes back: the project's folder and Claude's text, or why there is none.
+pub type Generated = (PathBuf, Result<String, String>);
+/// Starts the generator of the summary of a folder with the given `claude`; the result goes back on the sender (none
+/// before the window joins its loop). An error is a start that did not happen. A test puts its own.
+pub type Starter = Box<dyn FnMut(&str, &Path, Option<&channel::Sender<Generated>>) -> Result<(), String>>;
+
+/// The summaries Claude is writing: the folders whose generator runs and the way their results come to the loop.
+pub struct Summaries {
+    running: Vec<PathBuf>,
+    inbox: Rc<RefCell<VecDeque<Generated>>>,
+    tx: Option<channel::Sender<Generated>>,
+    pub start: Starter,
+}
+impl Default for Summaries {
+    fn default() -> Self { Self { running: Vec::new(), inbox: Rc::default(), tx: None, start: Box::new(spawn_generator) } }
+}
+/// The old hub's generator (`claude -p` in the folder, at most 120 s) on a worker thread that ends with it.
+fn spawn_generator(binary: &str, dir: &Path, tx: Option<&channel::Sender<Generated>>) -> Result<(), String> {
+    let tx = tx.ok_or("Summary worker stopped")?.clone();
+    let (binary, dir) = (binary.to_owned(), dir.to_path_buf());
+    std::thread::Builder::new().name("rustam-summary".into()).spawn(move || {
+        let result = std::panic::catch_unwind(|| summary::generate(&binary, &dir)).unwrap_or_else(|_| Err("Summary worker stopped".into()));
+        let _ = tx.send((dir, result));
+    }).map(drop).map_err(|e| format!("Summary worker stopped: {e}"))
+}
+impl Summaries {
+    /// Join the window's loop: a finished generation lands in the inbox and wakes the loop.
+    pub fn attach(&mut self, handle: &LoopHandle<'static, Win>) {
+        let (tx, rx) = channel::channel();
+        let inbox = self.inbox.clone();
+        if let Err(error) = handle.insert_source(rx, move |event, _, _| { if let channel::Event::Msg(done) = event { inbox.borrow_mut().push_back(done); } }) {
+            eprintln!("rustam: summary channel: {error}");
+            return;
+        }
+        self.tx = Some(tx);
+    }
+    /// Whether Claude is writing the summary of `dir` now.
+    pub fn is_running(&self, dir: &Path) -> bool { self.running.iter().any(|d| d == dir) }
+    /// Start the generator for `dir`. False when it runs for that folder already (nothing more is started).
+    fn begin(&mut self, binary: &str, dir: &Path) -> Result<bool, String> {
+        if self.is_running(dir) { return Ok(false); }
+        (self.start)(binary, dir, self.tx.as_ref())?;
+        self.running.push(dir.to_path_buf());
+        Ok(true)
+    }
+    /// The result of `dir` came: the folder leaves the list. False when it was not waited for.
+    fn end(&mut self, dir: &Path) -> bool {
+        let before = self.running.len();
+        self.running.retain(|d| d != dir);
+        self.running.len() != before
+    }
+    fn take(&mut self) -> Vec<Generated> { self.inbox.borrow_mut().drain(..).collect() }
 }
 
 pub fn title_key() -> Key { Key::from_text("ov-title") }
@@ -111,6 +182,9 @@ pub fn path_key() -> Key { Key::from_text("ov-path") }
 pub fn folder_key() -> Key { Key::from_text("ov-folder") }
 pub fn new_key() -> Key { Key::from_text("ov-new-session") }
 pub fn off_key() -> Key { Key::from_text("ov-off") }
+pub fn regenerate_key() -> Key { Key::from_text("ov-regenerate") }
+pub fn reference_key() -> Key { Key::from_text("ov-reference") }
+pub fn send_key() -> Key { Key::from_text("ov-send") }
 pub fn file_key(i: usize) -> Key { Key::from_text("ov-file").child_number(i as u64) }
 fn field_key(field: Field) -> Key { match field { Field::Title => title_key(), Field::Summary => summary_key() } }
 
@@ -231,10 +305,12 @@ pub fn page(p: &ProjectRow, ov: &Overview) -> Node {
         None => framed(summary_key(), vec![Span { text: p.summary.clone(), color: if writable { TEXT } else { rgba(200, 210, 216) }, size: 13.0, weight: 400, italic: false, image: None }], true, false, writable),
     });
     let mut tools = row("ov-tools", 8.0);
-    // These three wait for their parts: the generator of the summary, the text of a reference, the live tabs.
-    for (key, name) in [("ov-regenerate", "Regenerate with Claude"), ("ov-reference", "Copy reference"), ("ov-send", "Send to session")] {
-        tools.children.push(dimmed(button(Key::from_text(key), name, false, false)));
-    }
+    // While Claude writes this project's summary the button is held down and dimmed (the old hub: insensitive, with a
+    // spinner); without the right to write it is dimmed and the line above says why.
+    let running = ov.summaries.is_running(&p.dir);
+    tools.children.push(button(regenerate_key(), "Regenerate with Claude", running, writable && !running && !p.dir.as_os_str().is_empty()));
+    tools.children.push(button(reference_key(), "Copy reference", false, true));
+    tools.children.push(button(send_key(), "Send to session", false, true));
     col.children.push(tools);
 
     col.children.push(label("ov-actions-label", "Actions"));
@@ -373,6 +449,9 @@ impl Ui {
         if key == path_key() { self.copy_project_path(cx); return Some(false); }
         if key == folder_key() { self.open_project_folder(); return Some(true); }
         if key == new_key() { return Some(self.open_new_dialog(cx)); }
+        if key == regenerate_key() { self.regenerate_selected(cx); return Some(false); }
+        if key == reference_key() { self.copy_project_reference(cx); return Some(false); }
+        if key == send_key() { return Some(self.send_project_reference(cx)); }
         let i = (0..self.selected_row()?.key_files.len()).find(|i| file_key(*i) == key)?;
         let file = self.selected_row()?.key_files.get(i)?.clone();
         self.open_with_desktop(file);
@@ -383,6 +462,83 @@ impl Ui {
         let Some(dir) = self.selected_row().map(|p| p.dir.display().to_string()) else { return };
         cx.copy(Board::Clipboard, dir);
         self.toast("Path copied!", cx);
+    }
+    /// "Copy reference" of the page: the same act as the menu's item for the selected project.
+    pub(super) fn copy_project_reference(&mut self, cx: &mut Cx) {
+        let id = self.state.selected_project;
+        self.copy_reference(Target::Project(id), cx);
+    }
+    /// "Send to session" of the page (original `project_page.rs:538`): the project's reference into the input box of a
+    /// live session, whether its terminal is on screen or not — the only one at once, a list to choose from when
+    /// several run (under the button), "No live session tabs" when none does. True when the list opened.
+    pub(super) fn send_project_reference(&mut self, cx: &mut Cx) -> bool {
+        let id = self.state.selected_project;
+        let targets = self.live_targets();
+        match targets[..] {
+            [] => { self.toast_error("No live session tabs", cx); false }
+            [(row, ..)] => { self.send_project_to(id, row, cx); false }
+            _ => {
+                let at = self.laid.get(send_key()).map_or(rustam_tree::Point { x: 0, y: 0 }, |item| rustam_tree::Point { x: item.rect.x, y: item.rect.y + item.rect.h });
+                self.open_send_menu(id, at)
+            }
+        }
+    }
+    /// "Regenerate with Claude" of the page: the generator for the selected project.
+    pub(super) fn regenerate_selected(&mut self, cx: &mut Cx) -> bool {
+        let Some(dir) = self.selected_row().map(|p| p.dir.clone()) else { return false };
+        self.generate_summary(dir, cx)
+    }
+    /// The one launch of the generator of a project's summary (the page's button, and a batch of projects): it runs on a
+    /// worker thread and its result comes back as an event (`summary_done`). Nothing is started without the right to
+    /// write, for a project with no folder, or when it runs for that folder already. True when it started.
+    pub(super) fn generate_summary(&mut self, dir: PathBuf, cx: &mut Cx) -> bool {
+        if !self.registry_writable() || dir.as_os_str().is_empty() { return false; }
+        let binary = self.settings.claude_bin.clone();
+        match self.overview.summaries.begin(&binary, &dir) {
+            Ok(started) => { if started { self.rebuild(cx); } started }
+            Err(why) => { self.toast_error(why, cx); false }
+        }
+    }
+    /// Take the generated summaries from the loop.
+    pub(super) fn take_summaries(&mut self, cx: &mut Cx) {
+        for (dir, result) in self.overview.summaries.take() { self.summary_done(&dir, result, cx); }
+    }
+    /// A generated summary of `dir` came. It goes to the registry by the store's rule: what the owner typed stays, the
+    /// generated text goes in front of it. When the owner is typing in that project's summary, the field follows: the
+    /// text goes in at the top and the caret stays in his text. The message is for the page of that project only: the
+    /// result of a project that is not shown is written without a word on the screen.
+    pub(super) fn summary_done(&mut self, dir: &Path, result: Result<String, String>, cx: &mut Cx) {
+        if !self.overview.summaries.end(dir) { return; }
+        let on_screen = self.state.selected_session.is_none() && self.selected_row().is_some_and(|p| p.dir == dir);
+        let typing = |edit: &Edit| edit.field == Field::Summary && edit.project == dir;
+        let shown = match self.overview.edit.as_ref().filter(|e| typing(e)) {
+            Some(edit) => edit.editor.text(),
+            None => self.model.projects.iter().find(|p| p.dir == dir).map(|p| p.summary.clone()).unwrap_or_default(),
+        };
+        let applied = result.and_then(|text| {
+            let sink = self.overview.gate.sink()?;
+            sink.apply_generated_summary(dir, &shown, &text).map(|typed| (text, typed)).map_err(|e| e.to_string())
+        });
+        match applied {
+            Ok((text, typed)) => {
+                if let Some(edit) = self.overview.edit.as_mut().filter(|e| typing(e)) {
+                    if typed {
+                        let top = format!("{}{SUMMARY_GAP}", text.trim_end());
+                        let caret = edit.editor.caret();
+                        edit.editor.set_caret(Pos { line: 0, col: 0 }, false);
+                        edit.editor.insert(&top);
+                        edit.editor.set_caret(Pos { line: caret.line + top.matches('\n').count(), col: caret.col }, false);
+                    } else {
+                        edit.editor.set_text(&text);
+                    }
+                    edit.base = edit.editor.text();
+                }
+                if on_screen { self.toast(if typed { "Summary added above your text" } else { "Summary updated" }, cx); }
+            }
+            Err(why) if on_screen => self.toast_error(why, cx),
+            Err(why) => eprintln!("rustam: summary of {}: {why}", dir.display()),
+        }
+        self.rebuild(cx);
     }
     fn open_project_folder(&mut self) {
         if let Some(dir) = self.selected_row().map(|p| p.dir.clone()).filter(|d| !d.as_os_str().is_empty()) { self.open_with_desktop(dir); }
@@ -465,6 +621,8 @@ mod tests {
     use crate::ui::model::{Model, Status};
     use crate::ui::view::project_key;
     use crate::ui::{ScriptAction, UiStats, parse_script};
+    use rustam_client::sessions::SessionEvent;
+    use rustam_proto::frame::Message;
 
     type Calls = Rc<RefCell<Vec<String>>>;
     type Spawned = Rc<RefCell<Vec<(String, Vec<String>)>>>;
@@ -478,7 +636,24 @@ mod tests {
         fn move_pinned(&mut self, p: &Path, to: usize) -> io::Result<()> { self.0.borrow_mut().push(format!("move {} {to}", p.display())); Ok(()) }
         fn set_session_name(&mut self, id: &str, n: String) -> io::Result<()> { self.0.borrow_mut().push(format!("name {id} {n:?}")); Ok(()) }
         fn delete_session(&mut self, id: &str, closed: bool) -> io::Result<PathBuf> { self.0.borrow_mut().push(format!("delete {id} {closed}")); Ok(PathBuf::from("/trash")) }
+        /// The store's rule for a stored summary Claude wrote earlier ("old summary"): only a shown text that is not
+        /// empty and differs from it is the owner's.
+        fn apply_generated_summary(&mut self, p: &Path, shown: &str, generated: &str) -> io::Result<bool> {
+            self.0.borrow_mut().push(format!("generated {} {shown:?} {generated:?}", p.display()));
+            Ok(!shown.trim().is_empty() && shown != "old summary")
+        }
     }
+    type Started = Rc<RefCell<Vec<(String, PathBuf)>>>;
+    /// The generator replaced: it records what it was asked to start and gives nothing back by itself.
+    fn fake_generator(r: &mut Rig) -> Started {
+        let started: Started = Rc::default();
+        let log = started.clone();
+        r.ui.overview.summaries.start = Box::new(move |binary, dir, _| { log.borrow_mut().push((binary.to_owned(), dir.to_path_buf())); Ok(()) });
+        started
+    }
+    fn running(r: &Rig) -> bool { r.ui.laid.get(regenerate_key()).is_some_and(|i| i.behave.disabled && i.behave.selected) }
+    fn toast_of(r: &Rig) -> Option<(String, bool)> { r.ui.toasts.current().map(|(t, e)| (t.to_owned(), e)) }
+    fn dismiss(r: &mut Rig) { r.ui.toasts.dismiss(std::time::Instant::now()); }
     fn project(pinned: bool, summary: &str) -> ProjectRow {
         ProjectRow { id: 0, name: "p".into(), path: "~/p".into(), dir: "/tmp/p".into(), subtitle: summary.into(), summary: summary.into(), key_files: vec!["/tmp/p/RESUME.md".into()], pinned, archived: false, status: Status::Idle, time: String::new(), icon: None }
     }
@@ -521,7 +696,8 @@ mod tests {
             assert!(r.ui.laid.get(key).is_some(), "{key:?} is on the page");
         }
         assert!(r.ui.laid.get(off_key()).is_none(), "with the right to write there is no line of explanation");
-        for key in ["ov-regenerate", "ov-reference", "ov-send", "ov-delete"] { assert!(disabled(&r, Key::from_text(key)), "{key} waits for its part"); }
+        for key in [regenerate_key(), reference_key(), send_key()] { assert!(!disabled(&r, key), "{key:?} is live"); }
+        assert!(disabled(&r, Key::from_text("ov-delete")), "delete waits for its part");
         assert!(!disabled(&r, pin_key()) && !disabled(&r, archive_key()));
         let mut next = r.ui.model.clone();
         next.sessions.push(crate::ui::model::SessionRow { id: 1, project_id: 0, name: "s".into(), subtitle: String::new(), live: false, status: Status::Gone, time: String::new(), terminal: None, card: None, own: None, claude: None, transcript: None, foreign_pid: None });
@@ -666,6 +842,184 @@ mod tests {
         let list = parse_script("overview-pin;overview-archive;overview-title New name;overview-summary a\\nb;overview-copy-path").unwrap();
         assert!(matches!(list[0], ScriptAction::OverviewPin) && matches!(list[1], ScriptAction::OverviewArchive) && matches!(list[4], ScriptAction::OverviewCopyPath));
         assert!(matches!(&list[2], ScriptAction::OverviewTitle(t) if t == "New name") && matches!(&list[3], ScriptAction::OverviewSummary(t) if t == "a\nb"));
+    }
+    #[test]
+    fn the_new_script_words_parse() {
+        let list = parse_script("overview-regenerate;overview-reference;overview-send").unwrap();
+        assert!(matches!(list[..], [ScriptAction::OverviewRegenerate, ScriptAction::OverviewReference, ScriptAction::OverviewSend]));
+    }
+    #[test]
+    fn copy_reference_puts_the_projects_reference_on_the_clipboard_with_the_message() {
+        let mut r = rig(false);
+        let asked: Calls = Rc::default();
+        let log = asked.clone();
+        r.ui.link.hooks.reference = Box::new(move |subject| match subject {
+            super::super::conversation::Subject::Project(dir) => { log.borrow_mut().push(dir.display().to_string()); Ok(format!("project {}", dir.display())) }
+            super::super::conversation::Subject::Session(_) => Err("not a project".into()),
+        });
+        click(&mut r, reference_key());
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "project /tmp/p".to_string())]);
+        assert_eq!(toast_of(&r), Some(("Reference copied".to_string(), false)));
+        assert_eq!(*asked.borrow(), ["/tmp/p"], "no right to write is needed for it");
+        r.ui.run_script(ScriptAction::OverviewReference, &mut r.cx);
+        assert_eq!(r.cx.take_copies().len(), 1);
+        // A reference that cannot be made is the menu's message.
+        r.ui.link.hooks.reference = Box::new(|_| Err("the project is not in the list".into()));
+        dismiss(&mut r); dismiss(&mut r);
+        click(&mut r, reference_key());
+        assert!(r.cx.take_copies().is_empty());
+        assert_eq!(toast_of(&r), Some(("No reference: the project is not in the list".to_string(), true)));
+    }
+    #[test]
+    fn send_to_session_asks_a_live_session_or_offers_a_list_or_says_there_is_none() {
+        let mut r = rig(false);
+        let asked: Calls = Rc::default();
+        let log = asked.clone();
+        r.ui.link.hooks.reference = Box::new(move |subject| match subject {
+            super::super::conversation::Subject::Project(dir) => { log.borrow_mut().push(dir.display().to_string()); Ok(format!("project {}", dir.display())) }
+            super::super::conversation::Subject::Session(_) => Err("not a project".into()),
+        });
+        assert!(r.ui.pane.is_none());
+        click(&mut r, send_key());
+        assert_eq!(toast_of(&r), Some(("No live session tabs".to_string(), true)));
+        assert!(asked.borrow().is_empty());
+        dismiss(&mut r);
+        // The window's observer connections, recorded: which session is asked what.
+        let sent: Rc<RefCell<Vec<(String, Message)>>> = Rc::default();
+        let log = sent.clone();
+        r.ui.link.hooks.send = Some(Box::new(move |id, message| { log.borrow_mut().push((id.to_owned(), message)); Ok(()) }));
+        let ask = |id: u64| Message::Paste(rustam_proto::Paste { id, text: "project /tmp/p".into(), wait: false });
+        let row = |id: u64, name: &str, terminal: &str| crate::ui::model::SessionRow { id, project_id: 0, name: name.into(), subtitle: String::new(), live: true, status: Status::Idle, time: String::new(), terminal: Some(terminal.into()), card: None, own: None, claude: None, transcript: None, foreign_pid: None };
+        // One live session whose terminal is not on screen (the page is shown): it is asked at once.
+        r.ui.model.sessions.push(row(1, "Work tab", "s1"));
+        click(&mut r, send_key());
+        assert!(r.ui.pane.is_none());
+        assert_eq!(*sent.borrow(), [("s1".to_string(), ask(1))]);
+        assert_eq!(*asked.borrow(), ["/tmp/p"], "the project's reference is the text asked to be pasted");
+        assert!(r.cx.take_copies().is_empty(), "it goes to the session, not to the clipboard");
+        assert!(!r.ui.toasts.is_shown(), "nothing is told before the session answers");
+        // the session took it: the original's message with the original's label of the session
+        r.ui.session_event(SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: 1, refused: None }), &mut r.cx);
+        assert_eq!(toast_of(&r), Some(("Sent to Work tab — /tmp/p".to_string(), false)));
+        dismiss(&mut r);
+        // the script's step; the session refuses with its reason (a question is up)
+        r.ui.run_script(ScriptAction::OverviewSend, &mut r.cx);
+        assert_eq!(sent.borrow().last(), Some(&("s1".to_string(), ask(2))));
+        r.ui.session_event(SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: 2, refused: Some(rustam_inputbox::NOT_AT_INPUT.into()) }), &mut r.cx);
+        assert_eq!(toast_of(&r), Some((rustam_inputbox::NOT_AT_INPUT.to_string(), true)));
+        dismiss(&mut r);
+        // an answer nobody waits for (again, or of another session) says nothing
+        r.ui.session_event(SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: 2, refused: None }), &mut r.cx);
+        r.ui.session_event(SessionEvent::Pasted("s9".into(), rustam_proto::Pasted { id: 1, refused: None }), &mut r.cx);
+        assert!(!r.ui.toasts.is_shown());
+        // Two live sessions: their list opens under the button, nothing is sent until one is chosen.
+        r.ui.model.sessions.push(row(2, "Other", "s2"));
+        click(&mut r, send_key());
+        let shown = r.ui.menu.as_ref().map(|m| m.items.iter().map(|i| i.shown.clone().unwrap_or_default()).collect::<Vec<_>>());
+        assert_eq!(shown, Some(vec!["Work tab — /tmp/p".to_string(), "Other — /tmp/p".to_string()]));
+        assert_eq!(sent.borrow().len(), 2);
+        r.ui.run_script(ScriptAction::MenuItem(1), &mut r.cx);
+        assert!(r.ui.menu.is_none());
+        assert_eq!(sent.borrow().last(), Some(&("s2".to_string(), ask(3))));
+        r.ui.session_event(SessionEvent::Pasted("s2".into(), rustam_proto::Pasted { id: 3, refused: None }), &mut r.cx);
+        assert_eq!(toast_of(&r), Some(("Sent to Other — /tmp/p".to_string(), false)));
+    }
+    #[test]
+    fn regenerate_runs_once_at_a_time_and_its_result_goes_to_the_registry() {
+        let mut r = rig(true);
+        let started = fake_generator(&mut r);
+        click(&mut r, regenerate_key());
+        assert_eq!(*started.borrow(), [("claude".to_string(), PathBuf::from("/tmp/p"))], "the claude of the settings, in the project's folder");
+        assert!(running(&r), "the button is held down and dimmed while Claude writes");
+        click(&mut r, regenerate_key());
+        r.ui.run_script(ScriptAction::OverviewRegenerate, &mut r.cx);
+        assert_eq!(started.borrow().len(), 1, "a second click does not start a second generator");
+        assert!(calls(&r).is_empty() && !r.ui.toasts.is_shown());
+        r.ui.summary_done(Path::new("/tmp/p"), Ok("Generated".into()), &mut r.cx);
+        assert_eq!(calls(&r), ["generated /tmp/p \"old summary\" \"Generated\""]);
+        assert_eq!(toast_of(&r), Some(("Summary updated".to_string(), false)));
+        assert!(!running(&r) && !disabled(&r, regenerate_key()));
+        // A result that was not waited for changes nothing.
+        r.ui.summary_done(Path::new("/tmp/p"), Ok("Again".into()), &mut r.cx);
+        assert_eq!(calls(&r).len(), 1);
+        // The next click starts it again.
+        click(&mut r, regenerate_key());
+        assert_eq!(started.borrow().len(), 2);
+    }
+    #[test]
+    fn what_the_owner_types_meanwhile_stays_under_the_generated_text() {
+        let mut r = rig(true);
+        let started = fake_generator(&mut r);
+        click(&mut r, regenerate_key());
+        click(&mut r, summary_key());
+        typed(&mut r, " mine");
+        r.ui.summary_done(Path::new("/tmp/p"), Ok("Gen\n".into()), &mut r.cx);
+        assert_eq!(started.borrow().len(), 1);
+        assert_eq!(calls(&r), ["generated /tmp/p \"old summary mine\" \"Gen\\n\""], "the field's text is what the store weighs");
+        let edit = r.ui.overview.edit.as_ref().expect("the field keeps the keyboard");
+        assert_eq!(edit.editor.text(), "Gen\n\nold summary mine");
+        assert_eq!(edit.editor.caret(), Pos { line: 2, col: 16 }, "the caret stays in the owner's text");
+        assert_eq!(toast_of(&r), Some(("Summary added above your text".to_string(), false)));
+        // Leaving with nothing more typed writes nothing more: the registry holds this text already.
+        click_at(&mut r, 900.0, 900.0);
+        assert_eq!(calls(&r).len(), 1);
+        // A summary the owner did not touch is replaced in the field too.
+        click(&mut r, regenerate_key());
+        click(&mut r, summary_key());
+        r.ui.overview.edit.as_mut().expect("field").editor.set_text("old summary");
+        r.ui.summary_done(Path::new("/tmp/p"), Ok("Fresh".into()), &mut r.cx);
+        assert_eq!(r.ui.overview.edit.as_ref().map(|e| e.editor.text()).as_deref(), Some("Fresh"));
+        click_at(&mut r, 900.0, 900.0);
+        assert_eq!(calls(&r).len(), 2, "nothing is written on leaving: the field holds what the registry has");
+    }
+    #[test]
+    fn a_generator_error_is_its_message_and_gives_the_button_back() {
+        let mut r = rig(true);
+        fake_generator(&mut r);
+        click(&mut r, regenerate_key());
+        r.ui.summary_done(Path::new("/tmp/p"), Err("Claude timed out".into()), &mut r.cx);
+        assert_eq!(toast_of(&r), Some(("Claude timed out".to_string(), true)));
+        assert!(calls(&r).is_empty() && !running(&r) && !disabled(&r, regenerate_key()));
+        // A generator that cannot start (no loop to bring its result) says so at once and holds nothing.
+        dismiss(&mut r);
+        r.ui.overview.summaries = Summaries::default();
+        click(&mut r, regenerate_key());
+        assert_eq!(toast_of(&r), Some(("Summary worker stopped".to_string(), true)));
+        assert!(!running(&r) && !r.ui.overview.summaries.is_running(Path::new("/tmp/p")));
+    }
+    #[test]
+    fn the_result_for_a_project_not_shown_is_written_without_touching_the_shown_page() {
+        let mut r = rig(true);
+        let started = fake_generator(&mut r);
+        click(&mut r, regenerate_key());
+        let mut next = r.ui.model.clone();
+        next.projects.push(ProjectRow { id: 7, dir: "/tmp/q".into(), name: "q".into(), ..project(false, "q summary") });
+        r.ui.apply_model(next, &mut r.cx);
+        r.ui.state.selected_project = 7;
+        r.ui.rebuild(&mut r.cx);
+        assert!(!running(&r) && !disabled(&r, regenerate_key()), "the other project's button is free");
+        click(&mut r, summary_key());
+        typed(&mut r, "x");
+        r.ui.summary_done(Path::new("/tmp/p"), Ok("Gen".into()), &mut r.cx);
+        assert_eq!(calls(&r), ["generated /tmp/p \"old summary\" \"Gen\""], "written for its own project, with that project's text");
+        assert!(!r.ui.toasts.is_shown(), "no message on another project's page");
+        assert_eq!(r.ui.overview.edit.as_ref().map(|e| e.editor.text()).as_deref(), Some("q summaryx"), "the field of the shown project is untouched");
+        // Back on the first project: nothing is running for it any more.
+        r.ui.overview.edit = None;
+        r.ui.state.selected_project = 0;
+        r.ui.rebuild(&mut r.cx);
+        assert!(!running(&r));
+        click(&mut r, regenerate_key());
+        assert_eq!(started.borrow().len(), 2);
+    }
+    #[test]
+    fn without_the_right_the_generator_is_not_started() {
+        let mut r = rig(false);
+        let started = fake_generator(&mut r);
+        assert!(disabled(&r, regenerate_key()) && r.ui.laid.get(off_key()).is_some());
+        click(&mut r, regenerate_key());
+        r.ui.run_script(ScriptAction::OverviewRegenerate, &mut r.cx);
+        assert!(started.borrow().is_empty() && !r.ui.toasts.is_shown());
     }
     #[test]
     fn the_caret_and_the_selection_are_drawn_inside_the_text() {

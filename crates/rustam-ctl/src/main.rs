@@ -19,6 +19,7 @@ enum Command {
     Attach { id: String, options: session::AttachOptions },
     Ls { json: bool },
     End { id: String, all: bool },
+    Paste { id: String, text: String },
     PluginDir,
     Help,
 }
@@ -68,13 +69,15 @@ fn parse(args: &[String]) -> Result<Command, String> {
         "ls" if rest.is_empty() || rest == ["--json"] => Ok(Command::Ls { json: !rest.is_empty() }),
         "end" if (rest.len() == 1 || (rest.len() == 2 && rest[1] == "--all")) && names::valid_id(&rest[0]) =>
             Ok(Command::End { id: rest[0].clone(), all: rest.len() == 2 }),
+        "paste" if rest.len() == 2 && names::valid_id(&rest[0]) && !rest[1].is_empty() =>
+            Ok(Command::Paste { id: rest[0].clone(), text: rest[1].clone() }),
         "plugin-dir" if rest.is_empty() => Ok(Command::PluginDir),
         _ => Err(format!("invalid {command} command or arguments")),
     }
 }
 
 fn help() {
-    println!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code 4 if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  plugin-dir   create the Claude Code plugin and print its directory\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n");
+    println!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code 4 if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  paste ID TEXT   put TEXT into Claude Code's input box of the session (refused when the box is not on screen)\n  plugin-dir   create the Claude Code plugin and print its directory\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n");
 }
 
 #[cfg(test)]
@@ -124,6 +127,7 @@ fn execute(command: Command) -> Result<i32, String> {
         Command::Attach { id, options } => session::attach(&id, &options),
         Command::Ls { json } => systemd::list_sessions(json),
         Command::End { id, all } => session::end(&id, all),
+        Command::Paste { id, text } => session::paste(&id, &text),
         Command::PluginDir => { println!("{}", plugin::plugin_dir()?.display()); Ok(0) }
     }
 }
@@ -160,6 +164,10 @@ mod tests {
         assert_eq!(parse(&args(&["ls", "--json"])), Ok(Command::Ls { json: true }));
         assert_eq!(parse(&args(&["end", "abc123def456", "--all"])), Ok(Command::End { id: "abc123def456".into(), all: true }));
         assert_eq!(parse(&args(&["plugin-dir"])), Ok(Command::PluginDir));
+        assert_eq!(parse(&args(&["paste", "abc123def456", "see /tmp/p"])), Ok(Command::Paste { id: "abc123def456".into(), text: "see /tmp/p".into() }));
+        assert!(parse(&args(&["paste", "abc123def456"])).is_err());
+        assert!(parse(&args(&["paste", "abc123def456", ""])).is_err());
+        assert!(parse(&args(&["paste", "bad id", "x"])).is_err());
         assert_eq!(
             parse(&args(&["run", "--plugin-dir", "/a", "--plugin-dir", "/b", "--", "claude"])),
             Ok(Command::Run { name: None, project: None, detach: false, nested: false, plugin_dirs: vec!["/a".into(), "/b".into()], program: vec!["claude".into()] })

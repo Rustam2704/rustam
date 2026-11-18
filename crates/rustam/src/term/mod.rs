@@ -8,10 +8,13 @@ mod behave;
 mod image;
 mod input;
 pub(crate) mod palette;
+mod scrollbar;
 mod state;
 mod touch;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_bar;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -33,6 +36,7 @@ use crate::wl::keys::key_event;
 use image::{Image, Preedit};
 use input::{WheelPlan, button_index, cell_at, wheel_plan};
 pub use state::{Ev, PaneState, enter_action, next, status_text};
+pub(crate) use behave::OPEN_PATH;
 
 /// What the owner's config says about a terminal node: the font, the lines of history. A node keeps the look it was
 /// made with (a changed config reaches the nodes made after it).
@@ -152,10 +156,22 @@ pub struct Pane {
     local: behave::Local,
     /// The finger and the glide after it (see `touch`).
     touch: touch::Touch,
+    /// What the scrollbar shows: the history and the view as of the last frame taken, and the slider's highlight.
+    bar: scrollbar::View,
+    /// The left button went down on the scrollbar: its release is the bar's too.
+    bar_pressed: bool,
+    /// The slider is dragged: where the press was (device px, height) and the view's offset then.
+    bar_drag: Option<(f64, usize)>,
 }
 
 fn glyphs_at(look: &Look, scale120: u32, font_scale: f64) -> Result<Glyphs, String> {
     Glyphs::new(FontSpec { family: look.family.clone(), px: palette::font_px(look.pt, scale120) * font_scale })
+}
+
+/// Shift, Control, Caps / Shift Lock, Meta, Alt, Super, Hyper and the ISO level / group keys: pressed alone they type
+/// nothing and do not hide the pointer.
+fn is_modifier_key(keysym: u32) -> bool {
+    (0xffe1..=0xffee).contains(&keysym) || (0xfe01..=0xfe0f).contains(&keysym) || matches!(keysym, 0xff7e | 0xff7f)
 }
 
 fn keys_mods(m: &Modifiers) -> Mods {
@@ -207,6 +223,9 @@ impl Pane {
             ime_told: None,
             local: behave::Local::default(),
             touch: touch::Touch::default(),
+            bar: scrollbar::View::default(),
+            bar_pressed: false,
+            bar_drag: None,
         })
     }
 
@@ -226,7 +245,9 @@ impl Pane {
             }
         }
         let m = self.glyphs.metrics();
-        let cols = (rect.width() as u32 / m.cell_w.max(1)).clamp(2, u32::from(u16::MAX)) as u16;
+        // The scrollbar stands beside the cells: the columns are counted in what it leaves.
+        let cells_w = (rect.width() - scrollbar::width(self.scale120)).max(0) as u32;
+        let cols = (cells_w / m.cell_w.max(1)).clamp(2, u32::from(u16::MAX)) as u16;
         let rows = (rect.height() as u32 / m.cell_h.max(1)).clamp(1, u32::from(u16::MAX)) as u16;
         let grid_changed = (cols, rows) != self.core.size() || (m.cell_w, m.cell_h) != (self.image.cell_w, self.image.cell_h);
         self.rect = rect;
@@ -421,6 +442,10 @@ impl Pane {
                 self.unconsumed = false;
                 self.apply(Ev::CoreReset, cx);
             }
+            // The session's answer to a text this node asked it to paste: a refusal is told as the original told it.
+            Message::Pasted(answer) => {
+                if let Some(why) = answer.refused { eprintln!("rustam: {why}"); }
+            }
             Message::Busy => self.apply(Ev::Busy, cx),
             Message::Refused(r) => self.apply(Ev::Refused(r.reason), cx),
             Message::Evicted => self.apply(Ev::Evicted, cx),
@@ -460,8 +485,9 @@ impl Pane {
         self.stats.bump(&self.stats.0.take_us, started.elapsed().as_micros() as u64);
         self.stats.bump(&self.stats.0.frames, 1);
         let dirty = self.image.apply(&self.core, &frame, &mut self.glyphs, self.focused, &self.stats);
+        let bar = self.sync_bar(cx);
         if dirty.is_empty() {
-            return false;
+            return bar;
         }
         self.painted = true;
         let (x0, x1) = (self.rect.x0, self.rect.x0 + self.image.width() as i32);
@@ -480,6 +506,12 @@ impl Pane {
         }
     }
 
+    /// Typing: the window hides the pointer if it stands over the cells, and shows it on the pointer's next move.
+    fn hide_pointer(&self, cx: &mut Cx) {
+        let strip = scrollbar::strip(self.rect, self.scale120);
+        cx.hide_pointer(Rect::new(self.rect.x0, self.rect.y0, strip.x0, self.rect.y1));
+    }
+
     fn send_input(&mut self, bytes: Vec<u8>, cx: &mut Cx) {
         match self.state {
             PaneState::Live => self.send(Message::Input(bytes), cx),
@@ -493,6 +525,13 @@ impl Pane {
     }
 
     fn key(&mut self, ev: &InputEvent, cx: &mut Cx) {
+        // VTE's mouse autohide (`set_mouse_autohide(true)`, original :44): a key press that is not a modifier and that
+        // no chord took hides the pointer over the terminal.
+        if let InputEvent::Key { keysym, pressed: true, .. } = ev
+            && !is_modifier_key(*keysym)
+        {
+            self.hide_pointer(cx);
+        }
         if !self.accepts_input() {
             return;
         }
@@ -621,8 +660,10 @@ impl Pane {
         let bg = [palette::BG[0], palette::BG[1], palette::BG[2], 255];
         let scale = self.scale120;
         let rect = self.rect;
+        let strip = scrollbar::strip(rect, scale);
         if !self.painted {
             canvas.fill_rect(rect, bg);
+            scrollbar::paint(canvas, strip, self.bar, scale);
             if let Some(text) = status {
                 let style = label_style(18.0);
                 let m = canvas.measure_text(text, &style);
@@ -633,9 +674,10 @@ impl Pane {
             return;
         }
         let image = Rect::new(rect.x0, rect.y0, rect.x0 + self.image.width() as i32, rect.y0 + self.image.height() as i32);
-        canvas.fill_rect(Rect::new(image.x1, rect.y0, rect.x1, rect.y1), bg);
-        canvas.fill_rect(Rect::new(rect.x0, image.y1, rect.x1, rect.y1), bg);
+        canvas.fill_rect(Rect::new(image.x1, rect.y0, strip.x0, rect.y1), bg);
+        canvas.fill_rect(Rect::new(rect.x0, image.y1, strip.x0, rect.y1), bg);
         canvas.copy_block(image, &self.image.data, self.image.width(), PixelOrder::Bgra);
+        scrollbar::paint(canvas, strip, self.bar, scale);
         if let Some(text) = status {
             let bar = Rect::new(rect.x0, (rect.y1 - edge_px(24, scale) as i32).max(rect.y0), rect.x1, rect.y1);
             canvas.fill_rect(bar, [28, 36, 48, 255]);
@@ -688,13 +730,16 @@ impl Content for Pane {
             }
             InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => {
                 self.pointer = self.device(*x, *y);
-                if !self.drag_to() {
+                // the slider's drag first, then a selection's; the strip itself is not the program's
+                if !self.bar_motion(cx) && !self.drag_to() && (self.held.is_some() || !self.over_bar()) {
                     self.mouse(MouseKind::Move, self.held.unwrap_or(3), cx);
                 }
             }
-            InputEvent::PointerLeave => {}
+            InputEvent::PointerLeave => self.bar_leave(cx),
             InputEvent::PointerButton { x, y, button, pressed } => {
-                self.button_event(*x, *y, *button, *pressed, cx);
+                if !self.bar_button(*x, *y, *button, *pressed, cx) {
+                    self.button_event(*x, *y, *button, *pressed, cx);
+                }
             }
             InputEvent::Wheel { x, y, vertical_steps, .. } => {
                 self.pointer = self.device(*x, *y);
@@ -708,6 +753,7 @@ impl Content for Pane {
             }
             InputEvent::Commit(text) => {
                 if self.accepts_input() && !text.is_empty() {
+                    self.hide_pointer(cx);
                     self.scroll_to_bottom();
                     self.send_input(text.clone().into_bytes(), cx);
                 }
@@ -762,19 +808,15 @@ impl Content for Pane {
                 self.on_conn(event, cx);
             }
         }
-        if !self.local.waiting.is_empty() {
-            self.arm_pastes(Instant::now(), cx);
-        }
         self.frame_step(cx);
         self.sync_ime(cx);
     }
 
-    /// Two terms can come here: the end of a synchronized-output block (the core checks its own deadline) and the
-    /// settle time of a text waiting for the input box (`serve_pastes`). Whatever is still ahead is asked for again.
-    fn timer(&mut self, now: Instant, cx: &mut Cx) {
+    /// The end of a synchronized-output block (the core checks its own deadline); a block still open is asked for
+    /// again. Texts for the input box wait in the session, not here (`rustam-session/src/paste.rs`).
+    fn timer(&mut self, _now: Instant, cx: &mut Cx) {
         self.core.expire_sync();
         self.unconsumed = true;
-        self.serve_pastes(now, cx);
         self.frame_step(cx);
         self.sync_ime(cx);
         self.request_timer(cx);

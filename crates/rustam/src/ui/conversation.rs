@@ -16,6 +16,17 @@ use super::dialog::{Button, Dialog, DialogAct};
 use super::menu::Target;
 use crate::app::{Board, Cx};
 
+/// The original's `NotSent::NoSession` message (`sessions.rs:180`).
+pub const NO_SESSION: &str = "Select a live session first";
+
+/// A text this window asked a session to paste, until the session answers.
+#[derive(Debug)]
+pub struct Ask { id: u64, session: String, name: String, announce: bool }
+/// What the window keeps of "send to a session": the live session selected last (the original's `last_live`), the
+/// requests waiting for their answers, and the number of the last request.
+#[derive(Debug, Default)]
+pub struct Sending { pub last_live: Option<String>, asks: Vec<Ask>, next: u64 }
+
 /// What a reference is asked for.
 #[derive(Clone, Copy, Debug)]
 pub enum Subject<'a> { Project(&'a Path), Session(&'a str) }
@@ -56,12 +67,76 @@ impl Ui {
             Err(why) => self.toast_error(format!("No reference: {why}"), cx),
         }
     }
-    /// "Send reference to current session": the text waits for the input box of the tab that is open.
+    /// "Send reference to current session" (the menus of a saved conversation and the reader's "Actions"): the text
+    /// goes to the input box of the current session. Like the original (`sessions.rs:283`) only a failure is told.
     pub(super) fn send_reference(&mut self, target: Target, cx: &mut Cx) {
-        if self.pane.is_none() { self.toast_error("No live session tabs", cx); return; }
-        match self.reference_of(target) {
-            Ok(text) => { self.with_pane(cx, |pane, cx| pane.paste_when_ready(text, cx)); self.toast("Reference sent", cx); }
-            Err(why) => self.toast_error(format!("No reference: {why}"), cx),
+        if let Err(why) = self.paste_reference(target, false) { self.toast_error(why, cx); }
+    }
+    /// The root of every "send the reference to the current session": the reference of `target` is asked to be pasted
+    /// into the input box of the current session (`current_live`). `Ok` carries that session's name — the request is
+    /// on its way, the session answers (`paste_answered`); `announce`: its acceptance is told as "Sent to {name}".
+    /// `Err` is the message of why nothing was asked. (original `send_to_current`, `sessions.rs:461`)
+    pub(super) fn paste_reference(&mut self, target: Target, announce: bool) -> Result<String, String> {
+        let (session, name) = self.current_live().ok_or(NO_SESSION)?;
+        let text = self.reference_of(target).map_err(|why| format!("No reference: {why}"))?;
+        self.paste_to(&session, &name, text, announce)?;
+        Ok(name)
+    }
+    /// The live sessions of rustam a text can go to, as the original's `live_targets` (`sessions.rs:451`): every running
+    /// session with a terminal, each with its row and the label "name — folder".
+    pub(super) fn live_targets(&self) -> Vec<(u64, String, String)> {
+        self.model.sessions.iter().filter(|s| s.live && s.card.is_none()).filter_map(|s| {
+            let terminal = s.terminal.clone()?;
+            let dir = self.model.projects.iter().find(|p| p.id == s.project_id).map(|p| p.dir.display().to_string()).unwrap_or_default();
+            Some((s.id, terminal, format!("{} — {}", s.name, dir)))
+        }).collect()
+    }
+    /// The session the owner is in, or was in last: the selected row when it is a live session, otherwise the last live
+    /// session that was selected while it still runs. On the project page there is none (the original's
+    /// `overview_active`). (session id, label)
+    fn current_live(&self) -> Option<(String, String)> {
+        let selected = self.state.selected_session?;
+        let targets = self.live_targets();
+        let pick = |row: Option<u64>, terminal: Option<&str>| targets.iter().find(|(id, t, _)| Some(*id) == row || Some(t.as_str()) == terminal).map(|(_, t, label)| (t.clone(), label.clone()));
+        pick(Some(selected), None).or_else(|| pick(None, self.sending.last_live.as_deref()))
+    }
+    /// A live session was selected: it is the one a reference goes to while the owner reads something else.
+    /// (original `last_live`, `sessions.rs:549`) It is dropped when that session no longer runs (`current_live`).
+    pub(super) fn selected_live(&mut self, session: &str) {
+        if self.live_targets().iter().any(|(_, t, _)| t == session) { self.sending.last_live = Some(session.to_owned()); }
+    }
+    /// Ask session `session` to paste `text` into its input box now (the original `send_to` → `paste_into_input`): the
+    /// session owns the screen and decides; its answer comes back as `Pasted` (`paste_answered`). `Err` when the
+    /// request could not be sent.
+    pub(super) fn paste_to(&mut self, session: &str, name: &str, text: String, announce: bool) -> Result<(), String> {
+        self.sending.next += 1;
+        let id = self.sending.next;
+        let ask = rustam_proto::frame::Message::Paste(rustam_proto::Paste { id, text, wait: false });
+        let sent = match (&mut self.link.hooks.send, &self.data) {
+            (Some(send), _) => send(session, ask),
+            (None, Some(data)) => data.send(session, ask),
+            (None, None) => Err("сессии недоступны".to_string()),
+        };
+        sent.map_err(|why| format!("{NO_SESSION}: {why}"))?;
+        self.sending.asks.push(Ask { id, session: session.to_owned(), name: name.to_owned(), announce });
+        Ok(())
+    }
+    /// The page's "Send to session" for one live session (the only one, or the one chosen from the list): the project's
+    /// reference goes to it, "Sent to {name — folder}" when it took it. (original `project_page.rs:547-558`)
+    pub(super) fn send_project_to(&mut self, project: u64, row: u64, cx: &mut Cx) {
+        let Some((_, session, label)) = self.live_targets().into_iter().find(|(r, ..)| *r == row) else { self.toast_error(NO_SESSION, cx); return };
+        let sent = self.reference_of(Target::Project(project)).map_err(|why| format!("No reference: {why}")).and_then(|text| self.paste_to(&session, &label, text, true));
+        if let Err(why) = sent { self.toast_error(why, cx); }
+    }
+    /// A session's answer to a text this window asked it to paste: a refusal is shown with the session's reason (the
+    /// original's `NotSent::message`), an acceptance as "Sent to {name}" when the asker wanted it told.
+    pub(super) fn paste_answered(&mut self, session: &str, answer: rustam_proto::Pasted, cx: &mut Cx) {
+        let Some(k) = self.sending.asks.iter().position(|a| a.id == answer.id && a.session == session) else { return };
+        let ask = self.sending.asks.remove(k);
+        match answer.refused {
+            Some(why) => self.toast_error(why, cx),
+            None if ask.announce => self.toast(format!("Sent to {}", ask.name), cx),
+            None => {}
         }
     }
     /// "Fork": a new session that continues a copy of the conversation (`claude --resume <id> --fork-session`).

@@ -14,6 +14,10 @@ use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::reexports::csd_frame::WindowState;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Modifiers, RawModifiers};
+use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
+    Shape, WpCursorShapeDeviceV1,
+};
+use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
 use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
@@ -34,6 +38,8 @@ use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1:
 };
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+use wayland_protocols::xdg::foreign::zv2::client::zxdg_exported_v2::{self, ZxdgExportedV2};
+use wayland_protocols::xdg::foreign::zv2::client::zxdg_exporter_v2::ZxdgExporterV2;
 
 use smithay_client_toolkit::data_device_manager::WritePipe;
 use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
@@ -57,6 +63,13 @@ use crate::panel_render::{frame, text};
 struct Plain;
 impl<I: Proxy> Dispatch2<I, Win> for Plain {
     fn event(&self, _: &mut Win, _: &I, _: I::Event, _: &Connection, _: &QueueHandle<Win>) {}
+}
+/// The handle of the exported window goes to the content (`Content::exported`).
+struct Exported;
+impl Dispatch2<ZxdgExportedV2, Win> for Exported {
+    fn event(&self, win: &mut Win, _: &ZxdgExportedV2, event: zxdg_exported_v2::Event, _: &Connection, _: &QueueHandle<Win>) {
+        if let zxdg_exported_v2::Event::Handle { handle } = event { win.content.exported(&handle); }
+    }
 }
 struct Fractional;
 impl Dispatch2<WpFractionalScaleV1, Win> for Fractional {
@@ -119,6 +132,13 @@ pub struct Win {
     loop_handle: LoopHandle<'static, Win>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    /// `wp_cursor_shape_v1`: the pointer's image by name. Without it the window never hides the pointer (it could not
+    /// show it again).
+    cursor_shape: Option<CursorShapeManager>,
+    shape_device: Option<WpCursorShapeDeviceV1>,
+    /// The serial of the pointer's enter: `set_cursor` and `set_shape` name it. `None` while the pointer is elsewhere.
+    pointer_serial: Option<u32>,
+    pointer_look: PointerLook,
     touch: Option<wl_touch::WlTouch>,
     /// The fingers on the screen and their last points (for the end events).
     touches: TouchTable,
@@ -167,6 +187,9 @@ impl Win {
         self.frame =
             Some(frame::Canvas::new((size.w, size.h)).ok_or("cannot allocate frame canvas")?);
         let mut cx = Cx::with_text(self.text.clone(), self.scale120);
+        if !self.states.maximized && !self.states.fullscreen {
+            self.content.floating_size(self.logical, &mut cx);
+        }
         self.content.resize(self.logical, self.scale120, &mut cx);
         self.apply_cx(&mut cx);
         self.pending.clear();
@@ -195,10 +218,33 @@ impl Win {
             self.text_input.sync(&mut out);
             self.events.extend(out);
         }
+        if let Some(area) = cx.take_hide_pointer()
+            && self.shape_device.is_some()
+            && let Some(look) = self.pointer_look.hide_over(area, self.scale120)
+        {
+            self.show_pointer(look);
+        }
         for board in cx.take_pastes() {
             if let Some(content) = self.clipboard.paste(board, &self.loop_handle) {
                 self.deliver(board, content);
             }
+        }
+        for board in cx.take_picture_pastes() {
+            if let Some(content) = self.clipboard.paste_picture(board, &self.loop_handle) {
+                self.deliver(board, content);
+            }
+        }
+    }
+    /// Give the compositor the pointer's image: the default arrow, or none (hidden).
+    fn show_pointer(&self, look: Shown) {
+        let (Some(pointer), Some(serial)) = (&self.pointer, self.pointer_serial) else { return };
+        match look {
+            Shown::Arrow => {
+                if let Some(device) = &self.shape_device {
+                    device.set_shape(serial, Shape::Default);
+                }
+            }
+            Shown::Hidden => pointer.set_cursor(serial, None, 0, 0),
         }
     }
     /// The answer to a paste: an event for the content, delivered in this or the next pass of `process`.
@@ -326,6 +372,48 @@ impl Win {
     }
 }
 
+/// The image the window gives the pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Arrow,
+    Hidden,
+}
+
+/// Where the pointer stands on the window and whether typing hid it. The window owns the pointer's image: the content
+/// only asks to hide it over an area, and any move, press or wheel step of the pointer shows it again.
+#[derive(Clone, Copy, Debug, Default)]
+struct PointerLook {
+    /// Points of the window; `None` while the pointer is not on the window.
+    at: Option<(f64, f64)>,
+    hidden: bool,
+}
+impl PointerLook {
+    /// The pointer came onto the window: its image is undefined until set, so the arrow is set.
+    fn entered(&mut self, at: (f64, f64)) -> Shown {
+        *self = Self { at: Some(at), hidden: false };
+        Shown::Arrow
+    }
+    fn left(&mut self) {
+        *self = Self::default();
+    }
+    /// A move, press or wheel step at `at`: a hidden pointer comes back.
+    fn moved(&mut self, at: (f64, f64)) -> Option<Shown> {
+        self.at = Some(at);
+        std::mem::take(&mut self.hidden).then_some(Shown::Arrow)
+    }
+    /// The owner typed into `area` (device px): hide the pointer if it stands there and is not hidden yet.
+    fn hide_over(&mut self, area: Rect, scale120: u32) -> Option<Shown> {
+        let (x, y) = self.at?;
+        let k = f64::from(scale120) / 120.0;
+        let (x, y) = (x * k, y * k);
+        let inside = x >= f64::from(area.x0) && x < f64::from(area.x1) && y >= f64::from(area.y0) && y < f64::from(area.y1);
+        (inside && !self.hidden).then(|| {
+            self.hidden = true;
+            Shown::Hidden
+        })
+    }
+}
+
 /// The loop sleeps until the earliest of: the frame-gated tick, the exact timer (script), the exit time.
 /// Each one is its own deadline; none replaces another.
 fn next_wake(tick: Option<Instant>, timer: Option<Instant>, exit_at: Option<Instant>) -> Option<Instant> {
@@ -344,6 +432,30 @@ mod wake_tests {
         assert_eq!(next_wake(None, None, at(8000)), at(8000), "after the script the window waits for the exit time");
         assert_eq!(next_wake(None, at(9000), at(8000)), at(8000), "a later script time does not postpone exit");
         assert_eq!(next_wake(None, None, None), None);
+    }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    #[test]
+    fn typing_hides_the_pointer_over_the_area_and_a_move_shows_it() {
+        let area = Rect::new(0, 0, 200, 100);
+        let mut look = PointerLook::default();
+        assert_eq!(look.hide_over(area, 120), None, "no pointer on the window: nothing to hide");
+        assert_eq!(look.entered((50.0, 50.0)), Shown::Arrow);
+        assert_eq!(look.hide_over(area, 120), Some(Shown::Hidden));
+        assert_eq!(look.hide_over(area, 120), None, "hidden already: asked once");
+        assert_eq!(look.moved((51.0, 50.0)), Some(Shown::Arrow));
+        assert_eq!(look.moved((52.0, 50.0)), None, "shown already");
+        // at scale 2 the point (150, 20) is the device pixel (300, 40): outside the area
+        assert_eq!(look.moved((150.0, 20.0)), None);
+        assert_eq!(look.hide_over(area, 240), None, "the pointer stands beside the area");
+        assert_eq!(look.hide_over(area, 120), Some(Shown::Hidden));
+        look.left();
+        assert_eq!(look.hide_over(area, 120), None, "the pointer left the window");
+        assert_eq!(look.entered((5.0, 5.0)), Shown::Arrow, "a new enter sets the arrow and forgets the hiding");
     }
 }
 
@@ -372,6 +484,7 @@ pub fn run(
     let xdg = XdgShell::bind(&globals, &qh)?;
     let shm = Shm::bind(&globals, &qh)?;
     let activation = ActivationState::bind(&globals, &qh).ok();
+    let cursor_shape = CursorShapeManager::bind(&globals, &qh).ok();
     let clipboard = Clipboard::bind(&globals, &qh);
     let fractional_manager = globals
         .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, Plain)
@@ -394,9 +507,16 @@ pub fn run(
     window.set_min_size(Some((640, 400)));
     window.set_max_size(None);
     window.commit();
+    // The window named to other programs (xdg-foreign): the portal's folder chooser stands over it. The export lives as
+    // long as the connection; its handle comes as an event (`Exported`).
+    if let Ok(exporter) = globals.bind::<ZxdgExporterV2, _, _>(&qh, 1..=1, Plain) {
+        exporter.export_toplevel(window.wl_surface(), &qh, Exported);
+    }
     let font = Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf");
     let text = text::TextEngine::new(&[font])?;
-    let pool = SlotPool::new((1405 * 942 * 4) as usize, &shm)?;
+    // The size the content asks for (the one the owner left), else the default; the compositor may still choose another.
+    let start_size = content.initial_size().unwrap_or(Size { w: 1405, h: 942 });
+    let pool = SlotPool::new(start_size.w as usize * start_size.h as usize * 4, &shm)?;
     let mut win = Win {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -412,6 +532,10 @@ pub fn run(
         loop_handle: handle,
         keyboard: None,
         pointer: None,
+        cursor_shape,
+        shape_device: None,
+        pointer_serial: None,
+        pointer_look: PointerLook::default(),
         touch: None,
         touches: TouchTable::default(),
         clipboard,
@@ -420,7 +544,7 @@ pub fn run(
         mods: InputMods::default(),
         layouts: super::keys::Layouts::default(),
         events: Vec::new(),
-        logical: Size { w: 1405, h: 942 },
+        logical: start_size,
         scale120: 120,
         states: States::default(),
         activation,
@@ -439,22 +563,28 @@ pub fn run(
     win.content.attach(&loop_handle);
     win.apply_cx(&mut initial);
     let exit_at = exit_after.map(|d| Instant::now() + d);
-    while !win.exit {
-        let now = Instant::now();
-        if exit_at.is_some_and(|t| now >= t) {
-            break;
+    let outcome = (|| -> Result<(), Box<dyn Error>> {
+        while !win.exit {
+            let now = Instant::now();
+            if exit_at.is_some_and(|t| now >= t) {
+                break;
+            }
+            let deadline = next_wake(win.clock.deadline(), win.timer, exit_at);
+            event_loop.dispatch(deadline.map(|d| d.saturating_duration_since(now)), &mut win)?;
+            if let Some(e) = win.error.take() {
+                return Err(e.into());
+            }
+            win.process()?;
+            if let Some(token) = win.content.take_activation() {
+                win.raise(token);
+            }
+            conn.flush()?;
         }
-        let deadline = next_wake(win.clock.deadline(), win.timer, exit_at);
-        event_loop.dispatch(deadline.map(|d| d.saturating_duration_since(now)), &mut win)?;
-        if let Some(e) = win.error.take() {
-            return Err(e.into());
-        }
-        win.process()?;
-        if let Some(token) = win.content.take_activation() {
-            win.raise(token);
-        }
-        conn.flush()?;
-    }
+        Ok(())
+    })();
+    // The content keeps what it has not written yet until here, whether the loop ended by a close, the exit time or an error.
+    win.content.close();
+    outcome?;
     Ok(win.stats)
 }
 
@@ -592,7 +722,10 @@ impl SeatHandler for Win {
             }
             Capability::Pointer if self.pointer.is_none() => {
                 match self.seat_state.get_pointer(qh, &seat) {
-                    Ok(p) => self.pointer = Some(p),
+                    Ok(p) => {
+                        self.shape_device = self.cursor_shape.as_ref().map(|m| m.get_shape_device(&p, qh));
+                        self.pointer = Some(p);
+                    }
                     Err(e) => self.error = Some(format!("pointer: {e}")),
                 }
             }
@@ -623,9 +756,14 @@ impl SeatHandler for Win {
                 self.events.push(InputEvent::KeyboardFocus(false));
             }
             Capability::Pointer => {
+                if let Some(d) = self.shape_device.take() {
+                    d.destroy();
+                }
                 if let Some(p) = self.pointer.take() {
                     p.release();
                 }
+                self.pointer_serial = None;
+                self.pointer_look.left();
                 self.events.push(InputEvent::PointerLeave);
             }
             Capability::Touch => {
@@ -743,6 +881,23 @@ impl PointerHandler for Win {
                 continue;
             }
             let (x, y) = e.position;
+            // the pointer's image: set on enter, back after typing on any move, press or wheel step
+            match e.kind {
+                PointerEventKind::Enter { serial } => {
+                    self.pointer_serial = Some(serial);
+                    let look = self.pointer_look.entered((x, y));
+                    self.show_pointer(look);
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.pointer_serial = None;
+                    self.pointer_look.left();
+                }
+                _ => {
+                    if let Some(look) = self.pointer_look.moved((x, y)) {
+                        self.show_pointer(look);
+                    }
+                }
+            }
             match e.kind {
                 PointerEventKind::Enter { .. } => {
                     self.events.push(InputEvent::PointerEnter { x, y })

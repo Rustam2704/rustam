@@ -9,12 +9,14 @@ mod conversation;
 mod dialog;
 mod foreign;
 mod new_session;
+mod new_project;
 pub mod model;
 mod commands;
 mod launch;
 mod menu;
 mod overview;
 mod painter;
+mod picker;
 mod reader;
 mod reorder;
 mod search;
@@ -62,7 +64,7 @@ impl UiStats {
 }
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, Bar(bar::Act), Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), Compose(String), ComposeSend, Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, UsageOpen, UsageClose, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DragPinned(usize, usize), NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), Touch(TouchPhase, Option<(f64, f64)>) }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, Bar(bar::Act), Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf) }
 /// The two side columns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side { Projects, Sessions }
@@ -71,11 +73,13 @@ pub enum Side { Projects, Sessions }
 struct Drag { side: Side, start: Column, down_x: i32 }
 /// A key combination the window keeps for itself, even when the terminal has the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Chord { TogglePanel, Step(i32), Number(usize), FocusSearch, NewSession }
+enum Chord { TogglePanel, Step(i32), Number(usize), FocusSearch, NewSession, NewProject }
 fn chord(keysym: u32, unshifted: u32, mods: Modifiers) -> Option<Chord> {
     if mods.alt || mods.logo { return None; }
     match keysym {
-        _ if mods.ctrl && mods.shift && unshifted == 0x6e => Some(Chord::NewSession),
+        // As in the old hub: Ctrl+N a new session, Ctrl+Shift+N a new project.
+        _ if mods.ctrl && !mods.shift && unshifted == 0x6e => Some(Chord::NewSession),
+        _ if mods.ctrl && mods.shift && unshifted == 0x6e => Some(Chord::NewProject),
         _ if mods.ctrl && mods.shift && unshifted == 0x66 => Some(Chord::FocusSearch),
         0xffc6 if !mods.ctrl => Some(Chord::TogglePanel),
         0xff09 | 0xfe20 if mods.ctrl => Some(Chord::Step(if mods.shift || keysym == 0xfe20 { -1 } else { 1 })),
@@ -94,9 +98,13 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
         if let Some(text) = part.trim().strip_prefix("reader-search ") { return Ok(ScriptAction::ReaderSearch(text.to_string())); }
         // `compose TEXT`: the composer of the reader takes the keyboard and the rest of the part is typed into it (`\n` is a new line).
         if let Some(text) = part.trim().strip_prefix("compose ") { return Ok(ScriptAction::Compose(text.replace("\\n", "\n"))); }
+        // `compose-attach PATH`: the composer takes the keyboard and the file is pasted into it (a picture with its thumbnail).
+        if let Some(path) = part.trim().strip_prefix("compose-attach ") { return Ok(ScriptAction::ComposeAttach(path.trim().into())); }
         // `toast TEXT` / `dialog-type TEXT`: the rest of the part is the text.
         if let Some(text) = part.trim().strip_prefix("toast ") { return Ok(ScriptAction::Toast(text.to_string())); }
         if let Some(text) = part.trim().strip_prefix("dialog-type ") { return Ok(ScriptAction::DialogType(text.replace("\\n", "\n"))); }
+        // `dialog-choose PATH`: as if the folder chooser of the open form answered PATH.
+        if let Some(path) = part.trim().strip_prefix("dialog-choose ").map(str::trim).filter(|p| !p.is_empty()) { return Ok(ScriptAction::DialogChoose(path.into())); }
         // `dialog-field N TEXT`: the N-th field (from 0) of the open dialog takes TEXT in place of what it held.
         if let Some(rest) = part.trim().strip_prefix("dialog-field ") {
             let (n, text) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -113,12 +121,18 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["overview-pin"] => Ok(ScriptAction::OverviewPin),
             ["overview-archive"] => Ok(ScriptAction::OverviewArchive),
             ["overview-copy-path"] => Ok(ScriptAction::OverviewCopyPath),
+            ["overview-regenerate"] => Ok(ScriptAction::OverviewRegenerate),
+            ["overview-reference"] => Ok(ScriptAction::OverviewReference),
+            ["overview-send"] => Ok(ScriptAction::OverviewSend),
             ["usage-open"] => Ok(ScriptAction::UsageOpen),
             ["usage-close"] => Ok(ScriptAction::UsageClose),
+            ["usage-refresh"] => Ok(ScriptAction::UsageRefresh),
             ["settings-open"] => Ok(ScriptAction::SettingsOpen),
             ["settings-empty"] => Ok(ScriptAction::SettingsEmpty),
             ["account-menu"] => Ok(ScriptAction::AccountMenu),
             ["search"] => Ok(ScriptAction::Search(String::new())),
+            ["delegates-toggle"] => Ok(ScriptAction::DelegatesToggle),
+            ["search-delegates"] => Ok(ScriptAction::SearchDelegates),
             // `drag-pinned FROM TO`: the FROM-th pinned row (from 0) is dragged to the place of the TO-th.
             ["drag-pinned", from, to] => match (from.parse(), to.parse()) {
                 (Ok(from), Ok(to)) => Ok(ScriptAction::DragPinned(from, to)),
@@ -143,6 +157,9 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["touch-up"] => Ok(ScriptAction::Touch(TouchPhase::Up, None)),
             ["new-session"] => Ok(ScriptAction::NewSession),
             ["new-dialog"] => Ok(ScriptAction::NewDialog),
+            // `new-project`: the dialog of a new project; `new-project-here N`: the same from the menu of project N.
+            ["new-project"] => Ok(ScriptAction::NewProject),
+            ["new-project-here", n] => n.parse().map(ScriptAction::NewProjectHere).map_err(|_| format!("invalid project number: {n}")),
             ["dialog-program", "codex"] => Ok(ScriptAction::DialogProgram(new_session::Program::Codex)),
             ["dialog-program", "claude"] => Ok(ScriptAction::DialogProgram(new_session::Program::Claude)),
             ["resume-tab"] => Ok(ScriptAction::ResumeTab),
@@ -172,6 +189,7 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
                 "enter" => Ok(ScriptAction::DialogKey(0xff0d)),
                 "esc" | "escape" => Ok(ScriptAction::DialogKey(0xff1b)),
                 "tab" => Ok(ScriptAction::DialogKey(0xff09)),
+                "space" => Ok(ScriptAction::DialogKey(0x20)),
                 _ => Err(format!("invalid dialog key: {name}")),
             },
             ["reader-next"] => Ok(ScriptAction::ReaderStep(1)),
@@ -183,6 +201,9 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["reader-zoom", "in"] => Ok(ScriptAction::ReaderZoom(1)),
             ["reader-zoom", "out"] => Ok(ScriptAction::ReaderZoom(-1)),
             ["reader-zoom", "reset"] => Ok(ScriptAction::ReaderZoom(0)),
+            // `reader-select A B`: the words A to B of the shown text (runs of non-blanks, counted from 1); `reader-copy`: Ctrl+C in the text.
+            ["reader-select", a, b] => match (a.parse(), b.parse()) { (Ok(a), Ok(b)) if a >= 1 && b >= a => Ok(ScriptAction::ReaderSelect(a, b)), _ => Err(format!("invalid words: {a} {b}")) },
+            ["reader-copy"] => Ok(ScriptAction::ReaderCopy),
             ["reader-scroll", dy] => dy.parse().map(ScriptAction::ReaderScroll).map_err(|_| format!("invalid scroll amount: {dy}")),
             ["wait", ms] => ms.parse().map(ScriptAction::Wait).map_err(|_| format!("invalid wait duration: {ms}")),
             _ => Err(format!("invalid script action: {part}")),
@@ -272,6 +293,8 @@ pub struct Ui {
     swallowed: Vec<u32>,
     /// The context menu that is open, if any: the only copy of that fact (see `menu.rs`).
     menu: Option<Menu>,
+    /// "Send to a session": the live session selected last and the requests waiting for answers (`conversation.rs`).
+    sending: conversation::Sending,
     /// The reader of the selected saved conversation: the only copy of that fact (see `reader.rs`).
     reader: reader::Host,
     /// The dialog that is open, if any: the only copy of that fact (see `dialog.rs`).
@@ -280,6 +303,10 @@ pub struct Ui {
     toasts: toast::Toasts,
     /// The right to write to the registry and the field of the overview page that has the keyboard (see `overview.rs`).
     overview: overview::Overview,
+    /// The right to add a project and the project the dialog made, until the model shows it (see `new_project.rs`).
+    new_project: new_project::NewProject,
+    /// The way to the system's folder chooser and back (see `picker.rs`).
+    picker: picker::Picker,
     /// What the window takes from the hub's config (see `settings.rs`): the last load's, until the next one.
     settings: settings::Settings,
     /// The tray item asked for with `--tray` (until `attach` puts it up) and the one that is up (see `tray.rs`).
@@ -303,13 +330,13 @@ impl Ui {
         let now = Instant::now();
         let state = ViewState::default();
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, touch_term: Vec::new(), touch: touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, grab: false, over_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, tree_grab: false, swallowed: Vec::new(), menu: None, reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), overview: overview::Overview::default(), settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default() }
+        Self { win_focus: false, pane_focus_told: false, touch_term: Vec::new(), touch: touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, grab: false, over_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, tree_grab: false, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         if let Some(due) = self.schedule.start(Instant::now()) { cx.request_timer_at(due); }
     }
     /// Take the data from the hub's store and watch it for changes (joins the loop in `attach`).
-    pub fn live_data(&mut self, paths: rustam_data::load::Paths) { self.link.hooks.reference = conversation::reference_lookup(paths.clone()); self.overview.gate = overview::Gate::real(paths.clone()); self.data =Some(Data::new(paths, self.stats.clone())); self.model = Model::loading(); self.account = account::Strip::default(); self.usage.go_live(); self.trash.go_live(&rustam_data::write::empty_trash_access(&rustam_data::store::sessions_fs::trash_root())); self.root = self.compose(self.work_rect(&self.laid)); }
+    pub fn live_data(&mut self, paths: rustam_data::load::Paths) { self.link.hooks.reference = conversation::reference_lookup(paths.clone()); self.overview.gate = overview::Gate::real(paths.clone()); self.new_project.gate = new_project::Gate::real(paths.clone());self.data =Some(Data::new(paths, self.stats.clone())); self.model = Model::loading(); self.account = account::Strip::default(); self.usage.go_live(); self.trash.go_live(&rustam_data::write::empty_trash_access(&rustam_data::store::sessions_fs::trash_root())); self.root = self.compose(self.work_rect(&self.laid)); }
     /// Show a new model: rebuild only when it differs from the shown one.
     pub fn apply_model(&mut self, mut next: Model, cx: &mut Cx) -> bool {
         self.inject_dead(&mut next);
@@ -326,6 +353,8 @@ impl Ui {
             let cwd = std::env::current_dir().unwrap_or_default();
             if let Some(id) = restored.or_else(|| initial_selection(&self.model, &cwd)) { self.state.selected_project = id; self.state.tree.scroll.remove(&view::SESSION_SCROLL); }
         }
+        // The project the dialog just made, once the model holds it.
+        self.resolve_new_project();
         if self.state.selected_session.is_some_and(|id| !self.model.sessions.iter().any(|s| s.id == id && s.project_id == self.state.selected_project)) { self.state.selected_session = None; }
         if self.state.reading.is_some() && self.state.reading != self.state.selected_session { self.state.reading = None; }
         let by_owner = self.resolve_want().unwrap_or(false);
@@ -358,6 +387,7 @@ impl Ui {
                 pane.set_redo(redo);
                 if let Some(handle) = &self.handle { pane.attach(handle); }
                 self.focus_term = by_owner;
+                self.selected_live(&session);
                 self.pane = Some(Open { tree_id: stable_id(&session), session, pane, placed: None });
             }
             Err(error) => eprintln!("rustam: terminal {session}: {error}"),
@@ -394,7 +424,7 @@ impl Ui {
     fn rebuild(&mut self, cx: &mut Cx) -> (usize, u64) {
         self.overview_leave(cx);
         self.refresh_menu();
-        self.reader.prepare(&mut self.state, cx, &self.measures);
+        self.reader.prepare(&mut self.state, cx, &self.measures, self.settings.look.pt);
         {
             let measure = TextMeasure::new(cx, &self.measures);
             self.toasts.fit(&measure, self.state.scale120);
@@ -430,6 +460,7 @@ impl Ui {
         if self.state.selected_project == id || !self.model.projects.iter().any(|p| p.id == id) { return false; }
         self.state.selected_project = id;
         self.state.selected_session = None;
+        self.state.delegates_open = false;
         self.state.reading = None;
         self.state.tree.scroll.remove(&view::SESSION_SCROLL);
         true
@@ -485,6 +516,7 @@ impl Ui {
                     else if key == Key::from_text("fold-projects") { self.fold(Side::Projects); changed = true; }
                     else if key == Key::from_text("fold-sessions") { self.fold(Side::Sessions); changed = true; }
                     else if key == Key::from_text("new-session") { changed |= self.open_new_dialog(cx); }
+                    else if key == Key::from_text("new-project") { changed |= self.open_new_project(None, cx); }
                     else if key == Key::from_text(FOREIGN_SHOW) { changed |= self.foreign_show(); }
                     else if key == Key::from_text(FOREIGN_MONITOR) { changed |= self.foreign_monitor(); }
                     else if key == Key::from_text(FOREIGN_READ) { changed |= self.foreign_read(); }
@@ -492,6 +524,7 @@ impl Ui {
                     else if key == Key::from_text(DROP_TAB) { changed |= self.drop_tab(); }
                     else if let Some(done) = self.bar_click(key) { changed |= done; }
                     else if let Some(i) = (0..4).find(|i| Key::from_text("section").child_number(*i as u64) == key) { self.state.collapsed[i] = !self.state.collapsed[i]; changed = true; self.persist_collapsed(); }
+                    else if key == view::delegates_key() { self.state.delegates_open = !self.state.delegates_open; changed = true; }
                 }
                 Action::DragStart(key, point) => if !self.reorder_start(key) {
                     let side = if key == Key::from_text("project-divider") { Some(Side::Projects) } else if key == Key::from_text("session-divider") { Some(Side::Sessions) } else { None };
@@ -554,6 +587,7 @@ impl Ui {
             Chord::Step(delta) => self.step_session(delta, cx),
             Chord::FocusSearch => self.search_chord(cx),
             Chord::NewSession => { self.open_new_dialog(cx); (0, 0) }
+            Chord::NewProject => { self.open_new_project(None, cx); (0, 0) }
             Chord::Number(n) => match view::session_ring(&self.model, &self.state).get(n) { Some(&id) => self.choose_session(id, cx), None => (0, 0) },
         }
     }
@@ -588,8 +622,11 @@ impl Ui {
             }
             ScriptAction::NewSession => if self.launch() { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::NewDialog => { self.open_new_dialog(cx); (0, 0) }
-            ScriptAction::DialogField(n, text) => if self.dialog_set_field(n, &text) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::DialogField(n, text) => if self.dialog_set_field(n, &text) || self.project_set_field(n, &text) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::NewProject => { self.open_new_project(None, cx); (0, 0) }
+            ScriptAction::NewProjectHere(n) => { if let Some(id) = self.model.projects.get(n).map(|p| p.id) { self.open_new_project_here(id, cx); } (0, 0) }
             ScriptAction::DialogProgram(program) => if self.dialog_set_program(program) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::DialogChoose(path) => if self.dialog_choose_answer(path) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ResumeTab => if self.resume_tab() { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::DropTab => if self.drop_tab() { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
             ScriptAction::Bar(act) => if self.bar_do(act) { self.rebuild(cx) } else { (0, 0) },
@@ -619,6 +656,8 @@ impl Ui {
             ScriptAction::ReaderRefresh => self.script_reader(reader::refresh_key(), cx),
             ScriptAction::ReaderActions => self.script_reader(reader::actions_key(), cx),
             ScriptAction::ReaderZoom(dir) => if self.reader.zoom(dir) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ReaderSelect(a, b) => if self.reader_select(a, b, cx) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ReaderCopy => { self.reader_copy_script(cx); (0, 0) }
             ScriptAction::ReaderScroll(dy) => {
                 let Some(item) = self.laid.get(READER_SCROLL) else { return (0, 0) };
                 let p = Point { x: item.rect.x + 8, y: item.rect.y + 8 };
@@ -627,18 +666,25 @@ impl Ui {
             }
             ScriptAction::Compose(text) => if self.reader.compose_type(&text) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ComposeSend => if self.reader_send(cx) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ComposeAttach(path) => if self.reader_attach(path, cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::OverviewPin => { let id = self.state.selected_project; self.toggle_pinned(id, cx); (0, 0) }
             ScriptAction::OverviewArchive => { let id = self.state.selected_project; self.toggle_archived(id, cx); (0, 0) }
             ScriptAction::OverviewTitle(text) => self.script_title(&text, cx),
             ScriptAction::OverviewSummary(text) => self.script_summary(&text, cx),
             ScriptAction::OverviewCopyPath => { self.copy_project_path(cx); (0, 0) }
+            ScriptAction::OverviewRegenerate => { self.regenerate_selected(cx); (0, 0) }
+            ScriptAction::OverviewReference => { self.copy_project_reference(cx); (0, 0) }
+            ScriptAction::OverviewSend => { if self.send_project_reference(cx) { self.rebuild(cx) } else { (0, 0) } }
             ScriptAction::UsageOpen => if self.open_usage() { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::UsageClose => if self.close_chrome() { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::UsageRefresh => if self.usage.refresh() { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::SettingsOpen => { self.open_settings(cx); (0, 0) }
             ScriptAction::SettingsEmpty => { self.empty_trash_now(cx); (0, 0) }
             ScriptAction::AccountMenu => if self.open_account_menu() { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::Search(text) => self.script_search(&text, cx),
             ScriptAction::SearchPick(n) => self.script_search_pick(n, cx),
+            ScriptAction::DelegatesToggle => { self.state.delegates_open = !self.state.delegates_open; self.rebuild(cx) }
+            ScriptAction::SearchDelegates => self.script_search_delegates(cx),
             ScriptAction::DragPinned(from, to) => self.script_drag_pinned(from, to, cx),
             ScriptAction::Wait(_) => (0, 0),
             ScriptAction::Touch(phase, at) => { self.script_touch(phase, at, cx); (0, 0) }
@@ -791,11 +837,20 @@ impl Content for Ui {
             if !focused && (self.close_menu() | self.close_chrome() | self.end_edit(true, cx) | self.search_blur(cx)) { self.rebuild(cx); }
         } else { self.event_inner(ev, cx); }
         self.sync_pane_focus(cx);
+        self.ask_save_time(cx);
     }
+    fn initial_size(&self) -> Option<Size> { self.saved_window_size().map(|(w, h)| Size { w, h }) }
+    fn floating_size(&mut self, logical: Size, cx: &mut Cx) {
+        self.window_size(logical.w, logical.h);
+        self.ask_save_time(cx);
+    }
+    fn close(&mut self) { self.flush_state(); }
     fn attach(&mut self, handle: &LoopHandle<'static, Win>) {
         self.handle = Some(handle.clone());
         self.reader.attach(handle);
+        self.overview.summaries.attach(handle);
         self.account.attach(handle); self.usage.attach(handle); self.trash.attach(handle);
+        self.picker.attach(handle);
         if self.data.is_some() { self.account.ask(); self.usage.startup(Instant::now()); }
         if let Some(data) = &mut self.data { data.attach(handle); }
         self.start_tray(handle);
@@ -807,15 +862,19 @@ impl Content for Ui {
         let events = self.data.as_mut().map(Data::take_events).unwrap_or_default();
         if let Some(config) = self.data.as_mut().and_then(Data::take_config) { self.settings = settings::Settings::from_config(&config); }
         self.take_inbox();
-        if self.reader.take() { self.rebuild(cx); }
+        self.reader_wake(cx);
         if self.account.take() | self.usage.take(Instant::now()) { self.rebuild(cx); }
         self.take_trash(cx);
+        self.take_picks(cx);
+        self.take_summaries(cx);
         self.session_news(model, events, cx);
         self.run_commands(cx);
         self.sync_pane_focus(cx);
         self.with_pane(cx, |pane, cx| pane.wake(cx));
+        self.ask_save_time(cx);
     }
     fn take_activation(&mut self) -> Option<String> { self.activation.take() }
+    fn exported(&mut self, handle: &str) { self.picker.exported(handle); }
     fn tick(&mut self, now: Instant, cx: &mut Cx) {
         self.players.tick(now, cx);
         self.touch_tick(now, cx);
@@ -835,13 +894,15 @@ impl Content for Ui {
         }
         if self.toasts.expire(now) { self.rebuild(cx); }
         self.touch_timer(now, cx);
+        if self.save_timer(now) { self.rebuild(cx); }
         self.sync_pane_focus(cx);
         self.request_dues(cx);
+        self.ask_save_time(cx);
     }
     fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]) {
         let rects: Vec<RectPx> = damage.iter().copied().map(tree_rect).collect();
         let pane = self.pane.as_mut().map(|open| (open.tree_id, &mut open.pane));
-        let mut painter = CanvasPainter::new(canvas, &mut self.players, pane, Some(&mut self.usage.picture)).with_icons(&mut self.icons);
+        let mut painter = CanvasPainter::new(canvas, &mut self.players, pane, Some(&mut self.usage.picture)).with_icons(&mut self.icons).with_thumbs(self.reader.thumbs());
         paint(&self.laid, &self.root, &rects, &mut painter);
     }
 }
@@ -1083,7 +1144,8 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         file
     }
-    fn saved(path: &std::path::Path) -> rustam_state::WindowState { rustam_state::Store::open(path.to_path_buf()).0.state().clone() }
+    /// The file as the next start reads it, once the window's save time has come (the window writes it then).
+    fn saved(ui: &mut Ui, path: &std::path::Path) -> rustam_state::WindowState { ui.flush_state(); rustam_state::Store::open(path.to_path_buf()).0.state().clone() }
     fn with_state(name: &str) -> (Ui, Cx, std::path::PathBuf) {
         let (mut ui, _, mut cx) = fresh();
         let path = state_path(name);
@@ -1125,13 +1187,13 @@ mod tests {
         assert_eq!(width_of(&ui, "projects-panel"), 294);
         assert!(!path.exists(), "nothing is written while the pointer holds the divider");
         ui.event(InputEvent::PointerButton { x: 296.0, y: 400.0, button: 0x110, pressed: false }, &mut cx);
-        assert_eq!(saved(&path).project_width, 294.0);
+        assert_eq!(saved(&mut ui, &path).project_width, 294.0);
         assert!(ui.drag.is_none());
         // Below 57: the rail, the full width is kept; from the rail past 62: full again.
         drag(&mut ui, &mut cx, "project-divider", -250.0, false);
         assert!(ui.state.project_folded && ui.state.project_width == 294.0);
         assert_eq!(width_of(&ui, "projects-panel"), 52);
-        let file = saved(&path);
+        let file = saved(&mut ui, &path);
         assert!(file.project_folded && file.project_width == 294.0);
         drag(&mut ui, &mut cx, "project-divider", 30.0, false);
         assert!(!ui.state.project_folded && ui.state.project_width == 82.0, "{:?}", ui.state.projects_column());
@@ -1147,7 +1209,7 @@ mod tests {
         assert_eq!(ui.state.session_width, 961.0);
         assert!(width_of(&ui, "work-panel") >= 200);
         ui.event(InputEvent::PointerButton { x: 1000.0, y: 400.0, button: 0x110, pressed: false }, &mut cx);
-        assert_eq!(saved(&path).session_width, 961.0);
+        assert_eq!(saved(&mut ui, &path).session_width, 961.0);
         let (mut ui, mut cx, _) = with_state("marks");
         let full = Rect::new(0, 0, 1405, 942);
         cx.take_marks(full);
@@ -1169,13 +1231,13 @@ mod tests {
         click_key(&mut ui, &mut cx, Key::from_text("fold-projects"));
         assert!(ui.state.project_folded && ui.state.project_width == 254.0);
         assert_eq!(width_of(&ui, "projects-panel"), 52);
-        assert!(saved(&path).project_folded);
+        assert!(saved(&mut ui, &path).project_folded);
         click_key(&mut ui, &mut cx, Key::from_text("fold-projects"));
         assert!(!ui.state.project_folded);
         assert_eq!(width_of(&ui, "projects-panel"), 254);
         click_key(&mut ui, &mut cx, Key::from_text("fold-sessions"));
         assert_eq!(width_of(&ui, "sessions-panel"), 52);
-        assert!(saved(&path).session_folded && !saved(&path).project_folded);
+        assert!(saved(&mut ui, &path).session_folded && !saved(&mut ui, &path).project_folded);
     }
     #[test]
     fn the_rail_has_a_row_per_project_and_a_click_selects() {
@@ -1195,7 +1257,7 @@ mod tests {
         tap(&mut ui, &mut cx, 67, 0xffc6, false, false);
         assert!(ui.state.projects_hidden && ui.laid.get(Key::from_text("projects-panel")).is_none());
         assert_eq!(ui.laid.get(Key::from_text("sessions-panel")).unwrap().rect.x, 0);
-        assert!(saved(&path).projects_hidden);
+        assert!(saved(&mut ui, &path).projects_hidden);
         tap(&mut ui, &mut cx, 67, 0xffc6, false, false);
         assert!(!ui.state.projects_hidden && width_of(&ui, "projects-panel") == 234);
         assert!(ui.swallowed.is_empty());

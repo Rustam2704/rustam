@@ -12,6 +12,8 @@ pub struct Settings {
     pub claude_bin: String,
     /// `claude_fullscreen`: Claude Code's own full-screen renderer.
     pub fullscreen: bool,
+    /// The first of `roots`: where a new project is made by default (`None`: the home folder).
+    pub first_root: Option<std::path::PathBuf>,
 }
 impl Default for Settings {
     fn default() -> Self { Self::from_config(&Config::default()) }
@@ -22,7 +24,7 @@ impl Settings {
         // zero or less: no history at all
         let scrollback = usize::try_from(config.scrollback_lines).unwrap_or(0);
         let claude_bin = if config.claude_bin.trim().is_empty() { "claude".to_string() } else { config.claude_bin.trim().to_string() };
-        Self { look: Look { family, pt, scrollback }, claude_bin, fullscreen: config.claude_fullscreen }
+        Self { look: Look { family, pt, scrollback }, claude_bin, fullscreen: config.claude_fullscreen, first_root: config.roots.first().cloned() }
     }
 }
 

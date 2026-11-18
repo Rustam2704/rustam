@@ -1,6 +1,6 @@
 use crate::{
     Agents, Alive, ClipboardRequest, ClipboardStore, Colors, End, Focus, Hello, HookEvent,
-    ClaudeSession, ProgramState, Refused, Rejected, Resize, Role, Title, Welcome, osc7501::StreamStatus,
+    ClaudeSession, Paste, Pasted, ProgramState, Refused, Rejected, Resize, Role, Title, Welcome, osc7501::StreamStatus,
 };
 use std::io::{self, Write};
 
@@ -42,6 +42,8 @@ pub enum Message {
     CoreReset,
     Refused(Refused),
     ClaudeSession(ClaudeSession),
+    Paste(Paste),
+    Pasted(Pasted),
 }
 
 #[derive(Debug)]
@@ -92,8 +94,9 @@ impl Message {
                     | Self::Focus(_)
                     | Self::ClipboardData(_)
                     | Self::Bye
+                    | Self::Paste(_)
             ),
-            Role::Observer => matches!(self, Self::WhoIsAlive | Self::End(_) | Self::Remove),
+            Role::Observer => matches!(self, Self::WhoIsAlive | Self::End(_) | Self::Remove | Self::Paste(_)),
             Role::Event => matches!(self, Self::HookEvent(_)),
         }
     }
@@ -114,6 +117,7 @@ impl Message {
                     | Self::Closing
                     | Self::CoreReset
                     | Self::Refused(_)
+                    | Self::Pasted(_)
             ),
             Role::Observer => matches!(
                 self,
@@ -127,6 +131,7 @@ impl Message {
                     | Self::Closing
                     | Self::CoreReset
                     | Self::ClaudeSession(_)
+                    | Self::Pasted(_)
             ),
             Role::Event => matches!(self, Self::Accepted | Self::Rejected(_)),
         }
@@ -166,6 +171,8 @@ impl Message {
             Self::CoreReset => 30,
             Self::Refused(_) => 31,
             Self::ClaudeSession(_) => 32,
+            Self::Paste(_) => 33,
+            Self::Pasted(_) => 34,
         }
     }
 
@@ -197,13 +204,15 @@ impl Message {
             HookEvent,
             Rejected,
             Refused,
-            ClaudeSession
+            ClaudeSession,
+            Paste,
+            Pasted
         )
     }
 }
 
 fn known_type(kind: u16) -> bool {
-    (1..=32).contains(&kind)
+    (1..=34).contains(&kind)
 }
 
 fn decode(kind: u16, body: &[u8]) -> Result<Message, serde_json::Error> {
@@ -233,7 +242,7 @@ fn decode(kind: u16, body: &[u8]) -> Result<Message, serde_json::Error> {
     messages!(1 => Hello, 3 => Resize, 4 => Colors, 5 => Focus, 8 => Welcome,
         12 => ClipboardStore, 13 => ClipboardRequest, 19 => End, 21 => ProgramState,
         22 => Agents, 23 => Title, 25 => Alive, 26 => StreamStatus, 27 => HookEvent,
-        29 => Rejected, 31 => Refused, 32 => ClaudeSession)
+        29 => Rejected, 31 => Refused, 32 => ClaudeSession, 33 => Paste, 34 => Pasted)
 }
 
 pub fn write_frame(message: &Message, writer: &mut impl Write) -> Result<(), FrameError> {
@@ -424,7 +433,25 @@ mod tests {
                 reason: "own session".into(),
             }),
             Message::ClaudeSession(ClaudeSession { id: "abc".into() }),
+            Message::Paste(Paste { id: 7, text: "see /tmp/p".into(), wait: true }),
+            Message::Pasted(Pasted { id: 7, refused: Some("not at the input box".into()) }),
         ]
+    }
+
+    #[test]
+    fn a_paste_is_asked_by_a_view_or_an_observer_and_answered_to_both() {
+        let ask = Message::Paste(Paste { id: 1, text: "x".into(), wait: false });
+        assert_eq!(ask.type_number(), 33);
+        assert!(ask.allowed_from(Role::View) && ask.allowed_from(Role::Observer) && !ask.allowed_from(Role::Event));
+        let answer = Message::Pasted(Pasted { id: 1, refused: None });
+        assert_eq!(answer.type_number(), 34);
+        assert!(answer.allowed_to(Role::View) && answer.allowed_to(Role::Observer) && !answer.allowed_to(Role::Event));
+        // `wait` and `refused` may be left out by the sender
+        let body = br#"{"id":3,"text":"t"}"#;
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend(33u16.to_le_bytes());
+        frame.extend(body);
+        assert_eq!(FrameParser::default().push(&frame).unwrap(), [Message::Paste(Paste { id: 3, text: "t".into(), wait: false })]);
     }
 
     #[test]

@@ -30,6 +30,15 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
     let mut max_w = 0_i32;
     let limit = width.unwrap_or(i32::MAX).max(0);
     for span in &spec.spans {
+        // A picture in the text (the reader's thumbnails): a piece of its own size with no text; it goes to the next line
+        // when it does not fit, and the line is as high as its highest piece.
+        if let Some(image) = &span.image {
+            let (w, h) = (rustam_tree::logical_px(image.width, scale120), rustam_tree::logical_px(image.height, scale120));
+            if spec.wrap && x > 0 && x + w > limit { max_w = max_w.max(x); x = 0; y += line_h; line_h = 0; }
+            pieces.push(Piece { x, y, span: span.clone(), text: String::new() });
+            x += w; line_h = line_h.max(h);
+            continue;
+        }
         let st = style(span, 1.0);
         let empty_h = measure("Mg", &st).h as i32;
         let tokens: Vec<&str> = if spec.wrap { span.text.split_inclusive(char::is_whitespace).collect() } else { vec![span.text.as_str()] };

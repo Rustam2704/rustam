@@ -9,6 +9,8 @@ calloop = { workspace = true }
 rustix = { workspace = true }
 libc = { workspace = true }
 rustam-proto = { path = "../rustam-proto" }
+rustam-inputbox = { path = "../rustam-inputbox" }
+rustam-keys = { path = "../rustam-keys" }
 serde_json = { workspace = true }
 
 [lints]

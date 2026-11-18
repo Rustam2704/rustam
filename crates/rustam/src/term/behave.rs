@@ -27,7 +27,8 @@ const CTRL_W: &[u8] = b"\x17";
 /// xterm-style Ctrl+Delete: Claude Code deletes the word after the cursor. (original :21)
 const CTRL_DELETE: &[u8] = b"\x1b[3;5~";
 const CTRL_A: &[u8] = b"\x01";
-const OPEN_PATH: &str = "/home/user/.local/bin/open-path";
+/// The owner's opener of paths and URLs; one for the crate (the reader's Ctrl+Shift+O uses it too).
+pub(crate) const OPEN_PATH: &str = "/home/user/.local/bin/open-path";
 /// The characters of a path word, `PATH_REGEX` of the original without the brackets. (original :24-25)
 const WORD_CHARS: &str = "@-./_~?&=%+#:";
 /// A press and release further apart than this (logical px) is a drag, not a click. (original :494)
@@ -217,14 +218,6 @@ pub(super) struct ClickMark {
     pub(super) n: u8,
 }
 
-/// A text that waits for Claude Code's input box. The original keeps one screen-change subscription per call, so
-/// several texts wait side by side and each is put in on its own.
-pub(super) struct Waiting {
-    text: String,
-    /// When the box has been on screen `INPUT_SETTLE` and the text goes in; `None` while no box was seen.
-    pub(super) due: Option<Instant>,
-}
-
 /// The state this behaviour keeps between events; everything else lives in the core or in the pane.
 #[derive(Default)]
 pub(super) struct Local {
@@ -244,8 +237,8 @@ pub(super) struct Local {
     /// Key symbols whose press a chord took: their release is not the program's either.
     swallowed: Vec<u32>,
     pub(super) cwd: Option<PathBuf>,
-    /// Texts waiting for the input box (`paste_when_ready`), oldest first.
-    pub(super) waiting: Vec<Waiting>,
+    /// The number of the last text this node asked its session to paste (`Message::Paste`).
+    pub(super) pastes: u64,
     #[cfg(test)]
     pub(super) launched: Vec<(String, Vec<String>)>,
 }
@@ -474,98 +467,36 @@ impl Pane {
             }
             Pasted::Files(files) => {
                 let paths: Vec<String> = files.iter().map(|p| shell_quote(p)).collect();
-                if !paths.is_empty() && !self.paste_into_input(&format!("{} ", paths.join(" ")), cx) {
-                    eprintln!("rustam: {}", inputbox::NOT_AT_INPUT);
+                if !paths.is_empty() {
+                    self.paste_into_input(format!("{} ", paths.join(" ")), cx);
                 }
             }
-            Pasted::Image => self.send_input(CTRL_V.to_vec(), cx),
+            // The terminal asks with `Cx::paste` and so never gets the picture itself; Claude Code reads the board on Ctrl+V.
+            Pasted::Image | Pasted::Picture { .. } => self.send_input(CTRL_V.to_vec(), cx),
             Pasted::Empty => {}
         }
     }
 
-    /// Text of the node's own as a paste, and only while Claude Code's input box is there to take it; `false` when
-    /// nothing was sent. (original `paste_into_input`, :621)
-    fn paste_into_input(&mut self, text: &str, cx: &mut Cx) -> bool {
-        let rows = self.bottom_rows();
-        let ready = inputbox::input_ready(&rows);
-        if ready {
-            let bytes = encode_paste(text, &self.core.modes());
-            self.scroll_to_bottom();
-            self.send_input(bytes, cx);
+    /// Text of the node's own (dropped files' paths) into Claude Code's input box, now or never: the node asks its
+    /// session, which alone owns the screen and the program and decides by the rules of `rustam-inputbox`
+    /// (`rustam-session/src/paste.rs`). The session's refusal comes back as `Pasted` and is told the way the original
+    /// told it. The view's own display goes to the bottom, where the box is. (original `paste_into_input`, :621)
+    fn paste_into_input(&mut self, text: String, cx: &mut Cx) {
+        if self.state != PaneState::Live {
+            eprintln!("rustam: {}", inputbox::NOT_AT_INPUT);
+            return;
         }
-        ready
-    }
-
-    /// `paste_into_input` for text that belongs in front of whatever the owner has typed meanwhile: Left arrows walk
-    /// the caret to the start of the draft, the text is pasted there, the same number of Right arrows walk it back.
-    /// An empty box needs no walk; when the caret's place cannot be told the text is pasted at the caret.
-    /// `false` when Claude Code's input box is not there. (original `paste_before_draft`, :633)
-    fn paste_before_draft(&mut self, text: &str, cx: &mut Cx) -> bool {
-        if !inputbox::input_ready(&self.bottom_rows()) {
-            return false;
-        }
-        let rows = self.screen_rows();
-        let cols = usize::from(self.core.size().0);
-        let caret = self.core.cursor_cell().map(|(row, col)| (usize::from(row), usize::from(col)));
-        let back = inputbox::input_box_rows(&rows)
-            .zip(caret)
-            .and_then(|(box_rows, caret)| {
-                let start = (box_rows.0, inputbox::parse_box_row(&rows[box_rows.0], true).first_start());
-                inputbox::caret_steps(&rows, box_rows, caret, start, cols)
-            })
-            .map_or(0, |steps| usize::try_from(steps.unsigned_abs()).unwrap_or(usize::MAX));
-        let back = if back > inputbox::MAX_ARROWS { 0 } else { back };
-        let paste = encode_paste(text, &self.core.modes());
+        self.local.pastes += 1;
+        let id = self.local.pastes;
         self.scroll_to_bottom();
-        if back > 0 {
-            self.send_input(inputbox::ARROW_LEFT.repeat(back).into_bytes(), cx);
-        }
-        self.send_input(paste, cx);
-        if back > 0 {
-            self.send_input(inputbox::ARROW_RIGHT.repeat(back).into_bytes(), cx);
-        }
-        true
+        self.send(rustam_proto::frame::Message::Paste(rustam_proto::Paste { id, text, wait: false }), cx);
     }
 
-    /// Put `text` into Claude Code's input box, once: wait for the screen to show the box (new bytes from the
-    /// session), give it `INPUT_SETTLE`, then paste in front of the draft. If the box is gone again when the time is
-    /// over (a dialog came up) the wait starts over; the text is never put into anything that is not the box.
-    /// (original `paste_when_input_ready`, :651)
-    pub fn paste_when_ready(&mut self, text: String, cx: &mut Cx) {
-        self.local.waiting.push(Waiting { text, due: None });
-        self.arm_pastes(Instant::now(), cx);
-    }
-
-    /// The screen changed (or a text was just added): a waiting text whose box is on screen gets its term.
-    pub(super) fn arm_pastes(&mut self, now: Instant, cx: &mut Cx) {
-        if self.local.waiting.iter().any(|w| w.due.is_none()) && inputbox::input_ready(&self.bottom_rows()) {
-            for waiting in self.local.waiting.iter_mut().filter(|w| w.due.is_none()) {
-                waiting.due = Some(now + inputbox::INPUT_SETTLE);
-            }
-        }
-        self.request_timer(cx);
-    }
-
-    /// The node has two kinds of term: the end of a synchronized-output block and the settle time of a waiting text.
-    /// It asks for the nearest; when the timer comes, `timer` serves whichever has come and asks again.
+    /// The node has one kind of term: the end of a synchronized-output block. When the timer comes, `timer` serves it
+    /// and asks again.
     pub(super) fn request_timer(&self, cx: &mut Cx) {
-        let paste = self.local.waiting.iter().filter_map(|w| w.due).min();
-        for at in self.core.sync_deadline().into_iter().chain(paste) {
+        if let Some(at) = self.core.sync_deadline() {
             cx.request_timer_at(at);
-        }
-    }
-
-    /// The settle time of a waiting text has come: box still on screen, the text goes in; otherwise the wait for
-    /// the box starts over.
-    pub(super) fn serve_pastes(&mut self, now: Instant, cx: &mut Cx) {
-        for mut waiting in std::mem::take(&mut self.local.waiting) {
-            if waiting.due.is_some_and(|due| due <= now) {
-                if self.paste_before_draft(&waiting.text, cx) {
-                    continue;
-                }
-                waiting.due = None;
-            }
-            self.local.waiting.push(waiting);
         }
     }
 

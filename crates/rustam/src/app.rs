@@ -110,9 +110,19 @@ pub trait Content {
     fn timer(&mut self, _now: Instant, _cx: &mut Cx) {}
     /// An activation token that came with a request from another launch: the window asks the compositor to raise itself with it.
     fn take_activation(&mut self) -> Option<String> { None }
+    /// The compositor exported the window (xdg-foreign): `handle` names it to other programs (the folder chooser of the
+    /// desktop portal stands over it).
+    fn exported(&mut self, _handle: &str) {}
     /// Whether a dragged list of files may be dropped at this point (window points). The window answers the
     /// compositor with it while the drag moves; `false` refuses.
     fn accepts_drop(&self, _x: f64, _y: f64) -> bool { false }
+    /// The logical size the window starts with (asked once, before the window exists); `None`: the window's default.
+    fn initial_size(&self) -> Option<Size> { None }
+    /// The window's logical size, told before `resize` while the window is neither maximized nor fullscreen (the size the
+    /// owner can leave it at).
+    fn floating_size(&mut self, _logical: Size, _cx: &mut Cx) {}
+    /// The window is closing (its loop has ended): the last chance to write what the content keeps.
+    fn close(&mut self) {}
 }
 
 /// Which Wayland selection: the clipboard (copy/paste keys) or primary (select, middle button).
@@ -127,8 +137,10 @@ pub enum Board {
 pub enum Pasted {
     Text(String),
     Files(Vec<PathBuf>),
-    /// The board holds a picture and no text; it is not read.
+    /// The board holds a picture and no text; it is not read (the paste was asked with `Cx::paste`).
     Image,
+    /// The picture itself: the board holds a picture and no text, and the paste was asked with `Cx::paste_picture`.
+    Picture { mime: String, bytes: Vec<u8> },
     Empty,
 }
 
@@ -144,10 +156,12 @@ pub struct Cx {
     ime: Option<Option<ImeArea>>,
     copies: Vec<(Board, String)>,
     pastes: Vec<Board>,
+    picture_pastes: Vec<Board>,
     marks: Vec<Rect>,
     deadline: Option<Instant>,
     timer: Option<Instant>,
     quit: bool,
+    hide_pointer: Option<Rect>,
     text: Option<Rc<RefCell<text::TextEngine>>>,
     scale120: u32,
 }
@@ -185,6 +199,14 @@ impl Cx {
     pub fn paste(&mut self, board: Board) {
         self.pastes.push(board);
     }
+    /// The same, and a bare picture on the board is read too: it comes as `Pasted::Picture` (the receiver that can
+    /// take a picture asks for it; the terminal asks with `paste` and gets `Pasted::Image`).
+    pub fn paste_picture(&mut self, board: Board) {
+        self.picture_pastes.push(board);
+    }
+    pub fn take_picture_pastes(&mut self) -> Vec<Board> {
+        std::mem::take(&mut self.picture_pastes)
+    }
     /// Ask for the input method: `Some` turns it on with the cursor cell, `None` turns it off. Asked again with
     /// the same answer it changes nothing; the window acts only on a change.
     pub fn ime(&mut self, area: Option<ImeArea>) {
@@ -208,6 +230,14 @@ impl Cx {
     }
     pub fn take_quit(&mut self) -> bool {
         std::mem::take(&mut self.quit)
+    }
+    /// The owner typed into the area (device px of the canvas): hide the pointer if it stands over the area. The
+    /// window shows it again on the pointer's next move, press or wheel step (the terminal's mouse autohide).
+    pub fn hide_pointer(&mut self, area: Rect) {
+        self.hide_pointer = Some(area);
+    }
+    pub fn take_hide_pointer(&mut self) -> Option<Rect> {
+        self.hide_pointer.take()
     }
 }
 

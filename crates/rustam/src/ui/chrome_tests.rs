@@ -216,3 +216,55 @@ fn the_script_words_open_and_close_the_windows() {
     ui.run_script(ScriptAction::UsageClose, &mut cx);
     assert!(!ui.account.open);
 }
+#[test]
+fn refresh_reads_every_source_even_fresh_ones_once_at_a_time_and_a_failure_keeps_the_numbers() {
+    use chrono::{Local, TimeZone};
+    assert!(matches!(parse_script("usage-refresh").unwrap()[..], [ScriptAction::UsageRefresh]));
+    let (mut ui, mut cx) = rig();
+    let t0 = Instant::now();
+    ui.usage.set_clock(t0, Local.with_ymd_and_hms(2026, 11, 18, 14, 5, 0).unwrap());
+    ui.run_script(ScriptAction::UsageOpen, &mut cx);
+    assert!(has(&ui, "Refreshing…") && has(&ui, "Refresh"), "the footer while the first readings go");
+    for source in std::mem::take(&mut ui.usage.asked) {
+        let pools = if source == Source::Claude { vec![pool(CLAUDE_WEEK, "Week", 41.0, None)] } else { Vec::new() };
+        ui.usage.finish(source, Ok(pools), t0);
+    }
+    ui.rebuild(&mut cx);
+    assert!(has(&ui, "Updated 14:05") && !has(&ui, "Refreshing…"), "the time the last reading came back");
+    // every reading is a few seconds old: opening would read none of Claude and Flow, Refresh reads them all
+    click(&mut ui, &mut cx, usage::refresh_key());
+    assert_eq!(std::mem::take(&mut ui.usage.asked), Source::ALL.to_vec(), "Refresh does not look at the age");
+    assert!(has(&ui, "Refreshing…") && has(&ui, "41%"), "the old numbers stay while the new ones are read");
+    click(&mut ui, &mut cx, usage::refresh_key());
+    ui.run_script(ScriptAction::UsageRefresh, &mut cx);
+    assert!(ui.usage.asked.is_empty(), "a second click while reading starts nothing");
+    let later = t0 + Duration::from_secs(150);
+    ui.usage.finish(Source::Claude, Err("HTTP 429".into()), later);
+    for source in &Source::ALL[1..] { ui.usage.finish(*source, Ok(Vec::new()), later); }
+    ui.rebuild(&mut cx);
+    assert!(has(&ui, "41%") && has(&ui, "Not updated — the last read failed: HTTP 429"), "the failure under the old numbers");
+    assert!(has(&ui, "Updated 14:07"));
+    click(&mut ui, &mut cx, usage::refresh_key());
+    assert_eq!(std::mem::take(&mut ui.usage.asked), Source::ALL.to_vec(), "all came back: Refresh works again");
+}
+#[test]
+fn a_disabled_limit_says_off_and_flow_is_one_line_and_the_sample_reads_nothing() {
+    let (mut ui, mut cx) = rig();
+    ui.run_script(ScriptAction::UsageOpen, &mut cx);
+    let t0 = Instant::now();
+    let bare = |name: &str, short: &str, detail: &str| Pool { name: name.into(), short: short.into(), used_percent: None, detail: detail.into(), resets_at: None, week_share: None };
+    ui.usage.finish(Source::Codex, Ok(vec![pool("Codex — 5 hours", "5h", 10.0, None), bare("Codex — week", "Week", "disabled")]), t0);
+    ui.usage.finish(Source::FlowMain, Ok(vec![bare("Flow — credits", "1,250 credits", "")]), t0);
+    ui.rebuild(&mut cx);
+    assert!(has(&ui, "10%") && has(&ui, "off"), "a disabled limit has no bar, it says off");
+    let flow = Key::from_text("usage-section").child_number(5);
+    let (title, credits) = (ui.laid.get(flow.child_text("title")).unwrap().rect, ui.laid.get(flow.child_text("credits")).unwrap().rect);
+    assert!(has(&ui, "1,250 credits") && credits.y == title.y && credits.x > title.x, "the credits stand right in the title line");
+    assert!(ui.laid.get(flow.child_number(0)).is_none(), "Flow has no rows");
+    let mut sample = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+    sample.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+    sample.run_script(ScriptAction::UsageOpen, &mut cx);
+    assert!(has(&sample, "Not updated yet"));
+    click(&mut sample, &mut cx, usage::refresh_key());
+    assert!(sample.usage.asked.is_empty(), "the sample reads nothing");
+}

@@ -88,6 +88,9 @@ pub struct Model {
     pub stream_status: Option<HashMap<String, Status>>,
     /// The texts the search of the project column looks through (see `search.rs`): what the rows do not carry in full.
     pub index: super::search::Index,
+    /// The rows that stand for a delegate's run (`claude -p`, `codex-task` and the like: `SessionMeta.is_delegate` of the
+    /// store). Saved, they are not listed among the saved conversations but under the fold "Delegate runs (N)".
+    pub delegates: std::collections::HashSet<u64>,
 }
 
 pub const RECENT: usize = 8;

@@ -5,19 +5,22 @@
 //!   (the field `Ui.usage`), nobody else. "Is being read" lives only here, so a source is never read twice at once;
 //! - when a source is read — by events only, never on a timer: Codex (a local file, no network) once when the window
 //!   starts; when the window of limits opens, every source whose reading is older than its limit (Claude 120 s, Flow
-//!   600 s; the others at every opening) and that is not being read. A reading is one worker thread that ends with
-//!   it; the result comes to the loop through a channel and is taken in `Ui::wake`;
+//!   600 s; the others at every opening) and that is not being read; and the "Refresh" button of the window: every
+//!   source at once whatever the age of its reading, ignored while any reading is still going. A reading is one
+//!   worker thread that ends with it; the result comes to the loop through a channel and is taken in `Ui::wake`.
+//!   The 5-minute re-read of the old hub is not carried over: nothing is read on a timer;
+//! - the footer of the window: "Refreshing…" while a reading goes, else "Updated HH:MM" — the wall-clock time the
+//!   last reading came back (good or failed, as in the old hub) — or "Not updated yet";
 //! - the ring: `Picture` keeps the arcs made from Claude's week and the picture made from them. The picture is made
 //!   again only when the arcs (or the size on the screen) change;
-//! - the sample window (`--sample`) has two made-up limits and reads nothing;
-//! - what is not here: the "Refresh" button, the "Updated HH:MM" footer, the "off" mark of a disabled source.
+//! - the sample window (`--sample`) has two made-up limits and reads nothing.
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use calloop::{LoopHandle, channel};
-use chrono::Local;
+use chrono::{DateTime, Local};
 use rustam_data::store::usage::{self as store, CLAUDE_WEEK, Pool};
 use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, ImageSource, ImageSpec, Justify, Key, Kind, Leaf, Node, Overlay, Side, Stroke, logical_px};
 use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Transform};
@@ -36,9 +39,21 @@ const WIDTH: f32 = 420.0;
 const MAX_HEIGHT: f32 = 600.0;
 const PAD: f32 = 4.0;
 const BAR: f32 = 100.0;
+/// The footer under the list ("Updated HH:MM" and "Refresh") and the space over it.
+const FOOTER: f32 = 30.0;
+const FOOTER_GAP: f32 = 6.0;
 
 pub fn ring_key() -> Key { Key::from_text("usage-ring") }
 pub fn popup_key() -> Key { Key::from_text("usage-popup") }
+/// The "Refresh" button in the footer of the window of limits.
+pub fn refresh_key() -> Key { Key::from_text("usage-refresh") }
+
+/// The tooltip of a limit: its long name, then "resets Thu 03:00 · 77% remaining".
+fn tooltip(pool: &Pool) -> String {
+    let remaining = pool.used_percent.map(|p| format!("{:.0}% remaining", (100.0 - p).clamp(0.0, 100.0)));
+    let tail = [Some(pool.detail.clone()).filter(|d| !d.is_empty()), remaining].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    if tail.is_empty() { pool.name.clone() } else { format!("{}\n{tail}", pool.name) }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source { Claude, Codex, AgySecond, AgyMain, FlowSecond, FlowMain }
@@ -46,6 +61,8 @@ impl Source {
     /// The order of the sections of the window.
     pub const ALL: [Source; 6] = [Source::Claude, Source::Codex, Source::AgySecond, Source::AgyMain, Source::FlowSecond, Source::FlowMain];
     fn index(self) -> usize { Self::ALL.iter().position(|s| *s == self).unwrap_or(0) }
+    /// Flow has no bars: its section is one line, the credits at the right of the title.
+    fn one_line(self) -> bool { matches!(self, Source::FlowSecond | Source::FlowMain) }
     fn title(self) -> &'static str {
         match self {
             Source::Claude => "Claude", Source::Codex => "Codex",
@@ -158,6 +175,10 @@ pub struct Usage {
     pub picture: Picture,
     inbox: Rc<RefCell<VecDeque<Done>>>,
     tx: Option<channel::Sender<Done>>,
+    /// The wall-clock time the last reading came back: the footer's "Updated HH:MM".
+    updated: Option<DateTime<Local>>,
+    /// A fixed point of the wall clock against the loop's clock (a test sets it); `None`: the real clocks.
+    clock: Option<(Instant, DateTime<Local>)>,
     /// The readings asked for, for the tests (the worker is not started without a loop).
     #[cfg(test)]
     pub asked: Vec<Source>,
@@ -173,7 +194,7 @@ impl Usage {
     }
     /// The window now reads the real sources: what the sample showed goes away.
     pub fn go_live(&mut self) {
-        self.slots = Default::default(); self.live = true; self.open = false;
+        self.slots = Default::default(); self.live = true; self.open = false; self.updated = None;
         self.picture.set(Vec::new());
     }
     pub fn attach(&mut self, handle: &LoopHandle<'static, Win>) { self.tx = pipe(handle, self.inbox.clone(), "usage"); }
@@ -208,8 +229,30 @@ impl Usage {
         true
     }
     pub fn close(&mut self) -> bool { std::mem::take(&mut self.open) }
+    /// The "Refresh" button: every source is read again whatever the age of its reading. While any reading is still
+    /// going the click does nothing (one refresh at a time, as in the old hub). True when the screen changed.
+    pub fn refresh(&mut self) -> bool {
+        if !self.live || self.slots.iter().any(|s| s.reading) { return false; }
+        for source in Source::ALL { self.request(source); }
+        true
+    }
+    /// The wall-clock time at the loop's `now`.
+    fn wall(&self, now: Instant) -> DateTime<Local> {
+        let (at, wall) = self.clock.unwrap_or_else(|| (Instant::now(), Local::now()));
+        let ahead = |d: Duration| chrono::Duration::from_std(d).unwrap_or_default();
+        if now >= at { wall + ahead(now - at) } else { wall - ahead(at - now) }
+    }
+    /// The wall clock reads `wall` at the loop's `at` (for the tests).
+    #[cfg(test)]
+    pub fn set_clock(&mut self, at: Instant, wall: DateTime<Local>) { self.clock = Some((at, wall)); }
+    /// The footer: "Refreshing…" while a reading goes, else when the last one came back.
+    fn footer_text(&self) -> String {
+        if self.slots.iter().any(|s| s.reading) { return "Refreshing…".into(); }
+        self.updated.map_or_else(|| "Not updated yet".into(), |at| format!("Updated {}", at.format("%H:%M")))
+    }
     /// A reading is done. An error keeps the numbers of the last good reading. True when the screen changes.
     pub fn finish(&mut self, source: Source, result: Result<Vec<Pool>, String>, now: Instant) -> bool {
+        self.updated = Some(self.wall(now));
         let slot = &mut self.slots[source.index()];
         slot.reading = false; slot.at = Some(now);
         match result { Ok(pools) => { slot.pools = pools; slot.error = None; } Err(error) => slot.error = Some(error) }
@@ -267,6 +310,13 @@ impl Usage {
         let mut short = text(key.child_text("short"), pool.short.as_str(), rgba(230, 237, 241), 12.0, true);
         short.size.w = fixed(96.0);
         row.children.push(short);
+        if pool.used_percent.is_none() {
+            // no number to draw: a limit that is switched off, or a row the source prints without saying what it counts
+            let mut off = text(key.child_text("off"), if pool.detail == "disabled" { "off" } else { pool.detail.as_str() }, MUTED, 11.0, true);
+            off.behave.tooltip = Some(tooltip(pool));
+            row.children.push(off);
+            return (24.0, row);
+        }
         let mut track = Node::new(key.child_text("track"), Kind::Row);
         track.size.w = fixed(BAR); track.size.h = fixed(6.0); track.style.radius = 3.0;
         if let Some(percent) = pool.used_percent {
@@ -294,10 +344,18 @@ impl Usage {
         for source in Source::ALL {
             let slot = &self.slots[source.index()];
             let key = Key::from_text("usage-section").child_number(source.index() as u64);
-            let mut head = text(key.child_text("title"), source.title(), rgba(230, 237, 241), 12.0, true);
-            head.size.h = fixed(26.0); head.style.padding = Edges { left: 10.0, top: 8.0, right: 10.0, bottom: 0.0 };
+            let mut head = Node::new(key.child_text("head"), Kind::Row);
+            head.size.w = fill(); head.size.h = fixed(26.0);
+            head.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
+            head.style.padding = Edges { left: 10.0, top: 8.0, right: 10.0, bottom: 0.0 };
+            head.children.push(text(key.child_text("title"), source.title(), rgba(230, 237, 241), 12.0, true));
+            let credits = slot.pools.first().filter(|_| source.one_line());
+            if let Some(pool) = credits {
+                head.children.push(text(key.child_text("credits"), pool.short.as_str(), rgba(230, 237, 241), 12.0, false));
+                head.behave.tooltip = Some(tooltip(pool));
+            }
             out.push((26.0, head));
-            for (i, pool) in slot.pools.iter().enumerate() { out.push(Self::row(key.child_number(i as u64), pool)); }
+            if !source.one_line() { for (i, pool) in slot.pools.iter().enumerate() { out.push(Self::row(key.child_number(i as u64), pool)); } }
             let note = key.child_text("note");
             if let Some(error) = &slot.error {
                 let line = if slot.pools.is_empty() { error.clone() } else { format!("Not updated — the last read failed: {error}") };
@@ -316,15 +374,37 @@ impl Usage {
     pub fn popup(&self, offset_px: i32, scale120: u32) -> Option<Node> {
         if !self.open { return None; }
         let entries = self.entries();
-        let height = (entries.iter().map(|e| e.0).sum::<f32>() + 2.0 * PAD).min(MAX_HEIGHT);
+        // the list scrolls up to 600; the footer stays under it
+        let list = entries.iter().map(|e| e.0).sum::<f32>().min(MAX_HEIGHT);
+        let height = list + FOOTER_GAP + FOOTER + 2.0 * PAD;
         let mut col = Node::new(popup_key(), Kind::Col);
         col.size.w = fixed(WIDTH); col.size.h = fixed(height);
+        col.flex.gap = FOOTER_GAP;
         col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
         col.style.radius = 8.0;
         col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
         col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
         col.overlay = Some(Overlay { anchor: Anchor::NodeRect(ring_key()), min_width_of_anchor: false, prefer: Side::Below, modal: true });
-        col.children.push(vscroll(USAGE_SCROLL, entries, offset_px, logical_px(height - 2.0 * PAD, scale120), scale120));
+        col.children.push(vscroll(USAGE_SCROLL, entries, offset_px, logical_px(list, scale120), scale120));
+        col.children.push(self.footer());
         Some(col)
+    }
+    /// "Updated HH:MM" (or "Refreshing…", "Not updated yet") and the "Refresh" button.
+    fn footer(&self) -> Node {
+        let key = popup_key().child_text("footer");
+        let mut row = Node::new(key, Kind::Row);
+        row.size.w = fill(); row.size.h = fixed(FOOTER);
+        row.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
+        row.style.padding = Edges { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 };
+        row.children.push(text(key.child_text("updated"), self.footer_text(), MUTED, 11.0, true));
+        let mut button = Node::new(refresh_key(), Kind::Row);
+        button.size.w = fixed(76.0); button.size.h = fixed(26.0);
+        button.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
+        button.style.radius = 6.0;
+        button.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+        button.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+        button.children.push(text(refresh_key().child_text("label"), "Refresh", rgba(225, 235, 240), 12.0, false));
+        row.children.push(button);
+        row
     }
 }

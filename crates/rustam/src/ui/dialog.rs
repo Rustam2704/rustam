@@ -14,7 +14,7 @@ use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Just
 use unicode_segmentation::UnicodeSegmentation;
 use super::Ui;
 use super::menu::Target;
-use super::new_session::{Form, Program};
+use super::new_session::{Field, Form, Program};
 use super::text::rgba;
 use super::widgets::{ACCENT, MUTED, fill, fixed, text};
 use crate::app::{Board, Cx, ImeArea};
@@ -41,6 +41,18 @@ pub enum DialogAct {
     NewSession,
     /// Empty the hub's trash (the page of settings stays open: see `settings_dialog.rs`).
     EmptyTrash,
+    /// Make and register the project the form describes (`Ui::submit_new_project`; the dialog stays open on an error).
+    NewProject,
+    /// "Choose…" of a form's folder: the system's folder chooser (`Ui::dialog_choose`); the dialog stays.
+    Choose,
+}
+/// The focus of "Choose…" in the forms of a new session and a new project (after their other places).
+pub const FOCUS_CHOOSE: usize = 5;
+/// The order Tab walks the places of those forms: the folder, its "Choose…", then the rest as they are drawn.
+const FORM_ORDER: [usize; 6] = [0, FOCUS_CHOOSE, 1, 2, 3, 4];
+fn walk(focus: usize, back: bool) -> usize {
+    let at = FORM_ORDER.iter().position(|f| *f == focus).unwrap_or(0);
+    FORM_ORDER[if back { (at + FORM_ORDER.len() - 1) % FORM_ORDER.len() } else { (at + 1) % FORM_ORDER.len() }]
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Button { pub label: String, pub act: DialogAct, pub danger: bool }
@@ -60,6 +72,8 @@ pub enum Dialog {
     Form(Box<Form>),
     /// The settings: the trash of the old hub (see `settings_dialog.rs`). `focus`: 0 Empty, 1 Close.
     Settings(Box<super::settings_dialog::Page>),
+    /// The new project: the parent folder, the name, "Start a session" (see `new_project.rs`).
+    NewProject(Box<super::new_project::Form>),
 }
 /// What a key or a click did to the dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,20 +117,24 @@ impl Dialog {
     #[cfg(test)]
     pub fn editor(&self) -> Option<&Editor> { if let Dialog::Prompt { editor, .. } = self { Some(&**editor) } else { None } }
     #[cfg(test)]
-    pub fn focus(&self) -> usize { match self { Dialog::Alert { focus, .. } | Dialog::Prompt { focus, .. } => *focus, Dialog::Form(form) => form.focus, Dialog::Settings(page) => page.focus } }
+    pub fn focus(&self) -> usize { match self { Dialog::Alert { focus, .. } | Dialog::Prompt { focus, .. } => *focus, Dialog::Form(form) => form.focus, Dialog::Settings(page) => page.focus, Dialog::NewProject(form) => form.focus } }
     /// The dialog has a text field (the input method goes with it).
-    pub fn has_field(&self) -> bool { matches!(self, Dialog::Prompt { .. } | Dialog::Form(_)) }
-    fn slots(&self) -> usize { match self { Dialog::Alert { buttons, .. } => buttons.len().max(1), Dialog::Prompt { .. } => 3, Dialog::Form(_) => 5, Dialog::Settings(_) => 2 } }
+    pub fn has_field(&self) -> bool { matches!(self, Dialog::Prompt { .. } | Dialog::Form(_) | Dialog::NewProject(_)) }
+    fn slots(&self) -> usize { match self { Dialog::Alert { buttons, .. } => buttons.len().max(1), Dialog::Prompt { .. } => 3, Dialog::Form(_) | Dialog::NewProject(_) => FORM_ORDER.len(), Dialog::Settings(_) => 2 } }
     /// The field the keys edit (the focused one); `any_focus`: the input method's text goes to a `Prompt`'s field whoever has the focus.
     fn editor_mut(&mut self, any_focus: bool) -> Option<&mut Editor> {
         match self {
             Dialog::Prompt { editor, focus, .. } => (any_focus || *focus == 0).then_some(&mut **editor),
             Dialog::Form(form) => { let k = form.focus; (k < 2).then(|| &mut form.fields[k].editor) }
+            Dialog::NewProject(form) => { let k = form.focus; (k < 2).then(|| &mut form.fields[k].editor) }
             Dialog::Alert { .. } | Dialog::Settings(_) => None,
         }
     }
-    /// After an edit of a form: its default name follows the folder, its error goes.
-    fn edited(&mut self) { if let Dialog::Form(form) = self { form.sync(); } }
+    /// After an edit of a form: its default name follows the folder, its error goes (a new project: the checks run again).
+    fn edited(&mut self) {
+        if let Dialog::Form(form) = self { form.sync(); }
+        if let Dialog::NewProject(form) = self { form.sync(); }
+    }
 
     fn activate(&self) -> Reaction {
         match self {
@@ -126,7 +144,15 @@ impl Dialog {
             },
             Dialog::Prompt { focus: 1, .. } => Reaction::Close,
             Dialog::Prompt { editor, act, .. } => Reaction::Run(*act, Some(first_line(&editor.text()).to_string())),
-            Dialog::Form(form) => if form.focus == 3 { Reaction::Close } else { Reaction::Run(DialogAct::NewSession, None) },
+            Dialog::Form(form) => match form.focus { 3 => Reaction::Close, FOCUS_CHOOSE => Reaction::Run(DialogAct::Choose, None), _ => Reaction::Run(DialogAct::NewSession, None) },
+            // Create is dimmed without the right to write: it does nothing then.
+            Dialog::NewProject(form) => match form.focus {
+                super::new_project::FOCUS_CANCEL => Reaction::Close,
+                FOCUS_CHOOSE => Reaction::Run(DialogAct::Choose, None),
+                super::new_project::FOCUS_CHECK => Reaction::Stay(false),
+                _ if form.denied.is_some() => Reaction::Stay(false),
+                _ => Reaction::Run(DialogAct::NewProject, None),
+            },
             Dialog::Settings(page) => match page.focus {
                 0 if page.can_empty() => Reaction::Run(DialogAct::EmptyTrash, None),
                 0 => Reaction::Stay(false),
@@ -135,7 +161,7 @@ impl Dialog {
         }
     }
     /// A click on button `k` (the buttons are in the order they are drawn: Cancel, OK for a `Prompt`; Cancel, Start, Claude Code,
-    /// Codex for a form).
+    /// Codex, "Choose…" for a form).
     pub fn press(&mut self, k: usize) -> Reaction {
         match self {
             Dialog::Alert { buttons, focus, .. } => { if k >= buttons.len() { return Reaction::Stay(false); } *focus = k; }
@@ -144,6 +170,14 @@ impl Dialog {
             Dialog::Form(form) => match k {
                 0 | 1 => form.focus = k + 3,
                 2 | 3 => { form.focus = 2; form.program = if k == 2 { Program::Claude } else { Program::Codex }; return Reaction::Stay(true); }
+                4 => form.focus = FOCUS_CHOOSE,
+                _ => return Reaction::Stay(false),
+            },
+            // Cancel, Create, the flag "Start a session", "Choose…" of the parent folder.
+            Dialog::NewProject(form) => match k {
+                0 | 1 => form.focus = k + 3,
+                2 => { form.focus = 2; form.start_session = !form.start_session; return Reaction::Stay(true); }
+                3 => form.focus = FOCUS_CHOOSE,
                 _ => return Reaction::Stay(false),
             },
         }
@@ -154,6 +188,7 @@ impl Dialog {
         match self {
             Dialog::Prompt { focus, .. } if k == 0 && *focus != 0 => { *focus = 0; true }
             Dialog::Form(form) if k < 2 && form.focus != k => { form.focus = k; true }
+            Dialog::NewProject(form) if k < 2 && form.focus != k => { form.focus = k; true }
             _ => false,
         }
     }
@@ -166,16 +201,25 @@ impl Dialog {
                 let n = self.slots();
                 let (Dialog::Alert { focus, .. } | Dialog::Prompt { focus, .. }) = self else {
                     if let Dialog::Settings(page) = self { page.focus = (page.focus + 1) % n; return Reaction::Stay(true); }
+                    if let Dialog::NewProject(form) = self { form.focus = walk(form.focus, back); return Reaction::Stay(true); }
                     let Dialog::Form(form) = self else { return Reaction::Stay(false) };
-                    form.focus = if back { (form.focus + n - 1) % n } else { (form.focus + 1) % n };
+                    form.focus = walk(form.focus, back);
                     return Reaction::Stay(true);
                 };
                 *focus = if back { (*focus + n - 1) % n } else { (*focus + 1) % n };
                 return Reaction::Stay(true);
             }
-            0xff0d | 0xff8d => return self.activate(),
+            // Enter on the flag of a new project turns it over, as Space does.
+            0xff0d | 0xff8d if !matches!(self, Dialog::NewProject(form) if form.focus == super::new_project::FOCUS_CHECK) => return self.activate(),
             _ => {}
         }
+        if let Dialog::NewProject(form) = self && form.focus >= super::new_project::FOCUS_CHECK {
+            if form.focus == super::new_project::FOCUS_CHECK && matches!(keysym, 0x20 | 0xff0d | 0xff8d) { form.start_session = !form.start_session; return Reaction::Stay(true); }
+            if form.focus == FOCUS_CHOOSE && keysym == 0x20 { return Reaction::Run(DialogAct::Choose, None); }
+            return Reaction::Stay(false);
+        }
+        // Space on "Choose…" presses it, as Enter does.
+        if let Dialog::Form(form) = self && form.focus == FOCUS_CHOOSE { return if keysym == 0x20 { Reaction::Run(DialogAct::Choose, None) } else { Reaction::Stay(false) }; }
         // On the program switch of a form: Left / Right / Space choose.
         if let Dialog::Form(form) = self && form.focus == 2 {
             let next = match keysym { 0xff51 => Program::Claude, 0xff53 => Program::Codex, 0x20 => if form.program == Program::Claude { Program::Codex } else { Program::Claude }, _ => return Reaction::Stay(false) };
@@ -234,16 +278,18 @@ impl Dialog {
         match self {
             Dialog::Prompt { editor, geom, .. } => *geom = fit_editor(editor, measure, scale120),
             Dialog::Form(form) => for field in &mut form.fields { field.geom = fit_editor(&field.editor, measure, scale120); },
+            Dialog::NewProject(form) => for field in &mut form.fields { field.geom = fit_editor(&field.editor, measure, scale120); },
             Dialog::Alert { .. } | Dialog::Settings(_) => {}
         }
     }
     /// The field the input method stands at: a `Prompt`'s, a form's focused one.
-    pub fn ime_field(&self) -> Option<usize> { match self { Dialog::Prompt { .. } => Some(0), Dialog::Form(form) => (form.focus < 2).then_some(form.focus), Dialog::Alert { .. } | Dialog::Settings(_) => None } }
+    pub fn ime_field(&self) -> Option<usize> { match self { Dialog::Prompt { .. } => Some(0), Dialog::Form(form) => (form.focus < 2).then_some(form.focus), Dialog::NewProject(form) => (form.focus < 2).then_some(form.focus), Dialog::Alert { .. } | Dialog::Settings(_) => None } }
     /// The caret's place from the left edge of the field's text, logical points.
     pub fn caret_x(&self) -> Option<f32> {
         match self {
             Dialog::Prompt { geom, .. } => Some(FIELD_PAD + geom.caret),
             Dialog::Form(form) => (form.focus < 2).then(|| FIELD_PAD + form.fields[form.focus].geom.caret),
+            Dialog::NewProject(form) => (form.focus < 2).then(|| FIELD_PAD + form.fields[form.focus].geom.caret),
             Dialog::Alert { .. } | Dialog::Settings(_) => None,
         }
     }
@@ -315,9 +361,44 @@ fn choice(k: usize, label: &str, chosen: bool, focused: bool) -> Node {
     if chosen { n.style.fill = Some(Fills { normal: rgba(20, 65, 87), hover: Some(rgba(24, 76, 102)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None }); }
     n
 }
+/// A line of text across the dialog, wrapped.
+fn wrapped(key: Key, value: &str, color: Color) -> Node {
+    let mut n = text(key, value, color, 12.0, false);
+    if let Kind::Leaf(Leaf::Text(spec)) = &mut n.kind { spec.wrap = true; }
+    n.size.w = fill();
+    n
+}
+/// A check box with its label (button `k`): the box is filled when it is on.
+fn check(k: usize, label: &str, on: bool, focused: bool) -> Node {
+    let key = button_key(k);
+    let mut n = Node::new(key, Kind::Row);
+    n.size.h = fixed(28.0);
+    n.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: None };
+    n.style.radius = 6.0;
+    n.style.padding = Edges { left: 4.0, top: 0.0, right: 8.0, bottom: 0.0 };
+    n.style.stroke = focused.then_some(Stroke { color: ACCENT, width: 2.0 });
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+    let mut mark = Node::new(key.child_text("box"), Kind::Stack);
+    mark.size.w = fixed(16.0); mark.size.h = fixed(16.0);
+    mark.style.radius = 3.0;
+    mark.style.fill = Some(Fills { normal: if on { ACCENT } else { rgba(14, 17, 20) }, hover: None, pressed: None, disabled: None, selected: None });
+    mark.style.stroke = Some(Stroke { color: if on { ACCENT } else { rgba(90, 100, 108) }, width: 1.0 });
+    n.children.push(mark);
+    n.children.push(text(key.child_text("label"), label, rgba(225, 235, 240), 13.0, false));
+    n
+}
+/// The first field of a form with its "Choose…" (button `k`) beside it.
+fn chooser_row(f: &Field, focus: usize, k: usize) -> Node {
+    let mut row = Node::new(dialog_key().child_text("field-row").child_number(0), Kind::Row);
+    row.size.w = fill(); row.size.h = fixed(FIELD_H);
+    row.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: None };
+    row.children.push(field(field_n_key(0), focus == 0, &f.geom));
+    row.children.push(button(k, "Choose…", false, focus == FOCUS_CHOOSE));
+    row
+}
 /// The dialog as a modal branch over the root, in the upper third of the window, centred across.
 pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
-    let width = if matches!(dialog, Dialog::Form(_) | Dialog::Settings(_)) { FORM_WIDTH } else { WIDTH };
+    let width = if matches!(dialog, Dialog::Form(_) | Dialog::Settings(_) | Dialog::NewProject(_)) { FORM_WIDTH } else { WIDTH };
     let mut col = Node::new(dialog_key(), Kind::Col);
     col.size.w = fixed(width);
     col.flex = Flex { gap: 12.0, align: Align::Stretch, justify: Justify::Start, wrap: None };
@@ -352,7 +433,8 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             col.children.push(text(dialog_key().child_text("title"), "New session", rgba(240, 245, 248), 16.0, false));
             for (k, f) in form.fields.iter().enumerate() {
                 col.children.push(text(dialog_key().child_text("label").child_number(k as u64), f.label, MUTED, 12.0, false));
-                col.children.push(field(field_n_key(k), form.focus == k, &f.geom));
+                // The folder and its "Choose…" (button 4) stand in one row.
+                if k == 0 { col.children.push(chooser_row(f, form.focus, 4)); } else { col.children.push(field(field_n_key(k), form.focus == k, &f.geom)); }
             }
             col.children.push(text(dialog_key().child_text("label-program"), "Program", MUTED, 12.0, false));
             let mut choices = Node::new(dialog_key().child_text("program"), Kind::Row);
@@ -371,6 +453,30 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             }
             buttons.push(button(0, "Cancel", false, form.focus == 3));
             buttons.push(button(1, "Start", false, form.focus == 4));
+        }
+        Dialog::NewProject(form) => {
+            col.children.push(text(dialog_key().child_text("title"), "New project", rgba(240, 245, 248), 16.0, false));
+            for (k, f) in form.fields.iter().enumerate() {
+                col.children.push(text(dialog_key().child_text("label").child_number(k as u64), f.label, MUTED, 12.0, false));
+                // Each field stands in a row of its own: "Choose…" of the parent folder goes beside it.
+                let mut row = Node::new(dialog_key().child_text("field-row").child_number(k as u64), Kind::Row);
+                row.size.w = fill(); row.size.h = fixed(FIELD_H);
+                row.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: None };
+                row.children.push(field(field_n_key(k), form.focus == k, &f.geom));
+                if k == 0 { row.children.push(button(3, "Choose…", false, form.focus == FOCUS_CHOOSE)); }
+                col.children.push(row);
+            }
+            col.children.push(wrapped(dialog_key().child_text("preview"), &form.preview, MUTED));
+            col.children.push(check(2, "Start a session", form.start_session, form.focus == 2));
+            if let Some(note) = &form.note {
+                col.children.push(wrapped(dialog_key().child_text("error"), &note.text, if note.error { rgba(240, 106, 96) } else { rgba(200, 210, 216) }));
+            }
+            if let Some(why) = &form.denied {
+                col.children.push(wrapped(dialog_key().child_text("denied"), why, rgba(240, 138, 60)));
+            }
+            buttons.push(button(0, "Cancel", false, form.focus == 3));
+            let create = button(1, form.create_label(), false, form.focus == 4);
+            buttons.push(if form.denied.is_some() { super::view::dimmed(create) } else { create });
         }
     }
     let mut row = Node::new(dialog_key().child_text("buttons"), Kind::Row);
@@ -404,6 +510,8 @@ impl Ui {
             Reaction::Close => { self.close_dialog(cx); self.rebuild(cx); }
             // The form checks first: on an error it stays open with the message, so it is not closed before.
             Reaction::Run(DialogAct::NewSession, _) => self.submit_new_session(cx),
+            Reaction::Run(DialogAct::NewProject, _) => self.submit_new_project(cx),
+            Reaction::Run(DialogAct::Choose, _) => self.dialog_choose(cx),
             // The settings page stays open: it shows the emptying and the new count.
             Reaction::Run(DialogAct::EmptyTrash, _) => self.empty_trash_now(cx),
             Reaction::Run(act, answer) => { self.close_dialog(cx); self.run_dialog(act, answer, cx); self.rebuild(cx); }
@@ -411,7 +519,7 @@ impl Ui {
     }
     fn run_dialog(&mut self, act: DialogAct, answer: Option<String>, cx: &mut Cx) {
         match act {
-            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash => {}
+            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::NewProject | DialogAct::Choose => {}
             DialogAct::Rename(target) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.rename_conversation(target, name.trim().to_owned(), cx); },
             DialogAct::DeleteSession(target) => self.delete_conversation(target, cx),
         }

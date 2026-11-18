@@ -40,9 +40,12 @@ pub struct ViewState {
     /// The row of a conversation running in another terminal whose reader the owner opened with "Read" (its card shows
     /// otherwise). Cleared by every change of the selection, so the card is what a chosen row shows first.
     pub reading: Option<u64>,
+    /// The fold "Delegate runs (N)" of the session column is open. Folded at start and whenever another project is chosen
+    /// (the old hub's `delegates_expanded`, a field in memory: not kept in the state file).
+    pub delegates_open: bool,
 }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false } }
 }
 impl ViewState {
     pub fn projects_column(&self) -> Column { Column { width: self.project_width, folded: self.project_folded } }
@@ -117,9 +120,34 @@ fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
     for b in model.background.iter().filter(|b| b.project_id == state.selected_project) { out.push((40.0, rail_letters(background_key(b.id), &b.name, b.status, false))); }
     out
 }
-/// The sessions of the selected project in the order of the column (open, then saved): what Ctrl+Tab and Ctrl+1..9 walk.
+/// The sessions of the selected project in the order of the column (open, then saved, then the delegates' runs while
+/// their fold is open): what Ctrl+Tab and Ctrl+1..9 walk and the rail shows. A folded delegate row is in neither.
 pub fn session_ring(model: &Model, state: &ViewState) -> Vec<u64> {
-    [true, false].into_iter().flat_map(|live| model.sessions.iter().filter(move |s| s.project_id == state.selected_project && s.live == live).map(|s| s.id)).collect()
+    let (open, saved, delegates) = column_groups(model, state);
+    let delegates = if state.delegates_open { delegates } else { Vec::new() };
+    open.into_iter().chain(saved).chain(delegates).map(|s| s.id).collect()
+}
+/// The rows of the selected project as the column groups them (the old hub's rule): the open ones (a delegate's run that
+/// is open stands with them), the saved conversations, and the saved delegates' runs.
+fn column_groups<'a>(model: &'a Model, state: &ViewState) -> (Vec<&'a SessionRow>, Vec<&'a SessionRow>, Vec<&'a SessionRow>) {
+    let mine = model.sessions.iter().filter(|s| s.project_id == state.selected_project);
+    let (open, closed): (Vec<_>, Vec<_>) = mine.partition(|s| s.live);
+    let (delegates, saved) = closed.into_iter().partition(|s| model.delegates.contains(&s.id));
+    (open, saved, delegates)
+}
+/// The fold row of the delegates' runs in the session column.
+pub fn delegates_key() -> Key { Key::from_text("delegates") }
+/// A row of text alone that is clicked: the fold "Delegate runs (N)" and a delegate's run in the search (a flat button
+/// with its title in the old hub).
+pub(super) fn plain_row(key: Key, label: &str, tooltip: Option<String>) -> Node {
+    let mut n = Node::new(key, Kind::Row);
+    n.size.w = fill(); n.size.h = fixed(40.0);
+    n.flex.align = Align::Center;
+    n.style.padding = Edges { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 };
+    n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None });
+    n.behave.click = true; n.behave.hover = true; n.behave.cursor = rustam_tree::Cursor::Hand; n.behave.tooltip = tooltip;
+    n.children.push(text(key.child_text("label"), label, rgba(230, 237, 241), 13.0, true));
+    n
 }
 fn note_row(key: Key, label: &str) -> Node {
     let mut n = text(key, label, MUTED, 11.0, true);
@@ -129,12 +157,21 @@ fn note_row(key: Key, label: &str) -> Node {
 fn session_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
     let mut out = Vec::new();
     out.push((40.0, row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false)));
-    let mine: Vec<_> = model.sessions.iter().filter(|s| s.project_id == state.selected_project).collect();
-    for (live, key, label) in [(true, "open-header", "Open"), (false, "sessions-header", "Sessions")] {
-        let rows: Vec<_> = mine.iter().filter(|s| s.live == live).collect();
-        if rows.is_empty() { continue; }
-        out.push((48.0, section_header(Key::from_text(key), label, true)));
-        for s in rows { out.push((40.0, row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true))); }
+    let (open, saved, delegates) = column_groups(model, state);
+    let row = |s: &SessionRow| (40.0, row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true));
+    if !open.is_empty() {
+        out.push((48.0, section_header(Key::from_text("open-header"), "Open", true)));
+        out.extend(open.into_iter().map(&row));
+    }
+    // The saved delegates' runs stand under the saved conversations, behind their fold (folded until it is clicked).
+    if !saved.is_empty() || !delegates.is_empty() {
+        out.push((48.0, section_header(Key::from_text("sessions-header"), "Sessions", true)));
+        out.extend(saved.into_iter().map(&row));
+    }
+    if !delegates.is_empty() {
+        let label = format!("{} Delegate runs ({})", if state.delegates_open { "▾" } else { "▸" }, delegates.len());
+        out.push((40.0, plain_row(delegates_key(), &label, None)));
+        if state.delegates_open { out.extend(delegates.into_iter().map(&row)); }
     }
     let rows: Vec<_> = model.background.iter().filter(|b| b.project_id == state.selected_project).collect();
     let label = if model.background_total > rows.len() { format!("Background  {} of {}", rows.len(), model.background_total) } else { "Background".to_string() };
@@ -293,4 +330,123 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     work.children.push(text(Key::from_text("work-counts"), counts, MUTED, 13.0, true));
     work.children.push(text(Key::from_text("work-placeholder"), "Terminal and pages are coming in the next steps", MUTED, 13.0, true));
     root.children.push(work); root
+}
+
+#[cfg(test)]
+pub(super) mod delegate_tests {
+    use super::*;
+    use std::sync::Arc;
+    use crate::app::{Content, Cx, Rect, Size};
+    use crate::ui::{ScriptAction, Ui, UiStats, parse_script};
+    use crate::wl::input::InputEvent;
+
+    /// The sample with three delegates' runs in project 0: two saved (100, 101), one open (102); the search finds them by
+    /// "delegate". The sample itself is left as it is.
+    pub fn with_delegates() -> Model {
+        let mut model = Model::sample();
+        let base = model.sessions.iter().find(|s| s.id == 12).unwrap().clone();
+        let run = |id: u64, name: &str, live: bool| SessionRow { id, name: name.into(), subtitle: "Delegate".into(), live, status: if live { Status::Working } else { Status::Gone }, ..base.clone() };
+        model.sessions.extend([run(100, "Delegate one", false), run(101, "Delegate two", false), run(102, "Delegate live", true)]);
+        model.delegates = [100, 101, 102].into_iter().collect();
+        for (id, title) in [(100, "Delegate one"), (101, "Delegate two"), (102, "Delegate live")] {
+            model.index.sessions.push(crate::ui::search::SessionText { id, project_id: 0, title: title.into(), first_prompt: "run the delegate task".into() });
+        }
+        model
+    }
+    pub fn label(entries: &[(f32, Node)], key: Key) -> Option<String> {
+        let node = entries.iter().map(|(_, n)| n).find(|n| n.key == key)?;
+        node.children.iter().find_map(|c| match &c.kind { Kind::Leaf(Leaf::Text(spec)) => Some(spec.spans.iter().map(|s| s.text.as_str()).collect()), _ => None })
+    }
+    fn keys(entries: &[(f32, Node)]) -> Vec<Key> { entries.iter().map(|(_, n)| n.key).collect() }
+    struct Rig { ui: Ui, cx: Cx }
+    fn rig(model: Model) -> Rig {
+        let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        Rig { ui, cx }
+    }
+    fn press(r: &mut Rig, k: Key, button: u32) {
+        let b = r.ui.laid.get(k).unwrap_or_else(|| panic!("{k:?} is not laid out")).rect;
+        let (x, y) = (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2));
+        r.ui.event(InputEvent::PointerMove { x, y }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button, pressed: true }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button, pressed: false }, &mut r.cx);
+    }
+
+    #[test]
+    fn delegates_stand_under_their_fold_folded_and_an_open_one_stands_with_the_open_rows() {
+        let model = with_delegates();
+        let state = ViewState::default();
+        let entries = session_entries(&model, &state);
+        let ks = keys(&entries);
+        let at = |k: Key| ks.iter().position(|x| *x == k);
+        assert!(at(session_key(100)).is_none() && at(session_key(101)).is_none(), "folded: the saved runs are not listed");
+        assert!(at(session_key(102)).unwrap() < at(Key::from_text("sessions-header")).unwrap(), "the open run stands with the open rows");
+        assert!(at(session_key(12)).unwrap() < at(delegates_key()).unwrap(), "the fold comes after the saved conversations");
+        assert_eq!(label(&entries, delegates_key()).as_deref(), Some("▸ Delegate runs (2)"), "N counts the saved runs");
+        let open = ViewState { delegates_open: true, ..ViewState::default() };
+        let entries = session_entries(&model, &open);
+        let ks = keys(&entries);
+        assert_eq!(label(&entries, delegates_key()).as_deref(), Some("▾ Delegate runs (2)"));
+        let fold = ks.iter().position(|k| *k == delegates_key()).unwrap();
+        assert_eq!(&ks[fold + 1..fold + 3], &[session_key(100), session_key(101)], "open: the runs follow the fold");
+        // No saved run: no fold. The sample (no delegates) and another project.
+        assert!(!keys(&session_entries(&Model::sample(), &open)).contains(&delegates_key()));
+        let other = ViewState { selected_project: 1, delegates_open: true, ..ViewState::default() };
+        assert!(!keys(&session_entries(&model, &other)).contains(&delegates_key()));
+    }
+    #[test]
+    fn the_ring_and_the_rail_leave_folded_runs_out() {
+        let model = with_delegates();
+        let folded = session_ring(&model, &ViewState::default());
+        assert!(folded.contains(&102) && !folded.contains(&100) && !folded.contains(&101));
+        let open = ViewState { delegates_open: true, ..ViewState::default() };
+        assert_eq!(&session_ring(&model, &open)[folded.len()..], &[100, 101], "open: the runs end the ring");
+        let rail = keys(&session_rail_entries(&model, &ViewState::default()));
+        assert!(rail.contains(&session_key(102)) && !rail.contains(&session_key(100)));
+    }
+    #[test]
+    fn a_click_on_the_fold_opens_and_folds_it_and_marks_only_the_session_column() {
+        let mut r = rig(with_delegates());
+        r.ui.rebuild(&mut r.cx);
+        let panel = r.ui.laid.get(Key::from_text("sessions-panel")).unwrap().rect;
+        r.cx.take_marks(Rect::new(0, 0, 1405, 942));
+        press(&mut r, delegates_key(), 0x110);
+        assert!(r.ui.state.delegates_open && r.ui.laid.get(session_key(100)).is_some());
+        let marks = r.cx.take_marks(Rect::new(0, 0, 1405, 942));
+        assert!(!marks.is_empty());
+        for m in &marks { assert!(m.x0 >= panel.x && m.x1 <= panel.x + panel.w, "{m:?} is outside the session column {panel:?}"); }
+        press(&mut r, delegates_key(), 0x110);
+        assert!(!r.ui.state.delegates_open && r.ui.laid.get(session_key(100)).is_none());
+    }
+    #[test]
+    fn a_run_opens_the_reader_has_the_saved_conversation_menu_and_stays_chosen_when_folded() {
+        let mut r = rig(with_delegates());
+        r.ui.run_script(ScriptAction::DelegatesToggle, &mut r.cx);
+        press(&mut r, session_key(100), 0x110);
+        assert_eq!(r.ui.state.selected_session, Some(100));
+        assert_eq!(selected_reader(&r.ui.model, &r.ui.state).map(|(id, _)| id), Some(100), "the reader reads it");
+        let labels = |r: &Rig| r.ui.menu.as_ref().map(|m| m.items.iter().map(|i| i.label).collect::<Vec<_>>());
+        press(&mut r, session_key(100), 0x111);
+        let run = labels(&r).expect("the run has a menu");
+        r.ui.close_menu();
+        r.ui.rebuild(&mut r.cx);
+        press(&mut r, session_key(12), 0x111);
+        assert_eq!(labels(&r), Some(run), "the menu of a saved conversation");
+        r.ui.close_menu();
+        r.ui.state.selected_session = Some(100);
+        r.ui.run_script(ScriptAction::DelegatesToggle, &mut r.cx);
+        assert_eq!(r.ui.state.selected_session, Some(100), "folding keeps the choice");
+        assert_eq!(selected_reader(&r.ui.model, &r.ui.state).map(|(id, _)| id), Some(100), "and the work area");
+    }
+    #[test]
+    fn another_project_folds_the_runs_and_the_script_has_the_step() {
+        assert!(matches!(parse_script("delegates-toggle;search-delegates").unwrap()[..], [ScriptAction::DelegatesToggle, ScriptAction::SearchDelegates]));
+        let mut r = rig(with_delegates());
+        r.ui.run_script(ScriptAction::DelegatesToggle, &mut r.cx);
+        assert!(r.ui.state.delegates_open);
+        r.ui.run_script(ScriptAction::SelectProject(1), &mut r.cx);
+        r.ui.run_script(ScriptAction::SelectProject(0), &mut r.cx);
+        assert!(!r.ui.state.delegates_open, "coming back finds the fold folded");
+    }
 }

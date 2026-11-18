@@ -198,8 +198,17 @@ impl Registry {
     pub fn set_summary(&mut self, project: &Path, value: String) -> io::Result<()> {
         self.store.set_summary(project, value)
     }
+    /// A summary Claude generated, while the summary field shows `shown`: the store's rule (text the owner typed is
+    /// never replaced, the generated text goes in front of it). True when it went in front of the owner's text.
+    pub fn apply_generated_summary(&mut self, project: &Path, shown: &str, generated: &str) -> io::Result<bool> {
+        self.store.apply_generated_summary(project, shown, generated)
+    }
     pub fn register_project(&mut self, project: &Path) -> io::Result<()> {
         self.store.register_project(project)
+    }
+    /// Why a folder at this path could not be a project (`None`: it can): asked before the folder is created.
+    pub fn registration_blocker(&self, project: &Path) -> Option<String> {
+        self.store.registration_blocker(project)
     }
     pub fn touch_opened(&mut self, project: &Path) -> io::Result<()> {
         self.store.touch_opened(project)

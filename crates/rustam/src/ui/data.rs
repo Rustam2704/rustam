@@ -25,6 +25,7 @@ pub fn stable_id(text: &str) -> u64 {
 }
 fn path_id(path: &Path) -> u64 { stable_id(&path.display().to_string()) }
 
+/// How long ago, as the old hub's `relative`: "now", "{m}m", "{h}h", "{d}d", and from 7 days on the date ("Nov 3").
 pub fn ago(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
     let s = (now - then).num_seconds();
     match s {
@@ -32,8 +33,7 @@ pub fn ago(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
         60..=3599 => format!("{}m", s / 60),
         3600..=86_399 => format!("{}h", s / 3600),
         86_400..=604_799 => format!("{}d", s / 86_400),
-        604_800..=31_535_999 => format!("{}w", s / 604_800),
-        _ => format!("{}y", s / 31_536_000),
+        _ => then.format("%b %-d").to_string(),
     }
 }
 fn clip(text: &str, max: usize) -> String {
@@ -116,7 +116,7 @@ impl World {
             SessionEvent::Added(id, welcome) => { let info = SessionInfo::from(&welcome); self.rustam.insert(id, info.clone()) != Some(info) }
             SessionEvent::Changed(id, info) => self.rustam.insert(id, info.clone()) != Some(info),
             SessionEvent::Removed(id, _) => self.rustam.remove(&id).is_some(),
-            SessionEvent::Bell(_) | SessionEvent::NewerPeer(_) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) => false,
+            SessionEvent::Bell(_) | SessionEvent::NewerPeer(_) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..) => false,
         }
     }
     pub fn sessions_failed(&mut self, error: &str) { self.sessions_error = Some(format!("сессии rustam недоступны: {error}")); }
@@ -188,6 +188,7 @@ impl World {
         let mut projects = Vec::with_capacity(self.projects.len());
         let mut sessions = Vec::new();
         let mut index = Index::default();
+        let mut delegates = std::collections::HashSet::new();
         for (i, p) in self.projects.iter().enumerate() {
             let id = path_id(&p.path);
             let first_row = sessions.len();
@@ -228,10 +229,11 @@ impl World {
                 else if let Some((_, _, info)) = own.iter().find(|(pi, oid, _)| *pi == i && *oid == rid) { sessions.push(own_row(rid, info, id)); }
             }
             sessions.extend(open.into_iter().chain(closed).map(|s| row(s, None)));
-            // The search looks through the conversations of the store (a delegate's run is not listed there); a row that stands
-            // for one is found by the conversation's own title and first message.
+            // The search looks through the conversations of the store, the delegates' runs too (they are shown apart, under
+            // "Delegate runs (N)"); a row that stands for one is found by the conversation's own title and first message.
             for row in &sessions[first_row..] {
-                let Some(meta) = row.claude.as_deref().and_then(|c| p.sessions.iter().find(|s| s.id == c)).filter(|s| !s.is_delegate) else { continue };
+                let Some(meta) = row.claude.as_deref().and_then(|c| p.sessions.iter().find(|s| s.id == c)) else { continue };
+                if meta.is_delegate { delegates.insert(row.id); }
                 index.sessions.push(SessionText { id: row.id, project_id: id, title: meta.title.clone(), first_prompt: meta.first_prompt.clone() });
             }
         }
@@ -243,7 +245,7 @@ impl World {
             background.push(BgRow { id: stable_id(&b.id), project_id: path_id(&self.projects[i].path), name, subtitle, status: bg_status(b), time: ago(now, b.started_at), job: b.id.clone() });
         }
         let note = [self.note.as_deref(), self.sessions_error.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
-        Model { projects, sessions, background, background_total: self.bg.len(), loading: false, note: (!note.is_empty()).then_some(note), stream_status: stream, index }
+        Model { projects, sessions, background, background_total: self.bg.len(), loading: false, note: (!note.is_empty()).then_some(note), stream_status: stream, index, delegates }
     }
 }
 
@@ -391,7 +393,7 @@ impl Data {
                 }
                 Inbound::Session(event) => {
                     changed |= self.world.session_event((*event).clone());
-                    if matches!(*event, SessionEvent::Added(..) | SessionEvent::Changed(..) | SessionEvent::Removed(..) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..)) { self.events.push(*event); }
+                    if matches!(*event, SessionEvent::Added(..) | SessionEvent::Changed(..) | SessionEvent::Removed(..) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..)) { self.events.push(*event); }
                 }
                 Inbound::Watch(Event::Tasks(_)) => { self.stats.tasks.fetch_add(1, Ordering::Relaxed); }
             }
@@ -543,7 +545,11 @@ mod tests {
     fn ago_and_cpu_parse() {
         assert_eq!(ago(at(12), at(12)), "now");
         assert_eq!(ago(at(12), at(11)), "1h");
-        assert_eq!(ago(at(12), Utc.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap()), "1w");
+        assert_eq!(ago(at(12), Utc.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap()), "Nov 10");
+        // the bounds of the old hub's `relative`: now / m / h / d, and from 7 days on the date of `then`
+        let back = |s: i64| ago(at(12), at(12) - chrono::Duration::seconds(s));
+        let bounds = [(-5, "now"), (59, "now"), (60, "1m"), (3599, "59m"), (3600, "1h"), (86_399, "23h"), (86_400, "1d"), (604_799, "6d"), (604_800, "Nov 11"), (400 * 86_400, "Oct 14")];
+        for (s, want) in bounds { assert_eq!(back(s), want, "{s} s"); }
         let stat = "123 (a b) c) S 1 2 3 4 5 6 7 8 9 10 250 150 0 0";
         assert_eq!(cpu_ms_from_stat(stat, 100), Some(4000));
         assert_eq!(cpu_ms_from_stat("garbage", 100), None);
@@ -889,7 +895,8 @@ mod ui_tests {
         let _ = std::fs::remove_file(&file);
         file
     }
-    fn stored(path: &Path) -> rustam_state::WindowState { Store::open(path.to_path_buf()).0.state().clone() }
+    /// The file as the next start reads it, once the window's save time has come (the window writes it then).
+    fn stored(ui: &mut Ui, path: &Path) -> rustam_state::WindowState { ui.flush_state(); Store::open(path.to_path_buf()).0.state().clone() }
     /// A window with a state file, whose launches are recorded and answered `n1`, `n2`… (or with an error).
     fn ui_with_state(w: &World, name: &str) -> (Ui, Cx, Requests, Rc<RefCell<Vec<PathBuf>>>, PathBuf) {
         let (mut ui, _, cx) = ui_for(w);
@@ -933,13 +940,13 @@ mod ui_tests {
         let (mut ui, mut cx, _, _, path) = ui_with_state(&w, "choose");
         assert!(!path.exists(), "nothing is written for opening");
         ui.run_script(ScriptAction::SelectProject(1), &mut cx);
-        assert_eq!(stored(&path).selected_project, Some(PathBuf::from("/w/plain")));
+        assert_eq!(stored(&mut ui, &path).selected_project, Some(PathBuf::from("/w/plain")));
         let ino = std::fs::metadata(&path).unwrap().ino();
         ui.run_script(ScriptAction::SelectProject(1), &mut cx);
         assert!(!ui.persist_project(), "the same choice again writes nothing");
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
         click(&mut ui, &mut cx, Key::from_text("section").child_number(0));
-        assert_eq!(stored(&path).collapsed, [true, false, false, true]);
+        assert_eq!(stored(&mut ui, &path).collapsed, [true, false, false, true]);
         assert!(ui.state.collapsed[0]);
         assert!(!ui.persist_collapsed(), "nothing changed since the write");
         // The next start has the sections as they were left.
@@ -968,14 +975,14 @@ mod ui_tests {
         click(&mut ui, &mut cx, Key::from_text("new-session"));
         ui.run_script(ScriptAction::NewSession, &mut cx);
         assert_eq!(requests.borrow().len(), 1, "a second press before the first session is up starts nothing");
-        assert_eq!(stored(&path).name_counters["pinned"], 1);
+        assert_eq!(stored(&mut ui, &path).name_counters["pinned"], 1);
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
         assert!(!ui.link.is_waiting() && !ui.state.launching);
         assert!(!find(&ui.root, Key::from_text("new-session")).unwrap().behave.disabled);
         ui.run_script(ScriptAction::NewSession, &mut cx);
         assert_eq!(requests.borrow().len(), 2);
         assert_eq!(requests.borrow()[1].launch_name, "pinned-r2");
-        assert_eq!(stored(&path).name_counters["pinned"], 2);
+        assert_eq!(stored(&mut ui, &path).name_counters["pinned"], 2);
     }
     #[test]
     fn a_launched_session_that_comes_up_is_a_tab_and_the_selected_row() {
@@ -986,7 +993,7 @@ mod ui_tests {
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", Some("c-1"), Some("T"), Some(ProgramState::Running))));
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
         assert!(ui.pane.is_some() && ui.focus_term, "chosen as by the owner: the node is taken and the keyboard goes to it");
-        let file = stored(&path);
+        let file = stored(&mut ui, &path);
         assert_eq!(file.tabs.len(), 1);
         let tab = &file.tabs[0];
         assert_eq!((tab.session.as_str(), tab.project.as_path(), tab.launch_name.as_str(), tab.program.as_str(), tab.claude_session_id.as_deref()), ("n1", Path::new("/w/pinned"), "pinned-r1", "claude", Some("c-1")));
@@ -996,12 +1003,12 @@ mod ui_tests {
         let mut info = SessionInfo::from(&welcome("/w/pinned", Some("c-2"), Some("T"), Some(ProgramState::Running)));
         info.title = Some("T".into());
         ui.session_event(SessionEvent::Changed("n1".into(), info), &mut cx);
-        assert_eq!(stored(&path).tabs[0].claude_session_id.as_deref(), Some("c-2"));
+        assert_eq!(stored(&mut ui, &path).tabs[0].claude_session_id.as_deref(), Some("c-2"));
         // The session going away turns the row into the dead one (the selection stays); the entry of the file stays.
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
         assert_eq!(ui.link.dead_sessions(), ["n1"]);
-        assert_eq!(stored(&path).tabs.len(), 1);
+        assert_eq!(stored(&mut ui, &path).tabs.len(), 1);
     }
     #[test]
     fn a_failed_start_gives_a_note_and_the_button_works_again() {
@@ -1090,7 +1097,7 @@ mod ui_tests {
         ui.open_state(path.clone());
         assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("не разобран")), "{:?}", ui.state.note);
         ui.run_script(ScriptAction::SelectProject(1), &mut cx);
-        assert_eq!(stored(&path).selected_project, Some(PathBuf::from("/w/plain")), "the next write makes a fresh file");
+        assert_eq!(stored(&mut ui, &path).selected_project, Some(PathBuf::from("/w/plain")), "the next write makes a fresh file");
     }
 
     // ---- the key of a live row, and the dead tabs ----
@@ -1155,8 +1162,8 @@ mod ui_tests {
         let w = world(vec![]);
         let path = state_file("dead-start");
         let (mut store, _) = Store::open(path.clone());
-        store.update(|s| s.tabs.push(Tab { session: "d1".into(), project: "/w/pinned".into(), launch_name: "pinned-r4".into(), program: "claude".into(), claude_session_id: Some("c-9".into()) })).unwrap();
-        store.update(|s| s.tabs.push(Tab { session: "l1".into(), project: "/w/pinned".into(), launch_name: "pinned-r5".into(), program: "claude".into(), claude_session_id: None })).unwrap();
+        store.update(|s| s.tabs.push(Tab { session: "d1".into(), project: "/w/pinned".into(), launch_name: "pinned-r4".into(), program: "claude".into(), claude_session_id: Some("c-9".into()), ..Tab::default() })).unwrap();
+        store.update(|s| s.tabs.push(Tab { session: "l1".into(), project: "/w/pinned".into(), launch_name: "pinned-r5".into(), program: "claude".into(), claude_session_id: None, ..Tab::default() })).unwrap();
         let (mut ui, mut cx, _, reads, _) = ui_with_journal(&w, "dead-start-ui", Ok(None));
         ui.open_state(path.clone());
         assert!(ui.link.dead_sessions().is_empty(), "the sessions are not known yet");
@@ -1177,7 +1184,7 @@ mod ui_tests {
         assert!(ui.laid.get(TERM_VIEW).is_none() && ui.laid.get(super::super::overview::title_key()).is_none());
         let lines = card_lines(&ui, "d1");
         assert!(lines.contains(&"программа: claude".to_string()) && lines.contains(&"каталог: /w/pinned".to_string()) && lines.iter().any(|l| l.starts_with("в журнале записей нет")), "{lines:?}");
-        assert_eq!(stored(&path).selected_tab.get(Path::new("/w/pinned")).map(String::as_str), Some("d1"), "the dead tab is the chosen one in the file");
+        assert_eq!(stored(&mut ui, &path).selected_tab.get(Path::new("/w/pinned")).map(String::as_str), Some("d1"), "the dead tab is the chosen one in the file");
     }
     #[test]
     fn a_selected_live_tab_that_is_removed_becomes_the_dead_row_in_place_and_comes_back_with_added() {
@@ -1194,7 +1201,7 @@ mod ui_tests {
         assert_eq!((row.subtitle.as_str(), row.terminal.as_deref()), ("завершена", None));
         assert!(ui.laid.get(Key::from_text("dead-card")).is_some() && ui.laid.get(TERM_VIEW).is_none());
         assert_eq!(*reads.borrow(), ["n1"]);
-        assert_eq!(stored(&path).tabs.len(), 1, "the tab stays in the file");
+        assert_eq!(stored(&mut ui, &path).tabs.len(), 1, "the tab stays in the file");
         // The card with an end record: the reason in words with the exit code, the last process list.
         let lines = card_lines(&ui, "n1");
         assert!(lines.iter().any(|l| l.ends_with("программа завершилась с кодом 3")), "{lines:?}");
@@ -1238,7 +1245,7 @@ mod ui_tests {
         tab_up(&mut ui, &mut cx, &mut w);
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
         assert!(row_of(&ui, stable_id("n1")).is_some_and(|r| r.card.as_ref().is_some_and(|c| c.can_resume)));
-        let counter = stored(&path).name_counters["pinned"];
+        let counter = stored(&mut ui, &path).name_counters["pinned"];
         ui.run_script(ScriptAction::ResumeTab, &mut cx);
         {
             let log = requests.borrow();
@@ -1247,11 +1254,11 @@ mod ui_tests {
             assert_eq!((r.launch_name.as_str(), r.resume.as_deref(), r.project_dir.as_path(), r.program.as_slice()), ("pinned-r1", Some("c-7"), Path::new("/w/pinned"), ["claude".to_string()].as_slice()), "the last conversation of the journal, the old name");
             assert_eq!(log[0].resume, None, "the plain launch continues nothing");
         }
-        assert_eq!(stored(&path).name_counters["pinned"], counter, "the name counter is not spent");
+        assert_eq!(stored(&mut ui, &path).name_counters["pinned"], counter, "the name counter is not spent");
         assert!(ui.link.is_waiting() && ui.state.launching);
-        assert_eq!(stored(&path).tabs.iter().map(|t| t.session.as_str()).collect::<Vec<_>>(), ["n1"], "the dead tab stays until the new one is up");
+        assert_eq!(stored(&mut ui, &path).tabs.iter().map(|t| t.session.as_str()).collect::<Vec<_>>(), ["n1"], "the dead tab stays until the new one is up");
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n2".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
-        let file = stored(&path);
+        let file = stored(&mut ui, &path);
         assert_eq!(file.tabs.iter().map(|t| (t.session.as_str(), t.launch_name.as_str(), t.claude_session_id.as_deref())).collect::<Vec<_>>(), [("n2", "pinned-r1", Some("c-7"))]);
         assert_eq!(file.selected_tab.get(Path::new("/w/pinned")).map(String::as_str), Some("n2"));
         assert_eq!(ui.state.selected_session, Some(stable_id("n2")));
@@ -1275,8 +1282,8 @@ mod ui_tests {
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
         click(&mut ui, &mut cx, Key::from_text("drop-tab"));
-        assert!(stored(&path).tabs.is_empty());
-        assert!(stored(&path).selected_tab.is_empty());
+        assert!(stored(&mut ui, &path).tabs.is_empty());
+        assert!(stored(&mut ui, &path).selected_tab.is_empty());
         assert_eq!(ui.state.selected_session, None);
         assert!(row_of(&ui, stable_id("n1")).is_none() && ui.link.dead_sessions().is_empty());
         assert!(ui.laid.get(Key::from_text("dead-card")).is_none() && ui.laid.get(super::super::overview::title_key()).is_some());
@@ -1304,7 +1311,7 @@ mod ui_tests {
         ui.submit(request(vec![Command::Select("/w/plain".into())], None));
         ui.run_commands(&mut cx);
         assert_eq!(ui.state.selected_project, project_id(&ui, "/w/plain"));
-        assert_eq!(stored(&path).selected_project, Some(PathBuf::from("/w/plain")));
+        assert_eq!(stored(&mut ui, &path).selected_project, Some(PathBuf::from("/w/plain")));
         assert!(requests.borrow().is_empty() && ui.commands.is_empty(), "choosing starts nothing");
         ui.submit(request(vec![Command::Select("/w/nope".into())], None));
         ui.run_commands(&mut cx);
@@ -1437,7 +1444,7 @@ mod ui_tests {
         let w = world(vec![]);
         let path = state_file("cfg-redo");
         let (mut store, _) = Store::open(path.clone());
-        let tab = |session: &str, program: &str| Tab { session: session.into(), project: PathBuf::from("/w/pinned"), launch_name: session.into(), program: program.into(), claude_session_id: None };
+        let tab = |session: &str, program: &str| Tab { session: session.into(), project: PathBuf::from("/w/pinned"), launch_name: session.into(), program: program.into(), claude_session_id: None, ..Tab::default() };
         store.put_tab(tab("c1", "claude")).unwrap();
         store.put_tab(tab("c2", "/opt/claude/bin/claude attach j")).unwrap();
         store.put_tab(tab("s1", "sh")).unwrap();

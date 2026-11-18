@@ -188,6 +188,7 @@ impl super::Ui {
     /// A click on the ring, the bar or an item of the account menu; `None` when the key is none of them.
     pub(super) fn chrome_click(&mut self, key: Key, cx: &mut crate::app::Cx) -> Option<bool> {
         if key == super::usage::ring_key() { return Some(self.open_usage()); }
+        if key == super::usage::refresh_key() { return Some(self.usage.refresh()); }
         if key == bar_key() { return Some(self.open_account_menu()); }
         let (_, act, _) = ITEMS[item_index(key)?];
         self.account.close();

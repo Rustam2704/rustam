@@ -14,6 +14,14 @@
 //!   for the paragraphs that are in the tree;
 //! - what has the keyboard: `Reader.focus`, one value for the reader (the text, the search field or the composer). Ctrl+F,
 //!   Esc and a click move it; the keys, the paste and the input method go to the field that has it and to no other;
+//! - the search field: `Ready.find` (a `rustam_edit::Editor`, as the composer's), and the text searched for, `Ready.query` (its first
+//!   line). Every edit of the field makes the query follow it (`sync_query`); the pager finds the hits;
+//! - the selection of the conversation's text: `Ready.chosen`, two places (block, byte of the paragraph's whole text, `Spot`), not
+//!   points of the screen, so scrolling, zoom and a new layout keep it; a reading of the same file keeps it when the paragraphs it
+//!   covers did not change, another conversation has none. A press of the left button on a paragraph begins it (`Ready.drag`), the
+//!   moves of the pointer carry it (above or below the text they scroll the reader, one step a move), the release puts it in the
+//!   primary selection; Ctrl+C copies it. Its text is made from the conversation, never from the screen;
+//! - the size of the text: the config's `font` size (`Settings`, given to every layout) times the zoom; the tool output is 0.9 of it;
 //! - the message being written: `Reader.compose` (`Composer`: the `rustam_edit::Editor`, the scroll of the field, whether the
 //!   message is on its way). It lives as long as the reader is open. Sending asks `Ui` to start a session that resumes the
 //!   conversation with the text as its first message (`reader_send`); the field is emptied by the `Added` of that session,
@@ -25,18 +33,27 @@
 //!   watches the transcript files: this window has no event for them, so the owner asks;
 //! - the font zoom of the reader and the composer: `Host.zoom`, one value for every reader of the window (it lives as long as the
 //!   window); a change makes the pager forget the heights and keep the first visible paragraph;
-//! - what is not here: pasted pictures and their thumbnails.
+//! - pasted pictures and attached picture files (the old hub's `connect_attachments`): the composer asks the board with
+//!   `Cx::paste_picture`, so a bare picture comes as its bytes (the terminal asks with `Cx::paste` and never gets them). The
+//!   picture is saved as a PNG in the old hub's paste folder on a worker; the worker's answer comes through the reader's work
+//!   channel (`Work`) and its `@path` is put at the caret. A picture file's thumbnail is made on a worker too;
+//! - the thumbnails: `Composer.thumbs` (where each stands in the text, its `@path`, whether it shows) and `Composer.pictures`
+//!   (their pixels, which the painter draws through `Host::thumbs`). The text is the editor's; the thumbnails follow its
+//!   changes in `Composer::sync_thumbs` (before every layout) and are never part of the text sent;
+//! - the paste folder's old files: removed once, at the window's start, on a worker (`Host::attach`).
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::SystemTime;
+use std::time::{Duration as Interval, Instant, SystemTime};
 use calloop::{LoopHandle, channel};
+use unicode_segmentation::UnicodeSegmentation;
 use chrono::{Duration, Local, Utc};
 use rustam_data::store::transcript::{self, Block, Role, Transcript};
 use rustam_edit::{Editor, Move, Pos};
 use rustam_pager::{Hit, Item, Pager};
-use rustam_tree::{Align, Behave, Color, Cursor, Edges, Fills, Flex, Key, Kind, Leaf, Measure, Node, Offset, ScrollAxis, ScrollSpec, Span, Stroke, TextSpec, Point, logical_px};
+use rustam_tree::{Align, Behave, Color, Cursor, Edges, Fills, Flex, ImageRef, ImageSource, Key, Kind, Leaf, Measure, Node, Offset, RectPx, ScrollAxis, ScrollSpec, Span, Stroke, TextSpec, Point, logical_px};
+use tiny_skia::{IntSize, Pixmap};
 use crate::app::{Board, Cx, ImeArea, Pasted, Rect};
 use crate::panel_render::text::TextStyle;
 use crate::wl::Win;
@@ -55,6 +72,12 @@ pub fn compose_field_key() -> Key { Key::from_text("reader-compose") }
 pub fn compose_scroll_key() -> Key { Key::from_text("reader-compose-scroll") }
 pub fn compose_send_key() -> Key { Key::from_text("reader-compose-send") }
 pub fn find_key() -> Key { Key::from_text("reader-find") }
+fn find_text_key() -> Key { Key::from_text("reader-find-text") }
+/// The key of a paragraph of the conversation in the tree (its id is its block's index) and of its text.
+fn para_key(id: u64) -> Key { Key::from_text("para").child_number(id) }
+/// The size of the search field's text, and its padding on the left.
+const FIND_SIZE: f32 = 12.0;
+const FIND_PAD: f32 = 8.0;
 /// The buttons of the reader's bar (the "Tool output" switch is `READER_TOOLS`).
 pub fn resume_key() -> Key { Key::from_text("reader-resume") }
 pub fn refresh_key() -> Key { Key::from_text("reader-refresh") }
@@ -114,24 +137,34 @@ fn name_of(role: Role) -> Option<&'static str> {
 fn label_color(role: Role) -> Color {
     match role { Role::User => rgba(27, 167, 233), Role::Assistant => rgba(216, 216, 216), _ => rgba(138, 138, 138) }
 }
-/// The text of a paragraph: the label line (role and local time; none for a tool call) and the text. The second
-/// number is where the text begins in the joined string (what the hits count from).
-fn spec_of(block: &Block, zoom: f32) -> (TextSpec, usize) {
+/// The label line of a paragraph as the old hub's text has it: the role and the local time, then a new line; none for a tool call.
+fn label_of(block: &Block) -> Option<String> {
+    let name = name_of(block.role)?;
+    Some(block.time.map_or_else(|| format!("{name}\n"), |t| format!("{name} · {}\n", t.with_timezone(&Local).format("%H:%M"))))
+}
+/// The whole text of a paragraph, its label line and its text: what the selection counts its places in.
+fn full_of(block: &Block) -> String {
+    let mut full = label_of(block).unwrap_or_default();
+    full.push_str(&block.text);
+    full
+}
+/// The tool output is smaller: the old hub's `tool_result` tag has the scale 0.9.
+const TOOL_SCALE: f32 = 0.9;
+/// The size of the reader's text, logical px: the size of the config's `font` (pt, at 96 dpi, as GTK takes it) times the zoom.
+fn text_px(pt: f64, zoom: f32) -> f32 { (pt * 96.0 / 72.0) as f32 * zoom }
+/// The text of a paragraph at the size `size` (logical px): the label line (role and local time; none for a tool call) and the
+/// text, both of the paragraph's size, as one tag of the old hub covers both. The second number is where the text begins in the
+/// joined string (what the hits count from).
+fn spec_of(block: &Block, size: f32) -> (TextSpec, usize) {
+    let size = if block.role == Role::ToolResult { size * TOOL_SCALE } else { size };
     let mut spans = Vec::new();
     let mut body_at = 0;
-    if let Some(name) = name_of(block.role) {
-        let label = block.time.map_or_else(|| name.to_string(), |t| format!("{name} · {}", t.with_timezone(&Local).format("%H:%M")));
-        let line = format!("{label}\n");
+    if let Some(line) = label_of(block) {
         body_at = line.len();
-        spans.push(Span { text: line, color: label_color(block.role), size: 12.0 * zoom, weight: 700, italic: false, image: None });
+        spans.push(Span { text: line, color: label_color(block.role), size, weight: 700, italic: false, image: None });
     }
-    let (color, size) = match block.role {
-        Role::User => (rgba(230, 238, 243), 13.0),
-        Role::Assistant => (rgba(216, 216, 216), 13.0),
-        Role::ToolResult => (rgba(138, 138, 138), 12.0),
-        _ => (rgba(138, 138, 138), 13.0),
-    };
-    spans.push(Span { text: block.text.clone(), color, size: size * zoom, weight: 400, italic: matches!(block.role, Role::System | Role::Summary), image: None });
+    let color = match block.role { Role::User => rgba(230, 238, 243), Role::Assistant => rgba(216, 216, 216), _ => rgba(138, 138, 138) };
+    spans.push(Span { text: block.text.clone(), color, size, weight: 400, italic: matches!(block.role, Role::System | Role::Summary), image: None });
     (TextSpec { spans, wrap: true, ellipsis: false, selectable: false }, body_at)
 }
 
@@ -159,19 +192,27 @@ fn logical(device: i32, scale: u32) -> f32 { device as f32 * 120.0 / scale.max(1
 
 /// A box under the text, device pixels inside the paragraph, and whether it is the current hit.
 type Box4 = (i32, i32, i32, i32, bool);
-/// The boxes of the hits `hits` of one paragraph: where the text of each lies, from the same layout the painter makes.
-fn hit_boxes(spec: &TextSpec, body_at: usize, (width, scale): (i32, u32), cx: &Cx, hits: &[Hit], (first, current): (usize, Option<usize>)) -> Vec<Box4> {
+/// Where each piece of a layout begins in the joined text of its spans (the pieces leave the new lines out).
+fn piece_starts(full: &str, pieces: &[text::Piece]) -> Vec<usize> {
+    let mut at = 0;
+    pieces.iter().map(|piece| {
+        while full[at..].starts_with('\n') { at += 1; }
+        let start = at;
+        at += piece.text.len();
+        start
+    }).collect()
+}
+/// The boxes under the byte ranges `ranges` of the joined text of `spec`, device pixels inside the paragraph, each with the
+/// number of its range; from the same layout the painter makes.
+fn range_boxes(spec: &TextSpec, (width, scale): (i32, u32), cx: &Cx, ranges: &[(usize, usize)]) -> Vec<(usize, i32, i32, i32, i32)> {
     let measure = |s: &str, st: &TextStyle| cx.measure_text(s, st);
     let lines = text::layout(spec, Some(width), scale, measure);
     let full: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
+    let starts = piece_starts(&full, &lines.pieces);
     let mut out = Vec::new();
-    for (k, hit) in hits.iter().enumerate() {
-        let (start, end) = (hit.start + body_at, hit.end + body_at);
-        let mut at = 0;
-        for piece in &lines.pieces {
-            while full[at..].starts_with('\n') { at += 1; }
-            let (from, to) = (at, at + piece.text.len());
-            at = to;
+    for (k, &(start, end)) in ranges.iter().enumerate() {
+        for (piece, &from) in lines.pieces.iter().zip(&starts) {
+            let to = from + piece.text.len();
             let (a, b) = (start.max(from), end.min(to));
             if a >= b { continue; }
             let st = text::style(&piece.span, 1.0);
@@ -179,14 +220,76 @@ fn hit_boxes(spec: &TextSpec, body_at: usize, (width, scale): (i32, u32), cx: &C
             let x0 = measure(head, &st).w as i32;
             let x1 = measure(upto, &st).w as i32;
             let height = measure("Mg", &st).h as i32;
-            out.push((piece.x + x0, piece.y, (x1 - x0).max(1), height.max(1), current == Some(first + k)));
+            out.push((k, piece.x + x0, piece.y, (x1 - x0).max(1), height.max(1)));
         }
     }
     out
 }
+/// The boxes of the hits `hits` of one paragraph: where the text of each lies.
+fn hit_boxes(spec: &TextSpec, body_at: usize, size: (i32, u32), cx: &Cx, hits: &[Hit], (first, current): (usize, Option<usize>)) -> Vec<Box4> {
+    let ranges: Vec<_> = hits.iter().map(|h| (h.start + body_at, h.end + body_at)).collect();
+    range_boxes(spec, size, cx, &ranges).into_iter().map(|(k, x, y, w, h)| (x, y, w, h, current == Some(first + k))).collect()
+}
+/// The place in the joined text of a laid-out paragraph nearest to the point (`x`, `y`), device pixels inside the paragraph: on
+/// the line the point is on, the boundary of characters nearest to it; above the first line the beginning, below the last the end.
+fn spot_in(full: &str, lines: &text::Lines, measure: impl Fn(&str, &TextStyle) -> crate::app::Size, (x, y): (i32, i32)) -> usize {
+    let starts = piece_starts(full, &lines.pieces);
+    if y >= lines.size.h { return full.len(); }
+    let Some(line) = lines.pieces.iter().map(|p| p.y).filter(|&top| top <= y).max() else { return 0 };
+    let on: Vec<usize> = (0..lines.pieces.len()).filter(|&k| lines.pieces[k].y == line).collect();
+    let Some(&last) = on.last() else { return 0 };
+    for &k in &on {
+        let piece = &lines.pieces[k];
+        let st = text::style(&piece.span, 1.0);
+        if k != last && x >= piece.x + measure(&piece.text, &st).w as i32 { continue; }
+        let mut left = 0;
+        for (i, g) in piece.text.grapheme_indices(true) {
+            let right = measure(&piece.text[..i + g.len()], &st).w as i32;
+            if x < piece.x + (left + right) / 2 { return starts[k] + i; }
+            left = right;
+        }
+        return starts[k] + piece.text.len();
+    }
+    starts[last] + lines.pieces[last].text.len()
+}
+/// The word of `full` at the byte `at` (the boundaries of words as Unicode gives them; a run of blanks is a word of its own).
+fn word_at(full: &str, at: usize) -> (usize, usize) {
+    let mut found = (full.len(), full.len());
+    for (start, word) in full.split_word_bound_indices() {
+        found = (start, start + word.len());
+        if at < start + word.len() { break; }
+    }
+    found
+}
+/// The line of `full` at the byte `at`: from the new line before it to the new line after it.
+fn line_at(full: &str, at: usize) -> (usize, usize) {
+    let at = at.min(full.len());
+    let start = full[..at].rfind('\n').map_or(0, |n| n + 1);
+    let end = full[at..].find('\n').map_or(full.len(), |n| at + n);
+    (start, end)
+}
 
-/// One paragraph in the tree.
-struct Para { id: u64, spec: TextSpec, height: i32, boxes: Vec<Box4> }
+/// A place in the text of the conversation: the block (its index in the conversation, which is also its paragraph's id) and the
+/// byte in the paragraph's whole text (`full_of`). Not a place on the screen: scrolling, zoom and a new layout do not move it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Spot { block: usize, at: usize }
+/// What a drag selects by: characters (one click), words (two) or lines (three), as a text view of GTK does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unit { Char, Word, Line }
+/// A press of the left button on the text that is waiting for its release: what it selects by, the part it selected first,
+/// whether the pointer moved since, and whether the selection stays when it did not (two or three clicks, Shift).
+struct Drag { unit: Unit, origin: (Spot, Spot), moved: bool, keep: bool }
+/// The last press on the text, to count two and three clicks.
+struct Clicks { at: Instant, block: usize, point: (f64, f64), n: u8 }
+/// Clicks closer in time than this, on the same place, are one double or triple click (the terminal's value).
+const MULTI_CLICK: Interval = Interval::from_millis(400);
+/// ... and closer than this, logical points.
+const CLICK_SLOP: f64 = 4.0;
+/// The colour under the selected text.
+const CHOSEN: Color = Color { r: 38, g: 79, b: 120, a: 255 };
+
+/// One paragraph in the tree: its text, its height, the boxes of the hits and of the selection under its text.
+struct Para { id: u64, spec: TextSpec, height: i32, boxes: Vec<Box4>, chosen: Vec<(i32, i32, i32, i32)> }
 /// What is in the tree now: the paragraphs of the window and the room before and after them.
 #[derive(Default)]
 struct Frame { scale: u32, first_y: i64, total: i64, paras: Vec<Para> }
@@ -200,8 +303,16 @@ struct Ready {
     /// The blocks that are paragraphs now (indices into `blocks`).
     shown: Vec<usize>,
     pager: Pager,
-    /// The search text; the pager holds its hits.
+    /// The text searched for (the first line of the field), and the field it is typed in; the pager holds the hits.
     query: String,
+    find: Editor,
+    /// The selection of the text, as (where it began, where it ends); none when nothing is selected. A press of the button on the
+    /// text that is waiting for its release, and the last press (for double and triple clicks).
+    chosen: Option<(Spot, Spot)>,
+    drag: Option<Drag>,
+    clicks: Option<Clicks>,
+    /// The size of the config's font the heights were measured at, pt.
+    pt: f64,
     /// What the pager was made for (0: not yet).
     scale: u32,
     width: i32,
@@ -218,18 +329,124 @@ struct Ready {
     measured: u64,
 }
 impl Ready {
-    fn new(t: Transcript, zoom: f32) -> Self {
-        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), scale: 0, width: 0, viewport: 0, to_end: true, frame: Frame::default(), previous: t.previous, zoom, measured: 0 };
+    fn new(t: Transcript, zoom: f32, pt: f64) -> Self {
+        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), chosen: None, drag: None, clicks: None, pt, scale: 0, width: 0, viewport: 0, to_end: true, frame: Frame::default(), previous: t.previous, zoom, measured: 0 };
         ready.reshow();
         ready
     }
     /// The same file, read again: the paragraphs are the new ones, the switch and the search stay, the first visible paragraph stays
-    /// where it is on the screen, and a reader that was at the end stays at the end.
+    /// where it is on the screen, and a reader that was at the end stays at the end. The selection stays when the paragraphs it
+    /// covers are the same; else it goes.
     fn update(&mut self, t: Transcript) {
         let at_end = self.viewport > 0 && self.pager.at_end(self.viewport);
+        if let Some((a, b)) = self.chosen {
+            let (from, to) = (a.block.min(b.block), a.block.max(b.block));
+            let same = to < t.blocks.len() && (from..=to).all(|i| { let (old, new) = (&self.blocks[i], &t.blocks[i]); old.role == new.role && old.time == new.time && old.text == new.text });
+            if !same { self.chosen = None; self.drag = None; }
+        }
         self.blocks = t.blocks; self.truncated = t.truncated; self.total_lines = t.total_lines; self.previous = t.previous;
         self.reshow();
         if at_end { self.pager.scroll_to_end(self.viewport); }
+    }
+    /// The logical px of the text now.
+    fn size(&self) -> f32 { text_px(self.pt, self.zoom) }
+    fn shown_block(&self, block: usize) -> bool { self.blocks.get(block).is_some_and(|b| self.tools || b.role != Role::ToolResult) }
+    /// The selection in reading order, when it is not empty.
+    fn ordered(&self) -> Option<(Spot, Spot)> {
+        let (a, b) = self.chosen?;
+        (a != b).then(|| (a.min(b), a.max(b)))
+    }
+    /// The part `unit` of the text around `spot`.
+    fn unit_at(&self, spot: Spot, unit: Unit) -> (Spot, Spot) {
+        let full = full_of(&self.blocks[spot.block]);
+        let (a, b) = match unit { Unit::Char => (spot.at, spot.at), Unit::Word => word_at(&full, spot.at), Unit::Line => line_at(&full, spot.at) };
+        (Spot { block: spot.block, at: a }, Spot { block: spot.block, at: b })
+    }
+    /// How many clicks a press at `point` (logical) on `block` at `now` makes: two or three when the one before was close in
+    /// time and place (a fourth begins again at one).
+    fn count_click(&mut self, now: Instant, block: usize, point: (f64, f64)) -> u8 {
+        let n = match &self.clicks {
+            Some(c) if now.saturating_duration_since(c.at) <= MULTI_CLICK && c.block == block && (c.point.0 - point.0).abs() <= CLICK_SLOP && (c.point.1 - point.1).abs() <= CLICK_SLOP => if c.n >= 3 { 1 } else { c.n + 1 },
+            _ => 1,
+        };
+        self.clicks = Some(Clicks { at: now, block, point, n });
+        n
+    }
+    /// A press of the left button on the text: with Shift the selection is carried to `spot`; else one click puts its beginning
+    /// there, two select the word, three the line. The drag that follows goes on by the same unit.
+    fn press(&mut self, spot: Spot, clicks: u8, shift: bool) {
+        if shift && let Some((anchor, _)) = self.chosen {
+            self.chosen = Some((anchor, spot));
+            self.drag = Some(Drag { unit: Unit::Char, origin: (anchor, anchor), moved: false, keep: true });
+            return;
+        }
+        let unit = match clicks { 1 => Unit::Char, 2 => Unit::Word, _ => Unit::Line };
+        let (a, b) = self.unit_at(spot, unit);
+        self.chosen = Some((a, b));
+        self.drag = Some(Drag { unit, origin: (a, b), moved: false, keep: clicks >= 2 });
+    }
+    /// The pointer moved with the button held, to `spot`: the selection runs from the part first selected to the unit there.
+    fn drag_to(&mut self, spot: Spot) -> bool {
+        let Some(drag) = self.drag.as_ref() else { return false };
+        let ((from, to), origin) = (self.unit_at(spot, drag.unit), drag.origin);
+        let next = if from < origin.0 { (origin.1, from) } else { (origin.0, to) };
+        if let Some(d) = self.drag.as_mut() { d.moved = true; }
+        let changed = self.chosen != Some(next);
+        self.chosen = Some(next);
+        changed
+    }
+    /// The button went up: a click without a move leaves no selection; else the selected text (for the primary selection).
+    fn release(&mut self) -> (bool, Option<String>) {
+        let Some(drag) = self.drag.take() else { return (false, None) };
+        if !drag.moved && !drag.keep { let had = self.chosen.take().is_some(); return (had, None); }
+        (false, self.selected_text())
+    }
+    /// The selected text, taken from the conversation (not from the screen): as the old hub's text view gives it, each paragraph is
+    /// its label line and its text followed by an empty line; the paragraphs the "Tool output" switch hides are left out.
+    fn selected_text(&self) -> Option<String> {
+        let (a, b) = self.ordered()?;
+        let mut out = String::new();
+        for block in a.block..=b.block {
+            if !self.shown_block(block) { continue; }
+            let full = full_of(&self.blocks[block]);
+            let from = if block == a.block { a.at.min(full.len()) } else { 0 };
+            let to = if block == b.block { b.at.min(full.len()) } else { full.len() };
+            out.push_str(full.get(from..to.max(from)).unwrap_or_default());
+            if block != b.block { out.push_str("\n\n"); }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+    /// The script's `reader-select A B`: from the beginning of the `first` word to the end of the `last` one, counting the words
+    /// (runs of non-blanks) of the paragraphs shown, from 1.
+    fn select_words(&mut self, first: usize, last: usize) -> bool {
+        let (mut n, mut from, mut to) = (0usize, None, None);
+        'blocks: for &block in &self.shown {
+            let full = full_of(&self.blocks[block]);
+            let mut start = None;
+            for (i, c) in full.char_indices().chain(std::iter::once((full.len(), ' '))) {
+                match (c.is_whitespace(), start) {
+                    (false, None) => start = Some(i),
+                    (true, Some(s)) => {
+                        n += 1;
+                        if n == first { from = Some(Spot { block, at: s }); }
+                        if n == last { to = Some(Spot { block, at: i }); break 'blocks; }
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (Some(a), Some(b)) = (from, to) else { return false };
+        self.chosen = Some((a, b));
+        true
+    }
+    /// The search text follows the field: when the first line of the field changed, the hits are found again and the first one shown.
+    fn sync_query(&mut self, m: &dyn Measure, scale: u32) {
+        let text = self.find.text();
+        let line = text.split(['\r', '\n']).next().unwrap_or("").to_string();
+        if line == self.query { return; }
+        self.query = line;
+        if self.query.is_empty() { self.pager.search("", false); } else { self.research(m, scale); }
     }
     /// The paragraphs for the switch as it is now; the anchor stays, the search runs again.
     fn reshow(&mut self) {
@@ -246,13 +463,13 @@ impl Ready {
     fn step(&mut self, dir: i32, m: &dyn Measure, scale: u32) {
         let found = if dir >= 0 { self.pager.next_hit().is_some() } else { self.pager.prev_hit().is_some() };
         let Some(hit) = self.pager.current_hit().filter(|_| found) else { return };
-        let (blocks, zoom) = (&self.blocks, self.zoom);
-        let mut measure = |item: &Item, w: i32| m.text(&spec_of(&blocks[item.id as usize], zoom).0, Some(w), scale).h;
+        let (blocks, size) = (&self.blocks, self.size());
+        let mut measure = |item: &Item, w: i32| m.text(&spec_of(&blocks[item.id as usize], size).0, Some(w), scale).h;
         self.pager.reveal_hit(hit, self.viewport, &mut measure);
     }
     fn counter(&self) -> String { format!("{} из {}", self.pager.current_hit().map_or(0, |c| c + 1), self.pager.hits().len()) }
-    /// Everything that depends on the window: scale, width, the position, the paragraphs of the view.
-    fn prepare(&mut self, state: &mut ViewState, cx: &Cx, cache: &MeasureCache, composer: i32, zoom: f32) {
+    /// Everything that depends on the window: scale, width, the font, the position, the paragraphs of the view.
+    fn prepare(&mut self, state: &mut ViewState, cx: &Cx, cache: &MeasureCache, composer: i32, (zoom, pt): (f32, f64)) {
         let scale = state.scale120.max(1);
         if self.scale != scale {
             self.scale = scale;
@@ -260,11 +477,12 @@ impl Ready {
             self.width = 0; self.to_end = true;
             self.reshow();
         }
-        if self.zoom != zoom {
+        if self.zoom != zoom || self.pt != pt {
             // A text of another size has other heights at the same width: the pager forgets them and keeps the first visible paragraph.
-            self.zoom = zoom;
+            self.zoom = zoom; self.pt = pt;
             self.pager.forget_heights();
         }
+        let size = self.size();
         let width = (state.work_width_px() - 2 * px(PAD, scale)).max(1);
         if width != self.width { self.width = width; self.pager.set_width(width); }
         let note = if self.truncated { px(NOTE, scale) } else { 0 };
@@ -273,18 +491,26 @@ impl Ready {
         if std::mem::take(&mut self.to_end) { self.pager.scroll_to_end(viewport); }
         let m = TextMeasure::new(cx, cache);
         let (blocks, mut asked) = (&self.blocks, 0u64);
-        let mut measure = |item: &Item, w: i32| { asked += 1; m.text(&spec_of(&blocks[item.id as usize], zoom).0, Some(w), scale).h };
+        let mut measure = |item: &Item, w: i32| { asked += 1; m.text(&spec_of(&blocks[item.id as usize], size).0, Some(w), scale).h };
         let window = self.pager.window(viewport, px(MARGIN, scale), &mut measure);
         self.measured += asked;
         state.tree.scroll.insert(READER_SCROLL, Offset { x: 0, y: i32::try_from(window.offset).unwrap_or(i32::MAX) });
         let current = self.pager.current_hit();
+        let chosen = self.ordered();
         let paras = window.items.iter().map(|p| {
             let item = self.pager.item(p.index);
-            let (spec, body_at) = spec_of(&self.blocks[item.id as usize], zoom);
+            let block = item.id as usize;
+            let (spec, body_at) = spec_of(&self.blocks[block], size);
             let hits = self.pager.hits_in(p.index);
             let first = self.pager.hits().partition_point(|h| h.item < p.index);
             let boxes = if hits.is_empty() { Vec::new() } else { hit_boxes(&spec, body_at, (width, scale), cx, hits, (first, current)) };
-            Para { id: item.id, spec, height: p.height, boxes }
+            // The part of this paragraph the selection covers: only a paragraph it touches gets boxes (and is drawn again).
+            let range = chosen.filter(|(a, b)| (a.block..=b.block).contains(&block)).map(|(a, b)| {
+                let len = spec.spans.iter().map(|s| s.text.len()).sum::<usize>();
+                (if a.block == block { a.at.min(len) } else { 0 }, if b.block == block { b.at.min(len) } else { len })
+            }).filter(|(from, to)| to > from);
+            let chosen = range.map(|r| range_boxes(&spec, (width, scale), cx, &[r]).into_iter().map(|(_, x, y, w, h)| (x, y, w, h)).collect()).unwrap_or_default();
+            Para { id: item.id, spec, height: p.height, boxes, chosen }
         }).collect();
         self.frame = Frame { scale, first_y: window.items.first().map_or(0, |p| p.y), total: window.total, paras };
     }
@@ -295,6 +521,10 @@ enum Body { Loading, Failed(String), Ready(Box<Ready>) }
 /// What has the keyboard in the reader: one field at a time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Focus { #[default] Text, Search, Compose }
+
+/// What a key did for the search field: nothing, an edit (the search follows it), or a step to the next (1) or previous (-1) hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindKey { Ignored, Edited, Step(i32) }
 
 /// What a key did in the composer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,9 +546,92 @@ struct Composer {
     /// The caret's line inside the visible text, device pixels from its top, and the height of a line.
     caret_y: i32,
     line_h: i32,
+    /// The thumbnails in the text, and their pixels by id.
+    thumbs: Vec<Thumb>,
+    pictures: Thumbs,
+    /// The text and the editor's revision the thumbnails were last placed for.
+    thumb_text: String,
+    thumb_rev: u64,
 }
 impl Composer {
-    fn new() -> Self { Self { editor: Editor::new(), sending: false, top: 0, seen: (u64::MAX, Pos::START), box_h: FIELD_MIN, zoom: 1.0, caret_y: 0, line_h: 0 } }
+    fn new() -> Self {
+        let editor = Editor::new();
+        let thumb_rev = editor.revision();
+        Self { editor, sending: false, top: 0, seen: (u64::MAX, Pos::START), box_h: FIELD_MIN, zoom: 1.0, caret_y: 0, line_h: 0, thumbs: Vec::new(), pictures: Thumbs::new(), thumb_text: String::new(), thumb_rev }
+    }
+    /// The thumbnails follow an edit of the text from `p` to `old_end` (in the old text) that changed its length by `delta`: one
+    /// after it moves, one inside it goes (its place was taken away), one at `p` moves only when the edit put text there.
+    fn moved(&mut self, p: usize, old_end: usize, delta: isize) {
+        self.thumbs.retain_mut(|t| {
+            if t.at > p && t.at < old_end { return false; }
+            if t.at >= old_end && (t.at > p || old_end == p) { t.at = t.at.saturating_add_signed(delta); }
+            true
+        });
+    }
+    /// A thumbnail shows while its `@path` follows it unchanged; the pixels of the ones gone are dropped.
+    fn mark_visible(&mut self) {
+        let text = &self.thumb_text;
+        for t in &mut self.thumbs { t.visible = text.get(t.at..).is_some_and(|rest| rest.starts_with(&t.text)); }
+        let thumbs = &self.thumbs;
+        self.pictures.retain(|id, _| thumbs.iter().any(|t| t.id == *id));
+    }
+    /// The thumbnails follow the editor's text as it is now (the old hub's child anchors and `sync_thumbs`).
+    fn sync_thumbs(&mut self) {
+        if self.editor.revision() == self.thumb_rev { return; }
+        self.thumb_rev = self.editor.revision();
+        let new = self.editor.text();
+        if !self.thumbs.is_empty() { let (p, end, delta) = changed(&self.thumb_text, &new); self.moved(p, end, delta); }
+        self.thumb_text = new;
+        self.mark_visible();
+    }
+    /// Puts the pieces at the caret (replacing the selection), each as `text ` with a blank in front when the caret follows a
+    /// non-blank; a picture's piece gets its thumbnail in front of its text (the old hub's `insert_pieces`). Returns the
+    /// thumbnails still to be made from files, as (id, file).
+    fn insert_pieces(&mut self, pieces: Vec<Piece>, next: &mut u64) -> Vec<(u64, PathBuf)> {
+        self.sync_thumbs();
+        let lines = self.editor.lines();
+        let len = self.thumb_text.len();
+        let (a, b) = self.editor.selection().map_or_else(|| { let c = text_offset(lines, self.editor.caret()); (c, c) }, |(s, e)| (text_offset(lines, s), text_offset(lines, e)));
+        let (a, b) = (a.min(len), b.min(len));
+        let mut s = String::new();
+        if self.thumb_text[..a].chars().next_back().is_some_and(|c| !c.is_whitespace()) { s.push(' '); }
+        let (mut made, mut jobs) = (Vec::new(), Vec::new());
+        for piece in pieces {
+            if let Some(source) = piece.thumb {
+                let id = *next;
+                *next += 1;
+                let mut thumb = Thumb { id, at: a + s.len(), text: piece.text.clone(), visible: true, size: None };
+                match source {
+                    Source::Made(t) => { thumb.size = Some(t.size); self.pictures.insert(id, t.pixmap); }
+                    Source::File(path) => jobs.push((id, path)),
+                }
+                made.push(thumb);
+            }
+            s.push_str(&piece.text);
+            s.push(' ');
+        }
+        self.editor.insert(&s);
+        self.moved(a, b, s.len() as isize - (b - a) as isize);
+        self.thumbs.extend(made);
+        self.thumb_text = self.editor.text();
+        self.thumb_rev = self.editor.revision();
+        self.mark_visible();
+        jobs
+    }
+    /// The thumbnails to draw now, in the order of the text, as (offset, picture).
+    fn marks(&self) -> Vec<(usize, ImageRef)> {
+        if self.thumb_rev != self.editor.revision() { return Vec::new(); }
+        let mut marks: Vec<_> = self.thumbs.iter().filter(|t| t.visible && self.pictures.contains_key(&t.id))
+            .filter_map(|t| t.size.map(|(w, h)| (t.at, ImageRef { source: ImageSource::Raster(t.id), width: w as f32, height: h as f32 })))
+            .collect();
+        marks.sort_by_key(|m| m.0);
+        marks
+    }
+    /// The field's text as spans (selection, caret) with the thumbnails in it.
+    fn spans(&self, size: f32, caret: Color) -> Vec<Span> {
+        let at = text_offset(self.editor.lines(), self.editor.caret());
+        place_images(edit_spans_with(&self.editor, size, caret), (at, 1 + usize::from(self.editor.preedit().is_some())), &self.marks())
+    }
     fn wrapped(spans: Vec<Span>) -> TextSpec { TextSpec { spans, wrap: true, ellipsis: false, selectable: false } }
     fn plain(text: String, size: f32) -> Vec<Span> { vec![Span { text, color: super::overview::TEXT, size, weight: 400, italic: false, image: None }] }
     /// Measure the field for this window: the height of the box, the scroll that keeps the caret in view and the caret's line.
@@ -327,7 +640,8 @@ impl Composer {
         let scale = state.scale120.max(1);
         let width = (state.work_width_px() - px(2.0 * PAD + SEND_W + COMPOSE_GAP + 2.0 * FIELD_PAD_X, scale)).max(1);
         let size = TEXT_SIZE * self.zoom;
-        let total = m.text(&Self::wrapped(edit_spans_with(&self.editor, size, CLEAR)), Some(width), scale).h;
+        self.sync_thumbs();
+        let total = m.text(&Self::wrapped(self.spans(size, CLEAR)), Some(width), scale).h;
         self.box_h = (logical(total, scale) + 2.0 * FIELD_PAD_Y).clamp(FIELD_MIN, FIELD_MAX);
         let visible = (px(self.box_h, scale) - px(2.0 * FIELD_PAD_Y, scale)).max(1);
         let lines = self.editor.lines();
@@ -336,7 +650,8 @@ impl Composer {
         let mut head = full[..at].to_string();
         if let Some((preview, _)) = self.editor.preedit() { head.push_str(preview); }
         head.push_str(CARET);
-        let caret_bottom = m.text(&Self::wrapped(Self::plain(head, size)), Some(width), scale).h;
+        let before: Vec<_> = self.marks().into_iter().filter(|(t, _)| *t < at).collect();
+        let caret_bottom = m.text(&Self::wrapped(place_images(Self::plain(head, size), (usize::MAX, 0), &before)), Some(width), scale).h;
         self.line_h = m.text(&Self::wrapped(Self::plain("Mg".into(), size)), Some(width), scale).h.max(1);
         let mark = (self.editor.revision(), self.editor.caret());
         if mark != self.seen {
@@ -351,7 +666,10 @@ impl Composer {
     }
     /// The text of the field when it may be sent: not blank.
     fn sendable(&self) -> Option<String> { Some(self.editor.text().trim().to_owned()).filter(|t| !t.is_empty()) }
-    fn clear(&mut self) { self.editor.set_text(""); self.sending = false; self.top = 0; }
+    fn clear(&mut self) {
+        self.editor.set_text(""); self.sending = false; self.top = 0;
+        self.thumbs.clear(); self.pictures.clear(); self.thumb_text.clear(); self.thumb_rev = self.editor.revision();
+    }
     /// One key press. Esc is the reader's (it gives the keyboard back to the text).
     fn key(&mut self, keysym: u32, unshifted: u32, mods: Modifiers, typed: Option<&str>, cx: &mut Cx) -> Compose {
         let (ctrl, shift) = (mods.ctrl, mods.shift);
@@ -366,11 +684,12 @@ impl Composer {
             0xff54 => e.move_caret(Move::Down, shift),
             0xff50 => e.move_caret(if ctrl { Move::TextStart } else { Move::LineStart }, shift),
             0xff57 => e.move_caret(if ctrl { Move::TextEnd } else { Move::LineEnd }, shift),
-            0xff63 if shift => cx.paste(Board::Clipboard),
+            // The composer takes a bare picture from the board too (the terminal does not read it: Claude Code does).
+            0xff63 if shift => cx.paste_picture(Board::Clipboard),
             _ if ctrl && unshifted == 0x61 => e.select_all(),
             _ if ctrl && unshifted == 0x7a => { if shift { e.redo(); } else { e.undo(); } }
             _ if ctrl && unshifted == 0x79 => { e.redo(); }
-            _ if ctrl && unshifted == 0x76 => cx.paste(Board::Clipboard),
+            _ if ctrl && unshifted == 0x76 => cx.paste_picture(Board::Clipboard),
             _ if ctrl && unshifted == 0x63 => { if let Some(text) = e.selected_text() { cx.copy(Board::Clipboard, text); } }
             _ if ctrl && unshifted == 0x78 => { if let Some(text) = e.cut() { cx.copy(Board::Clipboard, text); } }
             _ if ctrl || mods.alt || mods.logo => return Compose::Ignored,
@@ -394,6 +713,155 @@ fn shell_quote(path: &Path) -> String {
     let s = path.to_string_lossy();
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./-_~".contains(c)) { return s.into_owned(); }
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+// ---- the composer's attachments: pasted pictures, picture files and their thumbnails (old hub transcript_page.rs:240-396) ----
+
+/// Pasted pictures are saved here until the message is sent (and pruned after `PASTE_KEEP`). It is the old hub's folder
+/// (`dirs::cache_dir()/demon-watcher/paste`), so the two windows share it.
+pub fn paste_dir() -> PathBuf {
+    let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    cache.join("demon-watcher").join("paste")
+}
+const PASTE_KEEP: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 3600);
+const THUMB_HEIGHT: i32 = 36;
+/// A picture file bigger than this gets no thumbnail.
+const THUMB_FILE_LIMIT: u64 = 20 << 20;
+/// The pixels of a thumbnail are made at this many times its size in points (sharp up to a scale of 2).
+const THUMB_DENSITY: u32 = 2;
+const PNG_MAGIC: [u8; 4] = [0x89, b'P', b'N', b'G'];
+
+/// `<dir>/<yyyymmdd-hhmmss-mmm>.png`
+fn pasted_png_path(dir: &Path, now: chrono::DateTime<Local>) -> PathBuf {
+    dir.join(format!("{}.png", now.format("%Y%m%d-%H%M%S-%3f")))
+}
+/// Claude Code's file mention: `@/abs/path` attaches the file to the message; a path with blanks needs `@"…"`.
+fn mention(path: &Path) -> String {
+    let p = path.to_string_lossy();
+    if p.chars().any(char::is_whitespace) { format!("@\"{p}\"") } else { format!("@{p}") }
+}
+fn is_image_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&e.to_ascii_lowercase().as_str()))
+}
+/// Thumbnail box: fixed height, width follows the aspect ratio within 24..=96 points.
+fn thumb_size(width: i32, height: i32) -> (i32, i32) {
+    if width <= 0 || height <= 0 { return (THUMB_HEIGHT, THUMB_HEIGHT); }
+    ((i64::from(THUMB_HEIGHT) * i64::from(width) / i64::from(height)).clamp(24, 96) as i32, THUMB_HEIGHT)
+}
+/// The size the picture takes inside its box, keeping its aspect (as the old hub's `Pixbuf::from_file_at_scale` makes it).
+fn fit_in(width: i32, height: i32, (bw, bh): (i32, i32)) -> (i32, i32) {
+    if width <= 0 || height <= 0 { return (bw, bh); }
+    let k = (f64::from(bw) / f64::from(width)).min(f64::from(bh) / f64::from(height));
+    (((f64::from(width) * k).round() as i32).max(1), ((f64::from(height) * k).round() as i32).max(1))
+}
+/// The PNG files of the folder older than `PASTE_KEEP` at `now` are removed.
+fn prune_pastes(dir: &Path, now: SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let old = entry.metadata().and_then(|m| m.modified()).ok()
+            .and_then(|t| now.duration_since(t).ok()).is_some_and(|age| age > PASTE_KEEP);
+        if old && entry.path().extension().is_some_and(|e| e == "png") { let _ = std::fs::remove_file(entry.path()); }
+    }
+}
+
+/// A thumbnail made on a worker: its size in points and its pixels (premultiplied, `THUMB_DENSITY` times the size).
+pub struct Thumbnail { size: (i32, i32), pixmap: Pixmap }
+/// The pixels of the thumbnails of the open composer, by the id their piece of text names (`ImageSource::Raster`).
+pub type Thumbs = HashMap<u64, Pixmap>;
+
+/// A premultiplied RGBA picture scaled to `dw`×`dh` by averaging the pixels each one covers.
+fn shrink(sw: usize, sh: usize, src: &[u8], dw: u32, dh: u32) -> Option<Pixmap> {
+    let (n, m) = (dw as usize, dh as usize);
+    if sw == 0 || sh == 0 || n == 0 || m == 0 || src.len() < sw * sh * 4 { return None; }
+    let (fx, fy) = (sw as f32 / n as f32, sh as f32 / m as f32);
+    let mut out = vec![0u8; n * m * 4];
+    for y in 0..m {
+        let y0 = ((y as f32 * fy) as usize).min(sh - 1);
+        let y1 = (((y + 1) as f32 * fy).ceil() as usize).clamp(y0 + 1, sh);
+        for x in 0..n {
+            let x0 = ((x as f32 * fx) as usize).min(sw - 1);
+            let x1 = (((x + 1) as f32 * fx).ceil() as usize).clamp(x0 + 1, sw);
+            let count = ((x1 - x0) * (y1 - y0)) as f32;
+            let mut sum = [0u32; 4];
+            for yy in y0..y1 { for xx in x0..x1 { for (k, s) in sum.iter_mut().enumerate() { *s += u32::from(src[(yy * sw + xx) * 4 + k]); } } }
+            let at = (y * n + x) * 4;
+            for (k, s) in sum.iter().enumerate() { out[at + k] = (*s as f32 / count).round() as u8; }
+        }
+    }
+    Pixmap::from_vec(out, IntSize::from_wh(dw, dh)?)
+}
+/// The thumbnail of a decoded picture.
+fn thumbnail(width: usize, height: usize, rgba: &[u8]) -> Option<Thumbnail> {
+    let (w, h) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
+    let size = fit_in(w, h, thumb_size(w, h));
+    let pixmap = shrink(width, height, rgba, size.0.unsigned_abs() * THUMB_DENSITY, size.1.unsigned_abs() * THUMB_DENSITY)?;
+    Some(Thumbnail { size, pixmap })
+}
+/// Thumbnail of a picture file (files up to 20 MB; PNG and JPEG, the window's one decoder `icons::decode_picture`).
+fn file_thumb(path: &Path) -> Option<Thumbnail> {
+    if std::fs::metadata(path).ok()?.len() > THUMB_FILE_LIMIT { return None; }
+    let bytes = std::fs::read(path).ok()?;
+    let (w, h, rgba) = super::icons::decode_picture(&bytes)?;
+    thumbnail(w, h, &rgba)
+}
+/// A picture from the board saved as a PNG in the paste folder (old files pruned first, as the old hub does), with its
+/// thumbnail; or the old hub's toast text.
+fn save_picture(dir: &Path, now: chrono::DateTime<Local>, mime: &str, bytes: &[u8]) -> Result<(PathBuf, Option<Thumbnail>), String> {
+    let unreadable = || format!("Could not read the image: {mime} could not be decoded");
+    let (w, h, rgba) = super::icons::decode_picture(bytes).ok_or_else(unreadable)?;
+    let png = if bytes.starts_with(&PNG_MAGIC) { bytes.to_vec() } else {
+        let size = IntSize::from_wh(u32::try_from(w).map_err(|_| unreadable())?, u32::try_from(h).map_err(|_| unreadable())?).ok_or_else(unreadable)?;
+        Pixmap::from_vec(rgba.clone(), size).and_then(|p| p.encode_png().ok()).ok_or_else(unreadable)?
+    };
+    std::fs::create_dir_all(dir).map_err(|e| format!("Could not save the pasted image: {}: {e}", dir.display()))?;
+    prune_pastes(dir, SystemTime::now());
+    let path = pasted_png_path(dir, now);
+    std::fs::write(&path, png).map_err(|e| format!("Could not save the pasted image: {}: {e}", path.display()))?;
+    Ok((path, thumbnail(w, h, &rgba)))
+}
+
+/// Where a piece's thumbnail comes from: made already (a pasted picture), or to be made from a file on a worker.
+enum Source { Made(Thumbnail), File(PathBuf) }
+/// One piece of a paste: the text to insert and, for a picture, its thumbnail.
+struct Piece { text: String, thumb: Option<Source> }
+/// A thumbnail standing in the composer's text in front of its `@path` (`at`: byte offset in the text). It shows only while
+/// that text follows it unchanged; it has a size once its pixels are made.
+struct Thumb { id: u64, at: usize, text: String, visible: bool, size: Option<(i32, i32)> }
+/// What a worker did for the composer.
+enum Work { Saved(Result<(PathBuf, Option<Thumbnail>), String>), Thumb(u64, Option<Thumbnail>) }
+
+/// The part of `old` that an edit changed into `new`: where it begins, where it ended in `old`, and the change of length.
+fn changed(old: &str, new: &str) -> (usize, usize, isize) {
+    let mut p = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(p) || !new.is_char_boundary(p) { p -= 1; }
+    let room = old.len().min(new.len()) - p;
+    let mut s = old.bytes().rev().zip(new.bytes().rev()).take(room).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(old.len() - s) || !new.is_char_boundary(new.len() - s) { s -= 1; }
+    (p, old.len() - s, new.len() as isize - old.len() as isize)
+}
+/// A picture as a piece of text: no characters, the size of the picture.
+fn image_span(like: &Span, image: ImageRef) -> Span { Span { text: String::new(), color: CLEAR, size: like.size, weight: 400, italic: false, image: Some(image) } }
+/// The spans of a text with the pictures put in front of the characters at their offsets (`marks`, in order). `ghosts`: at this
+/// offset so many spans are not the text's (the caret and the input method's preview) and do not count.
+fn place_images(spans: Vec<Span>, (ghost_at, mut ghosts): (usize, usize), marks: &[(usize, ImageRef)]) -> Vec<Span> {
+    if marks.is_empty() { return spans; }
+    let (mut out, mut pos, mut next) = (Vec::new(), 0usize, 0usize);
+    for span in spans {
+        if ghosts > 0 && pos == ghost_at { ghosts -= 1; out.push(span); continue; }
+        let end = pos + span.text.len();
+        let mut from = pos;
+        while next < marks.len() && marks[next].0 < end {
+            let at = marks[next].0.max(from);
+            if at > from && let Some(part) = span.text.get(from - pos..at - pos) { out.push(Span { text: part.to_owned(), ..span.clone() }); from = at; }
+            out.push(image_span(&span, marks[next].1.clone()));
+            next += 1;
+        }
+        if from < end { out.push(Span { text: span.text.get(from - pos..).unwrap_or_default().to_owned(), ..span }); }
+        pos = end;
+    }
+    out
 }
 
 /// A reading that has been asked for and is not answered: the file, and what it looked like when the reading was asked.
@@ -437,6 +905,19 @@ pub struct Host {
     ime_on: Cell<bool>,
     /// The font zoom, one for every reader of the window.
     zoom: Zoom,
+    /// The size of the config's font (pt), as the last layout was told it (`Settings`, the one owner of it, gives it every layout).
+    pt: f64,
+    /// The modifiers held now (a Shift+click carries the selection).
+    mods: Modifiers,
+    /// The composer's work done on workers (pictures saved, thumbnails made) for a row, as the readings come.
+    work: Rc<RefCell<VecDeque<(u64, Work)>>>,
+    work_tx: Option<channel::Sender<(u64, Work)>>,
+    /// What the work has to tell the owner (the old hub's toasts); `Ui::reader_wake` shows it.
+    errors: Vec<String>,
+    /// The id of the next thumbnail, one count for the window.
+    next_thumb: u64,
+    /// Where pasted pictures are saved; `None`: `paste_dir()` (a test gives its own folder).
+    paste_dir: Option<PathBuf>,
     /// The readings asked for, as (row, file), and the file stamps as the test gives them (no file is looked at when it is set).
     #[cfg(test)]
     asked: Vec<(u64, PathBuf)>,
@@ -455,7 +936,57 @@ impl Host {
             return;
         }
         self.tx = Some(tx);
+        let (tx, rx) = channel::channel();
+        let work = self.work.clone();
+        match handle.insert_source(rx, move |event, _, _| { if let channel::Event::Msg(done) = event { work.borrow_mut().push_back(done); } }) {
+            Ok(_) => self.work_tx = Some(tx),
+            Err(error) => eprintln!("rustam: reader work channel: {error}"),
+        }
+        // Old pasted pictures go when the window starts (the old hub's `prune_paste_cache`), on a worker that ends with it.
+        let dir = self.paste_folder();
+        std::thread::spawn(move || prune_pastes(&dir, SystemTime::now()));
     }
+    fn paste_folder(&self) -> PathBuf { self.paste_dir.clone().unwrap_or_else(paste_dir) }
+    /// A job of the composer for `row`: on a worker that ends with it, the answer coming through the work channel. Without a
+    /// loop (a test, a window not attached yet) it is done at once and waits in the inbox for `take`.
+    fn run(&self, row: u64, job: impl FnOnce() -> Work + Send + 'static) {
+        match self.work_tx.clone() {
+            Some(tx) => { std::thread::spawn(move || { let _ = tx.send((row, job())); }); }
+            None => self.work.borrow_mut().push_back((row, job())),
+        }
+    }
+    /// A job's answer: a saved picture is put at the caret of the row's composer, a made thumbnail shows, a failure is told.
+    fn apply_work(&mut self, row: u64, work: Work) -> bool {
+        let mut jobs = Vec::new();
+        let changed = match work {
+            Work::Saved(Err(why)) => { self.errors.push(why); true }
+            Work::Saved(Ok((path, thumb))) => match self.open.as_mut().filter(|r| r.row == row) {
+                Some(reader) => {
+                    jobs = reader.compose.insert_pieces(vec![Piece { text: mention(&path), thumb: thumb.map(Source::Made) }], &mut self.next_thumb);
+                    true
+                }
+                None => false,
+            },
+            Work::Thumb(id, made) => {
+                let Some(compose) = self.open.as_mut().filter(|r| r.row == row).map(|r| &mut r.compose) else { return false };
+                let Some(at) = compose.thumbs.iter().position(|t| t.id == id) else { return false };
+                match made {
+                    Some(t) => { compose.thumbs[at].size = Some(t.size); compose.pictures.insert(id, t.pixmap); }
+                    // No picture to show (too big, not a PNG or JPEG): the text stays, as in the old hub.
+                    None => { compose.thumbs.remove(at); }
+                }
+                true
+            }
+        };
+        for (id, path) in jobs { self.run(row, move || Work::Thumb(id, file_thumb(&path))); }
+        changed
+    }
+    /// The pixels of the open composer's thumbnails, for the painter.
+    pub fn thumbs(&self) -> Option<&Thumbs> { self.open.as_ref().map(|r| &r.compose.pictures) }
+    /// The selected text of the composer.
+    fn compose_selection(&self) -> Option<String> { self.open.as_ref()?.compose.editor.selected_text() }
+    /// The selected text of the conversation.
+    fn text_selection(&self) -> Option<String> { self.ready()?.selected_text() }
     /// The reader follows `want`: the same row keeps its reader (and reads nothing again); another row, or none, replaces it.
     /// True when the open reader changed.
     pub fn sync(&mut self, want: Option<(u64, &Path)>) -> bool {
@@ -500,7 +1031,7 @@ impl Host {
         let same = reader.shown == path;
         reader.shown = path;
         match result {
-            Ok(t) => if let (true, Body::Ready(ready)) = (same, &mut reader.body) { ready.update(t); } else { reader.body = Body::Ready(Box::new(Ready::new(t, zoom))); },
+            Ok(t) => if let (true, Body::Ready(ready)) = (same, &mut reader.body) { ready.update(t); } else { reader.body = Body::Ready(Box::new(Ready::new(t, zoom, self.pt))); },
             Err(e) => reader.body = Body::Failed(e),
         }
         true
@@ -549,22 +1080,27 @@ impl Host {
             let Some((row, result)) = done else { break };
             changed |= self.finish(row, result);
         }
+        loop {
+            let done = self.work.borrow_mut().pop_front();
+            let Some((row, work)) = done else { break };
+            changed |= self.apply_work(row, work);
+        }
         changed
     }
-    #[cfg(test)]
     fn ready(&self) -> Option<&Ready> { match &self.open { Some(Reader { body: Body::Ready(r), .. }) => Some(r), _ => None } }
     fn ready_mut(&mut self) -> Option<&mut Ready> { match &mut self.open { Some(Reader { body: Body::Ready(r), .. }) => Some(r), _ => None } }
     #[cfg(test)]
     pub fn is_ready(&self) -> bool { self.ready().is_some() }
     /// The row of the open reader.
     pub fn row(&self) -> Option<u64> { self.open.as_ref().map(|r| r.row) }
-    /// Before every layout: the paragraphs of the view and the scroll offset of the tree.
-    pub fn prepare(&mut self, state: &mut ViewState, cx: &Cx, cache: &MeasureCache) {
+    /// Before every layout: the paragraphs of the view and the scroll offset of the tree. `pt`: the size of the config's font.
+    pub fn prepare(&mut self, state: &mut ViewState, cx: &Cx, cache: &MeasureCache, pt: f64) {
         let zoom = self.zoom.0;
+        self.pt = pt;
         let Some(reader) = self.open.as_mut() else { return };
         reader.compose.zoom = zoom;
         let composer = reader.compose.fit(state, &TextMeasure::new(cx, cache));
-        if let Body::Ready(ready) = &mut reader.body { ready.prepare(state, cx, cache, composer, zoom); }
+        if let Body::Ready(ready) = &mut reader.body { ready.prepare(state, cx, cache, composer, (zoom, pt)); }
     }
     pub fn is_open(&self) -> bool { self.open.is_some() }
     pub fn focus(&self) -> Focus { self.open.as_ref().map_or(Focus::Text, |r| r.focus) }
@@ -575,6 +1111,24 @@ impl Host {
         if to == Focus::Compose { reader.compose.editor.move_caret(Move::TextEnd, false); }
         true
     }
+    /// Ctrl+F: the search field takes the keyboard and its text is selected (as a GTK entry does when it takes the focus).
+    pub fn focus_find(&mut self) -> bool {
+        let Some(reader) = self.open.as_mut() else { return false };
+        reader.focus = Focus::Search;
+        if let Body::Ready(ready) = &mut reader.body { ready.find.select_all(); }
+        true
+    }
+    /// A press of the left button at `point` (logical) on the place `spot` of the text. True when the selection changed.
+    fn text_press(&mut self, spot: Spot, point: (f64, f64), now: Instant) -> bool {
+        let shift = self.mods.shift;
+        let Some(ready) = self.ready_mut() else { return false };
+        let n = ready.count_click(now, spot.block, point);
+        let before = ready.chosen;
+        ready.press(spot, n, shift);
+        ready.chosen != before || ready.chosen.is_some_and(|(a, b)| a != b)
+    }
+    /// The button is held on the text: a drag is going on.
+    fn dragging(&self) -> bool { self.ready().is_some_and(|r| r.drag.is_some()) }
     /// The wheel turned the composer's text: the field keeps the place.
     pub fn compose_scrolled(&mut self, state: &ViewState) {
         let Some(reader) = self.open.as_mut() else { return };
@@ -586,16 +1140,26 @@ impl Host {
         if keysym == 0xff1b { reader.focus = Focus::Text; return Compose::Edited; }
         reader.compose.key(keysym, unshifted, mods, typed, cx)
     }
-    /// The board's answer to a paste. `Some(message)` is what to tell the owner.
-    pub fn compose_paste(&mut self, content: &Pasted) -> Option<&'static str> {
-        let editor = &mut self.open.as_mut().filter(|r| r.focus == Focus::Compose)?.compose.editor;
-        match content {
-            Pasted::Text(t) => editor.insert(&t.replace("\r\n", "\n")),
-            Pasted::Files(files) => editor.insert(&files.iter().map(|f| shell_quote(f)).collect::<Vec<_>>().join(" ")),
-            Pasted::Image => return Some("Pasting images is not available yet"),
-            Pasted::Empty => {}
-        }
-        None
+    /// The board's answer to a paste: text at the caret; picture files as `@path` with a thumbnail, other files as quoted paths
+    /// (each followed by a blank, as the old hub pastes them); a picture is saved on a worker and its `@path` comes with the answer.
+    pub fn compose_paste(&mut self, content: &Pasted) {
+        let dir = self.paste_folder();
+        let Some(reader) = self.open.as_mut().filter(|r| r.focus == Focus::Compose) else { return };
+        let row = reader.row;
+        let jobs = match content {
+            Pasted::Text(t) => { reader.compose.editor.insert(&t.replace("\r\n", "\n")); Vec::new() }
+            Pasted::Files(files) => {
+                let pieces = files.iter().map(|f| if is_image_file(f) { Piece { text: mention(f), thumb: Some(Source::File(f.clone())) } } else { Piece { text: shell_quote(f), thumb: None } }).collect();
+                reader.compose.insert_pieces(pieces, &mut self.next_thumb)
+            }
+            Pasted::Picture { mime, bytes } => {
+                let (mime, bytes, now) = (mime.clone(), bytes.clone(), Local::now());
+                self.run(row, move || Work::Saved(save_picture(&dir, now, &mime, &bytes)));
+                Vec::new()
+            }
+            Pasted::Image | Pasted::Empty => Vec::new(),
+        };
+        for (id, path) in jobs { self.run(row, move || Work::Thumb(id, file_thumb(&path))); }
     }
     pub fn compose_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) -> bool {
         let Some(reader) = self.open.as_mut().filter(|r| r.focus == Focus::Compose) else { return false };
@@ -639,30 +1203,73 @@ impl Host {
         ready.reshow();
         true
     }
-    /// A key for the search field. True when the reader took it.
-    pub fn key(&mut self, keysym: u32, typed: Option<&str>, shift: bool, m: &dyn Measure, scale: u32) -> bool {
-        let Some(Reader { body: Body::Ready(ready), focus, .. }) = self.open.as_mut().filter(|r| r.focus != Focus::Compose) else { return false };
+    /// A key for the search field when the composer has not the keyboard: the field's editing keys while it has it (the keys of
+    /// the dialog's field and the composer: arrows, Home/End, Backspace/Delete with Ctrl by words, Ctrl+A/C/X/V, Ctrl+Z/Y, Shift+Insert);
+    /// a character typed in the text goes into the field and gives it the keyboard; Enter / Shift+Enter go to the next / previous hit,
+    /// Esc gives the keyboard back to the text and empties the field. A change of the field's text searches again. True when taken.
+    pub fn key(&mut self, keysym: u32, unshifted: u32, mods: Modifiers, typed: Option<&str>, cx: &mut Cx) -> FindKey {
+        let Some(Reader { body: Body::Ready(ready), focus, .. }) = self.open.as_mut().filter(|r| r.focus != Focus::Compose) else { return FindKey::Ignored };
+        let (ctrl, shift, searching) = (mods.ctrl, mods.shift, *focus == Focus::Search);
+        let typed: Option<String> = typed.map(|t| t.chars().filter(|c| !c.is_control()).collect()).filter(|t: &String| !t.is_empty());
+        let e = &mut ready.find;
         match keysym {
             // Esc: the search field gives the keyboard back to the text (and its text goes); in the text it clears what was found.
             0xff1b => {
-                if ready.query.is_empty() && *focus != Focus::Search { return false; }
-                if !ready.query.is_empty() { ready.query.clear(); ready.pager.search("", false); }
+                if ready.query.is_empty() && e.is_empty() && !searching { return FindKey::Ignored; }
+                e.set_text("");
                 *focus = Focus::Text;
-                true
             }
-            0xff08 => { if ready.query.pop().is_none() { return false; } ready.research(m, scale); true }
-            0xff0d | 0xff8d => { if ready.query.is_empty() { return false; } ready.step(if shift { -1 } else { 1 }, m, scale); true }
-            _ => match typed.filter(|t| !t.is_empty() && !t.chars().any(char::is_control)) {
-                Some(t) => { *focus = Focus::Search; ready.query.push_str(t); ready.research(m, scale); true }
-                None => false,
+            0xff0d | 0xff8d => return if ready.query.is_empty() { FindKey::Ignored } else { FindKey::Step(if shift { -1 } else { 1 }) },
+            _ if !searching => match typed.filter(|_| !(ctrl || mods.alt || mods.logo)) {
+                Some(t) => { *focus = Focus::Search; e.move_caret(Move::TextEnd, false); e.insert(&t); }
+                None => return FindKey::Ignored,
             },
+            0xff08 => if ctrl { e.delete_word_left() } else { e.backspace() },
+            0xffff => if ctrl { e.delete_word_right() } else { e.delete() },
+            0xff51 => e.move_caret(if ctrl { Move::WordLeft } else { Move::Left }, shift),
+            0xff53 => e.move_caret(if ctrl { Move::WordRight } else { Move::Right }, shift),
+            0xff50 => e.move_caret(if ctrl { Move::TextStart } else { Move::LineStart }, shift),
+            0xff57 => e.move_caret(if ctrl { Move::TextEnd } else { Move::LineEnd }, shift),
+            0xff63 if shift => cx.paste(Board::Clipboard),
+            _ if ctrl && unshifted == 0x61 => e.select_all(),
+            _ if ctrl && unshifted == 0x7a => { if shift { e.redo(); } else { e.undo(); } }
+            _ if ctrl && unshifted == 0x79 => { e.redo(); }
+            _ if ctrl && unshifted == 0x76 => cx.paste(Board::Clipboard),
+            _ if ctrl && unshifted == 0x63 => { if let Some(text) = e.selected_text() { cx.copy(Board::Clipboard, text); } }
+            _ if ctrl && unshifted == 0x78 => { if let Some(text) = e.cut() { cx.copy(Board::Clipboard, text); } }
+            _ if ctrl || mods.alt || mods.logo => return FindKey::Ignored,
+            _ => match typed { Some(t) => e.insert(&t), None => return FindKey::Ignored },
         }
+        FindKey::Edited
     }
-    /// The script's `reader-search TEXT`.
+    /// After an edit of the search field: the search follows its text.
+    pub fn find_sync(&mut self, m: &dyn Measure, scale: u32) { if let Some(ready) = self.ready_mut() { ready.sync_query(m, scale); } }
+    /// The board's text for the search field: its first line goes in at the caret (as in the dialog's field).
+    pub fn find_paste(&mut self, content: &str, m: &dyn Measure, scale: u32) -> bool {
+        let Some(ready) = self.ready_mut() else { return false };
+        let line = content.split(['\r', '\n']).next().unwrap_or("");
+        if line.is_empty() { return false; }
+        ready.find.insert(line);
+        ready.sync_query(m, scale);
+        true
+    }
+    /// The input method's preview in the search field (an empty one clears it), and its commit.
+    pub fn find_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) -> bool {
+        let Some(ready) = self.ready_mut() else { return false };
+        if text.is_empty() { ready.find.clear_preedit(); } else { ready.find.set_preedit(text, cursor.map(|c| c.0)); }
+        true
+    }
+    pub fn find_commit(&mut self, text: &str, m: &dyn Measure, scale: u32) -> bool {
+        let Some(ready) = self.ready_mut() else { return false };
+        ready.find.commit_preedit(text);
+        ready.sync_query(m, scale);
+        true
+    }
+    /// The script's `reader-search TEXT`: the field's text is replaced.
     pub fn search(&mut self, query: &str, m: &dyn Measure, scale: u32) -> bool {
         let Some(ready) = self.ready_mut() else { return false };
-        ready.query = query.to_string();
-        if query.is_empty() { ready.pager.search("", false); } else { ready.research(m, scale); }
+        ready.find.set_text(query);
+        ready.sync_query(m, scale);
         true
     }
     pub fn step(&mut self, dir: i32, m: &dyn Measure, scale: u32) -> bool {
@@ -683,12 +1290,12 @@ impl Host {
     /// The work area for the open reader; `None` when none is open.
     pub fn node(&self, state: &ViewState, head: Option<&Head>) -> Option<Node> {
         let reader = self.open.as_ref()?;
-        let (query, counter, tools, note) = match &reader.body {
-            Body::Ready(r) => (r.query.as_str(), (!r.query.is_empty()).then(|| r.counter()), r.tools, r.truncated.then(|| format!("Showing the first {} blocks of {} lines", spaced(LIMIT), r.total_lines))),
-            _ => ("", None, false, None),
+        let (find, counter, tools, note) = match &reader.body {
+            Body::Ready(r) => (Some(&r.find), (!r.query.is_empty()).then(|| r.counter()), r.tools, r.truncated.then(|| format!("Showing the first {} blocks of {} lines", spaced(LIMIT), r.total_lines))),
+            _ => (None, None, false, None),
         };
         let ready = match &reader.body { Body::Ready(r) => Some(&**r), _ => None };
-        let controls = Controls { query, counter, tools, searching: reader.focus == Focus::Search, previous: ready.is_some_and(|r| r.previous.is_some()), resumable: head.is_some_and(|h| h.resumable), ready: ready.is_some() };
+        let controls = Controls { find, counter, tools, searching: reader.focus == Focus::Search, previous: ready.is_some_and(|r| r.previous.is_some()), resumable: head.is_some_and(|h| h.resumable), ready: ready.is_some() };
         let mut work = panel(Key::from_text("reader"), None, vec![]);
         if let Some(head) = head { work.children.push(header(head, ready)); }
         work.children.push(bar(&controls));
@@ -728,7 +1335,7 @@ fn message(line: &str) -> Node {
     n
 }
 /// What the bar shows: the search, and which buttons work now.
-struct Controls<'a> { query: &'a str, counter: Option<String>, tools: bool, searching: bool, previous: bool, resumable: bool, ready: bool }
+struct Controls<'a> { find: Option<&'a Editor>, counter: Option<String>, tools: bool, searching: bool, previous: bool, resumable: bool, ready: bool }
 /// The title of the conversation and the line under it: where it ran, the day it ended, how many messages the owner and Claude wrote.
 fn header(head: &Head, ready: Option<&Ready>) -> Node {
     let mut n = Node::new(Key::from_text("reader-head"), Kind::Col);
@@ -759,7 +1366,7 @@ fn bar(c: &Controls) -> Node {
     n.size.w = fill(); n.size.h = fixed(BAR);
     n.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
     n.style.padding = Edges { left: PAD, top: 6.0, right: PAD, bottom: 6.0 };
-    let (query, counter, searching) = (c.query, c.counter.clone(), c.searching);
+    let (counter, searching) = (c.counter.clone(), c.searching);
     n.children.push(button(resume_key(), "Resume", 72.0, false, c.resumable));
     n.children.push(button(refresh_key(), "Refresh", 72.0, false, true));
     if c.previous { n.children.push(button(previous_key(), "Previous transcript", 150.0, false, true)); }
@@ -768,11 +1375,19 @@ fn bar(c: &Controls) -> Node {
     let mut field = Node::new(find_key(), Kind::Row);
     field.size.w = fill(); field.size.h = fixed(32.0);
     field.flex.align = Align::Center;
-    field.style.radius = 5.0; field.style.padding.left = 8.0;
+    field.style.radius = 5.0; field.style.padding.left = FIND_PAD;
     field.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: None, pressed: None, disabled: None, selected: None });
     if searching { field.style.stroke = Some(Stroke { color: ACCENT, width: 2.0 }); }
-    let (shown, color) = if query.is_empty() { ("Type to find".to_string(), MUTED) } else { (query.to_string(), rgba(230, 238, 243)) };
-    field.children.push(text_node(Key::from_text("reader-find-text"), shown, color, 12.0, true));
+    // The field's text with its caret (drawn while it has the keyboard) and its selection, as the composer's; the hint while it is empty.
+    match c.find.filter(|e| searching || !e.is_empty() || e.preedit().is_some()) {
+        Some(editor) => {
+            let spans = edit_spans_with(editor, FIND_SIZE, if searching { ACCENT } else { CLEAR });
+            let mut line = Node::new(find_text_key(), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: false, selectable: false })));
+            line.size.w = fill();
+            field.children.push(line);
+        }
+        None => field.children.push(text_node(find_text_key(), "Type to find", MUTED, FIND_SIZE, true)),
+    }
     n.children.push(field);
     if let Some(counter) = counter {
         let mut count = text_node(Key::from_text("reader-count"), counter, MUTED, 12.0, false);
@@ -798,7 +1413,7 @@ fn composer(c: &Composer, focused: bool, waiting: bool) -> Node {
     field.behave = Behave { click: true, ..Behave::default() };
     let size = TEXT_SIZE * c.zoom;
     if c.editor.is_empty() && c.editor.preedit().is_none() { field.children.push(text_node(Key::from_text("reader-compose-hint"), HINT, MUTED, size, true)); }
-    let mut body = Node::new(Key::from_text("reader-compose-text"), Kind::Leaf(Leaf::Text(Composer::wrapped(edit_spans_with(&c.editor, size, if focused { ACCENT } else { CLEAR })))));
+    let mut body = Node::new(Key::from_text("reader-compose-text"), Kind::Leaf(Leaf::Text(Composer::wrapped(c.spans(size, if focused { ACCENT } else { CLEAR })))));
     body.size.w = fill();
     let mut content = Node::new(Key::from_text("reader-compose-content"), Kind::Col);
     content.size.w = fill();
@@ -832,10 +1447,27 @@ fn scroll(frame: &Frame, state: &ViewState) -> Node {
     scroll
 }
 fn paragraph(para: &Para, gap: i32, scale: u32) -> Node {
-    let key = Key::from_text("para").child_number(para.id);
+    let key = para_key(para.id);
     let mut n = Node::new(key, Kind::Stack);
     n.size.w = fill(); n.size.h = fixed(logical(para.height + gap, scale));
     n.style.padding.bottom = logical(gap, scale);
+    // The selection under the text, a box a line, in a layer of its own under the hits.
+    if !para.chosen.is_empty() {
+        let mut layer = Node::new(key.child_text("chosen"), Kind::Stack);
+        layer.size.w = fill(); layer.size.h = fill();
+        for (i, &(x, y, w, h)) in para.chosen.iter().enumerate() {
+            let mut place = Node::new(key.child_text("chosen-at").child_number(i as u64), Kind::Col);
+            place.size.w = fill(); place.size.h = fill();
+            place.flex.align = Align::Start;
+            place.style.padding = Edges { left: logical(x, scale), top: logical(y, scale), right: 0.0, bottom: 0.0 };
+            let mut mark = Node::new(key.child_text("chosen-box").child_number(i as u64), Kind::Col);
+            mark.size.w = fixed(logical(w, scale)); mark.size.h = fixed(logical(h, scale));
+            mark.style.fill = Some(Fills { normal: CHOSEN, hover: None, pressed: None, disabled: None, selected: None });
+            place.children.push(mark);
+            layer.children.push(place);
+        }
+        n.children.push(layer);
+    }
     for (i, &(x, y, w, h, current)) in para.boxes.iter().enumerate() {
         let mut layer = Node::new(key.child_text("hit").child_number(i as u64), Kind::Col);
         layer.size.w = fill(); layer.size.h = fill();
@@ -859,37 +1491,73 @@ impl Ui {
     /// What the reader does with an event, when one is open: the keyboard goes to the field that has it, the focus moves on
     /// Ctrl+F, Esc and a press of the pointer. True when the event was taken.
     pub(super) fn reader_key(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        // The modifiers are followed while the reader is closed too: a Shift held when it opens is known.
+        match ev {
+            InputEvent::Modifiers(mods) | InputEvent::Key { mods, .. } => self.reader.mods = *mods,
+            _ => {}
+        }
         if !self.reader.is_open() { return false; }
-        let composing = self.reader.focus() == Focus::Compose;
+        let focus = self.reader.focus();
+        let (composing, searching) = (focus == Focus::Compose, focus == Focus::Search);
         let used = match ev {
             InputEvent::Key { keysym, unshifted, base, mods, text, pressed: true, .. } => {
+                let plain_ctrl = mods.ctrl && !mods.alt && !mods.logo;
                 if let Some(dir) = zoom_chord(&[*keysym, *unshifted, *base], *mods) { self.reader.zoom(dir); true }
-                else if mods.ctrl && !mods.alt && !mods.logo && *unshifted == 0x66 { self.reader.set_focus(Focus::Search); true }
+                else if plain_ctrl && !mods.shift && *unshifted == 0x66 { self.reader.focus_find() }
+                // Ctrl+Shift+O (with Alt: open-path's menu); the key as typed or its Latin key in a layout that is not Latin.
+                else if mods.ctrl && mods.shift && !mods.logo && (*unshifted == 0x6f || *base == 0x6f) { self.reader_open_path(mods.alt); true }
                 else if composing {
                     match self.reader.compose_key(*keysym, *unshifted, *mods, text.as_deref(), cx) {
                         Compose::Ignored => false,
                         Compose::Edited => true,
                         Compose::Send => { self.reader_send(cx); true }
                     }
-                } else if mods.ctrl || mods.alt || mods.logo { false }
+                }
+                // Ctrl+C and Ctrl+Shift+C in the text copy its selection.
+                else if !searching && plain_ctrl && *unshifted == 0x63 { self.reader_copy(cx) }
                 else {
+                    let done = self.reader.key(*keysym, *unshifted, *mods, text.as_deref(), cx);
                     let m = TextMeasure::new(cx, &self.measures);
-                    self.reader.key(*keysym, text.as_deref(), mods.shift, &m, self.state.scale120)
+                    match done {
+                        FindKey::Ignored => false,
+                        FindKey::Edited => { self.reader.find_sync(&m, self.state.scale120); true }
+                        FindKey::Step(dir) => self.reader.step(dir, &m, self.state.scale120),
+                    }
                 }
             }
-            InputEvent::Pasted { content, .. } if composing => {
-                if let Some(why) = self.reader.compose_paste(content) { self.toast_error(why, cx); }
+            InputEvent::Pasted { board, content } if composing => {
+                // A bare picture announced without its bytes: the composer asks for the picture itself.
+                if *content == Pasted::Image { cx.paste_picture(*board); } else { self.reader.compose_paste(content); }
+                true
+            }
+            InputEvent::Pasted { content, .. } if searching => {
+                if let Pasted::Text(text) = content { let m = TextMeasure::new(cx, &self.measures); self.reader.find_paste(text, &m, self.state.scale120); }
                 true
             }
             InputEvent::Preedit { text, cursor } if composing => self.reader.compose_preedit(text, *cursor),
             InputEvent::Commit(t) if composing => self.reader.compose_commit(t),
+            InputEvent::Preedit { text, cursor } if searching => self.reader.find_preedit(text, *cursor),
+            InputEvent::Commit(t) if searching => { let m = TextMeasure::new(cx, &self.measures); self.reader.find_commit(t, &m, self.state.scale120) }
             InputEvent::PointerButton { x, y, button: 0x110, pressed: true } => {
-                let hit = rustam_tree::hit(&self.laid, self.point(*x, *y));
+                let point = self.point(*x, *y);
+                let hit = rustam_tree::hit(&self.laid, point);
                 // The field clicked gets the keyboard from its own click (`reader_click`); a press elsewhere takes it away.
                 let moved = if hit.contains(&find_key()) { self.reader.set_focus(Focus::Search) }
                     else if composing && !hit.contains(&compose_field_key()) && !hit.contains(&compose_send_key()) { self.reader.set_focus(Focus::Text) }
                     else { false };
-                if moved { self.rebuild(cx); }
+                // A press on a paragraph gives the text the keyboard and begins a selection there.
+                let on_text = self.reader.ready().is_some_and(|r| r.frame.paras.iter().any(|p| hit.contains(&para_key(p.id))));
+                let moved = moved | (on_text && self.reader.set_focus(Focus::Text));
+                let chose = on_text && self.reader_spot(point, cx).is_some_and(|spot| self.reader.text_press(spot, (*x, *y), Instant::now()));
+                if moved || chose { self.rebuild(cx); }
+                return false;
+            }
+            InputEvent::PointerMove { x, y } if self.reader.dragging() => { self.reader_drag(self.point(*x, *y), cx); return true; }
+            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.reader.dragging() => {
+                let (cleared, text) = self.reader.ready_mut().map_or((false, None), Ready::release);
+                // The selection made goes to the primary selection, as the terminal's does when its button goes up.
+                if let Some(text) = text { cx.copy(Board::Primary, text); }
+                if cleared { self.rebuild(cx); }
                 return false;
             }
             _ => false,
@@ -956,24 +1624,112 @@ impl Ui {
         }
         true
     }
+    /// The loop woke the window: the readings and the composer's work that came are taken, what failed is told.
+    pub(super) fn reader_wake(&mut self, cx: &mut Cx) {
+        let changed = self.reader.take();
+        for why in std::mem::take(&mut self.reader.errors) { self.toast_error(why, cx); }
+        if changed { self.rebuild(cx); }
+    }
+    /// The script's `compose-attach PATH`: the composer takes the keyboard and the file is pasted into it, as a paste of copied files.
+    pub(super) fn reader_attach(&mut self, path: PathBuf, cx: &mut Cx) -> bool {
+        if !self.reader.is_open() { return false; }
+        self.reader.set_focus(Focus::Compose);
+        self.reader.compose_paste(&Pasted::Files(vec![path]));
+        self.reader_wake(cx);
+        true
+    }
+    /// The place of the text under the device point `p`: in the paragraph of the tree whose rectangle has its height (the gap
+    /// under a paragraph is its own), on the line and between the characters nearest to it; above the paragraphs of the tree the
+    /// beginning of the first, below them the end of the last. The layout is the painter's (the paragraph's own text and width).
+    fn reader_spot(&self, p: Point, cx: &Cx) -> Option<Spot> {
+        let ready = self.reader.ready()?;
+        let placed: Vec<(&Para, RectPx)> = ready.frame.paras.iter().filter_map(|q| self.laid.get(para_key(q.id)).map(|i| (q, i.rect))).collect();
+        let (first, last) = (placed.first()?, placed.last()?);
+        if p.y < first.1.y { return Some(Spot { block: first.0.id as usize, at: 0 }); }
+        if p.y >= last.1.bottom() { return Some(Spot { block: last.0.id as usize, at: full_of(&ready.blocks[last.0.id as usize]).len() }); }
+        let para = placed.iter().find(|(_, r)| p.y >= r.y && p.y < r.bottom())?.0;
+        let text = self.laid.get(para_key(para.id).child_text("text"))?.rect;
+        let measure = |s: &str, st: &TextStyle| cx.measure_text(s, st);
+        let lines = text::layout(&para.spec, Some(text.w), self.state.scale120.max(1), measure);
+        let full: String = para.spec.spans.iter().map(|s| s.text.as_str()).collect();
+        Some(Spot { block: para.id as usize, at: spot_in(&full, &lines, measure, (p.x - text.x, p.y - text.y)) })
+    }
+    /// The pointer moved with the button held on the text, to the device point `p`. Above or below the text the reader scrolls by
+    /// the distance the pointer is out (one step for every move, as the terminal's history scrolls), and the selection runs to the
+    /// edge of the text there.
+    fn reader_drag(&mut self, p: Point, cx: &mut Cx) {
+        let Some(area) = self.laid.get(READER_SCROLL).map(|i| i.rect) else { return };
+        let out = if p.y < area.y { p.y - area.y } else if p.y >= area.bottom() { p.y - area.bottom() + 1 } else { 0 };
+        if out != 0 && let Some(ready) = self.reader.ready_mut() {
+            let viewport = ready.viewport;
+            ready.pager.scroll_by(i64::from(out), viewport);
+            self.rebuild(cx);
+        }
+        let inside = Point { x: p.x, y: p.y.clamp(area.y, (area.bottom() - 1).max(area.y)) };
+        let Some(spot) = self.reader_spot(inside, cx) else { return };
+        if self.reader.ready_mut().is_some_and(|r| r.drag_to(spot)) { self.rebuild(cx); }
+    }
+    /// Ctrl+C in the text: its selection goes to the clipboard. True when the reader is ready (the key is the reader's).
+    fn reader_copy(&mut self, cx: &mut Cx) -> bool {
+        if self.reader.ready().is_none() { return false; }
+        if let Some(text) = self.reader.text_selection() { cx.copy(Board::Clipboard, text); }
+        true
+    }
+    /// The script's `reader-select A B`: words A to B of the shown text are selected (and go to the primary selection).
+    pub(super) fn reader_select(&mut self, first: usize, last: usize, cx: &mut Cx) -> bool {
+        if !self.reader.ready_mut().is_some_and(|r| r.select_words(first, last)) { return false; }
+        if let Some(text) = self.reader.text_selection() { cx.copy(Board::Primary, text); }
+        true
+    }
+    /// The script's `reader-copy`: Ctrl+C in the text.
+    pub(super) fn reader_copy_script(&mut self, cx: &mut Cx) -> bool { self.reader.set_focus(Focus::Text); self.reader_copy(cx) }
+    /// Ctrl+Shift+O: the selected text of the composer (trimmed, `@` and quotes taken off) is opened with open-path, with its menu
+    /// when `menu` (the old hub's `composer_chord` and `open_path_text`); without a selection in the composer that has the keyboard,
+    /// the selection of the conversation. Nothing selected, or only blanks: nothing is started. True when open-path was asked.
+    pub(super) fn reader_open_path(&mut self, menu: bool) -> bool {
+        // The composer's selection while it has the keyboard and a selection; else the selection of the conversation.
+        let own = if self.reader.focus() == Focus::Compose { self.reader.compose_selection() } else { None };
+        let Some(selected) = own.or_else(|| self.reader.text_selection()) else { return false };
+        let text = selected.trim().trim_start_matches('@').trim_matches('"').trim();
+        if text.is_empty() { return false; }
+        let mut command = std::process::Command::new(crate::term::OPEN_PATH);
+        if menu { command.arg("--menu"); }
+        command.arg(text);
+        let dir = self.reader.row().and_then(|row| self.model.sessions.iter().find(|s| s.id == row))
+            .and_then(|s| self.model.projects.iter().find(|p| p.id == s.project_id)).map(|p| p.dir.clone());
+        if let Some(dir) = dir.filter(|d| d.is_dir()) { command.current_dir(dir); }
+        if let Err(error) = (self.link.hooks.spawn)(self.handle.as_ref(), command) { eprintln!("rustam: {}: {error}", crate::term::OPEN_PATH); }
+        true
+    }
     /// The start of the message's session failed: the text stays; the owner is told.
     pub(super) fn reader_start_failed(&mut self, cx: &mut Cx) {
         self.reader.compose_failed();
         if let Some(why) = self.state.note.clone() { self.toast_error(why, cx); }
     }
-    /// After every layout: the input method stands at the composer's caret while it has the keyboard, and is let go when it has not.
+    /// After every layout: the input method stands at the caret of the field that has the keyboard (the composer or the search
+    /// field), and is let go when neither has it.
     pub(super) fn reader_ime(&mut self, cx: &mut Cx) {
-        let wanted = self.reader.focus() == Focus::Compose && self.dialog.is_none() && self.menu.is_none();
-        let field = self.laid.get(compose_field_key()).map(|f| f.rect);
-        match (wanted, field, self.reader.open.as_ref()) {
-            (true, Some(rect), Some(reader)) => {
-                let scale = self.state.scale120;
-                let left = rect.x + px(FIELD_PAD_X, scale);
-                let top = rect.y + px(FIELD_PAD_Y, scale) + reader.compose.caret_y;
-                cx.ime(Some(ImeArea { rect: Rect::new(left, top, left + 1, top + reader.compose.line_h.max(1)) }));
-                self.reader.ime_on.set(true);
-            }
-            _ => if self.reader.ime_on.replace(false) { cx.ime(None); },
+        let free = self.dialog.is_none() && self.menu.is_none();
+        let scale = self.state.scale120;
+        let area = match (free, self.reader.open.as_ref()) {
+            (true, Some(reader)) if reader.focus == Focus::Compose => self.laid.get(compose_field_key()).map(|f| {
+                let (left, top) = (f.rect.x + px(FIELD_PAD_X, scale), f.rect.y + px(FIELD_PAD_Y, scale) + reader.compose.caret_y);
+                Rect::new(left, top, left + 1, top + reader.compose.line_h.max(1))
+            }),
+            (true, Some(Reader { focus: Focus::Search, body: Body::Ready(ready), .. })) => self.laid.get(find_text_key()).map(|t| {
+                // The caret stands after the text before it, measured as the field draws it.
+                let lines = ready.find.lines();
+                let head = lines.join("\n");
+                let head = head.get(..text_offset(lines, ready.find.caret()).min(head.len())).unwrap_or_default();
+                let st = text::style(&Span { text: String::new(), color: CLEAR, size: FIND_SIZE, weight: 400, italic: false, image: None }, 1.0);
+                let left = t.rect.x + cx.measure_text(head, &st).w as i32;
+                Rect::new(left, t.rect.y, left + 1, t.rect.bottom().max(t.rect.y + 1))
+            }),
+            _ => None,
+        };
+        match area {
+            Some(rect) => { cx.ime(Some(ImeArea { rect })); self.reader.ime_on.set(true); }
+            None => if self.reader.ime_on.replace(false) { cx.ime(None); },
         }
     }
 }
@@ -1389,14 +2145,17 @@ mod tests {
         assert!(send.x > ui.laid.get(compose_field_key()).unwrap().rect.right() - 1 && send.right() <= outer.right(), "Send is on the right");
     }
     #[test]
-    fn a_paste_of_files_gives_quoted_paths_an_image_a_message_and_the_editing_keys_work() {
+    fn a_paste_of_files_gives_mentions_and_quoted_paths_an_image_asks_for_the_picture_and_the_editing_keys_work() {
         let (mut ui, mut cx, _) = compose_rig("paste");
         into_composer(&mut ui, &mut cx);
-        ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Files(vec!["/tmp/a b.png".into(), "/tmp/c.txt".into()]) }, &mut cx);
-        assert_eq!(value(&ui), "'/tmp/a b.png' /tmp/c.txt");
+        ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Files(vec!["/nowhere/a b.png".into(), "/tmp/c.txt".into()]) }, &mut cx);
+        assert_eq!(value(&ui), "@\"/nowhere/a b.png\" /tmp/c.txt ", "a picture file is attached, another file is a quoted path");
+        ui.reader_wake(&mut cx);
+        assert!(ui.reader.open.as_ref().unwrap().compose.thumbs.is_empty(), "a file that cannot be read gets no thumbnail");
         ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Image }, &mut cx);
-        assert_eq!(ui.toasts.current(), Some(("Pasting images is not available yet", true)));
-        assert_eq!(value(&ui), "'/tmp/a b.png' /tmp/c.txt");
+        assert_eq!(cx.take_picture_pastes(), vec![Board::Clipboard], "a bare picture: the composer asks for the picture itself");
+        assert!(ui.toasts.current().is_none());
+        assert_eq!(value(&ui), "@\"/nowhere/a b.png\" /tmp/c.txt ");
         chord(&mut ui, &mut cx, 'a', true);
         type_in(&mut ui, &mut cx, "q");
         assert_eq!(value(&ui), "q", "Ctrl+Shift+A selected all");
@@ -1410,7 +2169,7 @@ mod tests {
         chord(&mut ui, &mut cx, 'x', false);
         assert_eq!((value(&ui).as_str(), cx.take_copies().len()), ("", 1));
         chord(&mut ui, &mut cx, 'v', false);
-        assert_eq!(cx.take_pastes(), vec![Board::Clipboard]);
+        assert_eq!((cx.take_picture_pastes(), cx.take_pastes()), (vec![Board::Clipboard], vec![]), "Ctrl+V reads a bare picture too");
         ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("l1\r\nl2".into()) }, &mut cx);
         assert_eq!(value(&ui), "l1\nl2");
         ui.event(InputEvent::Preedit { text: "ね".into(), cursor: Some((3, 3)) }, &mut cx);
@@ -1629,5 +2388,422 @@ mod tests {
         let list = crate::ui::parse_script("reader-previous;reader-refresh;reader-actions;reader-zoom in;reader-zoom out;reader-zoom reset").unwrap();
         assert!(matches!(list.as_slice(), [ScriptAction::ReaderPrevious, ScriptAction::ReaderRefresh, ScriptAction::ReaderActions, ScriptAction::ReaderZoom(1), ScriptAction::ReaderZoom(-1), ScriptAction::ReaderZoom(0)]));
         assert!(crate::ui::parse_script("reader-zoom big").is_err());
+    }
+
+    // ---- pasted pictures, attached picture files, thumbnails, the paste folder, Ctrl+Shift+O ----
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let mut p = Pixmap::new(w, h).unwrap();
+        p.fill(tiny_skia::Color::from_rgba8(200, 30, 30, 255));
+        p.encode_png().unwrap()
+    }
+    /// A folder of the test's own, emptied.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rustam-u-r1-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() { let _ = std::fs::remove_file(entry.path()); }
+        dir
+    }
+    fn files_in(dir: &Path) -> Vec<PathBuf> { let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect(); v.sort(); v }
+    fn tidy(dir: &Path) { for f in files_in(dir) { let _ = std::fs::remove_file(f); } let _ = std::fs::remove_dir(dir); }
+    fn composer_spans(ui: &Ui) -> Vec<Span> {
+        match &find(&ui.root, Key::from_text("reader-compose-text")).expect("the composer's text").kind { Kind::Leaf(Leaf::Text(spec)) => spec.spans.clone(), _ => panic!("the composer's text is a text") }
+    }
+    fn thumbs_of(ui: &Ui) -> &[Thumb] { &ui.reader.open.as_ref().unwrap().compose.thumbs }
+
+    #[test]
+    fn a_picture_on_the_board_is_saved_in_the_paste_folder_and_attached_with_its_thumbnail() {
+        let (mut ui, mut cx, started) = compose_rig("picture");
+        let dir = folder("picture");
+        ui.reader.paste_dir = Some(dir.clone());
+        into_composer(&mut ui, &mut cx);
+        type_in(&mut ui, &mut cx, "see");
+        chord(&mut ui, &mut cx, 'v', false);
+        assert_eq!(cx.take_picture_pastes(), vec![Board::Clipboard]);
+        ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Picture { mime: "image/png".into(), bytes: png(80, 40) } }, &mut cx);
+        ui.reader_wake(&mut cx);
+        let files = files_in(&dir);
+        assert_eq!(files.len(), 1);
+        let name = files[0].file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.len() == 23 && name.ends_with(".png") && name.chars().filter(char::is_ascii_digit).count() == 17 && &name[8..9] == "-" && &name[15..16] == "-", "{name}");
+        assert!(std::fs::read(&files[0]).unwrap().starts_with(&PNG_MAGIC));
+        let mention = format!("@{}", files[0].display());
+        assert_eq!(value(&ui), format!("see {mention} "), "a blank before the path after a non-blank, one after it");
+        let t = &thumbs_of(&ui)[0];
+        assert_eq!((thumbs_of(&ui).len(), t.at, t.visible, t.size), (1, 4, true, Some((72, 36))));
+        let id = t.id;
+        assert!(ui.reader.thumbs().is_some_and(|t| t.get(&id).is_some_and(|p| (p.width(), p.height()) == (144, 72))), "the painter has its pixels");
+        let spans = composer_spans(&ui);
+        let at = spans.iter().position(|s| s.image.is_some()).expect("the thumbnail is a piece of the text");
+        assert_eq!(spans[at].image.as_ref().map(|i| (&i.source, i.width, i.height)), Some((&ImageSource::Raster(id), 72.0, 36.0)));
+        assert!(spans[at].text.is_empty() && spans[at + 1].text.starts_with('@'), "it stands in front of its path");
+        let text: String = spans.iter().map(|s| s.text.as_str()).collect::<String>().replace(CARET, "");
+        assert_eq!(text, value(&ui), "the thumbnail adds nothing to the text");
+        assert_eq!(ui.reader.compose_text(), Some(format!("see {mention}")));
+        type_in(&mut ui, &mut cx, "\n");
+        assert_eq!(started.borrow()[0].prompt, Some(format!("see {mention}")), "the message sent is the text with the path");
+        tidy(&dir);
+    }
+    #[test]
+    fn editing_the_path_hides_its_thumbnail_and_deleting_it_drops_it() {
+        let mut c = Composer::new();
+        let mut next = 0;
+        c.editor.insert("ab");
+        let made = thumbnail(4, 2, &[255; 32]).unwrap();
+        assert!(c.insert_pieces(vec![Piece { text: "@/x/p.png".into(), thumb: Some(Source::Made(made)) }], &mut next).is_empty());
+        assert_eq!((c.editor.text().as_str(), c.thumbs[0].at), ("ab @/x/p.png ", 3));
+        let shown = |c: &Composer| c.marks().iter().map(|m| m.0).collect::<Vec<_>>();
+        assert_eq!(shown(&c), [3]);
+        c.editor.move_caret(Move::TextStart, false);
+        c.editor.insert("zz");
+        c.sync_thumbs();
+        assert_eq!(shown(&c), [5], "typed in front of it: it moves with its path");
+        c.editor.move_caret(Move::TextEnd, false);
+        c.editor.backspace();
+        c.editor.backspace();
+        c.sync_thumbs();
+        assert!(shown(&c).is_empty() && c.thumbs.len() == 1, "its path edited: hidden");
+        c.editor.insert("g ");
+        c.sync_thumbs();
+        assert_eq!(shown(&c), [5], "its path whole again: shown");
+        c.editor.select_all();
+        c.editor.backspace();
+        c.sync_thumbs();
+        assert!(c.thumbs.is_empty() && c.pictures.is_empty(), "deleted with its text: gone");
+    }
+    #[test]
+    fn thumbnails_keep_the_aspect_within_the_old_hubs_limits() {
+        use chrono::TimeZone;
+        assert_eq!(thumb_size(1920, 1080), (64, 36));
+        assert_eq!(thumb_size(3840, 400), (96, 36));
+        assert_eq!(thumb_size(10, 400), (24, 36));
+        assert_eq!(thumb_size(0, 0), (36, 36));
+        assert_eq!(fit_in(1920, 1080, thumb_size(1920, 1080)), (64, 36));
+        assert_eq!(fit_in(3840, 400, thumb_size(3840, 400)), (96, 10), "inside its box, the aspect kept");
+        assert_eq!(fit_in(10, 400, thumb_size(10, 400)), (1, 36));
+        assert_eq!(thumbnail(1920, 1080, &vec![255; 1920 * 1080 * 4]).map(|t| (t.size, t.pixmap.width())), Some(((64, 36), 128)));
+        assert_eq!(mention(Path::new("/a/x.png")), "@/a/x.png");
+        assert_eq!(mention(Path::new("/a b/x.png")), "@\"/a b/x.png\"");
+        assert!(is_image_file(Path::new("/a/Shot.PNG")) && is_image_file(Path::new("c.jpeg")) && !is_image_file(Path::new("/a/png")));
+        let t = Local.with_ymd_and_hms(2026, 11, 3, 15, 8, 12).unwrap();
+        assert_eq!(pasted_png_path(Path::new("/c/paste"), t), PathBuf::from("/c/paste/20261103-150812-000.png"));
+        assert!(paste_dir().ends_with("demon-watcher/paste"));
+    }
+    #[test]
+    fn a_big_file_gets_no_thumbnail_and_an_unreadable_or_unsavable_picture_says_the_old_hubs_text() {
+        let dir = folder("errors");
+        let small = dir.join("small.png");
+        std::fs::write(&small, png(8, 8)).unwrap();
+        assert!(file_thumb(&small).is_some());
+        let big = dir.join("big.png");
+        std::fs::write(&big, png(8, 8)).unwrap();
+        std::fs::File::options().write(true).open(&big).unwrap().set_len(THUMB_FILE_LIMIT + 1).unwrap();
+        assert!(file_thumb(&big).is_none(), "over 20 MB: no thumbnail");
+        let bad = dir.join("bad.png");
+        std::fs::write(&bad, b"not a picture").unwrap();
+        assert!(file_thumb(&bad).is_none());
+        let now = Local::now();
+        assert_eq!(save_picture(&dir, now, "image/png", b"not a picture").err().as_deref(), Some("Could not read the image: image/png could not be decoded"));
+        let blocked = small.join("paste");
+        assert!(save_picture(&blocked, now, "image/png", &png(4, 4)).err().is_some_and(|e| e.starts_with("Could not save the pasted image: ")), "a folder under a file cannot be made");
+        let (mut ui, mut cx, _) = compose_rig("errors");
+        ui.reader.paste_dir = Some(dir.clone());
+        into_composer(&mut ui, &mut cx);
+        ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Picture { mime: "image/webp".into(), bytes: b"RIFF0000WEBP".to_vec() } }, &mut cx);
+        ui.reader_wake(&mut cx);
+        assert_eq!(ui.toasts.current(), Some(("Could not read the image: image/webp could not be decoded", true)));
+        assert_eq!(value(&ui), "");
+        ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Files(vec![big.clone()]) }, &mut cx);
+        ui.reader_wake(&mut cx);
+        assert_eq!(value(&ui), format!("@{} ", big.display()), "a big picture file is attached all the same");
+        assert!(thumbs_of(&ui).is_empty());
+        assert_eq!(files_in(&dir).len(), 3, "nothing was saved");
+        tidy(&dir);
+    }
+    #[test]
+    fn the_paste_folder_loses_its_pictures_older_than_fourteen_days() {
+        let dir = folder("prune");
+        let now = SystemTime::now();
+        let made = |name: &str, days: u64| {
+            let p = dir.join(name);
+            std::fs::write(&p, b"x").unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(now - std::time::Duration::from_secs(days * 24 * 3600)).unwrap();
+            p
+        };
+        let (old, fresh, edge, text) = (made("old.png", 15), made("fresh.png", 1), made("edge.png", 13), made("old.txt", 30));
+        prune_pastes(&dir, now);
+        assert!(!old.exists() && fresh.exists() && edge.exists() && text.exists());
+        tidy(&dir);
+    }
+    fn open_chord(ui: &mut Ui, cx: &mut Cx, alt: bool) {
+        let mods = crate::wl::input::Modifiers { ctrl: true, shift: true, alt, ..Default::default() };
+        ui.event(InputEvent::Key { raw: 9, keysym: 'O' as u32, unshifted: 'o' as u32, base: 'o' as u32, keypad: false, text: None, mods, pressed: true, repeat: false }, cx);
+    }
+    #[test]
+    fn ctrl_shift_o_opens_the_selected_text_with_open_path_and_alt_asks_for_its_menu() {
+        let (mut ui, mut cx, spawned) = file_rig(&Rc::default(), None);
+        into_composer(&mut ui, &mut cx);
+        type_in(&mut ui, &mut cx, "  @\"/tmp/a b.txt\"  ");
+        open_chord(&mut ui, &mut cx, false);
+        assert!(spawned.borrow().is_empty(), "nothing selected: nothing started");
+        chord(&mut ui, &mut cx, 'a', true);
+        open_chord(&mut ui, &mut cx, false);
+        open_chord(&mut ui, &mut cx, true);
+        let program = crate::term::OPEN_PATH.to_string();
+        assert_eq!(*spawned.borrow(), vec![(program.clone(), vec!["/tmp/a b.txt".to_string()]), (program, vec!["--menu".to_string(), "/tmp/a b.txt".to_string()])]);
+        assert_eq!(value(&ui), "  @\"/tmp/a b.txt\"  ", "the chord does not edit the text");
+        type_in(&mut ui, &mut cx, "   ");
+        chord(&mut ui, &mut cx, 'a', true);
+        open_chord(&mut ui, &mut cx, false);
+        assert_eq!(spawned.borrow().len(), 2, "only blanks selected: nothing started");
+    }
+    // ---- the selection of the text, its copy, the font, the search field ----
+    fn spot(block: usize, at: usize) -> Spot { Spot { block, at } }
+    fn ready_of(ui: &Ui) -> &Ready { ui.reader.ready().unwrap() }
+    fn chosen_text(ui: &Ui) -> Option<String> { ui.reader.text_selection() }
+
+    #[test]
+    fn a_point_of_a_laid_out_paragraph_is_a_place_in_its_text_and_words_and_lines_are_found() {
+        fn stub(s: &str, _: &TextStyle) -> crate::app::Size { crate::app::Size { w: s.chars().count() as u32 * 8, h: 16 } }
+        let spec = spec_of(&Block { role: Role::User, time: None, text: "hello world\nnext".into() }, 13.0).0;
+        let full: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
+        assert_eq!(full, "You\nhello world\nnext");
+        let lines = text::layout(&spec, Some(1000), 120, stub);
+        let at = |x, y| spot_in(&full, &lines, stub, (x, y));
+        assert_eq!((at(0, 2), at(13, 2), at(100, 2)), (0, 2, 3), "the label line: between the characters nearest, its end on the right");
+        assert_eq!(&full[at(8 * 6 + 1, 20)..], "world\nnext", "the second line, after `hello `");
+        assert_eq!(at(3, 40), "You\nhello world\n".len(), "the third line's beginning");
+        assert_eq!((at(5, -10), at(5, 500)), (0, full.len()), "above: the beginning; below: the end");
+        assert_eq!(word_at(&full, 6), (4, 9), "hello");
+        assert_eq!(&full[word_at(&full, 9).0..word_at(&full, 9).1], " ", "a blank is a word of its own");
+        assert_eq!(line_at(&full, 6), (4, 15), "hello world");
+        assert_eq!(line_at(&full, full.len()), (16, full.len()));
+    }
+    #[test]
+    fn a_drag_selects_in_one_paragraph_and_across_three_two_clicks_a_word_three_a_line() {
+        let mut r = Ready::new(transcript(), 1.0, 11.0);
+        assert_eq!(full_of(&r.blocks[1]), "Claude\nmessage 1");
+        r.press(spot(1, 7), 1, false);
+        assert!(r.drag_to(spot(1, 14)));
+        assert_eq!(r.release(), (false, Some("message".to_string())), "inside one paragraph");
+        // Across three paragraphs: the tool output (block 2) is hidden and is not copied; an empty line between the paragraphs.
+        r.press(spot(0, 2), 1, false);
+        r.drag_to(spot(3, 4));
+        assert_eq!(r.release().1.as_deref(), Some("u\nmessage 0\n\nClaude\nmessage 1\n\nYou\n"));
+        r.tools = true; r.reshow();
+        assert_eq!(r.selected_text().as_deref(), Some("u\nmessage 0\n\nClaude\nmessage 1\n\nTool output\nmessage 2\n\nYou\n"), "shown: copied");
+        // Dragged back above where it began: from the press back to the pointer.
+        r.press(spot(3, 11), 1, false);
+        r.drag_to(spot(3, 4));
+        assert_eq!(r.selected_text().as_deref(), Some("message"));
+        r.release();
+        r.press(spot(1, 9), 2, false);
+        assert_eq!(r.release(), (false, Some("message".to_string())), "two clicks: the word, and it stays");
+        r.press(spot(1, 9), 3, false);
+        assert_eq!(r.release().1.as_deref(), Some("message 1"), "three clicks: the line");
+        r.press(spot(1, 9), 2, false);
+        r.drag_to(spot(4, 2));
+        assert_eq!(r.release().1.as_deref(), Some("message 1\n\nTool output\nmessage 2\n\nYou\nmessage 3\n\nClaude"), "a drag of words ends at a whole word");
+        r.press(spot(0, 0), 1, true);
+        assert_eq!(r.release().1.as_deref(), Some("You\nmessage 0\n\nClaude\n"), "Shift+click carries the end, the beginning stays");
+        r.press(spot(0, 1), 1, false);
+        assert_eq!((r.release(), r.chosen), ((true, None), None), "a click without a move leaves nothing selected");
+        let now = Instant::now();
+        assert_eq!((r.count_click(now, 1, (5.0, 5.0)), r.count_click(now, 1, (6.0, 5.0)), r.count_click(now, 1, (6.0, 5.0)), r.count_click(now, 1, (6.0, 5.0))), (1, 2, 3, 1));
+        assert_eq!(r.count_click(now + Interval::from_millis(500), 1, (6.0, 5.0)), 1, "too late");
+        assert_eq!(r.count_click(now, 2, (6.0, 5.0)), 1, "another paragraph");
+    }
+    #[test]
+    fn the_pointer_drags_a_selection_over_paragraphs_into_the_primary_selection_and_ctrl_c_copies_it() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let ids = ui.reader.paragraphs();
+        let on_screen: Vec<u64> = ids.iter().copied().filter(|id| ui.laid.get(para_key(*id)).is_some_and(|i| { let s = ui.laid.get(READER_SCROLL).unwrap().rect; i.rect.y >= s.y && i.rect.bottom() <= s.bottom() })).collect();
+        assert!(on_screen.len() >= 3, "{on_screen:?}");
+        let (a, c) = (on_screen[0], on_screen[2]);
+        let at = |ui: &Ui, id: u64| centre(ui, para_key(id).child_text("text"));
+        let (from, to) = (at(&ui, a), at(&ui, c));
+        ui.event(InputEvent::PointerMove { x: from.0, y: from.1 }, &mut cx);
+        ui.event(InputEvent::PointerButton { x: from.0, y: from.1, button: 0x110, pressed: true }, &mut cx);
+        ui.event(InputEvent::PointerMove { x: to.0, y: to.1 }, &mut cx);
+        ui.event(InputEvent::PointerButton { x: to.0, y: to.1, button: 0x110, pressed: false }, &mut cx);
+        // The test window has no fonts: a point inside a paragraph is the end of its text.
+        let b = on_screen[1];
+        let expected = format!("\n\n{}\n\n{}", full_of(&ready_of(&ui).blocks[b as usize]), full_of(&ready_of(&ui).blocks[c as usize]));
+        assert_eq!(cx.take_copies(), vec![(Board::Primary, expected.clone())], "the selection is the primary selection");
+        assert_eq!(ui.reader.focus(), Focus::Text);
+        assert!(ui.laid.get(para_key(c).child_text("chosen")).is_some() && ui.laid.get(para_key(b).child_text("chosen")).is_some(), "drawn under the text");
+        chord(&mut ui, &mut cx, 'c', false);
+        chord(&mut ui, &mut cx, 'c', true);
+        assert_eq!(cx.take_copies(), vec![(Board::Clipboard, expected.clone()), (Board::Clipboard, expected)], "Ctrl+C and Ctrl+Shift+C");
+        // A drag above the text scrolls the reader up and selects to the beginning of what is there.
+        let top = ui.laid.get(READER_SCROLL).unwrap().rect;
+        let offset = ready_of(&ui).pager.offset();
+        ui.event(InputEvent::PointerButton { x: from.0, y: from.1, button: 0x110, pressed: true }, &mut cx);
+        for k in 1..=5 { ui.event(InputEvent::PointerMove { x: from.0, y: f64::from(top.y) - 30.0 * f64::from(k) }, &mut cx); }
+        assert!(ready_of(&ui).pager.offset() < offset, "scrolled by the moves out of the text");
+        ui.event(InputEvent::PointerButton { x: from.0, y: f64::from(top.y) - 150.0, button: 0x110, pressed: false }, &mut cx);
+        let (s, e) = ready_of(&ui).chosen.unwrap();
+        assert!(e.block < s.block, "the selection ends above where it began: {s:?} {e:?}");
+    }
+    #[test]
+    fn the_selection_lives_through_scrolling_zoom_and_the_same_reading_and_goes_with_another_conversation() {
+        let len = Rc::new(Cell::new(5));
+        let (mut ui, mut cx, _) = file_rig(&len, None);
+        ui.run_script(ScriptAction::ReaderSelect(3, 5), &mut cx);
+        assert_eq!(chosen_text(&ui).as_deref(), Some("0\n\nClaude\nmessage"), "words 3 to 5 (`You message 0 Claude message`)");
+        assert_eq!(cx.take_copies(), vec![(Board::Primary, "0\n\nClaude\nmessage".to_string())]);
+        let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
+        ui.event(InputEvent::Wheel { x: f64::from(scroll.x + 60), y: f64::from(scroll.y + 60), horizontal_steps: 0.0, vertical_steps: -400.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, &mut cx);
+        chord(&mut ui, &mut cx, '=', true);
+        assert_eq!(chosen_text(&ui).as_deref(), Some("0\n\nClaude\nmessage"), "scrolled away and zoomed: the same text");
+        ui.run_script(ScriptAction::ReaderCopy, &mut cx);
+        assert_eq!(cx.take_copies(), vec![(Board::Clipboard, "0\n\nClaude\nmessage".to_string())], "the selection was off screen and not measured");
+        // Read again: the same paragraphs keep it; changed ones lose it.
+        len.set(6);
+        ui.run_script(ScriptAction::ReaderRefresh, &mut cx);
+        let mut more = transcript();
+        more_blocks(&mut more, 1010);
+        assert!(ui.reader.finish(1, Ok(more)));
+        assert!(chosen_text(&ui).is_some(), "more blocks at the end: kept");
+        len.set(7);
+        ui.run_script(ScriptAction::ReaderRefresh, &mut cx);
+        let mut changed = transcript();
+        changed.blocks[1].text = "another text".into();
+        assert!(ui.reader.finish(1, Ok(changed)));
+        assert!(chosen_text(&ui).is_none(), "its paragraph changed: gone");
+        ui.run_script(ScriptAction::ReaderSelect(1, 1), &mut cx);
+        assert!(chosen_text(&ui).is_some());
+        ui.reader.sync(None);
+        ui.reader.sync(Some((1, Path::new("/nowhere/a.jsonl"))));
+        assert!(ui.reader.finish(1, Ok(transcript())));
+        assert!(chosen_text(&ui).is_none(), "another opening: nothing selected");
+        let list = crate::ui::parse_script("reader-select 3 7;reader-copy").unwrap();
+        assert!(matches!(list.as_slice(), [ScriptAction::ReaderSelect(3, 7), ScriptAction::ReaderCopy]));
+        assert!(crate::ui::parse_script("reader-select 4 2").is_err() && crate::ui::parse_script("reader-select 0 2").is_err());
+    }
+    #[test]
+    fn ctrl_shift_o_takes_the_selection_of_the_conversation_when_the_composer_has_none() {
+        let (mut ui, mut cx, spawned) = file_rig(&Rc::default(), None);
+        let mut t = transcript();
+        t.blocks[1].text = "see /tmp/x.txt".into();
+        ui.reader.sync(None);
+        ui.reader.sync(Some((1, Path::new("/nowhere/a.jsonl"))));
+        assert!(ui.reader.finish(1, Ok(t)));
+        ui.rebuild(&mut cx);
+        ui.run_script(ScriptAction::ReaderSelect(6, 6), &mut cx);
+        assert_eq!(chosen_text(&ui).as_deref(), Some("/tmp/x.txt"));
+        open_chord(&mut ui, &mut cx, false);
+        into_composer(&mut ui, &mut cx);
+        type_in(&mut ui, &mut cx, "@/tmp/own");
+        open_chord(&mut ui, &mut cx, true);
+        chord(&mut ui, &mut cx, 'a', true);
+        open_chord(&mut ui, &mut cx, false);
+        let program = crate::term::OPEN_PATH.to_string();
+        assert_eq!(*spawned.borrow(), vec![(program.clone(), vec!["/tmp/x.txt".to_string()]), (program.clone(), vec!["--menu".to_string(), "/tmp/x.txt".to_string()]), (program, vec!["/tmp/own".to_string()])],
+            "the conversation's selection, also from the composer without its own; the composer's when it has one");
+    }
+    #[test]
+    fn the_font_size_of_the_config_reaches_the_paragraphs_and_the_tool_output_is_smaller() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let size_of = |ui: &Ui, id: u64| ready_of(ui).frame.paras.iter().find(|p| p.id == id).map(|p| p.spec.spans.iter().map(|s| s.size).collect::<Vec<_>>()).unwrap();
+        let near = |sizes: Vec<f32>, want: f32| sizes.len() == 2 && sizes.iter().all(|s| (s - want).abs() < 1e-3);
+        let last = *ui.reader.paragraphs().last().unwrap();
+        assert!(near(size_of(&ui, last), 11.0 * 96.0 / 72.0), "the built-in `monospace 11` at 96 dpi: label and text {:?}", size_of(&ui, last));
+        let before = ready_of(&ui).measured;
+        ui.settings.look.pt = 14.0;
+        ui.rebuild(&mut cx);
+        let big = 14.0 * 96.0 / 72.0;
+        assert!(near(size_of(&ui, last), big), "the config's size");
+        assert!(ready_of(&ui).measured > before, "measured again at the new size");
+        let laid = find(&ui.root, para_key(last).child_text("text")).map(|n| matches!(&n.kind, Kind::Leaf(Leaf::Text(s)) if (s.spans[1].size - big).abs() < 1e-3));
+        assert_eq!(laid, Some(true), "the tree draws what was measured");
+        ui.run_script(ScriptAction::ReaderTools, &mut cx);
+        let tool = ui.reader.paragraphs().into_iter().find(|id| id % 3 == 2).unwrap();
+        assert!(near(size_of(&ui, tool), big * 0.9), "Tool output: 0.9");
+        ui.run_script(ScriptAction::ReaderZoom(1), &mut cx);
+        let other = ui.reader.paragraphs().into_iter().find(|id| id % 3 != 2).unwrap();
+        assert!(near(size_of(&ui, other), big * 1.2), "the zoom multiplies it");
+    }
+    #[test]
+    fn the_search_field_edits_like_a_field_and_ctrl_f_selects_its_text() {
+        let (mut ui, mut cx, _) = compose_rig("find");
+        chord(&mut ui, &mut cx, 'f', false);
+        assert_eq!(ui.reader.focus(), Focus::Search);
+        type_in(&mut ui, &mut cx, "needlex");
+        press(&mut ui, &mut cx, 0xff08, false);
+        assert_eq!(ui.reader.query(), Some("needle"));
+        assert!(ui.reader.counter().unwrap().ends_with("из 2"));
+        let find_of = |ui: &Ui| ready_of(ui).find.text();
+        // The caret and a selection: Shift+Left twice selects "le", a typed letter replaces it.
+        press(&mut ui, &mut cx, 0xff51, true);
+        press(&mut ui, &mut cx, 0xff51, true);
+        assert_eq!(ready_of(&ui).find.selected_text().as_deref(), Some("le"));
+        type_in(&mut ui, &mut cx, "z");
+        assert_eq!((find_of(&ui).as_str(), ui.reader.query()), ("needz", Some("needz")));
+        assert!(ui.reader.counter().unwrap().ends_with("из 0"));
+        let caret = |ui: &Ui| ready_of(ui).find.caret();
+        press(&mut ui, &mut cx, 0xff50, false);
+        assert_eq!(caret(&ui), rustam_edit::Pos::START, "Home");
+        assert!(find(&ui.root, find_text_key()).is_some_and(|n| has_text(n, CARET)), "the caret is drawn in the field");
+        // Copy, cut, paste.
+        chord(&mut ui, &mut cx, 'a', false);
+        chord(&mut ui, &mut cx, 'c', false);
+        assert_eq!(cx.take_copies(), vec![(Board::Clipboard, "needz".to_string())]);
+        chord(&mut ui, &mut cx, 'x', false);
+        assert_eq!((find_of(&ui).as_str(), cx.take_copies().len()), ("", 1));
+        chord(&mut ui, &mut cx, 'v', false);
+        assert_eq!(cx.take_pastes(), vec![Board::Clipboard]);
+        ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("needle\nsecond line".into()) }, &mut cx);
+        assert_eq!((find_of(&ui).as_str(), ui.reader.query()), ("needle", Some("needle")), "the first line of the board");
+        assert_eq!(value(&ui), "", "nothing went to the composer");
+        // Enter and Shift+Enter go round the hits.
+        let first = ui.reader.current_block();
+        press(&mut ui, &mut cx, 0xff0d, false);
+        assert_ne!(ui.reader.current_block(), first);
+        press(&mut ui, &mut cx, 0xff0d, true);
+        assert_eq!(ui.reader.current_block(), first);
+        // The input method types into the field and stands at it.
+        ui.event(InputEvent::Preedit { text: "ね".into(), cursor: Some((3, 3)) }, &mut cx);
+        assert!(matches!(cx.take_ime(), Some(Some(_))), "the input method is at the field");
+        ui.event(InputEvent::Commit("ね".into()), &mut cx);
+        assert_eq!(find_of(&ui), "needleね");
+        // Ctrl+F again from the text selects the field's text; Esc empties it and gives the keyboard to the text.
+        let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
+        click(&mut ui, &mut cx, (f64::from(scroll.x + 40), f64::from(scroll.y + 40)));
+        assert_eq!(ui.reader.focus(), Focus::Text);
+        chord(&mut ui, &mut cx, 'f', false);
+        assert_eq!((ui.reader.focus(), ready_of(&ui).find.selected_text().as_deref()), (Focus::Search, Some("needleね")));
+        press(&mut ui, &mut cx, 0xff1b, false);
+        assert_eq!((ui.reader.focus(), find_of(&ui).as_str(), ui.reader.query()), (Focus::Text, "", Some("")));
+        assert!(!cx.take_quit());
+        assert_eq!(cx.take_ime(), Some(None), "let go");
+    }
+    #[test]
+    fn a_change_of_the_selection_marks_only_the_paragraphs_it_touches() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let id = ui.reader.paragraphs()[ui.reader.paragraphs().len() / 2];
+        let _ = cx.take_marks(Rect::new(0, 0, 1405, 942));
+        ui.reader.ready_mut().unwrap().chosen = Some((spot(id as usize, 0), spot(id as usize, 5)));
+        ui.rebuild(&mut cx);
+        let marks = cx.take_marks(Rect::new(0, 0, 1405, 942));
+        let p = ui.laid.get(para_key(id)).unwrap().rect;
+        assert!(!marks.is_empty());
+        for m in &marks { assert!(m.x0 >= p.x && m.y0 >= p.y && m.x1 <= p.right() && m.y1 <= p.bottom(), "{m:?} is outside the paragraph {p:?}"); }
+    }
+    #[test]
+    fn the_script_attaches_a_picture_file_with_its_thumbnail() {
+        let list = crate::ui::parse_script("compose-attach /tmp/x y.png;compose-send").unwrap();
+        assert!(matches!(&list[0], ScriptAction::ComposeAttach(p) if p == Path::new("/tmp/x y.png")) && matches!(list[1], ScriptAction::ComposeSend));
+        let dir = folder("attach");
+        let file = dir.join("shot.png");
+        std::fs::write(&file, png(30, 60)).unwrap();
+        let (mut ui, mut cx, _) = compose_rig("attach");
+        ui.run_script(ScriptAction::ComposeAttach(file.clone()), &mut cx);
+        assert_eq!((ui.reader.focus(), value(&ui)), (Focus::Compose, format!("@{} ", file.display())));
+        assert_eq!(thumbs_of(&ui)[0].size, Some((18, 36)), "a box of 24×36, the picture inside it");
+        assert!(composer_spans(&ui).iter().any(|s| s.image.is_some()), "the thumbnail is in the text");
+        tidy(&dir);
     }
 }

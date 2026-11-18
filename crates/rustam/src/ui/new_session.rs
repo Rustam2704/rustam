@@ -1,7 +1,8 @@
 //! The dialog of a new session ("+", "New session" of the overview page, Ctrl+Shift+N): the folder, the name and the
 //! program (Claude Code or Codex) are chosen before anything starts. Taken from the old hub's `new_session.rs`: the two
 //! fields, the default name that follows the folder until the owner has touched it, `~` in the folder, the checks of the
-//! name and of the folder, "name already running in this folder". Added here: the program switch.
+//! name and of the folder, "name already running in this folder", "Choose…" of the folder (the system's folder chooser,
+//! `picker.rs`). Added here: the program switch.
 //!
 //! Who owns what:
 //! - the form (the texts, the focus, the program, the error under the fields): `Form`, held by `Dialog::Form` in `Ui.dialog`;
@@ -33,13 +34,15 @@ impl Field {
     }
 }
 
-/// `focus`: 0 the folder, 1 the name, 2 the program, 3 Cancel, 4 Start.
+/// `focus`: 0 the folder, 1 the name, 2 the program, 3 Cancel, 4 Start, `dialog::FOCUS_CHOOSE` "Choose…" of the folder.
 #[derive(Clone, Debug)]
 pub struct Form {
     pub fields: [Field; 2],
     pub program: Program,
     pub error: Option<String>,
     pub focus: usize,
+    /// The folder chooser is open for the folder field: the number of its request (see `picker.rs`).
+    pub choosing: Option<u64>,
     /// The name the form itself wrote last: while the name field still holds it, a new folder brings a new name.
     last_auto: String,
     /// The texts at the last `sync`: what an edit is told from.
@@ -59,7 +62,7 @@ pub fn expand(raw: &str) -> PathBuf {
 
 impl Form {
     pub fn new(folder: String, projects: Vec<(PathBuf, String)>, counters: BTreeMap<String, u32>) -> Self {
-        let mut form = Form { fields: [Field::new("Folder", &folder), Field::new("Name", "")], program: Program::Claude, error: None, focus: 1, last_auto: String::new(), seen: [folder.clone(), String::new()], projects, counters };
+        let mut form = Form { fields: [Field::new("Folder", &folder), Field::new("Name", "")], program: Program::Claude, error: None, focus: 1, choosing: None, last_auto: String::new(), seen: [folder.clone(), String::new()], projects, counters };
         let name = form.default_name(&folder);
         form.fields[1].editor.set_text(&name);
         form.fields[1].editor.select_all();
@@ -95,8 +98,12 @@ impl Form {
         }
     }
     pub fn set_text(&mut self, k: usize, text: &str) {
-        self.fields[k].editor.set_text(text.split(['\r', '\n']).next().unwrap_or(""));
+        self.put(k, text);
         self.focus = k;
+    }
+    /// Field `k` takes `text` as if it was typed (the checks run), the keyboard stays where it is.
+    pub fn put(&mut self, k: usize, text: &str) {
+        self.fields[k].editor.set_text(text.split(['\r', '\n']).next().unwrap_or(""));
         self.sync();
     }
 }
@@ -201,8 +208,8 @@ mod tests {
         assert!(matches!(r.ui.dialog, Some(Dialog::Form(_))));
         run(&mut r, "dialog-key esc");
         r.ui.focus_term = true;
-        r.ui.event(key(0x4e, Modifiers { ctrl: true, shift: true, ..Modifiers::default() }), &mut r.cx);
-        assert!(matches!(r.ui.dialog, Some(Dialog::Form(_))), "Ctrl+Shift+N opens it with the focus in the terminal");
+        r.ui.event(key(0x6e, Modifiers { ctrl: true, ..Modifiers::default() }), &mut r.cx);
+        assert!(matches!(r.ui.dialog, Some(Dialog::Form(_))), "Ctrl+N (as in the old hub) opens it with the focus in the terminal");
         assert!(r.ui.swallowed.contains(&11), "the key was the window's: it does not go on to the terminal");
     }
     #[test]
@@ -214,8 +221,8 @@ mod tests {
         assert_eq!(form(&r).text(1), "alpha-r1", "a folder that is no project is named after itself");
         run(&mut r, &format!("dialog-field 0 {b}"));
         assert_eq!(form(&r).text(1), "beta-r1", "untouched: it followed the folder again");
-        run(&mut r, "dialog-key tab");
-        assert_eq!(form(&r).focus, 1, "Tab walked from the folder to the name");
+        run(&mut r, "dialog-key tab;dialog-key tab");
+        assert_eq!(form(&r).focus, 1, "Tab walked from the folder over \"Choose…\" to the name");
         r.ui.event(InputEvent::Key { raw: 12, keysym: 0x7a, unshifted: 0x7a, base: 0x7a, keypad: false, text: Some("z".into()), mods: Modifiers::default(), pressed: true, repeat: false }, &mut r.cx);
         assert_eq!(form(&r).text(1), "beta-r1z", "the typed letter went into the focused name");
         run(&mut r, &format!("dialog-field 0 {a}"));

@@ -33,6 +33,8 @@ pub enum Act {
     Close, ContinueNew, Rename, MoveTo,
     Resume, Read, Fork, SendReference, ShowLocation,
     Attach, StopJob, Delete,
+    /// One live session of the page's "Send to session" list (its row): the reference of the menu's project goes there.
+    SendTo(u64),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target { Project(u64), Session(u64), Background(u64) }
@@ -41,6 +43,8 @@ pub struct Item {
     pub label: &'static str, pub act: Option<Act>, pub danger: bool,
     /// Why a dimmed item is dimmed, when the owner can be told: a click on it shows this as a message.
     pub why: Option<&'static str>,
+    /// The text shown instead of `label`, for an item made from data (a session of the "Send to session" list).
+    pub shown: Option<String>,
 }
 /// What the owner may do to the registry and the files, as the items are made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +55,8 @@ pub struct Menu {
     pub anchor: Point, pub target: Target, pub items: Vec<Item>,
     /// The "Actions" menu of the reader: only the items of the row's menu that act on the conversation (`actions_of`).
     pub actions: bool,
+    /// The list of live sessions of the page's "Send to session" (`send_items`); the target is the page's project.
+    pub sends: bool,
 }
 
 pub fn menu_key() -> Key { Key::from_text("context-menu") }
@@ -58,14 +64,19 @@ pub fn item_key(k: usize) -> Key { Key::from_text("menu-item").child_number(k as
 /// The position of the item that `key` is, when it is one.
 pub fn item_index(key: Key) -> Option<usize> { (0..16).find(|k| item_key(*k) == key) }
 
-fn item(label: &'static str, act: Act, works: bool) -> Item { Item { label, act: works.then_some(act), danger: false, why: None } }
+fn item(label: &'static str, act: Act, works: bool) -> Item { Item { label, act: works.then_some(act), danger: false, why: None, shown: None } }
 /// The dangerous item, in red; it waits for the registry and the dialogs.
-fn danger(label: &'static str) -> Item { Item { label, act: None, danger: true, why: None } }
+fn danger(label: &'static str) -> Item { Item { label, act: None, danger: true, why: None, shown: None } }
+/// The list of the page's "Send to session" when several sessions run (original `project_page.rs:551`): one item per
+/// live session, "name — folder". `targets` are `Ui::live_targets`.
+fn send_items(targets: Vec<(u64, String, String)>) -> Vec<Item> {
+    targets.into_iter().map(|(row, _, label)| Item { label: "Send to session", act: Some(Act::SendTo(row)), danger: false, why: None, shown: Some(label) }).collect()
+}
 /// "Delete…" of a saved conversation: it works only with the right to delete and with a known transcript; without the
 /// right it says why.
 fn delete_conversation(s: &SessionRow, rights: Rights) -> Item {
     let works = rights.delete && s.claude.is_some() && s.transcript.is_some();
-    Item { label: "Delete…", act: works.then_some(Act::Delete), danger: true, why: (!rights.delete).then_some(NO_DELETE) }
+    Item { label: "Delete…", act: works.then_some(Act::Delete), danger: true, why: (!rights.delete).then_some(NO_DELETE), shown: None }
 }
 
 /// What the window can do now: a project folder is known; a running session of ours can be asked to close;
@@ -76,7 +87,7 @@ fn project_items(p: &ProjectRow, writable: bool) -> Vec<Item> {
         item(if p.pinned { "Unpin" } else { "Pin" }, Act::Pin, writable),
         item(if p.archived { "Unarchive" } else { "Archive" }, Act::Archive, writable),
         item("Open folder", Act::OpenFolder, known),
-        item("New project here…", Act::NewProjectHere, false),
+        item("New project here…", Act::NewProjectHere, known),
         item("Copy path", Act::CopyPath, known),
         item("Copy reference", Act::CopyReference, known),
         item("Icon…", Act::Icon, false),
@@ -154,7 +165,7 @@ fn item_node(k: usize, it: &Item) -> Node {
     n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
     let color = if it.danger { rgba(240, 106, 96) } else { rgba(225, 235, 240) };
-    n.children.push(text(key.child_text("label"), it.label, color, 13.0, false));
+    n.children.push(text(key.child_text("label"), it.shown.as_deref().unwrap_or(it.label), color, 13.0, false));
     if it.act.is_some() { return n; }
     // Dimmed to the eye. An item that knows why it is off still takes the click, to say so (`choose_item`).
     let mut n = dimmed(n);
@@ -190,14 +201,23 @@ impl Ui {
         let Some(items) = items_of(&self.model, target, self.rights()) else { return false };
         // The modal branch dims the window by default; this one does not.
         self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
-        self.menu = Some(Menu { anchor: at, target, items, actions: false });
+        self.menu = Some(Menu { anchor: at, target, items, actions: false, sends: false });
+        true
+    }
+    /// The page's "Send to session" with several live sessions: their list opens at the point (original
+    /// `project_page.rs:551`, a popover under the button). Nothing opens without two sessions to choose from.
+    pub(super) fn open_send_menu(&mut self, project: u64, at: Point) -> bool {
+        let items = send_items(self.live_targets());
+        if items.len() < 2 { return false; }
+        self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
+        self.menu = Some(Menu { anchor: at, target: Target::Project(project), items, actions: false, sends: true });
         true
     }
     /// The reader's "Actions" button: the menu of the conversation's actions opens at the point.
     pub(super) fn open_actions(&mut self, row: u64, at: Point) -> bool {
         let Some(items) = actions_of(&self.model, row, self.rights()) else { return false };
         self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
-        self.menu = Some(Menu { anchor: at, target: Target::Session(row), items, actions: true });
+        self.menu = Some(Menu { anchor: at, target: Target::Session(row), items, actions: true, sends: false });
         true
     }
     /// What the registry gate says the owner may do now.
@@ -207,7 +227,14 @@ impl Ui {
     /// Before every layout: the menu is what the model says of its row, or it is gone with the row.
     pub(super) fn refresh_menu(&mut self) {
         let rights = self.rights();
+        let targets = self.live_targets();
         let Some(menu) = self.menu.as_mut() else { return };
+        // The list of sessions follows the sessions that run; it closes when none is left.
+        if menu.sends {
+            let items = send_items(targets);
+            if items.is_empty() { self.menu = None; } else { menu.items = items; }
+            return;
+        }
         let items = match (menu.actions, menu.target) {
             (true, Target::Session(row)) => actions_of(&self.model, row, rights),
             _ => items_of(&self.model, menu.target, rights),
@@ -240,8 +267,10 @@ impl Ui {
                     self.toast("Path copied!", cx);
                 }
             }
+            (Act::NewProjectHere, Target::Project(id)) => { self.open_new_project_here(id, cx); }
             (Act::CopyReference, Target::Project(_) | Target::Session(_)) => self.copy_reference(target, cx),
             (Act::SendReference, Target::Session(_)) => self.send_reference(target, cx),
+            (Act::SendTo(row), Target::Project(id)) => self.send_project_to(id, row, cx),
             (Act::Fork, Target::Session(id)) => self.fork_conversation(id),
             (Act::ShowLocation, Target::Session(id)) => self.show_location(id),
             (Act::Delete, Target::Session(_)) => self.ask_delete(target, cx),
@@ -548,8 +577,6 @@ mod tests {
     // ---- the items of step 6: references, fork, location, name, deletion ----
     use crate::ui::conversation::Subject;
     use crate::ui::overview::{Gate, Sink};
-    use crate::term::{Pane, Stats as TermStats};
-    use crate::ui::Open;
 
     type Calls = Rc<RefCell<Vec<String>>>;
     /// The registry as a record of the calls made to it.
@@ -606,20 +633,45 @@ mod tests {
         assert_eq!(toast_of(&r), Some(("No reference: not in the list".to_string(), true)));
     }
     #[test]
-    fn send_reference_without_a_live_tab_says_so_and_with_one_sends() {
+    fn send_reference_goes_to_the_selected_or_last_live_session_even_from_the_reader() {
         let (mut r, _) = conversations("send", false, false);
-        assert!(r.ui.pane.is_none());
+        let ask = |id: u64| Message::Paste(rustam_proto::Paste { id, text: "session conv-2".into(), wait: false });
+        let dismiss = |r: &mut Rig| r.ui.toasts.dismiss(std::time::Instant::now());
+        // The project page is shown: there is no current session (the original's `overview_active`).
         choose(&mut r, session_key(2), 4);
-        assert_eq!(toast_of(&r), Some(("No live session tabs".to_string(), true)));
-        assert!(r.cx.take_copies().is_empty());
-        r.ui.toasts.dismiss(std::time::Instant::now());
-        // The node of the tab that is open (a node of any other session goes away at the next rebuild).
+        assert_eq!(toast_of(&r), Some((crate::ui::conversation::NO_SESSION.to_string(), true)));
+        assert!(r.sent.borrow().is_empty() && r.cx.take_copies().is_empty());
+        dismiss(&mut r);
+        // The reader of the saved conversation, no live session selected before: none either.
+        r.ui.state.selected_session = Some(2);
+        r.ui.sync_pane(false);
+        choose(&mut r, session_key(2), 4);
+        assert_eq!(toast_of(&r), Some((crate::ui::conversation::NO_SESSION.to_string(), true)));
+        dismiss(&mut r);
+        // The live session is selected (its terminal opens), then the reader again: the reference goes to the
+        // session selected last, whose terminal is not on screen.
         r.ui.state.selected_session = Some(1);
-        let pane = Pane::new("s1".into(), false, TermStats::default()).expect("a node");
-        r.ui.pane = Some(Open { session: "s1".into(), tree_id: 1, pane, placed: None });
+        r.ui.sync_pane(false);
+        r.ui.state.selected_session = Some(2);
+        r.ui.sync_pane(false);
+        assert!(r.ui.pane.is_none());
+        r.sent.borrow_mut().clear();
         choose(&mut r, session_key(2), 4);
-        assert_eq!(toast_of(&r), Some(("Reference sent".to_string(), false)));
-        assert!(r.cx.take_copies().is_empty(), "it goes to the tab, not to the clipboard");
+        assert_eq!(*r.sent.borrow(), [ask(1)]);
+        assert!(r.cx.take_copies().is_empty(), "it goes to the session, not to the clipboard");
+        // the session took it: like the original, nothing is said; a refusal is said with the session's reason
+        r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: 1, refused: None }), &mut r.cx);
+        assert!(!r.ui.toasts.is_shown());
+        choose(&mut r, session_key(2), 4);
+        r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: 2, refused: Some("the program has exited".into()) }), &mut r.cx);
+        assert_eq!(toast_of(&r), Some(("the program has exited".to_string(), true)));
+        dismiss(&mut r);
+        // The session ended: it is no longer the current one.
+        r.ui.model.sessions[0].live = false;
+        r.sent.borrow_mut().clear();
+        choose(&mut r, session_key(2), 4);
+        assert!(r.sent.borrow().is_empty());
+        assert_eq!(toast_of(&r), Some((crate::ui::conversation::NO_SESSION.to_string(), true)));
     }
     #[test]
     fn fork_starts_resume_with_fork_and_a_new_name() {

@@ -1,6 +1,6 @@
 use crate::{conn::{Conn, ConnEvent}, units::{UnitEvent, UnitSource}};
 use calloop::LoopHandle;
-use rustam_proto::{frame::Message, osc7501::StreamStatus, Agents, Alive, ProgramState, Welcome};
+use rustam_proto::{frame::Message, osc7501::StreamStatus, Agents, Alive, Pasted, ProgramState, Welcome};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +34,9 @@ impl SessionInfo {
 pub enum SessionEvent { Added(String, Welcome), Changed(String, SessionInfo), Bell(String),
     Removed(String, Option<SessionInfo>), NewerPeer(String), StartFailed(u32),
     /// The session's answer to `WhoIsAlive` (its agents also arrive as `Changed`, as before).
-    Alive(String, Alive) }
+    Alive(String, Alive),
+    /// The session's answer to a `Paste` this window asked through its observer connection.
+    Pasted(String, Pasted) }
 struct State<'l, D> {
     handle: LoopHandle<'l, D>, conns: HashMap<String, Conn<'l, D>>, info: HashMap<String, SessionInfo>,
 }
@@ -58,7 +60,11 @@ fn attach<'l, D: 'l>(state: &Rc<RefCell<State<'l, D>>>, emit: &Emit<'l>, id: Str
                 let changed = state.info.get_mut(&event_id).is_some_and(|info| info.apply(&message));
                 let mut outs = Vec::new();
                 if changed { outs.push(SessionEvent::Changed(event_id.clone(), state.info[&event_id].clone())); }
-                if let Message::Alive(alive) = message { outs.push(SessionEvent::Alive(event_id.clone(), alive)); }
+                match message {
+                    Message::Alive(alive) => outs.push(SessionEvent::Alive(event_id.clone(), alive)),
+                    Message::Pasted(answer) => outs.push(SessionEvent::Pasted(event_id.clone(), answer)),
+                    _ => {}
+                }
                 outs
             }
             ConnEvent::PeerNewer(_) => vec![SessionEvent::NewerPeer(event_id.clone())],

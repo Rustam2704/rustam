@@ -4,6 +4,7 @@ use crate::term::Pane;
 use crate::panel_render::text::TextStyle;
 use rustam_tree::{AnimSpec, Color, ImageSource, ImageSpec, Key, Painter, RectPx, Stroke, TermSpec, TextSpec};
 use super::icons::{Cache as Icons, Picture as IconPicture};
+use super::reader::Thumbs;
 use super::text::{layout, rgba};
 use super::usage::{Picture, RING_ASSET};
 
@@ -20,12 +21,15 @@ pub struct CanvasPainter<'a, 'b> {
     ring: Option<&'a mut Picture>,
     /// The pictures of the project badges (see `icons.rs`); with none, a badge is not drawn.
     icons: Option<&'a mut Icons>,
+    /// The pictures of the reader's thumbnails, by the id their text piece names (`ImageSource::Raster`); see `reader.rs`.
+    thumbs: Option<&'a Thumbs>,
     clips: Vec<Rect>,
     scale120: u32,
 }
 impl<'a, 'b> CanvasPainter<'a, 'b> {
-    pub fn new(canvas: &'a mut Canvas<'b>, players: &'a mut Players, pane: Option<(u64, &'a mut Pane)>, ring: Option<&'a mut Picture>) -> Self { let scale120 = canvas.scale120(); Self { canvas, players, pane, ring, icons: None, clips: Vec::new(), scale120 } }
+    pub fn new(canvas: &'a mut Canvas<'b>, players: &'a mut Players, pane: Option<(u64, &'a mut Pane)>, ring: Option<&'a mut Picture>) -> Self { let scale120 = canvas.scale120(); Self { canvas, players, pane, ring, icons: None, thumbs: None, clips: Vec::new(), scale120 } }
     pub fn with_icons(mut self, icons: &'a mut Icons) -> Self { self.icons = Some(icons); self }
+    pub fn with_thumbs(mut self, thumbs: Option<&'a Thumbs>) -> Self { self.thumbs = thumbs; self }
     /// The badge of a project in `rect` (a square, centred in it): its picture, or the plate with the initials.
     fn badge(&mut self, rect: RectPx, clip: Rect, name: &str, icon: Option<&str>, opacity: f32) {
         let side = rect.w.min(rect.h).max(1);
@@ -74,8 +78,24 @@ impl Painter for CanvasPainter<'_, '_> {
     fn text(&mut self, rect: RectPx, spec: &TextSpec, opacity: f32) {
         let clip = self.clip().intersect(app_rect(rect));
         let lines = layout(spec, Some(rect.w), self.scale120, |s, st| self.canvas.measure_text(s, st));
+        let (thumbs, scale120) = (self.thumbs, self.scale120);
         self.canvas.with_clip(clip, |canvas| {
             for piece in lines.pieces {
+                // A picture in the text: the reader's thumbnail, drawn from its pixels (nearest pixel) into its piece.
+                if let Some(image) = &piece.span.image {
+                    let ImageSource::Raster(id) = &image.source else { continue };
+                    let Some(pixmap) = thumbs.and_then(|t| t.get(id)) else { continue };
+                    let (w, h) = (rustam_tree::logical_px(image.width, scale120).max(1), rustam_tree::logical_px(image.height, scale120).max(1));
+                    let (x0, y0) = (rect.x + piece.x, rect.y + piece.y);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let (sx, sy) = ((x as u32 * pixmap.width()) / w as u32, (y as u32 * pixmap.height()) / h as u32);
+                            let Some(p) = pixmap.pixel(sx, sy).map(|p| p.demultiply()).filter(|p| p.alpha() > 0) else { continue };
+                            canvas.fill_rect(Rect::new(x0 + x, y0 + y, x0 + x + 1, y0 + y + 1), [p.red(), p.green(), p.blue(), (f32::from(p.alpha()) * opacity.clamp(0.0, 1.0)).round() as u8]);
+                        }
+                    }
+                    continue;
+                }
                 let st = super::text::style(&piece.span, opacity);
                 canvas.draw_text(rect.x + piece.x, rect.y + piece.y, &piece.text, &st);
             }

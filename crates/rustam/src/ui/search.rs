@@ -15,7 +15,7 @@ use super::overview::{edit_key, edit_spans_with};
 use super::columns::Column;
 use super::model::{Model, ProjectRow, SessionRow};
 use super::text::rgba;
-use super::view::SEARCH_SCROLL;
+use super::view::{SEARCH_SCROLL, plain_row};
 use super::widgets::{ACCENT, MUTED, fill, fixed, row_item, text};
 use super::Ui;
 use crate::app::{Cx, ImeArea, Pasted, Rect};
@@ -65,24 +65,36 @@ pub fn field_key() -> Key { Key::from_text("search-projects") }
 pub fn project_hit_key(id: u64) -> Key { Key::from_text("search-project").child_number(id) }
 pub fn session_hit_key(id: u64) -> Key { Key::from_text("search-session").child_number(id) }
 
-/// The results for `query`: the projects, then the conversations, those the model has rows for.
-pub fn picks(model: &Model, query: &str) -> Vec<Pick> {
+/// The fold of the delegates' runs found, and one of its rows.
+pub fn delegates_group_key() -> Key { Key::from_text("search-delegates") }
+pub fn delegate_hit_key(id: u64) -> Key { Key::from_text("search-delegate").child_number(id) }
+
+/// The results for `query`, those the model has rows for: the rows walked by the arrows (the projects, then the
+/// conversations) and, apart, the delegates' runs found as (project id, row id). The old hub's rule: a delegate's run is
+/// not a row of "Sessions" but sits under the fold "Delegate runs (N)" after them.
+pub fn found(model: &Model, query: &str) -> (Vec<Pick>, Vec<(u64, u64)>) {
     let hits = model.index.find(query);
-    if hits.projects.is_empty() && hits.sessions.is_empty() { return Vec::new(); }
+    if hits.projects.is_empty() && hits.sessions.is_empty() { return (Vec::new(), Vec::new()); }
     let projects: std::collections::HashSet<u64> = model.projects.iter().map(|p| p.id).collect();
     let sessions: std::collections::HashSet<(u64, u64)> = model.sessions.iter().map(|s| (s.id, s.project_id)).collect();
+    let (delegates, conversations): (Vec<_>, Vec<_>) = hits.sessions.into_iter().filter(|hit| sessions.contains(hit)).partition(|(row, _)| model.delegates.contains(row));
     let found = hits.projects.into_iter().filter(|id| projects.contains(id)).map(Pick::Project);
-    found.chain(hits.sessions.into_iter().filter(|hit| sessions.contains(hit)).map(|(row, project)| Pick::Session { project, row })).collect()
+    let picks = found.chain(conversations.into_iter().map(|(row, project)| Pick::Session { project, row })).collect();
+    (picks, delegates.into_iter().map(|(row, project)| (project, row)).collect())
 }
+/// The rows the arrows walk (see `found`).
+pub fn picks(model: &Model, query: &str) -> Vec<Pick> { found(model, query).0 }
 
 fn header(key: &str, label: &str) -> (f32, Node) {
     let mut n = text(Key::from_text(key), label, MUTED, 11.0, true);
     n.size.h = fixed(HEADER); n.style.padding = Edges { left: 12.0, top: 8.0, right: 8.0, bottom: 0.0 };
     (HEADER, n)
 }
-/// The rows of the list for the results `picks`: "Projects" and its rows, "Sessions" and its rows.
-pub fn rows(model: &Model, picks: &[Pick], cursor: Option<usize>) -> Vec<(f32, Node)> {
-    if picks.is_empty() {
+/// The rows of the list for the results `picks`: "Projects" and its rows, "Sessions" and its rows, then the fold of the
+/// delegates' runs `delegates` (under "Sessions" too) and, when `open`, their rows: the title alone, the project's folder
+/// as the tooltip (a flat button in the old hub).
+pub fn rows(model: &Model, picks: &[Pick], cursor: Option<usize>, delegates: &[(u64, u64)], open: bool) -> Vec<(f32, Node)> {
+    if picks.is_empty() && delegates.is_empty() {
         let mut n = text(Key::from_text("search-none"), "Nothing found", MUTED, 11.0, true);
         n.size.h = fixed(ROW); n.style.padding = Edges { left: 12.0, top: 12.0, right: 8.0, bottom: 0.0 };
         return vec![(ROW, n)];
@@ -108,6 +120,17 @@ pub fn rows(model: &Model, picks: &[Pick], cursor: Option<usize>) -> Vec<(f32, N
             }
         }
     }
+    if delegates.is_empty() { return out; }
+    if !shown.1 { out.push(header("search-sessions-header", "Sessions")); }
+    let label = format!("{} Delegate runs ({})", if open { "▾" } else { "▸" }, delegates.len());
+    out.push((ROW, plain_row(delegates_group_key(), &label, None)));
+    if open {
+        for &(project, row) in delegates {
+            let Some(s) = sessions.get(&row) else { continue };
+            let place = projects.get(&project).map(|p| p.dir.display().to_string());
+            out.push((ROW, plain_row(delegate_hit_key(row), &s.name, place)));
+        }
+    }
     out
 }
 /// Where the row `at` starts in the list (logical pixels), and the top of its group's header when it is the group's first row.
@@ -118,11 +141,13 @@ fn row_span(picks: &[Pick], at: usize) -> (f32, f32) {
     (if index_in_group == 0 { group_start } else { top }, top + ROW)
 }
 
-/// The field and what it holds.
-pub struct Search { pub(super) editor: Editor, pub(super) focused: bool, cursor: Option<usize> }
+/// The field and what it holds. `delegates_open`: the delegates' runs found when their fold was opened. The fold is open
+/// while the same runs are found: in the old hub the fold is a widget made anew (folded) whenever the runs found change.
+pub struct Search { pub(super) editor: Editor, pub(super) focused: bool, cursor: Option<usize>, delegates_open: Option<Vec<u64>> }
 impl Default for Search {
-    fn default() -> Self { Self { editor: Editor::new(), focused: false, cursor: None } }
+    fn default() -> Self { Self { editor: Editor::new(), focused: false, cursor: None, delegates_open: None } }
 }
+fn delegate_rows(delegates: &[(u64, u64)]) -> Vec<u64> { delegates.iter().map(|&(_, row)| row).collect() }
 impl Search {
     /// The query as the rule reads it.
     pub fn query(&self) -> String { self.editor.text().trim().to_string() }
@@ -158,8 +183,23 @@ impl Ui {
     fn search_picks(&self) -> Vec<Pick> { picks(&self.model, &self.search.query()) }
     /// For `compose`: the field and, with a query, the rows of the results.
     pub(super) fn search_parts(&self) -> (Node, Option<Vec<(f32, Node)>>) {
-        let rows = self.search.active().then(|| rows(&self.model, &self.search_picks(), self.search.cursor));
+        let rows = self.search.active().then(|| {
+            let (picks, delegates) = found(&self.model, &self.search.query());
+            let open = self.search.delegates_open.as_ref() == Some(&delegate_rows(&delegates));
+            rows(&self.model, &picks, self.search.cursor, &delegates, open)
+        });
         (field_node(&self.search), rows)
+    }
+    /// A click on the fold of the delegates' runs found: it opens or folds. False when none are found.
+    fn search_toggle_delegates(&mut self) -> bool {
+        let delegates = delegate_rows(&found(&self.model, &self.search.query()).1);
+        if delegates.is_empty() { return false; }
+        self.search.delegates_open = if self.search.delegates_open.as_ref() == Some(&delegates) { None } else { Some(delegates) };
+        true
+    }
+    /// The script's `search-delegates`: the click on the fold.
+    pub(super) fn script_search_delegates(&mut self, cx: &mut Cx) -> (usize, u64) {
+        if self.search_toggle_delegates() { self.rebuild(cx) } else { (0, 0) }
     }
     /// The field has the keyboard; it is shown (the panel back, the rail widened) and the terminal and the page's fields
     /// give the keyboard up. Whatever was typed stays, selected, so that typing replaces it.
@@ -200,22 +240,29 @@ impl Ui {
             self.search.focused = true; self.focus_term = false;
             return Some(!was);
         }
-        let picks = self.search_picks();
+        if key == delegates_group_key() { return Some(self.search_toggle_delegates()); }
+        let (picks, delegates) = found(&self.model, &self.search.query());
+        // A delegate's run is chosen as a found conversation is; it is no row of the arrows' walk, the highlight stays.
+        if let Some(&(project, row)) = delegates.iter().find(|(_, row)| delegate_hit_key(*row) == key) { return Some(self.search_choose(project, Some(row))); }
         let at = picks.iter().position(|p| p.key() == key)?;
         Some(self.search_pick(at, picks[at]))
     }
     /// The choice of a result: the same steps as a click on a row of the lists. The project is chosen; a conversation
     /// is chosen in it, and a conversation with a terminal takes the keyboard.
     fn search_pick(&mut self, at: usize, pick: Pick) -> bool {
-        self.link.cancel_restore();
         let (project, row) = match pick { Pick::Project(id) => (id, None), Pick::Session { project, row } => (project, Some(row)) };
+        self.search_choose(project, row) | self.search.cursor.replace(at).is_none_or(|old| old != at)
+    }
+    /// The project, and a conversation in it, chosen from the results. True when the selection moved.
+    fn search_choose(&mut self, project: u64, row: Option<u64>) -> bool {
+        self.link.cancel_restore();
         let mut changed = self.select_project(project);
         if changed { self.persist_project(); }
         let moved = row.is_some_and(|row| self.select_session(row));
         if moved { self.persist_tab(); changed = true; }
         self.sync_pane(moved);
         if moved && self.pane.is_some() { self.focus_term = true; }
-        changed | self.search.cursor.replace(at).is_none_or(|old| old != at)
+        changed
     }
     /// Enter, and the script's `search-pick`: the result `at` is chosen and the field gives the keyboard up.
     fn search_enter(&mut self, at: usize, cx: &mut Cx) -> bool {
@@ -449,6 +496,39 @@ mod tests {
         r.ui.run_script(actions[2].clone(), &mut r.cx);
         assert!(r.ui.search.editor.text().is_empty() && has(&r, section(0)));
         assert_eq!(r.ui.run_script(ScriptAction::SearchPick(9), &mut r.cx), (0, 0), "no such row: nothing happens");
+    }
+    #[test]
+    fn delegates_found_sit_under_their_fold_after_the_sessions_and_a_run_chosen_opens_it() {
+        use crate::ui::view::delegate_tests::{label, with_delegates};
+        let model = with_delegates();
+        let (walk, delegates) = found(&model, "delegate");
+        assert!(walk.is_empty(), "a run is not a row of the arrows' walk");
+        assert_eq!(delegates, vec![(0, 100), (0, 101), (0, 102)]);
+        let folded = rows(&model, &walk, None, &delegates, false);
+        assert_eq!(folded.iter().map(|(_, n)| n.key).collect::<Vec<_>>(), vec![Key::from_text("search-sessions-header"), delegates_group_key()], "\"Sessions\", then the folded fold");
+        assert_eq!(label(&folded, delegates_group_key()).as_deref(), Some("▸ Delegate runs (3)"));
+        let mut r = rig(model);
+        r.ui.run_script(ScriptAction::SelectProject(5), &mut r.cx);
+        r.ui.run_script(ScriptAction::Search("delegate".into()), &mut r.cx);
+        assert!(has(&r, delegates_group_key()) && !has(&r, delegate_hit_key(100)) && !has(&r, Key::from_text("search-none")));
+        click(&mut r, delegates_group_key());
+        assert!(has(&r, delegate_hit_key(100)) && has(&r, delegate_hit_key(102)), "the click opens the fold");
+        click(&mut r, delegate_hit_key(101));
+        assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (0, Some(101)), "chosen as a found conversation is");
+        assert_eq!(r.ui.search.cursor, None, "no row of the walk is highlighted");
+        // Other runs found: the fold is made anew, folded. The same ones again: it stays as it was.
+        r.ui.run_script(ScriptAction::Search("delegate two".into()), &mut r.cx);
+        assert!(has(&r, delegates_group_key()) && !has(&r, delegate_hit_key(101)));
+        r.ui.run_script(ScriptAction::SearchDelegates, &mut r.cx);
+        assert!(has(&r, delegate_hit_key(101)));
+        r.ui.run_script(ScriptAction::Search("Delegate Two ".into()), &mut r.cx);
+        assert!(has(&r, delegate_hit_key(101)), "the same run found: still open");
+        // A conversation and a run found together: the conversation is a "Sessions" row, the run under the fold.
+        let mut both = with_delegates();
+        both.index.sessions.iter_mut().find(|s| s.id == 12).unwrap().first_prompt = "about the delegate".into();
+        let (walk, delegates) = found(&both, "delegate");
+        assert_eq!(walk, vec![Pick::Session { project: 0, row: 12 }]);
+        assert_eq!(delegates.len(), 3);
     }
     #[test]
     fn the_chord_shows_the_field_when_the_column_is_folded_and_a_press_elsewhere_gives_the_keyboard_up() {

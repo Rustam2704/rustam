@@ -9,7 +9,7 @@ fn pane() -> (Pane, Cx) {
     p.sink = Sink::Record(Vec::new());
     let m = p.glyphs.metrics();
     let mut cx = Cx::default();
-    p.set_rect(Rect::new(0, 0, (m.cell_w * 20) as i32, (m.cell_h * 5) as i32), 120, &mut cx);
+    p.set_rect(Rect::new(0, 0, (m.cell_w * 20) as i32 + scrollbar::width(120), (m.cell_h * 5) as i32), 120, &mut cx);
     sent(&mut p).clear();
     (p, cx)
 }
@@ -199,14 +199,15 @@ fn two_wakes_give_one_frame_and_the_second_waits_for_the_tick() {
 fn changed_rectangle_sends_resize_with_new_numbers() {
     let (mut p, mut cx) = pane();
     let m = p.glyphs.metrics();
-    p.set_rect(Rect::new(0, 0, (m.cell_w * 30 + 3) as i32, (m.cell_h * 8 + 2) as i32), 120, &mut cx);
+    let bar = scrollbar::width(120);
+    p.set_rect(Rect::new(0, 0, (m.cell_w * 30 + 3) as i32 + bar, (m.cell_h * 8 + 2) as i32), 120, &mut cx);
     assert_eq!(
         sent(&mut p).last(),
         Some(&Message::Resize(Resize { cols: 30, rows: 8, cell_w: m.cell_w as u16, cell_h: m.cell_h as u16 }))
     );
     assert_eq!(p.core.size(), (30, 8));
     let count = sent(&mut p).len();
-    p.set_rect(Rect::new(0, 0, (m.cell_w * 30 + 5) as i32, (m.cell_h * 8 + 1) as i32), 120, &mut cx);
+    p.set_rect(Rect::new(0, 0, (m.cell_w * 30 + 5) as i32 + bar, (m.cell_h * 8 + 1) as i32), 120, &mut cx);
     assert_eq!(sent(&mut p).len(), count);
     p.set_rect(Rect::new(0, 0, 1, 1), 120, &mut cx);
     assert_eq!(p.core.size(), (2, 1));
@@ -325,7 +326,7 @@ fn pane_sized(cols: u32, rows: u32) -> (Pane, Cx) {
     p.sink = Sink::Record(Vec::new());
     let m = p.glyphs.metrics();
     let mut cx = Cx::default();
-    p.set_rect(Rect::new(0, 0, (m.cell_w * cols) as i32, (m.cell_h * rows) as i32), 120, &mut cx);
+    p.set_rect(Rect::new(0, 0, (m.cell_w * cols) as i32 + scrollbar::width(120), (m.cell_h * rows) as i32), 120, &mut cx);
     sent(&mut p).clear();
     go_live(&mut p, &mut cx);
     (p, cx)
@@ -507,24 +508,44 @@ fn ctrl_v_asks_for_the_clipboard_and_the_answer_is_pasted() {
     assert_eq!(inputs(&mut p), vec![b"\x1b[200~hi\x1b[201~".to_vec()]);
 }
 
+/// The texts this node asked its session to paste.
+fn paste_asks(p: &mut Pane) -> Vec<rustam_proto::Paste> {
+    sent(p).iter().filter_map(|m| match m { Message::Paste(ask) => Some(ask.clone()), _ => None }).collect()
+}
+
 #[test]
-fn pasted_files_become_quoted_paths_only_at_the_input_box() {
+fn pasted_files_become_quoted_paths_asked_of_the_session() {
     let files = || Pasted::Files(vec!["/tmp/a b.png".into(), "/tmp/c.txt".into()]);
     let (mut p, mut cx) = pane_sized(40, 6);
+    // The view does not judge its own screen: with or without the box the session is asked, and decides.
     out(&mut p, &mut cx, b"just a shell $ ");
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: files() }, &mut cx);
-    assert!(inputs(&mut p).is_empty());
     box_screen(&mut p, &mut cx);
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: files() }, &mut cx);
-    assert_eq!(inputs(&mut p), vec![b"'/tmp/a b.png' /tmp/c.txt ".to_vec()]);
-    // a view scrolled into the history does not hide the box
+    let text = "'/tmp/a b.png' /tmp/c.txt ".to_string();
+    assert_eq!(paste_asks(&mut p), vec![rustam_proto::Paste { id: 1, text: text.clone(), wait: false }, rustam_proto::Paste { id: 2, text, wait: false }]);
+    assert!(inputs(&mut p).is_empty(), "the view writes no paste to the program itself");
+    // the view's own display goes to the bottom, where the box is
     history(&mut p, &mut cx);
     box_screen(&mut p, &mut cx);
     p.core.scroll(4);
     sent(&mut p).clear();
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: files() }, &mut cx);
-    assert_eq!(inputs(&mut p).len(), 1);
+    assert_eq!(paste_asks(&mut p).len(), 1);
     assert_eq!(p.core.display_offset(), 0);
+    // the session's answer is taken in without a change of the node's state
+    let before = p.state().clone();
+    push(&p, Message::Pasted(rustam_proto::Pasted { id: 3, refused: Some(rustam_inputbox::NOT_AT_INPUT.into()) }));
+    p.wake(&mut cx);
+    assert_eq!(*p.state(), before);
+}
+
+#[test]
+fn a_node_that_is_not_live_asks_nothing() {
+    let (mut p, mut cx) = pane();
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Files(vec!["/tmp/a".into()]) }, &mut cx);
+    assert!(paste_asks(&mut p).is_empty());
+    assert!(inputs(&mut p).is_empty());
 }
 
 #[test]
@@ -831,25 +852,25 @@ fn mods_event() -> InputEvent {
 }
 
 #[test]
-fn dropped_files_are_quoted_paths_at_the_input_box_and_nothing_otherwise() {
+fn dropped_files_are_quoted_paths_asked_of_the_session_and_nothing_otherwise() {
     let files = || Pasted::Files(vec!["/tmp/a b.png".into(), "/tmp/c.txt".into()]);
     let (mut p, mut cx) = pane_sized(40, 6);
-    out(&mut p, &mut cx, b"just a shell $ ");
-    p.event(InputEvent::Dropped { x: 5.0, y: 5.0, content: files() }, &mut cx);
-    assert!(inputs(&mut p).is_empty());
     box_screen(&mut p, &mut cx);
     p.event(InputEvent::Dropped { x: 5.0, y: 5.0, content: files() }, &mut cx);
-    assert_eq!(inputs(&mut p), vec![b"'/tmp/a b.png' /tmp/c.txt ".to_vec()]);
+    assert_eq!(paste_asks(&mut p).iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), ["'/tmp/a b.png' /tmp/c.txt "]);
+    assert!(inputs(&mut p).is_empty());
     sent(&mut p).clear();
     p.event(InputEvent::Dropped { x: 5.0, y: 5.0, content: Pasted::Empty }, &mut cx);
     p.event(InputEvent::Dropped { x: 5.0, y: 5.0, content: Pasted::Text("x".into()) }, &mut cx);
     assert!(inputs(&mut p).is_empty());
+    assert!(paste_asks(&mut p).is_empty());
 }
 
 #[test]
 fn a_drop_is_accepted_only_over_the_rectangle_of_the_node() {
     let (mut p, mut cx) = pane_sized(20, 5);
-    let (w, h) = (f64::from(p.image.width()), f64::from(p.image.height()));
+    // the whole node takes a drop, its scrollbar too
+    let (w, h) = (f64::from(p.rect.width()), f64::from(p.image.height()));
     assert!(p.accepts_drop(1.0, 1.0));
     assert!(p.accepts_drop(w - 1.0, h - 1.0));
     assert!(!p.accepts_drop(w + 1.0, 1.0));
@@ -893,7 +914,7 @@ fn every_font_chord_changes_the_cell_and_sends_resize_with_the_new_columns() {
         let sent_sizes = resizes(&mut p);
         let last = sent_sizes.last().expect("a Resize goes to the session");
         assert_eq!((u32::from(last.cell_w), u32::from(last.cell_h)), (after.cell_w, after.cell_h));
-        assert_eq!(u32::from(last.cols), p.rect.width() as u32 / after.cell_w);
+        assert_eq!(u32::from(last.cols), (p.rect.width() - scrollbar::width(120)) as u32 / after.cell_w);
         assert_eq!(last.cols < cols_before, up, "{keysym:#x}: the same width holds fewer or more bigger or smaller cells");
         assert_eq!(p.core.size().0, last.cols);
     }
@@ -929,101 +950,23 @@ fn font_scale_steps_by_1_2_stays_in_the_limits_and_resets() {
     assert_eq!(p.font_scale, before);
 }
 
-fn past_settle(p: &Pane) -> Instant {
-    p.local.waiting[0].due.expect("armed")
-}
-
 #[test]
-fn a_text_waits_for_the_box_then_for_the_settle_time_and_goes_in_front_of_the_draft() {
+fn the_end_of_a_synchronized_block_is_the_nodes_one_term() {
+    // Texts for the input box wait in the session (`rustam-session/src/paste.rs` has the tests of the wait).
     let (mut p, mut cx) = pane_sized(40, 6);
     box_screen(&mut p, &mut cx);
     let _ = cx.take_timer();
-    p.paste_when_ready("see this".into(), &mut cx);
-    assert!(inputs(&mut p).is_empty(), "nothing goes before the settle time");
-    let due = past_settle(&p);
-    assert_eq!(cx.take_timer(), Some(due), "one one-shot term is asked for");
-    p.timer(due - std::time::Duration::from_millis(1), &mut cx);
-    assert!(inputs(&mut p).is_empty());
-    assert_eq!(cx.take_timer(), Some(due), "not yet: the term is asked for again");
-    p.timer(due, &mut cx);
-    assert_eq!(inputs(&mut p), vec![arrows(11, 0), b"see this".to_vec(), "\x1b[C".repeat(11).into_bytes()]);
-    assert!(p.local.waiting.is_empty());
-    assert_eq!(cx.take_timer(), None);
-}
-
-#[test]
-fn without_a_box_the_text_waits_for_screen_changes_not_for_a_timer() {
-    let (mut p, mut cx) = pane_sized(40, 6);
-    out(&mut p, &mut cx, b"just a shell $ ");
-    let _ = cx.take_timer();
-    p.paste_when_ready("hello".into(), &mut cx);
-    assert_eq!(cx.take_timer(), None, "no box: no term");
-    assert!(p.local.waiting[0].due.is_none());
-    out(&mut p, &mut cx, b"more shell");
-    assert!(p.local.waiting[0].due.is_none());
-    box_screen(&mut p, &mut cx);
-    assert!(cx.take_timer().is_some(), "the box came: the settle time starts");
-    let due = past_settle(&p);
-    p.timer(due, &mut cx);
-    assert_eq!(inputs(&mut p).len(), 3);
-}
-
-#[test]
-fn a_box_that_is_gone_at_the_settle_time_starts_the_wait_over() {
-    let (mut p, mut cx) = pane_sized(40, 6);
-    box_screen(&mut p, &mut cx);
-    p.paste_when_ready("later".into(), &mut cx);
-    let due = past_settle(&p);
-    out(&mut p, &mut cx, b"\x1b[2J\x1b[Hjust a shell $ ");
-    let _ = cx.take_timer();
-    p.timer(due, &mut cx);
-    assert!(inputs(&mut p).is_empty(), "never typed into anything but the box");
-    assert_eq!(p.local.waiting.len(), 1);
-    assert!(p.local.waiting[0].due.is_none());
-    assert_eq!(cx.take_timer(), None, "waiting for the screen, not for a timer");
-    p.timer(due + std::time::Duration::from_secs(5), &mut cx);
-    assert!(inputs(&mut p).is_empty());
-    box_screen(&mut p, &mut cx);
-    let due = past_settle(&p);
-    p.timer(due, &mut cx);
-    let sent_now = inputs(&mut p);
-    assert_eq!(sent_now.len(), 3);
-    assert_eq!(sent_now[1], b"later".to_vec());
-}
-
-#[test]
-fn both_terms_of_the_node_are_served() {
-    let (mut p, mut cx) = pane_sized(40, 6);
-    box_screen(&mut p, &mut cx);
-    p.paste_when_ready("text".into(), &mut cx);
-    let due = past_settle(&p);
     out(&mut p, &mut cx, b"\x1b[?2026h");
     let sync = p.core.sync_deadline().expect("a block is open");
-    assert_eq!(cx.take_timer(), Some(sync.min(due)), "the nearest of the two is asked for");
-    // the settle time comes while the block is still open: the text goes in, the block's term stays
-    p.timer(due, &mut cx);
-    assert_eq!(inputs(&mut p).len(), 3);
+    assert_eq!(cx.take_timer(), Some(sync));
+    p.timer(sync - std::time::Duration::from_millis(1), &mut cx);
     assert!(p.core.in_sync_block());
     assert_eq!(cx.take_timer(), Some(sync), "the block's term is asked for again");
-    // the block's end comes: it is served, nothing of the text is left
     std::thread::sleep(sync.saturating_duration_since(Instant::now()) + std::time::Duration::from_millis(5));
     p.timer(Instant::now(), &mut cx);
     assert!(!p.core.in_sync_block());
     assert_eq!(cx.take_timer(), None);
-    assert_eq!(inputs(&mut p).len(), 3);
-}
-
-#[test]
-fn several_waiting_texts_each_go_in_once() {
-    let (mut p, mut cx) = pane_sized(40, 6);
-    box_screen(&mut p, &mut cx);
-    p.paste_when_ready("one".into(), &mut cx);
-    p.paste_when_ready("two".into(), &mut cx);
-    let due = p.local.waiting.iter().filter_map(|w| w.due).max().expect("armed");
-    p.timer(due, &mut cx);
-    let texts: Vec<_> = inputs(&mut p).into_iter().filter(|b| b == b"one" || b == b"two").collect();
-    assert_eq!(texts, vec![b"one".to_vec(), b"two".to_vec()]);
-    assert!(p.local.waiting.is_empty());
+    assert!(inputs(&mut p).is_empty());
 }
 
 #[test]

@@ -1,0 +1,290 @@
+//! Texts for Claude Code's input box.
+//!
+//! The session owns the screen (its core) and the program (its pty), so it alone decides "the box is on screen, the
+//! text goes in", by the rules of `rustam-inputbox` — the rules of the old hub's terminal
+//! (`hub/ui/terminal.rs:604-668`). Whoever asks (the window's view, the window's observer connection,
+//! `rustam-ctl paste`) only asks and hears the answer; the waiting texts are this owner's and nobody else's.
+//! The wait follows the screen: it is checked when the program's output changed the screen, and the one term it
+//! keeps is the settle time of the box (`INPUT_SETTLE`), asked of the session's loop as a one-shot timer.
+
+use crate::core::Core;
+use rustam_inputbox as inputbox;
+use rustam_proto::{Paste, Pasted};
+use std::time::Instant;
+
+/// Why a text was not put in: the program is gone (the waiting ones are told so when it exits).
+pub const EXITED: &str = "the program has exited";
+
+/// A text that waits for the box. The original keeps one screen-change subscription per text, so several wait side
+/// by side and each goes in on its own.
+struct Waiting {
+    /// The connection that asked, and its number of the request.
+    from: u64,
+    id: u64,
+    text: String,
+    /// When the box has been on screen `INPUT_SETTLE` and the text goes in; `None` while no box was seen.
+    due: Option<Instant>,
+}
+
+#[derive(Default)]
+pub struct Pastes {
+    waiting: Vec<Waiting>,
+}
+
+/// What a step asks of the caller: the bytes for the program, in order, and the answers (connection, answer).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Step {
+    pub bytes: Vec<u8>,
+    pub answers: Vec<(u64, Pasted)>,
+}
+
+fn done(id: u64) -> Pasted {
+    Pasted { id, refused: None }
+}
+fn refused(id: u64, why: &str) -> Pasted {
+    Pasted { id, refused: Some(why.to_owned()) }
+}
+
+/// A text as a paste for the program in its present mode: framed when it asked for bracketed paste, so nothing in
+/// the text can act as a key.
+fn paste_bytes(text: &str, core: &Core) -> Vec<u8> {
+    let modes = rustam_keys::Modes { bracketed_paste: core.bracketed_paste(), ..rustam_keys::Modes::default() };
+    rustam_keys::encode_paste(text, &modes)
+}
+
+/// The text as a paste at the caret, and only while Claude Code's input box is on screen; `None` when it is not
+/// (a question or a menu is up). (original `paste_into_input`, :621)
+pub fn into_input(core: &Core, text: &str) -> Option<Vec<u8>> {
+    inputbox::input_ready(&core.screen_rows()).then(|| paste_bytes(text, core))
+}
+
+/// `into_input` for text that belongs in front of whatever the owner has typed: Left arrows walk the caret to the
+/// start of the draft, the text is pasted there, the same number of Right arrows walk it back. An empty box needs no
+/// walk; when the caret's place cannot be told the text is pasted at the caret. (original `paste_before_draft`, :633)
+pub fn before_draft(core: &Core, text: &str) -> Option<Vec<u8>> {
+    let rows = core.screen_rows();
+    if !inputbox::input_ready(&rows) {
+        return None;
+    }
+    let cols = usize::from(core.size().cols);
+    let back = inputbox::input_box_rows(&rows)
+        .zip(core.cursor_cell())
+        .and_then(|(box_rows, caret)| {
+            let start = (box_rows.0, inputbox::parse_box_row(&rows[box_rows.0], true).first_start());
+            inputbox::caret_steps(&rows, box_rows, caret, start, cols)
+        })
+        .map_or(0, |steps| usize::try_from(steps.unsigned_abs()).unwrap_or(usize::MAX));
+    let back = if back > inputbox::MAX_ARROWS { 0 } else { back };
+    let mut bytes = inputbox::ARROW_LEFT.repeat(back).into_bytes();
+    bytes.extend(paste_bytes(text, core));
+    bytes.extend(inputbox::ARROW_RIGHT.repeat(back).into_bytes());
+    Some(bytes)
+}
+
+impl Pastes {
+    /// A request of connection `from`. `exited`: the program is gone and takes nothing.
+    /// `wait: false` is answered at once; `wait: true` waits for the box (`screen_changed`, `serve`).
+    pub fn ask(&mut self, from: u64, paste: Paste, core: &Core, exited: bool, now: Instant) -> Step {
+        let mut step = Step::default();
+        if exited {
+            step.answers.push((from, refused(paste.id, EXITED)));
+            return step;
+        }
+        if !paste.wait {
+            match into_input(core, &paste.text) {
+                Some(bytes) => {
+                    step.bytes = bytes;
+                    step.answers.push((from, done(paste.id)));
+                }
+                None => step.answers.push((from, refused(paste.id, inputbox::NOT_AT_INPUT))),
+            }
+            return step;
+        }
+        self.waiting.push(Waiting { from, id: paste.id, text: paste.text, due: None });
+        self.screen_changed(core, now);
+        step
+    }
+
+    /// The screen changed (or a text was just added): the waiting texts whose box is on screen get their term.
+    pub fn screen_changed(&mut self, core: &Core, now: Instant) {
+        if self.waiting.iter().any(|w| w.due.is_none()) && inputbox::input_ready(&core.screen_rows()) {
+            for waiting in self.waiting.iter_mut().filter(|w| w.due.is_none()) {
+                waiting.due = Some(now + inputbox::INPUT_SETTLE);
+            }
+        }
+    }
+
+    /// The nearest settle time, for the session's one-shot timer.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.waiting.iter().filter_map(|w| w.due).min()
+    }
+
+    /// A settle time has come: box still on screen, the text goes in in front of the draft; otherwise the wait for
+    /// the box starts over. The text is never put into anything that is not the box.
+    pub fn serve(&mut self, core: &Core, now: Instant) -> Step {
+        let mut step = Step::default();
+        for mut waiting in std::mem::take(&mut self.waiting) {
+            if waiting.due.is_some_and(|due| due <= now) {
+                if let Some(bytes) = before_draft(core, &waiting.text) {
+                    step.bytes.extend(bytes);
+                    step.answers.push((waiting.from, done(waiting.id)));
+                    continue;
+                }
+                waiting.due = None;
+            }
+            self.waiting.push(waiting);
+        }
+        step
+    }
+
+    /// The program is gone: every waiting text is dropped, its asker told why.
+    pub fn program_exited(&mut self) -> Step {
+        let answers = std::mem::take(&mut self.waiting).into_iter().map(|w| (w.from, refused(w.id, EXITED))).collect();
+        Step { bytes: Vec::new(), answers }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustam_proto::Resize;
+    use std::time::Duration;
+
+    const BORDER: &str = "────────────────────────────────────────";
+    const VIEW: u64 = 1;
+    const OBSERVER: u64 = 2;
+
+    fn core() -> Core {
+        Core::new(Resize { cols: 40, rows: 6, cell_w: 10, cell_h: 20 }, 100, "cdd6f4".into(), "1e1e2e".into())
+    }
+    /// The screen of the view's tests (`term/tests.rs::box_screen`): a draft "hello world", the caret after it.
+    fn box_screen(core: &mut Core) {
+        let text = format!("\x1b[2J\x1b[Houtput\r\nmore output\r\n{BORDER}\r\n\u{276F} hello world\r\n{BORDER}\r\n  bypass permissions on\x1b[4;14H");
+        core.feed(text.as_bytes());
+    }
+    fn shell(core: &mut Core) {
+        core.feed(b"\x1b[2J\x1b[Hjust a shell $ ");
+    }
+    fn ask(text: &str, wait: bool) -> Paste {
+        Paste { id: 5, text: text.into(), wait }
+    }
+    fn walk(n: usize, text: &[u8]) -> Vec<u8> {
+        let mut bytes = "\x1b[D".repeat(n).into_bytes();
+        bytes.extend(text);
+        bytes.extend("\x1b[C".repeat(n).into_bytes());
+        bytes
+    }
+
+    #[test]
+    fn the_screen_reads_as_the_views_rows() {
+        let mut c = core();
+        box_screen(&mut c);
+        let rows = c.screen_rows();
+        assert_eq!(rows[3], "\u{276F} hello world");
+        assert_eq!(rows[2], BORDER);
+        assert_eq!(c.cursor_cell(), Some((3, 13)));
+    }
+
+    #[test]
+    fn a_waiting_text_goes_in_after_the_settle_time_with_the_views_bytes() {
+        let (mut c, mut p, now) = (core(), Pastes::default(), Instant::now());
+        box_screen(&mut c);
+        assert_eq!(p.ask(VIEW, ask("see this", true), &c, false, now), Step::default(), "nothing before the settle time");
+        let due = p.deadline().expect("armed");
+        assert_eq!(due, now + inputbox::INPUT_SETTLE);
+        assert_eq!(p.serve(&c, due - Duration::from_millis(1)), Step::default());
+        // the view sent `arrows(11, 0)`, the text, eleven Right (term/tests.rs, the same screen)
+        let step = p.serve(&c, due);
+        assert_eq!(step.bytes, walk(11, b"see this"));
+        assert_eq!(step.answers, vec![(VIEW, done(5))]);
+        assert_eq!(p.deadline(), None);
+    }
+
+    #[test]
+    fn bracketed_paste_frames_the_text() {
+        let (mut c, mut p, now) = (core(), Pastes::default(), Instant::now());
+        c.feed(b"\x1b[?2004h");
+        box_screen(&mut c);
+        let step = p.ask(OBSERVER, ask("x", false), &c, false, now);
+        assert_eq!(step.bytes, b"\x1b[200~x\x1b[201~".to_vec(), "now: at the caret, no walk");
+        p.ask(OBSERVER, ask("y", true), &c, false, now);
+        assert_eq!(p.serve(&c, now + inputbox::INPUT_SETTLE).bytes, walk(11, b"\x1b[200~y\x1b[201~"));
+    }
+
+    #[test]
+    fn without_the_box_nothing_goes_until_output_brings_it() {
+        let (mut c, mut p, now) = (core(), Pastes::default(), Instant::now());
+        shell(&mut c);
+        assert_eq!(p.ask(OBSERVER, ask("hello", true), &c, false, now), Step::default());
+        assert_eq!(p.deadline(), None, "no box: no term");
+        c.feed(b"more shell");
+        p.screen_changed(&c, now);
+        assert_eq!(p.deadline(), None);
+        assert_eq!(p.serve(&c, now + Duration::from_secs(60)), Step::default());
+        box_screen(&mut c);
+        let later = now + Duration::from_secs(1);
+        p.screen_changed(&c, later);
+        let due = p.deadline().expect("the box came: the settle time starts");
+        assert_eq!(due, later + inputbox::INPUT_SETTLE);
+        let step = p.serve(&c, due);
+        assert_eq!(step.bytes, walk(11, b"hello"));
+        assert_eq!(step.answers, vec![(OBSERVER, done(5))]);
+    }
+
+    #[test]
+    fn a_box_gone_at_the_settle_time_starts_the_wait_over() {
+        let (mut c, mut p, now) = (core(), Pastes::default(), Instant::now());
+        box_screen(&mut c);
+        p.ask(VIEW, ask("later", true), &c, false, now);
+        let due = p.deadline().expect("armed");
+        shell(&mut c);
+        p.screen_changed(&c, now);
+        assert_eq!(p.serve(&c, due), Step::default(), "never typed into anything but the box");
+        assert_eq!(p.deadline(), None, "waiting for the screen, not for a timer");
+        box_screen(&mut c);
+        p.screen_changed(&c, due);
+        assert_eq!(p.serve(&c, due + inputbox::INPUT_SETTLE).answers, vec![(VIEW, done(5))]);
+    }
+
+    #[test]
+    fn a_question_on_screen_refuses_a_text_asked_for_now() {
+        let (mut c, mut p, now) = (core(), Pastes::default(), Instant::now());
+        let question = format!("\x1b[2J\x1b[H{BORDER}\r\n Pick a color\r\n\u{276F} 1. Red\r\n  2. Blue\r\n{BORDER}");
+        c.feed(question.as_bytes());
+        let step = p.ask(OBSERVER, ask("x", false), &c, false, now);
+        assert!(step.bytes.is_empty());
+        assert_eq!(step.answers, vec![(OBSERVER, refused(5, inputbox::NOT_AT_INPUT))]);
+        // and a waiting text does not arm on it
+        p.ask(OBSERVER, ask("x", true), &c, false, now);
+        assert_eq!(p.deadline(), None);
+    }
+
+    #[test]
+    fn the_programs_end_refuses_every_waiting_text_and_every_new_one() {
+        let (mut c, mut p, now) = (core(), Pastes::default(), Instant::now());
+        shell(&mut c);
+        p.ask(VIEW, Paste { id: 1, text: "a".into(), wait: true }, &c, false, now);
+        p.ask(OBSERVER, Paste { id: 2, text: "b".into(), wait: true }, &c, false, now);
+        let step = p.program_exited();
+        assert!(step.bytes.is_empty());
+        assert_eq!(step.answers, vec![(VIEW, refused(1, EXITED)), (OBSERVER, refused(2, EXITED))]);
+        box_screen(&mut c);
+        p.screen_changed(&c, now);
+        assert_eq!(p.deadline(), None, "nothing is left to wait");
+        assert_eq!(p.ask(OBSERVER, ask("c", false), &c, true, now).answers, vec![(OBSERVER, refused(5, EXITED))]);
+    }
+
+    #[test]
+    fn several_waiting_texts_each_go_in_once_to_their_askers() {
+        let (mut c, mut p, now) = (core(), Pastes::default(), Instant::now());
+        box_screen(&mut c);
+        p.ask(VIEW, Paste { id: 1, text: "one".into(), wait: true }, &c, false, now);
+        p.ask(OBSERVER, Paste { id: 9, text: "two".into(), wait: true }, &c, false, now);
+        let step = p.serve(&c, now + inputbox::INPUT_SETTLE);
+        let mut expected = walk(11, b"one");
+        expected.extend(walk(11, b"two"));
+        assert_eq!(step.bytes, expected);
+        assert_eq!(step.answers, vec![(VIEW, done(1)), (OBSERVER, done(9))]);
+        assert_eq!(p.serve(&c, now + Duration::from_secs(9)), Step::default());
+    }
+}

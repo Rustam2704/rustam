@@ -132,6 +132,16 @@ fn writes_on_a_copy_are_seen_by_the_readonly_chain() {
 
     registry.set_summary(&alpha, "Сводка про альфу".into()).unwrap();
     assert_eq!(find(&load_readonly(&paths), &alpha).summary, "Сводка про альфу");
+    // A generated summary (`apply_generated_summary`): the owner's text is never replaced, the generated one goes in front.
+    assert!(registry.apply_generated_summary(&alpha, "Сводка про альфу", "Сгенерировано").unwrap());
+    assert_eq!(find(&load_readonly(&paths), &alpha).summary, "Сгенерировано\n\nСводка про альфу");
+    // An empty field gives way, and then a generated text still shown as stored gives way to the next one ...
+    assert!(!registry.apply_generated_summary(&alpha, "", "Второе").unwrap());
+    assert!(!registry.apply_generated_summary(&alpha, "Второе", "Третье").unwrap());
+    assert_eq!(find(&load_readonly(&paths), &alpha).summary, "Третье");
+    // ... but not a field the owner typed in while Claude was writing.
+    assert!(registry.apply_generated_summary(&alpha, "Третье и моё", "Четвёртое").unwrap());
+    assert_eq!(find(&load_readonly(&paths), &alpha).summary, "Четвёртое\n\nТретье и моё");
 
     registry.touch_opened(&alpha).unwrap();
     assert!(find(&load_readonly(&paths), &alpha).last_opened.is_some());

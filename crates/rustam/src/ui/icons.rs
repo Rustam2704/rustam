@@ -110,13 +110,19 @@ fn emoji(value: &str, size: u32) -> Option<Pixmap> {
 /// A PNG or JPEG file as a round picture, cut from the middle like an avatar.
 fn file(path: &Path, size: u32) -> Option<Pixmap> {
     let bytes = std::fs::read(path).ok()?;
-    let (w, h, rgba) = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
-        let pixmap = Pixmap::decode_png(&bytes).ok()?;
-        (pixmap.width() as usize, pixmap.height() as usize, pixmap.data().to_vec())
-    } else if bytes.starts_with(&[0xff, 0xd8]) {
-        decode_jpeg(&bytes)?
-    } else { return None };
+    let (w, h, rgba) = decode_picture(&bytes)?;
     circle(w, h, &rgba, size)
+}
+
+/// The bytes of a PNG or a JPEG (told by their first bytes) as width, height and premultiplied RGBA; the one decoder of
+/// the window's pictures (the badges, and the reader's pasted pictures and thumbnails).
+pub(crate) fn decode_picture(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        let pixmap = Pixmap::decode_png(bytes).ok()?;
+        Some((pixmap.width() as usize, pixmap.height() as usize, pixmap.data().to_vec()))
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
+        decode_jpeg(bytes)
+    } else { None }
 }
 
 /// Opaque RGBA of a JPEG.

@@ -1,5 +1,7 @@
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, Rgb};
 use rustam_proto::osc7501::{Osc7501Scanner, ParsedOsc7501, StreamState, StreamStatus, osc7501_query_reply, parse_osc7501};
@@ -171,6 +173,31 @@ impl Core {
         actions
     }
     pub fn set_colors(&mut self, colors: BTreeMap<String, String>) { self.colors = colors; }
+    /// The text of the screen's rows, top to bottom, as a view's `row_text` reads them: the second cell of a wide
+    /// character left out, combining marks kept, trailing blanks dropped. The core never scrolls its own display,
+    /// so this is the bottom of the content too.
+    pub fn screen_rows(&self) -> Vec<String> {
+        let grid = self.term.grid();
+        (0..grid.screen_lines()).map(|row| {
+            let line = &grid[Line(row as i32)];
+            let mut text = String::new();
+            for col in 0..grid.columns() {
+                let cell = &line[Column(col)];
+                if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { continue; }
+                text.push(cell.c);
+                if let Some(extra) = cell.zerowidth() { text.extend(extra); }
+            }
+            text.truncate(text.trim_end().len());
+            text
+        }).collect()
+    }
+    /// The cell of the program's cursor as (row, column) of the screen: Claude Code draws its caret there.
+    pub fn cursor_cell(&self) -> Option<(usize, usize)> {
+        let point = self.term.grid().cursor.point;
+        usize::try_from(point.line.0).ok().filter(|row| *row < self.term.grid().screen_lines()).map(|row| (row, point.column.0))
+    }
+    /// The program asked for bracketed paste (a paste is then framed, not typed).
+    pub fn bracketed_paste(&self) -> bool { self.term.mode().contains(TermMode::BRACKETED_PASTE) }
     pub fn focus_reporting(&self) -> bool { self.term.mode().contains(TermMode::FOCUS_IN_OUT) }
     pub fn expire_sync(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();

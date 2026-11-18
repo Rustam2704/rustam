@@ -1,7 +1,7 @@
 //! Файл состояния окна rustam: то, чем владеет только само окно.
 //!
 //! Единственный владелец файла — [`Store`]. Запись только при изменении, целиком, через временный
-//! файл и переименование. Файл, который не разбирается (в том числе `version` новее известной),
+//! файл и переименование: сразу (`update`) или когда придёт срок записи владельца (`change`, затем `flush`). Файл, который не разбирается (в том числе `version` новее известной),
 //! не перезаписывается молча, а уходит в `<имя>.bad-<unix-секунды>`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,6 +37,41 @@ pub struct WindowState {
     pub selected_tab: BTreeMap<PathBuf, String>,
     /// Имя проекта → последний выданный N имени запуска `проект-rN`.
     pub name_counters: BTreeMap<String, u32>,
+    /// Размер окна в логических точках `[ширина, высота]`, как владелец его оставил; нет — размер по умолчанию.
+    pub window_size: Option<[u32; 2]>,
+    /// Рабочая область показывала страницу обзора проекта, а не вкладку (`selected_tab` при этом сохраняется).
+    pub overview_active: bool,
+}
+
+impl WindowState {
+    /// Вкладка появилась (или изменилась: тот же `session` — запись заменяется на месте, с её местом). Новая
+    /// вкладка встаёт последней: её место — на 1 больше наибольшего.
+    pub fn put_tab(&mut self, mut tab: Tab) {
+        match self.tabs.iter_mut().find(|t| t.session == tab.session) {
+            Some(slot) => *slot = tab,
+            None => {
+                tab.position = self.tabs.iter().map(|t| t.position + 1).max().unwrap_or(0);
+                self.tabs.push(tab);
+            }
+        }
+    }
+    /// Вкладка ушла: из списка и из выбора проектов, где она была выбрана.
+    pub fn remove_tab(&mut self, session: &str) {
+        self.tabs.retain(|t| t.session != session);
+        self.selected_tab.retain(|_, s| s != session);
+    }
+    /// Следующее имя запуска `"<проект>-r<N>"`: счётчик проекта +1.
+    pub fn next_launch_name(&mut self, project_name: &str) -> String {
+        let counter = self.name_counters.entry(project_name.to_string()).or_insert(0);
+        *counter += 1;
+        format!("{project_name}-r{counter}")
+    }
+    /// Вкладки по месту (у вкладок старого файла места нет — все 0, и остаётся порядок файла).
+    pub fn tabs_in_order(&self) -> Vec<&Tab> {
+        let mut tabs: Vec<&Tab> = self.tabs.iter().collect();
+        tabs.sort_by_key(|t| t.position);
+        tabs
+    }
 }
 
 impl Default for WindowState {
@@ -53,8 +88,27 @@ impl Default for WindowState {
             tabs: Vec::new(),
             selected_tab: BTreeMap::new(),
             name_counters: BTreeMap::new(),
+            window_size: None,
+            overview_active: false,
         }
     }
+}
+
+/// Как вкладка была открыта (слова старого хаба: `new`, `resume`, `fork`, `attach`, `reader`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TabKind {
+    /// Новый запуск (и вкладка старого файла, где вида ещё не было).
+    #[default]
+    New,
+    /// Продолжение сохранённого разговора.
+    Resume,
+    /// Ветка сохранённого разговора (`--fork-session`).
+    Fork,
+    /// Фоновая работа, открытая в терминале (`claude attach`).
+    Attach,
+    /// Разговор, открытый только почитать: процесса у вкладки нет.
+    Reader,
 }
 
 /// Одна вкладка: сессия rustam, открытая в проекте.
@@ -66,6 +120,10 @@ pub struct Tab {
     pub launch_name: String,
     pub program: String,
     pub claude_session_id: Option<String>,
+    pub kind: TabKind,
+    /// Место в порядке вкладок: меньшее — выше. Новая вкладка получает следующее за наибольшим; перестановка
+    /// меняет только эти числа.
+    pub position: u32,
 }
 
 /// `$XDG_STATE_HOME/rustam/window.json` (нет переменной — `~/.local/state`); с именем экземпляра —
@@ -194,9 +252,27 @@ impl Store {
     /// Меняет состояние и записывает файл, только если сериализованные байты отличаются от последней
     /// записи. Возвращает, была ли запись. Запись: каталог создаётся, временный файл рядом
     /// (`<имя>.tmp-<pid>`), `fsync`, `rename` поверх. Если запись не удалась, изменение остаётся в
-    /// памяти, а следующий `update` повторит запись.
+    /// памяти, а следующий `update` (или `flush`) повторит запись.
     pub fn update(&mut self, change: impl FnOnce(&mut WindowState)) -> io::Result<bool> {
         change(&mut self.state);
+        self.flush()
+    }
+
+    /// Меняет состояние только в памяти (запись — `flush`, когда придёт её срок). Возвращает, изменилось ли
+    /// состояние этим вызовом.
+    pub fn change(&mut self, change: impl FnOnce(&mut WindowState)) -> bool {
+        let before = self.state.clone();
+        change(&mut self.state);
+        self.state != before
+    }
+
+    /// В памяти есть то, чего нет в файле.
+    pub fn pending(&self) -> bool {
+        serialize(&self.state) != self.last
+    }
+
+    /// Записывает состояние, если оно отличается от последней записи. Возвращает, была ли запись.
+    pub fn flush(&mut self) -> io::Result<bool> {
         let bytes = serialize(&self.state);
         if bytes == self.last {
             return Ok(false);
@@ -226,25 +302,19 @@ impl Store {
 
     /// Следующее имя запуска `"<проект>-r<N>"`: счётчик проекта +1 и запись в файл.
     pub fn next_launch_name(&mut self, project_name: &str) -> io::Result<String> {
-        let mut n = 0;
-        self.update(|s| {
-            let counter = s.name_counters.entry(project_name.to_string()).or_insert(0);
-            *counter += 1;
-            n = *counter;
-        })?;
-        Ok(format!("{project_name}-r{n}"))
+        let mut name = String::new();
+        self.update(|s| name = s.next_launch_name(project_name))?;
+        Ok(name)
     }
 
-    /// Вкладка появилась (или изменилась: тот же `session` — запись заменяется на месте).
+    /// [`WindowState::put_tab`] и запись сразу.
     pub fn put_tab(&mut self, tab: Tab) -> io::Result<bool> {
-        self.update(|s| match s.tabs.iter_mut().find(|t| t.session == tab.session) {
-            Some(slot) => *slot = tab,
-            None => s.tabs.push(tab),
-        })
+        self.update(|s| s.put_tab(tab))
     }
 
+    /// [`WindowState::remove_tab`] и запись сразу.
     pub fn remove_tab(&mut self, session: &str) -> io::Result<bool> {
-        self.update(|s| s.tabs.retain(|t| t.session != session))
+        self.update(|s| s.remove_tab(session))
     }
 }
 
@@ -273,7 +343,54 @@ mod tests {
             launch_name: "p-r1".into(),
             program: program.into(),
             claude_session_id: None,
+            ..Tab::default()
         }
+    }
+
+    #[test]
+    fn an_old_file_without_kind_place_and_size_reads_and_survives_a_round_trip() {
+        let path = dir("old-form").join("window.json");
+        fs::write(
+            &path,
+            "{\"version\":1,\"tabs\":[{\"session\":\"a\",\"project\":\"/p\",\"launch_name\":\"p-r1\",\"program\":\"claude\",\"claude_session_id\":\"c-1\"},\
+             {\"session\":\"b\",\"project\":\"/p\",\"launch_name\":\"p-r2\",\"program\":\"claude\",\"claude_session_id\":null}]}",
+        )
+        .unwrap();
+        let (mut store, err) = Store::open(path.clone());
+        assert!(err.is_none());
+        let s = store.state();
+        assert_eq!((s.window_size, s.overview_active), (None, false));
+        assert_eq!(s.tabs.iter().map(|t| (t.session.as_str(), t.kind, t.position)).collect::<Vec<_>>(), [("a", TabKind::New, 0), ("b", TabKind::New, 0)]);
+        assert_eq!(s.tabs_in_order().iter().map(|t| t.session.as_str()).collect::<Vec<_>>(), ["a", "b"], "без мест — порядок файла");
+        assert!(store.change(|w| {
+            w.window_size = Some([1200, 800]);
+            w.overview_active = true;
+            w.put_tab(Tab { session: "c".into(), kind: TabKind::Reader, ..Tab::default() });
+            w.tabs[0].kind = TabKind::Resume;
+        }));
+        assert!(store.pending() && fs::read_to_string(&path).unwrap().contains("\"a\""), "в памяти, файл ещё старый");
+        assert!(store.flush().unwrap());
+        assert!(!store.pending() && !store.flush().unwrap());
+        let (again, err) = Store::open(path);
+        assert!(err.is_none());
+        assert_eq!(again.state(), store.state());
+        assert_eq!(again.state().tabs[2].position, 1, "новая вкладка встаёт за наибольшим местом");
+        assert_eq!(again.state().tabs[2].kind, TabKind::Reader);
+    }
+
+    #[test]
+    fn change_without_difference_is_not_pending_and_remove_tab_clears_its_choice() {
+        let path = dir("change-mem").join("window.json");
+        let (mut store, _) = Store::open(path.clone());
+        assert!(!store.change(|w| w.overview_active = false));
+        assert!(!store.pending() && !path.exists());
+        store.change(|w| {
+            w.put_tab(tab("s1", "claude"));
+            w.selected_tab.insert(PathBuf::from("/p"), "s1".into());
+        });
+        assert!(store.change(|w| w.remove_tab("s1")));
+        assert!(store.state().tabs.is_empty() && store.state().selected_tab.is_empty());
+        assert!(!store.pending(), "вернулось к записанному: писать нечего");
     }
 
     #[test]
