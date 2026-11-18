@@ -1,0 +1,218 @@
+//! The account bar and the usage window, without a window on the screen, a network or a thread: a reading is
+//! replaced by recording the request and feeding the result straight in.
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use rustam_data::store::usage::{CLAUDE_WEEK, Pool};
+use rustam_tree::{Key, Kind, Leaf, Node};
+use crate::app::{Content, Cx, Size};
+use crate::wl::input::{InputEvent, Modifiers};
+use super::account::{self, Info};
+use super::model::Model;
+use super::usage::{self, Source};
+use super::{ScriptAction, Ui, UiStats, parse_script};
+
+fn pool(name: &str, short: &str, percent: f64, share: Option<f64>) -> Pool {
+    Pool { name: name.into(), short: short.into(), used_percent: Some(percent), detail: format!("resets {short}"), resets_at: None, week_share: share }
+}
+/// A window that reads the real sources (so it asks for them), with nothing started: the requests are recorded.
+fn rig() -> (Ui, Cx) {
+    let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+    ui.usage.go_live();
+    ui.account = account::Strip::default();
+    let mut cx = Cx::default();
+    ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+    (ui, cx)
+}
+fn texts(node: &Node, out: &mut Vec<String>) {
+    if let Kind::Leaf(Leaf::Text(spec)) = &node.kind { out.push(spec.spans.iter().map(|s| s.text.as_str()).collect()); }
+    for child in &node.children { texts(child, out); }
+}
+fn shown(ui: &Ui) -> Vec<String> { let mut out = Vec::new(); texts(&ui.root, &mut out); out }
+fn has(ui: &Ui, what: &str) -> bool { shown(ui).iter().any(|t| t == what) }
+fn click_at(ui: &mut Ui, cx: &mut Cx, x: f64, y: f64) {
+    ui.event(InputEvent::PointerMove { x, y }, cx);
+    ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, cx);
+    ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, cx);
+}
+fn click(ui: &mut Ui, cx: &mut Cx, key: Key) {
+    let r = ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect;
+    click_at(ui, cx, f64::from(r.x + r.w / 2), f64::from(r.y + r.h / 2));
+}
+fn key(keysym: u32, pressed: bool) -> InputEvent { InputEvent::Key { raw: keysym, keysym, unshifted: keysym, base: keysym, keypad: false, text: None, mods: Modifiers::default(), pressed, repeat: false } }
+fn info() -> Info { Info { name: "Zed".into(), email: "zed@example.com".into(), plan: "Pro".into() } }
+/// Every reading that was asked for comes back, at `at`.
+fn settle(ui: &mut Ui, at: Instant) -> Vec<Source> {
+    let asked = std::mem::take(&mut ui.usage.asked);
+    for source in &asked { ui.usage.finish(*source, Ok(Vec::new()), at); }
+    asked
+}
+
+#[test]
+fn the_bar_says_account_until_the_read_comes_and_then_the_name_the_letter_and_the_plan() {
+    let (mut ui, mut cx) = rig();
+    assert!(!ui.account.asked, "nothing was asked yet: the window is not attached to a loop");
+    assert_eq!(ui.laid.get(account::bar_key()).unwrap().rect.h, 48);
+    assert!(has(&ui, "Account") && has(&ui, "A") && !has(&ui, "Pro"));
+    assert!(ui.account.finish(Some(info())));
+    ui.rebuild(&mut cx);
+    assert!(has(&ui, "Zed") && has(&ui, "Z") && has(&ui, "Pro") && !has(&ui, "Account"));
+    assert!(!ui.account.finish(None), "an account that was not found changes nothing");
+    let mut plain = info(); plain.plan.clear();
+    ui.account.finish(Some(plain));
+    ui.rebuild(&mut cx);
+    assert!(has(&ui, "Zed") && !has(&ui, "Pro"), "no plan, no plan line");
+}
+#[test]
+fn the_account_is_asked_for_once() {
+    let mut strip = account::Strip::default();
+    assert!(!strip.asked);
+    strip.ask(); strip.ask();
+    assert!(strip.asked);
+    assert!(account::Strip::sample().asked, "the sample reads nothing");
+}
+#[test]
+fn the_rail_keeps_only_the_plate() {
+    let (mut ui, mut cx) = rig();
+    ui.account.finish(Some(info()));
+    ui.state.project_folded = true;
+    ui.rebuild(&mut cx);
+    let plate = ui.laid.get(account::bar_key()).unwrap().rect;
+    assert_eq!((plate.w, plate.h), (40, 40));
+    assert!(has(&ui, "Z") && !has(&ui, "Zed") && !has(&ui, "Pro"));
+}
+#[test]
+fn opening_asks_for_the_sources_that_are_due_and_never_twice_at_once() {
+    let (mut ui, _) = rig();
+    let t0 = Instant::now();
+    let after = |s: u64| t0 + Duration::from_secs(s);
+    ui.usage.startup(t0);
+    assert_eq!(std::mem::take(&mut ui.usage.asked), vec![Source::Codex], "at the start only the local file");
+    ui.usage.finish(Source::Codex, Ok(Vec::new()), t0);
+    assert!(ui.usage.open_window(t0));
+    assert_eq!(std::mem::take(&mut ui.usage.asked), Source::ALL.to_vec(), "never read: every source");
+    ui.usage.close();
+    assert!(ui.usage.open_window(t0));
+    assert!(ui.usage.asked.is_empty(), "the first readings are still going: none goes twice");
+    ui.usage.close();
+    for source in Source::ALL { ui.usage.finish(source, Ok(Vec::new()), t0); }
+    ui.usage.open_window(after(60));
+    assert_eq!(settle(&mut ui, after(60)), vec![Source::Codex, Source::AgySecond, Source::AgyMain], "Claude is 60 s old, Flow too: not asked");
+    ui.usage.close();
+    ui.usage.open_window(after(121));
+    assert_eq!(settle(&mut ui, after(121)), vec![Source::Claude, Source::Codex, Source::AgySecond, Source::AgyMain], "Claude is older than 120 s, Flow is not older than 600 s");
+    ui.usage.close();
+    ui.usage.open_window(after(601));
+    assert_eq!(settle(&mut ui, after(601)), Source::ALL.to_vec(), "Flow is older than 600 s");
+    assert!(!ui.usage.open_window(after(602)), "an open window is not opened again");
+}
+#[test]
+fn a_reading_shows_loading_and_a_failed_source_shows_its_text() {
+    let (mut ui, mut cx) = rig();
+    ui.run_script(ScriptAction::UsageOpen, &mut cx);
+    assert!(ui.usage.open && ui.laid.get(usage::popup_key()).is_some());
+    for title in ["Claude", "Codex", "Antigravity · second", "Antigravity · main", "Flow · second", "Flow · main"] { assert!(has(&ui, title), "{title}"); }
+    assert!(has(&ui, "Loading…"));
+    let now = Instant::now();
+    ui.usage.finish(Source::AgyMain, Err("agy: not signed in".into()), now);
+    ui.usage.finish(Source::Claude, Ok(vec![pool("Claude — 5 hours", "5h", 30.0, None), pool(CLAUDE_WEEK, "Week", 41.0, None)]), now);
+    ui.rebuild(&mut cx);
+    assert!(has(&ui, "agy: not signed in"), "the error text stands instead of rows");
+    assert!(has(&ui, "5h") && has(&ui, "Week") && has(&ui, "41%") && has(&ui, "resets Week"));
+    ui.usage.finish(Source::Claude, Err("429".into()), now);
+    ui.rebuild(&mut cx);
+    assert!(has(&ui, "Not updated — the last read failed: 429") && has(&ui, "Week"), "old rows stay, the failure is a line");
+}
+#[test]
+fn the_ring_is_made_again_only_when_the_data_changes() {
+    let (mut ui, _) = rig();
+    let t0 = Instant::now();
+    let week = |n: f64| vec![pool(CLAUDE_WEEK, "Week", n, None)];
+    assert_eq!(ui.usage.picture.renders, 0, "no data: nothing is made until the ring is drawn");
+    ui.usage.picture.pixmap(28); ui.usage.picture.pixmap(28);
+    assert_eq!(ui.usage.picture.renders, 1);
+    ui.usage.finish(Source::Claude, Ok(week(40.0)), t0);
+    ui.usage.picture.pixmap(28); ui.usage.picture.pixmap(28);
+    assert_eq!(ui.usage.picture.renders, 2, "new data: made once");
+    ui.usage.finish(Source::Claude, Ok(week(40.0)), t0);
+    ui.usage.finish(Source::Codex, Ok(vec![pool("Codex", "5h", 10.0, None)]), t0);
+    ui.usage.picture.pixmap(28);
+    assert_eq!(ui.usage.picture.renders, 2, "the same arcs, or another source: not made again");
+    ui.usage.finish(Source::Claude, Ok(week(80.0)), t0);
+    ui.usage.picture.pixmap(28);
+    assert_eq!(ui.usage.picture.renders, 3);
+    ui.usage.picture.pixmap(56);
+    assert_eq!(ui.usage.picture.renders, 4, "another size on the screen");
+}
+#[test]
+fn the_arcs_run_clockwise_from_the_top_in_the_colour_of_their_level() {
+    let pools = [pool(CLAUDE_WEEK, "Week", 60.0, None), pool("Claude — Fable", "Fable", 70.0, Some(20.0))];
+    let arcs = usage::arcs_of(&pools);
+    assert_eq!(arcs.len(), 2);
+    assert_eq!(usage::arcs_of(&pools[..1]).len(), 1, "no model: one arc");
+    assert!(usage::arcs_of(&[]).is_empty());
+    let mut picture = usage::Picture::default();
+    picture.set(arcs);
+    let pixmap = picture.pixmap(28).unwrap();
+    let at = |x, y| { let p = pixmap.pixel(x, y).unwrap(); (p.red(), p.green(), p.blue(), p.alpha()) };
+    assert_eq!(at(16, 2), (232, 197, 71, 255), "just right of the top: the model's share, yellow (70%)");
+    assert_eq!(at(2, 14), (42, 42, 42, 255), "left of the centre: the track");
+    assert_eq!(at(14, 14).3, 0, "the middle is clear");
+}
+#[test]
+fn esc_and_a_click_outside_close_the_window_and_no_key_reaches_the_terminal() {
+    let (mut ui, mut cx) = rig();
+    ui.focus_term = true;
+    click(&mut ui, &mut cx, usage::ring_key());
+    assert!(ui.usage.open);
+    let (ring, popup) = (ui.laid.get(usage::ring_key()).unwrap().rect, ui.laid.get(usage::popup_key()).unwrap().rect);
+    assert!(popup.y >= ring.bottom() && popup.right() <= 1405, "the window is under the ring and inside the window");
+    ui.event(key(0xffc6, true), &mut cx);
+    assert!(!ui.state.projects_hidden && ui.swallowed.is_empty(), "not even the window's own combinations run");
+    ui.event(key(0x78, true), &mut cx); ui.event(key(0x78, false), &mut cx);
+    ui.event(key(0xff1b, true), &mut cx);
+    assert!(!ui.usage.open && ui.laid.get(usage::popup_key()).is_none());
+    assert!(!cx.take_quit(), "Esc closed the window and did not quit");
+    click(&mut ui, &mut cx, usage::ring_key());
+    assert!(ui.usage.open);
+    click_at(&mut ui, &mut cx, 1300.0, 900.0);
+    assert!(!ui.usage.open && ui.laid.get(usage::popup_key()).is_none());
+    ui.event(key(0xff1b, true), &mut cx);
+    assert!(cx.take_quit(), "with nothing open Esc is what it was");
+}
+#[test]
+fn the_account_menu_opens_upward_and_only_quit_works() {
+    let (mut ui, mut cx) = rig();
+    ui.account.finish(Some(info()));
+    ui.rebuild(&mut cx);
+    click(&mut ui, &mut cx, account::bar_key());
+    assert!(ui.account.open);
+    let (bar, menu) = (ui.laid.get(account::bar_key()).unwrap().rect, ui.laid.get(account::menu_key()).unwrap().rect);
+    assert!(menu.bottom() <= bar.y + 1 && menu.x == bar.x, "{menu:?} over {bar:?}");
+    assert!(has(&ui, "zed@example.com") && has(&ui, "Settings…") && has(&ui, "Quit"));
+    click(&mut ui, &mut cx, account::item_key(1));
+    assert!(!ui.account.open && cx.take_quit());
+}
+#[test]
+fn the_sample_window_asks_for_nothing_and_shows_a_made_up_account_and_two_limits() {
+    let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+    let mut cx = Cx::default();
+    ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+    assert!(has(&ui, "Sample User") && has(&ui, "Max") && has(&ui, "S"));
+    ui.run_script(ScriptAction::UsageOpen, &mut cx);
+    assert!(ui.usage.asked.is_empty());
+    assert!(has(&ui, "5h") && has(&ui, "Week") && has(&ui, "23%") && has(&ui, "41%"));
+    ui.account.ask();
+    assert!(ui.account.asked);
+}
+#[test]
+fn the_script_words_open_and_close_the_windows() {
+    let list = parse_script("usage-open;usage-close;account-menu").unwrap();
+    assert!(matches!(list[..], [ScriptAction::UsageOpen, ScriptAction::UsageClose, ScriptAction::AccountMenu]));
+    let (mut ui, mut cx) = rig();
+    ui.run_script(ScriptAction::UsageOpen, &mut cx);
+    assert!(ui.usage.open && !ui.account.open);
+    ui.run_script(ScriptAction::AccountMenu, &mut cx);
+    assert!(!ui.usage.open && ui.account.open, "one at a time");
+    ui.run_script(ScriptAction::UsageClose, &mut cx);
+    assert!(!ui.account.open);
+}

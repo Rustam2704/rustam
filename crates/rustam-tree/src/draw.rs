@@ -1,0 +1,330 @@
+use crate::*;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+pub trait Painter {
+    fn push_clip(&mut self, rect: RectPx, round: Option<f32>);
+    fn pop_clip(&mut self);
+    fn fill(&mut self, rect: RectPx, color: Color, radius: f32, opacity: f32);
+    fn stroke(&mut self, rect: RectPx, stroke: &Stroke, radius: f32, opacity: f32);
+    fn text(&mut self, rect: RectPx, spec: &TextSpec, opacity: f32);
+    fn image(&mut self, rect: RectPx, spec: &ImageSpec, opacity: f32);
+    fn anim(&mut self, rect: RectPx, spec: &AnimSpec, key: Key);
+    fn term(&mut self, rect: RectPx, spec: &TermSpec, damage: RectPx);
+}
+
+fn node_at<'a>(root: &'a Node, path: &[usize]) -> Option<&'a Node> {
+    let mut node = root;
+    for &index in path {
+        node = node.children.get(index)?;
+    }
+    Some(node)
+}
+
+fn chosen_fill(node: &Node, state: &TreeState) -> Option<Color> {
+    let fills = node.style.fill.as_ref()?;
+    Some(if node.behave.disabled {
+        fills.disabled.unwrap_or(fills.normal)
+    } else if state.pressed == Some(node.key) {
+        fills.pressed.unwrap_or(fills.normal)
+    } else if node.behave.selected {
+        fills.selected.unwrap_or(fills.normal)
+    } else if state.hover == Some(node.key) {
+        fills.hover.unwrap_or(fills.normal)
+    } else {
+        fills.normal
+    })
+}
+
+pub fn resolve(laid: &mut Laid, root: &Node, state: &TreeState) {
+    laid.modal_top = None;
+    laid.hit_bins.clear();
+    laid.hit_global.clear();
+    for (index, item) in laid.items.iter_mut().enumerate() {
+        if matches!(item.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb) {
+            let color = if item.kind_tag == KindTag::ScrollTrack {
+                Color {
+                    r: 0,
+                    g: 0,
+                    b: 0,
+                    a: 80,
+                }
+            } else {
+                Color {
+                    r: 90,
+                    g: 90,
+                    b: 90,
+                    a: 200,
+                }
+            };
+            item.fill = Some(color);
+            let mut hasher = DefaultHasher::new();
+            (item.kind_tag as u8).hash(&mut hasher);
+            [color.r, color.g, color.b, color.a].hash(&mut hasher);
+            item.paint_hash = hasher.finish();
+            continue;
+        }
+        let Some(node) = node_at(root, &item.node) else {
+            continue;
+        };
+        item.fill = chosen_fill(node, state);
+        item.opacity = node.style.opacity;
+        item.behave = node.behave.clone();
+        item.overlay = node.overlay;
+        item.hover_paints = node.behave.hover
+            && !node.behave.disabled
+            && !node.behave.selected
+            && node
+                .style
+                .fill
+                .as_ref()
+                .and_then(|f| f.hover)
+                .is_some_and(|c| node.style.fill.as_ref().is_some_and(|f| c != f.normal));
+        item.pressed_paints = node.behave.click
+            && !node.behave.disabled
+            && node
+                .style
+                .fill
+                .as_ref()
+                .and_then(|f| f.pressed)
+                .is_some_and(|c| node.style.fill.as_ref().is_some_and(|f| c != f.normal));
+        item.dim = if node.overlay.is_some_and(|o| o.modal) || node.behave.modal {
+            laid.modal_top = Some(index);
+            Some(state.overlay_dim.get(&node.key).copied().unwrap_or(Color {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 160,
+            }))
+        } else {
+            None
+        };
+        let mut hasher = DefaultHasher::new();
+        (item.kind_tag as u8).hash(&mut hasher);
+        item.fill.map(|c| [c.r, c.g, c.b, c.a]).hash(&mut hasher);
+        node.style.radius.to_bits().hash(&mut hasher);
+        node.style.opacity.to_bits().hash(&mut hasher);
+        item.round_clip.map(f32::to_bits).hash(&mut hasher);
+        (item.clip.x, item.clip.y, item.clip.w, item.clip.h).hash(&mut hasher);
+        item.dim.map(|c| [c.r, c.g, c.b, c.a]).hash(&mut hasher);
+        if let Some(stroke) = node.style.stroke {
+            [
+                stroke.color.r,
+                stroke.color.g,
+                stroke.color.b,
+                stroke.color.a,
+            ]
+            .hash(&mut hasher);
+            stroke.width.to_bits().hash(&mut hasher);
+        }
+        // The leaf's Debug representation covers nested text spans and image sources.
+        match &node.kind {
+            Kind::Leaf(Leaf::Anim(spec)) => {
+                spec.asset.hash(&mut hasher);
+                spec.running.hash(&mut hasher);
+            }
+            Kind::Leaf(Leaf::Term(spec)) => spec.id.hash(&mut hasher),
+            Kind::Leaf(leaf) => format!("{leaf:?}").hash(&mut hasher),
+            _ => {}
+        }
+        item.paint_hash = hasher.finish();
+    }
+    if let Some(index) = state
+        .overlays
+        .iter()
+        .rev()
+        .filter_map(|key| laid.index.get(key).copied())
+        .find(|&i| laid.items[i].dim.is_some())
+    {
+        laid.modal_top = Some(index);
+    }
+    for (index, item) in laid.items.iter().enumerate() {
+        if item.culled || matches!(item.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb) {
+            continue;
+        }
+        let rect = visible(item);
+        if area(rect) == 0 {
+            continue;
+        }
+        let first = rect.y.div_euclid(32);
+        let last = rect.bottom().saturating_sub(1).div_euclid(32);
+        if i64::from(last) - i64::from(first) > 8192 {
+            laid.hit_global.push(index);
+        } else {
+            for bin in first..=last {
+                laid.hit_bins.entry(bin).or_default().push(index);
+            }
+        }
+    }
+}
+
+fn visible(item: &Item) -> RectPx {
+    item.rect.intersect(item.clip)
+}
+fn area(r: RectPx) -> i64 {
+    i64::from(r.w.max(0)) * i64::from(r.h.max(0))
+}
+fn union(a: RectPx, b: RectPx) -> RectPx {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    RectPx {
+        x,
+        y,
+        w: a.right().max(b.right()).saturating_sub(x),
+        h: a.bottom().max(b.bottom()).saturating_sub(y),
+    }
+}
+fn touches(a: RectPx, b: RectPx) -> bool {
+    a.x <= b.right() && b.x <= a.right() && a.y <= b.bottom() && b.y <= a.bottom()
+}
+fn merge(rects: &mut Vec<RectPx>) {
+    loop {
+        let mut changed = false;
+        'scan: for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let box_rect = union(rects[i], rects[j]);
+                if touches(rects[i], rects[j])
+                    && area(box_rect) * 4 <= (area(rects[i]) + area(rects[j])) * 5
+                {
+                    rects[i] = box_rect;
+                    rects.swap_remove(j);
+                    changed = true;
+                    break 'scan;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    while rects.len() > 16 {
+        let mut best = (0, 1, i64::MAX);
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let cost = area(union(rects[i], rects[j])) - area(rects[i]) - area(rects[j]);
+                if cost < best.2 {
+                    best = (i, j, cost);
+                }
+            }
+        }
+        rects[best.0] = union(rects[best.0], rects[best.1]);
+        rects.swap_remove(best.1);
+    }
+    rects.sort_by_key(|r| (r.y, r.x));
+}
+
+pub fn diff(old: &Laid, new: &Laid) -> Vec<RectPx> {
+    let mut rects = Vec::new();
+    let old_modal = old.modal_top.map(|i| &old.items[i]);
+    let new_modal = new.modal_top.map(|i| &new.items[i]);
+    if old_modal.map(|i| (i.key, i.dim)) != new_modal.map(|i| (i.key, i.dim)) {
+        if let Some(root) = old.items.first().or_else(|| new.items.first()) {
+            rects.push(root.rect);
+        }
+    }
+    for item in &old.items {
+        let other = new.get(item.key);
+        if other.is_none_or(|b| {
+            b.rect != item.rect || b.clip != item.clip || b.paint_hash != item.paint_hash
+        }) {
+            let r = visible(item);
+            if area(r) > 0 {
+                rects.push(r);
+            }
+            if let Some(b) = other {
+                let r = visible(b);
+                if area(r) > 0 {
+                    rects.push(r);
+                }
+            }
+        }
+    }
+    for item in &new.items {
+        if !old.index.contains_key(&item.key) {
+            let r = visible(item);
+            if area(r) > 0 {
+                rects.push(r);
+            }
+        }
+    }
+    merge(&mut rects);
+    rects
+}
+
+pub fn anim_rects(laid: &Laid) -> Vec<(Key, AssetId, RectPx, u16)> {
+    laid.items
+        .iter()
+        .filter_map(|item| {
+            if item.kind_tag != KindTag::Anim || item.culled {
+                return None;
+            }
+            // Animation metadata is retained in the laid item by resolve.
+            item.anim
+                .filter(|spec| spec.running)
+                .map(|spec| (item.key, spec.asset, visible(item), spec.fps))
+                .filter(|(_, _, r, _)| area(*r) > 0)
+        })
+        .collect()
+}
+
+pub fn paint(laid: &Laid, root: &Node, damage: &[RectPx], painter: &mut dyn Painter) {
+    for &dirty in damage {
+        if area(dirty) == 0 {
+            continue;
+        }
+        painter.push_clip(dirty, None);
+        for item in &laid.items {
+            if let Some(color) = item.dim {
+                painter.fill(dirty, color, 0.0, 1.0);
+            }
+            let seen = visible(item).intersect(dirty);
+            if area(seen) == 0 {
+                continue;
+            }
+            let mut clips = 0;
+            let mut ancestor = item.parent;
+            while let Some(index) = ancestor {
+                let parent = &laid.items[index];
+                if let Some(round) = parent.round_clip {
+                    painter.push_clip(parent.rect.intersect(parent.clip), Some(round));
+                    clips += 1;
+                }
+                ancestor = parent.parent;
+            }
+            painter.push_clip(item.clip, item.round_clip);
+            clips += 1;
+            let mut opacity = item.opacity;
+            let mut parent = item.parent;
+            while let Some(index) = parent {
+                opacity *= laid.items[index].opacity;
+                parent = laid.items[index].parent;
+            }
+            if let Some(color) = item.fill {
+                painter.fill(
+                    item.rect,
+                    color,
+                    node_at(root, &item.node).map_or(0.0, |n| n.style.radius),
+                    opacity,
+                );
+            }
+            if !matches!(item.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb) {
+                if let Some(node) = node_at(root, &item.node) {
+                    if let Some(stroke) = &node.style.stroke {
+                        painter.stroke(item.rect, stroke, node.style.radius, opacity);
+                    }
+                    match &node.kind {
+                        Kind::Leaf(Leaf::Text(spec)) => painter.text(item.rect, spec, opacity),
+                        Kind::Leaf(Leaf::Image(spec)) => painter.image(item.rect, spec, opacity),
+                        Kind::Leaf(Leaf::Anim(spec)) => painter.anim(item.rect, spec, item.key),
+                        Kind::Leaf(Leaf::Term(spec)) => painter.term(item.rect, spec, seen),
+                        _ => {}
+                    }
+                }
+            }
+            for _ in 0..clips {
+                painter.pop_clip();
+            }
+        }
+        painter.pop_clip();
+    }
+}

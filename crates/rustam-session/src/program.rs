@@ -1,0 +1,84 @@
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+use std::ffi::CString;
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+
+pub struct Program {
+    pub child: Child,
+    pub pidfd: OwnedFd,
+}
+impl Program {
+    pub fn start(
+        command: &[String],
+        slave: &File,
+        master: &File,
+        job: Option<&Path>,
+    ) -> io::Result<Self> {
+        let mut cmd = Command::new(&command[0]);
+        cmd.args(&command[1..]);
+        cmd.stdin(Stdio::from(slave.try_clone()?));
+        cmd.stdout(Stdio::from(slave.try_clone()?));
+        cmd.stderr(Stdio::from(slave.try_clone()?));
+        let slave_fd = slave.as_raw_fd();
+        let master_fd = master.as_raw_fd();
+        let procs = job
+            .map(|path| CString::new(path.join("cgroup.procs").as_os_str().as_bytes()))
+            .transpose()?;
+        // SAFETY: pre_exec runs in the forked child. The closure uses only libc syscalls and prebuilt data.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::ioctl(slave_fd, libc::TIOCSCTTY, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if let Some(path) = &procs {
+                    let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                    if fd < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let data = b"0\n";
+                    let written = libc::write(fd, data.as_ptr().cast(), data.len());
+                    let result = if written == data.len() as isize {
+                        Ok(())
+                    } else {
+                        Err(io::Error::last_os_error())
+                    };
+                    libc::close(fd);
+                    result?;
+                }
+                libc::close(master_fd);
+                let mut set = std::mem::zeroed::<libc::sigset_t>();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                let rc = libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                if rc != 0 {
+                    return Err(io::Error::from_raw_os_error(rc));
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn()?;
+        let pid = Pid::from_raw(child.id() as i32)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid child pid"))?;
+        let pidfd = pidfd_open(pid, PidfdFlags::empty()).map_err(io::Error::from)?;
+        Ok(Self { child, pidfd })
+    }
+    pub fn reap(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+    // Next piece may request a graceful hangup, always addressed through the pidfd.
+    #[allow(dead_code)] // Graceful end hook for the next piece.
+    pub fn hangup(&self) -> io::Result<()> {
+        pidfd_send_signal(&self.pidfd, Signal::HUP).map_err(io::Error::from)
+    }
+    pub fn winch(&self) -> io::Result<()> {
+        pidfd_send_signal(&self.pidfd, Signal::WINCH).map_err(io::Error::from)
+    }
+}

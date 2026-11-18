@@ -1,0 +1,963 @@
+use std::error::Error;
+use std::path::Path;
+use std::time::{Duration, Instant};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use calloop::EventLoop;
+use smithay_client_toolkit::activation::{ActivationHandler, ActivationState, RequestData};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
+use smithay_client_toolkit::dispatch2::Dispatch2;
+use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::reexports::calloop::LoopHandle;
+use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::reexports::csd_frame::WindowState;
+use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, KeyboardHandler, Modifiers, RawModifiers};
+use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::touch::TouchHandler;
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
+use smithay_client_toolkit::shell::WaylandSurface;
+use smithay_client_toolkit::shell::xdg::XdgShell;
+use smithay_client_toolkit::shell::xdg::window::{
+    Window, WindowConfigure, WindowDecorations, WindowHandler,
+};
+use smithay_client_toolkit::shm::slot::SlotPool;
+use smithay_client_toolkit::shm::{Shm, ShmHandler};
+use smithay_client_toolkit::{delegate_registry, registry_handlers};
+use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
+use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
+    self, WpFractionalScaleV1,
+};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
+
+use smithay_client_toolkit::data_device_manager::WritePipe;
+use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
+use smithay_client_toolkit::data_device_manager::data_offer::{DataOfferHandler, DragOffer};
+use smithay_client_toolkit::data_device_manager::data_source::DataSourceHandler;
+use smithay_client_toolkit::primary_selection::device::PrimarySelectionDeviceHandler;
+use smithay_client_toolkit::primary_selection::selection::PrimarySelectionSourceHandler;
+use wayland_client::protocol::wl_data_device::WlDataDevice;
+use wayland_client::protocol::wl_data_device_manager::DndAction;
+use wayland_client::protocol::wl_data_source::WlDataSource;
+use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1;
+use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
+
+use super::clipboard::{self, Clipboard, Target};
+use super::clock::Clock;
+use super::input::{InputEvent, Modifiers as InputMods, TouchTable};
+use super::text_input::TextInput;
+use crate::app::{Board, Canvas, Content, Cx, Pasted, Rect, Size, device_size};
+use crate::panel_render::{frame, text};
+
+struct Plain;
+impl<I: Proxy> Dispatch2<I, Win> for Plain {
+    fn event(&self, _: &mut Win, _: &I, _: I::Event, _: &Connection, _: &QueueHandle<Win>) {}
+}
+struct Fractional;
+impl Dispatch2<WpFractionalScaleV1, Win> for Fractional {
+    fn event(
+        &self,
+        win: &mut Win,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<Win>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+            && scale > 0
+            && win.scale120 != scale
+        {
+            win.scale120 = scale;
+            win.rebuild = true;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Stats {
+    pub commits: u64,
+    pub frames: u64,
+    pub ticks: u64,
+    pub damage_pixels: u64,
+}
+#[allow(dead_code)]
+#[derive(Clone, Copy, Default)]
+struct States {
+    activated: bool,
+    suspended: bool,
+    maximized: bool,
+    fullscreen: bool,
+}
+impl States {
+    fn from_flags(f: WindowState) -> Self {
+        Self {
+            activated: f.contains(WindowState::ACTIVATED),
+            suspended: f.contains(WindowState::SUSPENDED),
+            maximized: f.contains(WindowState::MAXIMIZED),
+            fullscreen: f.contains(WindowState::FULLSCREEN),
+        }
+    }
+}
+
+pub struct Win {
+    registry_state: RegistryState,
+    output_state: OutputState,
+    seat_state: SeatState,
+    shm: Shm,
+    window: Window,
+    viewport: Option<WpViewport>,
+    _fractional: Option<WpFractionalScaleV1>,
+    pool: SlotPool,
+    frame: Option<frame::Canvas>,
+    text: Rc<RefCell<text::TextEngine>>,
+    qh: QueueHandle<Win>,
+    loop_handle: LoopHandle<'static, Win>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    touch: Option<wl_touch::WlTouch>,
+    /// The fingers on the screen and their last points (for the end events).
+    touches: TouchTable,
+    clipboard: Clipboard,
+    pub(super) text_input: TextInput,
+    /// The last answer given to the compositor for the drag in progress (`None`: not answered yet).
+    drag_answer: Option<bool>,
+    mods: InputMods,
+    layouts: super::keys::Layouts,
+    events: Vec<InputEvent>,
+    logical: Size,
+    scale120: u32,
+    states: States,
+    activation: Option<ActivationState>,
+    configured: bool,
+    rebuild: bool,
+    pending: Vec<Rect>,
+    frame_pending: bool,
+    clock: Clock,
+    timer: Option<Instant>,
+    content: Box<dyn Content>,
+    exit: bool,
+    error: Option<String>,
+    stats: Stats,
+}
+
+impl Win {
+    /// Ask the compositor to raise the window with a token from another launch. Without the global there is
+    /// nothing to ask: the compositor decides who may take the focus.
+    fn raise(&self, token: String) {
+        if let Some(activation) = &self.activation {
+            activation.activate::<Win>(self.window.wl_surface(), token);
+        }
+    }
+    fn size_px(&self) -> Size {
+        device_size(self.logical, self.scale120)
+    }
+    fn bounds(&self) -> Rect {
+        Rect::full(self.size_px())
+    }
+    fn rebuild_if_needed(&mut self) -> Result<(), Box<dyn Error>> {
+        if !self.configured || !self.rebuild {
+            return Ok(());
+        }
+        let size = self.size_px();
+        self.frame =
+            Some(frame::Canvas::new((size.w, size.h)).ok_or("cannot allocate frame canvas")?);
+        let mut cx = Cx::with_text(self.text.clone(), self.scale120);
+        self.content.resize(self.logical, self.scale120, &mut cx);
+        self.apply_cx(&mut cx);
+        self.pending.clear();
+        self.pending.push(self.bounds());
+        self.rebuild = false;
+        Ok(())
+    }
+    fn apply_cx(&mut self, cx: &mut Cx) {
+        let marks = cx.take_marks(self.bounds());
+        self.pending.extend(marks);
+        if let Some(at) = cx.take_deadline() {
+            self.clock.request_tick_at(at);
+        }
+        if let Some(at) = cx.take_timer() {
+            self.timer = Some(self.timer.map_or(at, |old| old.min(at)));
+        }
+        if cx.take_quit() {
+            self.exit = true;
+        }
+        for (board, text) in cx.take_copies() {
+            self.clipboard.copy(board, text, &self.qh);
+        }
+        if let Some(area) = cx.take_ime() {
+            self.text_input.want(area.map(|a| a.rect));
+            let mut out = Vec::new();
+            self.text_input.sync(&mut out);
+            self.events.extend(out);
+        }
+        for board in cx.take_pastes() {
+            if let Some(content) = self.clipboard.paste(board, &self.loop_handle) {
+                self.deliver(board, content);
+            }
+        }
+    }
+    /// The answer to a paste: an event for the content, delivered in this or the next pass of `process`.
+    pub(super) fn deliver(&mut self, board: Board, content: Pasted) {
+        self.events.push(InputEvent::Pasted { board, content });
+    }
+    /// A drop read from its pipe, or a paste: the event for the content at the point it was made.
+    pub(super) fn deliver_to(&mut self, target: Target, content: Pasted) {
+        match target {
+            Target::Board(board) => self.deliver(board, content),
+            Target::Drop { x, y } => self.events.push(InputEvent::Dropped { x, y, content }),
+        }
+    }
+    /// Events made outside the content's own calls (the input method); delivered in this or the next pass.
+    pub(super) fn push_events(&mut self, events: Vec<InputEvent>) {
+        self.events.extend(events);
+    }
+    fn process(&mut self) -> Result<(), Box<dyn Error>> {
+        self.rebuild_if_needed()?;
+        let mut cx = Cx::with_text(self.text.clone(), self.scale120);
+        self.content.wake(&mut cx);
+        self.flush_events(&mut cx);
+        if self.timer.is_some_and(|at| at <= Instant::now()) {
+            self.timer = None;
+            let mut cx = Cx::with_text(self.text.clone(), self.scale120);
+            self.content.timer(Instant::now(), &mut cx);
+            self.flush_events(&mut cx);
+        }
+        if self.clock.take_due(Instant::now()) {
+            self.stats.ticks += 1;
+            let mut cx = Cx::with_text(self.text.clone(), self.scale120);
+            self.content.tick(Instant::now(), &mut cx);
+            self.flush_events(&mut cx);
+        }
+        self.render()?;
+        Ok(())
+    }
+    /// Hand the queued events to the content and apply what it asked for. A paste answered at once (own text)
+    /// queues its event while the previous ones are handled, so go on until the queue is empty.
+    fn flush_events(&mut self, cx: &mut Cx) {
+        loop {
+            for ev in std::mem::take(&mut self.events) {
+                self.content.event(ev, cx);
+            }
+            self.apply_cx(cx);
+            if self.events.is_empty() {
+                break;
+            }
+        }
+    }
+    fn render(&mut self) -> Result<(), Box<dyn Error>> {
+        if !self.configured
+            || self.states.suspended
+            || self.frame_pending
+            || self.pending.is_empty()
+        {
+            return Ok(());
+        }
+        let rects = crate::app::merge_damage(std::mem::take(&mut self.pending), self.bounds());
+        if rects.is_empty() {
+            return Ok(());
+        }
+        let f = self.frame.as_mut().ok_or("missing frame canvas")?;
+        let mut text = self.text.borrow_mut();
+        let mut canvas = Canvas::new(f, &mut text, self.scale120);
+        self.content.draw(&mut canvas, &rects);
+        // The panel frame tracks the image sent to each free SHM slot. A bounding transfer
+        // updates the slot, while Wayland receives the exact merged damage rectangles.
+        let transfer = rects
+            .iter()
+            .copied()
+            .reduce(|a, b| {
+                Rect::new(
+                    a.x0.min(b.x0),
+                    a.y0.min(b.y0),
+                    a.x1.max(b.x1),
+                    a.y1.max(b.y1),
+                )
+            })
+            .ok_or("empty damage")?;
+        let ir = frame::IRect::covering(
+            transfer.x0 as f64,
+            transfer.y0 as f64,
+            transfer.width() as f64,
+            transfer.height() as f64,
+            1.0,
+        );
+        let idx = f
+            .take(&mut self.pool, &frame::Damage::of(ir))
+            .map_err(|e| format!("SHM transfer: {e:?}"))?;
+        let surface = self.window.wl_surface();
+        if let Some(v) = &self.viewport {
+            surface.set_buffer_scale(1);
+            v.set_destination(self.logical.w as i32, self.logical.h as i32);
+        } else {
+            surface.set_buffer_scale((self.scale120 / 120).max(1) as i32);
+        }
+        f.buffer(idx)
+            .attach_to(surface)
+            .map_err(|e| format!("SHM attach: {e}"))?;
+        for r in &rects {
+            surface.damage_buffer(r.x0, r.y0, r.width(), r.height());
+            self.stats.damage_pixels += r.area();
+        }
+        surface.frame(&self.qh, FrameCallbackData(surface.clone()));
+        self.window.commit();
+        self.frame_pending = true;
+        self.stats.commits += 1;
+        Ok(())
+    }
+    fn push_key(&mut self, event: KeyEvent, pressed: bool, repeat: bool) {
+        let (unshifted, base) = self.layouts.levels(event.raw_code);
+        let keysym = event.keysym.raw();
+        self.events.push(InputEvent::Key {
+            raw: event.raw_code,
+            keysym,
+            unshifted,
+            base,
+            keypad: super::keys::keypad_keysym(keysym),
+            text: event.utf8,
+            mods: self.mods,
+            pressed,
+            repeat,
+        });
+    }
+}
+
+/// The loop sleeps until the earliest of: the frame-gated tick, the exact timer (script), the exit time.
+/// Each one is its own deadline; none replaces another.
+fn next_wake(tick: Option<Instant>, timer: Option<Instant>, exit_at: Option<Instant>) -> Option<Instant> {
+    [tick, timer, exit_at].into_iter().flatten().min()
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    #[test]
+    fn tick_timer_and_exit_are_independent() {
+        let t0 = Instant::now();
+        let at = |ms| Some(t0 + Duration::from_millis(ms));
+        assert_eq!(next_wake(None, at(1000), at(8000)), at(1000), "script time comes before exit");
+        assert_eq!(next_wake(at(200), at(1000), at(8000)), at(200));
+        assert_eq!(next_wake(None, None, at(8000)), at(8000), "after the script the window waits for the exit time");
+        assert_eq!(next_wake(None, at(9000), at(8000)), at(8000), "a later script time does not postpone exit");
+        assert_eq!(next_wake(None, None, None), None);
+    }
+}
+
+/// What the window keeps alive for the whole run (for the single-instance claim: the bus name and its source).
+pub type Guard = Box<dyn std::any::Any>;
+/// Runs once after the event loop exists and before the window does. `None`: no window (the launch was handed to
+/// another instance); `Some(guard)`: go on, the guard is dropped when the window is gone.
+pub type BeforeWindow = Box<dyn FnOnce(&LoopHandle<'static, Win>) -> Result<Option<Guard>, Box<dyn Error>>>;
+
+pub fn run(
+    content: Box<dyn Content>,
+    mut initial: Cx,
+    exit_after: Option<Duration>,
+    before_window: BeforeWindow,
+) -> Result<Stats, Box<dyn Error>> {
+    let mut event_loop: EventLoop<Win> = EventLoop::try_new()?;
+    let handle = event_loop.handle();
+    let Some(_guard) = before_window(&handle)? else {
+        return Ok(Stats::default());
+    };
+    let conn = Connection::connect_to_env()?;
+    let (globals, queue) = registry_queue_init(&conn)?;
+    let qh = queue.handle();
+    WaylandSource::new(conn.clone(), queue).insert(handle.clone())?;
+    let compositor = CompositorState::bind(&globals, &qh)?;
+    let xdg = XdgShell::bind(&globals, &qh)?;
+    let shm = Shm::bind(&globals, &qh)?;
+    let activation = ActivationState::bind(&globals, &qh).ok();
+    let clipboard = Clipboard::bind(&globals, &qh);
+    let fractional_manager = globals
+        .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, Plain)
+        .ok();
+    let viewporter = globals.bind::<WpViewporter, _, _>(&qh, 1..=1, Plain).ok();
+    let surface = compositor.create_surface(&qh);
+    let viewport = viewporter
+        .as_ref()
+        .map(|v| v.get_viewport(&surface, &qh, Plain));
+    let fractional = if viewport.is_some() {
+        fractional_manager
+            .as_ref()
+            .map(|f| f.get_fractional_scale(&surface, &qh, Fractional))
+    } else {
+        None
+    };
+    let window = xdg.create_window(surface, WindowDecorations::RequestServer, &qh);
+    window.set_title("rustam");
+    window.set_app_id("rustam");
+    window.set_min_size(Some((640, 400)));
+    window.set_max_size(None);
+    window.commit();
+    let font = Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf");
+    let text = text::TextEngine::new(&[font])?;
+    let pool = SlotPool::new((1405 * 942 * 4) as usize, &shm)?;
+    let mut win = Win {
+        registry_state: RegistryState::new(&globals),
+        output_state: OutputState::new(&globals, &qh),
+        seat_state: SeatState::new(&globals, &qh),
+        shm,
+        window,
+        viewport,
+        _fractional: fractional,
+        pool,
+        frame: None,
+        text: Rc::new(RefCell::new(text)),
+        qh: qh.clone(),
+        loop_handle: handle,
+        keyboard: None,
+        pointer: None,
+        touch: None,
+        touches: TouchTable::default(),
+        clipboard,
+        text_input: TextInput::bind(&globals, &qh),
+        drag_answer: None,
+        mods: InputMods::default(),
+        layouts: super::keys::Layouts::default(),
+        events: Vec::new(),
+        logical: Size { w: 1405, h: 942 },
+        scale120: 120,
+        states: States::default(),
+        activation,
+        configured: false,
+        rebuild: true,
+        pending: Vec::new(),
+        frame_pending: false,
+        clock: Clock::default(),
+        timer: None,
+        content,
+        exit: false,
+        error: None,
+        stats: Stats::default(),
+    };
+    let loop_handle = win.loop_handle.clone();
+    win.content.attach(&loop_handle);
+    win.apply_cx(&mut initial);
+    let exit_at = exit_after.map(|d| Instant::now() + d);
+    while !win.exit {
+        let now = Instant::now();
+        if exit_at.is_some_and(|t| now >= t) {
+            break;
+        }
+        let deadline = next_wake(win.clock.deadline(), win.timer, exit_at);
+        event_loop.dispatch(deadline.map(|d| d.saturating_duration_since(now)), &mut win)?;
+        if let Some(e) = win.error.take() {
+            return Err(e.into());
+        }
+        win.process()?;
+        if let Some(token) = win.content.take_activation() {
+            win.raise(token);
+        }
+        conn.flush()?;
+    }
+    Ok(win.stats)
+}
+
+impl CompositorHandler for Win {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        factor: i32,
+    ) {
+        if self._fractional.is_none() && surface == self.window.wl_surface() && factor > 0 {
+            let scale = factor as u32 * 120;
+            if scale != self.scale120 {
+                self.scale120 = scale;
+                self.rebuild = true;
+            }
+        }
+    }
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+    fn frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        if surface == self.window.wl_surface() {
+            self.frame_pending = false;
+            self.stats.frames += 1;
+            self.clock.on_frame();
+        }
+    }
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+}
+impl OutputHandler for Win {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+impl WindowHandler for Win {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        self.exit = true;
+    }
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &Window,
+        c: WindowConfigure,
+        _: u32,
+    ) {
+        let states = States::from_flags(c.state);
+        let size = Size {
+            w: c.new_size.0.map_or(self.logical.w, |v| v.get()),
+            h: c.new_size.1.map_or(self.logical.h, |v| v.get()),
+        };
+        if size != self.logical {
+            self.logical = size;
+            self.rebuild = true;
+        }
+        if !self.configured {
+            self.configured = true;
+            self.rebuild = true;
+        }
+        if self.states.suspended && !states.suspended {
+            // A compositor may discard the outstanding callback while suspended.
+            self.frame_pending = false;
+        }
+        if self.states.suspended != states.suspended {
+            self.clock.set_suspended(states.suspended);
+        }
+        self.states = states;
+    }
+}
+impl SeatHandler for Win {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+    fn new_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.clipboard.seat_added(qh, &seat);
+    }
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        c: Capability,
+    ) {
+        match c {
+            Capability::Keyboard if self.keyboard.is_none() => {
+                let repeat = Box::new(
+                    |win: &mut Win, _: &wl_keyboard::WlKeyboard, event: KeyEvent| {
+                        win.push_key(event, true, true)
+                    },
+                );
+                match self.seat_state.get_keyboard_with_repeat(
+                    qh,
+                    &seat,
+                    None,
+                    self.loop_handle.clone(),
+                    repeat,
+                ) {
+                    Ok(k) => {
+                        self.keyboard = Some(k);
+                        self.text_input.attach(&seat, qh, &mut self.events);
+                    }
+                    Err(e) => self.error = Some(format!("keyboard: {e}")),
+                }
+            }
+            Capability::Pointer if self.pointer.is_none() => {
+                match self.seat_state.get_pointer(qh, &seat) {
+                    Ok(p) => self.pointer = Some(p),
+                    Err(e) => self.error = Some(format!("pointer: {e}")),
+                }
+            }
+            Capability::Touch if self.touch.is_none() => {
+                match self.seat_state.get_touch(qh, &seat) {
+                    Ok(t) => self.touch = Some(t),
+                    Err(e) => self.error = Some(format!("touch: {e}")),
+                }
+            }
+            _ => {}
+        }
+    }
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        c: Capability,
+    ) {
+        match c {
+            Capability::Keyboard => {
+                if let Some(k) = self.keyboard.take() {
+                    k.release();
+                }
+                self.mods = InputMods::default();
+                self.layouts = super::keys::Layouts::default();
+                self.text_input.detach(&mut self.events);
+                self.events.push(InputEvent::KeyboardFocus(false));
+            }
+            Capability::Pointer => {
+                if let Some(p) = self.pointer.take() {
+                    p.release();
+                }
+                self.events.push(InputEvent::PointerLeave);
+            }
+            Capability::Touch => {
+                if let Some(t) = self.touch.take() {
+                    t.release();
+                }
+                // the fingers that were down will never lift: end them like a compositor cancel
+                let ended = self.touches.cancel_all();
+                self.events.extend(ended);
+            }
+            _ => {}
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+impl KeyboardHandler for Win {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[smithay_client_toolkit::seat::keyboard::Keysym],
+    ) {
+        self.events.push(InputEvent::KeyboardFocus(true));
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        self.mods = InputMods::default();
+        self.events.push(InputEvent::KeyboardFocus(false));
+    }
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        serial: u32,
+        event: KeyEvent,
+    ) {
+        self.clipboard.note_serial(serial);
+        self.push_key(event, true, false);
+    }
+    fn repeat_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        serial: u32,
+        event: KeyEvent,
+    ) {
+        self.clipboard.note_serial(serial);
+        self.push_key(event, true, true);
+    }
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        serial: u32,
+        event: KeyEvent,
+    ) {
+        self.clipboard.note_serial(serial);
+        self.push_key(event, false, false);
+    }
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        m: Modifiers,
+        _: RawModifiers,
+        layout: u32,
+    ) {
+        self.layouts.set_layout(layout);
+        self.mods = InputMods {
+            shift: m.shift,
+            ctrl: m.ctrl,
+            alt: m.alt,
+            logo: m.logo,
+            caps_lock: m.caps_lock,
+            num_lock: m.num_lock,
+        };
+        self.events.push(InputEvent::Modifiers(self.mods));
+    }
+
+    fn update_keymap(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        keymap: smithay_client_toolkit::seat::keyboard::Keymap<'_>,
+    ) {
+        self.layouts.set_keymap(&keymap.as_string());
+    }
+}
+impl PointerHandler for Win {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for e in events {
+            if &e.surface != self.window.wl_surface() {
+                continue;
+            }
+            let (x, y) = e.position;
+            match e.kind {
+                PointerEventKind::Enter { .. } => {
+                    self.events.push(InputEvent::PointerEnter { x, y })
+                }
+                PointerEventKind::Motion { .. } => {
+                    self.events.push(InputEvent::PointerMove { x, y })
+                }
+                PointerEventKind::Leave { .. } => self.events.push(InputEvent::PointerLeave),
+                PointerEventKind::Press { button, serial, .. } => {
+                    self.clipboard.note_serial(serial);
+                    self.events.push(InputEvent::PointerButton {
+                        x,
+                        y,
+                        button,
+                        pressed: true,
+                    })
+                }
+                PointerEventKind::Release { button, serial, .. } => {
+                    self.clipboard.note_serial(serial);
+                    self.events.push(InputEvent::PointerButton {
+                        x,
+                        y,
+                        button,
+                        pressed: false,
+                    })
+                }
+                PointerEventKind::Axis {
+                    horizontal,
+                    vertical,
+                    ..
+                } => self.events.push(InputEvent::Wheel {
+                    x,
+                    y,
+                    horizontal_steps: wheel_steps(
+                        horizontal.value120,
+                        horizontal.discrete,
+                        horizontal.absolute,
+                    ),
+                    vertical_steps: wheel_steps(
+                        vertical.value120,
+                        vertical.discrete,
+                        vertical.absolute,
+                    ),
+                    horizontal_pixels: horizontal.absolute,
+                    vertical_pixels: vertical.absolute,
+                }),
+            }
+        }
+    }
+}
+impl TouchHandler for Win {
+    fn down(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        serial: u32,
+        time: u32,
+        surface: wl_surface::WlSurface,
+        id: i32,
+        (x, y): (f64, f64),
+    ) {
+        if &surface != self.window.wl_surface() {
+            return;
+        }
+        self.clipboard.note_serial(serial);
+        let ev = self.touches.down(id, x, y, time);
+        self.events.push(ev);
+    }
+    fn up(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        _: u32,
+        time: u32,
+        id: i32,
+    ) {
+        self.events.extend(self.touches.up(id, time));
+    }
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_touch::WlTouch,
+        time: u32,
+        id: i32,
+        (x, y): (f64, f64),
+    ) {
+        self.events.extend(self.touches.motion(id, x, y, time));
+    }
+    fn shape(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64, _: f64) {}
+    fn orientation(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch, _: i32, _: f64) {}
+    fn cancel(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_touch::WlTouch) {
+        let ended = self.touches.cancel_all();
+        self.events.extend(ended);
+    }
+}
+fn wheel_steps(value120: i32, discrete: i32, absolute: f64) -> f64 {
+    if value120 != 0 {
+        f64::from(value120) / 120.0
+    } else if discrete != 0 {
+        f64::from(discrete)
+    } else {
+        absolute / 15.0
+    }
+}
+impl Win {
+    /// Answer the compositor for the drag over the window: files over a place the content takes are accepted as a
+    /// copy, anything else is refused. The answer is made again only when it changes.
+    fn answer_drag(&mut self, x: f64, y: f64) {
+        let Some(offer) = self.clipboard.drag_offer() else { return };
+        let accept = clipboard::offers_files(&offer) && self.content.accepts_drop(x, y);
+        if self.drag_answer == Some(accept) {
+            return;
+        }
+        self.drag_answer = Some(accept);
+        if accept {
+            offer.set_actions(DndAction::Copy, DndAction::Copy);
+            offer.accept_mime_type(offer.serial, Some(clipboard::URI_LIST.to_string()));
+        } else {
+            offer.set_actions(DndAction::empty(), DndAction::empty());
+            offer.accept_mime_type(offer.serial, None);
+        }
+    }
+}
+// Files dragged into the window: the compositor asks at every move whether the place takes them (the content
+// answers `accepts_drop`); on the drop the list is read through a pipe like a paste and reaches the content as
+// `InputEvent::Dropped`. The source side never starts a drag.
+impl DataDeviceHandler for Win {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, x: f64, y: f64, _: &wl_surface::WlSurface) {
+        self.drag_answer = None;
+        self.answer_drag(x, y);
+    }
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
+        self.drag_answer = None;
+    }
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, x: f64, y: f64) {
+        self.answer_drag(x, y);
+    }
+    /// The new offer stays inside the device; `Clipboard::paste` reads it when the content asks.
+    fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
+        self.drag_answer = None;
+        let Some(offer) = self.clipboard.drag_offer() else { return };
+        // the place is asked again: the drop is the last word, not the last motion
+        if !(clipboard::offers_files(&offer) && self.content.accepts_drop(offer.x, offer.y)) {
+            offer.destroy();
+            return;
+        }
+        if let Err(e) = self.clipboard.take_drop(&offer, &self.loop_handle) {
+            eprintln!("rustam: drop: cannot read the list of files: {e}");
+            offer.destroy();
+        }
+    }
+}
+impl DataOfferHandler for Win {
+    fn source_actions(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &mut DragOffer, _: DndAction) {}
+    fn selected_action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &mut DragOffer, _: DndAction) {}
+}
+impl DataSourceHandler for Win {
+    fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: Option<String>) {}
+    fn send_request(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        source: &WlDataSource,
+        mime: String,
+        fd: WritePipe,
+    ) {
+        if let Some(text) = self.clipboard.clipboard_send_text(source, &mime) {
+            clipboard::start_write(&self.loop_handle, fd, text);
+        }
+    }
+    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        self.clipboard.clipboard_cancelled(source);
+    }
+    fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
+}
+impl PrimarySelectionDeviceHandler for Win {
+    fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &ZwpPrimarySelectionDeviceV1) {}
+}
+impl PrimarySelectionSourceHandler for Win {
+    fn send_request(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        source: &ZwpPrimarySelectionSourceV1,
+        mime: String,
+        fd: WritePipe,
+    ) {
+        if let Some(text) = self.clipboard.primary_send_text(source, &mime) {
+            clipboard::start_write(&self.loop_handle, fd, text);
+        }
+    }
+    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &ZwpPrimarySelectionSourceV1) {
+        self.clipboard.primary_cancelled(source);
+    }
+}
+impl ShmHandler for Win {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+impl ActivationHandler for Win {
+    type RequestUdata = ();
+    fn new_token(&mut self, _: String, _: &RequestData<()>) {}
+}
+delegate_registry!(Win);
+impl ProvidesRegistryState for Win {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState,];
+}
+smithay_client_toolkit::delegate_dispatch2!(Win);

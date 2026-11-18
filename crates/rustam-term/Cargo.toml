@@ -1,0 +1,11 @@
+[package]
+name = "rustam-term"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alacritty_terminal = { workspace = true }
+rustam-keys = { path = "../rustam-keys" }
+
+[lints]
+workspace = true

@@ -1,0 +1,341 @@
+use crate::{filter::{Input, OutputFilter, StdinEvent, StdinFilter}, state_words, systemd};
+use rustam_client::blocking::{self, connect};
+pub(crate) use rustam_client::blocking::{read_message, send};
+use rustam_proto::{End, EndMode, Focus, Hello, PROTO, Resize, Role, frame::{FrameParser, Message}, names};
+use rustix::{event::{PollFd, PollFlags, poll}, termios::{self, OptionalActions, Termios}};
+use std::{collections::{BTreeMap, VecDeque}, env, fs::File, io::{Read, Write}, os::fd::FromRawFd, os::unix::net::UnixStream, time::{Duration, Instant}};
+
+pub fn terminal_size() -> Resize {
+    let size = termios::tcgetwinsize(std::io::stdin()).ok();
+    let cols = size.as_ref().map(|s| s.ws_col).filter(|n| *n > 0).unwrap_or(138);
+    let rows = size.as_ref().map(|s| s.ws_row).filter(|n| *n > 0).unwrap_or(53);
+    let cell_w = size.as_ref().filter(|s| s.ws_xpixel > 0).map(|s| s.ws_xpixel / cols).filter(|n| *n > 0).unwrap_or(10);
+    let cell_h = size.as_ref().filter(|s| s.ws_ypixel > 0).map(|s| s.ws_ypixel / rows).filter(|n| *n > 0).unwrap_or(20);
+    Resize { cols, rows, cell_w, cell_h }
+}
+
+fn hello(role: Role, take: bool) -> Message {
+    let size = terminal_size();
+    Message::Hello(Hello {
+        proto: PROTO, role,
+        cols: (role == Role::View).then_some(size.cols), rows: (role == Role::View).then_some(size.rows),
+        cell_w: (role == Role::View).then_some(size.cell_w), cell_h: (role == Role::View).then_some(size.cell_h),
+        colors: BTreeMap::new(), focused: role == Role::View, take,
+    })
+}
+
+fn socket(id: &str) -> Result<std::path::PathBuf, String> {
+    let runtime = env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
+    names::socket_path(std::path::Path::new(&runtime), id).ok_or_else(|| "invalid session id".to_owned())
+}
+/// `None`: there is no such session (no socket, or nobody listens on it).
+fn open(id: &str) -> Result<Option<UnixStream>, String> {
+    let path = socket(id)?;
+    match UnixStream::connect(&path) {
+        Ok(stream) => Ok(Some(stream)),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+pub fn end(id: &str, all: bool) -> Result<i32, String> {
+    let response = blocking::request_until(id, Message::End(End { mode: if all { EndMode::All } else { EndMode::Close } }),
+        Duration::from_secs(5), |message| matches!(message, Message::ProgramState(_) | Message::Closing))?;
+    match response {
+        Message::ProgramState(state) => println!("{}", state_words(&state)),
+        Message::Closing => println!("закрывается"),
+        _ => unreachable!(),
+    }
+    Ok(0)
+}
+
+/// What a terminal gets before `attach` lets go of it: out of the alternate screen, mouse reporting, bracketed
+/// paste, focus reports and synchronized output off, application cursor keys and keypad off, every level of the
+/// kitty keyboard stack popped, modifyOtherKeys reset, cursor shown, attributes reset.
+pub const RESTORE: &str = "\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l\
+\x1b[?2004l\x1b[?1004l\x1b[?2026l\x1b[?1l\x1b>\x1b[<99u\x1b[>4;0m\x1b[?25h\x1b[0m";
+
+pub fn restore_terminal() {
+    let mut out = std::io::stdout();
+    let _ = out.write_all(RESTORE.as_bytes());
+    let _ = out.flush();
+}
+
+/// The terminal in raw mode; on drop the original mode comes back and, if the program's output reached the
+/// terminal, `restore_terminal` runs.
+struct RawTerminal { original: Termios, wrote: bool }
+impl RawTerminal {
+    fn new(wrote: bool) -> Result<Self, String> {
+        let stdin = std::io::stdin();
+        let original = termios::tcgetattr(&stdin).map_err(|e| e.to_string())?;
+        let mut raw = original.clone();
+        raw.make_raw();
+        termios::tcsetattr(&stdin, OptionalActions::Now, &raw).map_err(|e| e.to_string())?;
+        Ok(Self { original, wrote })
+    }
+}
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        let _ = termios::tcsetattr(std::io::stdin(), OptionalActions::Now, &self.original);
+        if self.wrote { restore_terminal() }
+    }
+}
+
+struct Signals { file: File, old_mask: libc::sigset_t }
+impl Signals {
+    fn new() -> Result<Self, String> {
+        // SAFETY: sigset_t is initialized by sigemptyset; pointers remain valid for each syscall.
+        unsafe {
+            let mut mask = std::mem::zeroed();
+            if libc::sigemptyset(&mut mask) != 0 { return Err(std::io::Error::last_os_error().to_string()) }
+            for signal in [libc::SIGWINCH, libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+                if libc::sigaddset(&mut mask, signal) != 0 { return Err(std::io::Error::last_os_error().to_string()) }
+            }
+            let mut old_mask = std::mem::zeroed();
+            if libc::pthread_sigmask(libc::SIG_BLOCK, &mask, &mut old_mask) != 0 { return Err(std::io::Error::last_os_error().to_string()) }
+            let fd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
+            if fd < 0 {
+                let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            Ok(Self { file: File::from_raw_fd(fd), old_mask })
+        }
+    }
+    fn read_signal(&mut self) -> Result<i32, String> {
+        let mut bytes = [0u8; 128];
+        self.file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        Ok(u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as i32)
+    }
+}
+impl Drop for Signals {
+    fn drop(&mut self) {
+        // SAFETY: old_mask was filled by pthread_sigmask in new().
+        unsafe { let _ = libc::pthread_sigmask(libc::SIG_SETMASK, &self.old_mask, std::ptr::null_mut()); }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttachOptions {
+    /// Connect as the view even from a terminal of another size (the session takes that size).
+    pub resize: bool,
+    /// Do not take the view from another terminal.
+    pub no_take: bool,
+    /// Allow the command inside a rustam session.
+    pub nested: bool,
+}
+
+/// Printed to stderr with the program's name, one line; the result is the exit code.
+pub(crate) fn say(code: i32, text: &str) -> Result<i32, String> {
+    eprintln!("rustam-ctl: {text}");
+    Ok(code)
+}
+
+pub(crate) fn have_terminal() -> bool {
+    termios::isatty(std::io::stdin()) && termios::isatty(std::io::stdout())
+}
+pub(crate) const NEED_TERMINAL: &str = "attach нужен терминал (stdin не терминал)";
+
+/// A command started inside a rustam session (it has `RUSTAM_SESSION`) must say so with `--nested`: two sessions
+/// attached to each other print each other's output without end. `run --detach` connects nothing and is free.
+pub(crate) fn nested_refusal(command: &str, session_var: Option<&str>, nested: bool, detach: bool) -> Option<String> {
+    let id = session_var.filter(|id| !id.is_empty())?;
+    if nested || detach { return None }
+    Some(format!("{command} из сессии rustam {id} не подключается без --nested: вывод пошёл бы по кругу{}",
+        if command == "run" { " (или --detach: запустить, не подключаясь)" } else { "" }))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Plan {
+    View,
+    Observer,
+}
+/// A terminal of another size as the view would make the session re-lay its history for a glance: without
+/// the owner's `--resize` it only watches.
+fn choose_plan(own: (u16, u16), session: Option<(u16, u16)>, resize: bool) -> Plan {
+    match session {
+        Some(theirs) if theirs != own && !resize => Plan::Observer,
+        _ => Plan::View,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Ending {
+    Detached,
+    Evicted,
+    TooSlow,
+    Closing,
+    Busy,
+    Refused(String),
+    SocketClosed,
+    Signal(i32),
+}
+fn report(ending: &Ending) -> (i32, Option<String>) {
+    match ending {
+        Ending::Detached => (0, None),
+        Ending::Evicted => (0, Some("вид забрал другой терминал или окно".into())),
+        Ending::TooSlow => (3, Some("отключён: терминал не успевал читать вывод".into())),
+        Ending::Closing => (0, Some("сессия завершилась".into())),
+        Ending::Busy => (4, Some("занято: сессия открыта в другом виде".into())),
+        Ending::Refused(reason) => (5, Some(format!("отказано: {reason}"))),
+        Ending::SocketClosed => (1, Some("соединение с сессией оборвалось".into())),
+        // The window of the terminal was closed or the command was told to stop: the session lives on.
+        Ending::Signal(libc::SIGHUP | libc::SIGTERM) => (0, None),
+        Ending::Signal(signal) => (128 + signal, None),
+    }
+}
+
+fn handle(message: Message, view: bool, filter: &mut OutputFilter, stdout: &mut std::io::Stdout) -> Result<Option<Ending>, String> {
+    Ok(match message {
+        Message::Output(bytes) | Message::Snapshot(bytes) if view => {
+            let bytes = filter.push(&bytes);
+            if !bytes.is_empty() { stdout.write_all(&bytes).map_err(|e| e.to_string())? }
+            None
+        }
+        Message::ProgramState(state) if !view => {
+            let _ = write!(std::io::stderr(), "\r\nсостояние: {}\r\n", state_words(&state));
+            None
+        }
+        Message::Evicted => Some(Ending::Evicted),
+        Message::TooSlow => Some(Ending::TooSlow),
+        Message::Closing => Some(Ending::Closing),
+        Message::Busy => Some(Ending::Busy),
+        Message::Refused(refused) => Some(Ending::Refused(refused.reason)),
+        _ => None,
+    })
+}
+
+/// The view (or the observer that only waits for Ctrl-\) until something ends it. Nothing here but the raw
+/// terminal, the socket and signals: the screen state lives in the session.
+fn drive(stream: &mut UnixStream, parser: &mut FrameParser, mut pending: VecDeque<Message>, view: bool, signals: &mut Signals) -> Result<Ending, String> {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let (mut output, mut keys) = (OutputFilter::default(), StdinFilter::default());
+    let mut buf = [0u8; 8192];
+    loop {
+        while let Some(message) = pending.pop_front() {
+            if let Some(ending) = handle(message, view, &mut output, &mut stdout)? { return Ok(ending) }
+        }
+        stdout.flush().map_err(|e| e.to_string())?;
+        let mut fds = [
+            PollFd::new(&stdin, PollFlags::IN),
+            PollFd::new(&*stream, PollFlags::IN),
+            PollFd::new(&signals.file, PollFlags::IN),
+        ];
+        poll(&mut fds, None).map_err(|e| e.to_string())?;
+        let stdin_ready = fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP);
+        let socket_ready = fds[1].revents().intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR);
+        let signal_ready = fds[2].revents().contains(PollFlags::IN);
+        if signal_ready {
+            match signals.read_signal()? {
+                libc::SIGWINCH => if view { send(stream, &Message::Resize(terminal_size()))? },
+                signal => { let _ = send(stream, &Message::Bye); return Ok(Ending::Signal(signal)) }
+            }
+        }
+        if socket_ready {
+            let count = stream.read(&mut buf).map_err(|e| e.to_string())?;
+            if count == 0 { return Ok(Ending::SocketClosed) }
+            pending.extend(parser.push(&buf[..count]).map_err(|e| format!("frame parse: {e:?}"))?);
+        }
+        if stdin_ready {
+            let count = std::io::stdin().read(&mut buf).map_err(|e| e.to_string())?;
+            if count == 0 { send(stream, &Message::Bye)?; return Ok(Ending::Detached) }
+            for input in keys.push(&buf[..count]) {
+                match input {
+                    Input::Keys(bytes) if view => send(stream, &Message::Input(bytes))?,
+                    Input::Keys(_) => {}
+                    Input::Event(StdinEvent::Focus(focused)) if view => send(stream, &Message::Focus(Focus { focused }))?,
+                    Input::Event(StdinEvent::Focus(_)) => {}
+                    Input::Event(StdinEvent::Detach) => { send(stream, &Message::Bye)?; return Ok(Ending::Detached) }
+                }
+            }
+        }
+    }
+}
+
+pub fn attach(id: &str, options: &AttachOptions) -> Result<i32, String> {
+    if let Some(text) = nested_refusal("attach", env::var("RUSTAM_SESSION").ok().as_deref(), options.nested, false) { return say(2, &text) }
+    if !have_terminal() { return say(2, NEED_TERMINAL) }
+    let Some(mut stream) = open(id)? else {
+        let code = say(1, &format!("нет сессии {id}; живые:"))?;
+        let _ = systemd::list_sessions(false);
+        return Ok(code);
+    };
+    // Every attach first looks as an observer: the welcome tells the size of the session.
+    send(&mut stream, &hello(Role::Observer, false))?;
+    let mut parser = FrameParser::default();
+    let mut pending = VecDeque::new();
+    let welcome = match read_message(&mut stream, &mut parser, &mut pending, Instant::now() + Duration::from_secs(1))? {
+        Message::Welcome(welcome) => welcome,
+        other => return Err(format!("expected Welcome, received {other:?}")),
+    };
+    if welcome.proto > PROTO { return say(1, "сессия запущена более новой версией rustam") }
+    let own = terminal_size();
+    let theirs = welcome.cols.zip(welcome.rows);
+    let plan = choose_plan((own.cols, own.rows), theirs, options.resize);
+    let mut signals = Signals::new()?;
+    let ending = match plan {
+        Plan::Observer => {
+            let (cols, rows) = theirs.unwrap_or_default();
+            eprintln!("rustam-ctl: размер терминала {}x{}, размер сессии {cols}x{rows}: подключаюсь наблюдателем (Ctrl-\\ — выйти); \
+                --resize — подключиться видом, сессия примет размер этого терминала", own.cols, own.rows);
+            let _terminal = RawTerminal::new(false)?;
+            drive(&mut stream, &mut parser, pending, false, &mut signals)?
+        }
+        Plan::View => {
+            drop(stream);
+            let mut stream = connect(id)?;
+            let _terminal = RawTerminal::new(true)?;
+            send(&mut stream, &hello(Role::View, !options.no_take))?;
+            drive(&mut stream, &mut FrameParser::default(), VecDeque::new(), true, &mut signals)?
+        }
+    };
+    // The terminal is back in its ordinary mode (the guards above are gone): now the words.
+    let (code, text) = report(&ending);
+    if let Some(text) = text {
+        let state = if ending == Ending::Closing { blocking::observe_once(id, Duration::from_secs(1)).ok().and_then(|w| w.state) } else { None };
+        match state {
+            Some(state) => eprintln!("rustam-ctl: {text}: {}", state_words(&state)),
+            None => eprintln!("rustam-ctl: {text}"),
+        }
+    }
+    Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_terminal_of_another_size_only_watches_unless_told() {
+        assert_eq!(choose_plan((138, 53), Some((138, 53)), false), Plan::View);
+        assert_eq!(choose_plan((100, 40), Some((138, 53)), false), Plan::Observer);
+        assert_eq!(choose_plan((100, 40), Some((138, 53)), true), Plan::View);
+        assert_eq!(choose_plan((100, 40), None, false), Plan::View);
+    }
+    #[test]
+    fn nested_commands_need_the_key() {
+        assert!(nested_refusal("attach", Some("abc123def456"), false, false).unwrap().contains("--nested"));
+        assert!(nested_refusal("run", Some("abc123def456"), false, false).unwrap().contains("--detach"));
+        assert_eq!(nested_refusal("attach", Some("abc123def456"), true, false), None);
+        assert_eq!(nested_refusal("run", Some("abc123def456"), false, true), None);
+        assert_eq!(nested_refusal("attach", None, false, false), None);
+        assert_eq!(nested_refusal("attach", Some(""), false, false), None);
+    }
+    #[test]
+    fn every_ending_has_its_words_and_code() {
+        assert_eq!(report(&Ending::Detached), (0, None));
+        assert_eq!(report(&Ending::Evicted), (0, Some("вид забрал другой терминал или окно".into())));
+        assert_eq!(report(&Ending::TooSlow), (3, Some("отключён: терминал не успевал читать вывод".into())));
+        assert_eq!(report(&Ending::Closing), (0, Some("сессия завершилась".into())));
+        assert_eq!(report(&Ending::Busy), (4, Some("занято: сессия открыта в другом виде".into())));
+        assert_eq!(report(&Ending::Refused("причина".into())), (5, Some("отказано: причина".into())));
+        assert_eq!(report(&Ending::Signal(libc::SIGHUP)), (0, None));
+        assert_eq!(report(&Ending::Signal(libc::SIGTERM)), (0, None));
+        assert_eq!(report(&Ending::Signal(libc::SIGQUIT)), (128 + libc::SIGQUIT, None));
+    }
+    #[test]
+    fn restore_covers_every_mode_the_program_may_leave_on() {
+        for part in ["\x1b[?1049l", "\x1b[?1000l", "\x1b[?1002l", "\x1b[?1003l", "\x1b[?1006l", "\x1b[?2004l", "\x1b[?1004l",
+            "\x1b[<99u", "\x1b[?25h", "\x1b[0m"] {
+            assert!(RESTORE.contains(part), "{part:?}");
+        }
+    }
+}

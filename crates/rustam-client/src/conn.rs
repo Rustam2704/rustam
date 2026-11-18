@@ -1,0 +1,174 @@
+use calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use rustam_proto::{frame::{encode_frame, FrameParser, Message}, names, Hello, Resize, Role, PROTO};
+use std::{cell::RefCell, collections::{BTreeMap, VecDeque}, env, io::{self, Read, Write}, os::unix::net::UnixStream, path::Path, rc::Rc};
+
+pub const MAX_QUEUED: usize = 4 * 1024 * 1024;
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum ConnEvent { Message(Message), PeerNewer(u32), Closed(String) }
+#[derive(Debug, Clone)]
+pub struct ViewHello { pub size: Resize, pub colors: BTreeMap<String, String>, pub focused: bool }
+type EventCallback<'l> = Rc<RefCell<Box<dyn FnMut(ConnEvent) + 'l>>>;
+struct Outgoing { frames: VecDeque<Vec<u8>>, offset: usize, bytes: usize }
+impl Outgoing {
+    fn new() -> Self { Self { frames: VecDeque::new(), offset: 0, bytes: 0 } }
+    fn push(&mut self, frame: Vec<u8>) -> Result<(), String> {
+        if self.bytes + frame.len() > MAX_QUEUED { return Err("session output queue is full".into()); }
+        self.bytes += frame.len(); self.frames.push_back(frame); Ok(())
+    }
+    fn flush(&mut self, stream: &UnixStream) -> io::Result<()> {
+        let mut stream = stream;
+        while let Some(frame) = self.frames.front() {
+            match stream.write(&frame[self.offset..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => { self.offset += n; self.bytes -= n; if self.offset == frame.len() { self.frames.pop_front(); self.offset = 0; } },
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+pub struct Conn<'l, D> {
+    handle: LoopHandle<'l, D>, read_token: RegistrationToken, write_token: Rc<RefCell<Option<RegistrationToken>>>,
+    stream: Rc<RefCell<UnixStream>>, outgoing: Rc<RefCell<Outgoing>>,
+    on_event: EventCallback<'l>,
+}
+impl<'l, D: 'l> Conn<'l, D> {
+    pub fn observer(handle: &LoopHandle<'l, D>, id: &str, on_event: impl FnMut(ConnEvent) + 'l) -> Result<Self, String> {
+        let hello = Hello { proto: PROTO, role: Role::Observer, cols: None, rows: None, cell_w: None, cell_h: None,
+            colors: BTreeMap::new(), focused: false, take: false };
+        Self::connect(handle, id, hello, on_event)
+    }
+    pub fn view(handle: &LoopHandle<'l, D>, id: &str, view: ViewHello, take: bool, on_event: impl FnMut(ConnEvent) + 'l) -> Result<Self, String> {
+        let hello = Hello { proto: PROTO, role: Role::View, cols: Some(view.size.cols), rows: Some(view.size.rows),
+            cell_w: Some(view.size.cell_w), cell_h: Some(view.size.cell_h), colors: view.colors, focused: view.focused, take };
+        Self::connect(handle, id, hello, on_event)
+    }
+    fn connect(handle: &LoopHandle<'l, D>, id: &str, hello: Hello, on_event: impl FnMut(ConnEvent) + 'l) -> Result<Self, String> {
+        let runtime = env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
+        let path = names::socket_path(Path::new(&runtime), id).ok_or("invalid session id")?;
+        let stream = UnixStream::connect(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut conn = Self::from_stream(handle, stream, on_event)?;
+        conn.send(Message::Hello(hello))?;
+        Ok(conn)
+    }
+    pub fn from_stream(handle: &LoopHandle<'l, D>, stream: UnixStream, on_event: impl FnMut(ConnEvent) + 'l) -> Result<Self, String> {
+        stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let read_fd = stream.try_clone().map_err(|e| e.to_string())?;
+        let stream = Rc::new(RefCell::new(stream));
+        let outgoing = Rc::new(RefCell::new(Outgoing::new()));
+        let callback: EventCallback<'l> = Rc::new(RefCell::new(Box::new(on_event)));
+        let callback_read = callback.clone();
+        let mut parser = FrameParser::default();
+        let read_token = handle.insert_source(Generic::new(read_fd, Interest::READ, Mode::Level), move |_, fd, _| {
+            let mut buf = [0u8; 8192];
+            loop {
+                let mut socket = &**fd;
+                match socket.read(&mut buf) {
+                    Ok(0) => { (callback_read.borrow_mut())(ConnEvent::Closed("session socket closed".into())); return Ok(PostAction::Remove); },
+                    Ok(n) => match parser.push(&buf[..n]) {
+                        Ok(messages) => for message in messages {
+                            if let Message::Welcome(w) = &message && w.proto > PROTO {
+                                let _ = fd.shutdown(std::net::Shutdown::Both);
+                                (callback_read.borrow_mut())(ConnEvent::PeerNewer(w.proto));
+                                return Ok(PostAction::Remove);
+                            }
+                            (callback_read.borrow_mut())(ConnEvent::Message(message));
+                        },
+                        Err(e) => { (callback_read.borrow_mut())(ConnEvent::Closed(format!("frame parse: {e:?}"))); return Ok(PostAction::Remove); }
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => { (callback_read.borrow_mut())(ConnEvent::Closed(e.to_string())); return Ok(PostAction::Remove); }
+                }
+            }
+            Ok(PostAction::Continue)
+        }).map_err(|e| e.to_string())?;
+        Ok(Self { handle: handle.clone(), read_token, write_token: Rc::new(RefCell::new(None)), stream, outgoing, on_event: callback })
+    }
+    pub fn send(&mut self, message: Message) -> Result<(), String> {
+        let frame = encode_frame(&message).map_err(|e| format!("frame write: {e:?}"))?;
+        let queued = self.outgoing.borrow_mut().push(frame);
+        // A failed send is reported by its result only: the handler may be the caller.
+        if let Err(e) = queued {
+            self.handle.remove(self.read_token);
+            if let Some(token) = self.write_token.borrow_mut().take() { self.handle.remove(token); }
+            return Err(e);
+        }
+        let flushed = self.outgoing.borrow_mut().flush(&self.stream.borrow());
+        if let Err(e) = flushed {
+            let reason = e.to_string();
+            self.handle.remove(self.read_token);
+            if let Some(token) = self.write_token.borrow_mut().take() { self.handle.remove(token); }
+            return Err(reason);
+        }
+        if self.outgoing.borrow().bytes > 0 && self.write_token.borrow().is_none() {
+            let write_fd = self.stream.borrow().try_clone().map_err(|e| e.to_string())?;
+            let outgoing = self.outgoing.clone();
+            let write_token = self.write_token.clone();
+            let callback = self.on_event.clone();
+            let token = self.handle.insert_source(Generic::new(write_fd, Interest::WRITE, Mode::Level), move |_, fd, _| {
+                let flushed = { let mut outgoing = outgoing.borrow_mut(); outgoing.flush(fd).map(|()| outgoing.bytes == 0) };
+                match flushed {
+                    Ok(true) => { write_token.borrow_mut().take(); Ok(PostAction::Remove) },
+                    Ok(false) => Ok(PostAction::Continue),
+                    Err(e) => { (callback.borrow_mut())(ConnEvent::Closed(e.to_string())); write_token.borrow_mut().take(); Ok(PostAction::Remove) }
+                }
+            }).map_err(|e| e.to_string())?;
+            *self.write_token.borrow_mut() = Some(token);
+        }
+        Ok(())
+    }
+}
+impl<D> Drop for Conn<'_, D> {
+    fn drop(&mut self) { self.handle.remove(self.read_token); if let Some(token) = self.write_token.borrow_mut().take() { self.handle.remove(token); } }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use calloop::EventLoop;
+    use rustam_proto::{Agents, Welcome};
+    use std::time::Duration;
+
+    #[test]
+    fn split_frame_newer_peer_and_close() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let received = events.clone();
+        let _conn = Conn::from_stream(&loop_.handle(), client, move |e| received.borrow_mut().push(e)).unwrap();
+        let frame = encode_frame(&Message::Bell).unwrap();
+        peer.write_all(&frame[..2]).unwrap();
+        loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
+        assert!(events.borrow().is_empty());
+        peer.write_all(&frame[2..]).unwrap();
+        loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
+        assert!(matches!(events.borrow().first(), Some(ConnEvent::Message(Message::Bell))));
+        let welcome = Welcome { proto: PROTO + 1, id: None, program_pid: None, program_name: None, cwd: None,
+            title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, cols: None, rows: None };
+        peer.write_all(&encode_frame(&Message::Welcome(welcome)).unwrap()).unwrap();
+        loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
+        assert!(events.borrow().iter().any(|e| matches!(e, ConnEvent::PeerNewer(n) if *n == PROTO + 1)));
+    }
+    #[test]
+    fn eof_and_queue_limit() {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let received = events.clone();
+        let mut conn = Conn::from_stream(&loop_.handle(), client, move |e| received.borrow_mut().push(e)).unwrap();
+        assert!(conn.send(Message::Input(vec![0; MAX_QUEUED])).is_err());
+        assert!(events.borrow().is_empty());
+        drop(conn);
+        drop(peer);
+        let (client, peer) = UnixStream::pair().unwrap();
+        let received = events.clone();
+        let _conn = Conn::from_stream(&loop_.handle(), client, move |e| received.borrow_mut().push(e)).unwrap();
+        drop(peer);
+        loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
+        assert!(events.borrow().iter().filter(|e| matches!(e, ConnEvent::Closed(_))).count() == 1);
+    }
+}

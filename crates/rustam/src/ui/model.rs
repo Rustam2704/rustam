@@ -1,0 +1,176 @@
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Status { Idle, Working, Blocked, Done, Gone }
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProjectRow {
+    pub id: u64,
+    pub name: String,
+    pub path: String,
+    /// The project folder as it is on disk (`path` is the short form for the eye).
+    pub dir: std::path::PathBuf,
+    pub subtitle: String,
+    /// The summary as the registry has it (`subtitle` is its clipped form for the list).
+    pub summary: String,
+    /// The key files of the project, as the registry has them.
+    pub key_files: Vec<std::path::PathBuf>,
+    pub pinned: bool,
+    pub archived: bool,
+    pub status: Status,
+    pub time: String,
+    /// The badge the registry gives the project (`emoji:<char>`, `file:<abs path>`, `icon:<name>`); none: its initials.
+    pub icon: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SessionRow {
+    pub id: u64,
+    pub project_id: u64,
+    pub name: String,
+    pub subtitle: String,
+    pub live: bool,
+    pub status: Status,
+    pub time: String,
+    /// Id of the rustam session whose terminal this row opens, when one is running.
+    pub terminal: Option<String>,
+    /// The card of a tab whose session is gone: the row is "завершена" and the work area shows this.
+    pub card: Option<Card>,
+    /// What the bar over the terminal shows, for a row of a rustam session (copied from the session's news).
+    pub own: Option<OwnState>,
+    /// The Claude Code conversation this row stands for, when the store has it (what "Resume" continues).
+    pub claude: Option<String>,
+    /// The file of the saved conversation, when the store has it: what the reader of the work area reads.
+    pub transcript: Option<std::path::PathBuf>,
+    /// The process of a conversation that runs in another terminal (the live record of the store), for a row that is not a
+    /// rustam session: the work area shows a card with its two actions (see `view::foreign_card`).
+    pub foreign_pid: Option<u32>,
+}
+
+/// The state of a rustam session's program and how many agents and background tasks it has.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnState { pub state: Option<rustam_proto::ProgramState>, pub agents: usize, pub tasks: usize }
+
+/// What the work area shows for a dead tab: the lines are final text, the buttons act on `session`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    /// Id of the rustam session the tab was (the key of the row).
+    pub session: String,
+    pub title: String,
+    pub lines: Vec<String>,
+    pub can_resume: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BgRow {
+    pub id: u64,
+    pub project_id: u64,
+    pub name: String,
+    pub subtitle: String,
+    pub status: Status,
+    pub time: String,
+    /// The id of the job as `claude` knows it (what `claude attach` takes).
+    pub job: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Model {
+    pub projects: Vec<ProjectRow>,
+    pub sessions: Vec<SessionRow>,
+    pub background: Vec<BgRow>,
+    /// Count of live background jobs over all projects.
+    pub background_total: usize,
+    /// The first load of the store has not come back yet.
+    pub loading: bool,
+    /// The registry file could not be read; projects are shown without it.
+    pub note: Option<String>,
+    /// Status of sessions run inside rustam itself, by session id. Filled from the session process in step 3.
+    pub stream_status: Option<HashMap<String, Status>>,
+    /// The texts the search of the project column looks through (see `search.rs`): what the rows do not carry in full.
+    pub index: super::search::Index,
+}
+
+pub const RECENT: usize = 8;
+/// Section of each project row: 0 pinned, 1 recent, 2 all, 3 archived. Rows keep the order the store gave them.
+pub fn split_sections(projects: &[ProjectRow]) -> [Vec<usize>; 4] {
+    let mut out: [Vec<usize>; 4] = Default::default();
+    for (i, p) in projects.iter().enumerate() {
+        let section = if p.archived { 3 } else if p.pinned { 0 } else if out[1].len() < RECENT { 1 } else { 2 };
+        out[section].push(i);
+    }
+    out
+}
+
+impl Model {
+    pub fn loading() -> Self { Self { loading: true, ..Self::default() } }
+    pub fn sample() -> Self {
+        let projects: Vec<ProjectRow> = (0..40).map(|i| ProjectRow {
+            id: i,
+            name: if i == 0 { "Rustam".into() } else { format!("Project {}", i + 1) },
+            path: format!("~/work/project-{}", i + 1),
+            dir: std::path::PathBuf::new(),
+            subtitle: if i == 0 { "Window shell and sessions".into() } else { format!("Sample workspace {}", i + 1) },
+            summary: if i == 0 { "Window shell and sessions".into() } else { format!("Sample workspace {}", i + 1) },
+            key_files: Vec::new(),
+            pinned: i < 4,
+            archived: false,
+            status: match i % 7 { 0 => Status::Working, 1 => Status::Blocked, 2 => Status::Done, 3 => Status::Gone, _ => Status::Idle },
+            time: format!("{}h", i + 1),
+            icon: match i { 0 => Some("emoji:🦊".into()), 1 => Some("emoji:🔥".into()), 2 => Some("file:/nonexistent/rustam-sample-icon.png".into()), _ => None },
+        }).collect();
+        let sessions = (0..12).map(|i| {
+            let status = match i { 0..=2 => Status::Working, 3 => Status::Blocked, 4..=5 => Status::Done, 6 => Status::Gone, _ => Status::Idle };
+            SessionRow {
+                id: i,
+                project_id: 0,
+                name: format!("Session {}", i + 1),
+                subtitle: if i < 3 { "Working".into() } else { "Conversation".into() },
+                live: status != Status::Gone,
+                status,
+                time: format!("{}m", (i + 1) * 7),
+                terminal: None,
+                card: None,
+                own: None,
+                claude: None,
+                transcript: None,
+                foreign_pid: None,
+            }
+        }).collect::<Vec<_>>();
+        // One saved conversation whose transcript is made in memory (`reader::sample_transcript`), for the reader.
+        let mut sessions = sessions;
+        sessions.push(SessionRow { id: 12, project_id: 0, name: "Sample conversation".into(), subtitle: "Reader sample".into(), live: false, status: Status::Gone, time: "1d".into(), terminal: None, card: None, own: None, claude: None, transcript: Some(super::reader::sample_path()), foreign_pid: None });
+        let background = (0..2).map(|i| BgRow {
+            id: i,
+            project_id: 0,
+            name: format!("Background {}", i + 1),
+            subtitle: "Background".into(),
+            status: Status::Idle,
+            time: format!("{}m", (i + 1) * 12),
+            job: format!("bg-{i}"),
+        }).collect();
+        let index = super::search::Index {
+            projects: projects.iter().map(|p: &ProjectRow| super::search::ProjectText { id: p.id, name: p.name.clone(), path: p.path.clone(), title: String::new(), summary: p.summary.clone(), tags: if p.id.is_multiple_of(5) { vec!["demo".into()] } else { Vec::new() } }).collect(),
+            sessions: sessions.iter().map(|s: &SessionRow| super::search::SessionText { id: s.id, project_id: s.project_id, title: s.name.clone(), first_prompt: format!("Please look at sample task {}", s.id + 1) }).collect(),
+        };
+        Self { projects, sessions, background, background_total: 2, index, ..Self::default() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn row(id: u64, pinned: bool, archived: bool) -> ProjectRow {
+        ProjectRow { id, name: id.to_string(), path: String::new(), dir: std::path::PathBuf::new(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned, archived, status: Status::Gone, time: String::new(), icon: None }
+    }
+    #[test]
+    fn sections_keep_store_order_and_split_recent_all_archive() {
+        let mut rows = vec![row(0, true, false), row(1, true, true)];
+        rows.extend((2..14).map(|i| row(i, false, false)));
+        rows.push(row(14, false, true));
+        let [pinned, recent, all, archived] = split_sections(&rows);
+        assert_eq!(pinned, vec![0]);
+        assert_eq!(recent, (2..10).collect::<Vec<_>>());
+        assert_eq!(all, (10..14).collect::<Vec<_>>());
+        assert_eq!(archived, vec![1, 14]);
+    }
+}

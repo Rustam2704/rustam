@@ -1,0 +1,296 @@
+use rustam_tree::{Align, Edges, Fills, Key, Kind, Leaf, Node, Offset, SizePx, TermSpec, TreeState};
+use super::bar::{self, Bars};
+use super::model::{Card, Model, SessionRow, Status, split_sections};
+use super::text::rgba;
+use super::data::stable_id;
+use super::columns::{Column, DIVIDER};
+use super::widgets::{BG, ACCENT, MUTED, divider, fill, fixed, icon_button, panel, rail_badge, rail_letters, row_item, section_header, text, text_button, vscroll, with_badge};
+
+pub const PROJECT_SCROLL: Key = Key(101);
+pub const SESSION_SCROLL: Key = Key(102);
+pub fn project_key(id: u64) -> Key { Key::from_text("project-row").child_number(id) }
+pub fn session_key(id: u64) -> Key { Key::from_text("session-row").child_number(id) }
+pub const TERM_VIEW: Key = Key(103);
+/// The scrolling text of the reader (see `reader.rs`).
+pub const READER_SCROLL: Key = Key(104);
+/// The scrolling results of the search (the sections keep their own offset under `PROJECT_SCROLL`).
+pub const SEARCH_SCROLL: Key = Key(106);
+pub fn background_key(id: u64) -> Key { Key::from_text("background-row").child_number(id) }
+
+pub struct ViewState {
+    pub selected_project: u64,
+    pub selected_session: Option<u64>,
+    pub collapsed: [bool; 4],
+    /// The full widths (what a folded column goes back to), the folds and the hidden panel: the working copy while a
+    /// divider is dragged; the state file is written from it when the drag ends (see `launch.rs`).
+    pub project_width: f32,
+    pub session_width: f32,
+    pub project_folded: bool,
+    pub session_folded: bool,
+    pub projects_hidden: bool,
+    pub viewport: SizePx,
+    pub scale120: u32,
+    pub tree: TreeState,
+    /// The window's own line under the search field (state file, launches), shown after the data's note.
+    pub note: Option<String>,
+    /// A session started from this window has not shown up yet: the "+" button is dimmed.
+    pub launching: bool,
+    /// The lists "кто жив" of the rustam sessions and their requests (see `bar.rs`).
+    pub bars: Bars,
+    /// The row of a conversation running in another terminal whose reader the owner opened with "Read" (its card shows
+    /// otherwise). Cleared by every change of the selection, so the card is what a chosen row shows first.
+    pub reading: Option<u64>,
+}
+impl Default for ViewState {
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None } }
+}
+impl ViewState {
+    pub fn projects_column(&self) -> Column { Column { width: self.project_width, folded: self.project_folded } }
+    pub fn sessions_column(&self) -> Column { Column { width: self.session_width, folded: self.session_folded } }
+    pub fn set_projects_column(&mut self, c: Column) { self.project_width = c.width; self.project_folded = c.folded; }
+    pub fn set_sessions_column(&mut self, c: Column) { self.session_width = c.width; self.session_folded = c.folded; }
+    /// The window's logical width.
+    pub fn logical_width(&self) -> f32 { self.viewport.w as f32 * 120.0 / self.scale120.max(1) as f32 }
+    /// The work area's width in device pixels: what the two columns and their dividers leave of the window, each rounded as the layout rounds it.
+    pub fn work_width_px(&self) -> i32 {
+        let px = |logical: f32| rustam_tree::logical_px(logical, self.scale120);
+        let projects = if self.projects_hidden { 0 } else { px(self.projects_column().shown()) + px(DIVIDER) };
+        (self.viewport.w - projects - px(self.sessions_column().shown()) - px(DIVIDER)).max(0)
+    }
+    /// The widest `own` may be: what the other visible column and the dividers leave, less the work area's share.
+    pub fn widest(&self, projects: bool) -> f32 {
+        let (other, dividers) = if projects { (self.sessions_column().shown(), 2.0 * DIVIDER) }
+            else if self.projects_hidden { (0.0, DIVIDER) } else { (self.projects_column().shown(), 2.0 * DIVIDER) };
+        self.logical_width() - other - dividers - super::columns::MIN_WORK
+    }
+}
+/// A button that does nothing for now: not clickable, its label muted.
+pub(super) fn dimmed(mut button: Node) -> Node {
+    button.behave.disabled = true; button.behave.click = false; button.behave.hover = false;
+    for child in &mut button.children {
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut child.kind { for span in &mut spec.spans { span.color = MUTED; } }
+    }
+    button
+}
+
+fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
+    let mut out = Vec::new();
+    if model.loading { out.push((40.0, note_row(Key::from_text("loading"), "загрузка…"))); return out; }
+    let sections = split_sections(&model.projects);
+    for (section, rows) in sections.iter().enumerate() {
+        if rows.is_empty() { continue; }
+        let label = match section { 0 => "Pinned".to_string(), 1 => "Recent".to_string(), 2 => "All".to_string(), _ => format!("Archived {}", rows.len()) };
+        out.push((48.0, section_header(Key::from_text("section").child_number(section as u64), &label, !state.collapsed[section])));
+        if state.collapsed[section] { continue; }
+        for &i in rows {
+            let p = &model.projects[i];
+            let mut row = with_badge(row_item(project_key(p.id), &p.name, &p.subtitle, &p.time, p.status, state.selected_project == p.id, false), &p.name, p.icon.as_deref());
+            // Only the pinned rows are dragged (to reorder them); the line shows where a drop would put the row.
+            if section == 0 && lane.draggable { row.behave.drag = true; }
+            let line = lane.line.filter(|slot| section == 0 && slot.row == p.id);
+            out.push((40.0, match line { Some(slot) => super::reorder::mark(row, slot.after), None => row }));
+        }
+    }
+    out
+}
+/// The rail of the project list: the same rows in the same order and height, as badges (the section bands keep their place).
+pub(super) fn project_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
+    let mut out = Vec::new();
+    if model.loading { return out; }
+    for (section, rows) in split_sections(&model.projects).iter().enumerate() {
+        if rows.is_empty() { continue; }
+        out.push((48.0, section_header(Key::from_text("section").child_number(section as u64), "", !state.collapsed[section])));
+        if state.collapsed[section] { continue; }
+        for &i in rows {
+            let p = &model.projects[i];
+            out.push((40.0, with_badge(rail_badge(project_key(p.id), &p.name, p.status, state.selected_project == p.id), &p.name, p.icon.as_deref())));
+        }
+    }
+    out
+}
+/// The rail of the session column: a row per session with letters (the headers are left out).
+fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
+    let mut out = vec![(40.0, rail_letters(Key::from_text("overview"), "Overview", Status::Gone, state.selected_session.is_none()))];
+    for id in session_ring(model, state) {
+        if let Some(s) = model.sessions.iter().find(|s| s.id == id) { out.push((40.0, rail_letters(session_key(s.id), &s.name, s.status, state.selected_session == Some(s.id)))); }
+    }
+    for b in model.background.iter().filter(|b| b.project_id == state.selected_project) { out.push((40.0, rail_letters(background_key(b.id), &b.name, b.status, false))); }
+    out
+}
+/// The sessions of the selected project in the order of the column (open, then saved): what Ctrl+Tab and Ctrl+1..9 walk.
+pub fn session_ring(model: &Model, state: &ViewState) -> Vec<u64> {
+    [true, false].into_iter().flat_map(|live| model.sessions.iter().filter(move |s| s.project_id == state.selected_project && s.live == live).map(|s| s.id)).collect()
+}
+fn note_row(key: Key, label: &str) -> Node {
+    let mut n = text(key, label, MUTED, 11.0, true);
+    n.size.h = fixed(40.0); n.style.padding = Edges { left: 12.0, top: 12.0, right: 8.0, bottom: 0.0 };
+    n
+}
+fn session_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
+    let mut out = Vec::new();
+    out.push((40.0, row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false)));
+    let mine: Vec<_> = model.sessions.iter().filter(|s| s.project_id == state.selected_project).collect();
+    for (live, key, label) in [(true, "open-header", "Open"), (false, "sessions-header", "Sessions")] {
+        let rows: Vec<_> = mine.iter().filter(|s| s.live == live).collect();
+        if rows.is_empty() { continue; }
+        out.push((48.0, section_header(Key::from_text(key), label, true)));
+        for s in rows { out.push((40.0, row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true))); }
+    }
+    let rows: Vec<_> = model.background.iter().filter(|b| b.project_id == state.selected_project).collect();
+    let label = if model.background_total > rows.len() { format!("Background  {} of {}", rows.len(), model.background_total) } else { "Background".to_string() };
+    if !rows.is_empty() || model.background_total > 0 { out.push((48.0, section_header(Key::from_text("background-header"), &label, true))); }
+    for b in rows { out.push((40.0, row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false))); }
+    out
+}
+/// The rustam session whose terminal fills the work area: the selected row's, when it has one.
+pub fn selected_terminal<'a>(model: &'a Model, state: &ViewState) -> Option<&'a str> {
+    let id = state.selected_session?;
+    model.sessions.iter().find(|s| s.id == id && s.project_id == state.selected_project)?.terminal.as_deref()
+}
+/// The saved conversation the work area reads: the selected row when it has no terminal and no dead-tab card, but a transcript file.
+pub fn selected_reader<'a>(model: &'a Model, state: &ViewState) -> Option<(u64, &'a std::path::Path)> {
+    let id = state.selected_session?;
+    let row = model.sessions.iter().find(|s| s.id == id && s.project_id == state.selected_project)?;
+    if row.terminal.is_some() || row.card.is_some() { return None; }
+    // A conversation that runs in another terminal shows its card until "Read" is pressed.
+    if row.foreign_pid.is_some() && state.reading != Some(row.id) { return None; }
+    row.transcript.as_deref().map(|path| (row.id, path))
+}
+/// The selected row when it stands for a conversation running in another terminal (a live record of the store, not a rustam
+/// session) and its reader is not open: the work area shows its card.
+pub fn selected_foreign<'a>(model: &'a Model, state: &ViewState) -> Option<&'a SessionRow> {
+    let row = selected_row(model, state)?;
+    (row.foreign_pid.is_some() && row.terminal.is_none() && row.card.is_none() && state.reading != Some(row.id)).then_some(row)
+}
+pub const FOREIGN_SHOW: &str = "foreign-show";
+pub const FOREIGN_MONITOR: &str = "foreign-monitor";
+pub const FOREIGN_READ: &str = "foreign-read";
+fn foreign_card(row: &SessionRow, pid: u32) -> Node {
+    let mut work = panel(Key::from_text("foreign-card"), None, Vec::new());
+    work.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
+    work.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
+    work.children.push(text(Key::from_text("foreign-title"), row.name.as_str(), rgba(231, 238, 242), 20.0, true));
+    work.children.push(text(Key::from_text("foreign-line"), format!("Running in another terminal · pid {pid}"), MUTED, 13.0, true));
+    work.children.push(text_button(Key::from_text(FOREIGN_SHOW), "Show its window"));
+    work.children.push(text_button(Key::from_text(FOREIGN_MONITOR), "Process monitor"));
+    let read = text_button(Key::from_text(FOREIGN_READ), "Read");
+    work.children.push(if row.transcript.is_some() { read } else { dimmed(read) });
+    work
+}
+/// The row of the work area's terminal.
+fn selected_row<'a>(model: &'a Model, state: &ViewState) -> Option<&'a SessionRow> {
+    let id = state.selected_session?;
+    model.sessions.iter().find(|s| s.id == id && s.project_id == state.selected_project)
+}
+/// The card of the selected row, when its tab is dead.
+pub fn selected_card<'a>(model: &'a Model, state: &ViewState) -> Option<&'a Card> {
+    let id = state.selected_session?;
+    model.sessions.iter().find(|s| s.id == id && s.project_id == state.selected_project)?.card.as_ref()
+}
+pub const RESUME_TAB: &str = "resume-tab";
+pub const DROP_TAB: &str = "drop-tab";
+fn dead_card(card: &Card) -> Node {
+    let mut work = panel(Key::from_text("dead-card"), None, Vec::new());
+    work.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
+    work.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
+    work.children.push(text(Key::from_text("dead-title"), card.title.as_str(), rgba(231, 238, 242), 20.0, true));
+    for (i, line) in card.lines.iter().enumerate() {
+        work.children.push(text(Key::from_text("dead-line").child_number(i as u64), line.as_str(), MUTED, 13.0, true));
+    }
+    let resume = text_button(Key::from_text(RESUME_TAB), "Возобновить");
+    work.children.push(if card.can_resume { resume } else { dimmed(resume) });
+    work.children.push(text_button(Key::from_text(DROP_TAB), "Убрать"));
+    work
+}
+#[cfg(test)]
+pub fn view(model: &Model, state: &ViewState) -> Node { view_with(model, state, None, Chrome::default()) }
+/// The account bar and the usage ring: made by `Ui` from their owners (`account.rs`, `usage.rs`) and put in their places.
+#[derive(Default)]
+pub struct Chrome {
+    pub strip: Option<Node>, pub ring: Option<Node>,
+    /// The search field and, while it holds a query, the rows of the results (made by `search.rs`).
+    pub search_field: Option<Node>, pub search_rows: Option<Vec<(f32, Node)>>,
+    /// Whether the pinned rows may be dragged and where the line of a drag shows (made by `reorder.rs`).
+    pub reorder: super::reorder::Lane,
+}
+/// The window; `reader` is the work area of the open reader (made by `reader.rs` for the selected saved conversation).
+pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: Chrome) -> Node {
+    let mut root = Node::new(Key::from_text("root"), Kind::Row);
+    root.size.w = fill(); root.size.h = fill();
+    root.style.fill = Some(Fills { normal: BG, hover: None, pressed: None, disabled: None, selected: None });
+    let scale = state.scale120;
+    let mut project_top = Node::new(Key::from_text("project-top"), Kind::Row);
+    project_top.size.w = fill(); project_top.size.h = fixed(52.0); project_top.flex.align = Align::Center;
+    project_top.style.padding = Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 };
+    project_top.children.push(icon_button(Key::from_text("fold-projects"), if state.project_folded { "›" } else { "‹" }));
+    if !state.project_folded {
+        project_top.children.push(icon_button(Key::from_text("new-project"), "+"));
+        // The field is made by its owner (`search.rs`); the label alone stands in where there is none.
+        project_top.children.push(chrome.search_field.take().unwrap_or_else(|| {
+            let mut search = text(Key::from_text("search-projects"), "Search projects and sessions", MUTED, 11.0, true);
+            search.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: None, pressed: None, disabled: None, selected: None });
+            search.style.radius = 5.0; search.style.padding.left = 5.0;
+            search
+        }));
+    }
+    let list_key = if chrome.search_rows.is_some() && !state.project_folded { SEARCH_SCROLL } else { PROJECT_SCROLL };
+    let project_offset = state.tree.scroll.get(&list_key).copied().unwrap_or(Offset::default()).y;
+    let mut project_children = vec![project_top];
+    let mut head = 52.0;
+    let note = [model.note.as_deref(), state.note.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
+    if !note.is_empty() && !state.project_folded {
+        let mut line = text(Key::from_text("registry-note"), note, rgba(240, 138, 60), 11.0, true);
+        line.size.h = fixed(20.0); line.style.padding.left = 12.0;
+        project_children.push(line); head += 20.0;
+    }
+    let strip_height = if chrome.strip.is_some() { super::account::BAR } else { 0.0 };
+    let project_height = (state.viewport.h - rustam_tree::logical_px(head + strip_height, scale)).max(0);
+    // With a query the results take the place of the sections; the rail ignores the query.
+    let project_entries = if state.project_folded { project_rail_entries(model, state) } else { chrome.search_rows.take().unwrap_or_else(|| section_entries(model, state, &chrome.reorder)) };
+    project_children.push(vscroll(list_key, project_entries, project_offset, project_height, scale));
+    project_children.extend(chrome.strip);
+    if !state.projects_hidden {
+        root.children.push(panel(Key::from_text("projects-panel"), Some(state.projects_column().shown()), project_children));
+        root.children.push(divider(Key::from_text("project-divider")));
+    }
+
+    let mut session_top = Node::new(Key::from_text("session-top"), Kind::Row);
+    session_top.size.w = fill(); session_top.size.h = fixed(52.0); session_top.flex.align = Align::Center;
+    session_top.style.padding = Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 };
+    session_top.children.push(icon_button(Key::from_text("fold-sessions"), if state.session_folded { "›" } else { "‹" }));
+    if !state.session_folded {
+        let plus = icon_button(Key::from_text("new-session"), "+");
+        session_top.children.push(if state.launching { dimmed(plus) } else { plus });
+        session_top.children.push(text(Key::from_text("sessions-label"), "Sessions", MUTED, 11.0, true));
+        session_top.children.extend(chrome.ring);
+    }
+    let session_entries = if state.session_folded { session_rail_entries(model, state) } else { session_entries(model, state) };
+    let session_offset = state.tree.scroll.get(&SESSION_SCROLL).copied().unwrap_or_default().y;
+    let session_height = (state.viewport.h - rustam_tree::logical_px(52.0, scale)).max(0);
+    root.children.push(panel(Key::from_text("sessions-panel"), Some(state.sessions_column().shown()), vec![session_top, vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale)]));
+    root.children.push(divider(Key::from_text("session-divider")));
+
+    if let Some(id) = selected_terminal(model, state) {
+        // The terminal takes the whole work area, with no panel padding.
+        let mut term = Node::new(TERM_VIEW, Kind::Leaf(Leaf::Term(TermSpec { id: stable_id(id) })));
+        term.size.w = fill(); term.size.h = fill();
+        // A live rustam session has its bar over the terminal.
+        root.children.push(match selected_row(model, state) { Some(row) => bar::work_column(row, state.bars.get(id), term), None => term });
+        return root;
+    }
+    if let Some(node) = reader { root.children.push(node); return root; }
+    if let Some(card) = selected_card(model, state) { root.children.push(dead_card(card)); return root; }
+    if let Some((row, pid)) = selected_foreign(model, state).and_then(|row| row.foreign_pid.map(|pid| (row, pid))) { root.children.push(foreign_card(row, pid)); return root; }
+    let selected = model.projects.iter().find(|p| p.id == state.selected_project);
+    let mut work = panel(Key::from_text("work-panel"), None, Vec::new());
+    work.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
+    work.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
+    work.children.push(text(Key::from_text("work-title"), selected.map_or("Project", |p| &p.name), rgba(231, 238, 242), 20.0, true));
+    work.children.push(text(Key::from_text("work-path"), selected.map_or("", |p| &p.path), ACCENT, 13.0, true));
+    work.children.push(text(Key::from_text("work-summary"), selected.map_or("", |p| &p.subtitle), MUTED, 13.0, true));
+    let count = |live: bool| model.sessions.iter().filter(|s| s.project_id == state.selected_project && s.live == live).count();
+    let counts = if selected.is_some() { format!("{} open, {} saved sessions", count(true), count(false)) } else { String::new() };
+    work.children.push(text(Key::from_text("work-counts"), counts, MUTED, 13.0, true));
+    work.children.push(text(Key::from_text("work-placeholder"), "Terminal and pages are coming in the next steps", MUTED, 13.0, true));
+    root.children.push(work); root
+}

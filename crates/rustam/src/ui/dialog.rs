@@ -1,0 +1,645 @@
+//! The dialogs: a question with buttons (`Alert`) and a question with a one-line field (`Prompt`).
+//!
+//! Who owns what:
+//! - which dialog is open and everything it holds (the buttons, the focus, the text of the field and its undo): the
+//!   one field `Ui.dialog`. The tree is made from it every time (`branch`): a modal branch "over" the root, no surface of
+//!   its own, with the dimming of the whole window under it. The pointer and the keys below it go nowhere (`event_inner`
+//!   in `mod.rs`), an open menu is closed when a dialog opens;
+//! - the text of the field: `rustam_edit::Editor` (kept to one line), the caret and the selection are drawn from it;
+//!   their places are measured when the window is rebuilt (`fit`) and kept in `Geom`, because only then the text
+//!   measurer is at hand;
+//! - the answer: the dialog only says what the owner chose (`Reaction`); `Ui` closes it and runs the act (`run_dialog`).
+use rustam_edit::{Editor, Move};
+use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Measure, Node, Overlay, Point, Side, SizePx, Span, Stroke, TextSpec, logical_px};
+use unicode_segmentation::UnicodeSegmentation;
+use super::Ui;
+use super::menu::Target;
+use super::new_session::{Form, Program};
+use super::text::rgba;
+use super::widgets::{ACCENT, MUTED, fill, fixed, text};
+use crate::app::{Board, Cx, ImeArea};
+use crate::wl::input::Modifiers;
+
+pub const WIDTH: f32 = 420.0;
+/// The form of a new session holds paths: it is wider.
+const FORM_WIDTH: f32 = 560.0;
+const PAD: f32 = 20.0;
+const FIELD_PAD: f32 = 10.0;
+const FIELD_H: f32 = 32.0;
+const LINE_H: f32 = 18.0;
+
+/// What a button does when it is chosen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogAct {
+    /// Nothing: the dialog only closes (Cancel).
+    Close,
+    /// The new name of a row of the session column.
+    Rename(Target),
+    /// Move the conversation of a row of the session column to the trash.
+    DeleteSession(Target),
+    /// Start the session the form describes (the checks and the start are `Ui::submit_new_session`; the dialog stays open on an error).
+    NewSession,
+    /// Empty the hub's trash (the page of settings stays open: see `settings_dialog.rs`).
+    EmptyTrash,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Button { pub label: String, pub act: DialogAct, pub danger: bool }
+
+/// Where the caret and the selection of the field are (logical points from the left edge of the text) and the text as
+/// shown (with the preview of the input method inside).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Geom { shown: String, caret: f32, selection: Option<(f32, f32)> }
+
+#[derive(Clone, Debug)]
+pub enum Dialog {
+    /// `focus` is the button Enter presses.
+    Alert { title: String, body: String, buttons: Vec<Button>, focus: usize },
+    /// `focus`: 0 the field, 1 Cancel, 2 the OK button.
+    Prompt { title: String, label: String, editor: Box<Editor>, ok_label: String, act: DialogAct, focus: usize, geom: Geom },
+    /// The new session: the folder, the name and the program (see `new_session.rs`).
+    Form(Box<Form>),
+    /// The settings: the trash of the old hub (see `settings_dialog.rs`). `focus`: 0 Empty, 1 Close.
+    Settings(Box<super::settings_dialog::Page>),
+}
+/// What a key or a click did to the dialog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reaction {
+    /// The dialog stays; true when it looks different.
+    Stay(bool),
+    /// Closed without an act.
+    Close,
+    /// Closed, and the act runs with the text of the field (for `Prompt`).
+    Run(DialogAct, Option<String>),
+}
+
+pub fn dialog_key() -> Key { Key::from_text("dialog") }
+pub fn field_key() -> Key { Key::from_text("dialog-field") }
+/// The `k`-th field of a dialog (the first is `field_key`).
+pub fn field_n_key(k: usize) -> Key { if k == 0 { field_key() } else { Key::from_text("dialog-field").child_number(k as u64) } }
+pub fn field_index(key: Key) -> Option<usize> { (0..2).find(|k| field_n_key(*k) == key) }
+pub fn button_key(k: usize) -> Key { Key::from_text("dialog-button").child_number(k as u64) }
+pub fn button_index(key: Key) -> Option<usize> { (0..8).find(|k| button_key(*k) == key) }
+
+fn first_line(text: &str) -> &str { text.split(['\r', '\n']).next().unwrap_or("") }
+fn byte_of(line: &str, col: usize) -> usize { line.grapheme_indices(true).nth(col).map_or(line.len(), |(i, _)| i) }
+fn spec(value: &str) -> TextSpec {
+    TextSpec { spans: vec![Span { text: value.to_string(), color: Color { r: 225, g: 235, b: 240, a: 255 }, size: 13.0, weight: 400, italic: false, image: None }], ..TextSpec::default() }
+}
+
+impl Dialog {
+    /// A question with buttons. Enter presses the last button; when one of them is dangerous it presses the first
+    /// "Cancel" (an act that does nothing), so a stray Enter never destroys.
+    pub fn alert(title: impl Into<String>, body: impl Into<String>, buttons: Vec<Button>) -> Self {
+        let focus = if buttons.iter().any(|b| b.danger) { buttons.iter().position(|b| b.act == DialogAct::Close).unwrap_or(0) } else { buttons.len().saturating_sub(1) };
+        Dialog::Alert { title: title.into(), body: body.into(), buttons, focus }
+    }
+    /// A question with a one-line field filled with `initial` and selected whole.
+    pub fn prompt(title: impl Into<String>, label: impl Into<String>, initial: &str, ok_label: impl Into<String>, act: DialogAct) -> Self {
+        let mut editor = Editor::new();
+        editor.set_text(first_line(initial));
+        editor.select_all();
+        Dialog::Prompt { title: title.into(), label: label.into(), editor: Box::new(editor), ok_label: ok_label.into(), act, focus: 0, geom: Geom::default() }
+    }
+    #[cfg(test)]
+    pub fn editor(&self) -> Option<&Editor> { if let Dialog::Prompt { editor, .. } = self { Some(&**editor) } else { None } }
+    #[cfg(test)]
+    pub fn focus(&self) -> usize { match self { Dialog::Alert { focus, .. } | Dialog::Prompt { focus, .. } => *focus, Dialog::Form(form) => form.focus, Dialog::Settings(page) => page.focus } }
+    /// The dialog has a text field (the input method goes with it).
+    pub fn has_field(&self) -> bool { matches!(self, Dialog::Prompt { .. } | Dialog::Form(_)) }
+    fn slots(&self) -> usize { match self { Dialog::Alert { buttons, .. } => buttons.len().max(1), Dialog::Prompt { .. } => 3, Dialog::Form(_) => 5, Dialog::Settings(_) => 2 } }
+    /// The field the keys edit (the focused one); `any_focus`: the input method's text goes to a `Prompt`'s field whoever has the focus.
+    fn editor_mut(&mut self, any_focus: bool) -> Option<&mut Editor> {
+        match self {
+            Dialog::Prompt { editor, focus, .. } => (any_focus || *focus == 0).then_some(&mut **editor),
+            Dialog::Form(form) => { let k = form.focus; (k < 2).then(|| &mut form.fields[k].editor) }
+            Dialog::Alert { .. } | Dialog::Settings(_) => None,
+        }
+    }
+    /// After an edit of a form: its default name follows the folder, its error goes.
+    fn edited(&mut self) { if let Dialog::Form(form) = self { form.sync(); } }
+
+    fn activate(&self) -> Reaction {
+        match self {
+            Dialog::Alert { buttons, focus, .. } => match buttons.get(*focus) {
+                Some(b) if b.act != DialogAct::Close => Reaction::Run(b.act, None),
+                _ => Reaction::Close,
+            },
+            Dialog::Prompt { focus: 1, .. } => Reaction::Close,
+            Dialog::Prompt { editor, act, .. } => Reaction::Run(*act, Some(first_line(&editor.text()).to_string())),
+            Dialog::Form(form) => if form.focus == 3 { Reaction::Close } else { Reaction::Run(DialogAct::NewSession, None) },
+            Dialog::Settings(page) => match page.focus {
+                0 if page.can_empty() => Reaction::Run(DialogAct::EmptyTrash, None),
+                0 => Reaction::Stay(false),
+                _ => Reaction::Close,
+            },
+        }
+    }
+    /// A click on button `k` (the buttons are in the order they are drawn: Cancel, OK for a `Prompt`; Cancel, Start, Claude Code,
+    /// Codex for a form).
+    pub fn press(&mut self, k: usize) -> Reaction {
+        match self {
+            Dialog::Alert { buttons, focus, .. } => { if k >= buttons.len() { return Reaction::Stay(false); } *focus = k; }
+            Dialog::Prompt { focus, .. } => { if k > 1 { return Reaction::Stay(false); } *focus = k + 1; }
+            Dialog::Settings(page) => { if k > 1 { return Reaction::Stay(false); } page.focus = k; }
+            Dialog::Form(form) => match k {
+                0 | 1 => form.focus = k + 3,
+                2 | 3 => { form.focus = 2; form.program = if k == 2 { Program::Claude } else { Program::Codex }; return Reaction::Stay(true); }
+                _ => return Reaction::Stay(false),
+            },
+        }
+        self.activate()
+    }
+    /// A click on field `k`: the keyboard goes to the text.
+    pub fn focus_field(&mut self, k: usize) -> bool {
+        match self {
+            Dialog::Prompt { focus, .. } if k == 0 && *focus != 0 => { *focus = 0; true }
+            Dialog::Form(form) if k < 2 && form.focus != k => { form.focus = k; true }
+            _ => false,
+        }
+    }
+    /// A key press (the dialog takes every key: Esc cancels, Enter presses the focused button, Tab walks the buttons).
+    pub fn key(&mut self, keysym: u32, unshifted: u32, mods: Modifiers, text: Option<&str>, cx: &mut Cx) -> Reaction {
+        match keysym {
+            0xff1b => return Reaction::Close,
+            0xff09 | 0xfe20 => {
+                let back = keysym == 0xfe20 || mods.shift;
+                let n = self.slots();
+                let (Dialog::Alert { focus, .. } | Dialog::Prompt { focus, .. }) = self else {
+                    if let Dialog::Settings(page) = self { page.focus = (page.focus + 1) % n; return Reaction::Stay(true); }
+                    let Dialog::Form(form) = self else { return Reaction::Stay(false) };
+                    form.focus = if back { (form.focus + n - 1) % n } else { (form.focus + 1) % n };
+                    return Reaction::Stay(true);
+                };
+                *focus = if back { (*focus + n - 1) % n } else { (*focus + 1) % n };
+                return Reaction::Stay(true);
+            }
+            0xff0d | 0xff8d => return self.activate(),
+            _ => {}
+        }
+        // On the program switch of a form: Left / Right / Space choose.
+        if let Dialog::Form(form) = self && form.focus == 2 {
+            let next = match keysym { 0xff51 => Program::Claude, 0xff53 => Program::Codex, 0x20 => if form.program == Program::Claude { Program::Codex } else { Program::Claude }, _ => return Reaction::Stay(false) };
+            form.program = next;
+            return Reaction::Stay(true);
+        }
+        let Some(editor) = self.editor_mut(false) else { return Reaction::Stay(false) };
+        let (ctrl, shift) = (mods.ctrl, mods.shift);
+        match keysym {
+            0xff08 => if ctrl { editor.delete_word_left() } else { editor.backspace() },
+            0xffff => if ctrl { editor.delete_word_right() } else { editor.delete() },
+            0xff51 => editor.move_caret(if ctrl { Move::WordLeft } else { Move::Left }, shift),
+            0xff53 => editor.move_caret(if ctrl { Move::WordRight } else { Move::Right }, shift),
+            0xff50 | 0xff52 => editor.move_caret(Move::LineStart, shift),
+            0xff57 | 0xff54 => editor.move_caret(Move::LineEnd, shift),
+            0xff63 if shift => cx.paste(Board::Clipboard),
+            _ if ctrl && unshifted == 0x61 => editor.select_all(),
+            _ if ctrl && unshifted == 0x7a => { if shift { editor.redo(); } else { editor.undo(); } }
+            _ if ctrl && unshifted == 0x79 => { editor.redo(); }
+            _ if ctrl && unshifted == 0x76 => cx.paste(Board::Clipboard),
+            _ if ctrl || mods.alt || mods.logo => return Reaction::Stay(false),
+            _ => {
+                let typed: String = text.unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+                if typed.is_empty() { return Reaction::Stay(false); }
+                editor.insert(&typed);
+            }
+        }
+        self.edited();
+        Reaction::Stay(true)
+    }
+    /// The answer to `Cx::paste`: only the first line goes into the field.
+    pub fn paste(&mut self, content: &str) -> bool {
+        let Some(editor) = self.editor_mut(false) else { return false };
+        let line = first_line(content);
+        if line.is_empty() { return false; }
+        editor.insert(line);
+        self.edited();
+        true
+    }
+    /// The input method's preview (an empty text clears it).
+    pub fn preedit(&mut self, preview: &str, cursor: Option<(usize, usize)>) -> bool {
+        let Some(editor) = self.editor_mut(true) else { return false };
+        if preview.is_empty() { editor.clear_preedit(); } else { editor.set_preedit(first_line(preview), cursor.map(|c| c.0)); }
+        true
+    }
+    /// Text the input method finished.
+    pub fn commit(&mut self, finished: &str) -> bool {
+        let Some(editor) = self.editor_mut(true) else { return false };
+        editor.commit_preedit(first_line(finished));
+        self.edited();
+        true
+    }
+
+    /// Measure the fields (device pixels in, logical points kept): where the text, the caret and the selection are.
+    pub fn fit(&mut self, measure: &impl Measure, scale120: u32) {
+        match self {
+            Dialog::Prompt { editor, geom, .. } => *geom = fit_editor(editor, measure, scale120),
+            Dialog::Form(form) => for field in &mut form.fields { field.geom = fit_editor(&field.editor, measure, scale120); },
+            Dialog::Alert { .. } | Dialog::Settings(_) => {}
+        }
+    }
+    /// The field the input method stands at: a `Prompt`'s, a form's focused one.
+    pub fn ime_field(&self) -> Option<usize> { match self { Dialog::Prompt { .. } => Some(0), Dialog::Form(form) => (form.focus < 2).then_some(form.focus), Dialog::Alert { .. } | Dialog::Settings(_) => None } }
+    /// The caret's place from the left edge of the field's text, logical points.
+    pub fn caret_x(&self) -> Option<f32> {
+        match self {
+            Dialog::Prompt { geom, .. } => Some(FIELD_PAD + geom.caret),
+            Dialog::Form(form) => (form.focus < 2).then(|| FIELD_PAD + form.fields[form.focus].geom.caret),
+            Dialog::Alert { .. } | Dialog::Settings(_) => None,
+        }
+    }
+}
+
+/// Where the text, the caret and the selection of one field are (logical points from the left edge of the text).
+pub(super) fn fit_editor(editor: &Editor, measure: &impl Measure, scale120: u32) -> Geom {
+    let width = |s: &str| if s.is_empty() { 0.0 } else { measure.text(&spec(s), None, scale120).w as f32 * 120.0 / scale120.max(1) as f32 };
+    let line = editor.lines().first().cloned().unwrap_or_default();
+    let caret = byte_of(&line, editor.caret().col);
+    let (pre, post) = line.split_at(caret);
+    match editor.preedit() {
+        Some((preview, at)) => {
+            let inside = at.and_then(|at| preview.get(..at)).unwrap_or(preview);
+            Geom { shown: format!("{pre}{preview}{post}"), caret: width(&format!("{pre}{inside}")), selection: None }
+        }
+        None => {
+            let selection = editor.selection().map(|(a, b)| (width(&line[..byte_of(&line, a.col.min(b.col))]), width(&line[..byte_of(&line, a.col.max(b.col))])));
+            Geom { caret: width(pre), selection: selection.filter(|(a, b)| b > a), shown: line }
+        }
+    }
+}
+
+fn wrapper(key: Key, left: f32, child: Node) -> Node {
+    let mut n = Node::new(key, Kind::Row);
+    n.size.w = fill(); n.size.h = fill();
+    n.flex.align = Align::Center;
+    n.style.padding.left = left;
+    n.children.push(child);
+    n
+}
+fn bar(key: Key, w: f32, color: Color) -> Node {
+    let mut n = Node::new(key, Kind::Col);
+    n.size.w = fixed(w); n.size.h = fixed(LINE_H);
+    n.style.fill = Some(Fills { normal: color, hover: None, pressed: None, disabled: None, selected: None });
+    n
+}
+fn field(key: Key, focused: bool, geom: &Geom) -> Node {
+    let mut n = Node::new(key, Kind::Stack);
+    n.size.w = fill(); n.size.h = fixed(FIELD_H);
+    n.style.radius = 6.0;
+    n.style.padding = Edges { left: FIELD_PAD, top: 0.0, right: FIELD_PAD, bottom: 0.0 };
+    n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
+    n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { rgba(58, 66, 73) }, width: if focused { 2.0 } else { 1.0 } });
+    n.behave = Behave { click: true, ..Behave::default() };
+    let (from, to) = geom.selection.unwrap_or((0.0, 0.0));
+    n.children.push(wrapper(key.child_text("selection-row"), from, bar(key.child_text("selection"), to - from, rgba(13, 82, 118))));
+    n.children.push(wrapper(key.child_text("text-row"), 0.0, text(key.child_text("text"), geom.shown.as_str(), rgba(225, 235, 240), 13.0, false)));
+    if focused { n.children.push(wrapper(key.child_text("caret-row"), geom.caret, bar(key.child_text("caret"), 1.0, rgba(225, 235, 240)))); }
+    n
+}
+fn button(k: usize, label: &str, danger: bool, focused: bool) -> Node {
+    let key = button_key(k);
+    let mut n = Node::new(key, Kind::Row);
+    n.size.h = fixed(32.0);
+    n.flex.align = Align::Center;
+    n.style.radius = 6.0;
+    n.style.padding = Edges { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 };
+    let (normal, hover, pressed) = if danger { (rgba(78, 32, 32), rgba(104, 40, 38), rgba(130, 48, 44)) } else { (rgba(30, 38, 44), rgba(28, 50, 62), rgba(20, 65, 87)) };
+    n.style.fill = Some(Fills { normal, hover: Some(hover), pressed: Some(pressed), disabled: None, selected: None });
+    n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { rgba(58, 66, 73) }, width: if focused { 2.0 } else { 1.0 } });
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+    n.children.push(text(key.child_text("label"), label, if danger { rgba(240, 106, 96) } else { rgba(225, 235, 240) }, 13.0, false));
+    n
+}
+/// One of two buttons of a choice (the program of a new session): the chosen one is filled.
+fn choice(k: usize, label: &str, chosen: bool, focused: bool) -> Node {
+    let mut n = button(k, label, false, focused);
+    if chosen { n.style.fill = Some(Fills { normal: rgba(20, 65, 87), hover: Some(rgba(24, 76, 102)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None }); }
+    n
+}
+/// The dialog as a modal branch over the root, in the upper third of the window, centred across.
+pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
+    let width = if matches!(dialog, Dialog::Form(_) | Dialog::Settings(_)) { FORM_WIDTH } else { WIDTH };
+    let mut col = Node::new(dialog_key(), Kind::Col);
+    col.size.w = fixed(width);
+    col.flex = Flex { gap: 12.0, align: Align::Stretch, justify: Justify::Start, wrap: None };
+    col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
+    col.style.radius = 10.0;
+    col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
+    col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
+    let mut buttons: Vec<Node> = Vec::new();
+    match dialog {
+        Dialog::Alert { title, body, buttons: list, focus } => {
+            col.children.push(text(dialog_key().child_text("title"), title.as_str(), rgba(240, 245, 248), 16.0, false));
+            let mut b = text(dialog_key().child_text("body"), body.as_str(), rgba(200, 210, 216), 13.0, false);
+            if let Kind::Leaf(Leaf::Text(spec)) = &mut b.kind { spec.wrap = true; }
+            b.size.w = fill();
+            col.children.push(b);
+            buttons.extend(list.iter().enumerate().map(|(k, b)| button(k, &b.label, b.danger, *focus == k)));
+        }
+        Dialog::Prompt { title, label, ok_label, focus, geom, .. } => {
+            col.children.push(text(dialog_key().child_text("title"), title.as_str(), rgba(240, 245, 248), 16.0, false));
+            col.children.push(text(dialog_key().child_text("label"), label.as_str(), MUTED, 12.0, false));
+            col.children.push(field(field_key(), *focus == 0, geom));
+            buttons.push(button(0, "Cancel", false, *focus == 1));
+            buttons.push(button(1, ok_label, false, *focus == 2));
+        }
+        Dialog::Settings(page) => {
+            col.children.extend(super::settings_dialog::content(page));
+            let empty = button(0, "Empty", true, page.focus == 0);
+            buttons.push(if page.can_empty() { empty } else { super::view::dimmed(empty) });
+            buttons.push(button(1, "Close", false, page.focus == 1));
+        }
+        Dialog::Form(form) => {
+            col.children.push(text(dialog_key().child_text("title"), "New session", rgba(240, 245, 248), 16.0, false));
+            for (k, f) in form.fields.iter().enumerate() {
+                col.children.push(text(dialog_key().child_text("label").child_number(k as u64), f.label, MUTED, 12.0, false));
+                col.children.push(field(field_n_key(k), form.focus == k, &f.geom));
+            }
+            col.children.push(text(dialog_key().child_text("label-program"), "Program", MUTED, 12.0, false));
+            let mut choices = Node::new(dialog_key().child_text("program"), Kind::Row);
+            choices.size.w = fill(); choices.size.h = fixed(34.0);
+            choices.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: None };
+            choices.children = vec![
+                choice(2, "Claude Code", form.program == Program::Claude, form.focus == 2 && form.program == Program::Claude),
+                choice(3, "Codex", form.program == Program::Codex, form.focus == 2 && form.program == Program::Codex),
+            ];
+            col.children.push(choices);
+            if let Some(error) = &form.error {
+                let mut e = text(dialog_key().child_text("error"), error.as_str(), rgba(240, 106, 96), 12.0, false);
+                if let Kind::Leaf(Leaf::Text(spec)) = &mut e.kind { spec.wrap = true; }
+                e.size.w = fill();
+                col.children.push(e);
+            }
+            buttons.push(button(0, "Cancel", false, form.focus == 3));
+            buttons.push(button(1, "Start", false, form.focus == 4));
+        }
+    }
+    let mut row = Node::new(dialog_key().child_text("buttons"), Kind::Row);
+    row.size.w = fill(); row.size.h = fixed(34.0);
+    row.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::End, wrap: None };
+    row.children = buttons;
+    col.children.push(row);
+    let anchor = Point { x: (viewport.w - logical_px(width, scale120)) / 2, y: viewport.h * 3 / 10 };
+    col.overlay = Some(Overlay { anchor: Anchor::Point(anchor), min_width_of_anchor: false, prefer: Side::Below, modal: true });
+    col
+}
+
+impl Ui {
+    /// Open a dialog: it is modal, an open menu closes, the terminal node is told it has no keyboard (see `sync_pane_focus`).
+    pub(super) fn open_dialog(&mut self, dialog: Dialog, cx: &mut Cx) {
+        self.menu = None;
+        self.dialog = Some(dialog);
+        self.rebuild(cx);
+    }
+    /// Close the dialog (the input method goes with a field). True when one was open.
+    pub(super) fn close_dialog(&mut self, cx: &mut Cx) -> bool {
+        let Some(dialog) = self.dialog.take() else { return false };
+        if dialog.has_field() { cx.ime(None); }
+        true
+    }
+    /// What a key or a click did: the dialog stays, or it closes and its act runs.
+    fn dialog_reacted(&mut self, reaction: Reaction, cx: &mut Cx) {
+        match reaction {
+            Reaction::Stay(false) => {}
+            Reaction::Stay(true) => { self.rebuild(cx); }
+            Reaction::Close => { self.close_dialog(cx); self.rebuild(cx); }
+            // The form checks first: on an error it stays open with the message, so it is not closed before.
+            Reaction::Run(DialogAct::NewSession, _) => self.submit_new_session(cx),
+            // The settings page stays open: it shows the emptying and the new count.
+            Reaction::Run(DialogAct::EmptyTrash, _) => self.empty_trash_now(cx),
+            Reaction::Run(act, answer) => { self.close_dialog(cx); self.run_dialog(act, answer, cx); self.rebuild(cx); }
+        }
+    }
+    fn run_dialog(&mut self, act: DialogAct, answer: Option<String>, cx: &mut Cx) {
+        match act {
+            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash => {}
+            DialogAct::Rename(target) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.rename_conversation(target, name.trim().to_owned(), cx); },
+            DialogAct::DeleteSession(target) => self.delete_conversation(target, cx),
+        }
+    }
+    /// A click on the button `k` of the dialog.
+    pub(super) fn dialog_button(&mut self, k: usize, cx: &mut Cx) -> bool {
+        let Some(reaction) = self.dialog.as_mut().map(|d| d.press(k)) else { return false };
+        self.dialog_reacted(reaction, cx);
+        true
+    }
+    /// A click on the field.
+    pub(super) fn dialog_field_clicked(&mut self, k: usize) -> bool { self.dialog.as_mut().is_some_and(|d| d.focus_field(k)) }
+    /// Everything the keyboard and the input method bring while a dialog is open goes here and nowhere else. True when
+    /// the event was taken (a key's release is taken too: the key was the dialog's).
+    pub(super) fn dialog_event(&mut self, ev: &crate::wl::input::InputEvent, cx: &mut Cx) -> bool {
+        use crate::wl::input::InputEvent;
+        if self.dialog.is_none() { return false; }
+        let reaction = match ev {
+            InputEvent::Key { raw, keysym, unshifted, mods, text, pressed, .. } => {
+                // The release of a key the dialog took must not reach the terminal when the dialog is gone by then.
+                if !*pressed { if let Some(at) = self.swallowed.iter().position(|r| r == raw) { self.swallowed.remove(at); } return true; }
+                if !self.swallowed.contains(raw) { self.swallowed.push(*raw); }
+                self.dialog.as_mut().map(|d| d.key(*keysym, *unshifted, *mods, text.as_deref(), cx))
+            }
+            InputEvent::Pasted { content: crate::app::Pasted::Text(t), .. } => self.dialog.as_mut().map(|d| Reaction::Stay(d.paste(t))),
+            InputEvent::Preedit { text, cursor } => self.dialog.as_mut().map(|d| Reaction::Stay(d.preedit(text, *cursor))),
+            InputEvent::Commit(t) => self.dialog.as_mut().map(|d| Reaction::Stay(d.commit(t))),
+            InputEvent::Pasted { .. } => return true,
+            _ => return false,
+        };
+        if let Some(reaction) = reaction { self.dialog_reacted(reaction, cx); }
+        true
+    }
+    /// After every layout: the input method is asked to stand at the caret.
+    pub(super) fn dialog_ime(&self, cx: &mut Cx) {
+        let Some(dialog) = &self.dialog else { return };
+        let Some(field) = dialog.ime_field().and_then(|k| self.laid.get(field_n_key(k))) else { return };
+        let Some(x) = dialog.caret_x() else { return };
+        let scale = self.state.scale120;
+        let left = field.rect.x + logical_px(x, scale);
+        let (top, bottom) = (field.rect.y + logical_px(6.0, scale), field.rect.bottom() - logical_px(6.0, scale));
+        cx.ime(Some(ImeArea { rect: crate::app::Rect::new(left, top, left + 1, bottom.max(top + 1)) }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use crate::app::{Content, Cx, Pasted, Rect, Size};
+    use crate::ui::model::{Model, OwnState, ProjectRow, SessionRow, Status};
+    use crate::ui::menu::{Act, menu_key};
+    use crate::ui::view::{project_key, session_key};
+    use crate::ui::{ScriptAction, UiStats, parse_script};
+    use crate::wl::input::InputEvent;
+    use rustam_proto::ProgramState;
+
+    fn rig() -> (Ui, Cx) {
+        let project = ProjectRow { id: 0, name: "p".into(), path: "/p".into(), dir: "/tmp/p".into(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: None };
+        let row = |id: u64, terminal: Option<&str>, claude: Option<&str>| SessionRow { id, project_id: 0, name: format!("s{id}"), subtitle: String::new(), live: terminal.is_some(), status: Status::Idle, time: String::new(), terminal: terminal.map(str::to_string), card: None,
+            own: terminal.map(|_| OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 }), transcript: None, claude: claude.map(str::to_string), foreign_pid: None };
+        let model = Model { projects: vec![project], sessions: vec![row(1, Some("s1"), None), row(2, None, Some("conv-2"))], ..Model::default() };
+        let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        cx.take_marks(Rect::new(0, 0, 1405, 942));
+        (ui, cx)
+    }
+    fn key(keysym: u32, text: Option<&str>, mods: Modifiers) -> InputEvent {
+        let unshifted = if (0x41..=0x5a).contains(&keysym) { keysym + 32 } else { keysym };
+        InputEvent::Key { raw: 7, keysym, unshifted, base: unshifted, keypad: false, text: text.map(str::to_string), mods, pressed: true, repeat: false }
+    }
+    fn press(r: &mut (Ui, Cx), keysym: u32) { r.0.event(key(keysym, None, Modifiers::default()), &mut r.1); }
+    fn ctrl(r: &mut (Ui, Cx), ch: char, shift: bool) { r.0.event(key(ch as u32, None, Modifiers { ctrl: true, shift, ..Modifiers::default() }), &mut r.1); }
+    fn typed(r: &mut (Ui, Cx), s: &str) { for c in s.chars() { r.0.event(key(c as u32, Some(&c.to_string()), Modifiers::default()), &mut r.1); } }
+    fn field_text(r: &(Ui, Cx)) -> String { r.0.dialog.as_ref().and_then(Dialog::editor).map(Editor::text).unwrap_or_default() }
+    fn left_click(r: &mut (Ui, Cx), x: f64, y: f64) {
+        r.0.event(InputEvent::PointerMove { x, y }, &mut r.1);
+        r.0.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut r.1);
+        r.0.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, &mut r.1);
+    }
+    fn centre(r: &(Ui, Cx), key: Key) -> (f64, f64) { let b = r.0.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect; (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2)) }
+    fn rename_prompt(r: &mut (Ui, Cx)) { r.0.run_act(Act::Rename, Target::Session(1), &mut r.1); }
+    fn delete_alert() -> Dialog {
+        Dialog::alert("Delete project p?", "It cannot be undone.", vec![
+            Button { label: "Delete".into(), act: DialogAct::Rename(Target::Project(0)), danger: true },
+            Button { label: "Cancel".into(), act: DialogAct::Close, danger: false }])
+    }
+
+    #[test]
+    fn rename_opens_a_prompt_with_the_name_selected_and_closes_the_menu() {
+        let mut r = rig();
+        let (x, y) = centre(&r, session_key(1));
+        r.0.event(InputEvent::PointerMove { x, y }, &mut r.1);
+        r.0.event(InputEvent::PointerButton { x, y, button: 0x111, pressed: true }, &mut r.1);
+        r.0.event(InputEvent::PointerButton { x, y, button: 0x111, pressed: false }, &mut r.1);
+        assert!(r.0.menu.is_some());
+        let (mx, my) = centre(&r, crate::ui::menu::item_key(3));
+        left_click(&mut r, mx, my);
+        assert!(r.0.menu.is_none() && r.0.laid.get(menu_key()).is_none(), "opening a dialog closes the menu");
+        assert!(matches!(&r.0.dialog, Some(Dialog::Prompt { title, .. }) if title == "Rename session"));
+        assert_eq!(field_text(&r), "s1");
+        assert_eq!(r.0.dialog.as_ref().and_then(Dialog::editor).and_then(Editor::selected_text), Some("s1".to_string()), "selected whole");
+        assert!(r.0.laid.get(dialog_key()).is_some_and(|d| d.overlay.is_some_and(|o| o.modal)) && r.0.laid.get(field_key()).is_some());
+        // The saved conversation: item 6 of its menu.
+        r.0.dialog = None; r.0.rebuild(&mut r.1);
+        r.0.run_act(Act::Rename, Target::Session(2), &mut r.1);
+        assert_eq!(field_text(&r), "s2");
+    }
+    #[test]
+    fn under_a_dialog_the_keys_and_the_clicks_reach_neither_the_list_nor_the_terminal() {
+        let mut r = rig();
+        r.0.focus_term = true;
+        rename_prompt(&mut r);
+        let before = (r.0.state.selected_project, r.0.state.selected_session, r.0.state.projects_hidden);
+        press(&mut r, 0xffc6); // F9, the window's own combination
+        ctrl(&mut r, '2', false);
+        typed(&mut r, "z");
+        assert_eq!((r.0.state.selected_project, r.0.state.selected_session, r.0.state.projects_hidden), before);
+        assert!(r.0.swallowed.len() <= 1 && r.0.dialog.is_some());
+        let (x, y) = centre(&r, project_key(0));
+        let shown = r.0.state.selected_session;
+        left_click(&mut r, x, y);
+        assert_eq!(r.0.state.selected_session, shown, "a click on a row under the dimming does nothing");
+        assert!(r.0.dialog.is_some() && r.0.focus_term, "the click did not take the terminal's focus either");
+        r.0.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("q".into()) }, &mut r.1);
+        assert_eq!(field_text(&r), "zq", "the typed letter and the paste went into the field");
+    }
+    #[test]
+    fn esc_closes_without_an_act_and_enter_on_a_dangerous_alert_is_cancel() {
+        let mut r = rig();
+        rename_prompt(&mut r);
+        press(&mut r, 0xff1b);
+        assert!(r.0.dialog.is_none() && r.0.laid.get(dialog_key()).is_none() && !r.0.toasts.is_shown());
+        assert!(!r.1.take_quit(), "Esc closed the dialog and did not quit the window");
+        let alert = delete_alert();
+        assert_eq!(alert.focus(), 1, "Cancel is the default of a dangerous question");
+        r.0.open_dialog(alert, &mut r.1);
+        press(&mut r, 0xff0d);
+        assert!(r.0.dialog.is_none() && !r.0.toasts.is_shown(), "Enter pressed Cancel: no act ran");
+        r.0.open_dialog(delete_alert(), &mut r.1);
+        press(&mut r, 0xff09); // Tab: to the Delete button
+        assert_eq!(r.0.dialog.as_ref().map(Dialog::focus), Some(0));
+        press(&mut r, 0xff09);
+        assert_eq!(r.0.dialog.as_ref().map(Dialog::focus), Some(1));
+        // A click on a button presses it.
+        let (x, y) = centre(&r, button_key(0));
+        left_click(&mut r, x, y);
+        assert!(r.0.dialog.is_none() && r.0.laid.get(dialog_key()).is_none(), "a click on a button presses it and the dialog closes");
+    }
+    #[test]
+    fn the_prompt_types_deletes_selects_all_and_undoes() {
+        let mut r = rig();
+        rename_prompt(&mut r);
+        ctrl(&mut r, 'a', false);
+        typed(&mut r, "ab");
+        assert_eq!(field_text(&r), "ab", "Ctrl+A then typing replaces everything");
+        press(&mut r, 0xff08);
+        assert_eq!(field_text(&r), "a");
+        typed(&mut r, "cd");
+        press(&mut r, 0xff51);
+        press(&mut r, 0xff51);
+        press(&mut r, 0xffff);
+        assert_eq!(field_text(&r), "ad");
+        press(&mut r, 0xff50);
+        typed(&mut r, "X");
+        assert_eq!(field_text(&r), "Xad");
+        press(&mut r, 0xff57);
+        r.0.event(key(0xff51, None, Modifiers { shift: true, ..Modifiers::default() }), &mut r.1);
+        assert_eq!(r.0.dialog.as_ref().and_then(Dialog::editor).and_then(Editor::selected_text), Some("d".to_string()), "Shift+arrow selects");
+        ctrl(&mut r, 'z', false);
+        assert_ne!(field_text(&r), "Xad", "Ctrl+Z undid the last edit");
+        ctrl(&mut r, 'z', true);
+        assert_eq!(field_text(&r), "Xad", "Ctrl+Shift+Z brought it back");
+        assert!(r.0.laid.get(dialog_key()).is_some());
+    }
+    #[test]
+    fn a_paste_takes_the_first_line_and_the_input_method_goes_into_the_field() {
+        let mut r = rig();
+        rename_prompt(&mut r);
+        ctrl(&mut r, 'v', false);
+        assert_eq!(r.1.take_pastes(), vec![Board::Clipboard], "Ctrl+V asks the board");
+        r.0.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("one\ntwo\nthree".replace("\\n", "\n")) }, &mut r.1);
+        assert_eq!(field_text(&r), "one", "the selected name was replaced by the first line only");
+        r.0.event(InputEvent::Preedit { text: "ね".into(), cursor: Some((3, 3)) }, &mut r.1);
+        assert_eq!(r.0.dialog.as_ref().and_then(Dialog::editor).and_then(|e| e.preedit().map(|p| p.0.to_string())), Some("ね".to_string()));
+        r.0.event(InputEvent::Commit("ね".into()), &mut r.1);
+        assert_eq!(field_text(&r), "oneね");
+        assert!(matches!(r.1.take_ime(), Some(Some(_))), "the input method is asked to stand at the caret while the dialog is open");
+        press(&mut r, 0xff1b);
+        assert_eq!(r.1.take_ime(), Some(None), "and is let go when it closes");
+    }
+    #[test]
+    fn enter_gives_the_text_to_the_act() {
+        let mut r = rig();
+        rename_prompt(&mut r);
+        ctrl(&mut r, 'a', false);
+        typed(&mut r, "new");
+        press(&mut r, 0xff0d);
+        assert!(r.0.dialog.is_none());
+        assert_eq!(r.0.toasts.current(), Some(("Renaming is not available yet: the old hub owns the registry", true)), "the act got a name and said the registry is not ours");
+        // An empty name asks for nothing.
+        let mut r2 = rig();
+        rename_prompt(&mut r2);
+        ctrl(&mut r2, 'a', false);
+        press(&mut r2, 0xff08);
+        press(&mut r2, 0xff0d);
+        assert!(r2.0.dialog.is_none() && !r2.0.toasts.is_shown());
+        // Tab walks Field, Cancel, OK; Enter on Cancel closes without the act.
+        let mut r3 = rig();
+        rename_prompt(&mut r3);
+        press(&mut r3, 0xff09);
+        assert_eq!(r3.0.dialog.as_ref().map(Dialog::focus), Some(1));
+        press(&mut r3, 0xff0d);
+        assert!(r3.0.dialog.is_none() && !r3.0.toasts.is_shown());
+    }
+    #[test]
+    fn the_script_drives_toasts_and_dialogs() {
+        let list = parse_script("toast Hello there;dialog-key Enter;dialog-key Esc;dialog-key tab;dialog-type ab\\n").unwrap();
+        assert!(matches!(&list[0], ScriptAction::Toast(t) if t == "Hello there"));
+        assert!(matches!(list[1], ScriptAction::DialogKey(0xff0d)) && matches!(list[2], ScriptAction::DialogKey(0xff1b)) && matches!(list[3], ScriptAction::DialogKey(0xff09)));
+        assert!(matches!(&list[4], ScriptAction::DialogType(t) if t == "ab\n"));
+        assert!(parse_script("dialog-key F5").is_err());
+        let mut r = rig();
+        rename_prompt(&mut r);
+        r.0.run_script(ScriptAction::DialogType("x".into()), &mut r.1);
+        assert_eq!(field_text(&r), "x");
+        r.0.run_script(ScriptAction::DialogKey(0xff0d), &mut r.1);
+        assert!(r.0.dialog.is_none() && r.0.toasts.is_shown());
+    }
+}

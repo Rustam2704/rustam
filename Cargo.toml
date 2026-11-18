@@ -1,0 +1,35 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[workspace.dependencies]
+xkbcommon = "0.8.0"
+alacritty_terminal = "0.26"
+smithay-client-toolkit = "~0.21.1"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+tiny-skia = "0.12"
+cosmic-text = "0.19"
+freetype-rs = "0.38"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+dirs = "6"
+chrono = { version = "0.4", features = ["serde"] }
+calloop = { version = "0.14", features = ["signals"] }
+rustix = { version = "1", features = ["time", "net", "fs", "event", "process", "termios", "pty", "stdio"] }
+libc = "0.2"
+zbus = "5"
+tlottie = { git = "https://github.com/dkaraush/tlottie", rev = "92df98dc209bc39b1e567ec74a8c86a0af5239de" }
+flate2 = "1"
+unicode-segmentation = "1.13"
+
+[patch.crates-io]
+alacritty_terminal = { path = "vendor/alacritty_terminal" }
+
+[workspace.lints.clippy]
+all = "deny"

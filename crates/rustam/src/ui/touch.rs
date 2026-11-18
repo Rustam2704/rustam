@@ -1,0 +1,401 @@
+//! The finger on the window outside the terminal: one finger scrolls what is under it (the lists, the reader, the
+//! overview page, the window of limits — whatever the wheel would scroll at that point), a lift after scrolling starts
+//! a glide that runs on the frame clock (`Ui::tick`), a short touch is a click of the left button, a finger that stands
+//! still for half a second is a click of the right one (the menu of the row).
+//! The owner of all of it is `Touch`, one field of `Ui`: the finger, the glide and the one-shot time of the long touch.
+//! The speed and the glide are `kinetic`'s; the click and the menu are the pointer's own route (`event_inner`), so a
+//! touch on an open menu, dialog or window of limits is handled as the pointer is. A finger that went down inside the
+//! terminal belongs to the terminal (`term/touch.rs`) and never comes here.
+
+use std::time::{Duration, Instant};
+
+use rustam_tree::Action;
+
+use super::Ui;
+use crate::app::{Content, Cx};
+use crate::kinetic::{Fling, Tracker};
+use crate::wl::input::{InputEvent, TouchPhase};
+
+/// A finger that moved further than this (logical points) from where it came down is scrolling, not clicking.
+const SLOP: f64 = 8.0;
+/// A touch that ends sooner than this (ms), without scrolling, is a click.
+const TAP_MS: u32 = 500;
+/// A finger that stands this long without leaving the slop asks for the menu of the row.
+pub(super) const LONG_PRESS: Duration = Duration::from_millis(500);
+const LEFT: u32 = 0x110;
+const RIGHT: u32 = 0x111;
+
+struct Finger {
+    id: i32,
+    /// Where it came down (points of the window) and the compositor's time then.
+    down: (f64, f64),
+    down_ms: u32,
+    /// The last point known (the script's `touch-up` has no point of its own).
+    at: (f64, f64),
+    /// The vertical position (points) up to which the movement is already scrolled.
+    last_y: f64,
+    scrolling: bool,
+    /// When the long touch is due; `None` once the finger scrolls, or the menu was asked for.
+    long_due: Option<Instant>,
+    /// The long touch fired: the rest of this finger's life does nothing.
+    long_done: bool,
+    tracker: Tracker,
+}
+
+/// The glide after a lift: the point that was under the finger when it came down, and how much of the path is
+/// already scrolled (points).
+#[derive(Clone, Copy)]
+struct Glide {
+    fling: Fling,
+    at: (f64, f64),
+    applied: f64,
+}
+
+/// What the window keeps of the finger between events.
+#[derive(Default)]
+pub(super) struct Touch {
+    finger: Option<Finger>,
+    glide: Option<Glide>,
+    /// The part of a movement that has not made a whole device pixel yet.
+    rest: f64,
+}
+
+impl Touch {
+    /// The time of the long touch, if a finger is waiting for it (the fourth consumer of the loop's one slot).
+    pub(super) fn due(&self) -> Option<Instant> { self.finger.as_ref().and_then(|f| f.long_due) }
+    /// Any other input ends a glide.
+    pub(super) fn stop_glide(&mut self) { self.glide = None; self.rest = 0.0; }
+}
+
+/// One report of a finger: which, what it did, where (points of the window) and the compositor's time.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Sample { pub(super) id: i32, pub(super) phase: TouchPhase, pub(super) x: f64, pub(super) y: f64, pub(super) time_ms: u32 }
+
+impl Ui {
+    /// `now` is the loop's clock (the long touch and the glide run on it); the sample's time is the compositor's.
+    pub(super) fn finger_event(&mut self, Sample { id, phase, x, y, time_ms }: Sample, now: Instant, cx: &mut Cx) {
+        match phase {
+            TouchPhase::Down => {
+                // the first finger only; a second one is ignored from its Down to its Up
+                if self.touch.finger.is_some() { return; }
+                self.touch.stop_glide();
+                let mut tracker = Tracker::new();
+                tracker.push(time_ms, y);
+                let due = now + LONG_PRESS;
+                self.touch.finger = Some(Finger { id, down: (x, y), down_ms: time_ms, at: (x, y), last_y: y, scrolling: false, long_due: Some(due), long_done: false, tracker });
+                cx.request_timer_at(due);
+            }
+            TouchPhase::Move => {
+                let Some(finger) = self.touch.finger.as_mut().filter(|f| f.id == id) else { return };
+                finger.at = (x, y);
+                finger.tracker.push(time_ms, y);
+                if finger.long_done { return; }
+                if !finger.scrolling {
+                    finger.scrolling = (x - finger.down.0).hypot(y - finger.down.1) > SLOP;
+                    if finger.scrolling { finger.long_due = None; }
+                }
+                if !finger.scrolling { return; }
+                // the content follows the finger: a finger going up scrolls the wheel's way (down the list)
+                let (moved, at) = (y - finger.last_y, finger.down);
+                finger.last_y = y;
+                self.scroll_points(at, -moved, cx);
+            }
+            TouchPhase::Up => {
+                if self.touch.finger.as_ref().is_none_or(|f| f.id != id) { return; }
+                let Some(finger) = self.touch.finger.take() else { return };
+                if finger.long_done { return; }
+                if finger.scrolling {
+                    if let Some(fling) = Fling::start(-finger.tracker.velocity(time_ms), now) {
+                        self.touch.glide = Some(Glide { fling, at: finger.down, applied: 0.0 });
+                        self.touch.rest = 0.0;
+                        cx.request_tick_at(now);
+                    }
+                } else if time_ms.wrapping_sub(finger.down_ms) < TAP_MS {
+                    self.pointer_click(finger.down, LEFT, cx);
+                }
+            }
+            TouchPhase::Cancel => {
+                if self.touch.finger.as_ref().is_some_and(|f| f.id == id) {
+                    self.touch.finger = None;
+                    self.touch.rest = 0.0;
+                }
+            }
+        }
+    }
+
+    /// One frame of the glide: the distance by `now`, less what was applied. Asks for the next tick while the glide
+    /// runs and the list has not ended.
+    pub(super) fn touch_tick(&mut self, now: Instant, cx: &mut Cx) {
+        let Some(Glide { fling, at, applied }) = self.touch.glide else { return };
+        let target = fling.offset(now);
+        self.touch.glide = Some(Glide { fling, at, applied: target });
+        let moved = self.scroll_points(at, target - applied, cx);
+        if moved && !fling.done(now) {
+            cx.request_tick_at(now);
+        } else {
+            self.touch.stop_glide();
+        }
+    }
+
+    /// The time of the long touch: when it has come the finger asks for the menu of the row under it, as the right
+    /// button would. The time is one-shot and the finger's own.
+    pub(super) fn touch_timer(&mut self, now: Instant, cx: &mut Cx) {
+        let Some(finger) = self.touch.finger.as_mut().filter(|f| f.long_due.is_some_and(|due| due <= now)) else { return };
+        finger.long_due = None;
+        finger.long_done = true;
+        let at = finger.down;
+        self.pointer_click(at, RIGHT, cx);
+    }
+
+    /// The script's finger (`touch-down`, `touch-move`, `touch-up`): the same route as the real one, the time is the
+    /// script clock's. `touch-up` has no point: it is the last one of the finger.
+    pub(super) fn script_touch(&mut self, phase: TouchPhase, at: Option<(f64, f64)>, cx: &mut Cx) {
+        let (x, y) = at.or_else(|| self.touch.finger.as_ref().map(|f| f.at)).unwrap_or_default();
+        let time_ms = u32::try_from(Instant::now().saturating_duration_since(self.started).as_millis()).unwrap_or(u32::MAX);
+        self.event(InputEvent::Touch { id: 0, phase, x, y, time_ms }, cx);
+    }
+
+    /// Scroll by `points` of finger path (positive = the way the wheel's positive step goes) at the point `at`, with
+    /// the rest of earlier movement. `false`: the list is at its end and did not move.
+    fn scroll_points(&mut self, at: (f64, f64), points: f64, cx: &mut Cx) -> bool {
+        let device = points * f64::from(self.state.scale120) / 120.0 + self.touch.rest;
+        let whole = device.trunc();
+        self.touch.rest = device - whole;
+        if whole == 0.0 { return true; }
+        let out = self.state.tree.wheel(&self.laid, self.point(at.0, at.1), 0, whole as i32);
+        let moved = out.actions.iter().any(|a| matches!(a, Action::Scrolled(..)));
+        self.apply(out, cx);
+        moved
+    }
+
+    /// The press and the release of a button at the point, by the pointer's own route; the hover the touch left is let go.
+    fn pointer_click(&mut self, (x, y): (f64, f64), button: u32, cx: &mut Cx) {
+        self.event_inner(InputEvent::PointerMove { x, y }, cx);
+        self.event_inner(InputEvent::PointerButton { x, y, button, pressed: true }, cx);
+        self.event_inner(InputEvent::PointerButton { x, y, button, pressed: false }, cx);
+        self.event_inner(InputEvent::PointerLeave, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use crate::app::Size;
+    use crate::ui::model::Model;
+    use crate::ui::view::{PROJECT_SCROLL, project_key};
+    use crate::ui::{Schedule, ScriptAction, UiStats, parse_script};
+
+    fn fresh() -> (Ui, Cx) {
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        (ui, cx)
+    }
+    fn offset(ui: &Ui) -> i32 { ui.state.tree.scroll.get(&PROJECT_SCROLL).map_or(0, |o| o.y) }
+    /// A point inside the project list, well below its top.
+    fn spot(ui: &Ui) -> (f64, f64) { let l = ui.laid.get(PROJECT_SCROLL).unwrap().rect; (f64::from(l.x + 20), f64::from(l.y + 300)) }
+    fn row_centre(ui: &Ui, n: u64) -> (f64, f64) { let r = ui.laid.get(project_key(n)).unwrap().rect; (f64::from(r.x + r.w / 2), f64::from(r.y + r.h / 2)) }
+    fn wheel(ui: &mut Ui, cx: &mut Cx, dy: i32) {
+        let (x, y) = spot(ui);
+        let out = ui.state.tree.wheel(&ui.laid, ui.point(x, y), 0, dy);
+        ui.apply(out, cx);
+    }
+    /// How far the list scrolls at most; the list is put back at the top.
+    fn max_offset(ui: &mut Ui, cx: &mut Cx) -> i32 { wheel(ui, cx, 100_000); let m = offset(ui); wheel(ui, cx, -100_000); m }
+    fn finger(ui: &mut Ui, cx: &mut Cx, phase: TouchPhase, (x, y): (f64, f64), ms: u32, now: Instant) { ui.finger_event(Sample { id: 0, phase, x, y, time_ms: ms }, now, cx); }
+    /// A finger goes down at `from`, moves up by `step` points every 10 ms `n` times and lifts.
+    fn swipe_up(ui: &mut Ui, cx: &mut Cx, from: (f64, f64), step: f64, n: u32, t0: Instant) {
+        finger(ui, cx, TouchPhase::Down, from, 0, t0);
+        for k in 1..=n { finger(ui, cx, TouchPhase::Move, (from.0, from.1 - step * f64::from(k)), 10 * k, t0); }
+        finger(ui, cx, TouchPhase::Up, (from.0, from.1 - step * f64::from(n)), 10 * n, t0);
+    }
+
+    #[test]
+    fn the_finger_scrolls_the_list_by_as_many_points_as_it_moved() {
+        let (mut ui, mut cx) = fresh();
+        let (x, y) = spot(&ui);
+        let t0 = Instant::now();
+        finger(&mut ui, &mut cx, TouchPhase::Down, (x, y), 0, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Move, (x, y - 40.0), 100, t0);
+        assert_eq!(offset(&ui), 40);
+        finger(&mut ui, &mut cx, TouchPhase::Move, (x, y - 100.0), 200, t0);
+        assert_eq!(offset(&ui), 100);
+        finger(&mut ui, &mut cx, TouchPhase::Move, (x, y - 70.0), 300, t0);
+        assert_eq!(offset(&ui), 70, "moving back scrolls back");
+        finger(&mut ui, &mut cx, TouchPhase::Up, (x, y - 70.0), 1000, t0);
+        assert_eq!(offset(&ui), 70);
+        assert!(ui.touch.glide.is_none(), "a finger that stood still before the lift glides nowhere");
+    }
+    #[test]
+    fn a_movement_inside_the_slop_is_not_a_scroll() {
+        let (mut ui, mut cx) = fresh();
+        let (x, y) = spot(&ui);
+        let t0 = Instant::now();
+        finger(&mut ui, &mut cx, TouchPhase::Down, (x, y), 0, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Move, (x, y - 5.0), 20, t0);
+        assert_eq!(offset(&ui), 0);
+        assert!(ui.touch.due().is_some(), "the long touch still waits");
+        finger(&mut ui, &mut cx, TouchPhase::Move, (x, y - 9.0), 40, t0);
+        assert_eq!(offset(&ui), 9, "past the slop the whole path is scrolled");
+    }
+    #[test]
+    fn a_short_touch_on_a_row_selects_it() {
+        let (mut ui, mut cx) = fresh();
+        assert_ne!(ui.state.selected_project, 1);
+        let at = row_centre(&ui, 1);
+        let t0 = Instant::now();
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 1000, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Up, at, 1100, t0);
+        assert_eq!(ui.state.selected_project, 1);
+        assert!(ui.touch.due().is_none() && ui.touch.finger.is_none());
+        // a touch that lasted half a second without the menu having come (the time never fired) is not a click
+        let other = row_centre(&ui, 0);
+        finger(&mut ui, &mut cx, TouchPhase::Down, other, 2000, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Up, other, 2600, t0);
+        assert_eq!(ui.state.selected_project, 1);
+    }
+    #[test]
+    fn a_fast_lift_glides_with_a_shrinking_step_and_stops() {
+        let (mut ui, mut cx) = fresh();
+        let max = max_offset(&mut ui, &mut cx);
+        assert!(max > 600, "the list must be long enough for the glide: {max}");
+        let t0 = Instant::now();
+        let at = spot(&ui);
+        swipe_up(&mut ui, &mut cx, at, 10.0, 6, t0);
+        assert_eq!(offset(&ui), 60);
+        assert!(ui.touch.glide.is_some());
+        assert!(cx.take_deadline().is_some(), "the glide asks for a tick");
+        let (mut steps, mut last) = (Vec::new(), offset(&ui));
+        for k in 1..=400u32 {
+            ui.touch_tick(t0 + Duration::from_millis(16 * u64::from(k)), &mut cx);
+            steps.push(offset(&ui) - last);
+            last = offset(&ui);
+            if ui.touch.glide.is_none() { break; }
+            assert!(cx.take_deadline().is_some(), "a running glide asks for the next tick");
+        }
+        assert!(ui.touch.glide.is_none(), "the glide ends");
+        assert!(steps.len() > 8, "{steps:?}");
+        assert!(steps[0] > steps[5] && steps[5] > steps[steps.len() - 3], "the step shrinks: {steps:?}");
+        assert!(last - 60 > 200 && last < max, "went on after the lift and stopped inside the list: {last}");
+        assert!(cx.take_deadline().is_none());
+    }
+    #[test]
+    fn the_end_of_the_list_stops_the_glide() {
+        let (mut ui, mut cx) = fresh();
+        let max = max_offset(&mut ui, &mut cx);
+        wheel(&mut ui, &mut cx, max - 10);
+        let t0 = Instant::now();
+        let at = spot(&ui);
+        swipe_up(&mut ui, &mut cx, at, 10.0, 6, t0);
+        assert_eq!(offset(&ui), max);
+        assert!(ui.touch.glide.is_some());
+        cx.take_deadline();
+        ui.touch_tick(t0 + Duration::from_millis(16), &mut cx);
+        assert!(ui.touch.glide.is_none() && cx.take_deadline().is_none());
+        assert_eq!(offset(&ui), max);
+    }
+    #[test]
+    fn a_new_touch_stops_the_glide() {
+        let (mut ui, mut cx) = fresh();
+        let t0 = Instant::now();
+        let at = spot(&ui);
+        swipe_up(&mut ui, &mut cx, at, 10.0, 6, t0);
+        ui.touch_tick(t0 + Duration::from_millis(16), &mut cx);
+        let before = offset(&ui);
+        assert!(ui.touch.glide.is_some());
+        let at = spot(&ui);
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 500, t0 + Duration::from_millis(20));
+        assert!(ui.touch.glide.is_none());
+        ui.touch_tick(t0 + Duration::from_millis(40), &mut cx);
+        assert_eq!(offset(&ui), before);
+    }
+    #[test]
+    fn a_long_touch_opens_the_menu_of_the_row_and_its_lift_selects_nothing() {
+        let (mut ui, mut cx) = fresh();
+        let selected = ui.state.selected_project;
+        let at = row_centre(&ui, 1);
+        let t0 = Instant::now();
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 0, t0);
+        assert_eq!(ui.touch.due(), Some(t0 + LONG_PRESS));
+        assert!(cx.take_timer().is_some_and(|due| due == t0 + LONG_PRESS), "the one-shot time is asked for");
+        ui.timer(t0 + Duration::from_millis(499), &mut cx);
+        assert!(ui.menu.is_none());
+        ui.timer(t0 + LONG_PRESS, &mut cx);
+        assert!(ui.menu.is_some(), "the menu of the row");
+        assert!(ui.touch.due().is_none(), "the time is spent");
+        finger(&mut ui, &mut cx, TouchPhase::Up, at, 700, t0 + Duration::from_millis(700));
+        assert_eq!(ui.state.selected_project, selected);
+        assert!(ui.menu.is_some() && ui.touch.finger.is_none());
+    }
+    #[test]
+    fn a_movement_before_the_time_takes_the_long_touch_away() {
+        let (mut ui, mut cx) = fresh();
+        let (x, y) = spot(&ui);
+        let t0 = Instant::now();
+        finger(&mut ui, &mut cx, TouchPhase::Down, (x, y), 0, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Move, (x, y - 20.0), 100, t0);
+        assert!(ui.touch.due().is_none());
+        ui.timer(t0 + LONG_PRESS, &mut cx);
+        assert!(ui.menu.is_none());
+        // a lift takes it away too
+        let at = row_centre(&ui, 1);
+        finger(&mut ui, &mut cx, TouchPhase::Up, (x, y - 20.0), 200, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 300, t0);
+        finger(&mut ui, &mut cx, TouchPhase::Up, at, 350, t0);
+        assert!(ui.touch.due().is_none());
+        ui.timer(t0 + Duration::from_secs(5), &mut cx);
+        assert!(ui.menu.is_none());
+    }
+    #[test]
+    fn the_four_owners_of_the_loops_time_do_not_wipe_each_other_out() {
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), parse_script("wait 3000;hover 1,1").unwrap());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        let now = Instant::now();
+        ui.initial(&mut cx);
+        ui.timer(Instant::now(), &mut cx);
+        ui.toast("hello".to_string(), &mut cx);
+        ui.pane_due = Some(now + Duration::from_millis(1234));
+        let at = spot(&ui);
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 0, now);
+        for _ in 0..4 {
+            cx.take_timer();
+            ui.request_dues(&mut cx);
+            let all = [ui.schedule.due(), ui.pane_due, ui.toasts.due(), ui.touch.due()];
+            let min = all.iter().flatten().min().copied().unwrap();
+            assert_eq!(cx.take_timer(), Some(min));
+            if ui.touch.due() == Some(min) { ui.touch.finger = None; }
+            else if ui.pane_due == Some(min) { ui.pane_due = None; }
+            else if ui.toasts.due() == Some(min) { ui.toasts = Default::default(); }
+            else { ui.schedule = Schedule::new(Vec::new()); }
+        }
+        cx.take_timer();
+        ui.request_dues(&mut cx);
+        assert!(cx.take_timer().is_none(), "all four were in the slot, one after the other");
+    }
+    #[test]
+    fn a_finger_that_began_in_the_terminal_does_not_reach_the_list() {
+        let (mut ui, mut cx) = fresh();
+        let (x, y) = spot(&ui);
+        ui.touch_term.push(7);
+        ui.event(InputEvent::Touch { id: 7, phase: TouchPhase::Move, x, y: y - 60.0, time_ms: 10 }, &mut cx);
+        ui.event(InputEvent::Touch { id: 7, phase: TouchPhase::Move, x, y: y - 120.0, time_ms: 20 }, &mut cx);
+        assert_eq!(offset(&ui), 0);
+        assert!(ui.touch.finger.is_none());
+        ui.event(InputEvent::Touch { id: 7, phase: TouchPhase::Up, x, y: y - 120.0, time_ms: 30 }, &mut cx);
+        assert!(ui.touch_term.is_empty() && ui.touch.glide.is_none());
+    }
+    #[test]
+    fn the_scripts_finger_goes_the_real_route() {
+        assert_eq!(parse_script("touch-down 10,20;touch-move 10,60;touch-up").unwrap().len(), 3);
+        assert!(parse_script("touch-up 3").is_err() && parse_script("touch-down 3").is_err());
+        let (mut ui, mut cx) = fresh();
+        let (x, y) = spot(&ui);
+        ui.run_script(ScriptAction::Touch(TouchPhase::Down, Some((x, y))), &mut cx);
+        ui.run_script(ScriptAction::Touch(TouchPhase::Move, Some((x, y - 50.0))), &mut cx);
+        assert_eq!(offset(&ui), 50);
+        ui.run_script(ScriptAction::Touch(TouchPhase::Up, None), &mut cx);
+        assert!(ui.touch.finger.is_none());
+    }
+}

@@ -1,0 +1,782 @@
+//! The terminal node: one view of a rustam session, with its own core for drawing and input modes.
+//!
+//! Wake-up sources: the session socket (bytes land in `inbox`, `wake` sorts them out), the frame signal
+//! (`tick`), the one-shot end of a synchronized-output block (`timer`), and the window's own events.
+#![allow(dead_code)] // The embedding in `ui/` comes with the next piece.
+
+mod behave;
+mod image;
+mod input;
+pub(crate) mod palette;
+mod state;
+mod touch;
+#[cfg(test)]
+mod tests;
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::rc::Rc;
+use std::time::Instant;
+
+use calloop::LoopHandle;
+use rustam_client::conn::{Conn, ConnEvent, ViewHello};
+use rustam_glyphs::{FontSpec, Glyphs};
+use rustam_keys::{Modes, MouseEvent, MouseKind, MouseMode, Mods, encode_key, encode_mouse};
+use rustam_proto::{Focus, ProgramState, Resize, frame::Message};
+use rustam_term::TermCore;
+
+use crate::app::{Canvas, Content, Cx, ImeArea, PixelOrder, Rect, Size, device_size, edge_px};
+use crate::panel_render::text::TextStyle;
+use crate::wl::Win;
+use crate::wl::input::{InputEvent, Modifiers};
+use crate::wl::keys::key_event;
+use image::{Image, Preedit};
+use input::{WheelPlan, button_index, cell_at, wheel_plan};
+pub use state::{Ev, PaneState, enter_action, next, status_text};
+
+/// What the owner's config says about a terminal node: the font, the lines of history. A node keeps the look it was
+/// made with (a changed config reaches the nodes made after it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Look { pub family: String, pub pt: f64, pub scrollback: usize }
+impl Default for Look {
+    fn default() -> Self {
+        Self { family: palette::DEFAULT_FAMILY.into(), pt: palette::DEFAULT_PT, scrollback: 10_000 }
+    }
+}
+const KEY_ENTER: u32 = 0xff0d;
+const KEY_KP_ENTER: u32 = 0xff8d;
+
+#[derive(Default)]
+struct StatsInner {
+    frames: Cell<u64>,
+    rows: Cell<u64>,
+    shifts: Cell<u64>,
+    take_us: Cell<u64>,
+    paint_us: Cell<u64>,
+    bytes: Cell<u64>,
+}
+
+/// Counters for `--stats`; clones share the numbers.
+#[derive(Clone, Default)]
+pub struct Stats(Rc<StatsInner>);
+impl Stats {
+    fn bump(&self, cell: &Cell<u64>, n: u64) {
+        cell.set(cell.get() + n);
+    }
+    pub fn frames(&self) -> u64 {
+        self.0.frames.get()
+    }
+    pub fn rows(&self) -> u64 {
+        self.0.rows.get()
+    }
+    pub fn shifts(&self) -> u64 {
+        self.0.shifts.get()
+    }
+    pub fn print(&self) {
+        let s = &self.0;
+        println!(
+            "term: frames={} rows_painted={} shifts={} take_frame_us={} paint_row_us={} bytes_in={}",
+            s.frames.get(),
+            s.rows.get(),
+            s.shifts.get(),
+            s.take_us.get(),
+            s.paint_us.get(),
+            s.bytes.get()
+        );
+    }
+}
+
+/// Where messages for the session go.
+enum Sink {
+    Off,
+    Conn(Conn<'static, Win>),
+    #[cfg(test)]
+    Record(Vec<Message>),
+}
+impl Sink {
+    fn connected(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+    fn send(&mut self, message: Message) -> Result<(), String> {
+        match self {
+            Self::Off => Ok(()),
+            Self::Conn(conn) => conn.send(message),
+            #[cfg(test)]
+            Self::Record(sent) => {
+                sent.push(message);
+                Ok(())
+            }
+        }
+    }
+}
+
+type Inbox = Rc<RefCell<VecDeque<(u64, ConnEvent)>>>;
+
+pub struct Pane {
+    id: String,
+    take: bool,
+    stats: Stats,
+    glyphs: Glyphs,
+    scale120: u32,
+    /// The font scale of the chords Ctrl+Shift+plus / minus / Backspace: a factor of the base size, 1 at start.
+    font_scale: f64,
+    /// The claude of this node takes the redo key (the input-redo plugin).
+    redo: bool,
+    look: Look,
+    core: TermCore,
+    image: Image,
+    rect: Rect,
+    state: PaneState,
+    /// The last program state the session reported; applied when the snapshot ends.
+    program: ProgramState,
+    sink: Sink,
+    started: bool,
+    handle: Option<LoopHandle<'static, Win>>,
+    inbox: Inbox,
+    /// Events of a connection that was dropped carry an older number and are ignored.
+    generation: u64,
+    queue: Vec<Vec<u8>>,
+    announced: Option<Resize>,
+    armed: bool,
+    unconsumed: bool,
+    painted: bool,
+    focused: bool,
+    mods: Modifiers,
+    pointer: (f64, f64),
+    held: Option<u8>,
+    last_cell: Option<(u32, u32)>,
+    wheel_acc: f64,
+    /// What the input method was last asked for through `Cx::ime` (the window acts only on a change).
+    ime_told: Option<ImeArea>,
+    /// Selection, chords, clicks of the old hub's terminal (see `behave`).
+    local: behave::Local,
+    /// The finger and the glide after it (see `touch`).
+    touch: touch::Touch,
+}
+
+fn glyphs_at(look: &Look, scale120: u32, font_scale: f64) -> Result<Glyphs, String> {
+    Glyphs::new(FontSpec { family: look.family.clone(), px: palette::font_px(look.pt, scale120) * font_scale })
+}
+
+fn keys_mods(m: &Modifiers) -> Mods {
+    Mods { shift: m.shift, ctrl: m.ctrl, alt: m.alt, logo: m.logo, caps_lock: m.caps_lock, num_lock: m.num_lock }
+}
+
+impl Pane {
+    /// `take`: connect with the "take the view" flag. The connection itself starts when the window gives
+    /// the node its loop (`attach`) and its first size.
+    pub fn new(id: String, take: bool, stats: Stats) -> Result<Self, String> {
+        Self::with_look(id, take, stats, Look::default())
+    }
+
+    /// The same with the font and the history of the owner's config.
+    pub fn with_look(id: String, take: bool, stats: Stats, look: Look) -> Result<Self, String> {
+        let glyphs = glyphs_at(&look, 120, 1.0)?;
+        let (cols, rows) = (80, 24);
+        let image = Image::new(cols, rows, glyphs.metrics());
+        Ok(Self {
+            id,
+            take,
+            stats,
+            glyphs,
+            scale120: 120,
+            font_scale: 1.0,
+            redo: false,
+            core: TermCore::new(cols, rows, look.scrollback, palette::palette()),
+            look,
+            image,
+            rect: Rect::default(),
+            state: PaneState::Connecting,
+            program: ProgramState::Running,
+            sink: Sink::Off,
+            started: false,
+            handle: None,
+            inbox: Rc::default(),
+            generation: 0,
+            queue: Vec::new(),
+            announced: None,
+            armed: false,
+            unconsumed: false,
+            painted: false,
+            focused: false,
+            mods: Modifiers::default(),
+            pointer: (0.0, 0.0),
+            held: None,
+            last_cell: None,
+            wheel_acc: 0.0,
+            ime_told: None,
+            local: behave::Local::default(),
+            touch: touch::Touch::default(),
+        })
+    }
+
+    pub fn state(&self) -> &PaneState {
+        &self.state
+    }
+
+    /// The node's rectangle in device pixels of the window canvas. Recomputes the grid from it.
+    pub fn set_rect(&mut self, rect: Rect, scale120: u32, cx: &mut Cx) {
+        if scale120 != self.scale120 {
+            match glyphs_at(&self.look, scale120, self.font_scale) {
+                Ok(glyphs) => {
+                    self.glyphs = glyphs;
+                    self.scale120 = scale120;
+                }
+                Err(e) => eprintln!("rustam: font at scale {scale120}: {e}"),
+            }
+        }
+        let m = self.glyphs.metrics();
+        let cols = (rect.width() as u32 / m.cell_w.max(1)).clamp(2, u32::from(u16::MAX)) as u16;
+        let rows = (rect.height() as u32 / m.cell_h.max(1)).clamp(1, u32::from(u16::MAX)) as u16;
+        let grid_changed = (cols, rows) != self.core.size() || (m.cell_w, m.cell_h) != (self.image.cell_w, self.image.cell_h);
+        self.rect = rect;
+        if grid_changed {
+            self.core.resize(cols, rows);
+            let preedit = self.image.preedit.take();
+            self.image = Image::new(cols, rows, m);
+            self.image.preedit = preedit;
+            self.painted = false;
+            self.unconsumed = true;
+        }
+        cx.mark(rect);
+        self.ensure_connected(cx);
+        self.announce_size(cx);
+        self.frame_step(cx);
+        self.sync_ime(cx);
+    }
+
+    /// Where the input method is wanted: only with the keyboard focus and a live session, at the cursor's cell
+    /// (in points of the window, as the compositor places the candidate popup in them).
+    fn ime_area(&self) -> Option<ImeArea> {
+        if !self.focused || self.state != PaneState::Live || self.rect.empty() {
+            return None;
+        }
+        let (row, col) = self.core.cursor_cell()?;
+        let (cw, ch) = (self.image.cell_w as i32, self.image.cell_h as i32);
+        let points = |px: i32| (i64::from(px) * 120 / i64::from(self.scale120.max(1))) as i32;
+        let (x0, y0) = (self.rect.x0 + i32::from(col) * cw, self.rect.y0 + i32::from(row) * ch);
+        Some(ImeArea { rect: Rect::new(points(x0), points(y0), points(x0 + cw), points(y0 + ch)) })
+    }
+
+    /// Tell the window when the answer changed (focus, state, the cursor's cell, the node's place). Without the
+    /// request a preview has no input method behind it and goes.
+    fn sync_ime(&mut self, cx: &mut Cx) {
+        let area = self.ime_area();
+        if area != self.ime_told {
+            self.ime_told = area;
+            cx.ime(area);
+        }
+        if area.is_none() {
+            self.set_preedit(String::new(), None, cx);
+        }
+    }
+
+    /// Redraw the cursor's row (the preview stands on it).
+    fn repaint_cursor_row(&mut self, cx: &mut Cx) {
+        let Some((row, _)) = self.core.cursor_cell() else { return };
+        let frame = rustam_term::Frame { rows: vec![row], ..rustam_term::Frame::default() };
+        let dirty = self.image.apply(&self.core, &frame, &mut self.glyphs, self.focused, &self.stats);
+        let (x0, x1) = (self.rect.x0, self.rect.x0 + self.image.width() as i32);
+        let ch = self.image.cell_h as i32;
+        for (top, bottom) in dirty {
+            cx.mark(Rect::new(x0, self.rect.y0 + i32::from(top) * ch, x1, self.rect.y0 + i32::from(bottom) * ch));
+        }
+    }
+
+    /// The input method's preview: kept in the picture of the node, never in the core, drawn on the cursor's row.
+    /// An empty text removes it.
+    fn set_preedit(&mut self, text: String, cursor: Option<(usize, usize)>, cx: &mut Cx) {
+        let new = (!text.is_empty()).then_some(Preedit { text, cursor });
+        if self.image.preedit == new {
+            return;
+        }
+        self.image.preedit = new;
+        self.repaint_cursor_row(cx);
+    }
+
+    /// A drag of files may end here: inside the node's rectangle (`x`, `y` in points of the window).
+    fn over(&self, x: f64, y: f64) -> bool {
+        let (x, y) = self.device(x, y);
+        let r = self.rect;
+        x >= f64::from(r.x0) && x < f64::from(r.x1) && y >= f64::from(r.y0) && y < f64::from(r.y1)
+    }
+
+    pub(crate) fn size_message(&self) -> Resize {
+        let (cols, rows) = self.core.size();
+        Resize { cols, rows, cell_w: self.image.cell_w as u16, cell_h: self.image.cell_h as u16 }
+    }
+
+    /// Tell the session the grid when it differs from what it was last told.
+    fn announce_size(&mut self, cx: &mut Cx) {
+        if !self.sink.connected() {
+            return;
+        }
+        let size = self.size_message();
+        if self.announced.as_ref() != Some(&size) {
+            self.announced = Some(size.clone());
+            self.send(Message::Resize(size), cx);
+        }
+    }
+
+    fn ensure_connected(&mut self, cx: &mut Cx) {
+        if self.started || self.rect.empty() {
+            return;
+        }
+        let Some(handle) = self.handle.clone() else { return };
+        self.started = true;
+        let size = self.size_message();
+        let hello = ViewHello { size: size.clone(), colors: palette::hello_colors(), focused: self.focused };
+        let inbox = self.inbox.clone();
+        let generation = self.generation;
+        let conn = Conn::view(&handle, &self.id, hello, self.take, move |event| {
+            inbox.borrow_mut().push_back((generation, event));
+        });
+        match conn {
+            Ok(conn) => {
+                self.sink = Sink::Conn(conn);
+                self.announced = Some(size);
+            }
+            Err(e) => self.apply(Ev::Closed(e), cx),
+        }
+    }
+
+    /// A new connection after Enter on the label. `take`: with the "take the view" flag.
+    fn reconnect(&mut self, take: bool, cx: &mut Cx) {
+        self.sink = Sink::Off;
+        self.generation += 1;
+        self.inbox.borrow_mut().clear();
+        self.queue.clear();
+        self.announced = None;
+        self.started = false;
+        self.take = take;
+        self.apply(Ev::Reconnect, cx);
+        self.ensure_connected(cx);
+    }
+
+    fn apply(&mut self, ev: Ev, cx: &mut Cx) {
+        let new = next(&self.state, &ev);
+        if new != self.state {
+            self.state = new;
+            cx.mark(self.rect);
+        }
+    }
+
+    fn send(&mut self, message: Message, cx: &mut Cx) {
+        if let Err(e) = self.sink.send(message) {
+            self.sink = Sink::Off;
+            self.apply(Ev::Closed(e), cx);
+        }
+    }
+
+    fn on_conn(&mut self, event: ConnEvent, cx: &mut Cx) {
+        match event {
+            ConnEvent::PeerNewer(_) => self.apply(Ev::PeerNewer, cx),
+            ConnEvent::Closed(reason) => self.apply(Ev::Closed(reason), cx),
+            ConnEvent::Message(message) => self.on_message(message, cx),
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8], cx: &mut Cx) {
+        self.stats.bump(&self.stats.0.bytes, bytes.len() as u64);
+        self.core.feed(bytes);
+        self.drop_box_selection();
+        self.unconsumed = true;
+        if let Some(deadline) = self.core.sync_deadline() {
+            cx.request_timer_at(deadline);
+        }
+    }
+
+    fn on_message(&mut self, message: Message, cx: &mut Cx) {
+        match message {
+            Message::Welcome(w) => {
+                self.apply(Ev::Welcome, cx);
+                if self.state == PaneState::Snapshot {
+                    self.core.reset();
+                    self.unconsumed = false;
+                    self.program = w.state.unwrap_or(ProgramState::Running);
+                    self.local.cwd = w.cwd.as_ref().map(std::path::PathBuf::from);
+                }
+            }
+            Message::Snapshot(bytes) | Message::Output(bytes) => self.feed(&bytes, cx),
+            Message::SnapshotEnd => {
+                self.apply(Ev::SnapshotEnd, cx);
+                if self.state == PaneState::Live {
+                    for input in std::mem::take(&mut self.queue) {
+                        self.send(Message::Input(input), cx);
+                    }
+                    self.unconsumed = true;
+                    if self.program != ProgramState::Running {
+                        self.apply(Ev::Program(self.program.clone()), cx);
+                    }
+                }
+            }
+            Message::ProgramState(p) => {
+                self.program = p.clone();
+                if self.state != PaneState::Snapshot {
+                    self.apply(Ev::Program(p), cx);
+                }
+            }
+            Message::CoreReset => {
+                self.core.reset();
+                self.unconsumed = false;
+                self.apply(Ev::CoreReset, cx);
+            }
+            Message::Busy => self.apply(Ev::Busy, cx),
+            Message::Refused(r) => self.apply(Ev::Refused(r.reason), cx),
+            Message::Evicted => self.apply(Ev::Evicted, cx),
+            Message::TooSlow => self.apply(Ev::TooSlow, cx),
+            Message::Closing => self.apply(Ev::Closing, cx),
+            _ => {}
+        }
+    }
+
+    fn frames_allowed(&self) -> bool {
+        !matches!(self.state, PaneState::Connecting | PaneState::Snapshot)
+    }
+
+    /// At most one frame per frame signal: `armed` is set by a taken frame and cleared by `tick`.
+    fn frame_step(&mut self, cx: &mut Cx) {
+        if !self.unconsumed || !self.frames_allowed() || self.armed {
+            return;
+        }
+        // Inside an unclosed synchronized block no frame can be taken: the bytes stay unconsumed until the block
+        // closes (its closing bytes wake the pane) or its deadline expires (the timer).
+        if self.core.in_sync_block() {
+            return;
+        }
+        self.unconsumed = false;
+        // The tick comes with the frame signal, and a frame signal follows only a commit: the pane arms itself
+        // only when it marked something, otherwise the tick would never come and no further frame would be taken.
+        if self.take_and_apply(cx) {
+            self.armed = true;
+            cx.request_tick_at(Instant::now());
+        }
+    }
+
+    /// Returns whether anything was marked for redraw.
+    fn take_and_apply(&mut self, cx: &mut Cx) -> bool {
+        let started = Instant::now();
+        let frame = self.core.take_frame();
+        self.stats.bump(&self.stats.0.take_us, started.elapsed().as_micros() as u64);
+        self.stats.bump(&self.stats.0.frames, 1);
+        let dirty = self.image.apply(&self.core, &frame, &mut self.glyphs, self.focused, &self.stats);
+        if dirty.is_empty() {
+            return false;
+        }
+        self.painted = true;
+        let (x0, x1) = (self.rect.x0, self.rect.x0 + self.image.width() as i32);
+        let ch = self.image.cell_h as i32;
+        for (top, bottom) in dirty {
+            cx.mark(Rect::new(x0, self.rect.y0 + i32::from(top) * ch, x1, self.rect.y0 + i32::from(bottom) * ch));
+        }
+        true
+    }
+
+    fn scroll_to_bottom(&mut self) {
+        self.stop_fling();
+        if self.core.display_offset() > 0 {
+            self.core.scroll_to_bottom();
+            self.unconsumed = true;
+        }
+    }
+
+    fn send_input(&mut self, bytes: Vec<u8>, cx: &mut Cx) {
+        match self.state {
+            PaneState::Live => self.send(Message::Input(bytes), cx),
+            PaneState::Connecting | PaneState::Snapshot => self.queue.push(bytes),
+            _ => {}
+        }
+    }
+
+    fn accepts_input(&self) -> bool {
+        matches!(self.state, PaneState::Live | PaneState::Connecting | PaneState::Snapshot)
+    }
+
+    fn key(&mut self, ev: &InputEvent, cx: &mut Cx) {
+        if !self.accepts_input() {
+            return;
+        }
+        let Some(key) = key_event(ev) else { return };
+        let bytes = encode_key(&key, &self.core.modes());
+        if bytes.is_empty() {
+            return;
+        }
+        self.scroll_to_bottom();
+        self.send_input(bytes, cx);
+    }
+
+    fn device(&self, x: f64, y: f64) -> (f64, f64) {
+        let k = f64::from(self.scale120) / 120.0;
+        (x * k, y * k)
+    }
+
+    fn mouse_event(&self, kind: MouseKind, button: u8, at: (f64, f64)) -> MouseEvent {
+        let (col, row) = cell_at(at.0, at.1, self.rect, self.image.cell_w, self.image.cell_h, self.image.cols, self.image.rows);
+        MouseEvent {
+            kind,
+            button,
+            col,
+            row,
+            px_x: (at.0 - f64::from(self.rect.x0)).max(0.0) as u32,
+            px_y: (at.1 - f64::from(self.rect.y0)).max(0.0) as u32,
+            mods: keys_mods(&self.mods),
+        }
+    }
+
+    /// A button or motion goes to the program only when it asked for the mouse and Shift is not held.
+    fn mouse(&mut self, kind: MouseKind, button: u8, cx: &mut Cx) {
+        let modes = self.core.modes();
+        if self.state != PaneState::Live || modes.mouse == MouseMode::Off || self.mods.shift {
+            return;
+        }
+        let event = self.mouse_event(kind, button, self.pointer);
+        if kind == MouseKind::Move {
+            let cell = (event.col, event.row);
+            if self.last_cell == Some(cell) && modes.mouse_enc != rustam_keys::MouseEncoding::SgrPixels {
+                return;
+            }
+            self.last_cell = Some(cell);
+        }
+        let bytes = encode_mouse(event, &modes);
+        if !bytes.is_empty() {
+            self.send_input(bytes, cx);
+        }
+    }
+
+    fn wheel(&mut self, x: f64, y: f64, steps: f64, cx: &mut Cx) {
+        self.wheel_acc += steps;
+        let whole = self.wheel_acc.trunc();
+        self.wheel_acc -= whole;
+        let modes = self.core.modes();
+        let at = self.device(x, y);
+        let plan = wheel_plan(&modes, self.mods.shift, whole as i32);
+        self.report_plan(plan, &modes, at, cx);
+    }
+
+    /// What a wheel plan does: steps to the program, or the history moves. Shared by the wheel and the finger.
+    fn report_plan(&mut self, plan: WheelPlan, modes: &Modes, at: (f64, f64), cx: &mut Cx) {
+        match plan {
+            WheelPlan::Nothing => {}
+            WheelPlan::Mouse { up, count } => {
+                if self.state == PaneState::Live {
+                    self.wheel_report(modes, up, count, at, cx);
+                }
+            }
+            WheelPlan::Arrows { up, count } => {
+                if self.state == PaneState::Live {
+                    let plain = Modes { mouse: MouseMode::Off, ..*modes };
+                    self.wheel_report(&plain, up, count, at, cx);
+                }
+            }
+            WheelPlan::History(lines) => self.scroll_view(lines),
+        }
+    }
+
+    /// A button of the pointer at `(x, y)` (points of the window): the node's own part first, then the program's.
+    fn button_event(&mut self, x: f64, y: f64, button: u32, pressed: bool, cx: &mut Cx) {
+        self.pointer = self.device(x, y);
+        if self.local_button(button, pressed, cx) {
+            // taken by the node: selection, link, path
+        } else if let Some(index) = button_index(button) {
+            if pressed {
+                self.held = Some(index);
+                self.mouse(MouseKind::Press, index, cx);
+            } else {
+                self.held = None;
+                self.mouse(MouseKind::Release, index, cx);
+            }
+        }
+    }
+
+    fn wheel_report(&mut self, modes: &Modes, up: bool, count: u32, at: (f64, f64), cx: &mut Cx) {
+        let kind = if up { MouseKind::WheelUp } else { MouseKind::WheelDown };
+        let event = self.mouse_event(kind, 0, at);
+        for _ in 0..count {
+            let bytes = encode_mouse(event, modes);
+            if !bytes.is_empty() {
+                self.send_input(bytes, cx);
+            }
+        }
+    }
+
+    fn set_focus(&mut self, focused: bool, cx: &mut Cx) {
+        if self.focused == focused {
+            return;
+        }
+        self.focused = focused;
+        self.send(Message::Focus(Focus { focused }), cx);
+        // The cursor row is drawn again: a block cursor is hollow while the window is not focused.
+        if let Some(cursor) = self.core.cursor() {
+            let frame = rustam_term::Frame { rows: vec![cursor.row], ..rustam_term::Frame::default() };
+            let dirty = self.image.apply(&self.core, &frame, &mut self.glyphs, self.focused, &self.stats);
+            let (x0, x1) = (self.rect.x0, self.rect.x0 + self.image.width() as i32);
+            let ch = self.image.cell_h as i32;
+            for (top, bottom) in dirty {
+                cx.mark(Rect::new(x0, self.rect.y0 + i32::from(top) * ch, x1, self.rect.y0 + i32::from(bottom) * ch));
+            }
+        }
+    }
+
+    fn paint(&self, canvas: &mut Canvas<'_>, status: Option<&str>) {
+        let bg = [palette::BG[0], palette::BG[1], palette::BG[2], 255];
+        let scale = self.scale120;
+        let rect = self.rect;
+        if !self.painted {
+            canvas.fill_rect(rect, bg);
+            if let Some(text) = status {
+                let style = label_style(18.0);
+                let m = canvas.measure_text(text, &style);
+                let x = rect.x0 + (rect.width() - m.w as i32).max(0) / 2;
+                let y = rect.y0 + (rect.height() - m.h as i32).max(0) / 2;
+                canvas.draw_text(x, y, text, &style);
+            }
+            return;
+        }
+        let image = Rect::new(rect.x0, rect.y0, rect.x0 + self.image.width() as i32, rect.y0 + self.image.height() as i32);
+        canvas.fill_rect(Rect::new(image.x1, rect.y0, rect.x1, rect.y1), bg);
+        canvas.fill_rect(Rect::new(rect.x0, image.y1, rect.x1, rect.y1), bg);
+        canvas.copy_block(image, &self.image.data, self.image.width(), PixelOrder::Bgra);
+        if let Some(text) = status {
+            let bar = Rect::new(rect.x0, (rect.y1 - edge_px(24, scale) as i32).max(rect.y0), rect.x1, rect.y1);
+            canvas.fill_rect(bar, [28, 36, 48, 255]);
+            canvas.draw_text(bar.x0 + edge_px(10, scale) as i32, bar.y0 + edge_px(3, scale) as i32, text, &label_style(14.0));
+        }
+    }
+}
+
+fn label_style(size_px: f32) -> TextStyle {
+    TextStyle {
+        family: "DejaVu Sans".into(),
+        size_px,
+        colour: [230, 239, 245, 255],
+        tabular_figures: false,
+        bold: false,
+        dpr: 1.0,
+        opacity: 1.0,
+    }
+}
+
+impl Content for Pane {
+    fn resize(&mut self, logical: Size, scale120: u32, cx: &mut Cx) {
+        let device = device_size(logical, scale120);
+        self.set_rect(Rect::full(device), scale120, cx);
+    }
+
+    fn event(&mut self, ev: InputEvent, cx: &mut Cx) {
+        // Any new input but a finger's move ends the glide of an earlier lift.
+        if matches!(ev, InputEvent::Wheel { .. } | InputEvent::Key { pressed: true, .. } | InputEvent::PointerButton { pressed: true, .. })
+        {
+            self.stop_fling();
+        }
+        match &ev {
+            InputEvent::KeyboardFocus(focused) => self.set_focus(*focused, cx),
+            InputEvent::Modifiers(m) => self.mods = *m,
+            InputEvent::Key { keysym, pressed: true, repeat: false, .. }
+                if matches!(*keysym, KEY_ENTER | KEY_KP_ENTER) && enter_action(&self.state).is_some() =>
+            {
+                if let Some(take) = enter_action(&self.state) {
+                    self.reconnect(take, cx);
+                }
+            }
+            // While the input method composes, it owns the keyboard: the compositor sends no keys then, and a key that
+            // still arrives is not the program's.
+            InputEvent::Key { .. } if self.image.preedit.is_some() => {}
+            InputEvent::Key { .. } => {
+                if !self.chord_key(&ev, cx) {
+                    self.key(&ev, cx);
+                }
+            }
+            InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => {
+                self.pointer = self.device(*x, *y);
+                if !self.drag_to() {
+                    self.mouse(MouseKind::Move, self.held.unwrap_or(3), cx);
+                }
+            }
+            InputEvent::PointerLeave => {}
+            InputEvent::PointerButton { x, y, button, pressed } => {
+                self.button_event(*x, *y, *button, *pressed, cx);
+            }
+            InputEvent::Wheel { x, y, vertical_steps, .. } => {
+                self.pointer = self.device(*x, *y);
+                self.wheel(*x, *y, *vertical_steps, cx);
+            }
+            InputEvent::Pasted { content, .. } => self.pasted(content.clone(), cx),
+            InputEvent::Preedit { text, cursor } => {
+                if self.ime_area().is_some() {
+                    self.set_preedit(text.clone(), *cursor, cx);
+                }
+            }
+            InputEvent::Commit(text) => {
+                if self.accepts_input() && !text.is_empty() {
+                    self.scroll_to_bottom();
+                    self.send_input(text.clone().into_bytes(), cx);
+                }
+            }
+            // A list of files dropped on the node goes in as a pasted list of files.
+            InputEvent::Dropped { content: content @ crate::app::Pasted::Files(_), .. } => self.pasted(content.clone(), cx),
+            InputEvent::Dropped { .. } => {}
+            InputEvent::Touch { id, phase, x, y, time_ms } => self.touch_event(*id, *phase, *x, *y, *time_ms, cx),
+        }
+        self.frame_step(cx);
+        self.sync_ime(cx);
+    }
+
+    fn tick(&mut self, now: Instant, cx: &mut Cx) {
+        self.armed = false;
+        // The glide of a lifted finger goes on the frame clock and asks for its own next tick, whatever `armed` says.
+        self.fling_step(now, cx);
+        self.frame_step(cx);
+        self.sync_ime(cx);
+    }
+
+    fn accepts_drop(&self, x: f64, y: f64) -> bool {
+        self.over(x, y)
+    }
+
+    fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]) {
+        if self.rect.empty() {
+            return;
+        }
+        let status = status_text(&self.state);
+        for &d in damage {
+            let clip = d.intersect(self.rect);
+            if clip.empty() {
+                continue;
+            }
+            canvas.with_clip(clip, |canvas| self.paint(canvas, status.as_deref()));
+        }
+    }
+
+    fn attach(&mut self, handle: &LoopHandle<'static, Win>) {
+        self.handle = Some(handle.clone());
+        if !self.rect.empty() {
+            self.ensure_connected(&mut Cx::default());
+        }
+    }
+
+    fn wake(&mut self, cx: &mut Cx) {
+        loop {
+            let item = self.inbox.borrow_mut().pop_front();
+            let Some((generation, event)) = item else { break };
+            if generation == self.generation {
+                self.on_conn(event, cx);
+            }
+        }
+        if !self.local.waiting.is_empty() {
+            self.arm_pastes(Instant::now(), cx);
+        }
+        self.frame_step(cx);
+        self.sync_ime(cx);
+    }
+
+    /// Two terms can come here: the end of a synchronized-output block (the core checks its own deadline) and the
+    /// settle time of a text waiting for the input box (`serve_pastes`). Whatever is still ahead is asked for again.
+    fn timer(&mut self, now: Instant, cx: &mut Cx) {
+        self.core.expire_sync();
+        self.unconsumed = true;
+        self.serve_pastes(now, cx);
+        self.frame_step(cx);
+        self.sync_ime(cx);
+        self.request_timer(cx);
+    }
+}

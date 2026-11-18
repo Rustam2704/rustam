@@ -1,0 +1,205 @@
+#[allow(dead_code)]
+mod app;
+mod anim;
+mod demo;
+mod kinetic;
+mod term;
+mod ui;
+mod wl;
+#[allow(dead_code, unused_imports)]
+#[path = "/home/user/ai/claude/setup/rust/sky-panel/src/render"]
+mod panel_render {
+    pub mod frame;
+    pub mod text;
+}
+
+use app::Cx;
+use demo::Demo;
+use anim::RenderStats;
+use ui::{Ui, UiStats, parse_script};
+use ui::model::Model;
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::error::Error;
+use std::time::Duration;
+use term::Pane;
+use rustam_instance::{Claim, Command, Request};
+
+struct Options {
+    blink: f64,
+    stats: bool,
+    exit_after: Option<Duration>,
+    blink_on_start: bool,
+    demo: bool,
+    sample: bool,
+    freeze_anim: bool,
+    script: Vec<ui::ScriptAction>,
+    attach: Option<String>,
+    take: bool,
+    instance: Option<String>,
+    tray: bool,
+    commands: Vec<Command>,
+}
+/// The options of the old hub (`--select`, `--open-new`, `--open-resume`) and `--instance` are taken by `rustam-instance`;
+/// the rest are the window's own.
+fn parse(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<Option<Options>, String> {
+    let mut out = Options {
+        blink: 5.0,
+        stats: false,
+        exit_after: None,
+        blink_on_start: false,
+        demo: false,
+        sample: false,
+        freeze_anim: false,
+        script: Vec::new(),
+        attach: None,
+        take: false,
+        instance: None,
+        tray: false,
+        commands: Vec::new(),
+    };
+    let cli = rustam_instance::parse_cli(args, cwd)?;
+    out.commands = cli.commands;
+    out.instance = cli.instance;
+    let mut args = cli.rest.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "rustam — Wayland window\n\nUsage: rustam [--attach ID [--take]] [--sample] [--freeze-anim] [--demo] [--instance NAME] [--tray] [--select DIR] [--open-new DIR] [--open-resume DIR ID] [--script ACTIONS] [--exit-after S] [--stats]\n\nOptions:\n  --attach ID       Show one terminal view of the session\n  --take            Take the terminal view from another window\n  --instance NAME   A separate window of its own: its own name on the bus and window-NAME.json instead of window.json (for tests)\n  --tray            Put an icon in the tray that glows while a session works (not in the --sample, --demo and --attach modes)
+  --select DIR      Show the project of DIR (an open window takes it; so do --open-new and --open-resume)\n  --open-new DIR    Select the project of DIR and start a session in it, as the + button does\n  --open-resume DIR ID  Select the project of DIR and start a session that resumes the Claude conversation ID\n  --sample          Show built-in sample projects instead of the hub data\n  --freeze-anim     Draw status dots as a still first frame; no animation clock\n  --demo            Show the old animation demo\n  --script ACTIONS  Semicolon-separated actions: select-project N;select-session N;scroll-projects DY;hover X,Y;new-session;type TEXT (\\n is Enter);resume-tab;drop-tab;wait MS (N is zero-based)\n  --exit-after S    Exit after S seconds\n  --stats           Print statistics\n  --blink N         Demo animation ticks per second (default: 5)\n  --blink-on-start  Start demo animations immediately\n  --help            Show this help"
+                );
+                return Ok(None);
+            }
+            "--stats" => out.stats = true,
+            "--attach" => out.attach = Some(args.next().ok_or("--attach needs ID")?),
+            "--take" => out.take = true,
+            "--tray" => out.tray = true,
+            "--demo" => out.demo = true,
+            "--sample" => out.sample = true,
+            "--freeze-anim" => out.freeze_anim = true,
+            "--script" => out.script = parse_script(&args.next().ok_or("--script needs ACTIONS")?)?,
+            "--blink-on-start" => out.blink_on_start = true,
+            "--blink" => {
+                let raw = args.next().ok_or("--blink needs N")?;
+                out.blink = raw.parse::<f64>().map_err(|_| "invalid --blink value")?;
+                if !out.blink.is_finite() || out.blink <= 0.0 {
+                    return Err("--blink must be positive and finite".into());
+                }
+            }
+            "--exit-after" => {
+                let raw = args.next().ok_or("--exit-after needs S")?;
+                let secs = raw
+                    .parse::<f64>()
+                    .map_err(|_| "invalid --exit-after value")?;
+                if !secs.is_finite() || secs < 0.0 {
+                    return Err("--exit-after must be nonnegative and finite".into());
+                }
+                out.exit_after = Some(Duration::from_secs_f64(secs));
+            }
+            _ => return Err(format!("unknown option: {arg}")),
+        }
+    }
+    if out.take && out.attach.is_none() { return Err("--take needs --attach".into()); }
+    Ok(Some(out))
+}
+/// The token that the launcher gave this process to ask for the focus. It is taken out of the environment, so the
+/// programs that this process starts do not inherit it.
+fn take_activation_token() -> Option<String> {
+    let token = std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|t| !t.is_empty());
+    // SAFETY: called at the start of `main`, before this process has started any thread.
+    unsafe { std::env::remove_var("XDG_ACTIVATION_TOKEN") };
+    token
+}
+/// The one-window rule: take the bus name before the window exists, or give the commands to the window that has it.
+fn single_instance(instance: Option<String>, own: Request, inbox: ui::Inbox) -> wl::BeforeWindow {
+    Box::new(move |handle| {
+        let claim = rustam_instance::claim(handle, instance.as_deref(), own, move |request| inbox.borrow_mut().push(request))?;
+        Ok(match claim {
+            Claim::First(first) => Some(Box::new(first) as wl::Guard),
+            Claim::Forwarded => None,
+        })
+    })
+}
+fn main() -> Result<(), Box<dyn Error>> {
+    let token = take_activation_token();
+    let cwd = std::env::current_dir()?;
+    let Some(options) = parse(std::env::args().skip(1), &cwd).map_err(|e| format!("{e}; try --help"))? else {
+        return Ok(());
+    };
+    let render_stats = Arc::new(RenderStats::default());
+    let mut cx = Cx::default();
+    let ui_stats = Arc::new(UiStats::default());
+    let term_stats = term::Stats::default();
+    let mut before: wl::BeforeWindow = Box::new(|_| Ok(Some(Box::new(()) as wl::Guard)));
+    let content: Box<dyn app::Content> = if let Some(id) = &options.attach {
+        Box::new(Pane::new(id.clone(), options.take, term_stats.clone())?)
+    } else if options.demo {
+        let mut demo = Demo::new(options.blink, options.blink_on_start, render_stats.clone());
+        demo.initial(&mut cx);
+        Box::new(demo)
+    } else {
+        let mut ui = Ui::new(Model::sample(), ui_stats.clone(), render_stats.clone(), options.script);
+        ui.freeze_anim = options.freeze_anim;
+        if !options.sample {
+            ui.open_state(rustam_state::state_path(options.instance.as_deref(), &|name| std::env::var_os(name))?);
+            ui.live_data(rustam_data::load::Paths::from_env());
+            let inbox: ui::Inbox = Rc::new(RefCell::new(Vec::new()));
+            ui.set_inbox(inbox.clone());
+            if options.tray { ui.want_tray(ui::tray::config(options.instance.as_deref())?); }
+            before = single_instance(options.instance.clone(), Request { commands: options.commands, activation_token: token }, inbox);
+        }
+        ui.initial(&mut cx);
+        Box::new(ui)
+    };
+    let stats = wl::run(content, cx, options.exit_after, before)?;
+    if options.stats {
+        if options.attach.is_some() {
+            term_stats.print();
+            return Ok(());
+        }
+        let (renders, cache_hits) = render_stats.counts();
+        let (rebuilds, layouts, marked_area) = ui_stats.counts();
+        let [records, gone, bg_changed, bg, tasks, loads] = ui_stats.events();
+        println!("cpu_ms={} events: records={records} gone={gone} bg_changed={bg_changed} bg={bg} tasks={tasks} full_loads={loads}", ui::data::cpu_ms().map_or_else(|| "?".to_string(), |v| v.to_string()));
+        println!(
+            "commits={} frame_signals={} ticks={} damage_pixels={} tree_rebuilds={} layouts={} marked_area={} player_renders={} cache_hits={}",
+            stats.commits, stats.frames, stats.ticks, stats.damage_pixels, rebuilds, layouts, marked_area, renders, cache_hits
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn args(list: &[&str]) -> Vec<String> { list.iter().map(|s| s.to_string()).collect() }
+    #[test]
+    fn hub_keys_and_window_keys_may_come_in_any_order() {
+        let cwd = std::env::temp_dir();
+        let options = parse(args(&["--freeze-anim", "--open-resume", "beta", "id1", "--instance", "probe7e", "--exit-after", "2", "--select", "alpha", "--open-new", "gamma", "--script", "new-session;type hi\\n;resume-tab;drop-tab"]), &cwd).unwrap().unwrap();
+        assert_eq!(options.commands, vec![Command::OpenResume(cwd.join("beta"), "id1".into()), Command::Select(cwd.join("alpha")), Command::OpenNew(cwd.join("gamma"))]);
+        assert_eq!(options.instance.as_deref(), Some("probe7e"));
+        assert!(options.freeze_anim && options.exit_after == Some(Duration::from_secs(2)) && options.script.len() == 4);
+    }
+    #[test]
+    fn no_keys_means_no_commands_and_bad_keys_are_errors() {
+        let cwd = std::env::temp_dir();
+        let options = parse(Vec::new(), &cwd).unwrap().unwrap();
+        assert!(options.commands.is_empty() && options.instance.is_none() && options.attach.is_none());
+        assert!(parse(args(&["--open-resume", "beta"]), &cwd).is_err());
+        assert!(parse(args(&["--instance", "bad-name"]), &cwd).is_err());
+        assert!(parse(args(&["--take"]), &cwd).is_err());
+        assert!(parse(args(&["--select", "a", "--wat"]), &cwd).is_err());
+        let attach = parse(args(&["--attach", "s1", "--take", "--instance", "x"]), &cwd).unwrap().unwrap();
+        assert_eq!((attach.attach.as_deref(), attach.take, attach.instance.as_deref()), (Some("s1"), true, Some("x")));
+    }
+    #[test]
+    fn the_tray_is_off_unless_the_key_is_given() {
+        let cwd = std::env::temp_dir();
+        assert!(!parse(Vec::new(), &cwd).unwrap().unwrap().tray);
+        assert!(parse(args(&["--tray", "--instance", "x"]), &cwd).unwrap().unwrap().tray);
+    }
+}

@@ -1,0 +1,281 @@
+//! Shared wire contract and pure launch metadata for rustam processes.
+
+pub mod claude_launch;
+pub mod frame;
+pub mod names;
+pub mod osc7501;
+pub mod unit;
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const PROTO: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NegotiatedVersion {
+    Compatible(u32),
+    PeerNewer { common: u32, peer: u32 },
+}
+
+pub fn negotiate_version(peer: u32) -> NegotiatedVersion {
+    if peer > PROTO {
+        NegotiatedVersion::PeerNewer {
+            common: PROTO,
+            peer,
+        }
+    } else {
+        NegotiatedVersion::Compatible(peer)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    View,
+    Observer,
+    Event,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub proto: u32,
+    pub role: Role,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+    #[serde(default)]
+    pub cell_w: Option<u16>,
+    #[serde(default)]
+    pub cell_h: Option<u16>,
+    #[serde(default)]
+    pub colors: BTreeMap<String, String>,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub take: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Welcome {
+    pub proto: u32,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub program_pid: Option<u32>,
+    #[serde(default)]
+    pub program_name: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub state: Option<ProgramState>,
+    #[serde(default)]
+    pub claude_session_id: Option<String>,
+    #[serde(default)]
+    pub agents: Agents,
+    #[serde(default)]
+    pub stream_status: Option<osc7501::StreamStatus>,
+    /// Size of the session's screen in cells; absent from a session older than this field.
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resize {
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_w: u16,
+    pub cell_h: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Colors {
+    pub colors: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Focus {
+    pub focused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardStore {
+    pub target: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardRequest {
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EndMode {
+    Close,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct End {
+    pub mode: EndMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProgramState {
+    Running,
+    CloseRequested,
+    Exited {
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+    Leftover,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Agent {
+    #[serde(default)]
+    pub background: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundTask {
+    pub id: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Agents {
+    #[serde(default)]
+    pub by_id: BTreeMap<String, Agent>,
+    #[serde(default)]
+    pub tasks: Vec<BackgroundTask>,
+}
+
+impl Agents {
+    pub fn start(&mut self, id: impl Into<String>) {
+        self.by_id.insert(id.into(), Agent::default());
+    }
+    pub fn end(&mut self, id: &str) {
+        self.by_id.remove(id);
+    }
+    pub fn mark_background(&mut self, id: &str) {
+        if let Some(agent) = self.by_id.get_mut(id) {
+            agent.background = true;
+        }
+    }
+    pub fn replace(&mut self, agents: BTreeMap<String, Agent>, tasks: Vec<BackgroundTask>) {
+        self.by_id = agents;
+        self.tasks = tasks;
+    }
+    pub fn turn_interrupted(&mut self) {
+        self.by_id.retain(|_, agent| agent.background);
+    }
+    pub fn clear(&mut self) {
+        self.by_id.clear();
+        self.tasks.clear();
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Process {
+    pub pid: u32,
+    pub comm: String,
+    pub detached: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alive {
+    pub time: String,
+    pub processes: Vec<Process>,
+    pub agents: Agents,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Title {
+    pub title: String,
+}
+
+pub fn split_title(title: &str) -> (Option<char>, &str) {
+    let mut chars = title.char_indices();
+    if let (Some((_, symbol)), Some((end, ' '))) = (chars.next(), chars.next())
+        && !symbol.is_alphanumeric()
+        && !symbol.is_whitespace()
+    {
+        return (Some(symbol), &title[end + 1..]);
+    }
+    (None, title)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookEvent {
+    pub name: String,
+    pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rejected {
+    pub reason: String,
+}
+
+/// The Claude Code conversation the program runs now. It becomes known after the start and changes on resume
+/// or clear, so observers get it as its own message, not only in `Welcome`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeSession {
+    pub id: String,
+}
+
+/// The session turned a view down; unlike `Busy` ("try again with the take flag") this one is final.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refused {
+    pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agents_operations() {
+        let mut a = Agents::default();
+        a.start("a");
+        a.start("b");
+        a.end("missing");
+        assert_eq!(a.by_id.len(), 2);
+        a.mark_background("b");
+        a.mark_background("missing");
+        a.turn_interrupted();
+        assert_eq!(a.by_id.keys().collect::<Vec<_>>(), vec![&"b".to_string()]);
+        a.end("b");
+        assert!(a.by_id.is_empty());
+        let mut list = BTreeMap::new();
+        list.insert("c".into(), Agent { background: true });
+        a.replace(
+            list,
+            vec![BackgroundTask {
+                id: "job".into(),
+                kind: "shell".into(),
+            }],
+        );
+        assert_eq!(a.tasks.len(), 1);
+        assert!(a.by_id.contains_key("c"));
+        a.clear();
+        assert_eq!(a, Agents::default());
+    }
+
+    #[test]
+    fn title_and_version() {
+        assert_eq!(split_title("✳ Claude Code"), (Some('✳'), "Claude Code"));
+        assert_eq!(split_title("◐ rustam-3"), (Some('◐'), "rustam-3"));
+        assert_eq!(split_title("bash"), (None, "bash"));
+        assert_eq!(
+            negotiate_version(2),
+            NegotiatedVersion::PeerNewer { common: 1, peer: 2 }
+        );
+        assert_eq!(negotiate_version(1), NegotiatedVersion::Compatible(1));
+    }
+}

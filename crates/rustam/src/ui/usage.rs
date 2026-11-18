@@ -1,0 +1,330 @@
+//! The usage ring and the window of the limits (Claude, Codex, Antigravity, Flow).
+//!
+//! Who owns what:
+//! - what was read from each source, whether a source is being read now, and whether the window is open: `Usage`
+//!   (the field `Ui.usage`), nobody else. "Is being read" lives only here, so a source is never read twice at once;
+//! - when a source is read — by events only, never on a timer: Codex (a local file, no network) once when the window
+//!   starts; when the window of limits opens, every source whose reading is older than its limit (Claude 120 s, Flow
+//!   600 s; the others at every opening) and that is not being read. A reading is one worker thread that ends with
+//!   it; the result comes to the loop through a channel and is taken in `Ui::wake`;
+//! - the ring: `Picture` keeps the arcs made from Claude's week and the picture made from them. The picture is made
+//!   again only when the arcs (or the size on the screen) change;
+//! - the sample window (`--sample`) has two made-up limits and reads nothing;
+//! - what is not here: the "Refresh" button, the "Updated HH:MM" footer, the "off" mark of a disabled source.
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::f32::consts::{FRAC_PI_2, TAU};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+use calloop::{LoopHandle, channel};
+use chrono::Local;
+use rustam_data::store::usage::{self as store, CLAUDE_WEEK, Pool};
+use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, ImageSource, ImageSpec, Justify, Key, Kind, Leaf, Node, Overlay, Side, Stroke, logical_px};
+use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Transform};
+use crate::wl::Win;
+use super::account::pipe;
+use super::text::rgba;
+use super::widgets::{MUTED, fill, fixed, text, vscroll};
+
+/// The image of the ring in the tree.
+pub const RING_ASSET: u64 = 0x5249_4e47;
+/// The scrolling list of the window of limits.
+pub const USAGE_SCROLL: Key = Key(105);
+const BUTTON: f32 = 28.0;
+const RING: f32 = 22.0;
+const WIDTH: f32 = 420.0;
+const MAX_HEIGHT: f32 = 600.0;
+const PAD: f32 = 4.0;
+const BAR: f32 = 100.0;
+
+pub fn ring_key() -> Key { Key::from_text("usage-ring") }
+pub fn popup_key() -> Key { Key::from_text("usage-popup") }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source { Claude, Codex, AgySecond, AgyMain, FlowSecond, FlowMain }
+impl Source {
+    /// The order of the sections of the window.
+    pub const ALL: [Source; 6] = [Source::Claude, Source::Codex, Source::AgySecond, Source::AgyMain, Source::FlowSecond, Source::FlowMain];
+    fn index(self) -> usize { Self::ALL.iter().position(|s| *s == self).unwrap_or(0) }
+    fn title(self) -> &'static str {
+        match self {
+            Source::Claude => "Claude", Source::Codex => "Codex",
+            Source::AgySecond => "Antigravity · second", Source::AgyMain => "Antigravity · main",
+            Source::FlowSecond => "Flow · second", Source::FlowMain => "Flow · main",
+        }
+    }
+    /// A reading younger than this is not asked again at an opening; `None`: the source is read at every opening.
+    fn max_age(self) -> Option<Duration> {
+        match self {
+            Source::Claude => Some(Duration::from_secs(120)),
+            Source::FlowSecond | Source::FlowMain => Some(Duration::from_secs(600)),
+            _ => None,
+        }
+    }
+    /// The real reading (a file, the network, a program): only a worker thread calls it.
+    fn fetch(self) -> Result<Vec<Pool>, String> {
+        match self {
+            Source::Claude => store::fetch_claude(), Source::Codex => store::fetch_codex(),
+            Source::AgySecond => store::fetch_agy("second"), Source::AgyMain => store::fetch_agy("main"),
+            Source::FlowSecond => store::fetch_flow("second"), Source::FlowMain => store::fetch_flow("main"),
+        }
+    }
+}
+
+type Done = (Source, Result<Vec<Pool>, String>);
+
+#[derive(Default)]
+struct Slot { pools: Vec<Pool>, error: Option<String>, at: Option<Instant>, reading: bool }
+
+/// A piece of the ring in thousandths of the circle, clockwise from the top.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arc { start: u16, len: u16, color: [u8; 3] }
+
+/// The colour of a level of use: up to 25 blue, 50 green, 75 yellow, above red.
+fn level(percent: f64) -> [u8; 3] {
+    if percent <= 25.0 { [27, 167, 233] } else if percent <= 50.0 { [82, 200, 120] } else if percent <= 75.0 { [232, 197, 71] } else { [229, 72, 77] }
+}
+fn permille(percent: f64) -> u16 { (percent * 10.0).round().clamp(0.0, 1000.0) as u16 }
+/// The arcs of Claude's week: the share of the week that one model's use takes (in the colour of the model's own
+/// level), a gap of 0.03 of the circle, the rest of the week (in the colour of the week's level). No week, no arcs.
+pub fn arcs_of(pools: &[Pool]) -> Vec<Arc> {
+    let Some(week) = pools.iter().find(|p| p.name == CLAUDE_WEEK).and_then(|p| p.used_percent).map(|w| w.clamp(0.0, 100.0)) else { return Vec::new() };
+    let model = pools.iter().find_map(|p| Some((p.used_percent?, p.week_share?))).filter(|(_, share)| *share > 0.0);
+    let Some((own, share)) = model else { return vec![Arc { start: 0, len: permille(week), color: level(week) }].into_iter().filter(|a| a.len > 0).collect() };
+    let share = share.clamp(0.0, week);
+    let first = Arc { start: 0, len: permille(share), color: level(own) };
+    let start = first.len + 30;
+    let rest = Arc { start, len: permille(week - share).min(1000_u16.saturating_sub(start)), color: level(week) };
+    [first, rest].into_iter().filter(|a| a.len > 0).collect()
+}
+
+fn stroke_arc(pixmap: &mut Pixmap, centre: f32, radius: f32, width: f32, from: f32, len: f32, rgb: [u8; 3]) {
+    if len <= 0.0 { return; }
+    let steps = ((len * 120.0).ceil() as usize).max(2);
+    let mut path = PathBuilder::new();
+    for i in 0..=steps {
+        let angle = (from + len * i as f32 / steps as f32) * TAU - FRAC_PI_2;
+        let (x, y) = (centre + radius * angle.cos(), centre + radius * angle.sin());
+        if i == 0 { path.move_to(x, y); } else { path.line_to(x, y); }
+    }
+    let Some(path) = path.finish() else { return };
+    let mut paint = Paint::default();
+    paint.set_color_rgba8(rgb[0], rgb[1], rgb[2], 255);
+    paint.anti_alias = true;
+    let stroke = tiny_skia::Stroke { width, line_cap: LineCap::Butt, line_join: LineJoin::Round, ..tiny_skia::Stroke::default() };
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+/// The ring: the track (#2a2a2a, 3.5 of 22) and the arcs over it.
+fn render(arcs: &[Arc], px: u32) -> Option<Pixmap> {
+    let mut pixmap = Pixmap::new(px, px)?;
+    let size = px as f32;
+    let width = size * 3.5 / RING;
+    let (centre, radius) = (size / 2.0, (size - width) / 2.0);
+    stroke_arc(&mut pixmap, centre, radius, width, 0.0, 1.0, [42, 42, 42]);
+    for arc in arcs { stroke_arc(&mut pixmap, centre, radius, width, f32::from(arc.start) / 1000.0, f32::from(arc.len) / 1000.0, arc.color); }
+    Some(pixmap)
+}
+
+/// The arcs and the picture made from them.
+#[derive(Default)]
+pub struct Picture {
+    arcs: Vec<Arc>,
+    pixmap: Option<Pixmap>,
+    /// How many times the picture was made.
+    pub renders: usize,
+}
+impl Picture {
+    /// New arcs; the picture is dropped only when they differ. True when they did.
+    pub fn set(&mut self, arcs: Vec<Arc>) -> bool {
+        if self.arcs == arcs { return false; }
+        self.arcs = arcs; self.pixmap = None; true
+    }
+    /// The picture at `px` pixels a side, made again only when there is none of that size.
+    pub fn pixmap(&mut self, px: u32) -> Option<&Pixmap> {
+        if self.pixmap.as_ref().is_none_or(|p| p.width() != px) {
+            self.pixmap = render(&self.arcs, px);
+            self.renders += 1;
+        }
+        self.pixmap.as_ref()
+    }
+}
+
+#[derive(Default)]
+pub struct Usage {
+    slots: [Slot; 6],
+    /// The window reads the real sources (not the `--sample` one).
+    live: bool,
+    pub open: bool,
+    pub picture: Picture,
+    inbox: Rc<RefCell<VecDeque<Done>>>,
+    tx: Option<channel::Sender<Done>>,
+    /// The readings asked for, for the tests (the worker is not started without a loop).
+    #[cfg(test)]
+    pub asked: Vec<Source>,
+}
+impl Usage {
+    /// The `--sample` window: two made-up limits of Claude, nothing is read.
+    pub fn sample() -> Self {
+        let mut usage = Self::default();
+        let pool = |name: &str, short: &str, percent: f64, detail: &str| Pool { name: name.into(), short: short.into(), used_percent: Some(percent), detail: detail.into(), resets_at: None, week_share: None };
+        usage.slots[0].pools = vec![pool("Claude — 5 hours", "5h", 23.0, "resets 18:40"), pool(CLAUDE_WEEK, "Week", 41.0, "resets Thu 09:00")];
+        usage.picture.set(arcs_of(&usage.slots[0].pools));
+        usage
+    }
+    /// The window now reads the real sources: what the sample showed goes away.
+    pub fn go_live(&mut self) {
+        self.slots = Default::default(); self.live = true; self.open = false;
+        self.picture.set(Vec::new());
+    }
+    pub fn attach(&mut self, handle: &LoopHandle<'static, Win>) { self.tx = pipe(handle, self.inbox.clone(), "usage"); }
+    /// Whether `source` is to be read at `now`: it is not being read, and its last reading is older than its limit.
+    fn wanted(&self, source: Source, now: Instant) -> bool {
+        let slot = &self.slots[source.index()];
+        self.live && !slot.reading && match (source.max_age(), slot.at) {
+            (Some(age), Some(at)) => now.saturating_duration_since(at) > age,
+            _ => true,
+        }
+    }
+    /// Start the reading of `source` on a worker. Without a loop (a test) it waits for `finish`.
+    fn request(&mut self, source: Source) {
+        self.slots[source.index()].reading = true;
+        #[cfg(test)]
+        self.asked.push(source);
+        let Some(tx) = self.tx.clone() else { return };
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| source.fetch()).unwrap_or_else(|_| Err("worker panicked".into()));
+            let _ = tx.send((source, result));
+        });
+    }
+    /// The start of the window: only Codex, which reads a local file.
+    pub fn startup(&mut self, now: Instant) {
+        if self.wanted(Source::Codex, now) { self.request(Source::Codex); }
+    }
+    /// The window of limits opens: the sources that are due are read. True when the screen changed.
+    pub fn open_window(&mut self, now: Instant) -> bool {
+        if self.open { return false; }
+        self.open = true;
+        for source in Source::ALL { if self.wanted(source, now) { self.request(source); } }
+        true
+    }
+    pub fn close(&mut self) -> bool { std::mem::take(&mut self.open) }
+    /// A reading is done. An error keeps the numbers of the last good reading. True when the screen changes.
+    pub fn finish(&mut self, source: Source, result: Result<Vec<Pool>, String>, now: Instant) -> bool {
+        let slot = &mut self.slots[source.index()];
+        slot.reading = false; slot.at = Some(now);
+        match result { Ok(pools) => { slot.pools = pools; slot.error = None; } Err(error) => slot.error = Some(error) }
+        if source == Source::Claude { self.picture.set(arcs_of(&self.slots[0].pools)); }
+        true
+    }
+    /// Take the finished readings from the loop; true when the screen changes.
+    pub fn take(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        loop {
+            let done = self.inbox.borrow_mut().pop_front();
+            let Some((source, result)) = done else { break };
+            changed |= self.finish(source, result, now);
+        }
+        changed
+    }
+
+    /// "Claude week: N% · detail", the model's line, the failure of the last reading.
+    fn tooltip(&self) -> String {
+        let slot = &self.slots[0];
+        let Some(week) = slot.pools.iter().find(|p| p.name == CLAUDE_WEEK).and_then(|p| p.used_percent.map(|n| (n, p))) else {
+            return if slot.reading { "Claude week: loading…".into() } else if let Some(error) = &slot.error { format!("Claude week: not read — {error}") } else { "Usage: click to read".into() };
+        };
+        let mut tip = format!("Claude week: {:.0}% · {}", week.0, week.1.detail);
+        if let Some(model) = slot.pools.iter().find(|p| p.week_share.is_some()) {
+            tip += &format!("\n{}: {:.0}% of its own limit — {:.0}% of the week", model.short, model.used_percent.unwrap_or(0.0), model.week_share.unwrap_or(0.0));
+        }
+        if let Some(error) = &slot.error { tip += &format!(" (last refresh failed: {error})"); }
+        tip
+    }
+    /// The button in the top row of the session column: the ring as a picture.
+    pub fn ring_node(&self) -> Node {
+        let mut button = Node::new(ring_key(), Kind::Row);
+        button.size.w = fixed(BUTTON); button.size.h = fixed(BUTTON);
+        button.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
+        button.style.radius = BUTTON / 2.0;
+        button.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+        button.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(self.tooltip()), ..Behave::default() };
+        let mut ring = Node::new(ring_key().child_text("ring"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Raster(RING_ASSET), tint: None, round: false })));
+        ring.size.w = fixed(RING); ring.size.h = fixed(RING);
+        button.children.push(ring);
+        button
+    }
+
+    fn message(key: Key, value: &str, color: Color) -> (f32, Node) {
+        let mut line = text(key, value, color, 11.0, true);
+        line.size.h = fixed(22.0); line.style.padding = Edges { left: 10.0, top: 4.0, right: 10.0, bottom: 0.0 };
+        (22.0, line)
+    }
+    fn row(key: Key, pool: &Pool) -> (f32, Node) {
+        let mut row = Node::new(key, Kind::Row);
+        row.size.w = fill(); row.size.h = fixed(24.0);
+        row.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
+        row.style.padding = Edges { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 };
+        let mut short = text(key.child_text("short"), pool.short.as_str(), rgba(230, 237, 241), 12.0, true);
+        short.size.w = fixed(96.0);
+        row.children.push(short);
+        let mut track = Node::new(key.child_text("track"), Kind::Row);
+        track.size.w = fixed(BAR); track.size.h = fixed(6.0); track.style.radius = 3.0;
+        if let Some(percent) = pool.used_percent {
+            track.style.fill = Some(Fills { normal: rgba(42, 42, 42), hover: None, pressed: None, disabled: None, selected: None });
+            let share = (percent / 100.0).clamp(0.0, 1.0) as f32;
+            if share > 0.0 {
+                let [r, g, b] = level(percent);
+                let mut bar = Node::new(key.child_text("fill"), Kind::Col);
+                bar.size.w = fixed(BAR * share); bar.size.h = fixed(6.0); bar.style.radius = 3.0;
+                bar.style.fill = Some(Fills { normal: rgba(r, g, b), hover: None, pressed: None, disabled: None, selected: None });
+                track.children.push(bar);
+            }
+        }
+        row.children.push(track);
+        let mut percent = text(key.child_text("percent"), pool.used_percent.map(|n| format!("{n:.0}%")).unwrap_or_default(), rgba(230, 237, 241), 12.0, true);
+        percent.size.w = fixed(40.0);
+        row.children.push(percent);
+        let reset = if pool.detail.is_empty() { pool.resets_at.map(|at| store::reset_label(at, Local::now())).unwrap_or_default() } else { pool.detail.clone() };
+        row.children.push(text(key.child_text("detail"), reset, MUTED, 11.0, true));
+        (24.0, row)
+    }
+    /// The sections of the window: Loading…, the rows of the limits, or the error of the source.
+    fn entries(&self) -> Vec<(f32, Node)> {
+        let mut out = Vec::new();
+        for source in Source::ALL {
+            let slot = &self.slots[source.index()];
+            let key = Key::from_text("usage-section").child_number(source.index() as u64);
+            let mut head = text(key.child_text("title"), source.title(), rgba(230, 237, 241), 12.0, true);
+            head.size.h = fixed(26.0); head.style.padding = Edges { left: 10.0, top: 8.0, right: 10.0, bottom: 0.0 };
+            out.push((26.0, head));
+            for (i, pool) in slot.pools.iter().enumerate() { out.push(Self::row(key.child_number(i as u64), pool)); }
+            let note = key.child_text("note");
+            if let Some(error) = &slot.error {
+                let line = if slot.pools.is_empty() { error.clone() } else { format!("Not updated — the last read failed: {error}") };
+                let mut message = Self::message(note, &line, rgba(240, 106, 96));
+                message.1.behave.tooltip = Some(line);
+                out.push(message);
+            } else if slot.reading && slot.pools.is_empty() {
+                out.push(Self::message(note, "Loading…", MUTED));
+            } else if slot.pools.is_empty() {
+                out.push(Self::message(note, "Not read yet", MUTED));
+            }
+        }
+        out
+    }
+    /// The window of limits as a branch over the root, under the ring; `None` when it is closed.
+    pub fn popup(&self, offset_px: i32, scale120: u32) -> Option<Node> {
+        if !self.open { return None; }
+        let entries = self.entries();
+        let height = (entries.iter().map(|e| e.0).sum::<f32>() + 2.0 * PAD).min(MAX_HEIGHT);
+        let mut col = Node::new(popup_key(), Kind::Col);
+        col.size.w = fixed(WIDTH); col.size.h = fixed(height);
+        col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
+        col.style.radius = 8.0;
+        col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
+        col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
+        col.overlay = Some(Overlay { anchor: Anchor::NodeRect(ring_key()), min_width_of_anchor: false, prefer: Side::Below, modal: true });
+        col.children.push(vscroll(USAGE_SCROLL, entries, offset_px, logical_px(height - 2.0 * PAD, scale120), scale120));
+        Some(col)
+    }
+}

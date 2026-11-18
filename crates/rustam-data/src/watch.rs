@@ -1,0 +1,363 @@
+//! Event driven observation of Claude's session records and background jobs.
+use std::{cell::RefCell, collections::HashMap, ffi::CString, io, os::{fd::{FromRawFd, OwnedFd}, unix::ffi::OsStrExt}, path::{Path, PathBuf}, rc::Rc, sync::Arc, time::Duration};
+
+use calloop::{channel, generic::Generic, timer::{TimeoutAction, Timer}, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use crate::{load::Paths, store::{self, BgSession, LiveSession, subagents}, sys::proc};
+
+const MASK: u32 = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_TO | libc::IN_MOVED_FROM |
+    libc::IN_CLOSE_WRITE | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+
+#[derive(Debug)]
+pub enum Event {
+    Records, Gone(u32), BgChanged, Bg(Vec<BgSession>), Tasks(PathBuf),
+    /// `projects.json` appeared or was replaced in the settings directory (by this app or by the old hub).
+    Registry,
+}
+
+const REGISTRY_FILE: &str = "projects.json";
+const REGISTRY_MASK: u32 = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE;
+
+type EventCallback<'l> = Rc<RefCell<Box<dyn FnMut(Event) + 'l>>>;
+
+#[derive(Clone)]
+enum Kind { Root, Config, Records, Daemon, Jobs, Transcript(PathBuf), TaskDir(PathBuf) }
+
+struct BgState {
+    running: bool,
+    pending: bool,
+    sender: channel::Sender<Option<Vec<BgSession>>>,
+    read: Arc<dyn Fn() -> Option<Vec<BgSession>> + Send + Sync>,
+}
+
+fn start_bg(state: &Rc<RefCell<BgState>>) {
+    let (sender, read) = {
+        let mut state = state.borrow_mut();
+        if state.running { state.pending = true; return; }
+        state.running = true;
+        (state.sender.clone(), state.read.clone())
+    };
+    std::thread::spawn(move || { let _ = sender.send(read()); });
+}
+
+fn emit(callback: &EventCallback<'_>, event: Event) {
+    (callback.borrow_mut())(event);
+}
+
+fn add_dir(fd: i32, path: &Path, kind: Kind, watches: &Rc<RefCell<HashMap<i32, Vec<Kind>>>>) -> io::Result<Option<i32>> {
+    if !path.is_dir() { return Ok(None); }
+    add_watch(fd, path, kind, watches)
+}
+
+fn add_watch(fd: i32, path: &Path, kind: Kind, watches: &Rc<RefCell<HashMap<i32, Vec<Kind>>>>) -> io::Result<Option<i32>> {
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: `fd` is our inotify descriptor and the C string lives through this call.
+    let wd = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), MASK | libc::IN_MASK_ADD) };
+    if wd < 0 { return Err(io::Error::last_os_error()); }
+    watches.borrow_mut().entry(wd).or_default().push(kind);
+    Ok(Some(wd))
+}
+
+fn queue_task<'l, D: 'l>(path: PathBuf, handle: &LoopHandle<'l, D>, timers: &Rc<RefCell<HashMap<PathBuf, RegistrationToken>>>, callback: &EventCallback<'l>) {
+    if timers.borrow().contains_key(&path) { return; }
+    let key = path.clone();
+    let timers_done = timers.clone();
+    let callback_done = callback.clone();
+    match handle.insert_source(Timer::from_duration(Duration::from_secs(2)), move |_, _, _| {
+        timers_done.borrow_mut().remove(&key);
+        emit(&callback_done, Event::Tasks(key.clone()));
+        TimeoutAction::Drop
+    }) {
+        Ok(token) => { timers.borrow_mut().insert(path, token); }
+        Err(error) => eprintln!("schedule task change: {error}"),
+    }
+}
+
+pub struct Watch<'l, D> {
+    handle: LoopHandle<'l, D>,
+    inotify: RegistrationToken,
+    channel: RegistrationToken,
+    fd: i32,
+    watches: Rc<RefCell<HashMap<i32, Vec<Kind>>>>,
+    processes: Rc<RefCell<HashMap<u32, RegistrationToken>>>,
+    tasks: HashMap<String, Vec<i32>>,
+    timers: Rc<RefCell<HashMap<PathBuf, RegistrationToken>>>,
+    callback: EventCallback<'l>,
+    bg: Rc<RefCell<BgState>>,
+}
+
+impl<'l, D: 'l> Watch<'l, D> {
+    pub fn new(handle: &LoopHandle<'l, D>, paths: &Paths, on_event: impl FnMut(Event) + 'l) -> io::Result<Self> {
+        Self::with_bg_reader(handle, paths, on_event, Arc::new(|| store::read_bg("claude")))
+    }
+
+    /// The reader can be substituted to test coalescing without starting Claude.
+    pub fn with_bg_reader(handle: &LoopHandle<'l, D>, paths: &Paths, on_event: impl FnMut(Event) + 'l,
+        read: Arc<dyn Fn() -> Option<Vec<BgSession>> + Send + Sync>) -> io::Result<Self> {
+        // SAFETY: returns a new owned file descriptor or -1.
+        let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if raw < 0 { return Err(io::Error::last_os_error()); }
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let watches = Rc::new(RefCell::new(HashMap::<i32, Vec<Kind>>::new()));
+        // The registry is replaced by rename, so the directory is watched, not the file. A missing directory is not watched.
+        add_dir(raw, &paths.config, Kind::Config, &watches)?;
+        add_dir(raw, &paths.claude, Kind::Root, &watches)?;
+        add_dir(raw, &paths.claude.join("sessions"), Kind::Records, &watches)?;
+        add_dir(raw, &paths.claude.join("daemon"), Kind::Daemon, &watches)?;
+        add_dir(raw, &paths.claude.join("jobs"), Kind::Jobs, &watches)?;
+        let callback: EventCallback<'l> = Rc::new(RefCell::new(Box::new(on_event)));
+        let timers = Rc::new(RefCell::new(HashMap::new()));
+        let (sender, receiver) = channel::channel();
+        let bg = Rc::new(RefCell::new(BgState { running: false, pending: false, sender, read }));
+        let bg_done = bg.clone();
+        let callback_bg = callback.clone();
+        let channel = handle.insert_source(receiver, move |event, _, _| {
+            if let channel::Event::Msg(result) = event {
+                if let Some(sessions) = result { emit(&callback_bg, Event::Bg(sessions)); }
+                let again = {
+                    let mut state = bg_done.borrow_mut();
+                    state.running = false;
+                    std::mem::take(&mut state.pending)
+                };
+                if again { start_bg(&bg_done); }
+            }
+        }).map_err(|error| io::Error::other(error.to_string()))?;
+        let processes = Rc::new(RefCell::new(HashMap::new()));
+        let watches_event = watches.clone();
+        let callback_event = callback.clone();
+        let timers_event = timers.clone();
+        let handle_event = handle.clone();
+        let bg_event = bg.clone();
+        let claude = paths.claude.clone();
+        let inotify = handle.insert_source(Generic::new(fd, Interest::READ, Mode::Level), move |_, _, _| {
+            let mut bytes = [0u8; 8192];
+            // One write gives several inotify events; the registry is announced once per pass of this source.
+            let mut registry = false;
+            loop {
+                // SAFETY: the buffer is writable and `raw` remains owned by the registered source.
+                let n = unsafe { libc::read(raw, bytes.as_mut_ptr().cast(), bytes.len()) };
+                if n < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::WouldBlock { break; }
+                    if error.kind() == io::ErrorKind::Interrupted { continue; }
+                    eprintln!("read inotify: {error}");
+                    break;
+                }
+                if n == 0 { break; }
+                let mut at = 0;
+                while at + std::mem::size_of::<libc::inotify_event>() <= n as usize {
+                    // SAFETY: bounds are checked; read_unaligned avoids relying on byte-buffer alignment.
+                    let event = unsafe { std::ptr::read_unaligned(bytes[at..].as_ptr().cast::<libc::inotify_event>()) };
+                    let size = std::mem::size_of::<libc::inotify_event>() + event.len as usize;
+                    if at + size > n as usize { break; }
+                    let name = &bytes[at + std::mem::size_of::<libc::inotify_event>()..at + size];
+                    let name = std::ffi::OsStr::from_bytes(name.split(|b| *b == 0).next().unwrap_or_default());
+                    let kinds = watches_event.borrow().get(&event.wd).cloned().unwrap_or_default();
+                    if event.mask & libc::IN_IGNORED != 0 { watches_event.borrow_mut().remove(&event.wd); }
+                    for kind in kinds {
+                        match kind {
+                            Kind::Root => {
+                                if event.mask & (libc::IN_CREATE | libc::IN_MOVED_TO) == 0 { continue; }
+                                if name == "sessions" {
+                                    let _ = add_dir(raw, &claude.join("sessions"), Kind::Records, &watches_event);
+                                    emit(&callback_event, Event::Records);
+                                } else if name == "daemon" || name == "jobs" {
+                                    let kind = if name == "daemon" { Kind::Daemon } else { Kind::Jobs };
+                                    let _ = add_dir(raw, &claude.join(name), kind, &watches_event);
+                                    emit(&callback_event, Event::BgChanged);
+                                    start_bg(&bg_event);
+                                }
+                            }
+                            Kind::Config if name == REGISTRY_FILE && event.mask & REGISTRY_MASK != 0 => registry = true,
+                            Kind::Records if name.as_bytes().ends_with(b".json") && event.mask & MASK != 0 => emit(&callback_event, Event::Records),
+                            Kind::Daemon | Kind::Jobs if event.mask & MASK != 0 => {
+                                emit(&callback_event, Event::BgChanged);
+                                start_bg(&bg_event);
+                            }
+                            Kind::Transcript(path) if event.mask & (libc::IN_CLOSE_WRITE | libc::IN_MOVE_SELF | libc::IN_DELETE_SELF) != 0 => {
+                                queue_task(path, &handle_event, &timers_event, &callback_event);
+                            }
+                            Kind::TaskDir(dir) if event.mask & MASK != 0 => {
+                                queue_task(dir.join(name), &handle_event, &timers_event, &callback_event);
+                            }
+                            _ => {}
+                        }
+                    }
+                    at += size;
+                }
+            }
+            if registry { emit(&callback_event, Event::Registry); }
+            Ok(PostAction::Continue)
+        }).map_err(|error| io::Error::other(error.to_string()))?;
+        start_bg(&bg);
+        Ok(Self { handle: handle.clone(), inotify, channel, fd: raw, watches, processes, tasks: HashMap::new(), timers, callback, bg })
+    }
+
+    pub fn sync(&mut self, live: &[LiveSession]) {
+        let pids: std::collections::HashSet<u32> = live.iter().map(|s| s.pid).collect();
+        self.processes.borrow_mut().retain(|pid, token| {
+            if pids.contains(pid) { true } else { self.handle.remove(*token); false }
+        });
+        for pid in pids {
+            if self.processes.borrow().contains_key(&pid) { continue; }
+            let Some(process) = proc::pidfd(pid as i32) else {
+                if !proc::alive(pid, None) { emit(&self.callback, Event::Gone(pid)); }
+                else { eprintln!("watch: no pidfd for live pid {pid}"); }
+                continue;
+            };
+            let callback = self.callback.clone();
+            let processes = self.processes.clone();
+            match self.handle.insert_source(Generic::new(process, Interest::READ, Mode::Level), move |_, _, _| {
+                processes.borrow_mut().remove(&pid);
+                emit(&callback, Event::Gone(pid));
+                Ok(PostAction::Remove)
+            }) {
+                Ok(token) => { self.processes.borrow_mut().insert(pid, token); }
+                Err(error) => eprintln!("watch pid {pid}: {error}"),
+            }
+        }
+        let wanted: std::collections::HashSet<_> = live.iter().filter(|s| s.status == "idle" && s.agents).map(|s| s.session_id.as_str()).collect();
+        self.tasks.retain(|id, wds| {
+            if wanted.contains(id.as_str()) { return true; }
+            for wd in wds { self.watches.borrow_mut().remove(wd); unsafe { libc::inotify_rm_watch(self.fd, *wd); } }
+            false
+        });
+        for session in live.iter().filter(|s| s.status == "idle" && s.agents) {
+            if self.tasks.contains_key(&session.session_id) { continue; }
+            let mut wds = Vec::new();
+            let transcript = subagents::transcript_path(&session.cwd, &session.session_id);
+            if transcript.exists() {
+                if let Ok(Some(wd)) = add_watch(self.fd, &transcript, Kind::Transcript(transcript.clone()), &self.watches) { wds.push(wd); }
+            }
+            if let Some(dir) = subagents::tasks_dir(&session.cwd, &session.session_id) {
+                if let Ok(Some(wd)) = add_dir(self.fd, &dir, Kind::TaskDir(dir.clone()), &self.watches) { wds.push(wd); }
+            }
+            self.tasks.insert(session.session_id.clone(), wds);
+        }
+    }
+
+    pub fn refresh_bg(&self) { start_bg(&self.bg); }
+}
+
+impl<D> Drop for Watch<'_, D> {
+    fn drop(&mut self) {
+        for (_, token) in self.processes.borrow_mut().drain() { self.handle.remove(token); }
+        for (_, token) in self.timers.borrow_mut().drain() { self.handle.remove(token); }
+        self.handle.remove(self.inotify);
+        self.handle.remove(self.channel);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, sync::{atomic::{AtomicUsize, Ordering}, mpsc, Mutex}, time::{Instant, SystemTime, UNIX_EPOCH}};
+    use calloop::EventLoop;
+
+    fn paths() -> Paths {
+        let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("rustam-watch-{}-{id}", std::process::id()));
+        let paths = Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") };
+        for dir in ["sessions", "daemon", "jobs"] { fs::create_dir_all(paths.claude.join(dir)).unwrap(); }
+        paths
+    }
+
+    #[test]
+    fn records_create_and_delete_and_daemon_rename_wake_the_loop() {
+        let paths = paths();
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let events = seen.clone();
+        let _watch = Watch::with_bg_reader(&loop_.handle(), &paths, move |event| events.borrow_mut().push(event), Arc::new(|| Some(Vec::new()))).unwrap();
+        let record = paths.claude.join("sessions/123.json");
+        fs::write(&record, b"{}").unwrap();
+        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
+        assert!(seen.borrow().iter().any(|e| matches!(e, Event::Records)));
+        seen.borrow_mut().clear();
+        fs::remove_file(record).unwrap();
+        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
+        assert!(seen.borrow().iter().any(|e| matches!(e, Event::Records)));
+        seen.borrow_mut().clear();
+        let tmp = paths.claude.join("daemon/roster.json.tmp.test");
+        fs::write(&tmp, b"{}").unwrap();
+        fs::rename(tmp, paths.claude.join("daemon/roster.json")).unwrap();
+        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
+        assert!(seen.borrow().iter().any(|e| matches!(e, Event::BgChanged)));
+    }
+
+    fn registry_events(seen: &Rc<RefCell<Vec<Event>>>) -> usize { seen.borrow().iter().filter(|e| matches!(e, Event::Registry)).count() }
+
+    #[test]
+    fn registry_replaced_by_rename_gives_one_event_and_other_files_none() {
+        let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("rustam-t34-{}-{id}", std::process::id()));
+        let paths = Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") };
+        fs::create_dir_all(&paths.config).unwrap();
+        fs::create_dir_all(&paths.claude).unwrap();
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let events = seen.clone();
+        let _watch = Watch::with_bg_reader(&loop_.handle(), &paths, move |event| events.borrow_mut().push(event), Arc::new(|| Some(Vec::new()))).unwrap();
+        fs::write(paths.config.join("PROJECTS.md"), b"x").unwrap();
+        fs::write(paths.config.join("config.toml"), b"x").unwrap();
+        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
+        assert_eq!(registry_events(&seen), 0, "other files of the directory give nothing");
+        let tmp = paths.config.join("projects.json.tmp.test");
+        fs::write(&tmp, b"{}").unwrap();
+        fs::rename(&tmp, paths.config.join("projects.json")).unwrap();
+        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
+        assert_eq!(registry_events(&seen), 1, "one write, one event");
+        loop_.dispatch(Some(Duration::from_millis(50)), &mut ()).unwrap();
+        assert_eq!(registry_events(&seen), 1, "nothing is left over for the next pass");
+        fs::write(paths.config.join("projects.json"), b"[]").unwrap();
+        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
+        assert_eq!(registry_events(&seen), 2, "a direct write is seen too");
+    }
+
+    #[test]
+    fn three_requests_while_running_make_one_followup_read() {
+        let paths = paths();
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let reads = count.clone();
+        let read = Arc::new(move || {
+            let n = reads.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                started_tx.send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+            }
+            Some(Vec::new())
+        });
+        let watch = Watch::with_bg_reader(&loop_.handle(), &paths, |_| {}, read).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        watch.refresh_bg();
+        watch.refresh_bg();
+        watch.refresh_bg();
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while count.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            loop_.dispatch(Some(Duration::from_millis(100)), &mut ()).unwrap();
+        }
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn pidfd_exit_wakes_the_loop() {
+        let paths = paths();
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let events = seen.clone();
+        let mut watch = Watch::with_bg_reader(&loop_.handle(), &paths, move |event| events.borrow_mut().push(event), Arc::new(|| Some(Vec::new()))).unwrap();
+        let mut child = std::process::Command::new("sh").args(["-c", "sleep 0.1"]).spawn().unwrap();
+        let pid = child.id();
+        watch.sync(&[LiveSession { pid, ..LiveSession::default() }]);
+        child.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !seen.borrow().iter().any(|event| matches!(event, Event::Gone(gone) if *gone == pid)) && Instant::now() < deadline {
+            loop_.dispatch(Some(Duration::from_millis(100)), &mut ()).unwrap();
+        }
+        assert!(seen.borrow().iter().any(|event| matches!(event, Event::Gone(gone) if *gone == pid)));
+    }
+}

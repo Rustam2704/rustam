@@ -1,0 +1,710 @@
+//! The context menus of the rows (right button): a project, an open session of rustam, a saved conversation,
+//! a background row.
+//!
+//! Who owns what:
+//! - which menu is open: `Ui.menu`, one field. Everything on screen is made from it: `wrap` puts the menu into the
+//!   tree as a branch "over" the root (a modal overlay of the tree, no surface of its own), so there is no second copy
+//!   of "a menu is open" to forget. The items are made from the model every time the window is rebuilt, so a menu
+//!   whose row went away closes itself and a changed row (pinned, archived) changes its items;
+//! - the place: the tree puts the branch at the anchor point and turns it up at the bottom edge (`overlay_rect`);
+//!   the tree does not turn it left at the right edge (it only pushes it in), so the anchor is moved by the menu's
+//!   own width here, where the width is known;
+//! - closing: a click outside (the tree's `DismissOverlay`, the modal branch takes every click), Esc and losing the
+//!   window's keyboard focus (`event` in `mod.rs`), a chosen item, a model without the row;
+//! - the actions: `Act`; those the window can do are run in `Ui::run_act`, the rest are shown dimmed (`act: None`);
+//!   the answers ("Path copied!") are toasts (`toast.rs`), the questions ("Rename…") are dialogs (`dialog.rs`).
+use rustam_tree::{Action, Align, Anchor, Behave, Color, Cursor, Edges, Fills, Key, Kind, Node, Outcome, Overlay, Point, Side, SizePx, Stroke};
+use super::Ui;
+use super::dialog::{Dialog, DialogAct};
+use super::bar;
+use super::model::{BgRow, Model, ProjectRow, SessionRow};
+use super::text::rgba;
+use super::view::{background_key, dimmed, project_key, session_key};
+use super::widgets::{fill, fixed, text};
+use crate::app::{Board, Cx};
+
+pub const WIDTH: f32 = 230.0;
+pub const ROW: f32 = 30.0;
+const PAD: f32 = 4.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    Pin, Archive, OpenFolder, NewProjectHere, CopyPath, CopyReference, Icon,
+    Close, ContinueNew, Rename, MoveTo,
+    Resume, Read, Fork, SendReference, ShowLocation,
+    Attach, StopJob, Delete,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target { Project(u64), Session(u64), Background(u64) }
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub label: &'static str, pub act: Option<Act>, pub danger: bool,
+    /// Why a dimmed item is dimmed, when the owner can be told: a click on it shows this as a message.
+    pub why: Option<&'static str>,
+}
+/// What the owner may do to the registry and the files, as the items are made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rights { pub write: bool, pub delete: bool }
+const NO_DELETE: &str = "Deleting is available after the old hub is replaced";
+#[derive(Clone, Debug, PartialEq)]
+pub struct Menu {
+    pub anchor: Point, pub target: Target, pub items: Vec<Item>,
+    /// The "Actions" menu of the reader: only the items of the row's menu that act on the conversation (`actions_of`).
+    pub actions: bool,
+}
+
+pub fn menu_key() -> Key { Key::from_text("context-menu") }
+pub fn item_key(k: usize) -> Key { Key::from_text("menu-item").child_number(k as u64) }
+/// The position of the item that `key` is, when it is one.
+pub fn item_index(key: Key) -> Option<usize> { (0..16).find(|k| item_key(*k) == key) }
+
+fn item(label: &'static str, act: Act, works: bool) -> Item { Item { label, act: works.then_some(act), danger: false, why: None } }
+/// The dangerous item, in red; it waits for the registry and the dialogs.
+fn danger(label: &'static str) -> Item { Item { label, act: None, danger: true, why: None } }
+/// "Delete…" of a saved conversation: it works only with the right to delete and with a known transcript; without the
+/// right it says why.
+fn delete_conversation(s: &SessionRow, rights: Rights) -> Item {
+    let works = rights.delete && s.claude.is_some() && s.transcript.is_some();
+    Item { label: "Delete…", act: works.then_some(Act::Delete), danger: true, why: (!rights.delete).then_some(NO_DELETE) }
+}
+
+/// What the window can do now: a project folder is known; a running session of ours can be asked to close;
+/// the conversation of a saved row is known; a background job has its id.
+fn project_items(p: &ProjectRow, writable: bool) -> Vec<Item> {
+    let known = !p.dir.as_os_str().is_empty();
+    vec![
+        item(if p.pinned { "Unpin" } else { "Pin" }, Act::Pin, writable),
+        item(if p.archived { "Unarchive" } else { "Archive" }, Act::Archive, writable),
+        item("Open folder", Act::OpenFolder, known),
+        item("New project here…", Act::NewProjectHere, false),
+        item("Copy path", Act::CopyPath, known),
+        item("Copy reference", Act::CopyReference, known),
+        item("Icon…", Act::Icon, false),
+        danger("Delete…"),
+    ]
+}
+fn session_items(s: &SessionRow, rights: Rights) -> Option<Vec<Item>> {
+    if s.card.is_some() { return None; }
+    Some(if s.terminal.is_some() {
+        vec![
+            item("Close", Act::Close, s.own.is_some()),
+            item("Copy reference", Act::CopyReference, s.claude.is_some()),
+            item("Continue in new session…", Act::ContinueNew, false),
+            item("Rename…", Act::Rename, true),
+            item("Move to project…", Act::MoveTo, false),
+            danger("Delete…"),
+        ]
+    } else {
+        vec![
+            item("Resume", Act::Resume, s.claude.is_some()),
+            item("Read", Act::Read, s.transcript.is_some()),
+            item("Fork", Act::Fork, s.claude.is_some()),
+            item("Copy reference", Act::CopyReference, s.claude.is_some()),
+            item("Send reference to current session", Act::SendReference, s.claude.is_some()),
+            item("Continue in new session…", Act::ContinueNew, false),
+            item("Rename…", Act::Rename, true),
+            item("Show location", Act::ShowLocation, s.transcript.is_some()),
+            item("Move to project…", Act::MoveTo, false),
+            delete_conversation(s, rights),
+        ]
+    })
+}
+fn background_items(b: &BgRow) -> Vec<Item> {
+    vec![item("Attach", Act::Attach, !b.job.is_empty()), item("Stop background job", Act::StopJob, false)]
+}
+/// The items of the row `target` stands for in `model`; `None` when the row is not there (or has no menu).
+pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Item>> {
+    match target {
+        Target::Project(id) => model.projects.iter().find(|p| p.id == id).map(|p| project_items(p, rights.write)),
+        Target::Session(id) => model.sessions.iter().find(|s| s.id == id).and_then(|s| session_items(s, rights)),
+        Target::Background(id) => model.background.iter().find(|b| b.id == id).map(background_items),
+    }
+}
+/// The items of the reader's "Actions" menu, in this order. They are taken from the saved conversation's own menu, so the acts and the
+/// rules that dim them are those of that menu and not copies.
+const ACTIONS: [&str; 6] = ["Fork", "Copy reference", "Send reference to current session", "Continue in new session…", "Rename…", "Show location"];
+pub fn actions_of(model: &Model, row: u64, rights: Rights) -> Option<Vec<Item>> {
+    let items = items_of(model, Target::Session(row), rights)?;
+    Some(ACTIONS.iter().filter_map(|label| items.iter().find(|i| i.label == *label).cloned()).collect())
+}
+/// The row a key of the tree is, when it has a menu.
+fn target_of(model: &Model, key: Key) -> Option<Target> {
+    model.projects.iter().find(|p| project_key(p.id) == key).map(|p| Target::Project(p.id))
+        .or_else(|| model.sessions.iter().find(|s| session_key(s.id) == key).map(|s| Target::Session(s.id)))
+        .or_else(|| model.background.iter().find(|b| background_key(b.id) == key).map(|b| Target::Background(b.id)))
+}
+
+fn px(logical: f32, scale120: u32) -> i32 { (logical * scale120 as f32 / 120.0).round() as i32 }
+/// The menu's size in device pixels: the item rows are fixed, so it is known before the layout.
+pub fn size(menu: &Menu, scale120: u32) -> SizePx { SizePx { w: px(WIDTH, scale120), h: px(2.0 * PAD + ROW * menu.items.len() as f32, scale120) } }
+/// The anchor the tree is given: the click point, moved left by the menu's width when the menu would pass the right edge.
+fn anchor(menu: &Menu, viewport: SizePx, scale120: u32) -> Point {
+    let size = size(menu, scale120);
+    let x = if menu.anchor.x + size.w > viewport.w { (menu.anchor.x - size.w).max(0) } else { menu.anchor.x };
+    Point { x, y: menu.anchor.y }
+}
+
+fn item_node(k: usize, it: &Item) -> Node {
+    let key = item_key(k);
+    let mut n = Node::new(key, Kind::Row);
+    n.size.w = fixed(WIDTH - 2.0 * PAD); n.size.h = fixed(ROW);
+    n.flex.align = Align::Center;
+    n.style.radius = 5.0;
+    n.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
+    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+    let color = if it.danger { rgba(240, 106, 96) } else { rgba(225, 235, 240) };
+    n.children.push(text(key.child_text("label"), it.label, color, 13.0, false));
+    if it.act.is_some() { return n; }
+    // Dimmed to the eye. An item that knows why it is off still takes the click, to say so (`choose_item`).
+    let mut n = dimmed(n);
+    if it.why.is_some() { n.behave.disabled = false; n.behave.click = true; }
+    n
+}
+fn branch(menu: &Menu, viewport: SizePx, scale120: u32) -> Node {
+    let mut col = Node::new(menu_key(), Kind::Col);
+    col.size.w = fixed(WIDTH); col.size.h = fixed(2.0 * PAD + ROW * menu.items.len() as f32);
+    col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
+    col.style.radius = 8.0;
+    col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
+    col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
+    col.overlay = Some(Overlay { anchor: Anchor::Point(anchor(menu, viewport, scale120)), min_width_of_anchor: false, prefer: Side::Below, modal: true });
+    col.children = menu.items.iter().enumerate().map(|(k, it)| item_node(k, it)).collect();
+    col
+}
+/// The window's tree: the root, and over it the open menu. The root is always inside the same stack, so opening
+/// and closing a menu changes nothing in the layout of the rest.
+pub fn wrap(root: Node, menu: Option<&Menu>, viewport: SizePx, scale120: u32) -> Node {
+    let mut stack = Node::new(Key::from_text("window"), Kind::Stack);
+    stack.size.w = fill(); stack.size.h = fill();
+    stack.children.push(root);
+    if let Some(menu) = menu { stack.children.push(branch(menu, viewport, scale120)); }
+    stack
+}
+
+impl Ui {
+    /// The right button on a row: the menu of that row opens at the point (a menu already open is replaced).
+    /// True when something changed on screen.
+    pub(super) fn open_menu(&mut self, key: Key, at: Point) -> bool {
+        let Some(target) = target_of(&self.model, key) else { return false };
+        let Some(items) = items_of(&self.model, target, self.rights()) else { return false };
+        // The modal branch dims the window by default; this one does not.
+        self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
+        self.menu = Some(Menu { anchor: at, target, items, actions: false });
+        true
+    }
+    /// The reader's "Actions" button: the menu of the conversation's actions opens at the point.
+    pub(super) fn open_actions(&mut self, row: u64, at: Point) -> bool {
+        let Some(items) = actions_of(&self.model, row, self.rights()) else { return false };
+        self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
+        self.menu = Some(Menu { anchor: at, target: Target::Session(row), items, actions: true });
+        true
+    }
+    /// What the registry gate says the owner may do now.
+    fn rights(&self) -> Rights { Rights { write: self.registry_writable(), delete: self.overview.gate.why_delete_off().is_none() } }
+    /// True when a menu was open.
+    pub(super) fn close_menu(&mut self) -> bool { self.menu.take().is_some() }
+    /// Before every layout: the menu is what the model says of its row, or it is gone with the row.
+    pub(super) fn refresh_menu(&mut self) {
+        let rights = self.rights();
+        let Some(menu) = self.menu.as_mut() else { return };
+        let items = match (menu.actions, menu.target) {
+            (true, Target::Session(row)) => actions_of(&self.model, row, rights),
+            _ => items_of(&self.model, menu.target, rights),
+        };
+        match items { Some(items) => menu.items = items, None => self.menu = None }
+    }
+    /// The chosen item: the menu closes and the act runs. A dimmed item does nothing at all. True when something changed.
+    pub(super) fn choose_item(&mut self, k: usize, cx: &mut Cx) -> bool {
+        // A dimmed item does nothing; when it knows why, it says so (the menu stays).
+        if let Some(why) = self.menu.as_ref().and_then(|m| m.items.get(k)).filter(|i| i.act.is_none()).and_then(|i| i.why) { self.toast(why, cx); return true; }
+        let Some((act, target)) = self.menu.as_ref().and_then(|m| m.items.get(k).and_then(|i| i.act).map(|a| (a, m.target))) else { return false };
+        self.menu = None;
+        self.run_act(act, target, cx);
+        true
+    }
+    pub(super) fn run_act(&mut self, act: Act, target: Target, cx: &mut Cx) {
+        match (act, target) {
+            (Act::Pin, Target::Project(id)) => self.toggle_pinned(id, cx),
+            (Act::Archive, Target::Project(id)) => self.toggle_archived(id, cx),
+            (Act::OpenFolder, Target::Project(id)) => {
+                let Some(dir) = self.model.projects.iter().find(|p| p.id == id).map(|p| p.dir.clone()) else { return };
+                let mut command = std::process::Command::new("xdg-open");
+                command.arg(dir);
+                let result = (self.link.hooks.spawn)(self.handle.as_ref(), command);
+                self.set_command_note(result.err().map(|e| format!("папка не открыта: {e}")));
+            }
+            (Act::CopyPath, Target::Project(id)) => {
+                if let Some(p) = self.model.projects.iter().find(|p| p.id == id) {
+                    cx.copy(Board::Clipboard, p.dir.display().to_string());
+                    self.toast("Path copied!", cx);
+                }
+            }
+            (Act::CopyReference, Target::Project(_) | Target::Session(_)) => self.copy_reference(target, cx),
+            (Act::SendReference, Target::Session(_)) => self.send_reference(target, cx),
+            (Act::Fork, Target::Session(id)) => self.fork_conversation(id),
+            (Act::ShowLocation, Target::Session(id)) => self.show_location(id),
+            (Act::Delete, Target::Session(_)) => self.ask_delete(target, cx),
+            (Act::Rename, Target::Session(id)) => {
+                let Some(name) = self.model.sessions.iter().find(|s| s.id == id).map(|s| s.name.clone()) else { return };
+                self.open_dialog(Dialog::prompt("Rename session", "Name", &name, "Rename", DialogAct::Rename(Target::Session(id))), cx);
+            }
+            (Act::Close, Target::Session(id)) => {
+                let terminal = self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.terminal.clone());
+                if let Some(terminal) = terminal { self.bar_do_on(&terminal, bar::Act::Close); }
+            }
+            (Act::Resume, Target::Session(id)) => {
+                let Some((project_id, conversation)) = self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.claude.clone().map(|c| (s.project_id, c))) else { return };
+                if let Some((dir, name)) = self.project_dir(project_id) { self.begin(dir, project_id, &name, None, Some(conversation), None); }
+            }
+            (Act::Read, Target::Session(id)) => {
+                // The same steps as a click on the row: the reader opens in the work area.
+                self.link.cancel_restore();
+                if self.select_session(id) { self.persist_tab(); self.sync_pane(true); }
+            }
+            (Act::Attach, Target::Background(id)) => { self.attach_background(id); }
+            _ => {}
+        }
+    }
+    /// "Attach" of a background row (the menu item and a click on the row): `claude attach <job>` in a new session of the
+    /// row's project. Nothing starts while an earlier launch is unresolved. True when something changed on screen.
+    pub(super) fn attach_background(&mut self, id: u64) -> bool {
+        let Some((project_id, job)) = self.model.background.iter().find(|b| b.id == id).map(|b| (b.project_id, b.job.clone())).filter(|(_, job)| !job.is_empty()) else { return false };
+        let Some((dir, name)) = self.project_dir(project_id) else { return false };
+        self.begin_program(vec![self.settings.claude_bin.clone(), "attach".into(), job], dir, project_id, &name, None, None, None)
+    }
+    pub(super) fn project_dir(&self, id: u64) -> Option<(std::path::PathBuf, String)> {
+        self.model.projects.iter().find(|p| p.id == id).filter(|p| !p.dir.as_os_str().is_empty()).map(|p| (p.dir.clone(), p.name.clone()))
+    }
+    /// The script's `menu project N` / `session N` / `background N`: the same step as the right button on that row.
+    pub(super) fn script_menu(&mut self, kind: RowKind, n: usize, cx: &mut Cx) -> (usize, u64) {
+        let key = match kind {
+            RowKind::Project => self.model.projects.get(n).map(|p| project_key(p.id)),
+            RowKind::Session => self.model.sessions.iter().filter(|s| s.project_id == self.state.selected_project).nth(n).map(|s| session_key(s.id)),
+            RowKind::Background => self.model.background.iter().filter(|b| b.project_id == self.state.selected_project).nth(n).map(|b| background_key(b.id)),
+        };
+        let Some((key, rect)) = key.and_then(|k| self.laid.get(k).map(|i| (k, i.rect))) else { return (0, 0) };
+        let at = Point { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 };
+        self.apply(Outcome { actions: vec![Action::SecondaryClick(key, at)], ..Outcome::default() }, cx)
+    }
+    pub(super) fn script_menu_item(&mut self, k: usize, cx: &mut Cx) -> (usize, u64) {
+        self.apply(Outcome { actions: vec![Action::Click(item_key(k))], ..Outcome::default() }, cx)
+    }
+    pub(super) fn script_menu_close(&mut self, cx: &mut Cx) -> (usize, u64) {
+        self.apply(Outcome { actions: vec![Action::DismissOverlay(menu_key())], ..Outcome::default() }, cx)
+    }
+}
+/// The lists of the window a script can name a row of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowKind { Project, Session, Background }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use rustam_client::launch::{PendingSession, SessionRequest};
+    use rustam_proto::{ProgramState, frame::Message};
+    use crate::app::{Content, Rect, Size};
+    use crate::ui::model::{OwnState, Status};
+    use crate::ui::{ScriptAction, UiStats, parse_script};
+    use crate::wl::input::{InputEvent, Modifiers};
+
+    type Sent = Rc<RefCell<Vec<Message>>>;
+    type Started = Rc<RefCell<Vec<SessionRequest>>>;
+    type Spawned = Rc<RefCell<Vec<(String, Vec<String>)>>>;
+    fn project() -> ProjectRow {
+        ProjectRow { id: 0, name: "p".into(), path: "/p".into(), dir: "/tmp/p".into(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: None }
+    }
+    fn session(id: u64, terminal: Option<&str>, claude: Option<&str>) -> SessionRow {
+        SessionRow { id, project_id: 0, name: format!("s{id}"), subtitle: String::new(), live: terminal.is_some(), status: Status::Idle, time: String::new(), terminal: terminal.map(str::to_string), card: None,
+            own: terminal.map(|_| OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 }), transcript: None, claude: claude.map(str::to_string), foreign_pid: None }
+    }
+    struct Rig { ui: Ui, cx: Cx, sent: Sent, started: Started, spawned: Spawned }
+    fn rig(name: &str) -> Rig {
+        let background = vec![BgRow { id: 9, project_id: 0, name: "job".into(), subtitle: String::new(), status: Status::Idle, time: String::new(), job: "bg-9".into() }];
+        let model = Model { projects: vec![project()], sessions: vec![session(1, Some("s1"), None), session(2, None, Some("conv-2"))], background, background_total: 1, ..Model::default() };
+        let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let dir = std::env::temp_dir().join(format!("rustam-t23-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("window.json");
+        let _ = std::fs::remove_file(&file);
+        ui.open_state(file);
+        let (sent, started, spawned): (Sent, Started, Spawned) = Default::default();
+        let log = sent.clone();
+        ui.link.hooks.send = Some(Box::new(move |_, message| { log.borrow_mut().push(message); Ok(()) }));
+        let requests = started.clone();
+        ui.link.hooks.start = Box::new(move |request| { requests.borrow_mut().push(request); Ok(PendingSession { id: "n1".into(), job: 1 }) });
+        ui.link.hooks.trust = Box::new(|_| Ok(true));
+        let programs = spawned.clone();
+        ui.link.hooks.spawn = Box::new(move |_, command| {
+            programs.borrow_mut().push((command.get_program().to_string_lossy().into_owned(), command.get_args().map(|a| a.to_string_lossy().into_owned()).collect()));
+            Ok(1)
+        });
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        cx.take_marks(Rect::new(0, 0, 1405, 942));
+        Rig { ui, cx, sent, started, spawned }
+    }
+    fn right_click(r: &mut Rig, x: f64, y: f64) {
+        r.ui.event(InputEvent::PointerMove { x, y }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x111, pressed: true, }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x111, pressed: false }, &mut r.cx);
+    }
+    fn left_click(r: &mut Rig, x: f64, y: f64) {
+        r.ui.event(InputEvent::PointerMove { x, y }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, &mut r.cx);
+    }
+    fn centre(r: &Rig, key: Key) -> (f64, f64) { let b = r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect; (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2)) }
+    fn open_at(r: &mut Rig, key: Key, x: i32, y: i32) {
+        let out = Outcome { actions: vec![Action::SecondaryClick(key, Point { x, y })], ..Outcome::default() };
+        r.ui.apply(out, &mut r.cx);
+    }
+    fn rows(r: &Rig) -> usize { (0..16).filter(|k| r.ui.laid.get(item_key(*k)).is_some()).count() }
+    fn menu_rect(r: &Rig) -> rustam_tree::RectPx { r.ui.laid.get(menu_key()).expect("the menu is laid out").rect }
+    fn esc(pressed: bool) -> InputEvent { InputEvent::Key { raw: 1, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: Modifiers::default(), pressed, repeat: false } }
+    fn letter(pressed: bool) -> InputEvent { InputEvent::Key { raw: 2, keysym: 0x78, unshifted: 0x78, base: 0x78, keypad: false, text: Some("x".into()), mods: Modifiers::default(), pressed, repeat: false } }
+    fn who(r: &Rig) -> usize { r.sent.borrow().iter().filter(|m| matches!(m, Message::WhoIsAlive)).count() }
+
+    #[test]
+    fn right_click_on_a_project_row_opens_a_branch_with_eight_items() {
+        let mut r = rig("eight");
+        let (x, y) = centre(&r, project_key(0));
+        right_click(&mut r, x, y);
+        assert!(r.ui.menu.is_some() && rows(&r) == 8);
+        assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))));
+        let menu = r.ui.laid.get(menu_key()).unwrap();
+        assert!(menu.overlay.is_some_and(|o| o.modal), "a branch of the tree over the root, not a window of its own");
+        assert!(r.ui.laid.get(item_key(2)).is_some_and(|i| !i.behave.disabled), "Open folder works");
+        assert!(r.ui.laid.get(item_key(0)).is_some_and(|i| i.behave.disabled), "Pin waits for the registry");
+        let labels: Vec<_> = r.ui.menu.as_ref().unwrap().items.iter().map(|i| i.label).collect();
+        assert_eq!(labels, ["Pin", "Archive", "Open folder", "New project here…", "Copy path", "Copy reference", "Icon…", "Delete…"]);
+        assert!(r.ui.menu.as_ref().unwrap().items[7].danger);
+    }
+    #[test]
+    fn the_menu_has_the_size_the_item_rows_give_it() {
+        let mut r = rig("size");
+        open_at(&mut r, project_key(0), 100, 100);
+        let (rect, want) = (menu_rect(&r), size(r.ui.menu.as_ref().unwrap(), 120));
+        assert_eq!((rect.w, rect.h), (want.w, want.h));
+        assert_eq!((rect.x, rect.y), (100, 100));
+    }
+    #[test]
+    fn at_the_bottom_edge_the_menu_turns_up_and_at_the_right_edge_left() {
+        let mut r = rig("edges");
+        let window = rustam_tree::RectPx { x: 0, y: 0, w: 1405, h: 942 };
+        open_at(&mut r, project_key(0), 100, 930);
+        let m = menu_rect(&r);
+        assert!(m.y >= 0 && m.bottom() <= 930 && m.x == 100, "{m:?}");
+        open_at(&mut r, project_key(0), 1400, 100);
+        let m = menu_rect(&r);
+        assert!(m.right() <= 1400 && m.y == 100 && m.x >= 0, "{m:?}");
+        open_at(&mut r, project_key(0), 1400, 930);
+        let m = menu_rect(&r);
+        assert!(m.right() <= 1400 && m.bottom() <= 930 && m.intersect(window) == m, "{m:?}");
+        // At scale 1.4 the same.
+        r.ui.resize(Size { w: 1405, h: 942 }, 168, &mut r.cx);
+        let (vw, vh) = (r.ui.state.viewport.w, r.ui.state.viewport.h);
+        open_at(&mut r, project_key(0), vw - 5, vh - 5);
+        let m = menu_rect(&r);
+        assert!(m.right() <= vw - 5 && m.bottom() <= vh - 5 && m.x >= 0 && m.y >= 0, "{m:?}");
+    }
+    #[test]
+    fn esc_a_click_outside_and_losing_the_focus_close_the_menu() {
+        let mut r = rig("close");
+        open_at(&mut r, project_key(0), 100, 100);
+        r.ui.event(esc(true), &mut r.cx); r.ui.event(esc(false), &mut r.cx);
+        assert!(r.ui.menu.is_none() && r.ui.laid.get(menu_key()).is_none());
+        assert!(!r.cx.take_quit(), "Esc closed the menu and did not quit the window");
+        open_at(&mut r, project_key(0), 100, 100);
+        left_click(&mut r, 900.0, 600.0);
+        assert!(r.ui.menu.is_none() && r.ui.laid.get(menu_key()).is_none());
+        open_at(&mut r, project_key(0), 100, 100);
+        r.ui.event(InputEvent::KeyboardFocus(false), &mut r.cx);
+        assert!(r.ui.menu.is_none() && r.ui.laid.get(menu_key()).is_none());
+        // Esc with no menu is what it was.
+        r.ui.event(esc(true), &mut r.cx);
+        assert!(r.cx.take_quit());
+    }
+    #[test]
+    fn a_second_menu_replaces_the_first_and_a_right_click_outside_opens_the_next() {
+        let mut r = rig("second");
+        open_at(&mut r, project_key(0), 100, 100);
+        open_at(&mut r, session_key(2), 300, 200);
+        assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Session(2))));
+        assert_eq!(rows(&r), 10, "only the second menu is in the tree");
+        let (x, y) = centre(&r, project_key(0));
+        right_click(&mut r, x, y);
+        assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(0))) && rows(&r) == 8);
+    }
+    #[test]
+    fn the_menu_goes_with_its_row() {
+        let mut r = rig("gone");
+        open_at(&mut r, session_key(2), 300, 200);
+        let mut next = r.ui.model.clone();
+        next.sessions.retain(|s| s.id != 2);
+        r.ui.apply_model(next, &mut r.cx);
+        assert!(r.ui.menu.is_none() && r.ui.laid.get(menu_key()).is_none());
+    }
+    #[test]
+    fn copy_path_puts_the_folder_on_the_clipboard_and_closes_the_menu() {
+        let mut r = rig("copy");
+        open_at(&mut r, project_key(0), 100, 100);
+        let (x, y) = centre(&r, item_key(4));
+        left_click(&mut r, x, y);
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "/tmp/p".to_string())]);
+        assert!(r.ui.menu.is_none() && r.ui.laid.get(menu_key()).is_none());
+    }
+    #[test]
+    fn open_folder_runs_xdg_open_with_the_folder() {
+        let mut r = rig("folder");
+        open_at(&mut r, project_key(0), 100, 100);
+        let (x, y) = centre(&r, item_key(2));
+        left_click(&mut r, x, y);
+        assert_eq!(*r.spawned.borrow(), vec![("xdg-open".to_string(), vec!["/tmp/p".to_string()])]);
+        assert!(r.ui.menu.is_none());
+    }
+    #[test]
+    fn close_of_an_open_session_asks_who_is_alive_like_the_bar_button() {
+        let mut r = rig("close-session");
+        assert_eq!(r.ui.state.selected_session, None, "the row is not selected: the menu acts on its own row");
+        open_at(&mut r, session_key(1), 300, 200);
+        assert_eq!(rows(&r), 6);
+        let (x, y) = centre(&r, item_key(0));
+        left_click(&mut r, x, y);
+        assert_eq!(who(&r), 1);
+        assert!(r.ui.menu.is_none());
+    }
+    #[test]
+    fn resume_of_a_saved_conversation_starts_a_session_with_its_id() {
+        let mut r = rig("resume");
+        open_at(&mut r, session_key(2), 300, 200);
+        assert_eq!(rows(&r), 10);
+        let (x, y) = centre(&r, item_key(0));
+        left_click(&mut r, x, y);
+        let started = r.started.borrow();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].resume.as_deref(), Some("conv-2"));
+        assert_eq!(started[0].program, vec!["claude".to_string()]);
+        assert_eq!(started[0].project_dir, std::path::PathBuf::from("/tmp/p"));
+    }
+    #[test]
+    fn attach_of_a_background_row_starts_claude_attach_with_its_job() {
+        let mut r = rig("attach");
+        open_at(&mut r, background_key(9), 300, 200);
+        assert_eq!(rows(&r), 2);
+        let (x, y) = centre(&r, item_key(0));
+        left_click(&mut r, x, y);
+        let started = r.started.borrow();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].program, vec!["claude".to_string(), "attach".to_string(), "bg-9".to_string()]);
+        assert_eq!(started[0].resume, None);
+        assert!(started[0].launch_name.starts_with("p-r"), "{}", started[0].launch_name);
+    }
+    #[test]
+    fn a_dimmed_item_does_nothing_and_the_menu_stays() {
+        let mut r = rig("dimmed");
+        open_at(&mut r, project_key(0), 100, 100);
+        let before = r.ui.menu.clone();
+        let (x, y) = centre(&r, item_key(0));
+        left_click(&mut r, x, y);
+        assert_eq!(r.ui.menu, before);
+        assert!(r.ui.laid.get(menu_key()).is_some());
+        assert!(r.started.borrow().is_empty() && r.spawned.borrow().is_empty() && r.cx.take_copies().is_empty());
+        // The same through the script.
+        r.ui.run_script(ScriptAction::MenuItem(0), &mut r.cx);
+        assert!(r.ui.menu.is_some());
+    }
+    #[test]
+    fn keys_do_not_reach_the_terminal_while_a_menu_is_open() {
+        let mut r = rig("keys");
+        r.ui.focus_term = true;
+        open_at(&mut r, project_key(0), 100, 100);
+        r.ui.event(letter(true), &mut r.cx); r.ui.event(letter(false), &mut r.cx);
+        r.ui.event(InputEvent::Key { raw: 3, keysym: 0xffc6, unshifted: 0xffc6, base: 0xffc6, keypad: false, text: None, mods: Modifiers::default(), pressed: true, repeat: false }, &mut r.cx);
+        assert!(r.ui.menu.is_some() && !r.ui.state.projects_hidden && r.ui.swallowed.is_empty(), "keys are taken by the menu, not even the window's own combinations run");
+        r.ui.event(InputEvent::Pasted { board: Board::Clipboard, content: crate::app::Pasted::Text("x".into()) }, &mut r.cx);
+        assert!(r.ui.menu.is_some());
+    }
+    #[test]
+    fn the_script_opens_chooses_and_closes() {
+        let list = parse_script("menu project 0;menu-item 4;menu session 1;menu-close;menu background 0").unwrap();
+        assert!(matches!(list[0], ScriptAction::Menu(RowKind::Project, 0)) && matches!(list[1], ScriptAction::MenuItem(4)) && matches!(list[3], ScriptAction::MenuClose));
+        assert!(parse_script("menu table 1").is_err() && parse_script("menu-item x").is_err());
+        let mut r = rig("script");
+        r.ui.run_script(ScriptAction::Menu(RowKind::Project, 0), &mut r.cx);
+        assert!(r.ui.menu.is_some() && rows(&r) == 8);
+        r.ui.run_script(ScriptAction::MenuItem(4), &mut r.cx);
+        assert!(r.ui.menu.is_none());
+        assert_eq!(r.cx.take_copies().len(), 1);
+        r.ui.run_script(ScriptAction::Menu(RowKind::Session, 0), &mut r.cx);
+        assert!(matches!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Session(_))));
+        r.ui.run_script(ScriptAction::MenuClose, &mut r.cx);
+        assert!(r.ui.menu.is_none());
+    }
+
+    // ---- the items of step 6: references, fork, location, name, deletion ----
+    use crate::ui::conversation::Subject;
+    use crate::ui::overview::{Gate, Sink};
+    use crate::term::{Pane, Stats as TermStats};
+    use crate::ui::Open;
+
+    type Calls = Rc<RefCell<Vec<String>>>;
+    /// The registry as a record of the calls made to it.
+    struct Rec(Calls);
+    impl Sink for Rec {
+        fn set_pinned(&mut self, p: &std::path::Path, v: bool) -> std::io::Result<()> { self.0.borrow_mut().push(format!("pin {} {v}", p.display())); Ok(()) }
+        fn set_archived(&mut self, p: &std::path::Path, v: bool) -> std::io::Result<()> { self.0.borrow_mut().push(format!("archive {} {v}", p.display())); Ok(()) }
+        fn set_title(&mut self, p: &std::path::Path, v: Option<String>) -> std::io::Result<()> { self.0.borrow_mut().push(format!("title {} {v:?}", p.display())); Ok(()) }
+        fn set_summary(&mut self, p: &std::path::Path, v: String) -> std::io::Result<()> { self.0.borrow_mut().push(format!("summary {} {v:?}", p.display())); Ok(()) }
+        fn move_pinned(&mut self, p: &std::path::Path, to: usize) -> std::io::Result<()> { self.0.borrow_mut().push(format!("move {} {to}", p.display())); Ok(()) }
+        fn set_session_name(&mut self, id: &str, n: String) -> std::io::Result<()> { self.0.borrow_mut().push(format!("name {id} {n:?}")); Ok(()) }
+        fn delete_session(&mut self, id: &str, closed: bool) -> std::io::Result<std::path::PathBuf> { self.0.borrow_mut().push(format!("delete {id} {closed}")); Ok("/trash".into()) }
+    }
+    /// A window whose open session 1 and saved conversation 2 know their conversations, with the registry recorded.
+    /// `write` / `delete`: what the gate lets through.
+    fn conversations(name: &str, write: bool, delete: bool) -> (Rig, Calls) {
+        let mut r = rig(name);
+        r.ui.model.sessions[0].claude = Some("conv-1".into());
+        r.ui.model.sessions[1].transcript = Some("/tmp/c/dir/conv-2.jsonl".into());
+        let calls: Calls = Rc::default();
+        let log = calls.clone();
+        r.ui.overview.gate = if write {
+            let gate = Gate::granted(Box::new(move || Ok(Box::new(Rec(log.clone())))));
+            if delete { gate.with_delete() } else { gate }
+        } else { Gate::off("old hub") };
+        r.ui.link.hooks.reference = Box::new(|subject| Ok(match subject { Subject::Project(dir) => format!("project {}", dir.display()), Subject::Session(id) => format!("session {id}") }));
+        (r, calls)
+    }
+    fn choose(r: &mut Rig, row: Key, item: usize) {
+        open_at(r, row, 300, 200);
+        let (x, y) = centre(r, item_key(item));
+        left_click(r, x, y);
+    }
+    fn toast_of(r: &Rig) -> Option<(String, bool)> { r.ui.toasts.current().map(|(t, e)| (t.to_owned(), e)) }
+
+    #[test]
+    fn copy_reference_puts_the_text_of_each_kind_of_row_on_the_clipboard() {
+        let (mut r, _) = conversations("ref", false, false);
+        choose(&mut r, project_key(0), 5);
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "project /tmp/p".to_string())]);
+        assert_eq!(toast_of(&r), Some(("Reference copied".to_string(), false)));
+        choose(&mut r, session_key(1), 1);
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "session conv-1".to_string())]);
+        choose(&mut r, session_key(2), 3);
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "session conv-2".to_string())]);
+        assert!(r.ui.menu.is_none());
+    }
+    #[test]
+    fn a_reference_that_cannot_be_made_is_a_message_and_not_a_copy() {
+        let (mut r, _) = conversations("ref-err", false, false);
+        r.ui.link.hooks.reference = Box::new(|_| Err("not in the list".into()));
+        choose(&mut r, session_key(2), 3);
+        assert!(r.cx.take_copies().is_empty());
+        assert_eq!(toast_of(&r), Some(("No reference: not in the list".to_string(), true)));
+    }
+    #[test]
+    fn send_reference_without_a_live_tab_says_so_and_with_one_sends() {
+        let (mut r, _) = conversations("send", false, false);
+        assert!(r.ui.pane.is_none());
+        choose(&mut r, session_key(2), 4);
+        assert_eq!(toast_of(&r), Some(("No live session tabs".to_string(), true)));
+        assert!(r.cx.take_copies().is_empty());
+        r.ui.toasts.dismiss(std::time::Instant::now());
+        // The node of the tab that is open (a node of any other session goes away at the next rebuild).
+        r.ui.state.selected_session = Some(1);
+        let pane = Pane::new("s1".into(), false, TermStats::default()).expect("a node");
+        r.ui.pane = Some(Open { session: "s1".into(), tree_id: 1, pane, placed: None });
+        choose(&mut r, session_key(2), 4);
+        assert_eq!(toast_of(&r), Some(("Reference sent".to_string(), false)));
+        assert!(r.cx.take_copies().is_empty(), "it goes to the tab, not to the clipboard");
+    }
+    #[test]
+    fn fork_starts_resume_with_fork_and_a_new_name() {
+        let (mut r, _) = conversations("fork", false, false);
+        choose(&mut r, session_key(2), 2);
+        let started = r.started.borrow();
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].resume.as_deref(), Some("conv-2"));
+        assert!(started[0].fork);
+        assert_eq!(started[0].program, vec!["claude".to_string()]);
+        assert!(started[0].launch_name.starts_with("p-r"), "{}", started[0].launch_name);
+        assert_eq!(started[0].project_dir, std::path::PathBuf::from("/tmp/p"));
+    }
+    #[test]
+    fn resume_is_not_a_fork() {
+        let (mut r, _) = conversations("no-fork", false, false);
+        choose(&mut r, session_key(2), 0);
+        assert!(!r.started.borrow()[0].fork);
+    }
+    #[test]
+    fn show_location_opens_the_folder_of_the_transcript() {
+        let (mut r, _) = conversations("location", false, false);
+        choose(&mut r, session_key(2), 7);
+        assert_eq!(*r.spawned.borrow(), vec![("xdg-open".to_string(), vec!["/tmp/c/dir".to_string()])]);
+    }
+    #[test]
+    fn rename_goes_to_the_registry_only_with_the_right() {
+        let (mut r, calls) = conversations("rename", true, false);
+        choose(&mut r, session_key(1), 3);
+        assert!(r.ui.dialog.as_ref().is_some_and(|d| d.has_field()));
+        r.ui.run_script(ScriptAction::DialogType("new name\n".into()), &mut r.cx);
+        assert!(r.ui.dialog.is_none());
+        assert_eq!(*calls.borrow(), vec!["name conv-1 \"new name\"".to_string()]);
+        // A saved conversation too.
+        choose(&mut r, session_key(2), 6);
+        r.ui.run_script(ScriptAction::DialogType("again\n".into()), &mut r.cx);
+        assert_eq!(calls.borrow().last().map(String::as_str), Some("name conv-2 \"again\""));
+        // Without the right: a message and no call.
+        let (mut r, calls) = conversations("rename-off", false, false);
+        choose(&mut r, session_key(2), 6);
+        r.ui.run_script(ScriptAction::DialogType("x\n".into()), &mut r.cx);
+        assert!(calls.borrow().is_empty());
+        assert_eq!(toast_of(&r).map(|t| t.1), Some(true));
+    }
+    #[test]
+    fn delete_with_the_right_asks_first_and_enter_is_cancel() {
+        let (mut r, calls) = conversations("delete", true, true);
+        choose(&mut r, session_key(2), 9);
+        let Some(Dialog::Alert { buttons, focus, .. }) = r.ui.dialog.clone() else { panic!("the question is a dialog") };
+        assert_eq!(buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Cancel", "Delete"]);
+        assert!(buttons[1].danger && focus == 0, "Cancel is the default");
+        r.ui.run_script(ScriptAction::DialogKey(0xff0d), &mut r.cx);
+        assert!(r.ui.dialog.is_none() && calls.borrow().is_empty(), "Enter cancels");
+        choose(&mut r, session_key(2), 9);
+        r.ui.run_script(ScriptAction::DialogKey(0xff1b), &mut r.cx);
+        assert!(r.ui.dialog.is_none() && calls.borrow().is_empty(), "Esc cancels");
+        choose(&mut r, session_key(2), 9);
+        let (x, y) = centre(&r, crate::ui::dialog::button_key(1));
+        left_click(&mut r, x, y);
+        assert!(r.ui.dialog.is_none());
+        assert_eq!(*calls.borrow(), vec!["delete conv-2 false".to_string()]);
+        assert_eq!(toast_of(&r), Some(("Moved to the trash".to_string(), false)));
+    }
+    #[test]
+    fn delete_without_the_right_is_dimmed_says_why_and_calls_nothing() {
+        for (name, write) in [("delete-write", true), ("delete-off", false)] {
+            let (mut r, calls) = conversations(name, write, false);
+            open_at(&mut r, session_key(2), 300, 200);
+            let item = r.ui.menu.as_ref().unwrap().items[9].clone();
+            assert!(item.act.is_none() && item.danger && item.why.is_some());
+            let (x, y) = centre(&r, item_key(9));
+            left_click(&mut r, x, y);
+            assert!(r.ui.dialog.is_none() && calls.borrow().is_empty());
+            assert_eq!(toast_of(&r), Some(("Deleting is available after the old hub is replaced".to_string(), false)));
+            assert!(r.ui.menu.is_some(), "the menu stays, as for any dimmed item");
+        }
+    }
+    #[test]
+    fn the_other_deletes_stay_dimmed_even_with_every_right() {
+        let (mut r, calls) = conversations("delete-others", true, true);
+        open_at(&mut r, project_key(0), 100, 100);
+        assert!(r.ui.menu.as_ref().unwrap().items[7].act.is_none());
+        open_at(&mut r, session_key(1), 300, 200);
+        assert!(r.ui.menu.as_ref().unwrap().items[5].act.is_none(), "an open session");
+        r.ui.run_script(ScriptAction::MenuItem(5), &mut r.cx);
+        assert!(r.ui.dialog.is_none() && calls.borrow().is_empty());
+    }
+}

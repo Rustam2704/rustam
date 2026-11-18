@@ -1,0 +1,458 @@
+use rustam_tree::*;
+use std::time::Instant;
+
+struct TestMeasure;
+impl Measure for TestMeasure {
+    fn text(&self, spec: &TextSpec, max_width_px: Option<i32>, _: u32) -> SizePx {
+        let chars = spec
+            .spans
+            .iter()
+            .map(|s| s.text.chars().count() as i32)
+            .sum::<i32>();
+        let natural = chars * 7;
+        let width = max_width_px.unwrap_or(natural).max(0);
+        if spec.wrap {
+            let lines = if natural == 0 {
+                1
+            } else {
+                (natural + width.max(1) - 1) / width.max(1)
+            };
+            SizePx {
+                w: natural.min(width),
+                h: 16 * lines,
+            }
+        } else {
+            SizePx {
+                w: if spec.ellipsis {
+                    natural.min(width)
+                } else {
+                    natural
+                },
+                h: 16,
+            }
+        }
+    }
+    fn image(&self, _: &ImageSpec, _: u32) -> SizePx {
+        SizePx { w: 20, h: 20 }
+    }
+}
+
+fn key(n: u64) -> Key {
+    Key::from_number(n)
+}
+fn node(n: u64, kind: Kind) -> Node {
+    Node::new(key(n), kind)
+}
+fn fixed(mut n: Node, w: f32, h: f32) -> Node {
+    n.size = SizeRule2 {
+        w: AxisRule::new(SizeRule::Fixed(w)),
+        h: AxisRule::new(SizeRule::Fixed(h)),
+    };
+    n
+}
+fn text_node(n: u64, chars: usize, wrap: bool, ellipsis: bool) -> Node {
+    let spec = TextSpec {
+        spans: vec![Span {
+            text: "a".repeat(chars),
+            color: Color::default(),
+            size: 12.0,
+            weight: 400,
+            italic: false,
+            image: None,
+        }],
+        wrap,
+        ellipsis,
+        selectable: false,
+    };
+    node(n, Kind::Leaf(Leaf::Text(spec)))
+}
+fn layout_at(root: &Node, w: i32, h: i32) -> Laid {
+    layout(
+        root,
+        SizePx { w, h },
+        120,
+        &TestMeasure,
+        &ScrollOffsets::new(),
+    )
+}
+fn rect(l: &Laid, n: u64) -> RectPx {
+    l.get(key(n)).unwrap().rect
+}
+
+#[test]
+fn panel_boundaries_across_scales() {
+    let mut root = node(0, Kind::Row);
+    let left = fixed(node(1, Kind::Stack), 234.0, 30.0);
+    let mut middle = text_node(2, 24, false, true);
+    middle.style.padding.right = 5.0;
+    let mut right = node(3, Kind::Stack);
+    right.size.w = AxisRule::new(SizeRule::Fill(1));
+    root.children = vec![left, middle, right];
+    for scale in [120, 168, 240] {
+        for logical in [1405.0, 900.0, 300.0] {
+            let w = logical_px(logical, scale);
+            let laid = layout(
+                &root,
+                SizePx { w, h: 50 },
+                scale,
+                &TestMeasure,
+                &ScrollOffsets::new(),
+            );
+            let a = rect(&laid, 1);
+            let b = rect(&laid, 2);
+            let c = rect(&laid, 3);
+            assert_eq!(a.right(), b.x);
+            assert_eq!(b.right(), c.x);
+            assert_eq!(a.w + b.w + c.w, w);
+            assert_eq!(c.right(), w);
+        }
+    }
+}
+
+#[test]
+fn fill_weights_remainder_and_caps() {
+    let mut root = node(0, Kind::Row);
+    for i in 1..=3 {
+        let mut child = node(i, Kind::Stack);
+        child.size.w = AxisRule::new(SizeRule::Fill(if i == 2 { 2 } else { 1 }));
+        root.children.push(child);
+    }
+    let laid = layout_at(&root, 101, 20);
+    let widths: Vec<_> = (1..=3).map(|n| rect(&laid, n).w).collect();
+    assert_eq!(widths, [25, 50, 26]);
+}
+
+#[test]
+fn min_max_and_gap_padding() {
+    let mut root = node(0, Kind::Row);
+    root.flex.gap = 3.0;
+    root.style.padding = Edges {
+        left: 5.0,
+        top: 2.0,
+        right: 7.0,
+        bottom: 4.0,
+    };
+    let mut a = node(1, Kind::Stack);
+    a.size.w = AxisRule {
+        rule: SizeRule::Fill(1),
+        min: Some(20.0),
+        max: Some(25.0),
+    };
+    let mut b = node(2, Kind::Stack);
+    b.size.w = AxisRule::new(SizeRule::Fill(1));
+    root.children = vec![a, b];
+    let laid = layout_at(&root, 100, 30);
+    assert_eq!(
+        rect(&laid, 1),
+        RectPx {
+            x: 5,
+            y: 2,
+            w: 25,
+            h: 24
+        }
+    );
+    assert_eq!(
+        rect(&laid, 2),
+        RectPx {
+            x: 33,
+            y: 2,
+            w: 60,
+            h: 24
+        }
+    );
+}
+
+#[test]
+fn all_align_and_justify_variants() {
+    for (align, y) in [
+        (Align::Start, 0),
+        (Align::Center, 10),
+        (Align::End, 20),
+        (Align::Stretch, 0),
+    ] {
+        let mut root = node(0, Kind::Row);
+        root.flex.align = align;
+        root.children = vec![fixed(node(1, Kind::Stack), 10.0, 10.0)];
+        let laid = layout_at(&root, 100, 30);
+        assert_eq!(rect(&laid, 1).y, y);
+        assert_eq!(
+            rect(&laid, 1).h,
+            if align == Align::Stretch { 30 } else { 10 }
+        );
+    }
+    for (justify, xs) in [
+        (Justify::Start, [0, 10]),
+        (Justify::Center, [40, 50]),
+        (Justify::End, [80, 90]),
+        (Justify::Between, [0, 90]),
+    ] {
+        let mut root = node(0, Kind::Row);
+        root.flex.justify = justify;
+        root.children = vec![
+            fixed(node(1, Kind::Stack), 10.0, 10.0),
+            fixed(node(2, Kind::Stack), 10.0, 10.0),
+        ];
+        let laid = layout_at(&root, 100, 30);
+        assert_eq!([rect(&laid, 1).x, rect(&laid, 2).x], xs);
+    }
+}
+
+#[test]
+fn text_wrap_changes_column_height_and_ellipsis_shrinks() {
+    let mut col = node(0, Kind::Col);
+    col.children = vec![
+        text_node(1, 20, true, false),
+        fixed(node(2, Kind::Stack), 1.0, 10.0),
+    ];
+    let narrow = layout_at(&col, 70, 200);
+    let wide = layout_at(&col, 140, 200);
+    assert_eq!(rect(&narrow, 1).h, 32);
+    assert_eq!(rect(&wide, 1).h, 16);
+    assert_eq!(rect(&narrow, 2).y, 32);
+    assert_eq!(rect(&wide, 2).y, 16);
+
+    let mut row = node(10, Kind::Row);
+    row.children = vec![
+        fixed(node(11, Kind::Stack), 80.0, 10.0),
+        text_node(12, 10, false, true),
+    ];
+    let laid = layout_at(&row, 100, 20);
+    assert_eq!(rect(&laid, 11).w, 80);
+    assert_eq!(rect(&laid, 12).w, 20);
+}
+
+#[test]
+fn wrap_eight_columns() {
+    let mut row = node(0, Kind::Row);
+    row.flex.wrap = Some(Wrap {
+        cell_w: 10.0,
+        columns: 8,
+    });
+    row.flex.gap = 2.0;
+    row.children = (1..=17)
+        .map(|i| fixed(node(i, Kind::Stack), 10.0, 6.0))
+        .collect();
+    let laid = layout_at(&row, 100, 100);
+    assert_eq!(rect(&laid, 8).x, 84);
+    assert_eq!(rect(&laid, 9).x, 0);
+    assert_eq!(rect(&laid, 9).y, 8);
+    assert_eq!(rect(&laid, 17).y, 16);
+}
+
+#[test]
+fn overlay_flips_and_min_width() {
+    let mut root = node(0, Kind::Stack);
+    let anchor = fixed(node(1, Kind::Stack), 20.0, 20.0);
+    // A Stack base child covers the window; nested row positions anchors.
+    let mut base = node(2, Kind::Col);
+    base.flex.justify = Justify::End;
+    base.children = vec![anchor];
+    root.children.push(base);
+    let mut popup = fixed(node(3, Kind::Stack), 10.0, 30.0);
+    popup.overlay = Some(Overlay {
+        anchor: Anchor::NodeRect(key(1)),
+        min_width_of_anchor: true,
+        prefer: Side::Below,
+        modal: true,
+    });
+    root.children.push(popup);
+    let laid = layout_at(&root, 100, 100);
+    assert_eq!(rect(&laid, 3).w, 100); // anchor stretched by column
+    assert_eq!(rect(&laid, 3).y, 50);
+    assert_eq!(laid.items.last().unwrap().key, key(3));
+
+    let mut side = fixed(node(4, Kind::Stack), 30.0, 20.0);
+    side.overlay = Some(Overlay {
+        anchor: Anchor::Point(Point { x: 95, y: 10 }),
+        min_width_of_anchor: false,
+        prefer: Side::Right,
+        modal: false,
+    });
+    root.children.push(side);
+    let laid = layout_at(&root, 100, 100);
+    assert_eq!(rect(&laid, 4).x, 65);
+}
+
+#[test]
+fn scroll_clamps_reports_size_and_thumb() {
+    let mut scroll = node(
+        0,
+        Kind::Scroll(ScrollSpec {
+            axis: ScrollAxis::Vertical,
+            external: false,
+            bar: true,
+        }),
+    );
+    scroll
+        .children
+        .push(fixed(node(1, Kind::Stack), 20.0, 200.0));
+    let mut offsets = ScrollOffsets::new();
+    offsets.insert(key(0), Offset { x: 99, y: 999 });
+    let laid = layout(
+        &scroll,
+        SizePx { w: 100, h: 100 },
+        120,
+        &TestMeasure,
+        &offsets,
+    );
+    assert_eq!(
+        laid.get(key(0)).unwrap().content_size,
+        Some(SizePx { w: 100, h: 200 })
+    );
+    assert_eq!(
+        clamp_scroll(
+            offsets[&key(0)],
+            SizePx { w: 100, h: 200 },
+            SizePx { w: 100, h: 100 },
+            ScrollAxis::Vertical
+        ),
+        Offset { x: 0, y: 100 }
+    );
+    assert_eq!(rect(&laid, 1).y, -100);
+    let thumb = laid
+        .items
+        .iter()
+        .find(|i| i.kind_tag == KindTag::ScrollThumb)
+        .unwrap();
+    assert_eq!(thumb.rect.h, 50);
+    assert_eq!(thumb.rect.y, 50);
+    assert_eq!(
+        laid.items
+            .iter()
+            .filter(|i| matches!(i.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb))
+            .count(),
+        2
+    );
+
+    let mut external = scroll.clone();
+    external.kind = Kind::Scroll(ScrollSpec {
+        axis: ScrollAxis::Vertical,
+        external: true,
+        bar: false,
+    });
+    assert_eq!(
+        layout(
+            &external,
+            SizePx { w: 100, h: 100 },
+            120,
+            &TestMeasure,
+            &offsets
+        )
+        .get(key(1))
+        .unwrap()
+        .rect
+        .y,
+        0
+    );
+}
+
+#[test]
+fn nested_clip_and_culled_are_kept() {
+    let mut outer = node(0, Kind::Clip);
+    let mut inner = node(1, Kind::Clip);
+    inner.children.push(fixed(node(2, Kind::Stack), 20.0, 20.0));
+    let mut row = node(6, Kind::Row);
+    row.children = vec![
+        fixed(node(7, Kind::Stack), 90.0, 20.0),
+        fixed(inner, 20.0, 20.0),
+    ];
+    outer.children.push(row);
+    let laid = layout_at(&outer, 100, 20);
+    assert_eq!(
+        laid.get(key(2)).unwrap().clip,
+        RectPx {
+            x: 90,
+            y: 0,
+            w: 10,
+            h: 20
+        }
+    );
+    assert!(!laid.get(key(2)).unwrap().culled);
+    let mut other = node(3, Kind::Row);
+    other.children = vec![
+        fixed(node(4, Kind::Stack), 100.0, 20.0),
+        fixed(node(5, Kind::Stack), 20.0, 20.0),
+    ];
+    outer.children = vec![other];
+    let laid = layout_at(&outer, 100, 20);
+    assert!(laid.get(key(5)).unwrap().culled);
+    assert_eq!(laid.items.len(), 4);
+}
+
+#[test]
+fn visible_ranges_and_keys_are_stable() {
+    assert_eq!(visible_range(100, 10, 0, 20), 0..3);
+    assert_eq!(visible_range(100, 10, 20, 20), 1..5);
+    assert_eq!(visible_range(100, 10, 990, 20), 98..100);
+    assert_eq!(visible_range(100, 0, 0, 20), 0..0);
+    assert_eq!(key(1).child_text("a"), key(1).child_text("a"));
+    assert_ne!(key(1).child_text("a"), key(1).child_text("b"));
+    assert_ne!(
+        Key::from_text("a").child_text("bc"),
+        Key::from_text("ab").child_text("c")
+    );
+    assert_ne!(
+        Key::from_text("x"),
+        Key::from_number(u64::from_le_bytes([b'x', 0, 0, 0, 0, 0, 0, 0]))
+    );
+}
+
+#[test]
+fn oversized_overlay_is_clipped_to_window() {
+    let mut root = node(0, Kind::Stack);
+    let mut popup = fixed(node(1, Kind::Stack), 120.0, 80.0);
+    popup.overlay = Some(Overlay {
+        anchor: Anchor::Point(Point { x: 95, y: 95 }),
+        min_width_of_anchor: false,
+        prefer: Side::Below,
+        modal: true,
+    });
+    root.children.push(popup);
+    let laid = layout_at(&root, 100, 50);
+    let item = laid.get(key(1)).unwrap();
+    assert_eq!(
+        item.rect,
+        RectPx {
+            x: 0,
+            y: 0,
+            w: 120,
+            h: 80
+        }
+    );
+    assert_eq!(
+        item.clip,
+        RectPx {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 50
+        }
+    );
+}
+
+#[test]
+fn same_tree_same_layout() {
+    let mut root = node(0, Kind::Col);
+    root.children = (1..=30)
+        .map(|i| fixed(node(i, Kind::Stack), 100.0, 20.0))
+        .collect();
+    assert_eq!(layout_at(&root, 100, 600), layout_at(&root, 100, 600));
+}
+
+#[test]
+#[ignore = "perf: run in release"]
+fn performance_1000_rows() {
+    let mut root = node(0, Kind::Col);
+    root.children = (1..=1000)
+        .map(|i| fixed(node(i, Kind::Stack), 100.0, 20.0))
+        .collect();
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..20 {
+        let started = Instant::now();
+        let laid = layout_at(&root, 100, 400);
+        assert_eq!(laid.items.len(), 1001);
+        best = best.min(started.elapsed());
+    }
+    eprintln!("1000 rows best: {} us", best.as_micros());
+    assert!(best.as_micros() < 2000);
+}

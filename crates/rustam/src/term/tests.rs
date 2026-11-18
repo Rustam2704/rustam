@@ -1,0 +1,1279 @@
+use std::time::Instant;
+
+use rustam_proto::{Agents, Welcome};
+
+use super::*;
+
+fn pane() -> (Pane, Cx) {
+    let mut p = Pane::new("t".into(), false, Stats::default()).unwrap();
+    p.sink = Sink::Record(Vec::new());
+    let m = p.glyphs.metrics();
+    let mut cx = Cx::default();
+    p.set_rect(Rect::new(0, 0, (m.cell_w * 20) as i32, (m.cell_h * 5) as i32), 120, &mut cx);
+    sent(&mut p).clear();
+    (p, cx)
+}
+
+fn sent(p: &mut Pane) -> &mut Vec<Message> {
+    match &mut p.sink {
+        Sink::Record(v) => v,
+        _ => unreachable!("tests record"),
+    }
+}
+
+fn push(p: &Pane, m: Message) {
+    p.inbox.borrow_mut().push_back((p.generation, ConnEvent::Message(m)));
+}
+
+fn welcome() -> Message {
+    Message::Welcome(Welcome {
+        proto: rustam_proto::PROTO,
+        id: None,
+        program_pid: None,
+        program_name: None,
+        cwd: None,
+        title: None,
+        state: None,
+        claude_session_id: None,
+        agents: Agents::default(),
+        stream_status: None,
+        cols: None,
+        rows: None,
+    })
+}
+
+fn go_live(p: &mut Pane, cx: &mut Cx) {
+    push(p, welcome());
+    push(p, Message::SnapshotEnd);
+    p.wake(cx);
+    p.tick(Instant::now(), cx);
+    assert_eq!(p.state, PaneState::Live);
+}
+
+fn key(c: char) -> InputEvent {
+    InputEvent::Key {
+        raw: 0,
+        keysym: c as u32,
+        unshifted: c as u32,
+        base: c as u32,
+        keypad: false,
+        text: Some(c.to_string()),
+        mods: Modifiers::default(),
+        pressed: true,
+        repeat: false,
+    }
+}
+
+fn wheel(steps: f64) -> InputEvent {
+    InputEvent::Wheel { x: 5.0, y: 5.0, horizontal_steps: 0.0, vertical_steps: steps, horizontal_pixels: 0.0, vertical_pixels: 0.0 }
+}
+
+fn inputs(p: &mut Pane) -> Vec<Vec<u8>> {
+    sent(p)
+        .iter()
+        .filter_map(|m| match m {
+            Message::Input(b) => Some(b.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn input_before_snapshot_end_waits_and_goes_in_order() {
+    let (mut p, mut cx) = pane();
+    push(&p, welcome());
+    p.wake(&mut cx);
+    assert_eq!(p.state, PaneState::Snapshot);
+    p.event(key('a'), &mut cx);
+    p.event(key('b'), &mut cx);
+    assert!(inputs(&mut p).is_empty());
+    push(&p, Message::Snapshot(b"hello".to_vec()));
+    push(&p, Message::SnapshotEnd);
+    p.wake(&mut cx);
+    assert_eq!(p.state, PaneState::Live);
+    assert_eq!(inputs(&mut p), vec![b"a".to_vec(), b"b".to_vec()]);
+    p.event(key('c'), &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+}
+
+#[test]
+fn messages_move_the_state() {
+    let (mut p, mut cx) = pane();
+    push(&p, Message::Busy);
+    p.wake(&mut cx);
+    assert_eq!(p.state, PaneState::Busy);
+    // Input is dropped, not queued, in a dead state.
+    p.event(key('a'), &mut cx);
+    assert!(p.queue.is_empty());
+
+    let (mut p, mut cx) = pane();
+    go_live(&mut p, &mut cx);
+    push(&p, Message::ProgramState(ProgramState::Exited { code: Some(2), signal: None }));
+    p.wake(&mut cx);
+    assert!(matches!(p.state, PaneState::Ended(_)));
+    push(&p, Message::CoreReset);
+    p.wake(&mut cx);
+    assert_eq!(p.state, PaneState::Snapshot);
+    // The program state that came before the snapshot ended is applied at its end.
+    push(&p, Message::SnapshotEnd);
+    p.wake(&mut cx);
+    assert!(matches!(p.state, PaneState::Ended(_)));
+    p.inbox.borrow_mut().push_back((p.generation, ConnEvent::Closed("eof".into())));
+    p.wake(&mut cx);
+    assert!(matches!(p.state, PaneState::Ended(_)));
+}
+
+#[test]
+fn enter_starts_a_new_connection_and_old_events_are_ignored() {
+    let (mut p, mut cx) = pane();
+    push(&p, Message::Busy);
+    p.wake(&mut cx);
+    let old = p.generation;
+    let enter = InputEvent::Key {
+        raw: 28,
+        keysym: KEY_ENTER,
+        unshifted: KEY_ENTER,
+        base: KEY_ENTER,
+        keypad: false,
+        text: None,
+        mods: Modifiers::default(),
+        pressed: true,
+        repeat: false,
+    };
+    p.event(enter, &mut cx);
+    assert_eq!(p.state, PaneState::Connecting);
+    assert!(p.take);
+    assert_eq!(p.generation, old + 1);
+    p.inbox.borrow_mut().push_back((old, ConnEvent::Closed("stale".into())));
+    p.wake(&mut cx);
+    assert_eq!(p.state, PaneState::Connecting);
+}
+
+#[test]
+fn shift_by_one_row_repaints_only_the_bottom_row() {
+    let mut glyphs = glyphs_at(&Look::default(), 120, 1.0).unwrap();
+    let m = glyphs.metrics();
+    let stats = Stats::default();
+    let mut core = TermCore::new(20, 5, 100, palette::palette());
+    core.feed(b"\x1b[?25lL0\r\nL1\r\nL2\r\nL3\r\nL4");
+    let mut image = Image::new(20, 5, m);
+    let frame = core.take_frame();
+    assert!(frame.full);
+    image.apply(&core, &frame, &mut glyphs, true, &stats);
+    let painted = stats.rows();
+    core.feed(b"\r\nL5");
+    let frame = core.take_frame();
+    assert_eq!((frame.shift, frame.shift_top, frame.shift_bottom), (1, 0, 4));
+    assert_eq!(frame.rows, [4]);
+    let dirty = image.apply(&core, &frame, &mut glyphs, true, &stats);
+    assert_eq!(stats.shifts(), 1);
+    assert_eq!(stats.rows() - painted, 1);
+    assert_eq!(dirty, vec![(0, 4), (4, 5)]);
+
+    let mut fresh = TermCore::new(20, 5, 100, palette::palette());
+    fresh.feed(b"\x1b[?25lL0\r\nL1\r\nL2\r\nL3\r\nL4\r\nL5");
+    let mut reference = Image::new(20, 5, m);
+    let frame = fresh.take_frame();
+    reference.apply(&fresh, &frame, &mut glyphs, true, &Stats::default());
+    assert!(image.data == reference.data, "shifted picture differs from a full repaint");
+}
+
+#[test]
+fn two_wakes_give_one_frame_and_the_second_waits_for_the_tick() {
+    let (mut p, mut cx) = pane();
+    go_live(&mut p, &mut cx);
+    let base = p.stats.frames();
+    push(&p, Message::Output(b"a".to_vec()));
+    p.wake(&mut cx);
+    push(&p, Message::Output(b"b".to_vec()));
+    p.wake(&mut cx);
+    assert_eq!(p.stats.frames(), base + 1);
+    assert!(cx.take_deadline().is_some());
+    p.tick(Instant::now(), &mut cx);
+    assert_eq!(p.stats.frames(), base + 2);
+    p.tick(Instant::now(), &mut cx);
+    assert_eq!(p.stats.frames(), base + 2);
+}
+
+#[test]
+fn changed_rectangle_sends_resize_with_new_numbers() {
+    let (mut p, mut cx) = pane();
+    let m = p.glyphs.metrics();
+    p.set_rect(Rect::new(0, 0, (m.cell_w * 30 + 3) as i32, (m.cell_h * 8 + 2) as i32), 120, &mut cx);
+    assert_eq!(
+        sent(&mut p).last(),
+        Some(&Message::Resize(Resize { cols: 30, rows: 8, cell_w: m.cell_w as u16, cell_h: m.cell_h as u16 }))
+    );
+    assert_eq!(p.core.size(), (30, 8));
+    let count = sent(&mut p).len();
+    p.set_rect(Rect::new(0, 0, (m.cell_w * 30 + 5) as i32, (m.cell_h * 8 + 1) as i32), 120, &mut cx);
+    assert_eq!(sent(&mut p).len(), count);
+    p.set_rect(Rect::new(0, 0, 1, 1), 120, &mut cx);
+    assert_eq!(p.core.size(), (2, 1));
+}
+
+#[test]
+fn wheel_in_three_modes() {
+    // History scroll.
+    let (mut p, mut cx) = pane();
+    go_live(&mut p, &mut cx);
+    let lines: String = (0..30).map(|i| format!("line{i}\r\n")).collect();
+    push(&p, Message::Output(lines.into_bytes()));
+    p.wake(&mut cx);
+    sent(&mut p).clear();
+    p.event(wheel(-1.0), &mut cx);
+    assert_eq!(p.core.display_offset(), 3);
+    assert!(inputs(&mut p).is_empty());
+    // A key brings the history back to the bottom.
+    p.event(key('x'), &mut cx);
+    assert_eq!(p.core.display_offset(), 0);
+    assert_eq!(inputs(&mut p), vec![b"x".to_vec()]);
+
+    // The program asked for the mouse.
+    let (mut p, mut cx) = pane();
+    go_live(&mut p, &mut cx);
+    push(&p, Message::Output(b"\x1b[?1000h\x1b[?1006h".to_vec()));
+    p.wake(&mut cx);
+    p.event(wheel(1.0), &mut cx);
+    let got = inputs(&mut p);
+    assert_eq!(got.len(), 1);
+    assert!(got[0].starts_with(b"\x1b[<65;"), "{:?}", String::from_utf8_lossy(&got[0]));
+
+    // Alternate screen, no mouse: arrows.
+    let (mut p, mut cx) = pane();
+    go_live(&mut p, &mut cx);
+    push(&p, Message::Output(b"\x1b[?1049h".to_vec()));
+    p.wake(&mut cx);
+    p.event(wheel(-1.0), &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"\x1b[A".to_vec()]);
+}
+
+#[test]
+fn mouse_buttons_follow_the_program_and_shift() {
+    let (mut p, mut cx) = pane();
+    go_live(&mut p, &mut cx);
+    let press = InputEvent::PointerButton { x: 5.0, y: 5.0, button: 0x110, pressed: true };
+    p.event(press.clone(), &mut cx);
+    assert!(inputs(&mut p).is_empty());
+    push(&p, Message::Output(b"\x1b[?1000h\x1b[?1006h".to_vec()));
+    p.wake(&mut cx);
+    p.event(press.clone(), &mut cx);
+    assert_eq!(inputs(&mut p).len(), 1);
+    p.event(InputEvent::Modifiers(Modifiers { shift: true, ..Modifiers::default() }), &mut cx);
+    p.event(press, &mut cx);
+    assert_eq!(inputs(&mut p).len(), 1);
+}
+
+#[test]
+fn focus_goes_to_the_session() {
+    let (mut p, mut cx) = pane();
+    go_live(&mut p, &mut cx);
+    p.event(InputEvent::KeyboardFocus(true), &mut cx);
+    p.event(InputEvent::KeyboardFocus(true), &mut cx);
+    assert_eq!(sent(&mut p).as_slice(), [Message::Focus(Focus { focused: true })]);
+}
+
+#[test]
+fn sync_block_asks_for_one_shot_timer() {
+    let (mut p, mut cx) = pane();
+    go_live(&mut p, &mut cx);
+    push(&p, Message::Output(b"\x1b[?2026hpartial".to_vec()));
+    p.wake(&mut cx);
+    assert!(cx.take_timer().is_some());
+}
+
+/// Found live (18.11, replay of a real Claude Code answer): a frame taken inside an unclosed synchronized block is
+/// empty, the pane armed itself anyway, no commit followed, the frame signal never came and painting stopped for good.
+#[test]
+fn a_block_closed_by_later_bytes_is_painted_without_any_tick() {
+    let (mut p, mut cx) = pane();
+    go_live(&mut p, &mut cx);
+    p.tick(Instant::now(), &mut cx);
+    let base = p.stats.frames();
+    push(&p, Message::Output(b"\x1b[?2026hinside the block".to_vec()));
+    p.wake(&mut cx);
+    assert_eq!(p.stats.frames(), base, "no frame inside an unclosed block");
+    assert!(!p.armed, "nothing was marked, so nothing waits for a frame signal");
+    push(&p, Message::Output(b"\x1b[?2026l".to_vec()));
+    p.wake(&mut cx);
+    assert_eq!(p.stats.frames(), base + 1, "the closing bytes give the frame");
+    assert!(p.armed);
+}
+
+#[test]
+fn a_frame_that_changes_nothing_does_not_wait_for_a_frame_signal() {
+    let (mut p, mut cx) = pane();
+    go_live(&mut p, &mut cx);
+    p.tick(Instant::now(), &mut cx);
+    // a colour query changes no cell
+    push(&p, Message::Output(b"\x1b[0m".to_vec()));
+    p.wake(&mut cx);
+    assert!(!p.armed);
+    push(&p, Message::Output(b"x".to_vec()));
+    p.wake(&mut cx);
+    assert!(p.armed, "the next bytes are painted at once");
+}
+
+// ---- the behaviour of the old hub's terminal (see `behave`) ----
+
+use crate::app::{Board, Pasted};
+
+const BORDER: &str = "────────────────────────────────────────";
+
+fn pane_sized(cols: u32, rows: u32) -> (Pane, Cx) {
+    let mut p = Pane::new("t".into(), false, Stats::default()).unwrap();
+    p.sink = Sink::Record(Vec::new());
+    let m = p.glyphs.metrics();
+    let mut cx = Cx::default();
+    p.set_rect(Rect::new(0, 0, (m.cell_w * cols) as i32, (m.cell_h * rows) as i32), 120, &mut cx);
+    sent(&mut p).clear();
+    go_live(&mut p, &mut cx);
+    (p, cx)
+}
+
+fn out(p: &mut Pane, cx: &mut Cx, bytes: &[u8]) {
+    push(p, Message::Output(bytes.to_vec()));
+    p.wake(cx);
+}
+
+/// Claude Code's screen: output, the input box with `❯ hello world`, the caret after the `d`.
+fn box_screen(p: &mut Pane, cx: &mut Cx) {
+    let text = format!("\x1b[2J\x1b[Houtput\r\nmore output\r\n{BORDER}\r\n\u{276F} hello world\r\n{BORDER}\r\n  bypass permissions on\x1b[4;14H");
+    out(p, cx, text.as_bytes());
+}
+
+/// A point in the cell `(col, row)`, in its left or right half.
+fn pt(p: &Pane, col: u32, row: u32, right: bool) -> (f64, f64) {
+    let m = p.glyphs.metrics();
+    let x = col * m.cell_w + if right { m.cell_w - 1 } else { 1 };
+    (f64::from(x), f64::from(row * m.cell_h + 1))
+}
+
+fn press(p: &mut Pane, cx: &mut Cx, at: (f64, f64), button: u32, pressed: bool) {
+    p.event(InputEvent::PointerButton { x: at.0, y: at.1, button, pressed }, cx);
+}
+
+/// From the left half of one cell `(col, row)` to the right half of another.
+fn drag(p: &mut Pane, cx: &mut Cx, from: (u32, u32), to: (u32, u32)) {
+    let (from, to) = (pt(p, from.0, from.1, false), pt(p, to.0, to.1, true));
+    press(p, cx, from, 0x110, true);
+    p.event(InputEvent::PointerMove { x: to.0, y: to.1 }, cx);
+    press(p, cx, to, 0x110, false);
+}
+
+fn mods(ctrl: bool, shift: bool, alt: bool) -> Modifiers {
+    Modifiers { ctrl, shift, alt, ..Modifiers::default() }
+}
+
+fn chord_event(keysym: u32, base: u32, m: Modifiers, text: Option<&str>) -> InputEvent {
+    InputEvent::Key { raw: 0, keysym, unshifted: keysym, base, keypad: false, text: text.map(str::to_owned), mods: m, pressed: true, repeat: false }
+}
+
+fn letter(c: char, ctrl: bool, shift: bool, alt: bool) -> InputEvent {
+    let keysym = if shift { c.to_ascii_uppercase() } else { c } as u32;
+    chord_event(keysym, c as u32, mods(ctrl, shift, alt), None)
+}
+
+fn named(keysym: u32, ctrl: bool, shift: bool, alt: bool) -> InputEvent {
+    chord_event(keysym, keysym, mods(ctrl, shift, alt), None)
+}
+
+const RETURN: u32 = 0xff0d;
+const BACKSPACE: u32 = 0xff08;
+const DELETE: u32 = 0xffff;
+
+fn arrows(left: usize, dels: usize) -> Vec<u8> {
+    let mut v = "\x1b[D".repeat(left).into_bytes();
+    v.extend(std::iter::repeat_n(0x7f, dels));
+    v
+}
+
+fn history(p: &mut Pane, cx: &mut Cx) {
+    let lines: String = (0..30).map(|i| format!("line{i}\r\n")).collect();
+    out(p, cx, lines.as_bytes());
+}
+
+#[test]
+fn dragging_selects_and_the_release_puts_it_in_primary() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"hello world");
+    drag(&mut p, &mut cx, (0, 0), (4, 0));
+    assert_eq!(p.core.selection_text().as_deref(), Some("hello"));
+    assert_eq!(cx.take_copies(), vec![(Board::Primary, "hello".to_owned())]);
+    assert!(inputs(&mut p).is_empty());
+}
+
+#[test]
+fn a_click_without_a_drag_leaves_no_selection() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"hello world");
+    drag(&mut p, &mut cx, (0, 0), (4, 0));
+    cx.take_copies();
+    p.local.clicks = None;
+    let at = pt(&p, 8, 0, false);
+    press(&mut p, &mut cx, at, 0x110, true);
+    press(&mut p, &mut cx, at, 0x110, false);
+    assert!(!p.core.has_selection());
+    assert!(cx.take_copies().is_empty());
+}
+
+#[test]
+fn double_click_takes_a_word_and_triple_click_the_line() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"hello world");
+    let at = pt(&p, 2, 0, false);
+    for _ in 0..2 {
+        press(&mut p, &mut cx, at, 0x110, true);
+        press(&mut p, &mut cx, at, 0x110, false);
+    }
+    assert_eq!(p.core.selection_text().as_deref(), Some("hello"));
+    press(&mut p, &mut cx, at, 0x110, true);
+    press(&mut p, &mut cx, at, 0x110, false);
+    assert_eq!(p.core.selection_text().as_deref().map(str::trim_end), Some("hello world"));
+    assert_eq!(cx.take_copies().last().map(|c| c.0), Some(Board::Primary));
+}
+
+#[test]
+fn shift_click_extends_the_selection() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"hello world");
+    drag(&mut p, &mut cx, (0, 0), (1, 0));
+    p.local.clicks = None;
+    p.event(InputEvent::Modifiers(mods(false, true, false)), &mut cx);
+    let at = pt(&p, 4, 0, true);
+    press(&mut p, &mut cx, at, 0x110, true);
+    press(&mut p, &mut cx, at, 0x110, false);
+    assert_eq!(p.core.selection_text().as_deref(), Some("hello"));
+}
+
+#[test]
+fn pointer_above_the_screen_scrolls_the_history_while_selecting() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    history(&mut p, &mut cx);
+    let start = pt(&p, 0, 3, false);
+    press(&mut p, &mut cx, start, 0x110, true);
+    p.event(InputEvent::PointerMove { x: 5.0, y: -10.0 }, &mut cx);
+    p.event(InputEvent::PointerMove { x: 5.0, y: -10.0 }, &mut cx);
+    assert_eq!(p.core.display_offset(), 2);
+    assert!(p.core.has_selection());
+}
+
+#[test]
+fn the_mouse_of_the_program_wins_over_selecting_unless_shift_is_held() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"hello world\x1b[?1000h\x1b[?1006h");
+    drag(&mut p, &mut cx, (0, 0), (4, 0));
+    assert!(!p.core.has_selection());
+    assert!(!inputs(&mut p).is_empty());
+    sent(&mut p).clear();
+    p.event(InputEvent::Modifiers(mods(false, true, false)), &mut cx);
+    p.local.clicks = None;
+    drag(&mut p, &mut cx, (0, 0), (4, 0));
+    assert_eq!(p.core.selection_text().as_deref(), Some("hello"));
+    assert!(inputs(&mut p).is_empty());
+}
+
+#[test]
+fn copy_chords_put_the_selection_on_the_clipboard() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"hello world");
+    drag(&mut p, &mut cx, (0, 0), (4, 0));
+    cx.take_copies();
+    // Ctrl+Shift+C copies and keeps the selection
+    p.event(letter('c', true, true, false), &mut cx);
+    assert_eq!(cx.take_copies(), vec![(Board::Clipboard, "hello".to_owned())]);
+    assert!(p.core.has_selection());
+    // Ctrl+C copies, clears, and the program sees nothing
+    p.event(letter('c', true, false, false), &mut cx);
+    assert_eq!(cx.take_copies(), vec![(Board::Clipboard, "hello".to_owned())]);
+    assert!(!p.core.has_selection());
+    assert!(inputs(&mut p).is_empty());
+    // without a selection Ctrl+C is the interrupt
+    p.event(letter('c', true, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![vec![3u8]]);
+}
+
+#[test]
+fn ctrl_v_asks_for_the_clipboard_and_the_answer_is_pasted() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    p.event(letter('v', true, false, false), &mut cx);
+    assert_eq!(cx.take_pastes(), vec![Board::Clipboard]);
+    assert!(inputs(&mut p).is_empty());
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("a\nb".into()) }, &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"a\rb".to_vec()]);
+    out(&mut p, &mut cx, b"\x1b[?2004h");
+    sent(&mut p).clear();
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("hi".into()) }, &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"\x1b[200~hi\x1b[201~".to_vec()]);
+}
+
+#[test]
+fn pasted_files_become_quoted_paths_only_at_the_input_box() {
+    let files = || Pasted::Files(vec!["/tmp/a b.png".into(), "/tmp/c.txt".into()]);
+    let (mut p, mut cx) = pane_sized(40, 6);
+    out(&mut p, &mut cx, b"just a shell $ ");
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: files() }, &mut cx);
+    assert!(inputs(&mut p).is_empty());
+    box_screen(&mut p, &mut cx);
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: files() }, &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"'/tmp/a b.png' /tmp/c.txt ".to_vec()]);
+    // a view scrolled into the history does not hide the box
+    history(&mut p, &mut cx);
+    box_screen(&mut p, &mut cx);
+    p.core.scroll(4);
+    sent(&mut p).clear();
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: files() }, &mut cx);
+    assert_eq!(inputs(&mut p).len(), 1);
+    assert_eq!(p.core.display_offset(), 0);
+}
+
+#[test]
+fn a_pasted_picture_is_ctrl_v_for_the_program() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Image }, &mut cx);
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Empty }, &mut cx);
+    assert_eq!(inputs(&mut p), vec![vec![0x16u8]]);
+}
+
+#[test]
+fn a_click_on_the_typed_line_of_the_box_sends_arrows() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    let at = pt(&p, 5, 3, false);
+    press(&mut p, &mut cx, at, 0x110, true);
+    press(&mut p, &mut cx, at, 0x110, false);
+    assert_eq!(inputs(&mut p), vec![arrows(8, 0)]);
+    // a click outside the box sends nothing
+    sent(&mut p).clear();
+    p.local.clicks = None;
+    let at = pt(&p, 3, 0, false);
+    press(&mut p, &mut cx, at, 0x110, true);
+    press(&mut p, &mut cx, at, 0x110, false);
+    assert!(inputs(&mut p).is_empty());
+}
+
+#[test]
+fn backspace_with_a_selection_in_the_box_deletes_it_with_arrows_and_del() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    drag(&mut p, &mut cx, (5, 3), (9, 3));
+    assert_eq!(p.core.selection_text().as_deref(), Some("lo wo"));
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(3, 5)]);
+    assert!(!p.core.has_selection());
+}
+
+#[test]
+fn a_printable_key_replaces_the_selection_in_the_box() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    drag(&mut p, &mut cx, (5, 3), (9, 3));
+    p.event(key('x'), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(3, 5), b"x".to_vec()]);
+}
+
+#[test]
+fn backspace_with_a_selection_outside_the_box_is_a_plain_backspace() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    drag(&mut p, &mut cx, (0, 0), (5, 0));
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![vec![0x7fu8]]);
+}
+
+#[test]
+fn ctrl_shift_a_highlights_the_box_and_ctrl_c_copies_its_text() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    p.event(letter('a', true, true, false), &mut cx);
+    assert!(p.core.has_selection());
+    assert!(inputs(&mut p).is_empty());
+    p.event(letter('c', true, false, false), &mut cx);
+    assert_eq!(cx.take_copies(), vec![(Board::Clipboard, "hello world".to_owned())]);
+    assert!(!p.core.has_selection());
+    assert!(inputs(&mut p).is_empty());
+    // any other key dismisses it and goes on
+    p.event(letter('a', true, true, false), &mut cx);
+    p.event(key('x'), &mut cx);
+    assert!(!p.core.has_selection());
+    assert_eq!(inputs(&mut p), vec![b"x".to_vec()]);
+    // new output dismisses it too
+    p.event(letter('a', true, true, false), &mut cx);
+    out(&mut p, &mut cx, b"\x1b[4;14Hz");
+    assert!(!p.core.has_selection());
+}
+
+#[test]
+fn ctrl_shift_a_without_a_box_sends_ctrl_a() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"$ ");
+    p.event(letter('a', true, true, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![vec![1u8]]);
+}
+
+#[test]
+fn special_chords_send_their_bytes() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    p.event(named(RETURN, false, true, false), &mut cx);
+    p.event(named(RETURN, true, false, false), &mut cx);
+    p.event(letter('z', true, false, false), &mut cx);
+    p.event(named(BACKSPACE, true, false, false), &mut cx);
+    p.event(named(DELETE, true, false, false), &mut cx);
+    assert_eq!(
+        inputs(&mut p),
+        vec![b"\x1b\r".to_vec(), b"\x1b[13;5u".to_vec(), vec![0x1f], vec![0x17], b"\x1b[3;5~".to_vec()]
+    );
+}
+
+#[test]
+fn every_other_ctrl_z_chord_sends_nothing() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    p.event(letter('z', true, true, false), &mut cx);
+    p.event(letter('z', true, false, true), &mut cx);
+    p.event(letter('z', true, true, true), &mut cx);
+    assert!(inputs(&mut p).is_empty());
+}
+
+#[test]
+fn a_chord_on_a_russian_layout_still_matches() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    // Ctrl+Z on the Cyrillic layout: the keysym is Cyrillic_ya, the physical key is Latin z
+    p.event(chord_event(0x06d1, u32::from('z'), mods(true, false, false), None), &mut cx);
+    assert_eq!(inputs(&mut p), vec![vec![0x1fu8]]);
+}
+
+#[test]
+fn the_release_of_a_taken_chord_does_not_reach_the_program() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"\x1b[>31u");
+    sent(&mut p).clear();
+    p.event(named(RETURN, false, true, false), &mut cx);
+    let mut release = named(RETURN, false, true, false);
+    if let InputEvent::Key { pressed, .. } = &mut release {
+        *pressed = false;
+    }
+    p.event(release, &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"\x1b\r".to_vec()]);
+}
+
+#[test]
+fn history_chords_scroll_the_view() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    history(&mut p, &mut cx);
+    p.event(named(0xff52, true, true, false), &mut cx);
+    assert_eq!(p.core.display_offset(), 1);
+    p.event(letter('j', true, true, false), &mut cx);
+    assert_eq!(p.core.display_offset(), 0);
+    p.event(letter('k', true, true, false), &mut cx);
+    p.event(named(0xff55, true, true, false), &mut cx);
+    assert_eq!(p.core.display_offset(), 6);
+    p.event(named(0xff56, true, true, false), &mut cx);
+    assert_eq!(p.core.display_offset(), 1);
+    p.event(named(0xff50, true, true, false), &mut cx);
+    assert_eq!(p.core.display_offset(), p.core.history_len());
+    p.event(named(0xff57, true, true, false), &mut cx);
+    assert_eq!(p.core.display_offset(), 0);
+    assert!(inputs(&mut p).is_empty());
+}
+
+#[test]
+fn ctrl_shift_o_opens_the_selection_with_open_path() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"/tmp/a.rs rest");
+    drag(&mut p, &mut cx, (0, 0), (8, 0));
+    p.event(letter('o', true, true, false), &mut cx);
+    p.event(letter('o', true, true, true), &mut cx);
+    let open = "/home/user/.local/bin/open-path".to_owned();
+    assert_eq!(
+        p.local.launched,
+        vec![(open.clone(), vec!["/tmp/a.rs".to_owned()]), (open, vec!["--menu".to_owned(), "/tmp/a.rs".to_owned()])]
+    );
+}
+
+#[test]
+fn ctrl_click_opens_a_link_with_xdg_open_and_a_path_word_with_open_path() {
+    let (mut p, mut cx) = pane_sized(40, 5);
+    out(&mut p, &mut cx, b"\x1b]8;;https://example.org/\x1b\\click me\x1b]8;;\x1b\\ see /tmp/a.rs: ok\r\nhttps://example.org/x end");
+    p.event(InputEvent::Modifiers(mods(true, false, false)), &mut cx);
+    let open = "/home/user/.local/bin/open-path".to_owned();
+    for (col, row) in [(2, 0), (16, 0), (3, 1)] {
+        p.local.clicks = None;
+        let at = pt(&p, col, row, false);
+        press(&mut p, &mut cx, at, 0x110, true);
+        press(&mut p, &mut cx, at, 0x110, false);
+    }
+    assert_eq!(
+        p.local.launched,
+        vec![
+            ("xdg-open".to_owned(), vec!["https://example.org/".to_owned()]),
+            (open.clone(), vec!["/tmp/a.rs:".to_owned()]),
+            // an address written in the text is a path word for the original: only OSC 8 goes to xdg-open
+            (open, vec!["https://example.org/x".to_owned()]),
+        ]
+    );
+    assert!(!p.core.has_selection());
+    assert!(inputs(&mut p).is_empty());
+}
+
+#[test]
+fn the_middle_button_opens_the_menu_for_the_word_under_it() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"hello world");
+    let at = pt(&p, 7, 0, false);
+    press(&mut p, &mut cx, at, 0x112, true);
+    press(&mut p, &mut cx, at, 0x112, false);
+    assert_eq!(
+        p.local.launched,
+        vec![("/home/user/.local/bin/open-path".to_owned(), vec!["--menu".to_owned(), "world".to_owned()])]
+    );
+    assert!(inputs(&mut p).is_empty());
+}
+
+// ---- input method and dropped files ----
+
+fn whole() -> Rect {
+    Rect::new(0, 0, 100_000, 100_000)
+}
+
+fn focus(p: &mut Pane, cx: &mut Cx, on: bool) {
+    p.event(InputEvent::KeyboardFocus(on), cx);
+}
+
+fn preedit(text: &str) -> InputEvent {
+    InputEvent::Preedit { text: text.into(), cursor: None }
+}
+
+#[test]
+fn a_committed_text_goes_to_the_program_as_typing() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    focus(&mut p, &mut cx, true);
+    out(&mut p, &mut cx, b"\x1b[?2004h");
+    p.event(InputEvent::Commit("привет".into()), &mut cx);
+    assert_eq!(inputs(&mut p), vec!["привет".as_bytes().to_vec()], "UTF-8 bytes, no bracketed-paste marks");
+    sent(&mut p).clear();
+    p.event(InputEvent::Commit(String::new()), &mut cx);
+    assert!(inputs(&mut p).is_empty());
+}
+
+#[test]
+fn a_preedit_sends_nothing_and_marks_the_cursor_row_and_an_empty_one_removes_it() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    focus(&mut p, &mut cx, true);
+    out(&mut p, &mut cx, b"ab\r\ncd");
+    cx.take_marks(whole());
+    let row = Rect::new(0, i32::try_from(p.image.cell_h).unwrap(), p.image.width() as i32, 2 * p.image.cell_h as i32);
+    sent(&mut p).clear();
+    p.event(preedit("ни"), &mut cx);
+    assert!(sent(&mut p).is_empty(), "the preview is not the program's");
+    assert_eq!(p.image.preedit.as_ref().map(|e| e.text.as_str()), Some("ни"));
+    assert_eq!(cx.take_marks(whole()), vec![row], "exactly the cursor row is drawn again");
+    assert_eq!(p.core.row(1).iter().map(|c| c.c).take(2).collect::<String>(), "cd", "the core is untouched");
+    // the same preview again changes nothing; a key is not the program's while it stands
+    p.event(preedit("ни"), &mut cx);
+    assert!(cx.take_marks(whole()).is_empty());
+    p.event(key('x'), &mut cx);
+    assert!(sent(&mut p).is_empty());
+    p.event(preedit(""), &mut cx);
+    assert!(p.image.preedit.is_none());
+    assert_eq!(cx.take_marks(whole()), vec![row]);
+    p.event(key('x'), &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"x".to_vec()]);
+}
+
+#[test]
+fn the_preview_is_painted_underlined_over_the_row_from_the_cursor_cell() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    focus(&mut p, &mut cx, true);
+    let (cw, ch) = (p.image.cell_w as usize, p.image.cell_h as usize);
+    let before = p.image.data[..p.image.width() as usize * ch * 4].to_vec();
+    p.event(preedit("W"), &mut cx);
+    let after = p.image.data[..p.image.width() as usize * ch * 4].to_vec();
+    assert_ne!(after, before, "the cell of the cursor now shows the letter");
+    let stride = p.image.width() as usize * 4;
+    let underline_row = (0..ch).any(|y| (0..cw).all(|x| after[y * stride + x * 4..y * stride + x * 4 + 3] != [0, 0, 0]));
+    assert!(underline_row, "a full-width line of text colour is drawn in the first cell");
+    p.event(preedit(""), &mut cx);
+    assert_eq!(p.image.data[..p.image.width() as usize * ch * 4], before, "the row is as it was");
+}
+
+#[test]
+fn the_input_method_is_asked_for_only_in_focus_and_live() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    assert_eq!(cx.take_ime(), None, "no focus yet: nothing is asked");
+    focus(&mut p, &mut cx, true);
+    let (cw, ch) = (p.image.cell_w as i32, p.image.cell_h as i32);
+    assert_eq!(cx.take_ime(), Some(Some(ImeArea { rect: Rect::new(0, 0, cw, ch) })));
+    out(&mut p, &mut cx, b"abc");
+    assert_eq!(cx.take_ime(), Some(Some(ImeArea { rect: Rect::new(3 * cw, 0, 4 * cw, ch) })), "the cursor moved");
+    out(&mut p, &mut cx, b"d");
+    cx.take_ime();
+    p.event(mods_event(), &mut cx);
+    assert_eq!(cx.take_ime(), None, "the same answer is not repeated");
+    p.event(preedit("ни"), &mut cx);
+    focus(&mut p, &mut cx, false);
+    assert_eq!(cx.take_ime(), Some(None), "the focus went");
+    assert!(p.image.preedit.is_none(), "and the preview with it");
+    // not live: a pane that is still connecting asks for nothing
+    let (mut q, mut qx) = pane();
+    focus(&mut q, &mut qx, true);
+    assert_eq!(qx.take_ime(), None);
+    // the answer is in points: at scale 2 a cell is half as wide as its pixels
+    let (mut s, mut sx) = pane_sized(20, 5);
+    let m = s.glyphs.metrics();
+    s.set_rect(Rect::new(0, 0, (m.cell_w * 20) as i32, (m.cell_h * 5) as i32), 240, &mut sx);
+    focus(&mut s, &mut sx, true);
+    let m = s.glyphs.metrics();
+    assert_eq!(sx.take_ime(), Some(Some(ImeArea { rect: Rect::new(0, 0, m.cell_w as i32 / 2, m.cell_h as i32 / 2) })));
+}
+
+fn mods_event() -> InputEvent {
+    InputEvent::Modifiers(Modifiers::default())
+}
+
+#[test]
+fn dropped_files_are_quoted_paths_at_the_input_box_and_nothing_otherwise() {
+    let files = || Pasted::Files(vec!["/tmp/a b.png".into(), "/tmp/c.txt".into()]);
+    let (mut p, mut cx) = pane_sized(40, 6);
+    out(&mut p, &mut cx, b"just a shell $ ");
+    p.event(InputEvent::Dropped { x: 5.0, y: 5.0, content: files() }, &mut cx);
+    assert!(inputs(&mut p).is_empty());
+    box_screen(&mut p, &mut cx);
+    p.event(InputEvent::Dropped { x: 5.0, y: 5.0, content: files() }, &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"'/tmp/a b.png' /tmp/c.txt ".to_vec()]);
+    sent(&mut p).clear();
+    p.event(InputEvent::Dropped { x: 5.0, y: 5.0, content: Pasted::Empty }, &mut cx);
+    p.event(InputEvent::Dropped { x: 5.0, y: 5.0, content: Pasted::Text("x".into()) }, &mut cx);
+    assert!(inputs(&mut p).is_empty());
+}
+
+#[test]
+fn a_drop_is_accepted_only_over_the_rectangle_of_the_node() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    let (w, h) = (f64::from(p.image.width()), f64::from(p.image.height()));
+    assert!(p.accepts_drop(1.0, 1.0));
+    assert!(p.accepts_drop(w - 1.0, h - 1.0));
+    assert!(!p.accepts_drop(w + 1.0, 1.0));
+    assert!(!p.accepts_drop(1.0, h + 1.0));
+    assert!(!p.accepts_drop(-1.0, 1.0));
+    let m = p.glyphs.metrics();
+    p.set_rect(Rect::new(100, 50, 100 + (m.cell_w * 20) as i32, 50 + (m.cell_h * 5) as i32), 240, &mut cx);
+    assert!(!p.accepts_drop(10.0, 10.0), "points are scaled to the pixels of the rectangle");
+    assert!(p.accepts_drop(60.0, 30.0));
+}
+
+// ---- font scale, the text that waits for the input box, redo ----
+
+const KEY_PLUS: u32 = b'+' as u32;
+const KEY_EQUAL: u32 = b'=' as u32;
+const KEY_MINUS: u32 = b'-' as u32;
+const KEY_UNDERSCORE: u32 = b'_' as u32;
+const KEY_KP_ADD: u32 = 0xffab;
+const KEY_KP_SUBTRACT: u32 = 0xffad;
+
+fn resizes(p: &mut Pane) -> Vec<Resize> {
+    sent(p)
+        .iter()
+        .filter_map(|m| match m {
+            Message::Resize(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn every_font_chord_changes_the_cell_and_sends_resize_with_the_new_columns() {
+    for (up, keysym) in [(true, KEY_PLUS), (true, KEY_EQUAL), (true, KEY_KP_ADD), (false, KEY_MINUS), (false, KEY_UNDERSCORE), (false, KEY_KP_SUBTRACT)] {
+        let (mut p, mut cx) = pane();
+        let before = p.glyphs.metrics();
+        let cols_before = p.core.size().0;
+        p.event(named(keysym, true, true, false), &mut cx);
+        let after = p.glyphs.metrics();
+        assert!((p.font_scale - if up { 1.2 } else { 1.0 / 1.2 }).abs() < 1e-9, "{keysym:#x}");
+        assert_eq!(after.cell_w > before.cell_w, up, "{keysym:#x}");
+        let sent_sizes = resizes(&mut p);
+        let last = sent_sizes.last().expect("a Resize goes to the session");
+        assert_eq!((u32::from(last.cell_w), u32::from(last.cell_h)), (after.cell_w, after.cell_h));
+        assert_eq!(u32::from(last.cols), p.rect.width() as u32 / after.cell_w);
+        assert_eq!(last.cols < cols_before, up, "{keysym:#x}: the same width holds fewer or more bigger or smaller cells");
+        assert_eq!(p.core.size().0, last.cols);
+    }
+}
+
+#[test]
+fn font_scale_steps_by_1_2_stays_in_the_limits_and_resets() {
+    let (mut p, mut cx) = pane();
+    let base = p.glyphs.metrics();
+    for _ in 0..3 {
+        p.event(named(KEY_PLUS, true, true, false), &mut cx);
+    }
+    assert!((p.font_scale - 1.2f64.powi(3)).abs() < 1e-9);
+    for _ in 0..40 {
+        p.event(named(KEY_PLUS, true, true, false), &mut cx);
+    }
+    assert_eq!(p.font_scale, 4.0);
+    let count = sent(&mut p).len();
+    p.event(named(KEY_PLUS, true, true, false), &mut cx);
+    assert_eq!(sent(&mut p).len(), count, "at the limit nothing changes and nothing is sent");
+    for _ in 0..60 {
+        p.event(named(KEY_MINUS, true, true, false), &mut cx);
+    }
+    assert_eq!(p.font_scale, 0.25);
+    p.event(named(BACKSPACE, true, true, false), &mut cx);
+    assert_eq!(p.font_scale, 1.0);
+    assert_eq!(p.glyphs.metrics().cell_w, base.cell_w);
+    assert_eq!(resizes(&mut p).last().map(|r| u32::from(r.cell_w)), Some(base.cell_w));
+    // other chords of the same keys stay with the program
+    let before = p.font_scale;
+    p.event(named(KEY_PLUS, true, false, false), &mut cx);
+    p.event(named(KEY_PLUS, true, true, true), &mut cx);
+    assert_eq!(p.font_scale, before);
+}
+
+fn past_settle(p: &Pane) -> Instant {
+    p.local.waiting[0].due.expect("armed")
+}
+
+#[test]
+fn a_text_waits_for_the_box_then_for_the_settle_time_and_goes_in_front_of_the_draft() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    let _ = cx.take_timer();
+    p.paste_when_ready("see this".into(), &mut cx);
+    assert!(inputs(&mut p).is_empty(), "nothing goes before the settle time");
+    let due = past_settle(&p);
+    assert_eq!(cx.take_timer(), Some(due), "one one-shot term is asked for");
+    p.timer(due - std::time::Duration::from_millis(1), &mut cx);
+    assert!(inputs(&mut p).is_empty());
+    assert_eq!(cx.take_timer(), Some(due), "not yet: the term is asked for again");
+    p.timer(due, &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(11, 0), b"see this".to_vec(), "\x1b[C".repeat(11).into_bytes()]);
+    assert!(p.local.waiting.is_empty());
+    assert_eq!(cx.take_timer(), None);
+}
+
+#[test]
+fn without_a_box_the_text_waits_for_screen_changes_not_for_a_timer() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    out(&mut p, &mut cx, b"just a shell $ ");
+    let _ = cx.take_timer();
+    p.paste_when_ready("hello".into(), &mut cx);
+    assert_eq!(cx.take_timer(), None, "no box: no term");
+    assert!(p.local.waiting[0].due.is_none());
+    out(&mut p, &mut cx, b"more shell");
+    assert!(p.local.waiting[0].due.is_none());
+    box_screen(&mut p, &mut cx);
+    assert!(cx.take_timer().is_some(), "the box came: the settle time starts");
+    let due = past_settle(&p);
+    p.timer(due, &mut cx);
+    assert_eq!(inputs(&mut p).len(), 3);
+}
+
+#[test]
+fn a_box_that_is_gone_at_the_settle_time_starts_the_wait_over() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    p.paste_when_ready("later".into(), &mut cx);
+    let due = past_settle(&p);
+    out(&mut p, &mut cx, b"\x1b[2J\x1b[Hjust a shell $ ");
+    let _ = cx.take_timer();
+    p.timer(due, &mut cx);
+    assert!(inputs(&mut p).is_empty(), "never typed into anything but the box");
+    assert_eq!(p.local.waiting.len(), 1);
+    assert!(p.local.waiting[0].due.is_none());
+    assert_eq!(cx.take_timer(), None, "waiting for the screen, not for a timer");
+    p.timer(due + std::time::Duration::from_secs(5), &mut cx);
+    assert!(inputs(&mut p).is_empty());
+    box_screen(&mut p, &mut cx);
+    let due = past_settle(&p);
+    p.timer(due, &mut cx);
+    let sent_now = inputs(&mut p);
+    assert_eq!(sent_now.len(), 3);
+    assert_eq!(sent_now[1], b"later".to_vec());
+}
+
+#[test]
+fn both_terms_of_the_node_are_served() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    p.paste_when_ready("text".into(), &mut cx);
+    let due = past_settle(&p);
+    out(&mut p, &mut cx, b"\x1b[?2026h");
+    let sync = p.core.sync_deadline().expect("a block is open");
+    assert_eq!(cx.take_timer(), Some(sync.min(due)), "the nearest of the two is asked for");
+    // the settle time comes while the block is still open: the text goes in, the block's term stays
+    p.timer(due, &mut cx);
+    assert_eq!(inputs(&mut p).len(), 3);
+    assert!(p.core.in_sync_block());
+    assert_eq!(cx.take_timer(), Some(sync), "the block's term is asked for again");
+    // the block's end comes: it is served, nothing of the text is left
+    std::thread::sleep(sync.saturating_duration_since(Instant::now()) + std::time::Duration::from_millis(5));
+    p.timer(Instant::now(), &mut cx);
+    assert!(!p.core.in_sync_block());
+    assert_eq!(cx.take_timer(), None);
+    assert_eq!(inputs(&mut p).len(), 3);
+}
+
+#[test]
+fn several_waiting_texts_each_go_in_once() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    p.paste_when_ready("one".into(), &mut cx);
+    p.paste_when_ready("two".into(), &mut cx);
+    let due = p.local.waiting.iter().filter_map(|w| w.due).max().expect("armed");
+    p.timer(due, &mut cx);
+    let texts: Vec<_> = inputs(&mut p).into_iter().filter(|b| b == b"one" || b == b"two").collect();
+    assert_eq!(texts, vec![b"one".to_vec(), b"two".to_vec()]);
+    assert!(p.local.waiting.is_empty());
+}
+
+#[test]
+fn ctrl_shift_z_sends_the_redo_key_only_when_the_node_has_the_plugin() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    p.event(letter('z', true, true, false), &mut cx);
+    assert!(inputs(&mut p).is_empty(), "without the plugin the chord stays silent");
+    p.set_redo(true);
+    p.event(letter('z', true, true, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec!["\u{E01A}".as_bytes().to_vec()]);
+    // plain Ctrl+Z stays the undo, Ctrl+Alt+Shift+Z stays silent
+    sent(&mut p).clear();
+    p.event(letter('z', true, false, false), &mut cx);
+    p.event(letter('z', true, true, true), &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"\x1f".to_vec()]);
+}
+
+// ---- the finger ----
+
+use crate::wl::input::TouchPhase;
+use std::time::Duration;
+
+fn finger(id: i32, phase: TouchPhase, at: (f64, f64), ms: u32) -> InputEvent {
+    InputEvent::Touch { id, phase, x: at.0, y: at.1, time_ms: ms }
+}
+
+fn cell_h(p: &Pane) -> f64 {
+    f64::from(p.glyphs.metrics().cell_h)
+}
+
+/// Three hundred lines of history under a screen of five rows.
+fn long_history(p: &mut Pane, cx: &mut Cx) {
+    let lines: String = (0..300).map(|i| format!("line{i}\r\n")).collect();
+    out(p, cx, lines.as_bytes());
+    sent(p).clear();
+}
+
+/// A quick flick down: five moves of two cells, 16 ms apart, lifted at 80 ms. Returns the lift time.
+fn flick(p: &mut Pane, cx: &mut Cx) -> Instant {
+    let h = cell_h(p);
+    p.event(finger(0, TouchPhase::Down, (5.0, 0.0), 0), cx);
+    for i in 1..=5u32 {
+        p.event(finger(0, TouchPhase::Move, (5.0, 2.0 * h * f64::from(i)), 16 * i), cx);
+    }
+    let lifted = Instant::now();
+    p.event(finger(0, TouchPhase::Up, (5.0, 10.0 * h), 80), cx);
+    lifted
+}
+
+#[test]
+fn a_finger_moving_three_cells_scrolls_three_lines_and_the_rest_adds_up() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    history(&mut p, &mut cx);
+    let h = cell_h(&p);
+    p.event(finger(0, TouchPhase::Down, (5.0, 0.0), 0), &mut cx);
+    p.event(finger(0, TouchPhase::Move, (5.0, 3.5 * h), 16), &mut cx);
+    assert_eq!(p.core.display_offset(), 3, "finger down = older lines");
+    p.event(finger(0, TouchPhase::Move, (5.0, 4.25 * h), 32), &mut cx);
+    assert_eq!(p.core.display_offset(), 4, "the half line left over and the new three quarters make one more");
+    p.event(finger(0, TouchPhase::Move, (5.0, 2.25 * h), 48), &mut cx);
+    assert_eq!(p.core.display_offset(), 3, "back up: -1.75 lines make one, -0.75 stays");
+    p.event(finger(0, TouchPhase::Move, (5.0, 1.75 * h), 64), &mut cx);
+    assert_eq!(p.core.display_offset(), 2, "-0.75 and -0.5 make one more");
+    assert!(inputs(&mut p).is_empty());
+}
+
+#[test]
+fn a_move_under_the_threshold_is_not_a_scroll() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    history(&mut p, &mut cx);
+    p.event(finger(0, TouchPhase::Down, (5.0, 20.0), 0), &mut cx);
+    p.event(finger(0, TouchPhase::Move, (5.0, 20.0 + 7.5), 16), &mut cx);
+    assert_eq!(p.core.display_offset(), 0);
+    // far in x counts as well as far in y
+    p.event(finger(0, TouchPhase::Move, (5.0 + 9.0, 20.0), 32), &mut cx);
+    p.event(finger(0, TouchPhase::Move, (5.0 + 9.0, 20.0 + 2.0 * cell_h(&p)), 48), &mut cx);
+    assert_eq!(p.core.display_offset(), 2);
+}
+
+#[test]
+fn a_short_touch_in_the_input_box_is_a_click() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    let at = pt(&p, 5, 3, false);
+    p.event(finger(0, TouchPhase::Down, at, 1000), &mut cx);
+    p.event(finger(0, TouchPhase::Up, at, 1120), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(8, 0)], "the bytes of a click of the mouse");
+    assert!(!p.core.has_selection());
+
+    // held modifiers of the keyboard do not make it a Ctrl+click (a new node: two clicks in a row would be a double)
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    p.event(InputEvent::Modifiers(mods(true, false, false)), &mut cx);
+    p.event(finger(0, TouchPhase::Down, at, 3000), &mut cx);
+    p.event(finger(0, TouchPhase::Up, at, 3100), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(8, 0)]);
+    assert!(p.mods.ctrl, "and they are back after it");
+
+    // a touch that lasts half a second is no click
+    sent(&mut p).clear();
+    p.event(InputEvent::Modifiers(Modifiers::default()), &mut cx);
+    p.local.clicks = None;
+    p.event(finger(0, TouchPhase::Down, at, 5000), &mut cx);
+    p.event(finger(0, TouchPhase::Up, at, 5500), &mut cx);
+    assert!(inputs(&mut p).is_empty());
+}
+
+#[test]
+fn a_flick_glides_with_a_shrinking_step_and_stops() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    long_history(&mut p, &mut cx);
+    let before = p.core.display_offset();
+    let lifted = flick(&mut p, &mut cx);
+    let at_lift = p.core.display_offset();
+    assert!(at_lift > before, "the finger itself scrolled");
+    assert!(p.touch.fling.is_some());
+    assert!(cx.take_deadline().is_some(), "the lift asks for the first tick");
+
+    let mut offsets = vec![at_lift];
+    for i in 1..=125u64 {
+        p.tick(lifted + Duration::from_millis(16 * i), &mut cx);
+        offsets.push(p.core.display_offset());
+    }
+    let sum = |from: usize, to: usize| offsets[to] - offsets[from];
+    let (a, b, c) = (sum(0, 16), sum(16, 32), sum(32, 48));
+    assert!(a > b && b > c && c > 0, "steps shrink: {a} {b} {c}");
+    assert!(offsets.windows(2).all(|w| w[1] >= w[0]), "it never turns back");
+    assert!(p.touch.fling.is_none(), "after two seconds it is over");
+    let end = *offsets.last().unwrap();
+    cx.take_deadline();
+    p.tick(lifted + Duration::from_secs(3), &mut cx);
+    assert_eq!(p.core.display_offset(), end);
+    assert!(cx.take_deadline().is_none(), "no more ticks are asked for");
+}
+
+#[test]
+fn the_glide_asks_for_its_tick_while_it_runs() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    long_history(&mut p, &mut cx);
+    let lifted = flick(&mut p, &mut cx);
+    cx.take_deadline();
+    let now = lifted + Duration::from_millis(16);
+    p.tick(now, &mut cx);
+    assert!(cx.take_deadline().is_some());
+    // with nothing marked and no glide there is no tick: frame_step arms only for a marked frame
+    let (mut q, mut cq) = pane_sized(20, 5);
+    q.tick(now, &mut cq);
+    cq.take_deadline();
+    q.tick(now, &mut cq);
+    assert!(cq.take_deadline().is_none());
+}
+
+#[test]
+fn the_top_of_the_history_ends_the_glide_and_the_ticks() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    history(&mut p, &mut cx);
+    let lifted = flick(&mut p, &mut cx);
+    let top = p.core.history_len();
+    let mut t = 0;
+    while p.touch.fling.is_some() && t < 200 {
+        t += 1;
+        p.tick(lifted + Duration::from_millis(16 * t), &mut cx);
+    }
+    assert!(p.touch.fling.is_none());
+    assert_eq!(p.core.display_offset(), top, "stopped at the oldest line");
+    assert!(t < 125, "it ended by the edge, not by the clock: {t}");
+    cx.take_deadline();
+    p.tick(lifted + Duration::from_millis(16 * (t + 1)), &mut cx);
+    p.tick(lifted + Duration::from_millis(16 * (t + 2)), &mut cx);
+    cx.take_deadline();
+    p.tick(lifted + Duration::from_millis(16 * (t + 3)), &mut cx);
+    assert!(cx.take_deadline().is_none());
+}
+
+#[test]
+fn new_input_stops_the_glide() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    long_history(&mut p, &mut cx);
+    let lifted = flick(&mut p, &mut cx);
+    p.event(finger(0, TouchPhase::Down, (5.0, 10.0), 200), &mut cx);
+    assert!(p.touch.fling.is_none(), "a new touch");
+    let at = p.core.display_offset();
+    p.tick(lifted + Duration::from_millis(300), &mut cx);
+    assert_eq!(p.core.display_offset(), at);
+    p.event(finger(0, TouchPhase::Cancel, (5.0, 10.0), 210), &mut cx);
+
+    let lifted = flick(&mut p, &mut cx);
+    assert!(p.touch.fling.is_some());
+    p.event(wheel(0.0), &mut cx);
+    assert!(p.touch.fling.is_none(), "the wheel");
+    p.tick(lifted + Duration::from_millis(300), &mut cx);
+
+    let lifted = flick(&mut p, &mut cx);
+    assert!(p.touch.fling.is_some());
+    p.event(key('x'), &mut cx);
+    assert!(p.touch.fling.is_none(), "a key");
+    assert_eq!(p.core.display_offset(), 0);
+    p.tick(lifted + Duration::from_millis(300), &mut cx);
+    assert_eq!(p.core.display_offset(), 0);
+}
+
+#[test]
+fn with_the_program_mouse_on_the_steps_go_to_the_program() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    history(&mut p, &mut cx);
+    out(&mut p, &mut cx, b"\x1b[?1000h\x1b[?1006h");
+    sent(&mut p).clear();
+    let h = cell_h(&p);
+    p.event(finger(0, TouchPhase::Down, (5.0, 0.0), 0), &mut cx);
+    p.event(finger(0, TouchPhase::Move, (5.0, 3.2 * h), 16), &mut cx);
+    let got = inputs(&mut p);
+    assert_eq!(got.len(), 3, "one step per line");
+    assert!(got.iter().all(|g| g.starts_with(b"\x1b[<64;")), "finger down = wheel up");
+    assert_eq!(p.core.display_offset(), 0, "the history is not touched");
+}
+
+#[test]
+fn the_alternate_screen_gets_arrows_from_the_finger() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"\x1b[?1049h");
+    sent(&mut p).clear();
+    let h = cell_h(&p);
+    p.event(finger(0, TouchPhase::Down, (5.0, 4.0 * h), 0), &mut cx);
+    p.event(finger(0, TouchPhase::Move, (5.0, 2.0 * h), 16), &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"\x1b[B".to_vec(), b"\x1b[B".to_vec()]);
+}
+
+#[test]
+fn cancel_sends_nothing_and_a_second_finger_is_ignored() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    let at = pt(&p, 5, 3, false);
+    p.event(finger(0, TouchPhase::Down, at, 0), &mut cx);
+    p.event(finger(0, TouchPhase::Cancel, at, 20), &mut cx);
+    p.event(finger(0, TouchPhase::Up, at, 40), &mut cx);
+    assert!(inputs(&mut p).is_empty());
+    assert!(p.touch.fling.is_none());
+
+    // two fingers: the first scrolls, the second does nothing
+    let (mut p, mut cx) = pane_sized(20, 5);
+    history(&mut p, &mut cx);
+    let h = cell_h(&p);
+    p.event(finger(0, TouchPhase::Down, (5.0, 0.0), 0), &mut cx);
+    p.event(finger(1, TouchPhase::Down, (9.0, 0.0), 2), &mut cx);
+    p.event(finger(1, TouchPhase::Move, (9.0, 5.0 * h), 16), &mut cx);
+    assert_eq!(p.core.display_offset(), 0);
+    p.event(finger(0, TouchPhase::Move, (5.0, 3.0 * h), 18), &mut cx);
+    assert_eq!(p.core.display_offset(), 3);
+    p.event(finger(1, TouchPhase::Up, (9.0, 5.0 * h), 20), &mut cx);
+    assert!(p.touch.fling.is_none(), "its lift starts nothing");
+    p.event(finger(0, TouchPhase::Move, (5.0, 4.0 * h), 22), &mut cx);
+    assert_eq!(p.core.display_offset(), 4, "the first finger still scrolls");
+}

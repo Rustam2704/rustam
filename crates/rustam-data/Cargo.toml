@@ -1,0 +1,13 @@
+[package]
+name = "rustam-data"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+toml.workspace = true
+dirs.workspace = true
+chrono.workspace = true
+libc.workspace = true
+calloop.workspace = true

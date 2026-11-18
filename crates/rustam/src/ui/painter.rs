@@ -1,0 +1,132 @@
+use crate::anim::Players;
+use crate::app::{Canvas, Content, Rect};
+use crate::term::Pane;
+use crate::panel_render::text::TextStyle;
+use rustam_tree::{AnimSpec, Color, ImageSource, ImageSpec, Key, Painter, RectPx, Stroke, TermSpec, TextSpec};
+use super::icons::{Cache as Icons, Picture as IconPicture};
+use super::text::{layout, rgba};
+use super::usage::{Picture, RING_ASSET};
+
+pub fn app_rect(r: RectPx) -> Rect { Rect::new(r.x, r.y, r.right(), r.bottom()) }
+pub fn tree_rect(r: Rect) -> RectPx { RectPx { x: r.x0, y: r.y0, w: r.width(), h: r.height() } }
+fn color(c: Color, opacity: f32) -> [u8; 4] { [c.r, c.g, c.b, (f32::from(c.a) * opacity.clamp(0.0, 1.0)).round() as u8] }
+
+pub struct CanvasPainter<'a, 'b> {
+    canvas: &'a mut Canvas<'b>,
+    players: &'a mut Players,
+    /// The terminal node of the visible tab with the tree id of its leaf.
+    pane: Option<(u64, &'a mut Pane)>,
+    /// The picture of the usage ring (see `usage.rs`).
+    ring: Option<&'a mut Picture>,
+    /// The pictures of the project badges (see `icons.rs`); with none, a badge is not drawn.
+    icons: Option<&'a mut Icons>,
+    clips: Vec<Rect>,
+    scale120: u32,
+}
+impl<'a, 'b> CanvasPainter<'a, 'b> {
+    pub fn new(canvas: &'a mut Canvas<'b>, players: &'a mut Players, pane: Option<(u64, &'a mut Pane)>, ring: Option<&'a mut Picture>) -> Self { let scale120 = canvas.scale120(); Self { canvas, players, pane, ring, icons: None, clips: Vec::new(), scale120 } }
+    pub fn with_icons(mut self, icons: &'a mut Icons) -> Self { self.icons = Some(icons); self }
+    /// The badge of a project in `rect` (a square, centred in it): its picture, or the plate with the initials.
+    fn badge(&mut self, rect: RectPx, clip: Rect, name: &str, icon: Option<&str>, opacity: f32) {
+        let side = rect.w.min(rect.h).max(1);
+        let (x0, y0) = (rect.x + (rect.w - side) / 2, rect.y + (rect.h - side) / 2);
+        let Some(icons) = self.icons.as_deref_mut() else { return };
+        let opacity = opacity.clamp(0.0, 1.0);
+        match icons.picture(name, icon, side as u32) {
+            IconPicture::Pixels(pixmap) => self.canvas.with_clip(clip, |canvas| {
+                for y in 0..side {
+                    for x in 0..side {
+                        let Some(p) = pixmap.pixel(x as u32, y as u32).map(|p| p.demultiply()).filter(|p| p.alpha() > 0) else { continue };
+                        canvas.fill_rect(Rect::new(x0 + x, y0 + y, x0 + x + 1, y0 + y + 1), [p.red(), p.green(), p.blue(), (f32::from(p.alpha()) * opacity).round() as u8]);
+                    }
+                }
+            }),
+            IconPicture::Plate { color: [r, g, b], letters } => self.canvas.with_clip(clip, |canvas| {
+                let plate = [*r, *g, *b, (255.0 * opacity).round() as u8];
+                canvas.rounded_rect(Rect::new(x0, y0, x0 + side, y0 + side), (side / 2) as u32, plate, plate, 0);
+                let st = TextStyle { family: "DejaVu Sans".into(), size_px: side as f32 * 0.4, colour: [255, 255, 255, 255], tabular_figures: false, bold: true, dpr: 1.0, opacity: f64::from(opacity) };
+                let glyph = canvas.measure_text(letters, &st);
+                canvas.draw_text(x0 + (side - glyph.w as i32) / 2, y0 + (side - glyph.h as i32) / 2, letters, &st);
+            }),
+        }
+    }
+    fn clip(&self) -> Rect { self.clips.last().copied().unwrap_or(Rect::new(0, 0, i32::MAX, i32::MAX)) }
+    // Radii and stroke widths in the tree are logical; the canvas works in device pixels.
+    fn device(&self, logical: f32) -> u32 { (logical * self.scale120 as f32 / 120.0).ceil().max(0.0) as u32 }
+}
+impl Painter for CanvasPainter<'_, '_> {
+    fn push_clip(&mut self, rect: RectPx, _round: Option<f32>) {
+        let next = self.clip().intersect(app_rect(rect)); self.clips.push(next);
+    }
+    fn pop_clip(&mut self) { self.clips.pop(); }
+    fn fill(&mut self, rect: RectPx, c: Color, radius: f32, opacity: f32) {
+        let clip = self.clip(); let radius = self.device(radius);
+        self.canvas.with_clip(clip, |canvas| {
+            if radius > 0 { canvas.rounded_rect(app_rect(rect), radius, color(c, opacity), color(c, opacity), 0); }
+            else { canvas.fill_rect(app_rect(rect), color(c, opacity)); }
+        });
+    }
+    fn stroke(&mut self, rect: RectPx, stroke: &Stroke, radius: f32, opacity: f32) {
+        let clip = self.clip(); let transparent = [0, 0, 0, 0];
+        let (radius, width) = (self.device(radius), self.device(stroke.width).max(1));
+        self.canvas.with_clip(clip, |canvas| canvas.rounded_rect(app_rect(rect), radius, transparent, color(stroke.color, opacity), width));
+    }
+    fn text(&mut self, rect: RectPx, spec: &TextSpec, opacity: f32) {
+        let clip = self.clip().intersect(app_rect(rect));
+        let lines = layout(spec, Some(rect.w), self.scale120, |s, st| self.canvas.measure_text(s, st));
+        self.canvas.with_clip(clip, |canvas| {
+            for piece in lines.pieces {
+                let st = super::text::style(&piece.span, opacity);
+                canvas.draw_text(rect.x + piece.x, rect.y + piece.y, &piece.text, &st);
+            }
+        });
+    }
+    fn image(&mut self, rect: RectPx, spec: &ImageSpec, opacity: f32) {
+        let clip = self.clip().intersect(app_rect(rect));
+        if spec.source == ImageSource::Raster(RING_ASSET) {
+            // The ring is a picture made from the data (see `usage.rs`); it is blended pixel by pixel, centred in its leaf.
+            let side = rect.w.min(rect.h).max(1);
+            let Some(pixmap) = self.ring.as_mut().and_then(|ring| ring.pixmap(side as u32)) else { return };
+            let (x0, y0) = (rect.x + (rect.w - side) / 2, rect.y + (rect.h - side) / 2);
+            self.canvas.with_clip(clip, |canvas| {
+                for y in 0..side {
+                    for x in 0..side {
+                        let Some(pixel) = pixmap.pixel(x as u32, y as u32).map(|p| p.demultiply()).filter(|p| p.alpha() > 0) else { continue };
+                        let alpha = (f32::from(pixel.alpha()) * opacity.clamp(0.0, 1.0)).round() as u8;
+                        canvas.fill_rect(Rect::new(x0 + x, y0 + y, x0 + x + 1, y0 + y + 1), [pixel.red(), pixel.green(), pixel.blue(), alpha]);
+                    }
+                }
+            });
+            return;
+        }
+        if let ImageSource::Theme(text) = &spec.source && let Some((name, icon)) = super::icons::decode(text) {
+            self.badge(rect, clip, name, icon, opacity);
+            return;
+        }
+        let bg = spec.tint.unwrap_or(rgba(33, 56, 67));
+        let initial = match &spec.source { ImageSource::Theme(s) => s.chars().next().unwrap_or('?').to_uppercase().to_string(), _ => "?".into() };
+        let radius = self.device(if spec.round { 7.0 } else { 2.0 });
+        // Placeholder plate: raster and SVG icons arrive in a later step.
+        self.canvas.with_clip(clip, |canvas| {
+            canvas.rounded_rect(app_rect(rect), radius, color(bg, opacity), color(bg, opacity), 0);
+            let st = TextStyle { family: "DejaVu Sans".into(), size_px: 13.0, colour: [227, 239, 245, 255], tabular_figures: false, bold: true, dpr: 1.0, opacity: opacity as f64 };
+            let glyph = canvas.measure_text(&initial, &st);
+            canvas.draw_text(rect.x + (rect.w - glyph.w as i32) / 2, rect.y + (rect.h - glyph.h as i32) / 2, &initial, &st);
+        });
+    }
+    fn anim(&mut self, _rect: RectPx, _spec: &AnimSpec, key: Key) {
+        let clip = self.clip();
+        self.canvas.with_clip(clip, |canvas| self.players.draw(key.0, canvas, &[clip]));
+    }
+    fn term(&mut self, rect: RectPx, spec: &TermSpec, damage: RectPx) {
+        let clip = self.clip();
+        // The node draws itself inside its own rectangle; with no node for this leaf the area is plain background.
+        match &mut self.pane {
+            Some((id, pane)) if *id == spec.id => {
+                let part = clip.intersect(app_rect(damage));
+                if !part.empty() { self.canvas.with_clip(clip, |canvas| pane.draw(canvas, &[part])); }
+            }
+            _ => self.canvas.with_clip(clip, |canvas| canvas.fill_rect(app_rect(rect), [0, 0, 0, 255])),
+        }
+    }
+}

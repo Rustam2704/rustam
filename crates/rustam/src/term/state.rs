@@ -1,0 +1,186 @@
+//! The states of one terminal view and the pure rules that move between them.
+
+use rustam_proto::ProgramState;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaneState {
+    Connecting,
+    /// The snapshot is coming; input waits in a queue.
+    Snapshot,
+    Live,
+    /// The session is open in another window (this connection stayed an observer).
+    Busy,
+    /// Another window took the view.
+    Evicted,
+    TooSlow,
+    Closed(String),
+    Refused(String),
+    PeerNewer,
+    Ended(ProgramState),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ev {
+    Welcome,
+    SnapshotEnd,
+    Busy,
+    Refused(String),
+    Evicted,
+    TooSlow,
+    Closing,
+    Program(ProgramState),
+    CoreReset,
+    Closed(String),
+    PeerNewer,
+    Reconnect,
+}
+
+fn dead(state: &PaneState) -> bool {
+    use PaneState as S;
+    matches!(
+        state,
+        S::Busy | S::Evicted | S::TooSlow | S::Closed(_) | S::Refused(_) | S::PeerNewer
+    )
+}
+
+/// Only `Reconnect` leaves a dead state: the socket closing after a reason must not replace the reason.
+/// `Ended` keeps its text when the socket closes after the end of the program.
+pub fn next(state: &PaneState, ev: &Ev) -> PaneState {
+    use PaneState as S;
+    if *ev == Ev::Reconnect {
+        return S::Connecting;
+    }
+    if dead(state) {
+        return state.clone();
+    }
+    match (state, ev) {
+        (_, Ev::Refused(r)) => S::Refused(r.clone()),
+        (_, Ev::PeerNewer) => S::PeerNewer,
+        (_, Ev::Evicted) => S::Evicted,
+        (_, Ev::TooSlow) => S::TooSlow,
+        (S::Ended(_), Ev::Closed(_) | Ev::Closing) => state.clone(),
+        (_, Ev::Closed(r)) => S::Closed(r.clone()),
+        (_, Ev::Closing) => S::Closed("сессия закрывается".into()),
+        (S::Connecting, Ev::Welcome) => S::Snapshot,
+        (S::Snapshot, Ev::SnapshotEnd) => S::Live,
+        (S::Connecting | S::Snapshot, Ev::Busy) => S::Busy,
+        (S::Ended(_), Ev::Program(ProgramState::Running)) => S::Live,
+        (S::Live | S::Ended(_), Ev::Program(p)) if *p != ProgramState::Running => S::Ended(p.clone()),
+        (S::Live | S::Ended(_) | S::Snapshot, Ev::CoreReset) => S::Snapshot,
+        _ => state.clone(),
+    }
+}
+
+/// `Some(take)` when Enter on the label starts a new connection (`take` = the "take it" flag).
+pub fn enter_action(state: &PaneState) -> Option<bool> {
+    use PaneState as S;
+    match state {
+        S::Busy | S::Evicted => Some(true),
+        S::TooSlow | S::Closed(_) => Some(false),
+        _ => None,
+    }
+}
+
+/// The label for the state; `None` when nothing needs saying.
+pub fn status_text(state: &PaneState) -> Option<String> {
+    use PaneState as S;
+    Some(match state {
+        S::Connecting => "Подключение…".into(),
+        S::Snapshot => "Загрузка…".into(),
+        S::Live => return None,
+        S::Busy => "Сессия открыта в другом окне. Enter — забрать сюда".into(),
+        S::Evicted => "Сессию забрали в другом окне. Enter — забрать обратно".into(),
+        S::TooSlow => "Отключено: окно не успевало читать. Enter — подключиться заново".into(),
+        S::Closed(reason) => format!("Отключено: {reason}. Enter — подключиться заново"),
+        S::Refused(reason) => format!("Сессия отказала: {reason}"),
+        S::PeerNewer => "Сессия запущена более новой версией".into(),
+        S::Ended(ProgramState::Exited { code: Some(n), .. }) => format!("Сессия завершилась с кодом {n}"),
+        S::Ended(ProgramState::Exited { code: None, signal: Some(s) }) => {
+            format!("Сессия завершилась по сигналу {s}")
+        }
+        S::Ended(ProgramState::Exited { .. }) => "Сессия завершилась".into(),
+        S::Ended(ProgramState::CloseRequested) => "Сессию просили закрыться".into(),
+        S::Ended(ProgramState::Leftover) => "Остались процессы".into(),
+        S::Ended(ProgramState::Running) => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use PaneState as S;
+
+    fn exited(code: i32) -> ProgramState {
+        ProgramState::Exited { code: Some(code), signal: None }
+    }
+
+    #[test]
+    fn welcome_and_snapshot_end_make_live() {
+        assert_eq!(next(&S::Connecting, &Ev::Welcome), S::Snapshot);
+        assert_eq!(next(&S::Snapshot, &Ev::SnapshotEnd), S::Live);
+        assert_eq!(next(&S::Live, &Ev::Welcome), S::Live);
+        assert_eq!(next(&S::Connecting, &Ev::SnapshotEnd), S::Connecting);
+    }
+
+    #[test]
+    fn busy_refused_and_newer_peer() {
+        assert_eq!(next(&S::Connecting, &Ev::Busy), S::Busy);
+        assert_eq!(next(&S::Live, &Ev::Busy), S::Live);
+        assert_eq!(next(&S::Connecting, &Ev::Refused("x".into())), S::Refused("x".into()));
+        assert_eq!(next(&S::Live, &Ev::Refused("x".into())), S::Refused("x".into()));
+        assert_eq!(next(&S::Connecting, &Ev::PeerNewer), S::PeerNewer);
+    }
+
+    #[test]
+    fn eviction_too_slow_closing_and_socket_close() {
+        assert_eq!(next(&S::Live, &Ev::Evicted), S::Evicted);
+        assert_eq!(next(&S::Live, &Ev::TooSlow), S::TooSlow);
+        assert!(matches!(next(&S::Live, &Ev::Closing), S::Closed(_)));
+        assert_eq!(next(&S::Live, &Ev::Closed("eof".into())), S::Closed("eof".into()));
+        // The socket closing after the reason keeps the reason.
+        for reason in [S::Busy, S::Evicted, S::TooSlow, S::Refused("r".into()), S::PeerNewer, S::Closed("a".into())] {
+            assert_eq!(next(&reason, &Ev::Closed("eof".into())), reason);
+            assert_eq!(next(&reason, &Ev::Closing), reason);
+        }
+    }
+
+    #[test]
+    fn program_state_ends_and_resumes() {
+        assert_eq!(next(&S::Live, &Ev::Program(exited(3))), S::Ended(exited(3)));
+        assert_eq!(next(&S::Ended(exited(3)), &Ev::Program(ProgramState::Leftover)), S::Ended(ProgramState::Leftover));
+        assert_eq!(next(&S::Ended(exited(3)), &Ev::Program(ProgramState::Running)), S::Live);
+        assert_eq!(next(&S::Live, &Ev::Program(ProgramState::Running)), S::Live);
+        assert_eq!(next(&S::Snapshot, &Ev::Program(exited(1))), S::Snapshot);
+        // The screen stays after the socket closes behind an ended program.
+        assert_eq!(next(&S::Ended(exited(3)), &Ev::Closed("eof".into())), S::Ended(exited(3)));
+    }
+
+    #[test]
+    fn core_reset_goes_back_to_snapshot() {
+        assert_eq!(next(&S::Live, &Ev::CoreReset), S::Snapshot);
+        assert_eq!(next(&S::Ended(ProgramState::Leftover), &Ev::CoreReset), S::Snapshot);
+        assert_eq!(next(&S::Busy, &Ev::CoreReset), S::Busy);
+    }
+
+    #[test]
+    fn reconnect_leaves_every_state() {
+        for s in [S::Busy, S::Evicted, S::TooSlow, S::Closed("a".into()), S::Refused("r".into()), S::PeerNewer, S::Live] {
+            assert_eq!(next(&s, &Ev::Reconnect), S::Connecting);
+        }
+    }
+
+    #[test]
+    fn enter_and_labels() {
+        assert_eq!(enter_action(&S::Busy), Some(true));
+        assert_eq!(enter_action(&S::Evicted), Some(true));
+        assert_eq!(enter_action(&S::TooSlow), Some(false));
+        assert_eq!(enter_action(&S::Closed("a".into())), Some(false));
+        assert_eq!(enter_action(&S::Live), None);
+        assert_eq!(enter_action(&S::Refused("r".into())), None);
+        assert!(status_text(&S::Live).is_none());
+        assert!(status_text(&S::Ended(exited(7))).unwrap().contains("кодом 7"));
+        assert!(status_text(&S::Ended(ProgramState::CloseRequested)).unwrap().contains("закрыться"));
+        assert!(status_text(&S::Ended(ProgramState::Leftover)).unwrap().contains("процессы"));
+        assert!(status_text(&S::PeerNewer).unwrap().contains("более новой версией"));
+    }
+}

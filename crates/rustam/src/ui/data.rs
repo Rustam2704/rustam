@@ -1,0 +1,1467 @@
+//! The window's link to the hub's data. `World` is the plain data and turns it into `Model` rows (pure, tested);
+//! `Data` owns the sources in the window's event loop: one load on a worker thread, `Watch` for the rest.
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use calloop::{LoopHandle, channel};
+use rustam_client::sessions::{SessionEvent, SessionInfo, Sessions};
+use rustam_proto::ProgramState;
+use rustam_proto::osc7501::{StreamState, StreamStatus};
+use chrono::{DateTime, Utc};
+use rustam_data::load::{Loaded, Paths, load_readonly};
+use rustam_data::store::{BgSession, LiveSession, Project, SessionMeta, read_live};
+use rustam_data::watch::{Event, Watch};
+use crate::wl::Win;
+use super::UiStats;
+use super::model::{BgRow, Model, OwnState, ProjectRow, SessionRow, Status};
+use super::search::{Index, ProjectText, SessionText};
+
+/// FNV-1a over the text: a row id that survives reloads.
+pub fn stable_id(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+fn path_id(path: &Path) -> u64 { stable_id(&path.display().to_string()) }
+
+pub fn ago(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
+    let s = (now - then).num_seconds();
+    match s {
+        i64::MIN..=59 => "now".into(),
+        60..=3599 => format!("{}m", s / 60),
+        3600..=86_399 => format!("{}h", s / 3600),
+        86_400..=604_799 => format!("{}d", s / 86_400),
+        604_800..=31_535_999 => format!("{}w", s / 604_800),
+        _ => format!("{}y", s / 31_536_000),
+    }
+}
+fn clip(text: &str, max: usize) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    line.chars().take(max).collect()
+}
+fn home_short(path: &Path) -> String {
+    let shown = path.display().to_string();
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && shown.starts_with(&home) => format!("~{}", &shown[home.len()..]),
+        _ => shown,
+    }
+}
+
+/// Status of one session's row from its live record: busy works, idle rests, any other text waits for the owner.
+pub fn session_status(live: Option<&LiveSession>) -> (Status, Option<String>) {
+    match live {
+        None => (Status::Gone, None),
+        Some(l) => match l.status.as_str() {
+            "busy" => (Status::Working, None),
+            "idle" | "" => (Status::Idle, None),
+            other => (Status::Blocked, Some(other.to_string())),
+        },
+    }
+}
+fn bg_status(b: &BgSession) -> Status {
+    if b.waiting_for.is_some() { Status::Blocked }
+    else if b.status == "busy" || b.state == "running" || b.state == "busy" { Status::Working }
+    else { Status::Idle }
+}
+fn session_name(meta: &SessionMeta, live: Option<&LiveSession>) -> String {
+    let named = live.and_then(|l| l.name.as_deref()).map(str::trim).filter(|n| !n.is_empty());
+    if let Some(n) = named { return clip(n, 80); }
+    if !meta.title.trim().is_empty() { return clip(&meta.title, 80); }
+    let prompt = clip(&meta.first_prompt, 80);
+    if prompt.is_empty() { meta.id.chars().take(8).collect() } else { prompt }
+}
+
+type LiveKey = (String, u32, String, Option<String>);
+fn live_key(l: &LiveSession) -> LiveKey { (l.session_id.clone(), l.pid, l.status.clone(), l.name.clone()) }
+
+pub struct RecordsOutcome { pub changed: bool, pub unknown: bool }
+
+#[derive(Default)]
+pub struct World {
+    projects: Vec<Project>,
+    live: Vec<LiveSession>,
+    bg: Vec<BgSession>,
+    note: Option<String>,
+    /// The hub's config of the last load, and whether the window has not yet taken it (`take_config`).
+    config: Option<(rustam_data::store::projects::Config, bool)>,
+    loaded: bool,
+    /// Status of every live session at the previous read, to tell a new or changed unknown session from a repeat.
+    seen: HashMap<String, String>,
+    pub stream_status: Option<HashMap<String, Status>>,
+    /// Sessions run by rustam (systemd units), by their id. The session units are the source of truth; this is the window's copy.
+    rustam: BTreeMap<String, SessionInfo>,
+    /// The session bus could not be reached: shown as a note, the window works without rustam sessions.
+    sessions_error: Option<String>,
+}
+fn stream_to_status(s: &StreamStatus) -> Status {
+    match s.state { StreamState::Working => Status::Working, StreamState::Done => Status::Done, StreamState::Blocked | StreamState::Error => Status::Blocked, StreamState::Idle | StreamState::Clear | StreamState::Other(_) => Status::Idle }
+}
+/// What the program of a rustam session is doing, in words.
+pub fn program_words(state: Option<&ProgramState>) -> String {
+    match state {
+        Some(ProgramState::Running) => "работает".into(),
+        Some(ProgramState::CloseRequested) => "просили закрыться".into(),
+        Some(ProgramState::Leftover) => "остались процессы".into(),
+        Some(ProgramState::Exited { code: Some(code), .. }) => format!("завершилась с кодом {code}"),
+        Some(ProgramState::Exited { code: None, signal: Some(signal) }) => format!("завершилась по сигналу {signal}"),
+        Some(ProgramState::Exited { code: None, signal: None }) => "завершилась".into(),
+        None => "состояние неизвестно".into(),
+    }
+}
+impl World {
+    /// One news item from the sessions; whether the window's copy changed.
+    pub fn session_event(&mut self, event: SessionEvent) -> bool {
+        match event {
+            SessionEvent::Added(id, welcome) => { let info = SessionInfo::from(&welcome); self.rustam.insert(id, info.clone()) != Some(info) }
+            SessionEvent::Changed(id, info) => self.rustam.insert(id, info.clone()) != Some(info),
+            SessionEvent::Removed(id, _) => self.rustam.remove(&id).is_some(),
+            SessionEvent::Bell(_) | SessionEvent::NewerPeer(_) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) => false,
+        }
+    }
+    pub fn sessions_failed(&mut self, error: &str) { self.sessions_error = Some(format!("сессии rustam недоступны: {error}")); }
+    pub fn replace(&mut self, l: Loaded) {
+        self.seen = l.live.iter().map(|s| (s.session_id.clone(), s.status.clone())).collect();
+        let registry = l.registry_unreadable.map(|e| format!("реестр не читается: {e}"));
+        let config = l.config.load_error.as_ref().map(|e| format!("config.toml не используется: {e}"));
+        self.note = match (registry, config) { (Some(r), Some(c)) => Some(format!("{r}; {c}")), (r, c) => r.or(c) };
+        self.config = Some((l.config, true));
+        self.projects = l.projects;
+        self.live = l.live;
+        self.loaded = true;
+    }
+    /// The config of a load the window has not seen yet.
+    pub fn take_config(&mut self) -> Option<rustam_data::store::projects::Config> {
+        self.config.as_mut().filter(|(_, fresh)| *fresh).map(|(config, fresh)| { *fresh = false; config.clone() })
+    }
+    pub fn failed(&mut self, error: &str) { self.note = Some(format!("загрузка не удалась: {error}")); self.loaded = true; }
+    pub fn loaded(&self) -> bool { self.loaded }
+    pub fn live(&self) -> &[LiveSession] { &self.live }
+    fn known_ids(&self) -> HashSet<&str> { self.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.as_str())).collect() }
+    /// New records of live sessions. `unknown`: a live session the loaded transcripts do not have appeared or changed.
+    pub fn records(&mut self, fresh: Vec<LiveSession>) -> RecordsOutcome {
+        let changed = fresh.iter().map(live_key).collect::<Vec<_>>() != self.live.iter().map(live_key).collect::<Vec<_>>();
+        let known = self.known_ids();
+        let unknown = fresh.iter().any(|l| !known.contains(l.session_id.as_str()) && self.seen.get(&l.session_id) != Some(&l.status));
+        self.seen = fresh.iter().map(|s| (s.session_id.clone(), s.status.clone())).collect();
+        self.live = fresh;
+        RecordsOutcome { changed, unknown }
+    }
+    pub fn gone(&mut self, pid: u32) -> bool {
+        let before = self.live.len();
+        self.live.retain(|l| l.pid != pid);
+        self.live.len() != before
+    }
+    pub fn set_bg(&mut self, list: Vec<BgSession>) -> bool {
+        let key = |b: &BgSession| (b.id.clone(), b.state.clone(), b.status.clone(), b.waiting_for.clone(), b.name.clone(), b.cwd.clone());
+        let changed = list.iter().map(key).collect::<Vec<_>>() != self.bg.iter().map(key).collect::<Vec<_>>();
+        self.bg = list;
+        changed
+    }
+    /// Project whose folder holds `cwd` (the deepest one).
+    fn project_of_cwd(&self, cwd: &Path) -> Option<usize> {
+        self.projects.iter().enumerate().filter(|(_, p)| cwd.starts_with(&p.path)).max_by_key(|(_, p)| p.path.as_os_str().len()).map(|(i, _)| i)
+    }
+    pub fn model(&self, now: DateTime<Utc>) -> Model {
+        if !self.loaded { return Model { background_total: 0, ..Model::loading() }; }
+        let live_by_id: HashMap<&str, &LiveSession> = self.live.iter().map(|l| (l.session_id.as_str(), l)).collect();
+        let mut working: HashSet<usize> = HashSet::new();
+        for l in self.live.iter().filter(|l| l.status == "busy") {
+            let by_session = self.projects.iter().position(|p| p.sessions.iter().any(|s| s.id == l.session_id));
+            if let Some(i) = by_session.or_else(|| self.project_of_cwd(&l.cwd)) { working.insert(i); }
+        }
+        // The row of a rustam session is keyed by the id of that session, always. When the store knows its Claude
+        // session, that stored row is not shown on its own: it lends its name and second line to the live row.
+        let known = self.known_ids();
+        let mut lent: HashMap<&str, &str> = HashMap::new();
+        for (id, info) in &self.rustam {
+            if let Some(claude) = info.claude_session_id.as_deref().filter(|c| known.contains(c)) { lent.insert(claude, id); }
+        }
+        let owners: HashSet<&str> = lent.values().copied().collect();
+        let own: Vec<(usize, &String, &SessionInfo)> = self.rustam.iter()
+            .filter(|(id, _)| !owners.contains(id.as_str()))
+            .filter_map(|(id, info)| info.cwd.as_deref().and_then(|cwd| self.project_of_cwd(Path::new(cwd))).map(|i| (i, id, info))).collect();
+        let mut stream = self.stream_status.clone();
+        for info in self.rustam.values() {
+            if let (Some(claude), Some(s)) = (&info.claude_session_id, &info.stream_status) { stream.get_or_insert_with(HashMap::new).insert(claude.clone(), stream_to_status(s)); }
+        }
+        let mut projects = Vec::with_capacity(self.projects.len());
+        let mut sessions = Vec::new();
+        let mut index = Index::default();
+        for (i, p) in self.projects.iter().enumerate() {
+            let id = path_id(&p.path);
+            let first_row = sessions.len();
+            index.projects.push(ProjectText { id, name: p.name.clone(), path: p.path.display().to_string(), title: p.title.clone().unwrap_or_default(), summary: p.summary.clone(), tags: p.tags.clone() });
+            projects.push(ProjectRow {
+                id,
+                name: clip(p.title.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&p.name), 80),
+                path: home_short(&p.path),
+                dir: p.path.clone(),
+                subtitle: clip(&p.summary, 120),
+                summary: p.summary.clone(),
+                key_files: p.key_files.clone(),
+                pinned: p.pinned,
+                archived: p.archived,
+                status: if working.contains(&i) { Status::Working } else { Status::Gone },
+                time: p.last_activity.map(|t| ago(now, t)).unwrap_or_default(),
+                icon: p.icon.clone(),
+            });
+            let row = |s: &SessionMeta, owner: Option<&str>| {
+                let live = live_by_id.get(s.id.as_str()).copied();
+                let (mut status, wait_text) = session_status(live);
+                if let Some(over) = stream.as_ref().and_then(|m| m.get(&s.id)) { status = *over; }
+                let subtitle = wait_text.unwrap_or_else(|| clip(&s.last_text, 120));
+                match owner {
+                    Some(rid) => {
+                        let info = self.rustam.get(rid);
+                        let subtitle = match info { Some(i) => with_marks(Some(subtitle), i), None => subtitle };
+                        SessionRow { id: stable_id(rid), project_id: id, name: session_name(s, live), subtitle, live: true, status, time: String::new(), terminal: Some(rid.to_string()), card: None, own: info.map(own_state), transcript: None, claude: Some(s.id.clone()), foreign_pid: None }
+                    }
+                    None => SessionRow { id: stable_id(&s.id), project_id: id, name: session_name(s, live), subtitle, live: live.is_some(), status,
+                        time: if live.is_some() { String::new() } else { ago(now, s.last_activity) }, terminal: None, card: None, own: None, transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: live.map(|l| l.pid) },
+                }
+            };
+            let (open, closed): (Vec<_>, Vec<_>) = p.sessions.iter().filter(|s| !lent.contains_key(s.id.as_str())).partition(|s| live_by_id.contains_key(s.id.as_str()));
+            // The rows of rustam sessions come first, in the order of their ids.
+            for (rid, info) in &self.rustam {
+                if let Some(meta) = info.claude_session_id.as_deref().filter(|c| lent.get(c) == Some(&rid.as_str())).and_then(|c| p.sessions.iter().find(|s| s.id == c)) { sessions.push(row(meta, Some(rid))); }
+                else if let Some((_, _, info)) = own.iter().find(|(pi, oid, _)| *pi == i && *oid == rid) { sessions.push(own_row(rid, info, id)); }
+            }
+            sessions.extend(open.into_iter().chain(closed).map(|s| row(s, None)));
+            // The search looks through the conversations of the store (a delegate's run is not listed there); a row that stands
+            // for one is found by the conversation's own title and first message.
+            for row in &sessions[first_row..] {
+                let Some(meta) = row.claude.as_deref().and_then(|c| p.sessions.iter().find(|s| s.id == c)).filter(|s| !s.is_delegate) else { continue };
+                index.sessions.push(SessionText { id: row.id, project_id: id, title: meta.title.clone(), first_prompt: meta.first_prompt.clone() });
+            }
+        }
+        let mut background = Vec::new();
+        for b in &self.bg {
+            let Some(i) = self.project_of_cwd(&b.cwd) else { continue };
+            let name = b.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| b.id.chars().take(8).collect(), |n| clip(n, 80));
+            let subtitle = b.waiting_for.clone().unwrap_or_else(|| if b.status.is_empty() { b.state.clone() } else { b.status.clone() });
+            background.push(BgRow { id: stable_id(&b.id), project_id: path_id(&self.projects[i].path), name, subtitle, status: bg_status(b), time: ago(now, b.started_at), job: b.id.clone() });
+        }
+        let note = [self.note.as_deref(), self.sessions_error.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
+        Model { projects, sessions, background, background_total: self.bg.len(), loading: false, note: (!note.is_empty()).then_some(note), stream_status: stream, index }
+    }
+}
+
+/// The row of a rustam session that has no transcript in the store (yet): its name is the title, else the program.
+fn own_row(id: &str, info: &SessionInfo, project_id: u64) -> SessionRow {
+    let name = info.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).or(info.program.as_deref()).map_or_else(|| "session".to_string(), |n| clip(n, 80));
+    let status = match (&info.stream_status, &info.program_state) {
+        (Some(s), _) => stream_to_status(s),
+        (None, Some(ProgramState::Exited { .. })) => Status::Gone,
+        _ => Status::Idle,
+    };
+    SessionRow { id: stable_id(id), project_id, name, subtitle: with_marks(None, info), live: true, status, time: String::new(), terminal: Some(id.to_string()), card: None, own: Some(own_state(info)), transcript: None, claude: None, foreign_pid: None }
+}
+fn own_state(info: &SessionInfo) -> OwnState { OwnState { state: info.program_state.clone(), agents: info.agents.by_id.len(), tasks: info.agents.tasks.len() } }
+/// The second line of a rustam session's row: its state (the words of the program; with the transcript's text the state
+/// is named only when it is not "работает"), then "агенты: N" and "задачи: N" when there are any.
+fn with_marks(text: Option<String>, info: &SessionInfo) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match text {
+        None => parts.push(program_words(info.program_state.as_ref())),
+        Some(text) => {
+            if info.program_state.as_ref().is_some_and(|s| *s != ProgramState::Running) { parts.push(program_words(info.program_state.as_ref())); }
+            if !text.is_empty() { parts.push(text); }
+        }
+    }
+    if !info.agents.by_id.is_empty() { parts.push(format!("агенты: {}", info.agents.by_id.len())); }
+    if !info.agents.tasks.is_empty() { parts.push(format!("задачи: {}", info.agents.tasks.len())); }
+    parts.join(" · ")
+}
+
+/// The project to select at start: the one whose folder is the launch directory, else the first.
+pub fn initial_selection(model: &Model, cwd: &Path) -> Option<u64> {
+    let ids = [Some(path_id(cwd)), cwd.canonicalize().ok().map(|c| path_id(&c))];
+    ids.into_iter().flatten().find(|id| model.projects.iter().any(|p| p.id == *id)).or_else(|| model.projects.first().map(|p| p.id))
+}
+
+/// User and system CPU time of a process, in milliseconds, from the text of /proc/<pid>/stat.
+pub fn cpu_ms_from_stat(stat: &str, ticks_per_second: u64) -> Option<u64> {
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // After the command name: state is field 3, utime 14, stime 15.
+    let (user, system): (u64, u64) = (fields.get(11)?.parse().ok()?, fields.get(12)?.parse().ok()?);
+    Some((user + system) * 1000 / ticks_per_second.max(1))
+}
+pub fn cpu_ms() -> Option<u64> {
+    // SAFETY: sysconf only reads a system constant.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    cpu_ms_from_stat(&std::fs::read_to_string("/proc/self/stat").ok()?, u64::try_from(hz).ok()?)
+}
+
+enum Inbound { Loaded(Result<Loaded, String>), Watch(Event), Session(Box<SessionEvent>) }
+
+pub struct Data {
+    paths: Paths,
+    stats: Arc<UiStats>,
+    inbox: Rc<RefCell<VecDeque<Inbound>>>,
+    world: World,
+    watch: Option<Watch<'static, Win>>,
+    sender: Option<channel::Sender<Result<Loaded, String>>>,
+    sessions: Option<Sessions<'static, Win>>,
+    running: bool,
+    pending: bool,
+    /// The session news the window acts on itself (its own launches, the tab it returns to), in arrival order.
+    events: Vec<SessionEvent>,
+}
+impl Data {
+    pub fn new(paths: Paths, stats: Arc<UiStats>) -> Self {
+        Self { paths, stats, inbox: Rc::default(), world: World::default(), watch: None, sender: None, sessions: None, running: false, pending: false, events: Vec::new() }
+    }
+    /// The sessions the window is connected to; `None` when the session bus could not be reached (nothing can be judged dead then).
+    pub fn live_ids(&self) -> Option<Vec<String>> { self.sessions.as_ref().map(Sessions::live_ids) }
+    /// Send a message to a session through the window's observer connection.
+    pub fn send(&self, id: &str, message: rustam_proto::frame::Message) -> Result<(), String> {
+        self.sessions.as_ref().ok_or_else(|| "сессии недоступны".to_string())?.send(id, message)
+    }
+    /// The config of the last load, once (`None`: no new load since the last call).
+    pub fn take_config(&mut self) -> Option<rustam_data::store::projects::Config> { self.world.take_config() }
+    /// The session news taken by `pump` since the last call.
+    pub fn take_events(&mut self) -> Vec<SessionEvent> { std::mem::take(&mut self.events) }
+    /// Join the window's loop: the load result and every watch event land in the inbox and wake the loop.
+    pub fn attach(&mut self, handle: &LoopHandle<'static, Win>) {
+        let (sender, receiver) = channel::channel();
+        let inbox = self.inbox.clone();
+        let source = handle.insert_source(receiver, move |event, _, _| {
+            if let channel::Event::Msg(result) = event { inbox.borrow_mut().push_back(Inbound::Loaded(result)); }
+        });
+        if let Err(error) = source { eprintln!("rustam: load channel: {error}"); return; }
+        self.sender = Some(sender);
+        let inbox = self.inbox.clone();
+        match Watch::new(handle, &self.paths, move |event| inbox.borrow_mut().push_back(Inbound::Watch(event))) {
+            Ok(watch) => self.watch = Some(watch),
+            Err(error) => eprintln!("rustam: watch: {error}"),
+        }
+        let inbox = self.inbox.clone();
+        match Sessions::new(handle, move |event| inbox.borrow_mut().push_back(Inbound::Session(Box::new(event)))) {
+            Ok(sessions) => self.sessions = Some(sessions),
+            Err(error) => { eprintln!("rustam: sessions: {error}"); self.world.sessions_failed(&error); }
+        }
+        self.start_load();
+    }
+    /// One load runs, at most one more waits.
+    fn start_load(&mut self) {
+        if self.running { self.pending = true; return; }
+        let Some(sender) = self.sender.clone() else { return };
+        self.running = true;
+        self.stats.loads.fetch_add(1, Ordering::Relaxed);
+        let paths = self.paths.clone();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| load_readonly(&paths)).map_err(|_| "worker panicked".to_string());
+            let _ = sender.send(result);
+        });
+    }
+    fn sync_watch(&mut self) {
+        if let Some(watch) = &mut self.watch { watch.sync(self.world.live()); }
+    }
+    /// Take everything that arrived; the new model when the data changed.
+    pub fn pump(&mut self) -> Option<Model> {
+        let mut changed = false;
+        loop {
+            let item = self.inbox.borrow_mut().pop_front();
+            let Some(item) = item else { break };
+            match item {
+                Inbound::Loaded(result) => {
+                    self.running = false;
+                    match result { Ok(l) => self.world.replace(l), Err(e) => { eprintln!("rustam: load: {e}"); self.world.failed(&e); } }
+                    changed = true;
+                    self.sync_watch();
+                    if std::mem::take(&mut self.pending) { self.start_load(); }
+                }
+                Inbound::Watch(Event::Records) => {
+                    self.stats.records.fetch_add(1, Ordering::Relaxed);
+                    if !self.world.loaded() { continue; }
+                    let out = self.world.records(read_live(&self.paths.claude.join("sessions")));
+                    changed |= out.changed;
+                    self.sync_watch();
+                    if out.unknown { self.start_load(); }
+                }
+                // The registry changed (here or in the old hub): a full load; one running load keeps one more waiting.
+                Inbound::Watch(Event::Registry) => self.start_load(),
+                Inbound::Watch(Event::Gone(pid)) => { self.stats.gone.fetch_add(1, Ordering::Relaxed); changed |= self.world.gone(pid); }
+                Inbound::Watch(Event::BgChanged) => { self.stats.bg_changed.fetch_add(1, Ordering::Relaxed); }
+                Inbound::Watch(Event::Bg(list)) => {
+                    self.stats.bg.fetch_add(1, Ordering::Relaxed);
+                    changed |= self.world.set_bg(list.into_iter().filter(BgSession::alive).collect());
+                }
+                Inbound::Session(event) => {
+                    changed |= self.world.session_event((*event).clone());
+                    if matches!(*event, SessionEvent::Added(..) | SessionEvent::Changed(..) | SessionEvent::Removed(..) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..)) { self.events.push(*event); }
+                }
+                Inbound::Watch(Event::Tasks(_)) => { self.stats.tasks.fetch_add(1, Ordering::Relaxed); }
+            }
+        }
+        changed.then(|| self.world.model(Utc::now()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use chrono::TimeZone;
+
+    pub(super) fn at(h: u32) -> DateTime<Utc> { Utc.with_ymd_and_hms(2026, 11, 18, h, 0, 0).unwrap() }
+    fn meta(id: &str, cwd: &str, hour: u32) -> SessionMeta {
+        SessionMeta { id: id.into(), path: PathBuf::new(), cwd: cwd.into(), title: format!("title {id}"), first_prompt: String::new(), last_text: format!("last {id}"),
+            last_activity: at(hour), started: at(hour), git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false }
+    }
+    fn project(path: &str, pinned: bool, archived: bool, sessions: Vec<SessionMeta>) -> Project {
+        Project { path: path.into(), name: path.rsplit('/').next().unwrap().into(), source: rustam_data::store::Source::Roots, summary: format!("about {path}"), title: None, icon: None,
+            tags: Vec::new(), pinned, pin_order: None, archived, last_activity: sessions.first().map(|s| s.last_activity), last_opened: None, key_files: Vec::new(), sessions }
+    }
+    pub(super) fn live(id: &str, pid: u32, status: &str, cwd: &str) -> LiveSession {
+        LiveSession { session_id: id.into(), pid, status: status.into(), cwd: cwd.into(), ..LiveSession::default() }
+    }
+    pub(super) fn bg(id: &str, cwd: &str) -> BgSession {
+        BgSession { id: id.into(), state: "running".into(), status: String::new(), cwd: cwd.into(), name: Some(format!("job {id}")), session_id: None, waiting_for: None, pid: None, started_at: at(10) }
+    }
+    pub(super) fn loaded(live: Vec<LiveSession>, note: Option<&str>) -> Loaded {
+        Loaded {
+            config: Default::default(),
+            projects: vec![
+                project("/w/pinned", true, false, vec![meta("a1", "/w/pinned", 9), meta("a2", "/w/pinned", 8), meta("a3", "/w/pinned", 7)]),
+                project("/w/plain", false, false, vec![meta("b1", "/w/plain", 6)]),
+                project("/w/old", false, true, vec![]),
+            ],
+            live, registry_unreadable: note.map(String::from),
+        }
+    }
+    pub(super) fn world(live: Vec<LiveSession>) -> World { let mut w = World::default(); w.replace(loaded(live, None)); w }
+    const NOW: u32 = 12;
+
+    #[test]
+    fn loaded_data_becomes_rows_in_store_order_with_statuses() {
+        let w = world(vec![live("a2", 1, "busy", "/w/pinned"), live("a3", 2, "idle", "/w/pinned"), live("b1", 3, "needs-input", "/w/plain")]);
+        let m = w.model(at(NOW));
+        assert!(!m.loading && m.note.is_none());
+        assert_eq!(m.projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["pinned", "plain", "old"]);
+        assert!(m.projects[0].pinned && m.projects[2].archived);
+        assert_eq!(m.projects[0].status, Status::Working);
+        assert_eq!(m.projects[1].status, Status::Gone);
+        assert_eq!(m.projects[0].time, "3h");
+        let of = |p: usize| m.sessions.iter().filter(|s| s.project_id == m.projects[p].id).collect::<Vec<_>>();
+        let first = of(0);
+        assert_eq!(first.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["title a2", "title a3", "title a1"], "live first, then by activity");
+        assert_eq!(first.iter().map(|s| s.status).collect::<Vec<_>>(), [Status::Working, Status::Idle, Status::Gone]);
+        assert!(first[0].live && !first[2].live);
+        assert_eq!(first[2].time, "3h");
+        assert_eq!(first[0].time, "");
+        let waiting = of(1);
+        assert_eq!(waiting[0].status, Status::Blocked);
+        assert_eq!(waiting[0].subtitle, "needs-input");
+    }
+    #[test]
+    fn status_mapping() {
+        assert_eq!(session_status(None).0, Status::Gone);
+        assert_eq!(session_status(Some(&live("x", 1, "busy", ""))).0, Status::Working);
+        assert_eq!(session_status(Some(&live("x", 1, "idle", ""))).0, Status::Idle);
+        assert_eq!(session_status(Some(&live("x", 1, "waiting", ""))), (Status::Blocked, Some("waiting".into())));
+    }
+    #[test]
+    fn records_with_changed_status_change_only_that_session_and_its_project() {
+        let mut w = world(vec![live("a2", 1, "idle", "/w/pinned"), live("b1", 3, "idle", "/w/plain")]);
+        let before = w.model(at(NOW));
+        let out = w.records(vec![live("a2", 1, "busy", "/w/pinned"), live("b1", 3, "idle", "/w/plain")]);
+        assert!(out.changed && !out.unknown);
+        let after = w.model(at(NOW));
+        let changed: Vec<_> = before.sessions.iter().zip(&after.sessions).filter(|(a, b)| a != b).map(|(a, _)| a.name.as_str()).collect();
+        assert_eq!(changed, ["title a2"]);
+        let projects: Vec<_> = before.projects.iter().zip(&after.projects).filter(|(a, b)| a != b).map(|(a, _)| a.name.as_str()).collect();
+        assert_eq!(projects, ["pinned"]);
+        assert_eq!(before.background, after.background);
+    }
+    #[test]
+    fn repeated_records_change_nothing() {
+        let mut w = world(vec![live("a2", 1, "busy", "/w/pinned")]);
+        let before = w.model(at(NOW));
+        let out = w.records(vec![live("a2", 1, "busy", "/w/pinned")]);
+        assert!(!out.changed && !out.unknown);
+        assert_eq!(w.model(at(NOW)), before);
+    }
+    #[test]
+    fn unknown_session_asks_for_a_load_once_per_status() {
+        let mut w = world(vec![]);
+        assert!(w.records(vec![live("new", 9, "idle", "/w/pinned")]).unknown, "appeared");
+        assert!(!w.records(vec![live("new", 9, "idle", "/w/pinned")]).unknown, "same again");
+        assert!(w.records(vec![live("new", 9, "busy", "/w/pinned")]).unknown, "its status changed: a transcript may exist now");
+        assert!(!w.records(vec![live("a1", 5, "busy", "/w/pinned")]).unknown, "known session");
+    }
+    #[test]
+    fn gone_ends_the_live_session() {
+        let mut w = world(vec![live("a2", 1, "busy", "/w/pinned"), live("a3", 2, "idle", "/w/pinned")]);
+        assert!(w.gone(1));
+        assert!(!w.gone(1));
+        let m = w.model(at(NOW));
+        let a2 = m.sessions.iter().find(|s| s.name == "title a2").unwrap();
+        assert!(!a2.live && a2.status == Status::Gone);
+        assert_eq!(m.projects[0].status, Status::Gone);
+        assert!(m.sessions.iter().find(|s| s.name == "title a3").unwrap().live);
+    }
+    #[test]
+    fn background_changes_only_the_background_rows() {
+        let mut w = world(vec![live("a2", 1, "busy", "/w/pinned")]);
+        let before = w.model(at(NOW));
+        assert!(w.set_bg(vec![bg("j1", "/w/pinned/sub"), bg("j2", "/w/plain"), bg("j3", "/elsewhere")]));
+        let after = w.model(at(NOW));
+        assert_eq!((&before.projects, &before.sessions), (&after.projects, &after.sessions));
+        assert_eq!(after.background.len(), 2, "a job outside every project has no row");
+        assert_eq!(after.background_total, 3);
+        assert_eq!(after.background[0].project_id, after.projects[0].id);
+        assert_eq!(after.background[0].status, Status::Working);
+        assert!(!w.set_bg(vec![bg("j1", "/w/pinned/sub"), bg("j2", "/w/plain"), bg("j3", "/elsewhere")]), "same list: no change");
+    }
+    #[test]
+    fn unreadable_registry_gives_a_note_and_still_shows_projects() {
+        let mut w = World::default();
+        assert!(w.model(at(NOW)).loading);
+        w.replace(loaded(vec![], Some("bad json")));
+        let m = w.model(at(NOW));
+        assert_eq!(m.note.as_deref(), Some("реестр не читается: bad json"));
+        assert_eq!(m.projects.len(), 3);
+    }
+    #[test]
+    fn stream_status_overrides_the_row() {
+        let mut w = world(vec![]);
+        w.stream_status = Some(HashMap::from([("a1".to_string(), Status::Working)]));
+        let m = w.model(at(NOW));
+        assert_eq!(m.sessions.iter().find(|s| s.name == "title a1").unwrap().status, Status::Working);
+    }
+    #[test]
+    fn start_selection_prefers_launch_directory() {
+        let m = world(vec![]).model(at(NOW));
+        assert_eq!(initial_selection(&m, Path::new("/w/plain")), Some(m.projects[1].id));
+        assert_eq!(initial_selection(&m, Path::new("/nowhere")), Some(m.projects[0].id));
+        assert_eq!(initial_selection(&Model::default(), Path::new("/w")), None);
+    }
+    #[test]
+    fn ago_and_cpu_parse() {
+        assert_eq!(ago(at(12), at(12)), "now");
+        assert_eq!(ago(at(12), at(11)), "1h");
+        assert_eq!(ago(at(12), Utc.with_ymd_and_hms(2026, 11, 10, 12, 0, 0).unwrap()), "1w");
+        let stat = "123 (a b) c) S 1 2 3 4 5 6 7 8 9 10 250 150 0 0";
+        assert_eq!(cpu_ms_from_stat(stat, 100), Some(4000));
+        assert_eq!(cpu_ms_from_stat("garbage", 100), None);
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    fn data() -> (Data, channel::Channel<Result<Loaded, String>>) {
+        let root = std::env::temp_dir().join(format!("rustam-t34-data-{}", std::process::id()));
+        let paths = Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") };
+        let (sender, receiver) = channel::channel();
+        let mut data = Data::new(paths, Arc::new(UiStats::default()));
+        data.sender = Some(sender);
+        (data, receiver)
+    }
+    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None }))); }
+    fn loads(data: &Data) -> u64 { data.stats.loads.load(Ordering::Relaxed) }
+
+    #[test]
+    fn a_registry_event_starts_a_load_and_a_second_one_during_it_gives_exactly_one_more() {
+        let (mut data, _receiver) = data();
+        data.inbox.borrow_mut().push_back(Inbound::Watch(Event::Registry));
+        data.pump();
+        assert_eq!((loads(&data), data.running, data.pending), (1, true, false));
+        for _ in 0..3 { data.inbox.borrow_mut().push_back(Inbound::Watch(Event::Registry)); }
+        data.pump();
+        assert_eq!((loads(&data), data.pending), (1, true), "the load runs: one more waits");
+        finished(&data);
+        data.pump();
+        assert_eq!((loads(&data), data.running, data.pending), (2, true, false), "the waiting load started");
+        finished(&data);
+        data.pump();
+        assert_eq!((loads(&data), data.running, data.pending), (2, false, false), "nothing more");
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use super::tests::{at, bg, live, loaded, world};
+    use crate::app::{Cx, Rect, Size, Content};
+    use crate::ui::view::{project_key, session_key, background_key};
+    use crate::ui::painter::app_rect;
+    use crate::ui::Ui;
+    use rustam_tree::{Key, anim_rects};
+    use std::time::Instant;
+
+    fn ui_for(w: &World) -> (Ui, Arc<UiStats>, Cx) {
+        let stats = Arc::new(UiStats::default());
+        let mut ui = Ui::new(w.model(now()), stats.clone(), Arc::default(), Vec::new());
+        ui.state.selected_project = ui.model.projects[0].id;
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        cx.take_marks(FULL);
+        (ui, stats, cx)
+    }
+    fn now() -> DateTime<Utc> { at(12) }
+    const FULL: Rect = Rect { x0: 0, y0: 0, x1: 1405, y1: 942 };
+    fn inside(m: Rect, r: Rect) -> bool { m.x0 >= r.x0 && m.y0 >= r.y0 && m.x1 <= r.x1 && m.y1 <= r.y1 }
+
+    #[test]
+    fn idle_to_busy_marks_the_session_row_and_its_project_row_and_starts_one_animation() {
+        let mut w = world(vec![live("a2", 1, "idle", "/w/pinned"), live("b1", 3, "idle", "/w/plain")]);
+        let (mut ui, stats, mut cx) = ui_for(&w);
+        assert_eq!(anim_rects(&ui.laid).len(), 0);
+        cx.take_deadline();
+        w.records(vec![live("a2", 1, "busy", "/w/pinned"), live("b1", 3, "idle", "/w/plain")]);
+        let before = stats.counts().0;
+        assert!(ui.apply_model(w.model(now()), &mut cx));
+        assert_eq!(stats.counts().0, before + 1);
+        assert_eq!(anim_rects(&ui.laid).len(), 1);
+        assert!(cx.take_deadline().is_some(), "the animation clock is armed");
+        let project_row = app_rect(ui.laid.get(project_key(ui.model.projects[0].id)).unwrap().rect);
+        let session_row = app_rect(ui.laid.get(session_key(stable_id("a2"))).unwrap().rect);
+        let marks = cx.take_marks(FULL);
+        assert!(!marks.is_empty());
+        assert!(marks.iter().all(|m| inside(*m, project_row) || inside(*m, session_row)), "{marks:?} vs {project_row:?} {session_row:?}");
+        assert!(marks.iter().any(|m| inside(*m, project_row)) && marks.iter().any(|m| inside(*m, session_row)));
+    }
+    #[test]
+    fn busy_to_idle_leaves_no_animation_and_no_clock() {
+        let mut w = world(vec![live("a2", 1, "busy", "/w/pinned")]);
+        let (mut ui, _, mut cx) = ui_for(&w);
+        assert_eq!(anim_rects(&ui.laid).len(), 1);
+        cx.take_deadline();
+        w.records(vec![live("a2", 1, "idle", "/w/pinned")]);
+        assert!(ui.apply_model(w.model(now()), &mut cx));
+        assert_eq!(anim_rects(&ui.laid).len(), 0);
+        assert!(cx.take_deadline().is_none(), "no animation: no clock");
+        assert!(!cx.take_marks(FULL).is_empty());
+    }
+    #[test]
+    fn frozen_animation_draws_the_dot_without_arming_the_clock() {
+        let w = world(vec![live("a2", 1, "idle", "/w/pinned")]);
+        let (mut ui, _, mut cx) = ui_for(&w);
+        ui.freeze_anim = true;
+        let mut busy = world(vec![live("a2", 1, "busy", "/w/pinned")]);
+        busy.stream_status = None;
+        cx.take_deadline();
+        ui.apply_model(busy.model(now()), &mut cx);
+        assert_eq!(anim_rects(&ui.laid).len(), 1, "the dot is there");
+        assert!(cx.take_deadline().is_none(), "but nothing ticks");
+    }
+    #[test]
+    fn an_event_that_changes_nothing_gives_no_rebuild_and_no_marks() {
+        let mut w = world(vec![live("a2", 1, "busy", "/w/pinned")]);
+        let (mut ui, stats, mut cx) = ui_for(&w);
+        let before = stats.counts();
+        assert!(!w.records(vec![live("a2", 1, "busy", "/w/pinned")]).changed);
+        assert!(!ui.apply_model(w.model(now()), &mut cx));
+        assert_eq!(stats.counts(), before);
+        assert!(cx.take_marks(FULL).is_empty());
+    }
+    #[test]
+    fn background_news_marks_only_the_background_rows_of_the_sessions_column() {
+        let mut w = world(vec![]);
+        let (mut ui, _, mut cx) = ui_for(&w);
+        assert!(w.set_bg(vec![bg("j1", "/w/pinned")]));
+        assert!(ui.apply_model(w.model(now()), &mut cx));
+        let id = ui.model.background[0].id;
+        let sessions_panel = app_rect(ui.laid.get(Key::from_text("sessions-panel")).unwrap().rect);
+        let row = app_rect(ui.laid.get(background_key(id)).unwrap().rect);
+        let marks = cx.take_marks(FULL);
+        assert!(!marks.is_empty() && marks.iter().all(|m| inside(*m, sessions_panel)), "{marks:?}");
+        assert!(marks.iter().any(|m| inside(*m, row) || m.y1 >= row.y1));
+        assert!(marks.iter().all(|m| m.y0 >= app_rect(ui.laid.get(Key::from_text("background-header")).unwrap().rect).y0), "nothing above the Background header: {marks:?}");
+    }
+    #[test]
+    fn gone_pid_turns_the_row_off() {
+        let mut w = world(vec![live("a2", 1, "busy", "/w/pinned")]);
+        let (mut ui, _, mut cx) = ui_for(&w);
+        assert!(w.gone(1));
+        assert!(ui.apply_model(w.model(now()), &mut cx));
+        assert_eq!(anim_rects(&ui.laid).len(), 0);
+    }
+    #[test]
+    fn loading_note_and_first_selection() {
+        let stats = Arc::new(UiStats::default());
+        let mut ui = Ui::new(Model::loading(), stats, Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        assert!(ui.laid.get(Key::from_text("loading")).is_some());
+        let mut w = World::default();
+        w.replace(loaded(vec![], Some("bad json")));
+        assert!(ui.apply_model(w.model(now()), &mut cx));
+        assert!(ui.laid.get(Key::from_text("loading")).is_none());
+        assert!(ui.laid.get(Key::from_text("registry-note")).is_some(), "the line about the registry is shown");
+        assert_eq!(ui.state.selected_project, ui.model.projects[0].id, "no project is the launch folder: the first");
+        assert!(ui.laid.get(project_key(ui.model.projects[0].id)).is_some());
+        assert!(ui.laid.get(Key::from_text("section").child_number(3)).is_some(), "the archive header is there, folded");
+        assert!(ui.state.collapsed[3]);
+    }
+
+    // ---- sessions run by rustam ----
+    use rustam_proto::{Agents, Welcome};
+    use crate::ui::view::TERM_VIEW;
+    use crate::ui::{ScriptAction, parse_script};
+
+    fn welcome(cwd: &str, claude: Option<&str>, title: Option<&str>, state: Option<ProgramState>) -> Welcome {
+        Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("sh".into()), cwd: Some(cwd.into()), title: title.map(String::from), state,
+            claude_session_id: claude.map(String::from), agents: Agents::default(), stream_status: None, cols: None, rows: None }
+    }
+    fn working() -> StreamStatus {
+        StreamStatus { state: StreamState::Working, kind: None, app: None, id: None, progress: None, title: None, msg: None, extra: Default::default() }
+    }
+    fn added(w: &mut World, id: &str, welcome: Welcome) -> bool { w.session_event(SessionEvent::Added(id.into(), welcome)) }
+    fn sessions_of(m: &Model, path: &str) -> Vec<crate::ui::model::SessionRow> {
+        let id = m.projects.iter().find(|p| p.path.ends_with(path)).unwrap().id;
+        m.sessions.iter().filter(|s| s.project_id == id).cloned().collect()
+    }
+
+    #[test]
+    fn a_session_in_a_project_folder_gets_a_row_at_the_start_of_its_column() {
+        let mut w = world(vec![]);
+        let base = sessions_of(&w.model(now()), "plain");
+        assert!(added(&mut w, "r1", welcome("/w/plain/sub", None, Some("Работа"), Some(ProgramState::Running))));
+        let rows = sessions_of(&w.model(now()), "plain");
+        assert_eq!(rows.len(), base.len() + 1);
+        assert_eq!((rows[0].name.as_str(), rows[0].subtitle.as_str(), rows[0].terminal.as_deref(), rows[0].live), ("Работа", "работает", Some("r1"), true));
+        assert_eq!(rows[0].id, stable_id("r1"));
+        assert_eq!(&rows[1..], &base[..], "the store rows are as they were");
+        let mut w2 = world(vec![]);
+        added(&mut w2, "r2", welcome("/w/plain", None, None, Some(ProgramState::Exited { code: Some(3), signal: None })));
+        let row = sessions_of(&w2.model(now()), "plain").remove(0);
+        assert_eq!((row.name.as_str(), row.subtitle.as_str(), row.status), ("sh", "завершилась с кодом 3", Status::Gone), "no title: the program name");
+        for (state, words) in [(ProgramState::CloseRequested, "просили закрыться"), (ProgramState::Leftover, "остались процессы")] {
+            assert!(w2.session_event(SessionEvent::Changed("r2".into(), SessionInfo::from(&welcome("/w/plain", None, None, Some(state))))));
+            assert_eq!(sessions_of(&w2.model(now()), "plain")[0].subtitle, words);
+        }
+    }
+    #[test]
+    fn a_session_with_the_claude_id_of_a_stored_row_gives_that_row_its_terminal() {
+        let mut w = world(vec![]);
+        let base = w.model(now());
+        assert!(added(&mut w, "r1", welcome("/w/pinned", Some("a2"), Some("x"), Some(ProgramState::Running))));
+        let m = w.model(now());
+        assert_eq!(m.sessions.len(), base.sessions.len(), "no new row");
+        let terminals: Vec<_> = m.sessions.iter().filter(|s| s.terminal.is_some()).collect();
+        assert_eq!(terminals.len(), 1);
+        assert_eq!((terminals[0].id, terminals[0].terminal.as_deref(), terminals[0].name.as_str()), (stable_id("r1"), Some("r1"), "title a2"), "the key is the session's, the name is the stored row's");
+    }
+    #[test]
+    fn a_session_outside_every_project_gives_no_row() {
+        let mut w = world(vec![]);
+        let base = w.model(now());
+        added(&mut w, "r1", welcome("/elsewhere", None, None, Some(ProgramState::Running)));
+        added(&mut w, "r2", SessionInfoless::none());
+        assert_eq!(w.model(now()).sessions, base.sessions);
+    }
+    /// A session that did not say where it runs.
+    struct SessionInfoless;
+    impl SessionInfoless { fn none() -> Welcome { Welcome { cwd: None, ..welcome("", None, None, None) } } }
+
+    #[test]
+    fn a_stream_status_changes_only_the_row_of_its_session() {
+        let mut w = world(vec![]);
+        added(&mut w, "r1", welcome("/w/pinned", Some("a2"), None, Some(ProgramState::Running)));
+        let (mut ui, _, mut cx) = ui_for(&w);
+        let before = ui.model.clone();
+        let mut info = SessionInfo::from(&welcome("/w/pinned", Some("a2"), None, Some(ProgramState::Running)));
+        info.stream_status = Some(working());
+        assert!(w.session_event(SessionEvent::Changed("r1".into(), info)));
+        assert!(ui.apply_model(w.model(now()), &mut cx));
+        let changed: Vec<_> = ui.model.sessions.iter().zip(&before.sessions).filter(|(a, b)| a != b).map(|(a, _)| a.id).collect();
+        assert_eq!(changed, [stable_id("r1")]);
+        assert_eq!(ui.model.sessions.iter().find(|s| s.id == stable_id("r1")).unwrap().status, Status::Working);
+        let row = app_rect(ui.laid.get(session_key(stable_id("r1"))).unwrap().rect);
+        let marks = cx.take_marks(FULL);
+        assert!(!marks.is_empty() && marks.iter().all(|m| inside(*m, row)), "{marks:?} vs {row:?}");
+    }
+    #[test]
+    fn removed_takes_the_row_and_the_terminal_away() {
+        let mut w = world(vec![]);
+        let base = w.model(now());
+        added(&mut w, "r1", welcome("/w/plain", None, Some("T"), Some(ProgramState::Running)));
+        let (mut ui, _, mut cx) = ui_for(&w);
+        ui.run_script(ScriptAction::SelectProject(1), &mut cx);
+        assert_eq!(ui.state.selected_project, ui.model.projects[1].id);
+        ui.run_script(ScriptAction::SelectSession(0), &mut cx);
+        assert_eq!(ui.state.selected_session, Some(stable_id("r1")));
+        assert!(ui.pane.is_some() && ui.focus_term, "the owner chose the row: a node, and the keyboard goes to it");
+        assert!(w.session_event(SessionEvent::Removed("r1".into(), None)));
+        assert!(!w.session_event(SessionEvent::Removed("r1".into(), None)), "a second news item changes nothing");
+        assert!(ui.apply_model(w.model(now()), &mut cx));
+        assert_eq!(ui.model.sessions, base.sessions);
+        assert!(ui.pane.is_none() && !ui.focus_term && ui.state.selected_session.is_none());
+        assert!(ui.laid.get(TERM_VIEW).is_none() && ui.laid.get(super::super::overview::title_key()).is_some());
+    }
+    #[test]
+    fn a_selected_terminal_row_fills_the_work_area_and_without_it_the_summary_stays() {
+        let mut w = world(vec![]);
+        added(&mut w, "r1", welcome("/w/pinned", None, Some("T"), Some(ProgramState::Running)));
+        let (mut ui, _, mut cx) = ui_for(&w);
+        assert!(ui.laid.get(TERM_VIEW).is_none() && ui.laid.get(super::super::overview::title_key()).is_some());
+        ui.run_script(ScriptAction::SelectSession(1), &mut cx);
+        assert!(ui.pane.is_none(), "a stored row has no terminal");
+        ui.run_script(ScriptAction::SelectSession(0), &mut cx);
+        let term = ui.laid.get(TERM_VIEW).expect("the terminal leaf").rect;
+        let divider = ui.laid.get(Key::from_text("session-divider")).unwrap().rect;
+        // The bar of a live rustam session (28 high) is over the terminal; the terminal has the rest.
+        assert_eq!((term.x, term.y, term.right(), term.bottom()), (divider.right(), 28, ui.state.viewport.w, ui.state.viewport.h));
+        assert_eq!(ui.laid.get(Key::from_text("bar")).unwrap().rect.h, 28);
+        assert!(ui.laid.get(super::super::overview::title_key()).is_none());
+        assert_eq!(ui.pane.as_ref().map(|o| o.tree_id), Some(stable_id("r1")));
+        assert!(!cx.take_marks(FULL).is_empty());
+    }
+    #[test]
+    fn the_scripts_time_and_the_nodes_time_both_arrive() {
+        let mut w = world(vec![]);
+        added(&mut w, "r1", welcome("/w/pinned", None, None, Some(ProgramState::Running)));
+        let stats = Arc::new(UiStats::default());
+        let script = parse_script("wait 300;hover 5,5").unwrap();
+        let mut ui = Ui::new(w.model(now()), stats, Arc::default(), script);
+        ui.state.selected_project = ui.model.projects[0].id;
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        ui.run_script(ScriptAction::SelectSession(0), &mut cx);
+        assert!(ui.pane.is_some());
+        cx.take_timer();
+        ui.initial(&mut cx); cx.take_timer();
+        ui.timer(Instant::now(), &mut cx);
+        let script_due = cx.take_timer().expect("the next script action is asked for");
+        let node_due = script_due - std::time::Duration::from_millis(200);
+        ui.pane_due = Some(node_due);
+        ui.timer(node_due, &mut cx);
+        assert_eq!(ui.pane_due, None, "the node's time was served");
+        assert_eq!(ui.schedule.done(), 1, "the script's time had not come");
+        assert_eq!(cx.take_timer(), Some(script_due), "and it is asked for again");
+        let node_next = script_due + std::time::Duration::from_millis(400);
+        ui.pane_due = Some(node_next);
+        ui.timer(script_due, &mut cx);
+        assert_eq!(ui.schedule.done(), 2, "the script's action ran");
+        assert_eq!(ui.pane_due, Some(node_next), "the node's later time stays");
+        assert_eq!(cx.take_timer(), Some(node_next));
+        assert!(ui.pane.is_some());
+    }
+    #[test]
+    fn type_goes_to_the_terminal_only_when_it_has_the_focus() {
+        assert!(matches!(parse_script("type echo hi\\n;wait 5").unwrap().as_slice(), [ScriptAction::Type(t), ScriptAction::Wait(5)] if t == "echo hi\n"));
+        let w = world(vec![]);
+        let (mut ui, _, mut cx) = ui_for(&w);
+        assert_eq!(ui.run_script(ScriptAction::Type("x".into()), &mut cx), (0, 0), "no terminal: nothing to type into");
+    }
+
+    #[test]
+    fn the_row_of_a_rustam_session_shows_agents_and_tasks_only_when_there_are_any() {
+        use rustam_proto::{Agent, BackgroundTask};
+        let mut w = world(vec![]);
+        added(&mut w, "r1", welcome("/w/pinned", None, None, Some(ProgramState::Running)));
+        let subtitle = |w: &World| w.model(now()).sessions.iter().find(|s| s.terminal.as_deref() == Some("r1")).unwrap().subtitle.clone();
+        assert_eq!(subtitle(&w), "работает");
+        let mut info = SessionInfo::from(&welcome("/w/pinned", None, None, Some(ProgramState::Running)));
+        info.agents.by_id.insert("a".into(), Agent { background: false });
+        info.agents.by_id.insert("b".into(), Agent { background: true });
+        info.agents.tasks.push(BackgroundTask { id: "t".into(), kind: "bash".into() });
+        assert!(w.session_event(SessionEvent::Changed("r1".into(), info.clone())));
+        assert_eq!(subtitle(&w), "работает · агенты: 2 · задачи: 1");
+        info.agents.tasks.clear();
+        assert!(w.session_event(SessionEvent::Changed("r1".into(), info.clone())));
+        assert_eq!(subtitle(&w), "работает · агенты: 2");
+        info.agents = Agents::default();
+        assert!(w.session_event(SessionEvent::Changed("r1".into(), info)));
+        assert_eq!(subtitle(&w), "работает");
+        let own = w.model(now()).sessions.iter().find(|s| s.terminal.as_deref() == Some("r1")).unwrap().own.clone().unwrap();
+        assert_eq!((own.agents, own.tasks), (0, 0));
+    }
+
+    // ---- the state file and the launch from "+" ----
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::os::unix::fs::MetadataExt;
+    use rustam_client::launch::{PendingSession, SessionRequest, StartError};
+    use rustam_state::Store;
+
+    type Requests = Rc<RefCell<Vec<SessionRequest>>>;
+    fn state_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rustam-t7c-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("window.json");
+        let _ = std::fs::remove_file(&file);
+        file
+    }
+    fn stored(path: &Path) -> rustam_state::WindowState { Store::open(path.to_path_buf()).0.state().clone() }
+    /// A window with a state file, whose launches are recorded and answered `n1`, `n2`… (or with an error).
+    fn ui_with_state(w: &World, name: &str) -> (Ui, Cx, Requests, Rc<RefCell<Vec<PathBuf>>>, PathBuf) {
+        let (mut ui, _, cx) = ui_for(w);
+        let path = state_file(name);
+        ui.open_state(path.clone());
+        let requests: Requests = Rc::default();
+        let trusted: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+        let log = requests.clone();
+        ui.link.hooks.plugin = Box::new(|| None);
+        ui.link.hooks.start = Box::new(move |request| {
+            log.borrow_mut().push(request);
+            let n = log.borrow().len();
+            Ok(PendingSession { id: format!("n{n}"), job: n as u32 })
+        });
+        let seen = trusted.clone();
+        ui.link.hooks.trust = Box::new(move |dir| { seen.borrow_mut().push(dir.to_path_buf()); Ok(true) });
+        (ui, cx, requests, trusted, path)
+    }
+    fn click(ui: &mut Ui, cx: &mut Cx, key: Key) {
+        let r = ui.laid.get(key).unwrap().rect;
+        let (x, y) = (f64::from(r.x + r.w / 2), f64::from(r.y + r.h / 2));
+        ui.event(InputEvent::PointerMove { x, y }, cx);
+        ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, cx);
+        ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, cx);
+    }
+    use crate::wl::input::InputEvent;
+    use std::path::Path;
+    /// The window gets the news the way `wake` gives it: the model first, then the event.
+    fn news(ui: &mut Ui, cx: &mut Cx, w: &mut World, event: SessionEvent) {
+        w.session_event(event.clone());
+        ui.session_news(Some(w.model(now())), vec![event], cx);
+    }
+    fn find(node: &rustam_tree::Node, key: Key) -> Option<&rustam_tree::Node> {
+        if node.key == key { return Some(node); }
+        node.children.iter().find_map(|c| find(c, key))
+    }
+
+    #[test]
+    fn choosing_a_project_and_folding_a_section_write_the_file_once() {
+        let w = world(vec![]);
+        let (mut ui, mut cx, _, _, path) = ui_with_state(&w, "choose");
+        assert!(!path.exists(), "nothing is written for opening");
+        ui.run_script(ScriptAction::SelectProject(1), &mut cx);
+        assert_eq!(stored(&path).selected_project, Some(PathBuf::from("/w/plain")));
+        let ino = std::fs::metadata(&path).unwrap().ino();
+        ui.run_script(ScriptAction::SelectProject(1), &mut cx);
+        assert!(!ui.persist_project(), "the same choice again writes nothing");
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
+        click(&mut ui, &mut cx, Key::from_text("section").child_number(0));
+        assert_eq!(stored(&path).collapsed, [true, false, false, true]);
+        assert!(ui.state.collapsed[0]);
+        assert!(!ui.persist_collapsed(), "nothing changed since the write");
+        // The next start has the sections as they were left.
+        let (mut next, _, _) = ui_for(&w);
+        next.open_state(path.clone());
+        assert_eq!(next.state.collapsed, [true, false, false, true]);
+    }
+    #[test]
+    fn the_plus_button_starts_a_session_named_by_the_counter_and_waits_for_its_own() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, requests, trusted, path) = ui_with_state(&w, "plus");
+        // The "+" button now opens the dialog (see `new_session.rs`); the start without it is the script's `new-session`.
+        ui.run_script(crate::ui::ScriptAction::NewSession, &mut cx);
+        {
+            let log = requests.borrow();
+            assert_eq!(log.len(), 1);
+            let r = &log[0];
+            assert_eq!((r.launch_name.as_str(), r.project_dir.as_path(), r.program.as_slice()), ("pinned-r1", Path::new("/w/pinned"), ["claude".to_string()].as_slice()));
+            assert_eq!((r.cols, r.rows, r.cell_w, r.cell_h), (138, 53, 10, 20), "no terminal was shown yet");
+            assert!(r.plugin_dirs.is_empty() && r.colors["foreground"].starts_with('#') && r.colors.contains_key("color15") && r.colors.contains_key("cursor") && r.colors.contains_key("background"));
+        }
+        assert_eq!(*trusted.borrow(), [PathBuf::from("/w/pinned")]);
+        assert!(ui.link.is_waiting() && ui.state.launching);
+        let plus = find(&ui.root, Key::from_text("new-session")).unwrap();
+        assert!(plus.behave.disabled && !plus.behave.click, "the button is dimmed");
+        click(&mut ui, &mut cx, Key::from_text("new-session"));
+        ui.run_script(ScriptAction::NewSession, &mut cx);
+        assert_eq!(requests.borrow().len(), 1, "a second press before the first session is up starts nothing");
+        assert_eq!(stored(&path).name_counters["pinned"], 1);
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
+        assert!(!ui.link.is_waiting() && !ui.state.launching);
+        assert!(!find(&ui.root, Key::from_text("new-session")).unwrap().behave.disabled);
+        ui.run_script(ScriptAction::NewSession, &mut cx);
+        assert_eq!(requests.borrow().len(), 2);
+        assert_eq!(requests.borrow()[1].launch_name, "pinned-r2");
+        assert_eq!(stored(&path).name_counters["pinned"], 2);
+    }
+    #[test]
+    fn a_launched_session_that_comes_up_is_a_tab_and_the_selected_row() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, _, _, path) = ui_with_state(&w, "added");
+        ui.run_script(ScriptAction::NewSession, &mut cx);
+        assert!(ui.state.selected_session.is_none());
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", Some("c-1"), Some("T"), Some(ProgramState::Running))));
+        assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
+        assert!(ui.pane.is_some() && ui.focus_term, "chosen as by the owner: the node is taken and the keyboard goes to it");
+        let file = stored(&path);
+        assert_eq!(file.tabs.len(), 1);
+        let tab = &file.tabs[0];
+        assert_eq!((tab.session.as_str(), tab.project.as_path(), tab.launch_name.as_str(), tab.program.as_str(), tab.claude_session_id.as_deref()), ("n1", Path::new("/w/pinned"), "pinned-r1", "claude", Some("c-1")));
+        assert_eq!(file.selected_tab.get(Path::new("/w/pinned")).map(String::as_str), Some("n1"));
+        assert_eq!(file.selected_project, Some(PathBuf::from("/w/pinned")));
+        // The Claude id learned later goes into the tab.
+        let mut info = SessionInfo::from(&welcome("/w/pinned", Some("c-2"), Some("T"), Some(ProgramState::Running)));
+        info.title = Some("T".into());
+        ui.session_event(SessionEvent::Changed("n1".into(), info), &mut cx);
+        assert_eq!(stored(&path).tabs[0].claude_session_id.as_deref(), Some("c-2"));
+        // The session going away turns the row into the dead one (the selection stays); the entry of the file stays.
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
+        assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
+        assert_eq!(ui.link.dead_sessions(), ["n1"]);
+        assert_eq!(stored(&path).tabs.len(), 1);
+    }
+    #[test]
+    fn a_failed_start_gives_a_note_and_the_button_works_again() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "failed");
+        ui.run_script(ScriptAction::NewSession, &mut cx);
+        assert!(ui.state.launching);
+        ui.session_event(SessionEvent::StartFailed(99), &mut cx);
+        assert!(ui.state.launching, "the news of another job is not ours");
+        ui.session_event(SessionEvent::StartFailed(1), &mut cx);
+        assert!(!ui.state.launching && !ui.link.is_waiting());
+        assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("запуск сессии не удался")), "{:?}", ui.state.note);
+        assert!(ui.laid.get(Key::from_text("registry-note")).is_some(), "the line is on the screen");
+        ui.run_script(ScriptAction::NewSession, &mut cx);
+        assert_eq!(requests.borrow().len(), 2, "the button works again");
+        // An error from the call itself: the same line, nothing is waited for.
+        ui.link.hooks.start = Box::new(|_| Err(StartError::from("no bus")));
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n2".into(), welcome("/w/pinned", None, None, None)));
+        ui.run_script(ScriptAction::NewSession, &mut cx);
+        assert!(!ui.link.is_waiting() && ui.state.note.as_deref().is_some_and(|n| n.contains("no bus")));
+    }
+    #[test]
+    fn a_session_started_from_outside_is_a_row_and_never_a_tab() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, _, _, path) = ui_with_state(&w, "outside");
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("x1".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
+        assert!(ui.model.sessions.iter().any(|s| s.terminal.as_deref() == Some("x1")), "the row is there");
+        assert!(ui.state.selected_session.is_none() && ui.pane.is_none(), "and nobody selected it");
+        assert!(ui.link.store().unwrap().state().tabs.is_empty() && !path.exists());
+    }
+    #[test]
+    fn the_window_returns_the_project_and_the_tab_of_the_last_run_without_taking_the_view() {
+        let path = state_file("restore");
+        let (mut store, _) = Store::open(path.clone());
+        store.update(|s| { s.selected_project = Some(PathBuf::from("/w/plain")); s.selected_tab.insert(PathBuf::from("/w/plain"), "r1".into()); }).unwrap();
+        let build = || {
+            let stats = Arc::new(UiStats::default());
+            let mut ui = Ui::new(Model::loading(), stats, Arc::default(), Vec::new());
+            ui.open_state(path.clone());
+            let mut cx = Cx::default();
+            ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+            (ui, cx)
+        };
+        let mut w = world(vec![]);
+        let (mut ui, mut cx) = build();
+        assert!(ui.apply_model(w.model(now()), &mut cx));
+        assert_eq!(ui.state.selected_project, ui.model.projects[1].id, "the project of the file, not the first");
+        assert!(ui.state.selected_session.is_none() && ui.pane.is_none(), "its session is not up yet");
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("other".into(), welcome("/w/plain", None, None, Some(ProgramState::Running))));
+        assert!(ui.state.selected_session.is_none(), "another session is not the tab");
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("r1".into(), welcome("/w/plain", None, None, Some(ProgramState::Running))));
+        assert_eq!(ui.state.selected_session, Some(stable_id("r1")));
+        assert!(ui.pane.is_some(), "the node shows the tab");
+        assert!(!ui.focus_term, "no action of the owner: the node is not taken and the keyboard stays where it was");
+        // The owner chose something before the tab came up: nothing is taken from him.
+        let mut w = world(vec![]);
+        let (mut ui, mut cx) = build();
+        ui.apply_model(w.model(now()), &mut cx);
+        ui.run_script(ScriptAction::SelectProject(0), &mut cx);
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("r1".into(), welcome("/w/plain", None, None, Some(ProgramState::Running))));
+        assert_eq!((ui.state.selected_project, ui.state.selected_session), (ui.model.projects[0].id, None));
+        // A project that is gone: the launch folder rule applies as before.
+        let (mut store, _) = Store::open(path.clone());
+        store.update(|s| s.selected_project = Some(PathBuf::from("/w/gone"))).unwrap();
+        let (mut ui, mut cx) = build();
+        ui.apply_model(world(vec![]).model(now()), &mut cx);
+        assert_eq!(ui.state.selected_project, ui.model.projects[0].id);
+    }
+    #[test]
+    fn without_a_state_file_the_plus_button_does_nothing() {
+        let w = world(vec![]);
+        let (mut ui, _, mut cx) = ui_for(&w);
+        let launched = Rc::new(RefCell::new(0));
+        let count = launched.clone();
+        ui.link.hooks.start = Box::new(move |_| { *count.borrow_mut() += 1; Err(StartError::from("x")) });
+        assert_eq!(ui.run_script(ScriptAction::NewSession, &mut cx), (0, 0));
+        assert_eq!(*launched.borrow(), 0);
+        assert!(parse_script("select-project 1;new-session").is_ok());
+    }
+    #[test]
+    fn a_broken_state_file_shows_a_note() {
+        let w = world(vec![]);
+        let path = state_file("broken");
+        std::fs::write(&path, "{ not json").unwrap();
+        let (mut ui, _, mut cx) = ui_for(&w);
+        ui.open_state(path.clone());
+        assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("не разобран")), "{:?}", ui.state.note);
+        ui.run_script(ScriptAction::SelectProject(1), &mut cx);
+        assert_eq!(stored(&path).selected_project, Some(PathBuf::from("/w/plain")), "the next write makes a fresh file");
+    }
+
+    // ---- the key of a live row, and the dead tabs ----
+    use rustam_client::journal::SessionRecord;
+    use rustam_proto::{Alive, Process};
+    use std::time::{Duration as StdDuration, SystemTime};
+    use rustam_state::Tab;
+
+    fn row_of(ui: &Ui, id: u64) -> Option<&crate::ui::model::SessionRow> { ui.model.sessions.iter().find(|s| s.id == id) }
+    fn record(claude: Option<&str>, ended: Option<&str>, code: Option<i32>, alive: &[&str]) -> SessionRecord {
+        SessionRecord { id: "n1".into(), started: Some(SystemTime::UNIX_EPOCH + StdDuration::from_secs(1000)), program: Some("claude".into()), cwd: None, launch_name: None, pid: Some(5),
+            claude_session_id: claude.map(String::from),
+            state: code.map(|c| ProgramState::Exited { code: Some(c), signal: None }),
+            alive: (!alive.is_empty()).then(|| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(1500), Alive { time: "t".into(), processes: alive.iter().map(|n| Process { pid: 9, comm: (*n).into(), detached: false }).collect(), agents: Agents::default() })),
+            ended: ended.map(|r| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(2000), r.to_string())) }
+    }
+    type Reads = Rc<RefCell<Vec<String>>>;
+    /// A window with a state file whose journal answers `answer` (and remembers which sessions it was asked about).
+    fn ui_with_journal(w: &World, name: &str, answer: Result<Option<SessionRecord>, String>) -> (Ui, Cx, Requests, Reads, PathBuf) {
+        let (mut ui, mut cx, requests, _, path) = ui_with_state(w, name);
+        let reads: Reads = Rc::default();
+        let log = reads.clone();
+        ui.link.hooks.journal = Box::new(move |id| { log.borrow_mut().push(id.to_string()); answer.clone() });
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        (ui, cx, requests, reads, path)
+    }
+    fn card_lines(ui: &Ui, session: &str) -> Vec<String> { row_of(ui, stable_id(session)).and_then(|r| r.card.as_ref()).map(|c| c.lines.clone()).unwrap_or_default() }
+    /// A launched tab `n1` of /w/pinned that is up and selected, as after "+".
+    fn tab_up(ui: &mut Ui, cx: &mut Cx, w: &mut World) {
+        ui.run_script(ScriptAction::NewSession, cx);
+        news(ui, cx, w, SessionEvent::Added("n1".into(), welcome("/w/pinned", Some("c-1"), Some("T"), Some(ProgramState::Running))));
+    }
+
+    #[test]
+    fn the_key_of_a_live_row_does_not_change_when_its_conversation_reaches_the_store() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, _, _, _) = ui_with_state(&w, "key");
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("r1".into(), welcome("/w/pinned", None, Some("T"), Some(ProgramState::Running))));
+        ui.run_script(ScriptAction::SelectSession(0), &mut cx);
+        assert_eq!(ui.state.selected_session, Some(stable_id("r1")));
+        assert!(ui.pane.is_some());
+        let marker = Instant::now() + std::time::Duration::from_secs(3600);
+        ui.pane_due = Some(marker);
+        let own_rows = ui.model.sessions.len();
+        let mut info = SessionInfo::from(&welcome("/w/pinned", Some("a2"), Some("T"), Some(ProgramState::Running)));
+        info.title = Some("T".into());
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Changed("r1".into(), info));
+        assert_eq!(ui.state.selected_session, Some(stable_id("r1")), "the selection is kept");
+        assert_eq!(ui.pane_due, Some(marker), "the node was not made again");
+        assert_eq!(ui.pane.as_ref().map(|o| o.tree_id), Some(stable_id("r1")));
+        assert_eq!(ui.model.sessions.len(), own_rows - 1, "the own row and the stored row became one");
+        assert!(row_of(&ui, stable_id("a2")).is_none());
+        let row = row_of(&ui, stable_id("r1")).unwrap();
+        assert_eq!((row.name.as_str(), row.subtitle.as_str(), row.terminal.as_deref(), row.live), ("title a2", "last a2", Some("r1"), true), "the stored row lends its name and second line");
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("r1".into(), None));
+        assert_eq!(ui.state.selected_session, None);
+        assert!(row_of(&ui, stable_id("a2")).is_some_and(|r| r.terminal.is_none()), "the stored row shows itself again");
+        assert!(row_of(&ui, stable_id("r1")).is_none());
+    }
+    #[test]
+    fn a_tab_without_a_live_session_at_the_start_is_a_dead_row_with_a_card() {
+        let w = world(vec![]);
+        let path = state_file("dead-start");
+        let (mut store, _) = Store::open(path.clone());
+        store.update(|s| s.tabs.push(Tab { session: "d1".into(), project: "/w/pinned".into(), launch_name: "pinned-r4".into(), program: "claude".into(), claude_session_id: Some("c-9".into()) })).unwrap();
+        store.update(|s| s.tabs.push(Tab { session: "l1".into(), project: "/w/pinned".into(), launch_name: "pinned-r5".into(), program: "claude".into(), claude_session_id: None })).unwrap();
+        let (mut ui, mut cx, _, reads, _) = ui_with_journal(&w, "dead-start-ui", Ok(None));
+        ui.open_state(path.clone());
+        assert!(ui.link.dead_sessions().is_empty(), "the sessions are not known yet");
+        ui.sessions_up(None);
+        assert!(ui.link.dead_sessions().is_empty(), "no bus: nothing is judged");
+        ui.sessions_up(Some(vec!["l1".into()]));
+        assert_eq!(ui.link.dead_sessions(), ["d1"]);
+        assert_eq!(*reads.borrow(), ["d1"], "the journal is read once, for the dead one");
+        assert!(ui.apply_model(w.model(now()), &mut cx));
+        let row = row_of(&ui, stable_id("d1")).expect("the row");
+        assert_eq!((row.name.as_str(), row.subtitle.as_str(), row.live, row.status, row.terminal.as_deref()), ("pinned-r4", "завершена", true, Status::Gone, None));
+        assert_eq!(row.project_id, ui.model.projects[0].id);
+        let n = ui.model.sessions.iter().filter(|s| s.project_id == row.project_id).position(|s| s.id == row.id).unwrap() as u64;
+        ui.run_script(ScriptAction::SelectSession(n), &mut cx);
+        assert_eq!(ui.state.selected_session, Some(stable_id("d1")));
+        assert!(ui.pane.is_none());
+        for key in ["dead-card", "dead-title", "resume-tab", "drop-tab"] { assert!(ui.laid.get(Key::from_text(key)).is_some(), "{key}"); }
+        assert!(ui.laid.get(TERM_VIEW).is_none() && ui.laid.get(super::super::overview::title_key()).is_none());
+        let lines = card_lines(&ui, "d1");
+        assert!(lines.contains(&"программа: claude".to_string()) && lines.contains(&"каталог: /w/pinned".to_string()) && lines.iter().any(|l| l.starts_with("в журнале записей нет")), "{lines:?}");
+        assert_eq!(stored(&path).selected_tab.get(Path::new("/w/pinned")).map(String::as_str), Some("d1"), "the dead tab is the chosen one in the file");
+    }
+    #[test]
+    fn a_selected_live_tab_that_is_removed_becomes_the_dead_row_in_place_and_comes_back_with_added() {
+        let mut w = world(vec![]);
+        let rec = record(Some("c-7"), Some("ProgramExited"), Some(3), &["node", "sh"]);
+        let (mut ui, mut cx, _, reads, path) = ui_with_journal(&w, "removed", Ok(Some(rec)));
+        tab_up(&mut ui, &mut cx, &mut w);
+        assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
+        assert!(ui.pane.is_some() && ui.focus_term);
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
+        assert_eq!(ui.state.selected_session, Some(stable_id("n1")), "the selection stays on the row");
+        assert!(ui.pane.is_none() && !ui.focus_term, "the node is gone");
+        let row = row_of(&ui, stable_id("n1")).unwrap();
+        assert_eq!((row.subtitle.as_str(), row.terminal.as_deref()), ("завершена", None));
+        assert!(ui.laid.get(Key::from_text("dead-card")).is_some() && ui.laid.get(TERM_VIEW).is_none());
+        assert_eq!(*reads.borrow(), ["n1"]);
+        assert_eq!(stored(&path).tabs.len(), 1, "the tab stays in the file");
+        // The card with an end record: the reason in words with the exit code, the last process list.
+        let lines = card_lines(&ui, "n1");
+        assert!(lines.iter().any(|l| l.ends_with("программа завершилась с кодом 3")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("последний список процессов") && l.ends_with("node, sh")), "{lines:?}");
+        // The unit was only coming up: its Added makes the row live again, the selection still on it.
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", Some("c-1"), Some("T"), Some(ProgramState::Running))));
+        assert!(ui.link.dead_sessions().is_empty());
+        let row = row_of(&ui, stable_id("n1")).unwrap();
+        assert_eq!((row.terminal.as_deref(), row.card.is_none()), (Some("n1"), true));
+        assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
+        assert!(ui.pane.is_some() && ui.laid.get(Key::from_text("dead-card")).is_none());
+    }
+    #[test]
+    fn the_card_says_how_it_ended_in_words() {
+        let mut w = world(vec![]);
+        for (rec, wanted) in [
+            (record(None, None, None, &[]), "оборвалась без записи о конце (перезагрузка или сбой)"),
+            (record(None, Some("KilledAll"), None, &[]), "завершена вместе с процессами"),
+            (record(None, Some("ViewedAfterExit"), None, &[]), "программа завершилась, окно это видело"),
+            (record(None, Some("ProgramExited"), None, &[]), "программа завершилась"),
+            (record(None, Some("Strange"), None, &[]), "Strange"),
+        ] {
+            let (mut ui, mut cx, _, _, _) = ui_with_journal(&w, "words", Ok(Some(rec)));
+            tab_up(&mut ui, &mut cx, &mut w);
+            news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
+            assert!(card_lines(&ui, "n1").iter().any(|l| l.ends_with(wanted)), "{wanted}: {:?}", card_lines(&ui, "n1"));
+            news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", None, None, None)));
+            news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
+            w = world(vec![]);
+        }
+        let (mut ui, mut cx, _, _, _) = ui_with_journal(&w, "no-journal", Err("нет журнала".into()));
+        tab_up(&mut ui, &mut cx, &mut w);
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
+        let lines = card_lines(&ui, "n1");
+        assert!(lines.iter().any(|l| l.starts_with("в журнале записей нет")) && lines.contains(&"программа: claude".to_string()), "{lines:?}");
+    }
+    #[test]
+    fn resume_starts_the_same_launch_with_the_conversation_and_replaces_the_dead_tab_when_it_is_up() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, requests, _, path) = ui_with_journal(&w, "resume", Ok(Some(record(Some("c-7"), Some("KilledAll"), None, &[]))));
+        tab_up(&mut ui, &mut cx, &mut w);
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
+        assert!(row_of(&ui, stable_id("n1")).is_some_and(|r| r.card.as_ref().is_some_and(|c| c.can_resume)));
+        let counter = stored(&path).name_counters["pinned"];
+        ui.run_script(ScriptAction::ResumeTab, &mut cx);
+        {
+            let log = requests.borrow();
+            assert_eq!(log.len(), 2);
+            let r = &log[1];
+            assert_eq!((r.launch_name.as_str(), r.resume.as_deref(), r.project_dir.as_path(), r.program.as_slice()), ("pinned-r1", Some("c-7"), Path::new("/w/pinned"), ["claude".to_string()].as_slice()), "the last conversation of the journal, the old name");
+            assert_eq!(log[0].resume, None, "the plain launch continues nothing");
+        }
+        assert_eq!(stored(&path).name_counters["pinned"], counter, "the name counter is not spent");
+        assert!(ui.link.is_waiting() && ui.state.launching);
+        assert_eq!(stored(&path).tabs.iter().map(|t| t.session.as_str()).collect::<Vec<_>>(), ["n1"], "the dead tab stays until the new one is up");
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n2".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
+        let file = stored(&path);
+        assert_eq!(file.tabs.iter().map(|t| (t.session.as_str(), t.launch_name.as_str(), t.claude_session_id.as_deref())).collect::<Vec<_>>(), [("n2", "pinned-r1", Some("c-7"))]);
+        assert_eq!(file.selected_tab.get(Path::new("/w/pinned")).map(String::as_str), Some("n2"));
+        assert_eq!(ui.state.selected_session, Some(stable_id("n2")));
+        assert!(ui.pane.is_some() && row_of(&ui, stable_id("n1")).is_none() && ui.link.dead_sessions().is_empty());
+        // Only `claude` with a known conversation can be resumed: otherwise the button is dimmed and does nothing.
+        let (mut ui, mut cx, requests, _, _) = ui_with_journal(&world(vec![]), "resume-none", Ok(None));
+        let mut w = world(vec![]);
+        ui.run_script(ScriptAction::NewSession, &mut cx);
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
+        assert!(row_of(&ui, stable_id("n1")).is_some_and(|r| r.card.as_ref().is_some_and(|c| !c.can_resume)));
+        assert!(find(&ui.root, Key::from_text("resume-tab")).unwrap().behave.disabled);
+        assert_eq!(ui.run_script(ScriptAction::ResumeTab, &mut cx), (0, 0));
+        assert_eq!(requests.borrow().len(), 1);
+    }
+    #[test]
+    fn drop_removes_the_tab_the_row_and_the_card_and_shows_the_project() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, _, _, path) = ui_with_journal(&w, "drop", Ok(None));
+        tab_up(&mut ui, &mut cx, &mut w);
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
+        assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
+        click(&mut ui, &mut cx, Key::from_text("drop-tab"));
+        assert!(stored(&path).tabs.is_empty());
+        assert!(stored(&path).selected_tab.is_empty());
+        assert_eq!(ui.state.selected_session, None);
+        assert!(row_of(&ui, stable_id("n1")).is_none() && ui.link.dead_sessions().is_empty());
+        assert!(ui.laid.get(Key::from_text("dead-card")).is_none() && ui.laid.get(super::super::overview::title_key()).is_some());
+        assert_eq!(ui.run_script(ScriptAction::DropTab, &mut cx), (0, 0), "nothing selected: nothing to drop");
+        assert!(parse_script("resume-tab;drop-tab").is_ok());
+    }
+    #[test]
+    fn a_session_started_from_outside_leaves_no_card_when_it_ends() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, _, reads, _) = ui_with_journal(&w, "outside-gone", Ok(None));
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("x1".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("x1".into(), None));
+        assert!(ui.link.dead_sessions().is_empty() && reads.borrow().is_empty());
+        assert!(ui.model.sessions.iter().all(|s| s.card.is_none() && s.terminal.is_none()));
+    }
+
+    // ---- commands from another launch ----
+    use rustam_instance::{Command, Request};
+    fn project_id(ui: &Ui, dir: &str) -> u64 { ui.model.projects.iter().find(|p| p.dir == Path::new(dir)).unwrap().id }
+    fn request(commands: Vec<Command>, token: Option<&str>) -> Request { Request { commands, activation_token: token.map(String::from) } }
+    #[test]
+    fn select_takes_a_known_project_and_notes_an_unknown_one() {
+        let w = world(vec![]);
+        let (mut ui, mut cx, requests, _, path) = ui_with_state(&w, "cmd-select");
+        ui.submit(request(vec![Command::Select("/w/plain".into())], None));
+        ui.run_commands(&mut cx);
+        assert_eq!(ui.state.selected_project, project_id(&ui, "/w/plain"));
+        assert_eq!(stored(&path).selected_project, Some(PathBuf::from("/w/plain")));
+        assert!(requests.borrow().is_empty() && ui.commands.is_empty(), "choosing starts nothing");
+        ui.submit(request(vec![Command::Select("/w/nope".into())], None));
+        ui.run_commands(&mut cx);
+        assert_eq!(ui.state.selected_project, project_id(&ui, "/w/plain"), "an unknown folder changes nothing");
+        assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("проект не найден: /w/nope")), "{:?}", ui.state.note);
+        ui.submit(request(vec![Command::Select("/w/pinned".into())], None));
+        ui.run_commands(&mut cx);
+        assert_eq!(ui.state.selected_project, project_id(&ui, "/w/pinned"));
+        assert!(ui.state.note.is_none(), "the next command clears the note: {:?}", ui.state.note);
+    }
+    #[test]
+    fn open_new_selects_the_project_and_starts_like_the_plus_button() {
+        let w = world(vec![]);
+        let (mut ui, mut cx, requests, trusted, _) = ui_with_state(&w, "cmd-new");
+        ui.submit(request(vec![Command::OpenNew("/w/plain".into())], None));
+        ui.run_commands(&mut cx);
+        assert_eq!(ui.state.selected_project, project_id(&ui, "/w/plain"));
+        let log = requests.borrow();
+        assert_eq!(log.len(), 1);
+        assert_eq!((log[0].launch_name.as_str(), log[0].project_dir.as_path(), log[0].resume.as_deref()), ("plain-r1", Path::new("/w/plain"), None));
+        assert_eq!(*trusted.borrow(), [PathBuf::from("/w/plain")]);
+        assert!(ui.state.launching && ui.link.is_waiting());
+    }
+    #[test]
+    fn open_resume_starts_with_the_conversation_id_and_the_counted_name() {
+        let w = world(vec![]);
+        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cmd-resume");
+        ui.submit(request(vec![Command::OpenResume("/w/pinned".into(), "c-9".into())], None));
+        ui.run_commands(&mut cx);
+        let log = requests.borrow();
+        assert_eq!(log.len(), 1);
+        assert_eq!((log[0].launch_name.as_str(), log[0].project_dir.as_path(), log[0].resume.as_deref()), ("pinned-r1", Path::new("/w/pinned"), Some("c-9")));
+    }
+    #[test]
+    fn the_second_start_waits_for_the_first_session_and_is_not_lost() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cmd-two");
+        ui.submit(request(vec![Command::OpenNew("/w/pinned".into()), Command::OpenResume("/w/plain".into(), "c-2".into()), Command::Select("/w/pinned".into())], None));
+        ui.run_commands(&mut cx);
+        assert_eq!(requests.borrow().len(), 1, "the second start waits while the first is unresolved");
+        assert_eq!(ui.commands.len(), 2, "it and what follows it stay in the queue");
+        ui.run_commands(&mut cx);
+        assert_eq!((requests.borrow().len(), ui.commands.len()), (1, 2), "asking again changes nothing");
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
+        ui.run_commands(&mut cx);
+        {
+            let log = requests.borrow();
+            assert_eq!(log.len(), 2);
+            assert_eq!((log[1].project_dir.as_path(), log[1].resume.as_deref(), log[1].launch_name.as_str()), (Path::new("/w/plain"), Some("c-2"), "plain-r1"));
+        }
+        assert!(ui.commands.is_empty(), "the select behind it ran at once: choosing does not wait for a start");
+        assert_eq!(ui.state.selected_project, project_id(&ui, "/w/pinned"));
+        assert!(ui.state.launching, "the second start is the one unresolved now");
+        news(&mut ui, &mut cx, &mut w, SessionEvent::StartFailed(2));
+        assert!(!ui.state.launching);
+    }
+    #[test]
+    fn commands_before_the_first_load_run_after_it_in_order() {
+        let w = world(vec![]);
+        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cmd-early");
+        let ready = ui.model.clone();
+        ui.model = Model::loading();
+        ui.submit(request(vec![Command::OpenNew("/w/plain".into()), Command::Select("/w/pinned".into())], Some("tok")));
+        ui.run_commands(&mut cx);
+        assert!(requests.borrow().is_empty() && ui.commands.len() == 2, "no projects yet: everything waits");
+        ui.session_news(Some(ready), Vec::new(), &mut cx);
+        ui.run_commands(&mut cx);
+        assert_eq!(requests.borrow().len(), 1);
+        assert_eq!(requests.borrow()[0].project_dir, Path::new("/w/plain"), "the first command ran first");
+        assert_eq!(ui.state.selected_project, project_id(&ui, "/w/pinned"), "the second ran after it");
+        assert_eq!(ui.take_activation().as_deref(), Some("tok"));
+        assert_eq!(ui.take_activation(), None, "a token is given to the window once");
+    }
+    #[test]
+    fn wake_takes_requests_from_the_inbox() {
+        let w = world(vec![]);
+        let (mut ui, mut cx, _, _, _) = ui_with_state(&w, "cmd-inbox");
+        let inbox: crate::ui::Inbox = Rc::default();
+        ui.set_inbox(inbox.clone());
+        inbox.borrow_mut().push(request(vec![Command::Select("/w/plain".into())], Some("t1")));
+        inbox.borrow_mut().push(request(Vec::new(), None));
+        ui.wake(&mut cx);
+        assert!(inbox.borrow().is_empty());
+        assert_eq!(ui.state.selected_project, project_id(&ui, "/w/plain"));
+        assert_eq!(ui.take_activation().as_deref(), Some("t1"), "a request without a token keeps the one that came");
+    }
+
+    // ---- the hub's config, the redo plugin ----
+    fn config_with(font: &str, lines: i64, bin: &str, fullscreen: bool) -> rustam_data::store::projects::Config {
+        rustam_data::store::projects::Config { font: font.into(), scrollback_lines: lines, claude_bin: bin.into(), claude_fullscreen: fullscreen, ..Default::default() }
+    }
+    #[test]
+    fn the_request_carries_the_program_the_renderer_and_the_plugin_folder_when_it_exists() {
+        let w = world(vec![]);
+        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cfg-launch");
+        ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "/opt/claude/bin/claude", true));
+        let plugin = PathBuf::from("/data/claude-hub/mods/input-redo");
+        let there = plugin.clone();
+        ui.link.hooks.plugin = Box::new(move || Some(there.clone()));
+        ui.run_script(crate::ui::ScriptAction::NewSession, &mut cx);
+        {
+            let log = requests.borrow();
+            let r = &log[0];
+            assert_eq!(r.program, ["/opt/claude/bin/claude".to_string()]);
+            assert!(r.fullscreen);
+            assert_eq!(r.plugin_dirs, [plugin]);
+        }
+    }
+    #[test]
+    fn without_the_plugin_folder_the_request_has_none_and_the_default_program() {
+        let w = world(vec![]);
+        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cfg-noplugin");
+        ui.run_script(crate::ui::ScriptAction::NewSession, &mut cx);
+        let log = requests.borrow();
+        assert_eq!((log[0].program.as_slice(), log[0].fullscreen, log[0].plugin_dirs.is_empty()), (["claude".to_string()].as_slice(), false, true));
+    }
+    #[test]
+    fn another_program_gets_neither_the_plugin_nor_the_renderer() {
+        let w = world(vec![]);
+        let (mut ui, _, requests, _, _) = ui_with_state(&w, "cfg-sh");
+        ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "claude", true));
+        ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
+        let id = ui.model.projects[0].id;
+        ui.begin_program(vec!["sh".into()], PathBuf::from("/w/pinned"), id, "pinned", None, None, None);
+        let log = requests.borrow();
+        assert_eq!((log[0].fullscreen, log[0].plugin_dirs.is_empty()), (false, true));
+    }
+    #[test]
+    fn a_node_takes_the_redo_key_only_for_a_claude_tab_and_an_existing_plugin() {
+        let w = world(vec![]);
+        let path = state_file("cfg-redo");
+        let (mut store, _) = Store::open(path.clone());
+        let tab = |session: &str, program: &str| Tab { session: session.into(), project: PathBuf::from("/w/pinned"), launch_name: session.into(), program: program.into(), claude_session_id: None };
+        store.put_tab(tab("c1", "claude")).unwrap();
+        store.put_tab(tab("c2", "/opt/claude/bin/claude attach j")).unwrap();
+        store.put_tab(tab("s1", "sh")).unwrap();
+        let (mut ui, _, _) = ui_for(&w);
+        ui.open_state(path);
+        ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
+        assert!(ui.redo_for("c1") && ui.redo_for("c2"));
+        assert!(!ui.redo_for("s1") && !ui.redo_for("unknown"), "a shell and a session without a tab take no redo key");
+        ui.link.hooks.plugin = Box::new(|| None);
+        assert!(!ui.redo_for("c1"), "no plugin folder: no redo");
+    }
+    #[test]
+    fn the_config_of_a_load_reaches_the_settings_once_and_its_error_the_note() {
+        let mut w = World::default();
+        let mut l = loaded(vec![], None);
+        l.config = config_with("Iosevka 13", 5, "claude", false);
+        l.config.load_error = Some("line 2: bad".into());
+        w.replace(l);
+        assert_eq!(w.model(now()).note.as_deref(), Some("config.toml не используется: line 2: bad"));
+        let config = w.take_config().unwrap();
+        assert_eq!(crate::ui::settings::Settings::from_config(&config).look.scrollback, 5);
+        assert!(w.take_config().is_none(), "the same load is not taken twice");
+        w.replace(loaded(vec![], Some("bad json")));
+        assert_eq!(w.model(now()).note.as_deref(), Some("реестр не читается: bad json"));
+        assert!(w.take_config().is_some());
+    }
+}

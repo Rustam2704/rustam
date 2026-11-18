@@ -1,0 +1,432 @@
+use crate::*;
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+pub type OverlayId = Key;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Button {
+    Primary,
+    Secondary,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyInput {
+    Tab,
+    BackTab,
+    Escape,
+    Other(u32),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Click(Key),
+    SecondaryClick(Key, Point),
+    DoubleClick(Key),
+    DragStart(Key, Point),
+    DragMove(Point),
+    DragEnd(Option<Key>),
+    DismissOverlay(OverlayId),
+    Scrolled(Key, Offset),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outcome {
+    pub actions: Vec<Action>,
+    pub changed: bool,
+    pub cursor: Cursor,
+    pub tooltip: Option<(Key, String)>,
+    pub key_route: Vec<Key>,
+}
+impl Default for Outcome {
+    fn default() -> Self {
+        Self {
+            actions: Vec::new(),
+            changed: false,
+            cursor: Cursor::Arrow,
+            tooltip: None,
+            key_route: Vec::new(),
+        }
+    }
+}
+#[derive(Clone, Debug, Default)]
+pub struct TreeState {
+    pub scroll: ScrollOffsets,
+    pub hover: Option<Key>,
+    pub pressed: Option<Key>,
+    pub focus: Option<Key>,
+    pub capture: Option<Key>,
+    pub overlays: Vec<OverlayId>,
+    pub focus_fallback: Option<Key>,
+    pub overlay_dim: BTreeMap<OverlayId, Color>,
+    down: Option<(Key, Point)>,
+    last_click: Option<(Key, Duration)>,
+}
+fn contains(rect: RectPx, p: Point) -> bool {
+    p.x >= rect.x && p.y >= rect.y && p.x < rect.right() && p.y < rect.bottom()
+}
+fn descendant(laid: &Laid, mut index: usize, parent: usize) -> bool {
+    loop {
+        if index == parent {
+            return true;
+        }
+        match laid.items[index].parent {
+            Some(next) => index = next,
+            None => return false,
+        }
+    }
+}
+fn top_modal(laid: &Laid) -> Option<usize> {
+    laid.modal_top
+}
+pub fn hit(laid: &Laid, point: Point) -> Vec<Key> {
+    let modal = top_modal(laid);
+    let bin = laid.hit_bins.get(&point.y.div_euclid(32));
+    let local = bin.map_or(&[][..], Vec::as_slice);
+    let mut local_len = local.len();
+    let mut global_len = laid.hit_global.len();
+    while local_len > 0 || global_len > 0 {
+        let local_index = local.get(local_len.wrapping_sub(1)).copied();
+        let global_index = laid.hit_global.get(global_len.wrapping_sub(1)).copied();
+        let index = if local_index >= global_index {
+            local_len -= 1;
+            local_index.unwrap()
+        } else {
+            global_len -= 1;
+            global_index.unwrap()
+        };
+        let item = &laid.items[index];
+        if item.culled
+            || matches!(item.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb)
+            || !contains(item.rect.intersect(item.clip), point)
+        {
+            continue;
+        }
+        if modal.is_some_and(|m| !descendant(laid, index, m)) {
+            continue;
+        }
+        let mut path = Vec::with_capacity(item.depth + 1);
+        let mut current = Some(index);
+        while let Some(i) = current {
+            path.push(laid.items[i].key);
+            current = laid.items[i].parent;
+        }
+        return path;
+    }
+    Vec::new()
+}
+fn active<'a>(laid: &'a Laid, chain: &[Key], test: impl Fn(&Item) -> bool) -> Option<&'a Item> {
+    chain
+        .iter()
+        .filter_map(|key| laid.get(*key))
+        .find(|item| !item.behave.disabled && test(item))
+}
+impl TreeState {
+    pub fn set_focus_fallback(&mut self, key: Key) {
+        self.focus_fallback = Some(key);
+    }
+    pub fn open_overlay(&mut self, id: OverlayId) {
+        if !self.overlays.contains(&id) {
+            self.overlays.push(id);
+        }
+    }
+    pub fn close_overlay(&mut self, id: OverlayId) {
+        self.overlays.retain(|&open| open != id);
+    }
+    pub fn set_overlay_dim(&mut self, id: OverlayId, color: Color) {
+        self.overlay_dim.insert(id, color);
+    }
+    fn outcome_at(&self, laid: &Laid, chain: &[Key]) -> Outcome {
+        let mut out = Outcome::default();
+        if let Some(item) = active(laid, chain, |i| i.behave.cursor != Cursor::Arrow) {
+            out.cursor = item.behave.cursor;
+        }
+        if let Some(item) = active(laid, chain, |i| i.behave.tooltip.is_some()) {
+            out.tooltip = item.behave.tooltip.as_ref().map(|s| (item.key, s.clone()));
+        }
+        out
+    }
+    pub fn pointer_move(&mut self, laid: &Laid, point: Point) -> Outcome {
+        let chain = hit(laid, point);
+        let mut out = self.outcome_at(laid, &chain);
+        if let Some(key) = self.capture {
+            out.actions.push(Action::DragMove(point));
+            out.cursor = laid.get(key).map_or(Cursor::Arrow, |i| i.behave.cursor);
+            return out;
+        }
+        if let Some((key, down)) = self.down {
+            if laid.get(key).is_some_and(|i| i.behave.drag) {
+                let dx = i64::from(point.x) - i64::from(down.x);
+                let dy = i64::from(point.y) - i64::from(down.y);
+                if dx * dx + dy * dy > 16 {
+                    self.capture = Some(key);
+                    out.actions.push(Action::DragStart(key, down));
+                    return out;
+                }
+            }
+        }
+        let next = active(laid, &chain, |i| i.behave.hover).map(|i| i.key);
+        if self.hover != next {
+            out.changed = [self.hover, next].into_iter().flatten().any(|k| {
+                laid.get(k).is_some_and(|i| {
+                    // A hover flag alone need not change any pixels.
+                    i.fill_hover_changes()
+                })
+            });
+            self.hover = next;
+        }
+        out
+    }
+    pub fn pointer_leave(&mut self, laid: &Laid) -> Outcome {
+        let changed = self
+            .hover
+            .and_then(|k| laid.get(k))
+            .is_some_and(Item::fill_hover_changes)
+            || self
+                .pressed
+                .and_then(|k| laid.get(k))
+                .is_some_and(Item::fill_pressed_changes);
+        let mut out = Outcome {
+            changed,
+            ..Outcome::default()
+        };
+        if self.capture.is_some() {
+            out.actions.push(Action::DragEnd(None));
+        }
+        self.hover = None;
+        self.pressed = None;
+        self.capture = None;
+        self.down = None;
+        out
+    }
+    pub fn button(
+        &mut self,
+        laid: &Laid,
+        pressed: bool,
+        point: Point,
+        which: Button,
+        now: Duration,
+    ) -> Outcome {
+        let chain = hit(laid, point);
+        let mut out = self.outcome_at(laid, &chain);
+        if pressed {
+            if chain.is_empty() {
+                if let Some(id) = self
+                    .overlays
+                    .last()
+                    .copied()
+                    .or_else(|| top_modal(laid).map(|i| laid.items[i].key))
+                {
+                    out.actions.push(Action::DismissOverlay(id));
+                }
+                return out;
+            }
+            if which == Button::Secondary {
+                if let Some(item) = active(laid, &chain, |i| i.behave.click) {
+                    out.actions.push(Action::SecondaryClick(item.key, point));
+                }
+                return out;
+            }
+            if let Some(item) = active(laid, &chain, |i| i.behave.click || i.behave.drag) {
+                self.down = Some((item.key, point));
+                if item.behave.click {
+                    self.pressed = Some(item.key);
+                    out.changed = item.fill_pressed_changes();
+                }
+                if item.behave.focus {
+                    self.focus = Some(item.key);
+                }
+            }
+        } else if which == Button::Primary {
+            if let Some(captured) = self.capture.take() {
+                out.actions.push(Action::DragEnd(chain.first().copied()));
+                self.down = None;
+                out.changed = self
+                    .pressed
+                    .and_then(|k| laid.get(k))
+                    .is_some_and(Item::fill_pressed_changes);
+                self.pressed = None;
+                self.last_click = None;
+                if laid.get(captured).is_none() {
+                    self.capture = None;
+                }
+                return out;
+            }
+            if let Some((key, _)) = self.down.take() {
+                if self.pressed == Some(key) && chain.contains(&key) {
+                    let double = self.last_click.is_some_and(|(old, then)| {
+                        old == key
+                            && now
+                                .checked_sub(then)
+                                .is_some_and(|elapsed| elapsed <= Duration::from_millis(400))
+                    });
+                    out.actions.push(if double {
+                        Action::DoubleClick(key)
+                    } else {
+                        Action::Click(key)
+                    });
+                    self.last_click = if double { None } else { Some((key, now)) };
+                }
+            }
+            out.changed = self
+                .pressed
+                .and_then(|k| laid.get(k))
+                .is_some_and(Item::fill_pressed_changes);
+            self.pressed = None;
+        }
+        out
+    }
+    pub fn wheel(&mut self, laid: &Laid, point: Point, dx: i32, dy: i32) -> Outcome {
+        let chain = hit(laid, point);
+        let mut out = self.outcome_at(laid, &chain);
+        for key in chain {
+            let Some(item) = laid.get(key) else { continue };
+            let (Some(spec), Some(content)) = (item.scroll_spec, item.content_size) else {
+                continue;
+            };
+            let delta = Offset { x: dx, y: dy };
+            if spec.external {
+                out.actions.push(Action::Scrolled(key, delta));
+                return out;
+            }
+            let previous = self.scroll.get(&key).copied().unwrap_or_default();
+            let target = Offset {
+                x: previous.x.saturating_add(dx),
+                y: previous.y.saturating_add(dy),
+            };
+            let next = clamp_scroll(
+                target,
+                content,
+                item.scroll_viewport.unwrap_or(item.rect.size()),
+                spec.axis,
+            );
+            if next != previous {
+                self.scroll.insert(key, next);
+                out.actions.push(Action::Scrolled(key, delta));
+                out.changed = true;
+                return out;
+            }
+        }
+        out
+    }
+    pub fn key(&mut self, laid: &Laid, input: KeyInput) -> Outcome {
+        match input {
+            KeyInput::Tab => self.focus_next(laid),
+            KeyInput::BackTab => self.focus_prev(laid),
+            KeyInput::Escape => {
+                let mut out = Outcome::default();
+                if let Some(id) = self
+                    .overlays
+                    .last()
+                    .copied()
+                    .or_else(|| top_modal(laid).map(|i| laid.items[i].key))
+                {
+                    out.actions.push(Action::DismissOverlay(id));
+                }
+                out
+            }
+            KeyInput::Other(_) => {
+                let mut out = Outcome::default();
+                let mut current = self.focus.and_then(|key| laid.index.get(&key).copied());
+                let modal = top_modal(laid);
+                while let Some(i) = current {
+                    if modal.is_some_and(|m| !descendant(laid, i, m)) {
+                        break;
+                    }
+                    out.key_route.push(laid.items[i].key);
+                    current = laid.items[i].parent;
+                }
+                out
+            }
+        }
+    }
+    pub fn focus_next(&mut self, laid: &Laid) -> Outcome {
+        self.focus_step(laid, false)
+    }
+    pub fn focus_prev(&mut self, laid: &Laid) -> Outcome {
+        self.focus_step(laid, true)
+    }
+    fn focus_step(&mut self, laid: &Laid, reverse: bool) -> Outcome {
+        let modal = top_modal(laid);
+        let stops: Vec<_> = laid
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(i, item)| {
+                item.behave.tab_stop
+                    && !item.behave.disabled
+                    && modal.is_none_or(|m| descendant(laid, *i, m))
+            })
+            .map(|(_, item)| item.key)
+            .collect();
+        let mut out = Outcome::default();
+        if stops.is_empty() {
+            return out;
+        }
+        let current = self
+            .focus
+            .and_then(|key| stops.iter().position(|&k| k == key));
+        let next = match (current, reverse) {
+            (Some(i), false) => (i + 1) % stops.len(),
+            (Some(0), true) | (None, true) => stops.len() - 1,
+            (Some(i), true) => i - 1,
+            (None, false) => 0,
+        };
+        self.focus = Some(stops[next]);
+        out.changed = true;
+        out
+    }
+}
+impl Item {
+    fn fill_hover_changes(&self) -> bool {
+        self.hover_paints
+    }
+    fn fill_pressed_changes(&self) -> bool {
+        self.pressed_paints
+    }
+}
+pub fn reconcile(state: &mut TreeState, laid: &Laid) {
+    if state
+        .focus
+        .is_some_and(|key| !laid.index.contains_key(&key))
+    {
+        state.focus = state
+            .focus_fallback
+            .filter(|key| laid.index.contains_key(key));
+    }
+    if state
+        .hover
+        .is_some_and(|key| !laid.index.contains_key(&key))
+    {
+        state.hover = None;
+    }
+    if state
+        .pressed
+        .is_some_and(|key| !laid.index.contains_key(&key))
+    {
+        state.pressed = None;
+        state.down = None;
+    }
+    if state
+        .capture
+        .is_some_and(|key| !laid.index.contains_key(&key))
+    {
+        state.capture = None;
+        state.down = None;
+    }
+    state.overlays.retain(|key| laid.index.contains_key(key));
+    let mut scroll = BTreeMap::new();
+    for item in &laid.items {
+        if let (Some(spec), Some(content)) = (item.scroll_spec, item.content_size) {
+            if !spec.external {
+                let offset = state.scroll.get(&item.key).copied().unwrap_or_default();
+                scroll.insert(
+                    item.key,
+                    clamp_scroll(
+                        offset,
+                        content,
+                        item.scroll_viewport.unwrap_or(item.rect.size()),
+                        spec.axis,
+                    ),
+                );
+            }
+        }
+    }
+    state.scroll = scroll;
+}

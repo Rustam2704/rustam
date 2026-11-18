@@ -1,0 +1,417 @@
+use std::time::Instant;
+
+use super::*;
+
+/// Высота = 20 × число строк текста по ширине.
+fn lines(item: &Item, width: i32) -> i32 {
+    let chars = item.text.chars().count() as i32;
+    20 * ((chars + width - 1) / width).max(1)
+}
+
+fn mk(n: usize) -> Vec<Item> {
+    (0..n)
+        .map(|i| Item {
+            id: i as u64,
+            kind: 0,
+            text: "x".repeat(10 + (i % 5) * 30),
+        })
+        .collect()
+}
+
+fn pager(n: usize) -> Pager {
+    let mut p = Pager::new(100, 4);
+    p.set_width(50);
+    p.set_items(mk(n));
+    p
+}
+
+fn win(p: &mut Pager, viewport: i32, margin: i32) -> (Window, usize) {
+    let mut calls = 0;
+    let w = p.window(viewport, margin, &mut |it: &Item, w: i32| {
+        calls += 1;
+        lines(it, w)
+    });
+    (w, calls)
+}
+
+fn text_item(id: u64, text: &str) -> Item {
+    Item {
+        id,
+        kind: 0,
+        text: text.to_owned(),
+    }
+}
+
+fn contiguous(w: &Window, gap: i64) {
+    for pair in w.items.windows(2) {
+        assert_eq!(pair[1].index, pair[0].index + 1);
+        assert_eq!(pair[1].y, pair[0].y + i64::from(pair[0].height) + gap);
+    }
+}
+
+#[test]
+fn window_at_start() {
+    let mut p = pager(1000);
+    let (w, calls) = win(&mut p, 400, 100);
+    assert_eq!(w.offset, 0);
+    assert_eq!(w.items[0].index, 0);
+    assert_eq!(w.items[0].y, 0);
+    assert_eq!(calls, w.items.len());
+    assert!(w.items.last().unwrap().y < 500);
+    contiguous(&w, 4);
+    let measured: i64 = (0..calls).map(|i| i64::from(lines(p.item(i), 50))).sum();
+    assert_eq!(w.total, measured + (1000 - calls as i64) * 100 + 999 * 4);
+    assert_eq!(p.total(), w.total);
+}
+
+#[test]
+fn window_in_middle_measures_only_window() {
+    let mut p = pager(1000);
+    p.scroll_by(20_000, 400);
+    let (w, calls) = win(&mut p, 400, 100);
+    assert!(calls >= w.items.len() && calls < 50, "calls = {calls}");
+    contiguous(&w, 4);
+    let (lo, hi) = (w.offset - 100, w.offset + 500);
+    let first = w.items[0];
+    let last = *w.items.last().unwrap();
+    assert!(first.y + i64::from(first.height) > lo);
+    assert!(last.y < hi);
+    assert!(p.y_of(last.index + 1) >= hi);
+}
+
+#[test]
+fn window_at_end() {
+    let mut p = pager(1000);
+    p.scroll_to_end(400);
+    assert!(p.at_end(400));
+    let (w, _) = win(&mut p, 400, 100);
+    assert_eq!(w.items.last().unwrap().index, 999);
+    assert_eq!(w.offset + 400, w.total);
+    assert!(p.at_end(400));
+}
+
+#[test]
+fn second_window_measures_nothing() {
+    let mut p = pager(1000);
+    p.scroll_by(5000, 400);
+    let (first, _) = win(&mut p, 400, 100);
+    let (second, calls) = win(&mut p, 400, 100);
+    assert_eq!(calls, 0);
+    assert_eq!(first, second);
+}
+
+#[test]
+fn refining_above_anchor_does_not_move_visible_text() {
+    let mut p = pager(1000);
+    p.scroll_by(20_000, 400);
+    let before = p.offset();
+    let anchor = p.index_at(before).unwrap();
+    let screen = p.y_of(anchor) - before;
+    let (w, _) = win(&mut p, 400, 300);
+    assert_ne!(w.offset, before, "высоты выше якоря должны были сдвинуть смещение");
+    assert_eq!(p.y_of(anchor) - p.offset(), screen);
+    assert!(w.items.iter().any(|it| it.index == anchor));
+}
+
+#[test]
+fn set_width_remeasures_and_keeps_anchor() {
+    let mut p = pager(1000);
+    p.scroll_by(20_000, 400);
+    let (wide, _) = win(&mut p, 400, 100);
+    let anchor = p.index_at(p.offset()).unwrap();
+    let screen = p.y_of(anchor) - p.offset();
+    let old_height = wide.items.iter().find(|it| it.index == anchor).unwrap().height;
+
+    p.set_width(25);
+    let (narrow, calls) = win(&mut p, 400, 100);
+    assert!(calls > 0);
+    assert_eq!(p.y_of(anchor) - p.offset(), screen);
+    let new_height = narrow.items.iter().find(|it| it.index == anchor).unwrap().height;
+    assert_eq!(new_height, lines(p.item(anchor), 25));
+    assert!(new_height >= old_height);
+
+    p.set_width(25);
+    let (_, again) = win(&mut p, 400, 100);
+    assert_eq!(again, 0);
+}
+
+#[test]
+fn forget_heights_remeasures_at_the_same_width_and_keeps_anchor() {
+    let mut p = pager(1000);
+    p.scroll_by(20_000, 400);
+    win(&mut p, 400, 100);
+    let anchor = p.index_at(p.offset()).unwrap();
+    let screen = p.y_of(anchor) - p.offset();
+
+    p.forget_heights();
+    let (_, calls) = win(&mut p, 400, 100);
+    assert!(calls > 0);
+    assert_eq!(p.y_of(anchor) - p.offset(), screen);
+
+    let (_, again) = win(&mut p, 400, 100);
+    assert_eq!(again, 0);
+}
+
+#[test]
+fn set_items_with_insert_at_front_keeps_anchor_and_heights() {
+    let mut p = pager(1000);
+    p.scroll_by(20_000, 400);
+    win(&mut p, 400, 300);
+    let anchor = p.index_at(p.offset()).unwrap();
+    let id = p.item(anchor).id;
+    let screen = p.y_of(anchor) - p.offset();
+
+    let mut items: Vec<Item> = (0..10)
+        .map(|i| text_item(100_000 + i, &"y".repeat(60)))
+        .collect();
+    items.extend(mk(1000));
+    p.set_items(items);
+    assert_eq!(p.item(anchor + 10).id, id);
+    assert_eq!(p.y_of(anchor + 10) - p.offset(), screen);
+    let (_, calls) = win(&mut p, 400, 300);
+    assert_eq!(calls, 0, "высоты уцелевших абзацев должны сохраниться");
+}
+
+#[test]
+fn set_items_without_anchor_uses_next_survivor() {
+    let mut p = pager(1000);
+    p.scroll_by(20_000, 400);
+    win(&mut p, 400, 300);
+    let anchor = p.index_at(p.offset()).unwrap();
+    let next_screen = p.y_of(anchor + 1) - p.offset();
+    let next_id = p.item(anchor + 1).id;
+
+    let mut items = mk(1000);
+    items.remove(anchor);
+    p.set_items(items);
+    assert_eq!(p.item(anchor).id, next_id);
+    assert_eq!(p.y_of(anchor) - p.offset(), next_screen);
+}
+
+#[test]
+fn append_sticks_to_end_only_when_at_end() {
+    let mut p = pager(100);
+    p.scroll_to_end(400);
+    p.append(mk(20));
+    assert_eq!(p.len(), 120);
+    assert!(p.at_end(400));
+    assert_eq!(p.offset(), p.total() - 400);
+
+    let mut q = pager(100);
+    q.scroll_by(1000, 400);
+    let before = q.offset();
+    q.append(mk(20));
+    assert_eq!(q.offset(), before);
+    assert!(!q.at_end(400));
+}
+
+#[test]
+fn scroll_by_clamps() {
+    let mut p = pager(100);
+    p.scroll_by(-500, 400);
+    assert_eq!(p.offset(), 0);
+    p.scroll_by(i64::MAX / 2, 400);
+    assert_eq!(p.offset(), p.total() - 400);
+    p.scroll_by(-100, 400);
+    assert_eq!(p.offset(), p.total() - 500);
+    p.scroll_by(0, 1_000_000);
+    assert_eq!(p.offset(), 0);
+}
+
+#[test]
+fn fenwick_matches_naive_after_updates_and_pushes() {
+    let mut p = pager(50);
+    p.append(mk(37));
+    win(&mut p, 300, 50);
+    p.scroll_by(900, 300);
+    win(&mut p, 300, 50);
+    let mut y = 0;
+    for i in 0..p.len() {
+        assert_eq!(p.y_of(i), y);
+        assert_eq!(p.index_at(y), Some(i));
+        y += i64::from(p.height_of(i)) + 4;
+    }
+    assert_eq!(p.total(), y - 4);
+}
+
+#[test]
+fn search_case_cyrillic_and_boundaries() {
+    let mut p = Pager::new(50, 0);
+    p.set_items(vec![
+        text_item(1, "Привет Мир"),
+        text_item(2, "привет привет ПРИВЕТ"),
+        text_item(3, "naïve café Cafe"),
+        text_item(4, "ничего"),
+        text_item(5, "日本語 日本"),
+        text_item(6, "İstanbul"),
+    ]);
+    assert_eq!(p.search("привет", false), 4);
+    assert_eq!(p.hits_in(0).len(), 1);
+    assert_eq!(p.hits_in(1).len(), 3);
+    assert!(p.hits_in(3).is_empty());
+    for h in p.hits() {
+        let slice = p.item(h.item).text.get(h.start..h.end).expect("границы знаков");
+        assert_eq!(slice.chars().count(), 6);
+    }
+
+    assert_eq!(p.search("привет", true), 2);
+    assert!(p.hits().iter().all(|h| h.item == 1));
+    assert_eq!(p.search("ПРИВЕТ", true), 1);
+
+    assert_eq!(p.search("caf", false), 2);
+    let texts: Vec<&str> = p
+        .hits()
+        .iter()
+        .map(|h| &p.item(h.item).text[h.start..h.end])
+        .collect();
+    assert_eq!(texts, ["caf", "Caf"]);
+
+    assert_eq!(p.search("日本", false), 2);
+    assert_eq!((p.hits()[0].start, p.hits()[0].end), (0, 6));
+    assert_eq!((p.hits()[1].start, p.hits()[1].end), (10, 16));
+
+    assert_eq!(p.search("i", false), 1);
+    let last = p.hits().last().unwrap();
+    assert_eq!(&p.item(last.item).text[last.start..last.end], "İ");
+
+    assert_eq!(p.search("", false), 0);
+    assert!(p.hits().is_empty());
+    assert_eq!(p.current_hit(), None);
+}
+
+fn needle_pager() -> Pager {
+    let mut p = Pager::new(100, 10);
+    let texts = ["a needle", "b", "c needle", "d", "e needle"];
+    p.set_items(
+        texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| text_item(i as u64, t))
+            .collect(),
+    );
+    p
+}
+
+#[test]
+fn next_and_prev_hit_wrap_and_start_from_offset() {
+    let mut p = needle_pager();
+    assert_eq!(p.search("needle", false), 3);
+    p.scroll_by(150, 100);
+    assert_eq!(p.next_hit().unwrap().item, 2);
+    assert_eq!(p.current_hit(), Some(1));
+    assert_eq!(p.next_hit().unwrap().item, 4);
+    assert_eq!(p.next_hit().unwrap().item, 0);
+    assert_eq!(p.prev_hit().unwrap().item, 4);
+    assert_eq!(p.prev_hit().unwrap().item, 2);
+
+    p.search("needle", false);
+    assert_eq!(p.prev_hit().unwrap().item, 0);
+
+    p.search("needle", false);
+    p.scroll_by(1000, 10);
+    assert_eq!(p.next_hit().unwrap().item, 0, "ниже всех — по кругу к первому");
+    p.search("zzz", false);
+    assert!(p.next_hit().is_none() && p.prev_hit().is_none());
+}
+
+#[test]
+fn reveal_hit_makes_item_visible() {
+    let mut p = pager(1000);
+    let mut items = mk(1000);
+    items[700].text.push_str(" needle");
+    p.set_items(items);
+    assert_eq!(p.search("needle", false), 1);
+    let mut calls = 0;
+    p.reveal_hit(0, 400, &mut |it: &Item, w: i32| {
+        calls += 1;
+        lines(it, w)
+    });
+    assert!(calls < 60, "calls = {calls}");
+    assert_eq!(p.current_hit(), Some(0));
+    let (w, _) = win(&mut p, 400, 100);
+    let placed = w.items.iter().find(|it| it.index == 700).expect("абзац виден");
+    assert_eq!(placed.y - w.offset, 400 / 3);
+}
+
+#[test]
+fn hits_recomputed_after_append_and_set_items() {
+    let mut p = needle_pager();
+    assert_eq!(p.search("needle", false), 3);
+    p.next_hit();
+    p.append(vec![text_item(10, "needle needle"), text_item(11, "none")]);
+    assert_eq!(p.hits().len(), 5);
+    assert_eq!(p.hits_in(5).len(), 2);
+    assert_eq!(p.current_hit(), Some(0));
+
+    p.set_items(vec![text_item(20, "needle"), text_item(21, "x")]);
+    assert_eq!(p.hits().len(), 1);
+    assert_eq!(p.current_hit(), None);
+}
+
+#[test]
+fn empty_pager_is_all_zero() {
+    let mut p = Pager::new(100, 4);
+    assert!(p.is_empty());
+    assert_eq!((p.len(), p.total(), p.offset()), (0, 0, 0));
+    assert!(p.at_end(400));
+    p.scroll_by(100, 400);
+    p.scroll_to_end(400);
+    let (w, calls) = win(&mut p, 400, 100);
+    assert!(w.items.is_empty());
+    assert_eq!((w.offset, w.total, calls), (0, 0, 0));
+    assert_eq!(p.index_at(10), None);
+    assert_eq!(p.search("x", false), 0);
+    assert!(p.next_hit().is_none() && p.prev_hit().is_none());
+    assert!(p.hits_in(3).is_empty());
+    p.set_items(Vec::new());
+    p.append(Vec::new());
+    p.set_width(10);
+}
+
+#[test]
+fn measure_100k() {
+    let mut items = Vec::with_capacity(100_000);
+    for i in 0..100_000usize {
+        let mut text = format!("paragraph {i} ");
+        while text.len() < 200 {
+            text.push_str("lorem ipsum ");
+        }
+        text.truncate(200);
+        if i % 10_000 == 7 {
+            text.replace_range(20..27, "zyzzyva");
+        }
+        items.push(Item {
+            id: i as u64,
+            kind: 0,
+            text,
+        });
+    }
+    let mut p = Pager::new(60, 8);
+    p.set_width(80);
+
+    let t = Instant::now();
+    p.set_items(items);
+    let set_items = t.elapsed();
+
+    let t = Instant::now();
+    let mut measured = 0usize;
+    for _ in 0..1000 {
+        p.scroll_by(3000, 900);
+        let w = p.window(900, 300, &mut |it: &Item, w: i32| {
+            measured += 1;
+            lines(it, w)
+        });
+        assert!(!w.items.is_empty());
+    }
+    let windows = t.elapsed();
+
+    let t = Instant::now();
+    let found = p.search("zyzzyva", false);
+    let search = t.elapsed();
+    assert_eq!(found, 10);
+
+    eprintln!(
+        "pager 100k: set_items {set_items:?}; 1000 window {windows:?} (измерений {measured}); \
+         search {search:?} ({found} совпадений)"
+    );
+}

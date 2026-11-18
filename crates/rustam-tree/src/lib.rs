@@ -1,0 +1,1131 @@
+//! Pure, device-pixel tree layout. Rendering and input use the resulting item paths.
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+mod draw;
+mod input;
+pub use draw::{anim_rects, diff, paint, Painter};
+pub use input::{hit, reconcile, Action, Button, KeyInput, Outcome, OverlayId, TreeState};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Key(pub u64);
+
+impl Key {
+    const BASIS: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+
+    pub fn from_text(value: &str) -> Self {
+        Self::segment(Self::BASIS, 1, value.as_bytes())
+    }
+
+    pub fn from_number(value: u64) -> Self {
+        Self::segment(Self::BASIS, 2, &value.to_le_bytes())
+    }
+
+    pub fn child_text(self, value: &str) -> Self {
+        Self::segment(self.0, 1, value.as_bytes())
+    }
+
+    pub fn child_number(self, value: u64) -> Self {
+        Self::segment(self.0, 2, &value.to_le_bytes())
+    }
+
+    fn service(self, value: u64) -> Self {
+        Self::segment(self.0, 3, &value.to_le_bytes())
+    }
+
+    fn segment(start: u64, tag: u8, bytes: &[u8]) -> Self {
+        let hash = Self::feed(start, &[tag]);
+        let hash = Self::feed(hash.0, &(bytes.len() as u64).to_le_bytes());
+        Self::feed(hash.0, bytes)
+    }
+
+    fn feed(start: u64, bytes: &[u8]) -> Self {
+        let mut hash = start;
+        for byte in bytes {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(Self::PRIME);
+        }
+        Self(hash)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SizePx {
+    pub w: i32,
+    pub h: i32,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Offset {
+    pub x: i32,
+    pub y: i32,
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RectPx {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl RectPx {
+    pub fn right(self) -> i32 {
+        self.x.saturating_add(self.w)
+    }
+    pub fn bottom(self) -> i32 {
+        self.y.saturating_add(self.h)
+    }
+    pub fn intersect(self, other: Self) -> Self {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        Self {
+            x,
+            y,
+            w: self.right().min(other.right()).saturating_sub(x).max(0),
+            h: self.bottom().min(other.bottom()).saturating_sub(y).max(0),
+        }
+    }
+    pub fn size(self) -> SizePx {
+        SizePx {
+            w: self.w,
+            h: self.h,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stroke {
+    pub color: Color,
+    pub width: f32,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fills {
+    pub normal: Color,
+    pub hover: Option<Color>,
+    pub pressed: Option<Color>,
+    pub disabled: Option<Color>,
+    pub selected: Option<Color>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Edges {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Style {
+    pub fill: Option<Fills>,
+    pub stroke: Option<Stroke>,
+    pub radius: f32,
+    pub padding: Edges,
+    pub opacity: f32,
+}
+impl Default for Style {
+    fn default() -> Self {
+        Self {
+            fill: None,
+            stroke: None,
+            radius: 0.0,
+            padding: Edges::default(),
+            opacity: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SizeRule {
+    Fixed(f32),
+    Content,
+    Fill(u16),
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxisRule {
+    pub rule: SizeRule,
+    pub min: Option<f32>,
+    pub max: Option<f32>,
+}
+impl AxisRule {
+    pub const fn new(rule: SizeRule) -> Self {
+        Self {
+            rule,
+            min: None,
+            max: None,
+        }
+    }
+}
+impl Default for AxisRule {
+    fn default() -> Self {
+        Self::new(SizeRule::Content)
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SizeRule2 {
+    pub w: AxisRule,
+    pub h: AxisRule,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Align {
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Justify {
+    Start,
+    Center,
+    End,
+    Between,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Wrap {
+    pub cell_w: f32,
+    pub columns: usize,
+} // columns = 0: fit available width
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Flex {
+    pub gap: f32,
+    pub align: Align,
+    pub justify: Justify,
+    pub wrap: Option<Wrap>,
+}
+impl Default for Flex {
+    fn default() -> Self {
+        Self {
+            gap: 0.0,
+            align: Align::Stretch,
+            justify: Justify::Start,
+            wrap: None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Cursor {
+    #[default]
+    Arrow,
+    Hand,
+    Text,
+    ResizeHorizontal,
+    ResizeVertical,
+    Hidden,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Behave {
+    pub hover: bool,
+    pub click: bool,
+    pub focus: bool,
+    pub disabled: bool,
+    pub selected: bool,
+    pub drag: bool,
+    pub tooltip: Option<String>,
+    pub cursor: Cursor,
+    pub modal: bool,
+    pub tab_stop: bool,
+}
+
+pub type AssetId = u64;
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ImageSource {
+    Raster(AssetId),
+    Svg(AssetId),
+    Theme(String),
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageRef {
+    pub source: ImageSource,
+    pub width: f32,
+    pub height: f32,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Span {
+    pub text: String,
+    pub color: Color,
+    pub size: f32,
+    pub weight: u16,
+    pub italic: bool,
+    pub image: Option<ImageRef>,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TextSpec {
+    pub spans: Vec<Span>,
+    pub wrap: bool,
+    pub ellipsis: bool,
+    pub selectable: bool,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageSpec {
+    pub source: ImageSource,
+    pub tint: Option<Color>,
+    pub round: bool,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AnimSpec {
+    pub asset: AssetId,
+    pub running: bool,
+    pub fps: u16,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TermSpec {
+    pub id: u64,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Leaf {
+    Text(TextSpec),
+    Image(ImageSpec),
+    Anim(AnimSpec),
+    Term(TermSpec),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScrollAxis {
+    Vertical,
+    Horizontal,
+    Both,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ScrollSpec {
+    pub axis: ScrollAxis,
+    pub external: bool,
+    pub bar: bool,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    Row,
+    Col,
+    Stack,
+    Clip,
+    Scroll(ScrollSpec),
+    Leaf(Leaf),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Anchor {
+    Point(Point),
+    NodeRect(Key),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Side {
+    Below,
+    Above,
+    Right,
+    Left,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Overlay {
+    pub anchor: Anchor,
+    pub min_width_of_anchor: bool,
+    pub prefer: Side,
+    pub modal: bool,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    pub key: Key,
+    pub kind: Kind,
+    pub style: Style,
+    pub size: SizeRule2,
+    pub flex: Flex,
+    pub behave: Behave,
+    pub children: Vec<Node>,
+    pub overlay: Option<Overlay>,
+}
+impl Node {
+    pub fn new(key: Key, kind: Kind) -> Self {
+        Self {
+            key,
+            kind,
+            style: Style::default(),
+            size: SizeRule2::default(),
+            flex: Flex::default(),
+            behave: Behave::default(),
+            children: Vec::new(),
+            overlay: None,
+        }
+    }
+}
+
+pub trait Measure {
+    fn text(&self, spec: &TextSpec, max_width_px: Option<i32>, scale120: u32) -> SizePx;
+    fn image(&self, spec: &ImageSpec, scale120: u32) -> SizePx;
+}
+
+pub type ScrollOffsets = BTreeMap<Key, Offset>;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KindTag {
+    Row,
+    Col,
+    Stack,
+    Clip,
+    Scroll,
+    Text,
+    Image,
+    Anim,
+    Term,
+    ScrollTrack,
+    ScrollThumb,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub key: Key,
+    pub parent: Option<usize>,
+    pub rect: RectPx,
+    pub clip: RectPx,
+    pub depth: usize,
+    pub kind_tag: KindTag,
+    pub node: Vec<usize>,
+    pub round_clip: Option<f32>,
+    pub content_size: Option<SizePx>,
+    pub scroll_viewport: Option<SizePx>,
+    pub culled: bool,
+    pub paint_hash: u64,
+    pub fill: Option<Color>,
+    pub opacity: f32,
+    pub behave: Behave,
+    pub scroll_spec: Option<ScrollSpec>,
+    pub overlay: Option<Overlay>,
+    pub anim: Option<AnimSpec>,
+    pub dim: Option<Color>,
+    pub hover_paints: bool,
+    pub pressed_paints: bool,
+}
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Laid {
+    pub items: Vec<Item>,
+    pub index: BTreeMap<Key, usize>,
+    pub modal_top: Option<usize>,
+    pub hit_bins: BTreeMap<i32, Vec<usize>>,
+    pub hit_global: Vec<usize>,
+}
+impl Laid {
+    pub fn get(&self, key: Key) -> Option<&Item> {
+        self.index.get(&key).map(|&i| &self.items[i])
+    }
+}
+
+pub fn logical_px(value: f32, scale120: u32) -> i32 {
+    if !value.is_finite() {
+        return 0;
+    }
+    ((f64::from(value) * f64::from(scale120) / 120.0).round())
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+pub fn clamp_scroll(offset: Offset, content: SizePx, viewport: SizePx, axis: ScrollAxis) -> Offset {
+    let x = if matches!(axis, ScrollAxis::Horizontal | ScrollAxis::Both) {
+        offset
+            .x
+            .clamp(0, content.w.saturating_sub(viewport.w).max(0))
+    } else {
+        0
+    };
+    let y = if matches!(axis, ScrollAxis::Vertical | ScrollAxis::Both) {
+        offset
+            .y
+            .clamp(0, content.h.saturating_sub(viewport.h).max(0))
+    } else {
+        0
+    };
+    Offset { x, y }
+}
+
+/// Includes one row of overscan at each edge; builders can use it before creating nodes.
+pub fn visible_range(count: usize, row_h: i32, offset: i32, viewport: i32) -> Range<usize> {
+    if row_h <= 0 || count == 0 || viewport <= 0 {
+        return 0..0;
+    }
+    let start = ((i64::from(offset.max(0)) / i64::from(row_h)) - 1).max(0) as usize;
+    let end_px = i64::from(offset.max(0)).saturating_add(i64::from(viewport));
+    let end = (end_px.saturating_add(i64::from(row_h) - 1) / i64::from(row_h))
+        .saturating_add(1)
+        .min(count as i64) as usize;
+    start.min(count)..end.max(start.min(count))
+}
+
+pub fn layout(
+    root: &Node,
+    window: SizePx,
+    scale120: u32,
+    measure: &dyn Measure,
+    scroll: &ScrollOffsets,
+) -> Laid {
+    let bounds = RectPx {
+        x: 0,
+        y: 0,
+        w: window.w.max(0),
+        h: window.h.max(0),
+    };
+    let mut ctx = Context {
+        scale120,
+        measure,
+        scroll,
+        window: bounds,
+        laid: Laid::default(),
+    };
+    ctx.place(root, bounds, bounds, None, &mut Vec::new());
+    let mut laid = ctx.laid;
+    draw::resolve(&mut laid, root, &TreeState::default());
+    laid
+}
+
+pub fn layout_with_state(
+    root: &Node,
+    window: SizePx,
+    scale120: u32,
+    measure: &dyn Measure,
+    state: &TreeState,
+) -> Laid {
+    let mut laid = layout(root, window, scale120, measure, &state.scroll);
+    draw::resolve(&mut laid, root, state);
+    laid
+}
+
+struct Context<'a> {
+    scale120: u32,
+    measure: &'a dyn Measure,
+    scroll: &'a ScrollOffsets,
+    window: RectPx,
+    laid: Laid,
+}
+
+impl Context<'_> {
+    fn px(&self, value: f32) -> i32 {
+        logical_px(value, self.scale120).max(0)
+    }
+    fn limits(&self, rule: AxisRule) -> (i32, i32) {
+        let min = rule.min.map(|v| self.px(v)).unwrap_or(0);
+        let max = rule.max.map(|v| self.px(v)).unwrap_or(i32::MAX).max(min);
+        (min, max)
+    }
+    fn resolved(&self, rule: AxisRule, content: i32, fill_space: i32) -> i32 {
+        let base = match rule.rule {
+            SizeRule::Fixed(v) => self.px(v),
+            SizeRule::Content => content,
+            SizeRule::Fill(_) => fill_space,
+        };
+        let (min, max) = self.limits(rule);
+        base.clamp(min, max)
+    }
+    fn padding(&self, node: &Node) -> (i32, i32, i32, i32) {
+        let p = node.style.padding;
+        (
+            self.px(p.left),
+            self.px(p.top),
+            self.px(p.right),
+            self.px(p.bottom),
+        )
+    }
+    fn inner(&self, node: &Node, rect: RectPx) -> RectPx {
+        let (l, t, r, b) = self.padding(node);
+        RectPx {
+            x: rect.x.saturating_add(l),
+            y: rect.y.saturating_add(t),
+            w: rect.w.saturating_sub(l).saturating_sub(r).max(0),
+            h: rect.h.saturating_sub(t).saturating_sub(b).max(0),
+        }
+    }
+    fn intrinsic(&self, node: &Node, width: Option<i32>) -> SizePx {
+        let (l, t, r, b) = self.padding(node);
+        let child_w = width.map(|w| w.saturating_sub(l).saturating_sub(r).max(0));
+        let gap = self.px(node.flex.gap);
+        let raw =
+            match &node.kind {
+                Kind::Leaf(Leaf::Text(spec)) => self.measure.text(spec, child_w, self.scale120),
+                Kind::Leaf(Leaf::Image(spec)) => self.measure.image(spec, self.scale120),
+                Kind::Leaf(Leaf::Anim(_)) | Kind::Leaf(Leaf::Term(_)) => SizePx::default(),
+                Kind::Row if node.flex.wrap.is_some() => {
+                    let wrap = node.flex.wrap.expect("checked");
+                    let cell = self.px(wrap.cell_w).max(1);
+                    let cols = if wrap.columns > 0 {
+                        wrap.columns
+                    } else {
+                        (child_w.unwrap_or(cell).max(cell) / cell).max(1) as usize
+                    };
+                    let heights: Vec<_> = node
+                        .children
+                        .chunks(cols)
+                        .map(|row| {
+                            row.iter()
+                                .map(|c| self.intrinsic(c, Some(cell)).h)
+                                .max()
+                                .unwrap_or(0)
+                        })
+                        .collect();
+                    SizePx {
+                        w: (cell + gap).saturating_mul(cols as i32).saturating_sub(gap),
+                        h: heights.iter().sum::<i32>().saturating_add(
+                            gap.saturating_mul(heights.len().saturating_sub(1) as i32),
+                        ),
+                    }
+                }
+                Kind::Row => {
+                    let sizes: Vec<_> = node
+                        .children
+                        .iter()
+                        .map(|c| self.intrinsic(c, None))
+                        .collect();
+                    SizePx {
+                        w: sizes.iter().map(|s| s.w).sum::<i32>().saturating_add(
+                            gap.saturating_mul(sizes.len().saturating_sub(1) as i32),
+                        ),
+                        h: sizes.iter().map(|s| s.h).max().unwrap_or(0),
+                    }
+                }
+                Kind::Col => {
+                    let sizes: Vec<_> = node
+                        .children
+                        .iter()
+                        .map(|c| self.intrinsic(c, child_w))
+                        .collect();
+                    SizePx {
+                        w: sizes.iter().map(|s| s.w).max().unwrap_or(0),
+                        h: sizes.iter().map(|s| s.h).sum::<i32>().saturating_add(
+                            gap.saturating_mul(sizes.len().saturating_sub(1) as i32),
+                        ),
+                    }
+                }
+                Kind::Stack => SizePx {
+                    w: node
+                        .children
+                        .iter()
+                        .filter(|c| c.overlay.is_none())
+                        .map(|c| self.intrinsic(c, child_w).w)
+                        .max()
+                        .unwrap_or(0),
+                    h: node
+                        .children
+                        .iter()
+                        .filter(|c| c.overlay.is_none())
+                        .map(|c| self.intrinsic(c, child_w).h)
+                        .max()
+                        .unwrap_or(0),
+                },
+                Kind::Clip | Kind::Scroll(_) => node
+                    .children
+                    .first()
+                    .map(|c| self.intrinsic(c, child_w))
+                    .unwrap_or_default(),
+            };
+        SizePx {
+            w: self.resolved(
+                node.size.w,
+                raw.w.saturating_add(l).saturating_add(r),
+                width.unwrap_or(0),
+            ),
+            h: self.resolved(node.size.h, raw.h.saturating_add(t).saturating_add(b), 0),
+        }
+    }
+    fn tag(kind: &Kind) -> KindTag {
+        match kind {
+            Kind::Row => KindTag::Row,
+            Kind::Col => KindTag::Col,
+            Kind::Stack => KindTag::Stack,
+            Kind::Clip => KindTag::Clip,
+            Kind::Scroll(_) => KindTag::Scroll,
+            Kind::Leaf(Leaf::Text(_)) => KindTag::Text,
+            Kind::Leaf(Leaf::Image(_)) => KindTag::Image,
+            Kind::Leaf(Leaf::Anim(_)) => KindTag::Anim,
+            Kind::Leaf(Leaf::Term(_)) => KindTag::Term,
+        }
+    }
+    fn add(&mut self, item: Item) -> usize {
+        let index = self.laid.items.len();
+        self.laid.index.insert(item.key, index);
+        self.laid.items.push(item);
+        index
+    }
+    fn place(
+        &mut self,
+        node: &Node,
+        rect: RectPx,
+        clip: RectPx,
+        parent: Option<usize>,
+        path: &mut Vec<usize>,
+    ) {
+        let own = rect.intersect(clip);
+        let index = self.add(Item {
+            key: node.key,
+            parent,
+            rect,
+            clip,
+            depth: path.len(),
+            kind_tag: Self::tag(&node.kind),
+            node: path.clone(),
+            round_clip: (matches!(node.kind, Kind::Clip) && node.style.radius > 0.0)
+                .then_some(node.style.radius),
+            content_size: None,
+            scroll_viewport: None,
+            culled: own.w == 0 || own.h == 0,
+            paint_hash: 0,
+            fill: None,
+            opacity: node.style.opacity,
+            behave: node.behave.clone(),
+            scroll_spec: match node.kind {
+                Kind::Scroll(spec) => Some(spec),
+                _ => None,
+            },
+            overlay: node.overlay,
+            anim: match node.kind {
+                Kind::Leaf(Leaf::Anim(spec)) => Some(spec),
+                _ => None,
+            },
+            dim: None,
+            hover_paints: false,
+            pressed_paints: false,
+        });
+        let inner = self.inner(node, rect);
+        let child_clip = if matches!(node.kind, Kind::Clip | Kind::Scroll(_)) {
+            clip.intersect(rect)
+        } else {
+            clip
+        };
+        match &node.kind {
+            Kind::Row | Kind::Col if node.flex.wrap.is_none() => self.place_linear(
+                node,
+                inner,
+                child_clip,
+                index,
+                path,
+                matches!(node.kind, Kind::Row),
+            ),
+            Kind::Row => self.place_wrap(node, inner, child_clip, index, path),
+            Kind::Col => self.place_linear(node, inner, child_clip, index, path, false),
+            Kind::Stack => {
+                for (i, child) in node
+                    .children
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.overlay.is_none())
+                {
+                    path.push(i);
+                    self.place(child, inner, child_clip, Some(index), path);
+                    path.pop();
+                }
+                for (i, child) in node
+                    .children
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.overlay.is_some())
+                {
+                    let overlay = child.overlay.expect("checked");
+                    let desired = self.intrinsic(child, None);
+                    let anchor = match overlay.anchor {
+                        Anchor::Point(p) => RectPx {
+                            x: p.x,
+                            y: p.y,
+                            w: 0,
+                            h: 0,
+                        },
+                        Anchor::NodeRect(key) => {
+                            self.laid.get(key).map(|item| item.rect).unwrap_or(RectPx {
+                                x: inner.x,
+                                y: inner.y,
+                                w: 0,
+                                h: 0,
+                            })
+                        }
+                    };
+                    let size = SizePx {
+                        w: desired.w.max(if overlay.min_width_of_anchor {
+                            anchor.w
+                        } else {
+                            0
+                        }),
+                        h: desired.h,
+                    };
+                    let rect = self.overlay_rect(anchor, size, overlay.prefer);
+                    path.push(i);
+                    self.place(child, rect, self.window, Some(index), path);
+                    path.pop();
+                }
+            }
+            Kind::Clip => {
+                for (i, child) in node.children.iter().enumerate() {
+                    path.push(i);
+                    self.place(child, inner, child_clip, Some(index), path);
+                    path.pop();
+                }
+            }
+            Kind::Scroll(spec) => self.place_scroll(node, *spec, inner, child_clip, index, path),
+            Kind::Leaf(_) => {}
+        }
+    }
+    fn overlay_rect(&self, anchor: RectPx, size: SizePx, preferred: Side) -> RectPx {
+        let positioned = |side| match side {
+            Side::Below => (anchor.x, anchor.bottom()),
+            Side::Above => (anchor.x, anchor.y - size.h),
+            Side::Right => (anchor.right(), anchor.y),
+            Side::Left => (anchor.x - size.w, anchor.y),
+        };
+        let opposite = match preferred {
+            Side::Below => Side::Above,
+            Side::Above => Side::Below,
+            Side::Right => Side::Left,
+            Side::Left => Side::Right,
+        };
+        let fits = |(x, y): (i32, i32)| {
+            x >= self.window.x
+                && y >= self.window.y
+                && x.saturating_add(size.w) <= self.window.right()
+                && y.saturating_add(size.h) <= self.window.bottom()
+        };
+        let first = positioned(preferred);
+        let (x, y) = if fits(first) {
+            first
+        } else {
+            let second = positioned(opposite);
+            if fits(second) {
+                second
+            } else {
+                first
+            }
+        };
+        RectPx {
+            x: x.clamp(
+                self.window.x,
+                self.window
+                    .right()
+                    .saturating_sub(size.w)
+                    .max(self.window.x),
+            ),
+            y: y.clamp(
+                self.window.y,
+                self.window
+                    .bottom()
+                    .saturating_sub(size.h)
+                    .max(self.window.y),
+            ),
+            w: size.w,
+            h: size.h,
+        }
+    }
+    fn place_wrap(
+        &mut self,
+        node: &Node,
+        inner: RectPx,
+        clip: RectPx,
+        parent: usize,
+        path: &mut Vec<usize>,
+    ) {
+        let wrap = node.flex.wrap.expect("checked");
+        let gap = self.px(node.flex.gap);
+        let cell = self.px(wrap.cell_w).max(1);
+        let columns = if wrap.columns > 0 {
+            wrap.columns
+        } else {
+            ((inner.w + gap) / (cell + gap)).max(1) as usize
+        };
+        let mut y = inner.y;
+        for row in node.children.chunks(columns).enumerate() {
+            let (row_index, children) = row;
+            let row_h = children
+                .iter()
+                .map(|c| self.intrinsic(c, Some(cell)).h)
+                .max()
+                .unwrap_or(0);
+            for (column, child) in children.iter().enumerate() {
+                let i = row_index * columns + column;
+                let x = inner
+                    .x
+                    .saturating_add((column as i32).saturating_mul(cell + gap));
+                path.push(i);
+                self.place(
+                    child,
+                    RectPx {
+                        x,
+                        y,
+                        w: cell,
+                        h: row_h,
+                    },
+                    clip,
+                    Some(parent),
+                    path,
+                );
+                path.pop();
+            }
+            y = y.saturating_add(row_h + gap);
+        }
+    }
+    fn place_linear(
+        &mut self,
+        node: &Node,
+        inner: RectPx,
+        clip: RectPx,
+        parent: usize,
+        path: &mut Vec<usize>,
+        row: bool,
+    ) {
+        let count = node.children.len();
+        if count == 0 {
+            return;
+        }
+        let gap = self.px(node.flex.gap);
+        let main = if row { inner.w } else { inner.h };
+        let cross = if row { inner.h } else { inner.w };
+        let budget = main
+            .saturating_sub(gap.saturating_mul(count.saturating_sub(1) as i32))
+            .max(0);
+        let mut lengths = vec![0_i32; count];
+        let mut fill = Vec::new();
+        for (i, child) in node.children.iter().enumerate() {
+            let axis = if row { child.size.w } else { child.size.h };
+            let natural = self.intrinsic(child, if row { None } else { Some(cross) });
+            let content = if row { natural.w } else { natural.h };
+            let (min, max) = self.limits(axis);
+            match axis.rule {
+                SizeRule::Fill(weight) => {
+                    lengths[i] = min;
+                    fill.push((i, weight, max));
+                }
+                SizeRule::Fixed(v) => lengths[i] = self.px(v).clamp(min, max),
+                SizeRule::Content => lengths[i] = content.clamp(min, max),
+            }
+        }
+        let used: i32 = lengths.iter().sum();
+        if used < budget && !fill.is_empty() {
+            self.allocate_fill(&mut lengths, &fill, budget - used);
+        }
+        let mut excess = lengths.iter().sum::<i32>().saturating_sub(budget);
+        if excess > 0 {
+            for (i, child) in node.children.iter().enumerate() {
+                let axis = if row { child.size.w } else { child.size.h };
+                if matches!(axis.rule, SizeRule::Content) && Self::shrinkable(child) {
+                    let (min, _) = self.limits(axis);
+                    let take = excess.min(lengths[i].saturating_sub(min));
+                    lengths[i] -= take;
+                    excess -= take;
+                }
+            }
+        }
+        let remaining = main
+            .saturating_sub(lengths.iter().sum::<i32>())
+            .saturating_sub(gap.saturating_mul(count.saturating_sub(1) as i32))
+            .max(0);
+        let start = match node.flex.justify {
+            Justify::Start | Justify::Between => 0,
+            Justify::Center => remaining / 2,
+            Justify::End => remaining,
+        };
+        let mut cursor = if row { inner.x } else { inner.y }.saturating_add(start);
+        let between = if matches!(node.flex.justify, Justify::Between) && count > 1 {
+            remaining / (count - 1) as i32
+        } else {
+            0
+        };
+        let between_rem = if matches!(node.flex.justify, Justify::Between) && count > 1 {
+            remaining % (count - 1) as i32
+        } else {
+            0
+        };
+        for (i, child) in node.children.iter().enumerate() {
+            let cross_rule = if row { child.size.h } else { child.size.w };
+            let natural = self.intrinsic(child, if row { Some(lengths[i]) } else { Some(cross) });
+            let natural_cross = if row { natural.h } else { natural.w };
+            let extent = if matches!(node.flex.align, Align::Stretch) {
+                self.resolved(cross_rule, natural_cross, cross)
+                    .max(cross.min(self.limits(cross_rule).1))
+            } else {
+                self.resolved(cross_rule, natural_cross, cross)
+            };
+            let across = match node.flex.align {
+                Align::Start | Align::Stretch => 0,
+                Align::Center => (cross - extent) / 2,
+                Align::End => cross - extent,
+            };
+            let rect = if row {
+                RectPx {
+                    x: cursor,
+                    y: inner.y.saturating_add(across),
+                    w: lengths[i],
+                    h: extent,
+                }
+            } else {
+                RectPx {
+                    x: inner.x.saturating_add(across),
+                    y: cursor,
+                    w: extent,
+                    h: lengths[i],
+                }
+            };
+            path.push(i);
+            self.place(child, rect, clip, Some(parent), path);
+            path.pop();
+            cursor = cursor
+                .saturating_add(lengths[i])
+                .saturating_add(gap)
+                .saturating_add(between)
+                .saturating_add(i32::from((i as i32) < between_rem));
+        }
+    }
+    fn shrinkable(node: &Node) -> bool {
+        match &node.kind {
+            Kind::Leaf(Leaf::Text(text)) => text.wrap || text.ellipsis,
+            _ => node.children.iter().any(Self::shrinkable),
+        }
+    }
+    fn allocate_fill(&self, lengths: &mut [i32], fill: &[(usize, u16, i32)], mut free: i32) {
+        let mut active: Vec<_> = fill.to_vec();
+        while free > 0 && !active.is_empty() {
+            let weight_sum: i64 = active.iter().map(|(_, w, _)| i64::from((*w).max(1))).sum();
+            let mut spent = 0;
+            let mut next = Vec::new();
+            let mut carry = 0_i64;
+            for (i, weight, max) in active {
+                carry += i64::from(free) * i64::from(weight.max(1));
+                let share = (carry / weight_sum) as i32;
+                carry %= weight_sum;
+                let add = share.min(max.saturating_sub(lengths[i]));
+                lengths[i] += add;
+                spent += add;
+                if lengths[i] < max {
+                    next.push((i, weight, max));
+                }
+            }
+            if spent == 0 {
+                break;
+            }
+            free -= spent;
+            active = next;
+        }
+    }
+    fn place_scroll(
+        &mut self,
+        node: &Node,
+        spec: ScrollSpec,
+        inner: RectPx,
+        clip: RectPx,
+        index: usize,
+        path: &mut Vec<usize>,
+    ) {
+        let Some(child) = node.children.first() else {
+            return;
+        };
+        let natural = self.intrinsic(
+            child,
+            match spec.axis {
+                ScrollAxis::Vertical => Some(inner.w),
+                _ => None,
+            },
+        );
+        let content = SizePx {
+            w: if matches!(spec.axis, ScrollAxis::Horizontal | ScrollAxis::Both) {
+                natural.w.max(inner.w)
+            } else {
+                inner.w
+            },
+            h: if matches!(spec.axis, ScrollAxis::Vertical | ScrollAxis::Both) {
+                natural.h.max(inner.h)
+            } else {
+                inner.h
+            },
+        };
+        self.laid.items[index].content_size = Some(content);
+        self.laid.items[index].scroll_viewport = Some(inner.size());
+        let offset = clamp_scroll(
+            *self.scroll.get(&node.key).unwrap_or(&Offset::default()),
+            content,
+            inner.size(),
+            spec.axis,
+        );
+        let applied = if spec.external {
+            Offset::default()
+        } else {
+            offset
+        };
+        let child_rect = RectPx {
+            x: inner.x.saturating_sub(applied.x),
+            y: inner.y.saturating_sub(applied.y),
+            w: content.w,
+            h: content.h,
+        };
+        path.push(0);
+        self.place(child, child_rect, clip.intersect(inner), Some(index), path);
+        path.pop();
+        if spec.bar {
+            let vertical = !matches!(spec.axis, ScrollAxis::Horizontal);
+            let viewport = if vertical { inner.h } else { inner.w };
+            let total = if vertical { content.h } else { content.w };
+            let pos = if vertical { offset.y } else { offset.x };
+            let track = if vertical {
+                RectPx {
+                    x: inner.right().saturating_sub(4.min(inner.w)),
+                    y: inner.y,
+                    w: 4.min(inner.w),
+                    h: inner.h,
+                }
+            } else {
+                RectPx {
+                    x: inner.x,
+                    y: inner.bottom().saturating_sub(4.min(inner.h)),
+                    w: inner.w,
+                    h: 4.min(inner.h),
+                }
+            };
+            let thumb_len = if total <= 0 {
+                viewport
+            } else {
+                ((i64::from(viewport) * i64::from(viewport)) / i64::from(total)) as i32
+            }
+            .clamp(0, viewport);
+            let travel = viewport - thumb_len;
+            let shift = if total <= viewport {
+                0
+            } else {
+                ((i64::from(pos) * i64::from(travel)) / i64::from(total - viewport)) as i32
+            };
+            let thumb = if vertical {
+                RectPx {
+                    x: track.x,
+                    y: track.y + shift,
+                    w: track.w,
+                    h: thumb_len,
+                }
+            } else {
+                RectPx {
+                    x: track.x + shift,
+                    y: track.y,
+                    w: thumb_len,
+                    h: track.h,
+                }
+            };
+            for (suffix, tag, rect) in [
+                (1_u64, KindTag::ScrollTrack, track),
+                (2, KindTag::ScrollThumb, thumb),
+            ] {
+                self.add(Item {
+                    key: node.key.service(suffix),
+                    parent: Some(index),
+                    rect,
+                    clip: clip.intersect(inner),
+                    depth: path.len() + 1,
+                    kind_tag: tag,
+                    node: path.clone(),
+                    round_clip: None,
+                    content_size: None,
+                    scroll_viewport: None,
+                    culled: rect.intersect(clip).w == 0 || rect.intersect(clip).h == 0,
+                    paint_hash: 0,
+                    fill: None,
+                    opacity: 1.0,
+                    behave: Behave::default(),
+                    scroll_spec: None,
+                    overlay: None,
+                    anim: None,
+                    dim: None,
+                    hover_paints: false,
+                    pressed_paints: false,
+                });
+            }
+        }
+    }
+}

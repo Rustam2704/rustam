@@ -1,0 +1,12 @@
+[package]
+name = "rustam-tray"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+calloop.workspace = true
+tiny-skia.workspace = true
+zbus.workspace = true
+
+[lints]
+workspace = true

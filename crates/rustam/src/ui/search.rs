@@ -1,0 +1,466 @@
+//! The search of the project column: the field at its top and the results that take the place of the sections.
+//!
+//! Who owns what:
+//! - the texts searched: `Model.index`, made together with the rows by `World::model` from the loaded data (the tags, the
+//!   title and first message of a conversation are not in the rows). The rule is the old hub's `Store::search`;
+//! - the query and who has the keyboard (the field): `Ui.search`, one copy. The query is the editor's text; there is no
+//!   copy of it anywhere else and no timer: the results are made from the model and the query at every rebuild;
+//! - the choice among the results (the highlighted row): `Search.cursor`, an index into the results; it goes back to
+//!   "none" when the text changes. The selected project and conversation stay the window's (`ViewState`): a choice from
+//!   the results is made through the same steps as a click on a row of the lists.
+use std::collections::HashMap;
+use rustam_edit::Editor;
+use rustam_tree::{Align, Color, Edges, Fills, Key, Kind, Leaf, Node, Offset, Span, Stroke, TextSpec, logical_px};
+use super::overview::{edit_key, edit_spans_with};
+use super::columns::Column;
+use super::model::{Model, ProjectRow, SessionRow};
+use super::text::rgba;
+use super::view::SEARCH_SCROLL;
+use super::widgets::{ACCENT, MUTED, fill, fixed, row_item, text};
+use super::Ui;
+use crate::app::{Cx, ImeArea, Pasted, Rect};
+use crate::wl::input::InputEvent;
+
+const PLACEHOLDER: &str = "Search projects and sessions";
+/// The height of a result row and of a group header (the rows of the lists).
+const ROW: f32 = 40.0;
+const HEADER: f32 = 28.0;
+
+/// What the search reads of one project.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProjectText { pub id: u64, pub name: String, pub path: String, pub title: String, pub summary: String, pub tags: Vec<String> }
+/// What the search reads of one saved conversation (`id` is the id of its row in the session column).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionText { pub id: u64, pub project_id: u64, pub title: String, pub first_prompt: String }
+/// All the texts the search looks through, in the order of the lists.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Index { pub projects: Vec<ProjectText>, pub sessions: Vec<SessionText> }
+/// The ids found: projects, and conversations as (row id, project id).
+#[derive(Debug, Default, PartialEq)]
+pub struct Hits { pub projects: Vec<u64>, pub sessions: Vec<(u64, u64)> }
+
+impl Index {
+    /// The old hub's rule: the query is trimmed and lowercased; empty finds nothing. A project matches when the query is
+    /// in its name, path, title, summary or one of its tags; a conversation when it is in its title or first message.
+    pub fn find(&self, query: &str) -> Hits {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() { return Hits::default(); }
+        let has = |s: &str| s.to_lowercase().contains(&q);
+        Hits {
+            projects: self.projects.iter().filter(|p| [&p.name, &p.path, &p.title, &p.summary].into_iter().any(|s| has(s)) || p.tags.iter().any(|t| has(t))).map(|p| p.id).collect(),
+            sessions: self.sessions.iter().filter(|s| has(&s.title) || has(&s.first_prompt)).map(|s| (s.id, s.project_id)).collect(),
+        }
+    }
+}
+
+/// One row of the results: the project, or the conversation (with the project it is in).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pick { Project(u64), Session { project: u64, row: u64 } }
+impl Pick {
+    fn key(self) -> Key {
+        match self { Pick::Project(id) => project_hit_key(id), Pick::Session { row, .. } => session_hit_key(row) }
+    }
+}
+pub fn field_key() -> Key { Key::from_text("search-projects") }
+pub fn project_hit_key(id: u64) -> Key { Key::from_text("search-project").child_number(id) }
+pub fn session_hit_key(id: u64) -> Key { Key::from_text("search-session").child_number(id) }
+
+/// The results for `query`: the projects, then the conversations, those the model has rows for.
+pub fn picks(model: &Model, query: &str) -> Vec<Pick> {
+    let hits = model.index.find(query);
+    if hits.projects.is_empty() && hits.sessions.is_empty() { return Vec::new(); }
+    let projects: std::collections::HashSet<u64> = model.projects.iter().map(|p| p.id).collect();
+    let sessions: std::collections::HashSet<(u64, u64)> = model.sessions.iter().map(|s| (s.id, s.project_id)).collect();
+    let found = hits.projects.into_iter().filter(|id| projects.contains(id)).map(Pick::Project);
+    found.chain(hits.sessions.into_iter().filter(|hit| sessions.contains(hit)).map(|(row, project)| Pick::Session { project, row })).collect()
+}
+
+fn header(key: &str, label: &str) -> (f32, Node) {
+    let mut n = text(Key::from_text(key), label, MUTED, 11.0, true);
+    n.size.h = fixed(HEADER); n.style.padding = Edges { left: 12.0, top: 8.0, right: 8.0, bottom: 0.0 };
+    (HEADER, n)
+}
+/// The rows of the list for the results `picks`: "Projects" and its rows, "Sessions" and its rows.
+pub fn rows(model: &Model, picks: &[Pick], cursor: Option<usize>) -> Vec<(f32, Node)> {
+    if picks.is_empty() {
+        let mut n = text(Key::from_text("search-none"), "Nothing found", MUTED, 11.0, true);
+        n.size.h = fixed(ROW); n.style.padding = Edges { left: 12.0, top: 12.0, right: 8.0, bottom: 0.0 };
+        return vec![(ROW, n)];
+    }
+    let projects: HashMap<u64, &ProjectRow> = model.projects.iter().map(|p| (p.id, p)).collect();
+    let sessions: HashMap<u64, &SessionRow> = model.sessions.iter().map(|s| (s.id, s)).collect();
+    let mut out = Vec::new();
+    let mut shown = (false, false);
+    for (i, pick) in picks.iter().enumerate() {
+        let selected = cursor == Some(i);
+        match *pick {
+            Pick::Project(id) => {
+                let Some(p) = projects.get(&id) else { continue };
+                if !std::mem::replace(&mut shown.0, true) { out.push(header("search-projects-header", "Projects")); }
+                out.push((ROW, row_item(pick.key(), &p.name, &p.subtitle, &p.time, p.status, selected, false)));
+            }
+            Pick::Session { project, row } => {
+                let Some(s) = sessions.get(&row) else { continue };
+                if !std::mem::replace(&mut shown.1, true) { out.push(header("search-sessions-header", "Sessions")); }
+                let place = projects.get(&project).map_or("", |p| p.name.as_str());
+                let subtitle = if s.time.is_empty() { place.to_string() } else { format!("{place} · {}", s.time) };
+                out.push((ROW, row_item(pick.key(), &s.name, &subtitle, "", s.status, selected, false)));
+            }
+        }
+    }
+    out
+}
+/// Where the row `at` starts in the list (logical pixels), and the top of its group's header when it is the group's first row.
+fn row_span(picks: &[Pick], at: usize) -> (f32, f32) {
+    let projects = picks.iter().filter(|p| matches!(p, Pick::Project(_))).count();
+    let (group_start, index_in_group) = if at < projects { (0.0, at) } else { (if projects > 0 { HEADER + projects as f32 * ROW } else { 0.0 }, at - projects) };
+    let top = group_start + HEADER + index_in_group as f32 * ROW;
+    (if index_in_group == 0 { group_start } else { top }, top + ROW)
+}
+
+/// The field and what it holds.
+pub struct Search { pub(super) editor: Editor, pub(super) focused: bool, cursor: Option<usize> }
+impl Default for Search {
+    fn default() -> Self { Self { editor: Editor::new(), focused: false, cursor: None } }
+}
+impl Search {
+    /// The query as the rule reads it.
+    pub fn query(&self) -> String { self.editor.text().trim().to_string() }
+    /// With a query the results replace the sections.
+    pub fn active(&self) -> bool { !self.query().is_empty() }
+}
+
+/// The field: a box with the label while it is empty and has no keyboard, the text and the caret otherwise.
+pub fn field_node(search: &Search) -> Node {
+    let mut n = Node::new(field_key(), Kind::Row);
+    n.size.w = fill(); n.size.h = fixed(30.0);
+    n.flex.align = Align::Center;
+    n.style.radius = 5.0;
+    n.style.padding = Edges { left: 7.0, top: 0.0, right: 7.0, bottom: 0.0 };
+    n.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: Some(rgba(28, 33, 38)), pressed: None, disabled: None, selected: None });
+    if search.focused { n.style.stroke = Some(Stroke { color: ACCENT, width: 1.0 }); }
+    n.behave.click = true; n.behave.hover = true; n.behave.cursor = rustam_tree::Cursor::Text;
+    let spans = if search.editor.text().is_empty() && !search.focused && search.editor.preedit().is_none() {
+        vec![Span { text: PLACEHOLDER.into(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None }]
+    } else {
+        edit_spans_with(&search.editor, 11.0, if search.focused { ACCENT } else { Color { r: 0, g: 0, b: 0, a: 0 } })
+    };
+    let mut body = Node::new(field_key().child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, ..TextSpec::default() })));
+    body.size.w = fill();
+    n.children.push(body);
+    n
+}
+
+fn first_line(text: &str) -> &str { text.split(['\r', '\n']).next().unwrap_or("") }
+
+impl Ui {
+    /// The results of the query held now.
+    fn search_picks(&self) -> Vec<Pick> { picks(&self.model, &self.search.query()) }
+    /// For `compose`: the field and, with a query, the rows of the results.
+    pub(super) fn search_parts(&self) -> (Node, Option<Vec<(f32, Node)>>) {
+        let rows = self.search.active().then(|| rows(&self.model, &self.search_picks(), self.search.cursor));
+        (field_node(&self.search), rows)
+    }
+    /// The field has the keyboard; it is shown (the panel back, the rail widened) and the terminal and the page's fields
+    /// give the keyboard up. Whatever was typed stays, selected, so that typing replaces it.
+    pub(super) fn search_open(&mut self, cx: &mut Cx) {
+        self.end_edit(true, cx);
+        if self.state.projects_hidden { self.state.projects_hidden = false; self.persist_columns(); }
+        if self.state.project_folded { let column = Column { folded: false, ..self.state.projects_column() }; self.state.set_projects_column(column); self.persist_columns(); }
+        self.search.focused = true;
+        self.focus_term = false;
+        self.search.editor.select_all();
+    }
+    /// The field gives the keyboard up. True when it had it.
+    pub(super) fn search_blur(&mut self, cx: &mut Cx) -> bool {
+        if !std::mem::take(&mut self.search.focused) { return false; }
+        cx.ime(None);
+        true
+    }
+    /// Esc with no one else taking it: a query that is there goes. True when it did.
+    pub(super) fn search_clear(&mut self) -> bool {
+        if self.search.editor.text().is_empty() { return false; }
+        self.search_set("");
+        true
+    }
+    fn search_set(&mut self, text: &str) {
+        self.search.editor.set_text(text);
+        self.search_changed();
+    }
+    /// The text changed: no row is chosen, the results start from their top.
+    fn search_changed(&mut self) {
+        self.search.cursor = None;
+        self.state.tree.scroll.remove(&SEARCH_SCROLL);
+    }
+    /// A click on the field, or on a result. `None` when the key is neither.
+    pub(super) fn search_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        if key == field_key() {
+            let was = self.search.focused;
+            self.end_edit(true, cx);
+            self.search.focused = true; self.focus_term = false;
+            return Some(!was);
+        }
+        let picks = self.search_picks();
+        let at = picks.iter().position(|p| p.key() == key)?;
+        Some(self.search_pick(at, picks[at]))
+    }
+    /// The choice of a result: the same steps as a click on a row of the lists. The project is chosen; a conversation
+    /// is chosen in it, and a conversation with a terminal takes the keyboard.
+    fn search_pick(&mut self, at: usize, pick: Pick) -> bool {
+        self.link.cancel_restore();
+        let (project, row) = match pick { Pick::Project(id) => (id, None), Pick::Session { project, row } => (project, Some(row)) };
+        let mut changed = self.select_project(project);
+        if changed { self.persist_project(); }
+        let moved = row.is_some_and(|row| self.select_session(row));
+        if moved { self.persist_tab(); changed = true; }
+        self.sync_pane(moved);
+        if moved && self.pane.is_some() { self.focus_term = true; }
+        changed | self.search.cursor.replace(at).is_none_or(|old| old != at)
+    }
+    /// Enter, and the script's `search-pick`: the result `at` is chosen and the field gives the keyboard up.
+    fn search_enter(&mut self, at: usize, cx: &mut Cx) -> bool {
+        let Some(&pick) = self.search_picks().get(at) else { return false };
+        self.search_blur(cx);
+        self.search_pick(at, pick);
+        true
+    }
+    /// The highlighted row one step on (`delta` is 1 or -1); the list scrolls to show it.
+    fn search_step(&mut self, delta: i32) {
+        let picks = self.search_picks();
+        if picks.is_empty() { return; }
+        let last = picks.len() as i32 - 1;
+        let next = match self.search.cursor { None => if delta > 0 { 0 } else { last }, Some(i) => (i as i32 + delta).clamp(0, last) } as usize;
+        self.search.cursor = Some(next);
+        let Some(view) = self.laid.get(SEARCH_SCROLL).map(|item| item.rect.h) else { return };
+        let scale = self.state.scale120;
+        let (top, bottom) = row_span(&picks, next);
+        let (top, bottom) = (logical_px(top, scale), logical_px(bottom, scale));
+        let offset = self.state.tree.scroll.get(&SEARCH_SCROLL).copied().unwrap_or_default().y;
+        let wanted = if top < offset { top } else if bottom > offset + view { bottom - view } else { offset };
+        if wanted != offset { self.state.tree.scroll.insert(SEARCH_SCROLL, Offset { x: 0, y: wanted }); }
+    }
+    /// After every layout: the input method stands at the start of the field while it has the keyboard.
+    pub(super) fn search_ime(&self, cx: &mut Cx) {
+        if !self.search.focused { return; }
+        let Some(field) = self.laid.get(field_key()) else { return };
+        let scale = self.state.scale120;
+        let (left, top) = (field.rect.x + logical_px(7.0, scale), field.rect.y + logical_px(6.0, scale));
+        cx.ime(Some(ImeArea { rect: Rect::new(left, top, left + 1, top + logical_px(18.0, scale).max(1)) }));
+    }
+    /// Everything the keyboard, the input method and the pointer bring while the field has the keyboard. True when the
+    /// event was taken. A press outside the field gives the keyboard up and goes on to what it hit.
+    pub(super) fn search_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        if !self.search.focused { return false; }
+        let before = self.search.editor.text();
+        match ev {
+            InputEvent::PointerButton { x, y, button: 0x110, pressed: true } => {
+                if !rustam_tree::hit(&self.laid, self.point(*x, *y)).contains(&field_key()) { self.search_blur(cx); self.rebuild(cx); }
+                return false;
+            }
+            InputEvent::Key { keysym, unshifted, mods, text, pressed: true, .. } => match *keysym {
+                // Esc: the text goes; with none, the field gives the keyboard up.
+                0xff1b => { if before.is_empty() { self.search_blur(cx); } else { self.search_set(""); } }
+                0xff0d | 0xff8d => { let at = self.search.cursor.unwrap_or(0); self.search_enter(at, cx); }
+                0xff52 => self.search_step(-1),
+                0xff54 => self.search_step(1),
+                _ => if !edit_key(&mut self.search.editor, *keysym, *unshifted, *mods, text.as_deref(), false, cx) { return false; },
+            },
+            InputEvent::Pasted { content: Pasted::Text(t), .. } => self.search.editor.insert(first_line(t)),
+            InputEvent::Pasted { .. } => return true,
+            InputEvent::Preedit { text, cursor } => { if text.is_empty() { self.search.editor.clear_preedit(); } else { self.search.editor.set_preedit(text, cursor.map(|c| c.0)); } }
+            InputEvent::Commit(t) => self.search.editor.commit_preedit(first_line(t)),
+            _ => return false,
+        }
+        if self.search.editor.text() != before { self.search_changed(); }
+        self.rebuild(cx);
+        true
+    }
+    /// The script's `search TEXT`: the field takes the keyboard and its text becomes `text` (empty clears it).
+    pub(super) fn script_search(&mut self, text: &str, cx: &mut Cx) -> (usize, u64) {
+        self.search_open(cx);
+        self.search_set(text);
+        self.rebuild(cx)
+    }
+    /// The script's `search-pick N`: Enter on the N-th row of the results (from 0).
+    pub(super) fn script_search_pick(&mut self, n: usize, cx: &mut Cx) -> (usize, u64) {
+        if self.search_enter(n, cx) { self.rebuild(cx) } else { (0, 0) }
+    }
+    /// Ctrl+Shift+F.
+    pub(super) fn search_chord(&mut self, cx: &mut Cx) -> (usize, u64) {
+        self.search_open(cx);
+        self.rebuild(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use crate::app::{Content, Size};
+    use crate::ui::model::Model;
+    use crate::ui::view::project_key;
+    use crate::ui::{ScriptAction, UiStats, parse_script};
+    use crate::wl::input::Modifiers;
+
+    fn project(id: u64, name: &str, path: &str, title: &str, summary: &str, tags: &[&str]) -> ProjectText {
+        ProjectText { id, name: name.into(), path: path.into(), title: title.into(), summary: summary.into(), tags: tags.iter().map(|t| t.to_string()).collect() }
+    }
+    fn session(id: u64, project_id: u64, title: &str, first_prompt: &str) -> SessionText { SessionText { id, project_id, title: title.into(), first_prompt: first_prompt.into() } }
+    fn index() -> Index {
+        Index {
+            projects: vec![
+                project(1, "alpha", "/work/alpha", "", "Builds the window", &["rust", "Panel"]),
+                project(2, "beta", "/srv/Gamma-tools", "Delta Board", "", &[]),
+            ],
+            sessions: vec![session(10, 1, "Fix the Tray", "please look at the zebra bug"), session(11, 2, "", "Second message here")],
+        }
+    }
+    #[test]
+    fn the_rule_of_the_old_hub_name_path_title_summary_tag_and_the_conversation_title_or_first_message() {
+        let index = index();
+        let projects = |q: &str| index.find(q).projects;
+        assert_eq!(projects("alph"), [1], "name");
+        assert_eq!(projects("srv/gamma"), [2], "path");
+        assert_eq!(projects("delta board"), [2], "title");
+        assert_eq!(projects("the window"), [1], "summary");
+        assert_eq!(projects("panel"), [1], "tag");
+        assert_eq!(projects("PANEL"), [1], "case does not count");
+        assert_eq!(projects("  RUST  "), [1], "the query is trimmed");
+        assert_eq!(projects("a"), [1, 2], "the order of the lists");
+        assert!(projects("nothing like it").is_empty());
+        let sessions = |q: &str| index.find(q).sessions;
+        assert_eq!(sessions("tray"), [(10, 1)], "title");
+        assert_eq!(sessions("ZEBRA"), [(10, 1)], "first message, case does not count");
+        assert_eq!(sessions("second message"), [(11, 2)]);
+        assert!(sessions("alpha").is_empty(), "a project's name is not a conversation's text");
+        assert_eq!(index.find(""), Hits::default());
+        assert_eq!(index.find("   "), Hits::default(), "an empty query finds nothing");
+    }
+
+    struct Rig { ui: Ui, cx: Cx }
+    fn rig(model: Model) -> Rig {
+        let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        Rig { ui, cx }
+    }
+    fn key(r: &mut Rig, keysym: u32, text: Option<&str>, mods: Modifiers) {
+        let unshifted = if (0x41..=0x5a).contains(&keysym) { keysym + 0x20 } else { keysym };
+        r.ui.event(InputEvent::Key { raw: 7, keysym, unshifted, base: unshifted, keypad: false, text: text.map(str::to_string), mods, pressed: true, repeat: false }, &mut r.cx);
+        r.ui.event(InputEvent::Key { raw: 7, keysym, unshifted, base: unshifted, keypad: false, text: None, mods, pressed: false, repeat: false }, &mut r.cx);
+    }
+    fn typed(r: &mut Rig, s: &str) { for c in s.chars() { key(r, c as u32, Some(&c.to_string()), Modifiers::default()); } }
+    fn plain(r: &mut Rig, keysym: u32) { key(r, keysym, None, Modifiers::default()); }
+    fn open(r: &mut Rig) { key(r, 0x46, None, Modifiers { ctrl: true, shift: true, ..Modifiers::default() }); }
+    fn has(r: &Rig, k: Key) -> bool { r.ui.laid.get(k).is_some() }
+    fn section(i: u64) -> Key { Key::from_text("section").child_number(i) }
+    fn click(r: &mut Rig, k: Key) {
+        let b = r.ui.laid.get(k).unwrap_or_else(|| panic!("{k:?} is not laid out")).rect;
+        let (x, y) = (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2));
+        r.ui.event(InputEvent::PointerMove { x, y }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, &mut r.cx);
+    }
+
+    #[test]
+    fn ctrl_shift_f_takes_the_keyboard_from_the_terminal_and_the_typing_goes_to_the_field() {
+        let mut r = rig(Model::sample());
+        r.ui.focus_term = true;
+        open(&mut r);
+        assert!(r.ui.search.focused && !r.ui.focus_term, "the field has the keyboard, the terminal has not");
+        typed(&mut r, "ab");
+        assert_eq!(r.ui.search.editor.text(), "ab");
+        assert!(r.ui.swallowed.is_empty(), "the combination's release was taken");
+        let field = r.ui.laid.get(field_key()).unwrap().rect;
+        assert!(field.w > 0 && r.ui.search.focused);
+    }
+    #[test]
+    fn typing_replaces_the_sections_with_results_and_esc_brings_back_the_sections_and_the_choice() {
+        let mut r = rig(Model::sample());
+        assert!(has(&r, section(0)) && has(&r, project_key(1)));
+        open(&mut r);
+        typed(&mut r, "project 7");
+        assert!(has(&r, project_hit_key(6)), "Project 7 is a result");
+        assert!(!has(&r, section(0)) && !has(&r, project_key(1)) && !has(&r, project_key(0)), "the sections are gone");
+        assert!(has(&r, Key::from_text("search-projects-header")) && !has(&r, Key::from_text("search-sessions-header")));
+        assert_eq!(r.ui.state.selected_project, 0, "typing chooses nothing");
+        plain(&mut r, 0xff1b);
+        assert_eq!(r.ui.search.editor.text(), "");
+        assert!(has(&r, section(0)) && has(&r, project_key(1)) && !has(&r, project_hit_key(6)));
+        assert_eq!(r.ui.state.selected_project, 0, "the choice is where it was");
+        assert!(r.ui.search.focused, "the first Esc clears the text");
+        plain(&mut r, 0xff1b);
+        assert!(!r.ui.search.focused && !r.cx.take_quit(), "the second gives the keyboard up and does not quit");
+    }
+    #[test]
+    fn sessions_are_results_too_and_a_query_with_no_hit_says_so() {
+        let mut r = rig(Model::sample());
+        open(&mut r);
+        typed(&mut r, "task 13");
+        assert!(has(&r, Key::from_text("search-sessions-header")) && has(&r, session_hit_key(12)) && !has(&r, Key::from_text("search-projects-header")));
+        typed(&mut r, "zzz");
+        assert!(has(&r, Key::from_text("search-none")) && !has(&r, session_hit_key(12)));
+    }
+    #[test]
+    fn enter_on_a_found_conversation_chooses_its_project_and_row() {
+        let mut r = rig(Model::sample());
+        r.ui.run_script(ScriptAction::SelectProject(5), &mut r.cx);
+        assert_eq!(r.ui.state.selected_project, 5);
+        open(&mut r);
+        typed(&mut r, "sample task 13");
+        plain(&mut r, 0xff54);
+        assert_eq!(r.ui.search.cursor, Some(0));
+        plain(&mut r, 0xff0d);
+        assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (0, Some(12)), "the project of the conversation and the row");
+        assert!(!r.ui.search.focused, "the keyboard is given up");
+        assert!(has(&r, session_hit_key(12)), "the results stay until the text goes");
+        // Esc with the keyboard elsewhere clears the query instead of quitting.
+        plain(&mut r, 0xff1b);
+        assert!(!r.cx.take_quit() && r.ui.search.editor.text().is_empty() && has(&r, section(0)));
+        assert_eq!(r.ui.state.selected_session, Some(12));
+    }
+    #[test]
+    fn a_click_on_a_project_result_chooses_it_and_arrows_walk_the_results() {
+        let mut r = rig(Model::sample());
+        open(&mut r);
+        typed(&mut r, "project 3");
+        let ids: Vec<u64> = picks(&r.ui.model, "project 3").into_iter().filter_map(|p| if let Pick::Project(id) = p { Some(id) } else { None }).collect();
+        assert!(!ids.is_empty());
+        plain(&mut r, 0xff52);
+        assert_eq!(r.ui.search.cursor, Some(picks(&r.ui.model, "project 3").len() - 1), "Up from nothing is the last row");
+        plain(&mut r, 0xff54);
+        plain(&mut r, 0xff54);
+        assert_eq!(r.ui.search.cursor, Some(picks(&r.ui.model, "project 3").len() - 1), "the end stops the walk");
+        click(&mut r, project_hit_key(ids[0]));
+        assert_eq!(r.ui.state.selected_project, ids[0]);
+        assert!(!r.ui.search.focused, "the press outside the field gave the keyboard up");
+    }
+    #[test]
+    fn the_script_types_into_the_field_picks_a_row_and_an_empty_text_clears() {
+        let actions = parse_script("search sample task 13;search-pick 0;search").unwrap();
+        assert!(matches!(&actions[0], ScriptAction::Search(t) if t == "sample task 13"));
+        assert!(matches!(actions[1], ScriptAction::SearchPick(0)) && matches!(&actions[2], ScriptAction::Search(t) if t.is_empty()));
+        let mut r = rig(Model::sample());
+        r.ui.run_script(ScriptAction::SelectProject(5), &mut r.cx);
+        r.ui.run_script(actions[0].clone(), &mut r.cx);
+        assert!(r.ui.search.focused && has(&r, session_hit_key(12)));
+        r.ui.run_script(actions[1].clone(), &mut r.cx);
+        assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (0, Some(12)));
+        r.ui.run_script(actions[2].clone(), &mut r.cx);
+        assert!(r.ui.search.editor.text().is_empty() && has(&r, section(0)));
+        assert_eq!(r.ui.run_script(ScriptAction::SearchPick(9), &mut r.cx), (0, 0), "no such row: nothing happens");
+    }
+    #[test]
+    fn the_chord_shows_the_field_when_the_column_is_folded_and_a_press_elsewhere_gives_the_keyboard_up() {
+        let mut r = rig(Model::sample());
+        r.ui.state.project_folded = true;
+        r.ui.rebuild(&mut r.cx);
+        assert!(!has(&r, field_key()), "the rail has no field");
+        open(&mut r);
+        assert!(!r.ui.state.project_folded && has(&r, field_key()));
+        click(&mut r, section(0));
+        assert!(!r.ui.search.focused);
+        click(&mut r, field_key());
+        assert!(r.ui.search.focused);
+    }
+}

@@ -1,0 +1,330 @@
+//! The window of settings (the item "Settings…" of the account menu): the group "Trash" of the old hub — the row
+//! "Deleted and moved sessions" with a count under it and the button "Empty".
+//!
+//! Who owns what:
+//! - which page is open, what it shows (counting, the count, the failure, emptying) and which button has the focus: the
+//!   page `Page`, held by `Dialog::Settings` in `Ui.dialog` (so the dialog's modality, keys and Esc are the dialog's).
+//!   Whether the count is being made is the page's state `Counting`, nobody else's;
+//! - the right to empty and the one worker: `Trash` (the field `Ui.trash`). The right is given once, when the window
+//!   starts to read real data (`go_live`), by `write::empty_trash_access`; the emptying itself checks it again
+//!   (`write::empty_trash`). A worker is one thread that ends with its job (a count, or the emptying), one at a time;
+//!   the result comes to the loop through a channel and is taken in `Ui::wake`. Counting happens when the page opens
+//!   and after an emptying: on no timer;
+//! - the sample window (`--sample`) counts nothing: the page says "sample data" and "Empty" is dimmed.
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::rc::Rc;
+use calloop::{LoopHandle, channel};
+use rustam_data::store::sessions_fs;
+use rustam_data::write::{self, Access};
+use rustam_tree::{Key, Kind, Leaf, Node};
+use crate::wl::Win;
+use super::account::pipe;
+use super::dialog::{Dialog, dialog_key};
+use super::text::rgba;
+use super::widgets::{MUTED, fill, text};
+
+const COUNT_FAILED: &str = "Could not count the trash";
+const WORKER_STOPPED: &str = "the worker stopped";
+
+/// What a worker does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Job { Count, Empty }
+/// How many copies and bytes the trash holds (or held, for an emptying) and where it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sizes { pub entries: usize, pub bytes: u64, pub root: PathBuf }
+/// What a worker found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Done { Counted(Result<Sizes, String>), Emptied(Result<Sizes, String>) }
+
+/// Bytes as the old hub shows them: B / KB / MB / GB / TB, one decimal above bytes.
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 { return format!("{bytes} B"); }
+    let (mut value, mut unit) = (bytes as f64, 0);
+    while value >= 1024.0 && unit < UNITS.len() - 1 { value /= 1024.0; unit += 1; }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+fn sizes(usage: sessions_fs::TrashUsage) -> Sizes { Sizes { entries: usage.entries, bytes: usage.bytes, root: sessions_fs::trash_root() } }
+fn count_now() -> Done {
+    Done::Counted(std::panic::catch_unwind(|| sizes(sessions_fs::trash_usage())).map_err(|_| COUNT_FAILED.to_owned()))
+}
+fn empty_now() -> Done {
+    Done::Emptied(match std::panic::catch_unwind(write::empty_trash) {
+        Ok(Ok(removed)) => Ok(sizes(removed)),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(WORKER_STOPPED.to_owned()),
+    })
+}
+
+/// The right to empty and the one worker of the trash.
+#[derive(Default)]
+pub struct Trash {
+    /// The window reads the real hub data (not the `--sample` one).
+    live: bool,
+    /// Why emptying is off (a real folder), or `None` when it is allowed.
+    denied: Option<&'static str>,
+    /// A worker is running; `again`: a count was asked for meanwhile (the running one may be out of date).
+    busy: bool,
+    again: bool,
+    inbox: Rc<RefCell<VecDeque<Done>>>,
+    tx: Option<channel::Sender<Done>>,
+    /// The jobs started, for the tests (the worker is not started without a loop).
+    #[cfg(test)]
+    pub asked: Vec<Job>,
+}
+impl Trash {
+    /// The window reads real data: counting is on, and `access` says whether emptying is allowed.
+    pub fn go_live(&mut self, access: &Access) {
+        self.live = true;
+        self.denied = match access { Access::Granted(_) => None, Access::Denied(phrase) => Some(phrase) };
+    }
+    pub fn attach(&mut self, handle: &LoopHandle<'static, Win>) { self.tx = pipe(handle, self.inbox.clone(), "trash"); }
+    fn start(&mut self, job: Job) {
+        self.busy = true;
+        #[cfg(test)]
+        self.asked.push(job);
+        let Some(tx) = self.tx.clone() else { return };
+        std::thread::spawn(move || { let _ = tx.send(match job { Job::Count => count_now(), Job::Empty => empty_now() }); });
+    }
+    /// Ask for a job; one worker at a time. A count asked for while a worker runs is made right after it (the running
+    /// one is not shown). True when the job will run.
+    pub fn ask(&mut self, job: Job) -> bool {
+        if !self.live { return false; }
+        if self.busy {
+            if job == Job::Count { self.again = true; }
+            return job == Job::Count;
+        }
+        self.start(job);
+        true
+    }
+    /// The next finished job that is to be shown.
+    pub fn pop(&mut self) -> Option<Done> {
+        loop {
+            let done = self.inbox.borrow_mut().pop_front()?;
+            self.busy = false;
+            if std::mem::take(&mut self.again) && matches!(done, Done::Counted(_)) { self.start(Job::Count); continue; }
+            return Some(done);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State { Sample, Counting, Count(Sizes), Failed(String), Emptying }
+
+/// The open window of settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page {
+    pub state: State,
+    /// 0 "Empty", 1 "Close" (what Enter presses).
+    pub focus: usize,
+    denied: Option<&'static str>,
+}
+impl Page {
+    pub fn open(trash: &Trash) -> Self {
+        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied }
+    }
+    /// "Empty" works: emptying is allowed and the trash holds something that was counted.
+    pub fn can_empty(&self) -> bool { self.denied.is_none() && matches!(&self.state, State::Count(s) if s.entries > 0) }
+    pub fn caption(&self) -> String {
+        match &self.state {
+            State::Sample => "sample data".to_owned(),
+            State::Counting => "Counting…".to_owned(),
+            State::Emptying => "Emptying…".to_owned(),
+            State::Count(s) => format!("{} copies · {} · {}", s.entries, human_size(s.bytes), s.root.display()),
+            State::Failed(text) => text.clone(),
+        }
+    }
+}
+
+fn wrapped(key: Key, value: &str, size: f32) -> Node {
+    let mut n = text(key, value, MUTED, size, false);
+    if let Kind::Leaf(Leaf::Text(spec)) = &mut n.kind { spec.wrap = true; }
+    n.size.w = fill();
+    n
+}
+/// The lines above the buttons: the title, the group, the row and what is under it.
+pub fn content(page: &Page) -> Vec<Node> {
+    let key = dialog_key();
+    let mut out = vec![
+        text(key.child_text("title"), "Settings", rgba(240, 245, 248), 16.0, false),
+        text(key.child_text("group"), "Trash", MUTED, 12.0, false),
+        text(key.child_text("row"), "Deleted and moved sessions", rgba(225, 235, 240), 13.0, false),
+        wrapped(key.child_text("caption"), &page.caption(), 12.0),
+    ];
+    if let (Some(phrase), false) = (page.denied, page.state == State::Sample) { out.push(wrapped(key.child_text("denied"), phrase, 12.0)); }
+    out
+}
+
+impl super::Ui {
+    /// "Settings…": the page opens (the menus close) and the trash is counted.
+    pub(super) fn open_settings(&mut self, cx: &mut crate::app::Cx) {
+        self.close_chrome();
+        self.open_dialog(Dialog::Settings(Box::new(Page::open(&self.trash))), cx);
+        self.trash.ask(Job::Count);
+    }
+    /// The button "Empty" (or the script's word): only a page that may empty starts it.
+    pub(super) fn empty_trash_now(&mut self, cx: &mut crate::app::Cx) {
+        let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
+        if !page.can_empty() || !self.trash.ask(Job::Empty) { return; }
+        page.state = State::Emptying;
+        self.rebuild(cx);
+    }
+    /// What the workers finished, taken in `wake`.
+    pub(super) fn take_trash(&mut self, cx: &mut crate::app::Cx) {
+        while let Some(done) = self.trash.pop() { self.trash_done(done, cx); }
+    }
+    fn trash_done(&mut self, done: Done, cx: &mut crate::app::Cx) {
+        match done {
+            Done::Counted(result) => {
+                let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
+                page.state = match result { Ok(found) => State::Count(found), Err(text) => State::Failed(text) };
+                self.rebuild(cx);
+            }
+            Done::Emptied(result) => {
+                match result {
+                    Ok(removed) => self.toast(format!("Trash emptied: {} freed", human_size(removed.bytes)), cx),
+                    Err(error) => self.toast_error(format!("Could not empty the trash: {error}"), cx),
+                }
+                // Whatever came of it, what is left is counted again.
+                let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
+                page.state = State::Counting;
+                self.trash.ask(Job::Count);
+                self.rebuild(cx);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::app::Content;
+    use super::*;
+    use std::sync::Arc;
+    use crate::app::{Cx, Size};
+    use crate::ui::dialog::button_key;
+    use crate::ui::model::Model;
+    use crate::ui::{Ui, UiStats, account, parse_script};
+    use crate::wl::input::InputEvent;
+
+    fn rig(access: Option<Access>) -> (Ui, Cx) {
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        if let Some(access) = access { ui.trash.go_live(&access); }
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        (ui, cx)
+    }
+    fn click(ui: &mut Ui, cx: &mut Cx, key: Key) {
+        let b = ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect;
+        let (x, y) = (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2));
+        ui.event(InputEvent::PointerMove { x, y }, cx);
+        ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, cx);
+        ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, cx);
+    }
+    fn texts(node: &Node, out: &mut Vec<String>) {
+        if let Kind::Leaf(Leaf::Text(spec)) = &node.kind { out.push(spec.spans.iter().map(|s| s.text.as_str()).collect()); }
+        for child in &node.children { texts(child, out); }
+    }
+    fn has(ui: &Ui, wanted: &str) -> bool { let mut all = Vec::new(); texts(&ui.root, &mut all); all.iter().any(|t| t == wanted) }
+    fn open_from_menu(ui: &mut Ui, cx: &mut Cx) {
+        click(ui, cx, account::bar_key());
+        click(ui, cx, account::item_key(0));
+    }
+    fn found(entries: usize, bytes: u64) -> Sizes { Sizes { entries, bytes, root: PathBuf::from("/x/trash") } }
+    fn feed(ui: &mut Ui, cx: &mut Cx, done: Done) { ui.trash.inbox.borrow_mut().push_back(done); ui.take_trash(cx); }
+    fn granted() -> Option<Access> { Some(Access::Granted(write::Why::Copy)) }
+    fn denied() -> Option<Access> {
+        let real = write::real_home().expect("a home folder").join(".local/share/claude-hub/trash");
+        Some(write::empty_trash_access(&real))
+    }
+
+    #[test]
+    fn the_item_opens_the_page_which_counts_and_the_count_changes_the_caption() {
+        let (mut ui, mut cx) = rig(granted());
+        open_from_menu(&mut ui, &mut cx);
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.state == State::Counting) && !ui.account.open);
+        for line in ["Settings", "Trash", "Deleted and moved sessions", "Counting…", "Empty", "Close"] { assert!(has(&ui, line), "{line}"); }
+        assert_eq!(ui.trash.asked, vec![Job::Count], "one count, asked when the page opened");
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(3, 1536))));
+        assert!(has(&ui, "3 copies · 1.5 KB · /x/trash") && !has(&ui, "Counting…"));
+        feed(&mut ui, &mut cx, Done::Counted(Err("Could not count the trash".into())));
+        assert!(has(&ui, "Could not count the trash"));
+        feed(&mut ui, &mut cx, Done::Counted(Err("boom".into())));
+        assert!(has(&ui, "boom"), "the text of the failure is shown");
+        assert_eq!((human_size(0), human_size(1023), human_size(1024), human_size(3 << 30)), ("0 B".into(), "1023 B".into(), "1.0 KB".into(), "3.0 GB".into()));
+    }
+    #[test]
+    fn a_count_is_made_one_at_a_time_and_the_one_that_ran_over_a_newer_ask_is_not_shown() {
+        let (mut ui, mut cx) = rig(granted());
+        ui.open_settings(&mut cx);
+        assert!(ui.trash.ask(Job::Count), "queued");
+        assert_eq!(ui.trash.asked, vec![Job::Count], "no second worker while one runs");
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(9, 9))));
+        assert_eq!(ui.trash.asked, vec![Job::Count, Job::Count], "the queued one started when the first ended");
+        assert!(has(&ui, "Counting…"), "the old count was not shown");
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(1, 10))));
+        assert!(has(&ui, "1 copies · 10 B · /x/trash"));
+    }
+    #[test]
+    fn empty_is_dimmed_and_calls_nothing_while_it_is_denied() {
+        let (mut ui, mut cx) = rig(denied());
+        ui.open_settings(&mut cx);
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(2, 100))));
+        assert!(has(&ui, "Emptying is available after the old hub is replaced"));
+        click(&mut ui, &mut cx, button_key(0));
+        ui.run_script(parse_script("settings-empty").unwrap().remove(0), &mut cx);
+        assert_eq!(ui.trash.asked, vec![Job::Count], "nothing was asked");
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.state == State::Count(found(2, 100))) && !ui.toasts.is_shown());
+        // Enter on the dimmed button does nothing as well.
+        if let Some(Dialog::Settings(p)) = ui.dialog.as_mut() { p.focus = 0; }
+        ui.event(InputEvent::Key { raw: 7, keysym: 0xff0d, unshifted: 0xff0d, base: 0xff0d, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, &mut cx);
+        assert!(ui.dialog.is_some() && ui.trash.asked == vec![Job::Count]);
+    }
+    #[test]
+    fn empty_with_the_right_calls_the_emptying_and_then_counts_again() {
+        let (mut ui, mut cx) = rig(granted());
+        ui.run_script(parse_script("settings-open").unwrap().remove(0), &mut cx);
+        // Nothing to empty yet (still counting), then an empty trash: dimmed.
+        click(&mut ui, &mut cx, button_key(0));
+        assert_eq!(ui.trash.asked, vec![Job::Count]);
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(0, 0))));
+        click(&mut ui, &mut cx, button_key(0));
+        assert_eq!(ui.trash.asked, vec![Job::Count], "an empty trash has nothing to empty");
+        ui.open_settings(&mut cx);
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(2, 2048))));
+        click(&mut ui, &mut cx, button_key(0));
+        assert_eq!(ui.trash.asked, vec![Job::Count, Job::Count, Job::Empty]);
+        assert!(has(&ui, "Emptying…") && ui.dialog.is_some());
+        feed(&mut ui, &mut cx, Done::Emptied(Ok(found(2, 2048))));
+        assert_eq!(ui.toasts.current(), Some(("Trash emptied: 2.0 KB freed", false)));
+        assert_eq!(ui.trash.asked.last(), Some(&Job::Count), "a new count follows");
+        assert!(has(&ui, "Counting…"));
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(0, 0))));
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(1, 1))));
+        ui.run_script(parse_script("settings-empty").unwrap().remove(0), &mut cx);
+        feed(&mut ui, &mut cx, Done::Emptied(Err("nope".into())));
+        assert!(ui.toasts.is_shown() && has(&ui, "Counting…"));
+    }
+    #[test]
+    fn esc_closes_the_page_and_a_closed_page_takes_a_late_count_without_opening() {
+        let (mut ui, mut cx) = rig(granted());
+        ui.open_settings(&mut cx);
+        ui.event(InputEvent::Key { raw: 7, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, &mut cx);
+        assert!(ui.dialog.is_none() && !has(&ui, "Deleted and moved sessions"));
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(1, 1))));
+        assert!(ui.dialog.is_none());
+    }
+    #[test]
+    fn the_sample_window_counts_nothing_and_empty_is_dimmed() {
+        let (mut ui, mut cx) = rig(None);
+        open_from_menu(&mut ui, &mut cx);
+        assert!(has(&ui, "sample data") && !has(&ui, "Counting…"));
+        assert!(ui.trash.asked.is_empty());
+        click(&mut ui, &mut cx, button_key(0));
+        assert!(ui.trash.asked.is_empty() && !ui.trash.ask(Job::Count) && !ui.toasts.is_shown());
+        click(&mut ui, &mut cx, button_key(1));
+        assert!(ui.dialog.is_none());
+    }
+}

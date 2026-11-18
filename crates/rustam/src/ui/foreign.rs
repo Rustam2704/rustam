@@ -1,0 +1,165 @@
+//! The card of a conversation that runs in another terminal (a live record of the store whose process is not a rustam
+//! session): "Show its window", "Process monitor" and "Read".
+//!
+//! Who owns what: the pid is on the row (`SessionRow::foreign_pid`, from the store's live record); the card is drawn by
+//! `view::foreign_card`; "Read" is `ViewState::reading` (the reader opens for that row only until the selection changes).
+//! The calls to the outside world (the window activation, the start of the monitor) are `Hooks`, replaceable in tests.
+use super::Ui;
+use super::view::selected_foreign;
+
+impl Ui {
+    fn foreign_pid(&self) -> Option<u32> { selected_foreign(&self.model, &self.state).and_then(|row| row.foreign_pid) }
+    /// "Show its window": the window of the terminal that holds the process (the process or one of its ancestors) comes forward.
+    pub(super) fn foreign_show(&mut self) -> bool {
+        let Some(pid) = self.foreign_pid() else { return false };
+        let result = (self.link.hooks.focus)(&rustam_client::focus::ancestors(pid));
+        self.set_command_note(result.err().map(|e| format!("окно не выведено: {e}")));
+        true
+    }
+    /// "Process monitor": the first of the monitor commands that starts.
+    pub(super) fn foreign_monitor(&mut self) -> bool {
+        let Some(pid) = self.foreign_pid() else { return false };
+        let mut last = None;
+        let mut started = false;
+        for command in rustam_client::focus::monitor_commands(pid) {
+            match (self.link.hooks.spawn)(self.handle.as_ref(), command) {
+                Ok(_) => { started = true; break; }
+                Err(error) => last = Some(error.to_string()),
+            }
+        }
+        self.set_command_note((!started).then(|| format!("монитор процесса не запущен: {}", last.unwrap_or_else(|| "нет команд".into()))));
+        true
+    }
+    /// "Read": the reader of this conversation takes the work area in place of the card.
+    pub(super) fn foreign_read(&mut self) -> bool {
+        let Some(id) = selected_foreign(&self.model, &self.state).filter(|row| row.transcript.is_some()).map(|row| row.id) else { return false };
+        self.state.reading = Some(id);
+        self.sync_pane(true);
+        true
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use rustam_client::launch::{PendingSession, SessionRequest};
+    use rustam_proto::ProgramState;
+    use rustam_tree::Key;
+    use super::super::Ui;
+    use super::super::UiStats;
+    use super::super::model::{BgRow, Model, OwnState, ProjectRow, SessionRow, Status};
+    use super::super::view::{FOREIGN_MONITOR, FOREIGN_READ, FOREIGN_SHOW, background_key, session_key};
+    use crate::app::{Content, Cx, Rect, Size};
+    use crate::wl::input::InputEvent;
+
+    type Log<T> = Rc<RefCell<Vec<T>>>;
+    /// The window with its calls to the outside world replaced by records; `dir` is the folder of the one project.
+    pub(in crate::ui) struct Rig { pub ui: Ui, pub cx: Cx, pub started: Log<SessionRequest>, pub focused: Log<Vec<u32>>, pub spawned: Log<(String, Vec<String>)>, pub trusted: Rc<Cell<u32>>, pub dir: std::path::PathBuf }
+    fn row(id: u64, terminal: Option<&str>, pid: Option<u32>, transcript: bool) -> SessionRow {
+        SessionRow { id, project_id: 0, name: format!("s{id}"), subtitle: String::new(), live: true, status: Status::Idle, time: String::new(), terminal: terminal.map(str::to_string), card: None,
+            own: terminal.map(|_| OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 }), transcript: transcript.then(|| std::path::PathBuf::from("/nonexistent/t.jsonl")), claude: Some(format!("c{id}")), foreign_pid: pid }
+    }
+    pub(in crate::ui) fn rig(name: &str) -> Rig {
+        let base = std::env::temp_dir().join(format!("rustam-t42-{}-{name}", std::process::id()));
+        let dir = base.join("p");
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = ProjectRow { id: 0, name: "p".into(), path: "/p".into(), dir: dir.clone(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: None };
+        let background = vec![BgRow { id: 9, project_id: 0, name: "job".into(), subtitle: String::new(), status: Status::Idle, time: String::new(), job: "bg-9".into() }];
+        let sessions = vec![row(1, Some("s1"), None, false), row(2, None, Some(std::process::id()), true), row(3, None, None, true)];
+        let model = Model { projects: vec![project], sessions, background, background_total: 1, ..Model::default() };
+        let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let file = base.join("window.json");
+        let _ = std::fs::remove_file(&file);
+        ui.open_state(file);
+        let started: Log<SessionRequest> = Log::default();
+        let focused: Log<Vec<u32>> = Log::default();
+        let spawned: Log<(String, Vec<String>)> = Log::default();
+        let requests = started.clone();
+        ui.link.hooks.start = Box::new(move |request| { requests.borrow_mut().push(request); Ok(PendingSession { id: "n1".into(), job: 1 }) });
+        let trusted = Rc::new(Cell::new(0));
+        let count = trusted.clone();
+        ui.link.hooks.trust = Box::new(move |_| { count.set(count.get() + 1); Ok(true) });
+        let log = focused.clone();
+        ui.link.hooks.focus = Box::new(move |pids| { log.borrow_mut().push(pids.to_vec()); Ok(()) });
+        let programs = spawned.clone();
+        ui.link.hooks.spawn = Box::new(move |_, command| {
+            programs.borrow_mut().push((command.get_program().to_string_lossy().into_owned(), command.get_args().map(|a| a.to_string_lossy().into_owned()).collect()));
+            Ok(1)
+        });
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        cx.take_marks(Rect::new(0, 0, 1405, 942));
+        Rig { ui, cx, started, focused, spawned, trusted, dir }
+    }
+    pub(in crate::ui) fn click(r: &mut Rig, key: Key) {
+        let b = r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect;
+        let (x, y) = (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2));
+        r.ui.event(InputEvent::PointerMove { x, y }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, &mut r.cx);
+    }
+    fn card_shown(r: &Rig) -> bool { r.ui.laid.get(Key::from_text("foreign-card")).is_some() }
+
+    #[test]
+    fn a_live_row_of_the_store_shows_the_card_and_a_rustam_session_does_not() {
+        let mut r = rig("card");
+        click(&mut r, session_key(2));
+        assert!(card_shown(&r) && r.ui.laid.get(Key::from_text(FOREIGN_SHOW)).is_some() && r.ui.laid.get(Key::from_text(FOREIGN_MONITOR)).is_some() && r.ui.laid.get(Key::from_text(FOREIGN_READ)).is_some());
+        assert!(r.ui.reader.node(&r.ui.state, None).is_none(), "the reader is not open: the card is");
+        click(&mut r, session_key(1));
+        assert!(!card_shown(&r), "a rustam session has its terminal, not the card");
+        click(&mut r, session_key(3));
+        assert!(!card_shown(&r), "a saved conversation (no process) has no card");
+    }
+    #[test]
+    fn show_its_window_asks_for_the_process_and_its_ancestors() {
+        let mut r = rig("show");
+        click(&mut r, session_key(2));
+        click(&mut r, Key::from_text(FOREIGN_SHOW));
+        assert_eq!(*r.focused.borrow(), vec![rustam_client::focus::ancestors(std::process::id())]);
+        assert_eq!(r.focused.borrow()[0].first(), Some(&std::process::id()));
+        assert!(r.ui.state.note.is_none());
+        r.ui.link.hooks.focus = Box::new(|_| Err("no window".into()));
+        click(&mut r, Key::from_text(FOREIGN_SHOW));
+        assert!(r.ui.state.note.as_deref().is_some_and(|n| n.contains("no window")), "{:?}", r.ui.state.note);
+    }
+    #[test]
+    fn process_monitor_starts_the_first_command_that_starts() {
+        let mut r = rig("monitor");
+        click(&mut r, session_key(2));
+        click(&mut r, Key::from_text(FOREIGN_MONITOR));
+        let spawned = r.spawned.borrow();
+        assert_eq!(spawned.len(), 1, "the first command started, the others were not tried");
+        assert_eq!(spawned[0].0, "kitty");
+        assert!(spawned[0].1.iter().any(|a| a.contains(&std::process::id().to_string())), "{:?}", spawned[0]);
+        drop(spawned);
+        r.ui.link.hooks.spawn = Box::new(|_, _| Err(std::io::Error::other("nope")));
+        click(&mut r, Key::from_text(FOREIGN_MONITOR));
+        assert!(r.ui.state.note.as_deref().is_some_and(|n| n.contains("nope")), "{:?}", r.ui.state.note);
+    }
+    #[test]
+    fn read_opens_the_reader_and_a_new_selection_brings_the_card_back() {
+        let mut r = rig("read");
+        click(&mut r, session_key(2));
+        click(&mut r, Key::from_text(FOREIGN_READ));
+        assert!(!card_shown(&r) && r.ui.reader.node(&r.ui.state, None).is_some(), "the reader took the work area");
+        click(&mut r, session_key(3));
+        click(&mut r, session_key(2));
+        assert!(card_shown(&r), "the card is what a chosen row shows first");
+    }
+    #[test]
+    fn a_click_on_a_background_row_attaches_like_the_menu_item_and_a_second_one_waits() {
+        let mut r = rig("attach");
+        click(&mut r, background_key(9));
+        {
+            let started = r.started.borrow();
+            assert_eq!(started.len(), 1);
+            assert_eq!(started[0].program, vec!["claude".to_string(), "attach".to_string(), "bg-9".to_string()]);
+        }
+        assert!(r.ui.link.is_waiting());
+        click(&mut r, background_key(9));
+        assert_eq!(r.started.borrow().len(), 1, "an earlier launch is unresolved: nothing else starts");
+    }
+}

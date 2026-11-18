@@ -1,0 +1,497 @@
+use crate::{
+    Agents, Alive, ClipboardRequest, ClipboardStore, Colors, End, Focus, Hello, HookEvent,
+    ClaudeSession, ProgramState, Refused, Rejected, Resize, Role, Title, Welcome, osc7501::StreamStatus,
+};
+use std::io::{self, Write};
+
+pub const MAX_BODY: usize = 16 * 1024 * 1024;
+
+// A message is a short-lived value on its way into a frame: the size of the largest one does not matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Message {
+    Hello(Hello),
+    Input(Vec<u8>),
+    Resize(Resize),
+    Colors(Colors),
+    Focus(Focus),
+    ClipboardData(Vec<u8>),
+    Bye,
+    Welcome(Welcome),
+    Snapshot(Vec<u8>),
+    SnapshotEnd,
+    Output(Vec<u8>),
+    ClipboardStore(ClipboardStore),
+    ClipboardRequest(ClipboardRequest),
+    Busy,
+    Evicted,
+    TooSlow,
+    Closing,
+    WhoIsAlive,
+    End(End),
+    Remove,
+    ProgramState(ProgramState),
+    Agents(Agents),
+    Title(Title),
+    Bell,
+    Alive(Alive),
+    StreamStatus(StreamStatus),
+    HookEvent(HookEvent),
+    Accepted,
+    Rejected(Rejected),
+    CoreReset,
+    Refused(Refused),
+    ClaudeSession(ClaudeSession),
+}
+
+#[derive(Debug)]
+pub enum FrameError {
+    TooLarge(u32),
+    Json(serde_json::Error),
+    Io(io::Error),
+}
+
+impl From<serde_json::Error> for FrameError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Json(value)
+    }
+}
+impl From<io::Error> for FrameError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl Message {
+    /// A connection begins with a Hello. A view must supply its initial geometry.
+    pub fn first_role(&self) -> Option<Role> {
+        let Self::Hello(hello) = self else {
+            return None;
+        };
+        if hello.role == Role::View
+            && (hello.cols.is_none()
+                || hello.rows.is_none()
+                || hello.cell_w.is_none()
+                || hello.cell_h.is_none())
+        {
+            return None;
+        }
+        Some(hello.role)
+    }
+
+    pub fn allowed_from(&self, role: Role) -> bool {
+        if let Self::Hello(hello) = self {
+            return hello.role == role && self.first_role().is_some();
+        }
+        match role {
+            Role::View => matches!(
+                self,
+                Self::Input(_)
+                    | Self::Resize(_)
+                    | Self::Colors(_)
+                    | Self::Focus(_)
+                    | Self::ClipboardData(_)
+                    | Self::Bye
+            ),
+            Role::Observer => matches!(self, Self::WhoIsAlive | Self::End(_) | Self::Remove),
+            Role::Event => matches!(self, Self::HookEvent(_)),
+        }
+    }
+
+    pub fn allowed_to(&self, role: Role) -> bool {
+        match role {
+            Role::View => matches!(
+                self,
+                Self::Welcome(_)
+                    | Self::Snapshot(_)
+                    | Self::SnapshotEnd
+                    | Self::Output(_)
+                    | Self::ClipboardStore(_)
+                    | Self::ClipboardRequest(_)
+                    | Self::Busy
+                    | Self::Evicted
+                    | Self::TooSlow
+                    | Self::Closing
+                    | Self::CoreReset
+                    | Self::Refused(_)
+            ),
+            Role::Observer => matches!(
+                self,
+                Self::Welcome(_)
+                    | Self::ProgramState(_)
+                    | Self::Agents(_)
+                    | Self::Title(_)
+                    | Self::Bell
+                    | Self::Alive(_)
+                    | Self::StreamStatus(_)
+                    | Self::Closing
+                    | Self::CoreReset
+                    | Self::ClaudeSession(_)
+            ),
+            Role::Event => matches!(self, Self::Accepted | Self::Rejected(_)),
+        }
+    }
+
+    pub fn type_number(&self) -> u16 {
+        match self {
+            Self::Hello(_) => 1,
+            Self::Input(_) => 2,
+            Self::Resize(_) => 3,
+            Self::Colors(_) => 4,
+            Self::Focus(_) => 5,
+            Self::ClipboardData(_) => 6,
+            Self::Bye => 7,
+            Self::Welcome(_) => 8,
+            Self::Snapshot(_) => 9,
+            Self::SnapshotEnd => 10,
+            Self::Output(_) => 11,
+            Self::ClipboardStore(_) => 12,
+            Self::ClipboardRequest(_) => 13,
+            Self::Busy => 14,
+            Self::Evicted => 15,
+            Self::TooSlow => 16,
+            Self::Closing => 17,
+            Self::WhoIsAlive => 18,
+            Self::End(_) => 19,
+            Self::Remove => 20,
+            Self::ProgramState(_) => 21,
+            Self::Agents(_) => 22,
+            Self::Title(_) => 23,
+            Self::Bell => 24,
+            Self::Alive(_) => 25,
+            Self::StreamStatus(_) => 26,
+            Self::HookEvent(_) => 27,
+            Self::Accepted => 28,
+            Self::Rejected(_) => 29,
+            Self::CoreReset => 30,
+            Self::Refused(_) => 31,
+            Self::ClaudeSession(_) => 32,
+        }
+    }
+
+    fn body(&self) -> Result<Vec<u8>, serde_json::Error> {
+        macro_rules! bodies {
+            ($($variant:ident),* $(,)?) => {
+                match self {
+                    Self::Input(v) | Self::ClipboardData(v) | Self::Snapshot(v) | Self::Output(v) => Ok(v.clone()),
+                    Self::Bye | Self::SnapshotEnd | Self::Busy | Self::Evicted | Self::TooSlow |
+                    Self::Closing | Self::WhoIsAlive | Self::Remove | Self::Bell | Self::Accepted | Self::CoreReset => serde_json::to_vec(&()),
+                    $(Self::$variant(v) => serde_json::to_vec(v),)*
+                }
+            }
+        }
+        bodies!(
+            Hello,
+            Resize,
+            Colors,
+            Focus,
+            Welcome,
+            ClipboardStore,
+            ClipboardRequest,
+            End,
+            ProgramState,
+            Agents,
+            Title,
+            Alive,
+            StreamStatus,
+            HookEvent,
+            Rejected,
+            Refused,
+            ClaudeSession
+        )
+    }
+}
+
+fn known_type(kind: u16) -> bool {
+    (1..=32).contains(&kind)
+}
+
+fn decode(kind: u16, body: &[u8]) -> Result<Message, serde_json::Error> {
+    macro_rules! messages {
+        ($($number:literal => $variant:ident),* $(,)?) => {
+            match kind {
+                2 => Ok(Message::Input(body.to_vec())),
+                6 => Ok(Message::ClipboardData(body.to_vec())),
+                9 => Ok(Message::Snapshot(body.to_vec())),
+                11 => Ok(Message::Output(body.to_vec())),
+                7 => { serde_json::from_slice::<()>(body)?; Ok(Message::Bye) },
+                10 => { serde_json::from_slice::<()>(body)?; Ok(Message::SnapshotEnd) },
+                14 => { serde_json::from_slice::<()>(body)?; Ok(Message::Busy) },
+                15 => { serde_json::from_slice::<()>(body)?; Ok(Message::Evicted) },
+                16 => { serde_json::from_slice::<()>(body)?; Ok(Message::TooSlow) },
+                17 => { serde_json::from_slice::<()>(body)?; Ok(Message::Closing) },
+                18 => { serde_json::from_slice::<()>(body)?; Ok(Message::WhoIsAlive) },
+                20 => { serde_json::from_slice::<()>(body)?; Ok(Message::Remove) },
+                24 => { serde_json::from_slice::<()>(body)?; Ok(Message::Bell) },
+                28 => { serde_json::from_slice::<()>(body)?; Ok(Message::Accepted) },
+                30 => { serde_json::from_slice::<()>(body)?; Ok(Message::CoreReset) },
+                $($number => serde_json::from_slice(body).map(Message::$variant),)*
+                _ => unreachable!("known types checked before decoding"),
+            }
+        }
+    }
+    messages!(1 => Hello, 3 => Resize, 4 => Colors, 5 => Focus, 8 => Welcome,
+        12 => ClipboardStore, 13 => ClipboardRequest, 19 => End, 21 => ProgramState,
+        22 => Agents, 23 => Title, 25 => Alive, 26 => StreamStatus, 27 => HookEvent,
+        29 => Rejected, 31 => Refused, 32 => ClaudeSession)
+}
+
+pub fn write_frame(message: &Message, writer: &mut impl Write) -> Result<(), FrameError> {
+    let body = message.body()?;
+    if body.len() > MAX_BODY {
+        return Err(FrameError::TooLarge(body.len() as u32));
+    }
+    writer.write_all(&(body.len() as u32).to_le_bytes())?;
+    writer.write_all(&message.type_number().to_le_bytes())?;
+    writer.write_all(&body)?;
+    Ok(())
+}
+
+pub fn encode_frame(message: &Message) -> Result<Vec<u8>, FrameError> {
+    let mut frame = Vec::new();
+    write_frame(message, &mut frame)?;
+    Ok(frame)
+}
+
+#[derive(Default)]
+pub struct FrameParser {
+    header: [u8; 6],
+    header_len: usize,
+    kind: u16,
+    body_len: usize,
+    body: Vec<u8>,
+    skip: usize,
+}
+
+impl FrameParser {
+    /// Unknown types are consumed and omitted from the returned messages.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<Message>, FrameError> {
+        let mut messages = Vec::new();
+        let mut offset = 0;
+        while offset < chunk.len() {
+            if self.skip != 0 {
+                let count = self.skip.min(chunk.len() - offset);
+                self.skip -= count;
+                offset += count;
+                continue;
+            }
+            if self.header_len < 6 && self.body_len == 0 {
+                let count = (6 - self.header_len).min(chunk.len() - offset);
+                self.header[self.header_len..self.header_len + count]
+                    .copy_from_slice(&chunk[offset..offset + count]);
+                self.header_len += count;
+                offset += count;
+                if self.header_len != 6 {
+                    break;
+                }
+                let size = u32::from_le_bytes(self.header[..4].try_into().unwrap());
+                if size as usize > MAX_BODY {
+                    return Err(FrameError::TooLarge(size));
+                }
+                self.kind = u16::from_le_bytes(self.header[4..6].try_into().unwrap());
+                self.body_len = size as usize;
+                self.header_len = 0;
+                if !known_type(self.kind) {
+                    self.skip = self.body_len;
+                    self.body_len = 0;
+                    continue;
+                }
+                if self.body_len == 0 {
+                    messages.push(decode(self.kind, &[])?);
+                    continue;
+                }
+            }
+            let count = (self.body_len - self.body.len()).min(chunk.len() - offset);
+            self.body.extend_from_slice(&chunk[offset..offset + count]);
+            offset += count;
+            if self.body.len() == self.body_len {
+                messages.push(decode(self.kind, &self.body)?);
+                self.body.clear();
+                self.body_len = 0;
+            }
+        }
+        Ok(messages)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Agent, BackgroundTask, EndMode, Process, Role, osc7501::StreamState};
+    use std::collections::BTreeMap;
+
+    fn examples() -> Vec<Message> {
+        let agents = Agents {
+            by_id: BTreeMap::from([("a".into(), Agent { background: true })]),
+            tasks: vec![BackgroundTask {
+                id: "b".into(),
+                kind: "shell".into(),
+            }],
+        };
+        let stream = StreamStatus {
+            state: StreamState::Working,
+            kind: None,
+            app: Some("codex".into()),
+            id: None,
+            progress: None,
+            title: None,
+            msg: None,
+            extra: BTreeMap::new(),
+        };
+        vec![
+            Message::Hello(Hello {
+                proto: 1,
+                role: Role::View,
+                cols: Some(80),
+                rows: Some(24),
+                cell_w: Some(8),
+                cell_h: Some(16),
+                colors: BTreeMap::new(),
+                focused: true,
+                take: false,
+            }),
+            Message::Input(vec![0, 1, 255]),
+            Message::Resize(Resize {
+                cols: 80,
+                rows: 24,
+                cell_w: 8,
+                cell_h: 16,
+            }),
+            Message::Colors(Colors {
+                colors: BTreeMap::from([("foreground".into(), "#fff".into())]),
+            }),
+            Message::Focus(Focus { focused: false }),
+            Message::ClipboardData(vec![0, 255]),
+            Message::Bye,
+            Message::Welcome(Welcome {
+                proto: 1,
+                id: Some("abc123def456".into()),
+                program_pid: Some(5),
+                program_name: Some("claude".into()),
+                cwd: Some("/tmp".into()),
+                title: Some("Title".into()),
+                state: Some(ProgramState::Running),
+                claude_session_id: None,
+                agents: agents.clone(),
+                stream_status: Some(stream.clone()),
+                cols: Some(138),
+                rows: Some(53),
+            }),
+            Message::Snapshot(vec![1, 2]),
+            Message::SnapshotEnd,
+            Message::Output(vec![3, 4]),
+            Message::ClipboardStore(ClipboardStore {
+                target: "c".into(),
+                data: vec![1],
+            }),
+            Message::ClipboardRequest(ClipboardRequest { target: "p".into() }),
+            Message::Busy,
+            Message::Evicted,
+            Message::TooSlow,
+            Message::Closing,
+            Message::WhoIsAlive,
+            Message::End(End { mode: EndMode::All }),
+            Message::Remove,
+            Message::ProgramState(ProgramState::Exited {
+                code: Some(0),
+                signal: None,
+            }),
+            Message::Agents(agents.clone()),
+            Message::Title(Title {
+                title: "hello".into(),
+            }),
+            Message::Bell,
+            Message::Alive(Alive {
+                time: "2026-11-18T00:00:00Z".into(),
+                processes: vec![Process {
+                    pid: 1,
+                    comm: "claude".into(),
+                    detached: false,
+                }],
+                agents,
+            }),
+            Message::StreamStatus(stream),
+            Message::HookEvent(HookEvent {
+                name: "SessionStart".into(),
+                payload: serde_json::json!({"session_id":"abc"}),
+            }),
+            Message::Accepted,
+            Message::Rejected(Rejected {
+                reason: "wrong parent".into(),
+            }),
+            Message::CoreReset,
+            Message::Refused(Refused {
+                reason: "own session".into(),
+            }),
+            Message::ClaudeSession(ClaudeSession { id: "abc".into() }),
+        ]
+    }
+
+    #[test]
+    fn every_message_round_trip_one_byte_at_a_time() {
+        for message in examples() {
+            let bytes = encode_frame(&message).unwrap();
+            let mut parser = FrameParser::default();
+            let mut got = vec![];
+            for byte in bytes {
+                got.extend(parser.push(&[byte]).unwrap());
+            }
+            assert_eq!(got, [message]);
+        }
+    }
+
+    #[test]
+    fn skips_unknown_then_reads_next() {
+        let mut bytes = [3, 0, 0, 0, 0xff, 0xff, 1, 2, 3].to_vec();
+        bytes.extend(encode_frame(&Message::Input(vec![7])).unwrap());
+        assert_eq!(
+            FrameParser::default().push(&bytes).unwrap(),
+            [Message::Input(vec![7])]
+        );
+    }
+
+    #[test]
+    fn oversized_body_rejected_at_header() {
+        let mut parser = FrameParser::default();
+        let bytes = [1, 0, 0, 1, 2, 0];
+        assert!(matches!(
+            parser.push(&bytes),
+            Err(FrameError::TooLarge(16_777_217))
+        ));
+    }
+
+    #[test]
+    fn unknown_json_fields_and_missing_optional_fields() {
+        let body = br#"{"proto":1,"role":"observer","future":42}"#;
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend(1u16.to_le_bytes());
+        frame.extend(body);
+        let got = FrameParser::default().push(&frame).unwrap();
+        let Message::Hello(hello) = &got[0] else {
+            panic!()
+        };
+        assert!(!hello.focused);
+        assert_eq!(hello.cols, None);
+        assert_eq!(got[0].first_role(), Some(Role::Observer));
+        assert!(!got[0].allowed_from(Role::View));
+        assert!(got[0].allowed_from(Role::Observer));
+        assert!(!Message::Accepted.allowed_to(Role::Observer));
+        assert!(Message::Accepted.allowed_to(Role::Event));
+    }
+
+    #[test]
+    fn refused_goes_to_a_view_and_welcome_without_size_still_reads() {
+        let refused = Message::Refused(Refused { reason: "loop".into() });
+        assert_eq!(refused.type_number(), 31);
+        assert!(refused.allowed_to(Role::View));
+        assert!(!refused.allowed_to(Role::Observer));
+        assert!(!refused.allowed_from(Role::View));
+        let body = br#"{"proto":1}"#;
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend(8u16.to_le_bytes());
+        frame.extend(body);
+        let got = FrameParser::default().push(&frame).unwrap();
+        let Message::Welcome(welcome) = &got[0] else { panic!() };
+        assert_eq!((welcome.cols, welcome.rows), (None, None));
+    }
+}

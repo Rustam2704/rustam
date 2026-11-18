@@ -1,0 +1,432 @@
+use std::time::Instant;
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use calloop::LoopHandle;
+use tiny_skia::Pixmap;
+
+use crate::panel_render::{frame, text};
+use crate::wl::Win;
+use crate::wl::input::InputEvent;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Size {
+    pub w: u32,
+    pub h: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+impl Rect {
+    pub fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
+    pub fn full(size: Size) -> Self {
+        Self::new(0, 0, size.w as i32, size.h as i32)
+    }
+    pub fn width(self) -> i32 {
+        (self.x1 - self.x0).max(0)
+    }
+    pub fn height(self) -> i32 {
+        (self.y1 - self.y0).max(0)
+    }
+    pub fn area(self) -> u64 {
+        self.width() as u64 * self.height() as u64
+    }
+    pub fn empty(self) -> bool {
+        self.width() == 0 || self.height() == 0
+    }
+    pub fn intersect(self, other: Self) -> Self {
+        Self::new(
+            self.x0.max(other.x0),
+            self.y0.max(other.y0),
+            self.x1.min(other.x1),
+            self.y1.min(other.y1),
+        )
+    }
+    fn touches(self, other: Self) -> bool {
+        self.x0 <= other.x1 && other.x0 <= self.x1 && self.y0 <= other.y1 && other.y0 <= self.y1
+    }
+    fn union(self, other: Self) -> Self {
+        Self::new(
+            self.x0.min(other.x0),
+            self.y0.min(other.y0),
+            self.x1.max(other.x1),
+            self.y1.max(other.y1),
+        )
+    }
+}
+
+pub fn merge_damage(rects: impl IntoIterator<Item = Rect>, bounds: Rect) -> Vec<Rect> {
+    let mut out: Vec<Rect> = Vec::new();
+    for r in rects {
+        let mut r = r.intersect(bounds);
+        if r.empty() {
+            continue;
+        }
+        let mut i = 0;
+        while i < out.len() {
+            if r.touches(out[i]) {
+                r = r.union(out.swap_remove(i));
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        out.push(r);
+    }
+    out
+}
+
+pub fn edge_px(logical: u32, scale120: u32) -> u32 {
+    (u64::from(logical) * u64::from(scale120)).div_ceil(120) as u32
+}
+pub fn device_size(logical: Size, scale120: u32) -> Size {
+    Size {
+        w: edge_px(logical.w, scale120),
+        h: edge_px(logical.h, scale120),
+    }
+}
+pub fn logical_span_px(start: u32, end: u32, scale120: u32) -> (u32, u32) {
+    (edge_px(start, scale120), edge_px(end, scale120))
+}
+
+pub trait Content {
+    fn resize(&mut self, logical: Size, scale120: u32, cx: &mut Cx);
+    fn event(&mut self, ev: InputEvent, cx: &mut Cx);
+    fn tick(&mut self, now: Instant, cx: &mut Cx);
+    fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]);
+    /// Called once at start with the window's event loop, for content that has its own event sources.
+    fn attach(&mut self, _handle: &LoopHandle<'static, Win>) {}
+    /// Called after every loop wake-up, before input is delivered: a source may have queued news for the content.
+    fn wake(&mut self, _cx: &mut Cx) {}
+    /// Called when a time asked for with `Cx::request_timer_at` has come (not tied to frame callbacks).
+    fn timer(&mut self, _now: Instant, _cx: &mut Cx) {}
+    /// An activation token that came with a request from another launch: the window asks the compositor to raise itself with it.
+    fn take_activation(&mut self) -> Option<String> { None }
+    /// Whether a dragged list of files may be dropped at this point (window points). The window answers the
+    /// compositor with it while the drag moves; `false` refuses.
+    fn accepts_drop(&self, _x: f64, _y: f64) -> bool { false }
+}
+
+/// Which Wayland selection: the clipboard (copy/paste keys) or primary (select, middle button).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Board {
+    Clipboard,
+    Primary,
+}
+
+/// What `Cx::paste` found: the answer arrives as `InputEvent::Pasted`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pasted {
+    Text(String),
+    Files(Vec<PathBuf>),
+    /// The board holds a picture and no text; it is not read.
+    Image,
+    Empty,
+}
+
+/// Where the input method is wanted: the cell of the text cursor, in points of the window. The candidate
+/// popup of the input method stands next to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImeArea {
+    pub rect: Rect,
+}
+
+#[derive(Default)]
+pub struct Cx {
+    ime: Option<Option<ImeArea>>,
+    copies: Vec<(Board, String)>,
+    pastes: Vec<Board>,
+    marks: Vec<Rect>,
+    deadline: Option<Instant>,
+    timer: Option<Instant>,
+    quit: bool,
+    text: Option<Rc<RefCell<text::TextEngine>>>,
+    scale120: u32,
+}
+impl Cx {
+    pub fn with_text(text: Rc<RefCell<text::TextEngine>>, scale120: u32) -> Self {
+        Self { text: Some(text), scale120, ..Self::default() }
+    }
+    pub fn measure_text(&self, value: &str, style: &text::TextStyle) -> Size {
+        let Some(engine) = &self.text else { return Size::default() };
+        measure_text(&mut engine.borrow_mut(), value, style, self.scale120)
+    }
+    pub fn mark(&mut self, rect: Rect) {
+        if !rect.empty() {
+            self.marks.push(rect);
+        }
+    }
+    pub fn request_tick_at(&mut self, at: Instant) {
+        self.deadline = Some(self.deadline.map_or(at, |old| old.min(at)));
+    }
+    /// An exact-time wake-up that does not wait for a frame callback (unlike `request_tick_at`).
+    pub fn request_timer_at(&mut self, at: Instant) {
+        self.timer = Some(self.timer.map_or(at, |old| old.min(at)));
+    }
+    pub fn take_timer(&mut self) -> Option<Instant> {
+        self.timer.take()
+    }
+    pub fn quit(&mut self) {
+        self.quit = true;
+    }
+    /// Become the owner of the selection with this text (call it while handling a key or button event).
+    pub fn copy(&mut self, board: Board, text: String) {
+        self.copies.push((board, text));
+    }
+    /// Ask for what lies in the selection; the answer comes as `InputEvent::Pasted`.
+    pub fn paste(&mut self, board: Board) {
+        self.pastes.push(board);
+    }
+    /// Ask for the input method: `Some` turns it on with the cursor cell, `None` turns it off. Asked again with
+    /// the same answer it changes nothing; the window acts only on a change.
+    pub fn ime(&mut self, area: Option<ImeArea>) {
+        self.ime = Some(area);
+    }
+    /// The latest answer given since the last take (`None`: the content did not say anything).
+    pub fn take_ime(&mut self) -> Option<Option<ImeArea>> {
+        self.ime.take()
+    }
+    pub fn take_copies(&mut self) -> Vec<(Board, String)> {
+        std::mem::take(&mut self.copies)
+    }
+    pub fn take_pastes(&mut self) -> Vec<Board> {
+        std::mem::take(&mut self.pastes)
+    }
+    pub fn take_marks(&mut self, bounds: Rect) -> Vec<Rect> {
+        merge_damage(std::mem::take(&mut self.marks), bounds)
+    }
+    pub fn take_deadline(&mut self) -> Option<Instant> {
+        self.deadline.take()
+    }
+    pub fn take_quit(&mut self) -> bool {
+        std::mem::take(&mut self.quit)
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug)]
+pub enum PixelOrder {
+    Rgba,
+    Bgra,
+}
+
+pub struct Canvas<'a> {
+    pub(crate) frame: &'a mut frame::Canvas,
+    pub(crate) text: &'a mut text::TextEngine,
+    clip: Rect,
+    scale120: u32,
+}
+impl<'a> Canvas<'a> {
+    pub fn new(
+        frame: &'a mut frame::Canvas,
+        text: &'a mut text::TextEngine,
+        scale120: u32,
+    ) -> Self {
+        let clip = Rect::full(Size {
+            w: frame.pixmap.width(),
+            h: frame.pixmap.height(),
+        });
+        Self {
+            frame,
+            text,
+            clip,
+            scale120,
+        }
+    }
+    pub fn scale120(&self) -> u32 {
+        self.scale120
+    }
+    pub fn clip(&mut self, rect: Rect) {
+        self.clip = self.clip.intersect(rect);
+    }
+    pub fn with_clip(&mut self, rect: Rect, f: impl FnOnce(&mut Self)) {
+        let old = self.clip;
+        self.clip(rect);
+        f(self);
+        self.clip = old;
+    }
+    pub fn fill_rect(&mut self, rect: Rect, color: [u8; 4]) {
+        let r = rect.intersect(self.clip);
+        if r.empty() {
+            return;
+        }
+        let width = self.frame.pixmap.width() as usize;
+        let data = self.frame.pixmap.data_mut();
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                let i = (y as usize * width + x as usize) * 4;
+                blend(&mut data[i..i + 4], color);
+            }
+        }
+    }
+    pub fn rounded_rect(
+        &mut self,
+        rect: Rect,
+        radius: u32,
+        fill: [u8; 4],
+        stroke: [u8; 4],
+        stroke_width: u32,
+    ) {
+        let r = rect.intersect(self.clip);
+        if r.empty() {
+            return;
+        }
+        let inner = Rect::new(
+            rect.x0 + stroke_width as i32,
+            rect.y0 + stroke_width as i32,
+            rect.x1 - stroke_width as i32,
+            rect.y1 - stroke_width as i32,
+        );
+        let width = self.frame.pixmap.width() as usize;
+        let data = self.frame.pixmap.data_mut();
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                if !inside_round(x, y, rect, radius) {
+                    continue;
+                }
+                let color = if inside_round(x, y, inner, radius.saturating_sub(stroke_width)) {
+                    fill
+                } else {
+                    stroke
+                };
+                let i = (y as usize * width + x as usize) * 4;
+                blend(&mut data[i..i + 4], color);
+            }
+        }
+    }
+    #[allow(dead_code)]
+    pub fn copy_block(&mut self, dst: Rect, src: &[u8], src_width: u32, order: PixelOrder) {
+        let r = dst.intersect(self.clip);
+        if r.empty() || src_width == 0 {
+            return;
+        }
+        let stride = self.frame.pixmap.width() as usize;
+        let data = self.frame.pixmap.data_mut();
+        for y in r.y0..r.y1 {
+            for x in r.x0..r.x1 {
+                let sx = (x - dst.x0) as usize;
+                let sy = (y - dst.y0) as usize;
+                let si = (sy * src_width as usize + sx) * 4;
+                if sx >= src_width as usize || si + 4 > src.len() {
+                    continue;
+                }
+                let color = match order {
+                    PixelOrder::Rgba => [src[si], src[si + 1], src[si + 2], src[si + 3]],
+                    PixelOrder::Bgra => [src[si + 2], src[si + 1], src[si], src[si + 3]],
+                };
+                let di = (y as usize * stride + x as usize) * 4;
+                data[di..di + 4].copy_from_slice(&color);
+            }
+        }
+    }
+    pub fn measure_text(&mut self, value: &str, style: &text::TextStyle) -> Size {
+        measure_text(self.text, value, style, self.scale120)
+    }
+    pub fn draw_text(&mut self, x: i32, y: i32, value: &str, style: &text::TextStyle) {
+        let mut style = style.clone();
+        style.dpr = self.scale120 as f64 / 120.0;
+        let run = self.text.shape(value, &style);
+        let w = (run.width * style.dpr).ceil() as u32 + 2;
+        let h = (run.height * style.dpr).ceil() as u32 + 2;
+        let Some(mut pixmap) = Pixmap::new(w.max(1), h.max(1)) else {
+            return;
+        };
+        self.text
+            .draw(&mut pixmap, &run, &style, 0.0, 0.0, text::Raster::Freetype);
+        let r = Rect::new(x, y, x + w as i32, y + h as i32).intersect(self.clip);
+        if r.empty() {
+            return;
+        }
+        let stride = self.frame.pixmap.width() as usize;
+        let data = self.frame.pixmap.data_mut();
+        for py in r.y0..r.y1 {
+            for px in r.x0..r.x1 {
+                let si = (((py - y) as usize * w as usize) + (px - x) as usize) * 4;
+                let di = (py as usize * stride + px as usize) * 4;
+                let src = &pixmap.data()[si..si + 4];
+                let inv = 255 - src[3] as u16;
+                for c in 0..3 {
+                    data[di + c] =
+                        (src[c] as u16 + (data[di + c] as u16 * inv + 127) / 255).min(255) as u8;
+                }
+                data[di + 3] =
+                    (src[3] as u16 + (data[di + 3] as u16 * inv + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+}
+fn measure_text(engine: &mut text::TextEngine, value: &str, style: &text::TextStyle, scale120: u32) -> Size {
+    let mut style = style.clone();
+    style.dpr = scale120 as f64 / 120.0;
+    let run = engine.shape(value, &style);
+    Size { w: (run.width * style.dpr).ceil() as u32, h: (run.height * style.dpr).ceil() as u32 }
+}
+fn inside_round(x: i32, y: i32, r: Rect, radius: u32) -> bool {
+    if r.empty() || x < r.x0 || x >= r.x1 || y < r.y0 || y >= r.y1 {
+        return false;
+    }
+    let rad = radius.min(r.width().min(r.height()) as u32 / 2) as i32;
+    if rad == 0 {
+        return true;
+    }
+    let cx = if x < r.x0 + rad {
+        r.x0 + rad
+    } else if x >= r.x1 - rad {
+        r.x1 - rad - 1
+    } else {
+        x
+    };
+    let cy = if y < r.y0 + rad {
+        r.y0 + rad
+    } else if y >= r.y1 - rad {
+        r.y1 - rad - 1
+    } else {
+        y
+    };
+    (x - cx).pow(2) + (y - cy).pow(2) <= rad.pow(2)
+}
+fn blend(dst: &mut [u8], src: [u8; 4]) {
+    let a = src[3] as u16;
+    let inv = 255 - a;
+    for i in 0..3 {
+        dst[i] = ((src[i] as u16 * a + dst[i] as u16 * inv + 127) / 255) as u8;
+    }
+    dst[3] = (a + (dst[3] as u16 * inv + 127) / 255) as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn merge_overlapping_nested_empty() {
+        let b = Rect::new(0, 0, 100, 100);
+        assert_eq!(
+            merge_damage([Rect::new(2, 2, 10, 10), Rect::new(5, 5, 15, 15)], b),
+            vec![Rect::new(2, 2, 15, 15)]
+        );
+        assert_eq!(
+            merge_damage([Rect::new(0, 0, 20, 20), Rect::new(3, 3, 5, 5)], b),
+            vec![Rect::new(0, 0, 20, 20)]
+        );
+        assert!(merge_damage([Rect::new(4, 4, 4, 10)], b).is_empty());
+    }
+    #[test]
+    fn adjacent_edges_have_no_gaps() {
+        for scale in [120, 168, 240] {
+            let a = logical_span_px(0, 234, scale);
+            let b = logical_span_px(234, 407, scale);
+            let c = logical_span_px(407, 1405, scale);
+            assert_eq!(a.1, b.0);
+            assert_eq!(b.1, c.0);
+            assert_eq!(c.1, device_size(Size { w: 1405, h: 942 }, scale).w);
+        }
+    }
+}

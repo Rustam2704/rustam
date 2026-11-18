@@ -1,0 +1,43 @@
+[package]
+name = "rustam"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rustam-keys = { path = "../rustam-keys" }
+rustam-term = { path = "../rustam-term" }
+rustam-glyphs = { path = "../rustam-glyphs" }
+rustam-client = { path = "../rustam-client" }
+rustam-proto = { path = "../rustam-proto" }
+rustam-inputbox = { path = "../rustam-inputbox" }
+xkbcommon = { workspace = true }
+unicode-segmentation = "1.13"
+rustam-tree = { path = "../rustam-tree" }
+rustam-pager = { path = "../rustam-pager" }
+rustam-data = { path = "../rustam-data" }
+rustam-state = { path = "../rustam-state" }
+rustam-instance = { path = "../rustam-instance" }
+rustam-edit = { path = "../rustam-edit" }
+rustam-tray = { path = "../rustam-tray" }
+chrono.workspace = true
+libc.workspace = true
+smithay-client-toolkit.workspace = true
+calloop.workspace = true
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+tiny-skia.workspace = true
+cosmic-text.workspace = true
+freetype-rs.workspace = true
+tlottie.workspace = true
+flate2.workspace = true
+zune-jpeg = "0.5"
+
+[build-dependencies]
+flate2.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

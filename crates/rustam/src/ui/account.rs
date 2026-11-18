@@ -1,0 +1,207 @@
+//! The account bar at the bottom of the project column, and its menu.
+//!
+//! Who owns what:
+//! - the account (name, e-mail, plan) and whether its menu is open: `Strip` (the field `Ui.account`), nobody else.
+//!   The bar and the menu are made from it on every rebuild;
+//! - the account is read once, when the window starts, on one worker thread that ends with the reading; the result
+//!   comes to the loop through a channel and is taken in `Ui::wake`. Nothing is read again, on no timer;
+//! - the sample window (`--sample`) shows a made-up account and reads nothing;
+//! - the menu is a branch "over" the root (a modal overlay of the tree, no surface of its own) that opens upward from
+//!   the bar. It closes by a click outside, Esc, losing the window's keyboard focus and by a chosen item;
+//! - what is not here: the settings window with the trash ("Settings…" is dimmed until it is built).
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+use calloop::{LoopHandle, channel};
+use rustam_data::store::account;
+use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Node, Overlay, Side, Stroke};
+use crate::wl::Win;
+use super::text::rgba;
+use super::view::dimmed;
+use super::widgets::{MUTED, fill, fixed, text};
+
+/// The height of the bar (the rail's plate sits in a row of the same height).
+pub const BAR: f32 = 48.0;
+const MENU_W: f32 = 220.0;
+const ROW: f32 = 30.0;
+const HEAD: f32 = 26.0;
+const PAD: f32 = 4.0;
+
+pub fn bar_key() -> Key { Key::from_text("account-bar") }
+pub fn menu_key() -> Key { Key::from_text("account-menu") }
+pub fn item_key(k: usize) -> Key { Key::from_text("account-item").child_number(k as u64) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act { Settings, Quit }
+/// The items of the menu, in order: the label, what it does and whether the window can do it now.
+pub const ITEMS: [(&str, Act, bool); 2] = [("Settings…", Act::Settings, true), ("Quit", Act::Quit, true)];
+/// The position of the item that `key` is, when it is one.
+pub fn item_index(key: Key) -> Option<usize> { (0..ITEMS.len()).find(|k| item_key(*k) == key) }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Info { pub name: String, pub email: String, pub plan: String }
+
+/// A channel into the loop: what a worker sends lands in `inbox`, and the loop wakes the window.
+pub(super) fn pipe<T: 'static>(handle: &LoopHandle<'static, Win>, inbox: Rc<RefCell<VecDeque<T>>>, what: &str) -> Option<channel::Sender<T>> {
+    let (tx, rx) = channel::channel();
+    match handle.insert_source(rx, move |event, _, _| { if let channel::Event::Msg(message) = event { inbox.borrow_mut().push_back(message); } }) {
+        Ok(_) => Some(tx),
+        Err(error) => { eprintln!("rustam: {what} channel: {error}"); None }
+    }
+}
+
+#[derive(Default)]
+pub struct Strip {
+    info: Option<Info>,
+    /// The one reading was asked for (it is never asked twice).
+    pub(super) asked: bool,
+    pub open: bool,
+    inbox: Rc<RefCell<VecDeque<Option<Info>>>>,
+    tx: Option<channel::Sender<Option<Info>>>,
+}
+impl Strip {
+    /// The account of the `--sample` window.
+    pub fn sample() -> Self { Self { info: Some(Info { name: "Sample User".into(), email: String::new(), plan: "Max".into() }), asked: true, ..Self::default() } }
+    pub fn attach(&mut self, handle: &LoopHandle<'static, Win>) { self.tx = pipe(handle, self.inbox.clone(), "account"); }
+    /// Read the account, once, on a worker. Without a loop (a test) the reading waits for `finish`.
+    pub fn ask(&mut self) {
+        if self.asked { return; }
+        self.asked = true;
+        let Some(tx) = self.tx.clone() else { return };
+        std::thread::spawn(move || {
+            let info = std::panic::catch_unwind(|| account::read().map(|a| Info { name: a.name, email: a.email, plan: a.plan })).unwrap_or(None);
+            let _ = tx.send(info);
+        });
+    }
+    /// The reading is done: an account that was not found leaves the bar as it was. True when the screen changes.
+    pub fn finish(&mut self, info: Option<Info>) -> bool {
+        if info.is_none() || self.info == info { return false; }
+        self.info = info; true
+    }
+    /// Take the finished reading from the loop; true when the screen changes.
+    pub fn take(&mut self) -> bool {
+        let mut changed = false;
+        loop {
+            let done = self.inbox.borrow_mut().pop_front();
+            let Some(info) = done else { break };
+            changed |= self.finish(info);
+        }
+        changed
+    }
+    pub fn name(&self) -> &str { self.info.as_ref().map_or("Account", |i| i.name.as_str()) }
+    pub fn letter(&self) -> String { self.name().chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "A".into()) }
+    fn plan(&self) -> &str { self.info.as_ref().map_or("", |i| i.plan.as_str()) }
+    fn email(&self) -> &str { self.info.as_ref().map_or("", |i| i.email.as_str()) }
+    /// The menu opens (true when the screen changed).
+    pub fn open_menu(&mut self) -> bool { !std::mem::replace(&mut self.open, true) }
+    /// The menu closes (true when it was open).
+    pub fn close(&mut self) -> bool { std::mem::take(&mut self.open) }
+
+    fn badge(&self, key: Key, side: f32) -> Node {
+        let mut badge = Node::new(key, Kind::Row);
+        badge.size.w = fixed(side); badge.size.h = fixed(side);
+        badge.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
+        badge.style.radius = side / 2.0;
+        badge.style.fill = Some(Fills { normal: rgba(13, 52, 73), hover: None, pressed: None, disabled: None, selected: None });
+        badge.children.push(text(key.child_text("letter"), self.letter(), rgba(227, 239, 245), 13.0, false));
+        badge
+    }
+    /// The bar of the project column: the plate, the name and the plan (the plan line is left out when there is none).
+    /// In the rail only the plate is left.
+    pub fn bar(&self, rail: bool) -> Node {
+        let tooltip = if self.email().is_empty() { self.name().to_string() } else { self.email().to_string() };
+        let hover = Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None };
+        let behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(tooltip), ..Behave::default() };
+        if rail {
+            let mut row = Node::new(Key::from_text("account-rail"), Kind::Row);
+            row.size.w = fill(); row.size.h = fixed(BAR);
+            row.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
+            let mut plate = self.badge(bar_key(), 40.0);
+            plate.style.fill = Some(Fills { normal: rgba(13, 52, 73), hover: Some(rgba(20, 65, 87)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None });
+            plate.behave = behave;
+            row.children.push(plate);
+            return row;
+        }
+        let mut bar = Node::new(bar_key(), Kind::Row);
+        bar.size.w = fill(); bar.size.h = fixed(BAR);
+        bar.flex = Flex { gap: 10.0, align: Align::Center, ..Flex::default() };
+        bar.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
+        bar.style.fill = Some(hover);
+        bar.behave = behave;
+        bar.children.push(self.badge(bar_key().child_text("badge"), 28.0));
+        let mut labels = Node::new(bar_key().child_text("labels"), Kind::Col);
+        labels.size.w = fill();
+        labels.children.push(text(bar_key().child_text("name"), self.name(), rgba(230, 237, 241), 13.0, true));
+        if !self.plan().is_empty() { labels.children.push(text(bar_key().child_text("plan"), self.plan(), MUTED, 11.0, true)); }
+        bar.children.push(labels);
+        bar
+    }
+    /// The menu as a branch over the root, opening upward from the bar; `None` when it is closed.
+    pub fn menu_branch(&self) -> Option<Node> {
+        if !self.open { return None; }
+        let head = !self.email().is_empty();
+        let mut col = Node::new(menu_key(), Kind::Col);
+        col.size.w = fixed(MENU_W); col.size.h = fixed(2.0 * PAD + if head { HEAD } else { 0.0 } + ROW * ITEMS.len() as f32);
+        col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
+        col.style.radius = 8.0;
+        col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
+        col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
+        col.overlay = Some(Overlay { anchor: Anchor::NodeRect(bar_key()), min_width_of_anchor: false, prefer: Side::Above, modal: true });
+        if head {
+            let mut line = text(menu_key().child_text("email"), self.email(), MUTED, 11.0, true);
+            line.size.h = fixed(HEAD); line.style.padding = Edges { left: 10.0, top: 6.0, right: 8.0, bottom: 0.0 };
+            col.children.push(line);
+        }
+        for (k, (label, _, works)) in ITEMS.iter().enumerate() {
+            let key = item_key(k);
+            let mut row = Node::new(key, Kind::Row);
+            row.size.w = fixed(MENU_W - 2.0 * PAD); row.size.h = fixed(ROW);
+            row.flex.align = Align::Center;
+            row.style.radius = 5.0;
+            row.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
+            row.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+            row.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+            row.children.push(text(key.child_text("label"), *label, rgba(225, 235, 240), 13.0, false));
+            col.children.push(if *works { row } else { dimmed(row) });
+        }
+        Some(col)
+    }
+}
+
+impl super::Ui {
+    /// The bar or the window of limits is open.
+    pub(super) fn chrome_open(&self) -> bool { self.account.open || self.usage.open }
+    /// Both close (true when one was open).
+    pub(super) fn close_chrome(&mut self) -> bool { self.account.close() | self.usage.close() }
+    /// The window of limits opens: the sources that are due are read (see `Usage::open_window`).
+    pub(super) fn open_usage(&mut self) -> bool {
+        let changed = self.close_menu() | self.account.close();
+        // The modal branch dims the window by default; this one does not.
+        self.state.tree.set_overlay_dim(super::usage::popup_key(), Color { r: 0, g: 0, b: 0, a: 0 });
+        changed | self.usage.open_window(std::time::Instant::now())
+    }
+    pub(super) fn open_account_menu(&mut self) -> bool {
+        let changed = self.close_menu() | self.usage.close();
+        self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
+        changed | self.account.open_menu()
+    }
+    /// A click on the ring, the bar or an item of the account menu; `None` when the key is none of them.
+    pub(super) fn chrome_click(&mut self, key: Key, cx: &mut crate::app::Cx) -> Option<bool> {
+        if key == super::usage::ring_key() { return Some(self.open_usage()); }
+        if key == bar_key() { return Some(self.open_account_menu()); }
+        let (_, act, _) = ITEMS[item_index(key)?];
+        self.account.close();
+        match act { Act::Quit => cx.quit(), Act::Settings => self.open_settings(cx) }
+        Some(true)
+    }
+    /// While the window of limits or the account menu is open it takes the keyboard whole (Esc closes it) and the
+    /// pointer: nothing goes through it to the terminal or to the window's own key combinations.
+    pub(super) fn chrome_event(&mut self, ev: &super::InputEvent, cx: &mut crate::app::Cx) -> bool {
+        if !self.chrome_open() { return false; }
+        match ev {
+            super::InputEvent::Key { keysym, pressed, .. } => { if *pressed && *keysym == 0xff1b { self.close_chrome(); self.rebuild(cx); } true }
+            super::InputEvent::Pasted { .. } | super::InputEvent::Preedit { .. } | super::InputEvent::Commit(_) => true,
+            _ => false,
+        }
+    }
+}

@@ -1,0 +1,11 @@
+{
+ "hooks": {
+  "SessionStart": [{"hooks": [{"type": "command", "command": @CTL@, "args": ["event", "SessionStart"]}]}],
+  "SessionEnd": [{"hooks": [{"type": "command", "command": @CTL@, "args": ["event", "SessionEnd"]}]}],
+  "UserPromptSubmit": [{"hooks": [{"type": "command", "command": @CTL@, "args": ["event", "UserPromptSubmit"]}]}],
+  "Stop": [{"hooks": [{"type": "command", "command": @CTL@, "args": ["event", "Stop"]}]}],
+  "SubagentStart": [{"hooks": [{"type": "command", "command": @CTL@, "args": ["event", "SubagentStart"]}]}],
+  "SubagentStop": [{"hooks": [{"type": "command", "command": @CTL@, "args": ["event", "SubagentStop"]}]}],
+  "PostToolUse": [{"matcher": "Agent", "hooks": [{"type": "command", "command": @CTL@, "args": ["event", "PostToolUse"]}]}]
+ }
+}

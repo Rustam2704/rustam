@@ -1,0 +1,10 @@
+[package]
+name = "rustam-edit"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+unicode-segmentation = { workspace = true }
+
+[lints]
+workspace = true

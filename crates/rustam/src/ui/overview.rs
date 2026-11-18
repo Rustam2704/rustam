@@ -1,0 +1,680 @@
+//! The overview page of a project: what the work area shows when the "Overview" row is selected.
+//!
+//! Who owns what:
+//! - what the page shows (title, pinned, archived, summary, key files): the model, i.e. the registry's file. The page
+//!   keeps no copy of it: a write goes to the registry and the page changes when the window's watch brings the new
+//!   model;
+//! - the right to write: `Gate`, made once at start from `rustam_data::write::access`. With no right every control of
+//!   the registry is dimmed and one line says why. The registry itself is opened at the first write;
+//! - the field being edited (the title or the summary): `Ui.overview.edit`, one field. Its editor holds the text while
+//!   the field has the keyboard, so a new model does not touch it. The field is left (and saved) by Enter (title),
+//!   a click elsewhere, another selection or the window losing the keyboard; Esc leaves the title as it was.
+//!   Saving is an event of leaving: nothing waits on a timer.
+use std::io;
+use std::path::{Path, PathBuf};
+use rustam_data::load::Paths;
+use rustam_data::write::{self, Access, Registry};
+use rustam_edit::{Editor, Move, Pos};
+use rustam_tree::{Align, Color, Edges, Fills, Flex, ImageSpec, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, Span, Stroke, TextSpec, logical_px};
+use unicode_segmentation::UnicodeSegmentation;
+use super::Ui;
+use super::model::ProjectRow;
+use super::text::rgba;
+use super::view::dimmed;
+use super::widgets::{ACCENT, MUTED, fill, fixed, panel, text, text_button};
+use crate::app::{Board, Cx, ImeArea, Pasted, Rect};
+use crate::wl::input::{InputEvent, Modifiers};
+
+pub(super) const TEXT: Color = Color { r: 225, g: 235, b: 240, a: 255 };
+/// Why deleting is off when only writing is on.
+const NO_DELETE: &str = "Deleting is available after the old hub is replaced";
+const WARN: Color = Color { r: 240, g: 138, b: 60, a: 255 };
+/// The caret drawn inside the text (the page needs no measuring of the text to place it).
+pub(super) const CARET: &str = "▏";
+
+/// The calls of the registry this page makes.
+pub trait Sink {
+    fn set_pinned(&mut self, project: &Path, value: bool) -> io::Result<()>;
+    fn set_archived(&mut self, project: &Path, value: bool) -> io::Result<()>;
+    fn set_title(&mut self, project: &Path, value: Option<String>) -> io::Result<()>;
+    fn set_summary(&mut self, project: &Path, value: String) -> io::Result<()>;
+    /// Put the pinned project at `to_index` among the shown pinned projects.
+    fn move_pinned(&mut self, project: &Path, to_index: usize) -> io::Result<()>;
+    fn set_session_name(&mut self, id: &str, name: String) -> io::Result<()>;
+    /// Move the transcript of the conversation `id` to the hub's trash; the registry itself re-checks the right.
+    fn delete_session(&mut self, id: &str, closed: bool) -> io::Result<PathBuf>;
+}
+impl Sink for Registry {
+    fn set_pinned(&mut self, project: &Path, value: bool) -> io::Result<()> { Registry::set_pinned(self, project, value) }
+    fn set_archived(&mut self, project: &Path, value: bool) -> io::Result<()> { Registry::set_archived(self, project, value) }
+    fn set_title(&mut self, project: &Path, value: Option<String>) -> io::Result<()> { Registry::set_title(self, project, value) }
+    fn set_summary(&mut self, project: &Path, value: String) -> io::Result<()> { Registry::set_summary(self, project, value) }
+    fn move_pinned(&mut self, project: &Path, to_index: usize) -> io::Result<()> { Registry::move_pinned(self, project, to_index) }
+    fn set_session_name(&mut self, id: &str, name: String) -> io::Result<()> { Registry::set_session_name(self, id, name) }
+    fn delete_session(&mut self, id: &str, closed: bool) -> io::Result<PathBuf> { Registry::delete_session(self, id, closed) }
+}
+
+/// Opens the registry for writing; called once, at the first write.
+pub type Opener = Box<dyn FnMut() -> Result<Box<dyn Sink>, String>>;
+
+/// The right to write to the registry and the registry once it is open.
+pub struct Gate { off: Option<String>, delete_off: Option<String>, opener: Opener, open: Option<Box<dyn Sink>> }
+impl Gate {
+    /// No right to write (and none to delete): `phrase` says why.
+    pub fn off(phrase: &str) -> Self {
+        let phrase = phrase.to_owned();
+        Self { off: Some(phrase.clone()), delete_off: Some(phrase.clone()), opener: Box::new(move || Err(phrase.clone())), open: None }
+    }
+    /// The right to write is given; `opener` opens the registry when the first write comes. Deleting is a separate
+    /// right (`write::delete_access`): it stays off here until `with_delete` or `real` gives it.
+    pub fn granted(opener: Opener) -> Self { Self { off: None, delete_off: Some(NO_DELETE.to_owned()), opener, open: None } }
+    /// The right to delete too, as a test gives it.
+    #[cfg(test)]
+    pub fn with_delete(mut self) -> Self { self.delete_off = None; self }
+    /// The right for the settings folder of `paths`, asked once (this window does not own the old hub's name yet).
+    pub fn real(paths: Paths) -> Self {
+        let delete = write::delete_access(&paths, false);
+        match write::access(&paths, false) {
+            Access::Denied(phrase) => Self::off(phrase),
+            access @ Access::Granted(_) => {
+                let mut gate = Self::granted(Box::new(move || Registry::open(&paths, &access).map(|r| Box::new(r) as Box<dyn Sink>)));
+                gate.delete_off = match delete { Access::Granted(_) => None, Access::Denied(phrase) => Some(phrase.to_owned()) };
+                gate
+            }
+        }
+    }
+    /// Why deleting a conversation is off, or `None` when it is allowed.
+    pub fn why_delete_off(&self) -> Option<&str> { self.delete_off.as_deref() }
+    /// Why writing is off, or `None` when it is allowed.
+    pub fn why_off(&self) -> Option<&str> { self.off.as_deref() }
+    fn sink(&mut self) -> Result<&mut dyn Sink, String> {
+        if self.open.is_none() { self.open = Some((self.opener)()?); }
+        match self.open.as_deref_mut() { Some(sink) => Ok(sink), None => Err("the registry is not open".to_owned()) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Field { Title, Summary }
+/// The field that has the keyboard: whose project, the editor and the text the field started with.
+pub struct Edit { field: Field, project: PathBuf, editor: Editor, base: String }
+
+pub struct Overview { pub gate: Gate, edit: Option<Edit> }
+impl Default for Overview {
+    fn default() -> Self { Self { gate: Gate::off("sample data"), edit: None } }
+}
+
+pub fn title_key() -> Key { Key::from_text("ov-title") }
+pub fn summary_key() -> Key { Key::from_text("ov-summary") }
+pub fn pin_key() -> Key { Key::from_text("ov-pin") }
+pub fn archive_key() -> Key { Key::from_text("ov-archive") }
+pub fn path_key() -> Key { Key::from_text("ov-path") }
+pub fn folder_key() -> Key { Key::from_text("ov-folder") }
+pub fn new_key() -> Key { Key::from_text("ov-new-session") }
+pub fn off_key() -> Key { Key::from_text("ov-off") }
+pub fn file_key(i: usize) -> Key { Key::from_text("ov-file").child_number(i as u64) }
+fn field_key(field: Field) -> Key { match field { Field::Title => title_key(), Field::Summary => summary_key() } }
+
+fn byte_of(line: &str, col: usize) -> usize { line.grapheme_indices(true).nth(col).map_or(line.len(), |(i, _)| i) }
+/// The place of `pos` in the lines joined by newlines.
+pub(super) fn offset(lines: &[String], pos: Pos) -> usize {
+    if lines.is_empty() { return 0; }
+    let line = pos.line.min(lines.len() - 1);
+    lines[..line].iter().map(|l| l.len() + 1).sum::<usize>() + byte_of(&lines[line], pos.col)
+}
+fn first_line(text: &str) -> &str { text.split(['\r', '\n']).next().unwrap_or("") }
+
+/// The editor's text as spans: the selection in the accent colour, the caret (and the input method's preview) inside.
+fn edit_spans(editor: &Editor, size: f32) -> Vec<Span> { edit_spans_with(editor, size, ACCENT) }
+/// The same with the colour of the caret mark given (the reader's composer draws it clear when it has no focus, so that the
+/// text keeps its place).
+pub(super) fn edit_spans_with(editor: &Editor, size: f32, caret_color: Color) -> Vec<Span> {
+    let lines = editor.lines();
+    let full = lines.join("\n");
+    let caret = offset(lines, editor.caret()).min(full.len());
+    let selection = editor.selection().map(|(a, b)| { let (x, y) = (offset(lines, a).min(full.len()), offset(lines, b).min(full.len())); (x.min(y), x.max(y)) }).filter(|(a, b)| b > a);
+    let span = |text: &str, color: Color| Span { text: text.to_string(), color, size, weight: 400, italic: false, image: None };
+    let mut cuts = vec![0, full.len(), caret];
+    if let Some((a, b)) = selection { cuts.extend([a, b]); }
+    cuts.sort_unstable(); cuts.dedup();
+    let mut out = Vec::new();
+    let mut placed = false;
+    let put_caret =|out: &mut Vec<Span>| {
+        if let Some((preview, _)) = editor.preedit() { out.push(span(preview, ACCENT)); }
+        out.push(span(CARET, caret_color));
+    };
+    for w in cuts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if a == caret && !placed { put_caret(&mut out); placed = true; }
+        let selected = selection.is_some_and(|(s, t)| a >= s && b <= t);
+        out.push(span(&full[a..b], if selected { ACCENT } else { TEXT }));
+    }
+    if !placed { put_caret(&mut out); }
+    out
+}
+
+fn wrapped(key: Key, value: impl Into<String>, color: Color, size: f32) -> Node {
+    let mut n = text(key, value, color, size, false);
+    if let Kind::Leaf(Leaf::Text(spec)) = &mut n.kind { spec.wrap = true; }
+    n.size.w = fill();
+    n
+}
+fn label(key: &str, value: &str) -> Node { text(Key::from_text(key), value, MUTED, 12.0, false) }
+fn button(key: Key, value: &str, on: bool, enabled: bool) -> Node {
+    let mut n = text_button(key, value);
+    n.size.w = fixed(28.0 + value.chars().count() as f32 * 7.5); n.size.h = fixed(34.0);
+    n.style.fill = Some(Fills { normal: if on { rgba(13, 52, 73) } else { rgba(18, 28, 34) }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+    n.behave.selected = on;
+    if enabled { n } else { dimmed(n) }
+}
+fn row(key: &str, gap: f32) -> Node {
+    let mut n = Node::new(Key::from_text(key), Kind::Row);
+    n.size.w = fill();
+    n.flex = Flex { gap, align: Align::Center, ..Flex::default() };
+    n
+}
+/// A box that holds text: the title field and the summary field.
+fn framed(key: Key, spans: Vec<Span>, wrap: bool, focused: bool, enabled: bool) -> Node {
+    let mut n = Node::new(key, Kind::Col);
+    n.size.w = fill();
+    n.style.radius = 6.0;
+    n.style.padding = Edges { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 };
+    n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
+    n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { rgba(58, 66, 73) }, width: if focused { 2.0 } else { 1.0 } });
+    n.behave.click = enabled && !focused; n.behave.hover = n.behave.click;
+    let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap, ellipsis: !wrap, ..TextSpec::default() })));
+    body.size.w = fill();
+    n.children.push(body);
+    n
+}
+
+/// The page of `project`.
+pub fn page(p: &ProjectRow, ov: &Overview) -> Node {
+    let off = ov.gate.why_off();
+    let writable = off.is_none();
+    let editing = |field: Field| ov.edit.as_ref().filter(|e| e.field == field && e.project == p.dir);
+    let mut col = Node::new(Key::from_text("overview-content"), Kind::Col);
+    col.size.w = fill();
+    col.style.padding = Edges { left: 32.0, top: 24.0, right: 24.0, bottom: 20.0 };
+    col.flex = Flex { gap: 12.0, align: Align::Stretch, ..Flex::default() };
+
+    let mut head = row("ov-head", 12.0);
+    head.size.h = fixed(48.0);
+    let mut icon = Node::new(Key::from_text("ov-icon"), Kind::Leaf(Leaf::Image(ImageSpec { source: super::icons::source(&p.name, p.icon.as_deref()), tint: None, round: true })));
+    icon.size.w = fixed(48.0); icon.size.h = fixed(48.0);
+    head.children.push(icon);
+    head.children.push(match editing(Field::Title) {
+        Some(e) => framed(title_key(), edit_spans(&e.editor, 18.0), false, true, true),
+        None => {
+            let mut title = text(title_key(), p.name.as_str(), rgba(231, 238, 242), 22.0, true);
+            if writable { title.behave.click = true; title.behave.hover = true; title.behave.cursor = rustam_tree::Cursor::Hand; }
+            title
+        }
+    });
+    head.children.push(button(pin_key(), if p.pinned { "Unpin" } else { "Pin" }, p.pinned, writable));
+    head.children.push(button(archive_key(), if p.archived { "Unarchive" } else { "Archive" }, p.archived, writable));
+    // Deleting a project waits for its own part: the dialog and the Trash.
+    head.children.push(dimmed(button(Key::from_text("ov-delete"), "Delete", false, false)));
+    col.children.push(head);
+    if let Some(phrase) = off { col.children.push(wrapped(off_key(), phrase, WARN, 12.0)); }
+
+    let mut place = row("ov-place", 8.0);
+    let mut path = text(path_key(), p.path.as_str(), ACCENT, 13.0, true);
+    path.behave.click = true; path.behave.hover = true; path.behave.cursor = rustam_tree::Cursor::Hand;
+    place.children.push(path);
+    place.children.push(button(folder_key(), "Open folder", false, !p.dir.as_os_str().is_empty()));
+    col.children.push(place);
+
+    col.children.push(label("ov-summary-label", "Summary"));
+    col.children.push(match editing(Field::Summary) {
+        Some(e) => framed(summary_key(), edit_spans(&e.editor, 13.0), true, true, true),
+        None if p.summary.is_empty() => framed(summary_key(), vec![Span { text: "No summary yet".into(), color: MUTED, size: 13.0, weight: 400, italic: true, image: None }], true, false, writable),
+        None => framed(summary_key(), vec![Span { text: p.summary.clone(), color: if writable { TEXT } else { rgba(200, 210, 216) }, size: 13.0, weight: 400, italic: false, image: None }], true, false, writable),
+    });
+    let mut tools = row("ov-tools", 8.0);
+    // These three wait for their parts: the generator of the summary, the text of a reference, the live tabs.
+    for (key, name) in [("ov-regenerate", "Regenerate with Claude"), ("ov-reference", "Copy reference"), ("ov-send", "Send to session")] {
+        tools.children.push(dimmed(button(Key::from_text(key), name, false, false)));
+    }
+    col.children.push(tools);
+
+    col.children.push(label("ov-actions-label", "Actions"));
+    let mut actions = row("ov-actions", 8.0);
+    actions.children.push(button(new_key(), "New session", false, true));
+    col.children.push(actions);
+
+    if !p.key_files.is_empty() {
+        col.children.push(label("ov-files-label", "Key files"));
+        let mut files = Node::new(Key::from_text("ov-files"), Kind::Col);
+        files.size.w = fill();
+        files.flex = Flex { gap: 6.0, align: Align::Start, ..Flex::default() };
+        for (i, file) in p.key_files.iter().enumerate() {
+            let name = file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned());
+            files.children.push(button(file_key(i), &name, false, true));
+        }
+        col.children.push(files);
+    }
+
+    let mut scroll = Node::new(Key::from_text("overview-scroll"), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
+    scroll.size.w = fill(); scroll.size.h = fill();
+    scroll.children.push(col);
+    let mut work = panel(Key::from_text("work-panel"), None, vec![scroll]);
+    work.style.fill = Some(Fills { normal: rgba(9, 13, 17), hover: None, pressed: None, disabled: None, selected: None });
+    work
+}
+
+/// One key press for the field's editor. False when the key is not the editor's (it goes on to the window).
+pub(super) fn edit_key(editor: &mut Editor, keysym: u32, unshifted: u32, mods: Modifiers, typed: Option<&str>, multiline: bool, cx: &mut Cx) -> bool {
+    let (ctrl, shift) = (mods.ctrl, mods.shift);
+    match keysym {
+        0xff0d | 0xff8d => editor.newline(),
+        0xff08 => if ctrl { editor.delete_word_left() } else { editor.backspace() },
+        0xffff => if ctrl { editor.delete_word_right() } else { editor.delete() },
+        0xff51 => editor.move_caret(if ctrl { Move::WordLeft } else { Move::Left }, shift),
+        0xff53 => editor.move_caret(if ctrl { Move::WordRight } else { Move::Right }, shift),
+        0xff52 => editor.move_caret(if multiline { Move::Up } else { Move::LineStart }, shift),
+        0xff54 => editor.move_caret(if multiline { Move::Down } else { Move::LineEnd }, shift),
+        0xff50 => editor.move_caret(if ctrl { Move::TextStart } else { Move::LineStart }, shift),
+        0xff57 => editor.move_caret(if ctrl { Move::TextEnd } else { Move::LineEnd }, shift),
+        0xff63 if shift => cx.paste(Board::Clipboard),
+        _ if ctrl && unshifted == 0x61 => editor.select_all(),
+        _ if ctrl && unshifted == 0x7a => { if shift { editor.redo(); } else { editor.undo(); } }
+        _ if ctrl && unshifted == 0x79 => { editor.redo(); }
+        _ if ctrl && unshifted == 0x76 => cx.paste(Board::Clipboard),
+        _ if ctrl || mods.alt || mods.logo => return false,
+        _ => {
+            let text: String = typed.unwrap_or("").chars().filter(|c| !c.is_control()).collect();
+            if text.is_empty() { return false; }
+            editor.insert(&text);
+        }
+    }
+    true
+}
+
+impl Ui {
+    /// Whether the registry may be written (the controls are dimmed when it may not).
+    pub(super) fn registry_writable(&self) -> bool { self.overview.gate.why_off().is_none() }
+    /// The page for the work area: the selected project, when the Overview row is the selected one.
+    pub(super) fn overview_node(&self) -> Option<Node> {
+        if self.state.selected_session.is_some() { return None; }
+        self.model.projects.iter().find(|p| p.id == self.state.selected_project).map(|p| page(p, &self.overview))
+    }
+    fn selected_row(&self) -> Option<&ProjectRow> { self.model.projects.iter().find(|p| p.id == self.state.selected_project) }
+    /// A call of the registry; an error is shown as a message "Could not save the {what}: …".
+    pub(super) fn registry_write(&mut self, what: &str, cx: &mut Cx, call: impl FnOnce(&mut dyn Sink) -> io::Result<()>) -> bool {
+        self.registry_call(&format!("Could not save the {what}"), cx, call)
+    }
+    /// A call of the registry; an error is shown as a message "{failure}: …".
+    pub(super) fn registry_call(&mut self, failure: &str, cx: &mut Cx, call: impl FnOnce(&mut dyn Sink) -> io::Result<()>) -> bool {
+        let result = match self.overview.gate.sink() { Ok(sink) => call(sink).map_err(|e| e.to_string()), Err(e) => Err(e) };
+        match result {
+            Ok(()) => true,
+            Err(why) => { self.toast_error(format!("{failure}: {why}"), cx); false }
+        }
+    }
+    /// Pin or unpin project `id` (the menu's item and the page's button).
+    pub(super) fn toggle_pinned(&mut self, id: u64, cx: &mut Cx) {
+        if !self.registry_writable() { return; }
+        let Some((dir, pinned)) = self.model.projects.iter().find(|p| p.id == id).map(|p| (p.dir.clone(), p.pinned)) else { return };
+        self.registry_write("pin", cx, |sink| sink.set_pinned(&dir, !pinned));
+    }
+    pub(super) fn toggle_archived(&mut self, id: u64, cx: &mut Cx) {
+        if !self.registry_writable() { return; }
+        let Some((dir, archived)) = self.model.projects.iter().find(|p| p.id == id).map(|p| (p.dir.clone(), p.archived)) else { return };
+        self.registry_write("archive state", cx, |sink| sink.set_archived(&dir, !archived));
+    }
+    /// The field takes the keyboard, with the text the model shows now; another field that had it is left first.
+    fn begin_edit(&mut self, field: Field, cx: &mut Cx) -> bool {
+        if !self.registry_writable() { return false; }
+        if self.overview.edit.as_ref().is_some_and(|e| e.field == field) { return false; }
+        self.end_edit(true, cx);
+        let Some((dir, shown)) = self.selected_row().map(|p| (p.dir.clone(), if field == Field::Title { p.name.clone() } else { p.summary.clone() })) else { return false };
+        let mut editor = Editor::new();
+        editor.set_text(&shown);
+        if field == Field::Title { editor.select_all(); } else { editor.move_caret(Move::TextEnd, false); }
+        self.overview.edit = Some(Edit { field, project: dir, editor, base: shown });
+        true
+    }
+    /// Leave the field. With `save` its text goes to the registry, when it is a change worth writing: a title that is
+    /// empty or the same, a summary that is the same, is not written.
+    pub(super) fn end_edit(&mut self, save: bool, cx: &mut Cx) -> bool {
+        let Some(edit) = self.overview.edit.take() else { return false };
+        cx.ime(None);
+        if !save { return true; }
+        let text = edit.editor.text();
+        match edit.field {
+            Field::Title => {
+                let title = first_line(&text).trim().to_string();
+                if !title.is_empty() && title != edit.base { self.registry_write("title", cx, |sink| sink.set_title(&edit.project, Some(title))); }
+            }
+            Field::Summary => if text != edit.base { self.registry_write("summary", cx, |sink| sink.set_summary(&edit.project, text)); },
+        }
+        true
+    }
+    /// Before every layout: a field whose page is not on the screen any more is left (and saved).
+    pub(super) fn overview_leave(&mut self, cx: &mut Cx) {
+        let shown = self.overview.edit.as_ref().is_none_or(|e| self.state.selected_session.is_none() && self.selected_row().is_some_and(|p| p.dir == e.project));
+        if !shown { self.end_edit(true, cx); }
+    }
+    /// After every layout: the input method stands at the start of the field that has the keyboard.
+    pub(super) fn overview_ime(&self, cx: &mut Cx) {
+        let Some(edit) = &self.overview.edit else { return };
+        let Some(field) = self.laid.get(field_key(edit.field)) else { return };
+        let scale = self.state.scale120;
+        let (left, top) = (field.rect.x + logical_px(10.0, scale), field.rect.y + logical_px(8.0, scale));
+        cx.ime(Some(ImeArea { rect: Rect::new(left, top, left + 1, top + logical_px(18.0, scale).max(1)) }));
+    }
+    /// A click on a control of the page. `None` when the key is not the page's.
+    pub(super) fn overview_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        let id = self.state.selected_project;
+        if key == title_key() { return Some(self.begin_edit(Field::Title, cx)); }
+        if key == summary_key() { return Some(self.begin_edit(Field::Summary, cx)); }
+        if key == pin_key() { self.toggle_pinned(id, cx); return Some(false); }
+        if key == archive_key() { self.toggle_archived(id, cx); return Some(false); }
+        if key == path_key() { self.copy_project_path(cx); return Some(false); }
+        if key == folder_key() { self.open_project_folder(); return Some(true); }
+        if key == new_key() { return Some(self.open_new_dialog(cx)); }
+        let i = (0..self.selected_row()?.key_files.len()).find(|i| file_key(*i) == key)?;
+        let file = self.selected_row()?.key_files.get(i)?.clone();
+        self.open_with_desktop(file);
+        Some(true)
+    }
+    /// The project's folder on the clipboard, and the message.
+    pub(super) fn copy_project_path(&mut self, cx: &mut Cx) {
+        let Some(dir) = self.selected_row().map(|p| p.dir.display().to_string()) else { return };
+        cx.copy(Board::Clipboard, dir);
+        self.toast("Path copied!", cx);
+    }
+    fn open_project_folder(&mut self) {
+        if let Some(dir) = self.selected_row().map(|p| p.dir.clone()).filter(|d| !d.as_os_str().is_empty()) { self.open_with_desktop(dir); }
+    }
+    /// `xdg-open path`, started apart from the window (the same way as the menu's "Open folder").
+    fn open_with_desktop(&mut self, path: PathBuf) {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(path);
+        let result = (self.link.hooks.spawn)(self.handle.as_ref(), command);
+        self.set_command_note(result.err().map(|e| format!("не открыто: {e}")));
+    }
+    /// The script's `overview-title TEXT`: enter the title, replace it, Enter.
+    pub(super) fn script_title(&mut self, value: &str, cx: &mut Cx) -> (usize, u64) {
+        if !self.begin_edit(Field::Title, cx) { return (0, 0); }
+        if let Some(edit) = self.overview.edit.as_mut() { edit.editor.select_all(); edit.editor.insert(first_line(value)); }
+        self.end_edit(true, cx);
+        self.rebuild(cx)
+    }
+    /// The script's `overview-summary TEXT`: enter the summary, replace it, leave the field.
+    pub(super) fn script_summary(&mut self, value: &str, cx: &mut Cx) -> (usize, u64) {
+        if !self.begin_edit(Field::Summary, cx) { return (0, 0); }
+        if let Some(edit) = self.overview.edit.as_mut() { edit.editor.select_all(); edit.editor.insert(value); }
+        self.end_edit(true, cx);
+        self.rebuild(cx)
+    }
+    /// Everything the keyboard, the input method and the pointer bring while a field has the keyboard. True when the
+    /// event was taken. A press outside the field leaves it (and saves) and goes on to what it clicked.
+    pub(super) fn overview_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        let Some(field) = self.overview.edit.as_ref().map(|e| e.field) else { return false };
+        match ev {
+            InputEvent::PointerButton { x, y, button: 0x110, pressed: true } => {
+                let inside = rustam_tree::hit(&self.laid, self.point(*x, *y)).contains(&field_key(field));
+                if !inside { self.end_edit(true, cx); self.rebuild(cx); }
+                false
+            }
+            InputEvent::Key { keysym, unshifted, mods, text, pressed: true, .. } => {
+                let multiline = field == Field::Summary;
+                match *keysym {
+                    // Esc: the title goes back to what it was; the summary is left as typed.
+                    0xff1b => { self.end_edit(multiline, cx); }
+                    0xff0d | 0xff8d if !multiline => { self.end_edit(true, cx); }
+                    _ => {
+                        let Some(edit) = self.overview.edit.as_mut() else { return false };
+                        if !edit_key(&mut edit.editor, *keysym, *unshifted, *mods, text.as_deref(), multiline, cx) { return false; }
+                    }
+                }
+                self.rebuild(cx);
+                true
+            }
+            InputEvent::Pasted { content: Pasted::Text(t), .. } => {
+                if let Some(edit) = self.overview.edit.as_mut() { edit.editor.insert(&if multiline_of(field) { t.replace("\r\n", "\n") } else { first_line(t).to_string() }); }
+                self.rebuild(cx);
+                true
+            }
+            InputEvent::Pasted { .. } => true,
+            InputEvent::Preedit { text, cursor } => {
+                if let Some(edit) = self.overview.edit.as_mut() { if text.is_empty() { edit.editor.clear_preedit(); } else { edit.editor.set_preedit(text, cursor.map(|c| c.0)); } }
+                self.rebuild(cx);
+                true
+            }
+            InputEvent::Commit(t) => {
+                if let Some(edit) = self.overview.edit.as_mut() { edit.editor.commit_preedit(&if multiline_of(field) { t.clone() } else { first_line(t).to_string() }); }
+                self.rebuild(cx);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+fn multiline_of(field: Field) -> bool { field == Field::Summary }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use crate::app::{Content, Size};
+    use crate::ui::menu::{item_key, menu_key};
+    use crate::ui::model::{Model, Status};
+    use crate::ui::view::project_key;
+    use crate::ui::{ScriptAction, UiStats, parse_script};
+
+    type Calls = Rc<RefCell<Vec<String>>>;
+    type Spawned = Rc<RefCell<Vec<(String, Vec<String>)>>>;
+    /// The registry as a record of the calls made to it.
+    struct Rec(Calls);
+    impl Sink for Rec {
+        fn set_pinned(&mut self, p: &Path, v: bool) -> io::Result<()> { self.0.borrow_mut().push(format!("pin {} {v}", p.display())); Ok(()) }
+        fn set_archived(&mut self, p: &Path, v: bool) -> io::Result<()> { self.0.borrow_mut().push(format!("archive {} {v}", p.display())); Ok(()) }
+        fn set_title(&mut self, p: &Path, v: Option<String>) -> io::Result<()> { self.0.borrow_mut().push(format!("title {} {v:?}", p.display())); Ok(()) }
+        fn set_summary(&mut self, p: &Path, v: String) -> io::Result<()> { self.0.borrow_mut().push(format!("summary {} {v:?}", p.display())); Ok(()) }
+        fn move_pinned(&mut self, p: &Path, to: usize) -> io::Result<()> { self.0.borrow_mut().push(format!("move {} {to}", p.display())); Ok(()) }
+        fn set_session_name(&mut self, id: &str, n: String) -> io::Result<()> { self.0.borrow_mut().push(format!("name {id} {n:?}")); Ok(()) }
+        fn delete_session(&mut self, id: &str, closed: bool) -> io::Result<PathBuf> { self.0.borrow_mut().push(format!("delete {id} {closed}")); Ok(PathBuf::from("/trash")) }
+    }
+    fn project(pinned: bool, summary: &str) -> ProjectRow {
+        ProjectRow { id: 0, name: "p".into(), path: "~/p".into(), dir: "/tmp/p".into(), subtitle: summary.into(), summary: summary.into(), key_files: vec!["/tmp/p/RESUME.md".into()], pinned, archived: false, status: Status::Idle, time: String::new(), icon: None }
+    }
+    struct Rig { ui: Ui, cx: Cx, calls: Calls, spawned: Spawned }
+    fn rig(granted: bool) -> Rig {
+        let mut ui = Ui::new(Model { projects: vec![project(false, "old summary")], ..Model::default() }, Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let calls: Calls = Rc::default();
+        let spawned: Spawned = Rc::default();
+        if granted { let c = calls.clone(); ui.overview.gate = Gate::granted(Box::new(move || Ok(Box::new(Rec(c.clone()))))); }
+        else { ui.overview.gate = Gate::off("Реестр проектов сейчас ведёт старый хаб: изменения из этого окна выключены, пока оно не заменит его."); }
+        let log = spawned.clone();
+        ui.link.hooks.spawn = Box::new(move |_, command| {
+            log.borrow_mut().push((command.get_program().to_string_lossy().into_owned(), command.get_args().map(|a| a.to_string_lossy().into_owned()).collect()));
+            Ok(1)
+        });
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        Rig { ui, cx, calls, spawned }
+    }
+    fn centre(r: &Rig, key: Key) -> (f64, f64) { let b = r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect; (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2)) }
+    fn click_at(r: &mut Rig, x: f64, y: f64) {
+        r.ui.event(InputEvent::PointerMove { x, y }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, &mut r.cx);
+    }
+    fn click(r: &mut Rig, key: Key) { let (x, y) = centre(r, key); click_at(r, x, y); }
+    fn press(r: &mut Rig, keysym: u32, text: Option<&str>) {
+        r.ui.event(InputEvent::Key { raw: 5, keysym, unshifted: keysym, base: keysym, keypad: false, text: text.map(str::to_string), mods: Modifiers::default(), pressed: true, repeat: false }, &mut r.cx);
+        r.ui.event(InputEvent::Key { raw: 5, keysym, unshifted: keysym, base: keysym, keypad: false, text: None, mods: Modifiers::default(), pressed: false, repeat: false }, &mut r.cx);
+    }
+    fn typed(r: &mut Rig, s: &str) { for c in s.chars() { press(r, c as u32, Some(&c.to_string())); } }
+    fn disabled(r: &Rig, key: Key) -> bool { r.ui.laid.get(key).is_some_and(|i| i.behave.disabled) }
+    fn with_model(r: &mut Rig, row: ProjectRow) { let mut next = r.ui.model.clone(); next.projects = vec![row]; r.ui.apply_model(next, &mut r.cx); }
+    fn calls(r: &Rig) -> Vec<String> { r.calls.borrow().clone() }
+
+    #[test]
+    fn the_page_is_in_the_tree_when_overview_is_selected_and_gone_with_a_session() {
+        let mut r = rig(true);
+        for key in [title_key(), pin_key(), archive_key(), path_key(), folder_key(), summary_key(), new_key(), file_key(0), Key::from_text("work-panel"), Key::from_text("ov-regenerate"), Key::from_text("ov-reference"), Key::from_text("ov-send"), Key::from_text("ov-delete")] {
+            assert!(r.ui.laid.get(key).is_some(), "{key:?} is on the page");
+        }
+        assert!(r.ui.laid.get(off_key()).is_none(), "with the right to write there is no line of explanation");
+        for key in ["ov-regenerate", "ov-reference", "ov-send", "ov-delete"] { assert!(disabled(&r, Key::from_text(key)), "{key} waits for its part"); }
+        assert!(!disabled(&r, pin_key()) && !disabled(&r, archive_key()));
+        let mut next = r.ui.model.clone();
+        next.sessions.push(crate::ui::model::SessionRow { id: 1, project_id: 0, name: "s".into(), subtitle: String::new(), live: false, status: Status::Gone, time: String::new(), terminal: None, card: None, own: None, claude: None, transcript: None, foreign_pid: None });
+        r.ui.apply_model(next, &mut r.cx);
+        r.ui.state.selected_session = Some(1);
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(title_key()).is_none() && r.ui.laid.get(Key::from_text("dead-title")).is_none(), "a selected session row shows its own work area, not the page");
+    }
+    #[test]
+    fn without_the_right_the_controls_are_dimmed_one_line_says_why_and_a_click_does_nothing() {
+        let mut r = rig(false);
+        assert!(r.ui.laid.get(off_key()).is_some());
+        for key in [pin_key(), archive_key()] { assert!(disabled(&r, key)); }
+        assert!(r.ui.laid.get(title_key()).is_some_and(|i| !i.behave.click) && r.ui.laid.get(summary_key()).is_some_and(|i| !i.behave.click));
+        for key in [pin_key(), archive_key(), title_key(), summary_key()] { click(&mut r, key); }
+        assert!(r.ui.overview.edit.is_none() && calls(&r).is_empty());
+        r.ui.run_script(ScriptAction::OverviewPin, &mut r.cx);
+        r.ui.run_script(ScriptAction::OverviewTitle("x".into()), &mut r.cx);
+        r.ui.run_script(ScriptAction::OverviewSummary("x".into()), &mut r.cx);
+        assert!(calls(&r).is_empty() && !r.ui.toasts.is_shown());
+        // The sample data has the same state with its own phrase.
+        let sample = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        assert_eq!(sample.overview.gate.why_off(), Some("sample data"));
+        // Path and key files need no right.
+        click(&mut r, path_key()); click(&mut r, file_key(0));
+        assert_eq!(r.spawned.borrow().len(), 1);
+    }
+    #[test]
+    fn pin_and_archive_call_the_registry_with_the_other_value_each_time_the_model_changes() {
+        let mut r = rig(true);
+        click(&mut r, pin_key());
+        assert_eq!(calls(&r), ["pin /tmp/p true"]);
+        // The page does not pretend it is saved: it still says Pin until the new model comes.
+        assert!(!r.ui.model.projects[0].pinned);
+        with_model(&mut r, project(true, "old summary"));
+        click(&mut r, pin_key());
+        assert_eq!(calls(&r), ["pin /tmp/p true", "pin /tmp/p false"]);
+        click(&mut r, archive_key());
+        assert_eq!(calls(&r)[2], "archive /tmp/p true");
+        // Script and menu are the same acts.
+        r.ui.run_script(ScriptAction::OverviewArchive, &mut r.cx);
+        assert_eq!(calls(&r)[3], "archive /tmp/p true");
+        r.ui.run_script(ScriptAction::Menu(crate::ui::menu::RowKind::Project, 0), &mut r.cx);
+        assert!(r.ui.laid.get(menu_key()).is_some() && r.ui.laid.get(item_key(0)).is_some_and(|i| !i.behave.disabled));
+        r.ui.run_script(ScriptAction::MenuItem(0), &mut r.cx);
+        assert_eq!(calls(&r)[4], "pin /tmp/p false");
+        assert!(r.ui.laid.get(project_key(0)).is_some());
+    }
+    #[test]
+    fn the_registry_error_is_a_message() {
+        let mut r = rig(true);
+        r.ui.overview.gate = Gate::granted(Box::new(|| Err("boom".to_string())));
+        click(&mut r, title_key());
+        r.ui.event(InputEvent::Key { raw: 1, keysym: 0x78, unshifted: 0x78, base: 0x78, keypad: false, text: Some("x".into()), mods: Modifiers::default(), pressed: true, repeat: false }, &mut r.cx);
+        press(&mut r, 0xff0d, None);
+        assert_eq!(r.ui.toasts.current(), Some(("Could not save the title: boom", true)));
+    }
+    #[test]
+    fn the_title_saves_on_enter_and_on_leaving_and_not_on_escape_or_when_empty() {
+        let mut r = rig(true);
+        click(&mut r, title_key());
+        assert!(r.ui.overview.edit.is_some());
+        typed(&mut r, "New");
+        press(&mut r, 0xff0d, None);
+        assert!(r.ui.overview.edit.is_none());
+        assert_eq!(calls(&r), ["title /tmp/p Some(\"New\")"]);
+        // Esc: nothing is written, the window does not quit.
+        click(&mut r, title_key());
+        typed(&mut r, "Other");
+        press(&mut r, 0xff1b, None);
+        assert!(r.ui.overview.edit.is_none() && calls(&r).len() == 1 && !r.cx.take_quit());
+        // Empty: ignored.
+        click(&mut r, title_key());
+        press(&mut r, 0xff08, None);
+        press(&mut r, 0xff0d, None);
+        assert_eq!(calls(&r).len(), 1);
+        // Leaving by a click elsewhere saves.
+        click(&mut r, title_key());
+        typed(&mut r, "Third");
+        click_at(&mut r, 900.0, 900.0);
+        assert!(r.ui.overview.edit.is_none());
+        assert_eq!(calls(&r)[1], "title /tmp/p Some(\"Third\")");
+        // The script: enter, replace, Enter.
+        r.ui.run_script(ScriptAction::OverviewTitle("Scripted".into()), &mut r.cx);
+        assert_eq!(calls(&r)[2], "title /tmp/p Some(\"Scripted\")");
+    }
+    #[test]
+    fn the_summary_saves_when_the_field_is_left_and_only_if_it_changed() {
+        let mut r = rig(true);
+        click(&mut r, summary_key());
+        assert!(r.ui.overview.edit.is_some());
+        click(&mut r, title_key());
+        assert!(calls(&r).is_empty(), "left with the text unchanged: nothing is written");
+        press(&mut r, 0xff1b, None);
+        click(&mut r, summary_key());
+        typed(&mut r, " more");
+        press(&mut r, 0xff0d, None);
+        assert!(r.ui.overview.edit.is_some(), "Enter in the summary is a new line, not the end of the field");
+        assert!(calls(&r).is_empty(), "nothing is written before the field is left");
+        click_at(&mut r, 900.0, 900.0);
+        assert_eq!(calls(&r), ["summary /tmp/p \"old summary more\\n\""]);
+        r.ui.run_script(ScriptAction::OverviewSummary("fresh".into()), &mut r.cx);
+        assert_eq!(calls(&r)[1], "summary /tmp/p \"fresh\"");
+    }
+    #[test]
+    fn a_new_model_does_not_touch_the_text_of_the_field_that_has_the_keyboard() {
+        let mut r = rig(true);
+        click(&mut r, summary_key());
+        typed(&mut r, "ab");
+        with_model(&mut r, project(true, "changed outside"));
+        let text = r.ui.overview.edit.as_ref().map(|e| e.editor.text());
+        assert_eq!(text.as_deref(), Some("old summaryab"));
+        assert!(r.ui.laid.get(summary_key()).is_some());
+        // Leaving saves the typed text, not the one that came.
+        click_at(&mut r, 900.0, 900.0);
+        assert_eq!(calls(&r), ["summary /tmp/p \"old summaryab\""]);
+        // Another project selected: the field is left and saved for the project it belonged to.
+        click(&mut r, summary_key());
+        typed(&mut r, "z");
+        let mut next = r.ui.model.clone();
+        next.projects.push(ProjectRow { id: 7, dir: "/tmp/q".into(), name: "q".into(), ..project(false, "") });
+        r.ui.apply_model(next, &mut r.cx);
+        r.ui.state.selected_project = 7;
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.overview.edit.is_none());
+        assert_eq!(calls(&r)[1], "summary /tmp/p \"changed outsidez\"");
+    }
+    #[test]
+    fn the_path_goes_to_the_clipboard_and_the_files_open_with_xdg_open() {
+        let mut r = rig(true);
+        click(&mut r, path_key());
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "/tmp/p".to_string())]);
+        assert_eq!(r.ui.toasts.current(), Some(("Path copied!", false)));
+        click(&mut r, file_key(0));
+        click(&mut r, folder_key());
+        assert_eq!(*r.spawned.borrow(), vec![("xdg-open".to_string(), vec!["/tmp/p/RESUME.md".to_string()]), ("xdg-open".to_string(), vec!["/tmp/p".to_string()])]);
+        r.ui.run_script(ScriptAction::OverviewCopyPath, &mut r.cx);
+        assert_eq!(r.cx.take_copies().len(), 1);
+    }
+    #[test]
+    fn the_script_words_parse() {
+        let list = parse_script("overview-pin;overview-archive;overview-title New name;overview-summary a\\nb;overview-copy-path").unwrap();
+        assert!(matches!(list[0], ScriptAction::OverviewPin) && matches!(list[1], ScriptAction::OverviewArchive) && matches!(list[4], ScriptAction::OverviewCopyPath));
+        assert!(matches!(&list[2], ScriptAction::OverviewTitle(t) if t == "New name") && matches!(&list[3], ScriptAction::OverviewSummary(t) if t == "a\nb"));
+    }
+    #[test]
+    fn the_caret_and_the_selection_are_drawn_inside_the_text() {
+        let mut e = Editor::new();
+        e.set_text("ab\ncd");
+        let spans = edit_spans(&e, 13.0);
+        assert_eq!(spans.iter().map(|s| s.text.as_str()).collect::<String>(), format!("ab\ncd{CARET}"));
+        e.select_all();
+        let spans = edit_spans(&e, 13.0);
+        assert!(spans.iter().any(|s| s.color == ACCENT && s.text == "ab\ncd"));
+    }
+}

@@ -1,0 +1,977 @@
+mod agents;
+mod cgroup;
+mod conn;
+mod core;
+mod journal;
+mod program;
+mod pty;
+mod rules;
+mod session;
+mod snapshot;
+#[cfg(test)]
+mod snapshot_tests;
+
+use calloop::{EventLoop, Interest, Mode, PostAction, RegistrationToken, generic::Generic, timer::{Timer, TimeoutAction}};
+use core::{Action as CoreAction, Core};
+use conn::Connections;
+use rustam_proto::{Resize, Role, frame::Message, names::valid_id};
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::{AsFd, FromRawFd};
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+
+#[derive(Debug, PartialEq, Eq)]
+struct Args {
+    id: String,
+    name: String,
+    size: Resize,
+    no_cgroup: bool,
+    fg: String,
+    bg: String,
+    scrollback: usize,
+    command: Vec<String>,
+}
+fn parse_args(args: &[String]) -> Result<Args, String> {
+    let split = args
+        .iter()
+        .position(|s| s == "--")
+        .ok_or("missing -- before program")?;
+    let command = args[split + 1..].to_vec();
+    if command.is_empty() {
+        return Err("missing program".into());
+    }
+    let mut id = None;
+    let mut name = None;
+    let mut cols = None;
+    let mut rows = None;
+    let mut cell_w = None;
+    let mut cell_h = None;
+    let mut no_cgroup = false;
+    let mut fg = "cdd6f4".to_owned();
+    let mut bg = "1e1e2e".to_owned();
+    let mut scrollback = 10_000;
+    let mut i = 0;
+    while i < split {
+        let key = args[i].as_str();
+        if key == "--no-cgroup" {
+            no_cgroup = true;
+            i += 1;
+            continue;
+        }
+        let value = args
+            .get(i + 1)
+            .ok_or_else(|| format!("missing value for {key}"))?;
+        match key {
+            "--id" => id = Some(value.clone()),
+            "--name" => name = Some(value.clone()),
+            "--cols" => cols = Some(value.parse::<u16>().map_err(|_| "invalid cols")?),
+            "--rows" => rows = Some(value.parse::<u16>().map_err(|_| "invalid rows")?),
+            "--cell-w" => cell_w = Some(value.parse::<u16>().map_err(|_| "invalid cell-w")?),
+            "--cell-h" => cell_h = Some(value.parse::<u16>().map_err(|_| "invalid cell-h")?),
+            "--fg" | "--bg" => {
+                if value.len() != 6 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(format!("invalid {key}"));
+                }
+                if key == "--fg" { fg = value.clone(); } else { bg = value.clone(); }
+            }
+            "--scrollback" => {
+                scrollback = value.parse::<usize>().map_err(|_| "invalid scrollback")?;
+            }
+            _ => return Err(format!("unknown option: {key}")),
+        }
+        i += 2;
+    }
+    let id = id.ok_or("missing id")?;
+    if !valid_id(&id) {
+        return Err("invalid id".into());
+    }
+    let name = name.ok_or("missing name")?;
+    if name.is_empty() {
+        return Err("empty name".into());
+    }
+    let size = Resize {
+        cols: cols.ok_or("missing cols")?,
+        rows: rows.ok_or("missing rows")?,
+        cell_w: cell_w.ok_or("missing cell-w")?,
+        cell_h: cell_h.ok_or("missing cell-h")?,
+    };
+    if [size.cols, size.rows, size.cell_w, size.cell_h].contains(&0) {
+        return Err("zero dimension".into());
+    }
+    Ok(Args {
+        id,
+        name,
+        size,
+        no_cgroup,
+        fg,
+        bg,
+        scrollback,
+        command,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Event {
+    Listener,
+    Pty,
+    Pidfd,
+    Job,
+    Term,
+    Peer(u64),
+    Sync,
+}
+
+struct App {
+    job: cgroup::Job,
+    pty: pty::Pty,
+    program: program::Program,
+    conns: Connections,
+    session: session::Session,
+    core: Core,
+    journal: journal::Journal,
+    pending: Vec<Event>,
+    pid_token: Option<RegistrationToken>,
+    pty_token: Option<RegistrationToken>,
+    sync_token: Option<RegistrationToken>,
+    sync_deadline: Option<std::time::Instant>,
+    clipboard_loads: std::collections::VecDeque<core::ClipboardFormatter>,
+    term: File,
+    done: bool,
+    to_remove: Vec<RegistrationToken>,
+}
+
+fn register<'l, F: AsFd + 'l>(
+    handle: &calloop::LoopHandle<'l, App>,
+    file: F,
+    interest: Interest,
+    event: Event,
+) -> io::Result<RegistrationToken> {
+    handle
+        .insert_source(
+            Generic::new(file, interest, Mode::Edge),
+            move |_, _, app| {
+                app.pending.push(event);
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|e| io::Error::other(format!("calloop: {}", e.error)))
+}
+
+impl App {
+    fn send(&mut self, id: u64, message: Message) {
+        let keep = self
+            .conns
+            .peers
+            .get_mut(&id)
+            .is_some_and(|conn| conn.enqueue(message).unwrap_or(false));
+        if !keep {
+            self.disconnect(id);
+        }
+    }
+    fn disconnect(&mut self, id: u64) {
+        if let Some(conn) = self.conns.peers.remove(&id)
+            && let Some(token) = conn.token
+        {
+            self.handle_remove(token);
+        }
+        if self.session.view == Some(id) {
+            self.session.disconnected(id);
+            self.focus_changed(false);
+            // A program waiting for a clipboard answer gets an empty one instead of waiting forever.
+            for formatter in std::mem::take(&mut self.clipboard_loads) {
+                let _ = self.pty.queue(formatter("").into_bytes());
+            }
+            let _ = self.session.apply(rules::Event::ViewDisconnected);
+        }
+    }
+    fn handle_remove(&mut self, token: RegistrationToken) {
+        // Tokens are removed after dispatch in run(), where the loop handle is available.
+        self.to_remove.push(token);
+    }
+    fn audience(&self) -> Vec<u64> {
+        self.conns
+            .peers
+            .iter()
+            .filter_map(|(&id, conn)| {
+                matches!(conn.role, Some(Role::Observer | Role::View)).then_some(id)
+            })
+            .collect()
+    }
+    fn broadcast_closing(&mut self) {
+        for id in self.audience() {
+            self.send(id, Message::Closing);
+        }
+    }
+    /// A change of the agent set: journal lines, and the new set to every observer.
+    fn publish(&mut self, update: session::Update) {
+        for note in update.notes {
+            self.journal.record(note.event, note.message, &note.fields);
+        }
+        if let Some(agents) = update.agents {
+            for id in self.observers() {
+                self.send(id, Message::Agents(agents.clone()));
+            }
+        }
+        if let Some(id) = update.claude_session {
+            for peer in self.observers() {
+                self.send(peer, Message::ClaudeSession(rustam_proto::ClaudeSession { id: id.clone() }));
+            }
+        }
+    }
+    fn focus_changed(&mut self, focused: bool) {
+        if self.core.focus_reporting() {
+            let _ = self.pty.queue(if focused { b"\x1b[I" } else { b"\x1b[O" }.to_vec());
+        }
+    }
+    fn core_actions(&mut self, actions: Vec<CoreAction>) -> io::Result<()> {
+        for action in actions {
+            match action {
+                CoreAction::Pty(bytes) => self.pty.queue(bytes)?,
+                CoreAction::Status { status, previous } => {
+                    if previous == Some(rustam_proto::osc7501::StreamState::Working)
+                        && matches!(status.state, rustam_proto::osc7501::StreamState::Idle | rustam_proto::osc7501::StreamState::Done) {
+                        let update = self.session.on_turn_ended(false);
+                        self.publish(update);
+                    }
+                    self.journal.record("stream", "Stream status changed", &[("RUSTAM_STREAM", format!("{:?}", status.state))]);
+                    for id in self.observers() { self.send(id, Message::StreamStatus(status.clone())); }
+                }
+                CoreAction::Title(title) => {
+                    for id in self.observers() { self.send(id, Message::Title(rustam_proto::Title { title: title.clone() })); }
+                }
+                CoreAction::Bell => for id in self.observers() { self.send(id, Message::Bell); },
+                CoreAction::ClipboardStore { target, data } => {
+                    if let Some(id) = self.session.view { self.send(id, Message::ClipboardStore(rustam_proto::ClipboardStore { target, data })); }
+                }
+                CoreAction::ClipboardLoad { target, formatter } => {
+                    if let Some(id) = self.session.view {
+                        self.clipboard_loads.push_back(formatter);
+                        self.send(id, Message::ClipboardRequest(rustam_proto::ClipboardRequest { target }));
+                    } else { self.pty.queue(formatter("").into_bytes())?; }
+                }
+                CoreAction::Reset => {
+                    self.journal.record("core-reset", "Terminal core reset after panic", &[]);
+                    if let Err(e) = self.program.winch() && e.raw_os_error() != Some(libc::ESRCH) { return Err(e); }
+                    for id in self.audience() { self.send(id, Message::CoreReset); }
+                }
+            }
+        }
+        Ok(())
+    }
+    fn sync_timer(&mut self, handle: &calloop::LoopHandle<'_, App>) -> io::Result<()> {
+        let deadline = self.core.sync_deadline();
+        if deadline == self.sync_deadline { return Ok(()); }
+        if let Some(token) = self.sync_token.take() { handle.remove(token); }
+        self.sync_deadline = deadline;
+        if let Some(deadline) = deadline {
+            self.sync_token = Some(handle.insert_source(Timer::from_deadline(deadline), |_, _, app| {
+                app.pending.push(Event::Sync);
+                TimeoutAction::Drop
+            }).map_err(|e| io::Error::other(format!("calloop: {}", e.error)))?);
+        }
+        Ok(())
+    }
+    fn execute(&mut self, actions: Vec<rules::Action>, requester: Option<u64>) -> io::Result<()> {
+        for action in actions {
+            if self.done {
+                break;
+            }
+            match action {
+                rules::Action::Hangup => {
+                    if let Err(e) = self.program.hangup()
+                        && e.raw_os_error() != Some(libc::ESRCH)
+                    {
+                        return Err(e);
+                    }
+                }
+                rules::Action::KillAll => self.job.kill_all()?,
+                rules::Action::StateChanged(state) => {
+                    self.journal.record(
+                        "state",
+                        "Program state changed",
+                        // JSON, the same form the socket carries: the window reads this record for the card of a dead session.
+                        &[("RUSTAM_STATE", serde_json::to_string(&state).unwrap_or_default())],
+                    );
+                    let audience = self.audience();
+                    for id in &audience {
+                        self.send(*id, Message::ProgramState(state.clone()));
+                    }
+                    if let Some(id) = requester
+                        && !audience.contains(&id)
+                    {
+                        self.send(id, Message::ProgramState(state));
+                    }
+                }
+                rules::Action::Reply => {
+                    if let Some(id) = requester {
+                        self.send(id, Message::ProgramState(self.session.state.clone()));
+                    }
+                }
+                rules::Action::SnapshotAndClose(reason) => {
+                    // Welcome and SnapshotEnd have already been queued by Session::hello.
+                    self.finish(reason);
+                }
+                rules::Action::Close(reason) => self.finish(reason),
+            }
+        }
+        Ok(())
+    }
+    fn finish(&mut self, reason: rules::EndReason) {
+        self.journal.record(
+            "end",
+            "Session ended",
+            &[("RUSTAM_REASON", reason.as_str().to_owned())],
+        );
+        self.broadcast_closing();
+        self.done = true;
+    }
+    fn handle_message(&mut self, id: u64, message: Message) -> io::Result<()> {
+        let role = self.conns.peers.get(&id).and_then(|conn| conn.role);
+        if role.is_none() {
+            let Message::Hello(hello) = message else {
+                self.disconnect(id);
+                return Ok(());
+            };
+            if Message::Hello(hello.clone()).first_role().is_none() {
+                self.disconnect(id);
+                return Ok(());
+            }
+            let refusal = if hello.role == Role::View {
+                let peer = self.conns.peers.get(&id).and_then(|conn| conn.peer_pid());
+                session::refusal(peer, &self.job.procs().unwrap_or_default())
+            } else {
+                None
+            };
+            let result = match self.session.hello(id, &hello, &mut self.pty, &mut self.core, refusal) {
+                Ok(v) => v,
+                Err(_) => {
+                    self.disconnect(id);
+                    return Ok(());
+                }
+            };
+            if let Some(conn) = self.conns.peers.get_mut(&id) {
+                conn.role = Some(result.role);
+            }
+            // The pty and the core followed the view's size inside Session::hello (a refused view never does).
+            self.core_actions(result.core_actions)?;
+            for (target, msg) in result.outgoing {
+                self.send(target, msg);
+            }
+            if let Some(old) = result.evict
+                && let Some(conn) = self.conns.peers.get_mut(&old)
+            {
+                conn.closing = true;
+                if conn.flush().is_err() || conn.queued_empty() {
+                    self.disconnect(old);
+                }
+            }
+            if result.role == Role::View {
+                self.core.set_colors(hello.colors);
+                self.focus_changed(hello.focused);
+                let actions = self.session.apply(rules::Event::ViewConnected);
+                self.execute(actions, None)?;
+            }
+            return Ok(());
+        }
+        let role = role.unwrap();
+        if matches!(message, Message::Hello(_)) || !message.allowed_from(role) {
+            self.disconnect(id);
+            return Ok(());
+        }
+        match message {
+            Message::Input(bytes) if self.session.view == Some(id) => self.pty.queue(bytes)?,
+            Message::Resize(size) if self.session.view == Some(id) => {
+                let actions = self.core.resize(size.clone());
+                self.core_actions(actions)?;
+                self.pty.resize(size)?;
+            }
+            Message::Focus(focus) if self.session.view == Some(id) => {
+                self.session.on_focus(focus.clone());
+                self.focus_changed(focus.focused);
+            }
+            Message::Colors(colors) if self.session.view == Some(id) => {
+                self.core.set_colors(colors.colors.clone());
+                self.session.on_colors(colors.colors);
+            }
+            Message::Bye => self.disconnect(id),
+            Message::WhoIsAlive => {
+                let alive = self.session.on_who_is_alive(&self.job)?;
+                if let Ok(json) = serde_json::to_string(&alive) {
+                    self.journal
+                        .record("alive", "Session process list", &[("RUSTAM_ALIVE", json)]);
+                }
+                for peer in self.observers() {
+                    self.send(peer, Message::Alive(alive.clone()));
+                }
+            }
+            Message::End(end) => {
+                let all = end.mode == rustam_proto::EndMode::All;
+                let actions = self.session.on_end(end);
+                self.execute(actions, Some(id))?;
+                if all && !self.done {
+                    let actions = self
+                        .session
+                        .apply(rules::Event::JobPopulation(self.job.populated()?));
+                    self.execute(actions, None)?;
+                }
+            }
+            Message::Remove => {
+                let actions = self.session.on_remove();
+                self.execute(actions, Some(id))?;
+            }
+            Message::HookEvent(event) => {
+                // The sender waits for the answer, so its pid is alive and its parent can be read now.
+                let sender = self.conns.peers.get(&id).and_then(|conn| conn.peer_pid());
+                let outcome = self.session.on_hook_event(sender, event, session::parent_of_pid);
+                self.publish(outcome.update);
+                self.send(id, outcome.reply);
+            }
+            Message::ClipboardData(data) if self.session.view == Some(id) => {
+                if let Some(formatter) = self.clipboard_loads.pop_front() {
+                    self.pty.queue(formatter(&String::from_utf8_lossy(&data)).into_bytes())?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    fn observers(&self) -> Vec<u64> {
+        self.conns
+            .peers
+            .iter()
+            .filter_map(|(&id, conn)| (conn.role == Some(Role::Observer)).then_some(id))
+            .collect()
+    }
+    fn process(&mut self, event: Event, handle: &calloop::LoopHandle<'_, App>) -> io::Result<()> {
+        match event {
+            Event::Listener => {
+                for id in self.conns.accept()? {
+                    let stream = self.conns.peers.get(&id).unwrap().stream.try_clone()?;
+                    let token = register(handle, stream, Interest::BOTH, Event::Peer(id))?;
+                    self.conns.peers.get_mut(&id).unwrap().token = Some(token);
+                }
+            }
+            Event::Pty => {
+                let mut chunks = Vec::new();
+                let open = self
+                    .pty
+                    .read_available(|bytes| chunks.push(bytes.to_vec()))?;
+                for chunk in chunks {
+                    let (actions, output) = self.session.on_pty_bytes(&mut self.core, &chunk);
+                    self.core_actions(actions)?;
+                    if let Some((id, msg)) = output {
+                        self.send(id, msg);
+                    }
+                }
+                self.sync_timer(handle)?;
+                self.pty.flush()?;
+                if !open && let Some(token) = self.pty_token.take() {
+                    handle.remove(token);
+                }
+            }
+            Event::Pidfd => {
+                if let Some(status) = self.program.reap()? {
+                    self.process(Event::Pty, handle)?;
+                    if let Some(token) = self.pid_token.take() {
+                        handle.remove(token);
+                    }
+                    let actions = self.session.apply(rules::Event::ProgramExit {
+                        code: status.code(),
+                        signal: status.signal(),
+                        job_empty: !self.job.populated()?,
+                    });
+                    self.execute(actions, None)?;
+                    let update = self.session.on_program_exit();
+                    self.publish(update);
+                }
+            }
+            Event::Job => {
+                self.job.drain_events()?;
+                let actions = self
+                    .session
+                    .apply(rules::Event::JobPopulation(self.job.populated()?));
+                self.execute(actions, None)?;
+            }
+            Event::Term => {
+                let actions = self.session.apply(rules::Event::Sigterm);
+                self.execute(actions, None)?;
+            }
+            Event::Sync => {
+                self.sync_token = None;
+                self.sync_deadline = None;
+                let actions = self.core.expire_sync();
+                self.core_actions(actions)?;
+                self.sync_timer(handle)?;
+            }
+            Event::Peer(id) => {
+                let messages = match self.conns.peers.get_mut(&id) {
+                    Some(conn) => {
+                        if conn.flush().is_err() {
+                            self.disconnect(id);
+                            return Ok(());
+                        }
+                        if conn.closing {
+                            if conn.queued_empty() {
+                                self.disconnect(id);
+                            }
+                            return Ok(());
+                        }
+                        match conn.read_messages() {
+                            Ok(Some(messages)) => messages,
+                            _ => {
+                                self.disconnect(id);
+                                return Ok(());
+                            }
+                        }
+                    }
+                    None => return Ok(()),
+                };
+                for message in messages {
+                    if self.conns.peers.contains_key(&id) {
+                        self.handle_message(id, message)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn term_fd() -> io::Result<File> {
+    // SAFETY: sigset_t is zero-initialized and passed only to signal mask and signalfd syscalls.
+    let mut set = unsafe { std::mem::zeroed::<libc::sigset_t>() };
+    // SAFETY: set is valid; SIGTERM is blocked before the child is spawned.
+    let rc = unsafe {
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut())
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(rc));
+    }
+    // SAFETY: signalfd reads the initialized signal set and returns a new descriptor.
+    let fd = unsafe { libc::signalfd(-1, &set, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: signalfd returned a uniquely owned descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+fn notify_ready() -> io::Result<()> {
+    let Some(address) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    let socket = UnixDatagram::unbound()?;
+    let raw = address.to_string_lossy();
+    if let Some(name) = raw.strip_prefix('@') {
+        let addr = SocketAddr::from_abstract_name(name.as_bytes())?;
+        socket.connect_addr(&addr)?;
+        socket.send(b"READY=1")?;
+    } else {
+        socket.send_to(b"READY=1", Path::new(&address))?;
+    }
+    Ok(())
+}
+fn run(args: Args) -> io::Result<()> {
+    let term = term_fd()?;
+    let job = cgroup::Job::create(args.no_cgroup)?;
+    let pty = pty::Pty::open(args.size.clone())?;
+    let program =
+        program::Program::start(&args.command, &pty.slave, &pty.master, job.path.as_deref())?;
+    let runtime = std::env::var_os("RUNTIME_DIRECTORY")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "RUNTIME_DIRECTORY missing"))?;
+    if args.no_cgroup {
+        fs::create_dir_all(&runtime)?;
+    }
+    let conns = Connections::bind(Path::new(&runtime))?;
+    let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
+    let program_name = Path::new(&args.command[0])
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let journal = journal::Journal::new(args.id.clone());
+    journal.record(
+        "start",
+        "Session started",
+        &[
+            ("RUSTAM_PROGRAM", program_name.clone()),
+            ("RUSTAM_PID", program.child.id().to_string()),
+            ("RUSTAM_CWD", cwd.clone()),
+            ("RUSTAM_LAUNCH_NAME", args.name.clone()),
+        ],
+    );
+    let core = Core::new(args.size, args.scrollback, args.fg, args.bg);
+    let session = session::Session::new(args.id, program_name, cwd, program.child.id());
+    let mut app = App {
+        job,
+        pty,
+        program,
+        conns,
+        session,
+        core,
+        journal,
+        pending: Vec::new(),
+        pid_token: None,
+        pty_token: None,
+        sync_token: None,
+        sync_deadline: None,
+        clipboard_loads: std::collections::VecDeque::new(),
+        term,
+        done: false,
+        to_remove: Vec::new(),
+    };
+    let mut event_loop = EventLoop::<App>::try_new().map_err(io::Error::other)?;
+    let handle = event_loop.handle();
+    register(
+        &handle,
+        app.conns.listener.try_clone()?,
+        Interest::READ,
+        Event::Listener,
+    )?;
+    app.pty_token = Some(register(
+        &handle,
+        app.pty.master.try_clone()?,
+        Interest::BOTH,
+        Event::Pty,
+    )?);
+    let pid_file = File::from(app.program.pidfd.try_clone()?);
+    app.pid_token = Some(register(&handle, pid_file, Interest::READ, Event::Pidfd)?);
+    if let Some(watch) = app.job.watch() {
+        register(&handle, watch.try_clone()?, Interest::READ, Event::Job)?;
+    }
+    register(&handle, app.term.try_clone()?, Interest::READ, Event::Term)?;
+    notify_ready()?;
+    while !app.done {
+        event_loop
+            .dispatch(None, &mut app)
+            .map_err(io::Error::other)?;
+        for event in std::mem::take(&mut app.pending) {
+            app.process(event, &handle)?;
+        }
+        for token in std::mem::take(&mut app.to_remove) {
+            handle.remove(token);
+        }
+    }
+    Ok(())
+}
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse_args(&args).map_err(io::Error::other).and_then(run) {
+        Ok(()) => (),
+        Err(e) => {
+            eprintln!("rustam-session: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn arguments() {
+        let args = [
+            "--id",
+            "aaaaaaaaaaaa",
+            "--name",
+            "t",
+            "--cols",
+            "80",
+            "--rows",
+            "24",
+            "--cell-w",
+            "10",
+            "--cell-h",
+            "20",
+            "--",
+            "sh",
+        ];
+        assert_eq!(
+            parse_args(&args.map(str::to_owned)).unwrap().command,
+            ["sh"]
+        );
+        assert!(
+            parse_args(
+                &args[..args.len() - 2]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn no_cgroup_waits_for_late_view() {
+        use rustam_proto::{
+            Hello, ProgramState,
+            frame::{FrameParser, encode_frame},
+        };
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::process::Command;
+        use std::time::Duration;
+
+        let Ok(target) = std::env::var("CARGO_TARGET_DIR") else {
+            return;
+        };
+        let binary = Path::new(&target).join("debug/rustam-session");
+        if !binary.exists() {
+            return;
+        }
+        let runtime = std::env::temp_dir().join(format!("rustam-s2-smoke-{}", std::process::id()));
+        let mut child = Command::new(binary)
+            .env("RUNTIME_DIRECTORY", &runtime)
+            .args([
+                "--no-cgroup",
+                "--id",
+                "aaaaaaaaaaaa",
+                "--name",
+                "launch label",
+                "--cols",
+                "80",
+                "--rows",
+                "24",
+                "--cell-w",
+                "10",
+                "--cell-h",
+                "20",
+                "--",
+                "sh",
+                "-c",
+                "echo готово; exit 3",
+            ])
+            .spawn()
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "session exited before a view connected"
+        );
+        let mut stream = UnixStream::connect(runtime.join("sock")).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let hello = Message::Hello(Hello {
+            proto: rustam_proto::PROTO,
+            role: Role::View,
+            cols: Some(80),
+            rows: Some(24),
+            cell_w: Some(10),
+            cell_h: Some(20),
+            colors: Default::default(),
+            focused: true,
+            take: false,
+        });
+        stream.write_all(&encode_frame(&hello).unwrap()).unwrap();
+        let mut parser = FrameParser::default();
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while !received.iter().any(|m| matches!(m, Message::Closing)) {
+            let size = stream.read(&mut buffer).unwrap();
+            assert!(size > 0, "socket closed before Closing");
+            received.extend(parser.push(&buffer[..size]).unwrap());
+        }
+        let welcome = received
+            .iter()
+            .find_map(|m| match m {
+                Message::Welcome(w) => Some(w),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(welcome.program_name.as_deref(), Some("sh"));
+        assert_eq!(
+            welcome.state,
+            Some(ProgramState::Exited {
+                code: Some(3),
+                signal: None
+            })
+        );
+        assert!(received.iter().any(|m| matches!(m, Message::SnapshotEnd)));
+        assert_eq!(child.wait().unwrap().code(), Some(0));
+        std::fs::remove_file(runtime.join("sock")).unwrap();
+        std::fs::remove_dir(&runtime).unwrap();
+    }
+
+    #[test]
+    fn program_receives_three_replies_in_order() {
+        use rustam_proto::{
+            Hello,
+            frame::{FrameParser, encode_frame},
+        };
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::process::Command;
+        use std::time::Duration;
+
+        let Ok(target) = std::env::var("CARGO_TARGET_DIR") else {
+            return;
+        };
+        let binary = Path::new(&target).join("debug/rustam-session");
+        if !binary.exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("rustam-s3-replies-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.join("run");
+        let out = dir.join("read.bin");
+        let script = format!(
+            "stty raw -echo; printf '\\033]7501;?\\007\\033[c\\033[>0q'; timeout --foreground 1 cat > {}",
+            out.display()
+        );
+        let mut child = Command::new(binary)
+            .env("RUNTIME_DIRECTORY", &runtime)
+            .args(["--no-cgroup", "--id", "bbbbbbbbbbbb", "--name", "probe", "--cols", "80",
+                "--rows", "24", "--cell-w", "10", "--cell-h", "20", "--", "sh", "-c", &script])
+            .spawn()
+            .unwrap();
+        let mut connected = None;
+        for _ in 0..50 {
+            if let Ok(s) = UnixStream::connect(runtime.join("sock")) {
+                connected = Some(s);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut stream = connected.expect("session socket");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let hello = Message::Hello(Hello {
+            proto: rustam_proto::PROTO,
+            role: Role::View,
+            cols: Some(80),
+            rows: Some(24),
+            cell_w: Some(10),
+            cell_h: Some(20),
+            colors: Default::default(),
+            focused: true,
+            take: false,
+        });
+        stream.write_all(&encode_frame(&hello).unwrap()).unwrap();
+        let mut parser = FrameParser::default();
+        let mut received = Vec::new();
+        let mut buffer = [0u8; 4096];
+        while !received.iter().any(|m| matches!(m, Message::Closing)) {
+            let size = stream.read(&mut buffer).unwrap();
+            assert!(size > 0, "socket closed before Closing");
+            received.extend(parser.push(&buffer[..size]).unwrap());
+        }
+        assert_eq!(child.wait().unwrap().code(), Some(0));
+        let got = fs::read(&out).unwrap();
+        let text = String::from_utf8_lossy(&got).into_owned();
+        let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle:?} in {text:?}"));
+        let (status, da1, version) = (at("\x1b]7501;?\x07"), at("\x1b[?"), at("\x1bP>|rustam"));
+        assert!(status < da1 && da1 < version, "wrong order: {text:?}");
+        let _ = fs::remove_file(&out);
+        let _ = fs::remove_file(runtime.join("sock"));
+        let _ = fs::remove_dir(&runtime);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    /// The program (a shell named `claude`) calls `rustam-ctl event` itself and through a grandchild. Only
+    /// the direct child is accepted; the observer sees one agent.
+    #[test]
+    fn event_sender_must_be_a_child_of_the_program() {
+        use rustam_proto::{
+            Hello, End, EndMode,
+            frame::{FrameParser, encode_frame},
+        };
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::process::Command;
+        use std::time::Duration;
+
+        let Ok(target) = std::env::var("CARGO_TARGET_DIR") else {
+            return;
+        };
+        let (session_bin, ctl_bin) = (Path::new(&target).join("debug/rustam-session"), Path::new(&target).join("debug/rustam-ctl"));
+        if !session_bin.exists() || !ctl_bin.exists() {
+            return;
+        }
+        let id = "cccccccccccc";
+        let dir = std::env::temp_dir().join(format!("rustam-s7-events-{}", std::process::id()));
+        let runtime = dir.join("rustam/s").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        // The program must be called `claude`; a link to the shell is enough.
+        let claude = dir.join("claude");
+        std::os::unix::fs::symlink("/bin/sh", &claude).unwrap();
+        let ctl = ctl_bin.display();
+        let event = |agent: &str| {
+            format!(
+                "echo '{{\"session_id\":\"s\",\"agent_id\":\"{agent}\",\"agent_type\":\"x\"}}' | {ctl} event SubagentStart 2> {d}/{agent}.err; echo $? > {d}/{agent}.code",
+                d = dir.display()
+            )
+        };
+        // The second handler is started by an intermediate `sh`, so its parent is not the program.
+        let script = format!(
+            "{direct}; echo '{{\"agent_id\":\"grandchild\"}}' | sh -c '{ctl} event SubagentStart; exit 0' 2> {d}/grandchild.err; touch {d}/done; read line",
+            direct = event("direct"),
+            d = dir.display()
+        );
+        let mut child = Command::new(&session_bin)
+            .env("RUNTIME_DIRECTORY", &runtime)
+            .env("XDG_RUNTIME_DIR", &dir)
+            .env("RUSTAM_SESSION", id)
+            .env("RUSTAM_PROTO", "1")
+            .args(["--no-cgroup", "--id", id, "--name", "probe", "--cols", "80", "--rows", "24",
+                "--cell-w", "10", "--cell-h", "20", "--"])
+            .arg(&claude)
+            .args(["-c", &script])
+            .spawn()
+            .unwrap();
+        for _ in 0..250 {
+            if dir.join("done").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(dir.join("done").exists(), "the probe did not finish");
+        let mut stream = UnixStream::connect(runtime.join("sock")).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let hello = Message::Hello(Hello {
+            proto: rustam_proto::PROTO, role: Role::Observer, cols: None, rows: None, cell_w: None, cell_h: None,
+            colors: Default::default(), focused: false, take: false,
+        });
+        stream.write_all(&encode_frame(&hello).unwrap()).unwrap();
+        let mut parser = FrameParser::default();
+        let mut buffer = [0u8; 4096];
+        let welcome = loop {
+            let size = stream.read(&mut buffer).unwrap();
+            assert!(size > 0, "socket closed before Welcome");
+            if let Some(Message::Welcome(w)) = parser.push(&buffer[..size]).unwrap().into_iter().next() {
+                break w;
+            }
+        };
+        let agents: Vec<_> = welcome.agents.by_id.keys().cloned().collect();
+        let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap();
+        // Close the program so the session ends.
+        stream.write_all(&encode_frame(&Message::End(End { mode: EndMode::Close })).unwrap()).unwrap();
+        for _ in 0..250 {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ended = child.try_wait().unwrap().is_some();
+        if !ended {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let results = (read("direct.code"), read("direct.err"), read("grandchild.err"));
+        for name in ["direct.code", "direct.err", "grandchild.err", "done", "claude"] {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        let _ = fs::remove_file(runtime.join("sock"));
+        for path in [runtime.clone(), runtime.parent().unwrap().to_path_buf(), dir.join("rustam"), dir.clone()] {
+            let _ = fs::remove_dir(path);
+        }
+        assert!(ended, "the session did not end after End");
+        assert_eq!(results.0.trim(), "0");
+        assert_eq!(results.1, "", "the direct child was refused");
+        assert!(results.2.contains("rejected"), "the grandchild was not refused: {:?}", results.2);
+        assert_eq!(agents, ["direct"]);
+    }
+}

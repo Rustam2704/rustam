@@ -1,0 +1,15 @@
+[package]
+name = "rustam-session"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+alacritty_terminal = { workspace = true }
+calloop = { workspace = true }
+rustix = { workspace = true }
+libc = { workspace = true }
+rustam-proto = { path = "../rustam-proto" }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

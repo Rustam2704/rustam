@@ -1,0 +1,792 @@
+//! What the old hub's terminal does on top of drawing it: its key chords, mouse selection, the three kinds of paste,
+//! Ctrl+click on a link or path, and the input box of Claude Code. Translated rule by rule from
+//! `claude-hub/app/src/ui/terminal.rs`; the line of the original is in each comment.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use rustam_inputbox::{self as inputbox, SelectBox};
+use rustam_keys::{MouseMode, encode_paste};
+use rustam_term::{Link, SelectKind};
+
+use super::input::cell_at;
+use super::{Pane, PaneState, glyphs_at};
+use crate::app::{Board, Cx, Pasted};
+use crate::wl::input::InputEvent;
+
+/// What kitty sends for Shift+Enter: Claude Code treats it as a newline. (original :9)
+const SHIFT_ENTER: &[u8] = b"\x1b\r";
+/// Ctrl+Enter is "send now" in Claude Code: the kitty-protocol form. (original :11)
+const CTRL_ENTER: &[u8] = b"\x1b[13;5u";
+/// Ctrl+Z is undo (Ctrl+_), never a job suspend: no Ctrl+Z chord may reach the program. (original :16)
+const CTRL_UNDERSCORE: &[u8] = b"\x1f";
+const CTRL_V: &[u8] = b"\x16";
+/// Ctrl+Backspace: Claude Code's "delete word backward". (original :19)
+const CTRL_W: &[u8] = b"\x17";
+/// xterm-style Ctrl+Delete: Claude Code deletes the word after the cursor. (original :21)
+const CTRL_DELETE: &[u8] = b"\x1b[3;5~";
+const CTRL_A: &[u8] = b"\x01";
+const OPEN_PATH: &str = "/home/user/.local/bin/open-path";
+/// The characters of a path word, `PATH_REGEX` of the original without the brackets. (original :24-25)
+const WORD_CHARS: &str = "@-./_~?&=%+#:";
+/// A press and release further apart than this (logical px) is a drag, not a click. (original :494)
+const CLICK_SLOP: f64 = 4.0;
+/// Two presses of the left button this close in time, on one cell, are a double click.
+const MULTI_CLICK: Duration = Duration::from_millis(400);
+
+/// One step of the font scale per chord. (original `FONT_STEP`, :28: kitty ±2 pt on a 10 pt font)
+const FONT_STEP: f64 = 1.2;
+/// VTE keeps its font scale between these two (`VTE_SCALE_MIN` / `VTE_SCALE_MAX`); the original sets none of its own.
+const FONT_SCALE_MIN: f64 = 0.25;
+const FONT_SCALE_MAX: f64 = 4.0;
+/// What the old hub sends for Ctrl+Shift+Z to a claude started with its input-redo plugin: a character of the
+/// private use area that no keyboard types. (original `store::mods::REDO_KEY`)
+const REDO_KEY: char = '\u{E01A}';
+
+pub(super) const BTN_LEFT: u32 = 0x110;
+const BTN_MIDDLE: u32 = 0x112;
+
+const KEY_RETURN: u32 = 0xff0d;
+const KEY_KP_ENTER: u32 = 0xff8d;
+const KEY_BACKSPACE: u32 = 0xff08;
+const KEY_DELETE: u32 = 0xffff;
+const KEY_KP_DELETE: u32 = 0xff9f;
+const KEY_UP: u32 = 0xff52;
+const KEY_DOWN: u32 = 0xff54;
+const KEY_PAGE_UP: u32 = 0xff55;
+const KEY_PAGE_DOWN: u32 = 0xff56;
+const KEY_HOME: u32 = 0xff50;
+const KEY_END: u32 = 0xff57;
+const KEY_EQUAL: u32 = b'=' as u32;
+const KEY_PLUS: u32 = b'+' as u32;
+const KEY_KP_ADD: u32 = 0xffab;
+const KEY_MINUS: u32 = b'-' as u32;
+const KEY_UNDERSCORE: u32 = b'_' as u32;
+const KEY_KP_SUBTRACT: u32 = 0xffad;
+const KEY_A: u32 = b'a' as u32;
+const KEY_C: u32 = b'c' as u32;
+const KEY_J: u32 = b'j' as u32;
+const KEY_K: u32 = b'k' as u32;
+const KEY_O: u32 = b'o' as u32;
+const KEY_V: u32 = b'v' as u32;
+const KEY_Z: u32 = b'z' as u32;
+/// Control, Shift, Alt, Super, Meta, Level3 and Caps Lock: they do not dismiss the highlighted input box. (original :178)
+const MODIFIER_KEYS: [u32; 12] =
+    [0xffe3, 0xffe4, 0xffe1, 0xffe2, 0xffe9, 0xffea, 0xffeb, 0xffec, 0xffe7, 0xffe8, 0xfe03, 0xffe5];
+
+/// The chord table of the original (:196-227), the part this node can run. A positive `Lines` / `Pages` goes towards
+/// older history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Chord {
+    ShiftEnter,
+    CtrlEnter,
+    /// Ctrl+C: copies when something is selected, otherwise the key goes on to the program (the interrupt).
+    CopyOrInterrupt,
+    Copy,
+    Paste,
+    Undo,
+    /// Ctrl+Shift+Z: redo for a claude that has the input-redo plugin, otherwise nothing is sent.
+    Redo,
+    /// Ctrl+Shift+plus / minus: the font scale up / down by one step; Ctrl+Shift+Backspace: back to 1.
+    FontBigger,
+    FontSmaller,
+    FontReset,
+    /// Every other Ctrl+Z chord: nothing is sent.
+    Swallow,
+    WordBack,
+    WordForward,
+    SelectInputBox,
+    Lines(i32),
+    Pages(i32),
+    Top,
+    Bottom,
+    OpenSelection { menu: bool },
+}
+
+pub(super) fn chord(ctrl: bool, shift: bool, alt: bool, key: u32) -> Option<Chord> {
+    Some(match (ctrl, shift, alt, key) {
+        (false, true, false, KEY_RETURN | KEY_KP_ENTER) => Chord::ShiftEnter,
+        (true, false, false, KEY_RETURN | KEY_KP_ENTER) => Chord::CtrlEnter,
+        (true, false, false, KEY_C) => Chord::CopyOrInterrupt,
+        (true, true, false, KEY_C) => Chord::Copy,
+        (true, _, false, KEY_V) => Chord::Paste,
+        (true, false, false, KEY_Z) => Chord::Undo,
+        (true, true, false, KEY_Z) => Chord::Redo,
+        (true, _, _, KEY_Z) => Chord::Swallow,
+        (true, false, false, KEY_BACKSPACE) => Chord::WordBack,
+        (true, false, false, KEY_DELETE | KEY_KP_DELETE) => Chord::WordForward,
+        (true, true, false, KEY_A) => Chord::SelectInputBox,
+        (true, true, false, KEY_UP | KEY_K) => Chord::Lines(1),
+        (true, true, false, KEY_DOWN | KEY_J) => Chord::Lines(-1),
+        (true, true, false, KEY_PAGE_UP) => Chord::Pages(1),
+        (true, true, false, KEY_PAGE_DOWN) => Chord::Pages(-1),
+        (true, true, false, KEY_HOME) => Chord::Top,
+        (true, true, false, KEY_END) => Chord::Bottom,
+        (true, true, false, KEY_EQUAL | KEY_PLUS | KEY_KP_ADD) => Chord::FontBigger,
+        (true, true, false, KEY_MINUS | KEY_UNDERSCORE | KEY_KP_SUBTRACT) => Chord::FontSmaller,
+        (true, true, false, KEY_BACKSPACE) => Chord::FontReset,
+        (true, true, false, KEY_O) => Chord::OpenSelection { menu: false },
+        (true, true, true, KEY_O) => Chord::OpenSelection { menu: true },
+        _ => return None,
+    })
+}
+
+/// One name for a letter key whatever the layout and the case: the lowercase Latin letter of the physical key.
+/// (original `latin_key`, :273) `base` is the Latin letter the window's keymap gives the same physical key.
+fn chord_name(keysym: u32, base: u32) -> u32 {
+    if let Some(c) = char::from_u32(keysym).filter(char::is_ascii) {
+        return u32::from(c.to_ascii_lowercase());
+    }
+    match char::from_u32(base).filter(char::is_ascii_alphabetic) {
+        Some(c) => u32::from(c.to_ascii_lowercase()),
+        None => keysym,
+    }
+}
+
+/// Paths in single quotes unless they are plainly safe. (original :423)
+pub(super) fn shell_quote(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "@%+=:,./-_~".contains(c)) {
+        return s.into_owned();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn is_path_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || WORD_CHARS.contains(c)
+}
+
+/// The characters of a row with the column where each starts and the cells it takes.
+fn row_cells(text: &str) -> Vec<(char, u32, u32)> {
+    let mut col = 0;
+    text.chars()
+        .map(|c| {
+            let width = inputbox::cell_width(c) as u32;
+            let cell = (c, col, width);
+            col += width;
+            cell
+        })
+        .collect()
+}
+
+/// The path word under a column, as the original's `PATH_REGEX` match. (original :25, :113)
+fn word_in_row(text: &str, col: u32) -> Option<String> {
+    let cells = row_cells(text);
+    let at = cells.iter().position(|&(_, start, width)| col >= start && col < start + width.max(1))?;
+    if !is_path_char(cells[at].0) {
+        return None;
+    }
+    let from = cells[..at].iter().rposition(|&(c, ..)| !is_path_char(c)).map_or(0, |i| i + 1);
+    let to = cells[at..].iter().position(|&(c, ..)| !is_path_char(c)).map_or(cells.len(), |i| at + i);
+    Some(cells[from..to].iter().map(|&(c, ..)| c).collect())
+}
+
+/// The text a link's spans cover on screen.
+fn span_text(rows: &[String], link: &Link) -> String {
+    let mut out = String::new();
+    for &(row, from, to) in &link.spans {
+        let Some(text) = rows.get(usize::from(row)) else { continue };
+        out.extend(
+            row_cells(text)
+                .into_iter()
+                .filter(|&(_, start, _)| start >= u32::from(from) && start < u32::from(to))
+                .map(|(c, ..)| c),
+        );
+    }
+    out
+}
+
+/// The press of the left button that is waiting for its release.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Left {
+    #[default]
+    None,
+    /// Ctrl+click: opened a link or path, and no selection follows.
+    Link,
+    /// The press began a selection of this terminal.
+    Select,
+    /// The press went to the program as a mouse report; its release does too.
+    Reported,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ClickMark {
+    pub(super) at: Instant,
+    pub(super) cell: (u32, u32),
+    pub(super) n: u8,
+}
+
+/// A text that waits for Claude Code's input box. The original keeps one screen-change subscription per call, so
+/// several texts wait side by side and each is put in on its own.
+pub(super) struct Waiting {
+    text: String,
+    /// When the box has been on screen `INPUT_SETTLE` and the text goes in; `None` while no box was seen.
+    pub(super) due: Option<Instant>,
+}
+
+/// The state this behaviour keeps between events; everything else lives in the core or in the pane.
+#[derive(Default)]
+pub(super) struct Local {
+    pub(super) clicks: Option<ClickMark>,
+    /// Where the last left press landed: the row counted from the top of the screen at the bottom of the history
+    /// (negative = in the history above) and the column. Same meaning as the original's `ClickState::anchor`.
+    pub(super) anchor: Option<(i64, usize)>,
+    /// The press that is still a plain click, in device pixels.
+    tap: Option<(f64, f64)>,
+    left: Left,
+    /// The pointer moved with the selecting button held.
+    moved: bool,
+    /// A double / triple click or a Shift+click: the selection stays when the button goes up without a move.
+    keep: bool,
+    /// The typed text of the input box when Ctrl+Shift+A highlighted it (the original's `BoxSelection`).
+    pub(super) box_draft: Option<String>,
+    /// Key symbols whose press a chord took: their release is not the program's either.
+    swallowed: Vec<u32>,
+    pub(super) cwd: Option<PathBuf>,
+    /// Texts waiting for the input box (`paste_when_ready`), oldest first.
+    pub(super) waiting: Vec<Waiting>,
+    #[cfg(test)]
+    pub(super) launched: Vec<(String, Vec<String>)>,
+}
+
+impl Pane {
+    fn screen_rows(&self) -> Vec<String> {
+        let rows = self.core.size().1;
+        (0..rows).map(|r| self.core.row_text(r)).collect()
+    }
+
+    /// The last screenful of the content, whatever the view is scrolled to. (original `bottom_rows`, :614)
+    fn bottom_rows(&mut self) -> Vec<String> {
+        let offset = self.core.display_offset();
+        if offset > 0 {
+            self.core.scroll_to_bottom();
+        }
+        let rows = self.screen_rows();
+        if offset > 0 {
+            self.core.scroll(i32::try_from(offset).unwrap_or(i32::MAX));
+        }
+        rows
+    }
+
+    fn cell_and_half(&self, at: (f64, f64)) -> ((u32, u32), bool) {
+        let cell = cell_at(at.0, at.1, self.rect, self.image.cell_w, self.image.cell_h, self.image.cols, self.image.rows);
+        let within = (at.0 - f64::from(self.rect.x0)).max(0.0) as u32 % self.image.cell_w.max(1);
+        (cell, within * 2 >= self.image.cell_w)
+    }
+
+    /// Start a helper without waiting for it. (original `spawn_detached`, :368)
+    fn launch(&mut self, program: &str, args: &[&str]) {
+        if self.record_launch(program, args) {
+            return;
+        }
+        let mut command = Command::new(program);
+        command.args(args);
+        if let Some(cwd) = &self.local.cwd {
+            command.current_dir(cwd);
+        }
+        let Some(handle) = &self.handle else {
+            eprintln!("rustam: {program}: the node has no event loop yet");
+            return;
+        };
+        if let Err(error) = rustam_data::sys::proc::spawn_detached(handle, command) {
+            eprintln!("{program}: {error}");
+        }
+    }
+
+    #[cfg(test)]
+    fn record_launch(&mut self, program: &str, args: &[&str]) -> bool {
+        use super::Sink;
+        if !matches!(self.sink, Sink::Record(_)) {
+            return false;
+        }
+        self.local.launched.push((program.to_owned(), args.iter().map(|a| (*a).to_owned()).collect()));
+        true
+    }
+
+    #[cfg(not(test))]
+    fn record_launch(&mut self, _program: &str, _args: &[&str]) -> bool {
+        false
+    }
+
+    // ---- the input box highlight (Ctrl+Shift+A) ----
+
+    /// The highlight is gone: output, scrolling, a press or any other key. (original `clear_box_selection`, :159-162)
+    pub(super) fn drop_box_selection(&mut self) {
+        if self.local.box_draft.take().is_some() {
+            self.core.select_clear();
+            self.unconsumed = true;
+        }
+    }
+
+    /// Ctrl+Shift+A. (original `select_input_box`, :303)
+    fn select_input_box(&mut self, cx: &mut Cx) {
+        let rows = self.screen_rows();
+        match inputbox::select_box(&rows) {
+            SelectBox::SendCtrlA => self.send_input(CTRL_A.to_vec(), cx),
+            SelectBox::Empty => eprintln!("rustam: the input box is empty"),
+            SelectBox::Rows { first, last, draft } => {
+                let cols = self.core.size().0;
+                self.core.select_start(first as u16, 0, false, SelectKind::Line);
+                self.core.select_update(last as u16, cols.saturating_sub(1), true);
+                self.local.box_draft = Some(draft);
+                self.unconsumed = true;
+            }
+        }
+    }
+
+    // ---- keys ----
+
+    fn consume(&mut self, keysym: u32) -> bool {
+        if !self.local.swallowed.contains(&keysym) {
+            self.local.swallowed.push(keysym);
+        }
+        true
+    }
+
+    /// The original's key handler (:171-229). `true`: the key is taken and does not go on to the encoder.
+    pub(super) fn chord_key(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        let InputEvent::Key { keysym, base, text, mods, pressed, .. } = ev else { return false };
+        if !*pressed {
+            let taken = self.local.swallowed.iter().position(|k| k == keysym);
+            return taken.map(|i| self.local.swallowed.remove(i)).is_some();
+        }
+        let key = chord_name(*keysym, *base);
+        if self.local.box_draft.is_some() && !MODIFIER_KEYS.contains(keysym) {
+            // a highlighted input box behaves like a selection: Ctrl+C copies it, anything else dismisses it
+            let copy = mods.ctrl && !mods.alt && key == KEY_C;
+            if copy && let Some(draft) = self.local.box_draft.clone() {
+                cx.copy(Board::Clipboard, draft);
+            }
+            self.drop_box_selection();
+            if copy {
+                return self.consume(*keysym);
+            }
+        }
+        // a mouse selection inside the input box is edited like a text field's (original :185-195)
+        if self.core.has_selection() && !mods.ctrl && !mods.alt {
+            let removes = matches!(key, KEY_BACKSPACE | KEY_DELETE | KEY_KP_DELETE);
+            let printable = text.as_deref().and_then(|t| t.chars().next()).is_some_and(|c| !c.is_control());
+            if (removes || printable) && self.delete_selection_in_box(cx) {
+                // the deletion is sent; a typed character still goes on and lands after it
+                return removes && self.consume(*keysym);
+            }
+        }
+        let Some(chord) = chord(mods.ctrl, mods.shift, mods.alt, key) else { return false };
+        self.run_chord(chord, cx) && self.consume(*keysym)
+    }
+
+    fn run_chord(&mut self, chord: Chord, cx: &mut Cx) -> bool {
+        match chord {
+            Chord::ShiftEnter => self.send_input(SHIFT_ENTER.to_vec(), cx),
+            Chord::CtrlEnter => self.send_input(CTRL_ENTER.to_vec(), cx),
+            Chord::CopyOrInterrupt => {
+                let Some(text) = self.core.selection_text() else { return false };
+                cx.copy(Board::Clipboard, text);
+                self.core.select_clear();
+                self.unconsumed = true;
+            }
+            Chord::Copy => {
+                if let Some(text) = self.core.selection_text() {
+                    cx.copy(Board::Clipboard, text);
+                }
+            }
+            Chord::Paste => cx.paste(Board::Clipboard),
+            Chord::Undo => self.send_input(CTRL_UNDERSCORE.to_vec(), cx),
+            Chord::Redo => {
+                if self.redo {
+                    self.send_input(REDO_KEY.to_string().into_bytes(), cx);
+                }
+            }
+            Chord::FontBigger => self.zoom(self.font_scale * FONT_STEP, cx),
+            Chord::FontSmaller => self.zoom(self.font_scale / FONT_STEP, cx),
+            Chord::FontReset => self.zoom(1.0, cx),
+            Chord::Swallow => {}
+            Chord::WordBack => self.send_input(CTRL_W.to_vec(), cx),
+            Chord::WordForward => self.send_input(CTRL_DELETE.to_vec(), cx),
+            Chord::SelectInputBox => self.select_input_box(cx),
+            Chord::Lines(n) => self.scroll_view(n),
+            Chord::Pages(n) => self.scroll_view(n.saturating_mul(i32::from(self.core.size().1))),
+            Chord::Top => self.scroll_view(i32::try_from(self.core.history_len()).unwrap_or(i32::MAX)),
+            Chord::Bottom => {
+                self.drop_box_selection();
+                self.scroll_to_bottom();
+            }
+            Chord::OpenSelection { menu } => {
+                // the selection is not on the clipboard (no copy-on-select): ask the core for its text
+                if let Some(text) = self.core.selection_text() {
+                    self.open_path_text(&text, menu);
+                }
+            }
+        }
+        true
+    }
+
+    /// Move the view; positive = towards older lines.
+    pub(super) fn scroll_view(&mut self, lines: i32) {
+        self.drop_box_selection();
+        self.core.scroll(lines);
+        self.unconsumed = true;
+    }
+
+    /// Ctrl+Shift+O on a piece of text: open-path with the trimmed text. (original `open_path_text`, :380)
+    fn open_path_text(&mut self, text: &str, menu: bool) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if menu {
+            self.launch(OPEN_PATH, &["--menu", text]);
+        } else {
+            self.launch(OPEN_PATH, &[text]);
+        }
+    }
+
+    /// Backspace / Delete / a printable key with a selection standing, inside the typed text of the input box: the
+    /// arrows and DEL that remove it. (original `delete_selection_in_box`, :847)
+    fn delete_selection_in_box(&mut self, cx: &mut Cx) -> bool {
+        let Some(selected) = self.core.selection_text() else { return false };
+        let rows = self.screen_rows();
+        let cols = usize::from(self.core.size().0);
+        let caret = self.core.cursor_cell().map(|(row, col)| (usize::from(row), usize::from(col)));
+        // the press as a screen cell of the view as it is scrolled now; scrolled out of sight it names no row
+        let offset = i64::try_from(self.core.display_offset()).unwrap_or(i64::MAX);
+        let anchor = self.local.anchor.and_then(|(row, col)| usize::try_from(row.saturating_add(offset)).ok().map(|row| (row, col)));
+        let Some(bytes) = inputbox::delete_selection(&rows, cols, caret, anchor, &selected) else { return false };
+        self.send_input(bytes, cx);
+        self.core.select_clear();
+        self.unconsumed = true;
+        true
+    }
+
+    // ---- paste ----
+
+    /// The answer to `Cx::paste`. (original `paste_like_kitty`, :401: files as quoted paths, a picture as Ctrl+V,
+    /// anything else as a normal paste)
+    pub(super) fn pasted(&mut self, content: Pasted, cx: &mut Cx) {
+        match content {
+            Pasted::Text(text) => {
+                if !text.is_empty() {
+                    let bytes = encode_paste(&text, &self.core.modes());
+                    self.scroll_to_bottom();
+                    self.send_input(bytes, cx);
+                }
+            }
+            Pasted::Files(files) => {
+                let paths: Vec<String> = files.iter().map(|p| shell_quote(p)).collect();
+                if !paths.is_empty() && !self.paste_into_input(&format!("{} ", paths.join(" ")), cx) {
+                    eprintln!("rustam: {}", inputbox::NOT_AT_INPUT);
+                }
+            }
+            Pasted::Image => self.send_input(CTRL_V.to_vec(), cx),
+            Pasted::Empty => {}
+        }
+    }
+
+    /// Text of the node's own as a paste, and only while Claude Code's input box is there to take it; `false` when
+    /// nothing was sent. (original `paste_into_input`, :621)
+    fn paste_into_input(&mut self, text: &str, cx: &mut Cx) -> bool {
+        let rows = self.bottom_rows();
+        let ready = inputbox::input_ready(&rows);
+        if ready {
+            let bytes = encode_paste(text, &self.core.modes());
+            self.scroll_to_bottom();
+            self.send_input(bytes, cx);
+        }
+        ready
+    }
+
+    /// `paste_into_input` for text that belongs in front of whatever the owner has typed meanwhile: Left arrows walk
+    /// the caret to the start of the draft, the text is pasted there, the same number of Right arrows walk it back.
+    /// An empty box needs no walk; when the caret's place cannot be told the text is pasted at the caret.
+    /// `false` when Claude Code's input box is not there. (original `paste_before_draft`, :633)
+    fn paste_before_draft(&mut self, text: &str, cx: &mut Cx) -> bool {
+        if !inputbox::input_ready(&self.bottom_rows()) {
+            return false;
+        }
+        let rows = self.screen_rows();
+        let cols = usize::from(self.core.size().0);
+        let caret = self.core.cursor_cell().map(|(row, col)| (usize::from(row), usize::from(col)));
+        let back = inputbox::input_box_rows(&rows)
+            .zip(caret)
+            .and_then(|(box_rows, caret)| {
+                let start = (box_rows.0, inputbox::parse_box_row(&rows[box_rows.0], true).first_start());
+                inputbox::caret_steps(&rows, box_rows, caret, start, cols)
+            })
+            .map_or(0, |steps| usize::try_from(steps.unsigned_abs()).unwrap_or(usize::MAX));
+        let back = if back > inputbox::MAX_ARROWS { 0 } else { back };
+        let paste = encode_paste(text, &self.core.modes());
+        self.scroll_to_bottom();
+        if back > 0 {
+            self.send_input(inputbox::ARROW_LEFT.repeat(back).into_bytes(), cx);
+        }
+        self.send_input(paste, cx);
+        if back > 0 {
+            self.send_input(inputbox::ARROW_RIGHT.repeat(back).into_bytes(), cx);
+        }
+        true
+    }
+
+    /// Put `text` into Claude Code's input box, once: wait for the screen to show the box (new bytes from the
+    /// session), give it `INPUT_SETTLE`, then paste in front of the draft. If the box is gone again when the time is
+    /// over (a dialog came up) the wait starts over; the text is never put into anything that is not the box.
+    /// (original `paste_when_input_ready`, :651)
+    pub fn paste_when_ready(&mut self, text: String, cx: &mut Cx) {
+        self.local.waiting.push(Waiting { text, due: None });
+        self.arm_pastes(Instant::now(), cx);
+    }
+
+    /// The screen changed (or a text was just added): a waiting text whose box is on screen gets its term.
+    pub(super) fn arm_pastes(&mut self, now: Instant, cx: &mut Cx) {
+        if self.local.waiting.iter().any(|w| w.due.is_none()) && inputbox::input_ready(&self.bottom_rows()) {
+            for waiting in self.local.waiting.iter_mut().filter(|w| w.due.is_none()) {
+                waiting.due = Some(now + inputbox::INPUT_SETTLE);
+            }
+        }
+        self.request_timer(cx);
+    }
+
+    /// The node has two kinds of term: the end of a synchronized-output block and the settle time of a waiting text.
+    /// It asks for the nearest; when the timer comes, `timer` serves whichever has come and asks again.
+    pub(super) fn request_timer(&self, cx: &mut Cx) {
+        let paste = self.local.waiting.iter().filter_map(|w| w.due).min();
+        for at in self.core.sync_deadline().into_iter().chain(paste) {
+            cx.request_timer_at(at);
+        }
+    }
+
+    /// The settle time of a waiting text has come: box still on screen, the text goes in; otherwise the wait for
+    /// the box starts over.
+    pub(super) fn serve_pastes(&mut self, now: Instant, cx: &mut Cx) {
+        for mut waiting in std::mem::take(&mut self.local.waiting) {
+            if waiting.due.is_some_and(|due| due <= now) {
+                if self.paste_before_draft(&waiting.text, cx) {
+                    continue;
+                }
+                waiting.due = None;
+            }
+            self.local.waiting.push(waiting);
+        }
+    }
+
+    // ---- font scale ----
+
+    /// The font scale (a factor of the base size) of the original's `set_font_scale`, kept in VTE's limits. The glyphs
+    /// are made again and the grid is counted anew from the node's rectangle, as for a change of the window's size.
+    fn zoom(&mut self, scale: f64, cx: &mut Cx) {
+        let scale = scale.clamp(FONT_SCALE_MIN, FONT_SCALE_MAX);
+        if (scale - self.font_scale).abs() < f64::EPSILON {
+            return;
+        }
+        match glyphs_at(&self.look, self.scale120, scale) {
+            Ok(glyphs) => {
+                self.glyphs = glyphs;
+                self.font_scale = scale;
+            }
+            Err(e) => {
+                eprintln!("rustam: font at scale {scale}: {e}");
+                return;
+            }
+        }
+        self.set_rect(self.rect, self.scale120, cx);
+    }
+
+    /// The claude of this node was started with the input-redo plugin: Ctrl+Shift+Z gives the redo key.
+    pub fn set_redo(&mut self, redo: bool) {
+        self.redo = redo;
+    }
+
+    pub fn font_scale(&self) -> f64 {
+        self.font_scale
+    }
+
+    // ---- mouse ----
+
+    fn count_click(&mut self, now: Instant, cell: (u32, u32)) -> u8 {
+        let n = match self.local.clicks {
+            Some(last) if now.duration_since(last.at) <= MULTI_CLICK && last.cell == cell => {
+                if last.n >= 3 {
+                    1
+                } else {
+                    last.n + 1
+                }
+            }
+            _ => 1,
+        };
+        self.local.clicks = Some(ClickMark { at: now, cell, n });
+        n
+    }
+
+    /// A button of the pointer. `true`: the node took it and nothing goes to the program as a mouse report.
+    pub(super) fn local_button(&mut self, button: u32, pressed: bool, cx: &mut Cx) -> bool {
+        match (button, pressed) {
+            (BTN_LEFT, true) => self.left_press(),
+            (BTN_LEFT, false) => self.left_release(cx),
+            // middle button: open-path --menu with the word under the pointer (original :118-123)
+            (BTN_MIDDLE, true) => {
+                let ((col, row), _) = self.cell_and_half(self.pointer);
+                if let Some(word) = self.word_at(row as u16, col as u16) {
+                    self.launch(OPEN_PATH, &["--menu", &word]);
+                }
+                true
+            }
+            (BTN_MIDDLE, false) => true,
+            _ => false,
+        }
+    }
+
+    fn left_press(&mut self) -> bool {
+        let (cell, half) = self.cell_and_half(self.pointer);
+        let (col, row) = cell;
+        let n = self.count_click(Instant::now(), (col, row));
+        let offset = i64::try_from(self.core.display_offset()).unwrap_or(i64::MAX);
+        self.local.anchor = Some((i64::from(row) - offset, col as usize));
+        let m = self.mods;
+        let plain = !(m.ctrl || m.shift || m.alt || m.logo);
+        self.local.tap = (n == 1 && plain).then_some(self.pointer);
+        self.drop_box_selection();
+        if m.ctrl {
+            self.open_under_pointer(row as u16, col as u16);
+            self.local.left = Left::Link;
+            return true;
+        }
+        let modes = self.core.modes();
+        if self.state == PaneState::Live && modes.mouse != MouseMode::Off && !m.shift {
+            self.local.left = Left::Reported;
+            return false;
+        }
+        self.local.left = Left::Select;
+        self.local.moved = false;
+        if m.shift && self.core.has_selection() {
+            self.core.select_update(row as u16, col as u16, half);
+            self.local.keep = true;
+        } else {
+            let kind = match n {
+                1 => SelectKind::Cell,
+                2 => SelectKind::Word,
+                _ => SelectKind::Line,
+            };
+            self.core.select_start(row as u16, col as u16, half, kind);
+            self.local.keep = n >= 2;
+        }
+        self.unconsumed = true;
+        true
+    }
+
+    /// The pointer moved with the selecting button held. (selection by dragging; the history scrolls one line per
+    /// event while the pointer is above or below the screen)
+    pub(super) fn drag_to(&mut self) -> bool {
+        if self.local.left != Left::Select {
+            return false;
+        }
+        let at = self.pointer;
+        let ((col, mut row), half) = self.cell_and_half(at);
+        let top = f64::from(self.rect.y0);
+        let bottom = top + f64::from(self.image.height());
+        if at.1 < top {
+            self.core.scroll(1);
+            row = 0;
+        } else if at.1 >= bottom {
+            self.core.scroll(-1);
+            row = u32::from(self.image.rows.max(1)) - 1;
+        }
+        self.core.select_update(row as u16, col as u16, half);
+        self.local.moved = true;
+        self.unconsumed = true;
+        true
+    }
+
+    fn left_release(&mut self, cx: &mut Cx) -> bool {
+        let state = std::mem::take(&mut self.local.left);
+        match state {
+            Left::None => return false,
+            Left::Link => return true,
+            Left::Select => {
+                if !self.local.moved && !self.local.keep {
+                    // a click without a drag leaves no selection
+                    self.core.select_clear();
+                    self.unconsumed = true;
+                } else if let Some(text) = self.core.selection_text() {
+                    cx.copy(Board::Primary, text);
+                }
+            }
+            Left::Reported => {}
+        }
+        if let Some(press) = self.local.tap.take() {
+            let slop = CLICK_SLOP * f64::from(self.scale120) / 120.0;
+            if (self.pointer.0 - press.0).abs() <= slop && (self.pointer.1 - press.1).abs() <= slop {
+                let ((col, row), _) = self.cell_and_half(self.pointer);
+                self.click_to_move(row as usize, col as usize, cx);
+            }
+        }
+        state == Left::Select
+    }
+
+    /// A plain click on a typed row of the input box: the arrows that carry Claude Code's caret there.
+    /// (original `move_caret_to_click`, :769)
+    fn click_to_move(&mut self, row: usize, col: usize, cx: &mut Cx) {
+        let rows = self.screen_rows();
+        let cols = usize::from(self.core.size().0);
+        let caret = self.core.cursor_cell().map(|(row, col)| (usize::from(row), usize::from(col)));
+        if let Some(bytes) = inputbox::click_to_move(&rows, cols, caret, (row, col)) {
+            self.send_input(bytes, cx);
+        }
+    }
+
+    // ---- Ctrl+click ----
+
+    fn word_at(&self, row: u16, col: u16) -> Option<String> {
+        word_in_row(&self.core.row_text(row), u32::from(col))
+    }
+
+    /// An explicit link (OSC 8) of the cell: the core also finds addresses written in the text, and those are
+    /// path words for the original (its `check_hyperlink_at` knows only OSC 8). A link whose text on screen is
+    /// not its address is explicit.
+    fn explicit_link_at(&self, row: u16, col: u16) -> Option<String> {
+        let link = self.core.link_at(row, col)?;
+        let rows = self.screen_rows();
+        (span_text(&rows, &link) != link.url).then_some(link.url)
+    }
+
+    /// Ctrl+left: the link of the cell with `xdg-open`, else the path word with open-path. (original :110-117)
+    fn open_under_pointer(&mut self, row: u16, col: u16) {
+        if let Some(url) = self.explicit_link_at(row, col) {
+            self.launch("xdg-open", &[&url]);
+        } else if let Some(word) = self.word_at(row, col) {
+            self.launch(OPEN_PATH, &[&word]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+
+    #[test]
+    fn chord_table_follows_the_original() {
+        assert_eq!(chord(false, true, false, KEY_RETURN), Some(Chord::ShiftEnter));
+        assert_eq!(chord(true, false, false, KEY_KP_ENTER), Some(Chord::CtrlEnter));
+        assert_eq!(chord(true, true, false, KEY_V), Some(Chord::Paste));
+        assert_eq!(chord(true, true, true, KEY_Z), Some(Chord::Swallow));
+        assert_eq!(chord(true, true, false, KEY_UP), Some(Chord::Lines(1)));
+        assert_eq!(chord(true, true, true, KEY_O), Some(Chord::OpenSelection { menu: true }));
+        assert_eq!(chord(false, false, false, KEY_C), None);
+    }
+
+    #[test]
+    fn letters_have_one_name_on_any_layout() {
+        assert_eq!(chord_name(u32::from('C'), u32::from('c')), KEY_C);
+        // Russian layout: the keysym is Cyrillic, the physical key is Latin `c`
+        assert_eq!(chord_name(0x06d3, u32::from('c')), KEY_C);
+        assert_eq!(chord_name(KEY_UP, 0), KEY_UP);
+    }
+
+    #[test]
+    fn words_and_quotes() {
+        assert_eq!(word_in_row("see /tmp/a.rs: now", 6).as_deref(), Some("/tmp/a.rs:"));
+        assert_eq!(word_in_row("see /tmp/a.rs: now", 3), None);
+        assert_eq!(shell_quote(Path::new("/a/b c")), "'/a/b c'");
+        assert_eq!(shell_quote(Path::new("/a/it's")), "'/a/it'\\''s'");
+        assert_eq!(shell_quote(Path::new("/a/b")), "/a/b");
+    }
+}
