@@ -387,6 +387,11 @@ impl Ui {
         let shown = self.overview.edit.as_ref().is_none_or(|e| self.state.selected_session.is_none() && self.selected_row().is_some_and(|p| p.dir == e.project));
         if !shown { self.end_edit(true, cx); }
     }
+    /// The project `dir` was deleted from this window: a field of its page is dropped as Esc drops it, not saved — its
+    /// text would go to the record of a project that is gone. Asked by the deletion before it chooses another project.
+    pub(super) fn overview_deleted(&mut self, dir: &Path, cx: &mut Cx) {
+        if self.overview.edit.as_ref().is_some_and(|e| e.project == dir) { self.end_edit(false, cx); }
+    }
     /// After every layout: the input method stands at the caret of the field that has the keyboard (`caret::ime_area`).
     pub(super) fn overview_ime(&self, cx: &mut Cx) {
         let Some(edit) = &self.overview.edit else { return };
@@ -914,7 +919,11 @@ mod tests {
         r.ui.registry = Gate::granted(Box::new(move || Ok(Box::new(Rec(c.clone())) as Box<dyn Sink>))).with_delete();
         r.ui.delete_project_now(0, &mut r.cx);
         assert_eq!(r.ui.state.selected_project, 5, "the deletion chose the other project");
-        saved(&mut r, "the deletion of the project");
+        // w104: the deleted project's field is dropped, as Esc drops it — its text is not written to the gone record.
+        assert!(r.ui.overview.edit.is_none(), "the deletion: the field is left with its page");
+        assert!(!calls(&r).iter().any(|c| c.starts_with("title ")), "the deletion: the title is not written, {:?}", calls(&r));
+        assert!(matches!(r.cx.take_ime(), Some(None)), "the deletion: its input method goes");
+        r.calls.borrow_mut().clear();
         // The project gone from the model: another one is chosen, or none is left under the same id.
         editing(&mut r);
         let mut model = r.ui.model.clone();

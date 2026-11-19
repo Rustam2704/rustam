@@ -225,6 +225,7 @@ impl Ui {
         let mut moved = 0;
         if !self.registry_call("Could not delete the project", cx, |sink| sink.delete_project(&dir, &bg).map(|n| moved = n)) { return; }
         self.toast(format!("Project deleted ({moved} session{} moved to the hub trash)", if moved == 1 { "" } else { "s" }), cx);
+        self.overview_deleted(&dir, cx);
         if self.state.selected_project != id { return; }
         // The original goes to the home folder's project (`dirs::home_dir`, which is `$HOME`); without one in the list, to
         // the first other project.
