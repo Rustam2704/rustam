@@ -79,7 +79,7 @@ impl Attached {
     fn compose(&self) -> Node {
         let mut term = Node::new(TERM_VIEW, Kind::Leaf(Leaf::Term(TermSpec { id: self.tree_id })));
         term.size.w = fill(); term.size.h = fill();
-        let mut tree = menu::wrap(term, self.menu.as_ref(), self.viewport, self.scale120);
+        let mut tree = menu::wrap(term, self.menu.as_ref(), &self.tree.scroll, self.viewport, self.scale120);
         tree.children.extend(self.toasts.branch(RectPx { x: 0, y: 0, w: self.viewport.w, h: self.viewport.h }, self.scale120));
         tree
     }
@@ -119,6 +119,8 @@ impl Attached {
             Ask::Menu { at, items } => {
                 // The modal branch dims the window by default; this one does not (as in `Ui`).
                 self.tree.set_overlay_dim(menu::menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
+                // Its items start from the top: the scroll of the menu before it goes with it.
+                self.tree.scroll.remove(&menu::scroll_key());
                 self.menu = Some(menu::term_menu(at, items));
                 self.rebuild(cx);
             }
@@ -149,7 +151,7 @@ impl Attached {
             match action {
                 Action::DismissOverlay(id) if id == menu::menu_key() => { self.menu = None; changed = true; }
                 Action::Click(key) | Action::DoubleClick(key) => {
-                    if let Some(k) = menu::item_index(key) { self.choose_item(k, cx); }
+                    if let Some(k) = self.menu.as_ref().and_then(|m| menu::item_index(key, m.items.len())) { self.choose_item(k, cx); }
                     else if key == toast::toast_key() && self.toasts.dismiss(cx.now()) { self.request_dues(cx); changed = true; }
                 }
                 _ => {}
@@ -162,7 +164,11 @@ impl Attached {
         let open = self.menu.is_some();
         if open {
             match &ev {
-                InputEvent::Key { keysym, pressed, .. } => { if *pressed && *keysym == ESC { self.close_menu(cx); } return; }
+                InputEvent::Key { keysym, pressed, .. } => {
+                    if *pressed && *keysym == ESC { self.close_menu(cx); }
+                    else if *pressed && menu::scroll_by_key(&mut self.tree, &self.laid, *keysym, self.scale120) { self.rebuild(cx); }
+                    return;
+                }
                 InputEvent::Pasted { .. } | InputEvent::Preedit { .. } | InputEvent::Commit(_) => return,
                 InputEvent::PointerButton { x, y, button: RIGHT, pressed: true } if rustam_tree::hit(&self.laid, self.point(*x, *y)).is_empty() => { self.close_menu(cx); }
                 _ => {}
@@ -189,6 +195,12 @@ impl Attached {
             InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => self.tree.pointer_move(&self.laid, self.point(x, y)),
             InputEvent::PointerButton { x, y, button, pressed } if button == 0x110 || button == RIGHT => {
                 self.tree.button(&self.laid, pressed, self.point(x, y), if button == 0x110 { Button::Primary } else { Button::Secondary }, cx.now().saturating_duration_since(self.started))
+            }
+            // The wheel over an open menu moves its items (the same steps as `Ui`'s wheel).
+            InputEvent::Wheel { x, y, horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels } => {
+                let dx = if horizontal_pixels != 0.0 { horizontal_pixels as i32 } else { (horizontal_steps * 40.0) as i32 };
+                let dy = if vertical_pixels != 0.0 { vertical_pixels as i32 } else { (vertical_steps * 40.0) as i32 };
+                self.tree.wheel(&self.laid, self.point(x, y), dx, dy)
             }
             _ => Outcome::default(),
         };

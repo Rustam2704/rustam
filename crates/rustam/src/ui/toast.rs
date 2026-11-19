@@ -42,8 +42,18 @@ pub type ToastAction = Box<dyn FnOnce(&mut super::Ui, &mut crate::app::Cx)>;
 /// The button of a toast: its caption and its action (the old hub's `set_button_label` and `connect_button_clicked`).
 pub struct ToastButton { pub label: String, pub action: ToastAction }
 
-struct Entry { text: String, error: bool, button: Option<ToastButton> }
+/// `progress`: a step of a long run (the batch of summaries, "2/7 … /path"): the next step replaces it.
+struct Entry { text: String, error: bool, button: Option<ToastButton>, progress: bool }
+impl Entry {
+    /// How long it stays once shown.
+    fn life(&self) -> Duration { if self.error || self.button.is_some() { ERROR } else { PLAIN } }
+    /// The same message: the same text and kind, and no button (a button's action is its own, never merged).
+    fn same(&self, other: &Entry) -> bool { self.button.is_none() && other.button.is_none() && self.error == other.error && self.text == other.text }
+}
 struct Shown { entry: Entry, until: Instant, width_px: i32 }
+
+/// How many toasts may wait behind the shown one; past it the oldest waiting one goes (the newest tell what is now).
+pub const WAITING: usize = 5;
 
 #[derive(Default)]
 pub struct Toasts { queue: VecDeque<Entry>, shown: Option<Shown> }
@@ -53,19 +63,39 @@ impl Toasts {
     #[cfg(test)]
     pub fn push(&mut self, text: impl Into<String>, error: bool, now: Instant) -> bool { self.push_with(text, error, None, now) }
     /// A new toast, with a button or without: shown at once when nothing is shown, otherwise it waits. True when the
-    /// screen changed.
+    /// screen or the shown toast's time changed.
     pub fn push_with(&mut self, text: impl Into<String>, error: bool, button: Option<ToastButton>, now: Instant) -> bool {
-        let mut text: String = text.into();
-        if text.chars().count() > MAX_CHARS { text = text.chars().take(MAX_CHARS - 1).collect::<String>() + "…"; }
-        self.queue.push_back(Entry { text, error, button });
+        self.add(Entry { text: text.into(), error, button, progress: false }, now)
+    }
+    /// A step of a long run: it replaces the step before it — on screen when that one is shown and nothing waits,
+    /// otherwise in the queue (it goes to the back, after what the run said since). True as `push_with`.
+    pub fn push_progress(&mut self, text: impl Into<String>, now: Instant) -> bool {
+        self.add(Entry { text: text.into(), error: false, button: None, progress: true }, now)
+    }
+    /// The one way into the queue. A message equal to one that waits is not queued again; equal to the shown one, it
+    /// starts the shown one's time again (or, when others wait, is dropped). The queue keeps at most `WAITING`.
+    fn add(&mut self, mut entry: Entry, now: Instant) -> bool {
+        if entry.text.chars().count() > MAX_CHARS { entry.text = entry.text.chars().take(MAX_CHARS - 1).collect::<String>() + "…"; }
+        if entry.progress {
+            if self.queue.is_empty() && self.shown.as_ref().is_some_and(|s| s.entry.progress) {
+                self.shown = Some(Shown { until: now + entry.life(), entry, width_px: 0 });
+                return true;
+            }
+            self.queue.retain(|e| !e.progress);
+        }
+        if self.queue.iter().any(|e| e.same(&entry)) { return false; }
+        if let Some(shown) = self.shown.as_mut().filter(|s| s.entry.same(&entry)) {
+            if !self.queue.is_empty() { return false; }
+            shown.until = now + shown.entry.life();
+            return true;
+        }
+        if self.queue.len() >= WAITING { self.queue.pop_front(); }
+        self.queue.push_back(entry);
         if self.shown.is_some() { return false; }
         self.show_next(now); true
     }
     fn show_next(&mut self, now: Instant) {
-        self.shown = self.queue.pop_front().map(|entry| {
-            let until = now + if entry.error || entry.button.is_some() { ERROR } else { PLAIN };
-            Shown { entry, until, width_px: 0 }
-        });
+        self.shown = self.queue.pop_front().map(|entry| Shown { until: now + entry.life(), entry, width_px: 0 });
     }
     /// A click on the button of the shown toast: the toast goes (the next one starts) and its action is handed back to
     /// be run. `None`: no toast with a button is shown.
@@ -146,6 +176,11 @@ impl super::Ui {
     /// A toast with a button (`label`, `action`): it stays 8 s, a click on the button runs the action and closes it.
     pub fn toast_button_with(&mut self, text: impl Into<String>, error: bool, button: Option<ToastButton>, cx: &mut crate::app::Cx) {
         if self.toasts.push_with(text, error, button, cx.now()) { self.request_dues(cx); self.rebuild(cx); }
+    }
+    /// A step of a long run of the window (the batch of summaries): it replaces the run's step before it instead of
+    /// waiting behind it (`Toasts::push_progress`).
+    pub(super) fn toast_progress(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) {
+        if self.toasts.push_progress(text, cx.now()) { self.request_dues(cx); self.rebuild(cx); }
     }
     /// A problem of the hub's `config.toml` (at the start, and when a new load brings a new one): a toast with "OK", as
     /// the old hub's `config_problem`.
@@ -321,5 +356,50 @@ mod tests {
         assert!(matches!(parse_script("toast-ok Some problem;toast-button").unwrap().as_slice(), [ScriptAction::ToastOk(t), ScriptAction::ToastButton] if t == "Some problem"));
         ui.run_script(ScriptAction::ToastOk("p".into()), &mut cx);
         assert_eq!(ui.toasts.waiting(), 1);
+    }
+    #[test]
+    fn ten_equal_toasts_in_a_row_are_one_and_the_shown_one_starts_its_time_again() {
+        let (mut ui, mut cx) = ui();
+        let t0 = cx.now();
+        for _ in 0..10 { ui.toast("Deleting is available after the old hub is replaced", &mut cx); }
+        assert_eq!((ui.toasts.current(), ui.toasts.waiting()), (Some(("Deleting is available after the old hub is replaced", false)), 0), "ten clicks, one toast");
+        let mut t = Toasts::default();
+        t.push("same", false, t0);
+        assert!(t.push("same", false, t0 + secs(2)), "the shown one's time changed");
+        assert_eq!((t.waiting(), t.due()), (0, Some(t0 + secs(2) + PLAIN)));
+        // Behind another one, equal to the shown or to a waiting one: not queued again.
+        t.push("other", false, t0); t.push("same", false, t0); t.push("other", false, t0);
+        assert_eq!(t.waiting(), 1);
+        // An error with the same text is another message; a toast with a button is never merged (its action is its own).
+        t.push("other", true, t0);
+        assert_eq!(t.waiting(), 2);
+    }
+    #[test]
+    fn the_queue_keeps_the_newest_five_waiting() {
+        let t0 = Instant::now();
+        let mut t = Toasts::default();
+        for k in 0..20 { t.push(format!("m{k}"), false, t0); }
+        assert_eq!((t.current(), t.waiting()), (Some(("m0", false)), WAITING));
+        let mut seen = Vec::new();
+        while t.dismiss(t0) { if let Some((text, _)) = t.current() { seen.push(text.to_owned()); } }
+        assert_eq!(seen, ["m15", "m16", "m17", "m18", "m19"], "the oldest waiting went");
+    }
+    #[test]
+    fn a_step_of_the_batch_replaces_the_step_before_it() {
+        let t0 = Instant::now();
+        let mut t = Toasts::default();
+        assert!(t.push_progress("1/3 … /a", t0));
+        assert!(t.push_progress("2/3 … /b", t0 + secs(1)), "the shown step is replaced on screen");
+        assert_eq!((t.current(), t.waiting(), t.due()), (Some(("2/3 … /b", false)), 0, Some(t0 + secs(1) + PLAIN)));
+        // An error of that step waits; the next step goes behind it, and the one after replaces that one in the queue.
+        t.push("no generator", true, t0);
+        assert!(!t.push_progress("3/3 … /c", t0));
+        t.push("no generator", true, t0);
+        t.push("another", true, t0);
+        assert!(!t.push_progress("done soon", t0));
+        assert_eq!(t.waiting(), 3, "one error, the other error, one step");
+        let mut seen = Vec::new();
+        while t.dismiss(t0) { if let Some((text, _)) = t.current() { seen.push(text.to_owned()); } }
+        assert_eq!(seen, ["no generator", "another", "done soon"]);
     }
 }

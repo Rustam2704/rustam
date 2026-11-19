@@ -244,6 +244,13 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
                 "esc" | "escape" => Ok(ScriptAction::DialogKey(0xff1b)),
                 "tab" => Ok(ScriptAction::DialogKey(0xff09)),
                 "space" => Ok(ScriptAction::DialogKey(0x20)),
+                // The keys that move an open menu's items (`menu::scroll_by_key`).
+                "up" => Ok(ScriptAction::DialogKey(0xff52)),
+                "down" => Ok(ScriptAction::DialogKey(0xff54)),
+                "pageup" => Ok(ScriptAction::DialogKey(0xff55)),
+                "pagedown" => Ok(ScriptAction::DialogKey(0xff56)),
+                "home" => Ok(ScriptAction::DialogKey(0xff50)),
+                "end" => Ok(ScriptAction::DialogKey(0xff57)),
                 _ => Err(format!("invalid dialog key: {name}")),
             },
             ["reader-next"] => Ok(ScriptAction::ReaderStep(1)),
@@ -398,7 +405,7 @@ impl Ui {
     pub fn new(model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>) -> Self {
         let now = Instant::now();
         let state = ViewState::default();
-        let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, state.viewport, state.scale120);
+        let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
         Self { win_focus: false, pane_focus_told: false, touch_term: Vec::new(), touch: touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, grab: false, over_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, tree_grab: false, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
@@ -495,7 +502,7 @@ impl Ui {
     fn compose(&self, work: RectPx) -> Node {
         let (search_field, search_rows) = self.search_parts();
         let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes() };
-        let mut tree = menu::wrap(view_with(&self.model, &self.state, self.reader.node(&self.state, self.reader_head().as_ref()).or_else(|| self.overview_node()), chrome), self.menu.as_ref(), self.state.viewport, self.state.scale120);
+        let mut tree = menu::wrap(view_with(&self.model, &self.state, self.reader.node(&self.state, self.reader_head().as_ref()).or_else(|| self.overview_node()), chrome), self.menu.as_ref(), &self.state.tree.scroll, self.state.viewport, self.state.scale120);
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
         tree.children.extend(self.icon_branch());
@@ -594,7 +601,7 @@ impl Ui {
                     else if let Some(done) = self.move_click(key, cx) { changed |= done; }
                     else if let Some(done) = self.quick_click(key, cx) { changed |= done; }
                     else if let Some(done) = self.chrome_click(key, cx) { changed |= done; }
-                    else if let Some(k) = menu::item_index(key) { changed |= self.choose_item(k, cx); }
+                    else if let Some(k) = self.menu.as_ref().and_then(|m| menu::item_index(key, m.items.len())) { changed |= self.choose_item(k, cx); }
                     else if let Some(done) = self.overview_click(key, cx) { changed |= done; }
                     else if let Some(done) = self.search_click(key, cx) { changed |= done; }
                     else if let Some(id) = self.model.projects.iter().find(|p| project_key(p.id) == key).map(|p| p.id) {
@@ -883,7 +890,11 @@ impl Ui {
         if self.quick_event(&ev, cx) { return; }
         if self.menu.is_some() {
             match &ev {
-                InputEvent::Key { keysym, pressed, .. } => { if *pressed && *keysym == 0xff1b { self.close_menu(); self.rebuild(cx); } return; }
+                InputEvent::Key { keysym, pressed, .. } => {
+                    if *pressed && *keysym == 0xff1b { self.close_menu(); self.rebuild(cx); }
+                    else if *pressed && menu::scroll_by_key(&mut self.state.tree, &self.laid, *keysym, self.state.scale120) { self.rebuild(cx); }
+                    return;
+                }
                 InputEvent::Pasted { .. } | InputEvent::Preedit { .. } | InputEvent::Commit(_) => return,
                 InputEvent::PointerButton { x, y, button: 0x111, pressed: true } if rustam_tree::hit(&self.laid, self.point(*x, *y)).is_empty() => { self.close_menu(); self.rebuild(cx); }
                 _ => {}
