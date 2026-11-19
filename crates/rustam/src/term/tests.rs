@@ -1119,6 +1119,59 @@ fn the_glide_asks_for_its_tick_while_it_runs() {
     assert!(cq.take_deadline().is_none());
 }
 
+/// The glide alone on the window's clock: no other animation commits, so a tick comes only at the time the glide
+/// asked for (a tick that marks nothing gives no frame signal). It must still run to its end — the same lines as a
+/// glide ticked every millisecond — with at most one tick per line and one for the end. Before, a tick that made no
+/// whole line asked for "now": on the window the glide stopped there; ticked at the asked time it never got further.
+#[test]
+fn the_glide_alone_reaches_its_end_with_a_tick_per_line() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    long_history(&mut p, &mut cx);
+    flick(&mut p, &mut cx);
+    let at_lift = p.core.display_offset();
+    // The window's clock: a tick that marked something is committed and the next tick waits for that commit's frame
+    // signal (16 ms later); a tick that marked nothing makes no commit, and the next one comes at its asked time only.
+    let bounds = Rect::new(0, 0, 4000, 4000);
+    let (mut ticks, mut by_time, mut frame_at) = (0u32, 0u32, None::<Instant>);
+    cx.take_marks(bounds);
+    while let Some(asked) = cx.take_deadline() {
+        let at = frame_at.map_or(asked, |f| f.max(asked));
+        if frame_at.is_none_or(|f| asked > f) {
+            by_time += 1;
+        }
+        ticks += 1;
+        if ticks > 10_000 {
+            break;
+        }
+        cx.set_now(at);
+        p.tick(at, &mut cx);
+        let committed = !cx.take_marks(bounds).is_empty();
+        frame_at = committed.then(|| at + Duration::from_millis(16));
+        if !committed && let Some(next) = cx.take_deadline() {
+            assert!(next > at, "a tick that changed nothing asks for a later one, never for now");
+            cx.request_tick_at(next);
+        }
+    }
+    assert!(p.touch.fling.is_none(), "the glide ended");
+    let lines = (p.core.display_offset() - at_lift) as u32;
+
+    let (mut q, mut cq) = pane_sized(20, 5);
+    long_history(&mut q, &mut cq);
+    let lifted_q = flick(&mut q, &mut cq);
+    let q_lift = q.core.display_offset();
+    for ms in 1..=3000u64 {
+        q.tick(lifted_q + Duration::from_millis(ms), &mut cq);
+    }
+    assert!(q.touch.fling.is_none());
+    assert_eq!(q_lift, at_lift);
+    // the dense glide ends at the first millisecond past the end, where the speed is under 0.02 points per ms
+    let dense = (q.core.display_offset() - q_lift) as u32;
+    assert!(lines.abs_diff(dense) <= 1, "the same glide as one ticked every millisecond: {lines} vs {dense}");
+    assert!(lines > 3, "the flick glides: {lines}");
+    assert!(by_time <= lines + 1, "{by_time} ticks by time for {lines} lines");
+    assert!(ticks <= 2 * lines + 1, "the rest are one per frame signal of a commit: {ticks} for {lines} lines");
+}
+
 #[test]
 fn the_top_of_the_history_ends_the_glide_and_the_ticks() {
     let (mut p, mut cx) = pane_sized(20, 5);

@@ -160,8 +160,10 @@ pub struct Win {
     activation: Option<ActivationState>,
     configured: bool,
     rebuild: bool,
+    /// Damage not yet committed, kept merged and bounded (`app::merge_damage`): it waits while the window is suspended
+    /// or a commit waits for its frame signal.
     pending: Vec<Rect>,
-    frame_pending: bool,
+    /// Also the owner of "a commit waits for its frame signal" (`Clock::awaiting_frame`).
     clock: Clock,
     timer: Option<Instant>,
     content: Box<dyn Content>,
@@ -204,7 +206,10 @@ impl Win {
     }
     fn apply_cx(&mut self, cx: &mut Cx) {
         let marks = cx.take_marks(self.bounds());
-        self.pending.extend(marks);
+        if !marks.is_empty() {
+            let pending = std::mem::take(&mut self.pending);
+            self.pending = crate::app::merge_damage(pending.into_iter().chain(marks), self.bounds());
+        }
         if let Some(at) = cx.take_deadline() {
             self.clock.request_tick_at(at);
         }
@@ -312,7 +317,7 @@ impl Win {
     fn render(&mut self) -> Result<(), Box<dyn Error>> {
         if !self.configured
             || self.states.suspended
-            || self.frame_pending
+            || self.clock.awaiting_frame()
             || self.pending.is_empty()
         {
             return Ok(());
@@ -346,9 +351,20 @@ impl Win {
             transfer.height() as f64,
             1.0,
         );
-        let idx = f
-            .take(&mut self.pool, &frame::Damage::of(ir))
-            .map_err(|e| format!("SHM transfer: {e:?}"))?;
+        let idx = match f.take(&mut self.pool, &frame::Damage::of(ir)) {
+            Ok(idx) => idx,
+            Err(e) => {
+                // No buffer to commit this time (all held by the compositor, or none could be made): the canvas
+                // already holds the image and every slot remembers the rectangle as stale (`take`), so the damage
+                // goes back to the pending set and the next pass commits it. A release of a buffer wakes the loop.
+                if let frame::BufferError::Create(_) = &e {
+                    eprintln!("rustam: SHM buffer: {e:?}");
+                }
+                drop(text);
+                self.pending = keep_damage(std::mem::take(&mut self.pending), rects, self.bounds());
+                return Ok(());
+            }
+        };
         let surface = self.window.wl_surface();
         if let Some(v) = &self.viewport {
             surface.set_buffer_scale(1);
@@ -365,7 +381,7 @@ impl Win {
         }
         surface.frame(&self.qh, FrameCallbackData(surface.clone()));
         self.window.commit();
-        self.frame_pending = true;
+        self.clock.on_commit();
         self.stats.commits += 1;
         Ok(())
     }
@@ -489,6 +505,11 @@ fn next_wake(tick: Option<Instant>, timer: Option<Instant>, exit_at: Option<Inst
     [tick, timer, exit_at].into_iter().flatten().min()
 }
 
+/// A commit that found no buffer: its damage joins what is pending, so none of it is lost (the window stays open).
+fn keep_damage(pending: Vec<Rect>, unsent: Vec<Rect>, bounds: Rect) -> Vec<Rect> {
+    crate::app::merge_damage(unsent.into_iter().chain(pending), bounds)
+}
+
 /// The size of a window the owner has not sized yet: the old hub's `default_width(1100)` / `default_height(740)`.
 const DEFAULT_SIZE: Size = Size { w: 1100, h: 740 };
 /// The size the window starts with: the one the owner left (the content keeps it), else the default; the compositor may still
@@ -557,6 +578,18 @@ mod wake_tests {
         assert_eq!(next_wake(None, None, at(8000)), at(8000), "after the script the window waits for the exit time");
         assert_eq!(next_wake(None, at(9000), at(8000)), at(8000), "a later script time does not postpone exit");
         assert_eq!(next_wake(None, None, None), None);
+    }
+    /// The damage of a commit that got no buffer stays pending with what was marked meanwhile (before, `render` returned
+    /// the error, the loop ended and the window closed with the damage thrown away).
+    #[test]
+    fn a_commit_without_a_buffer_keeps_its_damage() {
+        let bounds = Rect::new(0, 0, 1000, 800);
+        let unsent = vec![Rect::new(10, 10, 50, 30), Rect::new(600, 500, 700, 520)];
+        assert_eq!(keep_damage(Vec::new(), unsent.clone(), bounds), unsent);
+        let kept = keep_damage(vec![Rect::new(40, 20, 90, 40)], unsent, bounds);
+        assert_eq!(kept.len(), 2);
+        assert!(kept.contains(&Rect::new(10, 10, 90, 40)), "{kept:?}");
+        assert!(kept.contains(&Rect::new(600, 500, 700, 520)), "{kept:?}");
     }
 }
 
@@ -737,7 +770,6 @@ pub fn run(
         configured: false,
         rebuild: true,
         pending: Vec::new(),
-        frame_pending: false,
         clock: Clock::default(),
         timer: None,
         content,
@@ -831,7 +863,6 @@ impl CompositorHandler for Win {
         _: u32,
     ) {
         if surface == self.window.wl_surface() {
-            self.frame_pending = false;
             self.stats.frames += 1;
             self.clock.on_frame();
         }
@@ -886,10 +917,7 @@ impl WindowHandler for Win {
             self.configured = true;
             self.rebuild = true;
         }
-        if self.states.suspended && !states.suspended {
-            // A compositor may discard the outstanding callback while suspended.
-            self.frame_pending = false;
-        }
+        // Leaving suspended also lets go of a callback the compositor may have discarded (`Clock::set_suspended`).
         if self.states.suspended != states.suspended {
             self.clock.set_suspended(states.suspended);
         }
