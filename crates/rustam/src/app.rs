@@ -218,6 +218,9 @@ pub struct Cx {
     pastes: Vec<Board>,
     picture_pastes: Vec<Board>,
     marks: Vec<Rect>,
+    /// Every rectangle the pass marked and their area, whoever marked it (the tree's rebuild, the terminal node): a
+    /// script step's line is the difference across the step (`node_host::step_marks`). `take_marks` does not reset it.
+    marked: (u64, u64),
     deadline: Option<Instant>,
     timer: Option<Instant>,
     quit: bool,
@@ -234,7 +237,7 @@ impl Default for Cx {
 impl Cx {
     /// A pass at `now`, without the text engine.
     pub fn new(now: Instant) -> Self {
-        Self { now, ime: None, copies: Vec::new(), pastes: Vec::new(), picture_pastes: Vec::new(), marks: Vec::new(), deadline: None, timer: None, quit: false, hide_pointer: None, cursor: None, text: None, scale120: 0 }
+        Self { now, ime: None, copies: Vec::new(), pastes: Vec::new(), picture_pastes: Vec::new(), marks: Vec::new(), marked: (0, 0), deadline: None, timer: None, quit: false, hide_pointer: None, cursor: None, text: None, scale120: 0 }
     }
     pub fn with_text(text: Rc<RefCell<Fonts>>, scale120: u32, now: Instant) -> Self {
         Self { text: Some(text), scale120, ..Self::new(now) }
@@ -251,8 +254,11 @@ impl Cx {
     pub fn mark(&mut self, rect: Rect) {
         if !rect.empty() {
             self.marks.push(rect);
+            self.marked = (self.marked.0 + 1, self.marked.1 + rect.area());
         }
     }
+    /// The rectangles marked in this pass so far and their area (device pixels).
+    pub fn marked(&self) -> (u64, u64) { self.marked }
     pub fn request_tick_at(&mut self, at: Instant) {
         self.deadline = Some(self.deadline.map_or(at, |old| old.min(at)));
     }

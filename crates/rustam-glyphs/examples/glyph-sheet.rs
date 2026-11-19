@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             col+=if wide {2} else {1};
         }
         let cursor=if (13..=16).contains(&row) {Some(CursorPaint { col:8, shape:match row {13=>CursorShape::Block,
-            14=>CursorShape::Beam,15=>CursorShape::Underline,_=>CursorShape::HollowBlock}, color:[13,142,203], wide:false })} else {None};
+            14=>CursorShape::Beam,15=>CursorShape::Underline,_=>CursorShape::HollowBlock}, color:[13,142,203], text:[0,0,0], wide:false })} else {None};
         let mut rgba=vec![0u8;width*m.cell_h as usize*4];
         glyphs.paint_row(&mut rgba,cols,[0,0,0],&cells,cursor);
         for y in 0..m.cell_h as usize { for x in 0..width {

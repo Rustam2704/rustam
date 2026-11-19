@@ -65,6 +65,8 @@ const fn rgb(v: u32) -> [u8; 3] {
 pub const FG: [u8; 3] = rgb(0x348CD2);
 pub const BG: [u8; 3] = rgb(0x000000);
 pub const CURSOR: [u8; 3] = rgb(0xF3F3F3);
+/// The letter under the block cursor: the old hub's `set_color_cursor_foreground`.
+pub const CURSOR_FG: [u8; 3] = rgb(0x0C0C0C);
 /// Selected text: the old hub's `set_color_highlight_foreground` / `set_color_highlight`.
 pub const SELECTION_FG: [u8; 3] = rgb(0x0C0C0C);
 pub const SELECTION_BG: [u8; 3] = rgb(0xF3F3F3);
@@ -145,6 +147,7 @@ mod tests {
         assert_eq!(p.fg, old("#348CD2"));
         assert_eq!(p.bg, old("#000000"));
         assert_eq!(p.cursor, old("#F3F3F3"));
+        assert_eq!(CURSOR_FG, old("#0C0C0C"), "set_color_cursor_foreground");
         assert_eq!((p.selection_fg, p.selection_bg), (old("#0C0C0C"), old("#F3F3F3")));
         assert_eq!(p.ansi, ansi);
         assert_eq!(p.fg, p.ansi[6], "the old hub's own choice: default text is color 6");

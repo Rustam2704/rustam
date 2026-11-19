@@ -369,6 +369,12 @@ impl TermCore {
         })
     }
 
+    /// The cursor's colour: the program's (OSC 12) while it has set one, the table's after OSC 112 or before any.
+    /// A change of it repaints the whole screen (`take_frame` compares the program's colors).
+    pub fn cursor_color(&self) -> [u8; 3] {
+        self.color_index(NamedColor::Cursor as usize)
+    }
+
     fn color(&self, color: Color) -> [u8; 3] {
         match color {
             Color::Spec(rgb) => [rgb.r, rgb.g, rgb.b],
@@ -393,9 +399,11 @@ impl TermCore {
                 [gray; 3]
             }
             256 | 267 => self.palette.fg,
-            257 | 268 => self.palette.bg,
+            257 => self.palette.bg,
+            // DimForeground: the text, dimmed as the `DIM` flag dims it (alacritty's foreground × 2/3).
+            268 => dim(self.color_index(NamedColor::Foreground as usize)),
             258 => self.palette.cursor,
-            259..=266 => self.palette.ansi[index - 259].map(|v| (u16::from(v) * 2 / 3) as u8),
+            259..=266 => dim(self.palette.ansi[index - 259]),
             _ => self.palette.fg,
         }
     }
@@ -411,7 +419,7 @@ impl TermCore {
             std::mem::swap(&mut fg, &mut bg);
         }
         if flags.contains(Flags::DIM) {
-            fg = fg.map(|v| (u16::from(v) * 2 / 3) as u8);
+            fg = dim(fg);
         }
         if flags.contains(Flags::HIDDEN) {
             fg = bg;
@@ -859,6 +867,11 @@ impl TermCore {
     }
 }
 
+/// A dimmed colour (SGR 2, the Dim* colors): each component × 2/3, as alacritty does.
+fn dim(c: [u8; 3]) -> [u8; 3] {
+    c.map(|v| (u16::from(v) * 2 / 3) as u8)
+}
+
 /// A cell's color as the program named it, in 26 bits: the kind in the top two, the value below.
 fn color_bits(color: Color) -> u64 {
     match color {
@@ -1098,6 +1111,28 @@ mod tests {
         );
         assert_eq!(cells[1].fg, [0x80, 0x60, 0x40]);
         assert_eq!(cells[2].fg, cells[2].bg);
+    }
+
+    /// DimForeground (268) is the text dimmed, not the background; with the program's text colour it dims that.
+    #[test]
+    fn dim_foreground_is_the_text_dimmed() {
+        let mut term = core(12, 2);
+        let dim_fg = |t: &TermCore| t.color(Color::Named(NamedColor::DimForeground));
+        assert_eq!(dim_fg(&term), dim(palette().fg));
+        assert_ne!(dim_fg(&term), palette().bg);
+        term.feed(b"\x1b]10;rgb:c0/90/60\x07");
+        assert_eq!(dim_fg(&term), [0x80, 0x60, 0x40]);
+    }
+
+    /// OSC 12 gives the cursor the program's colour, OSC 112 gives it back to the table.
+    #[test]
+    fn the_cursor_color_is_the_programs_until_reset() {
+        let mut term = core(12, 2);
+        assert_eq!(term.cursor_color(), palette().cursor);
+        term.feed(b"\x1b]12;#ff0000\x07");
+        assert_eq!(term.cursor_color(), [0xff, 0, 0]);
+        term.feed(b"\x1b]112\x07");
+        assert_eq!(term.cursor_color(), palette().cursor);
     }
 
     #[test]
