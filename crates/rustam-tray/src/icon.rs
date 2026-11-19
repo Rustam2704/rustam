@@ -37,17 +37,6 @@ pub enum AppState {
 }
 
 impl AppState {
-    /// The project-level dot class this state stands for. A session that is idle but still has background tasks
-    /// running is work in progress.
-    pub fn from_dot(class: &str) -> Self {
-        match class {
-            "blocked-dot" => Self::Attention,
-            "busy-dot" | "agents-dot" => Self::Working,
-            "live-dot" => Self::Done,
-            _ => Self::Quiet,
-        }
-    }
-
     /// The glow of this state; `None`: the plain icon. Work swells slowly, a session that needs the owner swells
     /// faster, finished work glows steadily.
     pub fn glow(self) -> Option<Glow> {
@@ -163,11 +152,6 @@ mod tests {
         assert_eq!(strongest([AppState::Done, AppState::Working]), AppState::Working);
         assert_eq!(strongest([AppState::Working, AppState::Attention, AppState::Done]), AppState::Attention);
         assert_eq!(strongest([]), AppState::Quiet);
-        assert_eq!(AppState::from_dot("blocked-dot"), AppState::Attention);
-        assert_eq!(AppState::from_dot("busy-dot"), AppState::Working);
-        assert_eq!(AppState::from_dot("agents-dot"), AppState::Working); // background tasks of an idle session are work
-        assert_eq!(AppState::from_dot("live-dot"), AppState::Done);
-        assert_eq!(AppState::from_dot("background-dot"), AppState::Quiet);
         // nothing running: the plain icon, no clock; finished: one picture, no clock; work and a question: a clock
         assert!(AppState::Quiet.glow().is_none());
         assert_eq!(AppState::Done.glow().and_then(|g| g.interval()), None);
