@@ -10,8 +10,14 @@ use rustam_data::{
     write::{access, real_config_dir, Access, Registry, Why},
 };
 
-fn sandbox(name: &str) -> (PathBuf, Paths) {
-    let root = std::env::temp_dir().join(format!("rustam-t31-{}-{name}", std::process::id()));
+#[path = "../src/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
+
+/// A folder of the test with copies of the settings, cache and Claude folders in it; removed when the test drops the
+/// first part, whatever way the test ends.
+fn sandbox(name: &str) -> (TestDir, Paths) {
+    let root = TestDir::new("t31", name);
     let paths = Paths { config: root.join("cfg").join("claude-hub"), cache: root.join("cache").join("claude-hub"), claude: root.join("claude") };
     fs::create_dir_all(&paths.config).unwrap();
     fs::create_dir_all(&paths.cache).unwrap();
@@ -74,7 +80,7 @@ fn a_project_newer_than_the_open_copy_is_found() {
     fs::write(paths.config.join("config.toml"), format!("roots = [{:?}]\ndepth = 1\n", work.display().to_string())).unwrap();
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["newer_project_in_the_copy", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
-        .env(NEWER, &root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
+        .env(NEWER, &*root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
         .env("XDG_DATA_HOME", root.join("data")).env("CLAUDE_HUB_CLAUDE_DIR", &paths.claude)
         .output().unwrap();
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -115,7 +121,7 @@ fn a_write_waits_for_another_writer_of_the_folder() {
     let (root, paths) = sandbox("locked");
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["write_under_a_held_lock_in_the_copy", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
-        .env(LOCKED, &root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
+        .env(LOCKED, &*root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
         .env("XDG_DATA_HOME", root.join("data")).env("CLAUDE_HUB_CLAUDE_DIR", &paths.claude)
         .output().unwrap();
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -162,17 +168,30 @@ fn denied_open_changes_nothing() {
     assert_eq!(snapshot(&root), before);
 }
 
+/// Set (to the copy's root) only in the child process of `writes_on_a_copy_are_seen_by_the_readonly_chain`.
+const CHAIN: &str = "RUSTAM_TEST_READONLY_CHAIN_COPY";
+
+/// `Store::load` takes the folders from the environment, so the writes and readings run in a child process whose
+/// folders are the copy's, as above; the environment of this process (whose tests run in threads beside) is not changed.
 #[test]
 fn writes_on_a_copy_are_seen_by_the_readonly_chain() {
     let (root, paths) = sandbox("copy");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["readonly_chain_in_the_copy", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+        .env(CHAIN, &*root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_DATA_HOME", root.join("data")).env("CLAUDE_HUB_CLAUDE_DIR", &paths.claude)
+        .output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && stdout.contains("1 passed"), "in the copy:\n{stdout}\n{stderr}");
+}
+#[test]
+#[ignore = "run by writes_on_a_copy_are_seen_by_the_readonly_chain in a child process with copied folders"]
+fn readonly_chain_in_the_copy() {
+    let Some(root) = std::env::var_os(CHAIN).map(PathBuf::from) else { return };
+    let paths = Paths::from_env();
+    assert!(paths.config.starts_with(&root) && paths.cache.starts_with(&root) && paths.claude.starts_with(&root), "only the copy is written");
     let alpha = project_dir(&root, "alpha");
     let beta = project_dir(&root, "beta");
-
-    // `Store::load` takes the folders from the environment: this one test sets it, in order, and puts it back.
-    let keep: Vec<_> = ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "CLAUDE_HUB_CLAUDE_DIR"].iter().map(|k| (*k, std::env::var_os(k))).collect();
-    std::env::set_var("XDG_CONFIG_HOME", root.join("cfg"));
-    std::env::set_var("XDG_CACHE_HOME", root.join("cache"));
-    std::env::set_var("CLAUDE_HUB_CLAUDE_DIR", &paths.claude);
 
     // a process whose environment points elsewhere than `paths` is refused
     let other = Paths { config: root.join("elsewhere").join("claude-hub"), ..paths.clone() };
@@ -242,11 +261,4 @@ fn writes_on_a_copy_are_seen_by_the_readonly_chain() {
     assert_eq!(raw["session_names"]["sess-1"], "первая");
     let counter = raw["projects"][alpha.to_str().unwrap()]["session_counter"].as_u64();
     assert_eq!(counter, Some(7));
-
-    for (key, value) in keep {
-        match value {
-            Some(v) => std::env::set_var(key, v),
-            None => std::env::remove_var(key),
-        }
-    }
 }

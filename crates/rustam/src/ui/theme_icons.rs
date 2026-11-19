@@ -282,16 +282,17 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_dir::TestDir;
 
     /// Breeze's way: `currentColor` of the class `ColorScheme-Text`, its colour set by the file's style sheet.
     const BREEZE: &str = r##"<svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg"><defs><style type="text/css" id="current-color-scheme">.ColorScheme-Text { color: #fcfcfc; }</style></defs><path class="ColorScheme-Text" style="fill:currentColor" d="M2 2h12v12H2z"/></svg>"##;
     /// Adwaita's way: one fill colour, a part of it half transparent.
     const ADWAITA: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><path fill="#2e3436" d="M0 0h8v16H0z"/><path fill="#2e3436" fill-opacity="0.5" d="M8 0h8v16H8z"/></svg>"##;
 
-    /// A tree of icon roots of a test (a folder of its own): theme `T` in root `a` inherits `U` of root `b`; `U` has
+    /// A tree of icon roots of a test (a folder of its own, removed with the returned guard): theme `T` in root `a` inherits `U` of root `b`; `U` has
     /// `pick-symbolic` at 16 and 32, `far-symbolic` at 32 only; `hicolor` has `pick-symbolic` and `only-here`.
-    fn roots(test: &str) -> (Vec<PathBuf>, PathBuf) {
-        let base = std::env::temp_dir().join(format!("rustam-theme-icons-{test}-{}", std::process::id()));
+    fn roots(test: &str) -> (Vec<PathBuf>, PathBuf, TestDir) {
+        let base = TestDir::new("theme-icons", test);
         let (a, b) = (base.join("a"), base.join("b"));
         let put = |path: PathBuf, text: &str| { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, text).unwrap(); };
         put(a.join("T/index.theme"), "[Icon Theme]\nName=T\nInherits=U,hicolor\nDirectories=16/actions\n\n[16/actions]\nSize=16\nType=Fixed\n");
@@ -303,12 +304,12 @@ mod tests {
         put(b.join("hicolor/index.theme"), "[Icon Theme]\nDirectories=scalable/apps\n\n[scalable/apps]\nSize=48\nMinSize=8\nMaxSize=512\nType=Scalable\n");
         put(b.join("hicolor/scalable/apps/pick-symbolic.svg"), ADWAITA);
         put(b.join("hicolor/scalable/apps/only-here.svg"), ADWAITA);
-        (vec![a, b.clone()], b)
+        (vec![a, b.clone()], b, base)
     }
 
     #[test]
     fn a_name_is_found_along_the_theme_what_it_inherits_and_hicolor_by_size_and_scale() {
-        let (roots, b) = roots("find");
+        let (roots, b, _dir) = roots("find");
         let t = Themes::new(&roots, Some("T"));
         assert_eq!(t.find("pick-symbolic", 16, 1), Some(b.join("U/16/actions/pick-symbolic.svg")), "the inherited theme before hicolor, the exact size");
         assert_eq!(t.find("pick-symbolic", 16, 2), Some(b.join("U/16@2x/actions/pick-symbolic.svg")), "the directory of the scale");
@@ -321,7 +322,7 @@ mod tests {
     }
     #[test]
     fn the_desktop_theme_is_the_one_of_kdeglobals_else_the_gtk_setting() {
-        let config = std::env::temp_dir().join(format!("rustam-theme-icons-config-{}", std::process::id()));
+        let config = TestDir::new("theme-icons", "config");
         std::fs::create_dir_all(config.join("gtk-3.0")).unwrap();
         std::fs::write(config.join("gtk-3.0/settings.ini"), "[Settings]\ngtk-icon-theme-name=G\n").unwrap();
         assert_eq!(desktop_theme(&config).as_deref(), Some("G"));
@@ -330,7 +331,7 @@ mod tests {
     }
     #[test]
     fn a_symbolic_icon_takes_the_colour_of_the_text_whatever_way_its_file_colours_it() {
-        let (roots, _) = roots("colour");
+        let (roots, _, _dir) = roots("colour");
         let mut cache = Cache::with_themes(Themes::new(&roots, Some("T")));
         let colour = [0xd8, 0xd8, 0xd8];
         let rgba = |p: &Pixmap, x: u32, y: u32| p.pixel(x, y).map(|c| c.demultiply()).map(|c| (c.red(), c.green(), c.blue(), c.alpha()));
@@ -351,7 +352,7 @@ mod tests {
     }
     #[test]
     fn a_file_is_read_once_and_a_new_scale_or_colour_draws_it_again_from_the_bytes() {
-        let (roots, _) = roots("cache");
+        let (roots, _, _dir) = roots("cache");
         let mut cache = Cache::with_themes(Themes::new(&roots, Some("T")));
         cache.picture("pick-symbolic", 16, 120, [1, 2, 3]);
         cache.picture("pick-symbolic", 16, 120, [1, 2, 3]);
@@ -363,7 +364,7 @@ mod tests {
     }
     #[test]
     fn a_name_no_theme_has_is_no_picture_and_its_node_keeps_the_glyph() {
-        let (roots, _) = roots("missing");
+        let (roots, _, _dir) = roots("missing");
         let mut cache = Cache::with_themes(Themes::new(&roots, Some("T")));
         assert!(cache.picture("no-such-name-symbolic", 16, 120, [1, 2, 3]).is_none());
         assert!(cache.picture("no-such-name-symbolic", 16, 120, [1, 2, 3]).is_none());

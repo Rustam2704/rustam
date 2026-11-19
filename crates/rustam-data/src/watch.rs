@@ -319,72 +319,95 @@ mod tests {
     use std::{fs, sync::{atomic::{AtomicUsize, Ordering}, mpsc, Mutex}, time::{Instant, SystemTime, UNIX_EPOCH}};
     use calloop::EventLoop;
 
-    fn paths() -> Paths {
+    fn paths() -> (Paths, crate::test_dir::TestDir) {
         let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("rustam-watch-{}-{id}", std::process::id()));
+        let root = crate::test_dir::TestDir::new("watch", &id.to_string());
         let paths = Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") };
         for dir in ["sessions", "daemon", "jobs"] { fs::create_dir_all(paths.claude.join(dir)).unwrap(); }
-        paths
+        (paths, root)
+    }
+
+    type Seen = Rc<RefCell<Vec<Event>>>;
+    /// Runs the loop until `done` holds: each pass blocks until a source fires, so the test waits for the event itself.
+    /// The limit only ends a test whose event never comes; nothing waits for it to run out.
+    fn until(loop_: &mut EventLoop<()>, done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return false; }
+            loop_.dispatch(Some(left), &mut ()).unwrap();
+        }
+        true
+    }
+    /// The last action of a step: a record moved into `sessions` (one `IN_MOVED_TO`, so exactly one `Records`), returning
+    /// once its event has come. One inotify queue keeps its order, so every event of the actions before it has been read
+    /// and announced by then: what was not announced will not be, whatever the speed of the machine.
+    fn marker(loop_: &mut EventLoop<()>, paths: &Paths, seen: &Seen) {
+        let before = count(seen, |e| matches!(e, Event::Records));
+        fs::create_dir_all(&paths.cache).unwrap();
+        let tmp = paths.cache.join("marker.json");
+        fs::write(&tmp, b"{}").unwrap();
+        fs::rename(&tmp, paths.claude.join(format!("sessions/marker-{before}.json"))).unwrap();
+        assert!(until(loop_, || count(seen, |e| matches!(e, Event::Records)) > before), "the marker's event came");
     }
 
     #[test]
     fn records_create_and_delete_and_daemon_rename_wake_the_loop() {
-        let paths = paths();
+        let (paths, _dir) = paths();
         let mut loop_ = EventLoop::<()>::try_new().unwrap();
         let seen = Rc::new(RefCell::new(Vec::new()));
         let events = seen.clone();
         let _watch = Watch::with_bg_reader(&loop_.handle(), &paths, move |event| events.borrow_mut().push(event), Arc::new(|| Some(Vec::new()))).unwrap();
         let record = paths.claude.join("sessions/123.json");
         fs::write(&record, b"{}").unwrap();
-        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
-        assert!(seen.borrow().iter().any(|e| matches!(e, Event::Records)));
+        assert!(until(&mut loop_, || seen.borrow().iter().any(|e| matches!(e, Event::Records))), "a new record wakes the loop");
+        marker(&mut loop_, &paths, &seen);
         seen.borrow_mut().clear();
         fs::remove_file(record).unwrap();
-        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
-        assert!(seen.borrow().iter().any(|e| matches!(e, Event::Records)));
+        assert!(until(&mut loop_, || seen.borrow().iter().any(|e| matches!(e, Event::Records))), "a removed record wakes the loop");
+        marker(&mut loop_, &paths, &seen);
         seen.borrow_mut().clear();
         let tmp = paths.claude.join("daemon/roster.json.tmp.test");
         fs::write(&tmp, b"{}").unwrap();
         fs::rename(tmp, paths.claude.join("daemon/roster.json")).unwrap();
-        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
-        assert!(seen.borrow().iter().any(|e| matches!(e, Event::BgChanged)));
+        assert!(until(&mut loop_, || seen.borrow().iter().any(|e| matches!(e, Event::BgChanged))), "the daemon's rename wakes the loop");
     }
 
-    fn registry_events(seen: &Rc<RefCell<Vec<Event>>>) -> usize { seen.borrow().iter().filter(|e| matches!(e, Event::Registry)).count() }
+    fn registry_events(seen: &Seen) -> usize { seen.borrow().iter().filter(|e| matches!(e, Event::Registry)).count() }
 
     #[test]
     fn registry_replaced_by_rename_gives_one_event_and_other_files_none() {
         let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("rustam-t34-{}-{id}", std::process::id()));
+        let root = crate::test_dir::TestDir::new("t34", &id.to_string());
         let paths = Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") };
         fs::create_dir_all(&paths.config).unwrap();
-        fs::create_dir_all(&paths.claude).unwrap();
+        fs::create_dir_all(paths.claude.join("sessions")).unwrap();
         let mut loop_ = EventLoop::<()>::try_new().unwrap();
         let seen = Rc::new(RefCell::new(Vec::new()));
         let events = seen.clone();
         let _watch = Watch::with_bg_reader(&loop_.handle(), &paths, move |event| events.borrow_mut().push(event), Arc::new(|| Some(Vec::new()))).unwrap();
         fs::write(paths.config.join("PROJECTS.md"), b"x").unwrap();
         fs::write(paths.config.join("config.toml"), b"x").unwrap();
-        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
+        marker(&mut loop_, &paths, &seen);
         assert_eq!(registry_events(&seen), 0, "other files of the directory give nothing");
         let tmp = paths.config.join("projects.json.tmp.test");
         fs::write(&tmp, b"{}").unwrap();
         fs::rename(&tmp, paths.config.join("projects.json")).unwrap();
-        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
-        assert_eq!(registry_events(&seen), 1, "one write, one event");
-        loop_.dispatch(Some(Duration::from_millis(50)), &mut ()).unwrap();
-        assert_eq!(registry_events(&seen), 1, "nothing is left over for the next pass");
+        assert!(until(&mut loop_, || registry_events(&seen) >= 1), "the rename is seen");
+        marker(&mut loop_, &paths, &seen);
+        assert_eq!(registry_events(&seen), 1, "one write, one event, nothing left over for the next pass");
         fs::write(paths.config.join("projects.json"), b"[]").unwrap();
-        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
-        assert_eq!(registry_events(&seen), 2, "a direct write is seen too");
+        assert!(until(&mut loop_, || registry_events(&seen) >= 2), "a direct write is seen too");
+        marker(&mut loop_, &paths, &seen);
+        assert_eq!(registry_events(&seen), 2, "a direct write gives one event");
     }
 
-    fn count(seen: &Rc<RefCell<Vec<Event>>>, which: fn(&Event) -> bool) -> usize { seen.borrow().iter().filter(|e| which(e)).count() }
+    fn count(seen: &Seen, which: fn(&Event) -> bool) -> usize { seen.borrow().iter().filter(|e| which(e)).count() }
 
     /// A full kernel queue drops events; the one `IN_Q_OVERFLOW` (wd −1) that says so reads everything again, once.
     #[test]
     fn a_lost_queue_reads_everything_again_once() {
-        let paths = paths();
+        let (paths, _dir) = paths();
         let mut loop_ = EventLoop::<()>::try_new().unwrap();
         let seen = Rc::new(RefCell::new(Vec::new()));
         let events = seen.clone();
@@ -393,45 +416,50 @@ mod tests {
         // overflow can announce anything.
         let queue: usize = fs::read_to_string("/proc/sys/fs/inotify/max_queued_events").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(16_384);
         for n in 0..queue / 2 + 64 { fs::write(paths.claude.join(format!("sessions/{n}.tmp")), b"").unwrap(); }
-        for _ in 0..3 { loop_.dispatch(Some(Duration::from_millis(100)), &mut ()).unwrap(); }
+        assert!(until(&mut loop_, || count(&seen, |e| matches!(e, Event::Registry)) >= 1), "the overflow is read");
+        // The pass that read the overflow emptied the queue, so the marker's event is not dropped.
+        marker(&mut loop_, &paths, &seen);
         assert_eq!(count(&seen, |e| matches!(e, Event::Registry)), 1, "one full load");
-        assert_eq!(count(&seen, |e| matches!(e, Event::Records)), 1, "one read of the records");
+        assert_eq!(count(&seen, |e| matches!(e, Event::Records)), 2, "one read of the records, and the marker's");
         assert_eq!(count(&seen, |e| matches!(e, Event::BgChanged)), 1, "one read of the background jobs");
     }
 
     /// The settings folder made after the start (and made again after it was removed) is watched from then on.
     #[test]
     fn a_settings_folder_made_after_the_start_is_watched() {
-        let paths = paths();
+        let (paths, _dir) = paths();
         assert!(!paths.config.exists());
         let mut loop_ = EventLoop::<()>::try_new().unwrap();
         let seen = Rc::new(RefCell::new(Vec::new()));
         let events = seen.clone();
         let _watch = Watch::with_bg_reader(&loop_.handle(), &paths, move |event| events.borrow_mut().push(event), Arc::new(|| Some(Vec::new()))).unwrap();
         fs::create_dir(&paths.config).unwrap();
-        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
-        assert_eq!(registry_events(&seen), 1, "the folder appeared: the registry is read");
+        assert!(until(&mut loop_, || registry_events(&seen) >= 1), "the folder appeared: the registry is read");
+        marker(&mut loop_, &paths, &seen);
+        assert_eq!(registry_events(&seen), 1, "one folder, one reading");
+        // A new file is two events (made, then closed after writing), which one pass or two may read: at least one more.
         fs::write(paths.config.join("projects.json"), b"{}").unwrap();
-        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
-        assert_eq!(registry_events(&seen), 2, "the registry written in the new folder is seen");
+        assert!(until(&mut loop_, || registry_events(&seen) >= 2), "the registry written in the new folder is seen");
         fs::remove_file(paths.config.join("projects.json")).unwrap();
         fs::remove_dir(&paths.config).unwrap();
-        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
+        marker(&mut loop_, &paths, &seen);
         let after_removal = registry_events(&seen);
         fs::create_dir(&paths.config).unwrap();
         fs::write(paths.config.join("projects.json"), b"{}").unwrap();
-        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
-        assert!(registry_events(&seen) > after_removal, "made again: watched again");
+        assert!(until(&mut loop_, || registry_events(&seen) > after_removal), "made again: watched again");
         fs::write(paths.config.join("config.toml"), b"x").unwrap();
+        marker(&mut loop_, &paths, &seen);
         let before = registry_events(&seen);
+        // The file is there: its write is one event (closed after writing), so exactly one reading per watch.
         fs::write(paths.config.join("projects.json"), b"[]").unwrap();
-        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
+        assert!(until(&mut loop_, || registry_events(&seen) > before), "the write is seen");
+        marker(&mut loop_, &paths, &seen);
         assert_eq!(registry_events(&seen), before + 1, "one watch of the folder: one event per write");
     }
 
     #[test]
     fn three_requests_while_running_make_one_followup_read() {
-        let paths = paths();
+        let (paths, _dir) = paths();
         let mut loop_ = EventLoop::<()>::try_new().unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let (started_tx, started_rx) = mpsc::channel();
@@ -447,21 +475,18 @@ mod tests {
             Some(Vec::new())
         });
         let watch = Watch::with_bg_reader(&loop_.handle(), &paths, |_| {}, read).unwrap();
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         watch.refresh_bg();
         watch.refresh_bg();
         watch.refresh_bg();
         release_tx.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while count.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
-            loop_.dispatch(Some(Duration::from_millis(100)), &mut ()).unwrap();
-        }
+        assert!(until(&mut loop_, || count.load(Ordering::SeqCst) >= 2), "the follow-up read ran");
         assert_eq!(count.load(Ordering::SeqCst), 2);
     }
 
     #[test]
     fn pidfd_exit_wakes_the_loop() {
-        let paths = paths();
+        let (paths, _dir) = paths();
         let mut loop_ = EventLoop::<()>::try_new().unwrap();
         let seen = Rc::new(RefCell::new(Vec::new()));
         let events = seen.clone();
@@ -470,10 +495,6 @@ mod tests {
         let pid = child.id();
         watch.sync(&[LiveSession { pid, ..LiveSession::default() }]);
         child.wait().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !seen.borrow().iter().any(|event| matches!(event, Event::Gone(gone) if *gone == pid)) && Instant::now() < deadline {
-            loop_.dispatch(Some(Duration::from_millis(100)), &mut ()).unwrap();
-        }
-        assert!(seen.borrow().iter().any(|event| matches!(event, Event::Gone(gone) if *gone == pid)));
+        assert!(until(&mut loop_, || seen.borrow().iter().any(|event| matches!(event, Event::Gone(gone) if *gone == pid))), "the exit is seen");
     }
 }

@@ -36,6 +36,8 @@ mod settings_dialog;
 mod text;
 mod toast;
 mod tooltip;
+#[cfg(test)]
+mod test_dir;
 mod touch;
 pub mod tray;
 mod usage;
@@ -1416,16 +1418,11 @@ mod tests {
     }
 
     // ---- the columns: fold, rail, divider, F9, window keys ----
-    fn state_path(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("rustam-t21-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("window.json");
-        let _ = std::fs::remove_file(&file);
-        file
-    }
+    /// The state file `window.json` in a folder of the test, removed with the returned guard.
+    fn state_path(name: &str) -> super::test_dir::TestDir { super::test_dir::TestDir::new("t21", name).file("window.json") }
     /// The file as the next start reads it, once the window's save time has come (the window writes it then).
     fn saved(ui: &mut Ui, path: &std::path::Path) -> rustam_state::WindowState { ui.flush_state(); rustam_state::Store::open(path.to_path_buf()).0.state().clone() }
-    fn with_state(name: &str) -> (Ui, Cx, std::path::PathBuf) {
+    fn with_state(name: &str) -> (Ui, Cx, super::test_dir::TestDir) {
         let (mut ui, _, mut cx) = fresh();
         let path = state_path(name);
         ui.open_state(path.clone());
@@ -1489,7 +1486,7 @@ mod tests {
         assert!(width_of(&ui, "work-panel") >= 200);
         ui.event(InputEvent::PointerButton { x: 1000.0, y: 400.0, button: 0x110, pressed: false }, &mut cx);
         assert_eq!(saved(&mut ui, &path).session_width, 961.0);
-        let (mut ui, mut cx, _) = with_state("marks");
+        let (mut ui, mut cx, _state) = with_state("marks");
         let full = Rect::new(0, 0, 1405, 942);
         cx.take_marks(full);
         drag(&mut ui, &mut cx, "session-divider", 40.0, false);
@@ -1520,7 +1517,7 @@ mod tests {
     }
     #[test]
     fn the_rail_has_a_row_per_project_and_a_click_selects() {
-        let (mut ui, mut cx, _) = with_state("rail");
+        let (mut ui, mut cx, _state) = with_state("rail");
         click_key(&mut ui, &mut cx, Key::from_text("fold-projects"));
         let entries = view::project_rail_entries(&ui.model, &ui.state);
         assert_eq!(ui.model.projects.iter().filter(|p| entries.iter().any(|(_, n)| n.key == project_key(p.id))).count(), ui.model.projects.len());
@@ -1543,7 +1540,7 @@ mod tests {
     }
     #[test]
     fn ctrl_tab_goes_round_and_ctrl_number_picks_even_with_the_terminal_focused() {
-        let (mut ui, mut cx, _) = with_state("keys");
+        let (mut ui, mut cx, _state) = with_state("keys");
         // "Sessions" open: the saved rows are in the ring (u-s2).
         ui.state.sessions_open = true;
         let ring = view::session_ring(&ui.model, &ui.state);
@@ -1580,7 +1577,7 @@ mod tests {
         assert_eq!(ui.state.project_width, 300.0);
         store.update(|w| w.projects_hidden = true).unwrap();
         let (mut ui, _, mut cx) = fresh();
-        ui.open_state(path);
+        ui.open_state(path.to_path_buf());
         ui.rebuild(&mut cx);
         assert!(ui.laid.get(Key::from_text("projects-panel")).is_none());
     }
@@ -1592,7 +1589,7 @@ mod tests {
         let (mut store, _) = rustam_state::Store::open(path.clone());
         store.update(|w| { w.project_width = 400.0; w.project_folded = false; w.session_width = 300.0; w.session_folded = false; w.projects_hidden = false; }).unwrap();
         let (mut ui, _, mut cx) = fresh();
-        ui.open_state(path);
+        ui.open_state(path.to_path_buf());
         ui.resize(Size { w: 640, h: 400 }, 120, &mut cx);
         ui.rebuild(&mut cx);
         assert_eq!((width_of(&ui, "projects-panel"), width_of(&ui, "sessions-panel")), (368, 62), "sessions down to 62 first, then projects");
@@ -1605,7 +1602,7 @@ mod tests {
     }
     #[test]
     fn the_session_rail_has_letters_and_a_click_chooses() {
-        let (mut ui, mut cx, _) = with_state("sessions-rail");
+        let (mut ui, mut cx, _state) = with_state("sessions-rail");
         click_key(&mut ui, &mut cx, Key::from_text("fold-sessions"));
         assert_eq!(width_of(&ui, "sessions-panel"), 52);
         click_key(&mut ui, &mut cx, session_key(1));
@@ -1666,7 +1663,7 @@ mod tests {
     }
     #[test]
     fn ctrl_q_quits_and_esc_never_does() {
-        let (mut ui, mut cx, _) = with_state("quit");
+        let (mut ui, mut cx, _state) = with_state("quit");
         tap(&mut ui, &mut cx, 26, 0x71, true, false);
         assert!(cx.take_quit());
         // Esc with nothing open: no quit. It still closes a menu and empties the search.
@@ -1692,10 +1689,10 @@ mod tests {
         ui.floating_size(Size { w: 1405, h: 942 }, &mut cx);
         ui.floating_size(Size { w: 1000, h: 700 }, &mut cx);
         assert!(!path.exists(), "the change waits for its time");
-        let dir = std::env::temp_dir().join(format!("rustam-u-k1-leave-{}", std::process::id()));
+        let dir = super::test_dir::TestDir::new("u-k1", "leave");
         ui.data = Some(Data::new(rustam_data::load::Paths { config: dir.join("config"), cache: dir.join("cache"), claude: dir.join("claude") }, Arc::new(UiStats::default())));
         ui.close();
-        let file = rustam_state::Store::open(path).0.state().clone();
+        let file = rustam_state::Store::open(path.to_path_buf()).0.state().clone();
         assert_eq!(file.window_size, Some([1000, 700]), "written at once, not at its time");
         assert!(sent.borrow().is_empty(), "no End, no Remove: the sessions live on");
         assert!(ui.data.is_none() && ui.pane.is_none() && ui.tray.is_none(), "the connections, the watch and the load channel are closed");

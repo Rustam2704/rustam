@@ -65,32 +65,8 @@ pub(super) mod tests {
     use crate::wl::input::InputEvent;
 
     type Log<T> = Rc<RefCell<Vec<T>>>;
-    /// A test's own folder `rustam-TAG-PID-NAME` under the temporary folder, removed with everything in it when the test
-    /// drops this. It reads as `path`: the folder itself, or a file in it after `file`.
-    pub(in crate::ui) struct TestDir { root: std::path::PathBuf, path: std::path::PathBuf }
-    impl TestDir {
-        pub(in crate::ui) fn new(tag: &str, name: &str) -> Self {
-            let root = std::env::temp_dir().join(format!("rustam-{tag}-{}-{name}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(&root).unwrap();
-            Self { path: root.clone(), root }
-        }
-        /// The same folder, read as the file `leaf` in it.
-        pub(in crate::ui) fn file(mut self, leaf: &str) -> Self {
-            self.path = self.root.join(leaf);
-            self
-        }
-    }
-    impl std::ops::Deref for TestDir {
-        type Target = std::path::PathBuf;
-        fn deref(&self) -> &std::path::PathBuf { &self.path }
-    }
-    impl AsRef<std::path::Path> for TestDir {
-        fn as_ref(&self) -> &std::path::Path { &self.path }
-    }
-    impl Drop for TestDir {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); }
-    }
+    /// The tests' folder type, from its own module (`ui::test_dir`); the other modules' tests take it from here.
+    pub(in crate::ui) use super::super::test_dir::TestDir;
     /// The window with its calls to the outside world replaced by records; `dir` is the folder of the one project, in
     /// `scratch` (removed with the rig; the last field, so it goes after the window).
     pub(in crate::ui) struct Rig { pub ui: Ui, pub cx: Cx, pub started: Log<SessionRequest>, pub focused: Log<Vec<u32>>, pub spawned: Log<(String, Vec<String>)>, pub trusted: std::sync::Arc<std::sync::atomic::AtomicU32>, pub dir: std::path::PathBuf, pub scratch: TestDir }

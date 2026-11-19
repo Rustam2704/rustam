@@ -71,13 +71,13 @@ mod tests {
     use super::*;
     use std::{collections::BTreeMap, time::{SystemTime, UNIX_EPOCH}};
 
-    fn sandbox() -> Paths {
+    fn sandbox() -> (Paths, crate::test_dir::TestDir) {
         let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let root = std::env::temp_dir().join(format!("rustam-load-{}-{id}", std::process::id()));
+        let root = crate::test_dir::TestDir::new("load", &id.to_string());
         let paths = Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") };
         fs::create_dir_all(&paths.config).unwrap();
         fs::create_dir_all(&paths.claude).unwrap();
-        paths
+        (paths, root)
     }
 
     fn snapshot(dir: &std::path::Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -92,7 +92,7 @@ mod tests {
 
     #[test]
     fn malformed_registry_is_reported_without_touching_config() {
-        let paths = sandbox();
+        let (paths, _dir) = sandbox();
         fs::write(paths.config.join("projects.json"), b"{bad json").unwrap();
         fs::write(paths.config.join("untouched.txt"), b"sentinel").unwrap();
         let before = snapshot(&paths.config);
@@ -107,7 +107,7 @@ mod tests {
     #[test]
     fn a_load_writes_nothing_not_even_the_index_cache() {
         use std::os::unix::fs::PermissionsExt;
-        let paths = sandbox();
+        let (paths, _dir) = sandbox();
         fs::create_dir_all(&paths.cache).unwrap();
         let project = paths.claude.join("projects").join("-w-alpha");
         fs::create_dir_all(&project).unwrap();
@@ -129,7 +129,7 @@ mod tests {
     /// The registry in the older form (a map of projects, no `projects` key) is read from the bytes read once.
     #[test]
     fn an_older_registry_is_read_from_the_bytes_read_once() {
-        let paths = sandbox();
+        let (paths, _dir) = sandbox();
         fs::write(paths.config.join("projects.json"), br#"{"/w/alpha":{"title":"Alpha"}}"#).unwrap();
         let before = snapshot(&paths.config);
         let loaded = load_readonly(&paths);
@@ -139,7 +139,7 @@ mod tests {
 
     #[test]
     fn absent_registry_and_catalog_remain_absent() {
-        let paths = sandbox();
+        let (paths, _dir) = sandbox();
         let before = snapshot(&paths.config);
         let loaded = load_readonly(&paths);
         assert!(loaded.registry_unreadable.is_none());
