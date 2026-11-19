@@ -241,6 +241,7 @@ fn wrap_eight_columns() {
     row.flex.wrap = Some(Wrap {
         cell_w: 10.0,
         columns: 8,
+        own_widths: false,
     });
     row.flex.gap = 2.0;
     row.children = (1..=17)
@@ -251,6 +252,36 @@ fn wrap_eight_columns() {
     assert_eq!(rect(&laid, 9).x, 0);
     assert_eq!(rect(&laid, 9).y, 8);
     assert_eq!(rect(&laid, 17).y, 16);
+}
+
+/// A flow (`own_widths`, GTK's `GtkFlowBox`): each child at its own width, the next line when it does not fit, a child
+/// wider than the line narrowed to it; the parent sees the height of all the lines.
+#[test]
+fn a_flow_keeps_the_childrens_widths_wraps_them_and_narrows_the_widest() {
+    let mut row = node(1, Kind::Row);
+    row.size.w = AxisRule::new(SizeRule::Fill(1));
+    row.flex.wrap = Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true });
+    row.flex.gap = 8.0;
+    row.children = vec![fixed(node(2, Kind::Stack), 60.0, 30.0), fixed(node(3, Kind::Stack), 30.0, 30.0), fixed(node(4, Kind::Stack), 150.0, 30.0)];
+    let mut col = node(0, Kind::Col);
+    col.children = vec![row, fixed(node(5, Kind::Stack), 10.0, 10.0)];
+    let laid = layout_at(&col, 100, 200);
+    assert_eq!((rect(&laid, 2).x, rect(&laid, 2).w, rect(&laid, 3).x, rect(&laid, 3).y), (0, 60, 68, 0), "two fit one line");
+    assert_eq!((rect(&laid, 4).x, rect(&laid, 4).y, rect(&laid, 4).w), (0, 38, 100), "the wide one starts the next line, narrowed to it");
+    assert_eq!(rect(&laid, 1).h, 68, "the flow is as tall as its two lines");
+    assert_eq!(rect(&laid, 5).y, 68, "and what follows it comes under them");
+    let wide = layout_at(&col, 400, 200);
+    assert_eq!((rect(&wide, 4).x, rect(&wide, 4).y, rect(&wide, 4).w, rect(&wide, 1).h), (106, 0, 150, 30), "one line when it fits");
+    // A flow beside a fixed child in a row: the row is as tall as the flow's lines in the width left to it.
+    let mut flow = col.children.remove(0);
+    flow.size.w = AxisRule { rule: SizeRule::Fill(1), min: None, max: Some(256.0) };
+    let mut beside = node(6, Kind::Row);
+    beside.children = vec![fixed(node(7, Kind::Stack), 40.0, 20.0), flow];
+    col.children.insert(0, beside);
+    let laid = layout_at(&col, 120, 300);
+    assert_eq!((rect(&laid, 1).x, rect(&laid, 1).w), (40, 80), "the flow takes what the fixed child leaves");
+    assert_eq!((rect(&laid, 3).y, rect(&laid, 4).y), (38, 76), "in 80 px each child has a line of its own");
+    assert_eq!((rect(&laid, 6).h, rect(&laid, 5).y), (106, 106), "the row grows by the flow's lines");
 }
 
 #[test]

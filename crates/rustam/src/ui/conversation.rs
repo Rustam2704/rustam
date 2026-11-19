@@ -227,7 +227,7 @@ impl Ui {
     /// The answer of the rename dialog: the name goes to the registry when this window may write it.
     pub(super) fn rename_conversation(&mut self, target: Target, name: String, cx: &mut Cx) {
         let Target::Session(id) = target else { return };
-        if !self.registry_writable() { self.toast_error("Renaming is not available yet: the old hub owns the registry", cx); return; }
+        if let Some(why) = self.rename_off() { self.toast_error(why, cx); return; }
         let Some(conversation) = self.conversation_of(id) else { self.toast_error("The session has no conversation to name yet", cx); return };
         if self.registry_write("name", cx, |sink| sink.set_session_name(&conversation, name)) { self.toast("Renamed", cx); }
     }

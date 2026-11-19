@@ -13,7 +13,7 @@
 //!   window's keyboard focus (`event` in `mod.rs`), a chosen item, a model without the row;
 //! - the actions: `Act`; those the window can do are run in `Ui::run_act`, the rest are shown dimmed (`act: None`);
 //!   the answers ("Path copied!") are toasts (`toast.rs`), the questions ("Rename…") are dialogs (`dialog.rs`).
-use rustam_tree::{Action, Align, Anchor, Behave, Color, Cursor, Edges, Fills, Key, Kind, Laid, Node, Outcome, Overlay, Point, ScrollOffsets, Side, SizePx, Stroke, TreeState};
+use rustam_tree::{Action, Align, Anchor, Behave, Color, Cursor, Edges, Fills, Key, Kind, Laid, Leaf, Measure, Node, Outcome, Overlay, Point, ScrollOffsets, Side, SizePx, Stroke, TreeState};
 use super::Ui;
 use super::dialog::{Dialog, DialogAct};
 use super::bar;
@@ -26,6 +26,8 @@ use crate::app::{Board, Cx};
 pub const WIDTH: f32 = 230.0;
 pub const ROW: f32 = 30.0;
 const PAD: f32 = 4.0;
+/// The padding of an item's label: 10 before it and 8 after it (`item_node`).
+const LABEL_PAD: f32 = 18.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
@@ -67,6 +69,20 @@ pub struct Menu {
     pub actions: bool,
     /// The list of live sessions of the page's "Send to session" (`send_items`); the target is the page's project.
     pub sends: bool,
+    /// The menu's width (logical): as wide as its widest item, at least `WIDTH`, as GTK's popover of the old hub takes
+    /// its content's width (`fit`, before every layout; the window's width limits it, `width`).
+    pub width: f32,
+}
+impl Menu {
+    /// The width of the widest item as the tree measures its label, with the item's padding and the menu's.
+    pub fn fit(&mut self, measure: &impl Measure, scale120: u32) {
+        let widest = self.items.iter().enumerate().filter_map(|(k, it)| match &item_node(k, it, WIDTH).children.first()?.kind {
+            Kind::Leaf(Leaf::Text(spec)) => Some(measure.text(spec, None, scale120).w),
+            _ => None,
+        }).max().unwrap_or(0);
+        let label = widest as f32 * 120.0 / scale120.max(1) as f32;
+        self.width = WIDTH.max((label + LABEL_PAD + 2.0 * PAD).ceil());
+    }
 }
 
 pub fn menu_key() -> Key { Key::from_text("context-menu") }
@@ -194,8 +210,14 @@ fn height(menu: &Menu, viewport: SizePx, scale120: u32) -> f32 {
     let room = viewport.h as f32 * 120.0 / scale120 as f32 - 2.0 * EDGE;
     full.min(room.max(2.0 * PAD + ROW))
 }
-/// The menu's size in device pixels: the item rows are fixed, so it is known before the layout.
-pub fn size(menu: &Menu, viewport: SizePx, scale120: u32) -> SizePx { SizePx { w: px(WIDTH, scale120), h: px(height(menu, viewport, scale120), scale120) } }
+/// The menu's width (logical): its own (`Menu::fit`), or the window's width less `EDGE` on each side when that is
+/// narrower (the labels then end in "…"); never less than a row's padding.
+fn width(menu: &Menu, viewport: SizePx, scale120: u32) -> f32 {
+    let room = viewport.w as f32 * 120.0 / scale120 as f32 - 2.0 * EDGE;
+    menu.width.min(room).max(LABEL_PAD + 2.0 * PAD)
+}
+/// The menu's size in device pixels: the item rows are fixed and the width is fitted, so it is known before the layout.
+pub fn size(menu: &Menu, viewport: SizePx, scale120: u32) -> SizePx { SizePx { w: px(width(menu, viewport, scale120), scale120), h: px(height(menu, viewport, scale120), scale120) } }
 /// The anchor the tree is given: the click point, moved left by the menu's width when the menu would pass the right edge.
 fn anchor(menu: &Menu, viewport: SizePx, scale120: u32) -> Point {
     let size = size(menu, viewport, scale120);
@@ -203,17 +225,19 @@ fn anchor(menu: &Menu, viewport: SizePx, scale120: u32) -> Point {
     Point { x, y: menu.anchor.y }
 }
 
-fn item_node(k: usize, it: &Item) -> Node {
+/// `width`: the menu's (logical).
+fn item_node(k: usize, it: &Item, width: f32) -> Node {
     let key = item_key(k);
     let mut n = Node::new(key, Kind::Row);
-    n.size.w = fixed(WIDTH - 2.0 * PAD); n.size.h = fixed(ROW);
+    n.size.w = fixed(width - 2.0 * PAD); n.size.h = fixed(ROW);
     n.flex.align = Align::Center;
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
     let color = if it.danger { rgba(240, 106, 96) } else { super::widgets::TEXT };
-    n.children.push(text(key.child_text("label"), it.shown.as_deref().unwrap_or(it.label), color, 13.0, false));
+    // Ends in "…" only when the window is narrower than the menu's own width.
+    n.children.push(text(key.child_text("label"), it.shown.as_deref().unwrap_or(it.label), color, 13.0, true));
     if it.act.is_some() { return n; }
     // Dimmed to the eye. An item that knows why it is off still takes the click, to say so (`choose_item`).
     let mut n = dimmed(n);
@@ -222,15 +246,15 @@ fn item_node(k: usize, it: &Item) -> Node {
 }
 /// `offset_px`: how far the items are scrolled (the tree's own offset of `scroll_key`).
 fn branch(menu: &Menu, offset_px: i32, viewport: SizePx, scale120: u32) -> Node {
-    let h = height(menu, viewport, scale120);
+    let (w, h) = (width(menu, viewport, scale120), height(menu, viewport, scale120));
     let mut col = Node::new(menu_key(), Kind::Col);
-    col.size.w = fixed(WIDTH); col.size.h = fixed(h);
+    col.size.w = fixed(w); col.size.h = fixed(h);
     col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
     col.style.radius = 8.0;
     col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
     col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
     col.overlay = Some(Overlay { anchor: Anchor::Point(anchor(menu, viewport, scale120)), min_width_of_anchor: false, prefer: Side::Below, modal: true });
-    let entries = menu.items.iter().enumerate().map(|(k, it)| (ROW, item_node(k, it))).collect();
+    let entries = menu.items.iter().enumerate().map(|(k, it)| (ROW, item_node(k, it, w))).collect();
     col.children.push(vscroll(scroll_key(), entries, offset_px, px(h - 2.0 * PAD, scale120), scale120));
     col
 }
@@ -252,7 +276,7 @@ pub fn scroll_by_key(tree: &mut TreeState, laid: &Laid, keysym: u32, scale120: u
 /// (`term::Ask::Menu`). Every window that shows the node makes it here: `Ui` and the window of `--attach` (`attached.rs`).
 pub fn term_menu(at: (i32, i32), items: Vec<(&'static str, crate::term::MenuAct, bool)>) -> Menu {
     let items = items.into_iter().map(|(label, act, works)| item(label, Act::Term(act), works)).collect();
-    Menu { anchor: Point { x: at.0, y: at.1 }, target: Target::Terminal, items, actions: false, sends: false }
+    Menu { anchor: Point { x: at.0, y: at.1 }, target: Target::Terminal, items, actions: false, sends: false, width: WIDTH }
 }
 /// The window's tree: the root, and over it the open menu. The root is always inside the same stack, so opening
 /// and closing a menu changes nothing in the layout of the rest. `scroll`: the window's tree's offsets (the menu's
@@ -272,7 +296,7 @@ impl Ui {
     pub(super) fn open_menu(&mut self, key: Key, at: Point) -> bool {
         let Some(target) = target_of(&self.model, key) else { return false };
         let Some(items) = items_of(&self.model, target, self.rights()) else { return false };
-        self.show_menu(Menu { anchor: at, target, items, actions: false, sends: false });
+        self.show_menu(Menu { anchor: at, target, items, actions: false, sends: false, width: WIDTH });
         true
     }
     /// Every menu opens here (a menu already open is replaced): it does not dim the window (the modal branch dims by
@@ -287,13 +311,13 @@ impl Ui {
     pub(super) fn open_send_menu(&mut self, project: u64, at: Point) -> bool {
         let items = send_items(self.live_targets());
         if items.len() < 2 { return false; }
-        self.show_menu(Menu { anchor: at, target: Target::Project(project), items, actions: false, sends: true });
+        self.show_menu(Menu { anchor: at, target: Target::Project(project), items, actions: false, sends: true, width: WIDTH });
         true
     }
     /// The reader's "Actions" button: the menu of the conversation's actions opens at the point.
     pub(super) fn open_actions(&mut self, row: u64, at: Point) -> bool {
         let Some(items) = actions_of(&self.model, row, self.rights()) else { return false };
-        self.show_menu(Menu { anchor: at, target: Target::Session(row), items, actions: true, sends: false });
+        self.show_menu(Menu { anchor: at, target: Target::Session(row), items, actions: true, sends: false, width: WIDTH });
         true
     }
     /// What the registry gate says the owner may do now.
@@ -412,7 +436,7 @@ impl Ui {
     /// (dimmed without a selection), Select All. A menu already open is replaced, as for the rows.
     pub(super) fn open_reader_menu(&mut self, at: Point, copy: bool, cx: &mut Cx) {
         let items = vec![item("Copy", Act::ReaderCopy, copy), item("Select All", Act::ReaderSelectAll, true)];
-        self.show_menu(Menu { anchor: at, target: Target::Reader, items, actions: false, sends: false });
+        self.show_menu(Menu { anchor: at, target: Target::Reader, items, actions: false, sends: false, width: WIDTH });
         self.rebuild(cx);
     }
     /// The script's `term-menu X Y`: the right button at the point (X, Y) of the terminal (points from its top left
@@ -451,9 +475,16 @@ impl Ui {
         if delegate { self.state.delegates_open = true; }
         opened
     }
+    /// The same for the project row `n` (model order): its section of the list ("Archived" is folded at start) opens in
+    /// memory, as for a saved row. True when it opened.
+    fn unfold_project(&mut self, n: usize) -> bool {
+        let Some(section) = super::model::split_sections(&self.model.projects).iter().position(|rows| rows.contains(&n)) else { return false };
+        std::mem::replace(&mut self.state.collapsed[section], false)
+    }
     pub(super) fn script_menu(&mut self, kind: RowKind, n: usize, cx: &mut Cx) -> (usize, u64) {
         let session = self.model.sessions.iter().filter(|s| s.project_id == self.state.selected_project).nth(n).map(|s| s.id);
         if kind == RowKind::Session && session.is_some_and(|id| self.unfold_for(id)) { self.rebuild(cx); }
+        if kind == RowKind::Project && self.unfold_project(n) { self.rebuild(cx); }
         let key = match kind {
             RowKind::Project => self.model.projects.get(n).map(|p| project_key(p.id)),
             RowKind::Session => session.map(session_key),
@@ -566,6 +597,48 @@ mod tests {
         let (rect, want) = (menu_rect(&r), size(r.ui.menu.as_ref().unwrap(), r.ui.state.viewport, 120));
         assert_eq!((rect.w, rect.h), (want.w, want.h));
         assert_eq!((rect.x, rect.y), (100, 100));
+    }
+    /// w65e: the menu is as wide as its widest item, as GTK's popover of the old hub ("Send reference to current
+    /// session" passed the right edge of a 230 px menu), at least 230; a window narrower than that limits it and the
+    /// labels end in "…".
+    #[test]
+    fn the_menu_is_as_wide_as_its_widest_item_and_the_window_limits_it() {
+        let mut r = rig("wide");
+        let fonts = std::rc::Rc::new(std::cell::RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap()));
+        r.cx = Cx::with_text(fonts, 120, std::time::Instant::now());
+        r.ui.script_menu(RowKind::Session, 1, &mut r.cx);
+        let menu = r.ui.menu.as_ref().expect("the saved conversation's menu");
+        let k = menu.items.iter().position(|i| i.label == "Send reference to current session").expect("the item");
+        let cache = super::super::text::MeasureCache::default();
+        let measure = super::super::text::TextMeasure::new(&r.cx, &cache);
+        let label = match &item_node(k, &menu.items[k], WIDTH).children[0].kind { Kind::Leaf(Leaf::Text(spec)) => measure.text(spec, None, 120).w, _ => unreachable!() };
+        let (m, item) = (menu_rect(&r), r.ui.laid.get(item_key(k)).unwrap().rect);
+        assert!(label as f32 + LABEL_PAD + 2.0 * PAD > WIDTH, "the label is wider than the old fixed menu: {label}");
+        assert!(m.w as f32 >= label as f32 + LABEL_PAD + 2.0 * PAD && item.right() <= m.right(), "the item fits the menu: {m:?} {item:?}");
+        assert_eq!((m.w, m.h), (size(menu, r.ui.state.viewport, 120).w, size(menu, r.ui.state.viewport, 120).h), "the anchor's turn uses the same width");
+        // A project's menu has short items: the old 230.
+        r.ui.close_menu();
+        r.ui.script_menu(RowKind::Project, 0, &mut r.cx);
+        assert_eq!(menu_rect(&r).w, 230);
+        // A window narrower than the menu: the menu is the window's width less 8 on each side.
+        r.ui.resize(Size { w: 200, h: 942 }, 120, &mut r.cx);
+        let m = r.ui.menu.as_ref().map(|m| size(m, r.ui.state.viewport, 120)).unwrap();
+        assert_eq!(m.w, 184);
+    }
+    /// w65e: `menu project N` opens a folded section ("Archived" is folded at start) before it presses the row, as for a
+    /// saved session (v-m7); the fold is kept in memory only.
+    #[test]
+    fn the_scripts_menu_of_an_archived_project_opens_its_folded_section() {
+        let mut r = rig("archived");
+        let mut next = r.ui.model.clone();
+        next.projects.push(ProjectRow { id: 1, name: "old".into(), archived: true, ..project() });
+        r.ui.apply_model(next, &mut r.cx);
+        r.ui.state.collapsed[3] = true;
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(project_key(1)).is_none(), "the archived row is folded away");
+        r.ui.script_menu(RowKind::Project, 1, &mut r.cx);
+        assert!(!r.ui.state.collapsed[3], "the section opened");
+        assert_eq!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(1)), "and the row's menu opened");
     }
     /// A key of the keyboard pressed and let go.
     fn key(r: &mut Rig, keysym: u32) {

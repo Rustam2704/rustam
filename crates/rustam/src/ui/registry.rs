@@ -114,6 +114,9 @@ pub enum Done {
     Moved { conversation: String, result: Result<PathBuf, String> },
     /// The picture of "Image file…" copied for the project in `dir`: the copy, or why not.
     Copied { dir: PathBuf, result: Result<PathBuf, String> },
+    /// The home folder `dir` registered at start (`start_home`), or the store's text. `select`: the project selected
+    /// when it was asked, when the home project is to be selected (no project of the last run).
+    Homed { dir: PathBuf, select: Option<u64>, result: Result<(), String> },
 }
 /// What a worker of the gate sends back to the window.
 pub enum Answer {
@@ -142,6 +145,10 @@ enum Held {
 }
 /// Why the writers are dimmed while the registry is on a worker.
 pub const READING: &str = "Reading the project registry…";
+/// The refusal of a rename while this window may not write the registry at all.
+const RENAME_OFF: &str = "Renaming is not available yet: the old hub owns the registry";
+/// The start of the message when the home folder could not be registered.
+const HOME_FAILED: &str = "Could not register the home folder";
 
 /// The right to write to the registry and the registry once it is open.
 /// `icons`: the folder the chosen badge pictures are copied to (`icons` of the settings folder, the old hub's
@@ -338,16 +345,41 @@ impl Ui {
     /// project of the last run (`restored`) the home project is the one selected. Listed already, it is selected now;
     /// just registered, it is selected when the model that holds it comes from the watch (`new_project.want`, the
     /// same wait the dialog of a new project uses), unless the owner has picked another project by then.
-    /// While the registry is on a worker, the home folder waits for it (`take_registry` does this again then).
+    /// While the registry is on a worker, the home folder waits for it (`take_registry` does this again then). The
+    /// registration reads the store for a folder it does not list, so it is a call on the registry's worker, as every
+    /// other write; its answer is `home_registered`.
     pub(super) fn start_home(&mut self, home: &Path, restored: bool, cx: &mut Cx) {
         let listed = self.model.projects.iter().find(|p| p.dir == home).map(|p| p.id);
         if listed.is_none() && self.registry.reading() { self.registry.home = Some((home.to_path_buf(), restored)); return; }
-        if listed.is_none() && (!self.registry_writable() || !self.registry_call("Could not register the home folder", cx, |sink| sink.touch_opened(home))) { return; }
-        if restored { return; }
         match listed {
+            Some(_) if restored => {}
             Some(id) => { self.state.selected_project = id; self.state.tree.scroll.remove(&super::view::SESSION_SCROLL); }
-            None => self.new_project.want = Some(super::new_project::Want { dir: home.to_path_buf(), from: self.state.selected_project }),
+            None if !self.registry_writable() => {}
+            None => {
+                let (dir, select) = (home.to_path_buf(), (!restored).then_some(self.state.selected_project));
+                let call = move |sink: &mut dyn Sink| { let result = sink.touch_opened(&dir).map_err(|e| e.to_string()); Done::Homed { dir, select, result } };
+                match self.registry.run_call(call) {
+                    Ok(()) => self.take_registry(cx),
+                    Err(why) => self.toast_error(format!("{HOME_FAILED}: {why}"), cx),
+                }
+            }
         }
+    }
+    /// The answer of the home folder's registration: just registered, it is selected when the model that holds it comes
+    /// from the watch (`new_project.want`), unless the owner has picked another project since it was asked.
+    fn home_registered(&mut self, dir: PathBuf, select: Option<u64>, result: Result<(), String>, cx: &mut Cx) {
+        match (result, select) {
+            (Err(why), _) => self.toast_error(format!("{HOME_FAILED}: {why}"), cx),
+            (Ok(()), Some(from)) => self.new_project.want = Some(super::new_project::Want { dir, from }),
+            (Ok(()), None) => {}
+        }
+    }
+    /// Why renaming a conversation is refused now, or `None` when the name may be written. While the registry is on a
+    /// worker it is the reason every writer gives (`READING`, said as `registry_write` says it); otherwise this window
+    /// does not own the registry.
+    pub(super) fn rename_off(&self) -> Option<String> {
+        if self.registry_writable() { return None; }
+        Some(if self.registry.reading() { format!("Could not save the name: {READING}") } else { RENAME_OFF.to_owned() })
     }
     /// The registry's events, at every wake of the loop: a new load of the window's data is compared with the copy once
     /// (read again on a worker when the copy is older); what the workers sent back is taken: the registry is the
@@ -363,6 +395,7 @@ impl Ui {
             match item {
                 Done::Moved { conversation, result } => self.move_done(&conversation, result, cx),
                 Done::Copied { dir, result } => self.icon_copied(&dir, result, cx),
+                Done::Homed { dir, select, result } => self.home_registered(dir, select, result, cx),
             }
             changed = true;
         }
@@ -480,12 +513,35 @@ pub(in crate::ui) mod tests {
         gate.start();
         r.ui.registry = gate;
         let home = r.dir.join("home-w66");
-        r.ui.start_home(&home, true, &mut r.cx);
+        r.ui.start_home(&home, false, &mut r.cx);
         assert!(slow.log.lock().unwrap().is_empty());
         slow.release.send(()).unwrap();
         slow.back(&mut r);
-        assert!(r.ui.registry.home.is_none() && !r.ui.registry.reading());
-        assert_eq!(*slow.log.lock().unwrap(), [format!("home {}", home.display())], "registered after the answer");
+        // w65e: the registration of a folder the store does not list reads the store: it is a call on the worker too,
+        // not in the window's thread. The registry is away until its answer comes back.
+        assert!(r.ui.registry.home.is_none() && r.ui.registry.reading(), "the registration went to the worker");
+        assert!(r.ui.new_project.want.is_none(), "nothing is selected before the answer");
+        let selected = r.ui.state.selected_project;
+        slow.back(&mut r);
+        assert!(!r.ui.registry.reading());
+        assert_eq!(*slow.log.lock().unwrap(), [format!("home {}", home.display())], "registered by the worker");
+        assert_eq!(r.ui.new_project.want.as_ref().map(|w| (w.dir.clone(), w.from)), Some((home, selected)), "selected when its model comes");
+    }
+    /// w65e: a rename while the registry is read says that, as every other write does, not that the old hub owns it.
+    #[test]
+    fn a_rename_while_the_registry_is_read_says_it_is_being_read() {
+        let mut r = rig("w65e-rename");
+        let (mut gate, slow) = slow_gate();
+        gate.start();
+        r.ui.registry = gate;
+        r.ui.rename_conversation(super::super::menu::Target::Session(1), "x".into(), &mut r.cx);
+        assert_eq!(r.ui.toasts.current(), Some(("Could not save the name: Reading the project registry…", true)));
+        assert_eq!(r.ui.rename_off(), Some(format!("Could not save the name: {READING}")));
+        slow.release.send(()).unwrap();
+        slow.back(&mut r);
+        assert_eq!(r.ui.rename_off(), None, "the registry is back: the name may be written");
+        r.ui.registry = Gate::off("sample data");
+        assert_eq!(r.ui.rename_off().as_deref(), Some(RENAME_OFF), "without the right it is still the old hub's registry");
     }
     use super::super::dialog::Dialog;
     use super::super::foreign::tests::{Rig, rig};
