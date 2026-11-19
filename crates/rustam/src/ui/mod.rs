@@ -1,5 +1,7 @@
 pub mod data;
 mod account;
+mod attached;
+pub use self::attached::Attached;
 mod bar;
 #[cfg(test)]
 mod chrome_tests;

@@ -146,7 +146,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let term_stats = term::Stats::default();
     let mut before: wl::BeforeWindow = Box::new(|_| Ok(Some(Box::new(()) as wl::Guard)));
     let content: Box<dyn app::Content> = if let Some(id) = &options.attach {
-        Box::new(Pane::new(id.clone(), options.take, term_stats.clone())?)
+        // The node in a window of its own, with its menu and its toasts over it (`ui/attached.rs`).
+        let mut attached = ui::Attached::new(Pane::new(id.clone(), options.take, term_stats.clone())?, id, render_stats.clone(), options.script);
+        attached.initial(&mut cx);
+        Box::new(attached)
     } else if options.demo {
         let mut demo = Demo::new(options.blink, options.blink_on_start, render_stats.clone());
         demo.initial(&mut cx);

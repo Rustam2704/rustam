@@ -215,6 +215,12 @@ fn branch(menu: &Menu, viewport: SizePx, scale120: u32) -> Node {
     col.children = menu.items.iter().enumerate().map(|(k, it)| item_node(k, it)).collect();
     col
 }
+/// The terminal node's menu at the point `at` (device pixels of the window) with the items the node gave
+/// (`term::Ask::Menu`). Every window that shows the node makes it here: `Ui` and the window of `--attach` (`attached.rs`).
+pub fn term_menu(at: (i32, i32), items: Vec<(&'static str, crate::term::MenuAct, bool)>) -> Menu {
+    let items = items.into_iter().map(|(label, act, works)| item(label, Act::Term(act), works)).collect();
+    Menu { anchor: Point { x: at.0, y: at.1 }, target: Target::Terminal, items, actions: false, sends: false }
+}
 /// The window's tree: the root, and over it the open menu. The root is always inside the same stack, so opening
 /// and closing a menu changes nothing in the layout of the rest.
 pub fn wrap(root: Node, menu: Option<&Menu>, viewport: SizePx, scale120: u32) -> Node {
@@ -356,9 +362,8 @@ impl Ui {
         match ask {
             crate::term::Ask::Toast(text) => self.toast(text, cx),
             crate::term::Ask::Menu { at, items } => {
-                let items = items.into_iter().map(|(label, act, works)| item(label, Act::Term(act), works)).collect();
                 self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
-                self.menu = Some(Menu { anchor: Point { x: at.0, y: at.1 }, target: Target::Terminal, items, actions: false, sends: false });
+                self.menu = Some(term_menu(at, items));
                 // The press that asked for it was the terminal's; its release is the menu's (the open menu takes the
                 // pointer), so the terminal holds no button any more.
                 self.grab = false;

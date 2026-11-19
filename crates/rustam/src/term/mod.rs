@@ -165,8 +165,8 @@ pub struct Pane {
     touch: touch::Touch,
     /// What the scrollbar shows: the history and the view as of the last frame taken, and the slider's highlight.
     bar: scrollbar::View,
-    /// The left button went down on the scrollbar: its release is the bar's too.
-    bar_pressed: bool,
+    /// The button (left or middle) that went down on the scrollbar: its release is the bar's too.
+    bar_pressed: Option<u32>,
     /// The slider is dragged: where the press was (device px, height) and the view's offset then.
     bar_drag: Option<(f64, usize)>,
 }
@@ -237,7 +237,7 @@ impl Pane {
             local: behave::Local::default(),
             touch: touch::Touch::default(),
             bar: scrollbar::View::default(),
-            bar_pressed: false,
+            bar_pressed: None,
             bar_drag: None,
         })
     }
