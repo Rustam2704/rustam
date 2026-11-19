@@ -144,7 +144,7 @@ impl Toasts {
         n.style.padding = Edges { left: PAD_X, top: PAD_Y, right: PAD_X, bottom: PAD_Y };
         n.style.fill = Some(Fills { normal: fill, hover: None, pressed: None, disabled: None, selected: None });
         n.style.stroke = Some(Stroke { color: edge, width: 1.0 });
-        n.behave = Behave { click: true, cursor: Cursor::Hand, ..Behave::default() };
+        n.behave = Behave { click: true, cursor: Cursor::Arrow, ..Behave::default() };
         n.children.push(text(toast_key().child_text("label"), shown.entry.text.as_str(), TEXT, 13.0, false));
         if let Some(button) = &shown.entry.button {
             n.flex.gap = BUTTON_GAP;
@@ -154,7 +154,7 @@ impl Toasts {
             b.style.padding = Edges { left: BUTTON_PAD, top: 4.0, right: BUTTON_PAD, bottom: 4.0 };
             let white = |a: u8| Color { r: 255, g: 255, b: 255, a };
             b.style.fill = Some(Fills { normal: white(24), hover: Some(white(44)), pressed: Some(white(64)), disabled: None, selected: None });
-            b.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+            b.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
             b.children.push(text(toast_button_key().child_text("label"), button.label.as_str(), TEXT, 13.0, false));
             n.children.push(b);
         }

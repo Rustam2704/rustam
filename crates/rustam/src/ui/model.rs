@@ -158,9 +158,9 @@ impl Model {
         // The running one has the sample's transcript, so its "Read transcript" opens a reader tab.
         let own = |state| Some(OwnState { state: Some(state), agents: 0, tasks: 0 });
         sessions.push(SessionRow { id: 13, project_id: 0, name: "Sample tab".into(), subtitle: "Working".into(), live: true, status: Status::Idle, time: String::new(), terminal: Some("sample-tab".into()), card: None, own: own(rustam_proto::ProgramState::Running), claude: Some("sample-conversation-13".into()), transcript: Some(super::reader::sample_path()), foreign_pid: None });
-        sessions.push(SessionRow { id: 14, project_id: 0, name: "Ended tab".into(), subtitle: "Ended".into(), live: true, status: Status::Gone, time: String::new(), terminal: Some("sample-ended".into()), card: None, own: own(rustam_proto::ProgramState::Exited { code: Some(0), signal: None }), claude: Some("sample-conversation-14".into()), transcript: None, foreign_pid: None });
+        sessions.push(SessionRow { id: 14, project_id: 0, name: "Ended tab".into(), subtitle: super::data::ENDED.into(), live: true, status: Status::Gone, time: String::new(), terminal: Some("sample-ended".into()), card: None, own: own(rustam_proto::ProgramState::Exited { code: Some(0), signal: None }), claude: Some("sample-conversation-14".into()), transcript: None, foreign_pid: None });
         let card = Card { session: "sample-dormant".into(), title: "Dormant tab".into(), lines: vec!["program: claude".into(), "folder: ~/work/project-1".into(), "no records in the journal".into()], can_resume: false, no_id: true, ended: false, tip: "~/work/project-1".into() };
-        sessions.push(SessionRow { id: 15, project_id: 0, name: "Dormant tab".into(), subtitle: "ended".into(), live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(card), own: None, claude: None, transcript: None, foreign_pid: None });
+        sessions.push(SessionRow { id: 15, project_id: 0, name: "Dormant tab".into(), subtitle: super::data::ENDED.into(), live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(card), own: None, claude: None, transcript: None, foreign_pid: None });
         let background = (0..2).map(|i| BgRow {
             id: i,
             project_id: 0,
@@ -183,6 +183,16 @@ mod tests {
     use super::*;
     fn row(id: u64, pinned: bool, archived: bool) -> ProjectRow {
         ProjectRow { id, name: id.to_string(), path: String::new(), dir: std::path::PathBuf::new(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned, archived, status: Status::Gone, time: String::new(), icon: None }
+    }
+    /// A tab whose program ended and a dormant tab say one word in their subtitle, the word of the data's rows
+    /// (`data::ENDED`): not "Ended" in one place and "ended" in another.
+    #[test]
+    fn ended_tabs_of_the_sample_say_the_one_word_of_the_data() {
+        let model = Model::sample();
+        let subtitle = |id: u64| model.sessions.iter().find(|s| s.id == id).map(|s| s.subtitle.as_str());
+        assert_eq!((subtitle(14), subtitle(15)), (Some(super::super::data::ENDED), Some(super::super::data::ENDED)));
+        assert_eq!(super::super::data::program_words(Some(&rustam_proto::ProgramState::Exited { code: None, signal: None })), super::super::data::ENDED);
+        assert!(model.sessions.iter().all(|s| s.subtitle != "Ended"));
     }
     #[test]
     fn sections_keep_store_order_and_split_recent_all_archive() {

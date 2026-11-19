@@ -214,7 +214,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
         Some(e) => framed(title_key(), edit_spans(&e.editor, 18.0), false, true, true),
         None => {
             let mut title = text(title_key(), p.name.as_str(), TEXT, 22.0, true);
-            if writable { title.behave.click = true; title.behave.hover = true; title.behave.cursor = rustam_tree::Cursor::Hand; }
+            if writable { title.behave.click = true; title.behave.hover = true; title.behave.cursor = rustam_tree::Cursor::Arrow; }
             title
         }
     });
@@ -233,7 +233,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
 
     let mut place = row("ov-place", 8.0);
     let mut path = text(path_key(), p.path.as_str(), ACCENT, 13.0, true);
-    path.behave.click = true; path.behave.hover = true; path.behave.cursor = rustam_tree::Cursor::Hand;
+    path.behave.click = true; path.behave.hover = true; path.behave.cursor = rustam_tree::Cursor::Arrow;
     place.children.push(path);
     let no_folder = p.dir.as_os_str().is_empty().then_some(NO_FOLDER);
     place.children.push(button(folder_key(), "Open folder", false, no_folder));

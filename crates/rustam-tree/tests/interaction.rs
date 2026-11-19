@@ -228,9 +228,31 @@ impl Painter for CountPaint {
     fn text(&mut self, r: RectPx, _: &TextSpec, _: f32) {
         self.events.push(format!("text:{}", r.y));
     }
-    fn image(&mut self, _: RectPx, _: &ImageSpec, _: f32) {}
-    fn anim(&mut self, _: RectPx, _: &AnimSpec, _: Key) {}
+    fn image(&mut self, _: RectPx, _: &ImageSpec, o: f32) {
+        self.events.push(format!("image:{o}"));
+    }
+    fn anim(&mut self, _: RectPx, _: &AnimSpec, _: Key, o: f32) {
+        self.events.push(format!("anim:{o}"));
+    }
     fn term(&mut self, _: RectPx, _: &TermSpec, _: RectPx) {}
+}
+/// A film is drawn at its own opacity times its ancestors', as a picture is: a dimmed button dims its spinner.
+#[test]
+fn a_film_is_drawn_at_the_opacity_of_its_node_and_ancestors_like_a_picture() {
+    let mut button = Node::new(Key::from_number(1), Kind::Row);
+    button.style.opacity = 0.5;
+    let mut film = Node::new(Key::from_number(2), Kind::Leaf(Leaf::Anim(AnimSpec { asset: 1, running: true, fps: 15 })));
+    film.size.w.rule = SizeRule::Fixed(10.0);
+    film.size.h.rule = SizeRule::Fixed(10.0);
+    film.style.opacity = 0.8;
+    let mut picture = Node::new(Key::from_number(3), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Raster(1), tint: None, round: false })));
+    picture.size.w.rule = SizeRule::Fixed(10.0);
+    picture.size.h.rule = SizeRule::Fixed(10.0);
+    picture.style.opacity = 0.8;
+    button.children = vec![film, picture];
+    let mut painter = CountPaint::default();
+    paint(&laid(&button), &button, &[RectPx { x: 0, y: 0, w: 100, h: 100 }], &mut painter);
+    assert_eq!(painter.events, vec!["anim:0.4", "image:0.4"]);
 }
 #[test]
 fn paint_only_intersections_in_order_and_background() {
@@ -283,7 +305,7 @@ fn a_padded_text_is_drawn_inside_its_padding() {
         fn image(&mut self, r: RectPx, _: &ImageSpec, _: f32) {
             self.image.push(r);
         }
-        fn anim(&mut self, _: RectPx, _: &AnimSpec, _: Key) {}
+        fn anim(&mut self, _: RectPx, _: &AnimSpec, _: Key, _: f32) {}
         fn term(&mut self, _: RectPx, _: &TermSpec, _: RectPx) {}
     }
     let mut root = Node::new(Key::from_number(1), Kind::Col);

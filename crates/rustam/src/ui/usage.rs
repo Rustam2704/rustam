@@ -327,7 +327,7 @@ impl Usage {
         button.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
         button.style.radius = BUTTON / 2.0;
         button.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
-        button.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(self.tooltip()), ..Behave::default() };
+        button.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(self.tooltip()), ..Behave::default() };
         let mut ring = Node::new(ring_key().child_text("ring"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Raster(RING_ASSET), tint: None, round: false })));
         ring.size.w = fixed(RING); ring.size.h = fixed(RING);
         button.children.push(ring);
@@ -446,7 +446,7 @@ impl Usage {
         button.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
         button.style.radius = 6.0;
         button.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
-        button.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+        button.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
         button.children.push(text(refresh_key().child_text("label"), "Refresh", TEXT, 12.0, false));
         row.children.push(button);
         row

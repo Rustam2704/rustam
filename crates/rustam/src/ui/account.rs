@@ -51,7 +51,7 @@ fn menu_row(key: Key, label: &'static str) -> Node {
     row.style.radius = 5.0;
     row.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
     row.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
-    row.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+    row.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     row.children.push(text(key.child_text("label"), label, TEXT, 13.0, false));
     row
 }
@@ -129,7 +129,7 @@ impl Strip {
     pub fn bar(&self, rail: bool) -> Node {
         let tooltip = if self.email().is_empty() { self.name().to_string() } else { self.email().to_string() };
         let hover = Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None };
-        let behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(tooltip), ..Behave::default() };
+        let behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(tooltip), ..Behave::default() };
         if rail {
             let mut row = Node::new(Key::from_text("account-rail"), Kind::Row);
             row.size.w = fill(); row.size.h = fixed(BAR);

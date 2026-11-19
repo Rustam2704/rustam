@@ -650,7 +650,8 @@ impl Ui {
                     else if key == view::delegates_key() { self.state.delegates_open = !self.state.delegates_open; changed = true; }
                     else if key == view::sessions_header_key() { self.state.sessions_open = !self.state.sessions_open; changed = true; }
                 }
-                Action::DragStart(key, point) => if !self.reorder_start(key, point) {
+                // A row taken in the hand is dimmed in its list at once (`reorder`, the old hub's `drag-source`).
+                Action::DragStart(key, point) => if self.reorder_start(key, point) { changed = true; } else {
                     let side = if key == Key::from_text("project-divider") { Some(Side::Projects) } else if key == Key::from_text("session-divider") { Some(Side::Sessions) } else { None };
                     // The drag starts from the column as shown (narrowed in a narrow window), where the divider stands.
                     let shown = self.state.shown_columns();
@@ -1137,7 +1138,7 @@ mod tests {
         fn stroke(&mut self, _: RectPx, _: &Stroke, _: f32, _: f32) {}
         fn text(&mut self, _: RectPx, _: &TextSpec, _: f32) { self.texts += 1; }
         fn image(&mut self, _: RectPx, _: &ImageSpec, _: f32) {}
-        fn anim(&mut self, _: RectPx, _: &rustam_tree::AnimSpec, _: Key) { self.anims += 1; }
+        fn anim(&mut self, _: RectPx, _: &rustam_tree::AnimSpec, _: Key, _: f32) { self.anims += 1; }
         fn term(&mut self, _: RectPx, _: &TermSpec, _: RectPx) {}
     }
     fn lay(model: &Model, state: &ViewState) -> (Node, Laid) {

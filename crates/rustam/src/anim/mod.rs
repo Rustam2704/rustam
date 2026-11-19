@@ -171,7 +171,9 @@ impl Players {
         }
         if let Some(due) = next { cx.request_tick_at(due); }
     }
-    pub fn draw(&mut self, key: Key, canvas: &mut Canvas<'_>, damage: &[Rect]) {
+    /// The film of `key` at `opacity` (its node's and its ancestors', `rustam_tree::paint`): a dimmed button dims its
+    /// spinner as GTK dims an insensitive spinner.
+    pub fn draw(&mut self, key: Key, canvas: &mut Canvas<'_>, damage: &[Rect], opacity: f32) {
         let Some(node) = self.nodes.get(&key) else { return; };
         if node.rect.empty() || !damage.iter().any(|d| !d.intersect(node.rect).empty()) { return; }
         let Some(tick) = node.last_tick else { return; };
@@ -182,6 +184,9 @@ impl Players {
         let stride = canvas.frame.pixmap.width() as usize;
         let background = canvas.frame.pixmap.data();
         let mut composed = raw.to_vec();
+        let opacity = opacity.clamp(0.0, 1.0);
+        // Premultiplied: the opacity scales every channel of the film's pixel alike.
+        if opacity < 1.0 { for c in &mut composed { *c = (f32::from(*c) * opacity).round() as u8; } }
         for y in 0..rect.height() as usize {
             for x in 0..rect.width() as usize {
                 let src = (y * rect.width() as usize + x) * 4;
@@ -241,6 +246,27 @@ mod tests {
         let mut idle = Cx::default();
         p.tick(now + Duration::from_secs(1), &mut idle);
         assert_eq!(idle.take_deadline(), None);
+    }
+    /// A film drawn at an opacity (its dimmed button's) shows its pixels at that share over the background, as a picture
+    /// at that opacity does; at 1 it is as before.
+    #[test]
+    fn a_film_is_drawn_at_the_opacity_it_is_given() {
+        let Ok(mut fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let now = Instant::now();
+        let r = Rect::new(0, 0, 10, 10);
+        let shot = |opacity: f32, fonts: &mut crate::fonts::Fonts| {
+            let mut p = Players::new(now, Arc::default());
+            p.sync(&[(1, STATUS_WORKING, r, 15.0, false)], now, &mut Cx::default());
+            let mut frame = crate::panel_render::frame::Canvas::new((10, 10)).expect("a frame");
+            let mut canvas = Canvas::new(&mut frame, fonts, 120);
+            p.draw(1, &mut canvas, &[r], opacity);
+            let d = frame.pixmap.data();
+            let i = (5 * 10 + 5) * 4;
+            [d[i], d[i + 1], d[i + 2]]
+        };
+        let (full, dim) = (shot(1.0, &mut fonts), shot(0.4, &mut fonts));
+        assert_eq!(full, [0xe8, 0xc5, 0x47], "the yellow dot over the black frame");
+        for (f, d) in full.iter().zip(dim) { assert!((i32::from(*f) * 2 / 5 - i32::from(d)).abs() <= 1, "{full:?} at 0.4 is {dim:?}"); }
     }
     #[test]
     fn second_cycle_uses_cache() {
