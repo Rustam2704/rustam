@@ -247,6 +247,9 @@ impl Ui {
     /// conversation's reader (the old hub's restored tab); without a transcript it is a card.
     pub fn inject_dead(&self, model: &mut Model) {
         model.sessions.retain(|s| !made_by_dead_list(s));
+        // A reader row made before and taken away now is no reader any more.
+        let ids: std::collections::HashSet<u64> = model.sessions.iter().map(|s| s.id).collect();
+        model.readers.retain(|id| ids.contains(id));
         if model.loading { return; }
         for dead in &self.link.dead {
             let Some(project) = model.projects.iter().find(|p| p.dir == dead.tab.project) else { continue };
@@ -260,7 +263,7 @@ impl Ui {
                 let reader = model.sessions.iter().find(|s| s.terminal.is_some() && s.claude.as_deref() == Some(c) && s.transcript.is_some()).map(|live| SessionRow {
                     id: stable_id(&reader_session(c)), project_id: live.project_id, name: live.name.clone(), subtitle: READ_ONLY.into(), live: true, status: Status::Gone,
                     time: String::new(), terminal: None, card: None, own: None, transcript: live.transcript.clone(), claude: Some(c.to_string()), foreign_pid: None });
-                if let Some(reader) = reader { model.sessions.push(reader); continue; }
+                if let Some(reader) = reader { model.readers.insert(reader.id); model.sessions.push(reader); continue; }
             }
             model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name: dead.tab.launch_name.clone(), subtitle: "ended".into(),
                 live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(dead.card(&self.settings.claude_bin)), own: None, transcript: None, claude: None, foreign_pid: None });
@@ -280,19 +283,21 @@ impl Ui {
             *slot = (*slot).min(at);
         }
         let rank: HashMap<u64, usize> = model.projects.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let mut readers = Vec::new();
         let mut keyed: Vec<((usize, u8, u32, usize), SessionRow)> = std::mem::take(&mut model.sessions).into_iter().enumerate().map(|(i, mut row)| {
             let own = row.terminal.as_deref().or(row.card.as_ref().map(|c| c.session.as_str())).and_then(|s| place.get(s).copied());
             let read = (row.terminal.is_none() && row.card.is_none() && row.transcript.is_some()).then_some(row.claude.as_ref()).flatten()
                 .and_then(|c| reader_place.get(&(row.project_id, c.clone())).copied());
             // The reader of a dead tab is that tab: an open row, "Read-only" under its name (the old hub's reader tab,
             // `workspace.rs:415`).
-            if own.is_none() && read.is_some() { row.live = true; row.subtitle = READ_ONLY.into(); }
+            if own.is_none() && read.is_some() { row.live = true; row.subtitle = READ_ONLY.into(); readers.push(row.id); }
             let project = rank.get(&row.project_id).copied().unwrap_or(usize::MAX);
             let key = match own.or(read) { Some((position, index)) => (project, 0, position, index), None => (project, 1, 0, i) };
             (key, row)
         }).collect();
         keyed.sort_by_key(|(key, _)| *key);
         model.sessions = keyed.into_iter().map(|(_, row)| row).collect();
+        model.readers.extend(readers);
     }
     /// The tab of the file a row stands for: its terminal's or its card's session, or (the reader of a dead tab's
     /// conversation) the first dead tab of that conversation by place. `None` without a state file.
@@ -1179,6 +1184,12 @@ mod tests {
         assert_eq!(open(&ui).last(), Some(&reader), "after the last tab, as the old hub appends its page");
         let items = menu::items_of(&ui.model, Target::Session(reader), menu::Rights { write: false, delete: false }).unwrap();
         assert_eq!(items[0].label, "Close");
+        // "Close" goes by the mark of the data (`Model::readers`), not by what the row says.
+        let mut renamed = ui.model.clone();
+        if let Some(row) = renamed.sessions.iter_mut().find(|s| s.id == reader) { row.subtitle = "Read only".into(); }
+        assert_eq!(menu::items_of(&renamed, Target::Session(reader), menu::Rights { write: false, delete: false }).unwrap()[0].label, "Close", "another text under the name");
+        renamed.readers.clear();
+        assert_ne!(menu::items_of(&renamed, Target::Session(reader), menu::Rights { write: false, delete: false }).unwrap()[0].label, "Close", "no reader mark: no Close");
         assert!(starts.borrow().is_empty(), "nothing starts");
         ui.flush_state();
         assert_eq!(readers(&saved(&path)), [(reader_session("c-live"), 4)]);

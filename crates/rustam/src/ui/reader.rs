@@ -274,6 +274,89 @@ fn line_at(full: &str, at: usize) -> (usize, usize) {
     let end = full[at..].find('\n').map_or(full.len(), |n| at + n);
     (start, end)
 }
+/// The lines on screen of a laid-out paragraph: for each line of the layout, the bytes of the joined text it shows (its
+/// pieces, with the blank a wrap leaves at its end). An empty line has no pieces and so no line here.
+fn display_rows(full: &str, lines: &text::Lines) -> Vec<(usize, usize)> {
+    let mut rows: Vec<(i32, usize, usize)> = Vec::new();
+    for (piece, from) in lines.pieces.iter().zip(piece_starts(full, &lines.pieces)) {
+        let to = from + piece.text.len();
+        match rows.last_mut() { Some(row) if row.0 == piece.y => row.2 = to, _ => rows.push((piece.y, from, to)) }
+    }
+    rows.into_iter().map(|(_, a, b)| (a, b)).collect()
+}
+/// What three clicks at the byte `at` select, as the old hub's text view (`GtkTextView`) does: its line on screen, not the
+/// line between new lines (`gtk_text_view_extend_selection`, `GTK_TEXT_EXTEND_SELECTION_LINE`, GTK 4.24). The line on screen
+/// is the first of the place's line of text whose end is past the place (else its last); it is selected from its start to
+/// its end, and a line that wraps ends before its last character (the blank where it wraps: `move_iter_to_line_end`). A place
+/// at the very start of a line on screen (or on an empty line) selects nothing, as there.
+fn display_line_at(full: &str, rows: &[(usize, usize)], at: usize) -> (usize, usize) {
+    let at = at.min(full.len());
+    let (start, end) = line_at(full, at);
+    let mut found = None;
+    for &(a, b) in rows.iter().filter(|&&(a, b)| a >= start && b <= end) {
+        found = Some((a, b));
+        if at < b { break; }
+    }
+    let Some((a, b)) = found.filter(|&(a, _)| a != at) else { return (at, at) };
+    let b = if b < end { full[..b].chars().next_back().map_or(b, |c| b - c.len_utf8()) } else { b };
+    (a, b.max(a))
+}
+/// The lines on screen of one paragraph (see `display_rows`), for three clicks on it.
+type Rows = Vec<(usize, usize)>;
+
+/// The place in a field's editor nearest to the device point (`x`, `y`) inside the field's text node: the text as the field
+/// draws it (`edit_spans_with`: the input method's preview and the caret mark at the caret), laid out as the painter lays it
+/// (`wrap` and `width` as the node's), the boundary of characters nearest (`spot_in`). The preview and the mark are not the
+/// editor's text: a point on them is the caret's place. For any field of the window drawn with `edit_spans_with`.
+pub(super) fn field_pos(editor: &Editor, look: (f32, bool, Option<i32>), scale: u32, cx: &Cx, point: (i32, i32)) -> Pos {
+    field_pos_by(editor, look, scale, |s: &str, st: &TextStyle| cx.measure_text(s, st), point)
+}
+fn field_pos_by(editor: &Editor, (size, wrap, width): (f32, bool, Option<i32>), scale: u32, measure: impl Fn(&str, &TextStyle) -> crate::app::Size + Copy, (x, y): (i32, i32)) -> Pos {
+    let spans = edit_spans_with(editor, size, TEXT);
+    let spec = TextSpec { spans, wrap, ellipsis: false, selectable: false };
+    let lines = text::layout(&spec, width, scale.max(1), measure);
+    let drawn: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
+    // A field of one line: wherever the point is in its height, it is on its line.
+    let at = spot_in(&drawn, &lines, measure, (x, if wrap { y } else { 0 }));
+    let caret = text_offset(editor.lines(), editor.caret());
+    let extra = editor.preedit().map_or(0, |(p, _)| p.len()) + CARET.len();
+    let byte = if at <= caret { at } else if at < caret + extra { caret } else { at - extra };
+    // The byte of the text joined by new lines, as a line and a column of characters (graphemes, as the editor counts).
+    let mut rest = byte;
+    for (line, text) in editor.lines().iter().enumerate() {
+        if rest <= text.len() { return Pos { line, col: text.get(..rest).unwrap_or(text).graphemes(true).count() }; }
+        rest -= text.len() + 1;
+    }
+    Pos { line: editor.lines().len().saturating_sub(1), col: editor.lines().last().map_or(0, |l| l.graphemes(true).count()) }
+}
+/// The left button in a field held by a `rustam_edit::Editor`, as a GTK entry takes it: one click puts the caret at the place
+/// (with Shift it carries the selection there), two select the word, three the whole text; a drag with the button held carries
+/// the selection to the pointer. It keeps the last press (to count the clicks) and whether the button is held since a press in
+/// the field. For any field of the window: its owner keeps one of these next to the editor.
+#[derive(Default)]
+pub(super) struct FieldPointer { last: Option<(Instant, (f64, f64), u8)>, held: bool }
+impl FieldPointer {
+    /// A press of the left button at the logical point `at` on the place `pos` of `editor`.
+    pub(super) fn press(&mut self, editor: &mut Editor, pos: Pos, at: (f64, f64), now: Instant, shift: bool) {
+        let n = match self.last {
+            Some((t, p, n)) if now.saturating_duration_since(t) <= MULTI_CLICK && (p.0 - at.0).abs() <= CLICK_SLOP && (p.1 - at.1).abs() <= CLICK_SLOP => if n >= 3 { 1 } else { n + 1 },
+            _ => 1,
+        };
+        self.last = Some((now, at, n));
+        self.held = true;
+        match n { 1 => editor.set_caret(pos, shift), 2 => editor.select_word_at(pos), _ => editor.select_all() }
+    }
+    /// The button is held since a press in the field.
+    pub(super) fn held(&self) -> bool { self.held }
+    /// The pointer moved with the button held, to the place `pos`: the selection runs from where it began to there.
+    pub(super) fn drag(&mut self, editor: &mut Editor, pos: Pos) -> bool {
+        if !self.held || editor.caret() == pos { return false; }
+        editor.set_caret(pos, true);
+        true
+    }
+    /// The button went up: the press is over. True when it was held.
+    pub(super) fn release(&mut self) -> bool { std::mem::take(&mut self.held) }
+}
 
 /// A place in the text of the conversation: the block (its index in the conversation, which is also its paragraph's id) and the
 /// byte in the paragraph's whole text (`full_of`). Not a place on the screen: scrolling, zoom and a new layout do not move it.
@@ -283,8 +366,14 @@ struct Spot { block: usize, at: usize }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unit { Char, Word, Line }
 /// A press of the left button on the text that is waiting for its release: what it selects by, the part it selected first,
-/// whether the pointer moved since, and whether the selection stays when it did not (two or three clicks, Shift).
-struct Drag { unit: Unit, origin: (Spot, Spot), moved: bool, keep: bool }
+/// whether the pointer moved since, and whether the selection stays when it did not (two or three clicks, Shift). `edge`: the
+/// pointer is above or below the reader and the last step scrolled it: the device point and the moment of the next step
+/// (one moment of the window's shared slot, `Host::edge_due`; it goes with the drag).
+struct Drag { unit: Unit, origin: (Spot, Spot), moved: bool, keep: bool, edge: Option<(Point, Instant)> }
+/// The time between two steps of the scroll while the pointer is held still above or below the reader: GTK's text view scrolls
+/// again at every frame there (the scroll moves its scrollbar, the window lays out anew and sends the pointer's place again,
+/// `gtk_window_native_layout` → `gdk_surface_request_motion`), so one frame of 60 Hz.
+const EDGE_STEP: Interval = Interval::from_millis(16);
 /// The last press on the text, to count two and three clicks.
 struct Clicks { at: Instant, block: usize, point: (f64, f64), n: u8 }
 /// Clicks closer in time than this, on the same place, are one double or triple click (the terminal's value).
@@ -312,6 +401,8 @@ struct Ready {
     /// The text searched for (the first line of the field), and the field it is typed in; the pager holds the hits.
     query: String,
     find: Editor,
+    /// The left button in the search field (where it puts the caret, the clicks counted, the drag).
+    find_pointer: FieldPointer,
     /// The selection of the text, as (where it began, where it ends); none when nothing is selected. A press of the button on the
     /// text that is waiting for its release, and the last press (for double and triple clicks).
     chosen: Option<(Spot, Spot)>,
@@ -338,7 +429,7 @@ struct Ready {
 }
 impl Ready {
     fn new(t: Transcript, zoom: f32, (pt, family): (f64, Option<Arc<str>>)) -> Self {
-        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, to_end: true, frame: Frame::default(), previous: t.previous, zoom, measured: 0 };
+        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), find_pointer: FieldPointer::default(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, to_end: true, frame: Frame::default(), previous: t.previous, zoom, measured: 0 };
         ready.reshow();
         ready
     }
@@ -364,10 +455,10 @@ impl Ready {
         let (a, b) = self.chosen?;
         (a != b).then(|| (a.min(b), a.max(b)))
     }
-    /// The part `unit` of the text around `spot`.
-    fn unit_at(&self, spot: Spot, unit: Unit) -> (Spot, Spot) {
+    /// The part `unit` of the text around `spot`; `rows`: the lines on screen of its paragraph.
+    fn unit_at(&self, spot: Spot, unit: Unit, rows: &[(usize, usize)]) -> (Spot, Spot) {
         let full = full_of(&self.blocks[spot.block]);
-        let (a, b) = match unit { Unit::Char => (spot.at, spot.at), Unit::Word => word_at(&full, spot.at), Unit::Line => line_at(&full, spot.at) };
+        let (a, b) = match unit { Unit::Char => (spot.at, spot.at), Unit::Word => word_at(&full, spot.at), Unit::Line => display_line_at(&full, rows, spot.at) };
         (Spot { block: spot.block, at: a }, Spot { block: spot.block, at: b })
     }
     /// How many clicks a press at `point` (logical) on `block` at `now` makes: two or three when the one before was close in
@@ -381,22 +472,24 @@ impl Ready {
         n
     }
     /// A press of the left button on the text: with Shift the selection is carried to `spot`; else one click puts its beginning
-    /// there, two select the word, three the line. The drag that follows goes on by the same unit.
-    fn press(&mut self, spot: Spot, clicks: u8, shift: bool) {
+    /// there, two select the word, three the line on screen (`rows`: the lines on screen of the paragraph). The drag that
+    /// follows goes on by the same unit.
+    fn press(&mut self, spot: Spot, clicks: u8, shift: bool, rows: &[(usize, usize)]) {
         if shift && let Some((anchor, _)) = self.chosen {
             self.chosen = Some((anchor, spot));
-            self.drag = Some(Drag { unit: Unit::Char, origin: (anchor, anchor), moved: false, keep: true });
+            self.drag = Some(Drag { unit: Unit::Char, origin: (anchor, anchor), moved: false, keep: true, edge: None });
             return;
         }
         let unit = match clicks { 1 => Unit::Char, 2 => Unit::Word, _ => Unit::Line };
-        let (a, b) = self.unit_at(spot, unit);
+        let (a, b) = self.unit_at(spot, unit, rows);
         self.chosen = Some((a, b));
-        self.drag = Some(Drag { unit, origin: (a, b), moved: false, keep: clicks >= 2 });
+        self.drag = Some(Drag { unit, origin: (a, b), moved: false, keep: clicks >= 2, edge: None });
     }
-    /// The pointer moved with the button held, to `spot`: the selection runs from the part first selected to the unit there.
-    fn drag_to(&mut self, spot: Spot) -> bool {
+    /// The pointer moved with the button held, to `spot` (`rows`: the lines on screen of its paragraph): the selection runs
+    /// from the part first selected to the unit there.
+    fn drag_to(&mut self, spot: Spot, rows: &[(usize, usize)]) -> bool {
         let Some(drag) = self.drag.as_ref() else { return false };
-        let ((from, to), origin) = (self.unit_at(spot, drag.unit), drag.origin);
+        let ((from, to), origin) = (self.unit_at(spot, drag.unit, rows), drag.origin);
         let next = if from < origin.0 { (origin.1, from) } else { (origin.0, to) };
         if let Some(d) = self.drag.as_mut() { d.moved = true; }
         let changed = self.chosen != Some(next);
@@ -1121,16 +1214,18 @@ impl Host {
         true
     }
     /// A press of the left button at `point` (logical) on the place `spot` of the text. True when the selection changed.
-    fn text_press(&mut self, spot: Spot, point: (f64, f64), now: Instant) -> bool {
+    fn text_press(&mut self, (spot, rows): (Spot, Rows), point: (f64, f64), now: Instant) -> bool {
         let shift = self.mods.shift;
         let Some(ready) = self.ready_mut() else { return false };
         let n = ready.count_click(now, spot.block, point);
         let before = ready.chosen;
-        ready.press(spot, n, shift);
+        ready.press(spot, n, shift, &rows);
         ready.chosen != before || ready.chosen.is_some_and(|(a, b)| a != b)
     }
     /// The button is held on the text: a drag is going on.
     fn dragging(&self) -> bool { self.ready().is_some_and(|r| r.drag.is_some()) }
+    /// The moment of the next step of the scroll while the held pointer stays above or below the reader; none otherwise.
+    pub fn edge_due(&self) -> Option<Instant> { self.ready()?.drag.as_ref()?.edge.map(|(_, due)| due) }
     /// The wheel turned the composer's text: the field keeps the place.
     pub fn compose_scrolled(&mut self, state: &ViewState) {
         let Some(reader) = self.open.as_mut() else { return };
@@ -1395,7 +1490,8 @@ fn bar(c: &Controls) -> Node {
             line.size.w = fill();
             field.children.push(line);
         }
-        None => field.children.push(text_node(find_text_key(), "Type to find", MUTED, FIND_SIZE, true)),
+        // The old hub's hint (`transcript_page.rs`: `set_placeholder_text(Some("Find"))`).
+        None => field.children.push(text_node(find_text_key(), "Find", MUTED, FIND_SIZE, true)),
     }
     n.children.push(field);
     if let Some(counter) = counter {
@@ -1563,7 +1659,8 @@ impl Ui {
                 let point = self.point(*x, *y);
                 let hit = rustam_tree::hit(&self.laid, point);
                 // The field clicked gets the keyboard from its own click (`reader_click`); a press elsewhere takes it away.
-                let moved = if hit.contains(&find_key()) { self.reader.set_focus(Focus::Search) }
+                // A press on the search field also puts its caret under the pointer (`FieldPointer`).
+                let moved = if hit.contains(&find_key()) { self.reader.set_focus(Focus::Search) | self.reader_find_press(point, (*x, *y), cx) }
                     else if composing && !hit.contains(&compose_field_key()) && !hit.contains(&compose_send_key()) { self.reader.set_focus(Focus::Text) }
                     else { false };
                 // A press on a paragraph gives the text the keyboard and begins a selection there.
@@ -1582,7 +1679,16 @@ impl Ui {
                 self.open_reader_menu(point, copy, cx);
                 return true;
             }
-            InputEvent::PointerMove { x, y } if self.reader.dragging() => { self.reader_drag(self.point(*x, *y), cx); return true; }
+            InputEvent::PointerMove { x, y } if self.reader.ready().is_some_and(|r| r.find_pointer.held()) => {
+                if self.reader_find_drag(self.point(*x, *y), cx) { self.rebuild(cx); }
+                return true;
+            }
+            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.reader.ready().is_some_and(|r| r.find_pointer.held()) => {
+                // The selection made in the field goes to the primary selection, as a GTK entry's does.
+                if let Some(ready) = self.reader.ready_mut() && ready.find_pointer.release() && let Some(text) = ready.find.selected_text() { cx.copy(Board::Primary, text); }
+                return false;
+            }
+            InputEvent::PointerMove { x, y } if self.reader.dragging() => { self.reader_drag(self.point(*x, *y), Instant::now(), cx); return true; }
             InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.reader.dragging() => {
                 let (cleared, text) = self.reader.ready_mut().map_or((false, None), Ready::release);
                 // The selection made goes to the primary selection, as the terminal's does when its button goes up.
@@ -1690,33 +1796,71 @@ impl Ui {
     /// The place of the text under the device point `p`: in the paragraph of the tree whose rectangle has its height (the gap
     /// under a paragraph is its own), on the line and between the characters nearest to it; above the paragraphs of the tree the
     /// beginning of the first, below them the end of the last. The layout is the painter's (the paragraph's own text and width).
-    fn reader_spot(&self, p: Point, cx: &Cx) -> Option<Spot> {
+    /// With the place, the lines on screen of its paragraph (for three clicks; none when its text is not laid out).
+    fn reader_spot(&self, p: Point, cx: &Cx) -> Option<(Spot, Rows)> {
         let ready = self.reader.ready()?;
         let placed: Vec<(&Para, RectPx)> = ready.frame.paras.iter().filter_map(|q| self.laid.get(para_key(q.id)).map(|i| (q, i.rect))).collect();
         let (first, last) = (placed.first()?, placed.last()?);
-        if p.y < first.1.y { return Some(Spot { block: first.0.id as usize, at: 0 }); }
-        if p.y >= last.1.bottom() { return Some(Spot { block: last.0.id as usize, at: full_of(&ready.blocks[last.0.id as usize]).len() }); }
-        let para = placed.iter().find(|(_, r)| p.y >= r.y && p.y < r.bottom())?.0;
-        let text = self.laid.get(para_key(para.id).child_text("text"))?.rect;
+        let (para, edge) = if p.y < first.1.y { (first.0, Some(0)) }
+            else if p.y >= last.1.bottom() { (last.0, Some(full_of(&ready.blocks[last.0.id as usize]).len())) }
+            else { (placed.iter().find(|(_, r)| p.y >= r.y && p.y < r.bottom())?.0, None) };
+        let block = para.id as usize;
+        let Some(text) = self.laid.get(para_key(para.id).child_text("text")).map(|i| i.rect) else {
+            return edge.map(|at| (Spot { block, at }, Vec::new()));
+        };
         let measure = |s: &str, st: &TextStyle| cx.measure_text(s, st);
         let lines = text::layout(&para.spec, Some(text.w), self.state.scale120.max(1), measure);
         let full: String = para.spec.spans.iter().map(|s| s.text.as_str()).collect();
-        Some(Spot { block: para.id as usize, at: spot_in(&full, &lines, measure, (p.x - text.x, p.y - text.y)) })
+        let at = edge.unwrap_or_else(|| spot_in(&full, &lines, measure, (p.x - text.x, p.y - text.y)));
+        Some((Spot { block, at }, display_rows(&full, &lines)))
     }
-    /// The pointer moved with the button held on the text, to the device point `p`. Above or below the text the reader scrolls by
-    /// the distance the pointer is out (one step for every move, as the terminal's history scrolls), and the selection runs to the
-    /// edge of the text there.
-    fn reader_drag(&mut self, p: Point, cx: &mut Cx) {
+    /// The pointer moved with the button held on the text, to the device point `p` (or it stays there and the moment of the
+    /// next step came, `reader_edge`). Above or below the text the reader scrolls by the distance the pointer is out, and the
+    /// selection runs to the edge of the text there. While the pointer stays out and the reader did scroll, the drag keeps the
+    /// moment of the next step (`EDGE_STEP` on), as GTK's text view scrolls on at every frame; back inside, at the end of the
+    /// conversation, or with the button up (the drag goes) there is no moment.
+    fn reader_drag(&mut self, p: Point, now: Instant, cx: &mut Cx) {
         let Some(area) = self.laid.get(READER_SCROLL).map(|i| i.rect) else { return };
         let out = if p.y < area.y { p.y - area.y } else if p.y >= area.bottom() { p.y - area.bottom() + 1 } else { 0 };
+        let mut scrolled = false;
         if out != 0 && let Some(ready) = self.reader.ready_mut() {
-            let viewport = ready.viewport;
+            let (viewport, before) = (ready.viewport, ready.pager.offset());
             ready.pager.scroll_by(i64::from(out), viewport);
+            scrolled = ready.pager.offset() != before;
             self.rebuild(cx);
         }
+        if let Some(drag) = self.reader.ready_mut().and_then(|r| r.drag.as_mut()) {
+            drag.edge = scrolled.then(|| (p, now + EDGE_STEP));
+        }
         let inside = Point { x: p.x, y: p.y.clamp(area.y, (area.bottom() - 1).max(area.y)) };
-        let Some(spot) = self.reader_spot(inside, cx) else { return };
-        if self.reader.ready_mut().is_some_and(|r| r.drag_to(spot)) { self.rebuild(cx); }
+        if let Some((spot, rows)) = self.reader_spot(inside, cx) && self.reader.ready_mut().is_some_and(|r| r.drag_to(spot, &rows)) { self.rebuild(cx); }
+        self.request_dues(cx);
+    }
+    /// The loop's slot came: when the moment of the drag's next step is here, the reader scrolls on to the held pointer
+    /// (`reader_drag` at its last point). True when it was the drag's moment.
+    pub(super) fn reader_edge(&mut self, now: Instant, cx: &mut Cx) -> bool {
+        let Some((p, due)) = self.reader.ready().and_then(|r| r.drag.as_ref()?.edge) else { return false };
+        if due > now { return false; }
+        self.reader_drag(p, now, cx);
+        true
+    }
+    /// The place of the search field's editor under the device point `p` (see `field_pos`).
+    fn find_pos_at(&self, p: Point, cx: &Cx) -> Option<Pos> {
+        let text = self.laid.get(find_text_key())?.rect;
+        Some(field_pos(&self.reader.ready()?.find, (FIND_SIZE, false, None), self.state.scale120, cx, (p.x - text.x, p.y - text.y)))
+    }
+    /// A press of the left button on the search field at the device point `p` (`at`: logical): its caret goes under the pointer,
+    /// or two and three clicks select (`FieldPointer::press`). True when the reader is ready.
+    fn reader_find_press(&mut self, p: Point, at: (f64, f64), cx: &Cx) -> bool {
+        let (shift, pos) = (self.reader.mods.shift, self.find_pos_at(p, cx).unwrap_or(Pos::START));
+        let Some(ready) = self.reader.ready_mut() else { return false };
+        ready.find_pointer.press(&mut ready.find, pos, at, Instant::now(), shift);
+        true
+    }
+    /// The pointer moved with the button held since a press in the search field: the selection runs to the place under it.
+    fn reader_find_drag(&mut self, p: Point, cx: &Cx) -> bool {
+        let Some(pos) = self.find_pos_at(p, cx) else { return false };
+        self.reader.ready_mut().is_some_and(|r| r.find_pointer.drag(&mut r.find, pos))
     }
     /// Ctrl+C in the text: its selection goes to the clipboard. True when the reader is ready (the key is the reader's).
     fn reader_copy(&mut self, cx: &mut Cx) -> bool {
@@ -2707,35 +2851,51 @@ mod tests {
         assert_eq!(&full[word_at(&full, 9).0..word_at(&full, 9).1], " ", "a blank is a word of its own");
         assert_eq!(line_at(&full, 6), (4, 15), "hello world");
         assert_eq!(line_at(&full, full.len()), (16, full.len()));
+        // Narrow: `hello world` wraps after `hello `. Three clicks take the line on screen, a wrapped one without its blank.
+        let narrow = text::layout(&spec, Some(64), 120, stub);
+        let rows = display_rows(&full, &narrow);
+        assert_eq!(rows, vec![(0, 3), (4, 10), (10, 15), (16, 20)]);
+        let line = |at| { let (a, b) = display_line_at(&full, &rows, at); &full[a..b] };
+        assert_eq!((line(6), line(12), line(18), line(1)), ("hello", "world", "next", "You"));
+        assert_eq!((line(10), line(4)), ("", ""), "at the very start of a line on screen: nothing, as GTK's text view");
+        assert_eq!(line(15), "world", "the end of the line of text: its last line on screen");
     }
     #[test]
     fn a_drag_selects_in_one_paragraph_and_across_three_two_clicks_a_word_three_a_line() {
         let mut r = Ready::new(transcript(), 1.0, (11.0, None));
         assert_eq!(full_of(&r.blocks[1]), "Claude\nmessage 1");
-        r.press(spot(1, 7), 1, false);
-        assert!(r.drag_to(spot(1, 14)));
+        // The lines on screen of a paragraph that does not wrap: its lines of text.
+        let rows = |r: &Ready, block: usize| -> Rows { let full = full_of(&r.blocks[block]); let mut at = 0; full.split('\n').map(|l| { let row = (at, at + l.len()); at += l.len() + 1; row }).filter(|(a, b)| b > a).collect() };
+        r.press(spot(1, 7), 1, false, &[]);
+        assert!(r.drag_to(spot(1, 14), &[]));
         assert_eq!(r.release(), (false, Some("message".to_string())), "inside one paragraph");
         // Across three paragraphs: the tool output (block 2) is hidden and is not copied; an empty line between the paragraphs.
-        r.press(spot(0, 2), 1, false);
-        r.drag_to(spot(3, 4));
+        r.press(spot(0, 2), 1, false, &[]);
+        r.drag_to(spot(3, 4), &[]);
         assert_eq!(r.release().1.as_deref(), Some("u\nmessage 0\n\nClaude\nmessage 1\n\nYou\n"));
         r.tools = true; r.reshow();
         assert_eq!(r.selected_text().as_deref(), Some("u\nmessage 0\n\nClaude\nmessage 1\n\nTool output\nmessage 2\n\nYou\n"), "shown: copied");
         // Dragged back above where it began: from the press back to the pointer.
-        r.press(spot(3, 11), 1, false);
-        r.drag_to(spot(3, 4));
+        r.press(spot(3, 11), 1, false, &[]);
+        r.drag_to(spot(3, 4), &[]);
         assert_eq!(r.selected_text().as_deref(), Some("message"));
         r.release();
-        r.press(spot(1, 9), 2, false);
+        r.press(spot(1, 9), 2, false, &[]);
         assert_eq!(r.release(), (false, Some("message".to_string())), "two clicks: the word, and it stays");
-        r.press(spot(1, 9), 3, false);
-        assert_eq!(r.release().1.as_deref(), Some("message 1"), "three clicks: the line");
-        r.press(spot(1, 9), 2, false);
-        r.drag_to(spot(4, 2));
+        let one = rows(&r, 1);
+        r.press(spot(1, 9), 3, false, &one);
+        assert_eq!(r.release().1.as_deref(), Some("message 1"), "three clicks: the line on screen");
+        r.press(spot(1, 7), 3, false, &one);
+        assert_eq!(r.release(), (false, None), "three clicks at the very start of a line on screen select nothing (GTK's text view)");
+        r.press(spot(1, 9), 3, false, &one);
+        r.drag_to(spot(0, 5), &rows(&r, 0));
+        assert_eq!(r.release().1.as_deref(), Some("message 0\n\nClaude\nmessage 1"), "a drag of lines takes whole lines on screen");
+        r.press(spot(1, 9), 2, false, &[]);
+        r.drag_to(spot(4, 2), &[]);
         assert_eq!(r.release().1.as_deref(), Some("message 1\n\nTool output\nmessage 2\n\nYou\nmessage 3\n\nClaude"), "a drag of words ends at a whole word");
-        r.press(spot(0, 0), 1, true);
+        r.press(spot(0, 0), 1, true, &[]);
         assert_eq!(r.release().1.as_deref(), Some("You\nmessage 0\n\nClaude\n"), "Shift+click carries the end, the beginning stays");
-        r.press(spot(0, 1), 1, false);
+        r.press(spot(0, 1), 1, false, &[]);
         assert_eq!((r.release(), r.chosen), ((true, None), None), "a click without a move leaves nothing selected");
         let now = Instant::now();
         assert_eq!((r.count_click(now, 1, (5.0, 5.0)), r.count_click(now, 1, (6.0, 5.0)), r.count_click(now, 1, (6.0, 5.0)), r.count_click(now, 1, (6.0, 5.0))), (1, 2, 3, 1));
@@ -2774,6 +2934,85 @@ mod tests {
         ui.event(InputEvent::PointerButton { x: from.0, y: f64::from(top.y) - 150.0, button: 0x110, pressed: false }, &mut cx);
         let (s, e) = ready_of(&ui).chosen.unwrap();
         assert!(e.block < s.block, "the selection ends above where it began: {s:?} {e:?}");
+    }
+    /// The pointer held still above the reader: at every moment of the drag (the loop's shared slot) the reader scrolls one
+    /// step more and the selection grows; the button up takes the moment away.
+    #[test]
+    fn a_pointer_held_still_out_of_the_reader_scrolls_it_at_every_moment_until_the_button_goes_up() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let ids = ui.reader.paragraphs();
+        let from = centre(&ui, para_key(*ids.last().unwrap()).child_text("text"));
+        let top = ui.laid.get(READER_SCROLL).unwrap().rect;
+        ui.event(InputEvent::PointerMove { x: from.0, y: from.1 }, &mut cx);
+        ui.event(InputEvent::PointerButton { x: from.0, y: from.1, button: 0x110, pressed: true }, &mut cx);
+        assert!(ui.reader.edge_due().is_none(), "inside: no moment");
+        let above = f64::from(top.y) - 300.0;
+        ui.event(InputEvent::PointerMove { x: from.0, y: above }, &mut cx);
+        let offset = |ui: &Ui| ready_of(ui).pager.offset();
+        let end = |ui: &Ui| { let (a, b) = ready_of(ui).chosen.unwrap(); a.min(b) };
+        let (o1, e1) = (offset(&ui), end(&ui));
+        let due = ui.reader.edge_due().expect("out and scrolled: the moment of the next step");
+        assert!(cx.take_timer().is_some_and(|t| t <= due), "the moment goes to the loop's slot");
+        ui.timer(due, &mut cx);
+        let (o2, e2) = (offset(&ui), end(&ui));
+        assert!(o2 < o1 && e2 < e1, "the first moment: scrolled up, the selection grew ({o1} {o2} {e1:?} {e2:?})");
+        let next = ui.reader.edge_due().expect("still out: the next moment");
+        assert!(next > due && cx.take_timer().is_some_and(|t| t <= next));
+        ui.timer(next, &mut cx);
+        let (o3, e3) = (offset(&ui), end(&ui));
+        assert!(o3 < o2 && e3 < e2, "the second moment: again ({o2} {o3} {e2:?} {e3:?})");
+        ui.event(InputEvent::PointerButton { x: from.0, y: above, button: 0x110, pressed: false }, &mut cx);
+        assert!(ui.reader.edge_due().is_none(), "the button up: no moment");
+        let o4 = offset(&ui);
+        ui.timer(next + Interval::from_millis(100), &mut cx);
+        assert_eq!(offset(&ui), o4, "a slot that comes later does nothing");
+        // Back inside with the button held: no moment either.
+        ui.event(InputEvent::PointerButton { x: from.0, y: from.1, button: 0x110, pressed: true }, &mut cx);
+        ui.event(InputEvent::PointerMove { x: from.0, y: above }, &mut cx);
+        assert!(ui.reader.edge_due().is_some());
+        ui.event(InputEvent::PointerMove { x: from.0, y: from.1 }, &mut cx);
+        assert!(ui.reader.edge_due().is_none(), "back inside: no moment");
+        ui.event(InputEvent::PointerButton { x: from.0, y: from.1, button: 0x110, pressed: false }, &mut cx);
+    }
+    /// A click in the search field puts its caret between the characters nearest to the pointer (not on the caret's mark);
+    /// two clicks select the word, three the whole text, a drag the characters to the pointer.
+    #[test]
+    fn a_click_in_the_search_field_puts_the_caret_under_the_pointer_and_a_drag_selects() {
+        fn stub(s: &str, _: &TextStyle) -> crate::app::Size { crate::app::Size { w: s.chars().count() as u32 * 8, h: 16 } }
+        let mut e = Editor::new();
+        e.set_text("abcdef ghi");
+        let at = |e: &Editor, x| field_pos_by(e, (FIND_SIZE, false, None), 120, stub, (x, 30));
+        assert_eq!(at(&e, 17), Pos { line: 0, col: 2 }, "between b and c, the nearer boundary; below the text: its line");
+        let mut p = FieldPointer::default();
+        let t0 = Instant::now();
+        let pos = at(&e, 17);
+        p.press(&mut e, pos, (17.0, 5.0), t0, false);
+        assert_eq!((e.caret(), e.selection()), (Pos { line: 0, col: 2 }, None));
+        assert_eq!(at(&e, 41), Pos { line: 0, col: 4 }, "the caret's mark at col 2 is not counted");
+        assert_eq!(at(&e, 20), Pos { line: 0, col: 2 }, "on the mark: the caret's place");
+        let pos = at(&e, 41);
+        assert!(p.drag(&mut e, pos) && p.release());
+        assert_eq!(e.selected_text().as_deref(), Some("cd"), "the drag selects to the pointer");
+        assert!(!p.drag(&mut e, Pos { line: 0, col: 0 }), "the button is up");
+        let t1 = t0 + Interval::from_millis(1000);
+        p.press(&mut e, Pos { line: 0, col: 8 }, (60.0, 5.0), t1, false);
+        p.press(&mut e, Pos { line: 0, col: 8 }, (60.0, 5.0), t1, false);
+        assert_eq!(e.selected_text().as_deref(), Some("ghi"), "two clicks: the word");
+        p.press(&mut e, Pos { line: 0, col: 8 }, (60.0, 5.0), t1, false);
+        assert_eq!(e.selected_text().as_deref(), Some("abcdef ghi"), "three: the whole text");
+        p.press(&mut e, Pos { line: 0, col: 1 }, (9.0, 5.0), t1 + Interval::from_millis(1000), true);
+        assert_eq!(e.selected_text().as_deref(), Some("a"), "Shift+click carries the selection's moving end (the caret)");
+        // In the window: a press on the field gives it the keyboard and holds the pointer until the button goes up.
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let field = centre(&ui, find_key());
+        ui.event(InputEvent::PointerMove { x: field.0, y: field.1 }, &mut cx);
+        ui.event(InputEvent::PointerButton { x: field.0, y: field.1, button: 0x110, pressed: true }, &mut cx);
+        assert_eq!(ui.reader.focus(), Focus::Search);
+        assert!(ready_of(&ui).find_pointer.held());
+        ui.event(InputEvent::PointerButton { x: field.0, y: field.1, button: 0x110, pressed: false }, &mut cx);
+        assert!(!ready_of(&ui).find_pointer.held());
     }
     #[test]
     fn the_selection_lives_through_scrolling_zoom_and_the_same_reading_and_goes_with_another_conversation() {

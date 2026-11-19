@@ -116,7 +116,8 @@ fn project_items(p: &ProjectRow, rights: Rights) -> Vec<Item> {
         delete_item(known, rights),
     ]
 }
-fn session_items(s: &SessionRow, rights: Rights) -> Option<Vec<Item>> {
+/// `reader`: the row is a reader tab (`Model::readers`).
+fn session_items(s: &SessionRow, reader: bool, rights: Rights) -> Option<Vec<Item>> {
     if s.card.is_some() { return None; }
     Some(if s.terminal.is_some() {
         vec![
@@ -131,7 +132,7 @@ fn session_items(s: &SessionRow, rights: Rights) -> Option<Vec<Item>> {
     } else {
         // A reader tab (the open row that says "Read-only") has "Close", then the saved conversation's menu (the old hub's
         // open row of a reader, `workspace.rs:575-577`).
-        let close = (s.subtitle == super::launch::READ_ONLY).then(|| item("Close", Act::Close, true));
+        let close = reader.then(|| item("Close", Act::Close, true));
         close.into_iter().chain([
             item("Resume", Act::Resume, s.claude.is_some()),
             item("Read", Act::Read, s.transcript.is_some()),
@@ -153,7 +154,7 @@ fn background_items(b: &BgRow) -> Vec<Item> {
 pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Item>> {
     match target {
         Target::Project(id) => model.projects.iter().find(|p| p.id == id).map(|p| project_items(p, rights)),
-        Target::Session(id) => model.sessions.iter().find(|s| s.id == id).and_then(|s| session_items(s, rights)),
+        Target::Session(id) => model.sessions.iter().find(|s| s.id == id).and_then(|s| session_items(s, model.readers.contains(&s.id), rights)),
         Target::Background(id) => model.background.iter().find(|b| b.id == id).map(background_items),
         // Made by its owner from the window's state (`header_items`), not from the model.
         Target::Window => None,

@@ -188,7 +188,7 @@ impl Ui {
 
     /// The tabs of this window in the project: running and ended sessions, cards of dead tabs, readers.
     fn project_has_tabs(&self, id: u64) -> bool {
-        self.model.sessions.iter().any(|s| s.project_id == id && (s.terminal.is_some() || s.card.is_some() || s.subtitle == super::launch::READ_ONLY))
+        self.model.sessions.iter().any(|s| s.project_id == id && (s.terminal.is_some() || s.card.is_some() || self.model.readers.contains(&s.id)))
     }
     /// "Delete…" of a project (its menu, the page's button): without the right, why; with open tabs, "Close its sessions
     /// first"; a project the store will not delete, its reason (no question, as the original); otherwise the question.
