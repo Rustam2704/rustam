@@ -1,0 +1,411 @@
+//! The steps of `--script`: what each one is (`ScriptAction`), how a line of them is read (`parse_script`), when each
+//! is due (`Schedule`) and what it does in the window (`Ui::run_script`). The window only asks the schedule for the due
+//! step and runs it (`Ui::timer`).
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use crate::app::{Content, Cx};
+use crate::wl::input::{InputEvent, Modifiers, TouchPhase};
+use rustam_tree::{Key, Point};
+use super::{Chord, Side, Ui, UiStats, account, bar, delete, icon_picker, move_picker, new_session, quick_ref, reader, reorder};
+use super::menu::RowKind;
+use super::text::TextMeasure;
+use super::view::{PROJECT_SCROLL, READER_SCROLL};
+
+#[derive(Clone, Debug)]
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave }
+/// A scripted left-button step in logical window coordinates; it goes through the same input route as the real pointer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PointerStep { Press, Move, Release }
+pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
+    raw.split(';').filter(|part| !part.trim().is_empty()).map(|part| {
+        // `type TEXT`: the rest of the part is typed as it is; `\n` is the Enter key.
+        if let Some(text) = part.trim().strip_prefix("type ") { return Ok(ScriptAction::Type(text.replace("\\n", "\n"))); }
+        // `term-text TEXT`: the terminal node shows TEXT as if its session had printed it (`\n` is a new line): the stand
+        // has no session behind the node.
+        if let Some(text) = part.trim().strip_prefix("term-text ") { return Ok(ScriptAction::TermText(text.replace("\\n", "\r\n"))); }
+        // `icon-open N`, `icon-search TEXT`, `icon-page icons|emoji`, `icon-pick K`, `icon-emoji TEXT`, `icon-reset`,
+        // `icon-file PATH`, `icon-close`: the icon chooser (see `icon_picker.rs`).
+        if let Some(step) = icon_picker::parse_step(part) { return step.map(ScriptAction::Icon); }
+        // `move-open N`, `move-search TEXT`, `move-pick K`: the chooser of "Move to project…" (see `move_picker.rs`).
+        if let Some(step) = move_picker::parse_step(part) { return step.map(ScriptAction::Move); }
+        // `overview-delete`, `delete-open project`, `delete-open session N`: deleting (see `delete.rs`).
+        if let Some(step) = delete::parse_step(part) { return step.map(ScriptAction::Delete); }
+        // `quick-open`, `quick-search TEXT`, `quick-pick K`: the "Quick reference" popup (see `quick_ref.rs`).
+        if let Some(step) = quick_ref::parse_step(part) { return step.map(ScriptAction::Quick); }
+        // `reader-search TEXT`: the rest of the part is the search text.
+        if let Some(text) = part.trim().strip_prefix("reader-search ") { return Ok(ScriptAction::ReaderSearch(text.to_string())); }
+        // `compose TEXT`: the composer of the reader takes the keyboard and the rest of the part is typed into it (`\n` is a new line).
+        if let Some(text) = part.trim().strip_prefix("compose ") { return Ok(ScriptAction::Compose(text.replace("\\n", "\n"))); }
+        // `compose-attach PATH`: the composer takes the keyboard and the file is pasted into it (a picture with its thumbnail).
+        if let Some(path) = part.trim().strip_prefix("compose-attach ") { return Ok(ScriptAction::ComposeAttach(path.trim().into())); }
+        // `compose-drop PATH`: the file is dropped on the composer's box, as from a file manager.
+        if let Some(path) = part.trim().strip_prefix("compose-drop ") { return Ok(ScriptAction::ComposeDrop(path.trim().into())); }
+        // `toast TEXT` / `dialog-type TEXT`: the rest of the part is the text.
+        if let Some(text) = part.trim().strip_prefix("toast ") { return Ok(ScriptAction::Toast(text.to_string())); }
+        if let Some(text) = part.trim().strip_prefix("toast-ok ") { return Ok(ScriptAction::ToastOk(text.to_string())); }
+        if let Some(text) = part.trim().strip_prefix("dialog-type ") { return Ok(ScriptAction::DialogType(text.replace("\\n", "\n"))); }
+        // `dialog-choose PATH`: as if the folder chooser of the open form answered PATH.
+        if let Some(path) = part.trim().strip_prefix("dialog-choose ").map(str::trim).filter(|p| !p.is_empty()) { return Ok(ScriptAction::DialogChoose(path.into())); }
+        // `dialog-field N TEXT`: the N-th field (from 0) of the open dialog takes TEXT in place of what it held.
+        if let Some(rest) = part.trim().strip_prefix("dialog-field ") {
+            let (n, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            return n.parse().map(|n| ScriptAction::DialogField(n, text.to_string())).map_err(|_| format!("invalid field number: {n}"));
+        }
+        // `search TEXT`: the search field takes the keyboard and holds TEXT (`search` alone clears it); `search-pick N` is Enter on result N.
+        if let Some(text) = part.trim().strip_prefix("search ") { return Ok(ScriptAction::Search(text.to_string())); }
+        // `overview-title TEXT` / `overview-summary TEXT`: the rest of the part is the text.
+        if let Some(text) = part.trim().strip_prefix("overview-title ") { return Ok(ScriptAction::OverviewTitle(text.to_string())); }
+        if let Some(text) = part.trim().strip_prefix("overview-summary ") { return Ok(ScriptAction::OverviewSummary(text.replace("\\n", "\n"))); }
+        let words: Vec<_> = part.split_whitespace().collect();
+        match words.as_slice() {
+            ["compose-send"] => Ok(ScriptAction::ComposeSend),
+            ["overview-pin"] => Ok(ScriptAction::OverviewPin),
+            ["overview-archive"] => Ok(ScriptAction::OverviewArchive),
+            ["overview-copy-path"] => Ok(ScriptAction::OverviewCopyPath),
+            ["overview-regenerate"] => Ok(ScriptAction::OverviewRegenerate),
+            ["overview-reference"] => Ok(ScriptAction::OverviewReference),
+            ["overview-send"] => Ok(ScriptAction::OverviewSend),
+            ["usage-open"] => Ok(ScriptAction::UsageOpen),
+            ["usage-close"] => Ok(ScriptAction::UsageClose),
+            ["usage-refresh"] => Ok(ScriptAction::UsageRefresh),
+            ["settings-open"] => Ok(ScriptAction::SettingsOpen),
+            ["settings-empty"] => Ok(ScriptAction::SettingsEmpty),
+            ["settings-count", n, bytes] => match (n.parse(), bytes.parse()) {
+                (Ok(n), Ok(bytes)) => Ok(ScriptAction::SettingsCount(n, bytes)),
+                _ => Err(format!("invalid trash count: {n} {bytes}")),
+            },
+            ["toast-button"] => Ok(ScriptAction::ToastButton),
+            ["account-menu"] => Ok(ScriptAction::AccountMenu),
+            // `account-item K`: the click on item K of the open account menu (the items of the old header menu are in it,
+            // see `account.rs`).
+            ["account-item", k] => k.parse().map(ScriptAction::AccountItem).map_err(|_| format!("invalid item number: {k}")),
+            ["search"] => Ok(ScriptAction::Search(String::new())),
+            ["delegates-toggle"] => Ok(ScriptAction::DelegatesToggle),
+            ["search-delegates"] => Ok(ScriptAction::SearchDelegates),
+            // `drag-pinned FROM TO`: the FROM-th pinned row (from 0) is dragged to the place of the TO-th.
+            ["drag-pinned", from, to] => match (from.parse(), to.parse()) {
+                (Ok(from), Ok(to)) => Ok(ScriptAction::DragPinned(from, to)),
+                _ => Err(format!("invalid pinned row numbers: {from} {to}")),
+            },
+            // `drag-open FROM TO`: the FROM-th draggable open row of the session column (from 0) to the place of the TO-th.
+            ["drag-open", from, to] => match (from.parse(), to.parse()) {
+                (Ok(from), Ok(to)) => Ok(ScriptAction::DragOpen(from, to)),
+                _ => Err(format!("invalid open row numbers: {from} {to}")),
+            },
+            ["sessions-toggle"] => Ok(ScriptAction::SessionsToggle),
+            ["search-pick", n] => n.parse().map(ScriptAction::SearchPick).map_err(|_| format!("invalid result number: {n}")),
+            ["select-project", n] => n.parse().map(ScriptAction::SelectProject).map_err(|_| format!("invalid project number: {n}")),
+            ["select-session", n] => n.parse().map(ScriptAction::SelectSession).map_err(|_| format!("invalid session number: {n}")),
+            ["scroll-projects", n] => n.parse().map(ScriptAction::ScrollProjects).map_err(|_| format!("invalid scroll amount: {n}")),
+            ["hover", xy] => { let (x, y) = xy.split_once(',').ok_or("hover requires X,Y")?; Ok(ScriptAction::Hover(x.parse().map_err(|_| "invalid hover X")?, y.parse().map_err(|_| "invalid hover Y")?)) },
+            // `compose-press DX,DY` / `compose-move DX,DY` / `compose-release DX,DY`: the pointer at DX, DY logical points from
+            // the top left of the reader composer's text.
+            [step @ ("compose-press" | "compose-move" | "compose-release"), xy] => {
+                let (x, y) = xy.split_once(',').ok_or("composer pointer step requires DX,DY")?;
+                let step = match *step { "compose-press" => PointerStep::Press, "compose-move" => PointerStep::Move, _ => PointerStep::Release };
+                Ok(ScriptAction::ComposePointer(step, x.parse().map_err(|_| "invalid composer DX")?, y.parse().map_err(|_| "invalid composer DY")?))
+            },
+            [step @ ("press" | "move" | "release"), xy] => {
+                let (x, y) = xy.split_once(',').ok_or("pointer step requires X,Y")?;
+                let step = match *step { "press" => PointerStep::Press, "move" => PointerStep::Move, _ => PointerStep::Release };
+                Ok(ScriptAction::Pointer(step, x.parse().map_err(|_| "invalid pointer X")?, y.parse().map_err(|_| "invalid pointer Y")?))
+            },
+            // `touch-down X,Y` / `touch-move X,Y` / `touch-up`: the one finger of the window (outside the terminal as inside it).
+            [step @ ("touch-down" | "touch-move"), xy] => {
+                let (x, y) = xy.split_once(',').ok_or("touch step requires X,Y")?;
+                let phase = if *step == "touch-down" { TouchPhase::Down } else { TouchPhase::Move };
+                Ok(ScriptAction::Touch(phase, Some((x.parse().map_err(|_| "invalid touch X")?, y.parse().map_err(|_| "invalid touch Y")?))))
+            },
+            ["touch-up"] => Ok(ScriptAction::Touch(TouchPhase::Up, None)),
+            // `leave`: the pointer leaves the window without the release (a compositor that breaks the grab).
+            ["leave"] => Ok(ScriptAction::Leave),
+            ["new-session"] => Ok(ScriptAction::NewSession),
+            ["new-dialog"] => Ok(ScriptAction::NewDialog),
+            // `new-project`: the dialog of a new project; `new-project-here N`: the same from the menu of project N.
+            ["new-project"] => Ok(ScriptAction::NewProject),
+            ["new-project-here", n] => n.parse().map(ScriptAction::NewProjectHere).map_err(|_| format!("invalid project number: {n}")),
+            ["dialog-program", "codex"] => Ok(ScriptAction::DialogProgram(new_session::Program::Codex)),
+            ["dialog-program", "claude"] => Ok(ScriptAction::DialogProgram(new_session::Program::Claude)),
+            ["resume-tab"] => Ok(ScriptAction::ResumeTab),
+            ["drop-tab"] => Ok(ScriptAction::DropTab),
+            ["who-alive"] => Ok(ScriptAction::Bar(bar::Act::Who)),
+            ["close-session"] => Ok(ScriptAction::Bar(bar::Act::Close)),
+            // `quit`: Ctrl+Q — the window leaves as by its close button.
+            ["quit"] => Ok(ScriptAction::Quit),
+            ["close-program"] => Ok(ScriptAction::Bar(bar::Act::CloseProgram)),
+            ["end-all"] => Ok(ScriptAction::Bar(bar::Act::EndAll)),
+            ["stop-unit"] => Ok(ScriptAction::Bar(bar::Act::StopUnit)),
+            ["remove-session"] => Ok(ScriptAction::Bar(bar::Act::Remove)),
+            // `bar copy-reference|read|show-location|rename|ended-resume|ended-close`: an icon button of the bar over the
+            // terminal, or a button of the strip "Session ended".
+            ["bar", name] => bar::Tool::from_name(name).map(ScriptAction::BarTool).ok_or_else(|| format!("unknown bar button: {name}")),
+            ["read-tab"] => Ok(ScriptAction::ReadTab),
+            ["fold-projects"] => Ok(ScriptAction::Fold(Side::Projects)),
+            ["fold-sessions"] => Ok(ScriptAction::Fold(Side::Sessions)),
+            ["toggle-projects"] => Ok(ScriptAction::TogglePanel),
+            ["next-session"] => Ok(ScriptAction::StepSession(1)),
+            ["prev-session"] => Ok(ScriptAction::StepSession(-1)),
+            ["drag-divider", side @ ("projects" | "sessions"), dx] => {
+                let dx = dx.parse::<f32>().ok().filter(|dx| dx.is_finite()).ok_or_else(|| format!("invalid drag distance: {dx}"))?;
+                Ok(ScriptAction::DragDivider(if *side == "projects" { Side::Projects } else { Side::Sessions }, dx))
+            }
+            ["menu", kind @ ("project" | "session" | "background"), n] => {
+                let kind = match *kind { "project" => RowKind::Project, "session" => RowKind::Session, _ => RowKind::Background };
+                n.parse().map(|n| ScriptAction::Menu(kind, n)).map_err(|_| format!("invalid row number: {n}"))
+            }
+            ["menu-item", k] => k.parse().map(ScriptAction::MenuItem).map_err(|_| format!("invalid item number: {k}")),
+            ["menu-close"] => Ok(ScriptAction::MenuClose),
+            ["term-menu", x, y] => Ok(ScriptAction::TermMenu(x.parse().map_err(|_| format!("invalid term-menu X: {x}"))?, y.parse().map_err(|_| format!("invalid term-menu Y: {y}"))?)),
+            ["reader-menu", x, y] => Ok(ScriptAction::ReaderMenu(x.parse().map_err(|_| format!("invalid reader-menu X: {x}"))?, y.parse().map_err(|_| format!("invalid reader-menu Y: {y}"))?)),
+            ["dialog-key", name] => match name.to_ascii_lowercase().as_str() {
+                "enter" => Ok(ScriptAction::DialogKey(0xff0d)),
+                "esc" | "escape" => Ok(ScriptAction::DialogKey(0xff1b)),
+                "tab" => Ok(ScriptAction::DialogKey(0xff09)),
+                "space" => Ok(ScriptAction::DialogKey(0x20)),
+                // The keys that move an open menu's items (`menu::scroll_by_key`).
+                "up" => Ok(ScriptAction::DialogKey(0xff52)),
+                "down" => Ok(ScriptAction::DialogKey(0xff54)),
+                "pageup" => Ok(ScriptAction::DialogKey(0xff55)),
+                "pagedown" => Ok(ScriptAction::DialogKey(0xff56)),
+                "home" => Ok(ScriptAction::DialogKey(0xff50)),
+                // The caret's keys of a field (to put it inside a word on the rig).
+                "left" => Ok(ScriptAction::DialogKey(0xff51)),
+                "right" => Ok(ScriptAction::DialogKey(0xff53)),
+                "end" => Ok(ScriptAction::DialogKey(0xff57)),
+                _ => Err(format!("invalid dialog key: {name}")),
+            },
+            ["reader-next"] => Ok(ScriptAction::ReaderStep(1)),
+            ["reader-prev"] => Ok(ScriptAction::ReaderStep(-1)),
+            ["reader-tools"] => Ok(ScriptAction::ReaderTools),
+            ["reader-previous"] => Ok(ScriptAction::ReaderPrevious),
+            ["reader-refresh"] => Ok(ScriptAction::ReaderRefresh),
+            ["reader-actions"] => Ok(ScriptAction::ReaderActions),
+            ["reader-zoom", "in"] => Ok(ScriptAction::ReaderZoom(1)),
+            ["reader-zoom", "out"] => Ok(ScriptAction::ReaderZoom(-1)),
+            ["reader-zoom", "reset"] => Ok(ScriptAction::ReaderZoom(0)),
+            // `reader-select A B`: the words A to B of the shown text (runs of non-blanks, counted from 1); `reader-copy`: Ctrl+C in the text.
+            ["reader-select", a, b] => match (a.parse(), b.parse()) { (Ok(a), Ok(b)) if a >= 1 && b >= a => Ok(ScriptAction::ReaderSelect(a, b)), _ => Err(format!("invalid words: {a} {b}")) },
+            ["reader-copy"] => Ok(ScriptAction::ReaderCopy),
+            ["reader-scroll", dy] => dy.parse().map(ScriptAction::ReaderScroll).map_err(|_| format!("invalid scroll amount: {dy}")),
+            ["wait", ms] => ms.parse().map(ScriptAction::Wait).map_err(|_| format!("invalid wait duration: {ms}")),
+            _ => Err(format!("invalid script action: {part}")),
+        }
+    }).collect()
+}
+
+/// When each script action is due. It knows nothing about the window's exit time: the window quits only at
+/// `--exit-after` or on close, whatever the script does or leaves undone.
+pub struct Schedule { actions: Vec<ScriptAction>, index: usize, due: Option<Instant> }
+impl Schedule {
+    pub fn new(actions: Vec<ScriptAction>) -> Self { Self { actions, index: 0, due: None } }
+    pub fn start(&mut self, now: Instant) -> Option<Instant> { self.due = (!self.actions.is_empty()).then_some(now); self.due }
+    pub fn due(&self) -> Option<Instant> { self.due }
+    #[cfg(test)]
+    pub(super) fn done(&self) -> usize { self.index }
+    /// The action that is due at `now`; the next one is due after this one's `wait` (for `wait` actions).
+    pub fn take_due(&mut self, now: Instant) -> Option<ScriptAction> {
+        if !self.due.is_some_and(|due| now >= due) || self.index >= self.actions.len() { return None; }
+        let action = self.actions[self.index].clone(); self.index += 1;
+        let wait = if let ScriptAction::Wait(ms) = action { ms } else { 0 };
+        self.due = (self.index < self.actions.len()).then(|| now + Duration::from_millis(wait));
+        Some(action)
+    }
+}
+
+/// One key press and release, as the keyboard adapter would deliver it.
+pub(super) fn key_events(ch: char) -> [InputEvent; 2] {
+    let (keysym, text) = match ch { '\n' => (0xff0d, None), '\t' => (0xff09, None), c => (c as u32, Some(c.to_string())) };
+    let unshifted = ch.to_lowercase().next().map_or(keysym, |c| if ch == '\n' || ch == '\t' { keysym } else { c as u32 });
+    let key = |pressed| InputEvent::Key { raw: 0, keysym, unshifted, base: unshifted, keypad: false, text: if pressed { text.clone() } else { None }, mods: Modifiers::default(), pressed, repeat: false };
+    [key(true), key(false)]
+}
+
+/// One press and release of a key that has no text.
+fn dialog_key_events(keysym: u32) -> [InputEvent; 2] {
+    let key = |pressed| InputEvent::Key { raw: 0, keysym, unshifted: keysym, base: keysym, keypad: false, text: None, mods: Modifiers::default(), pressed, repeat: false };
+    [key(true), key(false)]
+}
+
+impl Ui {
+    /// One step of the script and what it changed on the screen: the rectangles and the area every rebuild of the step
+    /// marked, whoever made it. A step that opens a dialog, presses the pointer or shows a toast rebuilds inside the act it
+    /// calls, and its branch of `run_script` has no rebuild of its own to return.
+    pub(super) fn run_step(&mut self, action: ScriptAction, cx: &mut Cx) -> (u64, u64) {
+        let seen = |s: &UiStats| (s.marks.load(Ordering::Relaxed), s.marked_area.load(Ordering::Relaxed));
+        let before = seen(&self.stats);
+        let _ = self.run_script(action, cx);
+        let after = seen(&self.stats);
+        (after.0 - before.0, after.1 - before.1)
+    }
+    pub(super) fn run_script(&mut self, action: ScriptAction, cx: &mut Cx) -> (usize, u64) {
+        match action {
+            // Script numbers are positions in the lists, as the help says; row ids are hashes with real data.
+            ScriptAction::SelectProject(n) => {
+                let id = usize::try_from(n).ok().and_then(|n| self.model.projects.get(n)).map(|p| p.id);
+                self.link.cancel_restore();
+                if id.is_some_and(|id| self.select_project(id)) { self.persist_project(); self.sync_pane(false); self.rebuild(cx) } else { (0, 0) }
+            }
+            ScriptAction::SelectSession(n) => {
+                let selected = self.state.selected_project;
+                let id = usize::try_from(n).ok().and_then(|n| self.model.sessions.iter().filter(|s| s.project_id == selected).nth(n)).map(|s| s.id);
+                self.link.cancel_restore();
+                if id.is_some_and(|id| self.select_session(id)) { self.persist_tab(); self.sync_pane(true); self.rebuild(cx) } else { (0, 0) }
+            }
+            ScriptAction::Fold(side) => { self.fold(side); self.rebuild(cx) }
+            ScriptAction::TogglePanel => self.run_chord(Chord::TogglePanel, cx),
+            ScriptAction::StepSession(delta) => self.step_session(delta, cx),
+            // Press on the divider, move by `dx` (twice: the first move starts the drag), release.
+            ScriptAction::DragDivider(side, dx) => {
+                let key = Key::from_text(if side == Side::Projects { "project-divider" } else { "session-divider" });
+                let Some(rect) = self.laid.get(key).map(|item| item.rect) else { return (0, 0) };
+                let k = 120.0 / f64::from(self.state.scale120);
+                let (x, y) = (f64::from(rect.x + rect.w / 2) * k, f64::from(rect.y + rect.h / 2) * k);
+                let to = x + f64::from(dx);
+                for ev in [InputEvent::PointerMove { x, y }, InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, InputEvent::PointerMove { x: to, y }, InputEvent::PointerMove { x: to, y }, InputEvent::PointerButton { x: to, y, button: 0x110, pressed: false }] { self.event(ev, cx); }
+                (0, 0)
+            }
+            ScriptAction::NewSession => if self.launch(cx) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::NewDialog => { self.open_new_dialog(cx); (0, 0) }
+            ScriptAction::DialogField(n, text) => if self.dialog_set_field(n, &text) || self.project_set_field(n, &text) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::NewProject => { self.open_new_project(None, cx); (0, 0) }
+            ScriptAction::Quit => self.run_chord(Chord::Quit, cx),
+            ScriptAction::NewProjectHere(n) => { if let Some(id) = self.model.projects.get(n).map(|p| p.id) { self.open_new_project_here(id, cx); } (0, 0) }
+            ScriptAction::DialogProgram(program) => if self.dialog_set_program(program) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::DialogChoose(path) => if self.dialog_choose_answer(path) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::Icon(step) => self.script_icon(step, cx),
+            ScriptAction::Move(step) => self.script_move(step, cx),
+            ScriptAction::Delete(step) => self.script_delete(step, cx),
+            ScriptAction::Quick(step) => self.script_quick(step, cx),
+            ScriptAction::AccountItem(k) => if self.chrome_click(account::item_key(k), cx) == Some(true) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ResumeTab => if self.resume_tab(cx) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::DropTab => if self.drop_tab() { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::Bar(act) => if self.bar_do(act) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::BarTool(tool) => if self.bar_tool(tool, cx) { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ReadTab => if self.read_tab() { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ScrollProjects(dy) => {
+                let Some(item) = self.laid.get(PROJECT_SCROLL) else { return (0, 0) };
+                let p = Point { x: item.rect.x + 8, y: item.rect.y + 8 };
+                let out = self.state.tree.wheel(&self.laid, p, 0, dy);
+                self.apply(out, cx)
+            }
+            ScriptAction::Hover(x, y) => { let p = self.point(f64::from(x), f64::from(y)); self.tip_moved(p, cx); let out = self.state.tree.pointer_move(&self.laid, p); self.set_cursor(out.cursor, cx); self.apply(out, cx) }
+            ScriptAction::Toast(text) => { self.toast(text, cx); (0, 0) }
+            ScriptAction::ToastOk(text) => { self.config_problem(text, cx); (0, 0) }
+            ScriptAction::ToastButton => { if self.toast_button(cx) { self.rebuild(cx); } (0, 0) }
+            ScriptAction::DialogKey(keysym) => {
+                for ev in dialog_key_events(keysym) { self.event(ev, cx); }
+                (0, 0)
+            }
+            ScriptAction::DialogType(text) => {
+                if self.dialog.is_some() { for ev in text.chars().flat_map(key_events) { self.event(ev, cx); } }
+                (0, 0)
+            }
+            ScriptAction::Menu(kind, n) => self.script_menu(kind, n, cx),
+            ScriptAction::MenuItem(k) => self.script_menu_item(k, cx),
+            ScriptAction::MenuClose => self.script_menu_close(cx),
+            ScriptAction::TermMenu(x, y) => self.script_term_menu(x, y, cx),
+            ScriptAction::ReaderMenu(x, y) => self.script_reader_menu(x, y, cx),
+            ScriptAction::Leave => { self.event(InputEvent::PointerLeave, cx); (0, 0) }
+            ScriptAction::TermText(text) => { self.with_pane(cx, |pane, cx| pane.script_output(text.as_bytes(), cx)); (0, 0) }
+            ScriptAction::ReaderSearch(text) => { let m = TextMeasure::new(cx, &self.measures); let done = self.reader.search(&text, &m, self.state.scale120); if done { self.rebuild(cx) } else { (0, 0) } }
+            ScriptAction::ReaderStep(dir) => { let m = TextMeasure::new(cx, &self.measures); let done = self.reader.step(dir, &m, self.state.scale120); if done { self.rebuild(cx) } else { (0, 0) } }
+            ScriptAction::ReaderTools => if self.reader.tools() { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ReaderPrevious => self.script_reader(reader::previous_key(), cx),
+            ScriptAction::ReaderRefresh => self.script_reader(reader::refresh_key(), cx),
+            ScriptAction::ReaderActions => self.script_reader(reader::actions_key(), cx),
+            ScriptAction::ReaderZoom(dir) => if self.reader.zoom(dir) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ReaderSelect(a, b) => if self.reader_select(a, b, cx) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ReaderCopy => { self.reader_copy_script(cx); (0, 0) }
+            ScriptAction::ReaderScroll(dy) => {
+                let Some(item) = self.laid.get(READER_SCROLL) else { return (0, 0) };
+                let p = Point { x: item.rect.x + 8, y: item.rect.y + 8 };
+                let out = self.state.tree.wheel(&self.laid, p, 0, dy);
+                self.apply(out, cx)
+            }
+            ScriptAction::Compose(text) => if self.reader.compose_type(&text) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ComposeSend => if self.reader_send(cx) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ComposeAttach(path) => if self.reader_attach(path, cx) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ComposeDrop(path) => self.script_compose_drop(path, cx),
+            ScriptAction::ComposePointer(step, dx, dy) => self.script_compose_pointer(step, (dx, dy), cx),
+            ScriptAction::OverviewPin => { let id = self.state.selected_project; self.toggle_pinned(id, cx); (0, 0) }
+            ScriptAction::OverviewArchive => { let id = self.state.selected_project; self.toggle_archived(id, cx); (0, 0) }
+            ScriptAction::OverviewTitle(text) => self.script_title(&text, cx),
+            ScriptAction::OverviewSummary(text) => self.script_summary(&text, cx),
+            ScriptAction::OverviewCopyPath => { self.copy_project_path(cx); (0, 0) }
+            ScriptAction::OverviewRegenerate => { self.regenerate_selected(cx); (0, 0) }
+            ScriptAction::OverviewReference => { self.copy_project_reference(cx); (0, 0) }
+            ScriptAction::OverviewSend => { if self.send_project_reference(cx) { self.rebuild(cx) } else { (0, 0) } }
+            ScriptAction::UsageOpen => if self.open_usage(cx.now()) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::UsageClose => if self.close_chrome() { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::UsageRefresh => if self.usage.refresh() { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::SettingsOpen => { self.open_settings(cx); (0, 0) }
+            ScriptAction::SettingsEmpty => { self.empty_trash_now(cx); (0, 0) }
+            ScriptAction::SettingsCount(entries, bytes) => { self.script_trash_count(entries, bytes, cx); (0, 0) }
+            ScriptAction::AccountMenu => if self.open_account_menu() { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::Search(text) => self.script_search(&text, cx),
+            ScriptAction::SearchPick(n) => self.script_search_pick(n, cx),
+            ScriptAction::DelegatesToggle => { self.state.delegates_open = !self.state.delegates_open; self.rebuild(cx) }
+            ScriptAction::SearchDelegates => self.script_search_delegates(cx),
+            ScriptAction::DragPinned(from, to) => self.script_drag(reorder::List::Pinned, from, to, cx),
+            ScriptAction::DragOpen(from, to) => self.script_drag(reorder::List::Open, from, to, cx),
+            ScriptAction::SessionsToggle => { self.state.sessions_open = !self.state.sessions_open; self.rebuild(cx) }
+            ScriptAction::Wait(_) => (0, 0),
+            ScriptAction::Touch(phase, at) => { self.script_touch(phase, at, cx); (0, 0) }
+            ScriptAction::Pointer(step, x, y) => {
+                let ev = match step {
+                    PointerStep::Move => InputEvent::PointerMove { x, y },
+                    PointerStep::Press | PointerStep::Release => InputEvent::PointerButton { x, y, button: 0x110, pressed: step == PointerStep::Press },
+                };
+                self.event(ev, cx);
+                (0, 0)
+            }
+            ScriptAction::Type(text) => {
+                if self.focus_term { for ev in text.chars().flat_map(key_events) { self.with_pane(cx, |pane, cx| pane.event(ev, cx)); } }
+                (0, 0)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use crate::app::{Content, Cx, Size};
+    use super::super::{Ui, UiStats, model::Model};
+    use super::{Schedule, ScriptAction, parse_script};
+    #[test]
+    fn schedule_times_are_independent_of_the_exit_time() {
+        let ms = Duration::from_millis;
+        let mut s = Schedule::new(parse_script("wait 1000;hover 1,1;wait 500;select-project 1;wait 800;select-project 0").unwrap());
+        let t0 = Instant::now();
+        assert_eq!(s.start(t0), Some(t0));
+        assert!(matches!(s.take_due(t0), Some(ScriptAction::Wait(1000))));
+        assert_eq!(s.due(), Some(t0 + ms(1000)));
+        assert!(s.take_due(t0 + ms(999)).is_none(), "not before its time");
+        assert!(matches!(s.take_due(t0 + ms(1000)), Some(ScriptAction::Hover(1, 1))));
+        assert!(matches!(s.take_due(t0 + ms(1000)), Some(ScriptAction::Wait(500))));
+        assert_eq!(s.due(), Some(t0 + ms(1500)));
+        assert!(s.take_due(t0 + ms(1499)).is_none());
+        assert!(matches!(s.take_due(t0 + ms(1600)), Some(ScriptAction::SelectProject(1))));
+        assert!(matches!(s.take_due(t0 + ms(1600)), Some(ScriptAction::Wait(800))));
+        assert!(matches!(s.take_due(t0 + ms(2400)), Some(ScriptAction::SelectProject(0))));
+        assert_eq!((s.done(), s.due()), (6, None), "the schedule ends by itself and asks for no more time");
+        assert!(s.take_due(t0 + ms(60_000)).is_none());
+        assert_eq!(Schedule::new(Vec::new()).start(t0), None);
+    }
+    #[test]
+    fn script_parses_and_runs_one_action_per_due_tick() {
+        assert!(parse_script("select-project 1;wait 10;hover 5,6;scroll-projects 40;select-session 2").is_ok());
+        assert!(parse_script("select-project x").is_err());
+        assert!(parse_script("jump 3").is_err());
+        let stats = Arc::new(UiStats::default());
+        let script = parse_script("select-project 1;wait 0;select-session 99;hover 20,100").unwrap();
+        let mut ui = Ui::new(Model::sample(), stats, Arc::default(), script);
+        let mut cx = Cx::default(); ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        ui.initial(&mut cx);
+        for _ in 0..5 { ui.timer(Instant::now(), &mut cx); }
+        assert_eq!(ui.state.selected_project, 1);
+        assert_eq!(ui.schedule.done(), 4);
+    }
+}
