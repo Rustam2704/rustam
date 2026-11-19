@@ -200,7 +200,7 @@ fn shift_by_one_row_repaints_only_the_bottom_row() {
     let mut reference = Image::new(20, 5, m);
     let frame = fresh.take_frame();
     reference.apply(&fresh, &frame, &mut glyphs, true, &Stats::default());
-    assert!(image.data == reference.data, "shifted picture differs from a full repaint");
+    assert!(image.in_order() == reference.in_order(), "shifted picture differs from a full repaint");
 }
 
 /// The picture is in the canvas's order (R, G, B, A), which the node copies without a swap: a red, a green and a blue
@@ -217,7 +217,7 @@ fn the_picture_holds_terminal_colours_in_the_canvas_order() {
     image.apply(&core, &frame, &mut glyphs, true, &Stats::default());
     let mid = |col: usize| {
         let at = ((m.cell_h as usize / 2) * image.width() as usize + col * m.cell_w as usize + m.cell_w as usize / 2) * 4;
-        <[u8; 4]>::try_from(&image.data[at..at + 4]).unwrap()
+        <[u8; 4]>::try_from(&image.in_order()[at..at + 4]).unwrap()
     };
     let rgba = |c: [u8; 3]| [c[0], c[1], c[2], 255];
     assert_eq!(mid(0), rgba(palette::ANSI[1]), "red");
@@ -855,15 +855,15 @@ fn the_preview_is_painted_underlined_over_the_row_from_the_cursor_cell() {
     let (mut p, mut cx) = pane_sized(20, 5);
     focus(&mut p, &mut cx, true);
     let (cw, ch) = (p.image.cell_w as usize, p.image.cell_h as usize);
-    let before = p.image.data[..p.image.width() as usize * ch * 4].to_vec();
+    let before = p.image.in_order()[..p.image.width() as usize * ch * 4].to_vec();
     p.event(preedit("W"), &mut cx);
-    let after = p.image.data[..p.image.width() as usize * ch * 4].to_vec();
+    let after = p.image.in_order()[..p.image.width() as usize * ch * 4].to_vec();
     assert_ne!(after, before, "the cell of the cursor now shows the letter");
     let stride = p.image.width() as usize * 4;
     let underline_row = (0..ch).any(|y| (0..cw).all(|x| after[y * stride + x * 4..y * stride + x * 4 + 3] != [0, 0, 0]));
     assert!(underline_row, "a full-width line of text colour is drawn in the first cell");
     p.event(preedit(""), &mut cx);
-    assert_eq!(p.image.data[..p.image.width() as usize * ch * 4], before, "the row is as it was");
+    assert_eq!(p.image.in_order()[..p.image.width() as usize * ch * 4], before, "the row is as it was");
 }
 
 #[test]
@@ -873,13 +873,13 @@ fn the_preview_follows_a_hidden_cursor_to_another_row() {
     out(&mut p, &mut cx, b"\x1b[?25l");
     p.tick(Instant::now(), &mut cx);
     let rb = p.image.width() as usize * p.image.cell_h as usize * 4;
-    let blank = p.image.data[..rb].to_vec();
+    let blank = p.image.in_order()[..rb].to_vec();
     p.event(preedit("W"), &mut cx);
-    assert_ne!(p.image.data[..rb], blank[..], "the preview stands on the hidden cursor's row");
+    assert_ne!(p.image.in_order()[..rb], blank[..], "the preview stands on the hidden cursor's row");
     out(&mut p, &mut cx, b"\x1b[3;1H");
     p.tick(Instant::now(), &mut cx);
-    assert_eq!(p.image.data[..rb], blank[..], "the row the cursor left is drawn without the preview");
-    assert_ne!(p.image.data[2 * rb..3 * rb], blank[..], "the preview stands on the row it came to");
+    assert_eq!(p.image.in_order()[..rb], blank[..], "the row the cursor left is drawn without the preview");
+    assert_ne!(p.image.in_order()[2 * rb..3 * rb], blank[..], "the preview stands on the row it came to");
 }
 
 #[test]
@@ -1368,5 +1368,30 @@ fn one_changed_row_copies_only_its_pixels() {
         let row: Vec<&[u8]> = (0..w).map(|x| &data[(y * stride + x) * 4..(y * stride + x) * 4 + 4]).collect();
         let stamped = row.iter().all(|px| *px == stamp);
         assert_eq!(stamped, y >= ch, "pixel row {y}: only the first row of cells is copied");
+    }
+}
+
+/// After a shift the picture's ring of rows is turned: the canvas gets both runs, each at its own rows, and shows the
+/// screen in order (rows of the second run copied at the top would show the oldest rows below the newest).
+#[test]
+fn a_shifted_picture_reaches_the_canvas_in_screen_order() {
+    let Ok(mut fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"\x1b[?25lL0\r\nL1\r\nL2\r\nL3\r\nL4");
+    let bounds = Rect::new(0, 0, p.rect.x1, p.rect.y1);
+    let mut frame = crate::panel_render::frame::Canvas::new((bounds.x1 as u32, bounds.y1 as u32)).expect("a frame");
+    let marks = cx.take_marks(bounds);
+    p.draw(&mut Canvas::new(&mut frame, &mut fonts, 120), &marks);
+    p.tick(Instant::now(), &mut cx);
+    out(&mut p, &mut cx, b"\r\nL5\r\nL6");
+    assert_eq!(p.stats.shifts(), 1);
+    assert!(!p.image.parts()[1].1.is_empty(), "the ring is turned: the picture comes in two runs");
+    let marks = cx.take_marks(bounds);
+    p.draw(&mut Canvas::new(&mut frame, &mut fonts, 120), &marks);
+    let picture = p.image.in_order();
+    let (w, stride) = (p.image.width() as usize * 4, frame.pixmap.width() as usize * 4);
+    let data = frame.pixmap.data();
+    for y in 0..p.image.height() as usize {
+        assert!(data[y * stride..y * stride + w] == picture[y * w..(y + 1) * w], "pixel row {y} is the picture's");
     }
 }
