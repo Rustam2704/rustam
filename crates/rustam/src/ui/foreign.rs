@@ -60,14 +60,41 @@ pub(super) mod tests {
     use crate::wl::input::InputEvent;
 
     type Log<T> = Rc<RefCell<Vec<T>>>;
-    /// The window with its calls to the outside world replaced by records; `dir` is the folder of the one project.
-    pub(in crate::ui) struct Rig { pub ui: Ui, pub cx: Cx, pub started: Log<SessionRequest>, pub focused: Log<Vec<u32>>, pub spawned: Log<(String, Vec<String>)>, pub trusted: Rc<Cell<u32>>, pub dir: std::path::PathBuf }
+    /// A test's own folder `rustam-TAG-PID-NAME` under the temporary folder, removed with everything in it when the test
+    /// drops this. It reads as `path`: the folder itself, or a file in it after `file`.
+    pub(in crate::ui) struct TestDir { root: std::path::PathBuf, path: std::path::PathBuf }
+    impl TestDir {
+        pub(in crate::ui) fn new(tag: &str, name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("rustam-{tag}-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            Self { path: root.clone(), root }
+        }
+        /// The same folder, read as the file `leaf` in it.
+        pub(in crate::ui) fn file(mut self, leaf: &str) -> Self {
+            self.path = self.root.join(leaf);
+            self
+        }
+    }
+    impl std::ops::Deref for TestDir {
+        type Target = std::path::PathBuf;
+        fn deref(&self) -> &std::path::PathBuf { &self.path }
+    }
+    impl AsRef<std::path::Path> for TestDir {
+        fn as_ref(&self) -> &std::path::Path { &self.path }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.root); }
+    }
+    /// The window with its calls to the outside world replaced by records; `dir` is the folder of the one project, in
+    /// `scratch` (removed with the rig; the last field, so it goes after the window).
+    pub(in crate::ui) struct Rig { pub ui: Ui, pub cx: Cx, pub started: Log<SessionRequest>, pub focused: Log<Vec<u32>>, pub spawned: Log<(String, Vec<String>)>, pub trusted: Rc<Cell<u32>>, pub dir: std::path::PathBuf, pub scratch: TestDir }
     fn row(id: u64, terminal: Option<&str>, pid: Option<u32>, transcript: bool) -> SessionRow {
         SessionRow { id, project_id: 0, name: format!("s{id}"), subtitle: String::new(), live: true, status: Status::Idle, time: String::new(), terminal: terminal.map(str::to_string), card: None,
             own: terminal.map(|_| OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 }), transcript: transcript.then(|| std::path::PathBuf::from("/nonexistent/t.jsonl")), claude: Some(format!("c{id}")), foreign_pid: pid }
     }
     pub(in crate::ui) fn rig(name: &str) -> Rig {
-        let base = std::env::temp_dir().join(format!("rustam-t42-{}-{name}", std::process::id()));
+        let base = TestDir::new("t42", name);
         let dir = base.join("p");
         std::fs::create_dir_all(&dir).unwrap();
         let project = ProjectRow { id: 0, name: "p".into(), path: "/p".into(), dir: dir.clone(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: None };
@@ -96,7 +123,7 @@ pub(super) mod tests {
         let mut cx = Cx::default();
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         cx.take_marks(Rect::new(0, 0, 1405, 942));
-        Rig { ui, cx, started, focused, spawned, trusted, dir }
+        Rig { ui, cx, started, focused, spawned, trusted, dir, scratch: base }
     }
     pub(in crate::ui) fn click(r: &mut Rig, key: Key) {
         let b = r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect;
@@ -106,6 +133,23 @@ pub(super) mod tests {
         r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, &mut r.cx);
     }
     fn card_shown(r: &Rig) -> bool { r.ui.laid.get(Key::from_text("foreign-card")).is_some() }
+
+    /// A test leaves nothing in the temporary folder: the rig's folder, with what was written in it, goes with the rig; a
+    /// file guard takes its whole folder.
+    #[test]
+    fn the_rig_and_a_file_guard_remove_their_folders_when_dropped() {
+        let r = rig("gone");
+        let base = r.scratch.to_path_buf();
+        std::fs::write(r.dir.join("notes.md"), "x").unwrap();
+        assert!(base.join("p").join("notes.md").is_file(), "the project's folder is in the rig's");
+        drop(r);
+        assert!(!base.exists(), "the rig's folder went with it");
+        let file = TestDir::new("t42", "gone-file").file("x.json");
+        std::fs::write(&file, "{}").unwrap();
+        let folder = file.parent().unwrap().to_path_buf();
+        drop(file);
+        assert!(!folder.exists(), "the file's folder went with it");
+    }
 
     #[test]
     fn a_live_row_of_the_store_shows_the_card_and_a_rustam_session_does_not() {

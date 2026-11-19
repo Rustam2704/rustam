@@ -1,18 +1,10 @@
 //! Device-pixel terminal cell rasterizer. The caller owns the XRGB8888 row buffer.
 mod drawing;
 
-#[allow(dead_code)]
-mod panel_text {
-    #[path = "/home/user/ai/claude/setup/rust/sky-panel/src/render/text/fc.rs"]
-    pub mod fc;
-    #[path = "/home/user/ai/claude/setup/rust/sky-panel/src/render/text/ft.rs"]
-    pub mod ft;
-}
-
 use std::collections::HashMap;
 use std::path::PathBuf;
 use freetype::{Library, bitmap::PixelMode, face::LoadFlag};
-use panel_text::{fc, ft};
+use rustam_panel::render::text::{fc, ft};
 
 pub struct FontSpec { pub family: String, pub px: f64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

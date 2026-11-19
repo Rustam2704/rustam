@@ -7,6 +7,7 @@ edition.workspace = true
 rustam-keys = { path = "../rustam-keys" }
 rustam-term = { path = "../rustam-term" }
 rustam-glyphs = { path = "../rustam-glyphs" }
+rustam-panel = { path = "../rustam-panel" }
 rustam-client = { path = "../rustam-client" }
 rustam-proto = { path = "../rustam-proto" }
 rustam-inputbox = { path = "../rustam-inputbox" }

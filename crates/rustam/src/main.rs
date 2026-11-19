@@ -7,12 +7,7 @@ mod kinetic;
 mod term;
 mod ui;
 mod wl;
-#[allow(dead_code, unused_imports)]
-#[path = "/home/user/ai/claude/setup/rust/sky-panel/src/render"]
-mod panel_render {
-    pub mod frame;
-    pub mod text;
-}
+use rustam_panel::render as panel_render;
 
 use app::Cx;
 use demo::Demo;

@@ -451,6 +451,7 @@ mod tests {
     use crate::ui::model::{OwnState, Status};
     use crate::ui::{ScriptAction, UiStats, parse_script};
     use crate::wl::input::{InputEvent, Modifiers};
+    use super::super::foreign::tests::TestDir;
 
     type Sent = Rc<RefCell<Vec<Message>>>;
     type Started = Rc<RefCell<Vec<SessionRequest>>>;
@@ -462,16 +463,14 @@ mod tests {
         SessionRow { id, project_id: 0, name: format!("s{id}"), subtitle: String::new(), live: terminal.is_some(), status: Status::Idle, time: String::new(), terminal: terminal.map(str::to_string), card: None,
             own: terminal.map(|_| OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 }), transcript: None, claude: claude.map(str::to_string), foreign_pid: None }
     }
-    struct Rig { ui: Ui, cx: Cx, sent: Sent, started: Started, spawned: Spawned }
+    /// `_state`: the folder of the window's state file, removed with the rig (the last field, so it goes after the window).
+    struct Rig { ui: Ui, cx: Cx, sent: Sent, started: Started, spawned: Spawned, _state: TestDir }
     fn rig(name: &str) -> Rig {
         let background = vec![BgRow { id: 9, project_id: 0, name: "job".into(), subtitle: String::new(), status: Status::Idle, time: String::new(), job: "bg-9".into() }];
         let model = Model { projects: vec![project()], sessions: vec![session(1, Some("s1"), None), session(2, None, Some("conv-2"))], background, background_total: 1, ..Model::default() };
         let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
-        let dir = std::env::temp_dir().join(format!("rustam-t23-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("window.json");
-        let _ = std::fs::remove_file(&file);
-        ui.open_state(file);
+        let state = TestDir::new("t23", name).file("window.json");
+        ui.open_state(state.to_path_buf());
         let (sent, started, spawned): (Sent, Started, Spawned) = Default::default();
         let log = sent.clone();
         ui.link.hooks.send = Some(Box::new(move |_, message| { log.borrow_mut().push(message); Ok(()) }));
@@ -486,7 +485,7 @@ mod tests {
         let mut cx = Cx::default();
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         cx.take_marks(Rect::new(0, 0, 1405, 942));
-        Rig { ui, cx, sent, started, spawned }
+        Rig { ui, cx, sent, started, spawned, _state: state }
     }
     fn right_click(r: &mut Rig, x: f64, y: f64) {
         r.ui.event(InputEvent::PointerMove { x, y }, &mut r.cx);
@@ -898,9 +897,8 @@ mod tests {
         let welcome = || Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("claude".into()), cwd: None, title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, cols: None, rows: None };
         for (name, place) in [("cont-open", 0), ("cont-saved", 1), ("cont-reader", 2)] {
             let (mut r, _) = conversations(name, false, false);
-            let folder = std::env::temp_dir().join(format!("rustam-m4-{}-{name}", std::process::id()));
-            std::fs::create_dir_all(&folder).unwrap();
-            r.ui.model.projects[0].dir = folder.clone();
+            let folder = TestDir::new("m4", name);
+            r.ui.model.projects[0].dir = folder.to_path_buf();
             let asked: Rc<RefCell<Vec<String>>> = Rc::default();
             let (log, at) = (asked.clone(), folder.clone());
             // The text says how many times it was asked for: the one pasted must be the one made at Start.

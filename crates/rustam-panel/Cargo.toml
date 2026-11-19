@@ -1,0 +1,20 @@
+[package]
+name = "rustam-panel"
+version.workspace = true
+edition.workspace = true
+
+# The owner's panel modules, built here once for the whole of rustam. Their tests are the panel's: they run in the
+# panel's own tree, so this target builds no tests of them (`cargo test --workspace` does not compile them).
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+smithay-client-toolkit.workspace = true
+wayland-client.workspace = true
+tiny-skia.workspace = true
+cosmic-text.workspace = true
+freetype-rs.workspace = true
+
+[lints]
+workspace = true

@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 freetype-rs.workspace = true
+rustam-panel = { path = "../rustam-panel" }
 
 [lints]
 workspace = true

@@ -604,20 +604,21 @@ mod tests {
 mod registry_tests {
     use super::*;
 
-    fn data() -> (Data, channel::Channel<Result<Loaded, String>>) {
-        let root = std::env::temp_dir().join(format!("rustam-t34-data-{}", std::process::id()));
+    /// The data over a folder of its own, removed when the test drops the third value.
+    fn data() -> (Data, channel::Channel<Result<Loaded, String>>, super::super::foreign::tests::TestDir) {
+        let root = super::super::foreign::tests::TestDir::new("t34-data", "registry");
         let paths = Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") };
         let (sender, receiver) = channel::channel();
         let mut data = Data::new(paths, Arc::new(UiStats::default()));
         data.sender = Some(sender);
-        (data, receiver)
+        (data, receiver, root)
     }
     fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None }))); }
     fn loads(data: &Data) -> u64 { data.stats.loads.load(Ordering::Relaxed) }
 
     #[test]
     fn a_registry_event_starts_a_load_and_a_second_one_during_it_gives_exactly_one_more() {
-        let (mut data, _receiver) = data();
+        let (mut data, _receiver, _root) = data();
         data.inbox.borrow_mut().push_back(Inbound::Watch(Event::Registry));
         data.pump();
         assert_eq!((loads(&data), data.running, data.pending), (1, true, false));
@@ -954,19 +955,15 @@ mod ui_tests {
     use std::os::unix::fs::MetadataExt;
     use rustam_client::launch::{PendingSession, SessionRequest, StartError};
     use rustam_state::Store;
+    use super::super::foreign::tests::TestDir;
 
     type Requests = Rc<RefCell<Vec<SessionRequest>>>;
-    fn state_file(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rustam-t7c-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("window.json");
-        let _ = std::fs::remove_file(&file);
-        file
-    }
+    /// `window.json` in a test's own folder, which goes when the test drops this.
+    fn state_file(name: &str) -> TestDir { TestDir::new("t7c", name).file("window.json") }
     /// The file as the next start reads it, once the window's save time has come (the window writes it then).
     fn stored(ui: &mut Ui, path: &Path) -> rustam_state::WindowState { ui.flush_state(); Store::open(path.to_path_buf()).0.state().clone() }
     /// A window with a state file, whose launches are recorded and answered `n1`, `n2`… (or with an error).
-    fn ui_with_state(w: &World, name: &str) -> (Ui, Cx, Requests, Rc<RefCell<Vec<PathBuf>>>, PathBuf) {
+    fn ui_with_state(w: &World, name: &str) -> (Ui, Cx, Requests, Rc<RefCell<Vec<PathBuf>>>, TestDir) {
         let (mut ui, _, cx) = ui_for(w);
         let path = state_file(name);
         ui.open_state(path.clone());
@@ -1081,7 +1078,7 @@ mod ui_tests {
     #[test]
     fn a_failed_start_gives_a_note_and_the_button_works_again() {
         let mut w = world(vec![]);
-        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "failed");
+        let (mut ui, mut cx, requests, _, _state) = ui_with_state(&w, "failed");
         ui.run_script(ScriptAction::NewSession, &mut cx);
         assert!(ui.state.launching);
         ui.session_event(SessionEvent::StartFailed(99), &mut cx);
@@ -1184,7 +1181,7 @@ mod ui_tests {
     }
     type Reads = Rc<RefCell<Vec<String>>>;
     /// A window with a state file whose journal answers `answer` (and remembers which sessions it was asked about).
-    fn ui_with_journal(w: &World, name: &str, answer: Result<Option<SessionRecord>, String>) -> (Ui, Cx, Requests, Reads, PathBuf) {
+    fn ui_with_journal(w: &World, name: &str, answer: Result<Option<SessionRecord>, String>) -> (Ui, Cx, Requests, Reads, TestDir) {
         let (mut ui, mut cx, requests, _, path) = ui_with_state(w, name);
         let reads: Reads = Rc::default();
         let log = reads.clone();
@@ -1202,7 +1199,7 @@ mod ui_tests {
     #[test]
     fn the_key_of_a_live_row_does_not_change_when_its_conversation_reaches_the_store() {
         let mut w = world(vec![]);
-        let (mut ui, mut cx, _, _, _) = ui_with_state(&w, "key");
+        let (mut ui, mut cx, _, _, _state) = ui_with_state(&w, "key");
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("r1".into(), welcome("/w/pinned", None, Some("T"), Some(ProgramState::Running))));
         ui.run_script(ScriptAction::SelectSession(0), &mut cx);
         assert_eq!(ui.state.selected_session, Some(stable_id("r1")));
@@ -1232,7 +1229,7 @@ mod ui_tests {
         let (mut store, _) = Store::open(path.clone());
         store.update(|s| s.tabs.push(Tab { session: "d1".into(), project: "/w/pinned".into(), launch_name: "pinned-r4".into(), program: "claude".into(), claude_session_id: Some("c-9".into()), ..Tab::default() })).unwrap();
         store.update(|s| s.tabs.push(Tab { session: "l1".into(), project: "/w/pinned".into(), launch_name: "pinned-r5".into(), program: "claude".into(), claude_session_id: None, ..Tab::default() })).unwrap();
-        let (mut ui, mut cx, _, reads, _) = ui_with_journal(&w, "dead-start-ui", Ok(None));
+        let (mut ui, mut cx, _, reads, _state) = ui_with_journal(&w, "dead-start-ui", Ok(None));
         ui.open_state(path.clone());
         assert!(ui.link.dead_sessions().is_empty(), "the sessions are not known yet");
         ui.sessions_up(None);
@@ -1297,7 +1294,7 @@ mod ui_tests {
             (record(None, Some("ProgramExited"), None, &[]), "the program exited"),
             (record(None, Some("Strange"), None, &[]), "Strange"),
         ] {
-            let (mut ui, mut cx, _, _, _) = ui_with_journal(&w, "words", Ok(Some(rec)));
+            let (mut ui, mut cx, _, _, _state) = ui_with_journal(&w, "words", Ok(Some(rec)));
             tab_up(&mut ui, &mut cx, &mut w);
             news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
             assert!(card_lines(&ui, "n1").iter().any(|l| l.ends_with(wanted)), "{wanted}: {:?}", card_lines(&ui, "n1"));
@@ -1305,7 +1302,7 @@ mod ui_tests {
             news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
             w = world(vec![]);
         }
-        let (mut ui, mut cx, _, _, _) = ui_with_journal(&w, "no-journal", Err("no journal".into()));
+        let (mut ui, mut cx, _, _, _state) = ui_with_journal(&w, "no-journal", Err("no journal".into()));
         tab_up(&mut ui, &mut cx, &mut w);
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
         let lines = card_lines(&ui, "n1");
@@ -1337,7 +1334,7 @@ mod ui_tests {
         assert_eq!(ui.state.selected_session, Some(stable_id("n2")));
         assert!(ui.pane.is_some() && row_of(&ui, stable_id("n1")).is_none() && ui.link.dead_sessions().is_empty());
         // Only `claude` with a known conversation can be resumed: otherwise the button is dimmed and does nothing.
-        let (mut ui, mut cx, requests, _, _) = ui_with_journal(&world(vec![]), "resume-none", Ok(None));
+        let (mut ui, mut cx, requests, _, _state) = ui_with_journal(&world(vec![]), "resume-none", Ok(None));
         let mut w = world(vec![]);
         ui.run_script(ScriptAction::NewSession, &mut cx);
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
@@ -1368,7 +1365,7 @@ mod ui_tests {
     #[test]
     fn a_session_started_from_outside_leaves_no_card_when_it_ends() {
         let mut w = world(vec![]);
-        let (mut ui, mut cx, _, reads, _) = ui_with_journal(&w, "outside-gone", Ok(None));
+        let (mut ui, mut cx, _, reads, _state) = ui_with_journal(&w, "outside-gone", Ok(None));
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("x1".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("x1".into(), None));
         assert!(ui.link.dead_sessions().is_empty() && reads.borrow().is_empty());
@@ -1400,7 +1397,7 @@ mod ui_tests {
     #[test]
     fn open_new_selects_the_project_and_starts_like_the_plus_button() {
         let w = world(vec![]);
-        let (mut ui, mut cx, requests, trusted, _) = ui_with_state(&w, "cmd-new");
+        let (mut ui, mut cx, requests, trusted, _state) = ui_with_state(&w, "cmd-new");
         ui.submit(request(vec![Command::OpenNew("/w/plain".into())], None));
         ui.run_commands(&mut cx);
         assert_eq!(ui.state.selected_project, project_id(&ui, "/w/plain"));
@@ -1413,7 +1410,7 @@ mod ui_tests {
     #[test]
     fn open_resume_starts_with_the_conversation_id_and_the_counted_name() {
         let w = world(vec![]);
-        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cmd-resume");
+        let (mut ui, mut cx, requests, _, _state) = ui_with_state(&w, "cmd-resume");
         ui.submit(request(vec![Command::OpenResume("/w/pinned".into(), "c-9".into())], None));
         ui.run_commands(&mut cx);
         let log = requests.borrow();
@@ -1423,7 +1420,7 @@ mod ui_tests {
     #[test]
     fn the_second_start_waits_for_the_first_session_and_is_not_lost() {
         let mut w = world(vec![]);
-        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cmd-two");
+        let (mut ui, mut cx, requests, _, _state) = ui_with_state(&w, "cmd-two");
         ui.submit(request(vec![Command::OpenNew("/w/pinned".into()), Command::OpenResume("/w/plain".into(), "c-2".into()), Command::Select("/w/pinned".into())], None));
         ui.run_commands(&mut cx);
         assert_eq!(requests.borrow().len(), 1, "the second start waits while the first is unresolved");
@@ -1446,7 +1443,7 @@ mod ui_tests {
     #[test]
     fn commands_before_the_first_load_run_after_it_in_order() {
         let w = world(vec![]);
-        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cmd-early");
+        let (mut ui, mut cx, requests, _, _state) = ui_with_state(&w, "cmd-early");
         let ready = ui.model.clone();
         ui.model = Model::loading();
         ui.submit(request(vec![Command::OpenNew("/w/plain".into()), Command::Select("/w/pinned".into())], Some("tok")));
@@ -1463,7 +1460,7 @@ mod ui_tests {
     #[test]
     fn wake_takes_requests_from_the_inbox() {
         let w = world(vec![]);
-        let (mut ui, mut cx, _, _, _) = ui_with_state(&w, "cmd-inbox");
+        let (mut ui, mut cx, _, _, _state) = ui_with_state(&w, "cmd-inbox");
         let inbox: crate::ui::Inbox = Rc::default();
         ui.set_inbox(inbox.clone());
         inbox.borrow_mut().push(request(vec![Command::Select("/w/plain".into())], Some("t1")));
@@ -1481,7 +1478,7 @@ mod ui_tests {
     #[test]
     fn the_request_carries_the_program_the_renderer_and_the_plugin_folder_when_it_exists() {
         let w = world(vec![]);
-        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cfg-launch");
+        let (mut ui, mut cx, requests, _, _state) = ui_with_state(&w, "cfg-launch");
         ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "/opt/claude/bin/claude", true));
         let plugin = PathBuf::from("/data/claude-hub/mods/input-redo");
         let there = plugin.clone();
@@ -1498,7 +1495,7 @@ mod ui_tests {
     #[test]
     fn the_program_of_the_settings_is_claude_code_under_any_file_name() {
         let w = world(vec![]);
-        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cfg-wrapper");
+        let (mut ui, mut cx, requests, _, _state) = ui_with_state(&w, "cfg-wrapper");
         ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "/opt/x/cc-wrapper", true));
         ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
         let trusted = Rc::new(RefCell::new(Vec::new()));
@@ -1518,7 +1515,7 @@ mod ui_tests {
     #[test]
     fn without_the_plugin_folder_the_request_has_none_and_the_default_program() {
         let w = world(vec![]);
-        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cfg-noplugin");
+        let (mut ui, mut cx, requests, _, _state) = ui_with_state(&w, "cfg-noplugin");
         ui.run_script(crate::ui::ScriptAction::NewSession, &mut cx);
         let log = requests.borrow();
         assert_eq!((log[0].program.as_slice(), log[0].fullscreen, log[0].plugin_dirs.is_empty()), (["claude".to_string()].as_slice(), false, true));
@@ -1526,7 +1523,7 @@ mod ui_tests {
     #[test]
     fn another_program_gets_neither_the_plugin_nor_the_renderer() {
         let w = world(vec![]);
-        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cfg-sh");
+        let (mut ui, mut cx, requests, _, _state) = ui_with_state(&w, "cfg-sh");
         ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "claude", true));
         ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
         let id = ui.model.projects[0].id;
@@ -1544,7 +1541,7 @@ mod ui_tests {
         store.put_tab(tab("c2", "/opt/claude/bin/claude attach j")).unwrap();
         store.put_tab(tab("s1", "sh")).unwrap();
         let (mut ui, _, _) = ui_for(&w);
-        ui.open_state(path);
+        ui.open_state(path.to_path_buf());
         ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
         assert!(ui.redo_for("c1") && ui.redo_for("c2"));
         assert!(!ui.redo_for("s1") && !ui.redo_for("unknown"), "a shell and a session without a tab take no redo key");
