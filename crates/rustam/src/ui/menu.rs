@@ -300,6 +300,11 @@ impl Ui {
     }
     /// Every menu of this window opens here, the same way as in the window of `--attach` (`node_host::show_menu`).
     fn show_menu(&mut self, menu: Menu) { super::node_host::show_menu(&mut self.menu, &mut self.state.tree, menu); }
+    /// This window's overlays (its menu, its toasts, its tree's state, its pointer's route) lent for one call to the
+    /// rules both windows share (`node_host::Overlays`).
+    pub(super) fn overlays(&mut self) -> super::node_host::Overlays<'_> {
+        super::node_host::Overlays { menu: &mut self.menu, toasts: &mut self.toasts, tree: &mut self.state.tree, route: &mut self.route }
+    }
     /// The page's "Send to session" with several live sessions: their list opens at the point (original
     /// `project_page.rs:551`, a popover under the button). Nothing opens without two sessions to choose from.
     pub(super) fn open_send_menu(&mut self, project: u64, at: Point) -> bool {
@@ -344,14 +349,14 @@ impl Ui {
         };
         match items { Some(items) => menu.items = items, None => self.menu = None }
     }
-    /// The chosen item: the menu closes and the act runs. A dimmed item does nothing at all. True when something changed.
-    pub(super) fn choose_item(&mut self, k: usize, cx: &mut Cx) -> bool {
-        // A dimmed item does nothing; when it knows why, it says so (the menu stays).
-        if let Some(why) = self.menu.as_ref().and_then(|m| m.items.get(k)).filter(|i| i.act.is_none()).and_then(|i| i.why) { self.toast(why, cx); return true; }
-        let Some((act, target)) = self.menu.as_ref().and_then(|m| m.items.get(k).and_then(|i| i.act).map(|a| (a, m.target))) else { return false };
-        self.menu = None;
-        self.run_act(act, target, cx);
-        true
+    /// A click on a key of the overlays (`None` when it is not one): the toast closes; a chosen item closes the menu and
+    /// its act runs; a dimmed item does nothing, or says why in a toast (`node_host::Overlays::click`). True when
+    /// something changed.
+    pub(super) fn overlay_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        match self.overlays().click(key, cx.now())? {
+            super::node_host::Picked::Changed(changed) => Some(changed),
+            super::node_host::Picked::Chosen(act, target) => { self.run_act(act, target, cx); Some(true) }
+        }
     }
     pub(super) fn run_act(&mut self, act: Act, target: Target, cx: &mut Cx) {
         match (act, target) {
@@ -414,17 +419,9 @@ impl Ui {
     }
     /// What the terminal node asked of the window during a call on it (`with_pane`): a message, or its context menu at
     /// the point (a menu already open is replaced, as for the rows).
+    /// Both are taken as in `--attach` (`node_host::Overlays::asked`).
     pub(super) fn pane_asked(&mut self, ask: crate::term::Ask, cx: &mut Cx) {
-        match ask {
-            crate::term::Ask::Toast(text) => self.toast(text, cx),
-            crate::term::Ask::Menu { at, items } => {
-                self.show_menu(term_menu(at, items));
-                // The press that asked for it was the terminal's; its release is the menu's (the open menu takes the
-                // pointer), so the terminal holds no button any more.
-                self.grab = false;
-                self.rebuild(cx);
-            }
-        }
+        if self.overlays().asked(ask, cx.now()) { self.rebuild(cx); }
     }
     /// The menu of the reader's text at the point `at` (device pixels), as the GTK view of the old hub's reader had it: Copy
     /// (dimmed without a selection), Select All. A menu already open is replaced, as for the rows.
@@ -1166,7 +1163,7 @@ mod tests {
         assert!(ui.menu.is_some() && cx.take_pastes().is_empty() && cx.take_copies().is_empty());
         // the pointer moves over the terminal under the open menu: it does not reach the node (no held button)
         ui.event(InputEvent::PointerMove { x: at.0 + 300.0, y: at.1 + 300.0 }, &mut cx);
-        assert!(!ui.grab);
+        assert!(!ui.route.grab);
         // "Paste": the same as Ctrl+Shift+V
         let (x, y) = { let b = ui.laid.get(item_key(1)).unwrap().rect; (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2)) };
         press(&mut ui, &mut cx, (x, y), 0x110, true);
@@ -1207,7 +1204,7 @@ mod tests {
         assert!(matches!(ui.menu.as_ref().map(|m| m.target), Some(Target::Terminal)));
         assert_eq!(term_labels(&ui).len(), 4);
         ui.event(InputEvent::Touch { id: 3, phase: crate::wl::input::TouchPhase::Up, x: at.0, y: at.1, time_ms: 900 }, &mut cx);
-        assert!(ui.menu.is_some() && ui.touch_term.is_empty());
+        assert!(ui.menu.is_some() && ui.route.touch_term.is_empty());
     }
     #[test]
     /// A term the node drops (here a finger lifted before its long touch; a held trough let go is the same path,

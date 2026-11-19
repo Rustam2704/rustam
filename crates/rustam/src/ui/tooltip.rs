@@ -156,7 +156,7 @@ impl super::Ui {
     pub(super) fn tip_event(&mut self, ev: &InputEvent, cx: &mut crate::app::Cx) {
         let changed = match ev {
             // A held button belongs to what it pressed (a divider, a row in the hand, the terminal): no tooltips meanwhile.
-            InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } if !self.grab && !self.tree_grab => { let p = self.point(*x, *y); return self.tip_moved(p, cx); }
+            InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } if !self.route.grab && !self.route.tree_grab => { let p = self.point(*x, *y); return self.tip_moved(p, cx); }
             InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. } => false,
             InputEvent::PointerButton { x, y, pressed: true, .. } | InputEvent::Wheel { x, y, .. } => {
                 let under = rustam_tree::tooltip_at(&self.laid, self.point(*x, *y)).map(|(key, _)| key);

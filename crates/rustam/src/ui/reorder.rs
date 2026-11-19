@@ -410,10 +410,10 @@ mod tests {
         assert!(moves(&r).is_empty(), "the release after it asks nothing");
         let mut r = rig(true);
         hold(&mut r, pk(0), lower);
-        assert!(r.ui.tree_grab, "the press on the row: the button is the tree's");
+        assert!(r.ui.route.tree_grab, "the press on the row: the button is the tree's");
         r.ui.event(InputEvent::PointerLeave, &mut r.cx);
         assert!(r.ui.reorder.held.is_none() && r.ui.laid.get(line_key(pk(2))).is_none() && r.ui.laid.get(ghost_key()).is_none());
-        assert!(!r.ui.tree_grab && !r.ui.grab, "after the leave no button is held on either side (the tooltip and the terminal see the moves again)");
+        assert!(!r.ui.route.tree_grab && !r.ui.route.grab, "after the leave no button is held on either side (the tooltip and the terminal see the moves again)");
         assert!(matches!(crate::ui::parse_script("leave").as_deref(), Ok([crate::ui::ScriptAction::Leave])), "the leave has its step of the script");
         release(&mut r, lower);
         assert!(moves(&r).is_empty());
