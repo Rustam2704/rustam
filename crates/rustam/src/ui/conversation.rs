@@ -2,15 +2,16 @@
 //! transcript, the name and the deletion.
 //!
 //! Who owns what:
-//! - the reference text: the old hub's own functions (`reference_text`, `session_reference_text`), fed with a read-only
-//!   load of the store (`reference_lookup`); the window keeps no copy of it. The lookup is a hook of `Link`, so a test
-//!   puts its own in;
+//! - the reference text: the old hub's own functions (`reference_text`, `session_reference_text`), fed with the list
+//!   the window's data already loaded on its worker (`Data::projects`, `reference_in`, `continue_in`): a click reads
+//!   nothing. A window without data (a test) asks the hooks of `Link` instead;
 //! - the right to rename and to delete: the window's one registry owner `Ui.registry` (`registry::Gate`, made once from `write::access` / `write::delete_access`). Deleting
 //!   is asked again by the registry itself (`Registry::delete_session`), so this file is not the only guard;
 //! - the answers: toasts (`toast.rs`); the question before a deletion: a dialog (`dialog.rs`), whose default button is Cancel.
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use rustam_data::load::{Paths, load_readonly};
-use rustam_data::store::registry::{self, reference_text, session_reference_text};
+use rustam_data::store::Project;
+use rustam_data::store::registry::{reference_text, session_reference_text};
 use super::Ui;
 use super::menu::Target;
 use crate::app::{Board, Cx};
@@ -41,42 +42,50 @@ pub fn continue_text(name: &str, id: &str, transcript: &Path) -> String {
     format!("Continue from session \"{}\" (id {}, transcript {}). Read its last messages before acting. Task: ", name, id, transcript.display())
 }
 
-/// The lookup of a running window for "Continue in new session…": a fresh read-only load of the store and of its
-/// names, taken when the owner asks. The registry is read only when the load found it readable (`registry::load` sets
-/// a broken file aside, which is a write).
-pub fn continue_lookup(paths: Paths) -> ContinueFn {
-    Box::new(move |id| {
-        let loaded = load_readonly(&paths);
-        let meta = loaded.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).ok_or("the conversation is not in the list")?;
-        let names = if loaded.registry_unreadable.is_none() { registry::load(&paths.config.join("projects.json")).session_names } else { Default::default() };
-        let name = names.get(id).cloned().unwrap_or_else(|| meta.title.clone());
-        Ok((meta.cwd.clone(), continue_text(&name, &meta.id, &meta.path)))
-    })
+/// "Continue in new session…" of the conversation `id` from the loaded list (`projects`, the window's own load) and the
+/// hub's names of that load (`names`): its folder and its text (the hub name, else the title). Nothing is read here.
+pub fn continue_in(projects: &[Project], names: &BTreeMap<String, String>, id: &str) -> Result<(PathBuf, String), String> {
+    let meta = projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).ok_or("the conversation is not in the list")?;
+    let name = names.get(id).cloned().unwrap_or_else(|| meta.title.clone());
+    Ok((meta.cwd.clone(), continue_text(&name, &meta.id, &meta.path)))
 }
 
-/// The lookup of a running window: a fresh read-only load of the store, taken when the owner asks.
-pub fn reference_lookup(paths: Paths) -> ReferenceFn {
-    Box::new(move |subject| {
-        let loaded = load_readonly(&paths);
-        match subject {
-            Subject::Project(dir) => loaded.projects.iter().find(|p| p.path == dir).map(reference_text).ok_or_else(|| "the project is not in the list".to_owned()),
-            Subject::Session(id) => loaded.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).map(session_reference_text).ok_or_else(|| "the conversation is not in the list".to_owned()),
-        }
-    })
+/// The reference text of `subject` from the loaded list (`projects`, the window's own load), by the old hub's own
+/// functions. Nothing is read here.
+pub fn reference_in(projects: &[Project], subject: Subject<'_>) -> Result<String, String> {
+    match subject {
+        Subject::Project(dir) => projects.iter().find(|p| p.path == dir).map(reference_text).ok_or_else(|| "the project is not in the list".to_owned()),
+        Subject::Session(id) => projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).map(session_reference_text).ok_or_else(|| "the conversation is not in the list".to_owned()),
+    }
 }
 
 impl Ui {
     /// The conversation id of a row of the session column (an open session knows it once Claude Code has told it).
     pub(super) fn conversation_of(&self, id: u64) -> Option<String> { self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.claude.clone()) }
+    /// The reference of `subject`: a window with data takes it from its loaded list (the rows of the window are made from
+    /// that same list, so every row it is asked for is there); a window without data (a test) asks its hook.
+    fn reference_for(&mut self, subject: Subject<'_>) -> Result<String, String> {
+        match &self.data {
+            Some(data) => reference_in(data.projects(), subject),
+            None => (self.link.hooks.reference)(subject),
+        }
+    }
+    /// "Continue in new session…" of the conversation `id`, as `reference_for`: from the loaded list, or the hook.
+    fn continued_for(&mut self, id: &str) -> Result<(PathBuf, String), String> {
+        match &self.data {
+            Some(data) => continue_in(data.projects(), data.session_names(), id),
+            None => (self.link.hooks.continued)(id),
+        }
+    }
     fn reference_of(&mut self, target: Target) -> Result<String, String> {
         match target {
             Target::Project(id) => {
                 let dir = self.model.projects.iter().find(|p| p.id == id).map(|p| p.dir.clone()).filter(|d| !d.as_os_str().is_empty()).ok_or("the project has no folder")?;
-                (self.link.hooks.reference)(Subject::Project(&dir))
+                self.reference_for(Subject::Project(&dir))
             }
             Target::Session(id) => {
                 let conversation = self.conversation_of(id).ok_or("the session has no conversation yet")?;
-                (self.link.hooks.reference)(Subject::Session(&conversation))
+                self.reference_for(Subject::Session(&conversation))
             }
             Target::Background(_) => Err("a background job has no reference".to_owned()),
             Target::Window => Err("the window has no reference".to_owned()),
@@ -187,7 +196,7 @@ impl Ui {
     /// the choice of the item; the text is made at Start (`continue_at_start`), as the original makes it then.
     pub(super) fn continue_new(&mut self, id: u64, cx: &mut Cx) {
         let Some(conversation) = self.conversation_of(id) else { return };
-        match (self.link.hooks.continued)(&conversation) {
+        match self.continued_for(&conversation) {
             Ok((folder, _)) => { self.open_new_dialog_at(folder.display().to_string(), Some(conversation), cx); }
             Err(why) => self.toast_error(format!("Could not continue: {why}"), cx),
         }
@@ -196,7 +205,7 @@ impl Ui {
     /// conversation as it is now (the original's `open_session_with_reference` at Start: the hub name the conversation
     /// has then) goes to the starting session, pasted once it is up. Without it the session starts bare and says why.
     pub(super) fn continue_at_start(&mut self, conversation: &str, cx: &mut Cx) {
-        match (self.link.hooks.continued)(conversation) {
+        match self.continued_for(conversation) {
             Ok((_, text)) => self.paste_when_up(text),
             Err(why) => self.toast_error(format!("Could not continue: {why}"), cx),
         }
@@ -218,4 +227,55 @@ impl Ui {
     }
     // The question and the answer of "Delete…" are in `delete.rs` (one for an open session and a saved conversation, as
     // the original's `delete_dialog`).
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use rustam_data::load::{Paths, load_readonly};
+    use rustam_data::store::{registry, sessions_fs::encode};
+    use super::super::data::World;
+    use super::*;
+
+    /// The lookups as they were before A4-03 (a fresh read-only load of the store per click): the oracle.
+    fn old_reference(paths: &Paths, subject: Subject<'_>) -> Result<String, String> {
+        let loaded = load_readonly(paths);
+        match subject {
+            Subject::Project(dir) => loaded.projects.iter().find(|p| p.path == dir).map(reference_text).ok_or_else(|| "the project is not in the list".to_owned()),
+            Subject::Session(id) => loaded.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).map(session_reference_text).ok_or_else(|| "the conversation is not in the list".to_owned()),
+        }
+    }
+    fn old_continue(paths: &Paths, id: &str) -> Result<(PathBuf, String), String> {
+        let loaded = load_readonly(paths);
+        let meta = loaded.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).ok_or("the conversation is not in the list")?;
+        let names = if loaded.registry_unreadable.is_none() { registry::load(&paths.config.join("projects.json")).session_names } else { Default::default() };
+        let name = names.get(id).cloned().unwrap_or_else(|| meta.title.clone());
+        Ok((meta.cwd.clone(), continue_text(&name, &meta.id, &meta.path)))
+    }
+
+    /// A4-03: "Copy reference", "Send reference" and "Continue in new session…" take their text from the list the
+    /// window's data loaded on its worker; it is the text the old scan per click gave (on test data in a folder of the
+    /// test: a project with a title and a summary, a conversation with a hub name).
+    #[test]
+    fn the_references_from_the_loaded_list_are_the_ones_the_old_scan_gave() {
+        let root = std::env::temp_dir().join(format!("rustam-w66-ref-{}", std::process::id()));
+        let paths = Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") };
+        let dir = root.join("work").join("proj");
+        let folder = paths.claude.join("projects").join(encode(&dir));
+        for d in [&dir, &paths.config, &folder] { fs::create_dir_all(d).unwrap(); }
+        fs::write(paths.config.join("config.toml"), "roots = []\n").unwrap();
+        fs::write(folder.join("conv-r.jsonl"), format!("{{\"cwd\":\"{}\",\"type\":\"user\",\"timestamp\":\"2026-11-18T00:00:00Z\",\"message\":{{\"content\":\"hello there\"}}}}\n", dir.display())).unwrap();
+        fs::write(paths.config.join("projects.json"), format!("{{\"projects\":{{\"{}\":{{\"title\":\"Proj\",\"last_opened\":null,\"summary\":\"About it\"}}}},\"session_names\":{{\"conv-r\":\"Named\"}}}}", dir.display())).unwrap();
+        let mut world = World::default();
+        world.replace(load_readonly(&paths));
+        let project = world.projects().iter().find(|p| p.sessions.iter().any(|s| s.id == "conv-r")).expect("the test's project is listed").path.clone();
+        for subject in [Subject::Project(&project), Subject::Project(Path::new("/nowhere")), Subject::Session("conv-r"), Subject::Session("nope")] {
+            assert_eq!(reference_in(world.projects(), subject), old_reference(&paths, subject), "{subject:?}");
+        }
+        assert!(reference_in(world.projects(), Subject::Project(&project)).unwrap().starts_with("Project Proj — "));
+        let continued = continue_in(world.projects(), world.session_names(), "conv-r");
+        assert_eq!(continued, old_continue(&paths, "conv-r"));
+        assert!(continued.unwrap().1.starts_with("Continue from session \"Named\" (id conv-r"), "the hub name of the load");
+        assert_eq!(continue_in(world.projects(), world.session_names(), "nope"), old_continue(&paths, "nope"));
+    }
 }

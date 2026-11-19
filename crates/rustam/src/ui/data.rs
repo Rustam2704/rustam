@@ -100,6 +100,10 @@ pub struct World {
     changed: HashMap<String, DateTime<Utc>>,
     /// The session bus could not be reached: shown as a note, the window works without rustam sessions.
     sessions_error: Option<String>,
+    /// The hub's names of conversations of the last load (the registry's `session_names`).
+    session_names: BTreeMap<String, String>,
+    /// The number of loads taken (`replace`): the registry's owner compares its copy with a new load once per load.
+    generation: u64,
 }
 fn stream_to_status(s: &StreamStatus) -> Status {
     match s.state { StreamState::Working => Status::Working, StreamState::Done => Status::Done, StreamState::Blocked | StreamState::Error => Status::Blocked, StreamState::Idle | StreamState::Clear | StreamState::Other(_) => Status::Idle }
@@ -148,8 +152,14 @@ impl World {
         self.config = Some((l.config, true));
         self.projects = l.projects;
         self.live = l.live;
+        self.session_names = l.session_names;
+        self.generation += 1;
         self.loaded = true;
     }
+    /// The projects of the last load, with their conversations, as the store lists them.
+    pub fn projects(&self) -> &[Project] { &self.projects }
+    /// The hub's names of conversations of the last load.
+    pub fn session_names(&self) -> &BTreeMap<String, String> { &self.session_names }
     /// The config of a load the window has not seen yet.
     pub fn take_config(&mut self) -> Option<rustam_data::store::projects::Config> {
         self.config.as_mut().filter(|(_, fresh)| *fresh).map(|(config, fresh)| { *fresh = false; config.clone() })
@@ -321,7 +331,7 @@ pub fn cpu_ms() -> Option<u64> {
     cpu_ms_from_stat(&std::fs::read_to_string("/proc/self/stat").ok()?, u64::try_from(hz).ok()?)
 }
 
-enum Inbound { Loaded(Result<Loaded, String>), Watch(Event), Session(Box<SessionEvent>) }
+enum Inbound { Loaded(Box<Result<Loaded, String>>), Watch(Event), Session(Box<SessionEvent>) }
 
 pub struct Data {
     paths: Paths,
@@ -349,6 +359,13 @@ impl Data {
     pub fn conversation_cwd(&self, id: &str) -> Option<std::path::PathBuf> { self.world.conversation_cwd(id) }
     /// The background jobs alive now (the original's `store.bg`): the store's rules of deleting are given this list.
     pub fn running_bg(&self) -> Vec<BgSession> { self.world.bg.clone() }
+    /// The projects of the last load (`World::projects`): the references are made from them, and the registry's copy is
+    /// compared with them.
+    pub fn projects(&self) -> &[Project] { self.world.projects() }
+    /// The hub's names of conversations of the last load.
+    pub fn session_names(&self) -> &BTreeMap<String, String> { self.world.session_names() }
+    /// The number of loads taken so far.
+    pub fn generation(&self) -> u64 { self.world.generation }
     /// Send a message to a session through the window's observer connection.
     pub fn send(&self, id: &str, message: rustam_proto::frame::Message) -> Result<(), String> {
         self.sessions.as_ref().ok_or_else(|| "sessions are unavailable".to_string())?.send(id, message)
@@ -366,7 +383,7 @@ impl Data {
         let (sender, receiver) = channel::channel();
         let inbox = self.inbox.clone();
         let source = handle.insert_source(receiver, move |event, _, _| {
-            if let channel::Event::Msg(result) = event { inbox.borrow_mut().push_back(Inbound::Loaded(result)); }
+            if let channel::Event::Msg(result) = event { inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(result))); }
         });
         if let Err(error) = source { eprintln!("rustam: load channel: {error}"); return; }
         self.sender = Some(sender);
@@ -406,7 +423,7 @@ impl Data {
             match item {
                 Inbound::Loaded(result) => {
                     self.running = false;
-                    match result { Ok(l) => self.world.replace(l), Err(e) => { eprintln!("rustam: load: {e}"); self.world.failed(&e); } }
+                    match *result { Ok(l) => self.world.replace(l), Err(e) => { eprintln!("rustam: load: {e}"); self.world.failed(&e); } }
                     changed = true;
                     self.sync_watch();
                     if std::mem::take(&mut self.pending) { self.start_load(); }
@@ -467,7 +484,7 @@ mod tests {
                 project("/w/plain", false, false, vec![meta("b1", "/w/plain", 6)]),
                 project("/w/old", false, true, vec![]),
             ],
-            live, registry_unreadable: note.map(String::from),
+            live, registry_unreadable: note.map(String::from), session_names: Default::default(),
         }
     }
     pub(super) fn world(live: Vec<LiveSession>) -> World { let mut w = World::default(); w.replace(loaded(live, None)); w }
@@ -614,7 +631,7 @@ mod registry_tests {
         data.sender = Some(sender);
         (data, receiver)
     }
-    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None }))); }
+    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default() })))); }
     fn loads(data: &Data) -> u64 { data.stats.loads.load(Ordering::Relaxed) }
 
     #[test]

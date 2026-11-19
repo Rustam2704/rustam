@@ -378,7 +378,14 @@ impl Ui {
         let Some(icons) = self.registry.icons_dir().map(Path::to_path_buf).filter(|_| self.registry_writable()) else { return self.toast_error(READ_ONLY, cx) };
         let Some(ext) = image_ext(&source) else { return self.toast_error(NOT_IMAGE, cx) };
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        match copy_picture(&icons, dir, &source, &ext, stamp) {
+        // A file of any size: copied on the registry's worker; its answer is `icon_copied` (at once without a loop).
+        let project = dir.to_path_buf();
+        self.registry.run_job(move || { let result = copy_picture(&icons, &project, &source, &ext, stamp).map_err(|e| e.to_string()); super::registry::Done::Copied { dir: project, result } });
+        self.take_registry(cx);
+    }
+    /// The answer of the copy (`icon_file`): the badge `file:<copy>` is written, or "Could not copy image: …".
+    pub(super) fn icon_copied(&mut self, dir: &Path, result: Result<PathBuf, String>, cx: &mut Cx) {
+        match result {
             Ok(target) => { self.icon_apply(dir, Some(format!("file:{}", target.display())), cx); }
             Err(e) => self.toast_error(format!("Could not copy image: {e}"), cx),
         }

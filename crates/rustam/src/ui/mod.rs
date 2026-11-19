@@ -408,7 +408,7 @@ impl Ui {
         self.request_dues(cx);
     }
     /// Take the data from the hub's store and watch it for changes (joins the loop in `attach`).
-    pub fn live_data(&mut self, paths: rustam_data::load::Paths) { self.link.hooks.reference = conversation::reference_lookup(paths.clone()); self.link.hooks.continued = conversation::continue_lookup(paths.clone());self.registry = registry::Gate::real(paths.clone()); self.data =Some(Data::new(paths, self.stats.clone())); self.model = Model::loading(); self.account = account::Strip::default(); self.usage.go_live(); self.trash.go_live(&rustam_data::write::empty_trash_access(&rustam_data::store::sessions_fs::trash_root())); self.root = self.compose(self.work_rect(&self.laid)); }
+    pub fn live_data(&mut self, paths: rustam_data::load::Paths) { self.registry = registry::Gate::real(paths.clone()); self.data =Some(Data::new(paths, self.stats.clone())); self.model = Model::loading(); self.account = account::Strip::default(); self.usage.go_live(); self.trash.go_live(&rustam_data::write::empty_trash_access(&rustam_data::store::sessions_fs::trash_root())); self.root = self.compose(self.work_rect(&self.laid)); }
     /// Show a new model: rebuild only when it differs from the shown one.
     pub fn apply_model(&mut self, mut next: Model, cx: &mut Cx) -> bool {
         self.inject_dead(&mut next);
@@ -1025,6 +1025,7 @@ impl Content for Ui {
         self.account.attach(handle); self.usage.attach(handle); self.trash.attach(handle);
         self.picker.attach(handle);
         self.deleting.stops.attach(handle);
+        self.registry.attach(handle);
         if self.data.is_some() { self.account.ask(); self.usage.startup(cx.now()); }
         if let Some(data) = &mut self.data { data.attach(handle); }
         self.start_tray(handle);
@@ -1044,6 +1045,7 @@ impl Content for Ui {
         self.take_summaries(cx);
         self.take_stops(cx);
         self.session_news(model, events, cx);
+        self.take_registry(cx);
         self.run_commands(cx);
         self.sync_pane_focus(cx);
         self.with_pane(cx, |pane, cx| pane.wake(cx));

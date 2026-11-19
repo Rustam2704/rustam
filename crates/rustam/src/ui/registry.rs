@@ -4,7 +4,11 @@
 //! - the right to write and the right to delete: `Gate`, made once at start from `rustam_data::write::access` and
 //!   `write::delete_access` (`Ui::live_data`); the sample data has no right. Without the right every writer is dimmed
 //!   and says the one reason this gate holds;
-//! - the registry open for writing: one instance, `Gate.open`, held in `Ui.registry` and opened at the first write.
+//! - where the registry is: `Gate.held`, the one instance held in `Ui.registry`. The real one is opened on a worker
+//!   when the window joins its loop, read again on a worker when it is older than the files or than a new load of the
+//!   window's data (`refresh`), and a move of a transcript is done on a worker too; each answer comes back as an
+//!   event (`take_registry`). While it is away every writer is dimmed with `READING` and a call is refused, so the
+//!   window's thread never runs the store's scan.
 //!   Every writer of the window goes through it: the overview page (pin, archive, title, summary, a generated
 //!   summary), the menus (pin, archive, the name and the deletion of a conversation), the reordering of the pinned
 //!   projects and the dialog of a new project. Two open instances would be two copies of one file, each written whole
@@ -13,13 +17,18 @@
 //!   before a call when another writer (a second window, the old hub on a copy) changed the file since.
 //!
 //! What the window shows is not taken from here: a write changes the file, the window's watch brings the new model.
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use calloop::LoopHandle;
 use rustam_data::load::Paths;
-use rustam_data::store::BgSession;
+use rustam_data::store::{BgSession, Project};
 use rustam_data::write::{self, Access, Registry};
 use super::Ui;
 use crate::app::Cx;
+use crate::wl::Win;
 
 /// Why deleting is off when only writing is on.
 const NO_DELETE: &str = "Deleting is available after the old hub is replaced";
@@ -61,8 +70,15 @@ pub trait Sink {
     fn set_icon(&mut self, project: &Path, icon: Option<String>) -> io::Result<()>;
     /// Register the folder, or mark it opened when it is listed (the store's `touch_opened`): the home folder at start.
     fn touch_opened(&mut self, project: &Path) -> io::Result<()>;
+    /// The copy is older than the files or than `listed` (the window's load) and is to be read again before a call
+    /// (`Registry::behind`). A test's registry never is.
+    fn behind(&self, _listed: &[Project]) -> bool { false }
+    /// Read the copy again: heavy, done on a worker (`Registry::reload`).
+    fn reload(&mut self) {}
 }
 impl Sink for Registry {
+    fn behind(&self, listed: &[Project]) -> bool { Registry::behind(self, listed) }
+    fn reload(&mut self) { Registry::reload(self) }
     fn touch_opened(&mut self, project: &Path) -> io::Result<()> { Registry::touch_opened(self, project) }
     fn set_pinned(&mut self, project: &Path, value: bool) -> io::Result<()> { Registry::set_pinned(self, project, value) }
     fn set_archived(&mut self, project: &Path, value: bool) -> io::Result<()> { Registry::set_archived(self, project, value) }
@@ -82,26 +98,187 @@ impl Sink for Registry {
     fn set_icon(&mut self, project: &Path, icon: Option<String>) -> io::Result<()> { Registry::set_icon(self, project, icon) }
 }
 
-/// Opens the registry for writing; called at the first write (again after an opening that failed).
+/// Opens the registry for writing in the window's thread; called at the first write (again after an opening that
+/// failed). A test's registry (`Gate::granted`); the real one is opened on a worker (`Gate::real`, `WorkerOpener`).
 pub type Opener = Box<dyn FnMut() -> Result<Box<dyn Sink>, String>>;
+/// The work of opening the registry, done on a worker: the store's whole transcript scan (`Registry::open`).
+pub type Job = Box<dyn FnOnce() -> Result<Box<dyn Sink + Send>, String> + Send>;
+/// Gives the work of opening the registry; asked once per opening.
+pub type WorkerOpener = Box<dyn FnMut() -> Job>;
+enum Opening { Here(Opener), Worker(WorkerOpener) }
+
+/// What a call made on a worker leaves for the window to finish (`Ui::take_registry`).
+#[derive(Debug)]
+pub enum Done {
+    /// "Move to project…" of `conversation`: the new transcript's path, or the store's text.
+    Moved { conversation: String, result: Result<PathBuf, String> },
+    /// The picture of "Image file…" copied for the project in `dir`: the copy, or why not.
+    Copied { dir: PathBuf, result: Result<PathBuf, String> },
+}
+/// What a worker of the gate sends back to the window.
+pub enum Answer {
+    /// The registry, opened or read again (with what a call made on it left), or why it could not be opened.
+    Registry(Result<Box<dyn Sink + Send>, String>, Option<Done>),
+    /// A job that needed no registry.
+    Job(Done),
+}
+/// The way back of one worker into the window's loop.
+pub type Back = Box<dyn FnOnce(Answer) + Send>;
+/// Gives each worker its way back (`attach`: the loop's channel; a test: its own).
+pub type Post = Box<dyn Fn() -> Back>;
+
+/// Where the registry is.
+enum Held {
+    /// Not open (never yet, or a window-thread opening failed).
+    Shut,
+    /// On a worker: being opened, read again, or doing a call. Every writer is dimmed until it comes back.
+    Reading,
+    /// The worker's opening failed: said at the next call, which opens again.
+    Failed(String),
+    /// Open, a registry that stays in the window's thread (a test's).
+    Here(Box<dyn Sink>),
+    /// Open, a registry that can go to a worker (the real one).
+    Mine(Box<dyn Sink + Send>),
+}
+/// Why the writers are dimmed while the registry is on a worker.
+pub const READING: &str = "Reading the project registry…";
 
 /// The right to write to the registry and the registry once it is open.
 /// `icons`: the folder the chosen badge pictures are copied to (`icons` of the settings folder, the old hub's
 /// `~/.config/claude-hub/icons`); known only with the right to write, so a picture is never copied into the real
 /// settings folder without it.
-pub struct Gate { off: Option<String>, delete_off: Option<String>, opener: Opener, open: Option<Box<dyn Sink>>, icons: Option<PathBuf> }
+/// The heavy work of the real registry (`Store::load` when it is opened or read again, a move of a transcript, a copy
+/// of a picture) is done on a worker and comes back as an event (`take`); the gate is the one owner of where the
+/// registry is (`Held`), so no call can reach it while it is away.
+pub struct Gate {
+    off: Option<String>, delete_off: Option<String>, opener: Opening, held: Held, icons: Option<PathBuf>,
+    post: Option<Post>,
+    inbox: Rc<RefCell<VecDeque<Answer>>>,
+    /// What came back from workers for the window to finish.
+    done: VecDeque<Done>,
+    /// The load of the window's data the copy was last compared with (`Data::generation`).
+    pub(super) seen: u64,
+    /// The home folder to register at start (`start_home`), kept while the registry was on a worker.
+    home: Option<(PathBuf, bool)>,
+}
 impl Default for Gate {
     fn default() -> Self { Self::off("sample data") }
 }
 impl Gate {
+    fn made(off: Option<String>, delete_off: Option<String>, opener: Opening) -> Self {
+        Self { off, delete_off, opener, held: Held::Shut, icons: None, post: None, inbox: Rc::default(), done: VecDeque::new(), seen: 0, home: None }
+    }
     /// No right to write (and none to delete): `phrase` says why.
     pub fn off(phrase: &str) -> Self {
         let phrase = phrase.to_owned();
-        Self { off: Some(phrase.clone()), delete_off: Some(phrase.clone()), opener: Box::new(move || Err(phrase.clone())), open: None, icons: None }
+        let opener: Opener = { let phrase = phrase.clone(); Box::new(move || Err(phrase.clone())) };
+        Self::made(Some(phrase.clone()), Some(phrase), Opening::Here(opener))
     }
     /// The right to write is given; `opener` opens the registry when the first write comes. Deleting is a separate
     /// right (`write::delete_access`): it stays off here until `with_delete` or `real` gives it.
-    pub fn granted(opener: Opener) -> Self { Self { off: None, delete_off: Some(NO_DELETE.to_owned()), opener, open: None, icons: None } }
+    #[cfg(test)]
+    pub fn granted(opener: Opener) -> Self { Self::made(None, Some(NO_DELETE.to_owned()), Opening::Here(opener)) }
+    /// The right to write is given; the registry is opened on a worker (`attach` starts it).
+    pub fn worker(opener: WorkerOpener) -> Self { Self::made(None, Some(NO_DELETE.to_owned()), Opening::Worker(opener)) }
+    /// Join the window's loop: the workers' answers land in the inbox and wake the loop; the opening starts now, so the
+    /// registry is ready by the first write (the old hub, too, loads its store at start).
+    pub fn attach(&mut self, handle: &LoopHandle<'static, Win>) {
+        let Some(tx) = super::account::pipe(handle, self.inbox.clone(), "registry") else { return };
+        self.post = Some(Box::new(move || { let tx = tx.clone(); Box::new(move |answer| { let _ = tx.send(answer); }) }));
+        self.start();
+    }
+    /// The way back of the workers, as a test gives it.
+    #[cfg(test)]
+    pub fn with_post(mut self, post: Post) -> Self { self.post = Some(post); self }
+    /// The inbox the loop fills, as a test fills it.
+    #[cfg(test)]
+    pub fn deliver(&mut self, answer: Answer) { self.inbox.borrow_mut().push_back(answer); }
+    /// Open the registry on a worker now, when the right is given and it is neither open nor away.
+    pub fn start(&mut self) {
+        if self.off.is_none() && matches!(self.opener, Opening::Worker(_)) && matches!(self.held, Held::Shut | Held::Failed(_)) { self.open_on_worker(); }
+    }
+    fn open_on_worker(&mut self) {
+        let Opening::Worker(open) = &mut self.opener else { return };
+        let job = open();
+        self.held = Held::Reading;
+        self.spawn(move || Answer::Registry(job(), None));
+    }
+    /// `work` on a worker whose answer comes back through the loop; without a loop (a test, a window not attached) it
+    /// is done at once. The caller has put `held` where it is while the work runs.
+    fn spawn(&mut self, work: impl FnOnce() -> Answer + Send + 'static) {
+        if let Some(post) = &self.post {
+            let back = post();
+            std::thread::spawn(move || back(work()));
+            return;
+        }
+        let answer = work();
+        self.arrived(answer);
+    }
+    /// An answer of a worker: the registry is the gate's again; what a job left waits for the window (`take`).
+    fn arrived(&mut self, answer: Answer) {
+        match answer {
+            Answer::Registry(result, done) => {
+                self.held = match result { Ok(sink) => Held::Mine(sink), Err(why) => Held::Failed(why) };
+                self.done.extend(done);
+            }
+            Answer::Job(done) => self.done.push_back(done),
+        }
+    }
+    /// Everything the workers sent since the last call: whether the registry came back, and what is left to finish.
+    pub(super) fn take(&mut self) -> (bool, Vec<Done>) {
+        let answers: Vec<Answer> = self.inbox.borrow_mut().drain(..).collect();
+        let back = answers.iter().any(|a| matches!(a, Answer::Registry(..)));
+        for answer in answers { self.arrived(answer); }
+        (back, self.done.drain(..).collect())
+    }
+    /// The registry is away on a worker.
+    pub fn reading(&self) -> bool { matches!(self.held, Held::Reading) }
+    /// The copy is compared with `listed` (the projects of a new load of the window's data): when it is older (another
+    /// writer, or a project or conversation it does not list), it is read again on a worker. True when it went.
+    pub(super) fn refresh(&mut self, listed: &[rustam_data::store::Project]) -> bool {
+        let Held::Mine(sink) = &self.held else { return false };
+        if !sink.behind(listed) { return false; }
+        self.reload_on_worker();
+        true
+    }
+    fn reload_on_worker(&mut self) {
+        let Held::Mine(mut sink) = std::mem::replace(&mut self.held, Held::Reading) else { return };
+        self.spawn(move || { sink.reload(); Answer::Registry(Ok(sink), None) });
+    }
+    /// The registry made ready for a call in the window's thread: opened (in the thread for a test's registry, on a
+    /// worker for the real one), and read again on a worker when another writer changed the files. `Err` while it is
+    /// away: the call is refused with `READING` (the writers are dimmed meanwhile, `why_off`).
+    fn ready(&mut self) -> Result<(), String> {
+        match std::mem::replace(&mut self.held, Held::Shut) {
+            Held::Reading => { self.held = Held::Reading; return Err(READING.to_owned()); }
+            Held::Failed(why) => { self.open_on_worker(); return Err(why); }
+            Held::Here(sink) => { self.held = Held::Here(sink); return Ok(()); }
+            Held::Mine(sink) => self.held = Held::Mine(sink),
+            Held::Shut => match &mut self.opener {
+                Opening::Here(open) => { self.held = Held::Here(open()?); return Ok(()); }
+                Opening::Worker(_) => self.open_on_worker(),
+            },
+        }
+        if matches!(&self.held, Held::Mine(sink) if sink.behind(&[])) { self.reload_on_worker(); }
+        match &self.held {
+            Held::Here(_) | Held::Mine(_) => Ok(()),
+            Held::Failed(why) => Err(why.clone()),
+            Held::Reading | Held::Shut => Err(READING.to_owned()),
+        }
+    }
+    /// A call of the registry on a worker (a move of a transcript): its rest comes back as `Done` (`take`). A test's
+    /// registry, or a window without a loop, does it at once; its `Done` waits in the same place.
+    pub(super) fn run_call(&mut self, call: impl FnOnce(&mut dyn Sink) -> Done + Send + 'static) -> Result<(), String> {
+        self.ready()?;
+        match std::mem::replace(&mut self.held, Held::Reading) {
+            Held::Here(mut sink) => { let done = call(sink.as_mut()); self.held = Held::Here(sink); self.done.push_back(done); }
+            Held::Mine(mut sink) => self.spawn(move || { let done = call(sink.as_mut()); Answer::Registry(Ok(sink), Some(done)) }),
+            other => { self.held = other; return Err(READING.to_owned()); }
+        }
+        Ok(())
+    }
+    /// Work that needs no registry (a copy of a picture) on a worker; its `Done` comes back as `run_call`'s.
+    pub(super) fn run_job(&mut self, job: impl FnOnce() -> Done + Send + 'static) { self.spawn(move || Answer::Job(job())); }
     /// The right to delete too, as a test gives it.
     #[cfg(test)]
     pub fn with_delete(mut self) -> Self { self.delete_off = None; self }
@@ -116,20 +293,28 @@ impl Gate {
             Access::Denied(phrase) => Self::off(phrase),
             access @ Access::Granted(_) => {
                 let icons = paths.config.join("icons");
-                let mut gate = Self::granted(Box::new(move || Registry::open(&paths, &access).map(|r| Box::new(r) as Box<dyn Sink>))).with_icons(icons);
+                let opener: WorkerOpener = Box::new(move || {
+                    let paths = paths.clone();
+                    Box::new(move || Registry::open(&paths, &access).map(|r| Box::new(r) as Box<dyn Sink + Send>))
+                });
+                let mut gate = Self::worker(opener).with_icons(icons);
                 gate.delete_off = match delete { Access::Granted(_) => None, Access::Denied(phrase) => Some(phrase.to_owned()) };
                 gate
             }
         }
     }
-    /// Why deleting a conversation is off, or `None` when it is allowed.
-    pub fn why_delete_off(&self) -> Option<&str> { self.delete_off.as_deref() }
-    /// Why writing is off, or `None` when it is allowed.
-    pub fn why_off(&self) -> Option<&str> { self.off.as_deref() }
-    /// The open registry, opened now when it is not yet.
+    /// Why deleting a conversation is off, or `None` when it is allowed (while the registry is away: `READING`).
+    pub fn why_delete_off(&self) -> Option<&str> { self.delete_off.as_deref().or_else(|| self.reading().then_some(READING)) }
+    /// Why writing is off, or `None` when it is allowed (while the registry is away: `READING`).
+    pub fn why_off(&self) -> Option<&str> { self.off.as_deref().or_else(|| self.reading().then_some(READING)) }
+    /// The open registry, opened now when it is not yet (`ready`).
     pub(super) fn sink(&mut self) -> Result<&mut dyn Sink, String> {
-        if self.open.is_none() { self.open = Some((self.opener)()?); }
-        match self.open.as_deref_mut() { Some(sink) => Ok(sink), None => Err("the registry is not open".to_owned()) }
+        self.ready()?;
+        match &mut self.held {
+            Held::Here(sink) => Ok(sink.as_mut()),
+            Held::Mine(sink) => Ok(sink.as_mut()),
+            Held::Shut | Held::Reading | Held::Failed(_) => Err(READING.to_owned()),
+        }
     }
 }
 
@@ -153,8 +338,10 @@ impl Ui {
     /// project of the last run (`restored`) the home project is the one selected. Listed already, it is selected now;
     /// just registered, it is selected when the model that holds it comes from the watch (`new_project.want`, the
     /// same wait the dialog of a new project uses), unless the owner has picked another project by then.
+    /// While the registry is on a worker, the home folder waits for it (`take_registry` does this again then).
     pub(super) fn start_home(&mut self, home: &Path, restored: bool, cx: &mut Cx) {
         let listed = self.model.projects.iter().find(|p| p.dir == home).map(|p| p.id);
+        if listed.is_none() && self.registry.reading() { self.registry.home = Some((home.to_path_buf(), restored)); return; }
         if listed.is_none() && (!self.registry_writable() || !self.registry_call("Could not register the home folder", cx, |sink| sink.touch_opened(home))) { return; }
         if restored { return; }
         match listed {
@@ -162,13 +349,144 @@ impl Ui {
             None => self.new_project.want = Some(super::new_project::Want { dir: home.to_path_buf(), from: self.state.selected_project }),
         }
     }
+    /// The registry's events, at every wake of the loop: a new load of the window's data is compared with the copy once
+    /// (read again on a worker when the copy is older); what the workers sent back is taken: the registry is the
+    /// window's again (the writers light up), a move or a copy is finished, the home folder that waited is registered.
+    pub(super) fn take_registry(&mut self, cx: &mut Cx) {
+        let mut changed = false;
+        if let Some(data) = &self.data && data.generation() != self.registry.seen && !self.registry.reading() {
+            self.registry.seen = data.generation();
+            changed |= self.registry.refresh(data.projects());
+        }
+        let (back, done) = self.registry.take();
+        for item in done {
+            match item {
+                Done::Moved { conversation, result } => self.move_done(&conversation, result, cx),
+                Done::Copied { dir, result } => self.icon_copied(&dir, result, cx),
+            }
+            changed = true;
+        }
+        if back && let Some((home, restored)) = self.registry.home.take() { self.start_home(&home, restored, cx); }
+        if changed || back { self.rebuild(cx); }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::ui) mod tests {
     use std::fs;
     use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
     use super::*;
+
+    pub(in crate::ui) type Log = Arc<Mutex<Vec<String>>>;
+    /// A registry that can go to a worker: it records the calls; `behind` says it is older than the files until it is
+    /// read again.
+    pub(in crate::ui) struct SendRec { pub log: Log, pub behind: Arc<AtomicBool> }
+    impl SendRec {
+        fn note(&self, call: String) { self.log.lock().unwrap().push(call); }
+    }
+    impl Sink for SendRec {
+        fn set_pinned(&mut self, p: &Path, v: bool) -> io::Result<()> { self.note(format!("pin {} {v}", p.display())); Ok(()) }
+        fn set_archived(&mut self, _: &Path, _: bool) -> io::Result<()> { Ok(()) }
+        fn set_title(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
+        fn set_summary(&mut self, _: &Path, _: String) -> io::Result<()> { Ok(()) }
+        fn move_pinned(&mut self, _: &Path, _: usize) -> io::Result<()> { Ok(()) }
+        fn set_session_name(&mut self, _: &str, _: String) -> io::Result<()> { Ok(()) }
+        fn delete_session(&mut self, _: &str, _: bool, _: &[BgSession]) -> io::Result<PathBuf> { Ok(PathBuf::new()) }
+        fn project_delete_blocker(&mut self, _: &Path, _: &[BgSession]) -> Option<String> { None }
+        fn delete_project(&mut self, _: &Path, _: &[BgSession]) -> io::Result<usize> { Ok(0) }
+        fn move_session(&mut self, id: &str, p: &Path, _: &[String]) -> io::Result<PathBuf> { self.note(format!("move {id}")); Ok(p.join(format!("{id}.jsonl"))) }
+        fn apply_generated_summary(&mut self, _: &Path, _: &str, _: &str) -> io::Result<bool> { Ok(false) }
+        fn set_claude_summary(&mut self, _: &Path, _: String) -> io::Result<()> { Ok(()) }
+        fn missing_summaries(&mut self) -> io::Result<Vec<PathBuf>> { Ok(Vec::new()) }
+        fn registration_blocker(&mut self, _: &Path) -> Option<String> { None }
+        fn register_project(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
+        fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
+        fn touch_opened(&mut self, p: &Path) -> io::Result<()> { self.note(format!("home {}", p.display())); Ok(()) }
+        fn behind(&self, _: &[Project]) -> bool { self.behind.load(Ordering::SeqCst) }
+        fn reload(&mut self) { self.note("reload".into()); self.behind.store(false, Ordering::SeqCst); }
+    }
+    /// A gate whose worker opens `SendRec` only when the test lets it (`release`): a slow scan. The workers' answers go to
+    /// `answers`, which the test hands to the gate as the loop would (`Gate::deliver`).
+    pub(in crate::ui) struct Slow { pub release: mpsc::Sender<()>, pub answers: mpsc::Receiver<Answer>, pub log: Log, pub behind: Arc<AtomicBool> }
+    pub(in crate::ui) fn slow_gate() -> (Gate, Slow) {
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Arc::new(Mutex::new(wait));
+        let (log, behind) = (Log::default(), Arc::new(AtomicBool::new(false)));
+        let (l, b) = (log.clone(), behind.clone());
+        let opener: WorkerOpener = Box::new(move || {
+            let (wait, log, behind) = (wait.clone(), l.clone(), b.clone());
+            Box::new(move || { let _ = wait.lock().unwrap().recv(); Ok(Box::new(SendRec { log, behind }) as Box<dyn Sink + Send>) })
+        });
+        let (tx, answers) = mpsc::channel::<Answer>();
+        let post: Post = Box::new(move || { let tx = tx.clone(); Box::new(move |a| { let _ = tx.send(a); }) });
+        (Gate::worker(opener).with_post(post), Slow { release, answers, log, behind })
+    }
+    impl Slow {
+        /// The next answer of a worker, handed to the window as the loop would.
+        pub(in crate::ui) fn back(&self, r: &mut Rig) {
+            let answer = self.answers.recv_timeout(Duration::from_secs(10)).expect("the worker answers");
+            r.ui.registry.deliver(answer);
+            r.ui.take_registry(&mut r.cx);
+        }
+    }
+
+    /// A4-03: the store's scan of opening and of reading the registry again runs on a worker. While it runs, the window
+    /// goes on taking events (the scan here waits for the test, so a window that waited for it would hang); the writers
+    /// are dimmed with the one reason and a write is refused; the registry comes back as an event and the write goes.
+    #[test]
+    fn a_slow_scan_of_the_registry_runs_on_a_worker_and_comes_back_as_an_event() {
+        let mut r = rig("w66-slow");
+        let (mut gate, slow) = slow_gate();
+        gate.start();
+        r.ui.registry = gate;
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.registry.reading() && r.ui.registry.why_off() == Some(READING));
+        // The next events are taken while the scan waits: the menu opens, its Pin is dimmed.
+        run(&mut r, "menu project 0");
+        assert!(r.ui.laid.get(item_key(0)).is_some_and(|i| i.behave.disabled), "the menu's Pin is dimmed while the registry is read");
+        run(&mut r, "menu-close");
+        let dir = r.ui.model.projects[0].dir.clone();
+        assert!(!r.ui.registry_write("pin", &mut r.cx, |s| s.set_pinned(&dir, true)), "refused while away");
+        assert!(slow.log.lock().unwrap().is_empty());
+        // The scan ends: its answer is an event; the writers light up and the write goes.
+        slow.release.send(()).unwrap();
+        slow.back(&mut r);
+        assert!(!r.ui.registry.reading() && r.ui.registry.why_off().is_none());
+        assert!(r.ui.registry_write("pin", &mut r.cx, |s| s.set_pinned(&dir, true)));
+        assert_eq!(slow.log.lock().unwrap().len(), 1);
+        // Another writer changed the files: the next call sends the copy to be read again on the worker, the call is
+        // refused meanwhile, and after the answer it goes to the fresh copy.
+        slow.behind.store(true, Ordering::SeqCst);
+        assert!(!r.ui.registry_write("pin", &mut r.cx, |s| s.set_pinned(&dir, false)));
+        assert!(r.ui.registry.reading());
+        slow.back(&mut r);
+        assert!(r.ui.registry_write("pin", &mut r.cx, |s| s.set_pinned(&dir, false)));
+        assert_eq!(slow.log.lock().unwrap()[1..], ["reload".to_owned(), format!("pin {} false", dir.display())]);
+        // A new load of the window's data that the copy does not cover is compared once and sends it to be read again.
+        slow.behind.store(true, Ordering::SeqCst);
+        assert!(r.ui.registry.refresh(&[]) && r.ui.registry.reading());
+        slow.back(&mut r);
+        assert!(!r.ui.registry.reading());
+    }
+
+    /// The home folder at start waits for the registry that is away, and is registered when it comes back.
+    #[test]
+    fn the_home_folder_waits_for_the_registry_on_its_worker() {
+        let mut r = rig("w66-home");
+        let (mut gate, slow) = slow_gate();
+        gate.start();
+        r.ui.registry = gate;
+        let home = r.dir.join("home-w66");
+        r.ui.start_home(&home, true, &mut r.cx);
+        assert!(slow.log.lock().unwrap().is_empty());
+        slow.release.send(()).unwrap();
+        slow.back(&mut r);
+        assert!(r.ui.registry.home.is_none() && !r.ui.registry.reading());
+        assert_eq!(*slow.log.lock().unwrap(), [format!("home {}", home.display())], "registered after the answer");
+    }
     use super::super::dialog::Dialog;
     use super::super::foreign::tests::{Rig, rig};
     use super::super::menu::item_key;
@@ -279,12 +597,29 @@ mod tests {
     fn outside_write_in_the_copy() {
         let Some((mut r, paths, work)) = copy_window("g1-outside") else { return };
         r.ui.run_script(ScriptAction::OverviewTitle("B one".into()), &mut r.cx);
+        // A copy of its own, to see what `behind` (the gate's question before every call) says.
+        let mut mine = Registry::open(&paths, &write::access(&paths, false)).unwrap();
+        assert!(!mine.behind(&rustam_data::load::load_readonly(&paths).projects), "fresh: as the files and the list are");
         // Another writer of the same file (a second window, the old hub on a copy) pins `c` and registers `e`.
         fs::create_dir_all(work.join("e")).unwrap();
         let mut other = Registry::open(&paths, &write::access(&paths, false)).unwrap();
         other.set_pinned(&work.join("c"), true).unwrap();
         other.register_project(&work.join("e")).unwrap();
         drop(other);
+        assert!(mine.behind(&[]), "another writer changed the file");
+        mine.reload();
+        assert!(!mine.behind(&[]));
+        // A new conversation changes no settings file: the window's load lists it, the copy does not.
+        let b = work.join("b");
+        let folder = paths.claude.join("projects").join(rustam_data::store::sessions_fs::encode(&b));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("conv-f.jsonl"), format!("{{\"cwd\":\"{}\",\"type\":\"user\",\"timestamp\":\"2026-11-18T00:00:00Z\",\"message\":{{\"content\":\"hello\"}}}}\n", b.display())).unwrap();
+        let listed = rustam_data::load::load_readonly(&paths).projects;
+        assert!(listed.iter().any(|p| p.sessions.iter().any(|s| s.id == "conv-f")), "the load lists the new conversation");
+        assert!(mine.behind(&listed), "a conversation of the load the copy lacks");
+        mine.reload();
+        assert!(!mine.behind(&listed));
+        drop(mine);
         r.ui.run_script(ScriptAction::OverviewTitle("B two".into()), &mut r.cx);
         no_error(&r);
         assert_eq!(record(&paths, &work.join("b")).and_then(|r| r.title).as_deref(), Some("B two"));

@@ -207,13 +207,22 @@ impl Ui {
         let Some(conversation) = p.conversation else { self.toast_error("The session has no conversation to move", cx); return true };
         let Some(dir) = self.model.projects.iter().find(|q| q.id == project).map(|q| q.dir.clone()).filter(|d| !d.as_os_str().is_empty()) else { self.toast_error("The project has no folder", cx); return true };
         let bg = self.running_bg_ids();
-        let moved = match self.registry.sink() { Ok(sink) => sink.move_session(&conversation, &dir, &bg).map_err(|e| e.to_string()), Err(why) => Err(why) };
-        match moved {
-            // The conversation's tabs that run nothing go (the original's `close_nonlive_session` after the move).
-            Ok(dest) => { self.close_nonlive(Some(&conversation), None, cx); self.toast(format!("Moved to {}", dest.display()), cx) }
+        // The move copies the transcript and reads the store again: on the registry's worker; its answer is `move_done`
+        // (at once when there is no worker: a test's registry, a window without a loop).
+        let call = move |sink: &mut dyn super::registry::Sink| { let result = sink.move_session(&conversation, &dir, &bg).map_err(|e| e.to_string()); super::registry::Done::Moved { conversation, result } };
+        match self.registry.run_call(call) {
+            Ok(()) => self.take_registry(cx),
             Err(why) => self.toast_error(why, cx),
         }
         true
+    }
+    /// The answer of a move (`move_choose`): "Moved to <new transcript>", or the store's text.
+    pub(super) fn move_done(&mut self, conversation: &str, result: Result<PathBuf, String>, cx: &mut Cx) {
+        match result {
+            // The conversation's tabs that run nothing go (the original's `close_nonlive_session` after the move).
+            Ok(dest) => { self.close_nonlive(Some(conversation), None, cx); self.toast(format!("Moved to {}", dest.display()), cx) }
+            Err(why) => self.toast_error(why, cx),
+        }
     }
     /// A click in the popup; `None` when the key is not one of its parts.
     pub(super) fn move_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
@@ -445,6 +454,24 @@ mod tests {
         assert!(calls_s.borrow().is_empty());
         assert_eq!(toast(&mut s).as_deref(), Some("sample data"));
         assert!(calls.borrow().is_empty() && calls_w.borrow().is_empty());
+    }
+    /// A5c-09: the move (a copy of the transcript, the store read again) runs on the registry's worker: the choice closes
+    /// the chooser at once, the registry is away meanwhile, and "Moved to …" comes with the worker's answer.
+    #[test]
+    fn a_move_runs_on_the_registrys_worker_and_its_answer_is_an_event() {
+        let (mut r, _, q) = window("w66-move", true);
+        let (gate, slow) = super::super::registry::tests::slow_gate();
+        r.ui.registry = gate.with_delete();
+        r.ui.registry.start();
+        slow.release.send(()).unwrap();
+        slow.back(&mut r);
+        run(&mut r, "menu session 2;menu-item 8;move-pick 0");
+        assert!(!open(&r) && r.ui.registry.reading(), "chosen: the chooser is closed, the move is on the worker");
+        assert!(r.ui.toasts.current().is_none(), "nothing said before the answer");
+        slow.back(&mut r);
+        assert_eq!(*slow.log.lock().unwrap(), ["move c3"]);
+        assert_eq!(toast(&mut r), Some(format!("Moved to {}", q.join("c3.jsonl").display())));
+        assert!(!r.ui.registry.reading());
     }
     #[test]
     fn the_script_steps_parse() {

@@ -191,9 +191,22 @@ impl Registry {
     fn current(&mut self) {
         if settings_stamps(&self.paths.config) != self.read { self.reload(); }
     }
-    fn reload(&mut self) {
+    /// Read the store again: the whole transcript scan (`Store::load`). Heavy: the window calls it on a worker
+    /// (`ui/registry.rs`), when `behind` says the copy is older than the files or than the window's list.
+    pub fn reload(&mut self) {
         self.store = store::Store::load();
         self.read = settings_stamps(&self.paths.config);
+    }
+    /// The copy is older than what it is about to be asked of: another writer changed the settings files since this
+    /// copy read or wrote them, or `listed` (the projects of the window's own load, with their conversations) holds a
+    /// project or a conversation the copy does not list. Two stats and a walk of the lists; nothing is read or written.
+    /// When it says no, the calls of this registry find the files and the list as they are without reading the store
+    /// again on their own (`current`, `write_project`).
+    pub fn behind(&self, listed: &[store::Project]) -> bool {
+        if settings_stamps(&self.paths.config) != self.read { return true; }
+        let projects: std::collections::HashSet<&Path> = self.store.projects().iter().map(|p| p.path.as_path()).collect();
+        let sessions: std::collections::HashSet<&str> = self.store.projects().iter().flat_map(|p| p.sessions.iter().map(|s| s.id.as_str())).collect();
+        listed.iter().any(|p| !projects.contains(p.path.as_path()) || p.sessions.iter().any(|s| !sessions.contains(s.id.as_str())))
     }
     /// A call of the store on the current copy; what the call wrote is the copy's from now on.
     fn write<T>(&mut self, call: impl FnOnce(&mut store::Store) -> io::Result<T>) -> io::Result<T> {
@@ -355,6 +368,13 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The window sends the open registry to a worker to read it again and gets it back (`ui/registry.rs`).
+    #[test]
+    fn the_registry_can_go_to_a_worker() {
+        fn send<T: Send + 'static>() {}
+        send::<Registry>();
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rustam-t39-{}-{name}", std::process::id()));
