@@ -365,13 +365,7 @@ impl<'a> Canvas<'a> {
             return;
         }
         let width = self.frame.pixmap.width() as usize;
-        let data = self.frame.pixmap.data_mut();
-        for y in r.y0..r.y1 {
-            for x in r.x0..r.x1 {
-                let i = (y as usize * width + x as usize) * 4;
-                blend(&mut data[i..i + 4], color);
-            }
-        }
+        fill_rows(self.frame.pixmap.data_mut(), width, r, color);
     }
     /// Lay a premultiplied picture (badges, theme icons, the usage ring, thumbnails) over `dst`, inside the clip, its
     /// coverage times `opacity`; scaled to `dst` by the nearest pixel (1:1 when the sizes match). See [`blend_rows`].
@@ -446,6 +440,24 @@ impl<'a> Canvas<'a> {
                 data[di + 3] =
                     (src[3] as u16 + (data[di + 3] as u16 * inv + 127) / 255).min(255) as u8;
             }
+        }
+    }
+}
+/// Lay the premultiplied `color` over `r` (inside `data`, rows of `stride` pixels) as [`blend`] lays it on each pixel.
+/// `blend` gives the colour itself for alpha 255 and leaves the pixel as it is for alpha 0, so an opaque colour is
+/// written into each row by a plain copy and a clear one writes nothing; only a translucent colour is blended.
+fn fill_rows(data: &mut [u8], stride: usize, r: Rect, color: [u8; 4]) {
+    if r.empty() || color[3] == 0 {
+        return;
+    }
+    let (x0, x1) = (r.x0 as usize * 4, r.x1 as usize * 4);
+    for y in r.y0 as usize..r.y1 as usize {
+        let row = &mut data[y * stride * 4 + x0..y * stride * 4 + x1];
+        let (pixels, _) = row.as_chunks_mut::<4>();
+        if color[3] == 255 {
+            pixels.fill(color);
+        } else {
+            pixels.iter_mut().for_each(|px| blend(px, color));
         }
     }
 }
@@ -595,6 +607,32 @@ mod tests {
         copy_rows(&mut data, stride, Rect::new(0, 0, 2, 2), Rect::new(4, 4, 7, 7), &src, 3);
         copy_rows(&mut data, stride, full, Rect::new(0, 0, 3, 3), &src, 0);
         assert!(data == fresh());
+    }
+    /// A fill gives every pixel of the rectangle exactly the bytes `blend` gives it, for an opaque, a clear and a
+    /// translucent colour over any background, and leaves the pixels outside the rectangle as they were.
+    #[test]
+    fn a_fill_gives_each_pixel_the_bytes_of_a_blend_and_touches_nothing_outside() {
+        let (stride, h) = (9usize, 5usize);
+        // every byte value turns up as a background channel somewhere
+        let background: Vec<u8> = (0..stride * h * 4).map(|i| (i * 37 % 256) as u8).collect();
+        let r = Rect::new(2, 1, 7, 4);
+        for color in [[200, 10, 30, 255], [0, 0, 0, 255], [9, 8, 7, 0], [255, 255, 255, 0], [60, 40, 20, 128], [1, 2, 3, 4]] {
+            let mut data = background.clone();
+            fill_rows(&mut data, stride, r, color);
+            for y in 0..h {
+                for x in 0..stride {
+                    let i = (y * stride + x) * 4;
+                    let mut want = <[u8; 4]>::try_from(&background[i..i + 4]).unwrap();
+                    if (2..7).contains(&x) && (1..4).contains(&y) {
+                        blend(&mut want, color);
+                    }
+                    assert_eq!(data[i..i + 4], want, "{color:?} at {x},{y}");
+                }
+            }
+        }
+        let mut data = background.clone();
+        fill_rows(&mut data, stride, Rect::new(3, 3, 3, 5), [1, 2, 3, 255]);
+        assert!(data == background, "an empty rectangle writes nothing");
     }
     #[test]
     fn merge_overlapping_nested_empty() {
