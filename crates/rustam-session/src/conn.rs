@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use crate::rundir::RuntimeDir;
+use std::path::PathBuf;
 
 /// How far a view may fall behind the live stream before it is told `TooSlow` and closed.
 const MAX_PENDING: usize = 4 * 1024 * 1024;
@@ -127,13 +128,15 @@ impl Connection {
 }
 
 /// The listening socket and its file: `bind` makes the file, and dropping the connections removes it, on every way
-/// out of the session (end, error, signal). Under systemd `RuntimeDirectory` removes the directory too; under
-/// `--no-cgroup` nothing else would.
+/// out of the session (end, error, signal). The runtime directory the file lives in is held here too, so it drops
+/// after the file has gone (`RuntimeDir` removes it if the session made it, under `--no-cgroup`).
 pub struct Connections {
     pub listener: UnixListener,
     pub peers: BTreeMap<u64, Connection>,
     next_id: u64,
     path: PathBuf,
+    /// Last: fields drop after `Drop::drop` has removed the socket file.
+    _dir: RuntimeDir,
 }
 impl Drop for Connections {
     fn drop(&mut self) {
@@ -143,14 +146,15 @@ impl Drop for Connections {
     }
 }
 impl Connections {
-    pub fn bind(runtime: &Path) -> io::Result<Self> {
-        let path = runtime.join("sock");
+    pub fn bind(runtime: RuntimeDir) -> io::Result<Self> {
+        let path = runtime.path().join("sock");
         let listener = UnixListener::bind(&path)?;
         let this = Self {
             listener,
             peers: BTreeMap::new(),
             next_id: 1,
             path,
+            _dir: runtime,
         };
         std::fs::set_permissions(&this.path, std::fs::Permissions::from_mode(0o600))?;
         this.listener.set_nonblocking(true)?;

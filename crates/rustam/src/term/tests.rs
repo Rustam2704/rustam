@@ -343,11 +343,11 @@ fn a_block_closed_by_later_bytes_is_painted_without_any_tick() {
     push(&p, Message::Output(b"\x1b[?2026hinside the block".to_vec()));
     p.wake(&mut cx);
     assert_eq!(p.stats.frames(), base, "no frame inside an unclosed block");
-    assert!(!p.armed, "nothing was marked, so nothing waits for a frame signal");
+    assert!(p.armed.is_none(), "nothing was marked, so nothing waits for a frame signal");
     push(&p, Message::Output(b"\x1b[?2026l".to_vec()));
     p.wake(&mut cx);
     assert_eq!(p.stats.frames(), base + 1, "the closing bytes give the frame");
-    assert!(p.armed);
+    assert!(p.armed.is_some());
 }
 
 #[test]
@@ -358,10 +358,10 @@ fn a_frame_that_changes_nothing_does_not_wait_for_a_frame_signal() {
     // a colour query changes no cell
     push(&p, Message::Output(b"\x1b[0m".to_vec()));
     p.wake(&mut cx);
-    assert!(!p.armed);
+    assert!(p.armed.is_none());
     push(&p, Message::Output(b"x".to_vec()));
     p.wake(&mut cx);
-    assert!(p.armed, "the next bytes are painted at once");
+    assert!(p.armed.is_some(), "the next bytes are painted at once");
 }
 
 // ---- the behaviour of the old hub's terminal (see `behave`) ----
@@ -1182,6 +1182,23 @@ fn the_glide_asks_for_its_tick_while_it_runs() {
     cq.take_deadline();
     q.tick(now, &mut cq);
     assert!(cq.take_deadline().is_none());
+}
+
+/// The node holds its frame ticks itself (`Pane::tick_due`): the glide's next line while it runs, and nothing once
+/// input stopped it between two ticks, so a window that reads the set takes no tick for it.
+#[test]
+fn a_glide_stopped_between_ticks_holds_no_tick() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    long_history(&mut p, &mut cx);
+    let lifted = flick(&mut p, &mut cx);
+    let now = lifted + Duration::from_millis(16);
+    p.tick(now, &mut cx);
+    let asked = cx.take_deadline();
+    assert!(p.tick_due().is_some() && p.tick_due() == asked, "the node holds the tick it asked for: {:?} {asked:?}", p.tick_due());
+    p.stop_fling();
+    assert_eq!(p.tick_due(), p.armed, "the stopped glide holds no tick");
+    p.tick(now + Duration::from_millis(16), &mut cx);
+    assert_eq!(p.tick_due(), None, "nothing more to tick");
 }
 
 /// The glide alone on the window's clock: no other animation commits, so a tick comes only at the time the glide

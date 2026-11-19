@@ -7,6 +7,7 @@ mod paste;
 mod program;
 mod pty;
 mod rules;
+mod rundir;
 mod session;
 mod snapshot;
 #[cfg(test)]
@@ -16,7 +17,7 @@ use calloop::{EventLoop, Interest, Mode, PostAction, RegistrationToken, generic:
 use core::{Action as CoreAction, Core};
 use conn::Connections;
 use rustam_proto::{Resize, Role, frame::Message, names::valid_id};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, FromRawFd};
 use std::os::linux::net::SocketAddrExt;
@@ -689,10 +690,12 @@ fn run(args: Args) -> io::Result<()> {
         program::Program::start(&args.command, &pty.slave, &pty.master, job.path.as_deref())?;
     let runtime = std::env::var_os("RUNTIME_DIRECTORY")
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "RUNTIME_DIRECTORY missing"))?;
-    if args.no_cgroup {
-        fs::create_dir_all(&runtime)?;
-    }
-    let conns = Connections::bind(Path::new(&runtime))?;
+    let runtime = if args.no_cgroup {
+        rundir::RuntimeDir::make(Path::new(&runtime))?
+    } else {
+        rundir::RuntimeDir::given(Path::new(&runtime))
+    };
+    let conns = Connections::bind(runtime)?;
     let cwd = std::env::current_dir()?.to_string_lossy().into_owned();
     let program_name = Path::new(&args.command[0])
         .file_name()

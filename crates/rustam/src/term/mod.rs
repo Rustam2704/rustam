@@ -161,7 +161,8 @@ pub struct Pane {
     generation: u64,
     queue: Vec<Pending>,
     announced: Option<Resize>,
-    armed: bool,
+    /// When the taken frame asked for its tick (`frame_step`); `None` once `tick` came.
+    armed: Option<Instant>,
     unconsumed: bool,
     painted: bool,
     focused: bool,
@@ -243,7 +244,7 @@ impl Pane {
             generation: 0,
             queue: Vec::new(),
             announced: None,
-            armed: false,
+            armed: None,
             unconsumed: false,
             painted: false,
             focused: false,
@@ -513,7 +514,7 @@ impl Pane {
     /// nothing painted in it (a new grid makes a blank one) is not held back: `armed` paces frames, and waiting for the
     /// tick would show the empty background for a frame.
     fn frame_step(&mut self, cx: &mut Cx) {
-        if !self.unconsumed || !self.frames_allowed() || (self.armed && self.painted) {
+        if !self.unconsumed || !self.frames_allowed() || (self.armed.is_some() && self.painted) {
             return;
         }
         // Inside an unclosed synchronized block no frame can be taken: the bytes stay unconsumed until the block
@@ -525,7 +526,7 @@ impl Pane {
         // The tick comes with the frame signal, and a frame signal follows only a commit: the pane arms itself
         // only when it marked something, otherwise the tick would never come and no further frame would be taken.
         if self.take_and_apply(cx) {
-            self.armed = true;
+            self.armed = Some(cx.now());
             cx.request_tick_at(cx.now());
         }
     }
@@ -852,7 +853,7 @@ impl Content for Pane {
     }
 
     fn tick(&mut self, now: Instant, cx: &mut Cx) {
-        self.armed = false;
+        self.armed = None;
         // The glide of a lifted finger goes on the frame clock and asks for its own next tick, whatever `armed` says.
         self.fling_step(now, cx);
         self.frame_step(cx);

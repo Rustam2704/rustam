@@ -177,7 +177,7 @@ fn a_click_after_a_wide_character_in_the_box_sends_the_right_arrows() {
 fn a_new_grid_is_painted_at_once_while_the_frame_is_armed() {
     let (mut p, mut cx) = live(20, 5);
     out(&mut p, &mut cx, b"hello");
-    assert!(p.armed && p.painted, "a frame was taken and waits for its tick");
+    assert!(p.armed.is_some() && p.painted, "a frame was taken and waits for its tick");
     let m = p.glyphs.metrics();
     let bigger = Rect::new(0, 0, (m.cell_w * 30) as i32 + scrollbar::width(120), (m.cell_h * 6) as i32);
     p.set_rect(bigger, 120, &mut cx);

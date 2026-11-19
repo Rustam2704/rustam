@@ -67,6 +67,10 @@ impl Pane {
     pub(super) fn stop_fling(&mut self) {
         self.touch.fling = None;
     }
+    /// The next tick of the running glide (the one `fling_step` asks for), `None` without a glide.
+    pub(super) fn glide_due(&self) -> Option<Instant> {
+        self.touch.fling.as_ref().map(|fling| self.next_glide_tick(fling))
+    }
 
     pub(super) fn touch_event(&mut self, id: i32, phase: TouchPhase, x: f64, y: f64, time_ms: u32, cx: &mut Cx) {
         match phase {

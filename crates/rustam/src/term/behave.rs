@@ -537,6 +537,13 @@ impl Pane {
         [self.core.sync_deadline(), self.touch_due(), self.bar_repeat_due()].into_iter().flatten().min()
     }
 
+    /// The earliest of the node's frame ticks, `None` when it waits for none: a taken frame waits for its tick, and a
+    /// glide of a lifted finger for its next line. A window that hosts the node reads it after every call, so a glide
+    /// stopped by input takes no tick.
+    pub fn tick_due(&self) -> Option<Instant> {
+        [self.armed, self.glide_due()].into_iter().flatten().min()
+    }
+
     // ---- font scale ----
 
     /// The font scale (a factor of the base size) of the original's `set_font_scale`, kept in VTE's limits. The glyphs

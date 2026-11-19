@@ -151,11 +151,11 @@ mod tests {
     fn open_new_makes_its_folder_when_there_is_none() {
         // Without the right to write (the window on sample data): nothing is made, the toast says why.
         let (mut ui, mut cx) = window();
-        let root = std::env::temp_dir().join(format!("rustam-u-k1-open-new-{}", std::process::id()));
+        let root = super::super::test_dir::TestDir::new("u-k1", "open-new");
         let dir = root.join("a").join("b");
-        assert!(!dir.exists());
+        assert!(!root.join("a").exists());
         run(&mut ui, &mut cx, Command::OpenNew(dir.clone()));
-        assert!(!root.exists(), "no folder without the right to register it");
+        assert!(!root.join("a").exists(), "no folder without the right to register it");
         assert_eq!(ui.toasts.current(), Some(("Could not register project: sample data", true)));
         // With the right: made with the folders above it, as the old hub's create_dir_all, and registered.
         let registered = Registered::default();

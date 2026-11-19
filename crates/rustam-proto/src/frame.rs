@@ -39,6 +39,11 @@ pub enum Message {
     HookEvent(HookEvent),
     Accepted,
     Rejected(Rejected),
+    /// Session → view: the session's terminal core panicked and was rebuilt, so the session's core is now empty.
+    /// The session has sent the program `winch`; the program redraws itself and the redraw comes as plain `Output`.
+    /// No snapshot follows. The view empties its own core the same way and keeps its connection state as it was
+    /// (a live view stays live and its input goes at once; an ended one stays ended; before `Welcome` it changes
+    /// nothing and the snapshot that follows works as usual).
     CoreReset,
     Refused(Refused),
     ClaudeSession(ClaudeSession),

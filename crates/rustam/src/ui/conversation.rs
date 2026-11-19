@@ -264,7 +264,7 @@ mod tests {
     /// test: a project with a title and a summary, a conversation with a hub name).
     #[test]
     fn the_references_from_the_loaded_list_are_the_ones_the_old_scan_gave() {
-        let root = std::env::temp_dir().join(format!("rustam-w66-ref-{}", std::process::id()));
+        let root = super::super::test_dir::TestDir::new("w66", "ref");
         let paths = Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") };
         let dir = root.join("work").join("proj");
         let folder = paths.claude.join("projects").join(encode(&dir));

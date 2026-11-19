@@ -212,9 +212,7 @@ impl Win {
             let pending = std::mem::take(&mut self.pending);
             self.pending = crate::app::merge_damage(pending.into_iter().chain(marks), self.bounds());
         }
-        if let Some(at) = cx.take_deadline() {
-            self.clock.request_tick_at(at);
-        }
+        tick_slot(&mut self.clock, self.content.ticks(), cx.take_deadline());
         let asked = cx.take_timer();
         self.timer = timer_slot(self.timer, self.content.dues(), asked);
         if cx.take_quit() {
@@ -507,6 +505,18 @@ fn next_wake(tick: Option<Instant>, timer: Option<Instant>, exit_at: Option<Inst
     [tick, timer, exit_at].into_iter().flatten().min()
 }
 
+/// The frame clock's request after a call of the content, by the same rule as `timer_slot`: a full set (`Dues::Full`)
+/// replaces the request, and the ticks the content asked besides are not read; an asking content adds what it asked.
+fn tick_slot(clock: &mut Clock, ticks: crate::app::Dues, asked: Option<Instant>) {
+    match ticks {
+        crate::app::Dues::Full(set) => clock.replace_request(set),
+        crate::app::Dues::Asked => {
+            if let Some(at) = asked {
+                clock.request_tick_at(at);
+            }
+        }
+    }
+}
 /// The exact-time slot after a call of the content. A content that names its full set (`Dues::Full`) replaces the slot
 /// with it: a time its owner dropped leaves the slot, and an empty set leaves no time for the loop to wake at
 /// (`next_wake`). A content that asks (`Dues::Asked`) adds the time it asked to what the slot holds.
@@ -608,6 +618,35 @@ mod wake_tests {
         // A content that only asks keeps the earliest asked, as before.
         assert_eq!(timer_slot(at(300), Dues::Asked, at(100)), at(100));
         assert_eq!(timer_slot(at(100), Dues::Asked, None), at(100));
+    }
+    /// The frame clock follows the content's full set of ticks: a glide stopped by input between two ticks leaves an
+    /// empty set, and the tick it had asked for is not taken (before, the clock kept every request until its tick and
+    /// woke the loop once for nothing).
+    #[test]
+    fn a_full_set_of_ticks_replaces_the_request_and_an_empty_one_takes_no_tick() {
+        use crate::app::Dues;
+        use super::super::clock::Clock;
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut clock = Clock::default();
+        tick_slot(&mut clock, Dues::of([ms(16)]), Some(ms(16)));
+        assert_eq!(clock.deadline(), Some(ms(16)), "the glide's tick is armed");
+        tick_slot(&mut clock, Dues::of([]), None);
+        assert_eq!(clock.deadline(), None, "the glide stopped: nothing is armed");
+        assert!(!clock.take_due(ms(20)), "no empty tick");
+        assert_eq!(next_wake(clock.deadline(), None, None), None, "nothing wakes the loop");
+        // While a commit waits for its frame signal, the set is armed by that signal, as an asked tick is.
+        tick_slot(&mut clock, Dues::of([ms(30), ms(25)]), None);
+        clock.on_commit();
+        tick_slot(&mut clock, Dues::of([ms(30), ms(25)]), Some(ms(5)));
+        assert_eq!(clock.deadline(), None);
+        clock.on_frame();
+        assert_eq!(clock.deadline(), Some(ms(25)), "the earliest of the set, not what was asked besides");
+        // A content that only asks keeps every request until its tick, as before.
+        let mut asked = Clock::default();
+        tick_slot(&mut asked, Dues::Asked, Some(ms(16)));
+        tick_slot(&mut asked, Dues::Asked, None);
+        assert!(asked.take_due(ms(20)));
     }
     /// The damage of a commit that got no buffer stays pending with what was marked meanwhile (before, `render` returned
     /// the error, the loop ended and the window closed with the damage thrown away).

@@ -20,6 +20,14 @@ impl Clock {
             self.arm();
         }
     }
+    /// The full set of ticks the content holds now (its earliest, or none): it replaces what was requested, so a tick
+    /// no owner holds any more is neither armed nor taken. It is armed as `request_tick_at` arms.
+    pub fn replace_request(&mut self, at: Option<Instant>) {
+        self.requested = at;
+        if !self.awaiting_frame && !self.suspended {
+            self.armed = at;
+        }
+    }
     /// The window committed a frame and asked for its frame signal: ticks wait for that signal.
     pub fn on_commit(&mut self) {
         self.awaiting_frame = true;
