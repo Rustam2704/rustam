@@ -224,8 +224,48 @@ fn only_a_change_of_the_history_or_the_view_marks_the_bar_and_only_the_bar() {
     assert_eq!(p.bar.history, p.core.history_len());
     assert!(p.bar.history > 0);
     let marks = cx.take_marks(whole());
-    assert!(marks.contains(&strip), "the grown history marks the bar: {marks:?}");
-    assert!(marks.iter().filter(|r| **r != strip).all(|r| r.x1 <= p.image.width() as i32), "and the cells, nothing else");
+    let slider = |p: &Pane| scrollbar::thumb(strip, p.bar, 120).unwrap();
+    // the whole lane before, its bottom now: the old place holds the new one
+    let old = scrollbar::thumb(strip, scrollbar::View { history: 0, ..p.bar }, 120).unwrap();
+    assert_eq!(old.intersect(slider(&p)), slider(&p));
+    assert!(marks.contains(&old), "the grown history marks the slider's old and new place: {marks:?}");
+    let bar_marks = |marks: &[Rect]| marks.iter().filter(|r| !r.intersect(strip).empty()).copied().collect::<Vec<_>>();
+    assert_eq!(bar_marks(&marks).len(), 1, "and nothing else of the bar: {marks:?}");
+    assert!(marks.iter().filter(|r| r.intersect(strip).empty()).all(|r| r.x1 <= p.image.width() as i32), "and the cells");
+}
+
+#[test]
+fn moving_the_slider_marks_only_its_old_and_its_new_place() {
+    let (mut p, mut cx) = live(20, 5, 2);
+    let strip = scrollbar::strip(p.rect, 120);
+    history(&mut p, &mut cx);
+    let n = p.core.history_len();
+    let slider = |p: &Pane| scrollbar::thumb(strip, p.bar, 120).unwrap();
+    let bar_marks = |cx: &mut Cx| cx.take_marks(whole()).into_iter().filter(|r| !r.intersect(strip).empty()).collect::<Vec<_>>();
+    bar_marks(&mut cx);
+    // a short scroll: the two places overlap, one rectangle over both
+    let old = slider(&p);
+    p.scroll_view(3);
+    settle(&mut p, &mut cx);
+    let new = slider(&p);
+    assert_ne!(old, new);
+    assert!(old.intersect(new).area() > 0, "{old:?} {new:?}");
+    assert_eq!(bar_marks(&mut cx), vec![Rect::new(old.x0, old.y0.min(new.y0), old.x1, old.y1.max(new.y1))]);
+    // to the oldest line: two places far apart, each alone, the trough between them left as it is
+    let old = new;
+    p.scroll_view(n as i32);
+    settle(&mut p, &mut cx);
+    let new = slider(&p);
+    assert!(new.y1 < old.y0, "{old:?} {new:?}");
+    let mut got = bar_marks(&mut cx);
+    got.sort_by_key(|r| r.y0);
+    assert_eq!(got, vec![new, old]);
+    // the pointer onto the slider and off it: only the slider, for its colour
+    let mid = f64::from(new.y0 + new.y1) / 2.0;
+    p.pointer = (f64::from(new.x0 + 1), mid);
+    p.bar_motion(&mut cx);
+    assert!(p.bar.hot);
+    assert_eq!(bar_marks(&mut cx), vec![new]);
 }
 
 #[test]

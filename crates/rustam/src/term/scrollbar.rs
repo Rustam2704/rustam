@@ -85,6 +85,20 @@ pub(super) fn thumb(strip: Rect, view: View, scale120: u32) -> Option<Rect> {
     Some(Rect::new(lane.x0, lane.y0 + top, lane.x1, lane.y0 + top + len))
 }
 
+/// What a change of the bar from `was` to `now` repaints in the strip: the slider's old place and its new one, the
+/// only parts of the strip a view can change (the trough and its line never do). Nothing when the slider keeps its
+/// place and its colour, as when a grown history moves it by less than a pixel; only its place when just the
+/// highlight changed. The two are marked apart: the damage set joins them when they touch.
+pub(super) fn changed(strip: Rect, was: View, now: View, scale120: u32) -> [Option<Rect>; 2] {
+    let old = thumb(strip, was, scale120);
+    let new = thumb(strip, now, scale120);
+    match (old == new, was.hot == now.hot) {
+        (true, true) => [None, None],
+        (true, false) => [new, None],
+        (false, _) => [old, new],
+    }
+}
+
 /// Where a press on the strip lands, against the slider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Hit {
@@ -162,23 +176,33 @@ impl Pane {
         }
     }
 
-    /// Take the core's history and view into the bar when a frame is taken: a change marks the strip and nothing else.
-    /// `true`: something was marked.
+    /// Take the core's history and view into the bar when a frame is taken: a change marks what it changes of the
+    /// strip ([`changed`]) and nothing else. `true`: something was marked.
     pub(super) fn sync_bar(&mut self, cx: &mut Cx) -> bool {
         let now = self.bar_now();
         if now == self.bar {
             return false;
         }
-        self.bar = now;
-        cx.mark(self.bar_strip());
-        true
+        let was = std::mem::replace(&mut self.bar, now);
+        self.mark_bar_change(was, cx)
     }
 
     fn set_hot(&mut self, hot: bool, cx: &mut Cx) {
         if self.bar.hot != hot {
+            let was = self.bar;
             self.bar.hot = hot;
-            cx.mark(self.bar_strip());
+            self.mark_bar_change(was, cx);
         }
+    }
+
+    /// Mark what the bar's change from `was` to the bar it has now repaints. `true`: something was marked.
+    fn mark_bar_change(&self, was: View, cx: &mut Cx) -> bool {
+        let mut marked = false;
+        for r in changed(self.bar_strip(), was, self.bar, self.scale120).into_iter().flatten() {
+            cx.mark(r);
+            marked = true;
+        }
+        marked
     }
 
     /// The pointer stands on the strip.
@@ -335,6 +359,27 @@ mod tests {
         assert_eq!(drag_offset(strip, v, 120, 0, 180.0, -1000.0), 76);
         assert_eq!(drag_offset(strip, v, 120, 0, 180.0, 1000.0), 0);
         assert_eq!(drag_offset(strip, view(0, 0, 24), 120, 0, 180.0, 0.0), 0);
+    }
+
+    #[test]
+    fn a_change_repaints_only_the_old_and_the_new_place_of_the_slider() {
+        let strip = strip(Rect::new(0, 0, 315, 206), 120);
+        let at = |v: View| thumb(strip, v, 120);
+        // a scroll moves it: both places, the trough and its line are left
+        let (was, now) = (view(76, 0, 24), view(76, 38, 24));
+        assert_eq!(changed(strip, was, now, 120), [at(was), at(now)]);
+        assert_eq!(at(was), Some(Rect::new(304, 155, 312, 203)));
+        // a grown history that moves it by less than a pixel: nothing
+        assert_eq!(at(view(10_000, 0, 24)), at(view(10_001, 0, 24)));
+        assert_eq!(changed(strip, view(10_000, 0, 24), view(10_001, 0, 24), 120), [None, None]);
+        // the highlight alone: its place once
+        let hot = View { hot: true, ..was };
+        assert_eq!(changed(strip, was, hot, 120), [at(was), None]);
+        // to and from the alternate screen: the place it leaves or takes
+        let alt = View { alt: true, ..was };
+        assert_eq!(changed(strip, was, alt, 120), [at(was), None]);
+        assert_eq!(changed(strip, alt, was, 120), [None, at(was)]);
+        assert_eq!(changed(strip, alt, View { history: 90, ..alt }, 120), [None, None]);
     }
 
     #[test]
