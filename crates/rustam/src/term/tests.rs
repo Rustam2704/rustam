@@ -203,7 +203,7 @@ fn shift_by_one_row_repaints_only_the_bottom_row() {
     assert!(image.in_order() == reference.in_order(), "shifted picture differs from a full repaint");
 }
 
-/// The picture is in the canvas's order (R, G, B, A), which the node copies without a swap: a red, a green and a blue
+/// The picture is R, G, B, A (the canvas swaps red and blue as it copies it in): a red, a green and a blue
 /// full block (drawn as exact rectangles) and a true-colour background hold their colours byte for byte. The default
 /// background is black and hid a swap; these colours do not.
 #[test]
@@ -1407,7 +1407,8 @@ fn a_shifted_picture_reaches_the_canvas_in_screen_order() {
     assert!(!p.image.parts()[1].1.is_empty(), "the ring is turned: the picture comes in two runs");
     let marks = cx.take_marks(bounds);
     p.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: fw, h: fh }, &mut fonts, 120), &marks);
-    let picture = p.image.in_order();
+    // the picture is R, G, B, A; the canvas holds it with red and blue swapped (B, G, R, A)
+    let picture: Vec<u8> = p.image.in_order().as_chunks::<4>().0.iter().flat_map(|q| [q[2], q[1], q[0], q[3]]).collect();
     let (w, stride) = (p.image.width() as usize * 4, fw as usize * 4);
     let data = &frame;
     for y in 0..p.image.height() as usize {

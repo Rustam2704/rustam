@@ -1,5 +1,5 @@
-//! The node's own picture of the screen: `cols*cell_w` by `rows*cell_h` pixels, bytes R G B A (opaque), the
-//! canvas's own order: the node copies it into the canvas row by row, without a per-pixel swap.
+//! The node's own picture of the screen: `cols*cell_w` by `rows*cell_h` pixels, bytes R G B A (opaque): the node
+//! copies it into the canvas row by row, and the copy puts it in the canvas's order (`app::Canvas::copy_block`).
 //! One terminal row is one contiguous slice of it, which is what `paint_row` fills.
 //! The rows are a ring: terminal row `r` lives at slot `(first + r) % rows`, so a shift of the screen moves `first`
 //! instead of the pixels. `parts` hands the picture out in screen order as two runs of rows, before and after the seam.

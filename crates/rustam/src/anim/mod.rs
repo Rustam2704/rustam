@@ -272,8 +272,8 @@ impl Players {
         let Some(tick) = node.last_tick else { return; };
         let rect = node.rect;
         let raw = self.assets.frame(node.asset, rect.width() as u32, rect.height() as u32, tick, node.fps);
-        // tlottie returns premultiplied RGBA. Composite over the already drawn panel,
-        // then let Canvas copy the resulting opaque block under its damage clip.
+        // tlottie returns premultiplied RGBA. Composite over the already drawn panel (read back as RGBA,
+        // `app::canvas_px`), then let Canvas copy the resulting opaque block under its damage clip.
         let stride = canvas.target.w as usize;
         let background = &*canvas.target.data;
         let mut composed = raw.to_vec();
@@ -288,13 +288,15 @@ impl Players {
                 if col >= stride { continue; }
                 let dst = (row * stride + col) * 4;
                 if dst + 4 > background.len() { continue; }
+                let b = &background[dst..dst + 4];
+                let under = crate::app::canvas_px([b[0], b[1], b[2], b[3]]);
                 let inv = 255 - u16::from(composed[src + 3]);
                 for channel in 0..3 {
                     composed[src + channel] = (u16::from(composed[src + channel])
-                        + (u16::from(background[dst + channel]) * inv + 127) / 255).min(255) as u8;
+                        + (u16::from(under[channel]) * inv + 127) / 255).min(255) as u8;
                 }
                 composed[src + 3] = (u16::from(composed[src + 3])
-                    + (u16::from(background[dst + 3]) * inv + 127) / 255).min(255) as u8;
+                    + (u16::from(under[3]) * inv + 127) / 255).min(255) as u8;
             }
         }
         canvas.copy_block(rect, &composed, rect.width() as u32);
@@ -370,11 +372,35 @@ mod tests {
             let mut canvas = Canvas::new(crate::app::Target { data: &mut d, w: 10, h: 10 }, fonts, 120);
             p.draw(1, &mut canvas, &[r], opacity);
             let i = (5 * 10 + 5) * 4;
-            [d[i], d[i + 1], d[i + 2]]
+            let px = crate::app::canvas_px([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+            [px[0], px[1], px[2]]
         };
         let (full, dim) = (shot(1.0, &mut fonts), shot(0.4, &mut fonts));
         assert_eq!(full, [0xe8, 0xc5, 0x47], "the yellow dot over the black frame");
         for (f, d) in full.iter().zip(dim) { assert!((i32::from(*f) * 2 / 5 - i32::from(d)).abs() <= 1, "{full:?} at 0.4 is {dim:?}"); }
+    }
+    /// A dimmed film is laid over what the canvas already shows, colour by colour: over a blue fill the yellow dot at
+    /// 0.4 is the dot's share plus the blue's rest, red over red and blue over blue (the canvas keeps B, G, R, A).
+    #[test]
+    fn a_dimmed_film_lies_over_a_coloured_background_channel_by_channel() {
+        let Ok(mut fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let now = Instant::now();
+        let r = Rect::new(0, 0, 10, 10);
+        let mut p = Players::new(now, Arc::default());
+        p.sync(&[(1, STATUS_WORKING, r, 15.0, false)], now, &mut Cx::default());
+        let mut d = vec![0u8; 10 * 10 * 4];
+        let mut canvas = Canvas::new(crate::app::Target { data: &mut d, w: 10, h: 10 }, &mut fonts, 120);
+        let blue = [10u8, 60, 200, 255];
+        canvas.fill_rect(r, blue);
+        p.draw(1, &mut canvas, &[r], 0.4);
+        let i = (5 * 10 + 5) * 4;
+        let got = crate::app::canvas_px([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+        // the dot is opaque yellow (the test above): at 0.4 its share is 102 of 255
+        let film = [0xe8u16, 0xc5, 0x47];
+        for c in 0..3 {
+            let want = (f32::from(film[c]) * 0.4).round() as u16 + (u16::from(blue[c]) * (255 - 102) + 127) / 255;
+            assert!((i32::from(got[c]) - i32::from(want)).abs() <= 1, "channel {c}: {got:?}, want about {want}");
+        }
     }
     /// The working dot (18 pictures a cycle, a cosine 255 -> 64 -> 255) changes at 14 ticks of 18: the ticks whose
     /// picture stands by no more than the largest step at 15 a second from the one shown are left out, the brightest

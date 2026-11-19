@@ -1,9 +1,10 @@
 //! The window's picture and the shm buffers that carry it to the compositor (decision d117, step K1).
 //!
-//! * `Chain.picture` is the one truth of what the window looks like: premultiplied R G B A bytes the content draws into
-//!   (`app::Canvas` over `picture_mut`). One chain per buffer size; a new size replaces it whole.
-//! * The compositor gets the picture in shm buffers, `wl_shm` ARGB8888 (bytes B G R A), the one format every compositor
-//!   has. There are as many buffers as the compositor keeps busy: KWin holds the one shown until the next commit (two
+//! * `Chain.picture` is the one truth of what the window looks like: the bytes the content draws into (`app::Canvas`
+//!   over `picture_mut`), in the canvas's order (`app::canvas_px`: premultiplied B G R A). One chain per buffer size; a
+//!   new size replaces it whole.
+//! * The compositor gets the picture in shm buffers, `wl_shm` ARGB8888 (bytes B G R A, the picture's own order, so it
+//!   is copied as it is), the one format every compositor has. There are as many buffers as the compositor keeps busy: KWin holds the one shown until the next commit (two
 //!   in turn), mutter and wlroots let it go once read (one). Each remembers what changed since it was last written
 //!   (`stale`); `take` brings a free one up to date for its `stale` and the frame's damage, and the window attaches it.
 //! * A buffer is free when sctk has seen its `wl_buffer.release` (that event wakes the loop): nothing here polls or
@@ -108,7 +109,7 @@ impl<B: Held> Chain<B> {
         let stale = std::mem::take(&mut slot.stale);
         let stride = size.w as usize * 4;
         for r in &stale {
-            write_bgra(bytes, stride, &self.picture, *r);
+            copy_rect(bytes, stride, &self.picture, *r);
         }
         let present_bytes = stale.iter().map(|r| r.area()).sum::<u64>() * 4;
         Ok(Taken { index, present_bytes, stale_outside_bytes })
@@ -155,21 +156,15 @@ impl Chain<ShmBuffer> {
     }
 }
 
-/// Rows of `rect` from the premultiplied R G B A picture into the buffer as ARGB8888 (little endian: B G R A): each
-/// pixel read as one `u32`, red and blue swapped.
-fn write_bgra(dst: &mut [u8], stride: usize, src: &[u8], rect: Rect) {
+/// Rows of `rect` from the picture into the buffer, one `copy_from_slice` a row: the picture is already in the buffer's
+/// byte order (ARGB8888, little endian: B G R A).
+fn copy_rect(dst: &mut [u8], stride: usize, src: &[u8], rect: Rect) {
     if rect.empty() {
         return;
     }
     let (a, b) = (rect.x0 as usize * 4, rect.x1 as usize * 4);
     for y in rect.y0 as usize..rect.y1 as usize {
-        let (srow, drow) = (&src[y * stride + a..y * stride + b], &mut dst[y * stride + a..y * stride + b]);
-        let (spx, _) = srow.as_chunks::<4>();
-        let (dpx, _) = drow.as_chunks_mut::<4>();
-        for (s, d) in spx.iter().zip(dpx) {
-            let v = u32::from_le_bytes(*s);
-            *d = ((v & 0xFF00_FF00) | ((v >> 16) & 0xFF) | ((v & 0xFF) << 16)).to_le_bytes();
-        }
+        dst[y * stride + a..y * stride + b].copy_from_slice(&src[y * stride + a..y * stride + b]);
     }
 }
 
@@ -209,13 +204,8 @@ mod tests {
         }
     }
 
-    /// The picture as the buffer must hold it.
-    fn bgra(picture: &[u8]) -> Vec<u8> {
-        picture.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect()
-    }
-
     /// Commit after commit, each changing the picture inside its damage only, the buffer handed out equals the picture
-    /// (B G R A) under either release policy; KWin's needs two buffers, mutter's one, and the bytes written are the
+    /// byte for byte (both B G R A) under either release policy; KWin's needs two buffers, mutter's one, and the bytes written are the
     /// damage alone once every buffer has been filled.
     fn run(policy: Policy) -> (usize, u64, u64) {
         let size = Size { w: 23, h: 17 };
@@ -253,7 +243,7 @@ mod tests {
                     Ok(FakeBuf { bytes: vec![0xEE; s.w as usize * s.h as usize * 4], held: held.clone(), id })
                 })
                 .expect("a buffer");
-            assert_eq!(chain.buffer(taken.index).bytes, bgra(&chain.picture), "{policy:?} frame {frame}: the buffer is the picture");
+            assert_eq!(chain.buffer(taken.index).bytes, chain.picture, "{policy:?} frame {frame}: the buffer is the picture");
             if frame > 2 {
                 present += taken.present_bytes;
                 outside += taken.stale_outside_bytes;
@@ -315,16 +305,16 @@ mod tests {
         let t = chain.take_with(&[], make(&held)).expect("the released buffer");
         assert_eq!(t.index, 3);
         assert_eq!(t.present_bytes, 4, "the waiting pixel only");
-        assert_eq!(&chain.buffer(3).bytes[(4 + 1) * 4..(4 + 1) * 4 + 4], &[7, 8, 9, 6]);
+        assert_eq!(&chain.buffer(3).bytes[(4 + 1) * 4..(4 + 1) * 4 + 4], &[9, 8, 7, 6]);
     }
 
     #[test]
-    fn a_pixel_is_written_with_red_and_blue_swapped_inside_the_rectangle_only() {
+    fn a_pixel_is_copied_as_it_is_inside_the_rectangle_only() {
         let (w, h) = (3usize, 2usize);
         let src: Vec<u8> = (0..w * h * 4).map(|i| i as u8).collect();
         let mut dst = vec![0xEEu8; w * h * 4];
-        write_bgra(&mut dst, w * 4, &src, Rect::new(1, 0, 3, 1));
-        assert_eq!(&dst[4..12], &[6, 5, 4, 7, 10, 9, 8, 11]);
+        copy_rect(&mut dst, w * 4, &src, Rect::new(1, 0, 3, 1));
+        assert_eq!(&dst[4..12], &[4, 5, 6, 7, 8, 9, 10, 11]);
         assert_eq!(&dst[0..4], &[0xEE; 4]);
         assert_eq!(&dst[12..], &[0xEE; 12], "row 1 untouched");
     }

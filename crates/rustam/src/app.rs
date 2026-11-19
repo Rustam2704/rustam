@@ -356,8 +356,28 @@ impl Cx {
     }
 }
 
-/// The pixels a canvas draws into: premultiplied R, G, B, A, rows of `w` pixels, `h` rows (`data` holds exactly
-/// `w * h * 4` bytes). The window's is its picture (`wl::present::Chain::picture_mut`).
+/// The byte order of every canvas, stated here once: premultiplied B, G, R, A, which is `wl_shm` ARGB8888 read as
+/// little-endian bytes, the format of the window's buffers (`wl::present`), so the picture goes into them as it is.
+/// Colours and pictures come in R, G, B, A (the content's colours, tiny-skia's `Pixmap`: badges, icons, glyphs; the
+/// terminal's picture; films). Each is put in this order by `canvas_px` or `rgba_row_to_canvas`, in the pass that
+/// brings it into the canvas. The swap of red and blue is its own inverse: `canvas_px` also reads a canvas pixel back
+/// as R, G, B, A.
+pub fn canvas_px([r, g, b, a]: [u8; 4]) -> [u8; 4] {
+    [b, g, r, a]
+}
+/// A row of R G B A pixels written into a canvas row of the same length in the canvas's order (`canvas_px`), each
+/// pixel read as one `u32` with red and blue swapped.
+pub fn rgba_row_to_canvas(dst: &mut [u8], src: &[u8]) {
+    let (spx, _) = src.as_chunks::<4>();
+    let (dpx, _) = dst.as_chunks_mut::<4>();
+    for (s, d) in spx.iter().zip(dpx) {
+        let v = u32::from_le_bytes(*s);
+        *d = ((v & 0xFF00_FF00) | ((v >> 16) & 0xFF) | ((v & 0xFF) << 16)).to_le_bytes();
+    }
+}
+
+/// The pixels a canvas draws into: the canvas's order (`canvas_px`: premultiplied B, G, R, A), rows of `w` pixels,
+/// `h` rows (`data` holds exactly `w * h * 4` bytes). The window's is its picture (`wl::present::Chain::picture_mut`).
 pub struct Target<'a> {
     pub data: &'a mut [u8],
     pub w: u32,
@@ -406,7 +426,7 @@ impl<'a> Canvas<'a> {
             return;
         }
         let width = self.target.w as usize;
-        fill_rows(self.target.data, width, r, color);
+        fill_rows(self.target.data, width, r, canvas_px(color));
     }
     /// Lay a premultiplied picture (badges, theme icons, the usage ring, thumbnails) over `dst`, inside the clip, its
     /// coverage times `opacity`; scaled to `dst` by the nearest pixel (1:1 when the sizes match). See [`blend_rows`].
@@ -427,6 +447,7 @@ impl<'a> Canvas<'a> {
         if r.empty() {
             return;
         }
+        let (fill, stroke) = (canvas_px(fill), canvas_px(stroke));
         let width = self.target.w as usize;
         let data = &mut *self.target.data;
         for y in r.y0..r.y1 {
@@ -442,8 +463,8 @@ impl<'a> Canvas<'a> {
             }
         }
     }
-    /// Put a picture in the canvas's own byte order (premultiplied R, G, B, A, rows of `src_width` pixels) at `dst`,
-    /// inside the clip; see [`copy_rows`]. Returns the bytes copied (for `--stats`).
+    /// Put a premultiplied R, G, B, A picture (rows of `src_width` pixels) at `dst`, inside the clip, in the canvas's
+    /// order; see [`copy_rows`]. Returns the bytes copied (for `--stats`).
     pub fn copy_block(&mut self, dst: Rect, src: &[u8], src_width: u32) -> usize {
         let clip = self.clip;
         let stride = self.target.w as usize;
@@ -472,7 +493,8 @@ impl<'a> Canvas<'a> {
             for px in r.x0..r.x1 {
                 let si = (((py - y) as usize * w as usize) + (px - x) as usize) * 4;
                 let di = (py as usize * stride + px as usize) * 4;
-                let src = &pixmap.data()[si..si + 4];
+                let s = &pixmap.data()[si..si + 4];
+                let src = canvas_px([s[0], s[1], s[2], s[3]]);
                 let inv = 255 - src[3] as u16;
                 for c in 0..3 {
                     data[di + c] =
@@ -484,7 +506,8 @@ impl<'a> Canvas<'a> {
         }
     }
 }
-/// Lay the premultiplied `color` over `r` (inside `data`, rows of `stride` pixels) as [`blend`] lays it on each pixel.
+/// Lay the premultiplied `color` (in the canvas's order) over `r` (inside `data`, rows of `stride` pixels) as [`blend`]
+/// lays it on each pixel.
 /// `blend` gives the colour itself for alpha 255 and leaves the pixel as it is for alpha 0, so an opaque colour is
 /// written into each row by a plain copy and a clear one writes nothing; only a translucent colour is blended.
 fn fill_rows(data: &mut [u8], stride: usize, r: Rect, color: [u8; 4]) {
@@ -502,9 +525,10 @@ fn fill_rows(data: &mut [u8], stride: usize, r: Rect, color: [u8; 4]) {
         }
     }
 }
-/// Copy the part of the picture `src` (rows of `src_width` pixels, 4 bytes each, the same byte order as `data`) that
-/// lands on `dst` ∩ `clip` into `data` (rows of `stride` pixels), one `copy_from_slice` per row. Pixels right of the
-/// picture's width and below its end are left as they were. `clip` lies inside `data`. Returns the bytes copied.
+/// Copy the part of the picture `src` (rows of `src_width` pixels, premultiplied R, G, B, A) that lands on `dst` ∩
+/// `clip` into `data` (rows of `stride` pixels, the canvas's order), row by row with red and blue swapped in the same
+/// pass (`rgba_row_to_canvas`). Pixels right of the picture's width and below its end are left as they were. `clip`
+/// lies inside `data`. Returns the bytes copied.
 fn copy_rows(data: &mut [u8], stride: usize, clip: Rect, dst: Rect, src: &[u8], src_width: u32) -> usize {
     let r = dst.intersect(clip);
     if r.empty() || src_width == 0 {
@@ -525,7 +549,7 @@ fn copy_rows(data: &mut [u8], stride: usize, clip: Rect, dst: Rect, src: &[u8], 
             break;
         }
         let di = (y as usize * stride + r.x0 as usize) * 4;
-        data[di..di + n * 4].copy_from_slice(&src[si..si + n * 4]);
+        rgba_row_to_canvas(&mut data[di..di + n * 4], &src[si..si + n * 4]);
         copied += n * 4;
     }
     copied
@@ -595,7 +619,7 @@ fn blend_rows(data: &mut [u8], stride: usize, clip: Rect, dst: Rect, picture: &P
                 continue;
             }
             let i = (di + x as usize) * 4;
-            blend(&mut data[i..i + 4], [p.red(), p.green(), p.blue(), (f32::from(p.alpha()) * opacity).round() as u8]);
+            blend(&mut data[i..i + 4], canvas_px([p.red(), p.green(), p.blue(), (f32::from(p.alpha()) * opacity).round() as u8]));
         }
     }
 }
@@ -628,13 +652,18 @@ mod tests {
         assert_eq!(area_outside(&[a], &[Rect::new(0, 0, 6, 20), Rect::new(4, 0, 7, 20)]), 2 * 5);
         assert_eq!(area_outside(&[a, Rect::new(20, 0, 22, 2)], &[]), 35 + 4);
     }
-    /// The block lands shifted by its rectangle, is cut by the clip and by the canvas, keeps its bytes as they are
-    /// (the picture is in the canvas's order: no channel is swapped), and leaves what lies right of a narrower
-    /// picture and below a shorter one untouched.
+    /// The block lands shifted by its rectangle, is cut by the clip and by the canvas, comes in as R, G, B, A and lands
+    /// with red and blue swapped (the canvas's order) and nothing else changed, and leaves what lies right of a
+    /// narrower picture and below a shorter one untouched.
     #[test]
-    fn a_block_is_copied_row_by_row_shifted_clipped_and_unswapped() {
+    fn a_block_is_copied_row_by_row_shifted_clipped_and_put_in_the_canvas_order() {
         let (stride, h) = (8usize, 6usize);
         let px = |x: usize, y: usize| [x as u8 * 10 + 1, y as u8 * 10 + 2, 200, 255 - x as u8];
+        // where pixel (x, y) of the picture lands: the same bytes, red and blue swapped
+        let put = |x: usize, y: usize| {
+            let [r, g, b, a] = px(x, y);
+            [b, g, r, a]
+        };
         // a 3x3 picture: pixel (x, y) is px(x, y)
         let src: Vec<u8> = (0..3).flat_map(|y| (0..3).flat_map(move |x| px(x, y))).collect();
         let at = |data: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&data[(y * stride + x) * 4..][..4]).unwrap();
@@ -648,7 +677,7 @@ mod tests {
         for y in 0..h {
             for x in 0..stride {
                 let inside = (2..5).contains(&x) && (1..4).contains(&y);
-                assert_eq!(at(&data, x, y), if inside { px(x - 2, y - 1) } else { empty }, "{x},{y}");
+                assert_eq!(at(&data, x, y), if inside { put(x - 2, y - 1) } else { empty }, "{x},{y}");
             }
         }
         // the clip cuts the left column and the top row: the rest stays where it was, from the right source pixels
@@ -657,17 +686,17 @@ mod tests {
         for y in 0..h {
             for x in 0..stride {
                 let inside = (3..5).contains(&x) && (2..4).contains(&y);
-                assert_eq!(at(&data, x, y), if inside { px(x - 2, y - 1) } else { empty }, "clipped {x},{y}");
+                assert_eq!(at(&data, x, y), if inside { put(x - 2, y - 1) } else { empty }, "clipped {x},{y}");
             }
         }
         // the rectangle is wider than the picture and runs past its end; a cut-short last row is copied as far as it goes
         let mut data = fresh();
         copy_rows(&mut data, stride, full, Rect::new(6, 4, 8, 6), &src[..(3 + 1) * 4], 3);
-        assert_eq!((at(&data, 6, 4), at(&data, 7, 4)), (px(0, 0), px(1, 0)));
-        assert_eq!((at(&data, 6, 5), at(&data, 7, 5)), (px(0, 1), empty), "the source ends after one pixel of row 1");
+        assert_eq!((at(&data, 6, 4), at(&data, 7, 4)), (put(0, 0), put(1, 0)));
+        assert_eq!((at(&data, 6, 5), at(&data, 7, 5)), (put(0, 1), empty), "the source ends after one pixel of row 1");
         let mut data = fresh();
         copy_rows(&mut data, stride, full, Rect::new(0, 0, 8, 6), &src, 3);
-        assert_eq!((at(&data, 2, 2), at(&data, 3, 0), at(&data, 0, 3)), (px(2, 2), empty, empty));
+        assert_eq!((at(&data, 2, 2), at(&data, 3, 0), at(&data, 0, 3)), (put(2, 2), empty, empty));
         // nothing for an empty intersection or a picture without width
         let mut data = fresh();
         copy_rows(&mut data, stride, Rect::new(0, 0, 2, 2), Rect::new(4, 4, 7, 7), &src, 3);
@@ -818,7 +847,8 @@ mod tests {
                     let px = Rect::new(dst.x0 + x, dst.y0 + y, dst.x0 + x + 1, dst.y0 + y + 1).intersect(clip);
                     if px.empty() { continue; }
                     let i = (px.y0 as usize * cw + px.x0 as usize) * 4;
-                    blend(&mut want[i..i + 4], [p.red(), p.green(), p.blue(), (f32::from(p.alpha()) * opacity).round() as u8]);
+                    // the canvas keeps B, G, R, A
+                    blend(&mut want[i..i + 4], [p.blue(), p.green(), p.red(), (f32::from(p.alpha()) * opacity).round() as u8]);
                 }
             }
             let mut got = canvas.clone();
@@ -826,5 +856,74 @@ mod tests {
             assert_eq!(got, want, "{dst:?} at {opacity}");
             assert_ne!(got, canvas, "{dst:?}: something was laid");
         }
+    }
+    /// A background whose red and blue differ everywhere, as R, G, B, A (`old`) and as the canvas holds it.
+    fn coloured_background(w: usize, h: usize) -> (Vec<u8>, Vec<u8>) {
+        let old: Vec<u8> = (0..w * h).flat_map(|i| [(i * 7 % 200) as u8 + 40, (i * 13 % 256) as u8, (i * 3 % 30) as u8, 255]).collect();
+        let canvas = old.as_chunks::<4>().0.iter().flat_map(|p| canvas_px(*p)).collect();
+        (old, canvas)
+    }
+    /// The canvas's bytes are what a canvas of R, G, B, A would hold, with red and blue swapped.
+    fn swapped(old: &[u8]) -> Vec<u8> {
+        old.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect()
+    }
+    /// Coloured text and an emoji laid over a coloured background: every pixel is the R, G, B, A sum of the glyph
+    /// picture and the background under it, with red and blue swapped.
+    #[test]
+    fn a_coloured_glyph_and_an_emoji_land_as_the_rgba_blend_with_red_and_blue_swapped() {
+        let Ok(mut fonts) = Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let style = text::TextStyle { family: "DejaVu Sans".into(), size_px: 18.0, colour: [230, 60, 20, 255], tabular_figures: false, bold: false, dpr: 1.0, opacity: 1.0 };
+        let value = "Ab\u{1F600}";
+        let (cw, ch) = (60usize, 30usize);
+        let (x, y) = (3, 2);
+        // the glyph picture as `draw_text` makes it at scale 1
+        let run = fonts.shape(value, &style);
+        let (w, h) = ((run.width.ceil() as u32 + 2) as usize, (run.height.ceil() as u32 + 2) as usize);
+        let mut glyphs = Pixmap::new(w as u32, h as u32).unwrap();
+        fonts.draw(&mut glyphs, &run, &style);
+        let g = glyphs.data();
+        assert!(g.as_chunks::<4>().0.iter().any(|p| p[3] > 0 && p[0] != p[2]), "the glyphs have colour");
+        let (mut old, mut data) = coloured_background(cw, ch);
+        // the R, G, B, A blend, as the canvas did it before it kept B, G, R, A
+        for py in 0..h.min(ch - y) {
+            for px in 0..w.min(cw - x) {
+                let (si, di) = ((py * w + px) * 4, ((py + y) * cw + px + x) * 4);
+                let inv = 255 - u16::from(g[si + 3]);
+                for c in 0..4 {
+                    old[di + c] = (u16::from(g[si + c]) + (u16::from(old[di + c]) * inv + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+        Canvas::new(Target { data: &mut data, w: cw as u32, h: ch as u32 }, &mut fonts, 120).draw_text(x as i32, y as i32, value, &style);
+        assert!(data == swapped(&old), "the text's bytes are the R, G, B, A ones with red and blue swapped");
+    }
+    /// A translucent fill and a rounded rectangle with a stroke over a coloured background: the bytes a canvas of R, G,
+    /// B, A got from `blend`, with red and blue swapped.
+    #[test]
+    fn a_translucent_fill_and_a_rounded_rectangle_land_as_the_rgba_blend_with_red_and_blue_swapped() {
+        let (cw, ch) = (16usize, 12usize);
+        let Ok(mut fonts) = Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let (fill, round, stroke) = ([60u8, 40, 20, 128], [200u8, 30, 90, 200], [10u8, 120, 240, 255]);
+        let (r, rr) = (Rect::new(2, 1, 11, 9), Rect::new(4, 3, 15, 12));
+        let (mut old, mut data) = coloured_background(cw, ch);
+        for y in 0..ch {
+            for x in 0..cw {
+                let i = (y * cw + x) * 4;
+                if (2..11).contains(&x) && (1..9).contains(&y) {
+                    blend(&mut old[i..i + 4], fill);
+                }
+                let (inside, line) = round_cover(rr, 4, 1.5, x as i32, y as i32);
+                if inside > 0.0 {
+                    blend(&mut old[i..i + 4], covered(round, inside));
+                }
+                if line > 0.0 {
+                    blend(&mut old[i..i + 4], covered(stroke, line));
+                }
+            }
+        }
+        let mut canvas = Canvas::new(Target { data: &mut data, w: cw as u32, h: ch as u32 }, &mut fonts, 120);
+        canvas.fill_rect(r, fill);
+        canvas.rounded_rect(rr, 4, round, stroke, 1.5);
+        assert!(data == swapped(&old), "the fills' bytes are the R, G, B, A ones with red and blue swapped");
     }
 }
