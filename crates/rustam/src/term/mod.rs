@@ -182,6 +182,12 @@ pub struct Pane {
     bar_pressed: Option<u32>,
     /// The slider is dragged: where the press was (device px, height) and the view's offset then.
     bar_drag: Option<(f64, usize)>,
+    /// The trough is held for paging (Shift+left, middle): towards older lines or not, and when the next page comes.
+    bar_repeat: Option<(bool, Instant)>,
+    /// The pointer stands over the node: from its enter or move until it leaves.
+    pointer_in: bool,
+    /// The shape the node last named for the pointer since it came (`sync_pointer_shape`).
+    shape_said: Option<rustam_tree::Cursor>,
 }
 
 fn glyphs_at(look: &Look, scale120: u32, font_scale: f64) -> Result<Glyphs, String> {
@@ -252,6 +258,9 @@ impl Pane {
             bar: scrollbar::View::default(),
             bar_pressed: None,
             bar_drag: None,
+            bar_repeat: None,
+            pointer_in: false,
+            shape_said: None,
         })
     }
 
@@ -290,6 +299,7 @@ impl Pane {
         self.announce_size(cx);
         self.frame_step(cx);
         self.sync_ime(cx);
+        self.sync_pointer_shape(cx);
     }
 
     /// Where the input method is wanted: only with the keyboard focus and a live session, at the cursor's cell
@@ -790,12 +800,21 @@ impl Content for Pane {
             }
             InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => {
                 self.pointer = self.device(*x, *y);
+                // the window named the text bar before giving the move to the node: the node's word comes after it
+                self.pointer_in = true;
+                self.shape_said = None;
                 // the slider's drag first, then a selection's; the strip itself is not the program's
                 if !self.bar_motion(cx) && !self.drag_to() && (self.held.is_some() || !self.over_bar()) {
                     self.mouse(MouseKind::Move, self.held.unwrap_or(3), cx);
                 }
             }
-            InputEvent::PointerLeave => self.bar_leave(cx),
+            // The pointer left: what it held is let go, as at its release (the slider, the paging, a selection's drag).
+            InputEvent::PointerLeave => {
+                self.pointer_in = false;
+                self.shape_said = None;
+                self.bar_leave(cx);
+                self.selection_let_go(cx);
+            }
             InputEvent::PointerButton { x, y, button, pressed } => {
                 if !self.bar_button(*x, *y, *button, *pressed, cx) {
                     self.button_event(*x, *y, *button, *pressed, cx);
@@ -825,6 +844,7 @@ impl Content for Pane {
         }
         self.frame_step(cx);
         self.sync_ime(cx);
+        self.sync_pointer_shape(cx);
     }
 
     fn tick(&mut self, now: Instant, cx: &mut Cx) {
@@ -833,6 +853,7 @@ impl Content for Pane {
         self.fling_step(now, cx);
         self.frame_step(cx);
         self.sync_ime(cx);
+        self.sync_pointer_shape(cx);
     }
 
     fn accepts_drop(&self, x: f64, y: f64) -> bool {
@@ -870,17 +891,21 @@ impl Content for Pane {
         }
         self.frame_step(cx);
         self.sync_ime(cx);
+        self.sync_pointer_shape(cx);
     }
 
-    /// The end of a synchronized-output block (the core checks its own deadline) and the long touch of a finger; what
+    /// The end of a synchronized-output block (the core checks its own deadline), the long touch of a finger and the
+    /// next page of a held trough; what
     /// is still waiting is asked for again. Texts for the input box wait in the session, not here
     /// (`rustam-session/src/paste.rs`).
     fn timer(&mut self, now: Instant, cx: &mut Cx) {
         self.touch_timer(now);
+        self.bar_repeat_step(now);
         self.core.expire_sync();
         self.unconsumed = true;
         self.frame_step(cx);
         self.sync_ime(cx);
+        self.sync_pointer_shape(cx);
         self.request_timer(cx);
     }
 }

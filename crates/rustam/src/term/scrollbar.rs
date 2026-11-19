@@ -6,6 +6,8 @@
 //! The slider follows the history the way GTK places it for VTE's adjustment: the page is the screen, the range is the
 //! history plus the screen.
 
+use std::time::{Duration, Instant};
+
 use super::Pane;
 use super::behave::{BTN_LEFT, BTN_MIDDLE};
 use crate::app::{Canvas, Cx, Rect, edge_px};
@@ -22,6 +24,11 @@ const TROUGH: [u8; 4] = [0x00, 0x00, 0x00, 255];
 const LINE_COLOUR: [u8; 4] = [0x1f, 0x1f, 0x1f, 255];
 const SLIDER_COLOUR: [u8; 4] = [0x3a, 0x40, 0x48, 255];
 const SLIDER_HOT: [u8; 4] = [0x5a, 0x60, 0x68, 255];
+/// GTK's paging while the trough is held (`gtkrange.c`, `gtk_range_add_step_timer`): a page at the press, then
+/// `initial_timeout` after `TIMEOUT_INITIAL` = 500 ms starts a `TIMEOUT_REPEAT` = 250 ms timer whose every run is a
+/// page. So the second page comes 750 ms after the press, and one every 250 ms after it until the release.
+pub(super) const PAGE_FIRST_REPEAT: Duration = Duration::from_millis(500 + 250);
+pub(super) const PAGE_REPEAT: Duration = Duration::from_millis(250);
 
 /// The strip's width in device px.
 pub(super) fn width(scale120: u32) -> i32 {
@@ -202,22 +209,54 @@ impl Pane {
         true
     }
 
-    /// The pointer left the node: no highlight unless the slider is being dragged.
+    /// The pointer left the node: the press held on the bar is let go as at its release (the slider's drag and the
+    /// paging end; GTK's range stops scrolling when its drag gesture ends), and the highlight goes.
     pub(super) fn bar_leave(&mut self, cx: &mut Cx) {
-        let hot = self.bar_drag.is_some();
-        self.set_hot(hot, cx);
+        self.bar_pressed = None;
+        self.bar_drag = None;
+        self.bar_repeat = None;
+        self.set_hot(false, cx);
+    }
+
+    /// A press on the trough that pages (Shift+left, middle): a screen now, more while the button is held
+    /// (`PAGE_FIRST_REPEAT`, `PAGE_REPEAT`). `older`: towards older lines.
+    fn page_held(&mut self, older: bool, cx: &mut Cx) {
+        self.page(older);
+        self.bar_repeat = Some((older, cx.now() + PAGE_FIRST_REPEAT));
+        self.request_timer(cx);
+    }
+
+    fn page(&mut self, older: bool) {
+        let page = i32::from(self.core.size().1);
+        self.scroll_view(if older { page } else { -page });
+    }
+
+    /// The node's timer came: the held trough pages once more when its time has come.
+    pub(super) fn bar_repeat_step(&mut self, now: Instant) {
+        let Some((older, due)) = self.bar_repeat else { return };
+        if now >= due {
+            self.page(older);
+            self.bar_repeat = Some((older, now + PAGE_REPEAT));
+        }
+    }
+
+    /// When the held trough pages next, while it is held.
+    pub(super) fn bar_repeat_due(&self) -> Option<Instant> {
+        self.bar_repeat.map(|(_, due)| due)
     }
 
     /// A button on the strip, or the release of a press made there. `true`: the bar took it (it goes neither to the
     /// selection nor to the program). As GTK's range with `gtk-primary-button-warps-slider` on (`gtkrange.c`,
     /// `gtk_range_click_gesture_pressed`): left or middle on the slider starts a drag; left on the trough warps the
     /// slider's middle to the press and drags it from there while the button is down; Shift+left and middle on the
-    /// trough page the view towards the press, one screen per press; the right button does nothing.
+    /// trough page the view towards the press, a screen at the press and more while the button is held (the direction
+    /// is the press's, as GTK's `trough_click_forward`); the right button does nothing.
     pub(super) fn bar_button(&mut self, x: f64, y: f64, button: u32, pressed: bool, cx: &mut Cx) -> bool {
         self.pointer = self.device(x, y);
         if !pressed && self.bar_pressed == Some(button) {
             self.bar_pressed = None;
             self.bar_drag = None;
+            self.bar_repeat = None;
             let hot = self.over_thumb();
             self.set_hot(hot, cx);
             return true;
@@ -227,7 +266,6 @@ impl Pane {
         }
         if pressed && self.bar_pressed.is_none() && (button == BTN_LEFT || button == BTN_MIDDLE) {
             self.bar_pressed = Some(button);
-            let page = i32::from(self.core.size().1);
             let warps = button == BTN_LEFT && !self.mods.shift;
             match hit(self.bar_strip(), self.bar, self.scale120, self.pointer.1) {
                 Some(Hit::Thumb) => {
@@ -244,8 +282,8 @@ impl Pane {
                     self.bar_drag = Some((self.pointer.1, target));
                     self.set_hot(true, cx);
                 }
-                Some(Hit::Above) => self.scroll_view(page),
-                Some(Hit::Below) => self.scroll_view(-page),
+                Some(Hit::Above) => self.page_held(true, cx),
+                Some(Hit::Below) => self.page_held(false, cx),
                 None => {}
             }
         }

@@ -6,6 +6,8 @@ edition = "2024"
 [dependencies]
 alacritty_terminal = { workspace = true }
 rustam-keys = { path = "../rustam-keys" }
+# The core's width of a character: the same crate and version alacritty_terminal counts the cells with.
+unicode-width = "0.2"
 
 [lints]
 workspace = true

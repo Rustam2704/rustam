@@ -307,3 +307,105 @@ fn moves_and_presses_on_the_bar_are_not_the_programs() {
     p.event(InputEvent::PointerMove { x: 3.0, y: 3.0 }, &mut cx);
     assert!(!inputs(&mut p).is_empty());
 }
+
+use crate::app::Board;
+use rustam_tree::Cursor;
+
+#[test]
+fn the_pointer_is_the_text_bar_the_arrow_while_the_program_has_the_mouse_and_over_the_bar_and_a_hand_on_a_link() {
+    let (mut p, mut cx) = live(20, 5, 0);
+    p.event(InputEvent::PointerEnter { x: 3.0, y: 3.0 }, &mut cx);
+    assert_eq!(cx.take_cursor(), Some(Cursor::Text), "VTE's default cursor: the text bar");
+    // the program turns mouse tracking on under a resting pointer: VTE's "mousing" cursor, the arrow, at once
+    out(&mut p, &mut cx, b"\x1b[?1000h");
+    assert_eq!(cx.take_cursor(), Some(Cursor::Arrow));
+    out(&mut p, &mut cx, b"x");
+    assert_eq!(cx.take_cursor(), None, "no change, nothing said");
+    p.event(InputEvent::PointerMove { x: 4.0, y: 3.0 }, &mut cx);
+    assert_eq!(cx.take_cursor(), Some(Cursor::Arrow), "a move names it again after the window's text bar");
+    out(&mut p, &mut cx, b"\x1b[?1000l");
+    assert_eq!(cx.take_cursor(), Some(Cursor::Text));
+    // the scrollbar is not VTE: the arrow
+    let strip = scrollbar::strip(p.rect, 120);
+    p.event(InputEvent::PointerMove { x: f64::from(strip.x0 + 5), y: 10.0 }, &mut cx);
+    assert_eq!(cx.take_cursor(), Some(Cursor::Arrow));
+    // an OSC 8 link under the pointer: the hand, with or without the program's mouse
+    out(&mut p, &mut cx, b"\x1b[H\x1b]8;;https://example.org/\x1b\\link\x1b]8;;\x1b\\");
+    p.event(InputEvent::PointerMove { x: 3.0, y: 3.0 }, &mut cx);
+    assert_eq!(cx.take_cursor(), Some(Cursor::Hand));
+    // gone from the node, it names nothing whatever the program does
+    p.event(InputEvent::PointerLeave, &mut cx);
+    out(&mut p, &mut cx, b"\x1b[H\x1b[2J\x1b[?1000h");
+    assert_eq!(cx.take_cursor(), None);
+}
+
+#[test]
+fn the_pointer_leaving_lets_go_of_the_slider_and_of_a_selection_drag_which_stays_and_goes_to_primary() {
+    let (mut p, mut cx) = live(20, 5, 0);
+    history(&mut p, &mut cx);
+    let n = p.core.history_len();
+    let strip = scrollbar::strip(p.rect, 120);
+    let thumb = scrollbar::thumb(strip, p.bar, 120).unwrap();
+    let (x, y) = (f64::from(thumb.x0 + 2), f64::from(thumb.y0 + 2));
+    p.event(InputEvent::PointerButton { x, y, button: LEFT, pressed: true }, &mut cx);
+    p.event(InputEvent::PointerLeave, &mut cx);
+    assert!(p.bar_drag.is_none() && p.bar_pressed.is_none() && !p.bar.hot, "the slider is let go");
+    p.event(InputEvent::PointerEnter { x, y: 0.0 }, &mut cx);
+    settle(&mut p, &mut cx);
+    assert_eq!(p.core.display_offset(), 0, "a move after the leave drags nothing");
+    assert!(n > 0);
+    // a selection dragged over the cells, then the pointer leaves with the button down
+    let cw = f64::from(p.image.cell_w);
+    p.event(InputEvent::PointerButton { x: 1.0, y: 3.0, button: LEFT, pressed: true }, &mut cx);
+    p.event(InputEvent::PointerMove { x: cw * 4.5, y: 3.0 }, &mut cx);
+    cx.take_copies();
+    p.event(InputEvent::PointerLeave, &mut cx);
+    let copies = cx.take_copies();
+    assert_eq!(copies.len(), 1, "given to PRIMARY as at a release: {copies:?}");
+    assert_eq!(copies[0].0, Board::Primary);
+    let selected = p.core.selection_text();
+    assert_eq!(selected.as_deref(), Some(copies[0].1.as_str()), "the selection stays");
+    p.event(InputEvent::PointerEnter { x: cw * 9.5, y: 3.0 }, &mut cx);
+    assert_eq!(p.core.selection_text(), selected, "and a move after the leave does not drag it on");
+    assert!(inputs(&mut p).is_empty(), "no click of the input box either");
+}
+
+#[test]
+fn a_held_trough_pages_again_after_750_ms_and_every_250_ms_until_the_release() {
+    let (mut p, _) = live(20, 5, 0);
+    let t0 = Instant::now();
+    let mut cx = Cx::new(t0);
+    history(&mut p, &mut cx);
+    history(&mut p, &mut cx);
+    let strip = scrollbar::strip(p.rect, 120);
+    let thumb = scrollbar::thumb(strip, p.bar, 120).unwrap();
+    let (x, above) = (f64::from(thumb.x0 + 2), f64::from(thumb.y0 - 1));
+    cx.take_timer();
+    p.event(InputEvent::PointerButton { x, y: above, button: MIDDLE, pressed: true }, &mut cx);
+    assert_eq!(p.core.display_offset(), 5, "a screen at the press");
+    let ms = |n| t0 + std::time::Duration::from_millis(n);
+    assert_eq!(cx.take_timer(), Some(ms(750)), "GTK: TIMEOUT_INITIAL 500, then the 250 ms timer's first run");
+    p.timer(ms(600), &mut cx);
+    assert_eq!(p.core.display_offset(), 5, "not yet");
+    assert_eq!(cx.take_timer(), Some(ms(750)));
+    p.timer(ms(750), &mut cx);
+    assert_eq!(p.core.display_offset(), 10);
+    assert_eq!(cx.take_timer(), Some(ms(1000)));
+    p.timer(ms(1000), &mut cx);
+    assert_eq!(p.core.display_offset(), 15, "the direction stays the press's, older lines");
+    p.event(InputEvent::PointerButton { x, y: above, button: MIDDLE, pressed: false }, &mut cx);
+    cx.take_timer();
+    p.timer(ms(1250), &mut cx);
+    assert_eq!(p.core.display_offset(), 15, "released: no more pages");
+    assert_eq!(cx.take_timer(), None, "and no term asked for");
+    // the pointer leaving ends the paging as the release does
+    let thumb = scrollbar::thumb(strip, p.bar, 120).unwrap();
+    let below = f64::from(thumb.y1 + 1);
+    p.event(InputEvent::PointerButton { x, y: below, button: MIDDLE, pressed: true }, &mut cx);
+    assert_eq!(p.core.display_offset(), 10);
+    p.event(InputEvent::PointerLeave, &mut cx);
+    cx.take_timer();
+    p.timer(ms(2000), &mut cx);
+    assert_eq!(p.core.display_offset(), 10);
+    assert_eq!(cx.take_timer(), None);
+}

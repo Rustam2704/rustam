@@ -26,30 +26,19 @@ pub struct PreeditCell {
     pub marked: bool,
 }
 
-/// Terminal columns a character takes: 0 for a combining mark, 2 for the wide East Asian and emoji blocks, else 1.
-fn columns(c: char) -> u16 {
-    match u32::from(c) {
-        0..=0x1f | 0x7f..=0x9f => 0,
-        0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x200b..=0x200f | 0x2060..=0x2064 | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f => 0,
-        0x1100..=0x115f | 0x2e80..=0x303e | 0x3041..=0x33ff | 0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xa000..=0xa4cf | 0xac00..=0xd7a3
-        | 0xf900..=0xfaff | 0xfe30..=0xfe6f | 0xff00..=0xff60 | 0xffe0..=0xffe6 | 0x1f300..=0x1f64f | 0x1f900..=0x1f9ff
-        | 0x20000..=0x3fffd => 2,
-        _ => 1,
-    }
-}
-
 impl Preedit {
-    /// The preview laid out from column `col` on a row of `cols` columns; what does not fit is cut off.
+    /// The preview laid out from column `col` on a row of `cols` columns, each character as wide as the core makes it
+    /// when it is printed (`rustam_term::char_width`); what does not fit is cut off.
     pub fn cells(&self, col: u16, cols: u16) -> Vec<PreeditCell> {
         let mut out: Vec<PreeditCell> = Vec::new();
         let mut at = col;
         for (index, c) in self.text.char_indices() {
-            let width = columns(c);
+            // control characters are not drawn, as the core does not print them
+            let Some(width) = rustam_term::char_width(c) else { continue };
+            let width = width.min(2) as u16;
             if width == 0 {
-                // a combining mark rides on the cell before it; control characters are not drawn
-                if u32::from(c) >= 0x20
-                    && let Some(last) = out.last_mut()
-                {
+                // a zero-width character rides on the cell before it
+                if let Some(last) = out.last_mut() {
                     last.extra.push(c);
                 }
                 continue;
@@ -218,6 +207,20 @@ mod tests {
         assert_eq!(cells.len(), 2);
         assert!(cells[0].wide && cells[0].col == 0);
         assert_eq!((cells[1].col, cells[1].extra.clone()), (2, vec!['\u{301}']));
+    }
+
+    #[test]
+    fn the_preview_takes_the_columns_the_core_gives_the_same_text() {
+        // 🚀 (U+1F680) and ✅ (U+2705) are wide in the core, the Hangul filler U+1160 is zero-width: the preview's own
+        // table gave the first two one column and the filler a cell of its own
+        let text = "a🚀✅e\u{301}你\u{1160}z";
+        let mut core = TermCore::new(40, 2, 0, palette::palette());
+        core.feed(text.as_bytes());
+        let from_core: Vec<(u16, char, Vec<char>, bool)> =
+            core.row(0).into_iter().filter(|c| c.c != ' ').map(|c| (c.col, c.c, c.extra, c.wide)).collect();
+        let from_preview: Vec<_> = p(text, None).cells(0, 40).into_iter().map(|c| (c.col, c.c, c.extra, c.wide)).collect();
+        assert_eq!(from_preview, from_core);
+        assert_eq!(from_preview.last().map(|c| c.0), Some(8), "a 1, 🚀 2, ✅ 2, e 1, 你 2: z stands at column 8");
     }
 
     #[test]

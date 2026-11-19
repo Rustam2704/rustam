@@ -1384,6 +1384,7 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "rustam-keys",
+ "unicode-width",
 ]
 
 [[package]]
