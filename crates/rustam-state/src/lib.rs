@@ -141,7 +141,7 @@ pub fn state_path(
                     .all(|c| c.is_ascii_alphanumeric() || c == '_');
             if !valid {
                 return Err(format!(
-                    "недопустимое имя экземпляра {name:?}: разрешены только буквы A-Z a-z, цифры и «_»"
+                    "invalid instance name {name:?}: only the letters A-Z a-z, digits and \"_\" are allowed"
                 ));
             }
             format!("window-{name}.json")
@@ -152,7 +152,7 @@ pub fn state_path(
         None => {
             let home = env("HOME")
                 .filter(|v| !v.is_empty())
-                .ok_or_else(|| "нет ни XDG_STATE_HOME, ни HOME".to_string())?;
+                .ok_or_else(|| "neither XDG_STATE_HOME nor HOME is set".to_string())?;
             PathBuf::from(home).join(".local/state")
         }
     };
@@ -169,7 +169,7 @@ fn parse(bytes: &[u8]) -> Result<WindowState, String> {
     let state: WindowState = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if state.version > VERSION {
         return Err(format!(
-            "файл версии {} новее известной версии {VERSION}",
+            "the file's version {} is newer than the known version {VERSION}",
             state.version
         ));
     }
@@ -209,7 +209,7 @@ impl Store {
             Ok(b) => b,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return (make(default, default_bytes), None),
             Err(e) => {
-                let msg = format!("не удалось прочитать {}: {e}", path.display());
+                let msg = format!("Could not read {}: {e}", path.display());
                 return (make(default, default_bytes), Some(msg));
             }
         };
@@ -226,12 +226,12 @@ impl Store {
                 let bad = sibling(&path, &format!(".bad-{secs}"));
                 let msg = match fs::rename(&path, &bad) {
                     Ok(()) => format!(
-                        "файл состояния {} не разобран ({why}); он сохранён как {}",
+                        "the state file {} could not be parsed ({why}); it was kept as {}",
                         path.display(),
                         bad.display()
                     ),
                     Err(e) => format!(
-                        "файл состояния {} не разобран ({why}); переименовать в {} не удалось: {e}",
+                        "the state file {} could not be parsed ({why}); could not rename it to {}: {e}",
                         path.display(),
                         bad.display()
                     ),

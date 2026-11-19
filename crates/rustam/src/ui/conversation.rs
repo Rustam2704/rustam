@@ -150,7 +150,7 @@ impl Ui {
         let sent = match (&mut self.link.hooks.send, &self.data) {
             (Some(send), _) => send(session, ask),
             (None, Some(data)) => data.send(session, ask),
-            (None, None) => Err("сессии недоступны".to_string()),
+            (None, None) => Err("sessions are unavailable".to_string()),
         };
         sent.map_err(|why| format!("{NO_SESSION}: {why}"))?;
         self.sending.asks.push(Ask { id, session: session.to_owned(), name: name.to_owned(), announce });
@@ -197,7 +197,7 @@ impl Ui {
         let mut command = std::process::Command::new("xdg-open");
         command.arg(folder);
         let result = (self.link.hooks.spawn)(self.handle.as_ref(), command);
-        self.set_command_note(result.err().map(|e| format!("папка не открыта: {e}")));
+        self.set_command_note(result.err().map(|e| format!("Could not open the folder: {e}")));
     }
     /// The answer of the rename dialog: the name goes to the registry when this window may write it.
     pub(super) fn rename_conversation(&mut self, target: Target, name: String, cx: &mut Cx) {

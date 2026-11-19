@@ -69,7 +69,7 @@ impl Ui {
                 Err(why) => { self.toast_error(why, cx); return true; }
             },
             None => {
-                self.set_command_note(Some(format!("проект не найден: {}", path.display())));
+                self.set_command_note(Some(format!("Project not found: {}", path.display())));
                 return true;
             }
         };
@@ -132,7 +132,7 @@ mod tests {
         assert!(ui.search.editor.text().is_empty());
         ui.run_script(ScriptAction::Search("zz".into()), &mut cx);
         run(&mut ui, &mut cx, Command::Select(std::env::temp_dir().join("rustam-u-k1-no-such-project")));
-        assert!(ui.search.editor.text().is_empty() && ui.state.note.as_deref().is_some_and(|n| n.contains("проект не найден")));
+        assert!(ui.search.editor.text().is_empty() && ui.state.note.as_deref().is_some_and(|n| n.contains("Project not found")));
         // Only `--select` does it.
         ui.run_script(ScriptAction::Search("zz".into()), &mut cx);
         run(&mut ui, &mut cx, Command::OpenResume(std::env::temp_dir().join("rustam-u-k1-no-such-project"), "id".into()));

@@ -32,7 +32,7 @@ const STICKY: u32 = 0o1000;
 /// Путь не существует, нет подходящей корзины или не удалось перенести.
 pub fn trash(path: &Path) -> io::Result<Trashed> {
     let home = dirs::data_dir()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "нет каталога данных пользователя"))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no user data folder"))?
         .join("Trash");
     // SAFETY: getuid не имеет предусловий и не может завершиться ошибкой.
     let uid = unsafe { libc::getuid() };
@@ -68,7 +68,7 @@ pub fn trash_in(path: &Path, home_trash: &Path, uid: u32) -> io::Result<Trashed>
     let text = info_text(&encode_path(&recorded_path), &chrono::Local::now().naive_local());
     let base = abs
         .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "у пути нет имени"))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path has no name"))?
         .to_os_string();
 
     let mut n = 1_u32;
@@ -166,7 +166,7 @@ pub fn find_topdir(path: &Path, dev: &dyn Fn(&Path) -> io::Result<u64>) -> io::R
     let want = dev(path)?;
     let mut cur = path
         .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "у пути нет родителя"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path has no parent"))?;
     while let Some(up) = cur.parent() {
         if dev(up)? == want {
             cur = up;
@@ -203,11 +203,11 @@ fn absolute_path(path: &Path) -> io::Result<PathBuf> {
     let abs = std::path::absolute(path)?;
     let name = abs
         .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "у пути нет имени"))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path has no name"))?
         .to_os_string();
     let parent = abs
         .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "у пути нет родителя"))?;
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path has no parent"))?;
     // Родитель приводится к настоящему пути; сам файл (возможно, ссылка) не разыменовывается.
     Ok(fs::canonicalize(parent)?.join(name))
 }
@@ -240,7 +240,7 @@ fn ensure_trash_dirs(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
 }
 
 fn volume_trash_root(topdir: &Path, uid: u32) -> io::Result<PathBuf> {
-    let mut last = io::Error::new(io::ErrorKind::NotFound, "нет подходящей корзины на томе");
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "no suitable trash on the volume");
     for cand in volume_trash_candidates(topdir, uid, &is_sticky_real_dir) {
         match ensure_trash_dirs(&cand) {
             Ok(_) => return Ok(cand),

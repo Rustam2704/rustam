@@ -60,7 +60,7 @@ pub fn next(state: &PaneState, ev: &Ev) -> PaneState {
         (_, Ev::TooSlow) => S::TooSlow,
         (S::Ended(_), Ev::Closed(_) | Ev::Closing) => state.clone(),
         (_, Ev::Closed(r)) => S::Closed(r.clone()),
-        (_, Ev::Closing) => S::Closed("сессия закрывается".into()),
+        (_, Ev::Closing) => S::Closed("the session is closing".into()),
         (S::Connecting, Ev::Welcome) => S::Snapshot,
         (S::Snapshot, Ev::SnapshotEnd) => S::Live,
         (S::Connecting | S::Snapshot, Ev::Busy) => S::Busy,
@@ -88,22 +88,22 @@ pub fn status_text(state: &PaneState, end_shown_outside: bool) -> Option<String>
     use PaneState as S;
     Some(match state {
         S::Ended(ProgramState::Exited { .. }) if end_shown_outside => return None,
-        S::Connecting => "Подключение…".into(),
-        S::Snapshot => "Загрузка…".into(),
+        S::Connecting => "Connecting…".into(),
+        S::Snapshot => "Loading…".into(),
         S::Live => return None,
-        S::Busy => "Сессия открыта в другом окне. Enter — забрать сюда".into(),
-        S::Evicted => "Сессию забрали в другом окне. Enter — забрать обратно".into(),
-        S::TooSlow => "Отключено: окно не успевало читать. Enter — подключиться заново".into(),
-        S::Closed(reason) => format!("Отключено: {reason}. Enter — подключиться заново"),
-        S::Refused(reason) => format!("Сессия отказала: {reason}"),
-        S::PeerNewer => "Сессия запущена более новой версией".into(),
-        S::Ended(ProgramState::Exited { code: Some(n), .. }) => format!("Сессия завершилась с кодом {n}"),
+        S::Busy => "The session is open in another window. Press Enter to take it here".into(),
+        S::Evicted => "The session was taken by another window. Press Enter to take it back".into(),
+        S::TooSlow => "Disconnected: the window could not keep up with the output. Press Enter to reconnect".into(),
+        S::Closed(reason) => format!("Disconnected: {reason}. Press Enter to reconnect"),
+        S::Refused(reason) => format!("The session refused: {reason}"),
+        S::PeerNewer => "The session was started by a newer version".into(),
+        S::Ended(ProgramState::Exited { code: Some(n), .. }) => format!("Session exited with code {n}"),
         S::Ended(ProgramState::Exited { code: None, signal: Some(s) }) => {
-            format!("Сессия завершилась по сигналу {s}")
+            format!("Session killed by signal {s}")
         }
-        S::Ended(ProgramState::Exited { .. }) => "Сессия завершилась".into(),
-        S::Ended(ProgramState::CloseRequested) => "Сессию просили закрыться".into(),
-        S::Ended(ProgramState::Leftover) => "Остались процессы".into(),
+        S::Ended(ProgramState::Exited { .. }) => "Session ended".into(),
+        S::Ended(ProgramState::CloseRequested) => "The session was asked to close".into(),
+        S::Ended(ProgramState::Leftover) => "Processes left".into(),
         S::Ended(ProgramState::Running) => return None,
     })
 }
@@ -181,10 +181,10 @@ mod tests {
         assert_eq!(enter_action(&S::Live), None);
         assert_eq!(enter_action(&S::Refused("r".into())), None);
         assert!(status_text(&S::Live, false).is_none());
-        assert!(status_text(&S::Ended(exited(7)), false).unwrap().contains("кодом 7"));
-        assert!(status_text(&S::Ended(ProgramState::CloseRequested), false).unwrap().contains("закрыться"));
-        assert!(status_text(&S::Ended(ProgramState::Leftover), false).unwrap().contains("процессы"));
-        assert!(status_text(&S::PeerNewer, false).unwrap().contains("более новой версией"));
+        assert!(status_text(&S::Ended(exited(7)), false).unwrap().contains("code 7"));
+        assert!(status_text(&S::Ended(ProgramState::CloseRequested), false).unwrap().contains("close"));
+        assert!(status_text(&S::Ended(ProgramState::Leftover), false).unwrap().contains("Processes"));
+        assert!(status_text(&S::PeerNewer, false).unwrap().contains("newer version"));
     }
 
     /// In the hub the strip "Session ended" says that the program exited: the node's line does not say it twice. A lost
@@ -193,10 +193,10 @@ mod tests {
     fn an_exit_shown_by_the_window_is_not_said_again() {
         assert_eq!(status_text(&S::Ended(exited(0)), true), None);
         assert_eq!(status_text(&S::Ended(ProgramState::Exited { code: None, signal: Some(9) }), true), None);
-        assert!(status_text(&S::Closed("eof".into()), true).unwrap().starts_with("Отключено: eof"));
-        assert!(status_text(&S::TooSlow, true).unwrap().starts_with("Отключено"));
-        assert!(status_text(&S::Ended(ProgramState::Leftover), true).unwrap().contains("процессы"));
-        assert!(status_text(&S::Ended(ProgramState::CloseRequested), true).unwrap().contains("закрыться"));
-        assert!(status_text(&S::Ended(exited(3)), false).unwrap().contains("кодом 3"), "the --attach window says it");
+        assert!(status_text(&S::Closed("eof".into()), true).unwrap().starts_with("Disconnected: eof"));
+        assert!(status_text(&S::TooSlow, true).unwrap().starts_with("Disconnected"));
+        assert!(status_text(&S::Ended(ProgramState::Leftover), true).unwrap().contains("Processes"));
+        assert!(status_text(&S::Ended(ProgramState::CloseRequested), true).unwrap().contains("close"));
+        assert!(status_text(&S::Ended(exited(3)), false).unwrap().contains("code 3"), "the --attach window says it");
     }
 }

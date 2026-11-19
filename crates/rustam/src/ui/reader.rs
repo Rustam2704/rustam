@@ -492,7 +492,7 @@ impl Ready {
         let mut measure = |item: &Item, w: i32| m.text(&spec_of(&blocks[item.id as usize], size, family).0, Some(w), scale).h;
         self.pager.reveal_hit(hit, self.viewport, &mut measure);
     }
-    fn counter(&self) -> String { format!("{} из {}", self.pager.current_hit().map_or(0, |c| c + 1), self.pager.hits().len()) }
+    fn counter(&self) -> String { format!("{} of {}", self.pager.current_hit().map_or(0, |c| c + 1), self.pager.hits().len()) }
     /// Everything that depends on the window: scale, width, the font, the position, the paragraphs of the view.
     fn prepare(&mut self, state: &mut ViewState, cx: &Cx, cache: &MeasureCache, composer: i32, (zoom, pt, family): (f32, f64, &Option<Arc<str>>)) {
         let scale = state.scale120.max(1);
@@ -1948,7 +1948,7 @@ mod tests {
         let (mut ui, mut cx) = rig();
         open(&mut ui, &mut cx, transcript());
         ui.run_script(ScriptAction::ReaderSearch("NEEDLE".into()), &mut cx);
-        assert!(ui.reader.counter().unwrap().ends_with("из 2"));
+        assert!(ui.reader.counter().unwrap().ends_with("of 2"));
         let first = ui.reader.current_block().unwrap();
         assert!(first == 10 || first == 990);
         assert!(laid(&ui, first), "the current hit is in the tree");
@@ -1967,7 +1967,7 @@ mod tests {
         open(&mut ui, &mut cx, transcript());
         for ev in "needle".chars().flat_map(key_events) { ui.event(ev, &mut cx); }
         assert_eq!(ui.reader.query(), Some("needle"));
-        assert!(ui.reader.counter().unwrap().ends_with("из 2"));
+        assert!(ui.reader.counter().unwrap().ends_with("of 2"));
         assert!(ui.laid.get(Key::from_text("reader-count")).is_some());
         press(&mut ui, &mut cx, 0xff0d, false);
         press(&mut ui, &mut cx, 0xff0d, true);
@@ -2860,7 +2860,7 @@ mod tests {
         type_in(&mut ui, &mut cx, "needlex");
         press(&mut ui, &mut cx, 0xff08, false);
         assert_eq!(ui.reader.query(), Some("needle"));
-        assert!(ui.reader.counter().unwrap().ends_with("из 2"));
+        assert!(ui.reader.counter().unwrap().ends_with("of 2"));
         let find_of = |ui: &Ui| ready_of(ui).find.text();
         // The caret and a selection: Shift+Left twice selects "le", a typed letter replaces it.
         press(&mut ui, &mut cx, 0xff51, true);
@@ -2868,7 +2868,7 @@ mod tests {
         assert_eq!(ready_of(&ui).find.selected_text().as_deref(), Some("le"));
         type_in(&mut ui, &mut cx, "z");
         assert_eq!((find_of(&ui).as_str(), ui.reader.query()), ("needz", Some("needz")));
-        assert!(ui.reader.counter().unwrap().ends_with("из 0"));
+        assert!(ui.reader.counter().unwrap().ends_with("of 0"));
         let caret = |ui: &Ui| ready_of(ui).find.caret();
         press(&mut ui, &mut cx, 0xff50, false);
         assert_eq!(caret(&ui), rustam_edit::Pos::START, "Home");

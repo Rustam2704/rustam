@@ -485,7 +485,7 @@ impl Ui {
         let mut command = std::process::Command::new("xdg-open");
         command.arg(path);
         let result = (self.link.hooks.spawn)(self.handle.as_ref(), command);
-        self.set_command_note(result.err().map(|e| format!("не открыто: {e}")));
+        self.set_command_note(result.err().map(|e| format!("Could not open: {e}")));
     }
     /// The script's `overview-title TEXT`: enter the title, replace it, Enter.
     pub(super) fn script_title(&mut self, value: &str, cx: &mut Cx) -> (usize, u64) {
@@ -611,7 +611,7 @@ mod tests {
         let calls: Calls = Rc::default();
         let spawned: Spawned = Rc::default();
         if granted { let c = calls.clone(); ui.registry = Gate::granted(Box::new(move || Ok(Box::new(Rec(c.clone()))))); }
-        else { ui.registry = Gate::off("Реестр проектов сейчас ведёт старый хаб: изменения из этого окна выключены, пока оно не заменит его."); }
+        else { ui.registry = Gate::off("The old hub owns the project registry: changes from this window are off until it replaces the hub."); }
         let log = spawned.clone();
         ui.link.hooks.spawn = Box::new(move |_, command| {
             log.borrow_mut().push((command.get_program().to_string_lossy().into_owned(), command.get_args().map(|a| a.to_string_lossy().into_owned()).collect()));

@@ -107,13 +107,13 @@ fn stream_to_status(s: &StreamStatus) -> Status {
 /// What the program of a rustam session is doing, in words.
 pub fn program_words(state: Option<&ProgramState>) -> String {
     match state {
-        Some(ProgramState::Running) => "работает".into(),
-        Some(ProgramState::CloseRequested) => "просили закрыться".into(),
-        Some(ProgramState::Leftover) => "остались процессы".into(),
-        Some(ProgramState::Exited { code: Some(code), .. }) => format!("завершилась с кодом {code}"),
-        Some(ProgramState::Exited { code: None, signal: Some(signal) }) => format!("завершилась по сигналу {signal}"),
-        Some(ProgramState::Exited { code: None, signal: None }) => "завершилась".into(),
-        None => "состояние неизвестно".into(),
+        Some(ProgramState::Running) => "working".into(),
+        Some(ProgramState::CloseRequested) => "asked to close".into(),
+        Some(ProgramState::Leftover) => "processes left".into(),
+        Some(ProgramState::Exited { code: Some(code), .. }) => format!("exited with code {code}"),
+        Some(ProgramState::Exited { code: None, signal: Some(signal) }) => format!("killed by signal {signal}"),
+        Some(ProgramState::Exited { code: None, signal: None }) => "ended".into(),
+        None => "state unknown".into(),
     }
 }
 impl World {
@@ -137,10 +137,10 @@ impl World {
     }
     /// The time of the row of the rustam session `id`: how long ago it last changed.
     fn changed_ago(&self, id: &str, now: DateTime<Utc>) -> String { self.changed.get(id).map(|t| ago(now, *t)).unwrap_or_default() }
-    pub fn sessions_failed(&mut self, error: &str) { self.sessions_error = Some(format!("сессии rustam недоступны: {error}")); }
+    pub fn sessions_failed(&mut self, error: &str) { self.sessions_error = Some(format!("rustam sessions are unavailable: {error}")); }
     pub fn replace(&mut self, l: Loaded) {
         self.seen = l.live.iter().map(|s| (s.session_id.clone(), s.status.clone())).collect();
-        self.note = l.registry_unreadable.map(|e| format!("реестр не читается: {e}"));
+        self.note = l.registry_unreadable.map(|e| format!("Could not read the registry: {e}"));
         let before = self.config.as_ref().and_then(|(c, _)| c.load_error.as_ref());
         if let Some(problem) = l.config.load_error.as_ref().filter(|p| before != Some(*p)) { self.config_problem = Some(problem.clone()); }
         self.config = Some((l.config, true));
@@ -154,7 +154,7 @@ impl World {
     }
     /// The problem of `config.toml` not said yet, once.
     pub fn take_config_problem(&mut self) -> Option<String> { self.config_problem.take() }
-    pub fn failed(&mut self, error: &str) { self.note = Some(format!("загрузка не удалась: {error}")); self.loaded = true; }
+    pub fn failed(&mut self, error: &str) { self.note = Some(format!("Could not load: {error}")); self.loaded = true; }
     pub fn loaded(&self) -> bool { self.loaded }
     pub fn live(&self) -> &[LiveSession] { &self.live }
     fn known_ids(&self) -> HashSet<&str> { self.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.as_str())).collect() }
@@ -292,8 +292,8 @@ fn with_marks(text: Option<String>, info: &SessionInfo) -> String {
             if !text.is_empty() { parts.push(text); }
         }
     }
-    if !info.agents.by_id.is_empty() { parts.push(format!("агенты: {}", info.agents.by_id.len())); }
-    if !info.agents.tasks.is_empty() { parts.push(format!("задачи: {}", info.agents.tasks.len())); }
+    if !info.agents.by_id.is_empty() { parts.push(format!("agents: {}", info.agents.by_id.len())); }
+    if !info.agents.tasks.is_empty() { parts.push(format!("tasks: {}", info.agents.tasks.len())); }
     parts.join(" · ")
 }
 
@@ -345,7 +345,7 @@ impl Data {
     pub fn running_bg(&self) -> Vec<BgSession> { self.world.bg.clone() }
     /// Send a message to a session through the window's observer connection.
     pub fn send(&self, id: &str, message: rustam_proto::frame::Message) -> Result<(), String> {
-        self.sessions.as_ref().ok_or_else(|| "сессии недоступны".to_string())?.send(id, message)
+        self.sessions.as_ref().ok_or_else(|| "sessions are unavailable".to_string())?.send(id, message)
     }
     /// The config of the last load, once (`None`: no new load since the last call).
     pub fn take_config(&mut self) -> Option<rustam_data::store::projects::Config> { self.world.take_config() }
@@ -554,7 +554,7 @@ mod tests {
         assert!(w.model(at(NOW)).loading);
         w.replace(loaded(vec![], Some("bad json")));
         let m = w.model(at(NOW));
-        assert_eq!(m.note.as_deref(), Some("реестр не читается: bad json"));
+        assert_eq!(m.note.as_deref(), Some("Could not read the registry: bad json"));
         assert_eq!(m.projects.len(), 3);
     }
     #[test]
@@ -758,17 +758,17 @@ mod ui_tests {
     fn a_session_in_a_project_folder_gets_a_row_at_the_start_of_its_column() {
         let mut w = world(vec![]);
         let base = sessions_of(&w.model(now()), "plain");
-        assert!(added(&mut w, "r1", welcome("/w/plain/sub", None, Some("Работа"), Some(ProgramState::Running))));
+        assert!(added(&mut w, "r1", welcome("/w/plain/sub", None, Some("Work"), Some(ProgramState::Running))));
         let rows = sessions_of(&w.model(now()), "plain");
         assert_eq!(rows.len(), base.len() + 1);
-        assert_eq!((rows[0].name.as_str(), rows[0].subtitle.as_str(), rows[0].terminal.as_deref(), rows[0].live), ("Работа", "работает", Some("r1"), true));
+        assert_eq!((rows[0].name.as_str(), rows[0].subtitle.as_str(), rows[0].terminal.as_deref(), rows[0].live), ("Work", "working", Some("r1"), true));
         assert_eq!(rows[0].id, stable_id("r1"));
         assert_eq!(&rows[1..], &base[..], "the store rows are as they were");
         let mut w2 = world(vec![]);
         added(&mut w2, "r2", welcome("/w/plain", None, None, Some(ProgramState::Exited { code: Some(3), signal: None })));
         let row = sessions_of(&w2.model(now()), "plain").remove(0);
-        assert_eq!((row.name.as_str(), row.subtitle.as_str(), row.status), ("sh", "завершилась с кодом 3", Status::Gone), "no title: the program name");
-        for (state, words) in [(ProgramState::CloseRequested, "просили закрыться"), (ProgramState::Leftover, "остались процессы")] {
+        assert_eq!((row.name.as_str(), row.subtitle.as_str(), row.status), ("sh", "exited with code 3", Status::Gone), "no title: the program name");
+        for (state, words) in [(ProgramState::CloseRequested, "asked to close"), (ProgramState::Leftover, "processes left")] {
             assert!(w2.session_event(SessionEvent::Changed("r2".into(), SessionInfo::from(&welcome("/w/plain", None, None, Some(state))))));
             assert_eq!(sessions_of(&w2.model(now()), "plain")[0].subtitle, words);
         }
@@ -917,19 +917,19 @@ mod ui_tests {
         let mut w = world(vec![]);
         added(&mut w, "r1", welcome("/w/pinned", None, None, Some(ProgramState::Running)));
         let subtitle = |w: &World| w.model(now()).sessions.iter().find(|s| s.terminal.as_deref() == Some("r1")).unwrap().subtitle.clone();
-        assert_eq!(subtitle(&w), "работает");
+        assert_eq!(subtitle(&w), "working");
         let mut info = SessionInfo::from(&welcome("/w/pinned", None, None, Some(ProgramState::Running)));
         info.agents.by_id.insert("a".into(), Agent { background: false });
         info.agents.by_id.insert("b".into(), Agent { background: true });
         info.agents.tasks.push(BackgroundTask { id: "t".into(), kind: "bash".into() });
         assert!(w.session_event(SessionEvent::Changed("r1".into(), info.clone())));
-        assert_eq!(subtitle(&w), "работает · агенты: 2 · задачи: 1");
+        assert_eq!(subtitle(&w), "working · agents: 2 · tasks: 1");
         info.agents.tasks.clear();
         assert!(w.session_event(SessionEvent::Changed("r1".into(), info.clone())));
-        assert_eq!(subtitle(&w), "работает · агенты: 2");
+        assert_eq!(subtitle(&w), "working · agents: 2");
         info.agents = Agents::default();
         assert!(w.session_event(SessionEvent::Changed("r1".into(), info)));
-        assert_eq!(subtitle(&w), "работает");
+        assert_eq!(subtitle(&w), "working");
         let own = w.model(now()).sessions.iter().find(|s| s.terminal.as_deref() == Some("r1")).unwrap().own.clone().unwrap();
         assert_eq!((own.agents, own.tasks), (0, 0));
     }
@@ -1074,7 +1074,7 @@ mod ui_tests {
         assert!(ui.state.launching, "the news of another job is not ours");
         ui.session_event(SessionEvent::StartFailed(1), &mut cx);
         assert!(!ui.state.launching && !ui.link.is_waiting());
-        assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("запуск сессии не удался")), "{:?}", ui.state.note);
+        assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("Could not start the session")), "{:?}", ui.state.note);
         assert!(ui.laid.get(Key::from_text("registry-note")).is_some(), "the line is on the screen");
         ui.run_script(ScriptAction::NewSession, &mut cx);
         assert_eq!(requests.borrow().len(), 2, "the button works again");
@@ -1149,7 +1149,7 @@ mod ui_tests {
         std::fs::write(&path, "{ not json").unwrap();
         let (mut ui, _, mut cx) = ui_for(&w);
         ui.open_state(path.clone());
-        assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("не разобран")), "{:?}", ui.state.note);
+        assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("could not be parsed")), "{:?}", ui.state.note);
         ui.run_script(ScriptAction::SelectProject(1), &mut cx);
         assert_eq!(stored(&mut ui, &path).selected_project, Some(PathBuf::from("/w/plain")), "the next write makes a fresh file");
     }
@@ -1228,7 +1228,7 @@ mod ui_tests {
         assert_eq!(*reads.borrow(), ["d1"], "the journal is read once, for the dead one");
         assert!(ui.apply_model(w.model(now()), &mut cx));
         let row = row_of(&ui, stable_id("d1")).expect("the row");
-        assert_eq!((row.name.as_str(), row.subtitle.as_str(), row.live, row.status, row.terminal.as_deref()), ("pinned-r4", "завершена", true, Status::Gone, None));
+        assert_eq!((row.name.as_str(), row.subtitle.as_str(), row.live, row.status, row.terminal.as_deref()), ("pinned-r4", "ended", true, Status::Gone, None));
         assert_eq!(row.project_id, ui.model.projects[0].id);
         let n = ui.model.sessions.iter().filter(|s| s.project_id == row.project_id).position(|s| s.id == row.id).unwrap() as u64;
         ui.run_script(ScriptAction::SelectSession(n), &mut cx);
@@ -1237,7 +1237,7 @@ mod ui_tests {
         for key in ["dead-card", "dead-title", "resume-tab", "drop-tab"] { assert!(ui.laid.get(Key::from_text(key)).is_some(), "{key}"); }
         assert!(ui.laid.get(TERM_VIEW).is_none() && ui.laid.get(super::super::overview::title_key()).is_none());
         let lines = card_lines(&ui, "d1");
-        assert!(lines.contains(&"программа: claude".to_string()) && lines.contains(&"каталог: /w/pinned".to_string()) && lines.iter().any(|l| l.starts_with("в журнале записей нет")), "{lines:?}");
+        assert!(lines.contains(&"program: claude".to_string()) && lines.contains(&"folder: /w/pinned".to_string()) && lines.iter().any(|l| l.starts_with("no records in the journal")), "{lines:?}");
         assert_eq!(stored(&mut ui, &path).selected_tab.get(Path::new("/w/pinned")).map(String::as_str), Some("d1"), "the dead tab is the chosen one in the file");
     }
     #[test]
@@ -1252,7 +1252,7 @@ mod ui_tests {
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")), "the selection stays on the row");
         assert!(ui.pane.is_some(), "the node keeps the last screen (u-t3: the old hub's ended tab)");
         let row = row_of(&ui, stable_id("n1")).unwrap();
-        assert_eq!((row.subtitle.as_str(), row.terminal.as_deref()), ("завершена", None));
+        assert_eq!((row.subtitle.as_str(), row.terminal.as_deref()), ("ended", None));
         assert!(ui.laid.get(super::super::bar::ended_key()).is_some() && ui.laid.get(TERM_VIEW).is_some() && ui.laid.get(Key::from_text("dead-card")).is_none());
         // Another row and back: the node is gone with its screen, the tab is its card.
         click(&mut ui, &mut cx, Key::from_text("overview"));
@@ -1263,8 +1263,8 @@ mod ui_tests {
         assert_eq!(stored(&mut ui, &path).tabs.len(), 1, "the tab stays in the file");
         // The card with an end record: the reason in words with the exit code, the last process list.
         let lines = card_lines(&ui, "n1");
-        assert!(lines.iter().any(|l| l.ends_with("программа завершилась с кодом 3")), "{lines:?}");
-        assert!(lines.iter().any(|l| l.starts_with("последний список процессов") && l.ends_with("node, sh")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.ends_with("the program exited with code 3")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("last process list") && l.ends_with("node, sh")), "{lines:?}");
         // The unit was only coming up: its Added makes the row live again, the selection still on it.
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", Some("c-1"), Some("T"), Some(ProgramState::Running))));
         assert!(ui.link.dead_sessions().is_empty());
@@ -1277,10 +1277,10 @@ mod ui_tests {
     fn the_card_says_how_it_ended_in_words() {
         let mut w = world(vec![]);
         for (rec, wanted) in [
-            (record(None, None, None, &[]), "оборвалась без записи о конце (перезагрузка или сбой)"),
-            (record(None, Some("KilledAll"), None, &[]), "завершена вместе с процессами"),
-            (record(None, Some("ViewedAfterExit"), None, &[]), "программа завершилась, окно это видело"),
-            (record(None, Some("ProgramExited"), None, &[]), "программа завершилась"),
+            (record(None, None, None, &[]), "cut off with no end record (a reboot or a crash)"),
+            (record(None, Some("KilledAll"), None, &[]), "ended together with its processes"),
+            (record(None, Some("ViewedAfterExit"), None, &[]), "the program exited, the window saw it"),
+            (record(None, Some("ProgramExited"), None, &[]), "the program exited"),
             (record(None, Some("Strange"), None, &[]), "Strange"),
         ] {
             let (mut ui, mut cx, _, _, _) = ui_with_journal(&w, "words", Ok(Some(rec)));
@@ -1291,11 +1291,11 @@ mod ui_tests {
             news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
             w = world(vec![]);
         }
-        let (mut ui, mut cx, _, _, _) = ui_with_journal(&w, "no-journal", Err("нет журнала".into()));
+        let (mut ui, mut cx, _, _, _) = ui_with_journal(&w, "no-journal", Err("no journal".into()));
         tab_up(&mut ui, &mut cx, &mut w);
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
         let lines = card_lines(&ui, "n1");
-        assert!(lines.iter().any(|l| l.starts_with("в журнале записей нет")) && lines.contains(&"программа: claude".to_string()), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("no records in the journal")) && lines.contains(&"program: claude".to_string()), "{lines:?}");
     }
     #[test]
     fn resume_starts_the_same_launch_with_the_conversation_and_replaces_the_dead_tab_when_it_is_up() {
@@ -1377,7 +1377,7 @@ mod ui_tests {
         ui.submit(request(vec![Command::Select("/w/nope".into())], None));
         ui.run_commands(&mut cx);
         assert_eq!(ui.state.selected_project, project_id(&ui, "/w/plain"), "an unknown folder changes nothing");
-        assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("проект не найден: /w/nope")), "{:?}", ui.state.note);
+        assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("Project not found: /w/nope")), "{:?}", ui.state.note);
         ui.submit(request(vec![Command::Select("/w/pinned".into())], None));
         ui.run_commands(&mut cx);
         assert_eq!(ui.state.selected_project, project_id(&ui, "/w/pinned"));
@@ -1537,7 +1537,7 @@ mod ui_tests {
         w.replace(with_error(Some("line 3: worse")));
         assert_eq!(w.take_config_problem().as_deref(), Some("line 3: worse"), "back after a good load: said again");
         w.replace(loaded(vec![], Some("bad json")));
-        assert_eq!(w.model(now()).note.as_deref(), Some("реестр не читается: bad json"));
+        assert_eq!(w.model(now()).note.as_deref(), Some("Could not read the registry: bad json"));
         assert!(w.take_config().is_some());
     }
 }

@@ -88,7 +88,7 @@ pub(super) fn dimmed(mut button: Node) -> Node {
 
 fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     let mut out = Vec::new();
-    if model.loading { out.push((40.0, note_row(Key::from_text("loading"), "загрузка…"))); return out; }
+    if model.loading { out.push((40.0, note_row(Key::from_text("loading"), "Loading…"))); return out; }
     let sections = split_sections(&model.projects);
     for (section, rows) in sections.iter().enumerate() {
         if rows.is_empty() { continue; }
