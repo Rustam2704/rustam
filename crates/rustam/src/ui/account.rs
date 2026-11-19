@@ -30,15 +30,17 @@ const PAD: f32 = 4.0;
 
 pub fn bar_key() -> Key { Key::from_text("account-bar") }
 pub fn menu_key() -> Key { Key::from_text("account-menu") }
-pub fn item_key(k: usize) -> Key { Key::from_text("account-item").child_number(k as u64) }
+fn items_key() -> Key { Key::from_text("account-item") }
+pub fn item_key(k: usize) -> Key { items_key().child_number(k as u64) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act { Settings }
 /// The account's own items, in order: the label, what it does and whether the window can do it now. After them, past a
 /// separator, come the items of the old hub's header menu (`header_menu.rs`, `header_items`; "Quit" is the last of them).
 pub const ITEMS: [(&str, Act, bool); 1] = [("Settings…", Act::Settings, true)];
-/// The position of the item that `key` is among the `count` items of the menu, when it is one.
-pub fn item_index(key: Key, count: usize) -> Option<usize> { (0..count).find(|k| item_key(*k) == key) }
+/// The position of the item that `key` is among the `count` items of the menu, when it is one (the one rule of every
+/// menu, `menu::child_index`).
+pub fn item_index(key: Key, count: usize) -> Option<usize> { super::menu::child_index(items_key(), key, count) }
 /// The separator between the account's items and the header's.
 const SEPARATOR: f32 = 9.0;
 /// A row of the menu: the label at the left, the hover of the other menus.

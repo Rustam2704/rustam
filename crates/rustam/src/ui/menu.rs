@@ -13,14 +13,14 @@
 //!   window's keyboard focus (`event` in `mod.rs`), a chosen item, a model without the row;
 //! - the actions: `Act`; those the window can do are run in `Ui::run_act`, the rest are shown dimmed (`act: None`);
 //!   the answers ("Path copied!") are toasts (`toast.rs`), the questions ("Rename…") are dialogs (`dialog.rs`).
-use rustam_tree::{Action, Align, Anchor, Behave, Color, Cursor, Edges, Fills, Key, Kind, Node, Outcome, Overlay, Point, Side, SizePx, Stroke};
+use rustam_tree::{Action, Align, Anchor, Behave, Color, Cursor, Edges, Fills, Key, Kind, Laid, Node, Outcome, Overlay, Point, ScrollOffsets, Side, SizePx, Stroke, TreeState};
 use super::Ui;
 use super::dialog::{Dialog, DialogAct};
 use super::bar;
 use super::model::{BgRow, Model, ProjectRow, SessionRow};
 use super::text::rgba;
 use super::view::{background_key, dimmed, project_key, session_key};
-use super::widgets::{fill, fixed, text};
+use super::widgets::{fill, fixed, text, vscroll};
 use crate::app::{Board, Cx};
 
 pub const WIDTH: f32 = 230.0;
@@ -70,9 +70,17 @@ pub struct Menu {
 }
 
 pub fn menu_key() -> Key { Key::from_text("context-menu") }
-pub fn item_key(k: usize) -> Key { Key::from_text("menu-item").child_number(k as u64) }
-/// The position of the item that `key` is, when it is one.
-pub fn item_index(key: Key) -> Option<usize> { (0..16).find(|k| item_key(*k) == key) }
+fn items_key() -> Key { Key::from_text("menu-item") }
+pub fn item_key(k: usize) -> Key { items_key().child_number(k as u64) }
+/// The position of the item that `key` is among the `count` items `base.child_number(k)` of a menu: one rule for every
+/// menu of the windows (the rows' menus, the terminal's, the account menu), as long as the menu is.
+pub fn child_index(base: Key, key: Key, count: usize) -> Option<usize> { (0..count).find(|k| base.child_number(*k as u64) == key) }
+/// The position of the item that `key` is in a menu of `count` items, when it is one.
+pub fn item_index(key: Key, count: usize) -> Option<usize> { child_index(items_key(), key, count) }
+/// The scroll area of the menu's items: a menu taller than the window scrolls, as the lists do (`vscroll`).
+pub fn scroll_key() -> Key { menu_key().child_text("scroll") }
+/// The gap kept between a menu that fills the window's height and its edges.
+const EDGE: f32 = 8.0;
 
 fn item(label: &'static str, act: Act, works: bool) -> Item { Item { label, act: works.then_some(act), danger: false, why: None, shown: None } }
 /// The red "Delete…": it works when `works` and the right to delete is given; without the right it says why.
@@ -179,11 +187,18 @@ fn target_of(model: &Model, key: Key) -> Option<Target> {
 }
 
 fn px(logical: f32, scale120: u32) -> i32 { (logical * scale120 as f32 / 120.0).round() as i32 }
+/// The menu's height (logical): all its item rows, or the window's height less `EDGE` above and below when they do not
+/// fit (the rest scrolls); never less than one row.
+fn height(menu: &Menu, viewport: SizePx, scale120: u32) -> f32 {
+    let full = 2.0 * PAD + ROW * menu.items.len() as f32;
+    let room = viewport.h as f32 * 120.0 / scale120 as f32 - 2.0 * EDGE;
+    full.min(room.max(2.0 * PAD + ROW))
+}
 /// The menu's size in device pixels: the item rows are fixed, so it is known before the layout.
-pub fn size(menu: &Menu, scale120: u32) -> SizePx { SizePx { w: px(WIDTH, scale120), h: px(2.0 * PAD + ROW * menu.items.len() as f32, scale120) } }
+pub fn size(menu: &Menu, viewport: SizePx, scale120: u32) -> SizePx { SizePx { w: px(WIDTH, scale120), h: px(height(menu, viewport, scale120), scale120) } }
 /// The anchor the tree is given: the click point, moved left by the menu's width when the menu would pass the right edge.
 fn anchor(menu: &Menu, viewport: SizePx, scale120: u32) -> Point {
-    let size = size(menu, scale120);
+    let size = size(menu, viewport, scale120);
     let x = if menu.anchor.x + size.w > viewport.w { (menu.anchor.x - size.w).max(0) } else { menu.anchor.x };
     Point { x, y: menu.anchor.y }
 }
@@ -205,16 +220,33 @@ fn item_node(k: usize, it: &Item) -> Node {
     if it.why.is_some() { n.behave.disabled = false; n.behave.click = true; }
     n
 }
-fn branch(menu: &Menu, viewport: SizePx, scale120: u32) -> Node {
+/// `offset_px`: how far the items are scrolled (the tree's own offset of `scroll_key`).
+fn branch(menu: &Menu, offset_px: i32, viewport: SizePx, scale120: u32) -> Node {
+    let h = height(menu, viewport, scale120);
     let mut col = Node::new(menu_key(), Kind::Col);
-    col.size.w = fixed(WIDTH); col.size.h = fixed(2.0 * PAD + ROW * menu.items.len() as f32);
+    col.size.w = fixed(WIDTH); col.size.h = fixed(h);
     col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
     col.style.radius = 8.0;
     col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
     col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
     col.overlay = Some(Overlay { anchor: Anchor::Point(anchor(menu, viewport, scale120)), min_width_of_anchor: false, prefer: Side::Below, modal: true });
-    col.children = menu.items.iter().enumerate().map(|(k, it)| item_node(k, it)).collect();
+    let entries = menu.items.iter().enumerate().map(|(k, it)| (ROW, item_node(k, it))).collect();
+    col.children.push(vscroll(scroll_key(), entries, offset_px, px(h - 2.0 * PAD, scale120), scale120));
     col
+}
+/// A key while a menu is open: Up and Down move its items by a row, Page Up and Page Down by what is seen, Home and End
+/// to the ends. The move is the tree's own wheel at the middle of the items, so the offset and its limits stay the
+/// tree's. True when the items moved.
+pub fn scroll_by_key(tree: &mut TreeState, laid: &Laid, keysym: u32, scale120: u32) -> bool {
+    let Some(rect) = laid.get(scroll_key()).map(|i| i.rect) else { return false };
+    let row = px(ROW, scale120);
+    let dy = match keysym {
+        0xff52 => -row, 0xff54 => row,
+        0xff55 => -rect.h, 0xff56 => rect.h,
+        0xff50 => i32::MIN / 2, 0xff57 => i32::MAX / 2,
+        _ => return false,
+    };
+    tree.wheel(laid, Point { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 }, 0, dy).changed
 }
 /// The terminal node's menu at the point `at` (device pixels of the window) with the items the node gave
 /// (`term::Ask::Menu`). Every window that shows the node makes it here: `Ui` and the window of `--attach` (`attached.rs`).
@@ -223,12 +255,14 @@ pub fn term_menu(at: (i32, i32), items: Vec<(&'static str, crate::term::MenuAct,
     Menu { anchor: Point { x: at.0, y: at.1 }, target: Target::Terminal, items, actions: false, sends: false }
 }
 /// The window's tree: the root, and over it the open menu. The root is always inside the same stack, so opening
-/// and closing a menu changes nothing in the layout of the rest.
-pub fn wrap(root: Node, menu: Option<&Menu>, viewport: SizePx, scale120: u32) -> Node {
+/// and closing a menu changes nothing in the layout of the rest. `scroll`: the window's tree's offsets (the menu's
+/// items are scrolled by its `scroll_key`).
+pub fn wrap(root: Node, menu: Option<&Menu>, scroll: &ScrollOffsets, viewport: SizePx, scale120: u32) -> Node {
     let mut stack = Node::new(Key::from_text("window"), Kind::Stack);
     stack.size.w = fill(); stack.size.h = fill();
     stack.children.push(root);
-    if let Some(menu) = menu { stack.children.push(branch(menu, viewport, scale120)); }
+    let offset = scroll.get(&scroll_key()).copied().unwrap_or_default().y;
+    if let Some(menu) = menu { stack.children.push(branch(menu, offset, viewport, scale120)); }
     stack
 }
 
@@ -238,25 +272,28 @@ impl Ui {
     pub(super) fn open_menu(&mut self, key: Key, at: Point) -> bool {
         let Some(target) = target_of(&self.model, key) else { return false };
         let Some(items) = items_of(&self.model, target, self.rights()) else { return false };
-        // The modal branch dims the window by default; this one does not.
-        self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
-        self.menu = Some(Menu { anchor: at, target, items, actions: false, sends: false });
+        self.show_menu(Menu { anchor: at, target, items, actions: false, sends: false });
         true
+    }
+    /// Every menu opens here (a menu already open is replaced): it does not dim the window (the modal branch dims by
+    /// default), and its items start from the top — the scroll of the menu before it goes with it.
+    fn show_menu(&mut self, menu: Menu) {
+        self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
+        self.state.tree.scroll.remove(&scroll_key());
+        self.menu = Some(menu);
     }
     /// The page's "Send to session" with several live sessions: their list opens at the point (original
     /// `project_page.rs:551`, a popover under the button). Nothing opens without two sessions to choose from.
     pub(super) fn open_send_menu(&mut self, project: u64, at: Point) -> bool {
         let items = send_items(self.live_targets());
         if items.len() < 2 { return false; }
-        self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
-        self.menu = Some(Menu { anchor: at, target: Target::Project(project), items, actions: false, sends: true });
+        self.show_menu(Menu { anchor: at, target: Target::Project(project), items, actions: false, sends: true });
         true
     }
     /// The reader's "Actions" button: the menu of the conversation's actions opens at the point.
     pub(super) fn open_actions(&mut self, row: u64, at: Point) -> bool {
         let Some(items) = actions_of(&self.model, row, self.rights()) else { return false };
-        self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
-        self.menu = Some(Menu { anchor: at, target: Target::Session(row), items, actions: true, sends: false });
+        self.show_menu(Menu { anchor: at, target: Target::Session(row), items, actions: true, sends: false });
         true
     }
     /// What the registry gate says the owner may do now.
@@ -363,8 +400,7 @@ impl Ui {
         match ask {
             crate::term::Ask::Toast(text) => self.toast(text, cx),
             crate::term::Ask::Menu { at, items } => {
-                self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
-                self.menu = Some(term_menu(at, items));
+                self.show_menu(term_menu(at, items));
                 // The press that asked for it was the terminal's; its release is the menu's (the open menu takes the
                 // pointer), so the terminal holds no button any more.
                 self.grab = false;
@@ -375,9 +411,8 @@ impl Ui {
     /// The menu of the reader's text at the point `at` (device pixels), as the GTK view of the old hub's reader had it: Copy
     /// (dimmed without a selection), Select All. A menu already open is replaced, as for the rows.
     pub(super) fn open_reader_menu(&mut self, at: Point, copy: bool, cx: &mut Cx) {
-        self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
         let items = vec![item("Copy", Act::ReaderCopy, copy), item("Select All", Act::ReaderSelectAll, true)];
-        self.menu = Some(Menu { anchor: at, target: Target::Reader, items, actions: false, sends: false });
+        self.show_menu(Menu { anchor: at, target: Target::Reader, items, actions: false, sends: false });
         self.rebuild(cx);
     }
     /// The script's `term-menu X Y`: the right button at the point (X, Y) of the terminal (points from its top left
@@ -465,9 +500,10 @@ mod tests {
     }
     /// `_state`: the folder of the window's state file, removed with the rig (the last field, so it goes after the window).
     struct Rig { ui: Ui, cx: Cx, sent: Sent, started: Started, spawned: Spawned, _state: TestDir }
-    fn rig(name: &str) -> Rig {
+    fn rig(name: &str) -> Rig { rig_with(name, vec![session(1, Some("s1"), None), session(2, None, Some("conv-2"))]) }
+    fn rig_with(name: &str, sessions: Vec<SessionRow>) -> Rig {
         let background = vec![BgRow { id: 9, project_id: 0, name: "job".into(), subtitle: String::new(), status: Status::Idle, time: String::new(), job: "bg-9".into() }];
-        let model = Model { projects: vec![project()], sessions: vec![session(1, Some("s1"), None), session(2, None, Some("conv-2"))], background, background_total: 1, ..Model::default() };
+        let model = Model { projects: vec![project()], sessions, background, background_total: 1, ..Model::default() };
         let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
         let state = TestDir::new("t23", name).file("window.json");
         ui.open_state(state.to_path_buf());
@@ -527,9 +563,55 @@ mod tests {
     fn the_menu_has_the_size_the_item_rows_give_it() {
         let mut r = rig("size");
         open_at(&mut r, project_key(0), 100, 100);
-        let (rect, want) = (menu_rect(&r), size(r.ui.menu.as_ref().unwrap(), 120));
+        let (rect, want) = (menu_rect(&r), size(r.ui.menu.as_ref().unwrap(), r.ui.state.viewport, 120));
         assert_eq!((rect.w, rect.h), (want.w, want.h));
         assert_eq!((rect.x, rect.y), (100, 100));
+    }
+    /// A key of the keyboard pressed and let go.
+    fn key(r: &mut Rig, keysym: u32) {
+        for pressed in [true, false] { r.ui.event(InputEvent::Key { raw: 3, keysym, unshifted: keysym, base: keysym, keypad: false, text: None, mods: Modifiers::default(), pressed, repeat: false }, &mut r.cx); }
+    }
+    /// The item `k` is laid out and seen whole inside the menu.
+    fn seen(r: &Rig, k: usize) -> bool { let m = menu_rect(r); r.ui.laid.get(item_key(k)).is_some_and(|i| i.rect.y >= m.y && i.rect.bottom() <= m.bottom()) }
+    #[test]
+    fn a_menu_of_thirty_sessions_fits_the_window_scrolls_and_its_twenty_sixth_item_sends() {
+        let sessions = (1..=30).map(|id| session(id, Some(&format!("t{id}")), Some(&format!("c{id}")))).collect();
+        let mut r = rig_with("thirty", sessions);
+        // A window lower than the thirty rows (908 px).
+        r.ui.resize(Size { w: 1405, h: 600 }, 120, &mut r.cx);
+        r.ui.link.hooks.reference = Box::new(|_| Ok("@ref".into()));
+        let to: Rc<RefCell<Vec<String>>> = Rc::default();
+        let log = to.clone();
+        r.ui.link.hooks.send = Some(Box::new(move |id, m| { if matches!(m, Message::Paste(_)) { log.borrow_mut().push(id.to_string()); } Ok(()) }));
+        assert!(r.ui.open_send_menu(0, Point { x: 300, y: 100 }));
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(r.ui.menu.as_ref().map(|m| m.items.len()), Some(30));
+        let (m, vh) = (menu_rect(&r), r.ui.state.viewport.h);
+        assert!(m.y >= 0 && m.bottom() <= vh && m.h < px(2.0 * PAD + 30.0 * ROW, 120), "the menu fits the window: {m:?} in {vh}");
+        assert!(seen(&r, 0) && !seen(&r, 25), "the first items are seen, the 26th is below");
+        // The wheel over the items moves them; the 26th is pressed where it is seen and sends to its session.
+        let (x, y) = centre(&r, menu_key());
+        r.ui.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: 10.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, &mut r.cx);
+        assert!(!seen(&r, 0) && seen(&r, 25), "scrolled by the wheel");
+        let (x, y) = centre(&r, item_key(25));
+        left_click(&mut r, x, y);
+        assert!(r.ui.menu.is_none(), "the item was chosen");
+        assert_eq!(to.borrow().as_slice(), ["t26"]);
+        // A new menu starts from the top; the keys move it: End to the last item, Home back, Down by a row.
+        assert!(r.ui.open_send_menu(0, Point { x: 300, y: 100 }));
+        r.ui.rebuild(&mut r.cx);
+        assert!(seen(&r, 0), "the scroll of the menu before went with it");
+        key(&mut r, 0xff57);
+        assert!(seen(&r, 29) && !seen(&r, 0), "End");
+        key(&mut r, 0xff50);
+        assert!(seen(&r, 0) && !seen(&r, 29), "Home");
+        key(&mut r, 0xff54);
+        assert!(!seen(&r, 0) && seen(&r, 1), "Down");
+        assert!(r.ui.menu.is_some(), "the keys only move it");
+        // One rule for every menu: the key of an item past the menu's length is not an item.
+        assert_eq!((item_index(item_key(29), 30), item_index(item_key(30), 30)), (Some(29), None));
+        assert!(matches!(parse_script("dialog-key end;dialog-key home;dialog-key down;dialog-key pagedown").unwrap().as_slice(),
+            [ScriptAction::DialogKey(0xff57), ScriptAction::DialogKey(0xff50), ScriptAction::DialogKey(0xff54), ScriptAction::DialogKey(0xff56)]));
     }
     #[test]
     fn at_the_bottom_edge_the_menu_turns_up_and_at_the_right_edge_left() {

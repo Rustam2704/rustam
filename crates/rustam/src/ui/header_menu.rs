@@ -76,7 +76,7 @@ impl Ui {
                 return;
             }
             let (path, n, i) = (b.paths[b.at].clone(), b.paths.len(), b.at + 1);
-            self.toast(format!("{i}/{n} … {}", path.display()), cx);
+            self.toast_progress(format!("{i}/{n} … {}", path.display()), cx);
             match self.start_summary(&path) {
                 // Started, or it runs already (the page's button): its result comes as an event.
                 Ok(_) if self.overview.summaries.is_running(&path) => return,
