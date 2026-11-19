@@ -78,6 +78,10 @@ pub struct Trash {
     /// The jobs started, for the tests (the worker is not started without a loop).
     #[cfg(test)]
     pub asked: Vec<Job>,
+    /// The test plays a window whose channel did not come up: a job fails at once, as it does outside the tests.
+    /// Otherwise a test without a loop answers the job by hand.
+    #[cfg(test)]
+    pub no_loop: bool,
 }
 impl Trash {
     /// The window reads real data: counting is on, and `access` says whether emptying is allowed.
@@ -86,11 +90,20 @@ impl Trash {
         self.denied = match access { Access::Granted(_) => None, Access::Denied(phrase) => Some(phrase) };
     }
     pub fn attach(&mut self, handle: &LoopHandle<'static, Win>) { self.tx = pipe(handle, self.inbox.clone(), "trash"); }
+    /// The job goes to a worker, and the trash is busy only once it is on its way. Without the channel no answer could
+    /// ever come: the job's failure is its answer, in the same inbox (the window takes it right after asking,
+    /// `Ui::take_trash`).
     fn start(&mut self, job: Job) {
-        self.busy = true;
         #[cfg(test)]
         self.asked.push(job);
-        let Some(tx) = self.tx.clone() else { return };
+        let Some(tx) = self.tx.clone() else {
+            #[cfg(test)]
+            if !self.no_loop { self.busy = true; return; }
+            let failed = super::usage::NO_LOOP.to_owned();
+            self.inbox.borrow_mut().push_back(match job { Job::Count => Done::Counted(Err(failed)), Job::Empty => Done::Emptied(Err(failed)) });
+            return;
+        };
+        self.busy = true;
         std::thread::spawn(move || { let _ = tx.send(match job { Job::Count => count_now(), Job::Empty => empty_now() }); });
     }
     /// Ask for a job; one worker at a time. A count asked for while a worker runs is made right after it (the running
@@ -209,6 +222,8 @@ impl super::Ui {
         self.close_chrome();
         self.open_dialog(Dialog::Settings(Box::new(Page::open(&self.trash))), cx);
         self.trash.ask(Job::Count);
+        // A job that could not start has answered already.
+        self.take_trash(cx);
     }
     /// "Empty…" of the page (or the script's `settings-empty`) asks "Empty the hub trash?" about the count shown; Empty of
     /// the question starts the emptying. Only a page that may empty does either; the right is checked again by the
@@ -227,6 +242,7 @@ impl super::Ui {
             page.state = State::Emptying;
         }
         self.rebuild(cx);
+        self.take_trash(cx);
     }
     /// The script's `settings-count N BYTES`: as if the count of the open page came back with `N` copies of `BYTES`
     /// (the way to see the question on the sample window, which counts nothing). It only fills the page: an emptying is
@@ -256,6 +272,7 @@ impl super::Ui {
                 page.state = State::Counting;
                 self.trash.ask(Job::Count);
                 self.rebuild(cx);
+                self.take_trash(cx);
             }
         }
     }
@@ -317,6 +334,31 @@ mod tests {
         feed(&mut ui, &mut cx, Done::Counted(Err("boom".into())));
         assert!(has(&ui, "boom"), "the text of the failure is shown");
         assert_eq!((human_size(0), human_size(1023), human_size(1024), human_size(3 << 30)), ("0 B".into(), "1023 B".into(), "1.0 KB".into(), "3.0 GB".into()));
+    }
+    /// Without the channel into the loop no worker's answer could ever come: the trash, the usage readings and the
+    /// account fail at once with the reason, and nothing stays busy ("Counting…", "Refreshing…" for good).
+    #[test]
+    fn a_job_without_the_channel_fails_at_once_and_nothing_stays_busy() {
+        let no_loop = crate::ui::usage::NO_LOOP;
+        let (mut ui, mut cx) = rig(granted());
+        ui.trash.no_loop = true;
+        ui.open_settings(&mut cx);
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.state == State::Failed(no_loop.into())) && has(&ui, no_loop), "the page says why at once");
+        ui.script_trash_count(2, 10, &mut cx);
+        ui.empty_trash_now(&mut cx);
+        ui.empty_trash_now(&mut cx);
+        assert_eq!(ui.toasts.current(), Some((format!("Could not empty the trash: {no_loop}").as_str(), true)));
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.state == State::Failed(no_loop.into())), "counted again: failed again, not \"Counting…\"");
+        assert_eq!(ui.trash.asked, vec![Job::Count, Job::Empty, Job::Count]);
+        ui.usage.go_live();
+        ui.usage.no_loop = true;
+        ui.run_script(crate::ui::ScriptAction::UsageOpen, &mut cx);
+        assert!(!has(&ui, "Refreshing…"), "the readings failed at once");
+        assert!(ui.usage.refresh() && ui.usage.refresh(), "\"Refresh\" is never closed by a reading that cannot answer");
+        ui.account.asked = false;
+        ui.account.no_loop = true;
+        assert_eq!(ui.account.ask(), Some(no_loop));
+        assert!(!ui.account.asked, "not asked: the window says why instead");
     }
     #[test]
     fn a_count_is_made_one_at_a_time_and_the_one_that_ran_over_a_newer_ask_is_not_shown() {

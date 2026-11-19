@@ -10,12 +10,16 @@
 //! - the form (the texts, the focus, the program, the error under the fields): `Form`, held by `Dialog::Form` in `Ui.dialog`;
 //! - the default names: `Form::default_name`, counted from a snapshot of the projects and of the launch counters taken when
 //!   the dialog opened (the dialog has no way to ask the window);
-//! - the checks the form makes alone (the name, the full path, the folder there or not — and with it the caption of
-//!   Start): `Form::check`, run by `Form::sync` after every edit;
-//! - the checks that need the window (the state file, the live sessions, the model): `Ui::check_new_session`, run by
-//!   `Ui::recheck_new_session` once per texts whatever changed them (an edit, the answer of "Choose…": the window asks
-//!   it at every rebuild, before the dialog is drawn) and again at Start by `Ui::submit_new_session`, which makes a
-//!   missing folder, keeps the dialog open with the error when a check fails and closes it when the start is asked for;
+//! - what the file system says of the folder (there or not, its canonical path — and with it the caption of Start):
+//!   `Form::folder`, asked by `Form::sync` only when the folder's text changed (never for a letter of the name, never by
+//!   a rebuild) and asked again at Start;
+//! - the line under the fields: written by one writer, `Ui::recheck_new_session`, at every rebuild (the one path of the
+//!   checks: whatever changed the texts, the model or the launches, the line is the checks' of now; the checks read
+//!   memory only). Start's own outcome (a folder that could not be made, a folder gone since the edit) is
+//!   `Form::refused`, kept until the next edit and shown by the same writer;
+//! - the checks themselves: `Ui::check_new_session`, run by the line's writer and again at Start by
+//!   `Ui::submit_new_session`, which makes a missing folder, keeps the dialog open with the error when a check fails and
+//!   closes it when the start is asked for;
 //! - the start: `launch.rs` (`begin_program`); the dialog adds nothing to it. The quick path without a dialog stays: the script's
 //!   `new-session` is `Ui::launch`.
 use std::collections::BTreeMap;
@@ -60,8 +64,10 @@ pub struct Form {
     counters: BTreeMap<String, u32>,
     /// The folder is not there: Start reads "Create folder and start" and makes this folder (the old hub's `armed`).
     armed: Option<PathBuf>,
-    /// The texts the window's checks last ran for (`Ui::recheck_new_session`).
-    checked: Option<[String; 2]>,
+    /// What the file system said of the folder's text (`Folder::look`).
+    folder: Folder,
+    /// Start's outcome for the texts of now: the line it left, until the next edit (`Ui::submit_new_session`).
+    refused: Option<String>,
     /// "Continue in new session…": the conversation (Claude Code's id) whose text the started session's input box gets
     /// once it is up; the text is made at Start, as the original's `open_session_with_reference` makes it.
     pub continues: Option<String>,
@@ -80,15 +86,30 @@ pub fn expand(raw: &str) -> PathBuf {
     }
 }
 
+/// What the file system says of one text of the folder field: the folder as typed (`~` expanded), whether it is a
+/// folder, and its canonical path (the typed one when it is not there or cannot be resolved).
+#[derive(Clone, Debug, Default)]
+struct Folder { text: String, typed: PathBuf, there: bool, dir: PathBuf }
+impl Folder {
+    /// The one place the form asks the file system about the folder.
+    fn look(text: &str) -> Self {
+        let typed = expand(text);
+        let there = typed.is_dir();
+        let dir = if there { std::fs::canonicalize(&typed).unwrap_or_else(|_| typed.clone()) } else { typed.clone() };
+        Folder { text: text.to_owned(), typed, there, dir }
+    }
+}
+
 impl Form {
     pub fn new(folder: String, projects: Vec<(PathBuf, String)>, counters: BTreeMap<String, u32>) -> Self {
-        let mut form = Form { fields: [Field::new("Folder", "/path/to/project", &folder), Field::new("Name", "session name (for @mentions)", "")], program: Program::Claude, error: None, focus: 1, choosing: None, last_auto: String::new(), seen: [folder.clone(), String::new()], projects, counters, armed: None, checked: None, continues: None };
+        let mut form = Form { fields: [Field::new("Folder", "/path/to/project", &folder), Field::new("Name", "session name (for @mentions)", "")], program: Program::Claude, error: None, focus: 1, choosing: None, last_auto: String::new(), seen: [folder.clone(), String::new()], projects, counters, armed: None, folder: Folder::default(), refused: None, continues: None };
         let name = form.default_name(&folder);
         form.fields[1].editor.set_text(&name);
         form.fields[1].editor.select_all();
         form.seen[1].clone_from(&name);
         form.last_auto = name;
-        form.check();
+        form.folder = Folder::look(&folder);
+        form.arm();
         form
     }
     /// The caption of Start: a folder that is not there is made by it.
@@ -105,18 +126,16 @@ impl Form {
         if !typed.is_absolute() { return Err("Folder must be a full path (it may start with ~)".into()); }
         Ok(typed)
     }
-    /// The live checks the form can make alone (the window adds its own in `Ui::recheck_new_session`): the line under
-    /// the fields and the caption of Start, as the old hub's folder `connect_changed` set it.
-    fn check(&mut self) {
-        let typed = expand(&self.text(0));
-        self.armed = (!typed.is_dir()).then(|| typed.clone());
-        self.error = match self.own_check() { Err(text) => Some(text), Ok(_) if self.armed.is_some() => Some(NOT_THERE.into()), Ok(_) => None };
-    }
-    /// The window's checks ran for the texts the form holds now: their line replaces the form's own.
-    fn window_checked(&mut self, line: Option<String>) {
-        self.error = line;
-        self.checked = Some([self.text(0), self.text(1)]);
-    }
+    /// The caption of Start after an edit, as the old hub's folder `connect_changed` set it: a folder that is not there
+    /// is armed (Start makes it).
+    fn arm(&mut self) { self.armed = (!self.folder.there).then(|| self.folder.typed.clone()); }
+    /// The folder is asked about once more (Start: it may have come or gone since the edit).
+    fn look_again(&mut self) { self.folder = Folder::look(&self.text(0)); }
+    /// An act on these texts failed (Start, "Choose…"): its line stays until the next edit (`Form::refused`).
+    pub(super) fn refuse(&mut self, line: String) { self.refused = Some(line); }
+    /// The one writer of the line under the fields (`Ui::recheck_new_session`): Start's outcome for these texts, else
+    /// what the checks say now.
+    fn show_line(&mut self, line: Option<String>) { self.error = self.refused.clone().or(line); }
     pub fn text(&self, k: usize) -> String { self.fields[k].editor.text() }
     /// The project (or the folder's own name) the launch names of this folder are counted under.
     pub fn base_name(&self, dir: &Path) -> String {
@@ -130,7 +149,8 @@ impl Form {
     }
     /// The name field still holds what the form wrote: the launch takes the next number of the counter.
     pub fn name_is_default(&self) -> bool { self.text(1).trim() == self.last_auto }
-    /// After every edit: an edited folder brings its default name (unless the name was touched), the checks run again.
+    /// After every edit: an edited folder brings its default name (unless the name was touched) and is asked about (the
+    /// file system is not asked for a letter of the name), Start's outcome goes; the line follows at the rebuild.
     pub fn sync(&mut self) {
         let now = [self.text(0), self.text(1)];
         if now == self.seen { return; }
@@ -142,7 +162,9 @@ impl Form {
         } else {
             self.seen = now;
         }
-        self.check();
+        if self.folder.text != self.seen[0] { self.folder = Folder::look(&self.seen[0]); }
+        self.refused = None;
+        self.arm();
     }
     pub fn set_text(&mut self, k: usize, text: &str) {
         self.put(k, text);
@@ -172,8 +194,6 @@ impl Ui {
         let projects = self.model.projects.iter().filter(|p| !p.dir.as_os_str().is_empty()).map(|p| (p.dir.clone(), p.name.clone())).collect();
         let mut form = Form::new(folder, projects, self.link.name_counters());
         form.continues = continues;
-        let line = self.line_of(&form);
-        form.window_checked(line);
         self.open_dialog(Dialog::Form(Box::new(form)), cx);
         true
     }
@@ -181,17 +201,15 @@ impl Ui {
     pub(super) fn dialog_set_field(&mut self, k: usize, text: &str) -> bool {
         let Some(Dialog::Form(form)) = self.dialog.as_mut().filter(|_| k < 2) else { return false };
         form.set_text(k, text);
-        self.recheck_new_session();
         true
     }
-    /// After any change of the form's texts (an edit, "Choose…"): the checks that need the window (no start possible, the
-    /// name running in the folder) join the form's own, so the line under the fields says at once what Start would say.
-    /// Runs once per texts (`Ui::rebuild` asks it every time; unchanged texts cost a comparison).
+    /// The one path of the checks and the one writer of the line under the fields, run by `Ui::rebuild` before the
+    /// dialog is drawn: whatever changed the texts (an edit, "Choose…") or what the checks read (a new model, a launch
+    /// that ended), the line says what Start would say. Memory only: the folder's facts are the form's (`Form::folder`).
     pub(super) fn recheck_new_session(&mut self) {
         let Some(Dialog::Form(form)) = &self.dialog else { return };
-        if form.checked.as_ref() == Some(&[form.text(0), form.text(1)]) { return; }
         let line = self.line_of(form);
-        if let Some(Dialog::Form(form)) = self.dialog.as_mut() { form.window_checked(line); }
+        if let Some(Dialog::Form(form)) = self.dialog.as_mut() { form.show_line(line); }
     }
     /// The line under the fields for what the form holds now.
     fn line_of(&self, form: &Form) -> Option<String> {
@@ -206,9 +224,9 @@ impl Ui {
     /// Every check of the dialog, in the old hub's order (rustam's own "nothing can start here" before the name's).
     fn check_new_session(&self, form: &Form) -> Found {
         let typed = match form.own_check() { Ok(typed) => typed, Err(text) => return Found::Bad(text) };
-        if !typed.is_dir() { return Found::Missing(typed); }
+        if !form.folder.there { return Found::Missing(typed); }
         let name = form.text(1).trim().to_owned();
-        let dir = std::fs::canonicalize(&typed).unwrap_or_else(|_| typed.clone());
+        let dir = form.folder.dir.clone();
         if let Some(why) = self.link.cannot_start() { return Found::Bad(why.into()); }
         let project = [&dir, &typed].into_iter().find_map(|d| self.model.projects.iter().filter(|p| !p.dir.as_os_str().is_empty() && d.starts_with(&p.dir)).max_by_key(|p| p.dir.as_os_str().len()));
         let mut dirs: Vec<&Path> = vec![dir.as_path(), typed.as_path()];
@@ -234,17 +252,23 @@ impl Ui {
     /// "Start": the checks run here; a failed check stays under the fields, a passed one closes the dialog and starts the
     /// session. A folder that is not there is made first (`make_folder`).
     pub(super) fn submit_new_session(&mut self, cx: &mut Cx) {
+        let Some(Dialog::Form(form)) = self.dialog.as_mut() else { return };
+        form.look_again();
         let Some(Dialog::Form(form)) = &self.dialog else { return };
         let (program, continues, mut found) = (form.program, form.continues.clone(), self.check_new_session(form));
         if let Found::Missing(missing) = found {
             found = match self.make_folder(missing) {
                 Err(text) => Found::Bad(text),
-                Ok(()) => match &self.dialog { Some(Dialog::Form(form)) => self.check_new_session(form), _ => return },
+                Ok(()) => {
+                    if let Some(Dialog::Form(form)) = self.dialog.as_mut() { form.look_again(); }
+                    match &self.dialog { Some(Dialog::Form(form)) => self.check_new_session(form), _ => return }
+                }
             };
         }
+        // Start's outcome stays until the next edit; the line under the fields shows it at the rebuild below.
         match found {
-            Found::Missing(_) => { if let Some(Dialog::Form(form)) = self.dialog.as_mut() { form.error = Some(NOT_THERE.into()); } }
-            Found::Bad(message) => { if let Some(Dialog::Form(form)) = self.dialog.as_mut() { form.error = Some(message); } }
+            Found::Missing(_) => { if let Some(Dialog::Form(form)) = self.dialog.as_mut() { form.refused = Some(NOT_THERE.into()); } }
+            Found::Bad(message) => { if let Some(Dialog::Form(form)) = self.dialog.as_mut() { form.refused = Some(message); } }
             Found::Ready(Checked { dir, project_id, base, launch_name }) => {
                 self.close_dialog(cx);
                 let program = match program { Program::Claude => vec![self.settings.claude_bin.clone()], Program::Codex => vec!["codex".to_owned()] };
@@ -364,6 +388,38 @@ mod tests {
         assert_eq!(line(&r).as_deref(), Some(NAME_RUNNING), "the chosen folder runs \"s1\": said without another edit");
         enter(&mut r);
         assert!(r.started.borrow().is_empty() && r.ui.dialog.is_some());
+    }
+    /// The line has one path and one writer, the window's checks at the rebuild: it follows a new model without another
+    /// edit (a session of this name came up in the folder meanwhile), and an edit alone writes nothing.
+    #[test]
+    fn the_line_follows_a_new_model_without_an_edit_and_only_the_rebuild_writes_it() {
+        let mut r = rig("dlg-one-path");
+        run(&mut r, "new-dialog;dialog-field 1 late");
+        assert_eq!(line(&r), None, "\"late\" runs nowhere yet");
+        let mut next = r.ui.model.clone();
+        let mut late = next.sessions.iter().find(|s| s.live && s.card.is_none()).expect("a live row").clone();
+        (late.id, late.name) = (77, "late".into());
+        next.sessions.push(late);
+        assert!(r.ui.apply_model(next, &mut r.cx));
+        assert_eq!(line(&r).as_deref(), Some(NAME_RUNNING), "the new model is checked without an edit");
+        if let Some(Dialog::Form(form)) = r.ui.dialog.as_mut() { form.put(1, "two words"); }
+        assert_eq!(line(&r).as_deref(), Some(NAME_RUNNING), "the form's edit alone does not write the line");
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(line(&r).as_deref(), Some("Name must not contain spaces or '/' (it is used for @mentions)"));
+    }
+    /// The file system is asked about the folder when the folder's text changes: not for a letter of the name, not by a
+    /// rebuild (Start asks again: `cancel_makes_nothing_and_a_folder_gone_after_the_edit_is_armed_first`).
+    #[test]
+    fn the_folder_is_looked_at_when_its_text_changes_not_per_letter_of_the_name() {
+        let mut r = rig("dlg-look");
+        let went = other_folder(&r, "went");
+        run(&mut r, &format!("new-dialog;dialog-field 0 {went}"));
+        std::fs::remove_dir(&went).unwrap();
+        run(&mut r, "dialog-field 1 n1;dialog-field 1 n2");
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!((line(&r), start_caption(&r).as_str()), (None, "Start"), "the name's letters and the rebuilds left the disk alone");
+        run(&mut r, &format!("dialog-field 0 {went}/"));
+        assert_eq!((line(&r).as_deref(), start_caption(&r).as_str()), (Some(NOT_THERE), "Create folder and start"), "a new text of the folder is looked at");
     }
     #[test]
     fn a_missing_folder_changes_start_and_start_makes_it_and_starts_there() {

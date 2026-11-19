@@ -531,9 +531,8 @@ impl Ui {
     /// The work area of the last layout (the whole window before there is one).
     fn work_rect(&self, laid: &Laid) -> RectPx { laid.get(Key::from_text("work-panel")).map_or(RectPx { x: 0, y: 0, w: self.state.viewport.w, h: self.state.viewport.h }, |i| i.rect) }
     fn rebuild(&mut self, cx: &mut Cx) -> (usize, u64) {
-        self.overview_leave(cx);
         self.refresh_menu();
-        // The window's checks of the new session's form follow its texts, whatever changed them (an edit, "Choose…").
+        // The one path of the checks of the new session's form: the line follows its texts and what the window knows now.
         self.recheck_new_session();
         self.reader.prepare(&mut self.state, cx, &self.measures, &self.settings.look);
         {
@@ -550,6 +549,12 @@ impl Ui {
         self.stats.layouts.fetch_add(1, Ordering::Relaxed);
         // The toast is centred over the work area, and this layout has just moved it: put the toast over the new place.
         if self.toasts.is_shown() && self.work_rect(&next) != work {
+            self.root = self.compose(self.work_rect(&next));
+            next = layout_with_state(&self.root, self.state.viewport, self.state.scale120, &TextMeasure::new(cx, &self.measures), &self.state.tree);
+            self.stats.layouts.fetch_add(1, Ordering::Relaxed);
+        }
+        // A shown tooltip whose node this layout no longer has goes with it (not at the next move of the pointer).
+        if self.tip.lost(&next) {
             self.root = self.compose(self.work_rect(&next));
             next = layout_with_state(&self.root, self.state.viewport, self.state.scale120, &TextMeasure::new(cx, &self.measures), &self.state.tree);
             self.stats.layouts.fetch_add(1, Ordering::Relaxed);
@@ -1027,6 +1032,7 @@ impl Content for Ui {
             self.win_focus = focused;
             if !focused && (self.close_menu() | self.close_chrome() | self.icon_close(cx) | self.move_close(cx) | self.quick_close(cx) | self.end_edit(true, cx) | self.search_blur(cx)) { self.rebuild(cx); }
         } else { self.event_inner(ev, cx); }
+        self.overview_leave(cx);
         self.sync_pane_focus(cx);
         self.ask_save_time(cx);
     }
@@ -1055,7 +1061,10 @@ impl Content for Ui {
         self.picker.attach(handle);
         self.deleting.stops.attach(handle);
         self.registry.attach(handle);
-        if self.data.is_some() { self.account.ask(); self.usage.startup(cx.now()); }
+        if self.data.is_some() {
+            if let Some(why) = self.account.ask() { self.toast_error(format!("Could not read the account: {why}"), cx); }
+            self.usage.startup(cx.now());
+        }
         if let Some(data) = &mut self.data { data.attach(handle); }
         self.start_tray(handle);
         let live = self.data.as_ref().and_then(Data::live_ids);
@@ -1076,6 +1085,7 @@ impl Content for Ui {
         self.session_news(model, events, cx);
         self.take_registry(cx);
         self.run_commands(cx);
+        self.overview_leave(cx);
         self.sync_pane_focus(cx);
         self.with_pane(cx, |pane, cx| pane.wake(cx));
         self.ask_save_time(cx);
@@ -1105,6 +1115,7 @@ impl Content for Ui {
         if self.usage.ring_timer(now) { self.rebuild(cx); }
         self.reader_edge(now, cx);
         if self.save_timer(now) { self.rebuild(cx); }
+        self.overview_leave(cx);
         self.sync_pane_focus(cx);
         self.request_dues(cx);
         self.ask_save_time(cx);

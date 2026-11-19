@@ -76,20 +76,30 @@ pub struct Strip {
     pub open: bool,
     inbox: Rc<RefCell<VecDeque<Option<Info>>>>,
     tx: Option<channel::Sender<Option<Info>>>,
+    /// The test plays a window whose channel did not come up (see `ask`).
+    #[cfg(test)]
+    pub no_loop: bool,
 }
 impl Strip {
     /// The account of the `--sample` window.
     pub fn sample() -> Self { Self { info: Some(Info { name: "Sample User".into(), email: String::new(), plan: "Max".into() }), asked: true, ..Self::default() } }
     pub fn attach(&mut self, handle: &LoopHandle<'static, Win>) { self.tx = pipe(handle, self.inbox.clone(), "account"); }
-    /// Read the account, once, on a worker. Without a loop (a test) the reading waits for `finish`.
-    pub fn ask(&mut self) {
-        if self.asked { return; }
+    /// Read the account, once, on a worker; it counts as asked only once the worker is on its way. Without the channel
+    /// no answer could ever come: the reason is given back at once for the window to say (`Ui::attach`).
+    pub fn ask(&mut self) -> Option<&'static str> {
+        if self.asked { return None; }
+        let Some(tx) = self.tx.clone() else {
+            // A test without a loop answers by hand (`finish`), unless it plays a window whose channel did not come up.
+            #[cfg(test)]
+            if !self.no_loop { self.asked = true; return None; }
+            return Some(super::usage::NO_LOOP);
+        };
         self.asked = true;
-        let Some(tx) = self.tx.clone() else { return };
         std::thread::spawn(move || {
             let info = std::panic::catch_unwind(|| account::read().map(|a| Info { name: a.name, email: a.email, plan: a.plan })).unwrap_or(None);
             let _ = tx.send(info);
         });
+        None
     }
     /// The reading is done: an account that was not found leaves the bar as it was. True when the screen changes.
     pub fn finish(&mut self, info: Option<Info>) -> bool {

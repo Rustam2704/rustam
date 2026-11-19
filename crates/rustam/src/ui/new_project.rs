@@ -78,6 +78,8 @@ pub struct Form {
     pub choosing: Option<super::picker::Choosing>,
     /// The texts at the last check.
     seen: [String; 2],
+    /// The text of the parent field the file system was last asked about, and whether that folder is there.
+    parent_there: Option<(String, bool)>,
 }
 
 fn field(label: &'static str, placeholder: &'static str, text: &str) -> Field { Field::new(label, placeholder, text) }
@@ -85,7 +87,7 @@ fn field(label: &'static str, placeholder: &'static str, text: &str) -> Field { 
 impl Form {
     pub fn new(parent: &Path, denied: Option<String>) -> Self {
         let parent = parent.display().to_string();
-        let mut form = Form { fields: [field("Parent folder", "/path/to/parent", &parent), field("Folder name", "project-folder", "")], start_session: true, focus: 1, preview: String::new(), note: None, exists: false, denied, choosing: None, seen: [parent, String::new()] };
+        let mut form = Form { fields: [field("Parent folder", "/path/to/parent", &parent), field("Folder name", "project-folder", "")], start_session: true, focus: 1, preview: String::new(), note: None, exists: false, denied, choosing: None, seen: [parent, String::new()], parent_there: None };
         form.check();
         form
     }
@@ -98,19 +100,24 @@ impl Form {
         self.preview = format!("Will create {}", target.display());
         self.exists = false;
         let note = |text: &str, error: bool| Some(Note { text: text.to_owned(), error });
+        // The file system: the parent once per text of the parent field, the target (it changes with every letter of
+        // the name) by one look.
+        if self.parent_there.as_ref().is_none_or(|(text, _)| *text != parent) {
+            self.parent_there = Some((parent.clone(), target_path(&parent, "").is_dir()));
+        }
+        let parent_there = self.parent_there.as_ref().is_some_and(|(_, there)| *there);
         self.note = if name.trim().is_empty() {
             None
         } else if let Err(message) = validate_name(&name) {
             note(message, true)
-        } else if !target.parent().is_some_and(Path::is_dir) {
+        } else if !parent_there {
             note("Parent folder does not exist", true)
-        } else if target.is_dir() {
-            self.exists = true;
-            note("Folder already exists", false)
-        } else if target.exists() {
-            note("Folder already exists", true)
         } else {
-            None
+            match std::fs::metadata(&target) {
+                Ok(meta) if meta.is_dir() => { self.exists = true; note("Folder already exists", false) }
+                Ok(_) => note("Folder already exists", true),
+                Err(_) => None,
+            }
         };
     }
     /// After every edit: the checks run again (and an error of Create goes).
@@ -278,6 +285,22 @@ mod tests {
         assert_eq!((r.ui.state.selected_project, copy.registered.borrow().len()), (77, 1));
     }
 
+    /// The parent folder is asked about when the parent's text changes, not for every letter of the name (Create asks
+    /// again: `create_project`).
+    #[test]
+    fn the_parent_is_looked_at_once_per_text_not_per_letter_of_the_name() {
+        let r = rig("np-look");
+        let gone = r.dir.parent().unwrap().join("gone-parent");
+        std::fs::create_dir_all(&gone).unwrap();
+        let mut form = Form::new(&gone, None);
+        form.put(1, "a");
+        assert_eq!(form.note, None);
+        std::fs::remove_dir(&gone).unwrap();
+        form.put(1, "ab");
+        assert_eq!(form.note, None, "a letter of the name did not ask about the parent again");
+        form.put(0, &format!("{}/", gone.display()));
+        assert_eq!(form.note.map(|n| (n.text, n.error)), Some(("Parent folder does not exist".to_owned(), true)), "a new text of the parent is looked at");
+    }
     #[test]
     fn every_check_says_its_own_text_and_an_existing_folder_is_registered() {
         let mut r = rig("np-checks");
