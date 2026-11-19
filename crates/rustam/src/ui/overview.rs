@@ -245,7 +245,15 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     let running = ov.summaries.is_running(&p.dir);
     // Held down while Claude writes, the button says what it is (the old hub's tooltip of every button: its label).
     let regenerate_off = off.or(no_folder).or(running.then_some("Regenerate with Claude"));
-    tools.children.push(button(regenerate_key(), "Regenerate with Claude", running, regenerate_off));
+    let mut regenerate = button(regenerate_key(), "Regenerate with Claude", running, regenerate_off);
+    // The old hub shows its spinner before the label while Claude writes; the box of the two is 6 px apart, so the
+    // button grows by the spinner and the gap. Done: the spinner goes, and with it the film and the window's clock.
+    if running {
+        regenerate.children.insert(0, super::widgets::spinner(regenerate_key().child_text("spinner")));
+        regenerate.flex.gap = 6.0;
+        if let rustam_tree::SizeRule::Fixed(w) = regenerate.size.w.rule { regenerate.size.w = fixed(w + super::widgets::SPINNER + 6.0); }
+    }
+    tools.children.push(regenerate);
     tools.children.push(button(reference_key(), "Copy reference", false, None));
     tools.children.push(button(send_key(), "Send to session", false, None));
     col.children.push(tools);
@@ -901,6 +909,12 @@ mod tests {
         click(&mut r, regenerate_key());
         assert_eq!(*started.borrow(), [("claude".to_string(), PathBuf::from("/tmp/p"))], "the claude of the settings, in the project's folder");
         assert!(running(&r), "the button is held down and dimmed while Claude writes");
+        // Its spinner turns before the label: a 16 px film of the spinner asset at 15 pictures a second.
+        let films = rustam_tree::anim_rects(&r.ui.laid);
+        let spinner = r.ui.laid.get(regenerate_key().child_text("spinner")).expect("the spinner is in the button");
+        let label = r.ui.laid.get(regenerate_key().child_text("label")).expect("the label");
+        assert!(spinner.rect.right() <= label.rect.x && spinner.rect.w == spinner.rect.h, "{:?} {:?}", spinner.rect, label.rect);
+        assert_eq!(films.iter().filter(|(k, a, _, fps)| *k == regenerate_key().child_text("spinner") && *a == crate::anim::number(crate::anim::SPINNER) && *fps == 15).count(), 1);
         click(&mut r, regenerate_key());
         r.ui.run_script(ScriptAction::OverviewRegenerate, &mut r.cx);
         assert_eq!(started.borrow().len(), 1, "a second click does not start a second generator");
@@ -909,6 +923,8 @@ mod tests {
         assert_eq!(calls(&r), ["generated /tmp/p \"old summary\" \"Generated\""]);
         assert_eq!(toast_of(&r), Some(("Summary updated".to_string(), false)));
         assert!(!running(&r) && !disabled(&r, regenerate_key()));
+        assert!(r.ui.laid.get(regenerate_key().child_text("spinner")).is_none(), "done: the spinner is gone");
+        assert!(rustam_tree::anim_rects(&r.ui.laid).iter().all(|(_, a, _, _)| *a != crate::anim::number(crate::anim::SPINNER)), "and its film with it");
         // A result that was not waited for changes nothing.
         r.ui.summary_done(Path::new("/tmp/p"), Ok("Again".into()), &mut r.cx);
         assert_eq!(calls(&r).len(), 1);

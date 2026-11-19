@@ -14,6 +14,14 @@ pub type Key = u64;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct AssetId(pub &'static str);
 pub const STATUS_WORKING: AssetId = AssetId("status-working");
+/// The spinner of a button whose work runs (the old hub's `gtk::Spinner`: GTK's `process-working-symbolic`, 16 px).
+pub const SPINNER: AssetId = AssetId("spinner");
+/// The number an animation leaf of the tree names its asset by (`AnimSpec::asset`), and the asset of each number.
+const NUMBERED: [(u64, AssetId); 2] = [(1, STATUS_WORKING), (2, SPINNER)];
+pub fn number(id: AssetId) -> u64 {
+    NUMBERED.iter().find(|(_, a)| *a == id).map(|(n, _)| *n).unwrap_or_else(|| panic!("animation asset without a number: {}", id.0))
+}
+pub fn numbered(n: u64) -> Option<AssetId> { NUMBERED.iter().find(|(k, _)| *k == n).map(|(_, a)| *a) }
 pub type Placement = (Key, AssetId, Rect, f64, bool);
 
 #[derive(Default)]
@@ -46,7 +54,8 @@ pub struct Assets {
 struct RenderAsset {
     renderer: CPURenderer,
     frame_count: u32,
-    duration: f64,
+    /// Frames a second of the file (`fr`).
+    rate: f64,
 }
 impl Assets {
     pub fn new(stats: Arc<RenderStats>) -> Self {
@@ -66,22 +75,23 @@ impl Assets {
             let comp = Composition::parse_with_options(&json, &Limits::default(), &options)
                 .expect("validated embedded animation must parse in tlottie");
             let frame_count = comp.frame_count();
-            let duration = f64::from(comp.duration_secs());
-            RenderAsset { renderer: CPURenderer::new(comp), frame_count, duration }
+            let rate = f64::from(comp.frame_rate);
+            RenderAsset { renderer: CPURenderer::new(comp), frame_count, rate }
         })
     }
     fn frame(&mut self, id: AssetId, width: u32, height: u32, tick: u64, fps: f64) -> &[u8] {
         let renderer = self.renderer(id);
-        let duration = renderer.duration;
-        let count = renderer.frame_count;
-        let ticks_per_cycle = (duration * fps).ceil().max(1.0) as u64;
+        let (rate, count) = (renderer.rate, renderer.frame_count);
+        // Ticks of one cycle from the file's own numbers (frames × ticks a second ÷ frames a second): through the f32
+        // duration of the file 18 frames at 15 a second came out 1.2000000477 s, 19 ticks, a jump at every seam.
+        let ticks_per_cycle = (f64::from(count) * fps / rate).ceil().max(1.0) as u64;
         let cycle_tick = tick % ticks_per_cycle;
         let key = CacheKey { asset: id, width, height, tick_in_cycle: cycle_tick, fps_bits: fps.to_bits() };
         if self.frames.contains_key(&key) {
             self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
             return &self.frames[&key];
         }
-        let frame = ((cycle_tick as f64 / fps * f64::from(count) / duration) % f64::from(count)) as f32;
+        let frame = ((cycle_tick as f64 * rate / fps) % f64::from(count)) as f32;
         let mut pixels = vec![0_u32; width as usize * height as usize];
         self.renderer(id).renderer.render(frame, &mut pixels, width, height, RenderOptions::default())
             .expect("validated animation frame must render");
@@ -233,12 +243,49 @@ mod tests {
     fn second_cycle_uses_cache() {
         let stats = Arc::new(RenderStats::default());
         let mut assets = Assets::new(stats.clone());
-        let dim = assets.frame(STATUS_WORKING, 40, 40, 0, 5.0).to_vec();
-        let bright = assets.frame(STATUS_WORKING, 40, 40, 5, 5.0).to_vec();
+        let bright = assets.frame(STATUS_WORKING, 40, 40, 0, 15.0).to_vec();
+        let dim = assets.frame(STATUS_WORKING, 40, 40, 9, 15.0).to_vec();
         assert!(dim.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "asset must paint visible pixels");
-        assert_ne!(dim, bright, "scale and opacity phases must differ");
-        for tick in 0..20 { let _ = assets.frame(STATUS_WORKING, 40, 40, tick, 5.0); }
-        assert_eq!(stats.counts(), (10, 12));
+        assert_ne!(dim, bright, "opacity phases must differ");
+        // 1.2 s at 15 pictures a second: a cycle of 18 pictures, each made once.
+        for tick in 0..36 { let _ = assets.frame(STATUS_WORKING, 40, 40, tick, 15.0); }
+        assert_eq!(stats.counts(), (18, 20));
+    }
+    /// The pixel in the middle of a `side` × `side` RGBA frame.
+    fn middle(frame: &[u8], side: usize) -> [u8; 4] { let i = (side / 2 * side + side / 2) * 4; [frame[i], frame[i + 1], frame[i + 2], frame[i + 3]] }
+    #[test]
+    fn the_working_dot_is_a_yellow_disc_across_its_square_that_blinks_as_the_old_hub_did() {
+        let mut assets = Assets::new(Arc::default());
+        // The old hub: opacity 1 -> 0.25 -> 1 along a cosine over 1200 ms; `.busy-dot { color: #e8c547 }`.
+        let full = assets.frame(STATUS_WORKING, 10, 10, 0, 15.0).to_vec();
+        assert_eq!(middle(&full, 10), [0xe8, 0xc5, 0x47, 0xff]);
+        // Across the whole square: the middle of each edge is half covered or more, the corner is empty.
+        for i in [5 * 4, (5 * 10) * 4, (5 * 10 + 9) * 4, (9 * 10 + 5) * 4] { assert!(full[i + 3] >= 0x80, "edge pixel at {i} is {}", full[i + 3]); }
+        assert!(full[3] < 0x40, "the corner is outside the disc");
+        let low = assets.frame(STATUS_WORKING, 10, 10, 9, 15.0).to_vec();
+        assert!((i32::from(middle(&low, 10)[3]) - 64).abs() <= 2, "a quarter at the middle of the blink: {:?}", middle(&low, 10));
+        let ticks: Vec<u8> = (0..19).map(|t| middle(assets.frame(STATUS_WORKING, 10, 10, t, 15.0), 10)[3]).collect();
+        assert_eq!(ticks[18], ticks[0], "the cycle closes without a jump");
+        assert_eq!(ticks[1], ticks[17]);
+        assert!(ticks[..10].windows(2).all(|w| w[0] >= w[1]) && ticks[9..].windows(2).all(|w| w[0] <= w[1]));
+    }
+    #[test]
+    fn the_spinner_is_a_numbered_asset_that_turns_once_a_second() {
+        let (_, bytes) = EMBEDDED.iter().find(|(name, _)| *name == SPINNER.0).expect("spinner.tgs is embedded");
+        validate::check_tgs(bytes).expect("spinner passes the asset check");
+        assert_eq!(numbered(number(SPINNER)), Some(SPINNER));
+        assert_eq!(numbered(number(STATUS_WORKING)), Some(STATUS_WORKING));
+        assert_eq!(numbered(0), None);
+        let mut assets = Assets::new(Arc::default());
+        let first = assets.frame(SPINNER, 16, 16, 0, 15.0).to_vec();
+        assert!(first.as_chunks::<4>().0.iter().any(|p| p[3] > 0x80), "the arc is drawn");
+        assert_ne!(assets.frame(SPINNER, 16, 16, 4, 15.0), &first[..], "a quarter of a second later it has turned");
+        assert_eq!(assets.frame(SPINNER, 16, 16, 15, 15.0), &first[..], "one turn takes 15 pictures");
+        assert!(first.as_chunks::<4>().0.iter().all(|p| p[3] == 0 || (p[0] == p[1] && p[1] == p[2])), "grey: the text colour");
+    }
+    #[test]
+    fn every_embedded_asset_passes_the_check() {
+        for (name, bytes) in EMBEDDED { validate::check_tgs(bytes).unwrap_or_else(|e| panic!("{name}: {e}")); }
     }
     #[test]
     fn rejects_raster_asset_in_temporary_tgs() {
@@ -259,7 +306,7 @@ mod tests {
                 assets.frames.clear();
                 assets.cache_bytes.clear();
                 let start = Instant::now();
-                let _ = assets.frame(id, 40, 40, tick, 5.0);
+                let _ = assets.frame(id, 40, 40, tick, 15.0);
                 samples.push(start.elapsed().as_secs_f64() * 1e6);
             }
             samples.sort_unstable_by(f64::total_cmp);

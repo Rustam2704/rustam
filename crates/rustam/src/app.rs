@@ -304,7 +304,7 @@ impl<'a> Canvas<'a> {
         radius: u32,
         fill: [u8; 4],
         stroke: [u8; 4],
-        stroke_width: u32,
+        stroke_width: f32,
     ) {
         let r = rect.intersect(self.clip);
         if r.empty() {
@@ -407,14 +407,15 @@ fn round_distance(x: i32, y: i32, r: Rect, radius: u32) -> f32 {
 }
 /// The share of pixel (`x`, `y`) that the fill and the stroke of `rounded_rect` cover (one pixel of soft edge): the
 /// fill is the shape less a line of `stroke_width` along its edge, the stroke is that line.
-fn round_cover(rect: Rect, radius: u32, stroke_width: u32, x: i32, y: i32) -> (f32, f32) {
-    let outer = (0.5 - round_distance(x, y, rect, radius)).clamp(0.0, 1.0);
-    if stroke_width == 0 || outer == 0.0 {
+/// The line may be a part of a pixel thick (the old hub's ring is 1.2 px): the fill's edge is the shape's edge moved in
+/// by `stroke_width`, which for these concentric rounded rectangles is the shape's distance plus the width.
+fn round_cover(rect: Rect, radius: u32, stroke_width: f32, x: i32, y: i32) -> (f32, f32) {
+    let distance = round_distance(x, y, rect, radius);
+    let outer = (0.5 - distance).clamp(0.0, 1.0);
+    if stroke_width <= 0.0 || outer == 0.0 {
         return (outer, 0.0);
     }
-    let w = stroke_width as i32;
-    let inner = Rect::new(rect.x0 + w, rect.y0 + w, rect.x1 - w, rect.y1 - w);
-    let inside = (0.5 - round_distance(x, y, inner, radius.saturating_sub(stroke_width))).clamp(0.0, outer);
+    let inside = (0.5 - (distance + stroke_width)).clamp(0.0, outer);
     (inside, outer - inside)
 }
 fn covered([r, g, b, a]: [u8; 4], share: f32) -> [u8; 4] {
@@ -450,7 +451,7 @@ mod tests {
     #[test]
     fn a_small_stroked_circle_is_round_not_square() {
         let rect = Rect::new(20, 30, 30, 40);
-        let at = |x: i32, y: i32| round_cover(rect, 5, 1, 20 + x, 30 + y);
+        let at = |x: i32, y: i32| round_cover(rect, 5, 1.0, 20 + x, 30 + y);
         for (x, y) in [(0, 0), (9, 0), (0, 9), (9, 9), (1, 0), (0, 1), (8, 9)] {
             assert_eq!(at(x, y), (0.0, 0.0), "corner pixel {x},{y} is outside the circle");
         }
@@ -467,8 +468,12 @@ mod tests {
             }
         }
         // A plain rectangle keeps its hard edges.
-        assert_eq!(round_cover(rect, 0, 0, 20, 30), (1.0, 0.0));
-        assert_eq!(round_cover(rect, 0, 0, 30, 30), (0.0, 0.0));
+        assert_eq!(round_cover(rect, 0, 0.0, 20, 30), (1.0, 0.0));
+        assert_eq!(round_cover(rect, 0, 0.0, 30, 30), (0.0, 0.0));
+        // The old hub's ring of 1.2 px: a fifth of a pixel more of line inward than the 1 px ring, the same outside.
+        let (thin, ring) = (at(1, 4), round_cover(rect, 5, 1.2, 21, 34));
+        assert!(ring.1 - thin.1 > 0.15 && ring.1 - thin.1 < 0.25, "{thin:?} vs {ring:?}");
+        assert_eq!(round_cover(rect, 5, 1.2, 20, 34).1, at(0, 4).1);
     }
     #[test]
     fn adjacent_edges_have_no_gaps() {

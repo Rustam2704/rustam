@@ -40,7 +40,7 @@ mod widgets;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use crate::anim::{Players, RenderStats, STATUS_WORKING};
+use crate::anim::{Players, RenderStats};
 use calloop::LoopHandle;
 use crate::app::{Canvas, Content, Cx, Rect, Size};
 use crate::term::{Pane, Stats as TermStats};
@@ -538,7 +538,7 @@ impl Ui {
         self.icon_ime(cx);
         self.move_ime(cx);
         self.quick_ime(cx);
-        let placements: Vec<_> = anim_rects(&self.laid).into_iter().map(|(key, _, rect, fps)| (key.0, STATUS_WORKING, app_rect(rect), f64::from(fps), !self.freeze_anim)).collect();
+        let placements: Vec<_> = anim_rects(&self.laid).into_iter().filter_map(|(key, asset, rect, fps)| Some((key.0, crate::anim::numbered(asset)?, app_rect(rect), f64::from(fps), !self.freeze_anim))).collect();
         self.players.sync(&placements, Instant::now(), cx);
         (dirty.len(), area)
     }
@@ -1106,7 +1106,7 @@ mod tests {
             assert!(laid.get(project_key(0)).is_some());
             assert!(laid.get(session_key(0)).is_some());
             assert_eq!(anim_rects(&laid).len(), 3);
-            assert!(anim_rects(&laid).iter().all(|(_, asset, _, fps)| *asset == 1 && *fps == 5));
+            assert!(anim_rects(&laid).iter().all(|(_, asset, _, fps)| *asset == 1 && *fps == widgets::FILM_FPS));
             let mut painter = CountPainter::default();
             paint(&laid, &root, &[RectPx { x: 0, y: 0, w: state.viewport.w, h: state.viewport.h }], &mut painter);
             assert!(painter.fills > 0 && painter.texts > 0 && painter.anims == 3);
@@ -1216,7 +1216,7 @@ mod tests {
         let (ui, _, _) = fresh();
         let rects = anim_rects(&ui.laid);
         assert_eq!(rects.len(), 3);
-        assert!(rects.iter().all(|(_, asset, _, fps)| *asset == 1 && *fps == 5));
+        assert!(rects.iter().all(|(_, asset, _, fps)| *asset == 1 && *fps == widgets::FILM_FPS && widgets::FILM_FPS == 15));
     }
     #[test]
     fn schedule_times_are_independent_of_the_exit_time() {
