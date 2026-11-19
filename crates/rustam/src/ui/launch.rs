@@ -676,6 +676,8 @@ impl Ui {
         self.apply_model(model, cx);
         self.persist_tab();
         self.sync_pane(false);
+        // The tab is closed: its reader (kept when the selection left it just now) goes, its draft with it.
+        self.reader.forget(id);
         true
     }
     /// The selected row, when it is a reader tab: Ctrl+W closes it (the old hub's `close-tab`).
@@ -702,9 +704,11 @@ impl Ui {
     fn reader_sent_answered(&mut self, session: &str, answer: u64, refused: bool, cx: &mut Cx) {
         let Some((_, _, reader)) = self.link.reader_sent.take_if(|(s, ask, _)| s == session && *ask == answer) else { return };
         if refused {
-            if self.reader.row() == Some(reader) { self.reader.compose_failed(); }
+            self.reader.compose_failed(reader);
             return;
         }
+        // The message is in the session: the field is empty also when the row stays a kept reader (it reads for no tab).
+        self.reader.compose_done(reader);
         self.close_reader(reader, cx);
         self.link.want = Some(Want { session: session.to_string(), by_owner: true, project_id: None });
         if let Some(by_owner) = self.resolve_want() { self.sync_pane(by_owner); }
@@ -723,7 +727,7 @@ impl Ui {
     fn answers_lost(&mut self, id: &str, why: &str, out: &mut Absorbed) {
         self.asks_lost(id);
         if let Some((_, _, reader)) = self.link.reader_sent.take_if(|(s, _, _)| s == id) {
-            if self.reader.row() == Some(reader) { self.reader.compose_failed(); }
+            self.reader.compose_failed(reader);
             out.toast = Some(format!("The message may not have reached the session: {why}"));
             out.changed = true;
         }
@@ -966,7 +970,7 @@ impl Ui {
         if absorbed.came_up {
             // The message of the composer is on its way into the new session: the field is empty now (only the field
             // whose message this start carries; another start coming up leaves a draft alone).
-            if let Some(reader) = absorbed.reader && self.reader.row() == Some(reader) { self.reader.compose_done(); }
+            if let Some(reader) = absorbed.reader { self.reader.compose_done(reader); }
             self.reinject_dead();
             if let Some(by_owner) = self.resolve_want() { self.sync_pane(by_owner); }
         }

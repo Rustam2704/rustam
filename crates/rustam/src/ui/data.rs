@@ -692,7 +692,7 @@ mod registry_tests {
     /// on a change of a task file; one read runs, one more waits. What it says becomes the rows.
     #[test]
     fn the_running_tasks_of_an_idle_session_are_read_and_a_task_change_reads_them_again() {
-        let (mut data, _receiver) = data();
+        let (mut data, _receiver, _root) = data();
         let (sender, _live) = channel::channel();
         data.live_read.sender = Some(sender);
         finished(&data);

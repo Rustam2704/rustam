@@ -238,6 +238,20 @@ impl Pager {
         }
     }
 
+    /// Another estimate and gap (the same text at another scale): the heights are forgotten,
+    /// the first visible paragraph stays where it is on the screen, and the search with its
+    /// current hit stays.
+    pub fn set_metrics(&mut self, estimate: i32, gap: i32) {
+        self.estimate = estimate.max(0);
+        self.gap = gap.max(0);
+        self.forget_heights();
+    }
+
+    /// The first visible paragraph and its place on the screen (`y - offset`, at most zero).
+    pub fn first_visible(&self) -> Option<(usize, i64)> {
+        self.anchor()
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -361,6 +375,16 @@ impl Pager {
 
     pub fn current_hit(&self) -> Option<usize> {
         self.current
+    }
+
+    /// The hit `index` becomes the current one, without a scroll (a search given back to a
+    /// text read again). False when there is no such hit.
+    pub fn set_current_hit(&mut self, index: usize) -> bool {
+        if index >= self.hits.len() {
+            return false;
+        }
+        self.current = Some(index);
+        true
     }
 
     /// Следующее совпадение по кругу. Пока текущего нет — первое совпадение,

@@ -153,6 +153,23 @@ fn forget_heights_remeasures_at_the_same_width_and_keeps_anchor() {
 }
 
 #[test]
+fn new_metrics_keep_the_first_visible_paragraph_and_the_current_hit() {
+    let mut p = pager(1000);
+    p.search("x", false);
+    p.scroll_by(20_000, 400);
+    win(&mut p, 400, 100);
+    let (anchor, screen) = p.first_visible().unwrap();
+    assert!(anchor > 0 && p.set_current_hit(7) && !p.set_current_hit(p.hits().len()));
+
+    p.set_metrics(140, 6);
+    assert_eq!(p.first_visible(), Some((anchor, screen)), "the same paragraph at the same place");
+    let (_, calls) = win(&mut p, 400, 100);
+    assert!(calls > 0, "the heights are measured again");
+    assert_eq!(p.first_visible().map(|f| f.0), Some(anchor));
+    assert_eq!(p.current_hit(), Some(7), "the search and its hit stay");
+}
+
+#[test]
 fn set_items_with_insert_at_front_keeps_anchor_and_heights() {
     let mut p = pager(1000);
     p.scroll_by(20_000, 400);
