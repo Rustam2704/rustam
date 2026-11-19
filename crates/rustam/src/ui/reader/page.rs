@@ -1,0 +1,700 @@
+//! The conversation read (`Ready`) and what is in the tree of it (`Frame`): its paragraphs, the pager, the "Tool output"
+//! switch, the search, and the nodes of the reader's work area.
+use super::*;
+
+fn name_of(role: Role) -> Option<&'static str> {
+    match role { Role::User => Some("You"), Role::Assistant => Some("Claude"), Role::ToolResult => Some("Tool output"), Role::System => Some("System"), Role::Summary => Some("Summary"), Role::Tool => None }
+}
+fn label_color(role: Role) -> Color {
+    match role { Role::User => ACCENT, Role::Assistant => TEXT, _ => MUTED }
+}
+/// The label line of a paragraph as the old hub's text has it: the role and the local time, then a new line; none for a tool call.
+fn label_of(block: &Block) -> Option<String> {
+    let name = name_of(block.role)?;
+    Some(block.time.map_or_else(|| format!("{name}\n"), |t| format!("{name} · {}\n", t.with_timezone(&Local).format("%H:%M"))))
+}
+/// The whole text of a paragraph, its label line and its text: what the selection counts its places in.
+pub(super) fn full_of(block: &Block) -> String {
+    let mut full = label_of(block).unwrap_or_default();
+    full.push_str(&block.text);
+    full
+}
+/// The tool output is smaller: the old hub's `tool_result` tag has the scale 0.9.
+const TOOL_SCALE: f32 = 0.9;
+/// The size of the reader's text, logical px: the size of the config's `font` (pt, at 96 dpi, as GTK takes it) times the zoom.
+fn text_px(pt: f64, zoom: f32) -> f32 { (pt * 96.0 / 72.0) as f32 * zoom }
+/// The text of a paragraph at the size `size` (logical px): the label line (role and local time; none for a tool call) and the
+/// text, both of the paragraph's size, as one tag of the old hub covers both. The second number is where the text begins in the
+/// joined string (what the hits count from). `family`: the config's font family (the old hub's text view is monospace in it); `None`:
+/// the interface font.
+pub(super) fn spec_of(block: &Block, size: f32, family: Option<&Arc<str>>) -> (TextSpec, usize) {
+    let size = if block.role == Role::ToolResult { size * TOOL_SCALE } else { size };
+    let mut spans = Vec::new();
+    let mut body_at = 0;
+    if let Some(line) = label_of(block) {
+        body_at = line.len();
+        spans.push(Span { text: line, color: label_color(block.role), size, weight: 700, italic: false, image: None, family: family.cloned() });
+    }
+    let color = match block.role { Role::User | Role::Assistant => TEXT, _ => MUTED };
+    spans.push(Span { text: block.text.clone(), color, size, weight: 400, italic: matches!(block.role, Role::System | Role::Summary), image: None, family: family.cloned() });
+    (TextSpec { spans, wrap: true, ellipsis: false, selectable: false, caret: None }, body_at)
+}
+
+/// The colour under the selected text.
+const CHOSEN: Color = Color { r: 38, g: 79, b: 120, a: 255 };
+
+/// One paragraph in the tree: its text, its height, the boxes of the hits and of the selection under its text.
+pub(super) struct Para { pub(super) id: u64, pub(super) spec: TextSpec, height: i32, boxes: Vec<Box4>, chosen: Vec<(i32, i32, i32, i32)> }
+/// What is in the tree now: the paragraphs of the window and the room before and after them.
+#[derive(Default)]
+pub(super) struct Frame { scale: u32, first_y: i64, total: i64, pub(super) paras: Vec<Para> }
+
+/// Where the next layout puts the view of a conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// Where the pager stands.
+    Kept,
+    /// At the end of the conversation.
+    End,
+    /// The paragraph of block `id` at `screen` device px (at most zero) from the top of the view, as measured at `scale`.
+    At { id: u64, screen: i64, scale: u32 },
+}
+/// The pager to `place` (`shown`: the blocks that are its paragraphs; `scale`: the scale now).
+fn put(pager: &mut Pager, shown: &[usize], place: Place, viewport: i32, scale: u32) {
+    match place {
+        Place::Kept => {}
+        Place::End => pager.scroll_to_end(viewport),
+        Place::At { id, screen, scale: was } => {
+            // The block, or the first one shown after it when the switch hides it now.
+            let index = shown.partition_point(|&b| (b as u64) < id);
+            if index >= pager.len() { pager.scroll_to_end(viewport); return; }
+            let screen = screen * i64::from(scale) / i64::from(was.max(1));
+            pager.scroll_by(pager.y_of(index) - screen - pager.offset(), viewport);
+        }
+    }
+}
+/// What a reader keeps of its conversation while its row is not shown (the text itself is read again when the row comes back):
+/// the "Tool output" switch, the search field and its current hit, the selection with the fingerprint of the blocks it
+/// covers, and the place of the view.
+pub(super) struct Held { tools: bool, find: Editor, hit: Option<usize>, chosen: Option<((Spot, Spot), u64)>, place: Place }
+/// The fingerprint of `blocks`: the selection given back to a text read again stays only on the same blocks.
+fn fingerprint(blocks: &[Block]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for b in blocks { (b.role as u8).hash(&mut h); b.time.hash(&mut h); b.text.hash(&mut h); }
+    h.finish()
+}
+/// The text searched for: the first line of the search field.
+fn query_of(find: &Editor) -> String { find.text().split(['\r', '\n']).next().unwrap_or("").to_string() }
+
+pub(super) struct Ready {
+    pub(super) blocks: Vec<Block>,
+    truncated: bool,
+    total_lines: usize,
+    /// "Tool output" is shown. Off at the opening, as in the old hub.
+    pub(super) tools: bool,
+    /// The blocks that are paragraphs now (indices into `blocks`).
+    pub(super) shown: Vec<usize>,
+    pub(super) pager: Pager,
+    /// The text searched for (the first line of the field), and the field it is typed in; the pager holds the hits.
+    pub(super) query: String,
+    pub(super) find: Editor,
+    /// The left button in the search field (where it puts the caret, the clicks counted, the drag).
+    pub(super) find_pointer: FieldPointer,
+    /// The selection of the text, as (where it began, where it ends); none when nothing is selected. A press of the button on the
+    /// text that is waiting for its release, and the last press (for double and triple clicks).
+    pub(super) chosen: Option<(Spot, Spot)>,
+    pub(super) drag: Option<Drag>,
+    pub(super) clicks: Option<Clicks>,
+    /// The size of the config's font the heights were measured at, pt.
+    pt: f64,
+    /// The family of the config's font the heights were measured at.
+    family: Option<Arc<str>>,
+    /// What the pager was made for (0: not yet).
+    scale: u32,
+    width: i32,
+    pub(super) viewport: i32,
+    /// Where the next layout puts the view: the reader just opened goes to the end of the conversation; one given back to its
+    /// row, or at another scale, to the paragraph that was at the top.
+    place: Place,
+    pub(super) frame: Frame,
+    /// The file this conversation says it continues, when that is an existing file other than the one shown.
+    pub(super) previous: Option<PathBuf>,
+    /// The zoom the heights of the pager were measured at.
+    pub(super) zoom: f32,
+    /// How many paragraphs the layouts have measured (the pager asks for the heights it does not have).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) measured: u64,
+}
+impl Ready {
+    pub(super) fn new(t: Transcript, zoom: f32, (pt, family): (f64, Option<Arc<str>>)) -> Self {
+        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), find_pointer: FieldPointer::default(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, place: Place::End, frame: Frame::default(), previous: t.previous, zoom, measured: 0 };
+        ready.reshow();
+        ready
+    }
+    /// The same file, read again: the paragraphs are the new ones, the switch and the search stay, the first visible paragraph stays
+    /// where it is on the screen, and a reader that was at the end stays at the end. The selection stays when the paragraphs it
+    /// covers are the same; else it goes.
+    pub(super) fn update(&mut self, t: Transcript) {
+        let at_end = self.viewport > 0 && self.pager.at_end(self.viewport);
+        if let Some((a, b)) = self.chosen {
+            let (from, to) = (a.block.min(b.block), a.block.max(b.block));
+            let same = to < t.blocks.len() && (from..=to).all(|i| { let (old, new) = (&self.blocks[i], &t.blocks[i]); old.role == new.role && old.time == new.time && old.text == new.text });
+            if !same { self.chosen = None; self.drag = None; }
+        }
+        self.blocks = t.blocks; self.truncated = t.truncated; self.total_lines = t.total_lines; self.previous = t.previous;
+        self.reshow();
+        if at_end { self.pager.scroll_to_end(self.viewport); }
+    }
+    /// The logical px of the text now.
+    fn size(&self) -> f32 { text_px(self.pt, self.zoom) }
+    pub(super) fn shown_block(&self, block: usize) -> bool { self.blocks.get(block).is_some_and(|b| self.tools || b.role != Role::ToolResult) }
+    /// The search text follows the field: when the first line of the field changed, the hits are found again and the first one shown.
+    pub(super) fn sync_query(&mut self, m: &dyn Measure, scale: u32) {
+        let line = query_of(&self.find);
+        if line == self.query { return; }
+        self.query = line;
+        if self.query.is_empty() { self.pager.search("", false); } else { self.research(m, scale); }
+    }
+    /// The paragraphs for the switch as it is now; the anchor stays, the search runs again.
+    pub(super) fn reshow(&mut self) {
+        self.shown = (0..self.blocks.len()).filter(|&i| self.tools || self.blocks[i].role != Role::ToolResult).collect();
+        let items = self.shown.iter().map(|&i| Item { id: i as u64, kind: self.blocks[i].role as u8, text: self.blocks[i].text.clone() }).collect();
+        self.pager.set_items(items);
+        if !self.query.is_empty() { self.pager.search(&self.query, false); }
+    }
+    fn research(&mut self, m: &dyn Measure, scale: u32) {
+        self.pager.search(&self.query, false);
+        self.step(1, m, scale);
+    }
+    /// The next (`dir` 1) or previous (-1) hit, round the ring, and the scroll to it.
+    pub(super) fn step(&mut self, dir: i32, m: &dyn Measure, scale: u32) {
+        let found = if dir >= 0 { self.pager.next_hit().is_some() } else { self.pager.prev_hit().is_some() };
+        let Some(hit) = self.pager.current_hit().filter(|_| found) else { return };
+        let (blocks, size, family) = (&self.blocks, self.size(), self.family.as_ref());
+        let mut measure = |item: &Item, w: i32| m.text(&spec_of(&blocks[item.id as usize], size, family).0, Some(w), scale).h;
+        self.pager.reveal_hit(hit, self.viewport, &mut measure);
+    }
+    pub(super) fn counter(&self) -> String { format!("{} of {}", self.pager.current_hit().map_or(0, |c| c + 1), self.pager.hits().len()) }
+    /// The place of the view now: the end when it stands at the end (a conversation that grew meanwhile is seen at its new end),
+    /// else the paragraph at the top. A place not laid out yet stays what it is.
+    fn place_now(&self) -> Place {
+        if self.scale == 0 || self.place != Place::Kept { return self.place; }
+        if self.viewport > 0 && self.pager.at_end(self.viewport) { return Place::End; }
+        self.pager.first_visible().map_or(Place::End, |(index, screen)| Place::At { id: self.pager.item(index).id, screen, scale: self.scale })
+    }
+    /// What the reader keeps while its row is not shown.
+    pub(super) fn held(&self) -> Held {
+        let chosen = self.chosen.and_then(|(a, b)| self.blocks.get(a.block.min(b.block)..=a.block.max(b.block)).map(|covered| ((a, b), fingerprint(covered))));
+        Held { tools: self.tools, find: self.find.clone(), hit: self.pager.current_hit(), chosen, place: self.place_now() }
+    }
+    /// The text of a row read again when the row came back: what the reader kept goes on it. The selection comes back only when
+    /// the blocks it covers are the same.
+    pub(super) fn give_back(&mut self, held: Held) {
+        self.tools = held.tools;
+        self.query = query_of(&held.find);
+        self.find = held.find;
+        self.reshow();
+        if let Some(hit) = held.hit { self.pager.set_current_hit(hit); }
+        self.chosen = held.chosen.filter(|((a, b), print)| self.blocks.get(a.block.min(b.block)..=a.block.max(b.block)).is_some_and(|covered| fingerprint(covered) == *print)).map(|(c, _)| c);
+        self.place = held.place;
+    }
+    /// Everything that depends on the window: scale, width, the font, the position, the paragraphs of the view.
+    pub(super) fn prepare(&mut self, state: &mut ViewState, cx: &Cx, cache: &MeasureCache, composer: i32, (zoom, pt, family): (f32, f64, &Option<Arc<str>>)) {
+        let scale = state.scale120.max(1);
+        if self.scale != scale {
+            // Another scale: the estimate and the gap are other device px. The pager keeps its paragraphs, the search and its hit;
+            // the paragraph at the top of the view stays at the top (the end stays the end).
+            self.place = self.place_now();
+            self.scale = scale;
+            self.pager.set_metrics(px(ESTIMATE, scale), px(GAP, scale));
+        }
+        if self.zoom != zoom || self.pt != pt || self.family != *family {
+            // A text of another size or font has other heights at the same width: the pager forgets them and keeps the first visible
+            // paragraph.
+            self.zoom = zoom; self.pt = pt; self.family.clone_from(family);
+            self.pager.forget_heights();
+        }
+        let size = self.size();
+        let width = (state.work_width_px() - 2 * px(PAD, scale)).max(1);
+        if width != self.width { self.width = width; self.pager.set_width(width); }
+        let note = if self.truncated { px(NOTE, scale) } else { 0 };
+        let viewport = (state.viewport.h - px(BAR + HEAD, scale) - note - composer).max(1);
+        self.viewport = viewport;
+        let place = std::mem::replace(&mut self.place, Place::Kept);
+        put(&mut self.pager, &self.shown, place, viewport, scale);
+        let m = TextMeasure::new(cx, cache);
+        let (blocks, mut asked, family) = (&self.blocks, 0u64, self.family.as_ref());
+        let mut measure = |item: &Item, w: i32| { asked += 1; m.text(&spec_of(&blocks[item.id as usize], size, family).0, Some(w), scale).h };
+        let mut window = self.pager.window(viewport, px(MARGIN, scale), &mut measure);
+        // A paragraph put at its place by estimated heights is put there again once the paragraphs around it are measured.
+        if matches!(place, Place::At { .. }) {
+            put(&mut self.pager, &self.shown, place, viewport, scale);
+            window = self.pager.window(viewport, px(MARGIN, scale), &mut measure);
+        }
+        self.measured += asked;
+        state.tree.scroll.insert(READER_SCROLL, Offset { x: 0, y: i32::try_from(window.offset).unwrap_or(i32::MAX) });
+        let current = self.pager.current_hit();
+        let chosen = self.ordered();
+        let paras = window.items.iter().map(|p| {
+            let item = self.pager.item(p.index);
+            let block = item.id as usize;
+            let (spec, body_at) = spec_of(&self.blocks[block], size, self.family.as_ref());
+            let hits = self.pager.hits_in(p.index);
+            let first = self.pager.hits().partition_point(|h| h.item < p.index);
+            let boxes = if hits.is_empty() { Vec::new() } else { hit_boxes(&spec, body_at, (width, scale), cx, hits, (first, current)) };
+            // The part of this paragraph the selection covers: only a paragraph it touches gets boxes (and is drawn again).
+            let range = chosen.filter(|(a, b)| (a.block..=b.block).contains(&block)).map(|(a, b)| {
+                let len = spec.spans.iter().map(|s| s.text.len()).sum::<usize>();
+                (if a.block == block { a.at.min(len) } else { 0 }, if b.block == block { b.at.min(len) } else { len })
+            }).filter(|(from, to)| to > from);
+            let chosen = range.map(|r| range_boxes(&spec, (width, scale), cx, &[r]).into_iter().map(|(_, x, y, w, h)| (x, y, w, h)).collect()).unwrap_or_default();
+            Para { id: item.id, spec, height: p.height, boxes, chosen }
+        }).collect();
+        self.frame = Frame { scale, first_y: window.items.first().map_or(0, |p| p.y), total: window.total, paras };
+    }
+}
+
+impl Host {
+    /// The work area for the open reader; `None` when none is open.
+    pub fn node(&self, state: &ViewState, head: Option<&Head>) -> Option<Node> {
+        let reader = self.open.as_ref()?;
+        let (find, counter, tools, note) = match &reader.body {
+            Body::Ready(r) => (Some(&r.find), (!r.query.is_empty()).then(|| r.counter()), r.tools, r.truncated.then(|| format!("Showing the first {} blocks of {} lines", spaced(LIMIT), r.total_lines))),
+            _ => (None, None, false, None),
+        };
+        let ready = match &reader.body { Body::Ready(r) => Some(&**r), _ => None };
+        let controls = Controls { find, counter, tools, searching: reader.focus == Focus::Search, previous: ready.is_some_and(|r| r.previous.is_some()), resumable: head.is_some_and(|h| h.resumable), ready: ready.is_some() };
+        let mut work = panel(Key::from_text("reader"), None, vec![]);
+        if let Some(head) = head { work.children.push(header(head, ready)); }
+        work.children.push(bar(&controls));
+        work.style.fill.as_mut()?.normal = rgba(9, 13, 17);
+        if let Some(note) = note {
+            let mut line = text_node(Key::from_text("reader-note"), note, MUTED, 11.0, true);
+            line.size.h = fixed(NOTE); line.style.padding = Edges { left: PAD, top: 4.0, right: PAD, bottom: 0.0 };
+            work.children.push(line);
+        }
+        match &reader.body {
+            Body::Loading => work.children.push(message("Loading…")),
+            Body::Failed(error) => work.children.push(message(&format!("Could not read transcript: {error}"))),
+            Body::Ready(ready) => work.children.push(scroll(&ready.frame, state)),
+        }
+        if !matches!(reader.body, Body::Ready(_)) {
+            // The composer stays at the bottom: the room between is a node of its own.
+            let mut room = Node::new(Key::from_text("reader-room"), Kind::Col);
+            room.size.w = fill(); room.size.h = fill();
+            work.children.push(room);
+        }
+        work.children.push(composer(&reader.compose, reader.focus == Focus::Compose, state.launching));
+        Some(work)
+    }
+}
+fn spaced(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) { out.push(' '); }
+        out.push(c);
+    }
+    out
+}
+fn message(line: &str) -> Node {
+    let mut n = text_node(Key::from_text("reader-message"), line, MUTED, 13.0, true);
+    n.style.padding = Edges { left: PAD, top: 16.0, right: PAD, bottom: 0.0 };
+    n
+}
+/// What the bar shows: the search, and which buttons work now.
+struct Controls<'a> { find: Option<&'a Editor>, counter: Option<String>, tools: bool, searching: bool, previous: bool, resumable: bool, ready: bool }
+/// The title of the conversation and the line under it: where it ran, the day it ended, how many messages the owner and Claude wrote.
+fn header(head: &Head, ready: Option<&Ready>) -> Node {
+    let mut n = Node::new(Key::from_text("reader-head"), Kind::Col);
+    n.size.w = fill(); n.size.h = fixed(HEAD);
+    n.style.padding = Edges { left: PAD, top: 8.0, right: PAD, bottom: 0.0 };
+    let mut parts = vec![head.cwd.clone()];
+    if let Some(r) = ready {
+        if let Some(time) = r.blocks.iter().rev().find_map(|b| b.time) { parts.push(time.with_timezone(&Local).format("%Y-%m-%d").to_string()); }
+        parts.push(format!("{} messages", r.blocks.iter().filter(|b| matches!(b.role, Role::User | Role::Assistant)).count()));
+    }
+    n.children.push(text_node(Key::from_text("reader-title"), head.title.clone(), TEXT, 15.0, true));
+    n.children.push(text_node(Key::from_text("reader-subtitle"), parts.join(" · "), MUTED, 11.0, true));
+    n
+}
+/// A button of the bar: a label on a filled box; dimmed when it has nothing to do now.
+fn button(key: Key, label: &'static str, width: f32, selected: bool, works: bool) -> Node {
+    let mut button = Node::new(key, Kind::Row);
+    button.size.w = fixed(width); button.size.h = fixed(32.0);
+    button.flex.align = Align::Center;
+    button.style.radius = 6.0; button.style.padding.left = 12.0;
+    button.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: Some(rgba(13, 52, 73)) });
+    button.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Arrow, ..Behave::default() };
+    button.children.push(text_node(key.child_text("label"), label, TEXT, 12.0, false));
+    if works { button } else { dimmed(button) }
+}
+fn bar(c: &Controls) -> Node {
+    let mut n = Node::new(Key::from_text("reader-bar"), Kind::Row);
+    n.size.w = fill(); n.size.h = fixed(BAR);
+    n.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
+    n.style.padding = Edges { left: PAD, top: 6.0, right: PAD, bottom: 6.0 };
+    let (counter, searching) = (c.counter.clone(), c.searching);
+    n.children.push(button(resume_key(), "Resume", 72.0, false, c.resumable));
+    // The old hub's refresh, previous and top are the theme's icons alone with these tooltips (`transcript_page.rs:34-39`).
+    let icon = |button: Node, name: &str, tip: &str| {
+        let mut n = super::theme_icons::with_symbol(button, name);
+        n.size.w = fixed(32.0); n.style.padding.left = 0.0; n.behave.tooltip = Some(tip.into());
+        n
+    };
+    // The labels are the glyphs that stand in where no theme has the icon.
+    n.children.push(icon(button(refresh_key(), "↻", 32.0, false, true), "view-refresh-symbolic", "Read the conversation from disk again"));
+    if c.previous { n.children.push(icon(button(previous_key(), "←", 32.0, false, true), "go-previous-symbolic", "Previous transcript")); }
+    n.children.push(button(Key::from_text(READER_TOOLS), "Tool output", 112.0, c.tools, true));
+    n.children.push(icon(button(top_key(), "⤒", 32.0, false, c.ready), "go-top-symbolic", "Scroll to the beginning"));
+    let mut field = Node::new(find_key(), Kind::Row);
+    field.size.w = fill(); field.size.h = fixed(32.0);
+    field.flex.align = Align::Center;
+    field.style.radius = 5.0; field.style.padding.left = FIND_PAD;
+    field.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: None, pressed: None, disabled: None, selected: None });
+    if searching { field.style.stroke = Some(Stroke { color: ACCENT, width: 2.0 }); }
+    // The field's text with its caret (drawn while it has the keyboard) and its selection, as the composer's; the hint while it is empty.
+    match c.find.filter(|e| searching || !e.is_empty() || e.preedit().is_some()) {
+        Some(editor) => {
+            let (spans, caret) = edit_spans_with(editor, FIND_SIZE, if searching { ACCENT } else { CLEAR });
+            let mut line = Node::new(find_text_key(), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: false, selectable: false, caret: Some(caret) })));
+            line.size.w = fill();
+            field.children.push(line);
+        }
+        // The old hub's hint (`transcript_page.rs`: `set_placeholder_text(Some("Find"))`).
+        None => field.children.push(text_node(find_text_key(), "Find", MUTED, FIND_SIZE, true)),
+    }
+    n.children.push(field);
+    if let Some(counter) = counter {
+        let mut count = text_node(Key::from_text("reader-count"), counter, MUTED, 12.0, false);
+        count.size.w = fixed(76.0);
+        n.children.push(count);
+    }
+    n.children.push(button(actions_key(), "Actions", 80.0, false, true));
+    n
+}
+/// The scrolling text: the room before, the paragraphs of the window (each with its boxes under the text), the room after.
+fn scroll(frame: &Frame, state: &ViewState) -> Node {
+    let scale = frame.scale.max(1);
+    let spacer = |name: &str, device: i64| { let mut s = Node::new(Key::from_text(name), Kind::Col); s.size.h = fixed(logical(i32::try_from(device).unwrap_or(i32::MAX), scale)); s };
+    let gap = px(GAP, scale);
+    let mut content = Node::new(Key::from_text("reader-content"), Kind::Col);
+    content.size.w = fill();
+    content.style.padding = Edges { left: PAD, top: 0.0, right: PAD, bottom: 0.0 };
+    if frame.first_y > 0 { content.children.push(spacer("reader-before", frame.first_y)); }
+    let mut end = frame.first_y;
+    for para in &frame.paras { content.children.push(paragraph(para, gap, scale)); end += i64::from(para.height + gap); }
+    if end < frame.total { content.children.push(spacer("reader-after", frame.total - end)); }
+    let _ = state;
+    let mut scroll = Node::new(READER_SCROLL, Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
+    scroll.size.w = fill(); scroll.size.h = fill();
+    scroll.children.push(content);
+    scroll
+}
+fn paragraph(para: &Para, gap: i32, scale: u32) -> Node {
+    let key = para_key(para.id);
+    let mut n = Node::new(key, Kind::Stack);
+    n.size.w = fill(); n.size.h = fixed(logical(para.height + gap, scale));
+    n.style.padding.bottom = logical(gap, scale);
+    // the old hub's read-only text view: the text bar over the text
+    n.behave.cursor = Cursor::Text;
+    // The selection under the text, a box a line, in a layer of its own under the hits.
+    if !para.chosen.is_empty() {
+        let mut layer = Node::new(key.child_text("chosen"), Kind::Stack);
+        layer.size.w = fill(); layer.size.h = fill();
+        for (i, &(x, y, w, h)) in para.chosen.iter().enumerate() {
+            let mut place = Node::new(key.child_text("chosen-at").child_number(i as u64), Kind::Col);
+            place.size.w = fill(); place.size.h = fill();
+            place.flex.align = Align::Start;
+            place.style.padding = Edges { left: logical(x, scale), top: logical(y, scale), right: 0.0, bottom: 0.0 };
+            let mut mark = Node::new(key.child_text("chosen-box").child_number(i as u64), Kind::Col);
+            mark.size.w = fixed(logical(w, scale)); mark.size.h = fixed(logical(h, scale));
+            mark.style.fill = Some(Fills { normal: CHOSEN, hover: None, pressed: None, disabled: None, selected: None });
+            place.children.push(mark);
+            layer.children.push(place);
+        }
+        n.children.push(layer);
+    }
+    for (i, &(x, y, w, h, current)) in para.boxes.iter().enumerate() {
+        let mut layer = Node::new(key.child_text("hit").child_number(i as u64), Kind::Col);
+        layer.size.w = fill(); layer.size.h = fill();
+        // Without this the column stretches its child across: the mark covered the row up to its right end (seen live 18.11).
+        layer.flex.align = Align::Start;
+        layer.style.padding = Edges { left: logical(x, scale), top: logical(y, scale), right: 0.0, bottom: 0.0 };
+        let mut mark = Node::new(key.child_text("mark").child_number(i as u64), Kind::Col);
+        mark.size.w = fixed(logical(w, scale)); mark.size.h = fixed(logical(h, scale));
+        mark.style.radius = 2.0;
+        mark.style.fill = Some(Fills { normal: if current { rgba(190, 140, 30) } else { rgba(107, 84, 32) }, hover: None, pressed: None, disabled: None, selected: None });
+        layer.children.push(mark);
+        n.children.push(layer);
+    }
+    let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(para.spec.clone())));
+    body.size.w = fill(); body.size.h = fill();
+    n.children.push(body);
+    n
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::testing::*;
+
+    #[test]
+    fn the_tree_holds_the_window_of_a_thousand_blocks_at_the_end() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let n = laid_count(&ui);
+        assert!((3..=120).contains(&n), "{n} paragraphs in the tree");
+        assert!(laid(&ui, 999) || laid(&ui, 998) || laid(&ui, 997), "the end of the conversation");
+        assert!(!laid(&ui, 0) && !laid(&ui, 1), "not the beginning");
+        let paragraph = ui.laid.get(Key::from_text("para").child_number(*ui.reader.paragraphs().last().unwrap())).unwrap().rect;
+        let text = ui.laid.get(Key::from_text("para").child_number(*ui.reader.paragraphs().last().unwrap()).child_text("text")).unwrap().rect;
+        assert_eq!(text.w, ui.reader.ready().unwrap().width, "the width the pager measured is the width the text gets");
+        assert!(paragraph.w >= text.w);
+    }
+    #[test]
+    fn the_wheel_changes_the_visible_paragraphs() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let before = ui.reader.paragraphs();
+        let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
+        ui.event(InputEvent::Wheel { x: f64::from(scroll.x + 60), y: f64::from(scroll.y + 60), horizontal_steps: 0.0, vertical_steps: -400.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, &mut cx);
+        let after = ui.reader.paragraphs();
+        assert_ne!(before, after);
+        assert!(after.iter().all(|a| !before.contains(a)) || after.first() < before.first(), "{before:?} -> {after:?}");
+        ui.run_script(ScriptAction::ReaderScroll(3000), &mut cx);
+        assert_ne!(ui.reader.paragraphs(), after);
+    }
+    #[test]
+    fn a_finger_scrolls_the_reader() {
+        use crate::wl::input::TouchPhase;
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let before = ui.reader.paragraphs();
+        let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
+        let (x, y) = (f64::from(scroll.x + 60), f64::from(scroll.y + 200));
+        let now = std::time::Instant::now();
+        // the finger goes down: the text follows it, so the older paragraphs come into view
+        let sample = |phase, y, time_ms| crate::ui::touch::Sample { id: 0, phase, x, y, time_ms };
+        ui.finger_event(sample(TouchPhase::Down, y, 0), now, &mut cx);
+        for k in 1..=40u32 { ui.finger_event(sample(TouchPhase::Move, y + 20.0 * f64::from(k), 10 * k), now, &mut cx); }
+        ui.finger_event(sample(TouchPhase::Up, y + 800.0, 2000), now, &mut cx);
+        let after = ui.reader.paragraphs();
+        assert_ne!(before, after);
+        assert!(after.first() < before.first(), "{before:?} -> {after:?}");
+    }
+    #[test]
+    fn the_tool_output_switch_takes_blocks_out_and_brings_them_back() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let shown = |ui: &Ui| ui.reader.ready().unwrap().pager.len();
+        assert_eq!(shown(&ui), 667, "off at the opening: the tool outputs are not paragraphs");
+        assert!(ui.reader.paragraphs().iter().all(|id| id % 3 != 2));
+        let button = ui.laid.get(Key::from_text(READER_TOOLS)).unwrap().rect;
+        let (x, y) = (f64::from(button.x + 10), f64::from(button.y + 10));
+        ui.event(InputEvent::PointerMove { x, y }, &mut cx);
+        ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut cx);
+        ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, &mut cx);
+        assert_eq!(shown(&ui), 1000);
+        assert!(ui.reader.paragraphs().iter().any(|id| id % 3 == 2), "tool outputs are in the tree");
+        ui.run_script(ScriptAction::ReaderTools, &mut cx);
+        assert_eq!(shown(&ui), 667);
+        assert!(ui.reader.paragraphs().iter().all(|id| id % 3 != 2));
+    }
+    #[test]
+    fn search_counts_marks_the_hit_and_next_scrolls_to_one_off_screen() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        ui.run_script(ScriptAction::ReaderSearch("NEEDLE".into()), &mut cx);
+        assert!(matches!(ui.reader.counter().as_deref(), Some("1 of 2" | "2 of 2")), "the counter in English: {:?}", ui.reader.counter());
+        let first = ui.reader.current_block().unwrap();
+        assert!(first == 10 || first == 990);
+        assert!(laid(&ui, first), "the current hit is in the tree");
+        let marks = (0..4).filter(|i| ui.laid.get(Key::from_text("para").child_number(first).child_text("mark").child_number(*i)).is_some()).count();
+        assert_eq!(marks, 1, "one box under the text of the hit");
+        ui.run_script(ScriptAction::ReaderStep(1), &mut cx);
+        let second = ui.reader.current_block().unwrap();
+        assert_ne!(first, second);
+        assert!(laid(&ui, second) && !laid(&ui, first), "next scrolled to the hit that was off screen");
+        ui.run_script(ScriptAction::ReaderStep(-1), &mut cx);
+        assert_eq!(ui.reader.current_block(), Some(first));
+    }
+    #[test]
+    fn typed_keys_make_the_query_and_escape_clears_it_without_quitting() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        for ev in "needle".chars().flat_map(key_events) { ui.event(ev, &mut cx); }
+        assert_eq!(ui.reader.query(), Some("needle"));
+        assert!(ui.reader.counter().unwrap().ends_with("of 2"));
+        assert!(ui.laid.get(Key::from_text("reader-count")).is_some());
+        press(&mut ui, &mut cx, 0xff0d, false);
+        press(&mut ui, &mut cx, 0xff0d, true);
+        press(&mut ui, &mut cx, 0xff08, false);
+        assert_eq!(ui.reader.query(), Some("needl"));
+        press(&mut ui, &mut cx, 0xff1b, false);
+        assert_eq!(ui.reader.query(), Some(""));
+        assert!(ui.laid.get(Key::from_text("reader-count")).is_none());
+        assert!(!cx.take_quit(), "Esc cleared the search and did not quit the window");
+        press(&mut ui, &mut cx, 0xff1b, false);
+        assert!(!cx.take_quit(), "Esc with an empty search does nothing: the hub closes by Ctrl+Q");
+    }
+    #[test]
+    fn a_cut_conversation_says_so() {
+        let (mut ui, mut cx) = rig();
+        let mut t = transcript();
+        t.truncated = true; t.total_lines = 25_000;
+        open(&mut ui, &mut cx, t);
+        assert!(ui.laid.get(Key::from_text("reader-note")).is_some());
+        assert!(has_text(&ui.root, "Showing the first 20 000 blocks of 25000 lines"));
+        assert_eq!(spaced(20_000), "20 000");
+    }
+    #[test]
+    fn the_script_names_the_reader_actions_and_the_sample_has_a_conversation() {
+        let list = crate::ui::parse_script("reader-search two words;reader-next;reader-prev;reader-tools;reader-scroll -40").unwrap();
+        assert!(matches!(&list[0], ScriptAction::ReaderSearch(t) if t == "two words"));
+        assert!(matches!(list[1], ScriptAction::ReaderStep(1)) && matches!(list[2], ScriptAction::ReaderStep(-1)) && matches!(list[3], ScriptAction::ReaderTools) && matches!(list[4], ScriptAction::ReaderScroll(-40)));
+        assert!(crate::ui::parse_script("reader-scroll x").is_err());
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        ui.run_script(ScriptAction::SelectSession(12), &mut cx);
+        assert!(ui.reader.is_ready(), "the sample conversation is made in memory");
+        assert_eq!(ui.reader.ready().unwrap().blocks.len(), 300);
+    }
+    #[test]
+    fn the_header_the_resume_button_and_the_beginning_button() {
+        let (mut ui, mut cx, _) = file_rig(&Rc::default(), None);
+        assert!(has_text(&ui.root, "s1") && has_text(&ui.root, "/tmp/p · 667 messages"), "the title and the line under it");
+        assert!(ui.laid.get(resume_key()).is_some_and(|b| !b.behave.disabled), "a row with a conversation id can be resumed");
+        ui.model.sessions[0].claude = None;
+        ui.rebuild(&mut cx);
+        assert!(ui.laid.get(resume_key()).is_some_and(|b| b.behave.disabled), "and one without cannot");
+        assert_ne!(ui.reader.paragraphs().first(), Some(&0));
+        let at = centre(&ui, top_key());
+        click(&mut ui, &mut cx, at);
+        assert_eq!(ui.reader.paragraphs().first(), Some(&0), "scrolled to the beginning");
+    }
+    #[test]
+    fn the_script_names_the_new_reader_actions() {
+        let list = crate::ui::parse_script("reader-previous;reader-refresh;reader-actions;reader-zoom in;reader-zoom out;reader-zoom reset").unwrap();
+        assert!(matches!(list.as_slice(), [ScriptAction::ReaderPrevious, ScriptAction::ReaderRefresh, ScriptAction::ReaderActions, ScriptAction::ReaderZoom(1), ScriptAction::ReaderZoom(-1), ScriptAction::ReaderZoom(0)]));
+        assert!(crate::ui::parse_script("reader-zoom big").is_err());
+    }
+    /// The sample conversation read again is the same file (a selection given back to it stays).
+    #[test]
+    fn the_sample_read_twice_is_the_same_text() {
+        let a = sample_transcript();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(fingerprint(&a.blocks), fingerprint(&sample_transcript().blocks));
+    }
+    /// A5a-11: another scale keeps the paragraph at the top of the view (at its place, in the new px) and the search's hit.
+    #[test]
+    fn a_new_scale_keeps_the_paragraph_at_the_top_and_the_hit() {
+        let (mut ui, mut cx, _) = file_rig(&Rc::default(), None);
+        ui.run_script(ScriptAction::ReaderSearch("needle".into()), &mut cx);
+        wheel(&mut ui, &mut cx, -30.0);
+        let (id, screen) = top(&ui);
+        let counter = ui.reader.counter();
+        assert!(id > 0 && !ready_of(&ui).pager.at_end(ready_of(&ui).viewport));
+        ui.resize(Size { w: 1405, h: 942 }, 168, &mut cx);
+        assert_eq!(ready_of(&ui).scale, 168);
+        assert_eq!(top(&ui), (id, screen * 168 / 120), "the same paragraph at the top");
+        assert_eq!(ui.reader.counter(), counter);
+        assert!(!ready_of(&ui).pager.at_end(ready_of(&ui).viewport), "not sent to the end");
+    }
+    #[test]
+    fn the_font_size_of_the_config_reaches_the_paragraphs_and_the_tool_output_is_smaller() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let size_of = |ui: &Ui, id: u64| ready_of(ui).frame.paras.iter().find(|p| p.id == id).map(|p| p.spec.spans.iter().map(|s| s.size).collect::<Vec<_>>()).unwrap();
+        let near = |sizes: Vec<f32>, want: f32| sizes.len() == 2 && sizes.iter().all(|s| (s - want).abs() < 1e-3);
+        let last = *ui.reader.paragraphs().last().unwrap();
+        assert!(near(size_of(&ui, last), 11.0 * 96.0 / 72.0), "the built-in `monospace 11` at 96 dpi: label and text {:?}", size_of(&ui, last));
+        let before = ready_of(&ui).measured;
+        ui.settings.look.pt = 14.0;
+        ui.rebuild(&mut cx);
+        let big = 14.0 * 96.0 / 72.0;
+        assert!(near(size_of(&ui, last), big), "the config's size");
+        assert!(ready_of(&ui).measured > before, "measured again at the new size");
+        let laid = find(&ui.root, para_key(last).child_text("text")).map(|n| matches!(&n.kind, Kind::Leaf(Leaf::Text(s)) if (s.spans[1].size - big).abs() < 1e-3));
+        assert_eq!(laid, Some(true), "the tree draws what was measured");
+        ui.run_script(ScriptAction::ReaderTools, &mut cx);
+        let tool = ui.reader.paragraphs().into_iter().find(|id| id % 3 == 2).unwrap();
+        assert!(near(size_of(&ui, tool), big * 0.9), "Tool output: 0.9");
+        ui.run_script(ScriptAction::ReaderZoom(1), &mut cx);
+        let other = ui.reader.paragraphs().into_iter().find(|id| id % 3 != 2).unwrap();
+        assert!(near(size_of(&ui, other), big * 1.2), "the zoom multiplies it");
+    }
+    /// The old hub's text view is monospace in the family of the config's `font` (its weight and style are not taken): the
+    /// label and the text of every paragraph are in it, and another family measures the paragraphs again.
+    #[test]
+    fn the_conversation_is_in_the_family_of_the_config_font() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let last = *ui.reader.paragraphs().last().unwrap();
+        let families = |ui: &Ui| ready_of(ui).frame.paras.iter().find(|p| p.id == last).map(|p| p.spec.spans.iter().map(|s| s.family.as_deref().map(str::to_string)).collect::<Vec<_>>()).unwrap();
+        assert_eq!(families(&ui), vec![Some("monospace".to_string()); 2], "the built-in `monospace 11`");
+        let before = ready_of(&ui).measured;
+        ui.settings.look.family = "Consolas:bold".into();
+        ui.rebuild(&mut cx);
+        assert_eq!(families(&ui), vec![Some("Consolas".to_string()); 2], "`Consolas Bold 10`: the family alone");
+        assert!(ready_of(&ui).measured > before, "measured again in the new family");
+        let laid = find(&ui.root, para_key(last).child_text("text")).map(|n| matches!(&n.kind, Kind::Leaf(Leaf::Text(s)) if s.spans.iter().all(|s| s.family.as_deref() == Some("Consolas"))));
+        assert_eq!(laid, Some(true), "the tree draws it in that family");
+    }
+    #[test]
+    fn the_search_field_edits_like_a_field_and_ctrl_f_selects_its_text() {
+        let (mut ui, mut cx, _) = compose_rig("find");
+        chord(&mut ui, &mut cx, 'f', false);
+        assert_eq!(ui.reader.focus(), Focus::Search);
+        type_in(&mut ui, &mut cx, "needlex");
+        press(&mut ui, &mut cx, 0xff08, false);
+        assert_eq!(ui.reader.query(), Some("needle"));
+        assert!(ui.reader.counter().unwrap().ends_with("of 2"));
+        let find_of = |ui: &Ui| ready_of(ui).find.text();
+        // The caret and a selection: Shift+Left twice selects "le", a typed letter replaces it.
+        press(&mut ui, &mut cx, 0xff51, true);
+        press(&mut ui, &mut cx, 0xff51, true);
+        assert_eq!(ready_of(&ui).find.selected_text().as_deref(), Some("le"));
+        type_in(&mut ui, &mut cx, "z");
+        assert_eq!((find_of(&ui).as_str(), ui.reader.query()), ("needz", Some("needz")));
+        assert!(ui.reader.counter().unwrap().ends_with("of 0"));
+        let caret = |ui: &Ui| ready_of(ui).find.caret();
+        press(&mut ui, &mut cx, 0xff50, false);
+        assert_eq!(caret(&ui), rustam_edit::Pos::START, "Home");
+        assert!(find(&ui.root, find_text_key()).is_some_and(|n| matches!(&n.kind, Kind::Leaf(Leaf::Text(s)) if s.caret.is_some_and(|c| c.span == 0 && c.at == 0 && c.color == ACCENT))), "the caret is drawn in the field, at its start");
+        // Copy, cut, paste.
+        chord(&mut ui, &mut cx, 'a', false);
+        chord(&mut ui, &mut cx, 'c', false);
+        assert_eq!(cx.take_copies(), vec![(Board::Clipboard, "needz".to_string())]);
+        chord(&mut ui, &mut cx, 'x', false);
+        assert_eq!((find_of(&ui).as_str(), cx.take_copies().len()), ("", 1));
+        chord(&mut ui, &mut cx, 'v', false);
+        assert_eq!(cx.take_pastes(), vec![Board::Clipboard]);
+        ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("needle\nsecond line".into()) }, &mut cx);
+        assert_eq!((find_of(&ui).as_str(), ui.reader.query()), ("needle", Some("needle")), "the first line of the board");
+        assert_eq!(value(&ui), "", "nothing went to the composer");
+        // Enter and Shift+Enter go round the hits.
+        let first = ui.reader.current_block();
+        press(&mut ui, &mut cx, 0xff0d, false);
+        assert_ne!(ui.reader.current_block(), first);
+        press(&mut ui, &mut cx, 0xff0d, true);
+        assert_eq!(ui.reader.current_block(), first);
+        // The input method types into the field and stands at it.
+        ui.event(InputEvent::Preedit { text: "ね".into(), cursor: Some((3, 3)) }, &mut cx);
+        assert!(matches!(cx.take_ime(), Some(Some(_))), "the input method is at the field");
+        ui.event(InputEvent::Commit("ね".into()), &mut cx);
+        assert_eq!(find_of(&ui), "needleね");
+        // Ctrl+F again from the text selects the field's text; Esc empties it and gives the keyboard to the text.
+        let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
+        click(&mut ui, &mut cx, (f64::from(scroll.x + 40), f64::from(scroll.y + 40)));
+        assert_eq!(ui.reader.focus(), Focus::Text);
+        chord(&mut ui, &mut cx, 'f', false);
+        assert_eq!((ui.reader.focus(), ready_of(&ui).find.selected_text().as_deref()), (Focus::Search, Some("needleね")));
+        press(&mut ui, &mut cx, 0xff1b, false);
+        assert_eq!((ui.reader.focus(), find_of(&ui).as_str(), ui.reader.query()), (Focus::Text, "", Some("")));
+        assert!(!cx.take_quit());
+        assert_eq!(cx.take_ime(), Some(None), "let go");
+    }
+}
