@@ -1,8 +1,10 @@
 //! Файл состояния окна rustam: то, чем владеет только само окно.
 //!
 //! Единственный владелец файла — [`Store`]. Запись только при изменении, целиком, через временный
-//! файл и переименование: сразу (`update`) или когда придёт срок записи владельца (`change`, затем `flush`). Файл, который не разбирается (в том числе `version` новее известной),
-//! не перезаписывается молча, а уходит в `<имя>.bad-<unix-секунды>`.
+//! файл и переименование: сразу (`update`) или когда придёт срок записи владельца (`change`, затем `flush`). Файл, который не разбирается (в том числе `version` новее известной)
+//! или не читается (нет прав, каталог на его месте), не перезаписывается молча, а уходит в
+//! `<имя>.bad-<unix-секунды>`; не удалось отложить — в этот запуск файл не пишется вовсе.
+//! Ширины колонок в памяти и в файле — только конечные числа: не конечная ширина — умолчание этого поля.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -16,12 +18,32 @@ use serde::{Deserialize, Serialize};
 /// Известная версия формата файла.
 pub const VERSION: u32 = 1;
 
+/// Ширина колонки проектов по умолчанию.
+const PROJECT_WIDTH: f32 = 234.0;
+/// Ширина колонки сессий по умолчанию.
+const SESSION_WIDTH: f32 = 173.0;
+
+/// Ширина из файла: число, а `null` (так `serde_json` пишет NaN и бесконечность) или не конечное — `default`.
+fn finite_or(default: f32, width: Option<f32>) -> f32 {
+    width.filter(|w| w.is_finite()).unwrap_or(default)
+}
+
+fn project_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(finite_or(PROJECT_WIDTH, Option::deserialize(d)?))
+}
+
+fn session_width<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(finite_or(SESSION_WIDTH, Option::deserialize(d)?))
+}
+
 /// Состояние окна; каждое поле при чтении имеет значение по умолчанию.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct WindowState {
     pub version: u32,
+    #[serde(deserialize_with = "project_width")]
     pub project_width: f32,
+    #[serde(deserialize_with = "session_width")]
     pub session_width: f32,
     pub collapsed: [bool; 4],
     /// Колонка проектов свёрнута в рейку (`project_width` — её полная ширина, к которой она возвращается).
@@ -72,14 +94,19 @@ impl WindowState {
         tabs.sort_by_key(|t| t.position);
         tabs
     }
+    /// Не конечные ширины — к умолчанию своего поля (остальное не трогается).
+    fn keep_finite(&mut self) {
+        self.project_width = finite_or(PROJECT_WIDTH, Some(self.project_width));
+        self.session_width = finite_or(SESSION_WIDTH, Some(self.session_width));
+    }
 }
 
 impl Default for WindowState {
     fn default() -> Self {
         WindowState {
             version: VERSION,
-            project_width: 234.0,
-            session_width: 173.0,
+            project_width: PROJECT_WIDTH,
+            session_width: SESSION_WIDTH,
             collapsed: [false, false, false, true],
             project_folded: false,
             session_folded: false,
@@ -159,10 +186,12 @@ pub fn state_path(
     Ok(base.join("rustam").join(file))
 }
 
-fn serialize(state: &WindowState) -> Vec<u8> {
-    let mut bytes = serde_json::to_vec_pretty(state).unwrap_or_default();
+/// Байты файла. Ошибка (путь не в UTF-8 ключом словаря) — ошибка записи, а не пустой файл.
+fn serialize(state: &WindowState) -> io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("the state cannot be written as JSON: {e}")))?;
     bytes.push(b'\n');
-    bytes
+    Ok(bytes)
 }
 
 fn parse(bytes: &[u8]) -> Result<WindowState, String> {
@@ -191,52 +220,47 @@ pub struct Store {
     state: WindowState,
     /// Байты последней записи (или прочитанного/умолчательного состояния).
     last: Vec<u8>,
+    /// Файл, который не разобрался или не прочитался, отложить не удалось — он стоит на своём месте, и в этот
+    /// запуск запись запрещена (текст — почему), чтобы не затереть его умолчаниями.
+    refused: Option<String>,
 }
 
 impl Store {
-    /// Читает файл. Нет файла — состояние по умолчанию. Файл не разбирается — он переименовывается в
-    /// `<имя>.bad-<unix-секунды>` (ничего не удаляется), состояние по умолчанию, а текст ошибки
-    /// отдаётся вторым значением, чтобы окно показало его владельцу.
+    /// Читает файл. Нет файла — состояние по умолчанию. Файл не разбирается или не читается — он
+    /// переименовывается в `<имя>.bad-<unix-секунды>` (ничего не удаляется), состояние по умолчанию, а текст
+    /// ошибки отдаётся вторым значением, чтобы окно показало его владельцу. Переименовать не вышло — файл
+    /// остаётся на месте, и этот `Store` его не пишет.
     pub fn open(path: PathBuf) -> (Store, Option<String>) {
-        let default = WindowState::default();
-        let default_bytes = serialize(&default);
-        let make = |state: WindowState, last: Vec<u8>| Store {
-            path: path.clone(),
-            state,
-            last,
+        let make = |state: WindowState, refused: Option<String>| {
+            // Не записалось бы и так — `last` пуст: `pending` честно скажет, что файл не совпадает с памятью.
+            let last = serialize(&state).unwrap_or_default();
+            Store { path: path.clone(), state, last, refused }
         };
-        let bytes = match fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return (make(default, default_bytes), None),
+        let why = match fs::read(&path) {
+            Ok(bytes) => match parse(&bytes) {
+                Ok(state) => return (make(state, None), None),
+                Err(why) => format!("could not be parsed ({why})"),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return (make(WindowState::default(), None), None),
+            Err(e) => format!("could not be read ({e})"),
+        };
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bad = sibling(&path, &format!(".bad-{secs}"));
+        match fs::rename(&path, &bad) {
+            Ok(()) => {
+                let msg = format!("the state file {} {why}; it was kept as {}", path.display(), bad.display());
+                (make(WindowState::default(), None), Some(msg))
+            }
             Err(e) => {
-                let msg = format!("Could not read {}: {e}", path.display());
-                return (make(default, default_bytes), Some(msg));
-            }
-        };
-        match parse(&bytes) {
-            Ok(state) => {
-                let last = serialize(&state);
-                (make(state, last), None)
-            }
-            Err(why) => {
-                let secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let bad = sibling(&path, &format!(".bad-{secs}"));
-                let msg = match fs::rename(&path, &bad) {
-                    Ok(()) => format!(
-                        "the state file {} could not be parsed ({why}); it was kept as {}",
-                        path.display(),
-                        bad.display()
-                    ),
-                    Err(e) => format!(
-                        "the state file {} could not be parsed ({why}); could not rename it to {}: {e}",
-                        path.display(),
-                        bad.display()
-                    ),
-                };
-                (make(default, default_bytes), Some(msg))
+                let msg = format!(
+                    "the state file {} {why}; could not rename it to {}: {e}; it is not overwritten in this run",
+                    path.display(),
+                    bad.display()
+                );
+                (make(WindowState::default(), Some(msg.clone())), Some(msg))
             }
         }
     }
@@ -254,44 +278,65 @@ impl Store {
     /// (`<имя>.tmp-<pid>`), `fsync`, `rename` поверх. Если запись не удалась, изменение остаётся в
     /// памяти, а следующий `update` (или `flush`) повторит запись.
     pub fn update(&mut self, change: impl FnOnce(&mut WindowState)) -> io::Result<bool> {
-        change(&mut self.state);
+        self.change(change);
         self.flush()
     }
 
     /// Меняет состояние только в памяти (запись — `flush`, когда придёт её срок). Возвращает, изменилось ли
-    /// состояние этим вызовом.
+    /// состояние этим вызовом. Не конечная ширина становится умолчанием своего поля здесь же: в памяти,
+    /// как и в файле, только конечные числа.
     pub fn change(&mut self, change: impl FnOnce(&mut WindowState)) -> bool {
         let before = self.state.clone();
         change(&mut self.state);
+        self.state.keep_finite();
         self.state != before
     }
 
     /// В памяти есть то, чего нет в файле.
     pub fn pending(&self) -> bool {
-        serialize(&self.state) != self.last
+        serialize(&self.state).map_or(true, |bytes| bytes != self.last)
     }
 
     /// Записывает состояние, если оно отличается от последней записи. Возвращает, была ли запись.
     pub fn flush(&mut self) -> io::Result<bool> {
-        let bytes = serialize(&self.state);
+        let bytes = serialize(&self.state)?;
         if bytes == self.last {
             return Ok(false);
+        }
+        if let Some(why) = &self.refused {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, why.clone()));
         }
         self.write(&bytes)?;
         self.last = bytes;
         Ok(true)
     }
 
+    /// Временный файл создаётся с правами 0600 и получает их ещё раз явно (`fchmod`, не зависит от umask и от
+    /// остатка прошлого запуска с тем же pid); после `rename` — `fsync` каталога, чтобы переименование
+    /// пережило обрыв питания.
     fn write(&self, bytes: &[u8]) -> io::Result<()> {
-        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            fs::create_dir_all(dir)?;
-        }
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = match self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            Some(dir) => {
+                fs::create_dir_all(dir)?;
+                dir
+            }
+            None => Path::new("."),
+        };
         let tmp = sibling(&self.path, &format!(".tmp-{}", std::process::id()));
         let result = (|| {
-            let mut file = fs::File::create(&tmp)?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
             file.write_all(bytes)?;
             file.sync_all()?;
-            fs::rename(&tmp, &self.path)
+            drop(file);
+            fs::rename(&tmp, &self.path)?;
+            fs::File::open(dir)?.sync_all()
         })();
         if result.is_err() {
             // Свой временный файл с точным именем; ошибку уборки не маскируем под основную.
@@ -330,10 +375,26 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
-    fn dir(name: &str) -> PathBuf {
+    /// Временный каталог теста: убирается вместе с содержимым, когда тест его отпускает (и при падении теста).
+    struct TestDir(PathBuf);
+
+    impl std::ops::Deref for TestDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn dir(name: &str) -> TestDir {
         let d = std::env::temp_dir().join(format!("rustam-state-test-{}-{name}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
-        d
+        TestDir(d)
     }
 
     fn tab(session: &str, program: &str) -> Tab {
@@ -349,7 +410,8 @@ mod tests {
 
     #[test]
     fn an_old_file_without_kind_place_and_size_reads_and_survives_a_round_trip() {
-        let path = dir("old-form").join("window.json");
+        let d = dir("old-form");
+        let path = d.join("window.json");
         fs::write(
             &path,
             "{\"version\":1,\"tabs\":[{\"session\":\"a\",\"project\":\"/p\",\"launch_name\":\"p-r1\",\"program\":\"claude\",\"claude_session_id\":\"c-1\"},\
@@ -380,7 +442,8 @@ mod tests {
 
     #[test]
     fn change_without_difference_is_not_pending_and_remove_tab_clears_its_choice() {
-        let path = dir("change-mem").join("window.json");
+        let d = dir("change-mem");
+        let path = d.join("window.json");
         let (mut store, _) = Store::open(path.clone());
         assert!(!store.change(|w| w.overview_active = false));
         assert!(!store.pending() && !path.exists());
@@ -395,7 +458,8 @@ mod tests {
 
     #[test]
     fn missing_file_gives_defaults() {
-        let path = dir("missing").join("window.json");
+        let d = dir("missing");
+        let path = d.join("window.json");
         let (store, err) = Store::open(path.clone());
         assert!(err.is_none());
         assert_eq!(store.state(), &WindowState::default());
@@ -404,7 +468,8 @@ mod tests {
 
     #[test]
     fn update_without_change_does_not_write() {
-        let path = dir("nochange").join("window.json");
+        let d = dir("nochange");
+        let path = d.join("window.json");
         let (mut store, _) = Store::open(path.clone());
         assert!(store.update(|s| s.project_width = 300.0).unwrap());
         let before = fs::metadata(&path).unwrap();
@@ -449,7 +514,7 @@ mod tests {
         assert!(!err.expect("ошибка должна быть").is_empty());
         assert_eq!(store.state(), &WindowState::default());
         assert!(!path.exists());
-        let bad: Vec<_> = fs::read_dir(&d)
+        let bad: Vec<_> = fs::read_dir(&*d)
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().starts_with("window.json.bad-"))
@@ -470,7 +535,8 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_ignored() {
-        let path = dir("unknown").join("window.json");
+        let d = dir("unknown");
+        let path = d.join("window.json");
         fs::write(&path, "{\"version\":1,\"future\":[1,2],\"project_width\":111.0}").unwrap();
         let (store, err) = Store::open(path);
         assert!(err.is_none());
@@ -480,7 +546,8 @@ mod tests {
 
     #[test]
     fn launch_names_count_and_survive_reopen() {
-        let path = dir("names").join("window.json");
+        let d = dir("names");
+        let path = d.join("window.json");
         let (mut store, _) = Store::open(path.clone());
         assert_eq!(store.next_launch_name("p").unwrap(), "p-r1");
         assert_eq!(store.next_launch_name("p").unwrap(), "p-r2");
@@ -492,7 +559,8 @@ mod tests {
 
     #[test]
     fn put_and_remove_tab() {
-        let path = dir("tabs").join("window.json");
+        let d = dir("tabs");
+        let path = d.join("window.json");
         let (mut store, _) = Store::open(path);
         assert!(store.put_tab(tab("s1", "claude")).unwrap());
         assert!(!store.put_tab(tab("s1", "claude")).unwrap());
@@ -513,6 +581,151 @@ mod tests {
         let (alive, dead) = split_tabs(&tabs, &live);
         assert_eq!(alive.iter().map(|t| t.session.as_str()).collect::<Vec<_>>(), ["a", "c"]);
         assert_eq!(dead.iter().map(|t| t.session.as_str()).collect::<Vec<_>>(), ["b"]);
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn bad_names(d: &Path) -> Vec<PathBuf> {
+        fs::read_dir(d)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("window.json.bad-"))
+            .map(|e| e.path())
+            .collect()
+    }
+
+    #[test]
+    fn a_non_finite_width_becomes_its_default_and_the_tabs_survive() {
+        let d = dir("nan");
+        let path = d.join("window.json");
+        let (mut store, _) = Store::open(path.clone());
+        store.put_tab(tab("s1", "claude")).unwrap();
+        store
+            .update(|w| {
+                w.project_width = f32::NAN;
+                w.session_width = f32::INFINITY;
+            })
+            .unwrap();
+        assert_eq!((store.state().project_width, store.state().session_width), (234.0, 173.0), "в памяти — умолчания полей");
+        assert!(!store.change(|w| w.project_width = f32::NAN), "NaN не равен себе: без приведения каждая правка была бы «изменением»");
+        let (again, err) = Store::open(path.clone());
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(again.state(), store.state());
+        assert_eq!(again.state().tabs.len(), 1);
+        // Файл, записанный прежней версией (NaN → `null`), и ширина, не помещающаяся в f32.
+        fs::write(&path, "{\"version\":1,\"project_width\":null,\"session_width\":1e39,\"tabs\":[{\"session\":\"a\"}]}").unwrap();
+        let (old, err) = Store::open(path);
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!((old.state().project_width, old.state().session_width), (234.0, 173.0));
+        assert_eq!(old.state().tabs.iter().map(|t| t.session.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert!(bad_names(&d).is_empty());
+    }
+
+    #[test]
+    fn a_state_that_is_not_json_is_an_error_and_not_an_empty_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let d = dir("not-json");
+        let path = d.join("window.json");
+        let (mut store, _) = Store::open(path.clone());
+        store.put_tab(tab("s1", "claude")).unwrap();
+        let key = PathBuf::from(std::ffi::OsStr::from_bytes(b"/p\xff"));
+        assert!(store.update(|w| { w.selected_tab.insert(key, "s1".into()); }).is_err());
+        assert!(store.pending());
+        let (again, err) = Store::open(path);
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(again.state().tabs.len(), 1, "прежний файл цел");
+    }
+
+    #[test]
+    fn an_unreadable_file_is_set_aside_and_not_overwritten() {
+        let d = dir("unreadable");
+        let path = d.join("window.json");
+        let content = "{\"version\":1,\"tabs\":[{\"session\":\"keep\"}]}";
+        fs::write(&path, content).unwrap();
+        set_mode(&path, 0o000);
+        if fs::read(&path).is_ok() {
+            return; // запуск от root: права не мешают читать, проверять нечего
+        }
+        let (mut store, err) = Store::open(path.clone());
+        let err = err.expect("ошибка должна быть");
+        assert!(err.contains("could not be read") && err.contains("it was kept as"), "{err}");
+        assert_eq!(store.state(), &WindowState::default());
+        assert!(store.update(|w| w.project_width = 300.0).unwrap());
+        let bad = bad_names(&d);
+        assert_eq!(bad.len(), 1);
+        set_mode(&bad[0], 0o600);
+        assert_eq!(fs::read_to_string(&bad[0]).unwrap(), content, "файл владельца цел");
+        assert_eq!(Store::open(path).0.state().project_width, 300.0);
+    }
+
+    #[test]
+    fn a_directory_in_place_of_the_file_is_set_aside() {
+        let d = dir("is-dir");
+        let path = d.join("window.json");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("inside"), "x").unwrap();
+        let (mut store, err) = Store::open(path.clone());
+        assert!(err.expect("ошибка должна быть").contains("could not be read"));
+        assert!(store.update(|w| w.project_width = 300.0).unwrap());
+        let bad = bad_names(&d);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(fs::read_to_string(bad[0].join("inside")).unwrap(), "x");
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_set_aside_is_not_written_in_this_run() {
+        let d = dir("stuck");
+        let sub = d.join("sub");
+        fs::create_dir(&sub).unwrap();
+        let path = sub.join("window.json");
+        let content = "{\"version\":1,\"tabs\":[{\"session\":\"keep\"}]}";
+        fs::write(&path, content).unwrap();
+        set_mode(&path, 0o000);
+        set_mode(&sub, 0o500);
+        let readable = fs::read(&path).is_ok();
+        let (mut store, err) = Store::open(path.clone());
+        set_mode(&sub, 0o700);
+        if readable {
+            return; // запуск от root
+        }
+        assert!(err.expect("ошибка должна быть").contains("not overwritten"));
+        // Каталог снова открыт для записи: запись прошла бы, если бы её не запрещал сам `Store`.
+        let refused = store.update(|w| w.project_width = 300.0).unwrap_err();
+        assert!(refused.to_string().contains("not overwritten"), "{refused}");
+        assert!(!store.flush().is_ok_and(|w| w), "и при следующем сроке тоже");
+        set_mode(&path, 0o600);
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+        assert!(bad_names(&sub).is_empty());
+    }
+
+    #[test]
+    fn the_written_file_is_0600_even_over_a_stale_temporary_file() {
+        let d = dir("mode");
+        let path = d.join("window.json");
+        let stale = sibling(&path, &format!(".tmp-{}", std::process::id()));
+        fs::write(&stale, "old").unwrap();
+        set_mode(&stale, 0o644);
+        let (mut store, _) = Store::open(path.clone());
+        assert!(store.update(|w| w.project_width = 300.0).unwrap());
+        assert_eq!(mode(&path), 0o600);
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn a_test_directory_is_removed_when_released() {
+        let d = dir("released");
+        fs::write(d.join("f"), "x").unwrap();
+        let kept = d.to_path_buf();
+        drop(d);
+        assert!(!kept.exists());
     }
 
     #[test]
