@@ -844,6 +844,11 @@ impl Content for Ui {
         self.ask_save_time(cx);
     }
     fn dues(&self) -> crate::app::Dues { crate::app::Dues::Full(self.due()) }
+    /// The window's frame ticks are the films', the list's glide and the node's (a taken frame, its glide).
+    fn ticks(&self) -> crate::app::Dues {
+        let pane = self.pane.as_ref().and_then(|open| open.pane.tick_due());
+        crate::app::Dues::of([self.players.due(), self.glide_due(), pane].into_iter().flatten())
+    }
     fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]) {
         let rects: Vec<RectPx> = damage.iter().copied().map(tree_rect).collect();
         let pane = self.pane.as_mut().map(|open| (open.tree_id, &mut open.pane));

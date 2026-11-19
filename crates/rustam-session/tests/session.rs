@@ -112,7 +112,49 @@ fn no_cgroup_waits_for_late_view() {
     assert!(received.iter().any(|m| matches!(m, Message::SnapshotEnd)));
     assert_eq!(session.wait().code(), Some(0));
     assert!(!runtime.join("sock").exists(), "the session without a cgroup left its socket behind");
+    assert!(!runtime.exists(), "the session without a cgroup left the runtime directory it made");
     assert!(journal_started(&journal, "aaaaaaaaaaaa"), "the start record went elsewhere");
+}
+
+/// Under `--no-cgroup` the session removes the runtime directory it made, folders above it included, also when it
+/// fails after making it (here the socket path is too long to bind).
+#[test]
+fn an_error_after_the_runtime_directory_is_made_removes_it() {
+    let dir = TempDir::new("w96-rundir-error");
+    let top = dir.path().join("made");
+    let runtime = top.join("x".repeat(120));
+    let mut session = Session::spawn(
+        session_command()
+            .env("RUNTIME_DIRECTORY", &runtime)
+            .arg("--journal")
+            .arg(dir.path().join("journal"))
+            .args(["--no-cgroup", "--id", "cdcdcdcdcdcd", "--name", "w96", "--cols", "80", "--rows", "24",
+                "--cell-w", "10", "--cell-h", "20", "--", "sh", "-c", "exit 0"]),
+    );
+    assert_eq!(session.wait().code(), Some(1), "binding a too long socket path did not fail");
+    assert!(!top.exists(), "the failed session left the runtime directory it made");
+}
+
+/// A runtime directory that was there before the session is not the session's: it stays, only the socket goes.
+#[test]
+fn a_runtime_directory_made_by_someone_else_stays() {
+    let dir = TempDir::new("w96-rundir-given");
+    let runtime = dir.path().join("run");
+    fs::create_dir(&runtime).unwrap();
+    let mut session = Session::spawn(
+        session_command()
+            .env("RUNTIME_DIRECTORY", &runtime)
+            .arg("--journal")
+            .arg(dir.path().join("journal"))
+            .args(["--no-cgroup", "--id", "dcdcdcdcdcdc", "--name", "w96", "--cols", "80", "--rows", "24",
+                "--cell-w", "10", "--cell-h", "20", "--", "sh", "-c", "exit 0"]),
+    );
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    read_until_closing(&mut stream);
+    assert_eq!(session.wait().code(), Some(0));
+    assert!(!runtime.join("sock").exists(), "the session left its socket behind");
+    assert!(runtime.is_dir(), "the session removed a runtime directory it did not make");
 }
 
 #[test]
@@ -279,6 +321,7 @@ fn sigterm_ends_an_ended_session_that_waits_for_a_reader() {
     for _ in 0..100 {
         if session.exited() {
             assert!(!dir.path().join("run").join("sock").exists(), "SIGTERM left the socket behind");
+            assert!(!dir.path().join("run").exists(), "SIGTERM left the runtime directory behind");
             return;
         }
         std::thread::sleep(Duration::from_millis(20));

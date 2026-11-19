@@ -70,6 +70,12 @@ impl Touch {
     pub(super) fn stop_glide(&mut self) { self.glide = None; self.rest = 0.0; }
 }
 
+impl Ui {
+    /// The next tick of the running glide (the one `touch_tick` asks for), `None` without a glide: one of the window's
+    /// frame ticks (`Ui::ticks`).
+    pub(super) fn glide_due(&self) -> Option<Instant> { self.touch.glide.as_ref().map(|glide| self.next_glide_tick(glide)) }
+}
+
 /// One report of a finger: which, what it did, where (points of the window) and the compositor's time.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Sample { pub(super) id: i32, pub(super) phase: TouchPhase, pub(super) x: f64, pub(super) y: f64, pub(super) time_ms: u32 }
@@ -371,6 +377,27 @@ mod tests {
         assert!(ui.touch.glide.is_none());
         ui.touch_tick(t0 + Duration::from_millis(40), &mut cx);
         assert_eq!(offset(&ui), before);
+    }
+    /// The window's frame ticks are the set its owners hold (`Ui::ticks`): a glide stopped by a new touch between two
+    /// ticks leaves it at once, and what stays is only the films' own tick (the sample's dots run).
+    #[test]
+    fn a_glide_stopped_between_ticks_leaves_the_windows_ticks() {
+        use crate::app::Dues;
+        let (mut ui, mut cx) = fresh();
+        let t0 = Instant::now();
+        let at = spot(&ui);
+        swipe_up(&mut ui, &mut cx, at, 10.0, 6, t0);
+        ui.touch_tick(t0 + Duration::from_millis(16), &mut cx);
+        let glide = ui.glide_due().expect("the glide holds its next tick");
+        let films = ui.players.due();
+        assert_eq!(ui.ticks(), Dues::of([Some(glide), films].into_iter().flatten()));
+        let at = spot(&ui);
+        finger(&mut ui, &mut cx, TouchPhase::Down, at, 500, t0 + Duration::from_millis(20));
+        assert_eq!(ui.glide_due(), None);
+        assert_eq!(ui.ticks(), Dues::Full(ui.players.due()), "only the films' tick is left");
+        // With the films frozen nothing ticks at all.
+        ui.players.sync(&[], t0 + Duration::from_millis(30), &mut cx);
+        assert_eq!(ui.ticks(), Dues::Full(None));
     }
     #[test]
     fn a_long_touch_opens_the_menu_of_the_row_and_its_lift_selects_nothing() {

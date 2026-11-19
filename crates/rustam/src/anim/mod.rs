@@ -205,11 +205,15 @@ pub struct Players {
     origin: Instant,
     nodes: HashMap<Key, Node>,
     assets: Assets,
+    /// The next key tick of the running films, as the last `tick` (or `sync`, which ends in one) found it.
+    next: Option<Instant>,
 }
 impl Players {
     pub fn new(origin: Instant, stats: Arc<RenderStats>) -> Self {
-        Self { origin, nodes: HashMap::new(), assets: Assets::new(stats) }
+        Self { origin, nodes: HashMap::new(), assets: Assets::new(stats), next: None }
     }
+    /// The tick the films hold now: `None` when none runs (stopped, gone or laid with no area).
+    pub fn due(&self) -> Option<Instant> { self.next }
     pub fn sync(&mut self, placements: &[Placement], now: Instant, cx: &mut Cx) {
         let mut seen = HashSet::new();
         for &(key, asset, rect, fps, running) in placements {
@@ -257,6 +261,7 @@ impl Players {
             let due = self.origin + tick_time(key, elapsed, node.fps);
             next = Some(next.map_or(due, |old: Instant| old.min(due)));
         }
+        self.next = next;
         if let Some(due) = next { cx.request_tick_at(due); }
     }
     /// The film of `key` at `opacity` (its node's and its ancestors', `rustam_tree::paint`): a dimmed button dims its
@@ -334,6 +339,22 @@ mod tests {
         let mut idle = Cx::default();
         p.tick(now + Duration::from_secs(1), &mut idle);
         assert_eq!(idle.take_deadline(), None);
+    }
+    /// The films hold their next tick themselves (`due`), so a window that reads the full set takes no tick after they
+    /// stop: stopping or removing the running ones between two ticks empties it at once.
+    #[test]
+    fn the_films_hold_their_next_tick_and_drop_it_when_they_stop() {
+        let now = Instant::now();
+        let mut p = Players::new(now, Arc::default());
+        let r = Rect::new(0, 0, 40, 40);
+        p.sync(&[(1, STATUS_WORKING, r, 5.0, true), (2, STATUS_WORKING, r, 10.0, true)], now, &mut Cx::default());
+        assert_eq!(p.due(), Some(now + Duration::from_millis(100)));
+        p.tick(now + Duration::from_millis(100), &mut Cx::default());
+        assert_eq!(p.due(), Some(now + Duration::from_millis(200)));
+        p.sync(&[(1, STATUS_WORKING, r, 5.0, true), (2, STATUS_WORKING, r, 10.0, false)], now + Duration::from_millis(150), &mut Cx::default());
+        assert_eq!(p.due(), Some(now + Duration::from_millis(200)), "the running one keeps its tick");
+        p.sync(&[(1, STATUS_WORKING, r, 5.0, false)], now + Duration::from_millis(160), &mut Cx::default());
+        assert_eq!(p.due(), None, "none runs: no tick is held");
     }
     /// A film drawn at an opacity (its dimmed button's) shows its pixels at that share over the background, as a picture
     /// at that opacity does; at 1 it is as before.

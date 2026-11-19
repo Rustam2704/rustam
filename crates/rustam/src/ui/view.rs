@@ -428,7 +428,13 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let session_entries = if state.session_folded { session_rail_entries(model, state) } else { session_entries(model, state, &chrome.reorder.open) };
     let session_offset = state.tree.scroll.get(&SESSION_SCROLL).copied().unwrap_or_default().y;
     let session_height = (state.viewport.h - rustam_tree::logical_px(TOP_H, scale)).max(0);
-    root.children.push(panel(Key::from_text("sessions-panel"), Some(state.shown_columns().1.shown()), vec![session_top, vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale)]));
+    // The old hub's `Clip` around its top row (`workspace.rs:104`, `clip.rs`): the head asks the column for no width, keeps
+    // its buttons' own size and is cut at the column's edge, so the column goes down to `FULL_MIN` and nothing of the head
+    // is drawn past it.
+    let mut session_head = Node::new(Key::from_text("session-top-clip"), Kind::Clip);
+    session_head.size.w = fill(); session_head.size.h = fixed(TOP_H);
+    session_head.children.push(session_top);
+    root.children.push(panel(Key::from_text("sessions-panel"), Some(state.shown_columns().1.shown()), vec![session_head, vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale)]));
     root.children.push(divider(Key::from_text("session-divider")));
 
     if let Some(id) = selected_screen(model, state) {
@@ -643,6 +649,25 @@ pub(super) mod delegate_tests {
         r.ui.run_script(ScriptAction::SelectProject(1), &mut r.cx);
         r.ui.run_script(ScriptAction::SelectProject(0), &mut r.cx);
         assert!(!r.ui.state.delegates_open, "coming back finds the fold folded");
+    }
+    /// At the narrowest full width the head of the session column is cut at the column's edge, as the old hub's `Clip`
+    /// around its top row: the column stays `FULL_MIN` wide, the buttons keep their 40 px, and the "+" that does not fit
+    /// is drawn only inside the column (before, it was drawn on over the divider).
+    #[test]
+    fn the_head_of_the_narrowest_session_column_is_cut_at_its_edge() {
+        let mut r = rig(Model::sample());
+        let dx = FULL_MIN - r.ui.state.shown_columns().1.shown();
+        r.ui.run_script(ScriptAction::DragDivider(crate::ui::Side::Sessions, dx), &mut r.cx);
+        let panel = r.ui.laid.get(Key::from_text("sessions-panel")).unwrap().rect;
+        assert_eq!(panel.w, 62, "the column is not widened by its head");
+        let plus = r.ui.laid.get(Key::from_text("new-session")).unwrap();
+        assert_eq!((plus.rect.w, plus.rect.h), (40, 40), "the button keeps its size");
+        assert!(plus.rect.x + plus.rect.w > panel.x + panel.w, "the test needs the button past the edge: {:?}", plus.rect);
+        assert!(plus.clip.x + plus.clip.w <= panel.x + panel.w, "drawn past the column's edge: {:?} {panel:?}", plus.clip);
+        // At a usual width nothing of the head is cut.
+        r.ui.run_script(ScriptAction::DragDivider(crate::ui::Side::Sessions, 200.0), &mut r.cx);
+        let plus = r.ui.laid.get(Key::from_text("new-session")).unwrap();
+        assert_eq!(plus.clip.intersect(plus.rect), plus.rect);
     }
 }
 

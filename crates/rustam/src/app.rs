@@ -146,6 +146,10 @@ pub trait Content {
     /// The content's exact times, read by the window after every call it makes (`Dues`). `Dues::Asked`: the content asks
     /// with `Cx::request_timer_at` and the window keeps the earliest asked.
     fn dues(&self) -> Dues { Dues::Asked }
+    /// The content's frame ticks, read by the window after every call the same way (`Dues`). `Dues::Full`: the earliest
+    /// tick its owners (animations, glides, a taken frame) hold now replaces the frame clock's request, so a tick an
+    /// owner dropped (a glide stopped by input) is not taken. `Dues::Asked`: `Cx::request_tick_at`, kept until the tick.
+    fn ticks(&self) -> Dues { Dues::Asked }
     /// An activation token that came with a request from another launch: the window asks the compositor to raise itself with it.
     fn take_activation(&mut self) -> Option<String> { None }
     /// The compositor exported the window (xdg-foreign): `handle` names it to other programs (the folder chooser of the
@@ -175,7 +179,6 @@ pub enum Dues {
 }
 impl Dues {
     /// The full set of these times: the earliest of them, or none.
-    #[cfg(test)]
     pub fn of(times: impl IntoIterator<Item = Instant>) -> Self { Self::Full(times.into_iter().min()) }
 }
 
