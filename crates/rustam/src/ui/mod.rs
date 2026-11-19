@@ -446,12 +446,14 @@ impl Ui {
         true
     }
     /// Run a call on the terminal node. The loop has one exact-time slot: the node's own request is kept apart
-    /// and given back together with whatever was asked before it.
+    /// and given back together with whatever was asked before it. The slot follows the node's terms after every call
+    /// (`Pane::due`): a term the node dropped (a released trough) is not asked for again.
     fn with_pane<R>(&mut self, cx: &mut Cx, f: impl FnOnce(&mut Pane, &mut Cx) -> R) -> Option<R> {
         let open = self.pane.as_mut()?;
         let others = cx.take_timer();
         let out = f(&mut open.pane, cx);
-        if let Some(at) = cx.take_timer() { self.pane_due = Some(at); }
+        cx.take_timer();
+        self.pane_due = open.pane.due();
         for at in others.into_iter().chain(self.pane_due) { cx.request_timer_at(at); }
         // What the node asked of the window meanwhile (its toast, its context menu: `term::Ask`).
         let asks = self.pane.as_mut().map(|open| open.pane.take_asks()).unwrap_or_default();

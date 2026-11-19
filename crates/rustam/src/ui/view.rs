@@ -229,6 +229,31 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     for b in rows { out.push((40.0, row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false))); }
     out
 }
+/// Where the row `key` lies in the list that holds it, as `view` makes the lists: the list's scroller and the row's top
+/// and bottom in its content, device px (the sums `vscroll` lays the rows out by). `None`: no list holds it (its section
+/// folded). The lists are counted whether they are laid out or not: the caller asks the layout for the scroller.
+pub(super) fn row_span(model: &Model, state: &ViewState, key: Key) -> Option<(Key, i32, i32)> {
+    fn holds(node: &Node, key: Key) -> bool { node.key == key || node.children.iter().any(|c| holds(c, key)) }
+    let lane = super::reorder::Lane::default();
+    let lists = [
+        (PROJECT_SCROLL, if state.project_folded { project_rail_entries(model, state) } else { section_entries(model, state, &lane) }),
+        (SESSION_SCROLL, if state.session_folded { session_rail_entries(model, state) } else { session_entries(model, state, &lane) }),
+    ];
+    for (list, entries) in lists {
+        let mut top = 0;
+        for (height, node) in &entries {
+            let bottom = top + rustam_tree::logical_px(*height, state.scale120);
+            if holds(node, key) { return Some((list, top, bottom)); }
+            top = bottom;
+        }
+    }
+    None
+}
+/// The offset of a list of `view` px that shows the rows from `top` to `bottom` of its content with the least move
+/// from `offset`: the rule of the search results' keyboard pick (`search.rs` `search_step`).
+pub(super) fn in_view(offset: i32, view: i32, top: i32, bottom: i32) -> i32 {
+    if top < offset { top } else if bottom > offset + view { bottom - view } else { offset }
+}
 /// The rustam session whose terminal fills the work area: the selected row's, when it has one.
 pub fn selected_terminal<'a>(model: &'a Model, state: &ViewState) -> Option<&'a str> {
     let id = state.selected_session?;

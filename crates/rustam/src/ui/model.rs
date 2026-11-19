@@ -157,7 +157,7 @@ impl Model {
         // that came back without a session (its card, the ring).
         // The running one has the sample's transcript, so its "Read transcript" opens a reader tab.
         let own = |state| Some(OwnState { state: Some(state), agents: 0, tasks: 0 });
-        sessions.push(SessionRow { id: 13, project_id: 0, name: "Sample tab".into(), subtitle: "Working".into(), live: true, status: Status::Idle, time: String::new(), terminal: Some("sample-tab".into()), card: None, own: own(rustam_proto::ProgramState::Running), claude: Some("sample-conversation-13".into()), transcript: Some(super::reader::sample_path()), foreign_pid: None });
+        sessions.push(SessionRow { id: 13, project_id: 0, name: "Sample tab".into(), subtitle: super::data::program_words(Some(&rustam_proto::ProgramState::Running)), live: true, status: Status::Idle, time: String::new(), terminal: Some("sample-tab".into()), card: None, own: own(rustam_proto::ProgramState::Running), claude: Some("sample-conversation-13".into()), transcript: Some(super::reader::sample_path()), foreign_pid: None });
         sessions.push(SessionRow { id: 14, project_id: 0, name: "Ended tab".into(), subtitle: super::data::ENDED.into(), live: true, status: Status::Gone, time: String::new(), terminal: Some("sample-ended".into()), card: None, own: own(rustam_proto::ProgramState::Exited { code: Some(0), signal: None }), claude: Some("sample-conversation-14".into()), transcript: None, foreign_pid: None });
         let card = Card { session: "sample-dormant".into(), title: "Dormant tab".into(), lines: vec!["program: claude".into(), "folder: ~/work/project-1".into(), "no records in the journal".into()], can_resume: false, no_id: true, ended: false, tip: "~/work/project-1".into() };
         sessions.push(SessionRow { id: 15, project_id: 0, name: "Dormant tab".into(), subtitle: super::data::ENDED.into(), live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(card), own: None, claude: None, transcript: None, foreign_pid: None });
@@ -193,6 +193,13 @@ mod tests {
         assert_eq!((subtitle(14), subtitle(15)), (Some(super::super::data::ENDED), Some(super::super::data::ENDED)));
         assert_eq!(super::super::data::program_words(Some(&rustam_proto::ProgramState::Exited { code: None, signal: None })), super::super::data::ENDED);
         assert!(model.sessions.iter().all(|s| s.subtitle != "Ended"));
+    }
+    /// The sample's running tab says what the data's row of a running rustam session says (`data::program_words`).
+    #[test]
+    fn the_running_tab_of_the_sample_says_the_word_of_the_data() {
+        let model = Model::sample();
+        let row = model.sessions.iter().find(|s| s.id == 13).expect("the sample tab");
+        assert_eq!(row.subtitle, super::super::data::program_words(Some(&rustam_proto::ProgramState::Running)));
     }
     #[test]
     fn sections_keep_store_order_and_split_recent_all_archive() {

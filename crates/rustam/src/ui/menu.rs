@@ -490,9 +490,22 @@ impl Ui {
             RowKind::Session => session.map(session_key),
             RowKind::Background => self.model.background.iter().filter(|b| b.project_id == self.state.selected_project).nth(n).map(|b| background_key(b.id)),
         };
+        if let Some(key) = key { self.reveal_row(key, cx); }
         let Some((key, rect)) = key.and_then(|k| self.laid.get(k).map(|i| (k, i.rect))) else { return (0, 0) };
         let at = Point { x: rect.x + rect.w / 2, y: rect.y + rect.h / 2 };
         self.apply(Outcome { actions: vec![Action::SecondaryClick(key, at)], ..Outcome::default() }, cx)
+    }
+    /// A row a script step acts on comes into view first, as the owner scrolls to a row before he presses it: its list
+    /// moves the least that shows the whole row (the rule of the search results' keyboard pick, `view::in_view`), and the
+    /// window is laid out again so that the row is there to be pressed.
+    fn reveal_row(&mut self, key: Key, cx: &mut Cx) {
+        let Some((list, top, bottom)) = super::view::row_span(&self.model, &self.state, key) else { return };
+        let Some(view) = self.laid.get(list).map(|item| item.rect.h) else { return };
+        let offset = self.state.tree.scroll.get(&list).copied().unwrap_or_default().y;
+        let wanted = super::view::in_view(offset, view, top, bottom);
+        if wanted == offset { return; }
+        self.state.tree.scroll.insert(list, rustam_tree::Offset { x: 0, y: wanted });
+        self.rebuild(cx);
     }
     pub(super) fn script_menu_item(&mut self, k: usize, cx: &mut Cx) -> (usize, u64) {
         self.apply(Outcome { actions: vec![Action::Click(item_key(k))], ..Outcome::default() }, cx)
@@ -639,6 +652,33 @@ mod tests {
         r.ui.script_menu(RowKind::Project, 1, &mut r.cx);
         assert!(!r.ui.state.collapsed[3], "the section opened");
         assert_eq!(r.ui.menu.as_ref().map(|m| m.target), Some(Target::Project(1)), "and the row's menu opened");
+    }
+    #[test]
+    fn the_scripts_menu_of_a_row_below_its_list_scrolls_the_row_into_view_first() {
+        use crate::ui::view::{PROJECT_SCROLL, SESSION_SCROLL};
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = crate::app::Cx::default();
+        ui.resize(Size { w: 1405, h: 400 }, 120, &mut cx);
+        let seen = |ui: &Ui, list: Key, row: Key| {
+            let (Some(l), Some(r)) = (ui.laid.get(list).map(|i| i.rect), ui.laid.get(row).map(|i| i.rect)) else { return false };
+            r.y >= l.y && r.y + r.h <= l.y + l.h
+        };
+        let project = ui.model.projects[14].id;
+        assert!(!seen(&ui, PROJECT_SCROLL, project_key(project)), "the row is below what the list shows");
+        ui.script_menu(RowKind::Project, 14, &mut cx);
+        assert!(seen(&ui, PROJECT_SCROLL, project_key(project)), "the whole row came into view");
+        assert_eq!(ui.menu.as_ref().map(|m| m.target), Some(Target::Project(project)), "and its menu opened");
+        ui.script_menu_close(&mut cx);
+        // the last row of the column that has a menu (a tab's card has none)
+        let rows: Vec<&SessionRow> = ui.model.sessions.iter().filter(|s| s.project_id == ui.state.selected_project).collect();
+        let n = rows.iter().rposition(|s| s.card.is_none()).expect("a row with a menu");
+        let session = rows[n].id;
+        ui.state.sessions_open = true;
+        ui.rebuild(&mut cx);
+        assert!(!seen(&ui, SESSION_SCROLL, session_key(session)), "the row is below what the column shows");
+        ui.script_menu(RowKind::Session, n, &mut cx);
+        assert!(seen(&ui, SESSION_SCROLL, session_key(session)), "the last row of the sessions came into view");
+        assert_eq!(ui.menu.as_ref().map(|m| m.target), Some(Target::Session(session)));
     }
     /// A key of the keyboard pressed and let go.
     fn key(r: &mut Rig, keysym: u32) {
@@ -1174,6 +1214,21 @@ mod tests {
         assert_eq!(term_labels(&ui).len(), 4);
         ui.event(InputEvent::Touch { id: 3, phase: crate::wl::input::TouchPhase::Up, x: at.0, y: at.1, time_ms: 900 }, &mut cx);
         assert!(ui.menu.is_some() && ui.touch_term.is_empty());
+    }
+    #[test]
+    /// A term the node drops (here a finger lifted before its long touch; a held trough let go is the same path,
+    /// `term::tests_bar`) leaves the window's slot with it: no wake-up of the node at the dropped time.
+    fn a_term_the_node_drops_leaves_the_windows_slot() {
+        let (mut ui, mut cx, t) = with_term();
+        let at = (f64::from(t.x + 60), f64::from(t.y + 60));
+        ui.event(InputEvent::Touch { id: 3, phase: crate::wl::input::TouchPhase::Down, x: at.0, y: at.1, time_ms: 100 }, &mut cx);
+        let due = ui.pane_due.expect("the node's long touch");
+        cx.take_timer();
+        ui.event(InputEvent::Touch { id: 3, phase: crate::wl::input::TouchPhase::Up, x: at.0, y: at.1, time_ms: 700 }, &mut cx);
+        assert_eq!(ui.pane_due, None, "the node waits for nothing after the lift");
+        assert_ne!(cx.take_timer(), Some(due), "its dropped term is not asked for again");
+        ui.timer(due, &mut cx);
+        assert!(ui.menu.is_none());
     }
     #[test]
     fn ctrl_shift_a_on_an_empty_input_box_is_a_toast() {
