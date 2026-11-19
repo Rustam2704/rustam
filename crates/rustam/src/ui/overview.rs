@@ -25,6 +25,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::Ui;
 use super::menu::Target;
 use super::model::ProjectRow;
+use super::reader::{ViewPointer, view_spot};
 use super::text::rgba;
 use super::view::dimmed;
 use super::widgets::{ACCENT, MUTED, fill, fixed, panel, text, text_button};
@@ -37,8 +38,10 @@ const WARN: Color = Color { r: 240, g: 138, b: 60, a: 255 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field { Title, Summary }
-/// The field that has the keyboard: whose project, the editor and the text the field started with.
-pub struct Edit { field: Field, project: PathBuf, editor: Editor, base: String }
+/// The field that has the keyboard: whose project, the editor and the text the field started with; `pointer`: the left button
+/// in the summary (a text view's, `reader::ViewPointer`; the title's is the window's one-line fields', `field_mouse.rs`). It
+/// goes with the field: a field left while the button is held leaves no press behind.
+pub struct Edit { field: Field, project: PathBuf, editor: Editor, base: String, pointer: ViewPointer }
 
 #[derive(Default)]
 pub struct Overview { edit: Option<Edit>, pub summaries: Summaries }
@@ -371,7 +374,7 @@ impl Ui {
         let mut editor = Editor::new();
         editor.set_text(&shown);
         if field == Field::Title { editor.select_all(); } else { editor.move_caret(Move::TextEnd, false); }
-        self.overview.edit = Some(Edit { field, project: dir, editor, base: shown });
+        self.overview.edit = Some(Edit { field, project: dir, editor, base: shown, pointer: ViewPointer::default() });
         true
     }
     /// Leave the field. With `save` its text goes to the registry, when it is a change worth writing: a title that is
@@ -550,6 +553,7 @@ impl Ui {
     /// Everything the keyboard, the input method and the pointer bring while a field has the keyboard. True when the
     /// event was taken. A press outside the field leaves it (and saves) and goes on to what it clicked.
     pub(super) fn overview_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        if self.summary_mouse(ev, cx) { return true; }
         let Some(field) = self.overview.edit.as_ref().map(|e| e.field) else { return false };
         match ev {
             InputEvent::PointerButton { x, y, button: 0x110, pressed: true } => {
@@ -589,6 +593,54 @@ impl Ui {
             }
             _ => false,
         }
+    }
+    /// The place under the device point `p` in the summary's text as it is laid out and drawn now, for the summary's editor
+    /// (`reader::view_spot`): the byte of its joined text and the lines on screen. `None` while the summary is not edited.
+    fn summary_spot(&self, p: rustam_tree::Point, cx: &Cx) -> Option<(usize, Vec<(usize, usize)>)> {
+        let (spec, inner) = super::caret::laid_text(&self.root, &self.laid, summary_key().child_text("text"))?;
+        let edit = self.overview.edit.as_ref().filter(|e| e.field == Field::Summary)?;
+        Some(view_spot(&edit.editor, spec, inner.w, self.state.scale120, cx, (p.x - inner.x, p.y - inner.y)))
+    }
+    /// The left button in the summary, as the old hub's text view takes it (`reader::ViewPointer`, the composer's): a press on
+    /// the summary of a project whose registry may be written gives it the keyboard with the caret at the place under the
+    /// pointer (not at the end), Shift+press carries the selection there, two presses select the word, three the line on
+    /// screen; the press goes on to the rest of the window. The moves with the button held since are the field's: the selection
+    /// runs on by the unit of the press. The release ends the gesture and what is selected goes to the primary selection.
+    /// Shift is the window's one copy (`FieldMouse`). True when the event was taken.
+    fn summary_mouse(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        let held = self.overview.edit.as_ref().is_some_and(|e| e.pointer.held());
+        match ev {
+            InputEvent::PointerButton { x, y, button: 0x110, pressed: true } => {
+                let p = self.point(*x, *y);
+                if !rustam_tree::hit(&self.laid, p).contains(&summary_key()) { return false; }
+                // The field takes the keyboard (another field is left first); the text it is given is the one drawn now, so
+                // the place is found in the layout on screen.
+                self.begin_edit(Field::Summary, cx);
+                let Some((byte, rows)) = self.summary_spot(p, cx) else { return false };
+                let (now, shift) = (cx.now(), self.fields.shift());
+                let Some(edit) = self.overview.edit.as_mut() else { return false };
+                edit.pointer.press(&mut edit.editor, (byte, &rows), (*x, *y), now, shift);
+                self.rebuild(cx);
+                false
+            }
+            InputEvent::PointerMove { x, y } if held => {
+                let Some((byte, rows)) = self.summary_spot(self.point(*x, *y), cx) else { return true };
+                let moved = self.overview.edit.as_mut().is_some_and(|e| e.pointer.drag(&mut e.editor, (byte, &rows)));
+                if moved { self.rebuild(cx); }
+                true
+            }
+            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if held => { self.summary_let_go(cx); false }
+            _ => false,
+        }
+    }
+    /// The button went up, or the window let the gesture go (the pointer left it, it lost the keyboard): the press in the
+    /// summary is over and what it selected goes to the primary selection, as a GTK text view's does. False: nothing on
+    /// screen changes.
+    pub(super) fn summary_let_go(&mut self, cx: &mut Cx) -> bool {
+        let Some(edit) = self.overview.edit.as_mut() else { return false };
+        if !edit.pointer.release() { return false; }
+        if let Some(text) = edit.editor.selected_text() { cx.copy(Board::Primary, text); }
+        false
     }
 }
 fn multiline_of(field: Field) -> bool { field == Field::Summary }
@@ -984,6 +1036,95 @@ mod tests {
         assert_eq!(calls(&r), ["summary /tmp/p \"old summary more\\n\""]);
         r.ui.run_script(ScriptAction::OverviewSummary("fresh".into()), &mut r.cx);
         assert_eq!(calls(&r)[1], "summary /tmp/p \"fresh\"");
+    }
+    /// w118: the summary's text of three lines in a window that measures with a real font (DejaVu), or `None` without it.
+    const LINES: &str = "first line here\nsecond line of text\nthird";
+    fn lines_rig() -> Option<Rig> {
+        use std::path::Path;
+        if !Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return None; }
+        let mut r = rig(true);
+        r.cx = Cx::with_text(Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, std::time::Instant::now());
+        with_model(&mut r, project(false, LINES));
+        r.ui.resize(Size { w: 1405, h: 942 }, 120, &mut r.cx);
+        Some(r)
+    }
+    fn summary_editor(r: &mut Rig) -> &mut Editor { &mut r.ui.overview.edit.as_mut().filter(|e| e.field == Field::Summary).expect("the summary is edited").editor }
+    /// The window's point of the place before the character `col` of the line `line` of the summary, as the layout puts the
+    /// caret there (the field takes the keyboard for the measure, and is left again: Esc, its text unchanged).
+    fn summary_place(r: &mut Rig, line: usize, col: usize) -> (f64, f64) {
+        assert!(r.ui.begin_edit(Field::Summary, &mut r.cx));
+        summary_editor(r).set_caret(Pos { line, col }, false);
+        r.ui.rebuild(&mut r.cx);
+        let a = crate::ui::caret::ime_area(&r.ui.root, &r.ui.laid, summary_key().child_text("text"), 120, &r.cx).unwrap().rect;
+        r.ui.end_edit(false, &mut r.cx);
+        r.ui.rebuild(&mut r.cx);
+        (f64::from(a.x0), f64::from(a.y0 + a.y1) / 2.0)
+    }
+    fn button_at(r: &mut Rig, (x, y): (f64, f64), pressed: bool) { r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed }, &mut r.cx); }
+    fn later(r: &mut Rig) { let t = r.cx.now() + std::time::Duration::from_millis(1000); r.cx.set_now(t); }
+    /// A click in the middle of the summary's second line, the field not edited: the field takes the keyboard with the caret at
+    /// that place (not at the end of the text, where the field's own click puts it), nothing selected.
+    #[test]
+    fn a_click_in_the_middle_of_the_summarys_second_line_puts_the_caret_there() {
+        let Some(mut r) = lines_rig() else { return };
+        let at = summary_place(&mut r, 1, 7);
+        assert!(r.ui.overview.edit.is_none());
+        click_at(&mut r, at.0, at.1);
+        let e = summary_editor(&mut r);
+        assert_eq!((e.caret(), e.selection()), (Pos { line: 1, col: 7 }, None), "\"second |line\"");
+        assert!(r.cx.take_copies().is_empty(), "nothing selected: the primary selection is left alone");
+    }
+    /// A drag from the first line to the third selects across the lines, the selection is drawn on the selection's ground
+    /// under the text (`SELECTION_BG`, as every field), and its text goes to the primary selection when the button goes up.
+    #[test]
+    fn a_drag_in_the_summary_selects_across_lines_on_the_selection_ground() {
+        let Some(mut r) = lines_rig() else { return };
+        let (from, to) = (summary_place(&mut r, 0, 6), summary_place(&mut r, 2, 3));
+        r.cx.take_copies();
+        r.ui.event(InputEvent::PointerMove { x: from.0, y: from.1 }, &mut r.cx);
+        button_at(&mut r, from, true);
+        r.ui.event(InputEvent::PointerMove { x: to.0, y: to.1 }, &mut r.cx);
+        assert_eq!(summary_editor(&mut r).selected_text().as_deref(), Some("line here\nsecond line of text\nthi"), "the selection follows the pointer");
+        let (spec, _) = crate::ui::caret::laid_text(&r.ui.root, &r.ui.laid, summary_key().child_text("text")).unwrap();
+        assert_eq!(spec.caret.as_ref().and_then(|c| c.selection).map(|s| s.2), Some(super::super::widgets::SELECTION_BG), "drawn on the selection's ground");
+        button_at(&mut r, to, false);
+        assert_eq!(r.cx.take_copies(), vec![(Board::Primary, "line here\nsecond line of text\nthi".to_string())]);
+        r.ui.event(InputEvent::PointerMove { x: from.0, y: from.1 }, &mut r.cx);
+        assert_eq!(summary_editor(&mut r).selected_text().as_deref(), Some("line here\nsecond line of text\nthi"), "the button is up: a move selects nothing more");
+    }
+    /// Two clicks select the word, three the line on screen; Shift+click carries the selection from the caret to the place.
+    #[test]
+    fn two_clicks_in_the_summary_select_the_word_three_the_line_and_shift_click_extends() {
+        let Some(mut r) = lines_rig() else { return };
+        let (word, shift_to) = (summary_place(&mut r, 1, 2), summary_place(&mut r, 2, 3));
+        click_at(&mut r, word.0, word.1);
+        click_at(&mut r, word.0, word.1);
+        assert_eq!(summary_editor(&mut r).selected_text().as_deref(), Some("second"), "two clicks: the word");
+        assert_eq!(r.cx.take_copies(), vec![(Board::Primary, "second".to_string())]);
+        click_at(&mut r, word.0, word.1);
+        assert_eq!(summary_editor(&mut r).selected_text().as_deref(), Some("second line of text"), "three: the line on screen");
+        later(&mut r);
+        click_at(&mut r, word.0, word.1);
+        assert_eq!(summary_editor(&mut r).selection(), None, "a click later: the caret again");
+        later(&mut r);
+        r.ui.event(InputEvent::Modifiers(Modifiers { shift: true, ..Modifiers::default() }), &mut r.cx);
+        click_at(&mut r, shift_to.0, shift_to.1);
+        r.ui.event(InputEvent::Modifiers(Modifiers::default()), &mut r.cx);
+        assert_eq!(summary_editor(&mut r).selected_text().as_deref(), Some("cond line of text\nthi"), "Shift: from the caret to the place");
+    }
+    /// The window letting the gesture go (the pointer leaves it) ends the drag in the summary: its selection goes to the
+    /// primary selection and a move after it selects nothing more.
+    #[test]
+    fn a_leave_ends_the_drag_in_the_summary() {
+        let Some(mut r) = lines_rig() else { return };
+        let (from, to) = (summary_place(&mut r, 0, 0), summary_place(&mut r, 0, 5));
+        r.cx.take_copies();
+        button_at(&mut r, from, true);
+        r.ui.event(InputEvent::PointerMove { x: to.0, y: to.1 }, &mut r.cx);
+        r.ui.event(InputEvent::PointerLeave, &mut r.cx);
+        assert_eq!(r.cx.take_copies(), vec![(Board::Primary, "first".to_string())]);
+        r.ui.event(InputEvent::PointerMove { x: from.0, y: from.1 + 40.0 }, &mut r.cx);
+        assert_eq!(summary_editor(&mut r).selected_text().as_deref(), Some("first"), "the gesture is over");
     }
     #[test]
     fn a_new_model_does_not_touch_the_text_of_the_field_that_has_the_keyboard() {

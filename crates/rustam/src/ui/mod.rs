@@ -719,7 +719,7 @@ impl Content for Ui {
         // Every gesture the window holds is let go here, in one place, before anything takes the event: the drag on the
         // reader's text with its scroll past the edge, the press in its search field, the row in the hand; and, on the leave,
         // which side a held button belongs to (the tree forgets its capture, the terminal node is told the leave below).
-        if matches!(ev, InputEvent::PointerLeave | InputEvent::KeyboardFocus(false)) && (self.reader_let_go(cx) | self.reorder_cancel() | self.field_let_go(cx)) { self.rebuild(cx); }
+        if matches!(ev, InputEvent::PointerLeave | InputEvent::KeyboardFocus(false)) && (self.reader_let_go(cx) | self.reorder_cancel() | self.field_let_go(cx) | self.summary_let_go(cx)) { self.rebuild(cx); }
         if matches!(ev, InputEvent::PointerLeave) { self.route.let_go(); }
         if let InputEvent::KeyboardFocus(focused) = ev {
             self.win_focus = focused;

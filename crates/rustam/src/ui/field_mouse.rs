@@ -8,7 +8,8 @@
 //!
 //! The fields: the dialogs' (`dialog::field_n_key`), the search of the project column, the overview's title while it is
 //! edited, the search field of Quick reference, the icon chooser's two fields and the search of "Move to project…". The reader's
-//! search field keeps its own pointer next to its editor (`reader::glue`). The clicks, the units and the drag are the one
+//! search field keeps its own pointer next to its editor (`reader::glue`); the fields of lines (the composer, the overview's
+//! summary) keep a text view's (`reader::ViewPointer`) and read Shift from here. The clicks, the units and the drag are the one
 //! logic of every field of the window (`reader::FieldPointer`), the place under the point is the one hit-test of the drawn
 //! text (`reader::field_pos`); this module only says which field a press is in and where its editor is.
 //!

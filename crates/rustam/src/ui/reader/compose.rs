@@ -14,19 +14,6 @@ pub enum FindKey { Ignored, Edited, Step(i32) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compose { Ignored, Edited, Send }
 
-/// The left button in the composer, as the old hub's text view (`GtkTextView`, `gtk_text_view_click_gesture_pressed` and
-/// `gtk_text_view_extend_selection`, GTK 4.24) takes it: one click puts the caret at the place (with Shift it carries the
-/// selection there from its other end), two select the word, three the line on screen (`display_line_at`); a drag with the
-/// button held carries the selection on by the same unit, from the part the press selected. The clicks are counted as in
-/// any field (`FieldPointer`); `origin`: the unit and the bytes of the editor's joined text the press selected.
-#[derive(Default)]
-pub(super) struct ViewPointer { clicks: FieldPointer, origin: Option<(Unit, usize, usize)> }
-impl ViewPointer {
-    pub(super) fn held(&self) -> bool { self.clicks.held() }
-    /// The button went up (or the window let the gesture go). True when it was held.
-    fn release(&mut self) -> bool { self.origin = None; self.clicks.release() }
-}
-
 /// The message being written: its text and undo (the editor), where the field's text is scrolled to, and whether the message
 /// is on its way (sent, and the session it starts has not come up yet).
 pub(super) struct Composer {
@@ -65,45 +52,18 @@ impl Composer {
         let rows = display_rows(&drawn, &lines).into_iter().map(|(a, b)| (to_editor(a), to_editor(b))).collect();
         (to_editor(spot_in(&drawn, &lines, measure, (x, y))), rows)
     }
-    /// The part of the editor's joined text `full` that `unit` takes at the byte `at`.
-    fn unit_at(full: &str, rows: &[(usize, usize)], unit: Unit, at: usize) -> (usize, usize) {
-        match unit { Unit::Char => (at, at), Unit::Word => word_at(full, at), Unit::Line => display_line_at(full, rows, at) }
-    }
-    /// The selection from the byte `anchor` to the byte `caret` (the caret at the moving end).
-    fn select_bytes(&mut self, anchor: usize, caret: usize) {
-        let (a, c) = (pos_of(&self.editor, anchor), pos_of(&self.editor, caret));
-        self.editor.set_caret(a, false);
-        self.editor.set_caret(c, true);
-    }
     /// A press of the left button at the point `at` (device pixels inside the field's text, see `spot`; `logical`: the same in
-    /// logical points of the window, to count the clicks).
+    /// logical points of the window, to count the clicks): the text view's press (`ViewPointer::press`).
     pub(super) fn press(&mut self, at: (i32, i32), width: i32, scale: u32, (logical, now, shift): ((f64, f64), Instant, bool), measure: impl Fn(&str, &TextStyle) -> crate::app::Size + Copy) {
         let (byte, rows) = self.spot(at, width, scale, measure);
-        let full = self.editor.lines().join("\n");
-        let n = self.pointer.clicks.count(logical, now);
-        if n == 1 && shift {
-            // Shift: the selection runs from its other end (the anchor stays) to the place, and a drag goes on by characters.
-            let pos = pos_of(&self.editor, byte);
-            self.editor.set_caret(pos, true);
-            let anchor = self.editor.selection().map_or(byte, |(a, b)| text_offset(self.editor.lines(), if a == pos { b } else { a }));
-            self.pointer.origin = Some((Unit::Char, anchor, anchor));
-            return;
-        }
-        let unit = match n { 1 => Unit::Char, 2 => Unit::Word, _ => Unit::Line };
-        let (a, b) = Self::unit_at(&full, &rows, unit, byte);
-        self.select_bytes(a, b);
-        self.pointer.origin = Some((unit, a, b));
+        self.pointer.press(&mut self.editor, (byte, &rows), logical, now, shift);
     }
-    /// The pointer moved with the button held since a press in the field: the selection runs from the part the press selected
-    /// to the unit under the pointer (`gtk_text_view_extend_selection`: before it, the caret at its start; after, at its end).
-    /// True when the caret or the selection moved.
+    /// The pointer moved with the button held since a press in the field: the selection runs on to the unit under the pointer
+    /// (`ViewPointer::drag`). True when the caret or the selection moved.
     pub(super) fn drag(&mut self, at: (i32, i32), width: i32, scale: u32, measure: impl Fn(&str, &TextStyle) -> crate::app::Size + Copy) -> bool {
-        let Some((unit, a, b)) = self.pointer.origin.filter(|_| self.pointer.held()) else { return false };
+        if !self.pointer.held() { return false; }
         let (byte, rows) = self.spot(at, width, scale, measure);
-        let (s, e) = Self::unit_at(&self.editor.lines().join("\n"), &rows, unit, byte);
-        let before = (self.editor.caret(), self.editor.selection());
-        if s < a { self.select_bytes(b, s) } else { self.select_bytes(a, e.max(b)) }
-        before != (self.editor.caret(), self.editor.selection())
+        self.pointer.drag(&mut self.editor, (byte, &rows))
     }
     /// The button went up: the text the press selected (without the anchors), for the primary selection.
     pub(super) fn release(&mut self) -> Option<String> {

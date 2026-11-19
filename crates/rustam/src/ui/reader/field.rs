@@ -1,6 +1,7 @@
 //! The pointer in a field held by a `rustam_edit::Editor` (the search field, the composer, and the window's one-line fields
 //! through `ui::field_mouse`): the place of the editor under a point, and the clicks and the drag of the left button
-//! (`FieldPointer`).
+//! (`FieldPointer`); the same for a field of lines as a text view takes them (`ViewPointer`: the composer, the overview's
+//! summary).
 use super::*;
 
 /// The place in a field's editor nearest to the device point (`x`, `y`) inside the field's text node: the node's text as the
@@ -108,6 +109,66 @@ impl FieldPointer {
     }
     /// The button went up: the press is over. True when it was held.
     pub(in crate::ui) fn release(&mut self) -> bool { self.origin = None; std::mem::take(&mut self.held) }
+}
+
+/// The place of a field of lines (wrapped, drawn with `edit_spans_with`: the overview's summary) under the device point (`x`,
+/// `y`) inside its text node laid out `width` wide, as a byte of the editor's text joined by new lines, with the lines on screen
+/// as bytes of the same text: what `ViewPointer` takes. Above the first line the start, below the last the end (`spot_in`).
+pub(in crate::ui) fn view_spot(editor: &Editor, spec: &TextSpec, width: i32, scale: u32, cx: &Cx, point: (i32, i32)) -> (usize, Rows) {
+    let measure = |s: &str, st: &TextStyle| cx.measure_text(s, st);
+    let lines = text::layout(spec, Some(width), scale.max(1), measure);
+    let drawn: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
+    let to_editor = |at: usize| editor_byte(editor, |_| false, at);
+    let rows = display_rows(&drawn, &lines).into_iter().map(|(a, b)| (to_editor(a), to_editor(b))).collect();
+    (to_editor(spot_in(&drawn, &lines, measure, point)), rows)
+}
+/// The part of a text of lines `full` that `unit` takes at the byte `at`: a line is the line on screen (`rows`).
+fn view_unit_at(full: &str, rows: &[(usize, usize)], unit: Unit, at: usize) -> (usize, usize) {
+    match unit { Unit::Char => (at, at), Unit::Word => word_at(full, at), Unit::Line => display_line_at(full, rows, at) }
+}
+/// The left button in a field of lines held by a `rustam_edit::Editor` (the composer, the overview's summary), as the old hub's
+/// text view (`GtkTextView`, `gtk_text_view_click_gesture_pressed` and `gtk_text_view_extend_selection`, GTK 4.24) takes it:
+/// one click puts the caret at the place (with Shift it carries the selection there from its other end), two select the word,
+/// three the line on screen (`display_line_at`); a drag with the button held carries the selection on by the same unit, from
+/// the part the press selected. The clicks are counted as in any field (`FieldPointer`); `origin`: the unit and the bytes of
+/// the editor's joined text the press selected. The field's owner keeps one next to its editor and finds the place under the
+/// pointer in its text as it draws it (the composer's `spot`, with its thumbnails; `view_spot` for a plain one).
+#[derive(Default)]
+pub(in crate::ui) struct ViewPointer { clicks: FieldPointer, origin: Option<(Unit, usize, usize)> }
+impl ViewPointer {
+    pub(in crate::ui) fn held(&self) -> bool { self.clicks.held() }
+    /// The button went up (or the window let the gesture go). True when it was held.
+    pub(in crate::ui) fn release(&mut self) -> bool { self.origin = None; self.clicks.release() }
+    /// A press at the logical point `at` (to count the clicks) on the byte `byte` of `editor`'s joined text, whose lines on
+    /// screen are `rows`.
+    pub(in crate::ui) fn press(&mut self, editor: &mut Editor, (byte, rows): (usize, &[(usize, usize)]), at: (f64, f64), now: Instant, shift: bool) {
+        let full = editor.lines().join("\n");
+        let byte = byte.min(full.len());
+        let n = self.clicks.count(at, now);
+        if n == 1 && shift {
+            // Shift: the selection runs from its other end (the anchor stays) to the place, and a drag goes on by characters.
+            let pos = pos_of(editor, byte);
+            editor.set_caret(pos, true);
+            let anchor = editor.selection().map_or(byte, |(a, b)| text_offset(editor.lines(), if a == pos { b } else { a }));
+            self.origin = Some((Unit::Char, anchor, anchor));
+            return;
+        }
+        let unit = match n { 1 => Unit::Char, 2 => Unit::Word, _ => Unit::Line };
+        let (a, b) = view_unit_at(&full, rows, unit, byte);
+        select_bytes(editor, a, b);
+        self.origin = Some((unit, a, b));
+    }
+    /// The pointer moved with the button held since a press in the field, to the byte `byte` (lines on screen `rows`): the
+    /// selection runs from the part the press selected to the unit there (`gtk_text_view_extend_selection`: before it, the caret
+    /// at its start; after, at its end). True when the caret or the selection moved.
+    pub(in crate::ui) fn drag(&mut self, editor: &mut Editor, (byte, rows): (usize, &[(usize, usize)])) -> bool {
+        let Some((unit, a, b)) = self.origin.filter(|_| self.held()) else { return false };
+        let full = editor.lines().join("\n");
+        let (s, e) = view_unit_at(&full, rows, unit, byte.min(full.len()));
+        let before = (editor.caret(), editor.selection());
+        if s < a { select_bytes(editor, b, s) } else { select_bytes(editor, a, e.max(b)) }
+        before != (editor.caret(), editor.selection())
+    }
 }
 
 #[cfg(test)]
