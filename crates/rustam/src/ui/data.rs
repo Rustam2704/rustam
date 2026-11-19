@@ -136,6 +136,8 @@ impl World {
             // (`launch.rs` `absorb`, the bar's "Disconnected"); the session's end comes as `Removed`, a new list of the
             // units as `Removed` and `Added`.
             SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack => false,
+            // The answers to the window's own calls (`launch.rs` `absorb`).
+            SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_) => false,
         }
     }
     /// Keep the session's new state; its time of change moves when it is new, renamed or its program changed state (as
@@ -390,6 +392,9 @@ impl Data {
     pub fn reconnect(&self, id: &str) -> Result<(), String> {
         self.sessions.as_ref().ok_or_else(|| "sessions are unavailable".to_string())?.reconnect(id)
     }
+    /// The window's connection to the sessions, for the calls that must not wait (start, stop, journal, focus: the
+    /// answers come as session news); `None` when the session bus could not be reached.
+    pub fn sessions(&self) -> Option<&Sessions<'static, Win>> { self.sessions.as_ref() }
     /// The config of the last load, once (`None`: no new load since the last call).
     pub fn take_config(&mut self) -> Option<rustam_data::store::projects::Config> { self.world.take_config() }
     /// The problem of `config.toml` the window has not said yet (a toast with "OK"), once.
@@ -496,7 +501,8 @@ impl Data {
                 Inbound::Session(event) => {
                     changed |= self.world.session_event((*event).clone());
                     if matches!(*event, SessionEvent::Added(..) | SessionEvent::Changed(..) | SessionEvent::Removed(..) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..)
-                        | SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack) { self.events.push(*event); }
+                        | SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack
+                        | SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_)) { self.events.push(*event); }
                 }
                 // A task file of an idle session changed: whether its tasks still run is read again.
                 Inbound::Watch(Event::Tasks(_)) => { self.stats.tasks.fetch_add(1, Ordering::Relaxed); self.start_live(); }
@@ -1069,6 +1075,8 @@ mod ui_tests {
         let trusted: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
         let log = requests.clone();
         ui.link.hooks.plugin = Box::new(|| None);
+        // A start that cannot be attached has its unit stopped (`launch.rs`): never the real systemd here.
+        ui.link.hooks.stop = Box::new(|_| Ok(()));
         ui.link.hooks.start = Box::new(move |request| {
             log.borrow_mut().push(request);
             let n = log.borrow().len();

@@ -138,7 +138,8 @@ enum Then { #[default] Show, Close }
 
 /// What the window knows of one session's list: the last answer, whether a request is out, whether it is shown.
 #[derive(Clone, Debug, Default)]
-pub struct Entry { pub last: Option<Alive>, pub inflight: bool, pub open: bool, pub choice: bool, then: Then, pub lost: Option<String> }
+/// `stopping`: systemd's stop of the unit was asked and its answer is on its way ("Stop unit" is dimmed until then).
+pub struct Entry { pub last: Option<Alive>, pub inflight: bool, pub open: bool, pub choice: bool, then: Then, pub lost: Option<String>, pub stopping: bool }
 
 #[derive(Debug, Default)]
 pub struct Bars { by: HashMap<String, Entry>, leftover: HashSet<String> }
@@ -188,6 +189,10 @@ impl Bars {
     pub fn lost(&mut self, id: &str, reason: &str) { self.by.entry(id.to_string()).or_default().lost = Some(reason.to_string()); }
     /// Attached again (its `Added`, or a reconnect that went out). True when the bar said "Disconnected".
     pub fn found(&mut self, id: &str) -> bool { self.by.get_mut(id).is_some_and(|e| e.lost.take().is_some()) }
+    /// The stop of the unit was asked (`true`) or answered (`false`, `SessionEvent::Stopped`).
+    pub fn stopping(&mut self, id: &str, on: bool) {
+        if on { self.by.entry(id.to_string()).or_default().stopping = true; } else if let Some(entry) = self.by.get_mut(id) { entry.stopping = false; }
+    }
     /// The program's state as the session news gave it: true when the session has just entered "остались процессы".
     fn entered_leftover(&mut self, id: &str, state: Option<&ProgramState>) -> bool {
         if matches!(state, Some(ProgramState::Leftover)) { self.leftover.insert(id.to_string()) } else { self.leftover.remove(id); false }
@@ -199,9 +204,10 @@ fn bar_buttons(own: &OwnState, entry: Option<&Entry>) -> Vec<(Act, bool)> {
     let inflight = entry.is_some_and(|e| e.inflight);
     // Without the connection nothing can be sent: only "Stop unit" (systemd's) still acts.
     let cut = entry.is_some_and(|e| e.lost.is_some());
+    let stopping = entry.is_some_and(|e| e.stopping);
     match &own.state {
         Some(ProgramState::Exited { .. }) => vec![(Act::Remove, cut)],
-        Some(ProgramState::Leftover) => vec![(Act::Who, cut), (Act::EndAll, cut), (Act::StopUnit, false)],
+        Some(ProgramState::Leftover) => vec![(Act::Who, cut), (Act::EndAll, cut), (Act::StopUnit, stopping)],
         Some(ProgramState::CloseRequested) => vec![(Act::Who, cut), (Act::EndAll, cut)],
         Some(ProgramState::Running) | None => vec![(Act::Who, cut), (Act::Close, inflight || cut)],
     }
@@ -344,11 +350,7 @@ impl Ui {
             Act::EndAll => { self.state.bars.hide(&id); self.bar_send(&id, Message::End(End { mode: EndMode::All })); true }
             // The close is refused: a deletion waiting for this session's end waits no more.
             Act::Cancel => { self.after_close_dropped(&id); self.state.bars.hide(&id) }
-            Act::StopUnit => {
-                let result = (self.link.hooks.stop)(&id);
-                self.set_command_note(result.err().map(|e| format!("Could not stop {id}: {e}")));
-                true
-            }
+            Act::StopUnit => { self.set_command_note(None); self.stop_unit(&id); true }
             Act::Remove => { self.bar_send(&id, Message::Remove); true }
         }
     }
@@ -570,6 +572,21 @@ mod tests {
         assert_eq!(*stops.borrow(), ["s1"]);
         click(&mut ui, &mut cx, Act::EndAll.key());
         assert_eq!(what(&log), ["who", "end-all"]);
+    }
+    /// A3b-03: systemd's stop runs off the window's loop; "Stop unit" is dimmed until its answer, which says a refusal.
+    #[test]
+    fn stop_unit_is_dimmed_until_its_answer_comes_and_a_refusal_is_said() {
+        let (mut ui, mut cx, _, stops) = live(ProgramState::Leftover);
+        ui.link.deferred = Some(Vec::new());
+        click(&mut ui, &mut cx, Act::StopUnit.key());
+        assert_eq!(*stops.borrow(), ["s1"]);
+        let own = ui.model.sessions[0].own.clone().unwrap();
+        assert!(bar_buttons(&own, ui.state.bars.get("s1")).contains(&(Act::StopUnit, true)), "dimmed while the stop is on its way");
+        click(&mut ui, &mut cx, Act::StopUnit.key());
+        assert_eq!(stops.borrow().len(), 1, "a dimmed button does not act");
+        ui.session_event(SessionEvent::Stopped("s1".into(), Err("access denied".into())), &mut cx);
+        assert!(bar_buttons(&own, ui.state.bars.get("s1")).contains(&(Act::StopUnit, false)));
+        assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("Could not stop s1: access denied")), "{:?}", ui.state.note);
     }
     #[test]
     fn close_requested_offers_end_all_and_exited_offers_remove() {

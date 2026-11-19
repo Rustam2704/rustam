@@ -85,10 +85,11 @@ pub(crate) fn list_with_proxy(proxy: &Proxy<'_>) -> Result<Vec<UnitInfo>, String
 }
 
 /// Stop the unit of a session (`StopUnit(unit, "replace")` at the systemd manager of the user's bus).
-pub fn stop_session(id: &str) -> Result<(), String> {
+pub fn stop_session(id: &str) -> Result<(), String> { stop_on(&connection()?, id) }
+/// `stop_session` on this connection (the window's one, `Sessions`); blocking, so it runs on a worker thread there.
+pub(crate) fn stop_on(connection: &Connection, id: &str) -> Result<(), String> {
     let unit = names::session_unit(id).ok_or_else(|| format!("invalid session id: {id}"))?;
-    let connection = connection()?;
-    let _job: OwnedObjectPath = proxy(&connection)?.call("StopUnit", &(unit.as_str(), "replace")).map_err(|e| e.to_string())?;
+    let _job: OwnedObjectPath = proxy(connection)?.call("StopUnit", &(unit.as_str(), "replace")).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -106,8 +107,9 @@ pub fn dbus_properties(properties: Vec<(String, PropValue)>) -> Result<Vec<(Stri
     }).collect()
 }
 
-/// Owns the two blocking bus readers (the manager's signals; the owner of its name) and their calloop channel.
-pub struct UnitSource<'l, D> { handle: LoopHandle<'l, D>, token: RegistrationToken, _readers: [thread::JoinHandle<()>; 2] }
+/// Owns the two blocking bus readers (the manager's signals; the owner of its name) and their calloop channel, and the
+/// window's one connection to the session bus: the starts and stops of units go over it too (already subscribed).
+pub struct UnitSource<'l, D> { handle: LoopHandle<'l, D>, token: RegistrationToken, connection: Connection, _readers: [thread::JoinHandle<()>; 2] }
 impl<'l, D: 'l> UnitSource<'l, D> {
     pub fn new(handle: &LoopHandle<'l, D>, on_event: impl FnMut(UnitEvent) + 'l) -> Result<(Self, Vec<UnitInfo>), String> {
         let connection = connection()?;
@@ -125,10 +127,13 @@ impl<'l, D: 'l> UnitSource<'l, D> {
         }).map_err(|e| e.to_string())?;
         let owner_sender = sender.clone();
         let signal_reader = thread::spawn(move || forward_signals(signals, |event| sender.send(event).is_ok()));
+        let relist_on = connection.clone();
         let owner_reader = thread::spawn(move ||
-            watch_owner(owners, || relist(&connection), |event| owner_sender.send(event).is_ok()));
-        Ok((Self { handle: handle.clone(), token, _readers: [signal_reader, owner_reader] }, units))
+            watch_owner(owners, || relist(&relist_on), |event| owner_sender.send(event).is_ok()));
+        Ok((Self { handle: handle.clone(), token, connection, _readers: [signal_reader, owner_reader] }, units))
     }
+    /// The bus connection the units are heard on (a clone shares it).
+    pub(crate) fn connection(&self) -> &Connection { &self.connection }
 }
 impl<D> Drop for UnitSource<'_, D> { fn drop(&mut self) { self.handle.remove(self.token); } }
 

@@ -1,7 +1,8 @@
-use crate::{conn::{Conn, ConnEvent}, units::{UnitEvent, UnitInfo, UnitSource}};
-use calloop::LoopHandle;
+use crate::{conn::{Conn, ConnEvent}, journal::SessionRecord, launch::{PendingSession, SessionRequest, StartError}, units::{UnitEvent, UnitInfo, UnitSource}};
+use calloop::{channel, LoopHandle, RegistrationToken};
 use rustam_proto::{frame::Message, osc7501::StreamStatus, Agents, Alive, Pasted, ProgramState, Welcome};
 use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc};
+use zbus::blocking::Connection;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -48,13 +49,65 @@ pub enum SessionEvent { Added(String, Welcome), Changed(String, SessionInfo), Be
     UnitsLost(String),
     /// The manager is back on the bus: subscribed again and its list compared once (units gone meanwhile come next as
     /// `Removed`, new ones are attached).
-    UnitsBack }
+    UnitsBack,
+    /// systemd's answer to a start asked with `Sessions::start` (its ticket). What its unit did before the answer came
+    /// (`StartFailed` of its job, `Removed`, `ConnectFailed`, the attach) is told after it, never before.
+    Started(Ticket, Result<PendingSession, StartError>),
+    /// The answer to `Sessions::stop` of this session.
+    Stopped(String, Result<(), String>),
+    /// What the journal holds of this session (`Sessions::journal`).
+    Journal(String, Result<Option<SessionRecord>, String>),
+    /// The answer to `Sessions::focus`.
+    Focused(Result<(), String>) }
+/// The number of a start asked with `Sessions::start`, given back with its answer (`SessionEvent::Started`).
+pub type Ticket = u64;
+/// A blocking call of the window, made on a worker thread (`Sessions` runs each on a thread of its own).
+#[derive(Debug, Clone)]
+pub enum Call { Start(Ticket, [String; 3], Box<SessionRequest>), Stop(String), Journal(String), Focus(Vec<u32>) }
+impl Call {
+    /// The call itself, on the window's bus connection; its answer is the event the window gets.
+    fn run(self, connection: &Connection) -> SessionEvent {
+        match self {
+            Call::Start(ticket, ids, request) => SessionEvent::Started(ticket, crate::launch::start_on(connection, &request, &ids)),
+            Call::Stop(id) => { let result = crate::units::stop_on(connection, &id); SessionEvent::Stopped(id, result) }
+            Call::Journal(id) => { let result = crate::journal::read_session(&id); SessionEvent::Journal(id, result) }
+            Call::Focus(pids) => SessionEvent::Focused(crate::focus::activate_window_on(&pids, Some(connection))),
+        }
+    }
+    /// The answer a call gets when its worker panicked: an error, so nothing waits for it forever.
+    fn panicked(self) -> SessionEvent {
+        const WHY: &str = "the worker thread panicked";
+        match self {
+            Call::Start(ticket, ..) => SessionEvent::Started(ticket, Err(WHY.into())),
+            Call::Stop(id) => SessionEvent::Stopped(id, Err(WHY.into())),
+            Call::Journal(id) => SessionEvent::Journal(id, Err(WHY.into())),
+            Call::Focus(_) => SessionEvent::Focused(Err(WHY.into())),
+        }
+    }
+}
+/// How a call is sent off (a worker thread; a test keeps the calls and answers them when it likes).
+type Run<'l> = Rc<dyn Fn(Call) + 'l>;
+/// What the unit of a start on its way said before systemd's answer: kept until the answer is told.
+enum Held { Unit(UnitEvent), Listed(UnitInfo) }
+/// A start sent and not answered yet: its ticket, the ids of its tries, what its units said meanwhile.
+struct Starting { ticket: Ticket, ids: [String; 3], held: Vec<Held> }
+fn unit_id(event: &UnitEvent) -> Option<&str> {
+    match event { UnitEvent::Appeared(id) | UnitEvent::Gone(id) | UnitEvent::JobDone { id, .. } => Some(id), UnitEvent::Lost(_) | UnitEvent::Listed(_) => None }
+}
 /// How the window opens an observer connection to a session (a test hands out its own streams).
 type Connect<'l, D> = Rc<dyn Fn(&LoopHandle<'l, D>, &str, Box<dyn FnMut(ConnEvent) + 'l>) -> Result<Conn<'l, D>, String> + 'l>;
 struct State<'l, D> {
     handle: LoopHandle<'l, D>, connect: Connect<'l, D>, conns: HashMap<String, Conn<'l, D>>, info: HashMap<String, SessionInfo>,
     /// The sessions that said `Closing` on their open connection.
     closing: HashSet<String>,
+    /// The starts sent and not answered (`Sessions::start`); the news of their units waits in them for the answer.
+    starting: Vec<Starting>,
+    /// The sessions this window started (systemd answered) that are not attached yet: a list of units without one of
+    /// them says it is gone (`reconcile`), as for the attached ones. Cleared by its `Added`, `Removed`, `ConnectFailed`.
+    launched: HashSet<String>,
+    next_ticket: Ticket,
+    /// How the blocking calls are sent off; `None` until `Sessions::new` has the bus connection.
+    run: Option<Run<'l>>,
 }
 /// The handler lives apart from the state: it is called with the state released, so it may call `Sessions::get`.
 type Emit<'l> = Rc<RefCell<Box<dyn FnMut(SessionEvent) + 'l>>>;
@@ -64,6 +117,7 @@ type Emit<'l> = Rc<RefCell<Box<dyn FnMut(SessionEvent) + 'l>>>;
 enum Expect { Starting, Up }
 fn attach<'l, D: 'l>(state: &Rc<RefCell<State<'l, D>>>, emit: &Emit<'l>, id: String, expect: Expect) {
     if let Err(reason) = connect(state, emit, &id) && expect == Expect::Up {
+        state.borrow_mut().launched.remove(&id);
         (emit.borrow_mut())(SessionEvent::ConnectFailed(id, reason));
     }
 }
@@ -80,7 +134,7 @@ fn connect<'l, D: 'l>(state: &Rc<RefCell<State<'l, D>>>, emit: &Emit<'l>, id: &s
     let conn = open(&handle, id, Box::new(move |event| {
         let outs: Vec<SessionEvent> = match event {
             ConnEvent::Message(Message::Welcome(w)) => {
-                state_event.borrow_mut().info.insert(event_id.clone(), SessionInfo::from(&w));
+                { let mut state = state_event.borrow_mut(); state.launched.remove(&event_id); state.info.insert(event_id.clone(), SessionInfo::from(&w)); }
                 vec![SessionEvent::Added(event_id.clone(), w)]
             }
             ConnEvent::Message(Message::Bell) => vec![SessionEvent::Bell(event_id.clone())],
@@ -116,11 +170,60 @@ struct Hub<'l, D> { state: Rc<RefCell<State<'l, D>>>, emit: Emit<'l> }
 impl<D> Clone for Hub<'_, D> { fn clone(&self) -> Self { Self { state: self.state.clone(), emit: self.emit.clone() } } }
 impl<'l, D: 'l> Hub<'l, D> {
     fn new(handle: &LoopHandle<'l, D>, connect: Connect<'l, D>, on_event: impl FnMut(SessionEvent) + 'l) -> Self {
-        let state = State { handle: handle.clone(), connect, conns: HashMap::new(), info: HashMap::new(), closing: HashSet::new() };
+        let state = State { handle: handle.clone(), connect, conns: HashMap::new(), info: HashMap::new(), closing: HashSet::new(),
+            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, run: None };
         Self { state: Rc::new(RefCell::new(state)), emit: Rc::new(RefCell::new(Box::new(on_event))) }
     }
     fn emit(&self, event: SessionEvent) { (self.emit.borrow_mut())(event); }
+    /// Send a blocking call off; false when there is nothing to send it with.
+    fn run(&self, call: Call) -> bool {
+        let run = self.state.borrow().run.clone();
+        run.map(|run| run(call)).is_some()
+    }
+    /// Ask systemd for a session: the ids of its tries are made here, so the news of its unit that comes before the
+    /// answer is kept and told after it (`answer`). The answer is `SessionEvent::Started` with this ticket.
+    fn start(&self, request: SessionRequest) -> Result<Ticket, StartError> {
+        let ids = crate::launch::start_ids()?;
+        let ticket = { let mut state = self.state.borrow_mut(); state.next_ticket += 1; state.next_ticket };
+        self.state.borrow_mut().starting.push(Starting { ticket, ids: ids.clone(), held: Vec::new() });
+        if self.run(Call::Start(ticket, ids, Box::new(request))) { return Ok(ticket); }
+        self.state.borrow_mut().starting.retain(|s| s.ticket != ticket);
+        Err(StartError::from("the session bus is not connected"))
+    }
+    /// The answer of a call. A start's: the ticket's news first, then what its unit said meanwhile, in its order.
+    fn answer(&self, event: SessionEvent) {
+        let held = match &event {
+            SessionEvent::Started(ticket, result) => {
+                let mut state = self.state.borrow_mut();
+                let held = state.starting.iter().position(|s| s.ticket == *ticket).map(|at| state.starting.remove(at).held).unwrap_or_default();
+                if let Ok(pending) = result { state.launched.insert(pending.id.clone()); }
+                held
+            }
+            _ => Vec::new(),
+        };
+        self.emit(event);
+        for news in held {
+            match news {
+                Held::Unit(event) => self.unit_event(event),
+                Held::Listed(unit) => self.attach_listed(unit),
+            }
+        }
+    }
+    /// The news of a unit whose id is one of a start on its way waits for that start's answer: true when it was kept.
+    fn hold(&self, id: &str, news: impl FnOnce() -> Held) -> bool {
+        let mut state = self.state.borrow_mut();
+        let Some(start) = state.starting.iter_mut().find(|s| s.ids.iter().any(|i| i == id)) else { return false };
+        start.held.push(news());
+        true
+    }
+    fn attach_listed(&self, unit: UnitInfo) {
+        if self.hold(&unit.id, || Held::Listed(unit.clone())) { return; }
+        let expect = if unit.active_state == "active" { Expect::Up } else { Expect::Starting };
+        attach(&self.state, &self.emit, unit.id, expect);
+    }
     fn unit_event(&self, event: UnitEvent) {
+        if let Some(id) = unit_id(&event) && self.hold(id, || Held::Unit(event.clone())) { return; }
+        if let UnitEvent::JobDone { id, ok: false, .. } = &event { self.state.borrow_mut().launched.remove(id); }
         match event {
             UnitEvent::Appeared(id) => attach(&self.state, &self.emit, id, Expect::Starting),
             UnitEvent::JobDone { id, ok: true, .. } => attach(&self.state, &self.emit, id, Expect::Up),
@@ -131,38 +234,53 @@ impl<'l, D: 'l> Hub<'l, D> {
         }
     }
     fn remove(&self, id: String) {
-        let last = { let mut state = self.state.borrow_mut(); state.conns.remove(&id); state.closing.remove(&id); state.info.remove(&id) };
+        let last = { let mut state = self.state.borrow_mut(); state.conns.remove(&id); state.closing.remove(&id); state.launched.remove(&id); state.info.remove(&id) };
         self.emit(SessionEvent::Removed(id, last));
     }
-    /// The list of units is the truth: a session known here and not listed is gone; a listed one is attached (an active
-    /// one must take the observer; one not active yet is attached by its start job).
+    /// The list of units is the truth: a session known here (attached, or started by this window and not attached yet)
+    /// and not listed is gone; a listed one is attached (an active one must take the observer; one not active yet is
+    /// attached by its start job).
     fn reconcile(&self, units: Vec<UnitInfo>) {
         let gone: Vec<String> = {
             let state = self.state.borrow();
             let listed: HashSet<&str> = units.iter().map(|unit| unit.id.as_str()).collect();
-            let known: HashSet<&String> = state.conns.keys().chain(state.info.keys()).collect();
+            let known: HashSet<&String> = state.conns.keys().chain(state.info.keys()).chain(state.launched.iter()).collect();
             let mut gone: Vec<String> = known.into_iter().filter(|id| !listed.contains(id.as_str())).cloned().collect();
             gone.sort();
             gone
         };
         for id in gone { self.remove(id); }
-        for unit in units {
-            let expect = if unit.active_state == "active" { Expect::Up } else { Expect::Starting };
-            attach(&self.state, &self.emit, unit.id, expect);
-        }
+        for unit in units { self.attach_listed(unit); }
     }
     fn reconnect(&self, id: &str) -> Result<(), String> { connect(&self.state, &self.emit, id) }
     fn send(&self, id: &str, message: Message) -> Result<(), String> {
         let mut state = self.state.borrow_mut();
         let sent = state.conns.get_mut(id).ok_or_else(|| format!("no connection to session {id}"))?.send(message);
-        // A failed send has closed the connection: its record goes, so the session can be attached again.
-        if sent.is_err() { state.conns.remove(id); state.closing.remove(id); }
+        // A failed send has closed the connection: its record goes, so the session can be attached again, and that is
+        // news as a closed connection is. The caller may be the event handler itself, so it is told once the loop is
+        // back from it (an idle callback of the loop), not from here.
+        if let Err(reason) = &sent {
+            state.conns.remove(id);
+            let ending = state.closing.remove(id);
+            let (emit, id, reason) = (self.emit.clone(), id.to_owned(), reason.clone());
+            state.handle.insert_idle(move |_| (emit.borrow_mut())(SessionEvent::Disconnected { id, reason, ending }));
+        }
         sent
     }
     fn get(&self, id: &str) -> Option<SessionInfo> { self.state.borrow().info.get(id).cloned() }
     fn live_ids(&self) -> Vec<String> { self.state.borrow().conns.keys().cloned().collect() }
 }
-pub struct Sessions<'l, D> { hub: Hub<'l, D>, _units: UnitSource<'l, D> }
+/// Each call on a thread of its own, on the window's bus connection; its answer comes back through the loop's channel.
+fn worker_run<'l>(connection: Connection, answers: channel::Sender<SessionEvent>) -> Run<'l> {
+    Rc::new(move |call: Call| {
+        let (connection, answers) = (connection.clone(), answers.clone());
+        std::thread::spawn(move || {
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call.clone().run(&connection))).unwrap_or_else(|_| call.panicked());
+            let _ = answers.send(answer);
+        });
+    })
+}
+pub struct Sessions<'l, D> { hub: Hub<'l, D>, handle: LoopHandle<'l, D>, answers: RegistrationToken, _units: UnitSource<'l, D> }
 impl<'l, D: 'l> Sessions<'l, D> {
     pub fn new(handle: &LoopHandle<'l, D>, on_event: impl FnMut(SessionEvent) + 'l) -> Result<Self, String> {
         let connect: Connect<'l, D> = Rc::new(|handle: &LoopHandle<'l, D>, id: &str, on_event: Box<dyn FnMut(ConnEvent) + 'l>|
@@ -170,9 +288,23 @@ impl<'l, D: 'l> Sessions<'l, D> {
         let hub = Hub::new(handle, connect, on_event);
         let units_hub = hub.clone();
         let (units, initial) = UnitSource::new(handle, move |event| units_hub.unit_event(event))?;
+        let (sender, receiver) = channel::channel();
+        let answers_hub = hub.clone();
+        let answers = handle.insert_source(receiver, move |event, _, _| { if let channel::Event::Msg(answer) = event { answers_hub.answer(answer); } })
+            .map_err(|e| e.to_string())?;
+        hub.state.borrow_mut().run = Some(worker_run(units.connection().clone(), sender));
         hub.reconcile(initial);
-        Ok(Self { hub, _units: units })
+        Ok(Self { hub, handle: handle.clone(), answers, _units: units })
     }
+    /// Start a session over the window's bus connection, without waiting: systemd's answer is `SessionEvent::Started`
+    /// with the ticket returned here (an error here: nothing was sent).
+    pub fn start(&self, request: SessionRequest) -> Result<Ticket, StartError> { self.hub.start(request) }
+    /// Stop the unit of a session, without waiting: the answer is `SessionEvent::Stopped`.
+    pub fn stop(&self, id: &str) { self.hub.run(Call::Stop(id.to_owned())); }
+    /// Read what the journal holds of a session, without waiting: the answer is `SessionEvent::Journal`.
+    pub fn journal(&self, id: &str) { self.hub.run(Call::Journal(id.to_owned())); }
+    /// Bring the window of a foreign terminal forward (`focus::activate_window_for`), without waiting: `SessionEvent::Focused`.
+    pub fn focus(&self, pids: Vec<u32>) { self.hub.run(Call::Focus(pids)); }
     /// Send one message to a session through this window's observer connection (`WhoIsAlive`, `End`, `Remove`).
     /// A failure is reported by the result only (the caller may be the event handler); the dead record is gone with it.
     pub fn send(&self, id: &str, message: Message) -> Result<(), String> { self.hub.send(id, message) }
@@ -183,6 +315,7 @@ impl<'l, D: 'l> Sessions<'l, D> {
     /// The sessions the window is connected to as an observer right now (units that are still starting are not there yet).
     pub fn live_ids(&self) -> Vec<String> { self.hub.live_ids() }
 }
+impl<D> Drop for Sessions<'_, D> { fn drop(&mut self) { self.handle.remove(self.answers); } }
 
 #[cfg(test)]
 mod tests {
@@ -261,14 +394,71 @@ mod tests {
         assert!(matches!(&events.borrow()[..], [SessionEvent::Disconnected { id, ending: true, .. }] if id == "a"), "{:?}", events.borrow());
     }
     #[test]
-    fn a_failed_send_takes_the_dead_record_away() {
-        let loop_ = EventLoop::<()>::try_new().unwrap();
+    fn a_failed_send_takes_the_dead_record_away_and_is_news_once_the_loop_is_back() {
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
         let (client, peer) = UnixStream::pair().unwrap();
-        let (hub, _, _) = rig(&loop_.handle(), vec![client]);
+        let (hub, events, _) = rig(&loop_.handle(), vec![client]);
         hub.unit_event(up("a"));
         drop(peer);
         assert!(hub.send("a", Message::WhoIsAlive).is_err());
         assert!(hub.live_ids().is_empty(), "a session whose connection broke can be attached again");
+        assert!(events.borrow().is_empty(), "not told from inside the call (the caller may be the event handler)");
+        loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
+        assert!(matches!(&events.borrow()[..], [SessionEvent::Disconnected { id, ending: false, reason }] if id == "a" && !reason.is_empty()), "{:?}", events.borrow());
+    }
+    type Calls = Rc<RefCell<Vec<Call>>>;
+    /// The calls of the hub are kept, not run: the test answers them when it likes (`Hub::answer`).
+    fn keep_calls(hub: &Hub<'_, ()>) -> Calls {
+        let calls: Calls = Rc::default();
+        let kept = calls.clone();
+        hub.state.borrow_mut().run = Some(Rc::new(move |call| kept.borrow_mut().push(call)));
+        calls
+    }
+    fn request() -> SessionRequest {
+        SessionRequest { program: vec!["bash".into()], project_dir: "/tmp".into(), launch_name: "t".into(), cols: 80, rows: 24, cell_w: 8, cell_h: 16,
+            colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, prompt: None, fullscreen: false, claude: false }
+    }
+    fn first_id(calls: &Calls) -> String {
+        match calls.borrow().first() { Some(Call::Start(_, ids, _)) => ids[0].clone(), other => panic!("{other:?}") }
+    }
+    #[test]
+    fn a_start_does_not_wait_its_answer_is_an_event_and_its_units_news_comes_after_it() {
+        let loop_ = EventLoop::<()>::try_new().unwrap();
+        let (hub, events, _) = rig(&loop_.handle(), Vec::new());
+        let calls = keep_calls(&hub);
+        let ticket = hub.start(request()).unwrap();
+        assert_eq!(calls.borrow().len(), 1, "the start went to the worker");
+        assert!(events.borrow().is_empty(), "nothing is answered from inside the call");
+        let id = first_id(&calls);
+        // Its unit is faster than systemd's answer: it comes up and its job fails before the answer is back.
+        hub.unit_event(UnitEvent::Appeared(id.clone()));
+        hub.unit_event(UnitEvent::JobDone { job: 7, id: id.clone(), ok: false });
+        // The next news goes on meanwhile.
+        hub.unit_event(up("x"));
+        assert!(matches!(&events.borrow()[..], [SessionEvent::ConnectFailed(x, _)] if x == "x"), "{:?}", events.borrow());
+        hub.answer(SessionEvent::Started(ticket, Ok(PendingSession { id: id.clone(), job: 7 })));
+        let seen = events.borrow().clone();
+        assert!(matches!(&seen[1..], [SessionEvent::Started(t, Ok(p)), SessionEvent::StartFailed(7)] if *t == ticket && p.id == id), "{seen:?}");
+        // Nothing is kept any more: the next news of that id is told at once.
+        hub.unit_event(UnitEvent::Gone(id.clone()));
+        assert!(matches!(events.borrow().last(), Some(SessionEvent::Removed(gone, None)) if *gone == id));
+    }
+    #[test]
+    fn a_started_unit_that_went_while_the_manager_was_away_is_removed_by_the_comparison() {
+        let loop_ = EventLoop::<()>::try_new().unwrap();
+        let (hub, events, _) = rig(&loop_.handle(), Vec::new());
+        let calls = keep_calls(&hub);
+        let ticket = hub.start(request()).unwrap();
+        let id = first_id(&calls);
+        hub.answer(SessionEvent::Started(ticket, Ok(PendingSession { id: id.clone(), job: 3 })));
+        // The manager left before the unit was attached, and came back without it.
+        hub.unit_event(UnitEvent::Lost("bus".into()));
+        hub.unit_event(UnitEvent::Listed(Ok(Vec::new())));
+        let seen = events.borrow().clone();
+        assert!(matches!(&seen[..], [SessionEvent::Started(..), SessionEvent::UnitsLost(_), SessionEvent::UnitsBack, SessionEvent::Removed(gone, None)] if *gone == id), "{seen:?}");
+        // Told once: the next comparison has nothing to say of it.
+        hub.unit_event(UnitEvent::Listed(Ok(Vec::new())));
+        assert_eq!(events.borrow().len(), seen.len() + 1, "only UnitsBack");
     }
     #[test]
     fn the_manager_leaving_is_news_and_its_return_compares_the_list_once() {
