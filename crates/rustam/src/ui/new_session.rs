@@ -12,8 +12,9 @@
 //!   the dialog opened (the dialog has no way to ask the window);
 //! - the checks the form makes alone (the name, the full path, the folder there or not — and with it the caption of
 //!   Start): `Form::check`, run by `Form::sync` after every edit;
-//! - the checks that need the window (the state file, the live sessions, the model): `Ui::check_new_session`, run after
-//!   an edit by `Ui::recheck_new_session` (once per texts) and again at Start by `Ui::submit_new_session`, which makes a
+//! - the checks that need the window (the state file, the live sessions, the model): `Ui::check_new_session`, run by
+//!   `Ui::recheck_new_session` once per texts whatever changed them (an edit, the answer of "Choose…": the window asks
+//!   it at every rebuild, before the dialog is drawn) and again at Start by `Ui::submit_new_session`, which makes a
 //!   missing folder, keeps the dialog open with the error when a check fails and closes it when the start is asked for;
 //! - the start: `launch.rs` (`begin_program`); the dialog adds nothing to it. The quick path without a dialog stays: the script's
 //!   `new-session` is `Ui::launch`.
@@ -181,8 +182,9 @@ impl Ui {
         self.recheck_new_session();
         true
     }
-    /// After an edit of the form: the checks that need the window (no start possible, the name running in the folder)
-    /// join the form's own, so the line under the fields says at once what Start would say. Runs once per texts.
+    /// After any change of the form's texts (an edit, "Choose…"): the checks that need the window (no start possible, the
+    /// name running in the folder) join the form's own, so the line under the fields says at once what Start would say.
+    /// Runs once per texts (`Ui::rebuild` asks it every time; unchanged texts cost a comparison).
     pub(super) fn recheck_new_session(&mut self) {
         let Some(Dialog::Form(form)) = &self.dialog else { return };
         if form.checked.as_ref() == Some(&[form.text(0), form.text(1)]) { return; }
@@ -244,7 +246,7 @@ impl Ui {
             Found::Ready(Checked { dir, project_id, base, launch_name }) => {
                 self.close_dialog(cx);
                 let program = match program { Program::Claude => vec![self.settings.claude_bin.clone()], Program::Codex => vec!["codex".to_owned()] };
-                if self.begin_program(program, dir, project_id, &base, launch_name, None, None) && let Some(text) = paste { self.paste_when_up(text); }
+                if self.begin_program(program, dir, project_id, &base, launch_name, None, None, cx) && let Some(text) = paste { self.paste_when_up(text); }
             }
         }
         self.rebuild(cx);
@@ -345,6 +347,21 @@ mod tests {
         r.ui.event(InputEvent::Key { raw: 12, keysym: 0x32, unshifted: 0x32, base: 0x32, keypad: false, text: Some("2".into()), mods: Modifiers::default(), pressed: true, repeat: false }, &mut r.cx);
         assert_eq!((form(&r).text(1).as_str(), line(&r)), ("s12", None));
         assert!(r.started.borrow().is_empty() && r.ui.dialog.is_some() && !missing.exists());
+    }
+    /// The window's checks follow the texts whatever changed them: the folder "Choose…" gives, where the name already
+    /// runs, shows the warning at once (not at the next edit).
+    #[test]
+    fn a_folder_from_choose_where_the_name_runs_is_warned_at_once() {
+        let mut r = rig("dlg-choose-check");
+        let alpha = other_folder(&r, "alpha");
+        run(&mut r, &format!("new-dialog;dialog-field 0 {alpha};dialog-field 1 s1"));
+        assert_eq!(line(&r), None, "\"s1\" runs in no session of this folder");
+        if let Some(Dialog::Form(form)) = r.ui.dialog.as_mut() { form.choosing = Some(7); }
+        r.ui.picked(7, rustam_client::portal::Answer::Chosen(r.dir.clone()), &mut r.cx);
+        assert_eq!((form(&r).text(0), form(&r).text(1)), (r.dir.display().to_string(), "s1".to_string()));
+        assert_eq!(line(&r).as_deref(), Some(NAME_RUNNING), "the chosen folder runs \"s1\": said without another edit");
+        enter(&mut r);
+        assert!(r.started.borrow().is_empty() && r.ui.dialog.is_some());
     }
     #[test]
     fn a_missing_folder_changes_start_and_start_makes_it_and_starts_there() {

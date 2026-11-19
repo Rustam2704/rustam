@@ -313,7 +313,7 @@ impl Ui {
             (Act::CopyReference, Target::Project(_) | Target::Session(_)) => self.copy_reference(target, cx),
             (Act::SendReference, Target::Session(_)) => self.send_reference(target, cx),
             (Act::SendTo(row), Target::Project(id)) => self.send_project_to(id, row, cx),
-            (Act::Fork, Target::Session(id)) => self.fork_conversation(id),
+            (Act::Fork, Target::Session(id)) => self.fork_conversation(id, cx),
             (Act::ContinueNew, Target::Session(id)) => self.continue_new(id, cx),
             (Act::MoveTo, Target::Session(id)) => { self.move_open(id, false, cx); }
             (Act::ShowLocation, Target::Session(id)) => self.show_location(id),
@@ -331,7 +331,7 @@ impl Ui {
             }
             (Act::Resume, Target::Session(id)) => {
                 let Some((project_id, conversation)) = self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.claude.clone().map(|c| (s.project_id, c))) else { return };
-                if let Some((dir, name)) = self.project_dir(project_id) { self.begin(dir, project_id, &name, None, Some(conversation), None); }
+                if let Some((dir, name)) = self.project_dir(project_id) { self.begin(dir, project_id, &name, None, Some(conversation), None, cx); }
             }
             (Act::Read, Target::Session(id)) => {
                 // A running tab's conversation opens in its reader tab (`launch.rs`, the old hub's `open_transcript`); over
@@ -341,7 +341,7 @@ impl Ui {
                 if self.read_live(id) || self.read_held(id) { return; }
                 if self.select_session(id) { self.persist_tab(); self.sync_pane(true); }
             }
-            (Act::Attach, Target::Background(id)) => { self.attach_background(id); }
+            (Act::Attach, Target::Background(id)) => { self.attach_background(id, cx); }
             (Act::GenerateSummaries, Target::Window) => { self.generate_summaries(cx); }
             (Act::CancelSummaries, Target::Window) => self.cancel_summaries(),
             (Act::Quit, Target::Window) => cx.quit(),
@@ -388,10 +388,10 @@ impl Ui {
     }
     /// "Attach" of a background row (the menu item and a click on the row): `claude attach <job>` in a new session of the
     /// row's project. Nothing starts while an earlier launch is unresolved. True when something changed on screen.
-    pub(super) fn attach_background(&mut self, id: u64) -> bool {
+    pub(super) fn attach_background(&mut self, id: u64, cx: &mut Cx) -> bool {
         let Some((project_id, job)) = self.model.background.iter().find(|b| b.id == id).map(|b| (b.project_id, b.job.clone())).filter(|(_, job)| !job.is_empty()) else { return false };
         let Some((dir, name)) = self.project_dir(project_id) else { return false };
-        self.begin_program(vec![self.settings.claude_bin.clone(), "attach".into(), job], dir, project_id, &name, None, None, None)
+        self.begin_program(vec![self.settings.claude_bin.clone(), "attach".into(), job], dir, project_id, &name, None, None, None, cx)
     }
     pub(super) fn project_dir(&self, id: u64) -> Option<(std::path::PathBuf, String)> {
         self.model.projects.iter().find(|p| p.id == id).filter(|p| !p.dir.as_os_str().is_empty()).map(|p| (p.dir.clone(), p.name.clone()))

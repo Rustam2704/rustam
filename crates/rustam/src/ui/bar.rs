@@ -269,7 +269,7 @@ impl Ui {
     /// something changed on screen.
     pub(super) fn bar_tool(&mut self, tool: Tool, cx: &mut Cx) -> bool {
         match tool {
-            Tool::EndedResume => self.ended_resume(),
+            Tool::EndedResume => self.ended_resume(cx),
             Tool::EndedClose => self.ended_close(),
             _ => {
                 // The row of the bar: the live session's, or the one that stands for a held last screen.

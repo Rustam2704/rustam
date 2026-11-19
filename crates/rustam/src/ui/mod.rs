@@ -510,6 +510,8 @@ impl Ui {
     fn rebuild(&mut self, cx: &mut Cx) -> (usize, u64) {
         self.overview_leave(cx);
         self.refresh_menu();
+        // The window's checks of the new session's form follow its texts, whatever changed them (an edit, "Choose…").
+        self.recheck_new_session();
         self.reader.prepare(&mut self.state, cx, &self.measures, &self.settings.look);
         {
             let measure = TextMeasure::new(cx, &self.measures);
@@ -599,7 +601,7 @@ impl Ui {
                     else if let Some(id) = self.model.background.iter().find(|b| background_key(b.id) == key).map(|b| b.id) {
                         // Choosing a background row is "Attach".
                         self.link.cancel_restore();
-                        changed |= self.attach_background(id);
+                        changed |= self.attach_background(id, cx);
                     }
                     else if let Some(done) = self.reader_click(key, cx) { changed |= done; }
                     else if key == Key::from_text(READER_TOOLS) { changed |= self.reader.tools(); }
@@ -615,7 +617,7 @@ impl Ui {
                     else if key == Key::from_text(FOREIGN_SHOW) { changed |= self.foreign_show(); }
                     else if key == Key::from_text(FOREIGN_MONITOR) { changed |= self.foreign_monitor(); }
                     else if key == Key::from_text(FOREIGN_READ) { changed |= self.foreign_read(); }
-                    else if key == Key::from_text(RESUME_TAB) { changed |= self.resume_tab(); }
+                    else if key == Key::from_text(RESUME_TAB) { changed |= self.resume_tab(cx); }
                     else if key == Key::from_text(DROP_TAB) { changed |= self.drop_tab(); }
                     else if key == Key::from_text(view::READ_TAB) { changed |= self.read_tab(); }
                     else if let Some(done) = self.bar_tool_click(key, cx) { changed |= done; }
@@ -736,7 +738,7 @@ impl Ui {
                 for ev in [InputEvent::PointerMove { x, y }, InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, InputEvent::PointerMove { x: to, y }, InputEvent::PointerMove { x: to, y }, InputEvent::PointerButton { x: to, y, button: 0x110, pressed: false }] { self.event(ev, cx); }
                 (0, 0)
             }
-            ScriptAction::NewSession => if self.launch() { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::NewSession => if self.launch(cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::NewDialog => { self.open_new_dialog(cx); (0, 0) }
             ScriptAction::DialogField(n, text) => if self.dialog_set_field(n, &text) || self.project_set_field(n, &text) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::NewProject => { self.open_new_project(None, cx); (0, 0) }
@@ -749,7 +751,7 @@ impl Ui {
             ScriptAction::Delete(step) => self.script_delete(step, cx),
             ScriptAction::Quick(step) => self.script_quick(step, cx),
             ScriptAction::AccountItem(k) => if self.chrome_click(account::item_key(k), cx) == Some(true) { self.rebuild(cx) } else { (0, 0) },
-            ScriptAction::ResumeTab => if self.resume_tab() { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ResumeTab => if self.resume_tab(cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::DropTab => if self.drop_tab() { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
             ScriptAction::Bar(act) => if self.bar_do(act) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::BarTool(tool) => if self.bar_tool(tool, cx) { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },

@@ -438,10 +438,12 @@ impl Ui {
     }
     /// The chosen tab of the project and whether the project's overview is shown go to the file. The overview keeps the
     /// project's tab (as the old hub keeps `selected` beside `overview_active`); a row that is no tab clears it.
+    /// A saved conversation that is no tab (its row only) is kept as the old hub kept it: its reader tab was the selected
+    /// tab (`reader_session`), and it is that conversation's row that comes back (`resolve_want`).
     pub fn persist_tab(&mut self) -> bool {
         let Some(dir) = self.selected_dir() else { return false };
         let overview = self.state.selected_session.is_none();
-        let tab = self.selected_tab_session();
+        let tab = self.selected_tab_session().or_else(|| self.selected_conversation().map(|c| reader_session(&c)));
         self.write(|w| {
             w.overview_active = overview;
             match tab {
@@ -449,6 +451,23 @@ impl Ui {
                 None if overview => {}
                 None => { w.selected_tab.remove(&dir); }
             }
+        })
+    }
+    /// The conversation of the selected row when that row is a saved conversation of the store and no tab (no terminal,
+    /// no card, not the reader of a dead tab).
+    fn selected_conversation(&self) -> Option<String> {
+        let id = self.state.selected_session?;
+        let row = self.model.sessions.iter().find(|s| s.id == id && s.project_id == self.state.selected_project)?;
+        if row.terminal.is_some() || row.card.is_some() || row.transcript.is_none() || made_by_dead_list(row) { return None; }
+        row.claude.clone()
+    }
+    /// The row a wanted tab stands for: the tab's own (`tab_row`), or, for the reader tab of a saved conversation that is
+    /// no tab of the file (`persist_tab`), that conversation's row.
+    fn wanted_row(&self, session: &str) -> Option<&SessionRow> {
+        self.tab_row(session).or_else(|| {
+            let conversation = session.strip_prefix(&reader_session(""))?;
+            if self.link.dead.iter().any(|d| d.tab.session == session) { return None; }
+            self.model.sessions.iter().find(|s| s.terminal.is_none() && s.card.is_none() && s.transcript.is_some() && s.claude.as_deref() == Some(conversation) && !made_by_dead_list(s))
         })
     }
     /// At the first load: the project of the last run, when it is still there; its tab is waited for, unless the
@@ -463,7 +482,13 @@ impl Ui {
     /// Select the wanted tab when its row exists. `Some(by_owner)` when it did; the caller connects the node.
     pub fn resolve_want(&mut self) -> Option<bool> {
         let want = self.link.want.as_ref()?;
-        let row = self.tab_row(&want.session)?;
+        let Some(row) = self.wanted_row(&want.session) else {
+            // The saved conversation of the last run is no longer in the store (the store's rows come whole with the
+            // first load): nothing is selected, the project's overview shows — the want is not kept for a row that cannot come.
+            let plain = want.session.starts_with(&reader_session("")) && !self.link.dead.iter().any(|d| d.tab.session == want.session);
+            if plain && !want.by_owner && !self.model.loading { self.link.want = None; }
+            return None;
+        };
         let (row_id, row_project, by_owner, project_id) = (row.id, row.project_id, want.by_owner, want.project_id);
         if by_owner {
             let target = project_id.unwrap_or(row_project);
@@ -479,23 +504,23 @@ impl Ui {
         Some(by_owner)
     }
     /// The "+" button. True when something changed on screen. Nothing starts while an earlier launch is unresolved.
-    pub fn launch(&mut self) -> bool {
+    pub fn launch(&mut self, cx: &mut Cx) -> bool {
         let Some(project) = self.model.projects.iter().find(|p| p.id == self.state.selected_project) else { return false };
         if project.dir.as_os_str().is_empty() { return false; }
         let (dir, name, project_id) = (project.dir.clone(), project.name.clone(), project.id);
-        self.begin(dir, project_id, &name, None, None, None)
+        self.begin(dir, project_id, &name, None, None, None, cx)
     }
     /// "Возобновить" on the card of the selected dead tab: the same launch as "+", with the tab's name and its conversation.
-    pub fn resume_tab(&mut self) -> bool {
+    pub fn resume_tab(&mut self, cx: &mut Cx) -> bool {
         let Some(session) = selected_card(&self.model, &self.state).filter(|c| c.can_resume).map(|c| c.session.clone()) else { return false };
-        self.resume_dead(&session)
+        self.resume_dead(&session, cx)
     }
     /// Resume a dead tab's conversation in a new tab that replaces it (the card's button, the strip over a held screen).
-    fn resume_dead(&mut self, session: &str) -> bool {
+    fn resume_dead(&mut self, session: &str, cx: &mut Cx) -> bool {
         let Some(dead) = self.link.dead.iter().find(|d| d.tab.session == session).filter(|d| d.can_resume(&self.settings.claude_bin)) else { return false };
         let (dir, name, id, session) = (dead.tab.project.clone(), dead.tab.launch_name.clone(), dead.resume_id(), dead.tab.session.clone());
         let Some(project_id) = self.model.projects.iter().find(|p| p.dir == dir).map(|p| p.id) else { return false };
-        self.begin(dir, project_id, "", Some(name), id, Some(session))
+        self.begin(dir, project_id, "", Some(name), id, Some(session), cx)
     }
     /// "Discard" on the card of the selected dead tab: the tab leaves the file, the row and the card go, the project summary shows.
     pub fn drop_tab(&mut self) -> bool {
@@ -546,15 +571,15 @@ impl Ui {
     }
     /// "Resume" of the strip "Session ended". Over a session that keeps its screen after its program ended: its conversation
     /// in a new tab that replaces it. Over a held last screen: the dead tab's resume.
-    pub fn ended_resume(&mut self) -> bool {
-        if let Some(session) = self.held_selected() { return self.resume_dead(&session); }
+    pub fn ended_resume(&mut self, cx: &mut Cx) -> bool {
+        if let Some(session) = self.held_selected() { return self.resume_dead(&session, cx); }
         let Some(row) = self.ended_row() else { return false };
         let (session, project_id, conversation) = (row.terminal.clone().unwrap_or_default(), row.project_id, row.claude.clone());
         let Some(conversation) = conversation else { return false };
         let name = self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == session).map(|t| t.launch_name.clone()));
         let Some((dir, project)) = self.project_dir(project_id) else { return false };
         let waiting = self.link.waiting.is_some();
-        let changed = self.begin(dir, project_id, &project, name, Some(conversation), Some(session.clone()));
+        let changed = self.begin(dir, project_id, &project, name, Some(conversation), Some(session.clone()), cx);
         // The new tab is on its way: the session that keeps the old screen is told to go (its tab stays in the file until
         // the new one is up and replaces it).
         if !waiting && self.link.waiting.is_some() { self.bar_send(&session, Message::Remove); }
@@ -672,13 +697,14 @@ impl Ui {
         self.state.held.as_ref().map(|h| h.session.clone())
     }
     /// Start a session: from "+" (`launch_name` is counted from the project's name) or to resume a dead tab.
-    pub(super) fn begin(&mut self, dir: PathBuf, project_id: u64, project_name: &str, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>) -> bool {
-        self.begin_program(vec![self.settings.claude_bin.clone()], dir, project_id, project_name, launch_name, resume, replaces)
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn begin(&mut self, dir: PathBuf, project_id: u64, project_name: &str, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>, cx: &mut Cx) -> bool {
+        self.begin_program(vec![self.settings.claude_bin.clone()], dir, project_id, project_name, launch_name, resume, replaces, cx)
     }
     /// The same start with another program in the terminal (the "Attach" of a background row runs `claude attach <job>`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn begin_program(&mut self, program: Vec<String>, dir: PathBuf, project_id: u64, project_name: &str, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>) -> bool {
-        self.launch_program(program, dir, project_id, project_name, launch_name, resume, replaces, false, None)
+    pub(super) fn begin_program(&mut self, program: Vec<String>, dir: PathBuf, project_id: u64, project_name: &str, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>, cx: &mut Cx) -> bool {
+        self.launch_program(program, dir, project_id, project_name, launch_name, resume, replaces, false, None, cx)
     }
     /// The start just asked for (`link.waiting`) gets `text` for its input box, pasted once the session is up
     /// ("Continue in new session…"). Nothing without a start on its way.
@@ -692,8 +718,10 @@ impl Ui {
     /// Every start goes through here (the "+" button, the menu's Resume and Fork, `--open-resume`, the reader's Send, the
     /// card's "Возобновить"), so here is where a conversation is not opened twice (the old hub's dedupe, not for Fork):
     /// when a tab runs it, that tab is selected and nothing starts; its dead tabs are replaced by the new one once it is up.
+    /// A conversation that runs outside this window (in another terminal, as a background session) is not resumed a second
+    /// time: a toast says where it runs (`refuse_running`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_program(&mut self, program: Vec<String>, dir: PathBuf, project_id: u64, project_name: &str, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>, fork: bool, prompt: Option<String>) -> bool {
+    pub(super) fn launch_program(&mut self, program: Vec<String>, dir: PathBuf, project_id: u64, project_name: &str, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>, fork: bool, prompt: Option<String>, cx: &mut Cx) -> bool {
         let mut replaces: Vec<String> = replaces.into_iter().collect();
         if let Some(conversation) = resume.as_deref().filter(|_| !fork) {
             if let Some(session) = self.live_tab_of(conversation) {
@@ -701,6 +729,7 @@ impl Ui {
                 if let Some(by_owner) = self.resolve_want() { self.sync_pane(by_owner); }
                 return true;
             }
+            if self.refuse_running(conversation, cx) { return true; }
             for dead in self.link.dead.iter().filter(|d| d.resume_id().as_deref() == Some(conversation)) {
                 if !replaces.contains(&dead.tab.session) { replaces.push(dead.tab.session.clone()); }
             }
@@ -744,6 +773,24 @@ impl Ui {
         }
         self.refresh_note();
         true
+    }
+    /// The old hub's two refusals of Resume (`sessions.rs:724-766`), in its order: the conversation runs in another
+    /// terminal (the store's live record of it, the same the card of `foreign.rs` is built from: the row's `foreign_pid`)
+    /// — a toast with "Show", the card's "Show its window"; it runs as a background session of Claude Code (the jobs
+    /// alive now, `running_bg`) — a toast with the job's id. True when it was refused (nothing starts).
+    fn refuse_running(&mut self, conversation: &str, cx: &mut Cx) -> bool {
+        let foreign = self.model.sessions.iter().filter(|r| r.terminal.is_none() && r.claude.as_deref() == Some(conversation)).find_map(|r| r.foreign_pid);
+        if let Some(pid) = foreign {
+            let show = super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui, _| { ui.show_window_of(pid); }) };
+            self.toast_button_with(format!("This conversation is running in another terminal (pid {pid})"), false, Some(show), cx);
+            return true;
+        }
+        let bg = self.running_bg().into_iter().find(|b| b.session_id.as_deref() == Some(conversation)).map(|b| b.id);
+        if let Some(bg_id) = bg {
+            self.toast(format!("This conversation is running as background session {bg_id}"), cx);
+            return true;
+        }
+        false
     }
     /// The news of one batch from the session units, in the order the window must take it: the file and the dead list
     /// first (a session may come and go inside one batch), then the model they were built from, then the selection.
@@ -977,6 +1024,22 @@ mod tests {
         next.apply_model(Model { projects: vec![project()], ..Model::default() }, &mut cx);
         assert_eq!(next.state.selected_session, None);
     }
+    /// A chosen saved conversation that is no tab is written as the old hub wrote it (the selected reader tab of that
+    /// conversation) and comes back chosen at the next start; one the store no longer has leaves the project's overview.
+    #[test]
+    fn a_chosen_saved_conversation_comes_back_and_a_gone_one_leaves_the_overview() {
+        let (mut ui, _, _, path) = window("plain-save", |_| {});
+        ui.state.selected_session = Some(stable_id("c-z"));
+        assert!(ui.persist_tab());
+        ui.close();
+        assert_eq!((saved(&path).overview_active, saved(&path).selected_tab.get(Path::new(P)).cloned()), (false, Some(reader_session("c-z"))));
+        let (ui, _, _, _) = window("plain-back", |w| { w.selected_tab.insert(P.into(), reader_session("c-z")); });
+        assert_eq!(ui.state.selected_session, Some(stable_id("c-z")), "the saved conversation is chosen again");
+        assert!(ui.link.want.is_none());
+        let (ui, _, _, _) = window("plain-gone", |w| { w.selected_tab.insert(P.into(), reader_session("c-gone")); });
+        assert_eq!((ui.state.selected_session, ui.link.want.is_none()), (None, true), "gone: nothing chosen, nothing waited for");
+        assert_eq!(ui.state.selected_project, stable_id(P), "the project of the last run stays, on its overview");
+    }
     /// The old hub's dedupe by `bg_id`: Attach of a job whose dead tab is in the file starts it in a new tab that replaces
     /// the dead one; Attach of a job attached in a live tab selects that tab and starts nothing.
     #[test]
@@ -987,7 +1050,7 @@ mod tests {
         });
         assert_eq!(attached_job("claude attach bg-9"), Some("bg-9"));
         assert_eq!(attached_job("claude --resume bg-9"), None);
-        assert!(ui.launch_program(attach("bg-9"), P.into(), stable_id(P), "p", None, None, None, false, None));
+        assert!(ui.launch_program(attach("bg-9"), P.into(), stable_id(P), "p", None, None, None, false, None, &mut cx));
         assert_eq!(starts.borrow().len(), 1);
         assert_eq!(ui.link.waiting.as_ref().map(|w| w.replaces.clone()), Some(vec!["t-a9".to_string()]), "the dead tab of the job is replaced");
         ui.session_news(None, vec![SessionEvent::Added("n1".into(), welcome())], &mut cx);
@@ -1000,22 +1063,22 @@ mod tests {
         model.sessions.push(live_row("n1", "c-n1"));
         ui.apply_model(model, &mut cx);
         ui.state.selected_session = Some(stable_id("c-z"));
-        assert!(ui.launch_program(attach("bg-9"), P.into(), stable_id(P), "p", None, None, None, false, None));
+        assert!(ui.launch_program(attach("bg-9"), P.into(), stable_id(P), "p", None, None, None, false, None, &mut cx));
         assert_eq!(starts.borrow().len(), 1, "nothing more starts");
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
         // Another job still starts.
-        assert!(ui.launch_program(attach("bg-8"), P.into(), stable_id(P), "p", None, None, None, false, None));
+        assert!(ui.launch_program(attach("bg-8"), P.into(), stable_id(P), "p", None, None, None, false, None, &mut cx));
         assert_eq!(starts.borrow().len(), 2);
     }
     #[test]
     fn resume_of_an_open_conversation_selects_its_tab_a_dead_one_is_replaced_and_fork_always_starts() {
         let (mut ui, mut cx, starts, path) = window("dedupe", |_| {});
         ui.state.selected_session = Some(stable_id("c-z"));
-        assert!(ui.begin(P.into(), stable_id(P), "p", None, Some("c-live".into()), None));
+        assert!(ui.begin(P.into(), stable_id(P), "p", None, Some("c-live".into()), None, &mut cx));
         assert!(starts.borrow().is_empty() && !ui.link.is_waiting(), "the running conversation starts nothing");
         assert_eq!(ui.state.selected_session, Some(stable_id("t-live")));
         // the reader's Send of the conversation of the dead tab `t-read`: the new tab takes its file entry's place in the list
-        assert!(ui.launch_program(vec!["claude".into()], P.into(), stable_id(P), "p", None, Some("c-a".into()), None, false, Some("go on".into())));
+        assert!(ui.launch_program(vec!["claude".into()], P.into(), stable_id(P), "p", None, Some("c-a".into()), None, false, Some("go on".into()), &mut cx));
         assert_eq!(starts.borrow().len(), 1);
         assert_eq!(ui.link.waiting.as_ref().map(|w| w.replaces.clone()), Some(vec!["t-read".to_string()]));
         ui.session_news(None, vec![SessionEvent::Added("n1".into(), welcome())], &mut cx);
@@ -1026,7 +1089,7 @@ mod tests {
         assert_eq!((new.kind, new.position, new.claude_session_id.as_deref()), (TabKind::Resume, 4, Some("c-a")));
         assert!(ui.link.dead_sessions().iter().all(|s| *s != "t-read"));
         // Fork of the running conversation: a new conversation, so it starts
-        ui.fork_conversation(stable_id("t-live"));
+        ui.fork_conversation(stable_id("t-live"), &mut cx);
         assert_eq!(starts.borrow().len(), 2);
         assert!(starts.borrow()[1].fork);
     }
