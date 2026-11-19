@@ -194,7 +194,13 @@ pub struct Usage {
     /// The readings asked for, for the tests (the worker is not started without a loop).
     #[cfg(test)]
     pub asked: Vec<Source>,
+    /// The test plays a window whose channel did not come up: a reading fails at once, as it does outside the tests.
+    /// Otherwise a test without a loop answers the reading by hand (`finish`).
+    #[cfg(test)]
+    pub no_loop: bool,
 }
+/// Why a worker's job could not start: the channel into the window's loop did not come up (`account::pipe`).
+pub(super) const NO_LOOP: &str = "the window is not attached to its loop";
 impl Usage {
     /// The `--sample` window: two made-up limits of Claude, nothing is read.
     pub fn sample() -> Self {
@@ -240,12 +246,19 @@ impl Usage {
             _ => true,
         }
     }
-    /// Start the reading of `source` on a worker. Without a loop (a test) it waits for `finish`.
+    /// Start the reading of `source` on a worker; it is "being read" only once the worker is on its way. Without the
+    /// channel no answer could ever come: the reading fails at once with the reason, shown in its section.
     fn request(&mut self, source: Source) {
-        self.slots[source.index()].reading = true;
         #[cfg(test)]
         self.asked.push(source);
-        let Some(tx) = self.tx.clone() else { return };
+        let Some(tx) = self.tx.clone() else {
+            #[cfg(test)]
+            if !self.no_loop { self.slots[source.index()].reading = true; return; }
+            let slot = &mut self.slots[source.index()];
+            (slot.reading, slot.answered, slot.error) = (false, true, Some(NO_LOOP.to_owned()));
+            return;
+        };
+        self.slots[source.index()].reading = true;
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(|| source.fetch()).unwrap_or_else(|_| Err("worker panicked".into()));
             let _ = tx.send((source, result));

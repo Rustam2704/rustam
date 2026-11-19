@@ -363,7 +363,10 @@ impl Ui {
         }
         true
     }
-    /// Before every layout: a field whose page is not on the screen any more is left (and saved).
+    /// The field's page went (another row or project chosen, the project gone): the field loses the keyboard and is left
+    /// (and saved), as the old hub's field saves when it loses the focus (`project_page.rs:287`, `:477`). Asked at the
+    /// end of each event of the loop (an input, a wake, a time), where the keyboard is given to what is on the screen
+    /// (`Ui::sync_pane_focus` next to it) — never by a rebuild, which writes nothing.
     pub(super) fn overview_leave(&mut self, cx: &mut Cx) {
         let shown = self.overview.edit.as_ref().is_none_or(|e| self.state.selected_session.is_none() && self.selected_row().is_some_and(|p| p.dir == e.project));
         if !shown { self.end_edit(true, cx); }
@@ -768,6 +771,28 @@ mod tests {
         r.ui.run_script(ScriptAction::OverviewTitle("Scripted".into()), &mut r.cx);
         assert_eq!(calls(&r)[2], "title /tmp/p Some(\"Scripted\")");
     }
+    /// The page goes while the field has the keyboard (another project chosen without a click: the model, a key, a
+    /// command): the field is left and saved at the end of that event, never by a rebuild.
+    #[test]
+    fn a_rebuild_writes_nothing_and_the_page_that_went_saves_its_field_at_the_end_of_the_event() {
+        let mut r = rig(true);
+        let mut other = project(false, "");
+        (other.id, other.name, other.dir) = (5, "q".into(), "/tmp/q".into());
+        let mut model = r.ui.model.clone();
+        model.projects.push(other);
+        r.ui.apply_model(model, &mut r.cx);
+        click(&mut r, title_key());
+        typed(&mut r, "New");
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.overview.edit.is_some() && calls(&r).is_empty(), "the page is shown: the rebuild left the field alone");
+        assert!(r.ui.select_project(5));
+        r.ui.rebuild(&mut r.cx);
+        assert!(calls(&r).is_empty(), "the page went, but a rebuild writes nothing");
+        r.ui.wake(&mut r.cx);
+        assert!(r.ui.overview.edit.is_none(), "the field is left with its page");
+        assert_eq!(calls(&r), ["title /tmp/p Some(\"New\")"]);
+        assert!(matches!(r.cx.take_ime(), Some(None)), "its input method goes with it");
+    }
     #[test]
     fn the_summary_saves_when_the_field_is_left_and_only_if_it_changed() {
         let mut r = rig(true);
@@ -806,6 +831,8 @@ mod tests {
         r.ui.apply_model(next, &mut r.cx);
         r.ui.state.selected_project = 7;
         r.ui.rebuild(&mut r.cx);
+        // The end of the event that chose it (here a wake of the loop) leaves the field.
+        r.ui.wake(&mut r.cx);
         assert!(r.ui.overview.edit.is_none());
         assert_eq!(calls(&r)[1], "summary /tmp/p \"changed outsidez\"");
     }

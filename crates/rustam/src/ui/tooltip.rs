@@ -110,6 +110,12 @@ impl Tip {
         t.due = None;
         true
     }
+    /// A new layout: the shown tooltip's node is not on the screen any more (its row went, the page changed under a
+    /// resting pointer), so the tooltip goes with it, as a GTK tooltip goes with its widget. True when it went.
+    pub fn lost(&mut self, laid: &Laid) -> bool {
+        if !self.target.as_ref().is_some_and(|t| t.due.is_none() && !laid.index.contains_key(&t.key)) { return false; }
+        self.dismiss(None)
+    }
     /// Measure the shown tooltip (device px), when the window is rebuilt: the plate is centred under the pointer, so its
     /// width is needed, and a text wider than `MAX_CHARS` characters wraps at that width (GTK's tooltip label).
     pub fn fit(&mut self, measure: &impl Measure, scale120: u32) {
@@ -200,6 +206,27 @@ mod tests {
     }
     fn ms(n: u64) -> Duration { Duration::from_millis(n) }
 
+    /// The shown tooltip's node goes from the screen with a rebuild (its row went, the page changed) while the pointer
+    /// rests: the plate goes with that rebuild, not at the next move.
+    #[test]
+    fn a_shown_tooltip_goes_with_its_node_at_the_rebuild() {
+        let (mut ui, mut cx) = ui();
+        let (_, text, x, y) = tipped(&ui);
+        ui.event(InputEvent::PointerMove { x, y }, &mut cx);
+        let due = ui.tip.due().unwrap();
+        ui.timer(due, &mut cx);
+        assert_eq!(ui.tip.shown(), Some(text.as_str()));
+        ui.rebuild(&mut cx);
+        assert!(ui.tip.shown().is_some() && ui.laid.get(tip_key()).is_some(), "its node is still there: it stays");
+        // The node it belongs to is not in the next layout (as a row that went: no node has this key).
+        let gone = Key::from_text("a-node-that-went");
+        assert!(ui.laid.get(gone).is_none());
+        if let Some(t) = ui.tip.target.as_mut() { t.key = gone; }
+        cx.take_marks(Rect::new(0, 0, 1405, 942));
+        ui.rebuild(&mut cx);
+        assert!(ui.tip.shown().is_none() && ui.laid.get(tip_key()).is_none(), "the plate went with its node");
+        assert!(!cx.take_marks(Rect::new(0, 0, 1405, 942)).is_empty(), "and its place is drawn again");
+    }
     #[test]
     fn it_shows_after_its_time_and_not_before_and_marks_only_its_plate() {
         let (mut ui, mut cx) = ui();

@@ -523,8 +523,8 @@ impl Ui {
     fn dialog_reacted(&mut self, reaction: Reaction, cx: &mut Cx) {
         match reaction {
             Reaction::Stay(false) => {}
-            // An edit of the new session's form: the window's checks join the form's (once per texts).
-            Reaction::Stay(true) => { self.recheck_new_session(); self.rebuild(cx); }
+            // An edit: the rebuild runs the checks of the new session's form (`recheck_new_session`, their one path).
+            Reaction::Stay(true) => { self.rebuild(cx); }
             Reaction::Close => { self.close_dialog(cx); self.rebuild(cx); }
             // The form checks first: on an error it stays open with the message, so it is not closed before.
             Reaction::Run(DialogAct::NewSession, _) => self.submit_new_session(cx),

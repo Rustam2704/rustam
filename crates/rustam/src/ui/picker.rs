@@ -87,7 +87,8 @@ impl Chooser for super::new_session::Form {
         match answer {
             Answer::Chosen(path) => self.put(0, &path.to_string_lossy()),
             Answer::Cancelled => return false,
-            Answer::Failed(error) => self.error = Some(failed(&error)),
+            // The line under the fields has one writer (`Ui::recheck_new_session`): the failure is the act's outcome.
+            Answer::Failed(error) => self.refuse(failed(&error)),
         }
         true
     }
