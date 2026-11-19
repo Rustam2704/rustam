@@ -313,7 +313,7 @@ fn own_row(id: &str, info: &SessionInfo, project_id: u64, time: String) -> Sessi
 }
 fn own_state(info: &SessionInfo) -> OwnState { OwnState { state: info.program_state.clone(), agents: info.agents.by_id.len(), tasks: info.agents.tasks.len() } }
 /// The second line of a rustam session's row: its state (the words of the program; with the transcript's text the state
-/// is named only when it is not "работает"), then "агенты: N" and "задачи: N" when there are any.
+/// is named only when it is not "working"), then "agents: N" and "tasks: N" when there are any.
 fn with_marks(text: Option<String>, info: &SessionInfo) -> String {
     let mut parts: Vec<String> = Vec::new();
     match text {

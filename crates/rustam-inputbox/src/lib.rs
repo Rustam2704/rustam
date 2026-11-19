@@ -7,36 +7,36 @@
 use std::time::Duration;
 
 /// The prompt mark that opens Claude Code's input box.
-// оригинал: `hub/ui/terminal.rs:319`
+// original:`hub/ui/terminal.rs:319`
 pub const PROMPT: char = '\u{276F}'; // ❯
 
 /// More arrow presses than a prompt can hold means the geometry is not what we think it is: do nothing.
-// оригинал: `hub/ui/terminal.rs:496`
+// original:`hub/ui/terminal.rs:496`
 pub const MAX_ARROWS: usize = 4000;
-// оригинал: `hub/ui/terminal.rs:497`
+// original:`hub/ui/terminal.rs:497`
 pub const ARROW_LEFT: &str = "\x1b[D";
-// оригинал: `hub/ui/terminal.rs:498`
+// original:`hub/ui/terminal.rs:498`
 pub const ARROW_RIGHT: &str = "\x1b[C";
 /// What `DEL` sends (what VTE sends for Backspace).
-// оригинал: `hub/ui/terminal.rs:861`
+// original:`hub/ui/terminal.rs:861`
 pub const DEL: &str = "\x7f";
 
 /// How long after Claude Code's input box shows up the text is put into it (owner 11.11: half a second).
-// оригинал: `hub/ui/terminal.rs:605`
+// original:`hub/ui/terminal.rs:605`
 pub const INPUT_SETTLE: Duration = Duration::from_millis(500);
 
 /// What the owner is told when a paste into the input did not deliver.
-// оригинал: `hub/ui/terminal.rs:615`
+// original:`hub/ui/terminal.rs:615`
 pub const NOT_AT_INPUT: &str = "Claude is not at its input box in that session (a question or a menu is open); nothing was sent";
 
-// оригинал: `hub/ui/terminal.rs:320`
+// original:`hub/ui/terminal.rs:320`
 pub fn is_border(line: &str) -> bool {
     let s = line.trim();
     s.chars().count() >= 10 && s.chars().all(|c| c == '\u{2500}') // ─
 }
 
 /// Drops up to `n` leading blanks (space or no-break space) of a box row.
-// оригинал: `hub/ui/terminal.rs:325`
+// original:`hub/ui/terminal.rs:325`
 pub fn strip_indent(line: &str, n: usize) -> &str {
     let mut rest = line;
     for _ in 0..n {
@@ -51,7 +51,7 @@ pub fn strip_indent(line: &str, n: usize) -> &str {
 /// Where Claude Code's input box sits on screen: (row of the ❯ prompt, row of the bottom ─ border). The box is
 /// the row starting with ❯ down to the bottom border. `None` when no box is on screen. The one detector behind
 /// Ctrl+Shift+A, copy-input.py's twin `draft_from_rows`, and click-to-move.
-// оригинал: `hub/ui/terminal.rs:333`
+// original:`hub/ui/terminal.rs:333`
 pub fn input_box_rows<R: ScreenRow>(rows: &[R]) -> Option<(usize, usize)> {
     let bottom = rows.iter().rposition(|l| is_border(l.text()))?;
     for i in (0..bottom).rev() {
@@ -67,7 +67,7 @@ pub fn input_box_rows<R: ScreenRow>(rows: &[R]) -> Option<(usize, usize)> {
 
 /// The input box on screen: (first row, last row with text, typed text). `None` when no box is on screen.
 /// Mirrors draft_from_rows in copy-input.py.
-// оригинал: `hub/ui/terminal.rs:343`
+// original:`hub/ui/terminal.rs:343`
 pub fn draft_from_rows<R: ScreenRow>(rows: &[R]) -> Option<(usize, usize, String)> {
     let (prompt, bottom) = input_box_rows(rows)?;
     // Claude Code pads the box with no-break spaces (U+00A0), so "whitespace" here covers both
@@ -150,7 +150,7 @@ impl ScreenRow for LaidRow {
 /// Display width of a character in terminal cells: 0 for combining marks and joiners (they belong to the
 /// character before them), 2 for East Asian wide and emoji, else 1. Enough for what gets typed in a prompt.
 /// Only for rows that come as bare text; the terminal's rows carry the core's widths (`LaidRow`).
-// оригинал: `hub/ui/terminal.rs:502`
+// original:`hub/ui/terminal.rs:502`
 pub fn cell_width(c: char) -> usize {
     match c as u32 {
         0x0300..=0x036F | 0x0483..=0x0489 | 0x0591..=0x05BD | 0x0610..=0x061A | 0x064B..=0x065F | 0x1AB0..=0x1AFF
@@ -164,7 +164,7 @@ pub fn cell_width(c: char) -> usize {
 
 /// One input-box row as Claude Code's caret sees it: the typed characters after the prompt / indent, each with the
 /// cell column where it ends (wide characters take two cells; combining marks are not characters of their own).
-// оригинал: `hub/ui/terminal.rs:515`
+// original:`hub/ui/terminal.rs:515`
 pub struct BoxRow {
     pub cells: Vec<(char, usize)>,
     pub text_end: usize,
@@ -172,12 +172,12 @@ pub struct BoxRow {
     widths: Vec<usize>,
 }
 
-// оригинал: `hub/ui/terminal.rs:516`
+// original:`hub/ui/terminal.rs:516`
 pub fn is_blank(c: char) -> bool {
     c == ' ' || c == '\u{a0}'
 }
 
-// оригинал: `hub/ui/terminal.rs:517`
+// original:`hub/ui/terminal.rs:517`
 pub fn parse_box_row<R: ScreenRow + ?Sized>(row: &R, first: bool) -> BoxRow {
     let mut all: Vec<(char, usize)> = Vec::new(); // (char, end column), zero-width marks left out
     let mut widths = Vec::new();
@@ -217,7 +217,7 @@ pub fn parse_box_row<R: ScreenRow + ?Sized>(row: &R, first: bool) -> BoxRow {
 
 impl BoxRow {
     /// Column where the first character starts.
-    // оригинал: `hub/ui/terminal.rs:541`
+    // original:`hub/ui/terminal.rs:541`
     pub fn first_start(&self) -> usize {
         self.start(0)
     }
@@ -226,7 +226,7 @@ impl BoxRow {
         self.cells.get(k).map_or(self.text_end, |(_, end)| end - self.widths[k])
     }
     /// Cells of the last word of the row (the characters after its last blank).
-    // оригинал: `hub/ui/terminal.rs:543`
+    // original:`hub/ui/terminal.rs:543`
     pub fn tail_width(&self) -> usize {
         match self.cells.iter().rposition(|(c, _)| is_blank(*c)) {
             Some(i) => self.text_end - self.cells[i].1,
@@ -234,7 +234,7 @@ impl BoxRow {
         }
     }
     /// Cells of the first word of the row (the characters up to its first blank).
-    // оригинал: `hub/ui/terminal.rs:550`
+    // original:`hub/ui/terminal.rs:550`
     pub fn head_width(&self) -> usize {
         match self.cells.iter().take_while(|(c, _)| !is_blank(*c)).last() {
             Some((_, end)) => end - self.first_start(),
@@ -245,7 +245,7 @@ impl BoxRow {
 
 /// Characters of the draft before the cell column `col` of a row: the typed characters ending at or before it, then
 /// up to `virtual_blanks` trailing blanks the caret stands behind (they are not shown on screen).
-// оригинал: `hub/ui/terminal.rs:560`
+// original:`hub/ui/terminal.rs:560`
 pub fn char_index(row: &BoxRow, col: usize, virtual_blanks: usize) -> usize {
     if col <= row.text_end {
         row.cells.iter().filter(|(_, e)| *e <= col).count()
@@ -256,7 +256,7 @@ pub fn char_index(row: &BoxRow, col: usize, virtual_blanks: usize) -> usize {
 
 /// Characters of the draft between the end of `row` and the start of `next`: 1 for a newline or a word wrap
 /// (the blank it swallowed), 0 when the wrap split a word. The reasoning is in the doc of `caret_steps`.
-// оригинал: `hub/ui/terminal.rs:566`
+// original:`hub/ui/terminal.rs:566`
 pub fn join_chars(row: &BoxRow, next: &BoxRow, cols: usize) -> usize {
     let (wrap_at, row_width) = (cols.saturating_sub(2), cols.saturating_sub(4));
     if row.text_end + 1 < wrap_at {
@@ -282,7 +282,7 @@ pub fn join_chars(row: &BoxRow, next: &BoxRow, cols: usize) -> usize {
 /// cells or more are newlines or word wraps. The one case the screen cannot settle is a row that is exactly
 /// full by coincidence of a long word. Trailing blanks of the caret's own row (the caret stands after them)
 /// are kept; on other rows they cannot be seen.
-// оригинал: `hub/ui/terminal.rs:589`
+// original:`hub/ui/terminal.rs:589`
 pub fn caret_steps<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), caret: (usize, usize), target: (usize, usize), cols: usize) -> Option<i64> {
     let (first, end) = box_rows;
     if end > rows.len() || first >= end || !(first..end).contains(&caret.0) || !(first..end).contains(&target.0) {
@@ -307,7 +307,7 @@ pub fn caret_steps<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), caret: (u
 /// directly above is a rule. That is the input box with the owner's own text starting with a number ("❯ 1. first
 /// point"): the input box has its top rule right above the ❯ row, a question has its header and its text between the
 /// rule and the first option (both seen on screen, Claude Code 2.1.322, 12.11).
-// оригинал: `hub/ui/terminal.rs:672`
+// original:`hub/ui/terminal.rs:672`
 pub fn looks_like_menu<R: ScreenRow>(rows: &[R], prompt: usize) -> bool {
     if prompt.checked_sub(1).is_some_and(|above| is_border(rows[above].text())) {
         return false;
@@ -332,7 +332,7 @@ pub fn looks_like_menu<R: ScreenRow>(rows: &[R], prompt: usize) -> bool {
 /// the target to move the caret to. `None` when no occurrence of the text in the typed rows begins or ends under
 /// the press, when two do and the press cannot tell which, or when the text is empty: the selection is then not
 /// ours to edit.
-// оригинал: `hub/ui/terminal.rs:798`
+// original:`hub/ui/terminal.rs:798`
 pub fn selection_in_box<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), anchor: Option<(usize, usize)>, selected: &str, cols: usize) -> Option<(usize, usize, (usize, usize))> {
     let (first, end) = box_rows;
     if end > rows.len() || first >= end {
@@ -393,7 +393,7 @@ pub fn selection_in_box<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), anch
 /// `rows` are the visible screen rows top to bottom, `caret` the terminal cursor cell (`None` when scrolled out of
 /// view), `click` the clicked cell `(row, column)`. `None` — nothing is sent: no box, a menu, caret out of view, the
 /// click not on typed text, no move needed, or more than `MAX_ARROWS` presses.
-// оригинал: `hub/ui/terminal.rs:769` (move_caret_to_click)
+// original:`hub/ui/terminal.rs:769` (move_caret_to_click)
 pub fn click_to_move<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<(usize, usize)>, click: (usize, usize)) -> Option<Vec<u8>> {
     let caret = caret?;
     let box_rows = input_box_rows(rows)?;
@@ -412,7 +412,7 @@ pub fn click_to_move<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<(usize
 /// text of the input box, the bytes that delete it there — arrows to the selection's end, then one `DEL` per selected
 /// character. `anchor` is the press cell as a screen cell of the view as it is now (`None` when unknown or scrolled
 /// out of sight), `selected` the selected text. `None` — nothing is sent and the key behaves as usual.
-// оригинал: `hub/ui/terminal.rs:847` (delete_selection_in_box)
+// original:`hub/ui/terminal.rs:847` (delete_selection_in_box)
 pub fn delete_selection<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<(usize, usize)>, anchor: Option<(usize, usize)>, selected: &str) -> Option<Vec<u8>> {
     let box_rows = input_box_rows(rows)?;
     if looks_like_menu(rows, box_rows.0) {
@@ -431,7 +431,7 @@ pub fn delete_selection<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<(us
 }
 
 /// What Ctrl+Shift+A does.
-// оригинал: `hub/ui/terminal.rs:303` (select_input_box)
+// original:`hub/ui/terminal.rs:303` (select_input_box)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectBox {
     /// No box on screen: send Ctrl+A (`\x01`) to the session.
@@ -442,7 +442,7 @@ pub enum SelectBox {
     Rows { first: usize, last: usize, draft: String },
 }
 
-// оригинал: `hub/ui/terminal.rs:303` (select_input_box)
+// original:`hub/ui/terminal.rs:303` (select_input_box)
 pub fn select_box<R: ScreenRow>(rows: &[R]) -> SelectBox {
     match draft_from_rows(rows) {
         None => SelectBox::SendCtrlA,
@@ -453,7 +453,7 @@ pub fn select_box<R: ScreenRow>(rows: &[R]) -> SelectBox {
 
 /// `true` while Claude Code shows its own input box (not a menu or a permission dialog) — the condition for pasting
 /// text into it. `rows` must be the bottom of the content, so a view scrolled up into the history does not hide it.
-// оригинал: `hub/ui/terminal.rs:609` (input_box_on_screen)
+// original:`hub/ui/terminal.rs:609` (input_box_on_screen)
 pub fn input_ready<R: ScreenRow>(rows: &[R]) -> bool {
     input_box_rows(rows).is_some_and(|(prompt, _)| !looks_like_menu(rows, prompt))
 }

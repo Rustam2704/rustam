@@ -189,7 +189,7 @@ pub struct Usage {
     /// A fixed point of the wall clock against the loop's clock (a test sets it); `None`: the real clocks.
     clock: Option<(Instant, DateTime<Local>)>,
     /// When the ring reads Claude again (the old hub's 5-minute timer); `None` on the sample window.
-    /// названное владельцем исключение (карточка usage-ring-refresh, 19.11)
+    /// An exception named by the owner (the usage-ring-refresh card, 19.11).
     ring_due: Option<Instant>,
     /// The readings asked for, for the tests (the worker is not started without a loop).
     #[cfg(test)]

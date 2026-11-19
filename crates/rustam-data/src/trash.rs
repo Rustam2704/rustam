@@ -1,8 +1,8 @@
-//! Перенос в корзину по спецификации FreeDesktop Trash 1.0 (без GTK и gio).
+//! Moving to the trash by the FreeDesktop Trash 1.0 specification (without GTK and gio).
 //!
-//! Домашняя корзина — `$XDG_DATA_HOME/Trash`; для файла на другом томе — `$topdir/.Trash/$uid`
-//! (если `.Trash` — настоящий каталог со sticky-битом) или `$topdir/.Trash-$uid`.
-//! Каталог `directorysizes` не ведётся.
+//! The home trash is `$XDG_DATA_HOME/Trash`; for a file on another volume it is `$topdir/.Trash/$uid`
+//! (if `.Trash` is a real directory with the sticky bit) or `$topdir/.Trash-$uid`.
+//! The `directorysizes` directory is not kept.
 
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -13,43 +13,43 @@ use std::path::{Path, PathBuf};
 
 use chrono::NaiveDateTime;
 
-/// Результат переноса.
+/// The result of a move.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trashed {
-    /// Исходный (абсолютный) путь.
+    /// The original (absolute) path.
     pub original: PathBuf,
-    /// Где файл лежит теперь: `<корзина>/files/<имя>`.
+    /// Where the file lies now: `<trash>/files/<name>`.
     pub in_trash: PathBuf,
-    /// Файл сведений: `<корзина>/info/<имя>.trashinfo`.
+    /// The info file: `<trash>/info/<name>.trashinfo`.
     pub info: PathBuf,
 }
 
 const STICKY: u32 = 0o1000;
 
-/// Переносит файл или каталог в корзину. Символическая ссылка переносится сама, не её цель.
+/// Moves a file or a directory to the trash. A symbolic link is moved itself, not its target.
 ///
 /// # Errors
-/// Путь не существует, нет подходящей корзины или не удалось перенести.
+/// The path does not exist, there is no suitable trash, or the move failed.
 pub fn trash(path: &Path) -> io::Result<Trashed> {
     let home = dirs::data_dir()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no user data folder"))?
         .join("Trash");
-    // SAFETY: getuid не имеет предусловий и не может завершиться ошибкой.
+    // SAFETY: getuid has no preconditions and cannot fail.
     let uid = unsafe { libc::getuid() };
     trash_in(path, &home, uid)
 }
 
-/// То же с явными корнями: домашняя корзина и идентификатор пользователя.
+/// The same with explicit roots: the home trash and the user identifier.
 ///
 /// # Errors
-/// См. [`trash`].
+/// See [`trash`].
 pub fn trash_in(path: &Path, home_trash: &Path, uid: u32) -> io::Result<Trashed> {
-    // Существование проверяется до любых изменений корзины.
+    // Existence is checked before any change to the trash.
     fs::symlink_metadata(path)?;
     let abs = absolute_path(path)?;
 
     let dev_of = |p: &Path| fs::symlink_metadata(p).map(|m| m.dev());
-    // Устройство домашней корзины — по ближайшему существующему предку.
+    // The device of the home trash is taken from the nearest existing ancestor.
     let home_dev = nearest_existing_dev(home_trash, &dev_of)?;
     let file_dev = dev_of(&abs)?;
 
@@ -79,7 +79,7 @@ pub fn trash_in(path: &Path, home_trash: &Path, uid: u32) -> io::Result<Trashed>
         match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info_path) {
             Ok(mut f) => {
                 let target = files.join(&name);
-                // Имя в files занято без файла сведений (остаток) — берём следующее.
+                // The name in files is taken without an info file (a leftover): take the next one.
                 if fs::symlink_metadata(&target).is_ok() {
                     drop(f);
                     fs::remove_file(&info_path)?;
@@ -99,9 +99,9 @@ pub fn trash_in(path: &Path, home_trash: &Path, uid: u32) -> io::Result<Trashed>
     }
 }
 
-// ---------- чистые части ----------
+// ---------- pure parts ----------
 
-/// Кодирование пути как в URI: `%XX` для всего, кроме незарезервированных знаков и `/`.
+/// Encodes a path as in a URI: `%XX` for everything except unreserved characters and `/`.
 #[must_use]
 pub fn encode_path(path: &Path) -> String {
     let mut out = String::new();
@@ -115,7 +115,7 @@ pub fn encode_path(path: &Path) -> String {
     out
 }
 
-/// Обратное к [`encode_path`]. Неверная последовательность `%` остаётся как есть.
+/// The inverse of [`encode_path`]. An invalid `%` sequence stays as it is.
 #[must_use]
 pub fn decode_path(s: &str) -> PathBuf {
     let bytes = s.as_bytes();
@@ -136,7 +136,7 @@ pub fn decode_path(s: &str) -> PathBuf {
     PathBuf::from(OsString::from_vec(out))
 }
 
-/// Имя-кандидат: первое — исходное, далее `имя.2`, `имя.3`… (суффикс в конец).
+/// A candidate name: the first is the original, then `name.2`, `name.3`… (the suffix goes at the end).
 #[must_use]
 pub fn candidate_name(base: &OsString, n: u32) -> OsString {
     if n <= 1 {
@@ -152,16 +152,16 @@ fn with_suffix(name: &OsString, suffix: &str) -> OsString {
     s
 }
 
-/// Текст файла сведений. `encoded_path` — уже закодированный путь.
+/// The text of the info file. `encoded_path` is an already encoded path.
 #[must_use]
 pub fn info_text(encoded_path: &str, date: &NaiveDateTime) -> String {
     format!("[Trash Info]\nPath={encoded_path}\nDeletionDate={}\n", date.format("%Y-%m-%dT%H:%M:%S"))
 }
 
-/// Корень тома: самый верхний каталог пути с тем же устройством, что у самого пути.
+/// The volume root: the topmost directory of the path with the same device as the path itself.
 ///
 /// # Errors
-/// Ошибка функции «устройство пути».
+/// An error of the "device of a path" function.
 pub fn find_topdir(path: &Path, dev: &dyn Fn(&Path) -> io::Result<u64>) -> io::Result<PathBuf> {
     let want = dev(path)?;
     let mut cur = path
@@ -177,7 +177,7 @@ pub fn find_topdir(path: &Path, dev: &dyn Fn(&Path) -> io::Result<u64>) -> io::R
     Ok(cur.to_path_buf())
 }
 
-/// Корзины тома по порядку предпочтения: `.Trash/$uid` (только если `shared_ok(.Trash)`), затем `.Trash-$uid`.
+/// The volume's trashes in order of preference: `.Trash/$uid` (only if `shared_ok(.Trash)`), then `.Trash-$uid`.
 #[must_use]
 pub fn volume_trash_candidates(topdir: &Path, uid: u32, shared_ok: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
     let shared = topdir.join(".Trash");
@@ -189,7 +189,7 @@ pub fn volume_trash_candidates(topdir: &Path, uid: u32, shared_ok: &dyn Fn(&Path
     v
 }
 
-/// `.Trash` годится: настоящий каталог (не ссылка) с sticky-битом.
+/// `.Trash` is suitable: a real directory (not a link) with the sticky bit.
 #[must_use]
 pub fn is_sticky_real_dir(p: &Path) -> bool {
     fs::symlink_metadata(p)
@@ -197,7 +197,7 @@ pub fn is_sticky_real_dir(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-// ---------- работа с файловой системой ----------
+// ---------- work with the file system ----------
 
 fn absolute_path(path: &Path) -> io::Result<PathBuf> {
     let abs = std::path::absolute(path)?;
@@ -208,7 +208,7 @@ fn absolute_path(path: &Path) -> io::Result<PathBuf> {
     let parent = abs
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path has no parent"))?;
-    // Родитель приводится к настоящему пути; сам файл (возможно, ссылка) не разыменовывается.
+    // The parent is resolved to the real path; the file itself (possibly a link) is not dereferenced.
     Ok(fs::canonicalize(parent)?.join(name))
 }
 

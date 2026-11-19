@@ -34,7 +34,7 @@ pub struct SessionRow {
     pub time: String,
     /// Id of the rustam session whose terminal this row opens, when one is running.
     pub terminal: Option<String>,
-    /// The card of a tab whose session is gone: the row is "завершена" and the work area shows this.
+    /// The card of a tab whose session is gone: the row is "ended" and the work area shows this.
     pub card: Option<Card>,
     /// What the bar over the terminal shows, for a row of a rustam session (copied from the session's news).
     pub own: Option<OwnState>,

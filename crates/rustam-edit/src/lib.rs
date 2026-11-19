@@ -1,21 +1,21 @@
-//! Данные многострочного поля ввода: текст, каретка, выделение, отмена и возврат, предпросмотр набора (IME).
+//! The data of a multi-line input field: text, caret, selection, undo and redo, the composition preview (IME).
 //!
-//! Без рисования, без Wayland, без буфера обмена: текст для копирования отдаётся (`selected_text`, `cut`), текст для
-//! вставки принимается (`insert`). Позиции — в графемах (видимых знаках): «é» из двух кодовых точек, эмодзи с
-//! модификатором и флаг — один шаг каретки. Правила движения по словам, выделения и удаления перенесены из
-//! однострочного редактора панели; пробельные знаки (и перевод строки) — разделители слов.
+//! No drawing, no Wayland, no clipboard: the text to copy is handed out (`selected_text`, `cut`), the text to
+//! paste is taken in (`insert`). Positions are in graphemes (visible characters): an «é» made of two code points, an emoji with
+//! a modifier and a flag are each one caret step. The rules of word movement, selection and deletion are carried over from
+//! the panel's one-line editor; whitespace characters (and the line break) separate words.
 //!
-//! Отмена: шаг хранит изменённый отрезок (начало, удалённое, вставленное) и состояние каретки до и после.
-//! Склейка шагов определяется видом действий, а не временем.
+//! Undo: a step keeps the changed span (start, removed, inserted) and the caret state before and after.
+//! Whether steps merge is decided by the kind of actions, not by time.
 
 use std::collections::VecDeque;
 
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Глубина отмены: старые шаги отбрасываются.
+/// The undo depth: older steps are dropped.
 const MAX_STEPS: usize = 1000;
 
-/// Позиция в тексте: строка и столбец в графемах.
+/// A position in the text: the line and the column in graphemes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pos {
     pub line: usize,
@@ -26,7 +26,7 @@ impl Pos {
     pub const START: Pos = Pos { line: 0, col: 0 };
 }
 
-/// Движение каретки.
+/// A caret movement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Move {
     Left,
@@ -43,7 +43,7 @@ pub enum Move {
     PageDown(usize),
 }
 
-/// Позиция в строках и байтах строки: не зависит от того, как склеиваются графемы после правки.
+/// A position in lines and line bytes: it does not depend on how graphemes merge after an edit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Bp {
     line: usize,
@@ -52,11 +52,11 @@ struct Bp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
-    /// вставка одной графемы без пробельных знаков — склеивается с соседними такими же
+    /// insertion of one grapheme without whitespace; merges with neighbouring steps of the same kind
     Typing,
-    /// удаление одной графемы назад — склеивается с соседними такими же
+    /// deletion of one grapheme backwards; merges with neighbouring steps of the same kind
     Backspace,
-    /// всё остальное — всегда отдельный шаг
+    /// everything else; always a separate step
     Other,
 }
 
@@ -65,27 +65,27 @@ struct Step {
     start: Bp,
     removed: String,
     inserted: String,
-    /// (каретка, якорь) до шага
+    /// (caret, anchor) before the step
     before: (Pos, Pos),
-    /// (каретка, якорь) после шага
+    /// (caret, anchor) after the step
     after: (Pos, Pos),
     kind: Kind,
 }
 
 #[derive(Clone, Debug)]
 pub struct Editor {
-    /// всегда хотя бы одна строка; в строках нет '\n'
+    /// always at least one line; lines contain no '\n'
     lines: Vec<String>,
     caret: Pos,
-    /// другой конец выделения (равен каретке, когда выделения нет)
+    /// the other end of the selection (equal to the caret when there is no selection)
     anchor: Pos,
-    /// желаемый столбец для Up/Down; сбрасывается любым другим движением
+    /// the wanted column for Up/Down; reset by any other movement
     want_col: Option<usize>,
     undo: VecDeque<Step>,
     redo: Vec<Step>,
-    /// последний шаг отмены можно склеить со следующим однотипным действием
+    /// the last undo step may merge with the next action of the same kind
     open: bool,
-    /// (текст, положение курсора в нём в байтах — как отдаёт метод ввода)
+    /// (text, the cursor position in it in bytes, as the input method gives it)
     preedit: Option<(String, Option<usize>)>,
     revision: u64,
     /// the view's scroll of a one-line field (`scroll`)
@@ -112,7 +112,7 @@ fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Где кончается `text`, вставленный с позиции `start`.
+/// Where `text`, inserted at the position `start`, ends.
 fn end_of(start: Bp, text: &str) -> Bp {
     let breaks = text.matches('\n').count();
     if breaks == 0 {
@@ -123,7 +123,7 @@ fn end_of(start: Bp, text: &str) -> Bp {
     }
 }
 
-/// Начало слова левее `f` (Ctrl+Left): пропустить пробельные, потом серию непробельных.
+/// The start of the word left of `f` (Ctrl+Left): skip whitespace, then a run of non-whitespace.
 fn word_left(ws: &[bool], f: usize) -> usize {
     let mut i = f.min(ws.len());
     while i > 0 && ws[i - 1] {
@@ -135,7 +135,7 @@ fn word_left(ws: &[bool], f: usize) -> usize {
     i
 }
 
-/// Начало следующего слова (Ctrl+Right): пропустить непробельные, потом пробельные.
+/// The start of the next word (Ctrl+Right): skip non-whitespace, then whitespace.
 fn word_right(ws: &[bool], f: usize) -> usize {
     let mut i = f.min(ws.len());
     while i < ws.len() && !ws[i] {
@@ -179,7 +179,7 @@ impl Editor {
         self.scroll = px;
     }
 
-    // ---- чтение ----
+    // ---- reading ----
 
     pub fn text(&self) -> String {
         self.lines.join("\n")
@@ -197,7 +197,7 @@ impl Editor {
         self.caret
     }
 
-    /// Упорядоченные концы выделения; `None` — выделения нет.
+    /// The ordered ends of the selection; `None` means there is no selection.
     pub fn selection(&self) -> Option<(Pos, Pos)> {
         if self.caret == self.anchor {
             None
@@ -211,12 +211,12 @@ impl Editor {
         Some(self.slice(self.bp(a), self.bp(b)))
     }
 
-    /// Растёт при каждом изменении текста (в том числе отмене и возврате); от каретки и предпросмотра не меняется.
+    /// Grows on every change of the text (including undo and redo); the caret and the preview do not change it.
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
-    // ---- каретка и выделение ----
+    // ---- caret and selection ----
 
     pub fn move_caret(&mut self, m: Move, extend: bool) {
         self.open = false;
@@ -256,7 +256,7 @@ impl Editor {
         self.want_col = want;
     }
 
-    /// Щелчок и протяжка мышью; позиция прижимается к тексту.
+    /// A mouse click and drag; the position is clamped to the text.
     pub fn set_caret(&mut self, pos: Pos, extend: bool) {
         self.open = false;
         let pos = self.clamp(pos);
@@ -274,7 +274,7 @@ impl Editor {
         self.caret = self.end_pos();
     }
 
-    /// Двойной щелчок: серия графем того же рода (слово или пробелы) в строке.
+    /// A double click: a run of graphemes of the same class (a word or spaces) in the line.
     pub fn select_word_at(&mut self, pos: Pos) {
         self.open = false;
         self.want_col = None;
@@ -299,9 +299,9 @@ impl Editor {
         self.caret = Pos { line: pos.line, col: to };
     }
 
-    // ---- правки ----
+    // ---- edits ----
 
-    /// Заменяет текст целиком: каретка в конец, история отмены очищается.
+    /// Replaces the whole text: the caret goes to the end, the undo history is cleared.
     pub fn set_text(&mut self, text: &str) {
         self.lines = normalize(text).split('\n').map(String::from).collect();
         let end = self.end_pos();
@@ -314,7 +314,7 @@ impl Editor {
         self.revision += 1;
     }
 
-    /// Вставка заменяет выделение; `\r\n` и `\r` становятся `\n`.
+    /// An insertion replaces the selection; `\r\n` and `\r` become `\n`.
     pub fn insert(&mut self, text: &str) {
         self.insert_impl(text, true);
     }
@@ -363,14 +363,14 @@ impl Editor {
         }
     }
 
-    /// Выделенный текст и его удаление; без выделения — `None` и ничего не меняется.
+    /// The selected text and its deletion; without a selection, `None` and nothing changes.
     pub fn cut(&mut self) -> Option<String> {
         let text = self.selected_text()?;
         self.delete_selection();
         Some(text)
     }
 
-    // ---- отмена ----
+    // ---- undo ----
 
     pub fn undo(&mut self) -> bool {
         self.open = false;
@@ -400,10 +400,10 @@ impl Editor {
         true
     }
 
-    // ---- предпросмотр набора ----
+    // ---- composition preview ----
 
-    /// Предпросмотр у каретки; в текст, отмену и `revision` не входит. Пустой текст убирает предпросмотр.
-    /// `cursor` — смещение курсора внутри предпросмотра в байтах (как отдаёт метод ввода).
+    /// The preview at the caret; it is not part of the text, the undo history or `revision`. Empty text removes the preview.
+    /// `cursor` is the cursor offset inside the preview in bytes (as the input method gives it).
     pub fn set_preedit(&mut self, text: &str, cursor: Option<usize>) {
         self.preedit = if text.is_empty() { None } else { Some((text.to_string(), cursor)) };
     }
@@ -412,7 +412,7 @@ impl Editor {
         self.preedit.as_ref().map(|(t, c)| (t.as_str(), *c))
     }
 
-    /// Предпросмотр убирается, `text` вставляется одним шагом отмены.
+    /// The preview is removed, and `text` is inserted as one undo step.
     pub fn commit_preedit(&mut self, text: &str) {
         self.preedit = None;
         self.insert_impl(text, false);
@@ -422,7 +422,7 @@ impl Editor {
         self.preedit = None;
     }
 
-    // ---- внутреннее ----
+    // ---- internals ----
 
     fn end_pos(&self) -> Pos {
         let line = self.lines.len() - 1;
@@ -462,7 +462,7 @@ impl Editor {
         }
     }
 
-    /// Номер графемы во всём тексте, где перевод строки считается одной графемой.
+    /// The grapheme index in the whole text, where a line break counts as one grapheme.
     fn flat(&self, pos: Pos) -> usize {
         self.lines[..pos.line].iter().map(|l| glen(l) + 1).sum::<usize>() + pos.col
     }
@@ -478,7 +478,7 @@ impl Editor {
         self.end_pos()
     }
 
-    /// Для каждой графемы текста — пробельная ли; между строками — перевод строки (пробельный).
+    /// For each grapheme of the text, whether it is whitespace; between lines, a line break (whitespace).
     fn ws_flags(&self) -> Vec<bool> {
         let mut out = Vec::new();
         for (i, l) in self.lines.iter().enumerate() {
@@ -490,7 +490,7 @@ impl Editor {
         out
     }
 
-    /// Вертикальное движение; в начале текста Up уходит в начало, в конце Down — в конец.
+    /// A vertical movement; at the start of the text Up goes to the start, at the end Down goes to the end.
     fn vertical(&self, up: bool, n: usize, want: &mut Option<usize>) -> Pos {
         let caret = self.caret;
         if up && caret.line == 0 {
@@ -519,7 +519,7 @@ impl Editor {
         out
     }
 
-    /// Заменяет отрезок `start..end` на `ins`; возвращает удалённый текст.
+    /// Replaces the span `start..end` with `ins`; returns the removed text.
     fn splice(&mut self, start: Bp, end: Bp, ins: &str) -> String {
         let removed = self.slice(start, end);
         let mut joined = self.lines[start.line][..start.byte].to_string();
@@ -555,7 +555,7 @@ impl Editor {
         self.apply_edit(start, end, &t, kind);
     }
 
-    /// Единственный путь правки текста: меняет текст, ставит каретку после вставленного, пишет шаг отмены.
+    /// The only path that edits the text: changes the text, puts the caret after the inserted part, records an undo step.
     fn apply_edit(&mut self, start: Bp, end: Bp, ins: &str, kind: Kind) {
         let before = (self.caret, self.anchor);
         let removed = self.splice(start, end, ins);

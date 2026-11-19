@@ -2,7 +2,7 @@ use std::time::Instant;
 
 use super::*;
 
-/// Высота = 20 × число строк текста по ширине.
+/// Height = 20 × the number of text lines at the width.
 fn lines(item: &Item, width: i32) -> i32 {
     let chars = item.text.chars().count() as i32;
     20 * ((chars + width - 1) / width).max(1)
@@ -108,7 +108,7 @@ fn refining_above_anchor_does_not_move_visible_text() {
     let anchor = p.index_at(before).unwrap();
     let screen = p.y_of(anchor) - before;
     let (w, _) = win(&mut p, 400, 300);
-    assert_ne!(w.offset, before, "высоты выше якоря должны были сдвинуть смещение");
+    assert_ne!(w.offset, before, "the heights above the anchor should have shifted the offset");
     assert_eq!(p.y_of(anchor) - p.offset(), screen);
     assert!(w.items.iter().any(|it| it.index == anchor));
 }
@@ -186,7 +186,7 @@ fn set_items_with_insert_at_front_keeps_anchor_and_heights() {
     assert_eq!(p.item(anchor + 10).id, id);
     assert_eq!(p.y_of(anchor + 10) - p.offset(), screen);
     let (_, calls) = win(&mut p, 400, 300);
-    assert_eq!(calls, 0, "высоты уцелевших абзацев должны сохраниться");
+    assert_eq!(calls, 0, "the heights of the surviving paragraphs should be kept");
 }
 
 #[test]
@@ -267,7 +267,7 @@ fn search_case_cyrillic_and_boundaries() {
     assert_eq!(p.hits_in(1).len(), 3);
     assert!(p.hits_in(3).is_empty());
     for h in p.hits() {
-        let slice = p.item(h.item).text.get(h.start..h.end).expect("границы знаков");
+        let slice = p.item(h.item).text.get(h.start..h.end).expect("character boundaries");
         assert_eq!(slice.chars().count(), 6);
     }
 
@@ -326,7 +326,7 @@ fn next_and_prev_hit_wrap_and_start_from_offset() {
 
     p.search("needle", false);
     p.scroll_by(1000, 10);
-    assert_eq!(p.next_hit().unwrap().item, 0, "ниже всех — по кругу к первому");
+    assert_eq!(p.next_hit().unwrap().item, 0, "below everything, wrapping around to the first");
     p.search("zzz", false);
     assert!(p.next_hit().is_none() && p.prev_hit().is_none());
 }
@@ -346,7 +346,7 @@ fn reveal_hit_makes_item_visible() {
     assert!(calls < 60, "calls = {calls}");
     assert_eq!(p.current_hit(), Some(0));
     let (w, _) = win(&mut p, 400, 100);
-    let placed = w.items.iter().find(|it| it.index == 700).expect("абзац виден");
+    let placed = w.items.iter().find(|it| it.index == 700).expect("the paragraph is visible");
     assert_eq!(placed.y - w.offset, 400 / 3);
 }
 
@@ -428,7 +428,7 @@ fn measure_100k() {
     assert_eq!(found, 10);
 
     eprintln!(
-        "pager 100k: set_items {set_items:?}; 1000 window {windows:?} (измерений {measured}); \
-         search {search:?} ({found} совпадений)"
+        "pager 100k: set_items {set_items:?}; 1000 window {windows:?} ({measured} measurements); \
+         search {search:?} ({found} hits)"
     );
 }
