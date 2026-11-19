@@ -9,16 +9,27 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 
+/// How far a view may fall behind the live stream before it is told `TooSlow` and closed.
 const MAX_PENDING: usize = 4 * 1024 * 1024;
+
+/// One encoded frame waiting for the socket; `live` frames are bounded by `MAX_PENDING`.
+struct Pending {
+    bytes: Vec<u8>,
+    live: bool,
+}
 
 pub struct Connection {
     pub stream: UnixStream,
     pub parser: FrameParser,
     pub role: Option<Role>,
     pub token: Option<RegistrationToken>,
-    queue: VecDeque<Vec<u8>>,
+    queue: VecDeque<Pending>,
     offset: usize,
+    /// All bytes still waiting for the socket.
     queued: usize,
+    /// The waiting bytes of the live stream: what the slow-view limit counts.
+    queued_live: usize,
+    /// Decided to close: nothing more is queued, the connection goes once its queue has been written.
     pub closing: bool,
 }
 impl Connection {
@@ -32,25 +43,40 @@ impl Connection {
             queue: VecDeque::new(),
             offset: 0,
             queued: 0,
+            queued_live: 0,
             closing: false,
         })
     }
+    fn push(&mut self, bytes: Vec<u8>, live: bool) {
+        self.queued += bytes.len();
+        if live {
+            self.queued_live += bytes.len();
+        }
+        self.queue.push_back(Pending { bytes, live });
+    }
+    /// Queues a frame and writes what the socket takes; `false` — the connection is to be dropped now.
+    /// The snapshot a view gets at connect (`Welcome`, `Snapshot`, `SnapshotEnd`) is not counted against the
+    /// slow-view limit: it is handed over once, whatever its size; the limit guards the live stream after it.
     pub fn enqueue(&mut self, message: Message) -> io::Result<bool> {
+        if self.closing {
+            // After `TooSlow`, `Closing` or an eviction nothing more goes in: what is queued is written, then the end.
+            self.flush()?;
+            return Ok(self.queued != 0);
+        }
+        let live = !matches!(message, Message::Welcome(_) | Message::Snapshot(_) | Message::SnapshotEnd);
         let frame =
             encode_frame(&message).map_err(|e| io::Error::other(format!("frame: {e:?}")))?;
-        if self.queued + frame.len() > MAX_PENDING {
+        if live && self.queued_live + frame.len() > MAX_PENDING {
             let too_slow = encode_frame(&Message::TooSlow)
                 .map_err(|e| io::Error::other(format!("frame: {e:?}")))?;
-            if self.queued + too_slow.len() <= MAX_PENDING {
-                self.queued += too_slow.len();
-                self.queue.push_back(too_slow);
+            if self.queued_live + too_slow.len() <= MAX_PENDING {
+                self.push(too_slow, true);
                 self.closing = true;
             } else {
                 return Ok(false);
             }
         } else {
-            self.queued += frame.len();
-            self.queue.push_back(frame);
+            self.push(frame, live);
         }
         self.flush()?;
         Ok(!self.closing || self.queued != 0)
@@ -65,12 +91,15 @@ impl Connection {
     }
     pub fn flush(&mut self) -> io::Result<()> {
         while let Some(front) = self.queue.front() {
-            match (&self.stream).write(&front[self.offset..]) {
+            match (&self.stream).write(&front.bytes[self.offset..]) {
                 Ok(0) => break,
                 Ok(n) => {
                     self.offset += n;
                     self.queued -= n;
-                    if self.offset == front.len() {
+                    if front.live {
+                        self.queued_live -= n;
+                    }
+                    if self.offset == front.bytes.len() {
                         self.queue.pop_front();
                         self.offset = 0;
                     }
@@ -140,6 +169,40 @@ mod tests {
         let (writer, _reader) = UnixStream::pair().unwrap();
         let mut conn = Connection::new(writer).unwrap();
         conn.queued = MAX_PENDING - 2;
+        conn.queued_live = MAX_PENDING - 2;
         assert!(!conn.enqueue(Message::Output(vec![1; 100])).unwrap());
+    }
+    /// A snapshot bigger than the limit goes in whole to a view that has not read yet; the live stream after it is
+    /// still bounded by the limit.
+    #[test]
+    fn the_snapshot_is_not_counted_against_the_slow_view_limit() {
+        let (writer, _reader) = UnixStream::pair().unwrap();
+        let mut conn = Connection::new(writer).unwrap();
+        for _ in 0..24 {
+            assert!(conn.enqueue(Message::Snapshot(vec![b'x'; 256 * 1024])).unwrap());
+        }
+        assert!(conn.enqueue(Message::SnapshotEnd).unwrap());
+        assert!(!conn.closing, "the snapshot ({} bytes waiting) tripped the limit", conn.queued);
+        assert!(conn.queued > MAX_PENDING);
+        while !conn.closing {
+            assert!(conn.enqueue(Message::Output(vec![b'y'; 64 * 1024])).unwrap());
+            assert!(conn.queued_live <= MAX_PENDING);
+        }
+        assert!(matches!(conn.queue.back(), Some(Pending { live: true, .. })));
+    }
+    /// After `TooSlow` nothing more lands behind it: a later piece would be a hole in what the view sees.
+    #[test]
+    fn nothing_is_queued_after_too_slow() {
+        let (writer, _reader) = UnixStream::pair().unwrap();
+        let mut conn = Connection::new(writer).unwrap();
+        while !conn.closing {
+            conn.enqueue(Message::Output(vec![b'y'; 64 * 1024])).unwrap();
+        }
+        let too_slow = encode_frame(&Message::TooSlow).unwrap();
+        assert_eq!(conn.queue.back().map(|p| &p.bytes), Some(&too_slow));
+        let (frames, bytes) = (conn.queue.len(), conn.queued);
+        assert!(MAX_PENDING - conn.queued_live > 100, "a small frame would fit under the limit");
+        assert!(conn.enqueue(Message::Output(vec![b'z'; 10])).unwrap());
+        assert_eq!((conn.queue.len(), conn.queued), (frames, bytes), "a frame went in after TooSlow");
     }
 }

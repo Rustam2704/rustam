@@ -161,6 +161,9 @@ struct App {
     paste_deadline: Option<std::time::Instant>,
     clipboard_loads: std::collections::VecDeque<core::ClipboardFormatter>,
     term: File,
+    /// The end is decided (`finish`): nothing new is started, every connection writes out its queue and closes.
+    ended: bool,
+    /// The process exits now, whatever is still queued: SIGTERM, after or without an end.
     done: bool,
     to_remove: Vec<RegistrationToken>,
 }
@@ -322,7 +325,7 @@ impl App {
     }
     fn execute(&mut self, actions: Vec<rules::Action>, requester: Option<u64>) -> io::Result<()> {
         for action in actions {
-            if self.done {
+            if self.ended {
                 break;
             }
             match action {
@@ -365,6 +368,9 @@ impl App {
         }
         Ok(())
     }
+    /// The end is decided: its record, `Closing` to every view and observer, and every connection is closing — it
+    /// goes once its queue has been written (`Event::Peer`), or at once when the queue is empty or the peer is gone.
+    /// The process exits when no connection is left (`exits`); SIGTERM does not wait for the queues.
     fn finish(&mut self, reason: rules::EndReason) {
         self.journal.record(
             "end",
@@ -372,7 +378,23 @@ impl App {
             &[("RUSTAM_REASON", reason.as_str().to_owned())],
         );
         self.broadcast_closing();
-        self.done = true;
+        self.ended = true;
+        let ids: Vec<u64> = self.conns.peers.keys().copied().collect();
+        for id in ids {
+            if let Some(conn) = self.conns.peers.get_mut(&id) {
+                conn.closing = true;
+                if conn.flush().is_err() || conn.queued_empty() {
+                    self.disconnect(id);
+                }
+            }
+        }
+        if reason == rules::EndReason::Sigterm {
+            self.done = true;
+        }
+    }
+    /// Whether the loop in `run` ends: at once on SIGTERM, otherwise after the end once every queue is written.
+    fn exits(&self) -> bool {
+        self.done || (self.ended && self.conns.peers.is_empty())
     }
     fn handle_message(&mut self, id: u64, message: Message) -> io::Result<()> {
         let role = self.conns.peers.get(&id).and_then(|conn| conn.role);
@@ -430,9 +452,14 @@ impl App {
         match message {
             Message::Input(bytes) if self.session.view == Some(id) => self.pty.queue(bytes)?,
             Message::Resize(size) if self.session.view == Some(id) => {
-                let actions = self.core.resize(size.clone());
+                // The pty refuses a zero size or a pixel size past u16, as at Hello: that is this view's error, and
+                // the core never sees such a size.
+                if self.pty.resize(size.clone()).is_err() {
+                    self.disconnect(id);
+                    return Ok(());
+                }
+                let actions = self.core.resize(size);
                 self.core_actions(actions)?;
-                self.pty.resize(size)?;
             }
             Message::Focus(focus) if self.session.view == Some(id) => {
                 self.session.on_focus(focus.clone());
@@ -457,7 +484,7 @@ impl App {
                 let all = end.mode == rustam_proto::EndMode::All;
                 let actions = self.session.on_end(end);
                 self.execute(actions, Some(id))?;
-                if all && !self.done {
+                if all && !self.ended {
                     let actions = self
                         .session
                         .apply(rules::Event::JobPopulation(self.job.populated()?));
@@ -501,6 +528,11 @@ impl App {
         match event {
             Event::Listener => {
                 for id in self.conns.accept()? {
+                    if self.ended {
+                        // An ended session serves no one new: the client sees the socket close.
+                        self.conns.peers.remove(&id);
+                        continue;
+                    }
                     let stream = self.conns.peers.get(&id).unwrap().stream.try_clone()?;
                     let token = register(handle, stream, Interest::BOTH, Event::Peer(id))?;
                     self.conns.peers.get_mut(&id).unwrap().token = Some(token);
@@ -551,8 +583,13 @@ impl App {
                 self.execute(actions, None)?;
             }
             Event::Term => {
-                let actions = self.session.apply(rules::Event::Sigterm);
-                self.execute(actions, None)?;
+                if self.ended {
+                    // Stopped while writing out the queues after the end: the end is recorded, exit now.
+                    self.done = true;
+                } else {
+                    let actions = self.session.apply(rules::Event::Sigterm);
+                    self.execute(actions, None)?;
+                }
             }
             Event::Sync => {
                 self.sync_token = None;
@@ -688,6 +725,7 @@ fn run(args: Args) -> io::Result<()> {
         paste_deadline: None,
         clipboard_loads: std::collections::VecDeque::new(),
         term,
+        ended: false,
         done: false,
         to_remove: Vec::new(),
     };
@@ -712,7 +750,7 @@ fn run(args: Args) -> io::Result<()> {
     }
     register(&handle, app.term.try_clone()?, Interest::READ, Event::Term)?;
     notify_ready()?;
-    while !app.done {
+    while !app.exits() {
         event_loop
             .dispatch(None, &mut app)
             .map_err(io::Error::other)?;

@@ -119,6 +119,15 @@ impl Core {
     /// Bytes that recreate this core's state in an empty core of the same size, in pieces.
     pub fn snapshot(&self) -> Vec<Vec<u8>> { self.read(Vec::new(), crate::snapshot::snapshot) }
     pub fn sync_deadline(&self) -> Option<Instant> { self.parser.sync_timeout().sync_timeout() }
+    /// Ends an open synchronized block now, as its deadline would: the bytes it held reach the screen, so a
+    /// snapshot taken next has them (a new view gets only the bytes printed after its snapshot).
+    pub fn end_sync(&mut self) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if self.sync_deadline().is_some() {
+            self.run(&mut actions, |core| core.parser.stop_sync(&mut core.term));
+        }
+        actions
+    }
     fn recover(&mut self, actions: &mut Vec<Action>) {
         let scrollback = self.scrollback;
         let size = self.size.clone();

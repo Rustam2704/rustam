@@ -4,7 +4,7 @@ mod common;
 
 use common::{Session, TempDir, journal_receiver, journal_started, session_command};
 use rustam_proto::{
-    Hello, ProgramState, Role,
+    Hello, ProgramState, Resize, Role,
     frame::{FrameParser, Message, encode_frame},
 };
 use std::fs;
@@ -152,4 +152,165 @@ fn program_receives_three_replies_in_order() {
     let (status, da1, version) = (at("\x1b]7501;?\x07"), at("\x1b[?"), at("\x1bP>|rustam"));
     assert!(status < da1 && da1 < version, "wrong order: {text:?}");
     assert!(journal_started(&journal, "bbbbbbbbbbbb"), "the start record went elsewhere");
+}
+
+/// A session of `cols` columns and the given history, journal and socket in `dir`.
+fn spawn_session(dir: &TempDir, id: &str, cols: &str, scrollback: &str, program: &[&str]) -> Session {
+    Session::spawn(
+        session_command()
+            .env("RUNTIME_DIRECTORY", dir.path().join("run"))
+            .arg("--journal")
+            .arg(dir.path().join("journal"))
+            .args(["--no-cgroup", "--id", id, "--name", "w52", "--cols", cols, "--rows", "24", "--cell-w", "10",
+                "--cell-h", "20", "--scrollback", scrollback, "--"])
+            .args(program),
+    )
+}
+
+/// Blocks until the session journals a record of `event` that contains `text`.
+fn wait_for_record(journal: &std::os::unix::net::UnixDatagram, event: &str, text: &str) {
+    journal.set_nonblocking(false).unwrap();
+    journal.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let mut buffer = vec![0u8; 65536];
+    loop {
+        let size = journal.recv(&mut buffer).unwrap_or_else(|e| panic!("no {event} record in time: {e}"));
+        let record = String::from_utf8_lossy(&buffer[..size]);
+        if record.contains(&format!("RUSTAM_EVENT={event}\n")) && record.contains(text) {
+            return;
+        }
+    }
+}
+
+/// A view that reads nothing until the session has decided to end: by then the whole snapshot is queued for it
+/// (the end comes right after the snapshot, `SnapshotAndClose`).
+fn hello_and_read_after_the_end(dir: &TempDir, journal: &std::os::unix::net::UnixDatagram, cols: u16) -> Vec<Message> {
+    let mut stream = connect(dir);
+    wait_for_record(journal, "state", "Exited");
+    stream.write_all(&encode_frame(&view_hello_cols(cols)).unwrap()).unwrap();
+    wait_for_record(journal, "end", "ViewedAfterExit");
+    read_until_eof(&mut stream)
+}
+
+fn connect(dir: &TempDir) -> UnixStream {
+    for _ in 0..100 {
+        if let Ok(stream) = UnixStream::connect(dir.path().join("run").join("sock")) {
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            return stream;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("no session socket");
+}
+
+fn view_hello_cols(cols: u16) -> Message {
+    let Message::Hello(hello) = view_hello() else { unreachable!() };
+    Message::Hello(Hello { cols: Some(cols), ..hello })
+}
+
+/// Everything the session sends until it closes the socket.
+fn read_until_eof(stream: &mut UnixStream) -> Vec<Message> {
+    let mut parser = FrameParser::default();
+    let mut received = Vec::new();
+    let mut buffer = vec![0u8; 65536];
+    loop {
+        let size = stream.read(&mut buffer).expect("the session neither sent nor closed in time");
+        if size == 0 {
+            return received;
+        }
+        received.extend(parser.push(&buffer[..size]).unwrap());
+    }
+}
+
+fn snapshot_bytes(received: &[Message]) -> Vec<u8> {
+    received.iter().filter_map(|m| match m { Message::Snapshot(piece) => Some(piece.as_slice()), _ => None })
+        .flatten().copied().collect()
+}
+
+/// The program ended while no view was connected; the view that opens it later gets the whole screen and history,
+/// not the part the socket buffer held when the process went away.
+#[test]
+fn a_view_of_an_ended_session_gets_the_whole_snapshot() {
+    let dir = TempDir::new("w52-ended");
+    let journal = journal_receiver(&dir.path().join("journal"));
+    let mut session = spawn_session(&dir, "cccccccccccc", "20", "100000", &["sh", "-c", "seq 1 100000; exit 3"]);
+    let received = hello_and_read_after_the_end(&dir, &journal, 20);
+    let welcome = received.iter().find_map(|m| match m { Message::Welcome(w) => Some(w), _ => None }).unwrap();
+    assert_eq!(welcome.state, Some(ProgramState::Exited { code: Some(3), signal: None }));
+    let snapshot = snapshot_bytes(&received);
+    assert!(snapshot.len() > 512 * 1024, "the snapshot ({} bytes) must outgrow the socket buffer", snapshot.len());
+    assert!(snapshot.windows(6).any(|w| w == b"100000"), "the last line is missing from the snapshot");
+    assert!(received.iter().any(|m| matches!(m, Message::SnapshotEnd)), "no SnapshotEnd");
+    assert!(matches!(received.last(), Some(Message::Closing)), "the session must end with Closing");
+    assert_eq!(session.wait().code(), Some(0));
+}
+
+/// A view that does not read at once and a snapshot bigger than the slow-view limit: the limit guards the live
+/// stream, the snapshot is handed over whole.
+#[test]
+fn a_snapshot_bigger_than_the_slow_view_limit_still_opens() {
+    let dir = TempDir::new("w52-big");
+    let journal = journal_receiver(&dir.path().join("journal"));
+    let mut session = spawn_session(&dir, "eeeeeeeeeeee", "8", "600000", &["sh", "-c", "seq 1 600000; exit 3"]);
+    let received = hello_and_read_after_the_end(&dir, &journal, 8);
+    assert!(!received.iter().any(|m| matches!(m, Message::TooSlow)), "the snapshot was cut by the slow-view limit");
+    let snapshot = snapshot_bytes(&received);
+    assert!(snapshot.len() > 4 * 1024 * 1024, "the snapshot ({} bytes) must outgrow the limit", snapshot.len());
+    assert!(snapshot.windows(6).any(|w| w == b"600000"), "the last line is missing from the snapshot");
+    assert!(received.iter().any(|m| matches!(m, Message::SnapshotEnd)), "no SnapshotEnd");
+    assert_eq!(session.wait().code(), Some(0));
+}
+
+/// A view that never reads holds the ended session while its queue waits; the stop of the unit (SIGTERM) ends the
+/// process at once, without the queue.
+#[test]
+fn sigterm_ends_an_ended_session_that_waits_for_a_reader() {
+    let dir = TempDir::new("w52-term");
+    let journal = journal_receiver(&dir.path().join("journal"));
+    let mut session = spawn_session(&dir, "abababababab", "20", "100000", &["sh", "-c", "seq 1 100000; exit 3"]);
+    let mut stream = connect(&dir);
+    wait_for_record(&journal, "state", "Exited");
+    stream.write_all(&encode_frame(&view_hello_cols(20)).unwrap()).unwrap();
+    wait_for_record(&journal, "end", "ViewedAfterExit");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!session.exited(), "the session went away with the view's queue unwritten");
+    let pid = session.0.id().to_string();
+    assert!(std::process::Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+    for _ in 0..100 {
+        if session.exited() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("SIGTERM did not end the session that waits for its reader");
+}
+
+/// A zero size from a view is that connection's error: it is closed, the session and its program live on.
+#[test]
+fn a_zero_resize_closes_the_connection_not_the_session() {
+    let dir = TempDir::new("w52-resize");
+    let mut session = spawn_session(&dir, "ffffffffffff", "80", "1000", &["cat"]);
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    let mut parser = FrameParser::default();
+    let mut buffer = [0u8; 4096];
+    let mut received = Vec::new();
+    while !received.iter().any(|m| matches!(m, Message::SnapshotEnd)) {
+        let size = stream.read(&mut buffer).unwrap();
+        assert!(size > 0, "socket closed before SnapshotEnd");
+        received.extend(parser.push(&buffer[..size]).unwrap());
+    }
+    let zero = Message::Resize(Resize { cols: 0, rows: 0, cell_w: 10, cell_h: 20 });
+    stream.write_all(&encode_frame(&zero).unwrap()).unwrap();
+    read_until_eof(&mut stream);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!session.exited(), "the session died of one connection's bad size");
+    // The session still serves: a new view gets its Welcome.
+    let mut again = connect(&dir);
+    again.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    let size = again.read(&mut buffer).unwrap();
+    assert!(parser_first_is_welcome(&buffer[..size]), "the session did not answer a new view");
+}
+
+fn parser_first_is_welcome(bytes: &[u8]) -> bool {
+    matches!(FrameParser::default().push(bytes).unwrap().first(), Some(Message::Welcome(_)))
 }
