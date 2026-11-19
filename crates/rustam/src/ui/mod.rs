@@ -5,6 +5,7 @@ pub use self::attached::Attached;
 mod node_host;
 mod bar;
 mod caret;
+mod field_mouse;
 #[cfg(test)]
 mod chrome_tests;
 mod columns;
@@ -295,6 +296,8 @@ pub struct Ui {
     trash: settings_dialog::Trash,
     /// The search field of the project column: the query and who has the keyboard (see `search.rs`).
     search: search::Search,
+    /// The left button in the one-line fields of the window (see `field_mouse.rs`).
+    fields: field_mouse::FieldMouse,
     /// The pinned row in the hand while it is dragged to a new place, and the place shown (see `reorder.rs`).
     reorder: reorder::Reorder,
     /// The pictures of the project badges, made at their first showing (see `icons.rs`).
@@ -307,7 +310,7 @@ impl Ui {
         let now = Instant::now();
         let state = ViewState::default();
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -618,6 +621,8 @@ impl Ui {
         self.tip_event(&ev, cx);
         // Any other input ends the glide of the finger on the lists.
         if matches!(ev, InputEvent::PointerButton { .. } | InputEvent::Wheel { .. } | InputEvent::Key { .. }) { self.touch.stop_glide(); }
+        // The left button in a one-line field (its caret, its selection) is seen before anything takes it (`field_mouse.rs`).
+        if self.field_mouse_event(&ev, cx) { return; }
         // An open menu takes the keyboard whole (Esc closes it) and the pointer: nothing goes through it to the terminal
         // or to the window's own key combinations. A right button outside it closes it and goes on to open the next one.
         // An open dialog takes the keyboard and the input method whole, and the pointer too (see `dialog.rs`).
@@ -714,7 +719,7 @@ impl Content for Ui {
         // Every gesture the window holds is let go here, in one place, before anything takes the event: the drag on the
         // reader's text with its scroll past the edge, the press in its search field, the row in the hand; and, on the leave,
         // which side a held button belongs to (the tree forgets its capture, the terminal node is told the leave below).
-        if matches!(ev, InputEvent::PointerLeave | InputEvent::KeyboardFocus(false)) && (self.reader_let_go(cx) | self.reorder_cancel()) { self.rebuild(cx); }
+        if matches!(ev, InputEvent::PointerLeave | InputEvent::KeyboardFocus(false)) && (self.reader_let_go(cx) | self.reorder_cancel() | self.field_let_go(cx)) { self.rebuild(cx); }
         if matches!(ev, InputEvent::PointerLeave) { self.route.let_go(); }
         if let InputEvent::KeyboardFocus(focused) = ev {
             self.win_focus = focused;

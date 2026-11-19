@@ -224,6 +224,8 @@ impl Ui {
         }
     }
     /// A click in the popup; `None` when the key is not one of its parts.
+    /// The editor of the chooser's search field (it always has the keyboard), for the pointer (`field_mouse.rs`).
+    pub(super) fn move_field(&mut self) -> Option<&mut Editor> { self.move_picker.open.as_mut().map(|p| &mut p.search) }
     pub(super) fn move_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         let p = self.move_picker.open.as_ref()?;
         if key == search_key() { return Some(false); }

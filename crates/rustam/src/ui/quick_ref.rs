@@ -156,6 +156,8 @@ impl Ui {
         true
     }
     /// A click in the popup; `None` when the key is not one of its parts.
+    /// The editor of the popup's search field (it always has the keyboard), for the pointer (`field_mouse.rs`).
+    pub(super) fn quick_field(&mut self) -> Option<&mut Editor> { self.quick.open.as_mut().map(|p| &mut p.search) }
     pub(super) fn quick_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         let p = self.quick.open.as_ref()?;
         if key == search_key() { return Some(false); }

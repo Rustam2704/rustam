@@ -332,6 +332,13 @@ impl Ui {
         true
     }
     /// A click in the popup; `None` when the key is not one of its parts.
+    /// The editor of the search field (`custom` false) or of the custom emoji field, and whether it has the keyboard, for the
+    /// pointer (`field_mouse.rs`).
+    pub(super) fn icon_field(&mut self, custom: bool) -> Option<(&mut Editor, bool)> {
+        let p = self.icon_picker.open.as_mut()?;
+        let focused = p.field == if custom { Field::Custom } else { Field::Search };
+        Some((if custom { &mut p.custom } else { &mut p.search }, focused))
+    }
     pub(super) fn icon_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         let p = self.icon_picker.open.as_mut()?;
         if key == search_key() || key == custom_key() {
