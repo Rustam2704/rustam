@@ -47,7 +47,7 @@ const REDO_KEY: char = '\u{E01A}';
 
 pub(super) const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
-const BTN_MIDDLE: u32 = 0x112;
+pub(super) const BTN_MIDDLE: u32 = 0x112;
 
 /// Ctrl+Shift+A found the input box with nothing typed in it. (original `select_input_box`, :311)
 pub const INPUT_BOX_EMPTY: &str = "The input box is empty";

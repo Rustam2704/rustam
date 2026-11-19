@@ -7,7 +7,7 @@
 //! history plus the screen.
 
 use super::Pane;
-use super::behave::BTN_LEFT;
+use super::behave::{BTN_LEFT, BTN_MIDDLE};
 use crate::app::{Canvas, Cx, Rect, edge_px};
 
 /// Logical px of the strip: the line, a gap, the slider, a gap.
@@ -114,6 +114,20 @@ pub(super) fn drag_offset(strip: Rect, view: View, scale120: u32, from_offset: u
     view.history - above
 }
 
+/// The view's offset when a press at the height `y` (device px) warps the slider there: the slider's middle comes under
+/// the press, held inside the lane (GTK's `gtk-primary-button-warps-slider`, on by default and in the owner's settings).
+pub(super) fn warp_offset(strip: Rect, view: View, scale120: u32, y: f64) -> usize {
+    let lane = lane(strip, scale120);
+    let Some((_, len)) = span(lane.height(), view, edge_px(MIN_LEN, scale120) as i32) else { return view.offset };
+    let travel = lane.height() - len;
+    if travel <= 0 || view.history == 0 {
+        return view.offset;
+    }
+    let top = (y - f64::from(lane.y0) - f64::from(len) / 2.0).clamp(0.0, f64::from(travel));
+    let above = (top * view.history as f64 / f64::from(travel)).round() as usize;
+    view.history - above.min(view.history)
+}
+
 /// Draw the strip: the trough, its line on the left, the slider.
 pub(super) fn paint(canvas: &mut Canvas<'_>, strip: Rect, view: View, scale120: u32) {
     canvas.fill_rect(strip, TROUGH);
@@ -194,12 +208,15 @@ impl Pane {
         self.set_hot(hot, cx);
     }
 
-    /// A button on the strip, or the release of a left press made there. `true`: the bar took it (it goes neither to
-    /// the selection nor to the program). Left on the slider starts a drag; left on the trough pages the view towards
-    /// the press, one screen per press.
+    /// A button on the strip, or the release of a press made there. `true`: the bar took it (it goes neither to the
+    /// selection nor to the program). As GTK's range with `gtk-primary-button-warps-slider` on (`gtkrange.c`,
+    /// `gtk_range_click_gesture_pressed`): left or middle on the slider starts a drag; left on the trough warps the
+    /// slider's middle to the press and drags it from there while the button is down; Shift+left and middle on the
+    /// trough page the view towards the press, one screen per press; the right button does nothing.
     pub(super) fn bar_button(&mut self, x: f64, y: f64, button: u32, pressed: bool, cx: &mut Cx) -> bool {
         self.pointer = self.device(x, y);
-        if button == BTN_LEFT && !pressed && std::mem::take(&mut self.bar_pressed) {
+        if !pressed && self.bar_pressed == Some(button) {
+            self.bar_pressed = None;
             self.bar_drag = None;
             let hot = self.over_thumb();
             self.set_hot(hot, cx);
@@ -208,12 +225,23 @@ impl Pane {
         if !self.over_bar() {
             return false;
         }
-        if button == BTN_LEFT && pressed {
-            self.bar_pressed = true;
+        if pressed && self.bar_pressed.is_none() && (button == BTN_LEFT || button == BTN_MIDDLE) {
+            self.bar_pressed = Some(button);
             let page = i32::from(self.core.size().1);
+            let warps = button == BTN_LEFT && !self.mods.shift;
             match hit(self.bar_strip(), self.bar, self.scale120, self.pointer.1) {
                 Some(Hit::Thumb) => {
                     self.bar_drag = Some((self.pointer.1, self.core.display_offset()));
+                    self.set_hot(true, cx);
+                }
+                Some(_) if warps => {
+                    let now = self.bar_now();
+                    let target = warp_offset(self.bar_strip(), now, self.scale120, self.pointer.1);
+                    let delta = (target as i64 - now.offset as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                    if delta != 0 {
+                        self.scroll_view(delta);
+                    }
+                    self.bar_drag = Some((self.pointer.1, target));
                     self.set_hot(true, cx);
                 }
                 Some(Hit::Above) => self.scroll_view(page),
@@ -279,5 +307,21 @@ mod tests {
         assert_eq!(hit(strip, v, 120, 160.0), Some(Hit::Thumb));
         assert_eq!(hit(strip, view(76, 76, 24), 120, 160.0), Some(Hit::Below));
         assert_eq!(hit(strip, View { alt: true, ..v }, 120, 160.0), None);
+    }
+
+    #[test]
+    fn a_warp_puts_the_slider_middle_under_the_press_inside_the_lane() {
+        let strip = strip(Rect::new(0, 0, 315, 206), 120);
+        // lane 3..203, slider 48, travel 152 for 76 lines: the middle of the lane is half the history
+        let v = view(76, 0, 24);
+        assert_eq!(warp_offset(strip, v, 120, 103.0), 38);
+        // the slider's middle at y: top = y − 3 − 24, two px a line
+        assert_eq!(warp_offset(strip, v, 120, 3.0 + 24.0 + 20.0), 76 - 10);
+        // beyond the ends: held at the oldest and the newest lines
+        assert_eq!(warp_offset(strip, v, 120, 0.0), 76);
+        assert_eq!(warp_offset(strip, v, 120, 205.0), 0);
+        // nothing to warp without history or on the alternate screen
+        assert_eq!(warp_offset(strip, view(0, 0, 24), 120, 50.0), 0);
+        assert_eq!(warp_offset(strip, View { alt: true, ..view(76, 5, 24) }, 120, 50.0), 5);
     }
 }

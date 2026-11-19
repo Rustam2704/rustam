@@ -150,20 +150,65 @@ fn dragging_the_slider_over_half_its_travel_shows_half_the_history_and_a_press_o
     assert_eq!(p.bar.offset, n / 2);
     assert!(!p.core.has_selection(), "the bar does not select");
     assert!(sent(&mut p).is_empty(), "nor reports to the program");
-    // a press on the trough above the slider pages up, below it pages down
+    // the middle button on the trough above the slider pages up, Shift+left below it pages down (GTK with
+    // `gtk-primary-button-warps-slider` on; a plain left press warps, see the test after this one)
     let thumb = scrollbar::thumb(strip, p.bar, 120).unwrap();
     let above = f64::from(thumb.y0 - 1);
-    p.event(InputEvent::PointerButton { x, y: above, button: LEFT, pressed: true }, &mut cx);
-    p.event(InputEvent::PointerButton { x, y: above, button: LEFT, pressed: false }, &mut cx);
+    p.event(InputEvent::PointerButton { x, y: above, button: MIDDLE, pressed: true }, &mut cx);
+    p.event(InputEvent::PointerButton { x, y: above, button: MIDDLE, pressed: false }, &mut cx);
     settle(&mut p, &mut cx);
     assert_eq!(p.core.display_offset(), (n / 2 + 5).min(n), "one screen towards older lines");
     let thumb = scrollbar::thumb(strip, p.bar, 120).unwrap();
     let below = f64::from(thumb.y1 + 1);
+    p.event(InputEvent::Modifiers(Modifiers { shift: true, ..Modifiers::default() }), &mut cx);
     p.event(InputEvent::PointerButton { x, y: below, button: LEFT, pressed: true }, &mut cx);
     p.event(InputEvent::PointerButton { x, y: below, button: LEFT, pressed: false }, &mut cx);
+    p.event(InputEvent::Modifiers(Modifiers::default()), &mut cx);
     settle(&mut p, &mut cx);
     assert_eq!(p.core.display_offset(), (n / 2 + 5).min(n) - 5);
     assert!(sent(&mut p).is_empty());
+}
+
+const MIDDLE: u32 = 0x112;
+
+#[test]
+fn a_left_press_on_the_trough_warps_the_slider_there_and_a_move_drags_it_on() {
+    let (mut p, mut cx) = live(20, 5, 0);
+    history(&mut p, &mut cx);
+    let n = p.core.history_len();
+    let strip = scrollbar::strip(p.rect, 120);
+    let thumb = scrollbar::thumb(strip, p.bar, 120).unwrap();
+    let (lane_top, lane_bottom) = (strip.y0 + 3, strip.y1 - 3);
+    let travel = (lane_bottom - lane_top) - thumb.height();
+    // the view stands at the bottom; a press at the middle of the lane brings the slider's middle there: half the history
+    let x = f64::from(thumb.x0 + 2);
+    let middle = f64::from(lane_top) + f64::from(lane_bottom - lane_top) / 2.0;
+    p.event(InputEvent::PointerButton { x, y: middle, button: LEFT, pressed: true }, &mut cx);
+    settle(&mut p, &mut cx);
+    assert_eq!(p.core.display_offset(), n - (n as f64 / 2.0).round() as usize);
+    let warped = scrollbar::thumb(strip, p.bar, 120).unwrap();
+    assert!((f64::from(warped.y0 + warped.y1) / 2.0 - middle).abs() <= 1.0, "the slider's middle is under the press: {warped:?}");
+    assert!(p.bar.hot, "the warped slider is held like a dragged one");
+    // the button is still down: moving to the top of the lane drags the slider to the oldest line
+    p.event(InputEvent::PointerMove { x, y: middle - f64::from(travel) }, &mut cx);
+    settle(&mut p, &mut cx);
+    assert_eq!(p.core.display_offset(), n);
+    p.event(InputEvent::PointerButton { x, y: middle - f64::from(travel), button: LEFT, pressed: false }, &mut cx);
+    // after the release a move drags nothing
+    p.event(InputEvent::PointerMove { x, y: f64::from(lane_bottom) }, &mut cx);
+    settle(&mut p, &mut cx);
+    assert_eq!(p.core.display_offset(), n);
+    // a press near the bottom end holds the slider inside the lane: the newest lines
+    p.event(InputEvent::PointerButton { x, y: f64::from(lane_bottom - 1), button: LEFT, pressed: true }, &mut cx);
+    p.event(InputEvent::PointerButton { x, y: f64::from(lane_bottom - 1), button: LEFT, pressed: false }, &mut cx);
+    settle(&mut p, &mut cx);
+    assert_eq!(p.core.display_offset(), 0);
+    // the right button on the trough does nothing
+    p.event(InputEvent::PointerButton { x, y: middle, button: 0x111, pressed: true }, &mut cx);
+    p.event(InputEvent::PointerButton { x, y: middle, button: 0x111, pressed: false }, &mut cx);
+    settle(&mut p, &mut cx);
+    assert_eq!(p.core.display_offset(), 0);
+    assert!(!p.core.has_selection() && sent(&mut p).is_empty(), "the bar neither selects nor reports to the program");
 }
 
 #[test]
