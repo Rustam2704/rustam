@@ -382,11 +382,16 @@ pub fn encode_key(e: &KeyEvent, m: &Modes) -> Vec<u8> {
         e.keysym,
         0xff0d | 0xff8d | 0xff09 | 0xfe20 | 0xff08 | 0xff1b
     );
+    // kitty protocol § Disambiguate: "Lock modifiers are not reported for text producing
+    // keys"; kitty sends their text as is (`encode_glfw_key_event`, SEND_TEXT_TO_CHILD).
+    let text_key = mapped.is_none()
+        && e.text
+            .as_deref()
+            .is_some_and(|t| !t.is_empty() && !t.starts_with(|c: char| c.is_ascii_control()));
     let modified = key_mods.ctrl
         || key_mods.alt
         || key_mods.logo
-        || key_mods.caps_lock
-        || key_mods.num_lock
+        || ((key_mods.caps_lock || key_mods.num_lock) && !text_key)
         || (key_mods.shift && control);
     let kitty_only_function = matches!(mapped, Some((_, 'u'))) && !control;
     let escape = flags.report_all_as_esc
@@ -397,7 +402,20 @@ pub fn encode_key(e: &KeyEvent, m: &Modes) -> Vec<u8> {
     if !escape && !is_mod {
         return legacy_key(e, m);
     }
+    // Deliberate departure from the kitty spec, as Konsole does (Qt `lookupLatinKeysym`
+    // swaps a non-Latin keysym for the Latin one while Ctrl/Alt is held): with Ctrl or Alt,
+    // a key whose active layout symbol is not ASCII but whose base layout key is an ASCII
+    // letter is reported as that Latin key, without the base layout field. Codex
+    // (crossterm) never reads the base layout field, so Ctrl+С on a Russian layout must
+    // arrive as Ctrl+C to interrupt it; Claude Code reads either form.
+    let latin = (mapped.is_none()
+        && (key_mods.ctrl || key_mods.alt)
+        && cp(e.unshifted).is_none_or(|n| n > 127))
+    .then(|| cp(e.base))
+    .flatten()
+    .filter(|n| (u32::from(b'a')..=u32::from(b'z')).contains(n));
     let (code, final_byte) = mapped
+        .or_else(|| latin.map(|n| (n, 'u')))
         .or_else(|| cp(e.unshifted).or_else(|| cp(e.keysym)).map(|n| (n, 'u')))
         .unwrap_or((0, 'u'));
     if code == 0
@@ -411,8 +429,17 @@ pub fn encode_key(e: &KeyEvent, m: &Modes) -> Vec<u8> {
     }
     let mut code_text = code.to_string();
     if flags.report_alternates && final_byte == 'u' && !is_mod && !control {
-        let shifted = cp(e.keysym).filter(|n| *n != code);
-        let base = cp(e.base).filter(|n| *n != code && Some(*n) != shifted);
+        let (shifted, base) = if latin.is_some() {
+            // The Latin key's own shifted form; its base layout key is the code itself.
+            let upper = code - u32::from(b'a' - b'A');
+            ((cp(e.keysym) != cp(e.unshifted)).then_some(upper), None)
+        } else {
+            let shifted = cp(e.keysym).filter(|n| *n != code);
+            (
+                shifted,
+                cp(e.base).filter(|n| *n != code && Some(*n) != shifted),
+            )
+        };
         if let Some(n) = shifted {
             code_text.push_str(&format!(":{n}"));
         }
