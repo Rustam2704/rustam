@@ -5,8 +5,8 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::{ClipboardType, Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Processor, Rgb};
 use rustam_proto::osc7501::{Hit, Osc7501Scanner, ParsedOsc7501, StreamState, StreamStatus, osc7501_query_reply, parse_osc7501};
+use rustam_inputbox::LaidRow;
 use rustam_proto::{Resize, split_title};
-use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -51,13 +51,10 @@ pub struct Core {
     colors: BTreeMap<String, String>,
     title: Option<String>,
     status: Option<StreamStatus>,
-    /// A read of the term (`snapshot`, `screen_rows`, `cursor_cell`) panicked: reads give their empty answer
-    /// without touching it, and the next call that may change the core rebuilds it first (`heal`).
-    broken: Cell<bool>,
     #[cfg(test)]
     panic_next: bool,
     #[cfg(test)]
-    panic_read: Cell<bool>,
+    panic_read: bool,
     #[cfg(test)]
     panic_new: bool,
 }
@@ -94,22 +91,23 @@ impl Core {
     pub fn new(size: Resize, scrollback: usize, fg: String, bg: String) -> Self {
         let (term, parser, rx) = Self::terminal(&size, scrollback);
         Self { term, parser, rx, osc: Osc7501Scanner::default(), size,
-            scrollback, fg, bg, colors: BTreeMap::new(), title: None, status: None, broken: Cell::new(false),
-            #[cfg(test)] panic_next: false, #[cfg(test)] panic_read: Cell::new(false), #[cfg(test)] panic_new: false }
+            scrollback, fg, bg, colors: BTreeMap::new(), title: None, status: None,
+            #[cfg(test)] panic_next: false, #[cfg(test)] panic_read: false, #[cfg(test)] panic_new: false }
     }
-    /// A read of the term under the same guard as `feed`: a panic marks the core broken and gives `empty`.
-    fn read<R>(&self, empty: R, f: impl FnOnce(&Term<Listener>) -> R) -> R {
-        if self.broken.get() { return empty; }
+    /// A read of the term under the same guard as `feed`: a panic rebuilds the term at once, as a panicking feed
+    /// does (`Action::Reset` in `actions`), and this read gives `empty`; the next one reads the new term.
+    fn read<R>(&mut self, actions: &mut Vec<Action>, empty: R, f: impl FnOnce(&Term<Listener>) -> R) -> R {
+        #[cfg(test)] let inject = std::mem::take(&mut self.panic_read);
+        let term = &self.term;
         let result = catch_unwind(AssertUnwindSafe(|| {
-            #[cfg(test)] if self.panic_read.take() { panic!("injected read panic"); }
-            f(&self.term)
+            #[cfg(test)] if inject { panic!("injected read panic"); }
+            f(term)
         }));
-        result.unwrap_or_else(|_| { self.broken.set(true); empty })
+        result.unwrap_or_else(|_| { self.recover(actions); empty })
     }
-    /// A term a read found broken is rebuilt before anything else uses it.
-    fn heal(&mut self, actions: &mut Vec<Action>) {
-        if self.broken.replace(false) { self.recover(actions); }
-    }
+    /// The next read of the term panics, as a fault inside the terminal crate would.
+    #[cfg(test)]
+    pub(crate) fn panic_on_next_read(&mut self) { self.panic_read = true; }
     /// Window title announced by the program (the single owner of this state).
     pub fn title(&self) -> Option<&str> { self.title.as_deref() }
     /// Last stream status announced by the program (the single owner of this state).
@@ -117,7 +115,9 @@ impl Core {
     /// Size of the screen the core follows (the view's size, or the last one set).
     pub fn size(&self) -> &Resize { &self.size }
     /// Bytes that recreate this core's state in an empty core of the same size, in pieces.
-    pub fn snapshot(&self) -> Vec<Vec<u8>> { self.read(Vec::new(), crate::snapshot::snapshot) }
+    pub fn snapshot(&mut self, actions: &mut Vec<Action>) -> Vec<Vec<u8>> {
+        self.read(actions, Vec::new(), crate::snapshot::snapshot)
+    }
     pub fn sync_deadline(&self) -> Option<Instant> { self.parser.sync_timeout().sync_timeout() }
     /// Ends an open synchronized block now, as its deadline would: the bytes it held reach the screen, so a
     /// snapshot taken next has them (a new view gets only the bytes printed after its snapshot).
@@ -146,11 +146,9 @@ impl Core {
         self.parser = parser;
         self.rx = rx;
         self.osc = Osc7501Scanner::default();
-        self.broken.set(false);
         actions.push(Action::Reset);
     }
     fn run(&mut self, actions: &mut Vec<Action>, f: impl FnOnce(&mut Self)) {
-        self.heal(actions);
         if catch_unwind(AssertUnwindSafe(|| f(self))).is_err() { self.recover(actions); }
         self.events(actions);
     }
@@ -217,7 +215,6 @@ impl Core {
     }
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Action> {
         let mut actions = Vec::new();
-        self.heal(&mut actions);
         let mut start = 0;
         for (i, &b) in bytes.iter().enumerate() {
             // The scanner follows the parser's states, so a hit ends exactly where the parser ends the sequence:
@@ -247,27 +244,28 @@ impl Core {
         actions
     }
     pub fn set_colors(&mut self, colors: BTreeMap<String, String>) { self.colors = colors; }
-    /// The text of the screen's rows, top to bottom, as a view's `row_text` reads them: the second cell of a wide
-    /// character left out, combining marks kept, trailing blanks dropped. The core never scrolls its own display,
-    /// so this is the bottom of the content too.
-    pub fn screen_rows(&self) -> Vec<String> {
-        self.read(Vec::new(), |term| { let grid = term.grid();
+    /// The screen's rows, top to bottom, as a view's `TermCore::row_cells` lays them out: each character with the
+    /// column of its cell and the cells it takes by the cell's flags (2 for `WIDE_CHAR`, the second cell left out,
+    /// 0 for a combining mark), trailing blanks dropped. The core never scrolls its own display, so this is the
+    /// bottom of the content too.
+    pub fn screen_rows(&mut self, actions: &mut Vec<Action>) -> Vec<LaidRow> {
+        self.read(actions, Vec::new(), |term| { let grid = term.grid();
         (0..grid.screen_lines()).map(|row| {
             let line = &grid[Line(row as i32)];
-            let mut text = String::new();
+            let mut cells = Vec::new();
             for col in 0..grid.columns() {
                 let cell = &line[Column(col)];
                 if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) { continue; }
-                text.push(cell.c);
-                if let Some(extra) = cell.zerowidth() { text.extend(extra); }
+                cells.push((cell.c, col, if cell.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 }));
+                if let Some(extra) = cell.zerowidth() { cells.extend(extra.iter().map(|&c| (c, col, 0))); }
             }
-            text.truncate(text.trim_end().len());
-            text
+            while cells.last().is_some_and(|&(c, ..)| c.is_whitespace()) { cells.pop(); }
+            cells.into_iter().collect()
         }).collect() })
     }
     /// The cell of the program's cursor as (row, column) of the screen: Claude Code draws its caret there.
-    pub fn cursor_cell(&self) -> Option<(usize, usize)> {
-        self.read(None, |term| {
+    pub fn cursor_cell(&mut self, actions: &mut Vec<Action>) -> Option<(usize, usize)> {
+        self.read(actions, None, |term| {
             let point = term.grid().cursor.point;
             usize::try_from(point.line.0).ok().filter(|row| *row < term.grid().screen_lines()).map(|row| (row, point.column.0))
         })
@@ -301,6 +299,7 @@ fn rgb(value: &str) -> Rgb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustam_inputbox::ScreenRow;
     fn core() -> Core {
         Core::new(Resize { cols: 80, rows: 24, cell_w: 10, cell_h: 20 }, 1000,
             "cdd6f4".into(), "1e1e2e".into())
@@ -394,27 +393,40 @@ mod tests {
         assert!(text(&replies(c.feed(b"\x1b]4;1;?\x1b\\"))).contains("4;1;rgb:b2b2/1212/2727\x1b\\"));
         assert!(text(&replies(c.feed(b"\x1b]11;?\x07"))).contains("11;rgb:0000/0000/0000"));
     }
+    /// The rows' text, as a test reads them.
+    fn rows(c: &mut Core) -> Vec<String> {
+        c.screen_rows(&mut Vec::new()).iter().map(|row| row.text().to_owned()).collect()
+    }
     #[test]
-    fn a_panic_in_a_read_is_caught_and_the_next_feed_rebuilds_the_core() {
-        let mut c = core();
-        c.feed(b"before");
-        c.panic_read.set(true);
-        assert!(c.screen_rows().is_empty(), "the read panicked and gave its empty answer");
-        // A broken term is not read again: no second panic, empty answers.
-        assert!(c.snapshot().is_empty());
-        assert_eq!(c.cursor_cell(), None);
-        let actions = c.feed(b"after");
-        assert!(actions.iter().any(|a| matches!(a, Action::Reset)), "the core is rebuilt and the view told");
-        assert_eq!(c.screen_rows()[0], "after");
-        assert_eq!(c.cursor_cell(), Some((0, 5)));
-        assert!(!c.snapshot().is_empty());
+    fn a_panic_in_a_read_rebuilds_the_core_at_once() {
         for read in 0..3 {
             let mut c = core();
-            c.panic_read.set(true);
-            match read { 0 => assert!(c.snapshot().is_empty()), 1 => assert_eq!(c.cursor_cell(), None), _ => assert!(c.screen_rows().is_empty()) }
-            assert!(c.resize(Resize { cols: 90, rows: 20, cell_w: 10, cell_h: 20 }).iter().any(|a| matches!(a, Action::Reset)));
-            assert_eq!(c.screen_rows().len(), 20);
+            c.feed(b"before");
+            c.panic_read = true;
+            let mut actions = Vec::new();
+            match read {
+                0 => assert!(c.snapshot(&mut actions).is_empty()),
+                1 => assert_eq!(c.cursor_cell(&mut actions), None),
+                _ => assert!(c.screen_rows(&mut actions).is_empty()),
+            }
+            assert!(matches!(actions.as_slice(), [Action::Reset]), "{read}: rebuilt at the read, the view told");
+            // The next read, with no feed or resize between, is of the new term: its blank screen, not nothing.
+            let mut after = Vec::new();
+            assert_eq!(rows(&mut c), vec![String::new(); 24], "{read}");
+            assert_eq!(c.cursor_cell(&mut after), Some((0, 0)), "{read}");
+            assert!(!c.snapshot(&mut after).is_empty(), "{read}");
+            assert!(after.is_empty(), "{read}: no second reset");
+            assert!(!c.feed(b"after").iter().any(|a| matches!(a, Action::Reset)), "{read}: nothing waits for a feed");
+            assert_eq!(rows(&mut c)[0], "after");
         }
+    }
+    #[test]
+    fn rows_carry_the_cores_columns_and_widths() {
+        let mut c = core();
+        c.feed("a\u{2705}b e\u{301}".as_bytes());
+        let row = c.screen_rows(&mut Vec::new()).swap_remove(0);
+        assert_eq!(row.text(), "a\u{2705}b e\u{301}");
+        assert_eq!(row.cells(), [('a', 0, 1), ('\u{2705}', 1, 2), ('b', 3, 1), (' ', 4, 1), ('e', 5, 1), ('\u{301}', 5, 0)]);
     }
     #[test]
     fn a_term_that_cannot_be_rebuilt_at_its_size_falls_back_to_80_by_24() {
@@ -424,9 +436,9 @@ mod tests {
         let actions = c.feed(b"x");
         assert!(actions.iter().any(|a| matches!(a, Action::Reset)));
         assert_eq!((c.size().cols, c.size().rows), (80, 24));
-        assert_eq!(c.screen_rows().len(), 24);
+        assert_eq!(rows(&mut c).len(), 24);
         c.feed(b"ok");
-        assert_eq!(c.screen_rows()[0], "ok");
+        assert_eq!(rows(&mut c)[0], "ok");
     }
     #[test]
     fn a_thousand_progress_updates_make_one_journal_line() {
@@ -458,7 +470,7 @@ mod tests {
         let actions = c.feed(b"\x1b]7501;state=working\x1b[0mhello\r\n\x1b]7501;state=idle\x07");
         let states: Vec<_> = actions.iter().filter_map(|a| match a { Action::Status { status, .. } => Some(status.state.clone()), _ => None }).collect();
         assert_eq!(states, [StreamState::Working, StreamState::Idle]);
-        assert_eq!(c.screen_rows()[0], "hello");
+        assert_eq!(rows(&mut c)[0], "hello");
         // XTVERSION with a control byte inside the CSI is still answered, once, after what precedes it.
         let out = replies(c.feed(b"\x1b[c\x1b[>\x070q"));
         assert!(out[0].starts_with(b"\x1b[?"), "{out:?}");
