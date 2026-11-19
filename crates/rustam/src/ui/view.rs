@@ -82,6 +82,8 @@ pub(super) fn dimmed(mut button: Node) -> Node {
     button.behave.disabled = true; button.behave.click = false; button.behave.hover = false;
     for child in &mut button.children {
         if let Kind::Leaf(Leaf::Text(spec)) = &mut child.kind { for span in &mut spec.spans { span.color = MUTED; } }
+        // A theme icon of the button (`theme_icons::symbol`) is dimmed as its text is.
+        if let Kind::Leaf(Leaf::Image(spec)) = &mut child.kind && spec.tint.is_some() { spec.tint = Some(MUTED); }
     }
     button
 }
@@ -93,7 +95,14 @@ fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     for (section, rows) in sections.iter().enumerate() {
         if rows.is_empty() { continue; }
         let label = match section { 0 => "Pinned".to_string(), 1 => "Recent".to_string(), 2 => "All".to_string(), _ => format!("Archived {}", rows.len()) };
-        out.push((48.0, section_header(Key::from_text("section").child_number(section as u64), &label, !state.collapsed[section])));
+        let mut head = section_header(Key::from_text("section").child_number(section as u64), &label, !state.collapsed[section]);
+        // The archived projects' head bears the old hub's icon before its words (`sidebar.rs:641`: 16 px, 6 px to the text).
+        if section == 3 {
+            let key = Key::from_text("section").child_number(3).child_text("icon");
+            head.children.insert(0, super::theme_icons::symbol(key, "package-x-generic-symbolic", "", MUTED));
+            head.flex.gap = 6.0;
+        }
+        out.push((48.0, head));
         if state.collapsed[section] { continue; }
         for &i in rows {
             let p = &model.projects[i];
@@ -332,7 +341,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     project_top.style.padding = Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 };
     project_top.children.push(header_button("fold-projects", if state.project_folded { "›" } else { "‹" }, if state.project_folded { "Show project list" } else { "Hide project list" }));
     if !state.project_folded {
-        project_top.children.push(header_button("new-project", "+", "New project (Ctrl+Shift+N)"));
+        project_top.children.push(super::theme_icons::with_symbol(header_button("new-project", "+", "New project (Ctrl+Shift+N)"), "list-add-symbolic"));
         // The field is made by its owner (`search.rs`); the label alone stands in where there is none.
         project_top.children.push(chrome.search_field.take().unwrap_or_else(|| {
             let mut search = text(Key::from_text("search-projects"), "Search projects and sessions", MUTED, 11.0, true);
@@ -367,7 +376,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     session_top.style.padding = Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 };
     session_top.children.push(header_button("fold-sessions", if state.session_folded { "›" } else { "‹" }, if state.session_folded { "Show session list" } else { "Hide session list" }));
     if !state.session_folded {
-        let plus = header_button("new-session", "+", NEW_SESSION_TIP);
+        let plus = super::theme_icons::with_symbol(header_button("new-session", "+", NEW_SESSION_TIP), "list-add-symbolic");
         session_top.children.push(if state.launching { dimmed(plus) } else { plus });
         session_top.children.push(text(Key::from_text("sessions-label"), "Sessions", MUTED, 11.0, true));
         session_top.children.extend(chrome.ring);

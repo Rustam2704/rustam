@@ -1398,10 +1398,17 @@ fn bar(c: &Controls) -> Node {
     n.style.padding = Edges { left: PAD, top: 6.0, right: PAD, bottom: 6.0 };
     let (counter, searching) = (c.counter.clone(), c.searching);
     n.children.push(button(resume_key(), "Resume", 72.0, false, c.resumable));
-    n.children.push(button(refresh_key(), "Refresh", 72.0, false, true));
-    if c.previous { n.children.push(button(previous_key(), "Previous transcript", 150.0, false, true)); }
+    // The old hub's refresh, previous and top are the theme's icons alone with these tooltips (`transcript_page.rs:34-39`).
+    let icon = |button: Node, name: &str, tip: &str| {
+        let mut n = super::theme_icons::with_symbol(button, name);
+        n.size.w = fixed(32.0); n.style.padding.left = 0.0; n.behave.tooltip = Some(tip.into());
+        n
+    };
+    // The labels are the glyphs that stand in where no theme has the icon.
+    n.children.push(icon(button(refresh_key(), "↻", 32.0, false, true), "view-refresh-symbolic", "Read the conversation from disk again"));
+    if c.previous { n.children.push(icon(button(previous_key(), "←", 32.0, false, true), "go-previous-symbolic", "Previous transcript")); }
     n.children.push(button(Key::from_text(READER_TOOLS), "Tool output", 112.0, c.tools, true));
-    n.children.push(button(top_key(), "To start", 80.0, false, c.ready));
+    n.children.push(icon(button(top_key(), "⤒", 32.0, false, c.ready), "go-top-symbolic", "Scroll to the beginning"));
     let mut field = Node::new(find_key(), Kind::Row);
     field.size.w = fill(); field.size.h = fixed(32.0);
     field.flex.align = Align::Center;

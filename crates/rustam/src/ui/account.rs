@@ -172,7 +172,13 @@ impl Strip {
             col.children.push(line);
         }
         for (k, (label, _, works)) in ITEMS.iter().enumerate() {
-            let row = menu_row(item_key(k), label);
+            let key = item_key(k);
+            let mut row = menu_row(key, label);
+            // The old hub's "Settings…" line has its icon before the name (`account.rs:26-65`: 16 px, 10 px to the text).
+            if matches!(ITEMS[k].1, Act::Settings) {
+                row.children.insert(0, super::theme_icons::symbol(key.child_text("icon"), "emblem-system-symbolic", "", TEXT));
+                row.flex.gap = 10.0;
+            }
             col.children.push(if *works { row } else { dimmed(row) });
         }
         if window.is_empty() { return Some(col); }
