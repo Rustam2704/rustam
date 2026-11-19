@@ -1,0 +1,555 @@
+//! What the window (`Ui`) does with the reader: the events it gives it, the clicks on its buttons, sending, the scripts'
+//! steps, the pointer on its text and fields, and the input method at its caret.
+use super::*;
+
+/// Ctrl+Shift with `=` / `+` (or the keypad's plus): 1; with `-` / `_` (keypad minus): -1; with Backspace: 0. `keys` are the keysym as typed,
+/// the key without Shift and the Latin key of the same place (for a layout that is not Latin).
+fn zoom_chord(keys: &[u32], mods: Modifiers) -> Option<i32> {
+    if !(mods.ctrl && mods.shift) || mods.alt || mods.logo { return None; }
+    keys.iter().find_map(|k| match k { 0x3d | 0x2b | 0xffab => Some(1), 0x2d | 0x5f | 0xffad => Some(-1), 0xff08 => Some(0), _ => None })
+}
+
+impl Ui {
+    /// What the reader does with an event, when one is open: the keyboard goes to the field that has it, the focus moves on
+    /// Ctrl+F, Esc and a press of the pointer. True when the event was taken.
+    pub(in crate::ui) fn reader_key(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        // The modifiers are followed while the reader is closed too: a Shift held when it opens is known.
+        match ev {
+            InputEvent::Modifiers(mods) | InputEvent::Key { mods, .. } => self.reader.mods = *mods,
+            _ => {}
+        }
+        if !self.reader.is_open() { return false; }
+        let focus = self.reader.focus();
+        let (composing, searching) = (focus == Focus::Compose, focus == Focus::Search);
+        let used = match ev {
+            InputEvent::Key { keysym, unshifted, base, mods, text, pressed: true, .. } => {
+                let plain_ctrl = mods.ctrl && !mods.alt && !mods.logo;
+                if let Some(dir) = zoom_chord(&[*keysym, *unshifted, *base], *mods) { self.reader.zoom(dir); true }
+                else if plain_ctrl && !mods.shift && *unshifted == 0x66 { self.reader.focus_find() }
+                // Ctrl+Shift+O (with Alt: open-path's menu); the key as typed or its Latin key in a layout that is not Latin.
+                else if mods.ctrl && mods.shift && !mods.logo && (*unshifted == 0x6f || *base == 0x6f) { self.reader_open_path(mods.alt); true }
+                else if composing {
+                    match self.reader.compose_key(*keysym, *unshifted, *mods, text.as_deref(), cx) {
+                        Compose::Ignored => false,
+                        Compose::Edited => true,
+                        Compose::Send => { self.reader_send(cx); true }
+                    }
+                }
+                // Ctrl+C and Ctrl+Shift+C in the text copy its selection.
+                else if !searching && plain_ctrl && *unshifted == 0x63 { self.reader_copy(cx) }
+                // Ctrl+A in the text selects the whole conversation shown, as the old hub's text view does.
+                else if !searching && plain_ctrl && !mods.shift && *unshifted == 0x61 { self.reader_select_all(cx) }
+                // Esc in the text lets its selection go first; the next Esc clears the search (below).
+                else if !searching && *keysym == 0xff1b && self.reader.ready_mut().is_some_and(Ready::unselect) { true }
+                else {
+                    let done = self.reader.key(*keysym, *unshifted, *mods, text.as_deref(), cx);
+                    let m = TextMeasure::new(cx, &self.measures);
+                    match done {
+                        FindKey::Ignored => false,
+                        FindKey::Edited => { self.reader.find_sync(&m, self.state.scale120); true }
+                        FindKey::Step(dir) => self.reader.step(dir, &m, self.state.scale120),
+                    }
+                }
+            }
+            InputEvent::Pasted { board, content } if composing => {
+                // A bare picture announced without its bytes: the composer asks for the picture itself.
+                if *content == Pasted::Image { cx.paste_picture(*board); } else { self.reader.compose_paste(content); }
+                true
+            }
+            // Files dropped on the composer's box: it takes the keyboard and the files go in as a paste of copied files.
+            InputEvent::Dropped { x, y, content: content @ Pasted::Files(_) } if self.over_composer(*x, *y) => {
+                self.reader.set_focus(Focus::Compose);
+                self.reader.compose_paste(content);
+                true
+            }
+            InputEvent::Pasted { content, .. } if searching => {
+                if let Pasted::Text(text) = content { let m = TextMeasure::new(cx, &self.measures); self.reader.find_paste(text, &m, self.state.scale120); }
+                true
+            }
+            InputEvent::Preedit { text, cursor } if composing => self.reader.compose_preedit(text, *cursor),
+            InputEvent::Commit(t) if composing => self.reader.compose_commit(t),
+            InputEvent::Preedit { text, cursor } if searching => self.reader.find_preedit(text, *cursor),
+            InputEvent::Commit(t) if searching => { let m = TextMeasure::new(cx, &self.measures); self.reader.find_commit(t, &m, self.state.scale120) }
+            InputEvent::PointerButton { x, y, button: 0x110, pressed: true } => {
+                let point = self.point(*x, *y);
+                let hit = rustam_tree::hit(&self.laid, point);
+                // The field clicked gets the keyboard from its own click (`reader_click`); a press elsewhere takes it away.
+                // A press on the search field also puts its caret under the pointer (`FieldPointer`).
+                // A press on the composer puts its caret under the pointer, or selects (`ViewPointer`); it takes the keyboard
+                // without its caret going to the end (`reader_click` then finds the focus there).
+                let moved = if hit.contains(&find_key()) { self.reader.set_focus(Focus::Search) | self.reader_find_press(point, (*x, *y), cx) }
+                    else if hit.contains(&compose_field_key()) { self.reader_compose_press(point, (*x, *y), cx) }
+                    else if composing && !hit.contains(&compose_field_key()) && !hit.contains(&compose_send_key()) { self.reader.set_focus(Focus::Text) }
+                    else { false };
+                // A press on a paragraph gives the text the keyboard and begins a selection there.
+                let on_text = self.reader.ready().is_some_and(|r| r.frame.paras.iter().any(|p| hit.contains(&para_key(p.id))));
+                let moved = moved | (on_text && self.reader.set_focus(Focus::Text));
+                let chose = on_text && self.reader_spot(point, cx).is_some_and(|spot| self.reader.text_press(spot, (*x, *y), cx.now()));
+                if moved || chose { self.rebuild(cx); }
+                return false;
+            }
+            // The right button on the text: its menu (the GTK view's own in the old hub), the selection kept.
+            InputEvent::PointerButton { x, y, button: 0x111, pressed: true } if self.reader.ready().is_some() && !self.reader.dragging() => {
+                let point = self.point(*x, *y);
+                if !rustam_tree::hit(&self.laid, point).contains(&READER_SCROLL) { return false; }
+                self.reader.set_focus(Focus::Text);
+                let copy = self.reader.text_selection().is_some();
+                self.open_reader_menu(point, copy, cx);
+                return true;
+            }
+            InputEvent::PointerMove { x, y } if self.reader.open.as_ref().is_some_and(|r| r.compose.pointer.held()) => {
+                if self.reader_compose_drag(self.point(*x, *y), cx) { self.rebuild(cx); }
+                return true;
+            }
+            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.reader.open.as_ref().is_some_and(|r| r.compose.pointer.held()) => {
+                // The selection made in the composer goes to the primary selection, as a GTK text view's does.
+                if let Some(text) = self.reader.open.as_mut().and_then(|r| r.compose.release()) { cx.copy(Board::Primary, text); }
+                return false;
+            }
+            InputEvent::PointerMove { x, y } if self.reader.ready().is_some_and(|r| r.find_pointer.held()) => {
+                if self.reader_find_drag(self.point(*x, *y), cx) { self.rebuild(cx); }
+                return true;
+            }
+            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.reader.ready().is_some_and(|r| r.find_pointer.held()) => {
+                // The selection made in the field goes to the primary selection, as a GTK entry's does.
+                if let Some(ready) = self.reader.ready_mut() && ready.find_pointer.release() && let Some(text) = ready.find.selected_text() { cx.copy(Board::Primary, text); }
+                return false;
+            }
+            InputEvent::PointerMove { x, y } if self.reader.dragging() => { self.reader_drag(self.point(*x, *y), cx.now(), cx); return true; }
+            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.reader.dragging() => {
+                let (cleared, text) = self.reader.ready_mut().map_or((false, None), Ready::release);
+                // The selection made goes to the primary selection, as the terminal's does when its button goes up.
+                if let Some(text) = text { cx.copy(Board::Primary, text); }
+                if cleared { self.rebuild(cx); }
+                return false;
+            }
+            _ => false,
+        };
+        if used { self.rebuild(cx); }
+        used
+    }
+    /// A click on the composer. `None` when the key is not its own.
+    pub(in crate::ui) fn reader_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        if key == compose_field_key() { return Some(self.reader.set_focus(Focus::Compose)); }
+        if key == compose_send_key() { return Some(self.reader_send(cx)); }
+        if key == resume_key() {
+            // The same act as the "Resume" item of the row's menu.
+            if let Some(row) = self.reader.row() { self.run_act(Act::Resume, Target::Session(row), cx); }
+            return Some(true);
+        }
+        if key == refresh_key() { return Some(self.reader_refresh(false, cx)); }
+        if key == previous_key() { return Some(self.reader.open_previous()); }
+        if key == top_key() { return Some(self.reader.scroll_to_start()); }
+        if key == actions_key() { return Some(self.reader_actions()); }
+        None
+    }
+    /// "Refresh" (`again` false) or the row chosen a second time (`again` true). True when something changed on screen.
+    pub(in crate::ui) fn reader_refresh(&mut self, again: bool, cx: &mut Cx) -> bool {
+        match if again { self.reader.again() } else { self.reader.refresh() } {
+            Refresh::Busy => false,
+            Refresh::Asked => true,
+            Refresh::Unchanged => { self.toast("Nothing new in this conversation", cx); true }
+        }
+    }
+    /// "Actions": the six items of the row's menu that act on the conversation, in a menu under the button.
+    fn reader_actions(&mut self) -> bool {
+        let Some(row) = self.reader.row() else { return false };
+        let Some(rect) = self.laid.get(actions_key()).map(|i| i.rect) else { return false };
+        self.open_actions(row, Point { x: rect.x, y: rect.bottom() })
+    }
+    /// The script's `reader-previous`, `reader-refresh`, `reader-actions`: the click on that button.
+    pub(in crate::ui) fn script_reader(&mut self, key: Key, cx: &mut Cx) -> (usize, u64) {
+        if self.reader_click(key, cx).unwrap_or(false) { self.rebuild(cx) } else { (0, 0) }
+    }
+    /// The header of the open reader: the name of its row, the folder of the project, and whether the row has a conversation to resume.
+    pub(in crate::ui) fn reader_head(&self) -> Option<Head> {
+        let row = self.reader.row()?;
+        let session = self.model.sessions.iter().find(|s| s.id == row)?;
+        let cwd = self.model.projects.iter().find(|p| p.id == session.project_id).map(|p| p.dir.display().to_string()).unwrap_or_default();
+        Some(Head { title: session.name.clone(), cwd, resumable: session.claude.is_some() })
+    }
+    /// "Send" or Enter: a session that resumes this conversation starts, with the text as its first message (the launch of the
+    /// "Resume" item, with a message and without a new name). Nothing is sent while the text is blank or an earlier start is
+    /// awaited. The text stays in the field until the session comes up. True when something changed on screen.
+    pub(in crate::ui) fn reader_send(&mut self, cx: &mut Cx) -> bool {
+        let Some(text) = self.reader.compose_text() else { return false };
+        let Some(row) = self.reader.row() else { return false };
+        // A tab of this window runs the conversation: the text goes into its input box, nothing starts (`launch.rs`).
+        let running = self.model.sessions.iter().find(|s| s.id == row).and_then(|s| s.claude.clone());
+        if let Some(done) = running.and_then(|c| self.reader_send_live(row, &c, text.clone(), cx)) { return done; }
+        if self.link.is_waiting() { return false; }
+        let Some((project_id, conversation)) = self.model.sessions.iter().find(|s| s.id == row).and_then(|s| s.claude.clone().map(|c| (s.project_id, c))) else {
+            self.toast_error("This conversation has no id to resume", cx);
+            return true;
+        };
+        let Some((dir, name)) = self.project_dir(project_id) else { self.toast_error("The project has no folder", cx); return true };
+        self.launch_program(vec![self.settings.claude_bin.clone()], dir, project_id, &name, None, Some(conversation), None, false, Some(text), cx);
+        if !self.reader_start_sent(row) {
+            let why = self.state.note.clone().unwrap_or_else(|| "the session was not started".to_owned());
+            self.toast_error(why, cx);
+        }
+        true
+    }
+    /// The loop woke the window: the readings and the composer's work that came are taken, what failed is told.
+    pub(in crate::ui) fn reader_wake(&mut self, cx: &mut Cx) {
+        let changed = self.reader.take();
+        for why in std::mem::take(&mut self.reader.errors) { self.toast_error(why, cx); }
+        if changed { self.rebuild(cx); }
+    }
+    /// The script's `compose-attach PATH`: the composer takes the keyboard and the file is pasted into it, as a paste of copied files.
+    pub(in crate::ui) fn reader_attach(&mut self, path: PathBuf, cx: &mut Cx) -> bool {
+        if !self.reader.is_open() { return false; }
+        self.reader.set_focus(Focus::Compose);
+        self.reader.compose_paste(&Pasted::Files(vec![path]));
+        self.reader_wake(cx);
+        true
+    }
+    /// Whether the window point (`x`, `y`) is over the open composer's box, nothing standing over it: a drop of files there is
+    /// the composer's (`Content::accepts_drop` asks it while a drag moves).
+    pub(in crate::ui) fn over_composer(&self, x: f64, y: f64) -> bool {
+        self.reader.is_open() && rustam_tree::hit(&self.laid, self.point(x, y)).contains(&compose_field_key())
+    }
+    /// The script's `compose-drop PATH`: the file is dropped at the middle of the composer's box, as a drag from a file manager
+    /// ends there (the window is asked whether it takes it, then gets the drop).
+    pub(in crate::ui) fn script_compose_drop(&mut self, path: PathBuf, cx: &mut Cx) -> (usize, u64) {
+        let Some(r) = self.laid.get(compose_field_key()).map(|i| i.rect) else { return (0, 0) };
+        let k = f64::from(self.state.scale120.max(1)) / 120.0;
+        let (x, y) = ((f64::from(r.x) + f64::from(r.w) / 2.0) / k, (f64::from(r.y) + f64::from(r.h) / 2.0) / k);
+        if !crate::app::Content::accepts_drop(self, x, y) { return (0, 0); }
+        crate::app::Content::event(self, InputEvent::Dropped { x, y, content: Pasted::Files(vec![path]) }, cx);
+        self.reader_wake(cx);
+        self.rebuild(cx)
+    }
+    /// The place of the text under the device point `p`: in the paragraph of the tree whose rectangle has its height (the gap
+    /// under a paragraph is its own), on the line and between the characters nearest to it; above the paragraphs of the tree the
+    /// beginning of the first, below them the end of the last. The layout is the painter's (the paragraph's own text and width).
+    /// With the place, the lines on screen of its paragraph (for three clicks; none when its text is not laid out).
+    fn reader_spot(&self, p: Point, cx: &Cx) -> Option<(Spot, Rows)> {
+        let ready = self.reader.ready()?;
+        let placed: Vec<(&Para, RectPx)> = ready.frame.paras.iter().filter_map(|q| self.laid.get(para_key(q.id)).map(|i| (q, i.rect))).collect();
+        let (first, last) = (placed.first()?, placed.last()?);
+        let (para, edge) = if p.y < first.1.y { (first.0, Some(0)) }
+            else if p.y >= last.1.bottom() { (last.0, Some(full_of(&ready.blocks[last.0.id as usize]).len())) }
+            else { (placed.iter().find(|(_, r)| p.y >= r.y && p.y < r.bottom())?.0, None) };
+        let block = para.id as usize;
+        let Some(text) = self.laid.get(para_key(para.id).child_text("text")).map(|i| i.rect) else {
+            return edge.map(|at| (Spot { block, at }, Vec::new()));
+        };
+        let measure = |s: &str, st: &TextStyle| cx.measure_text(s, st);
+        let lines = text::layout(&para.spec, Some(text.w), self.state.scale120.max(1), measure);
+        let full: String = para.spec.spans.iter().map(|s| s.text.as_str()).collect();
+        let at = edge.unwrap_or_else(|| spot_in(&full, &lines, measure, (p.x - text.x, p.y - text.y)));
+        Some((Spot { block, at }, display_rows(&full, &lines)))
+    }
+    /// The pointer moved with the button held on the text, to the device point `p` (or it stays there and the moment of the
+    /// next step came, `reader_edge`). Above or below the text the reader scrolls by the distance the pointer is out, and the
+    /// selection runs to the edge of the text there. While the pointer stays out and the reader did scroll, the drag keeps the
+    /// moment of the next step (`EDGE_STEP` on), as GTK's text view scrolls on at every frame; back inside, at the end of the
+    /// conversation, or with the button up (the drag goes) there is no moment.
+    fn reader_drag(&mut self, p: Point, now: Instant, cx: &mut Cx) {
+        let Some(area) = self.laid.get(READER_SCROLL).map(|i| i.rect) else { return };
+        let out = if p.y < area.y { p.y - area.y } else if p.y >= area.bottom() { p.y - area.bottom() + 1 } else { 0 };
+        let mut scrolled = false;
+        if out != 0 && let Some(ready) = self.reader.ready_mut() {
+            let (viewport, before) = (ready.viewport, ready.pager.offset());
+            ready.pager.scroll_by(i64::from(out), viewport);
+            scrolled = ready.pager.offset() != before;
+            self.rebuild(cx);
+        }
+        if let Some(drag) = self.reader.ready_mut().and_then(|r| r.drag.as_mut()) {
+            drag.edge = scrolled.then(|| (p, now + EDGE_STEP));
+        }
+        let inside = Point { x: p.x, y: p.y.clamp(area.y, (area.bottom() - 1).max(area.y)) };
+        if let Some((spot, rows)) = self.reader_spot(inside, cx) && self.reader.ready_mut().is_some_and(|r| r.drag_to(spot, &rows)) { self.rebuild(cx); }
+    }
+    /// The loop's slot came: when the moment of the drag's next step is here, the reader scrolls on to the held pointer
+    /// (`reader_drag` at its last point). True when it was the drag's moment.
+    pub(in crate::ui) fn reader_edge(&mut self, now: Instant, cx: &mut Cx) -> bool {
+        let Some((p, due)) = self.reader.ready().and_then(|r| r.drag.as_ref()?.edge) else { return false };
+        if due > now { return false; }
+        self.reader_drag(p, now, cx);
+        true
+    }
+    /// The window lets go every gesture it holds (`Ui::event`: the pointer left the window or the window lost the keyboard, so
+    /// the release will not come): the drag on the text ends as its release would, its selection kept and given to the primary
+    /// selection, and with the drag goes the moment of its scroll past the edge (`edge_due`); a press held in the search field
+    /// ends the same way. True when the view changed.
+    pub(in crate::ui) fn reader_let_go(&mut self, cx: &mut Cx) -> bool {
+        // A press held in the composer ends the same way.
+        if let Some(text) = self.reader.open.as_mut().and_then(|r| r.compose.release()) { cx.copy(Board::Primary, text); }
+        let Some(ready) = self.reader.ready_mut() else { return false };
+        let field = if ready.find_pointer.release() { ready.find.selected_text() } else { None };
+        let (cleared, text) = ready.release();
+        for text in field.into_iter().chain(text) { cx.copy(Board::Primary, text); }
+        cleared
+    }
+    /// The place of the search field's editor under the device point `p` (see `field_pos`).
+    fn find_pos_at(&self, p: Point, cx: &Cx) -> Option<Pos> {
+        let text = self.laid.get(find_text_key())?.rect;
+        Some(field_pos(&self.reader.ready()?.find, (FIND_SIZE, false, None), self.state.scale120, cx, (p.x - text.x, p.y - text.y)))
+    }
+    /// A press of the left button on the search field at the device point `p` (`at`: logical): its caret goes under the pointer,
+    /// or two and three clicks select (`FieldPointer::press`). True when the reader is ready.
+    fn reader_find_press(&mut self, p: Point, at: (f64, f64), cx: &Cx) -> bool {
+        let (shift, pos) = (self.reader.mods.shift, self.find_pos_at(p, cx).unwrap_or(Pos::START));
+        let Some(ready) = self.reader.ready_mut() else { return false };
+        ready.find_pointer.press(&mut ready.find, pos, at, cx.now(), shift);
+        true
+    }
+    /// A press of the left button on the composer at the device point `p` (`at`: logical): the field takes the keyboard (its caret
+    /// staying where the press puts it) and the caret goes under the pointer, or two and three clicks select
+    /// (`Composer::press`). The place is found in the field's text as laid out now (its content box, scrolled). True when a
+    /// reader is open.
+    fn reader_compose_press(&mut self, p: Point, at: (f64, f64), cx: &Cx) -> bool {
+        let (scale, shift, now) = (self.state.scale120, self.reader.mods.shift, cx.now());
+        let text = self.laid.get(compose_text_key()).map(|i| i.inner);
+        let Some(reader) = self.reader.open.as_mut() else { return false };
+        reader.focus = Focus::Compose;
+        if let Some(t) = text { reader.compose.press((p.x - t.x, p.y - t.y), t.w, scale, (at, now, shift), |s: &str, st: &TextStyle| cx.measure_text(s, st)); }
+        true
+    }
+    /// The pointer moved with the button held since a press in the composer: the selection runs on to the place under it.
+    fn reader_compose_drag(&mut self, p: Point, cx: &Cx) -> bool {
+        let scale = self.state.scale120;
+        let Some(t) = self.laid.get(compose_text_key()).map(|i| i.inner) else { return false };
+        self.reader.open.as_mut().is_some_and(|r| r.compose.drag((p.x - t.x, p.y - t.y), t.w, scale, |s: &str, st: &TextStyle| cx.measure_text(s, st)))
+    }
+    /// The script's `compose-press DX,DY` (and `compose-move`, `compose-release`): the pointer step at the point DX, DY logical
+    /// points from the top left of the composer's text as laid out now.
+    pub(in crate::ui) fn script_compose_pointer(&mut self, step: super::PointerStep, (dx, dy): (f64, f64), cx: &mut Cx) -> (usize, u64) {
+        let Some(t) = self.laid.get(compose_text_key()).map(|i| i.inner) else { return (0, 0) };
+        let k = f64::from(self.state.scale120.max(1)) / 120.0;
+        let (x, y) = (f64::from(t.x) / k + dx, f64::from(t.y) / k + dy);
+        let ev = match step {
+            super::PointerStep::Move => InputEvent::PointerMove { x, y },
+            super::PointerStep::Press | super::PointerStep::Release => InputEvent::PointerButton { x, y, button: 0x110, pressed: step == super::PointerStep::Press },
+        };
+        crate::app::Content::event(self, ev, cx);
+        (0, 0)
+    }
+    /// The pointer moved with the button held since a press in the search field: the selection runs to the place under it.
+    fn reader_find_drag(&mut self, p: Point, cx: &Cx) -> bool {
+        let Some(pos) = self.find_pos_at(p, cx) else { return false };
+        self.reader.ready_mut().is_some_and(|r| r.find_pointer.drag(&mut r.find, pos))
+    }
+    /// Ctrl+C in the text: its selection goes to the clipboard. True when the reader is ready (the key is the reader's).
+    fn reader_copy(&mut self, cx: &mut Cx) -> bool {
+        if self.reader.ready().is_none() { return false; }
+        if let Some(text) = self.reader.text_selection() { cx.copy(Board::Clipboard, text); }
+        true
+    }
+    /// The script's `reader-select A B`: words A to B of the shown text are selected (and go to the primary selection).
+    pub(in crate::ui) fn reader_select(&mut self, first: usize, last: usize, cx: &mut Cx) -> bool {
+        if !self.reader.ready_mut().is_some_and(|r| r.select_words(first, last)) { return false; }
+        if let Some(text) = self.reader.text_selection() { cx.copy(Board::Primary, text); }
+        true
+    }
+    /// Ctrl+A in the text: everything shown is selected and goes to the primary selection (as a selection made by the
+    /// pointer does). True when the reader is ready (the key is the reader's).
+    fn reader_select_all(&mut self, cx: &mut Cx) -> bool {
+        let Some(ready) = self.reader.ready_mut() else { return false };
+        if ready.select_all() && let Some(text) = ready.selected_text() { cx.copy(Board::Primary, text); }
+        true
+    }
+    /// Whether the text the reader's menu (`Target::Reader`) was opened on is still shown.
+    pub(in crate::ui) fn reader_menu_holds(&self) -> bool { self.reader.ready().is_some() }
+    /// An item of the text's menu: Copy is Ctrl+C, Select All is Ctrl+A.
+    pub(in crate::ui) fn reader_menu_act(&mut self, act: Act, cx: &mut Cx) {
+        match act {
+            Act::ReaderCopy => { self.reader_copy(cx); }
+            Act::ReaderSelectAll if self.reader_select_all(cx) => { self.rebuild(cx); }
+            _ => {}
+        }
+    }
+    /// The script's `reader-menu X Y`: the right button at the point (X, Y) of the text (points from its top left corner),
+    /// by the pointer's own route.
+    pub(in crate::ui) fn script_reader_menu(&mut self, x: f64, y: f64, cx: &mut Cx) -> (usize, u64) {
+        let Some(r) = self.laid.get(READER_SCROLL).map(|i| i.rect) else { return (0, 0) };
+        let k = f64::from(self.state.scale120) / 120.0;
+        let (x, y) = (f64::from(r.x) / k + x, f64::from(r.y) / k + y);
+        use crate::wl::input::InputEvent;
+        for ev in [InputEvent::PointerMove { x, y }, InputEvent::PointerButton { x, y, button: 0x111, pressed: true }, InputEvent::PointerButton { x, y, button: 0x111, pressed: false }] {
+            crate::app::Content::event(self, ev, cx);
+        }
+        (0, 0)
+    }
+    /// The script's `reader-copy`: Ctrl+C in the text.
+    pub(in crate::ui) fn reader_copy_script(&mut self, cx: &mut Cx) -> bool { self.reader.set_focus(Focus::Text); self.reader_copy(cx) }
+    /// Ctrl+Shift+O: the selected text of the composer (trimmed, `@` and quotes taken off) is opened with open-path, with its menu
+    /// when `menu` (the old hub's `composer_chord` and `open_path_text`); without a selection in the composer that has the keyboard,
+    /// the selection of the conversation. Nothing selected, or only blanks: nothing is started. True when open-path was asked.
+    pub(in crate::ui) fn reader_open_path(&mut self, menu: bool) -> bool {
+        // The composer's selection while it has the keyboard and a selection; else the selection of the conversation.
+        let own = if self.reader.focus() == Focus::Compose { self.reader.compose_selection() } else { None };
+        let Some(selected) = own.or_else(|| self.reader.text_selection()) else { return false };
+        let text = selected.trim().trim_start_matches('@').trim_matches('"').trim();
+        if text.is_empty() { return false; }
+        let mut command = std::process::Command::new(crate::term::OPEN_PATH);
+        if menu { command.arg("--menu"); }
+        command.arg(text);
+        let dir = self.reader.row().and_then(|row| self.model.sessions.iter().find(|s| s.id == row))
+            .and_then(|s| self.model.projects.iter().find(|p| p.id == s.project_id)).map(|p| p.dir.clone());
+        if let Some(dir) = dir.filter(|d| d.is_dir()) { command.current_dir(dir); }
+        if let Err(error) = (self.link.hooks.spawn)(self.handle.as_ref(), command) { eprintln!("rustam: {}: {error}", crate::term::OPEN_PATH); }
+        true
+    }
+    /// A start the window waited for failed: the owner is told; when it carried a reader's message (`reader`, its row),
+    /// that field keeps its text and can send again (another reader's field is not touched).
+    pub(in crate::ui) fn reader_start_failed(&mut self, reader: Option<u64>, cx: &mut Cx) {
+        if let Some(reader) = reader { self.reader.compose_failed(reader); }
+        if let Some(why) = self.state.note.clone() { self.toast_error(why, cx); }
+    }
+    /// After every layout: the input method stands at the caret of the field that has the keyboard (the composer or the search
+    /// field), and is let go when neither has it.
+    pub(in crate::ui) fn reader_ime(&mut self, cx: &mut Cx) {
+        let free = self.dialog.is_none() && self.menu.is_none();
+        // The caret's place in the field's text as laid out now (`caret::ime_area`): the composer's scrolled with its text.
+        let field = match (free, self.reader.open.as_ref()) {
+            (true, Some(reader)) if reader.focus == Focus::Compose => Some(compose_text_key()),
+            (true, Some(Reader { focus: Focus::Search, body: Body::Ready(_), .. })) => Some(find_text_key()),
+            _ => None,
+        };
+        match field.and_then(|key| super::caret::ime_area(&self.root, &self.laid, key, self.state.scale120, cx)) {
+            Some(area) => { cx.ime(Some(area)); self.reader.ime_on.set(true); }
+            None => if self.reader.ime_on.replace(false) { cx.ime(None); },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::testing::*;
+    use crate::ui::menu::{self, Rights};
+
+    #[test]
+    fn ctrl_f_escape_and_a_click_move_the_one_focus_and_the_fields_do_not_share_keys() {
+        let (mut ui, mut cx, _) = compose_rig("focus");
+        chord(&mut ui, &mut cx, 'f', false);
+        assert_eq!(ui.reader.focus(), Focus::Search);
+        type_in(&mut ui, &mut cx, "needle");
+        assert_eq!((ui.reader.query(), value(&ui).as_str()), (Some("needle"), ""), "the keys went to the search");
+        press(&mut ui, &mut cx, 0xff1b, false);
+        assert_eq!(ui.reader.focus(), Focus::Text);
+        into_composer(&mut ui, &mut cx);
+        type_in(&mut ui, &mut cx, "abc");
+        assert_eq!((ui.reader.query(), value(&ui).as_str()), (Some(""), "abc"), "the keys went to the composer, none to the search");
+        press(&mut ui, &mut cx, 0xff1b, false);
+        assert_eq!((ui.reader.focus(), value(&ui).as_str()), (Focus::Text, "abc"), "Esc in the composer leaves the text in it");
+        assert!(!cx.take_quit(), "and does not quit");
+        assert_eq!(cx.take_ime(), Some(None), "the input method is let go");
+        into_composer(&mut ui, &mut cx);
+        chord(&mut ui, &mut cx, 'f', false);
+        assert_eq!(ui.reader.focus(), Focus::Search, "Ctrl+F from the composer");
+        into_composer(&mut ui, &mut cx);
+        let at = centre(&ui, find_key());
+        click(&mut ui, &mut cx, at);
+        assert_eq!(ui.reader.focus(), Focus::Search, "a click on the search field");
+        into_composer(&mut ui, &mut cx);
+        let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
+        click(&mut ui, &mut cx, (f64::from(scroll.x + 40), f64::from(scroll.y + 40)));
+        assert_eq!(ui.reader.focus(), Focus::Text, "a click on the text");
+        assert_eq!(value(&ui), "abc");
+    }
+    #[test]
+    fn the_actions_menu_has_the_six_items_of_the_rows_menu_and_show_location_is_the_same_act() {
+        let (mut ui, mut cx, spawned) = file_rig(&Rc::default(), None);
+        let at = centre(&ui, actions_key());
+        click(&mut ui, &mut cx, at);
+        let open = ui.menu.clone().expect("the menu is open");
+        assert!(open.actions && matches!(open.target, menu::Target::Session(1)));
+        let labels: Vec<_> = open.items.iter().map(|i| i.label).collect();
+        assert_eq!(labels, ["Fork", "Copy reference", "Send reference to current session", "Continue in new session…", "Rename…", "Show location"]);
+        assert_eq!((0..16).filter(|k| ui.laid.get(menu::item_key(*k)).is_some()).count(), 6);
+        let row_menu = menu::items_of(&ui.model, menu::Target::Session(1), Rights { write: false, delete: false }).unwrap();
+        for item in &open.items { assert_eq!(row_menu.iter().find(|r| r.label == item.label), Some(item), "{}", item.label); }
+        assert_eq!(open.items[5].act, Some(menu::Act::ShowLocation));
+        ui.run_script(ScriptAction::MenuItem(5), &mut cx);
+        assert_eq!(*spawned.borrow(), vec![("xdg-open".to_string(), vec!["/nowhere".to_string()])], "the act of the row menu's item");
+        assert!(ui.menu.is_none());
+        // The dimming rules are the row menu's: a row without a conversation id cannot be forked.
+        ui.model.sessions[0].claude = None;
+        let items = menu::actions_of(&ui.model, 1, Rights { write: false, delete: false }).unwrap();
+        assert!(items[0].act.is_none() && items[1].act.is_none() && items[4].act.is_some() && items[5].act.is_some());
+        ui.run_script(ScriptAction::ReaderActions, &mut cx);
+        assert!(ui.menu.as_ref().is_some_and(|m| m.items[0].act.is_none()), "the open menu follows the model");
+    }
+
+    // ---- Ctrl+Shift+O, the text's menu ----
+    fn open_chord(ui: &mut Ui, cx: &mut Cx, alt: bool) {
+        let mods = crate::wl::input::Modifiers { ctrl: true, shift: true, alt, ..Default::default() };
+        ui.event(InputEvent::Key { raw: 9, keysym: 'O' as u32, unshifted: 'o' as u32, base: 'o' as u32, keypad: false, text: None, mods, pressed: true, repeat: false }, cx);
+    }
+    #[test]
+    fn ctrl_shift_o_opens_the_selected_text_with_open_path_and_alt_asks_for_its_menu() {
+        let (mut ui, mut cx, spawned) = file_rig(&Rc::default(), None);
+        into_composer(&mut ui, &mut cx);
+        type_in(&mut ui, &mut cx, "  @\"/tmp/a b.txt\"  ");
+        open_chord(&mut ui, &mut cx, false);
+        assert!(spawned.borrow().is_empty(), "nothing selected: nothing started");
+        chord(&mut ui, &mut cx, 'a', true);
+        open_chord(&mut ui, &mut cx, false);
+        open_chord(&mut ui, &mut cx, true);
+        let program = crate::term::OPEN_PATH.to_string();
+        assert_eq!(*spawned.borrow(), vec![(program.clone(), vec!["/tmp/a b.txt".to_string()]), (program, vec!["--menu".to_string(), "/tmp/a b.txt".to_string()])]);
+        assert_eq!(value(&ui), "  @\"/tmp/a b.txt\"  ", "the chord does not edit the text");
+        type_in(&mut ui, &mut cx, "   ");
+        chord(&mut ui, &mut cx, 'a', true);
+        open_chord(&mut ui, &mut cx, false);
+        assert_eq!(spawned.borrow().len(), 2, "only blanks selected: nothing started");
+    }
+    /// The right button on the text opens its menu: Copy (dimmed without a selection) puts the selection on the clipboard,
+    /// Select All selects all of it; the menu goes with the text.
+    #[test]
+    fn the_right_button_on_the_text_gives_copy_and_select_all() {
+        let (mut ui, mut cx, _) = file_rig(&Rc::default(), None);
+        ui.reader.sync(None);
+        ui.reader.sync(Some((1, Path::new("/nowhere/a.jsonl"))));
+        assert!(ui.reader.finish(1, Ok(transcript())));
+        ui.rebuild(&mut cx);
+        let menu = |ui: &Ui| ui.menu.as_ref().map(|m| (m.target, m.items.iter().map(|i| (i.label, i.act)).collect::<Vec<_>>()));
+        ui.run_script(ScriptAction::ReaderMenu(20.0, 20.0), &mut cx);
+        assert_eq!(menu(&ui), Some((Target::Reader, vec![("Copy", None), ("Select All", Some(Act::ReaderSelectAll))])), "nothing selected: Copy is dimmed");
+        ui.run_script(ScriptAction::MenuClose, &mut cx);
+        ui.run_script(ScriptAction::ReaderSelect(1, 1), &mut cx);
+        let word = chosen_text(&ui).unwrap();
+        cx.take_copies();
+        ui.run_script(ScriptAction::ReaderMenu(20.0, 20.0), &mut cx);
+        assert_eq!(menu(&ui).map(|m| m.1[0]), Some(("Copy", Some(Act::ReaderCopy))));
+        assert_eq!(chosen_text(&ui).as_deref(), Some(word.as_str()), "the right button keeps the selection");
+        ui.run_script(ScriptAction::MenuItem(0), &mut cx);
+        assert!(ui.menu.is_none());
+        assert_eq!(cx.take_copies(), vec![(Board::Clipboard, word)]);
+        ui.run_script(ScriptAction::ReaderMenu(20.0, 20.0), &mut cx);
+        ui.run_script(ScriptAction::MenuItem(1), &mut cx);
+        assert!(chosen_text(&ui).is_some_and(|t| t.contains("message 0") && t.contains("message 1")), "{:?}", chosen_text(&ui));
+        // The menu goes with the text.
+        ui.run_script(ScriptAction::ReaderMenu(20.0, 20.0), &mut cx);
+        assert!(ui.menu.is_some());
+        ui.reader.sync(None);
+        ui.rebuild(&mut cx);
+        assert!(ui.menu.is_none());
+        assert!(matches!(crate::ui::parse_script("reader-menu 5 6").unwrap().as_slice(), [ScriptAction::ReaderMenu(5.0, 6.0)]));
+    }
+    #[test]
+    fn ctrl_shift_o_takes_the_selection_of_the_conversation_when_the_composer_has_none() {
+        let (mut ui, mut cx, spawned) = file_rig(&Rc::default(), None);
+        let mut t = transcript();
+        t.blocks[1].text = "see /tmp/x.txt".into();
+        ui.reader.sync(None);
+        ui.reader.sync(Some((1, Path::new("/nowhere/a.jsonl"))));
+        assert!(ui.reader.finish(1, Ok(t)));
+        ui.rebuild(&mut cx);
+        ui.run_script(ScriptAction::ReaderSelect(6, 6), &mut cx);
+        assert_eq!(chosen_text(&ui).as_deref(), Some("/tmp/x.txt"));
+        open_chord(&mut ui, &mut cx, false);
+        into_composer(&mut ui, &mut cx);
+        type_in(&mut ui, &mut cx, "@/tmp/own");
+        open_chord(&mut ui, &mut cx, true);
+        chord(&mut ui, &mut cx, 'a', true);
+        open_chord(&mut ui, &mut cx, false);
+        let program = crate::term::OPEN_PATH.to_string();
+        assert_eq!(*spawned.borrow(), vec![(program.clone(), vec!["/tmp/x.txt".to_string()]), (program.clone(), vec!["--menu".to_string(), "/tmp/x.txt".to_string()]), (program, vec!["/tmp/own".to_string()])],
+            "the conversation's selection, also from the composer without its own; the composer's when it has one");
+    }
+}
