@@ -56,10 +56,29 @@ fn cells_cache_and_cursor() {
     for y in 0..m.cell_h { for x in m.cell_w..4*m.cell_w {
         let p=((y*4*m.cell_w+x)*4) as usize; assert_eq!(&buf[p..p+3],&[0,0,0]);
     }}
-    g.paint_row(&mut buf,cols,[0;3],&cells,Some(CursorPaint { col:3, shape:CursorShape::Block, color:[8,9,10], wide:false }));
+    g.paint_row(&mut buf,cols,[0;3],&cells,Some(CursorPaint { col:3, shape:CursorShape::Block, color:[8,9,10], text:[0;3], wide:false }));
     for y in 0..m.cell_h { for x in 3*m.cell_w..4*m.cell_w {
         let p=((y*4*m.cell_w+x)*4) as usize; assert_eq!(&buf[p..p+3],&[8,9,10]);
     }}
+}
+
+/// The character under a block cursor is drawn in the cursor's text colour, not in the cell's background: on a cell
+/// with a coloured background the letter keeps the cursor's text colour (VTE's `set_color_cursor_foreground`).
+#[test]
+fn the_letter_under_a_block_cursor_takes_the_cursors_text_color() {
+    let mut g=Glyphs::new(FontSpec { family: "monospace".into(), px: 15.4 }).unwrap();
+    let m=g.metrics(); let cols=2;
+    let mut buf=vec![0; cols as usize*m.cell_w as usize*m.cell_h as usize*4];
+    let mut cells=[cell(0,'W')]; cells[0].bg=[0,0,200]; cells[0].fg=[0,200,0];
+    let (fill,text)=([240,240,240],[200,0,0]);
+    g.paint_row(&mut buf,cols,[0;3],&cells,Some(CursorPaint { col:0, shape:CursorShape::Block, color:fill, text, wide:false }));
+    let mut seen=std::collections::HashSet::new();
+    for y in 0..m.cell_h { for x in 0..m.cell_w {
+        let p=((y*cols as u32*m.cell_w+x)*4) as usize; seen.insert([buf[p],buf[p+1],buf[p+2]]);
+    }}
+    assert!(seen.contains(&text),"the letter's own pixels are the cursor's text colour: {seen:?}");
+    assert!(seen.contains(&fill),"the rest of the cell is the cursor: {seen:?}");
+    assert!(!seen.contains(&cells[0].bg) && !seen.contains(&cells[0].fg),"neither the cell's background nor its text colour: {seen:?}");
 }
 
 #[test]

@@ -96,8 +96,9 @@ fn glyph_cell(c: &Cell) -> GCell<'_> {
     }
 }
 
-/// An unfocused window shows the block cursor hollow.
-fn cursor_paint(c: Cursor, focused: bool) -> Option<CursorPaint> {
+/// An unfocused window shows the block cursor hollow. `color` is the core's (the program's OSC 12, or the table's);
+/// the letter under a block cursor is the table's `CURSOR_FG`.
+fn cursor_paint(c: Cursor, focused: bool, color: [u8; 3]) -> Option<CursorPaint> {
     let shape = match c.shape {
         CursorShape::Block if focused => GShape::Block,
         CursorShape::Block | CursorShape::HollowBlock => GShape::HollowBlock,
@@ -105,7 +106,7 @@ fn cursor_paint(c: Cursor, focused: bool) -> Option<CursorPaint> {
         CursorShape::Beam => GShape::Beam,
         CursorShape::Hidden => return None,
     };
-    Some(CursorPaint { col: c.col, shape, color: palette::CURSOR, wide: c.wide })
+    Some(CursorPaint { col: c.col, shape, color, text: palette::CURSOR_FG, wide: c.wide })
 }
 
 impl Image {
@@ -199,7 +200,7 @@ impl Image {
         let started = Instant::now();
         let cells = core.row(row);
         let mut converted: Vec<GCell<'_>> = cells.iter().map(glyph_cell).collect();
-        let mut cursor = cursor.filter(|c| c.row == row).and_then(|c| cursor_paint(c, focused));
+        let mut cursor = cursor.filter(|c| c.row == row).and_then(|c| cursor_paint(c, focused, core.cursor_color()));
         // The preview stands on the cursor's cell and to the right of it; the terminal's own cursor is not drawn
         // under it (the input method has its own).
         let preview = match (&self.preedit, core.cursor_cell()) {
@@ -504,5 +505,41 @@ mod tests {
         let cells = p("абв", Some((2, 4))).cells(0, 10);
         assert_eq!(cells.iter().map(|c| c.marked).collect::<Vec<_>>(), vec![false, true, false]);
         assert!(p("абв", Some((2, 2))).cells(0, 10).iter().all(|c| !c.marked));
+    }
+
+    /// The colours seen in the cell (`row`, `col`) of the picture.
+    fn cell_colors(image: &Image, row: u16, col: u16) -> std::collections::HashSet<[u8; 3]> {
+        let pixels = image.in_order();
+        let width = image.width() as usize;
+        let (x0, y0) = (usize::from(col) * image.cell_w as usize, usize::from(row) * image.cell_h as usize);
+        let mut seen = std::collections::HashSet::new();
+        for y in y0..y0 + image.cell_h as usize {
+            for x in x0..x0 + image.cell_w as usize {
+                let p = (y * width + x) * 4;
+                seen.insert([pixels[p], pixels[p + 1], pixels[p + 2]]);
+            }
+        }
+        seen
+    }
+
+    /// The block cursor takes the program's colour (OSC 12) and the table's again after OSC 112; the letter under it
+    /// is the table's `CURSOR_FG` on any background, not the cell's background (as the old hub's VTE draws it).
+    #[test]
+    fn the_cursor_is_the_programs_color_and_its_letter_the_tables() {
+        let mut g = glyphs();
+        // a letter on blue, the cursor brought back onto it
+        let (mut core, mut image) = screen(&mut g, b"\x1b[44mW\x1b[m\x1b[D");
+        let seen = cell_colors(&image, 0, 0);
+        assert!(seen.contains(&palette::CURSOR) && seen.contains(&palette::CURSOR_FG), "{seen:?}");
+        assert!(!seen.contains(&palette::ANSI[4]), "not the cell's background: {seen:?}");
+        core.feed(b"\x1b]12;#ff0000\x07");
+        let frame = core.take_frame();
+        image.apply(&core, &frame, &mut g, true, &Stats::default());
+        let seen = cell_colors(&image, 0, 0);
+        assert!(seen.contains(&[0xff, 0, 0]) && !seen.contains(&palette::CURSOR), "OSC 12: {seen:?}");
+        core.feed(b"\x1b]112\x07");
+        let frame = core.take_frame();
+        image.apply(&core, &frame, &mut g, true, &Stats::default());
+        assert!(cell_colors(&image, 0, 0).contains(&palette::CURSOR), "OSC 112 gives the table's colour back");
     }
 }

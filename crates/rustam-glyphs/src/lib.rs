@@ -18,8 +18,9 @@ pub struct Cell<'a> {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CursorShape { Block, Beam, Underline, HollowBlock }
+/// `color` fills the cursor; `text` is the colour of the character under a block cursor (VTE's cursor foreground).
 #[derive(Clone, Copy, Debug)]
-pub struct CursorPaint { pub col: u16, pub shape: CursorShape, pub color: [u8; 3], pub wide: bool }
+pub struct CursorPaint { pub col: u16, pub shape: CursorShape, pub color: [u8; 3], pub text: [u8; 3], pub wide: bool }
 
 struct FontFace { path: PathBuf, index: i32, qt: Option<ft::QtFace> }
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
@@ -132,8 +133,8 @@ impl Glyphs {
             if cell.col >= cols { continue; }
             let x = cell.col as u32 * m.cell_w;
             let width = if cell.wide { 2 } else { 1 };
-            let cur_block = cursor.is_some_and(|c| c.col == cell.col && c.shape == CursorShape::Block);
-            let fg = if cur_block { cell.bg } else { cell.fg };
+            let under_block = cursor.filter(|c| c.col == cell.col && c.shape == CursorShape::Block);
+            let fg = under_block.map_or(cell.fg, |c| c.text);
             if drawing::special(buf, cols, m, x, cell.c, fg, cell.bg) {
                 // special glyphs occupy the exact cell area
             } else {

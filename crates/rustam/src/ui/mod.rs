@@ -74,8 +74,6 @@ use self::view::{DROP_TAB, FOREIGN_MONITOR, FOREIGN_READ, FOREIGN_SHOW, READER_S
 #[derive(Default)]
 pub struct UiStats {
     pub rebuilds: AtomicU64, pub layouts: AtomicU64, pub marked_area: AtomicU64,
-    /// The rectangles the rebuilds marked (with `marked_area`: what a step of the script changed on the screen).
-    pub marks: AtomicU64,
     /// Events of each kind taken from the data sources, and full loads started.
     pub records: AtomicU64, pub gone: AtomicU64, pub bg_changed: AtomicU64, pub bg: AtomicU64, pub tasks: AtomicU64, pub loads: AtomicU64,
 }
@@ -461,7 +459,6 @@ impl Ui {
         }
         let (count, area) = node_host::mark_moved(&self.laid, &next, cx);
         self.stats.marked_area.fetch_add(area, Ordering::Relaxed);
-        self.stats.marks.fetch_add(count as u64, Ordering::Relaxed);
         self.laid = next;
         reconcile(&mut self.state.tree, &self.laid);
         self.place_pane(cx);
@@ -1385,6 +1382,21 @@ mod tests {
         assert!(cx.take_marks(full).iter().any(strip), "on the column: the node was told and its slider goes dark");
         ui.event(InputEvent::PointerMove { x: 110.0, y: 300.0 }, &mut cx);
         assert!(!cx.take_marks(full).iter().any(strip), "told once");
+    }
+    /// A script step over the terminal reports what the node marked (its slider lights up), not only what a rebuild of
+    /// the tree marked: the rig read `marks=0 area=0` for steps whose change is plainly on the screen.
+    #[test]
+    fn a_step_over_the_terminal_reports_the_nodes_marks() {
+        let (mut ui, mut cx, _) = with_session();
+        ui.sync_pane(false);
+        ui.rebuild(&mut cx);
+        let term = ui.laid.get(TERM_VIEW).expect("the terminal is laid out").rect;
+        let _ = cx.take_marks(Rect::new(0, 0, 1405, 942));
+        let rebuilt = ui.stats.marked_area.load(Ordering::Relaxed);
+        let step = ScriptAction::Pointer(PointerStep::Move, f64::from(term.right() - 6), f64::from(term.y + term.h / 2));
+        let (marks, area) = ui.run_step(step, &mut cx);
+        assert_eq!(ui.stats.marked_area.load(Ordering::Relaxed), rebuilt, "no rebuild of the tree marked anything: the marks are the node's");
+        assert!(marks > 0 && area > 0, "the slider lit up and the step says so: {marks} {area}");
     }
     #[test]
     fn every_fixed_button_is_found_by_its_own_key() {

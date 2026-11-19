@@ -226,7 +226,7 @@ impl Content for Attached {
     }
     fn timer(&mut self, now: Instant, cx: &mut Cx) {
         if let Some(action) = self.schedule.take_due(now) {
-            let marked = self.run_script(action.clone(), cx);
+            let marked = node_host::step_marks(cx, |cx| { let _ = self.run_script(action.clone(), cx); });
             node_host::script_done(&action, marked);
         }
         if node_host::node_due(&mut self.pane_due, now) { self.with_pane(cx, |pane, cx| pane.timer(now, cx)); }

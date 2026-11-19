@@ -1,12 +1,11 @@
 //! The steps of `--script`: what each one is (`ScriptAction`), how a line of them is read (`parse_script`), when each
 //! is due (`Schedule`) and what it does in the window (`Ui::run_script`). The window only asks the schedule for the due
 //! step and runs it (`Ui::timer`).
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use crate::app::{Content, Cx};
 use crate::wl::input::{InputEvent, Modifiers, TouchPhase};
 use rustam_tree::{Key, Point};
-use super::{Chord, Side, Ui, UiStats, account, bar, delete, icon_picker, move_picker, new_session, quick_ref, reader, reorder};
+use super::{Chord, Side, Ui, account, bar, delete, icon_picker, move_picker, new_session, quick_ref, reader, reorder};
 use super::menu::RowKind;
 use super::text::TextMeasure;
 use super::view::{PROJECT_SCROLL, READER_SCROLL};
@@ -230,15 +229,12 @@ fn dialog_key_events(keysym: u32) -> [InputEvent; 2] {
 }
 
 impl Ui {
-    /// One step of the script and what it changed on the screen: the rectangles and the area every rebuild of the step
-    /// marked, whoever made it. A step that opens a dialog, presses the pointer or shows a toast rebuilds inside the act it
-    /// calls, and its branch of `run_script` has no rebuild of its own to return.
+    /// One step of the script and what it changed on the screen: the rectangles and the area every mark of the step put
+    /// into the pass, whoever made it (a rebuild, the terminal node's repaint). A step that opens a dialog, presses the
+    /// pointer or shows a toast marks inside the act it calls, and its branch of `run_script` has no rebuild of its own to
+    /// return.
     pub(super) fn run_step(&mut self, action: ScriptAction, cx: &mut Cx) -> (u64, u64) {
-        let seen = |s: &UiStats| (s.marks.load(Ordering::Relaxed), s.marked_area.load(Ordering::Relaxed));
-        let before = seen(&self.stats);
-        let _ = self.run_script(action, cx);
-        let after = seen(&self.stats);
-        (after.0 - before.0, after.1 - before.1)
+        super::node_host::step_marks(cx, |cx| { let _ = self.run_script(action, cx); })
     }
     pub(super) fn run_script(&mut self, action: ScriptAction, cx: &mut Cx) -> (usize, u64) {
         match action {

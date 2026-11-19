@@ -271,6 +271,15 @@ pub(super) fn mark_moved(old: &Laid, next: &Laid, cx: &mut Cx) -> (usize, u64) {
     (dirty.len(), area)
 }
 
+/// What `step` marked on the screen: the rectangles and their area every mark of it put into the pass, whoever made it
+/// (a rebuild of the tree, the terminal node's repaint of its rows, its scrollbar). Read from the pass (`Cx::marked`).
+pub(super) fn step_marks(cx: &mut Cx, step: impl FnOnce(&mut Cx)) -> (u64, u64) {
+    let before = cx.marked();
+    step(cx);
+    let after = cx.marked();
+    (after.0 - before.0, after.1 - before.1)
+}
+
 /// The line a script step leaves on stderr: what it marked (the rig reads `marks=0 area=0` as a step that changed nothing).
 pub(super) fn script_done(action: &ScriptAction, (count, area): (impl std::fmt::Display, u64)) {
     eprintln!("script {action:?}: marks={count} area={area}");
