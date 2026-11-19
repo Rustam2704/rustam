@@ -98,6 +98,9 @@ pub struct Model {
     /// The rows that stand for a delegate's run (`claude -p`, `codex-task` and the like: `SessionMeta.is_delegate` of the
     /// store). Saved, they are not listed among the saved conversations but under the fold "Delegate runs (N)".
     pub delegates: std::collections::HashSet<u64>,
+    /// The rows that are a reader tab: the open row of a tab's saved conversation, which says "Read-only" (made by
+    /// `Ui::inject_dead` and `order_tabs`). Its menu begins with "Close" (`menu.rs`), whatever the row says.
+    pub readers: std::collections::HashSet<u64>,
 }
 
 pub const RECENT: usize = 8;

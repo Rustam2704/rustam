@@ -1046,6 +1046,7 @@ impl Content for Ui {
         if self.toasts.expire(now) { self.rebuild(cx); }
         self.touch_timer(now, cx);
         if self.tip.expire(now, &self.laid) { self.rebuild(cx); }
+        self.reader_edge(now, cx);
         if self.save_timer(now) { self.rebuild(cx); }
         self.sync_pane_focus(cx);
         self.request_dues(cx);
