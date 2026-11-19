@@ -24,8 +24,10 @@ fn main() -> Result<(), String> {
         if program.is_empty() { return Err("--start -- needs a program".into()); }
         let project_dir = env::current_dir().map_err(|e| e.to_string())?;
         let launch_name = project_dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        // a run outside the window, like `rustam-ctl run`: the file name decides
+        let claude = launch::is_claude(&program[0]);
         let pending = launch::start_session_nowait(SessionRequest { program, project_dir, launch_name,
-            cols: 138, rows: 53, cell_w: 10, cell_h: 20, colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, prompt: None, fullscreen: false })
+            cols: 138, rows: 53, cell_w: 10, cell_h: 20, colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, prompt: None, fullscreen: false, claude })
             .map_err(|e| e.to_string())?;
         println!("start id={} job={}", pending.id, pending.job);
     }

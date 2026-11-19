@@ -41,6 +41,8 @@ pub struct Session {
     name: String,
     cwd: String,
     pid: u32,
+    /// The program is Claude Code (`--claude` of the command line): only then are the plugin's events taken.
+    claude: bool,
     pub state: ProgramState,
     pub view: Option<u64>,
     pub view_params: Option<ViewParams>,
@@ -58,12 +60,13 @@ pub struct HelloResult {
     pub core_actions: Vec<Action>,
 }
 impl Session {
-    pub fn new(id: String, name: String, cwd: String, pid: u32) -> Self {
+    pub fn new(id: String, name: String, cwd: String, pid: u32, claude: bool) -> Self {
         Self {
             id,
             name,
             cwd,
             pid,
+            claude,
             state: ProgramState::Running,
             view: None,
             view_params: None,
@@ -310,8 +313,8 @@ impl Session {
         HookOutcome { reply: Message::Accepted, update }
     }
     fn check_sender(&self, sender: Option<u32>, parent_of: impl Fn(u32) -> Option<u32>) -> Result<(), String> {
-        if self.name != "claude" {
-            return Err(format!("the program is {}, not claude", self.name));
+        if !self.claude {
+            return Err(format!("the program is {}, not Claude Code", self.name));
         }
         if self.rules.exit.is_some() {
             return Err("the program has exited".into());
@@ -437,7 +440,8 @@ mod tests {
         // the program's shell tool (200's child); 400 a stranger from another tree.
         let tree = HashMap::from([(200, 100), (300, 250), (250, 100), (400, 1)]);
         let parent_of = |pid| tree.get(&pid).copied();
-        let mut s = Session::new("id".into(), "claude".into(), "/".into(), 100);
+        // Claude Code under another file name: the launcher's word decides, not the name.
+        let mut s = Session::new("id".into(), "cc-wrapper".into(), "/".into(), 100, true);
         let start = hook("SubagentStart", serde_json::json!({"session_id": "s", "agent_id": "a1"}));
         let ok = s.on_hook_event(Some(200), start.clone(), parent_of);
         assert_eq!(ok.reply, Message::Accepted);
@@ -461,8 +465,11 @@ mod tests {
         assert_eq!(s.agents.by_id.len(), 1);
 
         // A program that is not Claude Code accepts nothing, even from its own child.
-        let mut sh = Session::new("id".into(), "bash".into(), "/".into(), 100);
+        let mut sh = Session::new("id".into(), "bash".into(), "/".into(), 100, false);
         assert!(matches!(sh.on_hook_event(Some(200), start.clone(), parent_of).reply, Message::Rejected(_)));
+        // Nor one called `claude` that its launcher did not say is Claude Code.
+        let mut named = Session::new("id".into(), "claude".into(), "/".into(), 100, false);
+        assert!(matches!(named.on_hook_event(Some(200), start.clone(), parent_of).reply, Message::Rejected(_)));
         // Nor does a program that has already exited.
         s.apply(rules::Event::ProgramExit { code: Some(0), signal: None, job_empty: true });
         assert!(matches!(s.on_hook_event(Some(200), start, parent_of).reply, Message::Rejected(_)));
@@ -472,7 +479,7 @@ mod tests {
     fn session_id_and_counts_are_journaled_once() {
         let tree = HashMap::from([(200, 100)]);
         let parent_of = |pid| tree.get(&pid).copied();
-        let mut s = Session::new("id".into(), "claude".into(), "/".into(), 100);
+        let mut s = Session::new("id".into(), "claude".into(), "/".into(), 100, true);
         let start = hook("SessionStart", serde_json::json!({"session_id": "c1", "source": "startup"}));
         let out = s.on_hook_event(Some(200), start.clone(), parent_of);
         assert_eq!(out.update.notes.len(), 1);

@@ -8,8 +8,9 @@ use rustam_client::{launch::SessionRequest, plugin};
 use std::{env, path::PathBuf};
 #[cfg(test)]
 use rustam_proto::unit::PropValue;
+use rustam_client::launch::is_claude;
 #[cfg(test)]
-use rustam_client::launch::{is_claude, add_environment};
+use rustam_client::launch::add_environment;
 #[cfg(test)]
 use std::{fs::File, io::Read};
 
@@ -113,9 +114,11 @@ fn run(name: Option<String>, project: Option<String>, detach: bool, nested: bool
     };
     let launch_name = name.unwrap_or_else(|| project.file_name().unwrap_or_default().to_string_lossy().into_owned());
     let size = session::terminal_size();
+    // Outside the window there are no settings naming Claude Code: the file name decides.
+    let claude = program.first().is_some_and(|p| is_claude(p));
     let id = rustam_client::launch::start_session(SessionRequest { program, project_dir: project, launch_name,
         cols: size.cols, rows: size.rows, cell_w: size.cell_w, cell_h: size.cell_h,
-        colors: Default::default(), plugin_dirs: extra_plugin_dirs, resume: None, fork: false, prompt: None, fullscreen: false }).map_err(|e| e.to_string())?;
+        colors: Default::default(), plugin_dirs: extra_plugin_dirs, resume: None, fork: false, prompt: None, fullscreen: false, claude }).map_err(|e| e.to_string())?;
     eprintln!("{id}");
     if detach { Ok(0) } else { session::attach(&id, &session::AttachOptions { resize: true, no_take: false, nested }) }
 }

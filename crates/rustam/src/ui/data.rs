@@ -1482,6 +1482,26 @@ mod ui_tests {
         }
     }
     #[test]
+    fn the_program_of_the_settings_is_claude_code_under_any_file_name() {
+        let w = world(vec![]);
+        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cfg-wrapper");
+        ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "/opt/x/cc-wrapper", true));
+        ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
+        let trusted = Rc::new(RefCell::new(Vec::new()));
+        let seen = trusted.clone();
+        ui.link.hooks.trust = Box::new(move |dir| { seen.borrow_mut().push(dir.to_path_buf()); Ok(true) });
+        ui.run_script(crate::ui::ScriptAction::NewSession, &mut cx);
+        let log = requests.borrow();
+        let r = &log[0];
+        assert_eq!((r.program.as_slice(), r.claude, r.fullscreen), (["/opt/x/cc-wrapper".to_string()].as_slice(), true, true));
+        assert_eq!(r.plugin_dirs, [PathBuf::from("/p")]);
+        assert_eq!(trusted.borrow().len(), 1, "the folder is trusted for Claude Code");
+        // a tab of that program resumes and takes the redo key like a `claude` tab
+        assert!(super::super::launch::tab_runs_claude("/opt/x/cc-wrapper attach j", "/opt/x/cc-wrapper"));
+        assert!(super::super::launch::tab_runs_claude("/usr/bin/claude", "/opt/x/cc-wrapper"), "a run outside the window: the name decides");
+        assert!(!super::super::launch::tab_runs_claude("/opt/x/cc-wrapper2", "/opt/x/cc-wrapper") && !super::super::launch::tab_runs_claude("sh", "/opt/x/cc-wrapper"));
+    }
+    #[test]
     fn without_the_plugin_folder_the_request_has_none_and_the_default_program() {
         let w = world(vec![]);
         let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cfg-noplugin");
