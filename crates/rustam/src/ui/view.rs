@@ -186,11 +186,10 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         }));
     }
     // "Sessions" folds the saved conversations and the delegates' runs with their own fold (the old hub's rule: the fold
-    // of the runs is there only while "Sessions" is open); both are folded until clicked.
-    if !saved.is_empty() || !delegates.is_empty() {
-        out.push((48.0, section_header(sessions_header_key(), "Sessions", state.sessions_open)));
-        if state.sessions_open { out.extend(saved.into_iter().map(&row)); }
-    }
+    // of the runs is there only while "Sessions" is open); both are folded until clicked. The header is there always, with
+    // nothing under it too (the old hub's `workspace.rs:448`).
+    out.push((48.0, section_header(sessions_header_key(), "Sessions", state.sessions_open)));
+    if state.sessions_open { out.extend(saved.into_iter().map(&row)); }
     if state.sessions_open && !delegates.is_empty() {
         let label = format!("{} Delegate runs ({})", if state.delegates_open { "▾" } else { "▸" }, delegates.len());
         out.push((40.0, plain_row(delegates_key(), &label, None)));
@@ -312,8 +311,6 @@ pub struct Chrome {
     pub search_field: Option<Node>, pub search_rows: Option<Vec<(f32, Node)>>,
     /// Which pinned and open rows may be dragged and where the line of a drag shows (made by `reorder.rs`).
     pub reorder: super::reorder::Lanes,
-    /// The menu button of the header, after the ring (made by `header_menu.rs`).
-    pub header_menu: Option<Node>,
 }
 /// The tooltip of the session column's "+": the old hub's header button "New session" (`window.rs:117`), which this
 /// "+" stands in for (its own column "+" said only "New session", `workspace.rs:89`).
@@ -374,7 +371,6 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
         session_top.children.push(if state.launching { dimmed(plus) } else { plus });
         session_top.children.push(text(Key::from_text("sessions-label"), "Sessions", MUTED, 11.0, true));
         session_top.children.extend(chrome.ring);
-        session_top.children.extend(chrome.header_menu);
     }
     let session_entries = if state.session_folded { session_rail_entries(model, state) } else { session_entries(model, state, &chrome.reorder.open) };
     let session_offset = state.tree.scroll.get(&SESSION_SCROLL).copied().unwrap_or_default().y;
@@ -507,6 +503,9 @@ pub(super) mod delegate_tests {
         let open = ViewState { sessions_open: true, ..ViewState::default() };
         assert_eq!(label(&session_entries(&model, &open, &lane), sessions_header_key()).as_deref(), Some("▾  Sessions"));
         assert_eq!(&session_ring(&model, &open)[ring.len()..], &[6, 12], "open: the saved rows follow the open ones");
+        // A project with no saved conversation and no run has the header too (the old hub pushed it always).
+        let bare = Model { sessions: Vec::new(), ..model };
+        assert_eq!(label(&session_entries(&bare, &open, &lane), sessions_header_key()).as_deref(), Some("▾  Sessions"));
     }
     #[test]
     fn a_click_on_sessions_and_the_script_step_fold_it_and_another_project_keeps_it() {

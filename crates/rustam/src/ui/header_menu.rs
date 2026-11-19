@@ -1,9 +1,11 @@
-//! The menu of the window's header (the old hub's `MenuButton`, `window.rs:118-125`): "Generate missing summaries",
+//! The items of the old hub's header menu (its `MenuButton`, `window.rs:118-125`): "Generate missing summaries",
 //! "Cancel summary generation", "Quit"; and the batch the first item starts (`window.rs:14-45`, `:272-303`).
 //!
 //! Who owns what:
-//! - the menu: the window's one menu field `Ui.menu` (`menu.rs`) with the target `Target::Window`; its items are made
-//!   here from the window's state at every rebuild (`header_items`), so they follow the right and the batch;
+//! - the items: shown in the account menu at the bottom left, after a separator (the owner's decision 19.11: the
+//!   header has no menu button, so "Sessions" has its whole width; `account.rs`). They are made here from the window's
+//!   state at every rebuild (`header_items`), so they follow the right and the batch; their acts run with the target
+//!   `Target::Window` (`menu.rs`, `run_act`);
 //! - the batch: `Ui.batch`, one field — the projects to do, the one waited for and whether "Cancel" was chosen. It is
 //!   made by "Generate missing summaries" (none is made while one runs) and goes when the queue ends or is cancelled.
 //!   The next project starts on the event of the result of the one before (`summary_done` → `batch_result`), with no
@@ -12,10 +14,8 @@
 //! - the generator and its "it runs" list: the overview's `Summaries` (`overview.rs`), the same one the page's button
 //!   uses; a generator that still runs when the window leaves goes with the process's helpers (`stop_helpers`).
 use std::path::{Path, PathBuf};
-use rustam_tree::{Color, Justify, Key, Node, Point, logical_px};
 use super::Ui;
-use super::menu::{self, Act, Item, Menu, Target};
-use super::widgets::{fixed, icon_button};
+use super::menu::{Act, Item};
 use crate::app::Cx;
 
 /// The old hub's texts.
@@ -26,23 +26,9 @@ pub const CANCELLED: &str = "Summary generation cancelled";
 /// Why "Generate missing summaries" is off without the right to write the registry (the batch writes every summary there).
 pub const NO_SUMMARIES: &str = "Generating summaries is available after the old hub is replaced";
 
-pub fn button_key() -> Key { Key::from_text("header-menu") }
-
 /// The batch: the projects in the order the store lists them, the position of the one waited for, "Cancel" chosen.
 #[derive(Debug)]
 pub struct Batch { paths: Vec<PathBuf>, at: usize, cancelled: bool }
-
-/// The button: the old hub's `open-menu-symbolic`, tooltip "Menu"; the size of the usage ring beside it.
-pub fn button() -> Node {
-    let mut n = icon_button(button_key(), "☰");
-    n.size.w = fixed(BUTTON); n.size.h = fixed(BUTTON);
-    n.flex.justify = Justify::Center;
-    n.style.radius = BUTTON / 2.0;
-    n.behave.tooltip = Some("Menu".into());
-    n
-}
-/// The usage ring's button (`usage.rs`).
-const BUTTON: f32 = 28.0;
 
 impl Ui {
     /// The items as the window stands now. "Generate missing summaries" is off without the right (it says why) and
@@ -55,16 +41,6 @@ impl Ui {
             Item { label: CANCEL, act: running.then_some(Act::CancelSummaries), danger: false, why: None, shown: None },
             Item { label: "Quit", act: Some(Act::Quit), danger: false, why: None, shown: None },
         ]
-    }
-    /// A click on the menu button: the menu opens under it, its right edge at the button's (a menu already open goes).
-    /// True when it opened.
-    pub(super) fn open_header_menu(&mut self) -> bool {
-        let Some(b) = self.laid.get(button_key()).map(|i| i.rect) else { return false };
-        let width = logical_px(menu::WIDTH, self.state.scale120);
-        let at = Point { x: (b.x + b.w - width).max(0), y: b.y + b.h };
-        self.state.tree.set_overlay_dim(menu::menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
-        self.menu = Some(Menu { anchor: at, target: Target::Window, items: self.header_items(), actions: false, sends: false });
-        true
     }
     /// "Generate missing summaries": the projects with no summary of their own, one after another. Nothing when a batch
     /// runs or without the right. True when a batch started.
@@ -119,10 +95,6 @@ impl Ui {
         self.batch_next(cx);
         self.rebuild(cx);
     }
-    /// The script's `header-menu`: the click on the button.
-    pub(super) fn script_header_menu(&mut self, cx: &mut Cx) -> (usize, u64) {
-        if self.open_header_menu() { self.rebuild(cx) } else { (0, 0) }
-    }
 }
 
 #[cfg(test)]
@@ -133,7 +105,8 @@ mod tests {
     use std::rc::Rc;
     use super::*;
     use super::super::foreign::tests::{Rig, click, rig};
-    use super::super::menu::item_key;
+    use rustam_tree::Key;
+    use super::super::account::{self, item_key};
     use super::super::registry::{Gate, Sink};
     use super::super::parse_script;
 
@@ -189,31 +162,44 @@ mod tests {
         r.ui.toasts.dismiss(std::time::Instant::now());
         out
     }
-    fn labels(r: &Rig) -> Vec<(&'static str, bool)> { r.ui.menu.as_ref().unwrap().items.iter().map(|i| (i.label, i.act.is_some())).collect() }
+    /// The items after the separator of the open account menu: the label and whether the item works. Each is laid out,
+    /// a working one takes clicks, a dimmed one without a reason takes none.
+    fn labels(r: &Rig) -> Vec<(&'static str, bool)> {
+        assert!(r.ui.account.open, "the account menu is open");
+        r.ui.header_items().iter().enumerate().map(|(k, i)| {
+            let laid = r.ui.laid.get(item_key(account::ITEMS.len() + k)).expect("the item is laid out");
+            assert_eq!(laid.behave.click, i.act.is_some() || i.why.is_some(), "{}", i.label);
+            (i.label, i.act.is_some())
+        }).collect()
+    }
 
     #[test]
-    fn the_button_opens_the_three_items_and_cancel_works_only_during_a_batch() {
+    fn the_account_menu_has_the_three_items_after_a_separator_and_cancel_works_only_during_a_batch() {
         let (mut r, _, _) = window("k2-menu", None);
-        assert!(r.ui.laid.get(button_key()).is_some(), "the button is in the header");
-        click(&mut r, button_key());
+        assert!(r.ui.laid.get(Key::from_text("header-menu")).is_none(), "no menu button in the header");
+        click(&mut r, account::bar_key());
         assert_eq!(labels(&r), [(GENERATE, true), (CANCEL, false), ("Quit", true)]);
-        let (menu, b) = (r.ui.laid.get(menu::menu_key()).unwrap().rect, r.ui.laid.get(button_key()).unwrap().rect);
-        assert!(menu.y >= b.y + b.h - 1 && (menu.x + menu.w - (b.x + b.w)).abs() <= 1, "under the button, right edges together: {menu:?} {b:?}");
-        click(&mut r, item_key(2));
-        assert!(r.cx.take_quit(), "Quit quits");
+        assert_eq!(account::item_index(item_key(0), account::ITEMS.len() + 3), Some(0), "Settings… stays first");
+        let menu = r.ui.laid.get(account::menu_key()).unwrap().rect;
+        let (sep, quit) = (r.ui.laid.get(account::menu_key().child_text("separator")).unwrap().rect, r.ui.laid.get(item_key(3)).unwrap().rect);
+        assert!(sep.y >= r.ui.laid.get(item_key(0)).unwrap().rect.bottom() && sep.bottom() <= r.ui.laid.get(item_key(1)).unwrap().rect.y, "the separator between");
+        assert!(menu.y >= 0 && quit.bottom() <= menu.bottom() && menu.bottom() <= r.ui.state.viewport.h, "every item inside the menu and the window: {menu:?} {quit:?}");
+        click(&mut r, item_key(3));
+        assert!(!r.ui.account.open && r.cx.take_quit(), "Quit quits");
     }
     #[test]
     fn the_batch_goes_one_by_one_on_the_results_and_one_error_does_not_stop_it() {
         let (mut r, log, started) = window("k2-batch", Some("/b"));
-        run(&mut r, "header-menu;menu-item 0");
+        run(&mut r, "account-menu;account-item 1");
+        assert!(!r.ui.account.open, "the chosen item closes the menu");
         assert_eq!(*started.borrow(), [PathBuf::from("/a")], "one at a time");
         assert_eq!(toasts(&mut r), ["1/3 … /a"]);
-        run(&mut r, "header-menu");
+        run(&mut r, "account-menu");
         assert_eq!(labels(&r), [(GENERATE, false), (CANCEL, true), ("Quit", true)], "a second batch is not offered");
-        run(&mut r, "menu-item 0");
+        run(&mut r, "account-item 1");
         assert!(!r.ui.generate_summaries(&mut r.cx), "nor started");
         assert_eq!(started.borrow().len(), 1);
-        run(&mut r, "menu-close");
+        run(&mut r, "usage-close");
         r.ui.summary_done(Path::new("/a"), Ok("A text".into()), &mut r.cx);
         assert_eq!(*started.borrow(), [PathBuf::from("/a"), PathBuf::from("/b")], "the next on the result");
         r.ui.summary_done(Path::new("/b"), Ok("B text".into()), &mut r.cx);
@@ -227,32 +213,34 @@ mod tests {
     #[test]
     fn cancel_stops_the_queue_after_the_project_that_runs_and_says_cancelled() {
         let (mut r, log, started) = window("k2-cancel", None);
-        run(&mut r, "header-menu;menu-item 0");
+        run(&mut r, "account-menu;account-item 1");
         toasts(&mut r);
-        run(&mut r, "header-menu;menu-item 1");
+        run(&mut r, "account-menu;account-item 2");
         assert!(r.ui.batch.is_some(), "the running generator is not stopped");
         r.ui.summary_done(Path::new("/a"), Ok("A".into()), &mut r.cx);
         assert_eq!(*log.borrow(), ["claude /a A"], "its result is still written");
         assert_eq!(*started.borrow(), [PathBuf::from("/a")], "nothing more starts");
         assert_eq!(toasts(&mut r), [CANCELLED]);
         assert!(r.ui.batch.is_none());
-        run(&mut r, "header-menu");
+        run(&mut r, "account-menu");
         assert_eq!(labels(&r), [(GENERATE, true), (CANCEL, false), ("Quit", true)]);
     }
     #[test]
     fn without_the_right_the_item_is_dimmed_with_the_reason_and_nothing_runs() {
         let (mut r, _, started) = window("k2-off", None);
         r.ui.registry = Gate::default();
-        run(&mut r, "header-menu");
-        let item = r.ui.menu.as_ref().unwrap().items[0].clone();
+        run(&mut r, "account-menu");
+        let item = r.ui.header_items()[0].clone();
         assert_eq!((item.act, item.why), (None, Some(NO_SUMMARIES)));
-        run(&mut r, "menu-item 0");
+        assert_eq!(r.ui.laid.get(item_key(1)).unwrap().behave.tooltip.as_deref(), Some(NO_SUMMARIES), "the reason is its tooltip");
+        run(&mut r, "account-item 1");
         assert_eq!(toasts(&mut r), [NO_SUMMARIES]);
+        assert!(r.ui.account.open, "the menu stays, as the old menu's");
         assert!(r.ui.batch.is_none() && started.borrow().is_empty());
         // An empty list ends at once, as the old hub's.
         let (mut e, _, _) = window("k2-empty", None);
         e.ui.registry = Gate::granted(Box::new(|| Ok(Box::new(Rec { log: Log::default(), missing: Vec::new(), fail: None }) as Box<dyn Sink>)));
-        run(&mut e, "header-menu;menu-item 0");
+        run(&mut e, "account-menu;account-item 1");
         assert_eq!(toasts(&mut e), [COMPLETE]);
     }
 }

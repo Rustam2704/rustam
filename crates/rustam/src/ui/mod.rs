@@ -73,7 +73,7 @@ impl UiStats {
 }
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), HeaderMenu, Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64) }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), AccountItem(usize), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64) }
 /// The two side columns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side { Projects, Sessions }
@@ -158,8 +158,9 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["settings-empty"] => Ok(ScriptAction::SettingsEmpty),
             ["toast-button"] => Ok(ScriptAction::ToastButton),
             ["account-menu"] => Ok(ScriptAction::AccountMenu),
-            // `header-menu`: the click on the header's menu button; then `menu-item K` (see `header_menu.rs`).
-            ["header-menu"] => Ok(ScriptAction::HeaderMenu),
+            // `account-item K`: the click on item K of the open account menu (the items of the old header menu are in it,
+            // see `account.rs`).
+            ["account-item", k] => k.parse().map(ScriptAction::AccountItem).map_err(|_| format!("invalid item number: {k}")),
             ["search"] => Ok(ScriptAction::Search(String::new())),
             ["delegates-toggle"] => Ok(ScriptAction::DelegatesToggle),
             ["search-delegates"] => Ok(ScriptAction::SearchDelegates),
@@ -393,6 +394,9 @@ impl Ui {
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         if let Some(due) = self.schedule.start(Instant::now()) { cx.request_timer_at(due); }
+        // The ring's 5-minute re-read starts with the window (`Usage::arm`; nothing on the sample window).
+        self.usage.arm(Instant::now());
+        self.request_dues(cx);
     }
     /// Take the data from the hub's store and watch it for changes (joins the loop in `attach`).
     pub fn live_data(&mut self, paths: rustam_data::load::Paths) { self.link.hooks.reference = conversation::reference_lookup(paths.clone()); self.link.hooks.continued = conversation::continue_lookup(paths.clone());self.registry = registry::Gate::real(paths.clone()); self.data =Some(Data::new(paths, self.stats.clone())); self.model = Model::loading(); self.account = account::Strip::default(); self.usage.go_live(); self.trash.go_live(&rustam_data::write::empty_trash_access(&rustam_data::store::sessions_fs::trash_root())); self.root = self.compose(self.work_rect(&self.laid)); }
@@ -481,7 +485,7 @@ impl Ui {
     /// `work` is the work area the toast is centred over.
     fn compose(&self, work: RectPx) -> Node {
         let (search_field, search_rows) = self.search_parts();
-        let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), header_menu: Some(header_menu::button()) };
+        let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes() };
         let mut tree = menu::wrap(view_with(&self.model, &self.state, self.reader.node(&self.state, self.reader_head().as_ref()).or_else(|| self.overview_node()), chrome), self.menu.as_ref(), self.state.viewport, self.state.scale120);
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
@@ -489,7 +493,7 @@ impl Ui {
         tree.children.extend(self.move_branch());
         tree.children.extend(self.quick_branch());
         tree.children.extend(self.usage.popup(self.state.tree.scroll.get(&usage::USAGE_SCROLL).copied().unwrap_or_default().y, self.state.scale120));
-        tree.children.extend(self.account.menu_branch());
+        tree.children.extend(self.account.menu_branch(&self.header_items()));
         // The settings page has the toast over it (the old hub said the trash's result on the Settings dialog itself). The
         // pointer stays the page's (the tree hits only inside the top modal branch): that toast goes by its time.
         let toast = self.toasts.branch(work, self.state.scale120);
@@ -577,7 +581,6 @@ impl Ui {
                     else if let Some(done) = self.icon_click(key, cx) { changed |= done; }
                     else if let Some(done) = self.move_click(key, cx) { changed |= done; }
                     else if let Some(done) = self.quick_click(key, cx) { changed |= done; }
-                    else if key == header_menu::button_key() { changed |= self.open_header_menu(); }
                     else if let Some(done) = self.chrome_click(key, cx) { changed |= done; }
                     else if let Some(k) = menu::item_index(key) { changed |= self.choose_item(k, cx); }
                     else if let Some(done) = self.overview_click(key, cx) { changed |= done; }
@@ -744,7 +747,7 @@ impl Ui {
             ScriptAction::Move(step) => self.script_move(step, cx),
             ScriptAction::Delete(step) => self.script_delete(step, cx),
             ScriptAction::Quick(step) => self.script_quick(step, cx),
-            ScriptAction::HeaderMenu => self.script_header_menu(cx),
+            ScriptAction::AccountItem(k) => if self.chrome_click(account::item_key(k), cx) == Some(true) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ResumeTab => if self.resume_tab() { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::DropTab => if self.drop_tab() { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
             ScriptAction::Bar(act) => if self.bar_do(act) { self.rebuild(cx) } else { (0, 0) },
@@ -1046,6 +1049,7 @@ impl Content for Ui {
         if self.toasts.expire(now) { self.rebuild(cx); }
         self.touch_timer(now, cx);
         if self.tip.expire(now, &self.laid) { self.rebuild(cx); }
+        if self.usage.ring_timer(now) { self.rebuild(cx); }
         if self.save_timer(now) { self.rebuild(cx); }
         self.sync_pane_focus(cx);
         self.request_dues(cx);

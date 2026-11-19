@@ -16,6 +16,7 @@ use calloop::{LoopHandle, channel};
 use rustam_data::store::account;
 use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Node, Overlay, Side, Stroke};
 use crate::wl::Win;
+use super::menu::{Item, Target};
 use super::text::rgba;
 use super::view::dimmed;
 use super::widgets::{MUTED, TEXT, fill, fixed, text};
@@ -32,11 +33,26 @@ pub fn menu_key() -> Key { Key::from_text("account-menu") }
 pub fn item_key(k: usize) -> Key { Key::from_text("account-item").child_number(k as u64) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Act { Settings, Quit }
-/// The items of the menu, in order: the label, what it does and whether the window can do it now.
-pub const ITEMS: [(&str, Act, bool); 2] = [("Settings…", Act::Settings, true), ("Quit", Act::Quit, true)];
-/// The position of the item that `key` is, when it is one.
-pub fn item_index(key: Key) -> Option<usize> { (0..ITEMS.len()).find(|k| item_key(*k) == key) }
+pub enum Act { Settings }
+/// The account's own items, in order: the label, what it does and whether the window can do it now. After them, past a
+/// separator, come the items of the old hub's header menu (`header_menu.rs`, `header_items`; "Quit" is the last of them).
+pub const ITEMS: [(&str, Act, bool); 1] = [("Settings…", Act::Settings, true)];
+/// The position of the item that `key` is among the `count` items of the menu, when it is one.
+pub fn item_index(key: Key, count: usize) -> Option<usize> { (0..count).find(|k| item_key(*k) == key) }
+/// The separator between the account's items and the header's.
+const SEPARATOR: f32 = 9.0;
+/// A row of the menu: the label at the left, the hover of the other menus.
+fn menu_row(key: Key, label: &'static str) -> Node {
+    let mut row = Node::new(key, Kind::Row);
+    row.size.w = fixed(MENU_W - 2.0 * PAD); row.size.h = fixed(ROW);
+    row.flex.align = Align::Center;
+    row.style.radius = 5.0;
+    row.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
+    row.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+    row.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+    row.children.push(text(key.child_text("label"), label, TEXT, 13.0, false));
+    row
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Info { pub name: String, pub email: String, pub plan: String }
@@ -136,12 +152,15 @@ impl Strip {
         bar.children.push(labels);
         bar
     }
-    /// The menu as a branch over the root, opening upward from the bar; `None` when it is closed.
-    pub fn menu_branch(&self) -> Option<Node> {
+    /// The menu as a branch over the root, opening upward from the bar; `None` when it is closed. `window`: the items of
+    /// the old header menu as the window stands now, shown after a separator with the old menu's rules (a dimmed item
+    /// that knows why says it in its tooltip and, clicked, in a message).
+    pub fn menu_branch(&self, window: &[Item]) -> Option<Node> {
         if !self.open { return None; }
         let head = !self.email().is_empty();
+        let separator = if window.is_empty() { 0.0 } else { SEPARATOR };
         let mut col = Node::new(menu_key(), Kind::Col);
-        col.size.w = fixed(MENU_W); col.size.h = fixed(2.0 * PAD + if head { HEAD } else { 0.0 } + ROW * ITEMS.len() as f32);
+        col.size.w = fixed(MENU_W); col.size.h = fixed(2.0 * PAD + if head { HEAD } else { 0.0 } + ROW * (ITEMS.len() + window.len()) as f32 + separator);
         col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
         col.style.radius = 8.0;
         col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
@@ -153,16 +172,26 @@ impl Strip {
             col.children.push(line);
         }
         for (k, (label, _, works)) in ITEMS.iter().enumerate() {
-            let key = item_key(k);
-            let mut row = Node::new(key, Kind::Row);
-            row.size.w = fixed(MENU_W - 2.0 * PAD); row.size.h = fixed(ROW);
-            row.flex.align = Align::Center;
-            row.style.radius = 5.0;
-            row.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
-            row.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
-            row.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
-            row.children.push(text(key.child_text("label"), *label, TEXT, 13.0, false));
+            let row = menu_row(item_key(k), label);
             col.children.push(if *works { row } else { dimmed(row) });
+        }
+        if window.is_empty() { return Some(col); }
+        // The separator: a line of the menu's stroke across the middle of its strip.
+        let mut strip = Node::new(menu_key().child_text("separator"), Kind::Col);
+        strip.size.w = fixed(MENU_W - 2.0 * PAD); strip.size.h = fixed(SEPARATOR);
+        strip.flex.justify = Justify::Center;
+        let mut line = Node::new(menu_key().child_text("separator-line"), Kind::Row);
+        line.size.w = fill(); line.size.h = fixed(1.0);
+        line.style.fill = Some(Fills { normal: rgba(58, 66, 73), hover: None, pressed: None, disabled: None, selected: None });
+        strip.children.push(line);
+        col.children.push(strip);
+        for (k, item) in window.iter().enumerate() {
+            let row = menu_row(item_key(ITEMS.len() + k), item.label);
+            if item.act.is_some() { col.children.push(row); continue; }
+            // Dimmed to the eye; one that knows why still takes the click, to say so (as `menu.rs` `item_node`).
+            let mut row = dimmed(row);
+            if let Some(why) = item.why { row.behave.disabled = false; row.behave.click = true; row.behave.tooltip = Some(why.into()); }
+            col.children.push(row);
         }
         Some(col)
     }
@@ -190,9 +219,20 @@ impl super::Ui {
         if key == super::usage::ring_key() { return Some(self.open_usage()); }
         if key == super::usage::refresh_key() { return Some(self.usage.refresh()); }
         if key == bar_key() { return Some(self.open_account_menu()); }
-        let (_, act, _) = ITEMS[item_index(key)?];
-        self.account.close();
-        match act { Act::Quit => cx.quit(), Act::Settings => self.open_settings(cx) }
+        if !self.account.open { return None; }
+        let window = self.header_items();
+        let k = item_index(key, ITEMS.len() + window.len())?;
+        if let Some((_, act, _)) = ITEMS.get(k) {
+            self.account.close();
+            match act { Act::Settings => self.open_settings(cx) }
+            return Some(true);
+        }
+        match window[k - ITEMS.len()] {
+            Item { act: Some(act), .. } => { self.account.close(); self.run_act(act, Target::Window, cx); }
+            // A dimmed item that knows why says so; the menu stays (the old menu's rule, `menu.rs` `choose_item`).
+            Item { act: None, why: Some(why), .. } => self.toast(why, cx),
+            Item { act: None, why: None, .. } => return Some(false),
+        }
         Some(true)
     }
     /// While the window of limits or the account menu is open it takes the keyboard whole (Esc closes it) and the

@@ -160,7 +160,7 @@ impl super::Ui {
     /// The exact times of the four owners of the loop's one slot — the script, the terminal node, the toasts, the
     /// finger's long touch — are asked together, so whoever asks last does not wipe the others out.
     pub(super) fn request_dues(&self, cx: &mut crate::app::Cx) {
-        for due in self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).chain(self.touch.due()).chain(self.tip.due()) { cx.request_timer_at(due); }
+        for due in self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).chain(self.touch.due()).chain(self.tip.due()).chain(self.usage.due()) { cx.request_timer_at(due); }
     }
     /// A click on the toast closes it at once.
     pub(super) fn toast_clicked(&mut self, cx: &mut crate::app::Cx) -> bool {
