@@ -38,9 +38,11 @@
 //!   `Cx::paste_picture`, so a bare picture comes as its bytes (the terminal asks with `Cx::paste` and never gets them). The
 //!   picture is saved as a PNG in the old hub's paste folder on a worker; the worker's answer comes through the reader's work
 //!   channel (`Work`) and its `@path` is put at the caret. A picture file's thumbnail is made on a worker too;
-//! - the thumbnails: `Composer.thumbs` (where each stands in the text, its `@path`, whether it shows) and `Composer.pictures`
-//!   (their pixels, which the painter draws through `Host::thumbs`). The text is the editor's; the thumbnails follow its
-//!   changes in `Composer::sync_thumbs` (before every layout) and are never part of the text sent;
+//! - the thumbnails: each stands in the editor's text as one character of its own, its anchor (the old hub's child anchor),
+//!   so the editor's edits and undo carry it; `Composer.thumbs` (each anchor's `@path` and size) and `Composer.pictures`
+//!   (their pixels, which the painter draws through `Host::thumbs`) are kept until the field is emptied. An anchor is drawn as
+//!   its picture while its `@path` follows it unchanged (`Composer::with_thumbs`) and is never part of the text sent or copied;
+//! - files dropped on the composer (`InputEvent::Dropped` over its box): taken as a paste of copied files (`compose_paste`);
 //! - the paste folder's old files: removed once, at the window's start, on a worker (`Host::attach`).
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -572,92 +574,85 @@ struct Composer {
     /// The caret's line inside the visible text, device pixels from its top, and the height of a line.
     caret_y: i32,
     line_h: i32,
-    /// The thumbnails in the text, and their pixels by id.
+    /// The thumbnails the text has had since the field was last emptied (their anchors, `@path`s and sizes), and their pixels by
+    /// id. They are kept while their anchors are deleted: an undo puts an anchor back, and its thumbnail with it.
     thumbs: Vec<Thumb>,
     pictures: Thumbs,
-    /// The text and the editor's revision the thumbnails were last placed for.
-    thumb_text: String,
-    thumb_rev: u64,
 }
 impl Composer {
     fn new() -> Self {
-        let editor = Editor::new();
-        let thumb_rev = editor.revision();
-        Self { editor, sending: false, top: 0, seen: (u64::MAX, Pos::START), box_h: FIELD_MIN, zoom: 1.0, caret_y: 0, line_h: 0, thumbs: Vec::new(), pictures: Thumbs::new(), thumb_text: String::new(), thumb_rev }
+        Self { editor: Editor::new(), sending: false, top: 0, seen: (u64::MAX, Pos::START), box_h: FIELD_MIN, zoom: 1.0, caret_y: 0, line_h: 0, thumbs: Vec::new(), pictures: Thumbs::new() }
     }
-    /// The thumbnails follow an edit of the text from `p` to `old_end` (in the old text) that changed its length by `delta`: one
-    /// after it moves, one inside it goes (its place was taken away), one at `p` moves only when the edit put text there.
-    fn moved(&mut self, p: usize, old_end: usize, delta: isize) {
-        self.thumbs.retain_mut(|t| {
-            if t.at > p && t.at < old_end { return false; }
-            if t.at >= old_end && (t.at > p || old_end == p) { t.at = t.at.saturating_add_signed(delta); }
-            true
-        });
+    /// The thumbnail whose anchor `c` is.
+    fn anchor_of(&self, c: char) -> Option<&Thumb> { self.thumbs.iter().find(|t| t.anchor == c) }
+    /// The anchor for the next thumbnail: one character of its own, none when the field has had all there are.
+    fn free_anchor(&self) -> Option<char> {
+        u32::try_from(self.thumbs.len()).ok().filter(|n| *n < ANCHORS).and_then(|n| char::from_u32(ANCHOR0 + n))
     }
-    /// A thumbnail shows while its `@path` follows it unchanged; the pixels of the ones gone are dropped.
-    fn mark_visible(&mut self) {
-        let text = &self.thumb_text;
-        for t in &mut self.thumbs { t.visible = text.get(t.at..).is_some_and(|rest| rest.starts_with(&t.text)); }
-        let thumbs = &self.thumbs;
-        self.pictures.retain(|id, _| thumbs.iter().any(|t| t.id == *id));
+    /// `s` without the thumbnails' anchors: what is sent and copied (the old hub's `buffer.text()` leaves the child anchors out).
+    fn without_anchors(&self, s: &str) -> String {
+        if self.thumbs.is_empty() { return s.to_owned(); }
+        s.chars().filter(|c| self.anchor_of(*c).is_none()).collect()
     }
-    /// The thumbnails follow the editor's text as it is now (the old hub's child anchors and `sync_thumbs`).
-    fn sync_thumbs(&mut self) {
-        if self.editor.revision() == self.thumb_rev { return; }
-        self.thumb_rev = self.editor.revision();
-        let new = self.editor.text();
-        if !self.thumbs.is_empty() { let (p, end, delta) = changed(&self.thumb_text, &new); self.moved(p, end, delta); }
-        self.thumb_text = new;
-        self.mark_visible();
+    /// The field's text as the owner reads it: the editor's, without the anchors.
+    fn text(&self) -> String { self.without_anchors(&self.editor.text()) }
+    /// The anchors whose thumbnail shows now: its pixels are made and its `@path` follows it unchanged (the old hub's
+    /// `sync_thumbs`, which hid the picture of an anchor whose path was edited).
+    fn shown(&self) -> Vec<char> {
+        let text = self.editor.text();
+        text.char_indices().filter(|(i, c)| self.anchor_of(*c).is_some_and(|t| {
+            t.size.is_some() && self.pictures.contains_key(&t.id) && text[i + c.len_utf8()..].starts_with(&t.text)
+        })).map(|(_, c)| c).collect()
+    }
+    /// The spans with every anchor in them replaced: by its thumbnail when it shows, by nothing when it does not.
+    fn with_thumbs(&self, spans: Vec<Span>) -> Vec<Span> {
+        if self.thumbs.is_empty() { return spans; }
+        let shown = self.shown();
+        let mut out = Vec::new();
+        for span in spans {
+            if !span.text.chars().any(|c| self.anchor_of(c).is_some()) { out.push(span); continue; }
+            let mut run = String::new();
+            for c in span.text.chars() {
+                let Some(t) = self.anchor_of(c) else { run.push(c); continue };
+                if !run.is_empty() { out.push(Span { text: std::mem::take(&mut run), ..span.clone() }); }
+                if let Some((w, h)) = t.size.filter(|_| shown.contains(&c)) {
+                    out.push(image_span(&span, ImageRef { source: ImageSource::Raster(t.id), width: w as f32, height: h as f32 }));
+                }
+            }
+            if !run.is_empty() { out.push(Span { text: run, ..span }); }
+        }
+        out
     }
     /// Puts the pieces at the caret (replacing the selection), each as `text ` with a blank in front when the caret follows a
-    /// non-blank; a picture's piece gets its thumbnail in front of its text (the old hub's `insert_pieces`). Returns the
-    /// thumbnails still to be made from files, as (id, file).
+    /// non-blank; a picture's piece gets its thumbnail's anchor in front of its text (the old hub's `insert_pieces` and its
+    /// `create_child_anchor`). Returns the thumbnails still to be made from files, as (id, file).
     fn insert_pieces(&mut self, pieces: Vec<Piece>, next: &mut u64) -> Vec<(u64, PathBuf)> {
-        self.sync_thumbs();
         let lines = self.editor.lines();
-        let len = self.thumb_text.len();
-        let (a, b) = self.editor.selection().map_or_else(|| { let c = text_offset(lines, self.editor.caret()); (c, c) }, |(s, e)| (text_offset(lines, s), text_offset(lines, e)));
-        let (a, b) = (a.min(len), b.min(len));
+        let at = text_offset(lines, self.editor.selection().map_or(self.editor.caret(), |(s, _)| s));
+        let full = self.editor.text();
         let mut s = String::new();
-        if self.thumb_text[..a].chars().next_back().is_some_and(|c| !c.is_whitespace()) { s.push(' '); }
-        let (mut made, mut jobs) = (Vec::new(), Vec::new());
+        if full.get(..at).and_then(|head| head.chars().next_back()).is_some_and(|c| !c.is_whitespace() && self.anchor_of(c).is_none()) { s.push(' '); }
+        let mut jobs = Vec::new();
         for piece in pieces {
-            if let Some(source) = piece.thumb {
+            if let Some(source) = piece.thumb && let Some(anchor) = self.free_anchor() {
                 let id = *next;
                 *next += 1;
-                let mut thumb = Thumb { id, at: a + s.len(), text: piece.text.clone(), visible: true, size: None };
+                let mut thumb = Thumb { id, anchor, text: piece.text.clone(), size: None };
                 match source {
                     Source::Made(t) => { thumb.size = Some(t.size); self.pictures.insert(id, t.pixmap); }
                     Source::File(path) => jobs.push((id, path)),
                 }
-                made.push(thumb);
+                self.thumbs.push(thumb);
+                s.push(anchor);
             }
             s.push_str(&piece.text);
             s.push(' ');
         }
         self.editor.insert(&s);
-        self.moved(a, b, s.len() as isize - (b - a) as isize);
-        self.thumbs.extend(made);
-        self.thumb_text = self.editor.text();
-        self.thumb_rev = self.editor.revision();
-        self.mark_visible();
         jobs
     }
-    /// The thumbnails to draw now, in the order of the text, as (offset, picture).
-    fn marks(&self) -> Vec<(usize, ImageRef)> {
-        if self.thumb_rev != self.editor.revision() { return Vec::new(); }
-        let mut marks: Vec<_> = self.thumbs.iter().filter(|t| t.visible && self.pictures.contains_key(&t.id))
-            .filter_map(|t| t.size.map(|(w, h)| (t.at, ImageRef { source: ImageSource::Raster(t.id), width: w as f32, height: h as f32 })))
-            .collect();
-        marks.sort_by_key(|m| m.0);
-        marks
-    }
     /// The field's text as spans (selection, caret) with the thumbnails in it.
-    fn spans(&self, size: f32, caret: Color) -> Vec<Span> {
-        let at = text_offset(self.editor.lines(), self.editor.caret());
-        place_images(edit_spans_with(&self.editor, size, caret), (at, 1 + usize::from(self.editor.preedit().is_some())), &self.marks())
-    }
+    fn spans(&self, size: f32, caret: Color) -> Vec<Span> { self.with_thumbs(edit_spans_with(&self.editor, size, caret)) }
     fn wrapped(spans: Vec<Span>) -> TextSpec { TextSpec { spans, wrap: true, ellipsis: false, selectable: false } }
     fn plain(text: String, size: f32) -> Vec<Span> { vec![Span { text, color: TEXT, size, weight: 400, italic: false, image: None, family: None }] }
     /// Measure the field for this window: the height of the box, the scroll that keeps the caret in view and the caret's line.
@@ -666,7 +661,6 @@ impl Composer {
         let scale = state.scale120.max(1);
         let width = (state.work_width_px() - px(2.0 * PAD + SEND_W + COMPOSE_GAP + 2.0 * FIELD_PAD_X, scale)).max(1);
         let size = TEXT_SIZE * self.zoom;
-        self.sync_thumbs();
         let total = m.text(&Self::wrapped(self.spans(size, CLEAR)), Some(width), scale).h;
         self.box_h = (logical(total, scale) + 2.0 * FIELD_PAD_Y).clamp(FIELD_MIN, FIELD_MAX);
         let visible = (px(self.box_h, scale) - px(2.0 * FIELD_PAD_Y, scale)).max(1);
@@ -676,8 +670,7 @@ impl Composer {
         let mut head = full[..at].to_string();
         if let Some((preview, _)) = self.editor.preedit() { head.push_str(preview); }
         head.push_str(CARET);
-        let before: Vec<_> = self.marks().into_iter().filter(|(t, _)| *t < at).collect();
-        let caret_bottom = m.text(&Self::wrapped(place_images(Self::plain(head, size), (usize::MAX, 0), &before)), Some(width), scale).h;
+        let caret_bottom = m.text(&Self::wrapped(self.with_thumbs(Self::plain(head, size))), Some(width), scale).h;
         self.line_h = m.text(&Self::wrapped(Self::plain("Mg".into(), size)), Some(width), scale).h.max(1);
         let mark = (self.editor.revision(), self.editor.caret());
         if mark != self.seen {
@@ -691,10 +684,10 @@ impl Composer {
         px(self.box_h + 2.0 * COMPOSE_PAD, scale)
     }
     /// The text of the field when it may be sent: not blank.
-    fn sendable(&self) -> Option<String> { Some(self.editor.text().trim().to_owned()).filter(|t| !t.is_empty()) }
+    fn sendable(&self) -> Option<String> { Some(self.text().trim().to_owned()).filter(|t| !t.is_empty()) }
     fn clear(&mut self) {
         self.editor.set_text(""); self.sending = false; self.top = 0;
-        self.thumbs.clear(); self.pictures.clear(); self.thumb_text.clear(); self.thumb_rev = self.editor.revision();
+        self.thumbs.clear(); self.pictures.clear();
     }
     /// One key press. Esc is the reader's (it gives the keyboard back to the text).
     fn key(&mut self, keysym: u32, unshifted: u32, mods: Modifiers, typed: Option<&str>, cx: &mut Cx) -> Compose {
@@ -716,8 +709,8 @@ impl Composer {
             _ if ctrl && unshifted == 0x7a => { if shift { e.redo(); } else { e.undo(); } }
             _ if ctrl && unshifted == 0x79 => { e.redo(); }
             _ if ctrl && unshifted == 0x76 => cx.paste_picture(Board::Clipboard),
-            _ if ctrl && unshifted == 0x63 => { if let Some(text) = e.selected_text() { cx.copy(Board::Clipboard, text); } }
-            _ if ctrl && unshifted == 0x78 => { if let Some(text) = e.cut() { cx.copy(Board::Clipboard, text); } }
+            _ if ctrl && unshifted == 0x63 => { if let Some(text) = e.selected_text() { cx.copy(Board::Clipboard, self.without_anchors(&text)); } }
+            _ if ctrl && unshifted == 0x78 => { if let Some(text) = e.cut() { cx.copy(Board::Clipboard, self.without_anchors(&text)); } }
             _ if ctrl || mods.alt || mods.logo => return Compose::Ignored,
             _ => {
                 let typed: String = typed.unwrap_or("").chars().filter(|c| !c.is_control()).collect();
@@ -825,7 +818,7 @@ fn thumbnail(width: usize, height: usize, rgba: &[u8]) -> Option<Thumbnail> {
     let pixmap = shrink(width, height, rgba, size.0.unsigned_abs() * THUMB_DENSITY, size.1.unsigned_abs() * THUMB_DENSITY)?;
     Some(Thumbnail { size, pixmap })
 }
-/// Thumbnail of a picture file (files up to 20 MB; PNG and JPEG, the window's one decoder `icons::decode_picture`).
+/// Thumbnail of a picture file (files up to 20 MB; PNG, JPEG, GIF, WebP, BMP: the window's one decoder `icons::decode_picture`).
 fn file_thumb(path: &Path) -> Option<Thumbnail> {
     if std::fs::metadata(path).ok()?.len() > THUMB_FILE_LIMIT { return None; }
     let bytes = std::fs::read(path).ok()?;
@@ -852,43 +845,23 @@ fn save_picture(dir: &Path, now: chrono::DateTime<Local>, mime: &str, bytes: &[u
 enum Source { Made(Thumbnail), File(PathBuf) }
 /// One piece of a paste: the text to insert and, for a picture, its thumbnail.
 struct Piece { text: String, thumb: Option<Source> }
-/// A thumbnail standing in the composer's text in front of its `@path` (`at`: byte offset in the text). It shows only while
-/// that text follows it unchanged; it has a size once its pixels are made.
-struct Thumb { id: u64, at: usize, text: String, visible: bool, size: Option<(i32, i32)> }
+/// A thumbnail of the composer: its anchor (the one character of the text it stands at, in front of its `@path`, as the old
+/// hub's `TextChildAnchor`), that `@path`, and its size once its pixels are made. The anchor is a character of the text, so
+/// the editor's own edits and undo carry it: Backspace after the thumbnail deletes it, an undo puts it back. It shows only
+/// while its `@path` follows it unchanged; the anchors are never part of the text sent or copied.
+struct Thumb { id: u64, anchor: char, text: String, size: Option<(i32, i32)> }
+/// The anchors are characters of Unicode's Supplementary Private Use Area-B (no font, no input method, no icon set uses it),
+/// one per thumbnail the field has had: `ANCHOR0`, `ANCHOR0 + 1`, … (`ANCHORS` of them).
+const ANCHOR0: u32 = 0x10_0000;
+const ANCHORS: u32 = 0xfffe;
 /// What a worker did for the composer.
 enum Work { Saved(Result<(PathBuf, Option<Thumbnail>), String>), Thumb(u64, Option<Thumbnail>) }
 
-/// The part of `old` that an edit changed into `new`: where it begins, where it ended in `old`, and the change of length.
-fn changed(old: &str, new: &str) -> (usize, usize, isize) {
-    let mut p = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
-    while !old.is_char_boundary(p) || !new.is_char_boundary(p) { p -= 1; }
-    let room = old.len().min(new.len()) - p;
-    let mut s = old.bytes().rev().zip(new.bytes().rev()).take(room).take_while(|(a, b)| a == b).count();
-    while !old.is_char_boundary(old.len() - s) || !new.is_char_boundary(new.len() - s) { s -= 1; }
-    (p, old.len() - s, new.len() as isize - old.len() as isize)
-}
 /// A picture as a piece of text: no characters, the size of the picture.
 fn image_span(like: &Span, image: ImageRef) -> Span { Span { text: String::new(), color: CLEAR, size: like.size, weight: 400, italic: false, image: Some(image), family: like.family.clone() } }
-/// The spans of a text with the pictures put in front of the characters at their offsets (`marks`, in order). `ghosts`: at this
-/// offset so many spans are not the text's (the caret and the input method's preview) and do not count.
-fn place_images(spans: Vec<Span>, (ghost_at, mut ghosts): (usize, usize), marks: &[(usize, ImageRef)]) -> Vec<Span> {
-    if marks.is_empty() { return spans; }
-    let (mut out, mut pos, mut next) = (Vec::new(), 0usize, 0usize);
-    for span in spans {
-        if ghosts > 0 && pos == ghost_at { ghosts -= 1; out.push(span); continue; }
-        let end = pos + span.text.len();
-        let mut from = pos;
-        while next < marks.len() && marks[next].0 < end {
-            let at = marks[next].0.max(from);
-            if at > from && let Some(part) = span.text.get(from - pos..at - pos) { out.push(Span { text: part.to_owned(), ..span.clone() }); from = at; }
-            out.push(image_span(&span, marks[next].1.clone()));
-            next += 1;
-        }
-        if from < end { out.push(Span { text: span.text.get(from - pos..).unwrap_or_default().to_owned(), ..span }); }
-        pos = end;
-    }
-    out
-}
+/// Whether a picture file may get a thumbnail: it is a file of at most `THUMB_FILE_LIMIT` (the old hub's size check, made
+/// before its anchor goes into the text; the file is read and decoded on a worker).
+fn thumbable(path: &Path) -> bool { std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= THUMB_FILE_LIMIT) }
 
 /// A reading that has been asked for and is not answered: the file, and what it looked like when the reading was asked.
 struct Reading { path: PathBuf, stamp: Option<Stamp> }
@@ -998,11 +971,10 @@ impl Host {
             Work::Thumb(id, made) => {
                 let Some(compose) = self.open.as_mut().filter(|r| r.row == row).map(|r| &mut r.compose) else { return false };
                 let Some(at) = compose.thumbs.iter().position(|t| t.id == id) else { return false };
-                match made {
-                    Some(t) => { compose.thumbs[at].size = Some(t.size); compose.pictures.insert(id, t.pixmap); }
-                    // No picture to show (too big, not a PNG or JPEG): the text stays, as in the old hub.
-                    None => { compose.thumbs.remove(at); }
-                }
+                // No picture made (the file could not be decoded): the text stays and the anchor shows nothing.
+                let Some(t) = made else { return false };
+                compose.thumbs[at].size = Some(t.size);
+                compose.pictures.insert(id, t.pixmap);
                 true
             }
         };
@@ -1012,7 +984,7 @@ impl Host {
     /// The pixels of the open composer's thumbnails, for the painter.
     pub fn thumbs(&self) -> Option<&Thumbs> { self.open.as_ref().map(|r| &r.compose.pictures) }
     /// The selected text of the composer.
-    fn compose_selection(&self) -> Option<String> { self.open.as_ref()?.compose.editor.selected_text() }
+    fn compose_selection(&self) -> Option<String> { let c = &self.open.as_ref()?.compose; c.editor.selected_text().map(|t| c.without_anchors(&t)) }
     /// The selected text of the conversation.
     fn text_selection(&self) -> Option<String> { self.ready()?.selected_text() }
     /// The reader follows `want`: the same row keeps its reader (and reads nothing again); another row, or none, replaces it.
@@ -1177,9 +1149,9 @@ impl Host {
         let Some(reader) = self.open.as_mut().filter(|r| r.focus == Focus::Compose) else { return };
         let row = reader.row;
         let jobs = match content {
-            Pasted::Text(t) => { reader.compose.editor.insert(&t.replace("\r\n", "\n")); Vec::new() }
+            Pasted::Text(t) => { let t = reader.compose.without_anchors(&t.replace("\r\n", "\n")); reader.compose.editor.insert(&t); Vec::new() }
             Pasted::Files(files) => {
-                let pieces = files.iter().map(|f| if is_image_file(f) { Piece { text: mention(f), thumb: Some(Source::File(f.clone())) } } else { Piece { text: shell_quote(f), thumb: None } }).collect();
+                let pieces = files.iter().map(|f| if is_image_file(f) { Piece { text: mention(f), thumb: thumbable(f).then(|| Source::File(f.clone())) } } else { Piece { text: shell_quote(f), thumb: None } }).collect();
                 reader.compose.insert_pieces(pieces, &mut self.next_thumb)
             }
             Pasted::Picture { mime, bytes } => {
@@ -1216,7 +1188,7 @@ impl Host {
     /// The start failed: the text stays and can be sent again.
     pub fn compose_failed(&mut self) { if let Some(reader) = self.open.as_mut() { reader.compose.sending = false; } }
     #[cfg(test)]
-    pub fn compose_value(&self) -> Option<String> { self.open.as_ref().map(|r| r.compose.editor.text()) }
+    pub fn compose_value(&self) -> Option<String> { self.open.as_ref().map(|r| r.compose.text()) }
     #[cfg(test)]
     pub fn compose_height(&self) -> Option<f32> { self.open.as_ref().map(|r| r.compose.box_h) }
     /// The wheel turned the tree's scroll: the pager takes the new offset.
@@ -1573,6 +1545,12 @@ impl Ui {
                 if *content == Pasted::Image { cx.paste_picture(*board); } else { self.reader.compose_paste(content); }
                 true
             }
+            // Files dropped on the composer's box: it takes the keyboard and the files go in as a paste of copied files.
+            InputEvent::Dropped { x, y, content: content @ Pasted::Files(_) } if self.over_composer(*x, *y) => {
+                self.reader.set_focus(Focus::Compose);
+                self.reader.compose_paste(content);
+                true
+            }
             InputEvent::Pasted { content, .. } if searching => {
                 if let Pasted::Text(text) = content { let m = TextMeasure::new(cx, &self.measures); self.reader.find_paste(text, &m, self.state.scale120); }
                 true
@@ -1692,6 +1670,22 @@ impl Ui {
         self.reader.compose_paste(&Pasted::Files(vec![path]));
         self.reader_wake(cx);
         true
+    }
+    /// Whether the window point (`x`, `y`) is over the open composer's box, nothing standing over it: a drop of files there is
+    /// the composer's (`Content::accepts_drop` asks it while a drag moves).
+    pub(super) fn over_composer(&self, x: f64, y: f64) -> bool {
+        self.reader.is_open() && rustam_tree::hit(&self.laid, self.point(x, y)).contains(&compose_field_key())
+    }
+    /// The script's `compose-drop PATH`: the file is dropped at the middle of the composer's box, as a drag from a file manager
+    /// ends there (the window is asked whether it takes it, then gets the drop).
+    pub(super) fn script_compose_drop(&mut self, path: PathBuf, cx: &mut Cx) -> (usize, u64) {
+        let Some(r) = self.laid.get(compose_field_key()).map(|i| i.rect) else { return (0, 0) };
+        let k = f64::from(self.state.scale120.max(1)) / 120.0;
+        let (x, y) = ((f64::from(r.x) + f64::from(r.w) / 2.0) / k, (f64::from(r.y) + f64::from(r.h) / 2.0) / k);
+        if !crate::app::Content::accepts_drop(self, x, y) { return (0, 0); }
+        crate::app::Content::event(self, InputEvent::Dropped { x, y, content: Pasted::Files(vec![path]) }, cx);
+        self.reader_wake(cx);
+        self.rebuild(cx)
     }
     /// The place of the text under the device point `p`: in the paragraph of the tree whose rectangle has its height (the gap
     /// under a paragraph is its own), on the line and between the characters nearest to it; above the paragraphs of the tree the
@@ -2513,7 +2507,8 @@ mod tests {
         let mention = format!("@{}", files[0].display());
         assert_eq!(value(&ui), format!("see {mention} "), "a blank before the path after a non-blank, one after it");
         let t = &thumbs_of(&ui)[0];
-        assert_eq!((thumbs_of(&ui).len(), t.at, t.visible, t.size), (1, 4, true, Some((72, 36))));
+        assert_eq!((thumbs_of(&ui).len(), t.size), (1, Some((72, 36))));
+        assert_eq!(ui.reader.open.as_ref().unwrap().compose.editor.text().find(t.anchor), Some(4), "its anchor stands in front of its path");
         let id = t.id;
         assert!(ui.reader.thumbs().is_some_and(|t| t.get(&id).is_some_and(|p| (p.width(), p.height()) == (144, 72))), "the painter has its pixels");
         let spans = composer_spans(&ui);
@@ -2528,31 +2523,82 @@ mod tests {
         tidy(&dir);
     }
     #[test]
-    fn editing_the_path_hides_its_thumbnail_and_deleting_it_drops_it() {
-        let mut c = Composer::new();
-        let mut next = 0;
-        c.editor.insert("ab");
-        let made = thumbnail(4, 2, &[255; 32]).unwrap();
-        assert!(c.insert_pieces(vec![Piece { text: "@/x/p.png".into(), thumb: Some(Source::Made(made)) }], &mut next).is_empty());
-        assert_eq!((c.editor.text().as_str(), c.thumbs[0].at), ("ab @/x/p.png ", 3));
-        let shown = |c: &Composer| c.marks().iter().map(|m| m.0).collect::<Vec<_>>();
-        assert_eq!(shown(&c), [3]);
+    fn editing_the_path_hides_its_thumbnail_and_the_text_carries_it() {
+        let mut c = composer_with_thumb();
+        let anchor = c.thumbs[0].anchor;
+        assert_eq!(c.editor.text(), format!("ab {anchor}@/x/p.png "));
+        assert_eq!(c.text(), "ab @/x/p.png ", "the anchor is not the owner's text");
+        assert_eq!(c.shown(), [anchor]);
         c.editor.move_caret(Move::TextStart, false);
         c.editor.insert("zz");
-        c.sync_thumbs();
-        assert_eq!(shown(&c), [5], "typed in front of it: it moves with its path");
+        assert_eq!((c.shown().len(), c.editor.text().find(anchor)), (1, Some(5)), "typed in front of it: it moves with its path");
         c.editor.move_caret(Move::TextEnd, false);
-        c.editor.backspace();
-        c.editor.backspace();
-        c.sync_thumbs();
-        assert!(shown(&c).is_empty() && c.thumbs.len() == 1, "its path edited: hidden");
+        c.editor.insert("more");
+        assert_eq!(c.shown().len(), 1, "typed after its path: it stays");
+        for _ in 0..6 { c.editor.backspace(); }
+        assert!(c.shown().is_empty(), "its path edited: hidden");
         c.editor.insert("g ");
-        c.sync_thumbs();
-        assert_eq!(shown(&c), [5], "its path whole again: shown");
+        assert_eq!(c.shown().len(), 1, "its path whole again: shown");
         c.editor.select_all();
         c.editor.backspace();
-        c.sync_thumbs();
-        assert!(c.thumbs.is_empty() && c.pictures.is_empty(), "deleted with its text: gone");
+        assert!(c.shown().is_empty() && c.text().is_empty(), "deleted with its text");
+        c.editor.undo();
+        assert_eq!((c.shown().len(), c.text()), (1, "zzab @/x/p.png ".to_owned()), "the undo puts it back with its text");
+    }
+    /// A composer with `ab ` and a picture's `@/x/p.png ` after it, its thumbnail made.
+    fn composer_with_thumb() -> Composer {
+        let mut c = Composer::new();
+        c.editor.insert("ab");
+        let made = thumbnail(4, 2, &[255; 32]).unwrap();
+        assert!(c.insert_pieces(vec![Piece { text: "@/x/p.png".into(), thumb: Some(Source::Made(made)) }], &mut 0).is_empty());
+        c
+    }
+    fn pieces_of(c: &Composer) -> Vec<(String, bool)> {
+        c.with_thumbs(Composer::plain(c.editor.text(), 13.0)).into_iter().map(|s| (s.text, s.image.is_some())).collect()
+    }
+    #[test]
+    fn backspace_right_after_a_thumbnail_deletes_it_and_undo_puts_it_back() {
+        let mut c = composer_with_thumb();
+        let p = |s: &str, image| (s.to_owned(), image);
+        assert_eq!(pieces_of(&c), [p("ab ", false), p("", true), p("@/x/p.png ", false)], "the picture between the text and its path");
+        // the caret right after the thumbnail, in front of its path
+        c.editor.move_caret(Move::TextStart, false);
+        for _ in 0..4 { c.editor.move_caret(Move::Right, false); }
+        c.editor.backspace();
+        assert_eq!((c.editor.text().as_str(), c.shown().len()), ("ab @/x/p.png ", 0), "the thumbnail went, the text before it stayed");
+        assert_eq!(pieces_of(&c), [p("ab @/x/p.png ", false)]);
+        c.editor.undo();
+        assert_eq!((c.shown().len(), c.editor.text().find(c.thumbs[0].anchor)), (1, Some(3)), "the undo puts it back in its place");
+        c.editor.redo();
+        assert!(c.shown().is_empty());
+        // a hidden anchor draws nothing and is not sent; the next thumbnail gets an anchor of its own
+        c.editor.undo();
+        c.editor.move_caret(Move::TextEnd, false);
+        let made = thumbnail(4, 2, &[255; 32]).unwrap();
+        c.insert_pieces(vec![Piece { text: "@/y.png".into(), thumb: Some(Source::Made(made)) }], &mut 1);
+        assert!(c.thumbs[0].anchor != c.thumbs[1].anchor && c.shown().len() == 2);
+        assert_eq!(c.sendable().as_deref(), Some("ab @/x/p.png @/y.png"));
+    }
+    #[test]
+    fn files_dropped_on_the_composer_go_in_as_a_paste_and_elsewhere_are_refused() {
+        use crate::app::Content;
+        let dir = folder("drop");
+        let file = dir.join("shot.png");
+        std::fs::write(&file, png(30, 60)).unwrap();
+        let (mut ui, mut cx, _) = compose_rig("drop");
+        let text = centre(&ui, READER_SCROLL);
+        assert!(!ui.accepts_drop(text.0, text.1), "the conversation's text takes no drop");
+        let (x, y) = centre(&ui, compose_field_key());
+        assert!(ui.accepts_drop(x, y));
+        ui.event(InputEvent::Dropped { x, y, content: Pasted::Files(vec![file.clone(), "/tmp/c d.txt".into()]) }, &mut cx);
+        ui.reader_wake(&mut cx);
+        assert_eq!((ui.reader.focus(), value(&ui)), (Focus::Compose, format!("@{} '/tmp/c d.txt' ", file.display())));
+        assert!(composer_spans(&ui).iter().any(|s| s.image.is_some()), "the picture has its thumbnail");
+        let list = crate::ui::parse_script("compose-drop /tmp/x y.png").unwrap();
+        assert!(matches!(&list[0], ScriptAction::ComposeDrop(p) if p == Path::new("/tmp/x y.png")));
+        ui.run_script(ScriptAction::ComposeDrop(file.clone()), &mut cx);
+        assert!(value(&ui).ends_with(&format!("'/tmp/c d.txt' @{} ", file.display())) && thumbs_of(&ui).len() == 2, "{}", value(&ui));
+        tidy(&dir);
     }
     #[test]
     fn thumbnails_keep_the_aspect_within_the_old_hubs_limits() {

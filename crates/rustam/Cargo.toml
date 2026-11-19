@@ -31,6 +31,8 @@ freetype-rs.workspace = true
 tlottie.workspace = true
 flate2.workspace = true
 zune-jpeg = "0.5"
+# GIF (first frame), WebP and BMP for the reader's pasted pictures and thumbnails (the old hub read them through gdk-pixbuf).
+image = { version = "0.25", default-features = false, features = ["gif", "webp", "bmp"] }
 # The named badges (`icon:<name>`) and SVG badge files: drawn on tiny-skia, without text or system fonts.
 resvg = { version = "0.48", default-features = false }
 
