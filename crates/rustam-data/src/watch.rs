@@ -19,8 +19,13 @@ const REGISTRY_MASK: u32 = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_CLOSE_
 
 type EventCallback<'l> = Rc<RefCell<Box<dyn FnMut(Event) + 'l>>>;
 
-#[derive(Clone)]
-enum Kind { Root, Config, Records, Daemon, Jobs, Transcript(PathBuf), TaskDir(PathBuf) }
+/// What the parent of a missing settings folder is watched for: the folder appearing.
+const PARENT_MASK: u32 = libc::IN_CREATE | libc::IN_MOVED_TO;
+
+#[derive(Clone, PartialEq)]
+enum Kind { Root, Config, ConfigParent, Records, Daemon, Jobs, Transcript(PathBuf), TaskDir(PathBuf) }
+
+type Watches = Rc<RefCell<HashMap<i32, Vec<Kind>>>>;
 
 struct BgState {
     running: bool,
@@ -43,18 +48,51 @@ fn emit(callback: &EventCallback<'_>, event: Event) {
     (callback.borrow_mut())(event);
 }
 
-fn add_dir(fd: i32, path: &Path, kind: Kind, watches: &Rc<RefCell<HashMap<i32, Vec<Kind>>>>) -> io::Result<Option<i32>> {
+fn add_dir(fd: i32, path: &Path, kind: Kind, watches: &Watches) -> io::Result<Option<i32>> {
     if !path.is_dir() { return Ok(None); }
     add_watch(fd, path, kind, watches)
 }
 
-fn add_watch(fd: i32, path: &Path, kind: Kind, watches: &Rc<RefCell<HashMap<i32, Vec<Kind>>>>) -> io::Result<Option<i32>> {
+fn add_watch(fd: i32, path: &Path, kind: Kind, watches: &Watches) -> io::Result<Option<i32>> {
+    add_watch_mask(fd, path, kind, MASK, watches)
+}
+
+/// Watching a path twice gives the same `wd` (`IN_MASK_ADD`): the kind is listed once, so asking again changes nothing.
+fn add_watch_mask(fd: i32, path: &Path, kind: Kind, mask: u32, watches: &Watches) -> io::Result<Option<i32>> {
     let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: `fd` is our inotify descriptor and the C string lives through this call.
-    let wd = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), MASK | libc::IN_MASK_ADD) };
+    let wd = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask | libc::IN_MASK_ADD) };
     if wd < 0 { return Err(io::Error::last_os_error()); }
-    watches.borrow_mut().entry(wd).or_default().push(kind);
+    let mut watches = watches.borrow_mut();
+    let kinds = watches.entry(wd).or_default();
+    if !kinds.contains(&kind) { kinds.push(kind); }
     Ok(Some(wd))
+}
+
+/// The settings folder is watched for the registry (it is replaced by rename, so the folder, not the file). While the
+/// folder does not exist, its parent is watched for the folder to appear; once it is there the parent is let go. Asked
+/// at the start, when the parent says the folder appeared, when the folder's own watch ends (it was removed) and after a
+/// lost queue. The folder is looked at again after the parent's watch is set, so one made in between is not missed.
+fn watch_config(fd: i32, config: &Path, watches: &Watches) -> io::Result<()> {
+    if config.is_dir() {
+        add_watch(fd, config, Kind::Config, watches)?;
+        let mut watches = watches.borrow_mut();
+        let parents: Vec<i32> = watches.iter().filter(|(_, kinds)| kinds.contains(&Kind::ConfigParent)).map(|(wd, _)| *wd).collect();
+        for wd in parents {
+            let Some(kinds) = watches.get_mut(&wd) else { continue };
+            kinds.retain(|kind| *kind != Kind::ConfigParent);
+            if kinds.is_empty() {
+                watches.remove(&wd);
+                // SAFETY: `fd` is our inotify descriptor; `wd` is a watch of it.
+                unsafe { libc::inotify_rm_watch(fd, wd); }
+            }
+        }
+        return Ok(());
+    }
+    let Some(parent) = config.parent().filter(|parent| parent.is_dir()) else { return Ok(()) };
+    add_watch_mask(fd, parent, Kind::ConfigParent, PARENT_MASK, watches)?;
+    if config.is_dir() { return watch_config(fd, config, watches); }
+    Ok(())
 }
 
 fn queue_task<'l, D: 'l>(path: PathBuf, handle: &LoopHandle<'l, D>, timers: &Rc<RefCell<HashMap<PathBuf, RegistrationToken>>>, callback: &EventCallback<'l>) {
@@ -97,9 +135,9 @@ impl<'l, D: 'l> Watch<'l, D> {
         let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if raw < 0 { return Err(io::Error::last_os_error()); }
         let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        let watches = Rc::new(RefCell::new(HashMap::<i32, Vec<Kind>>::new()));
-        // The registry is replaced by rename, so the directory is watched, not the file. A missing directory is not watched.
-        add_dir(raw, &paths.config, Kind::Config, &watches)?;
+        let watches: Watches = Rc::new(RefCell::new(HashMap::new()));
+        // A missing directory is not watched; a missing settings directory is waited for in its parent.
+        watch_config(raw, &paths.config, &watches)?;
         add_dir(raw, &paths.claude, Kind::Root, &watches)?;
         add_dir(raw, &paths.claude.join("sessions"), Kind::Records, &watches)?;
         add_dir(raw, &paths.claude.join("daemon"), Kind::Daemon, &watches)?;
@@ -128,10 +166,14 @@ impl<'l, D: 'l> Watch<'l, D> {
         let handle_event = handle.clone();
         let bg_event = bg.clone();
         let claude = paths.claude.clone();
+        let config = paths.config.clone();
+        let config_name = paths.config.file_name().map(std::ffi::OsStr::to_os_string).unwrap_or_default();
         let inotify = handle.insert_source(Generic::new(fd, Interest::READ, Mode::Level), move |_, _, _| {
             let mut bytes = [0u8; 8192];
             // One write gives several inotify events; the registry is announced once per pass of this source.
             let mut registry = false;
+            // The kernel's queue was full (`IN_Q_OVERFLOW`, `wd` −1): events were dropped, which ones is unknown.
+            let mut overflow = false;
             loop {
                 // SAFETY: the buffer is writable and `raw` remains owned by the registered source.
                 let n = unsafe { libc::read(raw, bytes.as_mut_ptr().cast(), bytes.len()) };
@@ -151,6 +193,7 @@ impl<'l, D: 'l> Watch<'l, D> {
                     if at + size > n as usize { break; }
                     let name = &bytes[at + std::mem::size_of::<libc::inotify_event>()..at + size];
                     let name = std::ffi::OsStr::from_bytes(name.split(|b| *b == 0).next().unwrap_or_default());
+                    if event.mask & libc::IN_Q_OVERFLOW != 0 { overflow = true; }
                     let kinds = watches_event.borrow().get(&event.wd).cloned().unwrap_or_default();
                     if event.mask & libc::IN_IGNORED != 0 { watches_event.borrow_mut().remove(&event.wd); }
                     for kind in kinds {
@@ -166,6 +209,16 @@ impl<'l, D: 'l> Watch<'l, D> {
                                     emit(&callback_event, Event::BgChanged);
                                     start_bg(&bg_event);
                                 }
+                            }
+                            // The settings folder appeared (made or moved in, perhaps with the registry in it) or its
+                            // watch ended (the folder was removed: its parent is watched again): the registry is read.
+                            Kind::ConfigParent if name == config_name.as_os_str() && event.mask & PARENT_MASK != 0 && event.mask & libc::IN_ISDIR != 0 => {
+                                if let Err(error) = watch_config(raw, &config, &watches_event) { eprintln!("watch {}: {error}", config.display()); }
+                                registry = true;
+                            }
+                            Kind::Config if event.mask & libc::IN_IGNORED != 0 => {
+                                if let Err(error) = watch_config(raw, &config, &watches_event) { eprintln!("watch {}: {error}", config.display()); }
+                                registry = true;
                             }
                             Kind::Config if name == REGISTRY_FILE && event.mask & REGISTRY_MASK != 0 => registry = true,
                             Kind::Records if name.as_bytes().ends_with(b".json") && event.mask & MASK != 0 => emit(&callback_event, Event::Records),
@@ -184,6 +237,19 @@ impl<'l, D: 'l> Watch<'l, D> {
                     }
                     at += size;
                 }
+            }
+            if overflow {
+                // Whatever the lost events said is read again, once, as at the start: the folders that may have
+                // appeared unseen are put under watch (asking again for a watched one changes nothing), then the
+                // registry (a full load), the session records and the background jobs.
+                if let Err(error) = watch_config(raw, &config, &watches_event) { eprintln!("watch {}: {error}", config.display()); }
+                for (dir, kind) in [("sessions", Kind::Records), ("daemon", Kind::Daemon), ("jobs", Kind::Jobs)] {
+                    let _ = add_dir(raw, &claude.join(dir), kind, &watches_event);
+                }
+                registry = true;
+                emit(&callback_event, Event::Records);
+                emit(&callback_event, Event::BgChanged);
+                start_bg(&bg_event);
             }
             if registry { emit(&callback_event, Event::Registry); }
             Ok(PostAction::Continue)
@@ -311,6 +377,56 @@ mod tests {
         fs::write(paths.config.join("projects.json"), b"[]").unwrap();
         loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
         assert_eq!(registry_events(&seen), 2, "a direct write is seen too");
+    }
+
+    fn count(seen: &Rc<RefCell<Vec<Event>>>, which: fn(&Event) -> bool) -> usize { seen.borrow().iter().filter(|e| which(e)).count() }
+
+    /// A full kernel queue drops events; the one `IN_Q_OVERFLOW` (wd −1) that says so reads everything again, once.
+    #[test]
+    fn a_lost_queue_reads_everything_again_once() {
+        let paths = paths();
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let events = seen.clone();
+        let _watch = Watch::with_bg_reader(&loop_.handle(), &paths, move |event| events.borrow_mut().push(event), Arc::new(|| Some(Vec::new()))).unwrap();
+        // Each file gives two queued events (create, close after writing); the names are not records', so only the
+        // overflow can announce anything.
+        let queue: usize = fs::read_to_string("/proc/sys/fs/inotify/max_queued_events").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(16_384);
+        for n in 0..queue / 2 + 64 { fs::write(paths.claude.join(format!("sessions/{n}.tmp")), b"").unwrap(); }
+        for _ in 0..3 { loop_.dispatch(Some(Duration::from_millis(100)), &mut ()).unwrap(); }
+        assert_eq!(count(&seen, |e| matches!(e, Event::Registry)), 1, "one full load");
+        assert_eq!(count(&seen, |e| matches!(e, Event::Records)), 1, "one read of the records");
+        assert_eq!(count(&seen, |e| matches!(e, Event::BgChanged)), 1, "one read of the background jobs");
+    }
+
+    /// The settings folder made after the start (and made again after it was removed) is watched from then on.
+    #[test]
+    fn a_settings_folder_made_after_the_start_is_watched() {
+        let paths = paths();
+        assert!(!paths.config.exists());
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let events = seen.clone();
+        let _watch = Watch::with_bg_reader(&loop_.handle(), &paths, move |event| events.borrow_mut().push(event), Arc::new(|| Some(Vec::new()))).unwrap();
+        fs::create_dir(&paths.config).unwrap();
+        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
+        assert_eq!(registry_events(&seen), 1, "the folder appeared: the registry is read");
+        fs::write(paths.config.join("projects.json"), b"{}").unwrap();
+        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
+        assert_eq!(registry_events(&seen), 2, "the registry written in the new folder is seen");
+        fs::remove_file(paths.config.join("projects.json")).unwrap();
+        fs::remove_dir(&paths.config).unwrap();
+        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
+        let after_removal = registry_events(&seen);
+        fs::create_dir(&paths.config).unwrap();
+        fs::write(paths.config.join("projects.json"), b"{}").unwrap();
+        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
+        assert!(registry_events(&seen) > after_removal, "made again: watched again");
+        fs::write(paths.config.join("config.toml"), b"x").unwrap();
+        let before = registry_events(&seen);
+        fs::write(paths.config.join("projects.json"), b"[]").unwrap();
+        loop_.dispatch(Some(Duration::from_millis(200)), &mut ()).unwrap();
+        assert_eq!(registry_events(&seen), before + 1, "one watch of the folder: one event per write");
     }
 
     #[test]
