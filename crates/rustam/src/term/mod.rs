@@ -333,6 +333,7 @@ impl Pane {
         let Some((row, _)) = self.core.cursor_cell() else { return };
         let frame = rustam_term::Frame { rows: vec![row], ..rustam_term::Frame::default() };
         let dirty = self.image.apply(&self.core, &frame, &mut self.glyphs, self.focused, &self.stats);
+        self.core.row_repainted(row);
         let (x0, x1) = (self.rect.x0, self.rect.x0 + self.image.width() as i32);
         let ch = self.image.cell_h as i32;
         for (top, bottom) in dirty {
@@ -347,6 +348,7 @@ impl Pane {
         if self.image.preedit == new {
             return;
         }
+        self.core.set_caret_drawn(new.is_some());
         self.image.preedit = new;
         self.repaint_cursor_row(cx);
     }

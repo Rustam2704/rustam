@@ -1,7 +1,6 @@
 //! Window-side terminal state and row-oriented frame changes.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::Hasher;
 use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -9,9 +8,11 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::{Cell as TermCell, Flags};
+use alacritty_terminal::term::color::{COUNT as COLOR_COUNT, Colors};
 use alacritty_terminal::term::{Config, MIN_COLUMNS, MIN_SCREEN_LINES, Term, TermMode};
-use alacritty_terminal::vte::ansi::{Color, Processor};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 use rustam_keys::{KittyFlags, Modes, MouseEncoding, MouseMode};
+use rustc_hash::FxHasher;
 
 pub use alacritty_terminal::vte::ansi::CursorShape;
 
@@ -126,7 +127,13 @@ struct Fingerprint {
     occupied: bool,
 }
 
-#[derive(Hash)]
+struct FingerprintView {
+    cursor: Option<Cursor>,
+    caret: Option<(u16, u16)>,
+    range: Option<SelectionRange>,
+    plain_bg: bool,
+}
+
 struct CellView<'a> {
     col: u16,
     c: char,
@@ -165,6 +172,11 @@ pub struct TermCore {
     scrollback: usize,
     palette: Palette,
     shown: Vec<Fingerprint>,
+    /// The program's colors (OSC 4/10/11/12 and their resets) the shown rows were drawn with: the fingerprints
+    /// hold the cells' colors as the program named them, so a change of what a name means repaints everything.
+    shown_colors: Colors,
+    /// The window draws something of its own on the cursor's cell (`set_caret_drawn`).
+    caret_drawn: bool,
     full: bool,
     selection_fg: [u8; 3],
     selection_bg: [u8; 3],
@@ -200,6 +212,8 @@ impl TermCore {
             scrollback,
             palette,
             shown: Vec::new(),
+            shown_colors: Colors::default(),
+            caret_drawn: false,
             full: true,
             selection_fg: [0x0C; 3],
             selection_bg: [0xF3; 3],
@@ -324,6 +338,14 @@ impl TermCore {
         let point = self.term.grid().cursor.point;
         let row = point.line.0 + self.display_offset() as i32;
         (row >= 0 && row < i32::from(self.rows)).then_some((row as u16, point.column.0 as u16))
+    }
+
+    /// The window draws on the cursor's cell (the input method's preview, see `cursor_cell`): while it does, that
+    /// cell is part of its row's fingerprint even when the program hides the cursor, so a move of the hidden cursor
+    /// to another row repaints the row it left and the row it came to. The window draws the row at once and says so
+    /// with `row_repainted`.
+    pub fn set_caret_drawn(&mut self, drawn: bool) {
+        self.caret_drawn = drawn;
     }
 
     pub fn cursor(&self) -> Option<Cursor> {
@@ -454,34 +476,101 @@ impl TermCore {
             .and_then(|selection| selection.to_range(&self.term))
     }
 
+    /// One fingerprint per visible row, from everything `row` and the picture draw it from: the cells as the core
+    /// holds them (character, colors as the program named them, flags, combining marks), whether each is selected,
+    /// and the cursor. What turns the cells into pixels and is not in them (the core's palette, the selection colors,
+    /// the program's colors) repaints everything when it changes (`full`, `shown_colors`).
     fn fingerprints(&self) -> Vec<Fingerprint> {
-        let cursor = self.cursor();
-        let range = self.selection_range();
+        let view = self.fingerprint_view();
         (0..self.rows)
-            .map(|row| {
-                let line = Line(i32::from(row) - self.display_offset() as i32);
-                let grid = self.term.grid();
-                let mut hasher = DefaultHasher::new();
-                let mut occupied = false;
-                for col in 0..self.cols {
-                    let source = &grid[line][Column(usize::from(col))];
-                    let selected = in_selection(range.as_ref(), line, col, source);
-                    if let Some(cell) = self.cell(col, source, selected) {
-                        cell.hash(&mut hasher);
-                        occupied = true;
-                    }
-                }
-                if let Some(c) = cursor.filter(|c| c.row == row) {
-                    c.col.hash(&mut hasher);
-                    (c.shape as u8).hash(&mut hasher);
-                    c.wide.hash(&mut hasher);
-                }
-                Fingerprint {
-                    hash: hasher.finish(),
-                    occupied,
-                }
-            })
+            .map(|row| self.fingerprint(&view, row))
             .collect()
+    }
+
+    /// What every row's fingerprint takes from outside the row's cells, found once per frame.
+    fn fingerprint_view(&self) -> FingerprintView {
+        FingerprintView {
+            cursor: self.cursor(),
+            // The cursor's cell whether the program shows the cursor or not, while the input method's preview
+            // stands on it; without a preview a hidden cursor draws nothing, and a scroll keeps reusing the row
+            // it leaves.
+            caret: self.caret_drawn.then(|| self.cursor_cell()).flatten(),
+            range: self.selection_range(),
+            plain_bg: self.term.colors()[NamedColor::Background].is_none(),
+        }
+    }
+
+    fn fingerprint(&self, view: &FingerprintView, row: u16) -> Fingerprint {
+        let line = Line(i32::from(row) - self.display_offset() as i32);
+        let cols = Column(usize::from(self.cols));
+        let mut hasher = FxHasher::default();
+        let mut occupied = false;
+        for (col, source) in self.term.grid()[line][..cols].iter().enumerate() {
+            let col = col as u16;
+            let selected = in_selection(view.range.as_ref(), line, col, source);
+            let extra = source.zerowidth();
+            hasher.write_u64(
+                u64::from(source.c)
+                    | u64::from(source.flags.bits()) << 21
+                    | color_bits(source.fg) << 37,
+            );
+            hasher.write_u64(
+                color_bits(source.bg) | u64::from(selected) << 26 | u64::from(extra.is_some()) << 27,
+            );
+            if let Some(extra) = extra {
+                hasher.write_usize(extra.len());
+                for &c in extra {
+                    hasher.write_u32(u32::from(c));
+                }
+            }
+            if !occupied {
+                occupied = self.occupies(col, source, selected, view.plain_bg);
+            }
+        }
+        if let Some((_, col)) = view.caret.filter(|&(r, _)| r == row) {
+            hasher.write_u32(1 << 16 | u32::from(col));
+        }
+        if let Some(c) = view.cursor.filter(|c| c.row == row) {
+            hasher.write_u32(2 << 16 | u32::from(c.col));
+            hasher.write_u8(c.shape as u8);
+            hasher.write_u8(u8::from(c.wide));
+        }
+        Fingerprint {
+            hash: hasher.finish(),
+            occupied,
+        }
+    }
+
+    /// The window drew `row` again from the core as it is now, outside a frame (the input method's preview on the
+    /// cursor's row): the picture's row is this row's fingerprint now, and the next frame compares with it.
+    pub fn row_repainted(&mut self, row: u16) {
+        if usize::from(row) < self.shown.len() {
+            let view = self.fingerprint_view();
+            self.shown[usize::from(row)] = self.fingerprint(&view, row);
+        }
+    }
+
+    /// Whether `cell` draws the cell (it is not blank on the default background), deciding by the raw cell where
+    /// it can and resolving the colors only for a blank cell on a background that may differ from the default.
+    fn occupies(&self, col: u16, source: &TermCell, selected: bool, plain_bg: bool) -> bool {
+        let flags = source.flags;
+        if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+            return false;
+        }
+        if selected
+            || source.c != ' ' && source.c != '\t'
+            || source.zerowidth().is_some_and(|extra| !extra.is_empty())
+            || flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT)
+        {
+            return true;
+        }
+        if plain_bg
+            && source.bg == Color::Named(NamedColor::Background)
+            && !flags.contains(Flags::INVERSE)
+        {
+            return false;
+        }
+        self.cell(col, source, selected).is_some()
     }
 
     fn visible_point(&self, row: u16, col: u16) -> Point {
@@ -560,6 +649,7 @@ impl TermCore {
     pub fn set_selection_colors(&mut self, fg: [u8; 3], bg: [u8; 3]) {
         self.selection_fg = fg;
         self.selection_bg = bg;
+        self.full = true;
     }
 
     /// Characters of a visible row without trailing blanks.
@@ -736,6 +826,11 @@ impl TermCore {
         if self.in_sync_block() {
             return Frame::default();
         }
+        let colors = self.term.colors();
+        if (0..COLOR_COUNT).any(|i| colors[i] != self.shown_colors[i]) {
+            self.shown_colors = *colors;
+            self.full = true;
+        }
         let next = self.fingerprints();
         let n = next.len();
         if self.full || self.shown.len() != n {
@@ -766,6 +861,15 @@ impl TermCore {
             rows,
             full: false,
         }
+    }
+}
+
+/// A cell's color as the program named it, in 26 bits: the kind in the top two, the value below.
+fn color_bits(color: Color) -> u64 {
+    match color {
+        Color::Spec(rgb) => u64::from(rgb.r) << 16 | u64::from(rgb.g) << 8 | u64::from(rgb.b),
+        Color::Indexed(index) => 1 << 24 | u64::from(index),
+        Color::Named(named) => 2 << 24 | named as u64,
     }
 }
 
@@ -1231,5 +1335,106 @@ mod tests {
             micros += start.elapsed().as_secs_f64() * 1_000_000.0;
         }
         eprintln!("take_frame average: {:.1} us", micros / 1_000.0);
+    }
+
+    #[test]
+    fn a_changed_cell_or_its_color_repaints_only_its_row() {
+        let mut term = core(12, 4);
+        term.feed(b"ab\r\ncd");
+        term.take_frame();
+        // The cursor comes back to where it stood, so only the written cell differs.
+        term.feed(b"\x1b[1;2HX\x1b[2;3H");
+        let frame = term.take_frame();
+        assert_eq!((frame.full, frame.shift, frame.rows.as_slice()), (false, 0, &[0][..]));
+        term.feed(b"\x1b[1;2H\x1b[31mX\x1b[m\x1b[2;3H");
+        assert_eq!(term.take_frame().rows, [0], "the same letter in another foreground");
+        term.feed(b"\x1b[1;2H\x1b[31;48;2;1;2;3mX\x1b[m\x1b[2;3H");
+        assert_eq!(term.take_frame().rows, [0], "the same letter on another background");
+        term.feed(b"\x1b[1;2H\x1b[31;48;2;1;2;3;1mX\x1b[m\x1b[2;3H");
+        assert_eq!(term.take_frame().rows, [0], "the same letter in bold");
+        term.feed(b"\x1b[1;1Ha\xcc\x81\x1b[2;3H");
+        assert_eq!(term.take_frame().rows, [0], "a combining mark on the cell");
+        assert!(term.take_frame().rows.is_empty());
+    }
+
+    #[test]
+    fn a_change_of_the_programs_colors_repaints_everything() {
+        let mut term = core(12, 4);
+        term.feed(b"\x1b[31mab\x1b[m\r\ncd");
+        term.take_frame();
+        for osc in [
+            &b"\x1b]4;1;rgb:ff/00/00\x07"[..],
+            b"\x1b]10;rgb:01/02/03\x07",
+            b"\x1b]11;rgb:04/05/06\x07",
+            b"\x1b]12;rgb:07/08/09\x07",
+            b"\x1b]104;1\x07",
+            b"\x1b]110\x07",
+            b"\x1b]111\x07",
+            b"\x1b]112\x07",
+        ] {
+            term.feed(osc);
+            let frame = term.take_frame();
+            assert!(frame.full, "{}", String::from_utf8_lossy(osc));
+            assert!(!term.take_frame().full);
+        }
+        term.feed(b"\x1b]4;2;rgb:00/ff/00\x07");
+        term.take_frame();
+        term.feed(b"\x1b]104\x07");
+        assert!(term.take_frame().full, "a reset of the whole table");
+        term.set_selection_colors([1; 3], [2; 3]);
+        assert!(term.take_frame().full, "the selection's colors");
+    }
+
+    #[test]
+    fn hiding_showing_and_moving_a_hidden_cursor_repaint_its_rows() {
+        let mut term = core(12, 4);
+        term.feed(b"ab\r\ncd");
+        term.take_frame();
+        term.feed(b"\x1b[?25l");
+        assert_eq!(term.take_frame().rows, [1], "hidden");
+        term.feed(b"\x1b[4;1H");
+        assert!(term.take_frame().rows.is_empty(), "a hidden cursor draws nothing");
+        // The preview of the input method stands on the hidden cursor's cell: when that cell goes to another row,
+        // both rows are drawn again.
+        term.set_caret_drawn(true);
+        assert_eq!(term.take_frame().rows, [3], "the preview came, and no one drew it");
+        term.feed(b"\x1b[3;5H");
+        assert_eq!(term.take_frame().rows, [2, 3], "a hidden cursor under the preview moved");
+        term.feed(b"\x1b[3;2H");
+        assert_eq!(term.take_frame().rows, [2], "and moved along its row");
+        term.set_caret_drawn(false);
+        assert_eq!(term.take_frame().rows, [2], "the preview went");
+        // The window draws the preview's row itself when the preview comes and goes.
+        term.set_caret_drawn(true);
+        term.row_repainted(2);
+        assert!(term.take_frame().rows.is_empty(), "the drawn row is what the picture holds");
+        term.feed(b"\x1b[4;2H");
+        assert_eq!(term.take_frame().rows, [2, 3], "the row with the preview is left");
+        term.set_caret_drawn(false);
+        term.row_repainted(3);
+        assert!(term.take_frame().rows.is_empty());
+        term.feed(b"\x1b[?25h");
+        assert_eq!(term.take_frame().rows, [3], "shown");
+        assert!(term.take_frame().rows.is_empty());
+    }
+
+    /// The status line of an agent: a full screen of text, one row rewritten in place per frame.
+    #[test]
+    fn frame_cost_one_changing_row_200_by_53() {
+        let mut term = TermCore::new(200, 53, 10_000, palette());
+        let line = format!("\x1b[32m{}\x1b[m {}\r\n", "y".repeat(100), "z".repeat(80));
+        for _ in 0..200 {
+            term.feed(line.as_bytes());
+        }
+        term.take_frame();
+        let mut micros = 0.0;
+        for i in 0..1_000 {
+            term.feed(format!("\r{i:05}").as_bytes());
+            let start = Instant::now();
+            let frame = term.take_frame();
+            micros += start.elapsed().as_secs_f64() * 1_000_000.0;
+            assert_eq!(frame.rows.len(), 1);
+        }
+        eprintln!("take_frame one row average: {:.1} us", micros / 1_000.0);
     }
 }

@@ -818,6 +818,22 @@ fn the_preview_is_painted_underlined_over_the_row_from_the_cursor_cell() {
 }
 
 #[test]
+fn the_preview_follows_a_hidden_cursor_to_another_row() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    focus(&mut p, &mut cx, true);
+    out(&mut p, &mut cx, b"\x1b[?25l");
+    p.tick(Instant::now(), &mut cx);
+    let rb = p.image.width() as usize * p.image.cell_h as usize * 4;
+    let blank = p.image.data[..rb].to_vec();
+    p.event(preedit("W"), &mut cx);
+    assert_ne!(p.image.data[..rb], blank[..], "the preview stands on the hidden cursor's row");
+    out(&mut p, &mut cx, b"\x1b[3;1H");
+    p.tick(Instant::now(), &mut cx);
+    assert_eq!(p.image.data[..rb], blank[..], "the row the cursor left is drawn without the preview");
+    assert_ne!(p.image.data[2 * rb..3 * rb], blank[..], "the preview stands on the row it came to");
+}
+
+#[test]
 fn the_input_method_is_asked_for_only_in_focus_and_live() {
     let (mut p, mut cx) = pane_sized(20, 5);
     assert_eq!(cx.take_ime(), None, "no focus yet: nothing is asked");
