@@ -8,6 +8,7 @@ mod chrome_tests;
 mod columns;
 mod icons;
 mod theme_icons;
+mod trust;
 mod conversation;
 mod delete;
 mod dialog;
@@ -1067,8 +1068,10 @@ impl Content for Ui {
         }
         if let Some(data) = &mut self.data { data.attach(handle); }
         self.start_tray(handle);
-        let live = self.data.as_ref().and_then(Data::live_ids);
-        self.sessions_up(live);
+        self.link.trusts.attach(handle);
+        // The sessions' bus opens off the loop: what the window is attached to comes as `SessionEvent::UnitsReady`
+        // (`launch.rs`). Without them (the sample, a channel that could not join the loop) nothing is judged dead.
+        if self.data.as_ref().and_then(Data::sessions).is_none() { self.sessions_up(None); }
     }
     fn wake(&mut self, cx: &mut Cx) {
         let model = self.data.as_mut().and_then(Data::pump);
@@ -1082,6 +1085,7 @@ impl Content for Ui {
         self.take_picks(cx);
         self.take_summaries(cx);
         self.take_stops(cx);
+        self.take_trusts(cx);
         self.session_news(model, events, cx);
         self.take_registry(cx);
         self.run_commands(cx);

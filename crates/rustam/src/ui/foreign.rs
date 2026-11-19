@@ -51,7 +51,7 @@ impl Ui {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::Arc;
     use rustam_client::launch::{PendingSession, SessionRequest};
@@ -93,7 +93,7 @@ pub(super) mod tests {
     }
     /// The window with its calls to the outside world replaced by records; `dir` is the folder of the one project, in
     /// `scratch` (removed with the rig; the last field, so it goes after the window).
-    pub(in crate::ui) struct Rig { pub ui: Ui, pub cx: Cx, pub started: Log<SessionRequest>, pub focused: Log<Vec<u32>>, pub spawned: Log<(String, Vec<String>)>, pub trusted: Rc<Cell<u32>>, pub dir: std::path::PathBuf, pub scratch: TestDir }
+    pub(in crate::ui) struct Rig { pub ui: Ui, pub cx: Cx, pub started: Log<SessionRequest>, pub focused: Log<Vec<u32>>, pub spawned: Log<(String, Vec<String>)>, pub trusted: std::sync::Arc<std::sync::atomic::AtomicU32>, pub dir: std::path::PathBuf, pub scratch: TestDir }
     fn row(id: u64, terminal: Option<&str>, pid: Option<u32>, transcript: bool) -> SessionRow {
         SessionRow { id, project_id: 0, name: format!("s{id}"), subtitle: String::new(), live: true, status: Status::Idle, time: String::new(), terminal: terminal.map(str::to_string), card: None,
             own: terminal.map(|_| OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 }), transcript: transcript.then(|| std::path::PathBuf::from("/nonexistent/t.jsonl")), claude: Some(format!("c{id}")), foreign_pid: pid }
@@ -115,9 +115,9 @@ pub(super) mod tests {
         let spawned: Log<(String, Vec<String>)> = Log::default();
         let requests = started.clone();
         ui.link.hooks.start = Box::new(move |request| { requests.borrow_mut().push(request); Ok(PendingSession { id: "n1".into(), job: 1 }) });
-        let trusted = Rc::new(Cell::new(0));
+        let trusted = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let count = trusted.clone();
-        ui.link.hooks.trust = Box::new(move |_| { count.set(count.get() + 1); Ok(true) });
+        ui.link.trusts.work = std::sync::Arc::new(move |_| { count.fetch_add(1, std::sync::atomic::Ordering::Relaxed); Ok(true) });
         let log = focused.clone();
         ui.link.hooks.focus = Box::new(move |pids| { log.borrow_mut().push(pids.to_vec()); Ok(()) });
         let programs = spawned.clone();

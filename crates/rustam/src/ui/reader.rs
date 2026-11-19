@@ -2345,7 +2345,7 @@ mod tests {
         let started: Started = Rc::default();
         let log = started.clone();
         ui.link.hooks.start = Box::new(move |request| { log.borrow_mut().push(request); Ok(PendingSession { id: "n1".into(), job: 7 }) });
-        ui.link.hooks.trust = Box::new(|_| Ok(true));
+        ui.link.trusts.work = std::sync::Arc::new(|_| Ok(true));
         let mut cx = Cx::default();
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         cx.take_marks(Rect::new(0, 0, 1405, 942));

@@ -55,6 +55,13 @@ fn script_for_request(dir: &Path) -> (String, PathBuf) {
     (name, path)
 }
 
+/// The object of a script KWin loaded under `number` (`loadScript`'s answer); a negative number is KWin's refusal
+/// (−1: the script was not loaded), an error like the other failures of showing a window.
+fn script_object(number: i32, name: &str) -> Result<String, String> {
+    if number < 0 { return Err(format!("KWin refused to load the script {name} (loadScript answered {number})")); }
+    Ok(format!("/Scripting/Script{number}"))
+}
+
 // оригинал: `hub/sys/focus.rs:31` (там имя скрипта постоянное; здесь — своё у каждого запроса, `script_for_request`)
 /// `connection`: the session bus connection to call KWin on (`None`: one of its own, opened here).
 fn activate_kwin(pids: &[u32], connection: Option<&Connection>) -> Result<(), String> {
@@ -67,7 +74,8 @@ fn activate_kwin(pids: &[u32], connection: Option<&Connection>) -> Result<(), St
         let path = script_path.to_str().ok_or("Invalid script path")?;
         let scripting = kwin_proxy(connection, SCRIPTING_PATH, SCRIPTING_IFACE)?;
         let number: i32 = scripting.call("loadScript", &(path, script_name.as_str())).map_err(|e| e.to_string())?;
-        let script_object = format!("/Scripting/Script{number}");
+        // Refused: nothing was loaded, so there is nothing to run or unload.
+        let script_object = script_object(number, &script_name)?;
         let run = kwin_proxy(connection, &script_object, SCRIPT_IFACE)
             .and_then(|script| script.call::<_, _, ()>("run", &()).map_err(|e| e.to_string()));
         let unload = scripting.call::<_, _, bool>("unloadScript", &(script_name.as_str(),)).map(|_| ()).map_err(|e| e.to_string());
@@ -177,6 +185,14 @@ mod tests {
         let prefix = format!("rustam-focus-{}-", std::process::id());
         assert!(first.starts_with(&prefix) && second.starts_with(&prefix), "{first} {second}");
         assert_eq!(first_path, dir.join(format!("{first}.js")));
+    }
+
+    #[test]
+    fn a_script_kwin_refused_is_an_error_and_not_run() {
+        assert_eq!(script_object(3, "rustam-focus-1-0"), Ok("/Scripting/Script3".to_owned()));
+        assert_eq!(script_object(0, "rustam-focus-1-0"), Ok("/Scripting/Script0".to_owned()));
+        assert_eq!(script_object(-1, "rustam-focus-1-0"),
+            Err("KWin refused to load the script rustam-focus-1-0 (loadScript answered -1)".to_owned()));
     }
 
     #[test]
