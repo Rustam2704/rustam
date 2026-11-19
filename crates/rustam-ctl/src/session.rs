@@ -1,4 +1,4 @@
-use crate::{filter::{Input, OutputFilter, StdinEvent, StdinFilter}, state_words, systemd};
+use crate::{exit, filter::{Input, OutputFilter, StdinEvent, StdinFilter}, state_words, systemd};
 use rustam_client::blocking::{self, connect};
 pub(crate) use rustam_client::blocking::{read_message, send};
 use rustam_proto::{End, EndMode, Focus, Hello, PROTO, Resize, Role, frame::{FrameParser, Message}, names};
@@ -24,13 +24,13 @@ fn hello(role: Role, take: bool) -> Message {
     })
 }
 
-fn socket(id: &str) -> Result<std::path::PathBuf, String> {
-    let runtime = env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
-    names::socket_path(std::path::Path::new(&runtime), id).ok_or_else(|| "invalid session id".to_owned())
-}
 /// `None`: there is no such session (no socket, or nobody listens on it).
 fn open(id: &str) -> Result<Option<UnixStream>, String> {
-    let path = socket(id)?;
+    let runtime = env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
+    open_in(std::path::Path::new(&runtime), id)
+}
+fn open_in(runtime: &std::path::Path, id: &str) -> Result<Option<UnixStream>, String> {
+    let path = names::socket_path(runtime, id).ok_or_else(|| "invalid session id".to_owned())?;
     match UnixStream::connect(&path) {
         Ok(stream) => Ok(Some(stream)),
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => Ok(None),
@@ -47,20 +47,20 @@ pub fn end(id: &str, all: bool) -> Result<i32, String> {
 fn end_words(response: Message) -> Result<String, String> {
     match response {
         Message::ProgramState(state) => Ok(state_words(&state)),
-        Message::Closing => Ok("закрывается".into()),
+        Message::Closing => Ok("closing".into()),
         other => Err(format!("unexpected answer {other:?}")),
     }
 }
 
 /// `paste ID TEXT`: the text into Claude Code's input box of the session, now or never — the same request the window
-/// sends (`Message::Paste`), asked as an observer, so a view keeps its screen. Exit code 3 when the session refused.
+/// sends (`Message::Paste`), asked as an observer, so a view keeps its screen. `exit::NOT_TAKEN` when the session refused.
 pub fn paste(id: &str, text: &str) -> Result<i32, String> {
     let ask = Message::Paste(rustam_proto::Paste { id: 1, text: text.to_owned(), wait: false });
     let response = blocking::request_until(id, ask, Duration::from_secs(5), |message| matches!(message, Message::Pasted(_) | Message::Closing))?;
     match response {
-        Message::Pasted(rustam_proto::Pasted { refused: None, .. }) => { println!("вставлено"); Ok(0) }
-        Message::Pasted(rustam_proto::Pasted { refused: Some(why), .. }) => say(3, &format!("не вставлено: {why}")),
-        _ => say(3, "не вставлено: сессия закрывается"),
+        Message::Pasted(rustam_proto::Pasted { refused: None, .. }) => { println!("pasted"); Ok(0) }
+        Message::Pasted(rustam_proto::Pasted { refused: Some(why), .. }) => say(exit::NOT_TAKEN, &format!("not pasted: {why}")),
+        _ => say(exit::NOT_TAKEN, "not pasted: the session is closing"),
     }
 }
 
@@ -145,18 +145,23 @@ pub(crate) fn say(code: i32, text: &str) -> Result<i32, String> {
     Ok(code)
 }
 
+/// The code and the words of `attach` to a session that is not there (the live sessions are listed after them).
+fn missing(id: &str) -> (i32, String) {
+    (exit::NO_SESSION, format!("no session {id}; live sessions:"))
+}
+
 pub(crate) fn have_terminal() -> bool {
     termios::isatty(std::io::stdin()) && termios::isatty(std::io::stdout())
 }
-pub(crate) const NEED_TERMINAL: &str = "attach нужен терминал (stdin не терминал)";
+pub(crate) const NEED_TERMINAL: &str = "attach needs a terminal (stdin or stdout is not a terminal)";
 
 /// A command started inside a rustam session (it has `RUSTAM_SESSION`) must say so with `--nested`: two sessions
 /// attached to each other print each other's output without end. `run --detach` connects nothing and is free.
 pub(crate) fn nested_refusal(command: &str, session_var: Option<&str>, nested: bool, detach: bool) -> Option<String> {
     let id = session_var.filter(|id| !id.is_empty())?;
     if nested || detach { return None }
-    Some(format!("{command} из сессии rustam {id} не подключается без --nested: вывод пошёл бы по кругу{}",
-        if command == "run" { " (или --detach: запустить, не подключаясь)" } else { "" }))
+    Some(format!("{command} inside rustam session {id} does not attach without --nested: the output would go round in a loop{}",
+        if command == "run" { " (or --detach: start without attaching)" } else { "" }))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -187,12 +192,12 @@ enum Ending {
 fn report(ending: &Ending) -> (i32, Option<String>) {
     match ending {
         Ending::Detached => (0, None),
-        Ending::Evicted => (0, Some("вид забрал другой терминал или окно".into())),
-        Ending::TooSlow => (3, Some("отключён: терминал не успевал читать вывод".into())),
-        Ending::Closing => (0, Some("сессия завершилась".into())),
-        Ending::Busy => (4, Some("занято: сессия открыта в другом виде".into())),
-        Ending::Refused(reason) => (5, Some(format!("отказано: {reason}"))),
-        Ending::SocketClosed => (1, Some("соединение с сессией оборвалось".into())),
+        Ending::Evicted => (0, Some("the view was taken by another terminal or the window".into())),
+        Ending::TooSlow => (exit::NOT_TAKEN, Some("disconnected: the terminal did not keep up with the output".into())),
+        Ending::Closing => (0, Some("the session ended".into())),
+        Ending::Busy => (exit::BUSY, Some("busy: the session is open in another view".into())),
+        Ending::Refused(reason) => (exit::REFUSED, Some(format!("refused: {reason}"))),
+        Ending::SocketClosed => (exit::ERROR, Some("the connection to the session broke".into())),
         // The window of the terminal was closed or the command was told to stop: the session lives on.
         Ending::Signal(libc::SIGHUP | libc::SIGTERM) => (0, None),
         Ending::Signal(signal) => (128 + signal, None),
@@ -207,7 +212,7 @@ fn handle(message: Message, view: bool, filter: &mut OutputFilter, stdout: &mut 
             None
         }
         Message::ProgramState(state) if !view => {
-            let _ = write!(std::io::stderr(), "\r\nсостояние: {}\r\n", state_words(&state));
+            let _ = write!(std::io::stderr(), "\r\nstate: {}\r\n", state_words(&state));
             None
         }
         Message::Evicted => Some(Ending::Evicted),
@@ -268,10 +273,11 @@ fn drive(stream: &mut UnixStream, parser: &mut FrameParser, mut pending: VecDequ
 }
 
 pub fn attach(id: &str, options: &AttachOptions) -> Result<i32, String> {
-    if let Some(text) = nested_refusal("attach", env::var("RUSTAM_SESSION").ok().as_deref(), options.nested, false) { return say(2, &text) }
-    if !have_terminal() { return say(2, NEED_TERMINAL) }
+    if let Some(text) = nested_refusal("attach", env::var("RUSTAM_SESSION").ok().as_deref(), options.nested, false) { return say(exit::USAGE, &text) }
+    if !have_terminal() { return say(exit::USAGE, NEED_TERMINAL) }
     let Some(mut stream) = open(id)? else {
-        let code = say(1, &format!("нет сессии {id}; живые:"))?;
+        let (code, text) = missing(id);
+        say(code, &text)?;
         let _ = systemd::list_sessions(false);
         return Ok(code);
     };
@@ -283,7 +289,7 @@ pub fn attach(id: &str, options: &AttachOptions) -> Result<i32, String> {
         Message::Welcome(welcome) => welcome,
         other => return Err(format!("expected Welcome, received {other:?}")),
     };
-    if welcome.proto > PROTO { return say(1, "сессия запущена более новой версией rustam") }
+    if welcome.proto > PROTO { return say(exit::ERROR, "the session was started by a newer version of rustam") }
     let own = terminal_size();
     let theirs = welcome.cols.zip(welcome.rows);
     let plan = choose_plan((own.cols, own.rows), theirs, options.resize);
@@ -291,8 +297,8 @@ pub fn attach(id: &str, options: &AttachOptions) -> Result<i32, String> {
     let ending = match plan {
         Plan::Observer => {
             let (cols, rows) = theirs.unwrap_or_default();
-            eprintln!("rustam-ctl: размер терминала {}x{}, размер сессии {cols}x{rows}: подключаюсь наблюдателем (Ctrl-\\ — выйти); \
-                --resize — подключиться видом, сессия примет размер этого терминала", own.cols, own.rows);
+            eprintln!("rustam-ctl: terminal size {}x{}, session size {cols}x{rows}: attaching as an observer (Ctrl-\\ to leave); \
+                --resize attaches as the view, and the session takes the size of this terminal", own.cols, own.rows);
             let _terminal = RawTerminal::new(false)?;
             drive(&mut stream, &mut parser, pending, false, &mut signals)?
         }
@@ -338,11 +344,12 @@ mod tests {
     #[test]
     fn every_ending_has_its_words_and_code() {
         assert_eq!(report(&Ending::Detached), (0, None));
-        assert_eq!(report(&Ending::Evicted), (0, Some("вид забрал другой терминал или окно".into())));
-        assert_eq!(report(&Ending::TooSlow), (3, Some("отключён: терминал не успевал читать вывод".into())));
-        assert_eq!(report(&Ending::Closing), (0, Some("сессия завершилась".into())));
-        assert_eq!(report(&Ending::Busy), (4, Some("занято: сессия открыта в другом виде".into())));
-        assert_eq!(report(&Ending::Refused("причина".into())), (5, Some("отказано: причина".into())));
+        assert_eq!(report(&Ending::Evicted), (0, Some("the view was taken by another terminal or the window".into())));
+        assert_eq!(report(&Ending::TooSlow), (3, Some("disconnected: the terminal did not keep up with the output".into())));
+        assert_eq!(report(&Ending::Closing), (0, Some("the session ended".into())));
+        assert_eq!(report(&Ending::Busy), (4, Some("busy: the session is open in another view".into())));
+        assert_eq!(report(&Ending::Refused("reason".into())), (5, Some("refused: reason".into())));
+        assert_eq!(report(&Ending::SocketClosed), (1, Some("the connection to the session broke".into())));
         assert_eq!(report(&Ending::Signal(libc::SIGHUP)), (0, None));
         assert_eq!(report(&Ending::Signal(libc::SIGTERM)), (0, None));
         assert_eq!(report(&Ending::Signal(libc::SIGQUIT)), (128 + libc::SIGQUIT, None));
@@ -356,8 +363,25 @@ mod tests {
     }
     #[test]
     fn end_answers_any_message_without_a_panic() {
-        assert_eq!(end_words(Message::ProgramState(rustam_proto::ProgramState::Running)), Ok("работает".into()));
-        assert_eq!(end_words(Message::Closing), Ok("закрывается".into()));
+        assert_eq!(end_words(Message::ProgramState(rustam_proto::ProgramState::Running)), Ok("running".into()));
+        assert_eq!(end_words(Message::Closing), Ok("closing".into()));
         assert!(end_words(Message::Bell).unwrap_err().contains("unexpected answer Bell"));
+    }
+    #[test]
+    fn attach_to_a_session_that_is_not_there_exits_with_its_own_code() {
+        let runtime = env::temp_dir().join(format!("rustam-w65c-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        // No socket at all, then a socket file nobody listens on: both are "no such session", not an error.
+        assert!(open_in(&runtime, "abc123def456").unwrap().is_none());
+        let path = names::socket_path(&runtime, "abc123def456").unwrap();
+        let dir = path.parent().unwrap().to_owned();
+        std::fs::create_dir_all(&dir).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(open_in(&runtime, "abc123def456").unwrap().is_none());
+        std::fs::remove_dir_all(&runtime).unwrap();
+        let (code, text) = missing("abc123def456");
+        assert_eq!(code, exit::NO_SESSION);
+        assert_ne!(code, exit::ERROR);
+        assert_eq!(text, "no session abc123def456; live sessions:");
     }
 }
