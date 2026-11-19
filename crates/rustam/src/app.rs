@@ -163,6 +163,7 @@ pub struct Cx {
     timer: Option<Instant>,
     quit: bool,
     hide_pointer: Option<Rect>,
+    cursor: Option<rustam_tree::Cursor>,
     text: Option<Rc<RefCell<Fonts>>>,
     scale120: u32,
 }
@@ -239,6 +240,14 @@ impl Cx {
     }
     pub fn take_hide_pointer(&mut self) -> Option<Rect> {
         self.hide_pointer.take()
+    }
+    /// The pointer's shape over what lies under it now (said on a pointer event). The window gives it to the compositor
+    /// only when it differs from the shape shown; said again, it changes nothing.
+    pub fn cursor(&mut self, cursor: rustam_tree::Cursor) {
+        self.cursor = Some(cursor);
+    }
+    pub fn take_cursor(&mut self) -> Option<rustam_tree::Cursor> {
+        self.cursor.take()
     }
 }
 

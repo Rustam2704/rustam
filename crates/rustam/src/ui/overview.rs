@@ -188,6 +188,8 @@ fn framed(key: Key, spans: Vec<Span>, wrap: bool, focused: bool, enabled: bool) 
     n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
     n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { rgba(58, 66, 73) }, width: if focused { 2.0 } else { 1.0 } });
     n.behave.click = enabled && !focused; n.behave.hover = n.behave.click;
+    // the old hub's entry (the title being edited) and text view (the summary): the text bar, editable or not
+    n.behave.cursor = rustam_tree::Cursor::Text;
     let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap, ellipsis: !wrap, ..TextSpec::default() })));
     body.size.w = fill();
     n.children.push(body);

@@ -335,7 +335,7 @@ fn field(key: Key, focused: bool, geom: &Geom, placeholder: &str) -> Node {
     n.style.padding = Edges { left: FIELD_PAD, top: 0.0, right: FIELD_PAD, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
     n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { rgba(58, 66, 73) }, width: if focused { 2.0 } else { 1.0 } });
-    n.behave = Behave { click: true, ..Behave::default() };
+    n.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
     let (from, to) = geom.selection.unwrap_or((0.0, 0.0));
     n.children.push(wrapper(key.child_text("selection-row"), from, bar(key.child_text("selection"), to - from, rgba(13, 82, 118))));
     let (shown, color) = if geom.shown.is_empty() { (placeholder, MUTED) } else { (geom.shown.as_str(), TEXT) };

@@ -556,8 +556,6 @@ impl Ui {
         self.state.selected_session = Some(id); self.state.reading = None; true
     }
     fn apply(&mut self, outcome: Outcome, cx: &mut Cx) -> (usize, u64) {
-        // Cursor delivery is a window adapter seam; the tree remains the source of cursor intent.
-        self.set_cursor(outcome.cursor);
         let mut changed = outcome.changed;
         let (mut by_owner, mut refocus) = (false, false);
         for action in outcome.actions {
@@ -693,7 +691,10 @@ impl Ui {
             Chord::Number(n) => match view::session_ring(&self.model, &self.state).get(n) { Some(&id) => self.choose_session(id, cx), None => (0, 0) },
         }
     }
-    fn set_cursor(&self, _cursor: Cursor) { /* Wayland cursor adapter is installed in a later step. */ }
+    /// The pointer's shape over what lies under it, told to the window (which asks the compositor only on a change).
+    /// Only an outcome of a pointer event knows it: the tree names it from the nodes under the point (or the node that
+    /// holds the pointer while a drag goes on); any other outcome carries the default and says nothing.
+    fn set_cursor(&self, cursor: Cursor, cx: &mut Cx) { cx.cursor(cursor); }
     fn point(&self, x: f64, y: f64) -> Point { let s = self.state.scale120 as f64 / 120.0; Point { x: (x * s).floor() as i32, y: (y * s).floor() as i32 } }
     /// One step of the script and what it changed on the screen: the rectangles and the area every rebuild of the step
     /// marked, whoever made it. A step that opens a dialog, presses the pointer or shows a toast rebuilds inside the act it
@@ -756,7 +757,7 @@ impl Ui {
                 let out = self.state.tree.wheel(&self.laid, p, 0, dy);
                 self.apply(out, cx)
             }
-            ScriptAction::Hover(x, y) => { let p = self.point(f64::from(x), f64::from(y)); self.tip_moved(p, cx); let out = self.state.tree.pointer_move(&self.laid, p); self.apply(out, cx) }
+            ScriptAction::Hover(x, y) => { let p = self.point(f64::from(x), f64::from(y)); self.tip_moved(p, cx); let out = self.state.tree.pointer_move(&self.laid, p); self.set_cursor(out.cursor, cx); self.apply(out, cx) }
             ScriptAction::Toast(text) => { self.toast(text, cx); (0, 0) }
             ScriptAction::ToastOk(text) => { self.config_problem(text, cx); (0, 0) }
             ScriptAction::ToastButton => { if self.toast_button(cx) { self.rebuild(cx); } (0, 0) }
@@ -918,6 +919,8 @@ impl Ui {
         if to_pane && self.pane.is_some() {
             let pointer = matches!(ev, InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. });
             let entering = pointer && !std::mem::replace(&mut self.over_term, true);
+            // over the terminal the text bar, as over VTE's view in the old hub
+            if pointer { self.set_cursor(Cursor::Text, cx); }
             self.with_pane(cx, |pane, cx| pane.event(for_pane, cx));
             if entering { let out = self.state.tree.pointer_leave(&self.laid); self.apply(out, cx); }
             // Leaving the window also clears the tree's hover.
@@ -928,6 +931,8 @@ impl Ui {
         if matches!(ev, InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. }) && std::mem::take(&mut self.over_term) {
             self.with_pane(cx, |pane, cx| pane.event(InputEvent::PointerLeave, cx));
         }
+        // The events whose outcome the tree computes at the pointer's place, and so names its shape.
+        let pointer = matches!(ev, InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. } | InputEvent::PointerLeave | InputEvent::Wheel { .. } | InputEvent::PointerButton { button: 0x110 | 0x111, .. });
         let out = match ev {
             InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => self.state.tree.pointer_move(&self.laid, self.point(x, y)),
             // The pointer left the window: a row in the hand is let go with nothing asked of the registry.
@@ -949,6 +954,7 @@ impl Ui {
             }
             _ => Outcome::default(),
         };
+        if pointer { self.set_cursor(out.cursor, cx); }
         self.apply(out, cx);
     }
     /// The terminal has the keyboard only when the window has it AND the focus inside the window is in the terminal.
@@ -1183,6 +1189,27 @@ mod tests {
         let mut cx = Cx::default(); ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         cx.take_marks(Rect::new(0, 0, 1405, 942));
         (ui, stats, cx)
+    }
+    /// The shape the window is told on each pointer event: the text bar over a field, GTK's col-resize over a divider,
+    /// the arrow over the empty page; a key says nothing (the shape under a resting pointer stays).
+    #[test]
+    fn a_pointer_event_names_the_shape_under_the_pointer_and_a_key_names_none() {
+        let (mut ui, _, mut cx) = fresh();
+        let over = |ui: &mut Ui, key: Key, cx: &mut Cx| {
+            let r = ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} laid")).rect;
+            ui.event(InputEvent::PointerMove { x: f64::from(r.x + r.w / 2), y: f64::from(r.y + r.h / 2) }, cx);
+            cx.take_cursor()
+        };
+        assert_eq!(over(&mut ui, search::field_key(), &mut cx), Some(Cursor::Text));
+        assert_eq!(over(&mut ui, overview::summary_key(), &mut cx), Some(Cursor::Text));
+        assert_eq!(over(&mut ui, Key::from_text("project-divider"), &mut cx), Some(Cursor::ResizeHorizontal));
+        ui.event(InputEvent::Key { raw: 38, keysym: 0x61, unshifted: 0x61, base: 0x61, keypad: false, text: Some("a".into()), mods: Default::default(), pressed: true, repeat: false }, &mut cx);
+        assert_eq!(cx.take_cursor(), None, "a key says nothing about the pointer");
+        let page = ui.laid.get(overview::summary_key()).unwrap().rect;
+        ui.event(InputEvent::PointerMove { x: f64::from(page.x + page.w / 2), y: f64::from(page.bottom() + 300) }, &mut cx);
+        assert_eq!(cx.take_cursor(), Some(Cursor::Arrow), "the empty page: the arrow");
+        ui.event(InputEvent::PointerLeave, &mut cx);
+        assert_eq!(cx.take_cursor(), Some(Cursor::Arrow));
     }
     #[test]
     fn event_flow_hover_click_wheel() {

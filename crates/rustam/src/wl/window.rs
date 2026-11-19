@@ -32,6 +32,9 @@ use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
 use wayland_client::{Connection, Proxy, QueueHandle};
+use rustam_tree::Cursor;
+use wayland_protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1;
+use wayland_protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
     self, WpFractionalScaleV1,
@@ -125,6 +128,8 @@ pub struct Win {
     window: Window,
     viewport: Option<WpViewport>,
     _fractional: Option<WpFractionalScaleV1>,
+    /// The window's opacity given to the compositor (`set_opacity`); destroyed in `leave` before the surface goes.
+    alpha: Option<WpAlphaModifierSurfaceV1>,
     pool: SlotPool,
     frame: Option<frame::Canvas>,
     text: Rc<RefCell<crate::fonts::Fonts>>,
@@ -218,9 +223,15 @@ impl Win {
             self.text_input.sync(&mut out);
             self.events.extend(out);
         }
-        if let Some(area) = cx.take_hide_pointer()
-            && self.shape_device.is_some()
-            && let Some(look) = self.pointer_look.hide_over(area, self.scale120)
+        if let Some(cursor) = cx.take_cursor() {
+            self.pointer_look.want(cursor);
+        }
+        if let Some(area) = cx.take_hide_pointer() {
+            self.pointer_look.hide_over(area, self.scale120);
+        }
+        // Without `wp_cursor_shape_v1` the compositor's arrow stays and the pointer is never hidden (it could not be shown again).
+        if self.shape_device.is_some()
+            && let Some(look) = self.pointer_look.settle()
         {
             self.show_pointer(look);
         }
@@ -235,13 +246,13 @@ impl Win {
             }
         }
     }
-    /// Give the compositor the pointer's image: the default arrow, or none (hidden).
+    /// Give the compositor the pointer's image: a shape by name, or none (hidden).
     fn show_pointer(&self, look: Shown) {
         let (Some(pointer), Some(serial)) = (&self.pointer, self.pointer_serial) else { return };
         match look {
-            Shown::Arrow => {
+            Shown::Shape(shape) => {
                 if let Some(device) = &self.shape_device {
-                    device.set_shape(serial, Shape::Default);
+                    device.set_shape(serial, shape);
                 }
             }
             Shown::Hidden => pointer.set_cursor(serial, None, 0, 0),
@@ -372,46 +383,101 @@ impl Win {
     }
 }
 
-/// The image the window gives the pointer.
+/// The image the window gives the pointer: a shape by name (`wp_cursor_shape_v1`) or none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shown {
-    Arrow,
+    Shape(Shape),
     Hidden,
 }
+/// The shape the tree names, as the old hub's GTK widgets show it: the arrow (`default`) by default, the text bar
+/// (`text`) over GTK's entries and text views, `col-resize` / `row-resize` over a `GtkPaned`'s handle, the hand
+/// (`pointer`) where the tree says so.
+fn shown_for(cursor: Cursor) -> Shown {
+    match cursor {
+        Cursor::Arrow => Shown::Shape(Shape::Default),
+        Cursor::Hand => Shown::Shape(Shape::Pointer),
+        Cursor::Text => Shown::Shape(Shape::Text),
+        Cursor::ResizeHorizontal => Shown::Shape(Shape::ColResize),
+        Cursor::ResizeVertical => Shown::Shape(Shape::RowResize),
+        Cursor::Hidden => Shown::Hidden,
+    }
+}
 
-/// Where the pointer stands on the window and whether typing hid it. The window owns the pointer's image: the content
-/// only asks to hide it over an area, and any move, press or wheel step of the pointer shows it again.
+/// Where the pointer stands on the window, the shape the content wants there, whether typing hid it, and the image
+/// last given to the compositor since the pointer came in. The window owns the pointer's image: the content says the
+/// shape on its pointer events and asks to hide the pointer over an area; any move, press or wheel step shows it again.
+/// `settle` gives the image only when it differs from the one shown, so the same place asks nothing.
 #[derive(Clone, Copy, Debug, Default)]
 struct PointerLook {
     /// Points of the window; `None` while the pointer is not on the window.
     at: Option<(f64, f64)>,
     hidden: bool,
+    wanted: Cursor,
+    /// `None`: nothing given since the enter (the image is undefined until set).
+    shown: Option<Shown>,
 }
 impl PointerLook {
-    /// The pointer came onto the window: its image is undefined until set, so the arrow is set.
-    fn entered(&mut self, at: (f64, f64)) -> Shown {
-        *self = Self { at: Some(at), hidden: false };
-        Shown::Arrow
+    /// The pointer came onto the window: its image is undefined until set, and the next `settle` sets it.
+    fn entered(&mut self, at: (f64, f64)) {
+        *self = Self { at: Some(at), wanted: self.wanted, ..Self::default() };
     }
     fn left(&mut self) {
-        *self = Self::default();
+        *self = Self { wanted: self.wanted, ..Self::default() };
     }
     /// A move, press or wheel step at `at`: a hidden pointer comes back.
-    fn moved(&mut self, at: (f64, f64)) -> Option<Shown> {
+    fn moved(&mut self, at: (f64, f64)) {
         self.at = Some(at);
-        std::mem::take(&mut self.hidden).then_some(Shown::Arrow)
+        self.hidden = false;
     }
-    /// The owner typed into `area` (device px): hide the pointer if it stands there and is not hidden yet.
-    fn hide_over(&mut self, area: Rect, scale120: u32) -> Option<Shown> {
-        let (x, y) = self.at?;
+    /// The content named the shape over what lies under the pointer now.
+    fn want(&mut self, cursor: Cursor) {
+        self.wanted = cursor;
+    }
+    /// The owner typed into `area` (device px): hide the pointer if it stands there.
+    fn hide_over(&mut self, area: Rect, scale120: u32) {
+        let Some((x, y)) = self.at else { return };
         let k = f64::from(scale120) / 120.0;
         let (x, y) = (x * k, y * k);
-        let inside = x >= f64::from(area.x0) && x < f64::from(area.x1) && y >= f64::from(area.y0) && y < f64::from(area.y1);
-        (inside && !self.hidden).then(|| {
+        if x >= f64::from(area.x0) && x < f64::from(area.x1) && y >= f64::from(area.y0) && y < f64::from(area.y1) {
             self.hidden = true;
-            Shown::Hidden
+        }
+    }
+    /// The image to give now: `None` when the pointer is elsewhere or the image shown is the one wanted.
+    fn settle(&mut self) -> Option<Shown> {
+        self.at?;
+        let look = if self.hidden { Shown::Hidden } else { shown_for(self.wanted) };
+        (self.shown != Some(look)).then(|| {
+            self.shown = Some(look);
+            look
         })
     }
+}
+
+/// The opacity of the whole window, background and text alike: the old hub's `window.hub-window { opacity: 0.9; }`
+/// (`claude-hub/app/data/style.css`, set on the window in its `ui/window.rs`).
+const WINDOW_OPACITY: f64 = 0.9;
+/// `wp_alpha_modifier_surface_v1.set_multiplier`'s factor for an opacity: 0 is transparent, `u32::MAX` opaque.
+fn alpha_factor(opacity: f64) -> u32 {
+    (opacity.clamp(0.0, 1.0) * f64::from(u32::MAX)).round() as u32
+}
+/// The window's opacity done by the compositor (`wp_alpha_modifier_v1`): it multiplies the alpha of the whole surface
+/// after its own pixels, as GTK's window opacity did, so nothing is drawn weaker by the window itself. Asked once, before
+/// the first commit (the multiplier is double-buffered state). A compositor without the protocol: the window stays opaque.
+/// The window sets no opaque region, so the compositor never takes the surface for opaque.
+fn set_opacity(
+    globals: &wayland_client::globals::GlobalList,
+    qh: &QueueHandle<Win>,
+    surface: &wl_surface::WlSurface,
+) -> Option<WpAlphaModifierSurfaceV1> {
+    let Ok(manager) = globals.bind::<WpAlphaModifierV1, _, _>(qh, 1..=1, Plain) else {
+        eprintln!("rustam: the compositor has no wp_alpha_modifier_v1; the window stays opaque");
+        return None;
+    };
+    let alpha = manager.get_surface(surface, qh, Plain);
+    alpha.set_multiplier(alpha_factor(WINDOW_OPACITY));
+    // the manager is not needed for the object it made
+    manager.destroy();
+    Some(alpha)
 }
 
 /// The loop sleeps until the earliest of: the frame-gated tick, the exact timer (script), the exit time.
@@ -495,23 +561,74 @@ mod wake_tests {
 mod pointer_tests {
     use super::*;
 
+    const ARROW: Option<Shown> = Some(Shown::Shape(Shape::Default));
+
     #[test]
     fn typing_hides_the_pointer_over_the_area_and_a_move_shows_it() {
         let area = Rect::new(0, 0, 200, 100);
         let mut look = PointerLook::default();
-        assert_eq!(look.hide_over(area, 120), None, "no pointer on the window: nothing to hide");
-        assert_eq!(look.entered((50.0, 50.0)), Shown::Arrow);
-        assert_eq!(look.hide_over(area, 120), Some(Shown::Hidden));
-        assert_eq!(look.hide_over(area, 120), None, "hidden already: asked once");
-        assert_eq!(look.moved((51.0, 50.0)), Some(Shown::Arrow));
-        assert_eq!(look.moved((52.0, 50.0)), None, "shown already");
+        look.hide_over(area, 120);
+        assert_eq!(look.settle(), None, "no pointer on the window: nothing to hide");
+        look.entered((50.0, 50.0));
+        assert_eq!(look.settle(), ARROW);
+        look.hide_over(area, 120);
+        assert_eq!(look.settle(), Some(Shown::Hidden));
+        look.hide_over(area, 120);
+        assert_eq!(look.settle(), None, "hidden already: asked once");
+        look.moved((51.0, 50.0));
+        assert_eq!(look.settle(), ARROW);
+        look.moved((52.0, 50.0));
+        assert_eq!(look.settle(), None, "shown already");
         // at scale 2 the point (150, 20) is the device pixel (300, 40): outside the area
-        assert_eq!(look.moved((150.0, 20.0)), None);
-        assert_eq!(look.hide_over(area, 240), None, "the pointer stands beside the area");
-        assert_eq!(look.hide_over(area, 120), Some(Shown::Hidden));
+        look.moved((150.0, 20.0));
+        look.hide_over(area, 240);
+        assert_eq!(look.settle(), None, "the pointer stands beside the area");
+        look.hide_over(area, 120);
+        assert_eq!(look.settle(), Some(Shown::Hidden));
         look.left();
-        assert_eq!(look.hide_over(area, 120), None, "the pointer left the window");
-        assert_eq!(look.entered((5.0, 5.0)), Shown::Arrow, "a new enter sets the arrow and forgets the hiding");
+        look.hide_over(area, 120);
+        assert_eq!(look.settle(), None, "the pointer left the window");
+        look.entered((5.0, 5.0));
+        assert_eq!(look.settle(), ARROW, "a new enter sets the image and forgets the hiding");
+    }
+
+    #[test]
+    fn a_new_shape_under_the_pointer_is_one_request_and_the_same_place_none() {
+        let mut look = PointerLook::default();
+        look.entered((10.0, 10.0));
+        look.want(Cursor::Arrow);
+        assert_eq!(look.settle(), ARROW, "the enter gives the image once");
+        for x in [11.0, 12.0, 13.0] {
+            look.moved((x, 10.0));
+            look.want(Cursor::Arrow);
+            assert_eq!(look.settle(), None, "the same shape on every move: no request");
+        }
+        look.moved((300.0, 10.0));
+        look.want(Cursor::Text);
+        assert_eq!(look.settle(), Some(Shown::Shape(Shape::Text)), "over a field: one request");
+        look.moved((301.0, 10.0));
+        look.want(Cursor::Text);
+        assert_eq!(look.settle(), None);
+        look.want(Cursor::ResizeHorizontal);
+        assert_eq!(look.settle(), Some(Shown::Shape(Shape::ColResize)), "over a divider: GTK's col-resize");
+        // typing hides it; the move back shows the shape wanted there, not the arrow
+        look.hide_over(Rect::new(0, 0, 1000, 1000), 120);
+        assert_eq!(look.settle(), Some(Shown::Hidden));
+        look.moved((302.0, 10.0));
+        assert_eq!(look.settle(), Some(Shown::Shape(Shape::ColResize)));
+        look.left();
+        look.want(Cursor::Arrow);
+        assert_eq!(look.settle(), None, "the pointer is elsewhere: nothing is asked");
+        look.entered((5.0, 5.0));
+        look.want(Cursor::Hand);
+        assert_eq!(look.settle(), Some(Shown::Shape(Shape::Pointer)), "a new enter asks once with the shape of its place");
+    }
+
+    #[test]
+    fn the_window_opacity_is_the_old_hubs_ninety_percent() {
+        assert_eq!(WINDOW_OPACITY, 0.9);
+        assert_eq!(alpha_factor(WINDOW_OPACITY), 3_865_470_566);
+        assert_eq!((alpha_factor(1.0), alpha_factor(0.0)), (u32::MAX, 0));
     }
 }
 
@@ -568,6 +685,7 @@ pub fn run(
     window.set_app_id("rustam");
     window.set_min_size(Some((640, 400)));
     window.set_max_size(None);
+    let alpha = set_opacity(&globals, &qh, window.wl_surface());
     window.commit();
     // The window named to other programs (xdg-foreign): the portal's folder chooser stands over it. The export lives as
     // long as the connection; its handle comes as an event (`Exported`).
@@ -588,6 +706,7 @@ pub fn run(
         window,
         viewport,
         _fractional: fractional,
+        alpha,
         pool,
         frame: None,
         text: Rc::new(RefCell::new(text)),
@@ -666,6 +785,10 @@ fn leave(win: Win, guard: Guard) -> Stats {
         let mut win = win;
         win.content.close();
         rustam_data::sys::proc::stop_helpers();
+        // the protocol wants the alpha object gone before its surface, which goes with the window below
+        if let Some(alpha) = win.alpha.take() {
+            alpha.destroy();
+        }
         win.stats
     };
     drop(guard);
@@ -965,22 +1088,18 @@ impl PointerHandler for Win {
                 continue;
             }
             let (x, y) = e.position;
-            // the pointer's image: set on enter, back after typing on any move, press or wheel step
+            // the pointer's image: set after the content has seen the enter (`apply_cx` settles it: the shape the content
+            // names for that place), back after typing on any move, press or wheel step
             match e.kind {
                 PointerEventKind::Enter { serial } => {
                     self.pointer_serial = Some(serial);
-                    let look = self.pointer_look.entered((x, y));
-                    self.show_pointer(look);
+                    self.pointer_look.entered((x, y));
                 }
                 PointerEventKind::Leave { .. } => {
                     self.pointer_serial = None;
                     self.pointer_look.left();
                 }
-                _ => {
-                    if let Some(look) = self.pointer_look.moved((x, y)) {
-                        self.show_pointer(look);
-                    }
-                }
+                _ => self.pointer_look.moved((x, y)),
             }
             match e.kind {
                 PointerEventKind::Enter { .. } => {

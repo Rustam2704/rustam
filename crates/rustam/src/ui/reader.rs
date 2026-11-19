@@ -1440,7 +1440,7 @@ fn composer(c: &Composer, focused: bool, waiting: bool) -> Node {
     field.style.padding = Edges { left: FIELD_PAD_X, top: FIELD_PAD_Y, right: FIELD_PAD_X, bottom: FIELD_PAD_Y };
     field.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
     field.style.stroke = Some(Stroke { color: if focused { ACCENT } else { rgba(58, 66, 73) }, width: if focused { 2.0 } else { 1.0 } });
-    field.behave = Behave { click: true, ..Behave::default() };
+    field.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
     let size = TEXT_SIZE * c.zoom;
     if c.editor.is_empty() && c.editor.preedit().is_none() { field.children.push(text_node(Key::from_text("reader-compose-hint"), HINT, MUTED, size, true)); }
     let mut body = Node::new(Key::from_text("reader-compose-text"), Kind::Leaf(Leaf::Text(Composer::wrapped(c.spans(size, if focused { ACCENT } else { CLEAR })))));
@@ -1481,6 +1481,8 @@ fn paragraph(para: &Para, gap: i32, scale: u32) -> Node {
     let mut n = Node::new(key, Kind::Stack);
     n.size.w = fill(); n.size.h = fixed(logical(para.height + gap, scale));
     n.style.padding.bottom = logical(gap, scale);
+    // the old hub's read-only text view: the text bar over the text
+    n.behave.cursor = Cursor::Text;
     // The selection under the text, a box a line, in a layer of its own under the hits.
     if !para.chosen.is_empty() {
         let mut layer = Node::new(key.child_text("chosen"), Kind::Stack);
