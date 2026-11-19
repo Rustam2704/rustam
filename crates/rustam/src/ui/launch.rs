@@ -78,21 +78,29 @@ impl Default for Hooks {
 /// `paste`: the text the session's input box gets once it is up ("Continue in new session…", `paste_when_up`).
 /// `reader`: the reader row whose composer's message this start carries (its field empties when this start comes up and
 /// gets its text back when it fails; another start leaves it alone).
-struct Waiting { id: String, job: u32, dir: PathBuf, launch_name: String, project_id: u64, program: Vec<String>, resume: Option<String>, replaces: Vec<String>, kind: TabKind, paste: Option<String>, reader: Option<u64> }
-/// A tab of the file without a live session, with what the journal said about it (read once, when it died).
+/// `ticket`: the start asked of the client (`Sessions::start`); `session`: systemd's answer to it (`SessionEvent::Started`),
+/// `None` while the answer is on its way — the window goes on meanwhile, "+" stays dimmed.
+struct Waiting { ticket: u64, session: Option<PendingSession>, dir: PathBuf, launch_name: String, project_id: u64, program: Vec<String>, resume: Option<String>, replaces: Vec<String>, kind: TabKind, paste: Option<String>, reader: Option<u64> }
+impl Waiting {
+    fn is_session(&self, id: &str) -> bool { self.session.as_ref().is_some_and(|s| s.id == id) }
+    fn is_job(&self, job: u32) -> bool { self.session.as_ref().is_some_and(|s| s.job == job) }
+}
+/// A tab of the file without a live session, with what the journal said about it (read once, when it died; `None`
+/// while that read is on its way: `SessionEvent::Journal` fills it).
 /// `ended`: the session was `Removed` while this window ran (otherwise the tab came back dormant at the start).
-struct Dead { tab: Tab, record: Result<Option<SessionRecord>, String>, ended: bool }
+struct Dead { tab: Tab, record: Option<Result<Option<SessionRecord>, String>>, ended: bool }
 impl Dead {
     /// The Claude Code conversation to continue: the last one the journal saw, else the tab's.
     fn resume_id(&self) -> Option<String> {
-        let seen = self.record.as_ref().ok().and_then(Option::as_ref).and_then(|r| r.claude_session_id.clone());
+        let seen = self.record.as_ref().and_then(|r| r.as_ref().ok()).and_then(Option::as_ref).and_then(|r| r.claude_session_id.clone());
         seen.or_else(|| self.tab.claude_session_id.clone())
     }
     fn card(&self, claude_bin: &str) -> Card {
         let tab = &self.tab;
         let mut lines = vec![format!("program: {}", tab.program), format!("folder: {}", tab.project.display())];
         match &self.record {
-            Ok(Some(r)) => {
+            None => lines.push("reading the journal…".into()),
+            Some(Ok(Some(r))) => {
                 lines.push(match &r.ended {
                     Some((time, reason)) => format!("{}: {}", clock(*time), reason_words(reason, r.state.as_ref())),
                     None => "cut off with no end record (a reboot or a crash)".into(),
@@ -102,8 +110,8 @@ impl Dead {
                     lines.push(if names.is_empty() { format!("last process list, {}: empty", clock(*time)) } else { format!("last process list, {}: {}", clock(*time), names.join(", ")) });
                 }
             }
-            Ok(None) => lines.push("no records in the journal".into()),
-            Err(error) => lines.push(format!("no records in the journal (could not read the journal: {error})")),
+            Some(Ok(None)) => lines.push("no records in the journal".into()),
+            Some(Err(error)) => lines.push(format!("no records in the journal (could not read the journal: {error})")),
         }
         let id = self.resume_id();
         Card { session: tab.session.clone(), title: tab.launch_name.clone(), lines, can_resume: self.can_resume(claude_bin), no_id: id.is_none(), ended: self.ended,
@@ -173,6 +181,11 @@ pub struct Link {
     /// the session's `Pasted` of that number (an answer to another paste into the same session is not the reader's), or
     /// when no answer can come any more: the session is `Removed` or this window's connection to it is `Disconnected`.
     reader_sent: Option<(String, u64, u64)>,
+    /// The tickets of the starts answered by `hooks.start` (no client: tests, the sample).
+    tickets: u64,
+    /// A test's hold on the hooks' answers: kept here instead of taken at once, to be given as news when the test likes.
+    #[cfg(test)]
+    pub deferred: Option<Vec<SessionEvent>>,
 }
 impl Link {
     /// The size of the last terminal node, for the next session to start with.
@@ -252,7 +265,35 @@ impl Ui {
         let live: BTreeSet<String> = live.iter().cloned().collect();
         let dead: Vec<Tab> = split_tabs(&store.state().tabs, &live).1.into_iter().cloned().collect();
         self.link.dead_checked = true;
-        for tab in dead { let record = (self.link.hooks.journal)(&tab.session); self.link.dead.push(Dead { tab, record, ended: false }); }
+        for tab in dead {
+            let id = tab.session.clone();
+            self.link.dead.push(Dead { tab, record: None, ended: false });
+            self.read_journal(&id);
+        }
+    }
+    /// What the journal holds of a dead tab's session: read by the client's worker (the answer is
+    /// `SessionEvent::Journal`); without the window's sessions (tests, the sample) the hook answers at once.
+    fn read_journal(&mut self, id: &str) {
+        match self.data.as_ref().and_then(super::data::Data::sessions) {
+            Some(sessions) => sessions.journal(id),
+            None => { let record = (self.link.hooks.journal)(id); self.answer_now(SessionEvent::Journal(id.to_owned(), record)); }
+        }
+    }
+    /// A hook's answer, taken as the client's answer would be (a test may keep it for later: `Link::deferred`).
+    pub(super) fn answer_now(&mut self, event: SessionEvent) {
+        #[cfg(test)]
+        if let Some(kept) = self.link.deferred.as_mut() { kept.push(event); return; }
+        // The answer of the call just made: the caller draws what it changed.
+        let _ = self.absorb(&event);
+    }
+    /// Stop the unit of a session (systemd's stop): by the client's worker (`SessionEvent::Stopped` answers; the bar's
+    /// "Stop unit" is dimmed until then); without the window's sessions the hook answers at once.
+    pub(super) fn stop_unit(&mut self, id: &str) {
+        self.state.bars.stopping(id, true);
+        match self.data.as_ref().and_then(super::data::Data::sessions) {
+            Some(sessions) => sessions.stop(id),
+            None => { let result = (self.link.hooks.stop)(id); self.answer_now(SessionEvent::Stopped(id.to_owned(), result)); }
+        }
     }
     /// The rows and cards of the dead tabs go into a model that came from the data (and replace the ones it had), and the
     /// rows of the tabs take the order of the file. A dead tab whose conversation the store has comes back as that
@@ -640,7 +681,7 @@ impl Ui {
                     claude_session_id: Some(conversation.clone()), kind: TabKind::Reader, position: 0 };
                 self.write(|w| w.put_tab(tab.clone()));
                 self.link.dead.retain(|d| d.tab.session != tab.session);
-                self.link.dead.push(Dead { tab, record: Ok(None), ended: false });
+                self.link.dead.push(Dead { tab, record: Some(Ok(None)), ended: false });
                 self.reinject_dead();
                 let Some(reader) = live_reader_row(&self.model, &conversation).map(|r| r.id) else { return false };
                 reader
@@ -813,11 +854,16 @@ impl Ui {
         let fullscreen = is_claude && self.settings.fullscreen;
         let request = SessionRequest { program: program.clone(), project_dir: dir.clone(), launch_name: launch_name.clone(), cols, rows, cell_w, cell_h,
             colors: crate::term::palette::hello_colors(), plugin_dirs, fullscreen, resume: resume.clone(), fork, prompt, claude: is_claude };
-        // The call to the session bus waits for systemd's answer (milliseconds) with the window's loop stopped.
-        match (self.link.hooks.start)(request) {
-            Ok(PendingSession { id, job }) => { self.link.waiting = Some(Waiting { id, job, dir, launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind, paste: None, reader: None }); self.state.launching = true; }
-            Err(error) => self.link.notes.launch = Some(format!("Could not start the session: {error}")),
-        }
+        // The start goes to the client's worker over the window's own bus connection and the window's loop goes on; the
+        // answer is `SessionEvent::Started` of this ticket. Without the window's sessions (tests, the sample) the hook
+        // answers at once.
+        let (ticket, now) = match self.data.as_ref().and_then(super::data::Data::sessions) {
+            Some(sessions) => match sessions.start(request) { Ok(ticket) => (ticket, None), Err(error) => (0, Some(Err(error))) },
+            None => { self.link.tickets += 1; (self.link.tickets, Some((self.link.hooks.start)(request))) }
+        };
+        self.link.waiting = Some(Waiting { ticket, session: None, dir, launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind, paste: None, reader: None });
+        self.state.launching = true;
+        if let Some(answer) = now { self.answer_now(SessionEvent::Started(ticket, answer)); }
         self.refresh_note();
         true
     }
@@ -880,7 +926,7 @@ impl Ui {
                 out.changed |= self.link.dead.len() != before;
                 // Attached (again): the bar no longer says "Disconnected".
                 out.changed |= self.state.bars.found(id);
-                if let Some(waiting) = self.link.waiting.take_if(|w| w.id == *id) {
+                if let Some(waiting) = self.link.waiting.take_if(|w| w.is_session(id)) {
                     self.state.launching = false;
                     out.reader = waiting.reader;
                     let tab = Tab { session: id.clone(), project: waiting.dir, launch_name: waiting.launch_name, program: waiting.program.join(" "), claude_session_id: welcome.claude_session_id.clone().or(waiting.resume), kind: waiting.kind, position: 0 };
@@ -905,15 +951,18 @@ impl Ui {
                 }
             }
             SessionEvent::StartFailed(job) => {
-                if let Some(waiting) = self.link.waiting.take_if(|w| w.job == *job) {
+                if let Some(waiting) = self.link.waiting.take_if(|w| w.is_job(*job)) {
                     self.launch_failed(&waiting, format!("Could not start the session: {}", StartError::JobFailed), &mut out);
                 }
             }
             // The unit is up and its socket did not take this window: a start waited for is over; a session shown says
             // "Disconnected" on its bar and Enter tries once more (`bar_enter`).
             SessionEvent::ConnectFailed(id, reason) => {
-                if let Some(waiting) = self.link.waiting.take_if(|w| w.id == *id) {
-                    self.launch_failed(&waiting, format!("Could not connect to the new session: {reason}"), &mut out);
+                if let Some(waiting) = self.link.waiting.take_if(|w| w.is_session(id)) {
+                    // As in the old hub, a session this window started does not run on without its tab (its spawn callback
+                    // stops a process whose tab is gone: "do not leave an orphan"): its unit is stopped.
+                    self.launch_failed(&waiting, format!("Could not connect to the new session: {reason}; its unit is stopped"), &mut out);
+                    self.stop_unit(id);
                 } else if self.model.sessions.iter().any(|s| s.terminal.as_deref() == Some(id.as_str())) {
                     self.state.bars.lost(id, reason);
                     out.changed = true;
@@ -936,15 +985,15 @@ impl Ui {
             SessionEvent::Alive(id, alive) => out.changed |= self.bar_alive(id, alive.clone()),
             SessionEvent::Removed(id, _) => {
                 // A start whose session ended before this window was attached to it (A4-01): the launch is over.
-                if let Some(waiting) = self.link.waiting.take_if(|w| w.id == *id) {
+                if let Some(waiting) = self.link.waiting.take_if(|w| w.is_session(id)) {
                     self.launch_failed(&waiting, "Could not start the session: it ended before it came up".to_owned(), &mut out);
                 }
                 self.answers_lost(id, "the session ended", &mut out);
                 self.state.bars.forget(id);
                 let tab = self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == *id)).cloned();
                 if let Some(tab) = tab.filter(|t| self.link.dead.iter().all(|d| d.tab.session != t.session)) {
-                    let record = (self.link.hooks.journal)(id);
-                    let dead = Dead { tab, record, ended: true };
+                    // What the journal says of it comes by `SessionEvent::Journal` (read off the window's loop).
+                    let dead = Dead { tab, record: None, ended: true };
                     // The terminal node of this session keeps its last screen: the tab shows it with the strip "Session
                     // ended" until another row is chosen, and the row that stands for the tab now is chosen in its place.
                     if self.pane.as_ref().is_some_and(|open| open.session == *id) {
@@ -952,6 +1001,31 @@ impl Ui {
                         self.link.want = Some(Want { session: id.clone(), by_owner: false, project_id: None });
                     }
                     self.link.dead.push(dead);
+                    self.read_journal(id);
+                    out.changed = true;
+                }
+            }
+            // systemd's answer to this window's start: the start now waits for its session (`Added`), or it is over.
+            SessionEvent::Started(ticket, result) => {
+                match result {
+                    Ok(pending) => if let Some(waiting) = self.link.waiting.as_mut().filter(|w| w.ticket == *ticket && w.session.is_none()) { waiting.session = Some(pending.clone()); },
+                    Err(error) => if let Some(waiting) = self.link.waiting.take_if(|w| w.ticket == *ticket && w.session.is_none()) {
+                        self.launch_failed(&waiting, format!("Could not start the session: {error}"), &mut out);
+                    },
+                }
+            }
+            SessionEvent::Stopped(id, result) => {
+                self.state.bars.stopping(id, false);
+                if let Err(error) = result { self.set_command_note(Some(format!("Could not stop {id}: {error}"))); }
+                out.changed = true;
+            }
+            SessionEvent::Focused(result) => self.set_command_note(result.as_ref().err().map(|e| format!("Could not bring the window forward: {e}"))),
+            // The journal's record of a dead tab: its card says it, and the strip over its last screen knows its conversation.
+            SessionEvent::Journal(id, record) => {
+                if let Some(dead) = self.link.dead.iter_mut().find(|d| d.tab.session == *id && d.record.is_none()) {
+                    dead.record = Some(record.clone());
+                    let (conversation, can_resume) = (dead.resume_id(), dead.can_resume(&self.settings.claude_bin));
+                    if let Some(held) = self.state.held.as_mut().filter(|h| h.session == *id) { held.conversation = conversation; held.can_resume = can_resume; }
                     out.changed = true;
                 }
             }
@@ -1027,6 +1101,7 @@ mod tests {
         ui.link.hooks.journal = Box::new(|_| Ok(None));
         ui.link.hooks.plugin = Box::new(|| None);
         ui.link.hooks.trust = Box::new(|_| Ok(true));
+        ui.link.hooks.stop = Box::new(|_| Ok(()));
         ui.link.hooks.start = Box::new(move |request| { log.borrow_mut().push(request); let n = log.borrow().len(); Ok(PendingSession { id: format!("n{n}"), job: n as u32 }) });
         let mut cx = Cx::default();
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
@@ -1404,6 +1479,48 @@ mod tests {
         ui.session_event(SessionEvent::Added("n3".into(), welcome()), &mut cx);
         ui.flush_state();
         assert!(!ui.link.is_waiting() && saved(&path).tabs.iter().any(|t| t.session == "n3"));
+    }
+    /// A3b-03/A4-06: the start does not hold the window: "+" waits for systemd's answer, the news meanwhile is taken (the
+    /// dead tab's journal is asked, not read here), the answers come as news. w61a (c): a start whose unit is up and cannot
+    /// be attached has its unit stopped, as the old hub stops a process without its tab.
+    #[test]
+    fn a_start_waits_for_its_answer_as_news_and_a_start_that_cannot_be_attached_is_stopped() {
+        let (mut ui, mut cx, starts, path) = window("w61b-answer", |_| {});
+        let stops: Rc<RefCell<Vec<String>>> = Rc::default();
+        let log = stops.clone();
+        ui.link.hooks.stop = Box::new(move |id| { log.borrow_mut().push(id.to_string()); Ok(()) });
+        ui.link.deferred = Some(Vec::new());
+        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert_eq!(starts.borrow().len(), 1);
+        assert!(ui.link.is_waiting() && ui.state.launching && ui.link.cannot_start().is_some(), "\"+\" waits for the answer");
+        // The window goes on: the running tab ends meanwhile and becomes a dead one whose journal is on its way.
+        ui.session_event(SessionEvent::Removed("t-live".into(), None), &mut cx);
+        let dead = ui.link.dead.iter().find(|d| d.tab.session == "t-live").expect("the ended tab is dead");
+        assert!(dead.record.is_none() && dead.card("claude").lines.iter().any(|l| l == "reading the journal…"));
+        // Before its answer the start's job number is nobody's: a failed job of that number is not this start's.
+        ui.session_event(SessionEvent::StartFailed(1), &mut cx);
+        assert!(ui.link.is_waiting());
+        let answers = ui.link.deferred.replace(Vec::new()).unwrap();
+        assert!(matches!(&answers[..], [SessionEvent::Started(1, Ok(p)), SessionEvent::Journal(id, Ok(None))] if p.id == "n1" && id == "t-live"), "{answers:?}");
+        ui.session_news(None, answers, &mut cx);
+        let dead = ui.link.dead.iter().find(|d| d.tab.session == "t-live").unwrap();
+        assert!(dead.card("claude").lines.iter().any(|l| l == "no records in the journal"), "the answer filled the card");
+        assert!(ui.link.waiting.as_ref().is_some_and(|w| w.is_session("n1") && w.is_job(1)));
+        // Its unit is up and its socket does not take the window: the start is over and the unit is stopped.
+        ui.session_event(SessionEvent::ConnectFailed("n1".into(), "refused".into()), &mut cx);
+        assert!(!ui.link.is_waiting() && !ui.state.launching);
+        assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("refused") && n.contains("its unit is stopped")), "{:?}", ui.state.note);
+        assert_eq!(*stops.borrow(), ["n1"]);
+        let answers = ui.link.deferred.replace(Vec::new()).unwrap();
+        assert!(matches!(&answers[..], [SessionEvent::Stopped(id, Ok(()))] if id == "n1"), "{answers:?}");
+        ui.session_news(None, answers, &mut cx);
+        // A start systemd refuses: its answer ends the wait and says why.
+        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        ui.link.deferred.replace(Vec::new());
+        ui.session_event(SessionEvent::Started(2, Err(StartError::from("no bus"))), &mut cx);
+        assert!(!ui.link.is_waiting() && !ui.state.launching && ui.state.note.as_deref().is_some_and(|n| n.contains("Could not start the session: no bus")), "{:?}", ui.state.note);
+        ui.flush_state();
+        assert!(!saved(&path).tabs.iter().any(|t| t.session.starts_with('n')), "no tab of a start that never came up");
     }
     /// A4-08: the connection of a running tab closes while a close waits for its answer: the bar stops waiting, says
     /// "Disconnected", dims what sends, and Enter tries once per press to attach again.

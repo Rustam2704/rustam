@@ -88,10 +88,11 @@ fn prepared(request: &SessionRequest, id: &str, inherited_env: &[(String, String
     add_environment(&mut properties, &extra_env)?;
     Ok(properties)
 }
-fn start_with_proxy(proxy: &zbus::blocking::Proxy<'_>, request: &SessionRequest) -> Result<(PendingSession, OwnedObjectPath), StartError> {
+/// `next_id`: the id of each try (a taken unit name is tried again, three times in all, with the next one).
+fn start_with_proxy(proxy: &zbus::blocking::Proxy<'_>, request: &SessionRequest, mut next_id: impl FnMut() -> Result<String, String>) -> Result<(PendingSession, OwnedObjectPath), StartError> {
     let inherited_env = unit_env(env::vars_os());
     for attempt in 0..3 {
-        let id = random_id()?;
+        let id = next_id()?;
         let unit = names::session_unit(&id).ok_or("invalid session id")?;
         let properties = units::dbus_properties(prepared(request, &id, &inherited_env)?)?;
         let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
@@ -112,7 +113,17 @@ pub fn start_session_nowait(request: SessionRequest) -> Result<PendingSession, S
     let connection = units::connection()?;
     let proxy = units::proxy(&connection)?;
     units::subscribe(&proxy)?;
-    start_with_proxy(&proxy, &request).map(|(pending, _)| pending)
+    start_with_proxy(&proxy, &request, random_id).map(|(pending, _)| pending)
+}
+/// The ids of one start's three tries, made before it is sent: whoever sends it knows them before systemd answers.
+pub fn start_ids() -> Result<[String; 3], String> { Ok([random_id()?, random_id()?, random_id()?]) }
+/// `start_session_nowait` over a connection that already hears the units (the window's one, `Sessions`): no new
+/// connection and no `Subscribe` of its own; the ids of its tries are `ids` (`start_ids`). Blocking: a worker thread's.
+pub(crate) fn start_on(connection: &zbus::blocking::Connection, request: &SessionRequest, ids: &[String]) -> Result<PendingSession, StartError> {
+    if request.claude { ensure_daemon_on(connection, request.program.first().ok_or("empty program")?)?; }
+    let proxy = units::proxy(connection)?;
+    let mut ids = ids.iter();
+    start_with_proxy(&proxy, request, || ids.next().cloned().ok_or_else(|| "no session id left".to_owned())).map(|(pending, _)| pending)
 }
 pub fn start_session(request: SessionRequest) -> Result<SessionId, StartError> {
     if request.claude { ensure_claude_daemon(request.program.first().ok_or("empty program")?)?; }
@@ -120,7 +131,7 @@ pub fn start_session(request: SessionRequest) -> Result<SessionId, StartError> {
     let proxy = units::proxy(&connection)?;
     units::subscribe(&proxy)?;
     let mut signals = proxy.receive_signal("JobRemoved").map_err(|e| e.to_string())?;
-    let (pending, path) = start_with_proxy(&proxy, &request)?;
+    let (pending, path) = start_with_proxy(&proxy, &request, random_id)?;
     for signal in &mut signals {
         let (_, job_path, unit, result): (u32, OwnedObjectPath, String, String) = signal.body().deserialize().map_err(|e| e.to_string())?;
         if job_path == path && names::id_from_session_unit(&unit) == Some(pending.id.as_str()) {
@@ -131,9 +142,9 @@ pub fn start_session(request: SessionRequest) -> Result<SessionId, StartError> {
 }
 /// Starts the Claude Code daemon (`<program> daemon run`) unless its unit is there. `program` is the Claude Code
 /// program the session runs — `claude_bin` of the window's settings, which may be a wrapper under another name.
-pub fn ensure_claude_daemon(program: &str) -> Result<(), StartError> {
-    let connection = units::connection()?;
-    let proxy = units::proxy(&connection)?;
+pub fn ensure_claude_daemon(program: &str) -> Result<(), StartError> { ensure_daemon_on(&units::connection()?, program) }
+fn ensure_daemon_on(connection: &zbus::blocking::Connection, program: &str) -> Result<(), StartError> {
+    let proxy = units::proxy(connection)?;
     ensure_daemon_with(program, env::var_os("PATH"), unit_env(env::vars_os()),
         || Ok(!units::rows(&proxy, names::CLAUDE_DAEMON_UNIT)?.is_empty()),
         |properties| {

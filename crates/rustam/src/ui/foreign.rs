@@ -17,9 +17,14 @@ impl Ui {
     }
     /// The window of the terminal that holds process `pid` comes forward (the card's "Show its window", the "Show" of the
     /// toast that refuses to resume a conversation running there).
+    /// KWin is called by the client's worker (it may not answer at all: the window's loop does not wait for it); the
+    /// answer is `SessionEvent::Focused`. Without the window's sessions (tests, the sample) the hook answers at once.
     pub(super) fn show_window_of(&mut self, pid: u32) {
-        let result = (self.link.hooks.focus)(&rustam_client::focus::ancestors(pid));
-        self.set_command_note(result.err().map(|e| format!("Could not bring the window forward: {e}")));
+        let pids = rustam_client::focus::ancestors(pid);
+        match self.data.as_ref().and_then(super::data::Data::sessions) {
+            Some(sessions) => sessions.focus(pids),
+            None => { let result = (self.link.hooks.focus)(&pids); self.answer_now(rustam_client::sessions::SessionEvent::Focused(result)); }
+        }
     }
     /// "Process monitor": the first of the monitor commands that starts.
     pub(super) fn foreign_monitor(&mut self) -> bool {

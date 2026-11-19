@@ -56,17 +56,19 @@ fn script_for_request(dir: &Path) -> (String, PathBuf) {
 }
 
 // оригинал: `hub/sys/focus.rs:31` (там имя скрипта постоянное; здесь — своё у каждого запроса, `script_for_request`)
-fn activate_kwin(pids: &[u32]) -> Result<(), String> {
+/// `connection`: the session bus connection to call KWin on (`None`: one of its own, opened here).
+fn activate_kwin(pids: &[u32], connection: Option<&Connection>) -> Result<(), String> {
     let dir = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(env::temp_dir);
     let (script_name, script_path) = script_for_request(&dir);
     fs::write(&script_path, kwin_script(pids)).map_err(|e| e.to_string())?;
     let result = (|| {
-        let connection = Connection::session().map_err(|e| e.to_string())?;
+        let own;
+        let connection = match connection { Some(connection) => connection, None => { own = Connection::session().map_err(|e| e.to_string())?; &own } };
         let path = script_path.to_str().ok_or("Invalid script path")?;
-        let scripting = kwin_proxy(&connection, SCRIPTING_PATH, SCRIPTING_IFACE)?;
+        let scripting = kwin_proxy(connection, SCRIPTING_PATH, SCRIPTING_IFACE)?;
         let number: i32 = scripting.call("loadScript", &(path, script_name.as_str())).map_err(|e| e.to_string())?;
         let script_object = format!("/Scripting/Script{number}");
-        let run = kwin_proxy(&connection, &script_object, SCRIPT_IFACE)
+        let run = kwin_proxy(connection, &script_object, SCRIPT_IFACE)
             .and_then(|script| script.call::<_, _, ()>("run", &()).map_err(|e| e.to_string()));
         let unload = scripting.call::<_, _, bool>("unloadScript", &(script_name.as_str(),)).map(|_| ()).map_err(|e| e.to_string());
         run.and(unload)
@@ -91,8 +93,11 @@ fn activate_x11(pids: &[u32]) -> Result<(), String> {
 }
 
 // оригинал: `hub/sys/focus.rs:64`
-pub fn activate_window_for(pids: &[u32]) -> Result<(), String> {
-    if env::var_os("WAYLAND_DISPLAY").is_some() { activate_kwin(pids) } else { activate_x11(pids) }
+pub fn activate_window_for(pids: &[u32]) -> Result<(), String> { activate_window_on(pids, None) }
+/// `activate_window_for` with KWin called on this bus connection (the window's one, `Sessions`); blocking, so it runs
+/// on a worker thread there.
+pub fn activate_window_on(pids: &[u32], connection: Option<&Connection>) -> Result<(), String> {
+    if env::var_os("WAYLAND_DISPLAY").is_some() { activate_kwin(pids, connection) } else { activate_x11(pids) }
 }
 
 /// Process monitor for `pid`: btop when `btop_installed`, otherwise htop. Returns (program, args).
