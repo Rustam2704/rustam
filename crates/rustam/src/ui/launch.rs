@@ -920,13 +920,11 @@ mod tests {
     use crate::app::{Content, Size};
     use crate::ui::model::ProjectRow;
     use rustam_proto::{Agents, Welcome};
+    use super::super::foreign::tests::TestDir;
 
     const P: &str = "/w/p";
-    fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("rustam-u-s1-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
+    /// A test's own folder; it goes when the test drops this.
+    fn dir(name: &str) -> TestDir { TestDir::new("u-s1", name) }
     fn project() -> ProjectRow {
         ProjectRow { id: stable_id(P), name: "p".into(), path: P.into(), dir: P.into(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(),
             pinned: false, archived: false, status: Status::Gone, time: String::new(), icon: None }
@@ -948,11 +946,11 @@ mod tests {
     }
     type Starts = Rc<RefCell<Vec<SessionRequest>>>;
     /// A window over a file that holds four tabs (one live, three dead) and a model of one project: the live tab's row
-    /// and the stored conversations `c-a`, `c-b`, `c-z`. Starts are recorded and answered `n1`, `n2`…
-    fn window(name: &str, change: impl FnOnce(&mut WindowState)) -> (Ui, Cx, Starts, PathBuf) {
-        let d = dir(name);
-        let path = d.join("window.json");
-        let _ = std::fs::remove_file(&path);
+    /// and the stored conversations `c-a`, `c-b`, `c-z`. Starts are recorded and answered `n1`, `n2`… The file's folder
+    /// (the transcripts are there too) goes when the test drops the file.
+    fn window(name: &str, change: impl FnOnce(&mut WindowState)) -> (Ui, Cx, Starts, TestDir) {
+        let path = dir(name).file("window.json");
+        let d = path.parent().unwrap().to_path_buf();
         let (mut store, _) = Store::open(path.clone());
         store.update(|w| {
             // the file's order is not the places' order
@@ -984,7 +982,7 @@ mod tests {
 
     #[test]
     fn tabs_come_back_in_their_places_a_dead_one_with_a_transcript_as_its_reader_without_one_as_a_card() {
-        let (ui, _, _, _) = window("restore", |w| { w.selected_tab.insert(P.into(), "t-read".into()); });
+        let (ui, _, _, _state) = window("restore", |w| { w.selected_tab.insert(P.into(), "t-read".into()); });
         assert_eq!(names(&ui), ["c-a", "t-card-name", "t-live", "c-b", "c-z"], "places 0..3, then the rows that are no tabs");
         let cards: Vec<_> = ui.model.sessions.iter().filter_map(|s| s.card.as_ref()).map(|c| c.session.as_str()).collect();
         assert_eq!(cards, ["t-card"], "only the dead tab without a transcript is a card");
@@ -1034,7 +1032,7 @@ mod tests {
         ui.close();
         assert_eq!((saved(&path).overview_active, saved(&path).selected_tab.get(Path::new(P)).cloned()), (true, Some("t-reader".into())));
         let mut next = Ui::new(Model::loading(), Arc::default(), Arc::default(), Vec::new());
-        next.open_state(path);
+        next.open_state(path.to_path_buf());
         next.apply_model(Model { projects: vec![project()], ..Model::default() }, &mut cx);
         assert_eq!(next.state.selected_session, None);
     }
@@ -1047,10 +1045,10 @@ mod tests {
         assert!(ui.persist_tab());
         ui.close();
         assert_eq!((saved(&path).overview_active, saved(&path).selected_tab.get(Path::new(P)).cloned()), (false, Some(reader_session("c-z"))));
-        let (ui, _, _, _) = window("plain-back", |w| { w.selected_tab.insert(P.into(), reader_session("c-z")); });
+        let (ui, _, _, _state) = window("plain-back", |w| { w.selected_tab.insert(P.into(), reader_session("c-z")); });
         assert_eq!(ui.state.selected_session, Some(stable_id("c-z")), "the saved conversation is chosen again");
         assert!(ui.link.want.is_none());
-        let (ui, _, _, _) = window("plain-gone", |w| { w.selected_tab.insert(P.into(), reader_session("c-gone")); });
+        let (ui, _, _, _state) = window("plain-gone", |w| { w.selected_tab.insert(P.into(), reader_session("c-gone")); });
         assert_eq!((ui.state.selected_session, ui.link.want.is_none()), (None, true), "gone: nothing chosen, nothing waited for");
         assert_eq!(ui.state.selected_project, stable_id(P), "the project of the last run stays, on its overview");
     }
@@ -1110,7 +1108,7 @@ mod tests {
     type Sent = Rc<RefCell<Vec<(String, Message)>>>;
     /// The window of `window` with the live tab's program ended (its session keeps the screen), that row chosen, and the
     /// messages to the sessions recorded.
-    fn ended_window(name: &str) -> (Ui, Cx, Starts, PathBuf, Sent) {
+    fn ended_window(name: &str) -> (Ui, Cx, Starts, TestDir, Sent) {
         let (mut ui, mut cx, starts, path) = window(name, |_| {});
         let sent: Sent = Rc::default();
         let log = sent.clone();
@@ -1148,7 +1146,7 @@ mod tests {
         ui.session_news(Some(model), vec![SessionEvent::Removed("t-live".into(), None)], &mut cx);
         assert!(ui.model.sessions.iter().all(|s| s.id != stable_id("t-live")) && ui.link.dead_sessions().iter().all(|s| *s != "t-live"));
         // A tab whose session goes while another row is shown: its card, with the stop mark.
-        let (mut ui, mut cx, _, _) = window("ended-card", |_| {});
+        let (mut ui, mut cx, _, _state) = window("ended-card", |_| {});
         let mut model = ui.model.clone();
         model.sessions.retain(|s| s.terminal.is_none() && s.card.is_none());
         ui.session_news(Some(model), vec![SessionEvent::Removed("t-live".into(), None)], &mut cx);
@@ -1159,9 +1157,9 @@ mod tests {
     }
     /// The window of `window` whose live tab `t-live` (conversation `c-live`) has the transcript the store found, that tab
     /// chosen; sends to the sessions recorded. (u-t4)
-    fn reading_window(name: &str) -> (Ui, Cx, Starts, PathBuf, Sent, PathBuf) {
+    fn reading_window(name: &str) -> (Ui, Cx, Starts, TestDir, Sent, PathBuf) {
         let (mut ui, mut cx, starts, path) = window(name, |_| {});
-        let file = dir(name).join("c-live.jsonl");
+        let file = path.with_file_name("c-live.jsonl");
         std::fs::write(&file, "{}\n").unwrap();
         let sent: Sent = Rc::default();
         let log = sent.clone();
@@ -1216,7 +1214,7 @@ mod tests {
         next.link.hooks.journal = Box::new(|_| Ok(None));
         next.open_state(path.clone());
         next.sessions_up(Some(vec!["t-live".into()]));
-        let d = dir("u-t4-read");
+        let d = path.parent().unwrap().to_path_buf();
         let live = SessionRow { transcript: Some(file.clone()), ..live_row("t-live", "c-live") };
         next.apply_model(Model { projects: vec![project()], sessions: vec![live, stored_row("c-z", &d), stored_row("c-b", &d), stored_row("c-a", &d)], ..Model::default() }, &mut cx);
         assert_eq!(next.state.selected_session, Some(reader));
@@ -1266,7 +1264,7 @@ mod tests {
     #[test]
     fn a_held_last_screen_has_the_bar_with_the_four_buttons() {
         use super::super::bar::{Tool, ended_key};
-        let (mut ui, mut cx, _, _) = window("u-t4-held", |_| {});
+        let (mut ui, mut cx, _, _state) = window("u-t4-held", |_| {});
         ui.state.selected_session = Some(stable_id("c-a"));
         ui.state.held = Some(Held { session: "t-read".into(), conversation: Some("c-a".into()), can_resume: true });
         ui.rebuild(&mut cx);
@@ -1301,7 +1299,7 @@ mod tests {
         assert_eq!(Content::initial_size(&next), Some(Size { w: 1000, h: 600 }));
         let (mut store, _) = Store::open(path.clone());
         store.update(|w| w.window_size = Some([10, 10])).unwrap();
-        next.open_state(path);
+        next.open_state(path.to_path_buf());
         assert_eq!(next.saved_window_size(), Some((640, 400)), "not below the window's minimum");
     }
 }

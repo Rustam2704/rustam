@@ -1251,6 +1251,7 @@ dependencies = [
  "rustam-instance",
  "rustam-keys",
  "rustam-pager",
+ "rustam-panel",
  "rustam-proto",
  "rustam-state",
  "rustam-term",
@@ -1313,6 +1314,7 @@ name = "rustam-glyphs"
 version = "0.1.0"
 dependencies = [
  "freetype-rs",
+ "rustam-panel",
 ]
 
 [[package]]
@@ -1334,6 +1336,17 @@ version = "0.1.0"
 [[package]]
 name = "rustam-pager"
 version = "0.1.0"
+
+[[package]]
+name = "rustam-panel"
+version = "0.1.0"
+dependencies = [
+ "cosmic-text",
+ "freetype-rs",
+ "smithay-client-toolkit",
+ "tiny-skia",
+ "wayland-client",
+]
 
 [[package]]
 name = "rustam-proto"
