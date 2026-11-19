@@ -258,7 +258,9 @@ impl App {
                         let update = self.session.on_turn_ended(false);
                         self.publish(update);
                     }
-                    self.journal.record("stream", "Stream status changed", &[("RUSTAM_STREAM", format!("{:?}", status.state))]);
+                    if core::state_changed(previous.as_ref(), &status) {
+                        self.journal.record("stream", "Stream status changed", &[("RUSTAM_STREAM", format!("{:?}", status.state))]);
+                    }
                     for id in self.observers() { self.send(id, Message::StreamStatus(status.clone())); }
                 }
                 CoreAction::Title(title) => {
