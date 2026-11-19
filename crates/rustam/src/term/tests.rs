@@ -178,6 +178,30 @@ fn shift_by_one_row_repaints_only_the_bottom_row() {
     assert!(image.data == reference.data, "shifted picture differs from a full repaint");
 }
 
+/// The picture is in the canvas's order (R, G, B, A), which the node copies without a swap: a red, a green and a blue
+/// full block (drawn as exact rectangles) and a true-colour background hold their colours byte for byte. The default
+/// background is black and hid a swap; these colours do not.
+#[test]
+fn the_picture_holds_terminal_colours_in_the_canvas_order() {
+    let mut glyphs = glyphs_at(&Look::default(), 120, 1.0).unwrap();
+    let m = glyphs.metrics();
+    let mut core = TermCore::new(6, 1, 0, palette::palette());
+    core.feed(b"\x1b[?25l\x1b[31m\xe2\x96\x88\x1b[32m\xe2\x96\x88\x1b[34m\xe2\x96\x88\x1b[0m\x1b[48;2;255;128;0m \x1b[0m");
+    let mut image = Image::new(6, 1, m);
+    let frame = core.take_frame();
+    image.apply(&core, &frame, &mut glyphs, true, &Stats::default());
+    let mid = |col: usize| {
+        let at = ((m.cell_h as usize / 2) * image.width() as usize + col * m.cell_w as usize + m.cell_w as usize / 2) * 4;
+        <[u8; 4]>::try_from(&image.data[at..at + 4]).unwrap()
+    };
+    let rgba = |c: [u8; 3]| [c[0], c[1], c[2], 255];
+    assert_eq!(mid(0), rgba(palette::ANSI[1]), "red");
+    assert_eq!(mid(1), rgba(palette::ANSI[2]), "green");
+    assert_eq!(mid(2), rgba(palette::ANSI[4]), "blue");
+    assert_eq!(mid(3), [255, 128, 0, 255], "orange background");
+    assert_eq!(mid(5), rgba(palette::BG), "default background");
+}
+
 #[test]
 fn two_wakes_give_one_frame_and_the_second_waits_for_the_tick() {
     let (mut p, mut cx) = pane();

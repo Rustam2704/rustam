@@ -5,7 +5,7 @@ pub(crate) fn rect(buf: &mut [u8], cols: u16, m: Metrics, x0: u32, y0: u32, x1: 
     let width = cols as u32 * m.cell_w;
     for y in y0.min(m.cell_h)..y1.min(m.cell_h) { for x in x0.min(width)..x1.min(width) {
         let p = ((y*width+x)*4) as usize;
-        buf[p..p+4].copy_from_slice(&[c[2],c[1],c[0],255]);
+        buf[p..p+4].copy_from_slice(&[c[0],c[1],c[2],255]);
     }}
 }
 fn dot(buf: &mut [u8], cols: u16, m: Metrics, x: i32, y: i32, c: [u8;3]) {
@@ -15,7 +15,7 @@ fn shade(buf: &mut [u8], cols: u16, m: Metrics, x0: u32, x1: u32, c: [u8;3], cov
     let width = cols as u32 * m.cell_w;
     for y in 0..m.cell_h { for x in x0..x1.min(width) {
         let p = ((y*width+x)*4) as usize;
-        for k in 0..3 { let v = c[2-k] as u16*coverage + buf[p+k] as u16*(255-coverage); buf[p+k] = ((v+127)/255) as u8; }
+        for k in 0..3 { let v = c[k] as u16*coverage + buf[p+k] as u16*(255-coverage); buf[p+k] = ((v+127)/255) as u8; }
     }}
 }
 

@@ -1,4 +1,5 @@
-//! The node's own picture of the screen: `cols*cell_w` by `rows*cell_h` pixels, bytes B G R X.
+//! The node's own picture of the screen: `cols*cell_w` by `rows*cell_h` pixels, bytes R G B A (opaque), the
+//! canvas's own order: the node copies it into the canvas row by row, without a per-pixel swap.
 //! One terminal row is one contiguous slice of it, which is what `paint_row` fills.
 
 use std::time::Instant;
@@ -105,7 +106,7 @@ fn cursor_paint(c: Cursor, focused: bool) -> Option<CursorPaint> {
 impl Image {
     pub fn new(cols: u16, rows: u16, metrics: Metrics) -> Self {
         let mut image = Self { preedit: None, cols, rows, cell_w: metrics.cell_w, cell_h: metrics.cell_h, data: Vec::new() };
-        let bg = [palette::BG[2], palette::BG[1], palette::BG[0], 255];
+        let bg = [palette::BG[0], palette::BG[1], palette::BG[2], 255];
         image.data = bg.repeat(image.width() as usize * image.height() as usize);
         image
     }

@@ -48,7 +48,7 @@ fn cells_cache_and_cursor() {
     let mut buf=vec![0; cols as usize*m.cell_w as usize*m.cell_h as usize*4];
     let mut cells=[cell(0,'A'),cell(1,'B'),cell(2,'C')]; cells[1].bg=[10,20,30];
     g.paint_row(&mut buf,cols,[1,2,3],&cells,None);
-    assert_eq!(&buf[(m.cell_w as usize*4)..][..3],&[30,20,10]);
+    assert_eq!(&buf[(m.cell_w as usize*4)..][..4],&[10,20,30,255]);
     let count=g.cache_len(); assert!(count>=3);
     g.paint_row(&mut buf,cols,[1,2,3],&cells,None); assert_eq!(g.cache_len(),count);
     let only=[cell(0,'W')];
@@ -58,7 +58,7 @@ fn cells_cache_and_cursor() {
     }}
     g.paint_row(&mut buf,cols,[0;3],&cells,Some(CursorPaint { col:3, shape:CursorShape::Block, color:[8,9,10], wide:false }));
     for y in 0..m.cell_h { for x in 3*m.cell_w..4*m.cell_w {
-        let p=((y*4*m.cell_w+x)*4) as usize; assert_eq!(&buf[p..p+3],&[10,9,8]);
+        let p=((y*4*m.cell_w+x)*4) as usize; assert_eq!(&buf[p..p+3],&[8,9,10]);
     }}
 }
 
@@ -89,3 +89,37 @@ fn neighboring_lines_keep_the_same_center_and_thickness() {
         for y in 0..h { assert_eq!(pixel(&a,w,w-1,y),pixel(&b,w,0,y)); }
     }
 }
+
+/// The row is R, G, B, A, the canvas's own order: a red letter, a red shade and a red emoji come out red, not blue,
+/// on the row's background in the same order. A swap left anywhere (fill, cell background, mask, shade, FreeType's
+/// B, G, R, A colour image) shows here as blue.
+#[test]
+fn the_row_is_red_green_blue_alpha() {
+    let mut g=Glyphs::new(FontSpec { family: "monospace".into(), px: 15.4 }).unwrap();
+    let m=g.metrics(); let cols=4u16; let width=cols as usize*m.cell_w as usize;
+    let mut buf=vec![0; width*m.cell_h as usize*4];
+    let red=|c: char, col: u16| Cell { fg: [220,0,0], bg: [0,0,90], ..cell(col,c) };
+    let mut cells=[red('M',0), red('░',1), red('🍎',2)];
+    // the apple stands on black, so only its own pixels count
+    cells[2].wide=true; cells[2].bg=[0;3];
+    g.paint_row(&mut buf,cols,[0,0,90],&cells,None);
+    let sum=|x0: usize, x1: usize| { let mut s=[0u64;4]; for y in 0..m.cell_h as usize { for x in x0..x1 {
+        for (k,v) in s.iter_mut().enumerate() { *v+=u64::from(buf[(y*width+x)*4+k]); } } } s };
+    let cw=m.cell_w as usize;
+    // every pixel is opaque
+    assert!(buf.chunks(4).all(|p| p[3]==255));
+    // the letter: red ink over the blue background, no ink in the blue channel
+    let letter=sum(0,cw);
+    assert!(letter[0]>0 && letter[1]==0, "letter {letter:?}");
+    assert!(buf.chunks(4).take(cw).all(|p| p[2]<=90), "the letter's ink adds no blue");
+    // the shade: 64/255 of red over the background in every pixel
+    for y in 0..m.cell_h as usize { for x in cw..2*cw {
+        let p=&buf[(y*width+x)*4..][..4];
+        assert_eq!(p, [55,0,67,255], "shade at {x},{y}");
+    }}
+    // the apple (Noto Color Emoji draws it red): more red than blue
+    let apple=sum(2*cw,4*cw);
+    if fontconfig_has_colour_emoji() { assert!(apple[0]>apple[2]+apple[2]/2, "apple {apple:?}"); }
+}
+
+fn fontconfig_has_colour_emoji() -> bool { rustam_glyphs::color_picture('🍎', 32).is_some() }

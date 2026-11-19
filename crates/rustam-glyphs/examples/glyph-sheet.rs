@@ -41,11 +41,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let cursor=if (13..=16).contains(&row) {Some(CursorPaint { col:8, shape:match row {13=>CursorShape::Block,
             14=>CursorShape::Beam,15=>CursorShape::Underline,_=>CursorShape::HollowBlock}, color:[13,142,203], wide:false })} else {None};
-        let mut bgr=vec![0u8;width*m.cell_h as usize*4];
-        glyphs.paint_row(&mut bgr,cols,[0,0,0],&cells,cursor);
+        let mut rgba=vec![0u8;width*m.cell_h as usize*4];
+        glyphs.paint_row(&mut rgba,cols,[0,0,0],&cells,cursor);
         for y in 0..m.cell_h as usize { for x in 0..width {
             let src=(y*width+x)*4; let dst=((row*m.cell_h as usize+y)*width+x)*3;
-            rgb[dst..dst+3].copy_from_slice(&[bgr[src+2],bgr[src+1],bgr[src]]);
+            rgb[dst..dst+3].copy_from_slice(&rgba[src..src+3]);
         }}
     }
     fs::create_dir_all("/tmp/rustam-glyphs")?;

@@ -1,4 +1,4 @@
-use crate::app::{Canvas, Cx, PixelOrder, Rect};
+use crate::app::{Canvas, Cx, Rect};
 use flate2::read::GzDecoder;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -204,7 +204,7 @@ impl Players {
                     + (u16::from(background[dst + 3]) * inv + 127) / 255).min(255) as u8;
             }
         }
-        canvas.copy_block(rect, &composed, rect.width() as u32, PixelOrder::Rgba);
+        canvas.copy_block(rect, &composed, rect.width() as u32);
     }
 }
 
