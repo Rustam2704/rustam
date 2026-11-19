@@ -126,7 +126,9 @@ impl World {
             SessionEvent::Changed(id, info) => self.store_info(id, info, now),
             SessionEvent::Removed(id, _) => { self.changed.remove(&id); self.rustam.remove(&id).is_some() }
             SessionEvent::Bell(_) | SessionEvent::NewerPeer(_) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..) => false,
-            // W6-1a: the window's answer to these client events is wave 6's piece.
+            // The copy keeps what the session said last: a closed connection or a failed one is the window's to show
+            // (`launch.rs` `absorb`, the bar's "Disconnected"); the session's end comes as `Removed`, a new list of the
+            // units as `Removed` and `Added`.
             SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack => false,
         }
     }
@@ -353,6 +355,10 @@ impl Data {
     pub fn send(&self, id: &str, message: rustam_proto::frame::Message) -> Result<(), String> {
         self.sessions.as_ref().ok_or_else(|| "sessions are unavailable".to_string())?.send(id, message)
     }
+    /// Attach the window's observer to a session once more (after `Disconnected` or `ConnectFailed`): one try.
+    pub fn reconnect(&self, id: &str) -> Result<(), String> {
+        self.sessions.as_ref().ok_or_else(|| "sessions are unavailable".to_string())?.reconnect(id)
+    }
     /// The config of the last load, once (`None`: no new load since the last call).
     pub fn take_config(&mut self) -> Option<rustam_data::store::projects::Config> { self.world.take_config() }
     /// The problem of `config.toml` the window has not said yet (a toast with "OK"), once.
@@ -429,7 +435,8 @@ impl Data {
                 }
                 Inbound::Session(event) => {
                     changed |= self.world.session_event((*event).clone());
-                    if matches!(*event, SessionEvent::Added(..) | SessionEvent::Changed(..) | SessionEvent::Removed(..) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..)) { self.events.push(*event); }
+                    if matches!(*event, SessionEvent::Added(..) | SessionEvent::Changed(..) | SessionEvent::Removed(..) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..)
+                        | SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack) { self.events.push(*event); }
                 }
                 Inbound::Watch(Event::Tasks(_)) => { self.stats.tasks.fetch_add(1, Ordering::Relaxed); }
             }
@@ -1575,5 +1582,33 @@ mod ui_tests {
         w.replace(loaded(vec![], Some("bad json")));
         assert_eq!(w.model(now()).note.as_deref(), Some("Could not read the registry: bad json"));
         assert!(w.take_config().is_some());
+    }
+
+    // ---- W6-1a ----
+    /// A4-01: the queue of `--open-new`/`--open-resume` goes on when the start it waited for ends before it came up.
+    #[test]
+    fn the_queue_of_starts_goes_on_when_the_first_session_ends_before_it_came_up() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "w61a-cmd-gone");
+        ui.submit(request(vec![Command::OpenNew("/w/pinned".into()), Command::OpenResume("/w/plain".into(), "c-2".into())], None));
+        ui.run_commands(&mut cx);
+        assert_eq!((requests.borrow().len(), ui.commands.len()), (1, 1));
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
+        ui.run_commands(&mut cx);
+        assert_eq!((requests.borrow().len(), ui.commands.len()), (2, 0), "the second start went");
+        news(&mut ui, &mut cx, &mut w, SessionEvent::ConnectFailed("n2".into(), "refused".into()));
+        assert!(!ui.state.launching && !ui.link.is_waiting());
+    }
+    /// The client's events of connections reach the window (`take_events`); the copy of the data does not change.
+    #[test]
+    fn the_events_of_connections_reach_the_window_and_leave_the_copy_alone() {
+        let root = std::env::temp_dir().join(format!("rustam-w61a-pump-{}", std::process::id()));
+        let mut data = Data::new(Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, Arc::new(UiStats::default()));
+        let events = [SessionEvent::ConnectFailed("a".into(), "refused".into()), SessionEvent::Disconnected { id: "a".into(), reason: "eof".into(), ending: false },
+            SessionEvent::UnitsLost("bus".into()), SessionEvent::UnitsBack];
+        for event in &events { data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(event.clone()))); }
+        assert!(data.pump().is_none(), "nothing in the copy changed");
+        let taken = data.take_events();
+        assert!(matches!(taken.as_slice(), [SessionEvent::ConnectFailed(..), SessionEvent::Disconnected { ending: false, .. }, SessionEvent::UnitsLost(_), SessionEvent::UnitsBack]), "{taken:?}");
     }
 }

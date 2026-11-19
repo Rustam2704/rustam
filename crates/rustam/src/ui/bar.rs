@@ -10,7 +10,11 @@
 //! - what to do when the answer comes: `Entry::then`. "Закрыть" asks first; no signal goes out before the answer.
 //!   Only the program is alive: `End(Close)` at once; otherwise the list and a choice, and nothing is sent until a
 //!   button is pressed;
-//! - entering "остались процессы" asks for the list by itself, once per entry into the state (`Bars::leftover`).
+//! - entering "остались процессы" asks for the list by itself, once per entry into the state (`Bars::leftover`);
+//! - "this window's connection to the session is closed while the session may run": `Entry::lost` (the reason), set by
+//!   `Disconnected` (not ending) or `ConnectFailed`, cleared by the session's `Added` (attached again) or a reconnect
+//!   that went out. A request in flight ends with the connection. While it is set the bar says "Disconnected", its
+//!   buttons that send are dimmed and Enter tries once to attach again (`bar_enter`, one try per press).
 use std::collections::{HashMap, HashSet};
 use rustam_proto::frame::Message;
 use rustam_proto::{Alive, End, EndMode, ProgramState};
@@ -134,7 +138,7 @@ enum Then { #[default] Show, Close }
 
 /// What the window knows of one session's list: the last answer, whether a request is out, whether it is shown.
 #[derive(Clone, Debug, Default)]
-pub struct Entry { pub last: Option<Alive>, pub inflight: bool, pub open: bool, pub choice: bool, then: Then }
+pub struct Entry { pub last: Option<Alive>, pub inflight: bool, pub open: bool, pub choice: bool, then: Then, pub lost: Option<String> }
 
 #[derive(Debug, Default)]
 pub struct Bars { by: HashMap<String, Entry>, leftover: HashSet<String> }
@@ -169,6 +173,21 @@ impl Bars {
         }
     }
     pub fn forget(&mut self, id: &str) { self.by.remove(id); self.leftover.remove(id); }
+    /// This window's connection to `id` closed: the request in flight will get no answer. `alive`: the session may still
+    /// run, so the bar says "Disconnected" until it is attached again. True when that request was a close (it will not
+    /// go out now, so nothing may wait for it).
+    pub fn disconnected(&mut self, id: &str, reason: &str, alive: bool) -> bool {
+        let entry = if alive { Some(self.by.entry(id.to_string()).or_default()) } else { self.by.get_mut(id) };
+        let Some(entry) = entry else { return false };
+        let closing = std::mem::take(&mut entry.inflight) && entry.then == Then::Close;
+        if closing { entry.choice = false; }
+        if alive { entry.lost = Some(reason.to_string()); }
+        closing
+    }
+    /// The session is up and its socket did not take this window (`ConnectFailed`), or a reconnect failed: the reason.
+    pub fn lost(&mut self, id: &str, reason: &str) { self.by.entry(id.to_string()).or_default().lost = Some(reason.to_string()); }
+    /// Attached again (its `Added`, or a reconnect that went out). True when the bar said "Disconnected".
+    pub fn found(&mut self, id: &str) -> bool { self.by.get_mut(id).is_some_and(|e| e.lost.take().is_some()) }
     /// The program's state as the session news gave it: true when the session has just entered "остались процессы".
     fn entered_leftover(&mut self, id: &str, state: Option<&ProgramState>) -> bool {
         if matches!(state, Some(ProgramState::Leftover)) { self.leftover.insert(id.to_string()) } else { self.leftover.remove(id); false }
@@ -178,16 +197,18 @@ impl Bars {
 /// The buttons of the bar for this state, with "dimmed" for the ones that cannot act now; then the choice, when shown.
 fn bar_buttons(own: &OwnState, entry: Option<&Entry>) -> Vec<(Act, bool)> {
     let inflight = entry.is_some_and(|e| e.inflight);
+    // Without the connection nothing can be sent: only "Stop unit" (systemd's) still acts.
+    let cut = entry.is_some_and(|e| e.lost.is_some());
     match &own.state {
-        Some(ProgramState::Exited { .. }) => vec![(Act::Remove, false)],
-        Some(ProgramState::Leftover) => vec![(Act::Who, false), (Act::EndAll, false), (Act::StopUnit, false)],
-        Some(ProgramState::CloseRequested) => vec![(Act::Who, false), (Act::EndAll, false)],
-        Some(ProgramState::Running) | None => vec![(Act::Who, false), (Act::Close, inflight)],
+        Some(ProgramState::Exited { .. }) => vec![(Act::Remove, cut)],
+        Some(ProgramState::Leftover) => vec![(Act::Who, cut), (Act::EndAll, cut), (Act::StopUnit, false)],
+        Some(ProgramState::CloseRequested) => vec![(Act::Who, cut), (Act::EndAll, cut)],
+        Some(ProgramState::Running) | None => vec![(Act::Who, cut), (Act::Close, inflight || cut)],
     }
 }
 fn choice_buttons(own: &OwnState, entry: Option<&Entry>) -> Vec<Act> {
     let running = matches!(own.state, Some(ProgramState::Running) | None);
-    if running && entry.is_some_and(|e| e.choice && e.open) { vec![Act::CloseProgram, Act::EndAll, Act::Cancel] } else { Vec::new() }
+    if running && entry.is_some_and(|e| e.choice && e.open && e.lost.is_none()) { vec![Act::CloseProgram, Act::EndAll, Act::Cancel] } else { Vec::new() }
 }
 /// Every act that may run now (what the buttons shown stand for).
 fn available(own: &OwnState, entry: Option<&Entry>) -> Vec<Act> {
@@ -234,14 +255,19 @@ fn list(entry: &Entry, alive: &Alive, choice: &[Act]) -> Node {
     }
     panel
 }
+/// What the bar says after the row's name: what its program does, or that this window is cut off from the session (the
+/// words of the terminal's own label for a closed connection, `term/state.rs`).
+fn bar_words(state: Option<&ProgramState>, lost: Option<&str>) -> String {
+    match lost { Some(reason) => format!("Disconnected: {reason}. Press Enter to reconnect"), None => program_words(state) }
+}
 /// The bar of a tab (28 high): the row's name with what its program does, then the four icon buttons.
-fn name_bar(row: &SessionRow, state: Option<&ProgramState>) -> Node {
+fn name_bar(row: &SessionRow, state: Option<&ProgramState>, lost: Option<&str>) -> Node {
     let mut bar = Node::new(Key::from_text("bar"), Kind::Row);
     bar.size.w = fill(); bar.size.h = fixed(28.0);
     bar.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
     bar.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
     bar.style.padding = Edges { left: 10.0, top: 3.0, right: 6.0, bottom: 3.0 };
-    bar.children.push(text(Key::from_text("bar-name"), format!("{} · {}", row.name, program_words(state)), MUTED, 12.0, true));
+    bar.children.push(text(Key::from_text("bar-name"), format!("{} · {}", row.name, bar_words(state, lost)), MUTED, 12.0, true));
     bar.children.extend(Tool::ICONS.into_iter().map(|tool| tool_button(tool, row)));
     bar
 }
@@ -251,13 +277,13 @@ fn name_bar(row: &SessionRow, state: Option<&ProgramState>) -> Node {
 pub fn held_column(row: &SessionRow, term: Node, can_resume: bool) -> Node {
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children = vec![name_bar(row, Some(&ProgramState::Exited { code: None, signal: None })), with_ended_strip(term, can_resume)];
+    column.children = vec![name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None), with_ended_strip(term, can_resume)];
     column
 }
 /// The work area of a live rustam session: the bar (28 high), the list when shown, the terminal for the rest.
 pub fn work_column(row: &SessionRow, entry: Option<&Entry>, term: Node) -> Node {
     let Some(own) = &row.own else { return term };
-    let mut bar = name_bar(row, own.state.as_ref());
+    let mut bar = name_bar(row, own.state.as_ref(), entry.and_then(|e| e.lost.as_deref()));
     bar.children.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)));
     // The program ended and the session keeps its screen: the strip "Session ended" over the last screen.
     let term = if super::view::ended(row) { with_ended_strip(term, row.claude.is_some()) } else { term };
@@ -325,6 +351,28 @@ impl Ui {
             }
             Act::Remove => { self.bar_send(&id, Message::Remove); true }
         }
+    }
+    /// Enter while the bar of the selected tab says "Disconnected": one try to attach this window to the session again
+    /// (`Sessions::reconnect`). The key (with its repeats and its release) is the window's then, not the terminal's.
+    /// A try that went out clears the mark (the session's `Added` follows, or `Disconnected` again); a failed one keeps
+    /// it with the new reason and says why. False when the key is no Enter or the selected tab is not cut off.
+    pub(super) fn bar_enter(&mut self, ev: &crate::wl::input::InputEvent, cx: &mut Cx) -> bool {
+        let crate::wl::input::InputEvent::Key { raw, keysym: 0xff0d | 0xff8d, pressed: true, repeat, .. } = ev else { return false };
+        let Some((id, _)) = self.bar_target() else { return false };
+        if self.state.bars.get(&id).is_none_or(|e| e.lost.is_none()) { return false; }
+        if !self.swallowed.contains(raw) { self.swallowed.push(*raw); }
+        if *repeat { return true; }
+        let result = match (&mut self.link.hooks.reconnect, &self.data) {
+            (Some(reconnect), _) => reconnect(&id),
+            (None, Some(data)) => data.reconnect(&id),
+            (None, None) => Err("sessions are unavailable".to_string()),
+        };
+        match result {
+            Ok(()) => { self.state.bars.found(&id); }
+            Err(why) => { self.state.bars.lost(&id, &why); self.toast_error(format!("Could not reconnect to session {id}: {why}"), cx); }
+        }
+        self.rebuild(cx);
+        true
     }
     /// Escape outside the terminal folds the list of the selected session; false when none is shown.
     pub(super) fn bar_fold(&mut self) -> bool {
@@ -641,5 +689,24 @@ mod tests {
         answer(&mut ui, &mut cx, two());
         ui.run_script(ScriptAction::Bar(Act::EndAll), &mut cx);
         assert_eq!(what(&log), ["who", "end-all"]);
+    }
+    /// A4-08: a closed connection ends the request in flight (a close tells so: nothing may wait for it); a session that
+    /// may still run is marked until it is attached again; an ending one is not, and no entry is made for it.
+    #[test]
+    fn a_closed_connection_ends_the_request_in_flight_and_marks_a_session_that_may_run() {
+        let mut bars = Bars::default();
+        assert!(bars.ask("a", Then::Close));
+        assert!(bars.disconnected("a", "eof", true), "the close in flight will not go");
+        let entry = bars.get("a").unwrap();
+        assert!(!entry.inflight && entry.lost.as_deref() == Some("eof"));
+        assert!(bars.ask("a", Then::Show));
+        assert!(!bars.disconnected("a", "eof", true), "a list asked for is no close");
+        assert!(bars.found("a") && !bars.found("a"), "attached again, once");
+        assert!(!bars.disconnected("b", "eof", false) && bars.get("b").is_none(), "an ending session gets no entry");
+        let own = OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 };
+        bars.lost("a", "refused");
+        assert_eq!(bar_buttons(&own, bars.get("a")), [(Act::Who, true), (Act::Close, true)], "nothing that sends acts while cut off");
+        let leftover = OwnState { state: Some(ProgramState::Leftover), ..own };
+        assert!(bar_buttons(&leftover, bars.get("a")).contains(&(Act::StopUnit, false)), "systemd's stop still acts");
     }
 }

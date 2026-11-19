@@ -1284,6 +1284,9 @@ impl Host {
     pub fn compose_failed(&mut self) { if let Some(reader) = self.open.as_mut() { reader.compose.sending = false; } }
     #[cfg(test)]
     pub fn compose_value(&self) -> Option<String> { self.open.as_ref().map(|r| r.compose.text()) }
+    /// Whether the open reader's field waits for the answer of its message.
+    #[cfg(test)]
+    pub fn compose_sending(&self) -> Option<bool> { self.open.as_ref().map(|r| r.compose.sending) }
     #[cfg(test)]
     pub fn compose_height(&self) -> Option<f32> { self.open.as_ref().map(|r| r.compose.box_h) }
     /// The wheel turned the tree's scroll: the pager takes the new offset.
@@ -1757,7 +1760,7 @@ impl Ui {
         };
         let Some((dir, name)) = self.project_dir(project_id) else { self.toast_error("The project has no folder", cx); return true };
         self.launch_program(vec![self.settings.claude_bin.clone()], dir, project_id, &name, None, Some(conversation), None, false, Some(text), cx);
-        if self.link.is_waiting() { self.reader.compose_sent(); } else {
+        if !self.reader_start_sent(row) {
             let why = self.state.note.clone().unwrap_or_else(|| "the session was not started".to_owned());
             self.toast_error(why, cx);
         }
@@ -1923,9 +1926,10 @@ impl Ui {
         if let Err(error) = (self.link.hooks.spawn)(self.handle.as_ref(), command) { eprintln!("rustam: {}: {error}", crate::term::OPEN_PATH); }
         true
     }
-    /// The start of the message's session failed: the text stays; the owner is told.
-    pub(super) fn reader_start_failed(&mut self, cx: &mut Cx) {
-        self.reader.compose_failed();
+    /// A start the window waited for failed: the owner is told; when it carried a reader's message (`reader`, its row),
+    /// that field keeps its text and can send again (another reader's field is not touched).
+    pub(super) fn reader_start_failed(&mut self, reader: Option<u64>, cx: &mut Cx) {
+        if reader.is_some() && self.reader.row() == reader { self.reader.compose_failed(); }
         if let Some(why) = self.state.note.clone() { self.toast_error(why, cx); }
     }
     /// After every layout: the input method stands at the caret of the field that has the keyboard (the composer or the search

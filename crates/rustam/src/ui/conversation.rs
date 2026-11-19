@@ -163,6 +163,12 @@ impl Ui {
         let sent = self.reference_of(Target::Project(project)).map_err(|why| format!("No reference: {why}")).and_then(|text| self.paste_to(&session, &label, text, true).map(drop));
         if let Err(why) = sent { self.toast_error(why, cx); }
     }
+    /// The session can answer nothing more through this window's connection (it went, or the connection closed): its
+    /// requests wait no more (an answer comes only through the connection that asked).
+    pub(super) fn asks_lost(&mut self, session: &str) { self.sending.asks.retain(|a| a.session != session); }
+    /// The requests still waiting for an answer from `session`.
+    #[cfg(test)]
+    pub(super) fn asks_of(&self, session: &str) -> usize { self.sending.asks.iter().filter(|a| a.session == session).count() }
     /// A session's answer to a text this window asked it to paste: a refusal is shown with the session's reason (the
     /// original's `NotSent::message`), an acceptance as "Sent to {name}" when the asker wanted it told.
     pub(super) fn paste_answered(&mut self, session: &str, answer: rustam_proto::Pasted, cx: &mut Cx) {

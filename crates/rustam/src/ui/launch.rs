@@ -9,7 +9,8 @@
 //! - the order of the tabs: `Tab::position` in the file. The rows of tabs (live terminals, dead cards, readers of dead
 //!   tabs) are put in that order every time the model is shown (`inject_dead`);
 //! - "waiting for my own session": `Link::waiting`, set when a launch is accepted, cleared by that session's
-//!   `Added` or by `StartFailed` of its job;
+//!   `Added`, or as a failed start by `StartFailed` of its job, its `Removed` (it ended before it came up) or its
+//!   `ConnectFailed` (its unit is up and its socket did not take this window);
 //! - the selection: `ViewState` (the owner's choice) plus `Link::want` (a tab to select when its row appears);
 //! - the dead tabs: `Link::dead`, the only list of them. A tab of the file is dead when no unit answers for it at the
 //!   start, or when its session is `Removed` while the window runs; `Added` of the same id makes it live again.
@@ -44,7 +45,10 @@ pub const READ_ONLY: &str = "Read-only";
 const MIN_WINDOW: [u32; 2] = [640, 400];
 
 /// The calls to the outside world, replaceable in tests.
-pub struct Hooks { pub plugin: PluginFn, pub start: StartFn, pub trust: TrustFn, pub journal: JournalFn, pub send: Option<SendFn>, pub stop: StopFn, pub spawn: SpawnFn, pub reference: super::conversation::ReferenceFn, pub focus: FocusFn, pub pick: super::picker::PickFn, pub continued: super::conversation::ContinueFn }
+pub struct Hooks { pub plugin: PluginFn, pub start: StartFn, pub trust: TrustFn, pub journal: JournalFn, pub send: Option<SendFn>, pub stop: StopFn, pub spawn: SpawnFn, pub reference: super::conversation::ReferenceFn, pub focus: FocusFn, pub pick: super::picker::PickFn, pub continued: super::conversation::ContinueFn,
+    pub reconnect: Option<ReconnectFn> }
+/// Attach this window's observer to a session once more (one try); `None` uses the window's own session connections (`Data`).
+pub type ReconnectFn = Box<dyn FnMut(&str) -> Result<(), String>>;
 /// Bring the window of a foreign terminal forward: takes the process and its ancestors (the terminal is one of them).
 pub type FocusFn = Box<dyn FnMut(&[u32]) -> Result<(), String>>;
 /// The folder of the input-redo plugin when it is there (never written by the window itself).
@@ -64,6 +68,7 @@ impl Default for Hooks {
             continued: Box::new(|_| Err("the window has no data source".to_owned())),
             focus: Box::new(rustam_client::focus::activate_window_for),
             pick: Box::new(super::picker::portal_pick),
+            reconnect: None,
             spawn: Box::new(|handle, command| match handle { Some(handle) => rustam_data::sys::proc::spawn_detached(handle, command), None => Err(io::Error::other("the window is not attached to its loop")) }) }
     }
 }
@@ -71,7 +76,9 @@ impl Default for Hooks {
 /// A session started from this window that has not shown up yet.
 /// `replaces`: the dead tabs of the same conversation, which leave the file when this one is up (the old hub's "replaced").
 /// `paste`: the text the session's input box gets once it is up ("Continue in new session…", `paste_when_up`).
-struct Waiting { id: String, job: u32, dir: PathBuf, launch_name: String, project_id: u64, program: Vec<String>, resume: Option<String>, replaces: Vec<String>, kind: TabKind, paste: Option<String> }
+/// `reader`: the reader row whose composer's message this start carries (its field empties when this start comes up and
+/// gets its text back when it fails; another start leaves it alone).
+struct Waiting { id: String, job: u32, dir: PathBuf, launch_name: String, project_id: u64, program: Vec<String>, resume: Option<String>, replaces: Vec<String>, kind: TabKind, paste: Option<String>, reader: Option<u64> }
 /// A tab of the file without a live session, with what the journal said about it (read once, when it died).
 /// `ended`: the session was `Removed` while this window ran (otherwise the tab came back dormant at the start).
 struct Dead { tab: Tab, record: Result<Option<SessionRecord>, String>, ended: bool }
@@ -132,8 +139,9 @@ fn reason_words(reason: &str, state: Option<&ProgramState>) -> String {
     }
 }
 /// What the state file and the window's state take from one piece of session news (before the model is shown).
+/// `reader`: the reader row of the start that came up or failed (`Waiting::reader`); `toast`: an error to tell.
 #[derive(Default)]
-pub struct Absorbed { changed: bool, came_up: bool, failed: bool }
+pub struct Absorbed { changed: bool, came_up: bool, failed: bool, reader: Option<u64>, toast: Option<String> }
 
 /// A tab to select as soon as its row exists. `by_owner`: the owner asked for it (the "+" button), so the
 /// terminal takes the focus; otherwise it is the tab of the last run, returned without taking anything.
@@ -162,7 +170,8 @@ pub struct Link {
     size_seen: Option<[u32; 2]>,
     /// The message of a reader went into the input box of the tab that runs its conversation and the session has not
     /// answered yet: (that session, the number of the request, the reader's row). Set by the reader's Send, cleared by
-    /// the session's `Pasted` of that number (an answer to another paste into the same session is not the reader's).
+    /// the session's `Pasted` of that number (an answer to another paste into the same session is not the reader's), or
+    /// when no answer can come any more: the session is `Removed` or this window's connection to it is `Disconnected`.
     reader_sent: Option<(String, u64, u64)>,
 }
 impl Link {
@@ -701,6 +710,32 @@ impl Ui {
         if let Some(by_owner) = self.resolve_want() { self.sync_pane(by_owner); }
         self.rebuild(cx);
     }
+    /// The reader's message went into the start just asked for (`link.waiting`): its field waits for that start (it
+    /// empties when the session comes up, gets its text back when the start fails). False when no start is on its way.
+    pub(super) fn reader_start_sent(&mut self, reader: u64) -> bool {
+        let Some(waiting) = self.link.waiting.as_mut() else { return false };
+        waiting.reader = Some(reader);
+        self.reader.compose_sent();
+        true
+    }
+    /// The session `id` can answer nothing more through this window's connection: it went, or the connection closed. The
+    /// pastes asked of it wait no more; the reader's message waiting for its answer is let go, its text stays in its field.
+    fn answers_lost(&mut self, id: &str, why: &str, out: &mut Absorbed) {
+        self.asks_lost(id);
+        if let Some((_, _, reader)) = self.link.reader_sent.take_if(|(s, _, _)| s == id) {
+            if self.reader.row() == Some(reader) { self.reader.compose_failed(); }
+            out.toast = Some(format!("The message may not have reached the session: {why}"));
+            out.changed = true;
+        }
+    }
+    /// The start the window waited for is over without its session coming up: "+" and the queue of commands go on, the
+    /// reason is the launch note (told as a toast by `settle`), and the reader's message of this start gets its text back.
+    fn launch_failed(&mut self, waiting: &Waiting, why: String, out: &mut Absorbed) {
+        self.state.launching = false;
+        self.link.notes.launch = Some(why);
+        self.refresh_note();
+        out.changed = true; out.failed = true; out.reader = waiting.reader;
+    }
     /// The held session, when the selected row stands for it.
     pub(super) fn held_selected(&self) -> Option<String> {
         let id = self.state.selected_session?;
@@ -780,7 +815,7 @@ impl Ui {
             colors: crate::term::palette::hello_colors(), plugin_dirs, fullscreen, resume: resume.clone(), fork, prompt, claude: is_claude };
         // The call to the session bus waits for systemd's answer (milliseconds) with the window's loop stopped.
         match (self.link.hooks.start)(request) {
-            Ok(PendingSession { id, job }) => { self.link.waiting = Some(Waiting { id, job, dir, launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind, paste: None }); self.state.launching = true; }
+            Ok(PendingSession { id, job }) => { self.link.waiting = Some(Waiting { id, job, dir, launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind, paste: None, reader: None }); self.state.launching = true; }
             Err(error) => self.link.notes.launch = Some(format!("Could not start the session: {error}")),
         }
         self.refresh_note();
@@ -843,8 +878,11 @@ impl Ui {
                 self.link.dead.retain(|d| d.tab.session != *id);
                 if self.state.held.as_ref().is_some_and(|h| h.session == *id) { self.state.held = None; }
                 out.changed |= self.link.dead.len() != before;
+                // Attached (again): the bar no longer says "Disconnected".
+                out.changed |= self.state.bars.found(id);
                 if let Some(waiting) = self.link.waiting.take_if(|w| w.id == *id) {
                     self.state.launching = false;
+                    out.reader = waiting.reader;
                     let tab = Tab { session: id.clone(), project: waiting.dir, launch_name: waiting.launch_name, program: waiting.program.join(" "), claude_session_id: welcome.claude_session_id.clone().or(waiting.resume), kind: waiting.kind, position: 0 };
                     for old in &waiting.replaces {
                         self.write(|w| w.remove_tab(old));
@@ -867,16 +905,41 @@ impl Ui {
                 }
             }
             SessionEvent::StartFailed(job) => {
-                if self.link.waiting.take_if(|w| w.job == *job).is_some() {
-                    self.state.launching = false;
-                    self.link.notes.launch = Some(format!("Could not start the session: {}", StartError::JobFailed));
-                    self.refresh_note();
-                    out.changed = true; out.failed = true;
+                if let Some(waiting) = self.link.waiting.take_if(|w| w.job == *job) {
+                    self.launch_failed(&waiting, format!("Could not start the session: {}", StartError::JobFailed), &mut out);
                 }
             }
+            // The unit is up and its socket did not take this window: a start waited for is over; a session shown says
+            // "Disconnected" on its bar and Enter tries once more (`bar_enter`).
+            SessionEvent::ConnectFailed(id, reason) => {
+                if let Some(waiting) = self.link.waiting.take_if(|w| w.id == *id) {
+                    self.launch_failed(&waiting, format!("Could not connect to the new session: {reason}"), &mut out);
+                } else if self.model.sessions.iter().any(|s| s.terminal.as_deref() == Some(id.as_str())) {
+                    self.state.bars.lost(id, reason);
+                    out.changed = true;
+                }
+            }
+            // This window's connection to the session closed: nothing asked through it is answered. A session that may
+            // still run (it did not say `Closing`) says so on its bar until it is attached again; a session that is ending
+            // goes with its unit (`Removed`).
+            SessionEvent::Disconnected { id, reason, ending } => {
+                if self.state.bars.disconnected(id, reason, !*ending) { self.after_close_dropped(id); }
+                self.answers_lost(id, &format!("the connection closed ({reason})"), &mut out);
+                out.changed = true;
+            }
+            // The session manager left the bus: a line in the window's log; nothing here waits on it (a start on its way
+            // comes up through its own connection or the client's comparison of the list when the manager is back).
+            SessionEvent::UnitsLost(reason) => eprintln!("rustam: sessions: lost the session manager: {reason}"),
+            // The client compares its list itself and sends what changed (`Removed`, `Added`).
+            SessionEvent::UnitsBack => {}
             // The row goes away with the model; a tab of the file becomes a dead one, with what the journal knows of it.
             SessionEvent::Alive(id, alive) => out.changed |= self.bar_alive(id, alive.clone()),
             SessionEvent::Removed(id, _) => {
+                // A start whose session ended before this window was attached to it (A4-01): the launch is over.
+                if let Some(waiting) = self.link.waiting.take_if(|w| w.id == *id) {
+                    self.launch_failed(&waiting, "Could not start the session: it ended before it came up".to_owned(), &mut out);
+                }
+                self.answers_lost(id, "the session ended", &mut out);
                 self.state.bars.forget(id);
                 let tab = self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == *id)).cloned();
                 if let Some(tab) = tab.filter(|t| self.link.dead.iter().all(|d| d.tab.session != t.session)) {
@@ -893,17 +956,17 @@ impl Ui {
                 }
             }
             SessionEvent::Bell(_) | SessionEvent::NewerPeer(_) | SessionEvent::Pasted(..) => {}
-            // W6-1a: the window's answer to these client events is wave 6's piece.
-            SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack => {}
         }
         out
     }
     /// After the model: a launch that came up selects its row.
     fn settle(&mut self, absorbed: Absorbed, cx: &mut Cx, note_before: &Option<String>) {
-        if absorbed.failed { self.reader_start_failed(cx); }
+        if absorbed.failed { self.reader_start_failed(absorbed.reader, cx); }
+        if let Some(why) = absorbed.toast { self.toast_error(why, cx); }
         if absorbed.came_up {
-            // The message of the composer is on its way into the new session: the field is empty now.
-            self.reader.compose_done();
+            // The message of the composer is on its way into the new session: the field is empty now (only the field
+            // whose message this start carries; another start coming up leaves a draft alone).
+            if let Some(reader) = absorbed.reader && self.reader.row() == Some(reader) { self.reader.compose_done(); }
             self.reinject_dead();
             if let Some(by_owner) = self.resolve_want() { self.sync_pane(by_owner); }
         }
@@ -1303,5 +1366,121 @@ mod tests {
         store.update(|w| w.window_size = Some([10, 10])).unwrap();
         next.open_state(path);
         assert_eq!(next.saved_window_size(), Some((640, 400)), "not below the window's minimum");
+    }
+
+    // ---- W6-1a: the window's answer to the client's events of connections (A4-01, A4-08, A5a-02, A4-20) ----
+    fn has_text(node: &rustam_tree::Node, wanted: &str) -> bool {
+        use rustam_tree::{Kind, Leaf};
+        matches!(&node.kind, Kind::Leaf(Leaf::Text(spec)) if spec.spans.iter().any(|s| s.text.contains(wanted))) || node.children.iter().any(|c| has_text(c, wanted))
+    }
+    fn error_toast(ui: &Ui, wanted: &str) -> bool { ui.toasts.current().is_some_and(|(text, error)| error && text.contains(wanted)) }
+    fn enter(ui: &mut Ui, cx: &mut Cx, repeat: bool) {
+        use crate::wl::input::InputEvent;
+        for pressed in [true, false] {
+            ui.event(InputEvent::Key { raw: 28, keysym: 0xff0d, unshifted: 0xff0d, base: 0xff0d, keypad: false, text: None, mods: Default::default(), pressed, repeat: repeat && pressed }, cx);
+        }
+    }
+    /// A4-01: a start whose session ends before this window is attached to it, or whose socket does not take the window,
+    /// is over: "+" works again, the reason is told, and the next start goes.
+    #[test]
+    fn a_start_that_ends_or_cannot_be_attached_before_it_comes_up_is_over_and_the_next_one_starts() {
+        let (mut ui, mut cx, starts, path) = window("w61a-gone-early", |_| {});
+        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert!(ui.link.is_waiting() && ui.state.launching);
+        ui.session_event(SessionEvent::Removed("other".into(), None), &mut cx);
+        assert!(ui.link.is_waiting(), "another session's end is not this start's");
+        ui.session_event(SessionEvent::Removed("n1".into(), None), &mut cx);
+        assert!(!ui.link.is_waiting() && !ui.state.launching && ui.link.cannot_start().is_none(), "the start is over");
+        assert!(error_toast(&ui, "ended before it came up"), "{:?}", ui.toasts.current());
+        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert_eq!(starts.borrow().len(), 2, "the next start goes");
+        ui.session_event(SessionEvent::ConnectFailed("n2".into(), "connection refused".into()), &mut cx);
+        assert!(!ui.link.is_waiting() && !ui.state.launching);
+        assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("connection refused")), "{:?}", ui.state.note);
+        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert_eq!(starts.borrow().len(), 3);
+        // The session manager lost and back: nothing here changes (the start goes on waiting for its own session).
+        ui.session_event(SessionEvent::UnitsLost("bus closed".into()), &mut cx);
+        ui.session_event(SessionEvent::UnitsBack, &mut cx);
+        assert!(ui.link.is_waiting());
+        ui.session_event(SessionEvent::Added("n3".into(), welcome()), &mut cx);
+        ui.flush_state();
+        assert!(!ui.link.is_waiting() && saved(&path).tabs.iter().any(|t| t.session == "n3"));
+    }
+    /// A4-08: the connection of a running tab closes while a close waits for its answer: the bar stops waiting, says
+    /// "Disconnected", dims what sends, and Enter tries once per press to attach again.
+    #[test]
+    fn a_closed_connection_stops_the_bar_waiting_says_disconnected_and_enter_reconnects_once_per_press() {
+        let (mut ui, mut cx, _, _, sent, _) = reading_window("w61a-disconnected");
+        let tries: Rc<RefCell<Vec<String>>> = Rc::default();
+        let log = tries.clone();
+        let answer: Rc<RefCell<Result<(), String>>> = Rc::new(RefCell::new(Err("no socket".into())));
+        let given = answer.clone();
+        ui.link.hooks.reconnect = Some(Box::new(move |id| { log.borrow_mut().push(id.to_string()); given.borrow().clone() }));
+        assert!(ui.bar_do(super::super::bar::Act::Close));
+        assert!(matches!(sent.borrow().last(), Some((_, Message::WhoIsAlive))) && ui.state.bars.get("t-live").is_some_and(|e| e.inflight));
+        ui.session_event(SessionEvent::Disconnected { id: "t-live".into(), reason: "eof".into(), ending: false }, &mut cx);
+        assert!(ui.state.bars.get("t-live").is_some_and(|e| !e.inflight), "the close waits no more");
+        assert!(has_text(&ui.root, "Disconnected: eof. Press Enter to reconnect"));
+        assert!(node(&ui.root, super::super::bar::Act::Close.key()).is_some_and(|b| b.behave.disabled), "nothing can be sent now");
+        assert!(!ui.bar_do(super::super::bar::Act::Who));
+        // Enter: one try; it failed, so the mark stays with the reason and a toast says why.
+        enter(&mut ui, &mut cx, false);
+        assert_eq!(tries.borrow().as_slice(), ["t-live"]);
+        assert!(error_toast(&ui, "no socket") && has_text(&ui.root, "Disconnected: no socket"));
+        enter(&mut ui, &mut cx, true);
+        assert_eq!(tries.borrow().len(), 1, "a key's repeat is no new try");
+        *answer.borrow_mut() = Ok(());
+        enter(&mut ui, &mut cx, false);
+        assert_eq!(tries.borrow().len(), 2, "one try per press");
+        assert!(!has_text(&ui.root, "Disconnected") && ui.state.bars.get("t-live").is_some_and(|e| e.lost.is_none()));
+        assert!(ui.swallowed.is_empty(), "the releases were taken with the presses");
+        enter(&mut ui, &mut cx, false);
+        assert_eq!(tries.borrow().len(), 2, "a tab that is not cut off: Enter is not the window's");
+        // A connection lost again, then the session's `Added` (attached again): the mark goes.
+        ui.session_event(SessionEvent::Disconnected { id: "t-live".into(), reason: "eof".into(), ending: false }, &mut cx);
+        ui.session_event(SessionEvent::Added("t-live".into(), welcome()), &mut cx);
+        assert!(ui.state.bars.get("t-live").is_some_and(|e| e.lost.is_none()));
+        // A session that is ending: no mark (its unit goes next).
+        ui.session_event(SessionEvent::Disconnected { id: "t-live".into(), reason: "eof".into(), ending: true }, &mut cx);
+        assert!(!has_text(&ui.root, "Disconnected"));
+    }
+    /// A5a-02, A4-20: the reader's message into a running tab waits for that session's answer; the session gone, or the
+    /// connection closed, ends the wait: the text stays, Send works again, the owner is told; the pastes asked of it go.
+    #[test]
+    fn a_session_gone_or_cut_off_ends_the_wait_for_the_readers_message_and_its_pastes() {
+        use super::super::bar::Tool;
+        let (mut ui, mut cx, _, _, sent, _) = reading_window("w61a-send-lost");
+        ui.run_script(super::super::ScriptAction::BarTool(Tool::Read), &mut cx);
+        assert!(ui.reader.compose_type("go on") && ui.reader_send(&mut cx));
+        assert!(ui.link.reader_sent.is_some() && ui.reader.compose_sending() == Some(true) && ui.asks_of("t-live") == 1);
+        ui.session_event(SessionEvent::Disconnected { id: "other".into(), reason: "eof".into(), ending: false }, &mut cx);
+        assert!(ui.link.reader_sent.is_some() && ui.asks_of("t-live") == 1, "another session's connection is not this one's");
+        ui.session_event(SessionEvent::Disconnected { id: "t-live".into(), reason: "eof".into(), ending: false }, &mut cx);
+        assert!(ui.link.reader_sent.is_none() && ui.asks_of("t-live") == 0);
+        assert_eq!((ui.reader.compose_value().as_deref(), ui.reader.compose_sending()), (Some("go on"), Some(false)), "the text stays and can go again");
+        assert!(error_toast(&ui, "may not have reached the session"));
+        let before = sent.borrow().len();
+        assert!(ui.reader_send(&mut cx));
+        assert_eq!(sent.borrow().len(), before + 1, "Send works again");
+        assert!(matches!(sent.borrow().last(), Some((to, Message::Paste(p))) if to == "t-live" && p.text == "go on"));
+        // The session ends before it answers: the same.
+        ui.session_event(SessionEvent::Removed("t-live".into(), None), &mut cx);
+        assert!(ui.link.reader_sent.is_none() && ui.asks_of("t-live") == 0);
+    }
+    /// A5a-02 (c2): another start coming up or failing leaves the reader's field alone; the reader's own start empties it
+    /// or gives its text back.
+    #[test]
+    fn another_start_coming_up_or_failing_leaves_the_readers_draft_alone() {
+        use super::super::bar::Tool;
+        let (mut ui, mut cx, _, _, _, _) = reading_window("w61a-other-start");
+        ui.run_script(super::super::ScriptAction::BarTool(Tool::Read), &mut cx);
+        assert!(ui.reader.compose_type("go on") && ui.reader_send(&mut cx));
+        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        ui.session_event(SessionEvent::StartFailed(1), &mut cx);
+        assert_eq!(ui.reader.compose_sending(), Some(true), "another start's failure is not the reader's answer");
+        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        ui.session_event(SessionEvent::Added("n2".into(), welcome()), &mut cx);
+        assert_eq!((ui.reader.compose_value().as_deref(), ui.reader.compose_sending()), (Some("go on"), Some(true)), "another start came up: the draft stays");
     }
 }
