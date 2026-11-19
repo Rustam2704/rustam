@@ -642,7 +642,9 @@ impl Ui {
                 }
                 Action::DragStart(key, point) => if !self.reorder_start(key, point) {
                     let side = if key == Key::from_text("project-divider") { Some(Side::Projects) } else if key == Key::from_text("session-divider") { Some(Side::Sessions) } else { None };
-                    self.drag = side.map(|side| Drag { side, start: self.column(side), down_x: point.x });
+                    // The drag starts from the column as shown (narrowed in a narrow window), where the divider stands.
+                    let shown = self.state.shown_columns();
+                    self.drag = side.map(|side| Drag { side, start: if side == Side::Projects { shown.0 } else { shown.1 }, down_x: point.x });
                 },
                 Action::DragMove(point) => {
                     changed |= self.reorder_move(point);
@@ -1536,6 +1538,25 @@ mod tests {
         ui.open_state(path);
         ui.rebuild(&mut cx);
         assert!(ui.laid.get(Key::from_text("projects-panel")).is_none());
+    }
+    /// Widths saved on a wide window, opened in a narrow one: the columns are shown narrowed (the sessions column gives
+    /// first) so the work area keeps its 200, the saved widths stay, and the window made wide shows them whole again.
+    #[test]
+    fn wide_saved_columns_in_a_narrow_window_leave_the_work_area_its_share() {
+        let path = state_path("narrow");
+        let (mut store, _) = rustam_state::Store::open(path.clone());
+        store.update(|w| { w.project_width = 400.0; w.project_folded = false; w.session_width = 300.0; w.session_folded = false; w.projects_hidden = false; }).unwrap();
+        let (mut ui, _, mut cx) = fresh();
+        ui.open_state(path);
+        ui.resize(Size { w: 640, h: 400 }, 120, &mut cx);
+        ui.rebuild(&mut cx);
+        assert_eq!((width_of(&ui, "projects-panel"), width_of(&ui, "sessions-panel")), (368, 62), "sessions down to 62 first, then projects");
+        assert!(width_of(&ui, "work-panel") >= 200, "the work area keeps its share: {}", width_of(&ui, "work-panel"));
+        assert_eq!(ui.state.work_width_px(), width_of(&ui, "work-panel"), "the readers' width is the laid one");
+        assert_eq!((ui.state.project_width, ui.state.session_width), (400.0, 300.0), "the saved widths are not touched");
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        ui.rebuild(&mut cx);
+        assert_eq!((width_of(&ui, "projects-panel"), width_of(&ui, "sessions-panel")), (400, 300), "a wide window shows them whole");
     }
     #[test]
     fn the_session_rail_has_letters_and_a_click_chooses() {

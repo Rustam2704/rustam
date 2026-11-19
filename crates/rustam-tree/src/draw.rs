@@ -254,18 +254,20 @@ pub fn diff(old: &Laid, new: &Laid) -> Vec<RectPx> {
     rects
 }
 
+/// The running animations with any part on the screen: each with its whole laid rectangle — the film is drawn at its
+/// own size and the clip of the scrolling list cuts it (the painter's `anim` draws under the item's clip), so a dot half
+/// under the list's edge stays round and is cut straight, not squeezed into the visible strip.
 pub fn anim_rects(laid: &Laid) -> Vec<(Key, AssetId, RectPx, u16)> {
     laid.items
         .iter()
         .filter_map(|item| {
-            if item.kind_tag != KindTag::Anim || item.culled {
+            if item.kind_tag != KindTag::Anim || item.culled || area(visible(item)) == 0 {
                 return None;
             }
             // Animation metadata is retained in the laid item by resolve.
             item.anim
                 .filter(|spec| spec.running)
-                .map(|spec| (item.key, spec.asset, visible(item), spec.fps))
-                .filter(|(_, _, r, _)| area(*r) > 0)
+                .map(|spec| (item.key, spec.asset, item.rect, spec.fps))
         })
         .collect()
 }

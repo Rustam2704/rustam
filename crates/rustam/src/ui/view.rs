@@ -3,7 +3,7 @@ use super::bar::{self, Bars};
 use super::model::{Card, Model, SessionRow, Status, split_sections};
 use super::text::rgba;
 use super::data::stable_id;
-use super::columns::{Column, DIVIDER};
+use super::columns::{Column, DIVIDER, FULL_MIN, MIN_WORK};
 use super::widgets::{BG, ACCENT, MUTED, TEXT, Mark, divider, fill, fixed, icon_button, panel, rail_badge, rail_letters, row_item, section_header, text, text_button, vscroll, with_badge, with_mark};
 
 pub const PROJECT_SCROLL: Key = Key(101);
@@ -67,14 +67,33 @@ impl ViewState {
     /// The work area's width in device pixels: what the two columns and their dividers leave of the window, each rounded as the layout rounds it.
     pub fn work_width_px(&self) -> i32 {
         let px = |logical: f32| rustam_tree::logical_px(logical, self.scale120);
-        let projects = if self.projects_hidden { 0 } else { px(self.projects_column().shown()) + px(DIVIDER) };
-        (self.viewport.w - projects - px(self.sessions_column().shown()) - px(DIVIDER)).max(0)
+        let (projects, sessions) = self.shown_columns();
+        let projects = if self.projects_hidden { 0 } else { px(projects.shown()) + px(DIVIDER) };
+        (self.viewport.w - projects - px(sessions.shown()) - px(DIVIDER)).max(0)
     }
-    /// The widest `own` may be: what the other visible column and the dividers leave, less the work area's share.
+    /// The widest `own` may be: what the other visible column (as shown) and the dividers leave, less the work area's share.
     pub fn widest(&self, projects: bool) -> f32 {
-        let (other, dividers) = if projects { (self.sessions_column().shown(), 2.0 * DIVIDER) }
-            else if self.projects_hidden { (0.0, DIVIDER) } else { (self.projects_column().shown(), 2.0 * DIVIDER) };
-        self.logical_width() - other - dividers - super::columns::MIN_WORK
+        let (shown_projects, shown_sessions) = self.shown_columns();
+        let (other, dividers) = if projects { (shown_sessions.shown(), 2.0 * DIVIDER) }
+            else if self.projects_hidden { (0.0, DIVIDER) } else { (shown_projects.shown(), 2.0 * DIVIDER) };
+        self.logical_width() - other - dividers - MIN_WORK
+    }
+    /// The two columns (projects, sessions) as the window shows them — the one place this is derived. The saved widths
+    /// (`project_width`, `session_width`: the owner's wish, written to the state file) are narrowed so the work area
+    /// keeps `MIN_WORK` in the window as it is now, as a dragged divider is held (`widest`); they are not changed, and
+    /// come back whole when the window is wide again. The sessions column, next to the work area, gives first, then the
+    /// projects column; a full column never goes below `FULL_MIN`, a rail does not give.
+    pub fn shown_columns(&self) -> (Column, Column) {
+        let (mut projects, mut sessions) = (self.projects_column(), self.sessions_column());
+        let (projects_shown, dividers) = if self.projects_hidden { (0.0, DIVIDER) } else { (projects.shown(), 2.0 * DIVIDER) };
+        let mut excess = projects_shown + sessions.shown() - (self.logical_width() - dividers - MIN_WORK);
+        for (column, visible) in [(&mut sessions, true), (&mut projects, !self.projects_hidden)] {
+            if excess <= 0.0 || column.folded || !visible { continue; }
+            let give = (column.width - FULL_MIN).clamp(0.0, excess);
+            column.width -= give;
+            excess -= give;
+        }
+        (projects, sessions)
     }
 }
 /// A button that does nothing for now: not clickable, its label muted.
@@ -367,7 +386,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     project_children.push(vscroll(list_key, project_entries, project_offset, project_height, scale));
     project_children.extend(chrome.strip);
     if !state.projects_hidden {
-        root.children.push(panel(Key::from_text("projects-panel"), Some(state.projects_column().shown()), project_children));
+        root.children.push(panel(Key::from_text("projects-panel"), Some(state.shown_columns().0.shown()), project_children));
         root.children.push(divider(Key::from_text("project-divider")));
     }
 
@@ -384,7 +403,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let session_entries = if state.session_folded { session_rail_entries(model, state) } else { session_entries(model, state, &chrome.reorder.open) };
     let session_offset = state.tree.scroll.get(&SESSION_SCROLL).copied().unwrap_or_default().y;
     let session_height = (state.viewport.h - rustam_tree::logical_px(52.0, scale)).max(0);
-    root.children.push(panel(Key::from_text("sessions-panel"), Some(state.sessions_column().shown()), vec![session_top, vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale)]));
+    root.children.push(panel(Key::from_text("sessions-panel"), Some(state.shown_columns().1.shown()), vec![session_top, vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale)]));
     root.children.push(divider(Key::from_text("session-divider")));
 
     if let Some(id) = selected_screen(model, state) {

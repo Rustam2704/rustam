@@ -11,6 +11,16 @@ use super::usage::{Picture, RING_ASSET};
 pub fn app_rect(r: RectPx) -> Rect { Rect::new(r.x, r.y, r.right(), r.bottom()) }
 pub fn tree_rect(r: Rect) -> RectPx { RectPx { x: r.x0, y: r.y0, w: r.width(), h: r.height() } }
 fn color(c: Color, opacity: f32) -> [u8; 4] { [c.r, c.g, c.b, (f32::from(c.a) * opacity.clamp(0.0, 1.0)).round() as u8] }
+/// The initials on a plate `side` device pixels wide: 0.4 of the side. `size_px` is logical — the canvas's text engine
+/// multiplies it by the scale (`Canvas::draw_text` sets `dpr`) — so the device side is brought back to logical here.
+fn plate_style(side: i32, scale120: u32, opacity: f32) -> TextStyle {
+    let logical_side = side as f32 * 120.0 / scale120.max(1) as f32;
+    TextStyle { family: crate::fonts::UI.into(), size_px: logical_side * 0.4, colour: [255, 255, 255, 255], tabular_figures: false, bold: true, dpr: 1.0, opacity: f64::from(opacity) }
+}
+/// The stand-in glyph of a theme icon no theme has: `GLYPH_SIZE` logical pixels (the text engine applies the scale).
+fn glyph_style(tint: Color, opacity: f32) -> TextStyle {
+    TextStyle { family: crate::fonts::UI.into(), size_px: super::theme_icons::GLYPH_SIZE, colour: [tint.r, tint.g, tint.b, tint.a], tabular_figures: false, bold: false, dpr: 1.0, opacity: f64::from(opacity) }
+}
 
 pub struct CanvasPainter<'a, 'b> {
     canvas: &'a mut Canvas<'b>,
@@ -35,7 +45,7 @@ impl<'a, 'b> CanvasPainter<'a, 'b> {
         let side = rect.w.min(rect.h).max(1);
         let (x0, y0) = (rect.x + (rect.w - side) / 2, rect.y + (rect.h - side) / 2);
         let Some(icons) = self.icons.as_deref_mut() else { return };
-        let opacity = opacity.clamp(0.0, 1.0);
+        let (opacity, scale120) = (opacity.clamp(0.0, 1.0), self.scale120);
         match icons.picture(name, icon, side as u32) {
             IconPicture::Pixels(pixmap) => self.canvas.with_clip(clip, |canvas| {
                 for y in 0..side {
@@ -48,7 +58,7 @@ impl<'a, 'b> CanvasPainter<'a, 'b> {
             IconPicture::Plate { color: [r, g, b], letters } => self.canvas.with_clip(clip, |canvas| {
                 let plate = [*r, *g, *b, (255.0 * opacity).round() as u8];
                 canvas.rounded_rect(Rect::new(x0, y0, x0 + side, y0 + side), (side / 2) as u32, plate, plate, 0.0);
-                let st = TextStyle { family: crate::fonts::UI.into(), size_px: side as f32 * 0.4, colour: [255, 255, 255, 255], tabular_figures: false, bold: true, dpr: 1.0, opacity: f64::from(opacity) };
+                let st = plate_style(side, scale120, opacity);
                 let glyph = canvas.measure_text(letters, &st);
                 canvas.draw_text(x0 + (side - glyph.w as i32) / 2, y0 + (side - glyph.h as i32) / 2, letters, &st);
             }),
@@ -71,8 +81,7 @@ impl<'a, 'b> CanvasPainter<'a, 'b> {
                 }
             }),
             None => {
-                let size_px = super::theme_icons::GLYPH_SIZE * self.scale120 as f32 / 120.0;
-                let st = TextStyle { family: crate::fonts::UI.into(), size_px, colour: [tint.r, tint.g, tint.b, tint.a], tabular_figures: false, bold: false, dpr: 1.0, opacity: f64::from(opacity) };
+                let st = glyph_style(tint, opacity);
                 self.canvas.with_clip(clip, |canvas| {
                     let drawn = canvas.measure_text(glyph, &st);
                     canvas.draw_text(rect.x + (rect.w - drawn.w as i32) / 2, rect.y + (rect.h - drawn.h as i32) / 2, glyph, &st);
@@ -181,5 +190,31 @@ impl Painter for CanvasPainter<'_, '_> {
             }
             _ => self.canvas.with_clip(clip, |canvas| canvas.fill_rect(app_rect(rect), [0, 0, 0, 255])),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Cx, Size};
+    use std::{cell::RefCell, path::Path, rc::Rc};
+
+    /// The device size of `text` in `style`, measured as the canvas measures and draws it at `scale120`.
+    fn measured(text: &str, style: &TextStyle, scale120: u32) -> Size {
+        let fonts = Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap()));
+        Cx::with_text(fonts, scale120, std::time::Instant::now()).measure_text(text, style)
+    }
+    /// At 1.4 the plate's initials and the stand-in glyph grow 1.4 times with the plate, not 1.4² (the engine applies the
+    /// scale; the size handed to it is logical).
+    #[test]
+    fn the_plate_initials_and_the_stand_in_glyph_grow_once_with_the_scale() {
+        if !Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let near = |a: u32, b: f32, what: &str| assert!((a as f32 - b).abs() <= 2.0, "{what}: {a} device px, want {b}");
+        // A 40-logical plate: 40 device px at 1.0, 56 at 1.4.
+        let (plate, plate14) = (measured("AB", &plate_style(40, 120, 1.0), 120), measured("AB", &plate_style(56, 168, 1.0), 168));
+        near(plate14.h, plate.h as f32 * 1.4, "initials' height");
+        near(plate14.w, plate.w as f32 * 1.4, "initials' width");
+        let (glyph, glyph14) = (measured("?", &glyph_style(super::super::widgets::TEXT, 1.0), 120), measured("?", &glyph_style(super::super::widgets::TEXT, 1.0), 168));
+        near(glyph14.h, glyph.h as f32 * 1.4, "stand-in glyph's height");
     }
 }

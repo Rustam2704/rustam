@@ -86,10 +86,10 @@ fn opening_asks_for_the_sources_that_are_due_and_never_twice_at_once() {
     let t0 = Instant::now();
     let after = |s: u64| t0 + Duration::from_secs(s);
     ui.usage.startup(t0);
-    assert_eq!(std::mem::take(&mut ui.usage.asked), vec![Source::Codex], "at the start only the local file");
+    assert_eq!(std::mem::take(&mut ui.usage.asked), vec![Source::Codex, Source::Claude], "at the start the local file and the ring's Claude (the old hub's ring_refresh)");
     ui.usage.finish(Source::Codex, Ok(Vec::new()), t0);
     assert!(ui.usage.open_window(t0));
-    assert_eq!(std::mem::take(&mut ui.usage.asked), Source::ALL.to_vec(), "never read: every source");
+    assert_eq!(std::mem::take(&mut ui.usage.asked), Source::ALL.iter().copied().filter(|s| *s != Source::Claude).collect::<Vec<_>>(), "never read: every source; Claude's start reading still goes");
     ui.usage.close();
     assert!(ui.usage.open_window(t0));
     assert!(ui.usage.asked.is_empty(), "the first readings are still going: none goes twice");
