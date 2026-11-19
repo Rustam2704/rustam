@@ -209,11 +209,11 @@ impl super::Ui {
     /// Both close (true when one was open).
     pub(super) fn close_chrome(&mut self) -> bool { self.account.close() | self.usage.close() }
     /// The window of limits opens: the sources that are due are read (see `Usage::open_window`).
-    pub(super) fn open_usage(&mut self) -> bool {
+    pub(super) fn open_usage(&mut self, now: std::time::Instant) -> bool {
         let changed = self.close_menu() | self.account.close();
         // The modal branch dims the window by default; this one does not.
         self.state.tree.set_overlay_dim(super::usage::popup_key(), Color { r: 0, g: 0, b: 0, a: 0 });
-        changed | self.usage.open_window(std::time::Instant::now())
+        changed | self.usage.open_window(now)
     }
     pub(super) fn open_account_menu(&mut self) -> bool {
         let changed = self.close_menu() | self.usage.close();
@@ -222,7 +222,7 @@ impl super::Ui {
     }
     /// A click on the ring, the bar or an item of the account menu; `None` when the key is none of them.
     pub(super) fn chrome_click(&mut self, key: Key, cx: &mut crate::app::Cx) -> Option<bool> {
-        if key == super::usage::ring_key() { return Some(self.open_usage()); }
+        if key == super::usage::ring_key() { return Some(self.open_usage(cx.now())); }
         if key == super::usage::refresh_key() { return Some(self.usage.refresh()); }
         if key == bar_key() { return Some(self.open_account_menu()); }
         if !self.account.open { return None; }

@@ -26,7 +26,7 @@ impl Demo {
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         cx.mark(self.full());
-        self.sync_animations(Instant::now(), cx);
+        self.sync_animations(cx.now(), cx);
     }
     fn sync_animations(&mut self, now: Instant, cx: &mut Cx) {
         let placements = self.placements();
@@ -80,14 +80,14 @@ pub fn panel_edges(width: u32) -> [u32; 4] {
     }
 }
 impl Content for Demo {
-    fn resize(&mut self, logical: Size, scale120: u32, _cx: &mut Cx) {
+    fn resize(&mut self, logical: Size, scale120: u32, cx: &mut Cx) {
         self.logical = logical;
         self.scale120 = scale120;
         self.hover = self
             .hover
             .and_then(|i| (self.panel(i).width() > 0).then_some(i));
-        let mut ignored = Cx::default();
-        self.sync_animations(Instant::now(), &mut ignored);
+        let mut ignored = Cx::new(cx.now());
+        self.sync_animations(cx.now(), &mut ignored);
     }
     fn event(&mut self, ev: InputEvent, cx: &mut Cx) {
         match ev {
@@ -118,7 +118,7 @@ impl Content for Demo {
                 let sy = (y * self.scale120 as f64 / 120.0).floor() as i32;
                 if (0..2).map(|i| self.dot(i)).any(|r| sx >= r.x0 && sx < r.x1 && sy >= r.y0 && sy < r.y1) {
                     self.blinking = !self.blinking;
-                    self.sync_animations(Instant::now(), cx);
+                    self.sync_animations(cx.now(), cx);
                 }
             }
             InputEvent::Key {

@@ -103,8 +103,9 @@ pub trait Content {
     fn event(&mut self, ev: InputEvent, cx: &mut Cx);
     fn tick(&mut self, now: Instant, cx: &mut Cx);
     fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]);
-    /// Called once at start with the window's event loop, for content that has its own event sources.
-    fn attach(&mut self, _handle: &LoopHandle<'static, Win>) {}
+    /// Called once at start with the window's event loop, for content that has its own event sources. `cx` is the
+    /// start's own (its "now" is the start's, what is asked is applied with the start).
+    fn attach(&mut self, _handle: &LoopHandle<'static, Win>, _cx: &mut Cx) {}
     /// Called after every loop wake-up, before input is delivered: a source may have queued news for the content.
     fn wake(&mut self, _cx: &mut Cx) {}
     /// Called when a time asked for with `Cx::request_timer_at` has come (not tied to frame callbacks).
@@ -152,8 +153,11 @@ pub struct ImeArea {
     pub rect: Rect,
 }
 
-#[derive(Default)]
+/// What one pass of the loop (an event, a time, a frame signal, a wake-up) gives the content and takes back from it.
+/// `now` is the pass's one "now": the loop reads the clock once per pass and every part of the content reads the
+/// time from here, so two parts of one pass never see two different times.
 pub struct Cx {
+    now: Instant,
     ime: Option<Option<ImeArea>>,
     copies: Vec<(Board, String)>,
     pastes: Vec<Board>,
@@ -167,10 +171,24 @@ pub struct Cx {
     text: Option<Rc<RefCell<Fonts>>>,
     scale120: u32,
 }
+/// A test's context: its "now" is the moment it is made and stays so until the test moves it (`Cx::set_now`).
+#[cfg(test)]
+impl Default for Cx {
+    fn default() -> Self { Self::new(Instant::now()) }
+}
 impl Cx {
-    pub fn with_text(text: Rc<RefCell<Fonts>>, scale120: u32) -> Self {
-        Self { text: Some(text), scale120, ..Self::default() }
+    /// A pass at `now`, without the text engine.
+    pub fn new(now: Instant) -> Self {
+        Self { now, ime: None, copies: Vec::new(), pastes: Vec::new(), picture_pastes: Vec::new(), marks: Vec::new(), deadline: None, timer: None, quit: false, hide_pointer: None, cursor: None, text: None, scale120: 0 }
     }
+    pub fn with_text(text: Rc<RefCell<Fonts>>, scale120: u32, now: Instant) -> Self {
+        Self { text: Some(text), scale120, ..Self::new(now) }
+    }
+    /// The pass's one "now" (read once by the loop for the whole pass).
+    pub fn now(&self) -> Instant { self.now }
+    /// The test moves its time.
+    #[cfg(test)]
+    pub fn set_now(&mut self, now: Instant) { self.now = now; }
     pub fn measure_text(&self, value: &str, style: &text::TextStyle) -> Size {
         let Some(engine) = &self.text else { return Size::default() };
         measure_text(&mut engine.borrow_mut(), value, style, self.scale120)

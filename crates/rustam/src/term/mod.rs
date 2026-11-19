@@ -352,6 +352,12 @@ impl Pane {
         }
     }
 
+    /// The window's loop for a node made after the start (`Ui::sync_pane`): a new node has no place yet, so it only
+    /// keeps the loop and connects when it is placed (`ensure_connected`), as `Content::attach` would.
+    pub fn give_loop(&mut self, handle: &LoopHandle<'static, Win>) {
+        self.handle = Some(handle.clone());
+    }
+
     fn ensure_connected(&mut self, cx: &mut Cx) {
         if self.started || self.rect.empty() {
             return;
@@ -487,7 +493,7 @@ impl Pane {
         // only when it marked something, otherwise the tick would never come and no further frame would be taken.
         if self.take_and_apply(cx) {
             self.armed = true;
-            cx.request_tick_at(Instant::now());
+            cx.request_tick_at(cx.now());
         }
     }
 
@@ -806,10 +812,10 @@ impl Content for Pane {
         }
     }
 
-    fn attach(&mut self, handle: &LoopHandle<'static, Win>) {
-        self.handle = Some(handle.clone());
+    fn attach(&mut self, handle: &LoopHandle<'static, Win>, cx: &mut Cx) {
+        self.give_loop(handle);
         if !self.rect.empty() {
-            self.ensure_connected(&mut Cx::default());
+            self.ensure_connected(&mut Cx::new(cx.now()));
         }
     }
 

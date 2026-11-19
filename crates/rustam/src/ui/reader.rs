@@ -1666,7 +1666,7 @@ impl Ui {
                 // A press on a paragraph gives the text the keyboard and begins a selection there.
                 let on_text = self.reader.ready().is_some_and(|r| r.frame.paras.iter().any(|p| hit.contains(&para_key(p.id))));
                 let moved = moved | (on_text && self.reader.set_focus(Focus::Text));
-                let chose = on_text && self.reader_spot(point, cx).is_some_and(|spot| self.reader.text_press(spot, (*x, *y), Instant::now()));
+                let chose = on_text && self.reader_spot(point, cx).is_some_and(|spot| self.reader.text_press(spot, (*x, *y), cx.now()));
                 if moved || chose { self.rebuild(cx); }
                 return false;
             }
@@ -1688,7 +1688,7 @@ impl Ui {
                 if let Some(ready) = self.reader.ready_mut() && ready.find_pointer.release() && let Some(text) = ready.find.selected_text() { cx.copy(Board::Primary, text); }
                 return false;
             }
-            InputEvent::PointerMove { x, y } if self.reader.dragging() => { self.reader_drag(self.point(*x, *y), Instant::now(), cx); return true; }
+            InputEvent::PointerMove { x, y } if self.reader.dragging() => { self.reader_drag(self.point(*x, *y), cx.now(), cx); return true; }
             InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.reader.dragging() => {
                 let (cleared, text) = self.reader.ready_mut().map_or((false, None), Ready::release);
                 // The selection made goes to the primary selection, as the terminal's does when its button goes up.
@@ -1854,7 +1854,7 @@ impl Ui {
     fn reader_find_press(&mut self, p: Point, at: (f64, f64), cx: &Cx) -> bool {
         let (shift, pos) = (self.reader.mods.shift, self.find_pos_at(p, cx).unwrap_or(Pos::START));
         let Some(ready) = self.reader.ready_mut() else { return false };
-        ready.find_pointer.press(&mut ready.find, pos, at, Instant::now(), shift);
+        ready.find_pointer.press(&mut ready.find, pos, at, cx.now(), shift);
         true
     }
     /// The pointer moved with the button held since a press in the search field: the selection runs to the place under it.

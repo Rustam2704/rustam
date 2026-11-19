@@ -184,14 +184,14 @@ impl Win {
     fn bounds(&self) -> Rect {
         Rect::full(self.size_px())
     }
-    fn rebuild_if_needed(&mut self) -> Result<(), Box<dyn Error>> {
+    fn rebuild_if_needed(&mut self, now: Instant) -> Result<(), Box<dyn Error>> {
         if !self.configured || !self.rebuild {
             return Ok(());
         }
         let size = self.size_px();
         self.frame =
             Some(frame::Canvas::new((size.w, size.h)).ok_or("cannot allocate frame canvas")?);
-        let mut cx = Cx::with_text(self.text.clone(), self.scale120);
+        let mut cx = Cx::with_text(self.text.clone(), self.scale120, now);
         if !self.states.maximized && !self.states.fullscreen {
             self.content.floating_size(self.logical, &mut cx);
         }
@@ -273,21 +273,24 @@ impl Win {
     pub(super) fn push_events(&mut self, events: Vec<InputEvent>) {
         self.events.extend(events);
     }
+    /// One pass after a wake-up of the loop. The clock is read once here: the resize, the wake-up, the events, the time
+    /// that came and the frame tick of this pass all get the same "now" (`Cx::now`, and the `now` of `timer`/`tick`).
     fn process(&mut self) -> Result<(), Box<dyn Error>> {
-        self.rebuild_if_needed()?;
-        let mut cx = Cx::with_text(self.text.clone(), self.scale120);
+        let now = Instant::now();
+        self.rebuild_if_needed(now)?;
+        let mut cx = Cx::with_text(self.text.clone(), self.scale120, now);
         self.content.wake(&mut cx);
         self.flush_events(&mut cx);
-        if self.timer.is_some_and(|at| at <= Instant::now()) {
+        if self.timer.is_some_and(|at| at <= now) {
             self.timer = None;
-            let mut cx = Cx::with_text(self.text.clone(), self.scale120);
-            self.content.timer(Instant::now(), &mut cx);
+            let mut cx = Cx::with_text(self.text.clone(), self.scale120, now);
+            self.content.timer(now, &mut cx);
             self.flush_events(&mut cx);
         }
-        if self.clock.take_due(Instant::now()) {
+        if self.clock.take_due(now) {
             self.stats.ticks += 1;
-            let mut cx = Cx::with_text(self.text.clone(), self.scale120);
-            self.content.tick(Instant::now(), &mut cx);
+            let mut cx = Cx::with_text(self.text.clone(), self.scale120, now);
+            self.content.tick(now, &mut cx);
             self.flush_events(&mut cx);
         }
         self.render()?;
@@ -743,7 +746,7 @@ pub fn run(
         stats: Stats::default(),
     };
     let loop_handle = win.loop_handle.clone();
-    win.content.attach(&loop_handle);
+    win.content.attach(&loop_handle, &mut initial);
     win.apply_cx(&mut initial);
     let exit_at = exit_after.map(|d| Instant::now() + d);
     let outcome = (|| -> Result<(), Box<dyn Error>> {

@@ -594,7 +594,7 @@ impl Pane {
     /// A button of the pointer. `true`: the node took it and nothing goes to the program as a mouse report.
     pub(super) fn local_button(&mut self, button: u32, pressed: bool, cx: &mut Cx) -> bool {
         match (button, pressed) {
-            (BTN_LEFT, true) => self.left_press(),
+            (BTN_LEFT, true) => self.left_press(cx.now()),
             (BTN_LEFT, false) => self.left_release(cx),
             // middle button: open-path --menu with the word under the pointer (original :118-123)
             (BTN_MIDDLE, true) => {
@@ -698,10 +698,10 @@ impl Pane {
         std::mem::take(&mut self.local.asks)
     }
 
-    fn left_press(&mut self) -> bool {
+    fn left_press(&mut self, now: Instant) -> bool {
         let (cell, half) = self.cell_and_half(self.pointer);
         let (col, row) = cell;
-        let n = self.count_click(Instant::now(), (col, row));
+        let n = self.count_click(now, (col, row));
         let offset = i64::try_from(self.core.display_offset()).unwrap_or(i64::MAX);
         self.local.anchor = Some((i64::from(row) - offset, col as usize));
         let m = self.mods;

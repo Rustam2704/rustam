@@ -402,9 +402,9 @@ impl Ui {
         Self { win_focus: false, pane_focus_told: false, touch_term: Vec::new(), touch: touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, grab: false, over_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, tree_grab: false, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
-        if let Some(due) = self.schedule.start(Instant::now()) { cx.request_timer_at(due); }
+        if let Some(due) = self.schedule.start(cx.now()) { cx.request_timer_at(due); }
         // The ring's 5-minute re-read starts with the window (`Usage::arm`; nothing on the sample window).
-        self.usage.arm(Instant::now());
+        self.usage.arm(cx.now());
         self.request_dues(cx);
     }
     /// Take the data from the hub's store and watch it for changes (joins the loop in `attach`).
@@ -466,7 +466,7 @@ impl Ui {
                 pane.set_redo(redo);
                 // The window's strip "Session ended" says that the program exited (`bar::with_ended_strip`).
                 pane.set_end_shown_outside(true);
-                if let Some(handle) = &self.handle { pane.attach(handle); }
+                if let Some(handle) = &self.handle { pane.give_loop(handle); }
                 self.focus_term = by_owner;
                 self.selected_live(&session);
                 self.pane = Some(Open { tree_id: stable_id(&session), session, pane, placed: None });
@@ -557,7 +557,7 @@ impl Ui {
         self.move_ime(cx);
         self.quick_ime(cx);
         let placements: Vec<_> = anim_rects(&self.laid).into_iter().filter_map(|(key, asset, rect, fps)| Some((key.0, crate::anim::numbered(asset)?, app_rect(rect), f64::from(fps), !self.freeze_anim))).collect();
-        self.players.sync(&placements, Instant::now(), cx);
+        self.players.sync(&placements, cx.now(), cx);
         (dirty.len(), area)
     }
     fn select_project(&mut self, id: u64) -> bool {
@@ -819,7 +819,7 @@ impl Ui {
             ScriptAction::OverviewRegenerate => { self.regenerate_selected(cx); (0, 0) }
             ScriptAction::OverviewReference => { self.copy_project_reference(cx); (0, 0) }
             ScriptAction::OverviewSend => { if self.send_project_reference(cx) { self.rebuild(cx) } else { (0, 0) } }
-            ScriptAction::UsageOpen => if self.open_usage() { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::UsageOpen => if self.open_usage(cx.now()) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::UsageClose => if self.close_chrome() { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::UsageRefresh => if self.usage.refresh() { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::SettingsOpen => { self.open_settings(cx); (0, 0) }
@@ -956,7 +956,7 @@ impl Ui {
             InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => self.state.tree.pointer_move(&self.laid, self.point(x, y)),
             // The pointer left the window: a row in the hand is let go with nothing asked of the registry.
             InputEvent::PointerLeave => { let held = self.reorder_cancel(); let mut out = self.state.tree.pointer_leave(&self.laid); out.changed |= held; out }
-            InputEvent::PointerButton { x, y, button, pressed } if button == 0x110 || button == 0x111 => self.state.tree.button(&self.laid, pressed, self.point(x, y), if button == 0x110 { Button::Primary } else { Button::Secondary }, Instant::now().saturating_duration_since(self.started)),
+            InputEvent::PointerButton { x, y, button, pressed } if button == 0x110 || button == 0x111 => self.state.tree.button(&self.laid, pressed, self.point(x, y), if button == 0x110 { Button::Primary } else { Button::Secondary }, cx.now().saturating_duration_since(self.started)),
             InputEvent::Wheel { x, y, horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels } => {
                 let dx = if horizontal_pixels != 0.0 { horizontal_pixels as i32 } else { (horizontal_steps * 40.0) as i32 };
                 let dy = if vertical_pixels != 0.0 { vertical_pixels as i32 } else { (vertical_steps * 40.0) as i32 };
@@ -964,7 +964,7 @@ impl Ui {
             }
             // A finger of the terminal is the node's; any other is the window's own (`touch.rs`).
             InputEvent::Touch { .. } if to_pane => Outcome::default(),
-            InputEvent::Touch { id, phase, x, y, time_ms } => { self.finger_event(touch::Sample { id, phase, x, y, time_ms }, Instant::now(), cx); return; }
+            InputEvent::Touch { id, phase, x, y, time_ms } => { self.finger_event(touch::Sample { id, phase, x, y, time_ms }, cx.now(), cx); return; }
             InputEvent::Key { keysym, pressed: true, .. } => {
                 // Escape folds the open list first, then clears a query that is there. It never quits (the old hub's Esc
                 // does not close it either; Ctrl+Q does).
@@ -1018,14 +1018,14 @@ impl Content for Ui {
         self.data = None;
         self.tray = None;
     }
-    fn attach(&mut self, handle: &LoopHandle<'static, Win>) {
+    fn attach(&mut self, handle: &LoopHandle<'static, Win>, cx: &mut Cx) {
         self.handle = Some(handle.clone());
         self.reader.attach(handle);
         self.overview.summaries.attach(handle);
         self.account.attach(handle); self.usage.attach(handle); self.trash.attach(handle);
         self.picker.attach(handle);
         self.deleting.stops.attach(handle);
-        if self.data.is_some() { self.account.ask(); self.usage.startup(Instant::now()); }
+        if self.data.is_some() { self.account.ask(); self.usage.startup(cx.now()); }
         if let Some(data) = &mut self.data { data.attach(handle); }
         self.start_tray(handle);
         let live = self.data.as_ref().and_then(Data::live_ids);
@@ -1038,7 +1038,7 @@ impl Content for Ui {
         if let Some(problem) = self.data.as_mut().and_then(Data::take_config_problem) { self.config_problem(problem, cx); }
         self.take_inbox();
         self.reader_wake(cx);
-        if self.account.take() | self.usage.take(Instant::now()) { self.rebuild(cx); }
+        if self.account.take() | self.usage.take(cx.now()) { self.rebuild(cx); }
         self.take_trash(cx);
         self.take_picks(cx);
         self.take_summaries(cx);
@@ -1258,6 +1258,25 @@ mod tests {
         let marks = cx.take_marks(full);
         assert!(!marks.is_empty() && marks.iter().all(|m| m.x1 <= list.right()), "{marks:?}");
         assert!(ui.state.tree.scroll.get(&PROJECT_SCROLL).is_some_and(|o| o.y > 0));
+    }
+    /// The window reads the time only from the pass (`Cx::now`): two rebuilds at one "now" mark the same, however much
+    /// wall time goes between them (the status dots of the three working sessions turn a frame every 66 ms); moved by
+    /// one frame, the same rebuild marks the three dots.
+    #[test]
+    fn two_rebuilds_at_one_now_mark_the_same_and_only_the_pass_time_turns_the_dots() {
+        let (mut ui, _, mut cx) = fresh();
+        let full = Rect::new(0, 0, 1405, 942);
+        ui.rebuild(&mut cx);
+        let first = cx.take_marks(full);
+        std::thread::sleep(Duration::from_millis(80));
+        ui.rebuild(&mut cx);
+        let second = cx.take_marks(full);
+        assert_eq!(first, second, "the wall clock moved, the pass's time did not: nothing new is marked");
+        cx.set_now(cx.now() + Duration::from_millis(70));
+        ui.rebuild(&mut cx);
+        let dots = cx.take_marks(full);
+        assert_eq!(dots.len(), 3, "a frame later the three status dots turn: {dots:?}");
+        assert!(dots.iter().all(|d| d.area() <= 20 * 20), "only the dots: {dots:?}");
     }
     #[test]
     fn three_working_sessions_make_three_players_with_one_asset() {
