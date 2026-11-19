@@ -104,6 +104,50 @@ fn newer_project_in_the_copy() {
     assert_eq!(registry.set_pinned(&nowhere, true).unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
 
+/// Set (to the copy's root) only in the child process of `a_write_waits_for_another_writer_of_the_folder`.
+const LOCKED: &str = "RUSTAM_TEST_LOCKED_COPY";
+
+/// Another writer of the settings folder holds its lock (`flock` on the folder): a write of the registry waits for it,
+/// so the comparison of stamps, the write and the new stamps cannot be split by that writer's write. In a child process
+/// whose folders are the copy's, as above.
+#[test]
+fn a_write_waits_for_another_writer_of_the_folder() {
+    let (root, paths) = sandbox("locked");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["write_under_a_held_lock_in_the_copy", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
+        .env(LOCKED, &root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
+        .env("XDG_DATA_HOME", root.join("data")).env("CLAUDE_HUB_CLAUDE_DIR", &paths.claude)
+        .output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && stdout.contains("1 passed"), "in the copy:\n{stdout}\n{stderr}");
+}
+#[test]
+#[ignore = "run by a_write_waits_for_another_writer_of_the_folder in a child process with copied folders"]
+fn write_under_a_held_lock_in_the_copy() {
+    use std::os::fd::AsRawFd;
+    let Some(root) = std::env::var_os(LOCKED).map(PathBuf::from) else { return };
+    let paths = Paths::from_env();
+    assert!(paths.config.starts_with(&root) && paths.cache.starts_with(&root) && paths.claude.starts_with(&root), "only the copy is written");
+    let mut registry = Registry::open(&paths, &access(&paths, false)).expect("open on a copy");
+    let other = fs::File::open(&paths.config).unwrap();
+    // SAFETY: `other` is an open descriptor of the settings folder.
+    assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let released = std::time::Instant::now();
+        drop(other);
+        sender.send(released).unwrap();
+    });
+    registry.set_session_name("sess-1", "first".into()).unwrap();
+    let written = std::time::Instant::now();
+    let released = receiver.recv().unwrap();
+    holder.join().unwrap();
+    assert!(written >= released, "the write went on while another writer held the folder");
+    let raw: serde_json::Value = serde_json::from_slice(&fs::read(paths.config.join("projects.json")).unwrap()).unwrap();
+    assert_eq!(raw["session_names"]["sess-1"], "first");
+}
+
 #[test]
 fn denied_open_changes_nothing() {
     let (root, paths) = sandbox("denied");

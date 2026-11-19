@@ -171,6 +171,19 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
 }
 /// The files of the settings folder the store is made from: the registry (`projects.json`) and `config.toml`.
 fn settings_stamps(config: &Path) -> [Option<Stamp>; 2] { [stamp_of(&config.join("projects.json")), stamp_of(&config.join("config.toml"))] }
+/// The writers' lock of the settings folder: `flock` on the folder itself (no file is made for it), held until the
+/// descriptor is dropped. Every rustam process that writes the registry takes it around its write; a process that dies
+/// lets it go with its descriptors.
+fn settings_lock(config: &Path) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let folder: std::os::fd::OwnedFd = fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(config)?.into();
+    loop {
+        // SAFETY: `folder` is an open descriptor owned here.
+        if unsafe { libc::flock(folder.as_raw_fd(), libc::LOCK_EX) } == 0 { return Ok(folder); }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
+    }
+}
 
 pub struct Registry {
     store: store::Store,
@@ -195,8 +208,11 @@ impl Registry {
         self.store = store::Store::load();
         self.read = settings_stamps(&self.paths.config);
     }
-    /// A call of the store on the current copy; what the call wrote is the copy's from now on.
+    /// A call of the store on the current copy; what the call wrote is the copy's from now on. The comparison, the call
+    /// and the new stamps are one step for every writer of this folder (`settings_lock`): a write of another window
+    /// cannot fall between them, so neither is lost and the stamps are those of this call's own write.
     fn write<T>(&mut self, call: impl FnOnce(&mut store::Store) -> io::Result<T>) -> io::Result<T> {
+        let _lock = settings_lock(&self.paths.config)?;
         self.current();
         let result = call(&mut self.store);
         self.read = settings_stamps(&self.paths.config);

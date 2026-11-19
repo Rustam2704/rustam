@@ -12,7 +12,7 @@ use rustam_proto::ProgramState;
 use rustam_proto::osc7501::{StreamState, StreamStatus};
 use chrono::{DateTime, Utc};
 use rustam_data::load::{Loaded, Paths, load_readonly};
-use rustam_data::store::{BgSession, LiveSession, Project, SessionMeta, read_live};
+use rustam_data::store::{BgSession, LiveSession, Project, SessionMeta, read_live_with_tasks};
 use rustam_data::watch::{Event, Watch};
 use crate::wl::Win;
 use super::UiStats;
@@ -54,6 +54,8 @@ pub fn session_status(live: Option<&LiveSession>) -> (Status, Option<String>) {
         None => (Status::Gone, None),
         Some(l) => match l.status.as_str() {
             "busy" => (Status::Working, None),
+            // Its turn ended but its background tasks or agents run on (the old hub's blinking agents dot).
+            "idle" | "" if l.agents => (Status::Working, None),
             "idle" | "" => (Status::Idle, None),
             other => (Status::Blocked, Some(other.to_string())),
         },
@@ -72,8 +74,8 @@ fn session_name(meta: &SessionMeta, live: Option<&LiveSession>) -> String {
     if prompt.is_empty() { meta.id.chars().take(8).collect() } else { prompt }
 }
 
-type LiveKey = (String, u32, String, Option<String>);
-fn live_key(l: &LiveSession) -> LiveKey { (l.session_id.clone(), l.pid, l.status.clone(), l.name.clone()) }
+type LiveKey = (String, u32, String, Option<String>, bool);
+fn live_key(l: &LiveSession) -> LiveKey { (l.session_id.clone(), l.pid, l.status.clone(), l.name.clone(), l.agents) }
 
 pub struct RecordsOutcome { pub changed: bool, pub unknown: bool }
 
@@ -147,7 +149,13 @@ impl World {
         if let Some(problem) = l.config.load_error.as_ref().filter(|p| before != Some(*p)) { self.config_problem = Some(problem.clone()); }
         self.config = Some((l.config, true));
         self.projects = l.projects;
-        self.live = l.live;
+        // The load reads the records only; what the transcripts say (running tasks, the generated title) is the last
+        // read's of the same session until the next one (the old hub's `refresh_live`).
+        let mut live = l.live;
+        for s in &mut live {
+            if let Some(old) = self.live.iter().find(|o| o.session_id == s.session_id) { s.agents = old.agents; s.title.clone_from(&old.title); }
+        }
+        self.live = live;
         self.loaded = true;
     }
     /// The config of a load the window has not seen yet.
@@ -321,7 +329,12 @@ pub fn cpu_ms() -> Option<u64> {
     cpu_ms_from_stat(&std::fs::read_to_string("/proc/self/stat").ok()?, u64::try_from(hz).ok()?)
 }
 
-enum Inbound { Loaded(Result<Loaded, String>), Watch(Event), Session(Box<SessionEvent>) }
+enum Inbound { Loaded(Result<Loaded, String>), Watch(Event), Session(Box<SessionEvent>), Live(Option<Vec<LiveSession>>) }
+
+/// The read of what the Claude Code sessions do (the records, and from each transcript its running tasks and title,
+/// `read_live_with_tasks`) on a worker thread, as the old hub's `live_refresh`: one runs, at most one more waits.
+#[derive(Default)]
+struct LiveRead { sender: Option<channel::Sender<Option<Vec<LiveSession>>>>, running: bool, pending: bool }
 
 pub struct Data {
     paths: Paths,
@@ -333,12 +346,13 @@ pub struct Data {
     sessions: Option<Sessions<'static, Win>>,
     running: bool,
     pending: bool,
+    live_read: LiveRead,
     /// The session news the window acts on itself (its own launches, the tab it returns to), in arrival order.
     events: Vec<SessionEvent>,
 }
 impl Data {
     pub fn new(paths: Paths, stats: Arc<UiStats>) -> Self {
-        Self { paths, stats, inbox: Rc::default(), world: World::default(), watch: None, sender: None, sessions: None, running: false, pending: false, events: Vec::new() }
+        Self { paths, stats, inbox: Rc::default(), world: World::default(), watch: None, sender: None, sessions: None, running: false, pending: false, live_read: LiveRead::default(), events: Vec::new() }
     }
     /// The sessions the window is connected to; `None` when the session bus could not be reached (nothing can be judged dead then).
     pub fn live_ids(&self) -> Option<Vec<String>> { self.sessions.as_ref().map(Sessions::live_ids) }
@@ -370,6 +384,12 @@ impl Data {
         });
         if let Err(error) = source { eprintln!("rustam: load channel: {error}"); return; }
         self.sender = Some(sender);
+        let (sender, receiver) = channel::channel();
+        let inbox = self.inbox.clone();
+        let source = handle.insert_source(receiver, move |event, _, _| {
+            if let channel::Event::Msg(live) = event { inbox.borrow_mut().push_back(Inbound::Live(live)); }
+        });
+        match source { Ok(_) => self.live_read.sender = Some(sender), Err(error) => eprintln!("rustam: live channel: {error}") }
         let inbox = self.inbox.clone();
         match Watch::new(handle, &self.paths, move |event| inbox.borrow_mut().push_back(Inbound::Watch(event))) {
             Ok(watch) => self.watch = Some(watch),
@@ -394,6 +414,17 @@ impl Data {
             let _ = sender.send(result);
         });
     }
+    /// Read the live sessions again: after the records changed, a task file of an idle session changed, or a load.
+    fn start_live(&mut self) {
+        if self.live_read.running { self.live_read.pending = true; return; }
+        let Some(sender) = self.live_read.sender.clone() else { return };
+        self.live_read.running = true;
+        let dir = self.paths.claude.join("sessions");
+        std::thread::spawn(move || {
+            // `None`: the read panicked; the sessions stay as last read and the next change reads again.
+            let _ = sender.send(std::panic::catch_unwind(|| read_live_with_tasks(&dir)).ok());
+        });
+    }
     fn sync_watch(&mut self) {
         if let Some(watch) = &mut self.watch { watch.sync(self.world.live()); }
     }
@@ -410,14 +441,26 @@ impl Data {
                     changed = true;
                     self.sync_watch();
                     if std::mem::take(&mut self.pending) { self.start_load(); }
+                    self.start_live();
                 }
                 Inbound::Watch(Event::Records) => {
                     self.stats.records.fetch_add(1, Ordering::Relaxed);
                     if !self.world.loaded() { continue; }
-                    let out = self.world.records(read_live(&self.paths.claude.join("sessions")));
-                    changed |= out.changed;
-                    self.sync_watch();
-                    if out.unknown { self.start_load(); }
+                    self.start_live();
+                }
+                Inbound::Live(fresh) => {
+                    self.live_read.running = false;
+                    match fresh {
+                        Some(fresh) if self.world.loaded() => {
+                            let out = self.world.records(fresh);
+                            changed |= out.changed;
+                            self.sync_watch();
+                            if out.unknown { self.start_load(); }
+                        }
+                        Some(_) => {}
+                        None => eprintln!("rustam: live read: worker panicked"),
+                    }
+                    if std::mem::take(&mut self.live_read.pending) { self.start_live(); }
                 }
                 // The registry changed (here or in the old hub): a full load; one running load keeps one more waiting.
                 Inbound::Watch(Event::Registry) => self.start_load(),
@@ -431,7 +474,8 @@ impl Data {
                     changed |= self.world.session_event((*event).clone());
                     if matches!(*event, SessionEvent::Added(..) | SessionEvent::Changed(..) | SessionEvent::Removed(..) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..)) { self.events.push(*event); }
                 }
-                Inbound::Watch(Event::Tasks(_)) => { self.stats.tasks.fetch_add(1, Ordering::Relaxed); }
+                // A task file of an idle session changed: whether its tasks still run is read again.
+                Inbound::Watch(Event::Tasks(_)) => { self.stats.tasks.fetch_add(1, Ordering::Relaxed); self.start_live(); }
             }
         }
         changed.then(|| self.world.model(Utc::now()))
@@ -510,6 +554,8 @@ mod tests {
         assert_eq!(session_status(Some(&live("x", 1, "busy", ""))).0, Status::Working);
         assert_eq!(session_status(Some(&live("x", 1, "idle", ""))).0, Status::Idle);
         assert_eq!(session_status(Some(&live("x", 1, "waiting", ""))), (Status::Blocked, Some("waiting".into())));
+        let tasks = LiveSession { agents: true, ..live("x", 1, "idle", "") };
+        assert_eq!(session_status(Some(&tasks)).0, Status::Working, "idle with running tasks: the old hub's agents dot");
     }
     #[test]
     fn records_with_changed_status_change_only_that_session_and_its_project() {
@@ -632,6 +678,32 @@ mod registry_tests {
         finished(&data);
         data.pump();
         assert_eq!((loads(&data), data.running, data.pending), (2, false, false), "nothing more");
+    }
+
+    /// The live sessions are read with their running tasks on a worker: after a load, on a change of the records and
+    /// on a change of a task file; one read runs, one more waits. What it says becomes the rows.
+    #[test]
+    fn the_running_tasks_of_an_idle_session_are_read_and_a_task_change_reads_them_again() {
+        let (mut data, _receiver) = data();
+        let (sender, _live) = channel::channel();
+        data.live_read.sender = Some(sender);
+        finished(&data);
+        data.pump();
+        assert!(data.live_read.running, "a load is followed by the read of the tasks");
+        data.inbox.borrow_mut().push_back(Inbound::Watch(Event::Tasks(std::path::PathBuf::from("/t/a1/tasks/x.output"))));
+        data.inbox.borrow_mut().push_back(Inbound::Watch(Event::Records));
+        data.pump();
+        assert_eq!((data.live_read.running, data.live_read.pending), (true, true), "the task file and the records wait for one more read");
+        let mut idle = super::tests::live("a1", 7, "idle", "/w");
+        idle.agents = true;
+        data.inbox.borrow_mut().push_back(Inbound::Live(Some(vec![idle.clone()])));
+        data.pump();
+        assert!(data.world.live().iter().any(|l| l.session_id == "a1" && l.agents), "the read's tasks are the world's");
+        assert_eq!((data.live_read.running, data.live_read.pending), (true, false), "the waiting read started");
+        // A load reads the records only: the tasks stay the last read's until the next one.
+        data.inbox.borrow_mut().push_back(Inbound::Loaded(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: vec![super::tests::live("a1", 7, "idle", "/w")], registry_unreadable: None })));
+        data.pump();
+        assert!(data.world.live().iter().any(|l| l.session_id == "a1" && l.agents));
     }
 }
 
