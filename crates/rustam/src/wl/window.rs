@@ -61,7 +61,7 @@ use super::clock::Clock;
 use super::input::{InputEvent, Modifiers as InputMods, TouchTable};
 use super::text_input::TextInput;
 use crate::app::{Board, Canvas, Content, Cx, Pasted, Rect, Size, device_size};
-use crate::panel_render::frame;
+use super::present::{Chain, NoBuffer, ShmBuffer};
 
 struct Plain;
 impl<I: Proxy> Dispatch2<I, Win> for Plain {
@@ -102,6 +102,10 @@ pub struct Stats {
     /// The passes in which the exact-time slot came (`Content::timer` was called).
     pub timers: u64,
     pub damage_pixels: u64,
+    /// Bytes written from the window's picture into the shm buffers (`present::Taken::present_bytes`).
+    pub present_bytes: u64,
+    /// Bytes a buffer lacked outside its commit's damage (`present::Taken::stale_outside_bytes`).
+    pub stale_outside_bytes: u64,
 }
 #[derive(Clone, Copy, Default)]
 struct States {
@@ -129,8 +133,8 @@ pub struct Win {
     _fractional: Option<WpFractionalScaleV1>,
     /// The window's opacity given to the compositor (`set_opacity`); destroyed in `leave` before the surface goes.
     alpha: Option<WpAlphaModifierSurfaceV1>,
-    pool: SlotPool,
-    frame: Option<frame::Canvas>,
+    /// The picture and its shm buffers for the size the window has now (`present::Chain`); `None` before the first configure.
+    chain: Option<Chain<ShmBuffer>>,
     text: Rc<RefCell<crate::fonts::Fonts>>,
     qh: QueueHandle<Win>,
     loop_handle: LoopHandle<'static, Win>,
@@ -190,8 +194,8 @@ impl Win {
             return Ok(());
         }
         let size = self.size_px();
-        self.frame =
-            Some(frame::Canvas::new((size.w, size.h)).ok_or("cannot allocate frame canvas")?);
+        self.chain =
+            Some(Chain::new(size).ok_or("cannot allocate the window picture")?);
         let mut cx = Cx::with_text(self.text.clone(), self.scale120, now);
         if !self.states.maximized && !self.states.fullscreen {
             self.content.floating_size(self.logical, &mut cx);
@@ -323,45 +327,29 @@ impl Win {
         if rects.is_empty() {
             return Ok(());
         }
-        let f = self.frame.as_mut().ok_or("missing frame canvas")?;
+        let chain = self.chain.as_mut().ok_or("missing window picture")?;
         let mut text = self.text.borrow_mut();
-        let mut canvas = Canvas::new(f, &mut text, self.scale120);
+        let mut canvas = Canvas::new(chain.picture_mut(), &mut text, self.scale120);
         self.content.draw(&mut canvas, &rects);
-        // The panel frame tracks the image sent to each free SHM slot. A bounding transfer
-        // updates the slot, while Wayland receives the exact merged damage rectangles.
-        let transfer = rects
-            .iter()
-            .copied()
-            .reduce(|a, b| {
-                Rect::new(
-                    a.x0.min(b.x0),
-                    a.y0.min(b.y0),
-                    a.x1.max(b.x1),
-                    a.y1.max(b.y1),
-                )
-            })
-            .ok_or("empty damage")?;
-        let ir = frame::IRect::covering(
-            transfer.x0 as f64,
-            transfer.y0 as f64,
-            transfer.width() as f64,
-            transfer.height() as f64,
-            1.0,
-        );
-        let idx = match f.take(&mut self.pool, &frame::Damage::of(ir)) {
-            Ok(idx) => idx,
+        drop(text);
+        // The chain brings a free buffer up to date by the exact damage rectangles (and what that buffer lacked from
+        // earlier commits); Wayland receives the same rectangles.
+        let taken = match chain.take(&self.shm, &rects) {
+            Ok(taken) => taken,
             Err(e) => {
-                // No buffer to commit this time (all held by the compositor, or none could be made): the canvas
-                // already holds the image and every slot remembers the rectangle as stale (`take`), so the damage
+                // No buffer to commit this time (all held by the compositor, or none could be made): the picture
+                // already holds the image and every buffer keeps the rectangles as stale (`take`), so the damage
                 // goes back to the pending set and the next pass commits it. A release of a buffer wakes the loop.
-                if let frame::BufferError::Create(_) = &e {
-                    eprintln!("rustam: SHM buffer: {e:?}");
+                if let NoBuffer::Create(why) = &e {
+                    eprintln!("rustam: SHM buffer: {why}");
                 }
-                drop(text);
                 self.pending = keep_damage(std::mem::take(&mut self.pending), rects, self.bounds());
                 return Ok(());
             }
         };
+        self.stats.present_bytes += taken.present_bytes;
+        self.stats.stale_outside_bytes += taken.stale_outside_bytes;
+        let idx = taken.index;
         let surface = self.window.wl_surface();
         if let Some(v) = &self.viewport {
             surface.set_buffer_scale(1);
@@ -369,7 +357,7 @@ impl Win {
         } else {
             surface.set_buffer_scale((self.scale120 / 120).max(1) as i32);
         }
-        f.buffer(idx)
+        chain.buffer(idx).buffer()
             .attach_to(surface)
             .map_err(|e| format!("SHM attach: {e}"))?;
         for r in &rects {
@@ -800,7 +788,6 @@ pub fn run(
     let ui_family = ui_font.family(crate::fonts::config_home().as_deref());
     let text = crate::fonts::Fonts::new(ui_family.as_deref())?;
     let start_size = start_size(content.initial_size());
-    let pool = SlotPool::new(start_size.w as usize * start_size.h as usize * 4, &shm)?;
     let mut win = Win {
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
@@ -810,8 +797,7 @@ pub fn run(
         viewport,
         _fractional: fractional,
         alpha,
-        pool,
-        frame: None,
+        chain: None,
         text: Rc::new(RefCell::new(text)),
         qh: qh.clone(),
         loop_handle: handle,

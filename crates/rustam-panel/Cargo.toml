@@ -10,8 +10,6 @@ test = false
 doctest = false
 
 [dependencies]
-smithay-client-toolkit.workspace = true
-wayland-client.workspace = true
 tiny-skia.workspace = true
 cosmic-text.workspace = true
 freetype-rs.workspace = true

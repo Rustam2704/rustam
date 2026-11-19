@@ -7,7 +7,7 @@ use calloop::LoopHandle;
 use tiny_skia::Pixmap;
 
 use crate::fonts::Fonts;
-use crate::panel_render::{frame, text};
+use crate::panel_render::text;
 use crate::wl::Win;
 use crate::wl::input::InputEvent;
 
@@ -50,6 +50,22 @@ impl Rect {
             self.x1.min(other.x1),
             self.y1.min(other.y1),
         )
+    }
+    /// The parts of `self` outside `other`: at most four rectangles that do not overlap (the bands above and below
+    /// `other`, then the pieces left and right of it between them); empty ones are left out.
+    pub fn minus(self, other: Self) -> impl Iterator<Item = Self> {
+        let cut = self.intersect(other);
+        let parts = if self.empty() || cut.empty() {
+            [self, Rect::default(), Rect::default(), Rect::default()]
+        } else {
+            [
+                Self::new(self.x0, self.y0, self.x1, cut.y0),
+                Self::new(self.x0, cut.y1, self.x1, self.y1),
+                Self::new(self.x0, cut.y0, cut.x0, cut.y1),
+                Self::new(cut.x1, cut.y0, self.x1, cut.y1),
+            ]
+        };
+        parts.into_iter().filter(|r| !r.empty())
     }
     fn touches(self, other: Self) -> bool {
         self.x0 <= other.x1 && other.x0 <= self.x1 && self.y0 <= other.y1 && other.y0 <= self.y1
@@ -113,6 +129,16 @@ fn cheapest_pair(rects: &[Rect]) -> (usize, usize) {
         }
     }
     (best.0, best.1)
+}
+
+/// The area (pixels) of what `rects` cover outside every rectangle of `cut`. `rects` must not overlap one another (a
+/// damage set as `merge_damage` leaves it); `cut` may.
+pub fn area_outside(rects: &[Rect], cut: &[Rect]) -> u64 {
+    let mut left: Vec<Rect> = rects.iter().copied().filter(|r| !r.empty()).collect();
+    for c in cut {
+        left = left.into_iter().flat_map(|r| r.minus(*c)).collect();
+    }
+    left.iter().map(|r| r.area()).sum()
 }
 
 /// Logical points to device pixels: `wp_fractional_scale_v1` — the logical size times the scale (`scale120 / 120`),
@@ -330,24 +356,33 @@ impl Cx {
     }
 }
 
+/// The pixels a canvas draws into: premultiplied R, G, B, A, rows of `w` pixels, `h` rows (`data` holds exactly
+/// `w * h * 4` bytes). The window's is its picture (`wl::present::Chain::picture_mut`).
+pub struct Target<'a> {
+    pub data: &'a mut [u8],
+    pub w: u32,
+    pub h: u32,
+}
+
 pub struct Canvas<'a> {
-    pub(crate) frame: &'a mut frame::Canvas,
+    pub(crate) target: Target<'a>,
     pub(crate) text: &'a mut Fonts,
     clip: Rect,
     scale120: u32,
 }
 impl<'a> Canvas<'a> {
     pub fn new(
-        frame: &'a mut frame::Canvas,
+        target: Target<'a>,
         text: &'a mut Fonts,
         scale120: u32,
     ) -> Self {
+        debug_assert_eq!(target.data.len(), target.w as usize * target.h as usize * 4);
         let clip = Rect::full(Size {
-            w: frame.pixmap.width(),
-            h: frame.pixmap.height(),
+            w: target.w,
+            h: target.h,
         });
         Self {
-            frame,
+            target,
             text,
             clip,
             scale120,
@@ -370,15 +405,15 @@ impl<'a> Canvas<'a> {
         if r.empty() {
             return;
         }
-        let width = self.frame.pixmap.width() as usize;
-        fill_rows(self.frame.pixmap.data_mut(), width, r, color);
+        let width = self.target.w as usize;
+        fill_rows(self.target.data, width, r, color);
     }
     /// Lay a premultiplied picture (badges, theme icons, the usage ring, thumbnails) over `dst`, inside the clip, its
     /// coverage times `opacity`; scaled to `dst` by the nearest pixel (1:1 when the sizes match). See [`blend_rows`].
     pub fn blend_picture(&mut self, dst: Rect, picture: &Pixmap, opacity: f32) {
         let clip = self.clip;
-        let stride = self.frame.pixmap.width() as usize;
-        blend_rows(self.frame.pixmap.data_mut(), stride, clip, dst, picture, opacity);
+        let stride = self.target.w as usize;
+        blend_rows(self.target.data, stride, clip, dst, picture, opacity);
     }
     pub fn rounded_rect(
         &mut self,
@@ -392,8 +427,8 @@ impl<'a> Canvas<'a> {
         if r.empty() {
             return;
         }
-        let width = self.frame.pixmap.width() as usize;
-        let data = self.frame.pixmap.data_mut();
+        let width = self.target.w as usize;
+        let data = &mut *self.target.data;
         for y in r.y0..r.y1 {
             for x in r.x0..r.x1 {
                 let (inside, line) = round_cover(rect, radius, stroke_width, x, y);
@@ -411,8 +446,8 @@ impl<'a> Canvas<'a> {
     /// inside the clip; see [`copy_rows`]. Returns the bytes copied (for `--stats`).
     pub fn copy_block(&mut self, dst: Rect, src: &[u8], src_width: u32) -> usize {
         let clip = self.clip;
-        let stride = self.frame.pixmap.width() as usize;
-        copy_rows(self.frame.pixmap.data_mut(), stride, clip, dst, src, src_width)
+        let stride = self.target.w as usize;
+        copy_rows(self.target.data, stride, clip, dst, src, src_width)
     }
     pub fn measure_text(&mut self, value: &str, style: &text::TextStyle) -> Size {
         measure_text(self.text, value, style, self.scale120)
@@ -431,8 +466,8 @@ impl<'a> Canvas<'a> {
         if r.empty() {
             return;
         }
-        let stride = self.frame.pixmap.width() as usize;
-        let data = self.frame.pixmap.data_mut();
+        let stride = self.target.w as usize;
+        let data = &mut *self.target.data;
         for py in r.y0..r.y1 {
             for px in r.x0..r.x1 {
                 let si = (((py - y) as usize * w as usize) + (px - x) as usize) * 4;
@@ -568,6 +603,31 @@ fn blend_rows(data: &mut [u8], stride: usize, clip: Rect, dst: Rect, picture: &P
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A rectangle less another is the pixels of the first not in the second, counted once: checked pixel by pixel
+    /// against every placement of the cut (inside, across each side, around, apart, empty).
+    #[test]
+    fn a_rectangle_minus_another_is_its_pixels_outside_counted_once() {
+        let a = Rect::new(2, 3, 9, 8);
+        let cuts = [
+            Rect::new(4, 4, 6, 6), Rect::new(0, 0, 5, 20), Rect::new(7, 0, 20, 20), Rect::new(0, 0, 20, 5),
+            Rect::new(0, 6, 20, 20), Rect::new(0, 0, 20, 20), Rect::new(20, 20, 30, 30), Rect::new(5, 5, 5, 9),
+        ];
+        let inside = |r: Rect, x: i32, y: i32| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1;
+        for cut in cuts {
+            let parts: Vec<Rect> = a.minus(cut).collect();
+            for y in 0..12 {
+                for x in 0..12 {
+                    let want = inside(a, x, y) && (cut.empty() || !inside(cut, x, y));
+                    let n = parts.iter().filter(|p| inside(**p, x, y)).count();
+                    assert_eq!(n, usize::from(want), "{cut:?} at ({x},{y})");
+                }
+            }
+            assert_eq!(area_outside(&[a], &[cut]), parts.iter().map(|p| p.area()).sum::<u64>());
+        }
+        // two cuts that overlap each other take their union away once
+        assert_eq!(area_outside(&[a], &[Rect::new(0, 0, 6, 20), Rect::new(4, 0, 7, 20)]), 2 * 5);
+        assert_eq!(area_outside(&[a, Rect::new(20, 0, 22, 2)], &[]), 35 + 4);
+    }
     /// The block lands shifted by its rectangle, is cut by the clip and by the canvas, keeps its bytes as they are
     /// (the picture is in the canvas's order: no channel is swapped), and leaves what lies right of a narrower
     /// picture and below a shorter one untouched.
