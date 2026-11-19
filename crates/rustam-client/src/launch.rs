@@ -1,6 +1,6 @@
 use crate::{SessionId, plugin, units};
 use rustam_proto::{claude_launch::{ClaudeLaunch, claude_command}, names, unit::{PropValue, SessionUnit, session_properties}};
-use std::{env, fs::File, io::Read, path::{Path, PathBuf}};
+use std::{env, ffi::OsString, fs::File, io::Read, path::{Path, PathBuf}};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 #[derive(Debug, Clone)]
@@ -42,6 +42,16 @@ fn random_id() -> Result<String, String> {
     Ok(id)
 }
 pub fn is_claude(program: &str) -> bool { Path::new(program).file_name().is_some_and(|name| name == "claude") }
+/// The error systemd answers `StartTransientUnit` with when a unit of that name already exists.
+const UNIT_EXISTS: &str = "org.freedesktop.systemd1.UnitExists";
+/// The unit name is taken: told by the D-Bus error name, not by its text (the text is free-form and may be translated).
+fn unit_exists(error: &zbus::Error) -> bool { matches!(error, zbus::Error::MethodError(name, ..) if name.as_str() == UNIT_EXISTS) }
+/// The environment a unit can carry. D-Bus strings, and with them systemd's `Environment=` entries, are UTF-8 only, so a
+/// variable whose name or value is not UTF-8 cannot be handed to the unit and is left out; reading the environment
+/// with `env::vars()` would panic on it instead.
+fn unit_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(String, String)> {
+    vars.into_iter().filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?))).collect()
+}
 pub fn add_environment(properties: &mut [(String, PropValue)], extra: &[(String, String)]) -> Result<(), String> {
     if extra.is_empty() { return Ok(()) }
     let (_, PropValue::Strings(environment)) = properties.iter_mut().find(|(name, _)| name == "Environment")
@@ -52,7 +62,7 @@ pub fn add_environment(properties: &mut [(String, PropValue)], extra: &[(String,
     }
     Ok(())
 }
-fn prepared(request: &SessionRequest, id: &str) -> Result<Vec<(String, OwnedValue)>, String> {
+fn prepared(request: &SessionRequest, id: &str, inherited_env: &[(String, String)]) -> Result<Vec<(String, PropValue)>, String> {
     if request.program.is_empty() { return Err("empty program".into()); }
     let project = request.project_dir.to_str().ok_or("project path is not UTF-8")?;
     let (program, extra_env) = if request.claude {
@@ -73,21 +83,21 @@ fn prepared(request: &SessionRequest, id: &str) -> Result<Vec<(String, OwnedValu
     if request.claude { command.push("--claude".into()); }
     command.push("--".into());
     command.extend(program);
-    let inherited_env: Vec<_> = env::vars().collect();
     let mut properties = session_properties(SessionUnit { id, project_dir: project, launch_name: &request.launch_name,
-        inherited_env: &inherited_env, command: &command }).ok_or("invalid session properties")?;
+        inherited_env, command: &command }).ok_or("invalid session properties")?;
     add_environment(&mut properties, &extra_env)?;
-    units::dbus_properties(properties)
+    Ok(properties)
 }
 fn start_with_proxy(proxy: &zbus::blocking::Proxy<'_>, request: &SessionRequest) -> Result<(PendingSession, OwnedObjectPath), StartError> {
+    let inherited_env = unit_env(env::vars_os());
     for attempt in 0..3 {
         let id = random_id()?;
         let unit = names::session_unit(&id).ok_or("invalid session id")?;
-        let properties = prepared(request, &id)?;
+        let properties = units::dbus_properties(prepared(request, &id, &inherited_env)?)?;
         let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
         let path: OwnedObjectPath = match proxy.call("StartTransientUnit", &(unit.as_str(), "fail", properties, aux)) {
             Ok(path) => path,
-            Err(error) if error.to_string().contains("exists") || error.to_string().contains("Exists") => {
+            Err(error) if unit_exists(&error) => {
                 if attempt < 2 { continue; } return Err(StartError::NameTaken);
             }
             Err(error) => return Err(StartError::Message(error.to_string())),
@@ -98,14 +108,14 @@ fn start_with_proxy(proxy: &zbus::blocking::Proxy<'_>, request: &SessionRequest)
     Err(StartError::NameTaken)
 }
 pub fn start_session_nowait(request: SessionRequest) -> Result<PendingSession, StartError> {
-    if request.claude { ensure_claude_daemon()?; }
+    if request.claude { ensure_claude_daemon(request.program.first().ok_or("empty program")?)?; }
     let connection = units::connection()?;
     let proxy = units::proxy(&connection)?;
     units::subscribe(&proxy)?;
     start_with_proxy(&proxy, &request).map(|(pending, _)| pending)
 }
 pub fn start_session(request: SessionRequest) -> Result<SessionId, StartError> {
-    if request.claude { ensure_claude_daemon()?; }
+    if request.claude { ensure_claude_daemon(request.program.first().ok_or("empty program")?)?; }
     let connection = units::connection()?;
     let proxy = units::proxy(&connection)?;
     units::subscribe(&proxy)?;
@@ -119,15 +129,30 @@ pub fn start_session(request: SessionRequest) -> Result<SessionId, StartError> {
     }
     Err(StartError::Message("systemd JobRemoved stream ended before the job completed".into()))
 }
-pub fn ensure_claude_daemon() -> Result<(), StartError> {
+/// Starts the Claude Code daemon (`<program> daemon run`) unless its unit is there. `program` is the Claude Code
+/// program the session runs — `claude_bin` of the window's settings, which may be a wrapper under another name.
+pub fn ensure_claude_daemon(program: &str) -> Result<(), StartError> {
     let connection = units::connection()?;
     let proxy = units::proxy(&connection)?;
-    if !units::rows(&proxy, names::CLAUDE_DAEMON_UNIT)?.is_empty() { return Ok(()); }
-    let executable = env::var_os("PATH").and_then(|paths| env::split_paths(&paths).map(|p| p.join("claude")).find(|p| p.is_file()))
-        .ok_or("claude executable not found in PATH")?;
-    let command = vec![executable.to_string_lossy().into_owned(), "daemon".into(), "run".into()];
-    let environment: Vec<String> = env::vars().filter(|(k, _)| k != names::SESSION_ENV && !k.starts_with("CLAUDE")).map(|(k, v)| format!("{k}={v}")).collect();
-    let properties = units::dbus_properties(vec![
+    ensure_daemon_with(program, env::var_os("PATH"), unit_env(env::vars_os()),
+        || Ok(!units::rows(&proxy, names::CLAUDE_DAEMON_UNIT)?.is_empty()),
+        |properties| {
+            let properties = units::dbus_properties(properties)?;
+            let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
+            let result: Result<OwnedObjectPath, _> = proxy.call("StartTransientUnit", &(names::CLAUDE_DAEMON_UNIT, "fail", properties, aux));
+            // Another launch started it meanwhile: the daemon is there, which is what was asked.
+            match result { Ok(_) => Ok(()), Err(e) if unit_exists(&e) => Ok(()), Err(e) => Err(StartError::Message(e.to_string())) }
+        })
+}
+/// The daemon's start with the bus calls passed in: `running` asks whether its unit exists, `start` starts the unit.
+fn ensure_daemon_with(program: &str, path_var: Option<OsString>, inherited_env: Vec<(String, String)>,
+    running: impl FnOnce() -> Result<bool, StartError>, start: impl FnOnce(Vec<(String, PropValue)>) -> Result<(), StartError>) -> Result<(), StartError> {
+    if running()? { return Ok(()); }
+    let executable = daemon_executable(program, path_var)?;
+    let executable = executable.to_str().ok_or_else(|| format!("{}: path is not UTF-8", executable.display()))?;
+    let command = vec![executable.to_owned(), "daemon".into(), "run".into()];
+    let environment: Vec<String> = inherited_env.into_iter().filter(|(k, _)| k != names::SESSION_ENV && !k.starts_with("CLAUDE")).map(|(k, v)| format!("{k}={v}")).collect();
+    start(vec![
         ("Description".into(), PropValue::String("Rustam Claude daemon".into())),
         ("Type".into(), PropValue::String("simple".into())),
         ("ExecStart".into(), PropValue::Strings(command)),
@@ -135,8 +160,85 @@ pub fn ensure_claude_daemon() -> Result<(), StartError> {
         ("Restart".into(), PropValue::String("no".into())),
         // A dead supervisor leaves no unit behind, so the next launch starts it again.
         ("CollectMode".into(), PropValue::String("inactive-or-failed".into())),
-    ])?;
-    let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
-    let result: Result<OwnedObjectPath, _> = proxy.call("StartTransientUnit", &(names::CLAUDE_DAEMON_UNIT, "fail", properties, aux));
-    match result { Ok(_) => Ok(()), Err(e) if e.to_string().contains("exists") || e.to_string().contains("Exists") => Ok(()), Err(e) => Err(StartError::Message(e.to_string())) }
+    ])
+}
+/// The file systemd runs: a path (`/opt/x/cc-wrapper`) as it is, made absolute; a bare name is looked up in the
+/// window's `PATH`, which systemd's own search path does not include (`~/.local/bin`).
+fn daemon_executable(program: &str, path_var: Option<OsString>) -> Result<PathBuf, String> {
+    if program.contains('/') { return std::path::absolute(program).map_err(|e| format!("{program}: {e}")); }
+    path_var.and_then(|paths| env::split_paths(&paths).map(|p| p.join(program)).find(|p| p.is_file()))
+        .ok_or_else(|| format!("{program} executable not found in PATH"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+    use zbus::message::Message;
+
+    fn bad() -> OsString { OsString::from_vec(b"a\xffb".to_vec()) }
+    fn request(claude: bool) -> SessionRequest {
+        SessionRequest { program: vec!["bash".into()], project_dir: "/tmp".into(), launch_name: "test".into(), cols: 80, rows: 24, cell_w: 8, cell_h: 16,
+            colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, prompt: None, fullscreen: false, claude }
+    }
+    fn environment(properties: &[(String, PropValue)]) -> Vec<String> {
+        match properties.iter().find(|(name, _)| name == "Environment") { Some((_, PropValue::Strings(env))) => env.clone(), other => panic!("Environment: {other:?}") }
+    }
+    /// An error reply of systemd to `StartTransientUnit`, as zbus hands it to the caller.
+    fn reply(name: &str, text: &str) -> zbus::Error {
+        let call = Message::method_call("/org/freedesktop/systemd1", "StartTransientUnit").unwrap()
+            .destination("org.freedesktop.systemd1").unwrap().interface("org.freedesktop.systemd1.Manager").unwrap().build(&()).unwrap();
+        zbus::Error::from(Message::error(&call.header(), name).unwrap().build(&(text,)).unwrap())
+    }
+
+    #[test]
+    fn a_variable_that_is_not_utf8_is_left_out_of_the_launch() {
+        let vars = vec![("PATH".into(), "/bin".into()), ("BAD_VALUE".into(), bad()), (bad(), "x".into()), ("HOME".into(), "/home/u".into())];
+        let inherited = unit_env(vars);
+        assert_eq!(inherited, vec![("PATH".to_owned(), "/bin".to_owned()), ("HOME".to_owned(), "/home/u".to_owned())]);
+        let env = environment(&prepared(&request(false), "abc123def456", &inherited).unwrap());
+        assert!(env.contains(&"PATH=/bin".to_owned()) && env.contains(&"HOME=/home/u".to_owned()), "{env:?}");
+        assert!(!env.iter().any(|entry| entry.starts_with("BAD_VALUE")), "{env:?}");
+    }
+    #[test]
+    fn a_taken_unit_name_is_told_by_the_error_name_in_any_language() {
+        assert!(unit_exists(&reply(UNIT_EXISTS, "Unit rustam-abc.service was already loaded or has a fragment file.")));
+        assert!(unit_exists(&reply(UNIT_EXISTS, "Юнит rustam-abc.service уже загружен.")));
+        // Another error whose text happens to say "exists" is a real failure, not a taken name.
+        assert!(!unit_exists(&reply("org.freedesktop.DBus.Error.InvalidArgs", "Directory /x exists already")));
+        assert!(!unit_exists(&zbus::Error::Failure("Unit exists".into())));
+    }
+    #[test]
+    fn the_daemon_runs_the_configured_claude_program() {
+        let mut started = None;
+        ensure_daemon_with("/opt/x/cc-wrapper", None, vec![("PATH".into(), "/bin".into()), ("CLAUDE_X".into(), "1".into()), (names::SESSION_ENV.into(), "id".into())],
+            || Ok(false), |properties| { started = Some(properties); Ok(()) }).unwrap();
+        let properties = started.expect("the daemon's unit was not started");
+        let exec = properties.iter().find(|(name, _)| name == "ExecStart").map(|(_, value)| value.clone());
+        assert_eq!(exec, Some(PropValue::Strings(vec!["/opt/x/cc-wrapper".into(), "daemon".into(), "run".into()])));
+        assert_eq!(environment(&properties), vec!["PATH=/bin".to_owned()]);
+        // A running daemon is left alone.
+        ensure_daemon_with("/opt/x/cc-wrapper", None, Vec::new(), || Ok(true), |_| panic!("started twice")).unwrap();
+    }
+    #[test]
+    fn a_bare_program_name_is_found_in_the_path() {
+        let dir = env::temp_dir().join(format!("rustam-w54b-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("cc-wrapper");
+        std::fs::write(&file, "").unwrap();
+        let path_var = Some(env::join_paths(["/nonexistent-w54b", dir.to_str().unwrap()]).unwrap());
+        let found = daemon_executable("cc-wrapper", path_var.clone());
+        let missing = daemon_executable("claude-w54b-missing", path_var);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(found, Ok(file));
+        assert_eq!(missing, Err("claude-w54b-missing executable not found in PATH".into()));
+    }
+    #[test]
+    fn session_ids_are_valid() {
+        for _ in 0..20 { assert!(names::valid_id(&random_id().unwrap())); }
+        assert!(is_claude("/usr/bin/claude"));
+        assert!(is_claude("claude"));
+        assert!(!is_claude("claude-code"));
+    }
 }

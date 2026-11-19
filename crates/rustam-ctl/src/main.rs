@@ -11,8 +11,6 @@ use rustam_proto::unit::PropValue;
 use rustam_client::launch::is_claude;
 #[cfg(test)]
 use rustam_client::launch::add_environment;
-#[cfg(test)]
-use std::{fs::File, io::Read};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -79,19 +77,6 @@ fn parse(args: &[String]) -> Result<Command, String> {
 
 fn help() {
     println!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code 4 if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  paste ID TEXT   put TEXT into Claude Code's input box of the session (refused when the box is not on screen)\n  plugin-dir   create the Claude Code plugin and print its directory\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n");
-}
-
-#[cfg(test)]
-fn random_id() -> Result<String, String> {
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    let mut file = File::open("/dev/urandom").map_err(|e| e.to_string())?;
-    let mut id = String::with_capacity(12);
-    while id.len() < 12 {
-        let mut byte = [0];
-        file.read_exact(&mut byte).map_err(|e| e.to_string())?;
-        if byte[0] < 252 { id.push(ALPHABET[(byte[0] % 36) as usize] as char) }
-    }
-    Ok(id)
 }
 
 fn state_words(state: &ProgramState) -> String {
@@ -178,8 +163,8 @@ mod tests {
         assert_eq!(parse(&args(&["--help"])), Ok(Command::Help));
     }
     #[test]
-    fn ids_and_program_name() {
-        for _ in 0..20 { assert!(names::valid_id(&random_id().unwrap())); }
+    fn program_name() {
+        // Session ids are tested on the working `random_id` in `rustam_client::launch`.
         assert!(is_claude("/usr/bin/claude"));
         assert!(is_claude("claude"));
         assert!(!is_claude("claude-code"));

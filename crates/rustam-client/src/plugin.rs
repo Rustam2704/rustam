@@ -1,7 +1,7 @@
 //! The Claude Code plugin whose hook handlers call `rustam-ctl event`. Its files are templates inside this
 //! binary and are written to `$XDG_RUNTIME_DIR/rustam/plugin/<contract number>/` when missing or different.
 
-use std::{fs, io, path::{Path, PathBuf}};
+use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
 
 const PLUGIN_JSON: &str = include_str!("../../rustam-ctl/plugin/plugin.json");
 const HOOKS_TEMPLATE: &str = include_str!("../../rustam-ctl/plugin/hooks.json");
@@ -27,8 +27,19 @@ fn write_if_different(path: &Path, content: &str) -> io::Result<()> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".tmp{}", std::process::id()));
     let temporary = parent.join(name);
-    fs::write(&temporary, content)?;
-    fs::rename(&temporary, path)
+    let result = (|| {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        // The rename is an entry of the directory: until the directory is synced a power cut may lose it.
+        fs::File::open(parent)?.sync_all()
+    })();
+    if result.is_err() {
+        // Own temporary file under its exact name; a failed cleanup does not replace the real error.
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// Creates or refreshes the plugin under `root`; a second call with the same inputs writes nothing.
@@ -99,5 +110,32 @@ mod tests {
         fs::remove_dir(root.parent().unwrap()).unwrap();
         fs::remove_dir(root.parent().unwrap().parent().unwrap()).unwrap();
         fs::remove_dir(&runtime).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("rustam-w54b-plugin-{}", std::process::id()));
+        // A directory in place of the file: the rename fails.
+        let target = dir.join("hooks.json");
+        fs::create_dir_all(&target).unwrap();
+        let result = write_if_different(&target, "{}");
+        let temporary = dir.join(format!("hooks.json.tmp{}", std::process::id()));
+        let left = temporary.exists();
+        if left { fs::remove_file(&temporary).unwrap(); }
+        fs::remove_dir(&target).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        assert!(result.is_err());
+        assert!(!left, "the temporary file stayed behind");
+    }
+    #[test]
+    fn a_written_file_is_in_place_and_alone() {
+        let dir = std::env::temp_dir().join(format!("rustam-w54b-plugin-ok-{}", std::process::id()));
+        let target = dir.join("plugin.json");
+        write_if_different(&target, "{\"a\":1}").unwrap();
+        let content = fs::read_to_string(&target).unwrap();
+        let entries = fs::read_dir(&dir).unwrap().count();
+        fs::remove_file(&target).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        assert_eq!((content.as_str(), entries), ("{\"a\":1}", 1));
     }
 }
