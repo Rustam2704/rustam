@@ -396,7 +396,11 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     }
     let list_key = if chrome.search_rows.is_some() && !state.project_folded { SEARCH_SCROLL } else { PROJECT_SCROLL };
     let project_offset = state.tree.scroll.get(&list_key).copied().unwrap_or(Offset::default()).y;
-    let mut project_children = vec![project_top];
+    // The old hub's `Clip` around the project column's top row (`sidebar.rs:206`), as for the sessions' head below.
+    let mut project_head = Node::new(Key::from_text("project-top-clip"), Kind::Clip);
+    project_head.size.w = fill(); project_head.size.h = fixed(TOP_H);
+    project_head.children.push(project_top);
+    let mut project_children = vec![project_head];
     let mut head = TOP_H;
     let note = [model.note.as_deref(), state.note.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
     if !note.is_empty() && !state.project_folded {
@@ -668,6 +672,24 @@ pub(super) mod delegate_tests {
         r.ui.run_script(ScriptAction::DragDivider(crate::ui::Side::Sessions, 200.0), &mut r.cx);
         let plus = r.ui.laid.get(Key::from_text("new-session")).unwrap();
         assert_eq!(plus.clip.intersect(plus.rect), plus.rect);
+    }
+    /// The project column's head is cut at its edge the same way (the old hub's `Clip` at `sidebar.rs:206`): at 62 px the
+    /// "+" and at 90 px the search field were drawn on over the divider.
+    #[test]
+    fn the_head_of_a_narrow_project_column_is_cut_at_its_edge() {
+        let mut r = rig(Model::sample());
+        for (width, key) in [(FULL_MIN, Key::from_text("new-project")), (90.0, crate::ui::search::field_key())] {
+            let dx = width - r.ui.state.shown_columns().0.shown();
+            r.ui.run_script(ScriptAction::DragDivider(crate::ui::Side::Projects, dx), &mut r.cx);
+            let panel = r.ui.laid.get(Key::from_text("projects-panel")).unwrap().rect;
+            assert_eq!(panel.w, width as i32, "the column is not widened by its head");
+            let node = r.ui.laid.get(key).unwrap();
+            assert!(node.rect.x + node.rect.w > panel.x + panel.w, "the test needs {key:?} past the edge: {:?}", node.rect);
+            assert!(node.clip.x + node.clip.w <= panel.x + panel.w, "{key:?} drawn past the column's edge: {:?} {panel:?}", node.clip);
+        }
+        r.ui.run_script(ScriptAction::DragDivider(crate::ui::Side::Projects, 200.0), &mut r.cx);
+        let plus = r.ui.laid.get(Key::from_text("new-project")).unwrap();
+        assert_eq!(plus.clip.intersect(plus.rect), plus.rect, "at a usual width nothing of the head is cut");
     }
 }
 

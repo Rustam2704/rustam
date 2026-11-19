@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn ctrl_f_escape_and_a_click_move_the_one_focus_and_the_fields_do_not_share_keys() {
-        let (mut ui, mut cx, _) = compose_rig("focus");
+        let (mut ui, mut cx, _, _dir) = compose_rig("focus");
         chord(&mut ui, &mut cx, 'f', false);
         assert_eq!(ui.reader.focus(), Focus::Search);
         type_in(&mut ui, &mut cx, "needle");

@@ -270,8 +270,8 @@ pub(super) fn composer(c: &Composer, focused: bool, waiting: bool) -> Node {
     field.size.w = fill(); field.size.h = fixed(c.box_h);
     field.style.radius = 6.0;
     field.style.padding = Edges { left: FIELD_PAD_X, top: FIELD_PAD_Y, right: FIELD_PAD_X, bottom: FIELD_PAD_Y };
-    field.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
-    field.style.stroke = Some(Stroke { color: if focused { ACCENT } else { rgba(58, 66, 73) }, width: if focused { 2.0 } else { 1.0 } });
+    field.style.fill = Some(Fills { normal: super::super::widgets::PANEL_BG, hover: None, pressed: None, disabled: None, selected: None });
+    field.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
     field.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
     let size = TEXT_SIZE * c.zoom;
     if c.editor.is_empty() && c.editor.preedit().is_none() { field.children.push(text_node(Key::from_text("reader-compose-hint"), HINT, MUTED, size, true)); }
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn the_composer_shows_its_hint_and_a_click_gives_it_the_keyboard() {
-        let (mut ui, mut cx, _) = compose_rig("hint");
+        let (mut ui, mut cx, _, _dir) = compose_rig("hint");
         assert!(has_text(&ui.root, "Message — sending resumes this session") && has_text(&ui.root, "Send"));
         assert_eq!(ui.reader.focus(), Focus::Text);
         into_composer(&mut ui, &mut cx);
@@ -317,7 +317,7 @@ mod tests {
     }
     #[test]
     fn typing_and_shift_enter_make_two_lines_and_nothing_is_sent() {
-        let (mut ui, mut cx, started) = compose_rig("lines");
+        let (mut ui, mut cx, started, _dir) = compose_rig("lines");
         into_composer(&mut ui, &mut cx);
         type_in(&mut ui, &mut cx, "one");
         shift_enter(&mut ui, &mut cx);
@@ -328,7 +328,7 @@ mod tests {
     }
     #[test]
     fn enter_sends_a_resume_with_the_text_as_the_first_message() {
-        let (mut ui, mut cx, started) = compose_rig("send");
+        let (mut ui, mut cx, started, _dir) = compose_rig("send");
         into_composer(&mut ui, &mut cx);
         type_in(&mut ui, &mut cx, "hello\n");
         let sent = started.borrow();
@@ -341,7 +341,7 @@ mod tests {
     }
     #[test]
     fn the_send_button_sends_too_and_blank_text_is_not_sent() {
-        let (mut ui, mut cx, started) = compose_rig("button");
+        let (mut ui, mut cx, started, _dir) = compose_rig("button");
         into_composer(&mut ui, &mut cx);
         let at = centre(&ui, compose_send_key());
         click(&mut ui, &mut cx, at);
@@ -357,7 +357,7 @@ mod tests {
     }
     #[test]
     fn while_a_session_of_ours_is_awaited_the_button_is_dimmed_and_enter_sends_nothing() {
-        let (mut ui, mut cx, started) = compose_rig("waiting");
+        let (mut ui, mut cx, started, _dir) = compose_rig("waiting");
         into_composer(&mut ui, &mut cx);
         type_in(&mut ui, &mut cx, "a\n");
         assert!(find(&ui.root, compose_send_key()).is_some_and(|b| b.behave.disabled && !b.behave.click), "dimmed");
@@ -367,7 +367,7 @@ mod tests {
     }
     #[test]
     fn the_field_is_empty_after_added_and_keeps_its_text_after_a_failed_start() {
-        let (mut ui, mut cx, started) = compose_rig("outcome");
+        let (mut ui, mut cx, started, _dir) = compose_rig("outcome");
         into_composer(&mut ui, &mut cx);
         type_in(&mut ui, &mut cx, "first\n");
         ui.session_event(SessionEvent::StartFailed(7), &mut cx);
@@ -379,9 +379,20 @@ mod tests {
         assert_eq!(value(&ui), "", "the session is up: the field is empty");
         assert!(!ui.reader.open.as_ref().unwrap().compose.sending);
     }
+    /// The rig's state file lives in the test's own folder, and the folder goes with the rig (before, 16 folders
+    /// `rustam-t40-PID-NAME` stayed in the temporary folder after every run).
+    #[test]
+    fn the_rigs_folder_goes_when_the_test_drops_it() {
+        let (mut ui, _, _, dir) = compose_rig("gone");
+        ui.flush_state();
+        let folder = dir.parent().unwrap().to_path_buf();
+        assert!(dir.exists() && folder.file_name().unwrap().to_string_lossy().starts_with("rustam-t40-"), "{folder:?}");
+        drop(dir);
+        assert!(!folder.exists(), "{folder:?} is left behind");
+    }
     #[test]
     fn a_start_that_cannot_be_made_keeps_the_text_and_tells() {
-        let (mut ui, mut cx, _) = compose_rig("error");
+        let (mut ui, mut cx, _, _dir) = compose_rig("error");
         ui.link.hooks.start = Box::new(|_| Err(StartError::from("no bus")));
         into_composer(&mut ui, &mut cx);
         type_in(&mut ui, &mut cx, "text\n");
@@ -419,7 +430,7 @@ mod tests {
     }
     #[test]
     fn the_composer_is_a_row_under_the_text_of_the_conversation() {
-        let (mut ui, mut cx, _) = compose_rig("height");
+        let (mut ui, mut cx, _, _dir) = compose_rig("height");
         into_composer(&mut ui, &mut cx);
         let outer = ui.laid.get(Key::from_text("reader-composer")).unwrap().rect;
         let h = ui.reader.compose_height().unwrap();
@@ -432,7 +443,7 @@ mod tests {
     }
     #[test]
     fn a_paste_of_files_gives_mentions_and_quoted_paths_an_image_asks_for_the_picture_and_the_editing_keys_work() {
-        let (mut ui, mut cx, _) = compose_rig("paste");
+        let (mut ui, mut cx, _, _dir) = compose_rig("paste");
         into_composer(&mut ui, &mut cx);
         ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Files(vec!["/nowhere/a b.png".into(), "/tmp/c.txt".into()]) }, &mut cx);
         assert_eq!(value(&ui), "@\"/nowhere/a b.png\" /tmp/c.txt ", "a picture file is attached, another file is a quoted path");
@@ -466,7 +477,7 @@ mod tests {
     fn the_script_composes_and_sends() {
         let list = crate::ui::parse_script("compose two words\\nnext;compose-send").unwrap();
         assert!(matches!(&list[0], ScriptAction::Compose(t) if t == "two words\nnext") && matches!(list[1], ScriptAction::ComposeSend));
-        let (mut ui, mut cx, started) = compose_rig("script");
+        let (mut ui, mut cx, started, _dir) = compose_rig("script");
         ui.run_script(ScriptAction::Compose("hi".into()), &mut cx);
         assert_eq!((ui.reader.focus(), value(&ui).as_str()), (Focus::Compose, "hi"));
         ui.run_script(ScriptAction::ComposeSend, &mut cx);

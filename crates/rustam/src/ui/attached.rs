@@ -248,6 +248,8 @@ impl Content for Attached {
         if self.toasts.expire(now) { self.rebuild(cx); }
     }
     fn dues(&self) -> Dues { Dues::Full(self.due()) }
+    /// The window's frame ticks are the films' and the node's, as in `Ui` (`node_host::ticks`).
+    fn ticks(&self) -> Dues { node_host::ticks(&self.players, Some(&self.pane), None) }
     fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]) {
         let rects: Vec<RectPx> = damage.iter().copied().map(tree_rect).collect();
         let mut painter = CanvasPainter::new(canvas, &mut self.players, Some((self.tree_id, &mut self.pane)), None);
@@ -349,6 +351,24 @@ mod tests {
         let r = w.laid.get(toast::toast_key()).expect("the toast is laid out").rect;
         press(&mut w, &mut cx, 0x110, f64::from(r.x + r.w / 2), f64::from(r.y + r.h / 2));
         assert!(!w.toasts.is_shown() && w.laid.get(toast::toast_key()).is_none(), "the click closed the toast");
+    }
+    /// The window's frame ticks are the full set its owners hold, as in `Ui`: the glide of a flick holds its next tick,
+    /// and a finger that stops the glide between ticks leaves the window no tick to take (before, the window only asked,
+    /// and the tick the glide had asked for stayed armed).
+    #[test]
+    fn the_frame_ticks_are_the_set_the_node_and_the_films_hold() {
+        let (mut w, mut cx) = window("ticks");
+        let lines: String = (0..300).map(|i| format!("line{i}\r\n")).collect();
+        w.run_script(ScriptAction::TermText(lines), &mut cx);
+        let touch = |w: &mut Attached, cx: &mut Cx, phase, y: f64, time_ms| w.event(InputEvent::Touch { id: 0, phase, x: 100.0, y, time_ms }, cx);
+        touch(&mut w, &mut cx, TouchPhase::Down, 50.0, 0);
+        for i in 1..=5u32 { touch(&mut w, &mut cx, TouchPhase::Move, 50.0 + 40.0 * f64::from(i), 16 * i); }
+        touch(&mut w, &mut cx, TouchPhase::Up, 250.0, 80);
+        let held = w.pane.tick_due().expect("the glide holds its next tick");
+        assert!(matches!(w.ticks(), Dues::Full(Some(at)) if at == held), "the node's tick is the window's");
+        touch(&mut w, &mut cx, TouchPhase::Down, 250.0, 90);
+        assert_eq!(w.pane.tick_due(), None, "the finger stopped the glide");
+        assert!(matches!(w.ticks(), Dues::Full(None)), "the stopped glide leaves the window no tick");
     }
     /// A term the node drops (a finger lifted before its long touch) leaves this window's slot too.
     #[test]

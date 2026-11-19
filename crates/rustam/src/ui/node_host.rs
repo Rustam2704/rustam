@@ -1,7 +1,8 @@
 //! What both windows that show a terminal node — the hub's window (`Ui`) and the window of `rustam --attach ID`
 //! (`Attached`) — do the same way, kept here once and used by both (neither window calls the other):
 //! - the node's exact time follows the node after every call on it, and what it asked of its window meanwhile is taken
-//!   (`after_call`); its time is served when it comes (`node_due`);
+//!   (`after_call`); its time is served when it comes (`node_due`); the frame ticks are the set their owners hold
+//!   (`ticks`);
 //! - every menu opens the same way (`show_menu`), and an open menu takes the input the same way (`open_menu_input`);
 //! - the window's points become the tree's device pixels (`device_point`), the wheel's steps the tree's pixels
 //!   (`wheel_delta`);
@@ -11,7 +12,8 @@
 //! The state stays with each window (its menu, its tree, its node's time): these take it by reference.
 use std::time::Instant;
 use rustam_tree::{Color, Laid, Point, TreeState, diff};
-use crate::app::Cx;
+use crate::anim::Players;
+use crate::app::{Cx, Dues};
 use crate::term::{Ask, Pane};
 use crate::wl::input::InputEvent;
 use super::menu::{self, Menu};
@@ -29,6 +31,13 @@ pub(super) const ESC: u32 = 0xff1b;
 pub(super) fn after_call(pane: &mut Pane, due: &mut Option<Instant>) -> Vec<Ask> {
     *due = pane.due();
     pane.take_asks()
+}
+
+/// The window's frame ticks (`Content::ticks`), read after every call: the films', the node's (a taken frame, its glide)
+/// and the window's own (`own`: the hub's list glide). The earliest of the times these owners hold now replaces the frame
+/// clock's request, so a tick an owner dropped is not taken.
+pub(super) fn ticks(players: &Players, pane: Option<&Pane>, own: Option<Instant>) -> Dues {
+    Dues::of([players.due(), pane.and_then(Pane::tick_due), own].into_iter().flatten())
 }
 
 /// The loop's slot woke the window at `now`: true when the node's time has come (it is taken off the slot; the node's
