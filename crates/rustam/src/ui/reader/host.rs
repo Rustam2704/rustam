@@ -91,8 +91,6 @@ pub struct Host {
     pt: f64,
     /// The family of the config's font, as the last layout was told it (the same owner); the text of the conversation is in it.
     family: Option<Arc<str>>,
-    /// The modifiers held now (a Shift+click carries the selection).
-    pub(super) mods: Modifiers,
     /// The composer's work done on workers (pictures saved, thumbnails made) for a row, as the readings come.
     work: Rc<RefCell<VecDeque<(u64, Work)>>>,
     work_tx: Option<channel::Sender<(u64, Work)>>,
@@ -358,9 +356,9 @@ impl Host {
         if let Body::Ready(ready) = &mut reader.body { ready.find.select_all(); }
         true
     }
-    /// A press of the left button at `point` (logical) on the place `spot` of the text. True when the selection changed.
-    pub(super) fn text_press(&mut self, (spot, rows): (Spot, Rows), point: (f64, f64), now: Instant) -> bool {
-        let shift = self.mods.shift;
+    /// A press of the left button at `point` (logical) on the place `spot` of the text (`shift`: the window's Shift, held
+    /// with it, carries the selection there). True when the selection changed.
+    pub(super) fn text_press(&mut self, (spot, rows): (Spot, Rows), point: (f64, f64), now: Instant, shift: bool) -> bool {
         let Some(ready) = self.ready_mut() else { return false };
         let n = ready.count_click(now, spot.block, point);
         let before = ready.chosen;

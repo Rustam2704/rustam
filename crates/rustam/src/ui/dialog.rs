@@ -473,7 +473,10 @@ pub(super) fn finish(mut col: Node, key: Key, buttons: Vec<Node>, width: f32, vi
 
 impl Ui {
     /// Open a dialog: it is modal, an open menu closes, the terminal node is told it has no keyboard (see `sync_pane_focus`).
+    /// The dialog takes the keyboard, so the overview's field that had it is left and saved by its owner, as the old hub's
+    /// entry saved on the leave of its focus (`project_page.rs:287`) — the same as when a popup or the search takes it.
     pub(super) fn open_dialog(&mut self, dialog: Dialog, cx: &mut Cx) {
+        self.end_edit(true, cx);
         self.menu = None;
         self.dialog = Some(dialog);
         self.rebuild(cx);

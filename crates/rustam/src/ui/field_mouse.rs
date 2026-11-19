@@ -45,6 +45,11 @@ impl FieldId {
 /// The gesture of the left button in a one-line field.
 #[derive(Default)]
 pub struct FieldMouse { pointer: FieldPointer, field: Option<FieldId>, shift: bool }
+impl FieldMouse {
+    /// Shift as the last keyboard event said it: the window's one copy, followed here before anything takes an event. The
+    /// reader's presses (its text, its search field, its composer) read it too.
+    pub(super) fn shift(&self) -> bool { self.shift }
+}
 
 impl Ui {
     /// The editor of the field `f` while it is on screen, and whether it has the keyboard.
