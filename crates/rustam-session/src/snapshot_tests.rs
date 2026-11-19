@@ -258,12 +258,10 @@ fn assert_same_notices_a_different_mode() {
     assert_same("mutation", &src.term, &dst.term);
 }
 
-fn recording(dir: &str) -> Option<Vec<u8>> {
-    let path = format!("{}/../../work/2026-11-18-impl/probe/p3/{dir}/out.bin", env!("CARGO_MANIFEST_DIR"));
-    match std::fs::read(&path) {
-        Ok(bytes) => Some(bytes),
-        Err(e) => { eprintln!("RECORDING MISSING: {path}: {e}"); None }
-    }
+/// A recording of a real program's output, kept with the crate (`tests/data/<name>.bin`). A missing file fails the test.
+fn recording(name: &str) -> Vec<u8> {
+    let path = format!("{}/tests/data/{name}.bin", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read(&path).unwrap_or_else(|e| panic!("recording {path}: {e}"))
 }
 
 /// First position at or after `from` right after the end of a synchronized-output block.
@@ -273,7 +271,7 @@ fn cut_after(bytes: &[u8], from: usize) -> usize {
 }
 
 fn check_recording(dir: &str) {
-    let Some(bytes) = recording(dir) else { return };
+    let bytes = recording(dir);
     let cuts = [cut_after(&bytes, bytes.len() / 3), cut_after(&bytes, bytes.len() * 2 / 3), bytes.len()];
     let mut src = rig(138, 53, 10_000);
     let mut at = 0;
@@ -295,6 +293,10 @@ fn check_recording(dir: &str) {
         previous = Some(twin);
     }
 }
+
+#[test]
+#[should_panic(expected = "tests/data/rec-absent.bin")]
+fn a_missing_recording_fails_the_test() { check_recording("rec-absent"); }
 
 #[test]
 fn recording_claude_code_inline() { check_recording("rec-cc-inline"); }
