@@ -766,7 +766,13 @@ impl Pane {
         let image = Rect::new(rect.x0, rect.y0, rect.x0 + self.image.width() as i32, rect.y0 + self.image.height() as i32);
         canvas.fill_rect(Rect::new(image.x1, rect.y0, strip.x0, rect.y1), bg);
         canvas.fill_rect(Rect::new(rect.x0, image.y1, strip.x0, rect.y1), bg);
-        let copied = canvas.copy_block(image, &self.image.data, self.image.width());
+        // two runs, before and after the seam of the picture's ring of rows
+        let mut copied = 0;
+        for (y, part) in self.image.parts() {
+            let h = (part.len() / (self.image.width() as usize * 4).max(1)) as i32;
+            let run = Rect::new(image.x0, image.y0 + y as i32, image.x1, image.y0 + y as i32 + h);
+            copied += canvas.copy_block(run, part, self.image.width());
+        }
         self.stats.bump(&self.stats.0.copied, copied as u64);
         scrollbar::paint(canvas, strip, self.bar, scale);
         if let Some(text) = status {

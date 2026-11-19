@@ -1,6 +1,8 @@
 //! The node's own picture of the screen: `cols*cell_w` by `rows*cell_h` pixels, bytes R G B A (opaque), the
 //! canvas's own order: the node copies it into the canvas row by row, without a per-pixel swap.
 //! One terminal row is one contiguous slice of it, which is what `paint_row` fills.
+//! The rows are a ring: terminal row `r` lives at slot `(first + r) % rows`, so a shift of the screen moves `first`
+//! instead of the pixels. `parts` hands the picture out in screen order as two runs of rows, before and after the seam.
 
 use std::time::Instant;
 
@@ -62,7 +64,10 @@ pub struct Image {
     pub rows: u16,
     pub cell_w: u32,
     pub cell_h: u32,
-    pub data: Vec<u8>,
+    /// The ring of rows, `rows` slots of `row_bytes`; read in screen order through `parts`.
+    data: Vec<u8>,
+    /// The slot of terminal row 0.
+    first: u16,
 }
 
 fn underline(u: Underline) -> GUnderline {
@@ -105,7 +110,15 @@ fn cursor_paint(c: Cursor, focused: bool) -> Option<CursorPaint> {
 
 impl Image {
     pub fn new(cols: u16, rows: u16, metrics: Metrics) -> Self {
-        let mut image = Self { preedit: None, cols, rows, cell_w: metrics.cell_w, cell_h: metrics.cell_h, data: Vec::new() };
+        let mut image = Self {
+            preedit: None,
+            cols,
+            rows,
+            cell_w: metrics.cell_w,
+            cell_h: metrics.cell_h,
+            data: Vec::new(),
+            first: 0,
+        };
         let bg = [palette::BG[0], palette::BG[1], palette::BG[2], 255];
         image.data = bg.repeat(image.width() as usize * image.height() as usize);
         image
@@ -119,6 +132,67 @@ impl Image {
     }
     fn row_bytes(&self) -> usize {
         self.width() as usize * self.cell_h as usize * 4
+    }
+
+    /// The byte offset of terminal row `row` in the ring.
+    fn at(&self, row: u16) -> usize {
+        (usize::from(self.first) + usize::from(row)) % usize::from(self.rows.max(1)) * self.row_bytes()
+    }
+
+    /// The picture in screen order: two runs of whole pixel rows, each with the pixel row of the picture it starts
+    /// at. The second run is empty when the ring is not turned.
+    pub fn parts(&self) -> [(u32, &[u8]); 2] {
+        let seam = usize::from(self.first) * self.row_bytes();
+        let below = u32::from(self.rows - self.first) * self.cell_h;
+        [(0, &self.data[seam..]), (below, &self.data[..seam])]
+    }
+
+    /// The picture in screen order, as one buffer.
+    #[cfg(test)]
+    pub fn in_order(&self) -> Vec<u8> {
+        let [(_, head), (_, tail)] = self.parts();
+        [head, tail].concat()
+    }
+
+    /// Move terminal rows `[top, bottom)` to show what stood `shift` rows below them (above for a negative shift);
+    /// every row outside the range that is not in `repainted` keeps its pixels. Whichever is fewer is copied: when
+    /// the rows to keep are fewer than the moved ones, the ring turns by `shift` and the kept rows are copied to
+    /// their new slots; otherwise the moved rows are copied in place.
+    fn shift(&mut self, shift: i32, top: u16, bottom: u16, repainted: &[u16]) {
+        let rb = self.row_bytes();
+        let kept: Vec<bool> = (0..self.rows).map(|r| (r < top || r >= bottom) && !repainted.contains(&r)).collect();
+        let n = usize::from(bottom - top);
+        // a moved range shorter than the shift may leave a cycle of kept rows (below); the core never gives one
+        if kept.iter().filter(|k| **k).count() >= n || n < shift.unsigned_abs() as usize {
+            let src = (i32::from(top) + shift) as u16;
+            for n in 0..bottom - top {
+                // rows are walked in the direction that never reads a row this shift already wrote
+                let row = if shift > 0 { n } else { bottom - top - 1 - n };
+                let (from, to) = (self.at(src + row), self.at(top + row));
+                self.data.copy_within(from..from + rb, to);
+            }
+            return;
+        }
+        let old = self.first;
+        self.first = (i32::from(old) + shift).rem_euclid(i32::from(self.rows)) as u16;
+        // The new slot of kept row r is the old slot of row r + shift (round the ring): it never holds a moved row
+        // (r + shift lies outside the moved range too), but it can hold another kept row, which must be copied
+        // first. So the kept rows go in chains: from a row whose new slot holds nothing kept, back by the shift
+        // while the rows are kept. The moved range is at least `shift` rows long and so breaks every chain.
+        let rows = i32::from(self.rows);
+        let step = |r: u16, by: i32| (i32::from(r) + by).rem_euclid(rows) as u16;
+        for end in (0..self.rows).filter(|&r| kept[usize::from(r)] && !kept[usize::from(step(r, shift))]) {
+            let mut r = end;
+            loop {
+                let from = usize::from(step(old, i32::from(r))) * rb;
+                let to = self.at(r);
+                self.data.copy_within(from..from + rb, to);
+                r = step(r, -shift);
+                if !kept[usize::from(r)] {
+                    break;
+                }
+            }
+        }
     }
 
     fn paint(&mut self, core: &TermCore, glyphs: &mut Glyphs, row: u16, cursor: Option<Cursor>, focused: bool, stats: &Stats) {
@@ -151,7 +225,7 @@ impl Image {
             }));
         }
         let rb = self.row_bytes();
-        let at = usize::from(row) * rb;
+        let at = self.at(row);
         glyphs.paint_row(&mut self.data[at..at + rb], self.cols, palette::BG, &converted, cursor);
         stats.bump(&stats.0.rows, 1);
         stats.bump(&stats.0.paint_us, started.elapsed().as_micros() as u64);
@@ -168,8 +242,8 @@ impl Image {
             let n = bottom - top;
             if n > 0 {
                 if src >= 0 && src + n <= i64::from(self.rows) {
-                    let rb = self.row_bytes();
-                    self.data.copy_within(src as usize * rb..(src + n) as usize * rb, top as usize * rb);
+                    let repainted: Vec<u16> = frame.rows.iter().copied().filter(|r| *r < self.rows).collect();
+                    self.shift(frame.shift, top as u16, bottom as u16, &repainted);
                     stats.bump(&stats.0.shifts, 1);
                 } else {
                     // A range that does not fit the picture is drawn again, not trusted.
@@ -194,6 +268,199 @@ mod tests {
 
     fn p(text: &str, cursor: Option<(usize, usize)>) -> Preedit {
         Preedit { text: text.into(), cursor }
+    }
+
+    fn glyphs() -> Glyphs {
+        super::super::glyphs_at(&super::super::Look::default(), 120, 1.0).unwrap()
+    }
+
+    /// The rows of the test screen. The core takes a frame as a shift when at least half the rows match.
+    const R: u16 = 12;
+
+    /// A core of 20×R cells with 100 rows of history and its picture, painted whole once.
+    fn screen(glyphs: &mut Glyphs, bytes: &[u8]) -> (TermCore, Image) {
+        let mut core = TermCore::new(20, R, 100, palette::palette());
+        core.feed(bytes);
+        let mut image = Image::new(20, R, glyphs.metrics());
+        let frame = core.take_frame();
+        image.apply(&core, &frame, glyphs, true, &Stats::default());
+        (core, image)
+    }
+
+    /// The picture of the core's screen as it is now, every row painted afresh.
+    fn repainted(core: &TermCore, glyphs: &mut Glyphs) -> Vec<u8> {
+        let mut image = Image::new(20, R, glyphs.metrics());
+        let frame = Frame { rows: (0..R).collect(), full: true, shift_bottom: R, ..Frame::default() };
+        image.apply(core, &frame, glyphs, true, &Stats::default());
+        image.in_order()
+    }
+
+    fn lines(from: u32, to: u32) -> Vec<u8> {
+        (from..to).map(|i| format!("\r\nline {i}")).collect::<String>().into_bytes()
+    }
+
+    /// A screen full of lines `line 0` … `line 11`, the cursor hidden.
+    fn full() -> Vec<u8> {
+        [b"\x1b[?25lline 0".to_vec(), lines(1, u32::from(R))].concat()
+    }
+
+    /// Feeds `bytes`, applies the frame and checks the picture against a fresh one; returns the frame's shift.
+    fn step(core: &mut TermCore, image: &mut Image, glyphs: &mut Glyphs, bytes: &[u8], scroll: i32) -> Frame {
+        core.feed(bytes);
+        core.scroll(scroll);
+        let frame = core.take_frame();
+        let stats = Stats::default();
+        image.apply(core, &frame, glyphs, true, &stats);
+        assert_eq!(stats.shifts(), u64::from(frame.shift != 0), "the frame was taken as a shift: {frame:?}");
+        assert!(image.in_order() == repainted(core, glyphs), "the shifted picture differs from a full repaint: {frame:?}");
+        frame
+    }
+
+    #[test]
+    fn a_shift_by_one_turns_the_ring_and_copies_only_the_kept_rows() {
+        let mut g = glyphs();
+        let (mut core, mut image) = screen(&mut g, &full());
+        let frame = step(&mut core, &mut image, &mut g, &lines(12, 13), 0);
+        assert_eq!((frame.shift, frame.shift_top, frame.shift_bottom), (1, 0, 11));
+        assert_eq!(image.first, 1, "the ring turned by one row instead of moving eleven rows of pixels");
+        step(&mut core, &mut image, &mut g, &lines(13, 14), 0);
+        assert_eq!(image.first, 2);
+    }
+
+    #[test]
+    fn shifts_by_several_rows_and_by_half_the_screen_match_a_full_repaint() {
+        let mut g = glyphs();
+        let (mut core, mut image) = screen(&mut g, &full());
+        let frame = step(&mut core, &mut image, &mut g, &lines(12, 15), 0);
+        assert_eq!((frame.shift, image.first), (3, 3));
+        let frame = step(&mut core, &mut image, &mut g, &lines(15, 21), 0);
+        assert_eq!((frame.shift, image.first), (6, 9), "the largest shift the core takes: half the screen");
+        let frame = step(&mut core, &mut image, &mut g, &lines(21, 25), 0);
+        assert_eq!((frame.shift, image.first), (4, 1), "the ring wraps around its end");
+        // more new rows than the screen holds: nothing is left to shift, every row is drawn
+        assert_eq!(step(&mut core, &mut image, &mut g, &lines(25, 50), 0).shift, 0);
+        step(&mut core, &mut image, &mut g, &lines(50, 51), 0);
+    }
+
+    #[test]
+    fn scrolling_the_history_back_and_forth_turns_the_ring_both_ways() {
+        let mut g = glyphs();
+        let (mut core, mut image) = screen(&mut g, &[full(), lines(12, 40)].concat());
+        let frame = step(&mut core, &mut image, &mut g, b"", 1);
+        assert_eq!((frame.shift, frame.shift_top, frame.shift_bottom), (-1, 1, R), "one row back into the history");
+        assert_eq!(image.first, R - 1, "every row moved, none is kept: the ring turned back");
+        assert_eq!(step(&mut core, &mut image, &mut g, b"", 4).shift, -4);
+        assert_eq!(step(&mut core, &mut image, &mut g, b"", -2).shift, 2);
+        step(&mut core, &mut image, &mut g, b"", -3);
+        assert_eq!(core.display_offset(), 0);
+    }
+
+    #[test]
+    fn rows_outside_a_scroll_region_keep_their_pixels() {
+        let mut g = glyphs();
+        // a status row at the bottom, the region above it scrolls: the ring turns and the status row is copied back
+        let start = [b"\x1b[?25l\x1b[12;1H\x1b[7mstatus\x1b[0m\x1b[1;11r\x1b[1;1Hline 0".to_vec(), lines(1, 11)].concat();
+        let (mut core, mut image) = screen(&mut g, &start);
+        let frame = step(&mut core, &mut image, &mut g, b"\r\nf", 0);
+        assert_eq!((frame.shift, frame.shift_top, frame.shift_bottom), (1, 0, 10));
+        assert_eq!(image.first, 1);
+        // a region of seven rows in the middle, five rows kept around it
+        let frame = step(&mut core, &mut image, &mut g, b"\x1b[3;9r\x1b[9;1H\r\nx", 0);
+        assert_eq!((frame.shift, frame.shift_top, frame.shift_bottom, image.first), (1, 2, 8, 2));
+        // the same region scrolled down (a negative shift)
+        let frame = step(&mut core, &mut image, &mut g, b"\x1b[3;1H\x1bM", 0);
+        assert_eq!((frame.shift, frame.shift_top, frame.shift_bottom, image.first), (-1, 3, 9, 1));
+        step(&mut core, &mut image, &mut g, b"\x1b[r\x1b[12;1H\r\nz", 0);
+    }
+
+    /// Every slot of the ring filled with the number of the terminal row it shows.
+    fn numbered(glyphs: &Glyphs) -> Image {
+        let mut image = Image::new(4, R, glyphs.metrics());
+        let rb = image.row_bytes();
+        for r in 0..R {
+            let at = image.at(r);
+            image.data[at..at + rb].fill(r as u8);
+        }
+        image
+    }
+
+    fn shown(image: &Image) -> Vec<u8> {
+        image.in_order().chunks(image.row_bytes()).map(|row| row[0]).collect()
+    }
+
+    /// The core never gives such a frame (it takes a shift only when half the rows match), but a range with more
+    /// rows kept around it than moved is copied in place, and one shorter than its shift too; up and down.
+    #[test]
+    fn a_short_range_with_many_kept_rows_is_copied_in_place() {
+        let g = glyphs();
+        let mut image = numbered(&g);
+        image.shift(1, 2, 5, &[5]);
+        assert_eq!(image.first, 0, "three rows move, eight are kept: the ring stays");
+        assert_eq!(shown(&image), [0, 1, 3, 4, 5, 5, 6, 7, 8, 9, 10, 11], "rows 2..5 show rows 3..6; row 5 waits for its paint");
+        let mut image = numbered(&g);
+        image.shift(-2, 4, 7, &[2, 3]);
+        assert_eq!(shown(&image), [0, 1, 2, 3, 2, 3, 4, 7, 8, 9, 10, 11]);
+        let mut image = numbered(&g);
+        image.shift(3, 0, 2, &[]);
+        assert_eq!(shown(&image), [3, 4, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], "a range shorter than its shift");
+    }
+
+    #[test]
+    fn a_turn_copies_the_kept_rows_round_the_end_of_the_ring_in_chain_order() {
+        let g = glyphs();
+        let mut image = numbered(&g);
+        // rows 0, 1 and 11 kept, 2..10 move up by two, 9 and 10 wait for their paint
+        image.shift(2, 2, 9, &[9, 10]);
+        assert_eq!(image.first, 2, "seven rows move, three are kept: the ring turns");
+        assert_eq!(&shown(&image)[..9], [0, 1, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(shown(&image)[11], 11);
+        image.shift(-1, 1, 12, &[0]);
+        assert_eq!(image.first, 1);
+        assert_eq!(&shown(&image)[1..10], [0, 1, 4, 5, 6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn kept_rows_above_and_below_a_region_survive_a_turn_round_the_end_of_the_ring() {
+        let mut g = glyphs();
+        // a title on the first row, a status on the last, the rows between scroll: the last row's new slot is the
+        // old slot of the first row, so the first row must be copied before it is overwritten
+        let start = [
+            b"\x1b[?25l\x1b[1;1H\x1b[7mtitle\x1b[0m\x1b[12;1H\x1b[7mstatus\x1b[0m\x1b[2;11r\x1b[2;1Hline 1".to_vec(),
+            lines(2, 11),
+        ]
+        .concat();
+        let (mut core, mut image) = screen(&mut g, &start);
+        for i in 0..14 {
+            let frame = step(&mut core, &mut image, &mut g, format!("\r\nnew {i}").as_bytes(), 0);
+            assert_eq!((frame.shift, frame.shift_top, frame.shift_bottom), (1, 1, 10));
+        }
+        assert_eq!(image.first, 2, "14 turns of one row on a ring of 12");
+    }
+
+    #[test]
+    fn the_cursor_and_the_selection_are_drawn_where_they_are_after_a_shift() {
+        let mut g = glyphs();
+        // the cursor shown, a selection on row 3
+        let (mut core, mut image) = screen(&mut g, &full()[6..]);
+        core.select_start(3, 0, false, rustam_term::SelectKind::Cell);
+        core.select_update(3, 5, true);
+        step(&mut core, &mut image, &mut g, b"", 0);
+        let frame = step(&mut core, &mut image, &mut g, b"\r\nline 12", 0);
+        assert_eq!((frame.shift, image.first), (1, 1), "{frame:?}");
+        assert!(frame.rows.contains(&(R - 1)), "the cursor's new row is drawn: {frame:?}");
+        assert_eq!(core.selection_text().as_deref(), Some("line 3"), "the selection rode up with its text");
+        step(&mut core, &mut image, &mut g, b"\x1b[2;3H", 0);
+    }
+
+    #[test]
+    fn the_picture_is_handed_out_in_screen_order_around_the_seam() {
+        let mut g = glyphs();
+        let (mut core, mut image) = screen(&mut g, &full());
+        step(&mut core, &mut image, &mut g, &lines(12, 15), 0);
+        let rb = image.row_bytes();
+        let [(y0, head), (y1, tail)] = image.parts();
+        assert_eq!((y0, y1), (0, 9 * image.cell_h), "rows 0..9 stand before the seam, 9..12 after it");
+        assert_eq!((head.len(), tail.len()), (9 * rb, 3 * rb));
     }
 
     #[test]

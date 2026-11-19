@@ -258,7 +258,7 @@ fn bold_text_keeps_its_colour() {
 fn the_bell_does_nothing() {
     let (mut p, mut cx) = live(20, 5, 0);
     out(&mut p, &mut cx, b"x");
-    let before = p.image.data.clone();
+    let before = p.image.in_order();
     cx = Cx::default();
     p.inbox.borrow_mut().push_back((p.generation, ConnEvent::Message(Message::Output(b"\x07".to_vec()))));
     p.wake(&mut cx);
@@ -271,7 +271,7 @@ fn the_bell_does_nothing() {
     assert!(sent(&mut p).is_empty());
     assert!(p.local.launched.is_empty(), "no sound player, no helper");
     assert_eq!(p.state, PaneState::Live);
-    assert!(p.image.data == before);
+    assert!(p.image.in_order() == before);
 }
 
 #[test]
