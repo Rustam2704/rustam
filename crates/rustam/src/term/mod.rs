@@ -2,7 +2,6 @@
 //!
 //! Wake-up sources: the session socket (bytes land in `inbox`, `wake` sorts them out), the frame signal
 //! (`tick`), the one-shot end of a synchronized-output block (`timer`), and the window's own events.
-#![allow(dead_code)] // The embedding in `ui/` comes with the next piece.
 
 mod behave;
 mod image;
@@ -77,15 +76,19 @@ impl Stats {
     fn bump(&self, cell: &Cell<u64>, n: u64) {
         cell.set(cell.get() + n);
     }
+    #[cfg(test)]
     pub fn frames(&self) -> u64 {
         self.0.frames.get()
     }
+    #[cfg(test)]
     pub fn rows(&self) -> u64 {
         self.0.rows.get()
     }
+    #[cfg(test)]
     pub fn shifts(&self) -> u64 {
         self.0.shifts.get()
     }
+    #[cfg(test)]
     pub fn copied(&self) -> u64 {
         self.0.copied.get()
     }
@@ -274,6 +277,7 @@ impl Pane {
         })
     }
 
+    #[cfg(test)]
     pub fn state(&self) -> &PaneState {
         &self.state
     }

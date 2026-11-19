@@ -351,7 +351,8 @@ pub(super) fn button_with(key: Key, label: &str, danger: bool, focused: bool) ->
     n.flex.align = Align::Center;
     n.style.radius = 6.0;
     n.style.padding = Edges { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 };
-    let (normal, hover, pressed) = if danger { (rgba(78, 32, 32), rgba(104, 40, 38), rgba(130, 48, 44)) } else { (rgba(30, 38, 44), rgba(28, 50, 62), rgba(20, 65, 87)) };
+    use super::widgets::{BUTTON_BG, DANGER_BG, DANGER_HOVER, DANGER_PRESSED, HOVER, PRESSED};
+    let (normal, hover, pressed) = if danger { (DANGER_BG, DANGER_HOVER, DANGER_PRESSED) } else { (BUTTON_BG, HOVER, PRESSED) };
     n.style.fill = Some(Fills { normal, hover: Some(hover), pressed: Some(pressed), disabled: None, selected: None });
     n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
@@ -361,7 +362,8 @@ pub(super) fn button_with(key: Key, label: &str, danger: bool, focused: bool) ->
 /// One of two buttons of a choice (the program of a new session): the chosen one is filled.
 fn choice(k: usize, label: &str, chosen: bool, focused: bool) -> Node {
     let mut n = button(k, label, false, focused);
-    if chosen { n.style.fill = Some(Fills { normal: rgba(20, 65, 87), hover: Some(rgba(24, 76, 102)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None }); }
+    use super::widgets::{CHOSEN_HOVER, PRESSED};
+    if chosen { n.style.fill = Some(Fills { normal: PRESSED, hover: Some(CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None }); }
     n
 }
 /// A line of text across the dialog, wrapped.
@@ -489,7 +491,7 @@ pub(super) fn card(key: Key, width: f32) -> Node {
     col.flex = Flex { gap: 12.0, align: Align::Stretch, justify: Justify::Start, wrap: None };
     col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
     col.style.radius = 10.0;
-    col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
+    col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
     col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
     col
 }

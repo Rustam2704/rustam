@@ -47,18 +47,15 @@ pub(super) fn press(ui: &mut Ui, cx: &mut Cx, keysym: u32, shift: bool) {
 // ---- the composer ----
 pub(super) type Started = Rc<RefCell<Vec<SessionRequest>>>;
 /// A window with a saved conversation (row 1, Claude Code's id "conv-1") whose reader is open and read; starting a session
-/// is replaced by a log, and the state file lives in the temp folder.
-pub(super) fn compose_rig(name: &str) -> (Ui, Cx, Started) {
+/// is replaced by a log, and the state file lives in the test's own folder (`TestDir`, removed when the caller drops it).
+pub(super) fn compose_rig(name: &str) -> (Ui, Cx, Started, crate::ui::test_dir::TestDir) {
     let project = ProjectRow { id: 0, name: "p".into(), path: "/p".into(), dir: "/tmp/p".into(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: None };
     let mut saved = row(1, None, Some("/nowhere/a.jsonl"));
     saved.claude = Some("conv-1".into());
     let model = Model { projects: vec![project], sessions: vec![saved], ..Model::default() };
     let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
-    let dir = std::env::temp_dir().join(format!("rustam-t40-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("window.json");
-    let _ = std::fs::remove_file(&file);
-    ui.open_state(file);
+    let file = crate::ui::test_dir::TestDir::new("t40", name).file("window.json");
+    ui.open_state(file.to_path_buf());
     let started: Started = Rc::default();
     let log = started.clone();
     ui.link.hooks.start = Box::new(move |request| { log.borrow_mut().push(request); Ok(PendingSession { id: "n1".into(), job: 7 }) });
@@ -67,7 +64,7 @@ pub(super) fn compose_rig(name: &str) -> (Ui, Cx, Started) {
     ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
     cx.take_marks(Rect::new(0, 0, 1405, 942));
     open(&mut ui, &mut cx, transcript());
-    (ui, cx, started)
+    (ui, cx, started, file)
 }
 pub(super) fn centre(ui: &Ui, key: Key) -> (f64, f64) { let b = ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect; (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2)) }
 pub(super) fn click(ui: &mut Ui, cx: &mut Cx, (x, y): (f64, f64)) {

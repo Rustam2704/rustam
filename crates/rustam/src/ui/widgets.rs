@@ -21,6 +21,20 @@ pub const EDGE: Color = Color { r: 58, g: 66, b: 73, a: 255 };
 pub const POPUP_BG: Color = Color { r: 24, g: 29, b: 33, a: 255 };
 /// The red of an error and of a dangerous item.
 pub const DANGER: Color = Color { r: 240, g: 106, b: 96, a: 255 };
+/// The fill of a selected row, a chosen choice and the account plate.
+pub const SELECTED: Color = Color { r: 13, g: 52, b: 73, a: 255 };
+/// The fill of a pressed list row and of the pressed account plate.
+pub const ROW_PRESSED: Color = Color { r: 24, g: 58, b: 75, a: 255 };
+/// The ground of a choice that is not chosen (the reader's tool buttons, the pickers' tiles).
+pub const CHOICE_BG: Color = Color { r: 18, g: 28, b: 34, a: 255 };
+/// The ground of a dialog's button.
+pub const BUTTON_BG: Color = Color { r: 30, g: 38, b: 44, a: 255 };
+/// The fill of a chosen dialog choice under the pointer.
+pub const CHOSEN_HOVER: Color = Color { r: 24, g: 76, b: 102, a: 255 };
+/// The ground of a dialog's dangerous button, plain, under the pointer and pressed.
+pub const DANGER_BG: Color = Color { r: 78, g: 32, b: 32, a: 255 };
+pub const DANGER_HOVER: Color = Color { r: 104, g: 40, b: 38, a: 255 };
+pub const DANGER_PRESSED: Color = Color { r: 130, g: 48, b: 44, a: 255 };
 /// The height of a row of the lists (projects, sessions, the rail) and of an icon button.
 pub const ROW_H: f32 = 40.0;
 /// The height of a section head of the lists (`section_header`).

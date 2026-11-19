@@ -145,7 +145,7 @@ impl Strip {
             row.size.w = fill(); row.size.h = fixed(BAR);
             row.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
             let mut plate = self.badge(bar_key(), 40.0);
-            plate.style.fill = Some(Fills { normal: rgba(13, 52, 73), hover: Some(rgba(20, 65, 87)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None });
+            plate.style.fill = Some(Fills { normal: super::widgets::SELECTED, hover: Some(super::widgets::PRESSED), pressed: Some(super::widgets::ROW_PRESSED), disabled: None, selected: None });
             plate.behave = behave;
             row.children.push(plate);
             return row;

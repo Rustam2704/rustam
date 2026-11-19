@@ -165,7 +165,7 @@ mod tests {
 
     #[test]
     fn a_picture_on_the_board_is_saved_in_the_paste_folder_and_attached_with_its_thumbnail() {
-        let (mut ui, mut cx, started) = compose_rig("picture");
+        let (mut ui, mut cx, started, _dir) = compose_rig("picture");
         let dir = folder("picture");
         ui.reader.paste_dir = Some(dir.clone());
         into_composer(&mut ui, &mut cx);
@@ -260,7 +260,7 @@ mod tests {
         let dir = folder("drop");
         let file = dir.join("shot.png");
         std::fs::write(&file, png(30, 60)).unwrap();
-        let (mut ui, mut cx, _) = compose_rig("drop");
+        let (mut ui, mut cx, _, _dir) = compose_rig("drop");
         let text = centre(&ui, READER_SCROLL);
         assert!(!ui.accepts_drop(text.0, text.1), "the conversation's text takes no drop");
         let (x, y) = centre(&ui, compose_field_key());
@@ -310,7 +310,7 @@ mod tests {
         assert_eq!(save_picture(&dir, now, "image/png", b"not a picture").err().as_deref(), Some("Could not read the image: image/png could not be decoded"));
         let blocked = small.join("paste");
         assert!(save_picture(&blocked, now, "image/png", &png(4, 4)).err().is_some_and(|e| e.starts_with("Could not save the pasted image: ")), "a folder under a file cannot be made");
-        let (mut ui, mut cx, _) = compose_rig("errors");
+        let (mut ui, mut cx, _, _dir) = compose_rig("errors");
         ui.reader.paste_dir = Some(dir.clone());
         into_composer(&mut ui, &mut cx);
         ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Picture { mime: "image/webp".into(), bytes: b"RIFF0000WEBP".to_vec() } }, &mut cx);
@@ -346,7 +346,7 @@ mod tests {
         let dir = folder("attach");
         let file = dir.join("shot.png");
         std::fs::write(&file, png(30, 60)).unwrap();
-        let (mut ui, mut cx, _) = compose_rig("attach");
+        let (mut ui, mut cx, _, _dir) = compose_rig("attach");
         ui.run_script(ScriptAction::ComposeAttach(file.clone()), &mut cx);
         assert_eq!((ui.reader.focus(), value(&ui)), (Focus::Compose, format!("@{} ", file.display())));
         assert_eq!(thumbs_of(&ui)[0].size, Some((18, 36)), "a box of 24×36, the picture inside it");

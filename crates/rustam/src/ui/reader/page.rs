@@ -325,7 +325,8 @@ fn button(key: Key, label: &'static str, width: f32, selected: bool, works: bool
     button.size.w = fixed(width); button.size.h = fixed(32.0);
     button.flex.align = Align::Center;
     button.style.radius = 6.0; button.style.padding.left = 12.0;
-    button.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: Some(rgba(13, 52, 73)) });
+    use super::super::widgets::{CHOICE_BG, HOVER, PRESSED, SELECTED};
+    button.style.fill = Some(Fills { normal: CHOICE_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: Some(SELECTED) });
     button.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Arrow, ..Behave::default() };
     button.children.push(text_node(key.child_text("label"), label, TEXT, 12.0, false));
     if works { button } else { dimmed(button) }
@@ -645,7 +646,7 @@ mod tests {
     }
     #[test]
     fn the_search_field_edits_like_a_field_and_ctrl_f_selects_its_text() {
-        let (mut ui, mut cx, _) = compose_rig("find");
+        let (mut ui, mut cx, _, _dir) = compose_rig("find");
         chord(&mut ui, &mut cx, 'f', false);
         assert_eq!(ui.reader.focus(), Focus::Search);
         type_in(&mut ui, &mut cx, "needlex");
