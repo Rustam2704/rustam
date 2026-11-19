@@ -12,7 +12,7 @@
 //! - "when session S has ended, move its conversation C to the trash": `Deleting.after_close`, here and nowhere else.
 //!   It is set only when the polite close of S was asked (the same path as the menu's "Close"); it goes when the end of
 //!   S comes (the program's state `Exited` or the session gone — the news that brings the strip "Session ended"), when
-//!   the close is refused (the choice's "Отмена", a close that could not be sent) and with the window (it is never saved);
+//!   the close is refused (the choice's "Cancel", a close that could not be sent) and with the window (it is never saved);
 //!   the news of another session never touches it;
 //! - a stop of a background job in flight: `Stops`, the command runs on a worker and its result comes back as an event
 //!   into the window's loop.

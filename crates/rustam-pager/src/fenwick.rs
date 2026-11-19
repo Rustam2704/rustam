@@ -1,9 +1,9 @@
-//! Дерево Фенвика по длинам «слотов» абзацев: сумма префикса, смена одного
-//! значения, дописывание и поиск по смещению — всё за O(log n).
+//! A Fenwick tree over the lengths of paragraph "slots": a prefix sum, a change of one
+//! value, an append and a search by offset, all in O(log n).
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Fenwick {
-    /// 1-индексное дерево; `tree[0]` не используется.
+    /// A 1-indexed tree; `tree[0]` is not used.
     tree: Vec<i64>,
 }
 
@@ -12,7 +12,7 @@ impl Fenwick {
         Self { tree: vec![0] }
     }
 
-    /// Построение за O(n).
+    /// Building in O(n).
     pub fn from_values(values: &[i64]) -> Self {
         let n = values.len();
         let mut tree = Vec::with_capacity(n + 1);
@@ -32,7 +32,7 @@ impl Fenwick {
         self.tree.len() - 1
     }
 
-    /// Сумма первых `count` значений.
+    /// The sum of the first `count` values.
     pub fn prefix(&self, count: usize) -> i64 {
         let mut i = count.min(self.len());
         let mut sum = 0;
@@ -43,7 +43,7 @@ impl Fenwick {
         sum
     }
 
-    /// Прибавить `delta` к значению с номером `index` (с нуля).
+    /// Adds `delta` to the value with the index `index` (from zero).
     pub fn add(&mut self, index: usize, delta: i64) {
         let n = self.len();
         let mut i = index + 1;
@@ -53,15 +53,15 @@ impl Fenwick {
         }
     }
 
-    /// Дописать значение в конец.
+    /// Appends a value to the end.
     pub fn push(&mut self, value: i64) {
         let i = self.tree.len();
         let node = value + self.prefix(i - 1) - self.prefix(i - i.isolate_lowest_one());
         self.tree.push(node);
     }
 
-    /// Сколько первых значений даёт сумму не больше `y` (значения неотрицательны).
-    /// Это номер (с нуля) слота, в котором лежит точка `y`.
+    /// How many first values give a sum of at most `y` (the values are non-negative).
+    /// This is the index (from zero) of the slot that holds the point `y`.
     pub fn find(&self, y: i64) -> usize {
         let n = self.len();
         if n == 0 {

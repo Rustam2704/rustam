@@ -95,7 +95,7 @@ fn deleting_an_open_session_closes_it_and_trashes_its_conversation_only_at_its_e
 }
 #[test]
 fn a_refused_close_deletes_nothing_and_nothing_waits() {
-    // The choice's "Отмена".
+    // The choice's "Cancel".
     let (mut r, calls, sent) = granted("m5-cancel", None);
     r.ui.run_act(Act::Delete, Target::Session(1), &mut r.cx);
     r.ui.dialog_button(1, &mut r.cx);

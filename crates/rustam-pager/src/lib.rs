@@ -1,9 +1,9 @@
-//! Данные для показа очень длинного текста из абзацев (читалка транскрипта).
+//! The data for showing a very long text made of paragraphs (the transcript reader).
 //!
-//! Без рисования и без Wayland. Крейт хранит абзацы, запомненные высоты и
-//! найденные совпадения, а на вопрос «что сейчас видно» отвечает списком
-//! абзацев с местами. Места считаются деревом сумм (Фенвика): запрос места и
-//! смена одной высоты — за O(log n). Ни потоков, ни часов, ни таймеров.
+//! No drawing and no Wayland. The crate keeps the paragraphs, the remembered heights and
+//! the found hits, and answers the question "what is visible now" with a list of
+//! paragraphs with their places. Places are computed by a sum tree (Fenwick): a place query and
+//! a change of one height take O(log n). No threads, no clocks, no timers.
 
 mod fenwick;
 mod search;
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use fenwick::Fenwick;
 use search::{Needle, Scratch};
 
-/// Абзац. `id` устойчив между перезагрузками списка.
+/// A paragraph. `id` is stable between reloads of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub id: u64,
@@ -23,7 +23,7 @@ pub struct Item {
     pub text: String,
 }
 
-/// Место абзаца: `y` — от начала всего текста, в точках.
+/// The place of a paragraph: `y` is from the start of the whole text, in points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Placed {
     pub index: usize,
@@ -31,7 +31,7 @@ pub struct Placed {
     pub height: i32,
 }
 
-/// Ответ на «что показать».
+/// The answer to "what to show".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
     pub items: Vec<Placed>,
@@ -39,7 +39,7 @@ pub struct Window {
     pub total: i64,
 }
 
-/// Совпадение: байтовые границы в `Item.text`, по границам знаков.
+/// A hit: byte bounds in `Item.text`, on character boundaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hit {
     pub item: usize,
@@ -49,15 +49,15 @@ pub struct Hit {
 
 pub struct Pager {
     items: Vec<Item>,
-    /// Запомненные высоты на текущей ширине; `None` — не измерен.
+    /// The remembered heights at the current width; `None` means not measured.
     heights: Vec<Option<i32>>,
-    /// Слоты `высота (или оценка) + зазор` по абзацам.
+    /// The slots `height (or estimate) + gap` per paragraph.
     fen: Fenwick,
     width: i32,
     estimate: i32,
     gap: i32,
     offset: i64,
-    /// Последняя известная высота окна просмотра (0 — не известна).
+    /// The last known height of the viewport (0 means unknown).
     viewport: i32,
     query: String,
     case_sensitive: bool,
@@ -66,8 +66,8 @@ pub struct Pager {
 }
 
 impl Pager {
-    /// `estimate` — высота неизмеренного абзаца, `gap` — зазор между абзацами.
-    /// Ширина до `set_width` равна 0.
+    /// `estimate` is the height of an unmeasured paragraph, `gap` is the gap between paragraphs.
+    /// The width is 0 until `set_width`.
     pub fn new(estimate: i32, gap: i32) -> Self {
         Self {
             items: Vec::new(),
@@ -98,7 +98,7 @@ impl Pager {
         self.heights[index].unwrap_or(self.estimate).max(0)
     }
 
-    /// Запоминает высоту, возвращает изменение слота.
+    /// Remembers a height, returns the change of the slot.
     fn set_height(&mut self, index: usize, height: i32) -> i64 {
         let height = height.max(0);
         let delta = self.slot(Some(height)) - self.slot(self.heights[index]);
@@ -107,12 +107,12 @@ impl Pager {
         delta
     }
 
-    /// Верх абзаца от начала текста.
+    /// The top of a paragraph from the start of the text.
     pub fn y_of(&self, index: usize) -> i64 {
         self.fen.prefix(index)
     }
 
-    /// Абзац, в чьём слоте лежит точка `y` (за концом — последний).
+    /// The paragraph whose slot holds the point `y` (past the end, the last one).
     pub fn index_at(&self, y: i64) -> Option<usize> {
         let n = self.items.len();
         if n == 0 {
@@ -121,7 +121,7 @@ impl Pager {
         Some(self.fen.find(y.max(0)).min(n - 1))
     }
 
-    /// Первый видимый абзац и его место на экране (`y - offset`, не больше нуля).
+    /// The first visible paragraph and its place on the screen (`y - offset`, at most zero).
     fn anchor(&self) -> Option<(usize, i64)> {
         let index = self.index_at(self.offset)?;
         Some((index, self.y_of(index) - self.offset))
@@ -136,7 +136,7 @@ impl Pager {
         self.offset = self.offset.clamp(0, max);
     }
 
-    /// Абзацы, пересекающие `[lo, hi)`, с текущими (возможно оценочными) высотами.
+    /// The paragraphs crossing `[lo, hi)`, with their current (possibly estimated) heights.
     fn placed_range(&self, lo: i64, hi: i64) -> Vec<Placed> {
         let Some(first) = self.index_at(lo) else {
             return Vec::new();
@@ -156,9 +156,9 @@ impl Pager {
         out
     }
 
-    /// Новый список. Высоты абзацев с тем же id и тем же текстом сохраняются;
-    /// первый видимый абзац (по id) остаётся на том же месте экрана, а если его
-    /// больше нет — ближайший следующий уцелевший.
+    /// A new list. The heights of paragraphs with the same id and the same text are kept;
+    /// the first visible paragraph (by id) stays at the same place on the screen, and if it
+    /// is gone, the nearest following survivor does.
     pub fn set_items(&mut self, items: Vec<Item>) {
         let new_index: HashMap<u64, usize> =
             items.iter().enumerate().map(|(i, it)| (it.id, i)).collect();
@@ -201,8 +201,8 @@ impl Pager {
         self.current = None;
     }
 
-    /// Дописать в конец. Если смещение было у самого низа — остаётся у низа.
-    /// «Низ» известен по последнему `window`/`scroll_by`/`scroll_to_end`.
+    /// Appends to the end. If the offset was at the very bottom, it stays at the bottom.
+    /// The "bottom" is known from the last `window`/`scroll_by`/`scroll_to_end`.
     pub fn append(&mut self, items: Vec<Item>) {
         let stick = self.viewport > 0 && self.at_end(self.viewport);
         let from = self.items.len();
@@ -218,7 +218,7 @@ impl Pager {
         self.find_in(from);
     }
 
-    /// Другая ширина — высоты забываются, первый видимый абзац остаётся на месте.
+    /// Another width: the heights are forgotten, the first visible paragraph stays in place.
     pub fn set_width(&mut self, width: i32) {
         if width == self.width {
             return;
@@ -227,8 +227,8 @@ impl Pager {
         self.forget_heights();
     }
 
-    /// Измеренное устарело при той же ширине (другой размер шрифта) — высоты забываются,
-    /// первый видимый абзац остаётся на месте.
+    /// The measurements are stale at the same width (another font size): the heights are forgotten,
+    /// the first visible paragraph stays in place.
     pub fn forget_heights(&mut self) {
         let anchor = self.anchor();
         self.heights.fill(None);
@@ -264,7 +264,7 @@ impl Pager {
         &self.items[index]
     }
 
-    /// Измеренные высоты плюс оценка для неизмеренных плюс зазоры.
+    /// The measured heights plus the estimate for the unmeasured ones plus the gaps.
     pub fn total(&self) -> i64 {
         if self.items.is_empty() {
             return 0;
@@ -276,7 +276,7 @@ impl Pager {
         self.offset
     }
 
-    /// Смещение прижимается к `[0, total - viewport]`.
+    /// The offset is clamped to `[0, total - viewport]`.
     pub fn scroll_by(&mut self, dy: i64, viewport: i32) {
         self.viewport = viewport;
         self.offset = self.offset.saturating_add(dy);
@@ -292,10 +292,10 @@ impl Pager {
         self.offset >= self.total() - i64::from(viewport.max(0))
     }
 
-    /// Что показать: абзацы, пересекающие `[offset - margin, offset + viewport + margin)`.
-    /// Неизмеренные среди них измеряются через `measure(item, width)` и запоминаются.
-    /// Уточнение высот выше первого видимого абзаца сдвигает смещение на ту же
-    /// величину, а у самого низа смещение остаётся у низа: видимый текст не прыгает.
+    /// What to show: the paragraphs crossing `[offset - margin, offset + viewport + margin)`.
+    /// The unmeasured ones among them are measured through `measure(item, width)` and remembered.
+    /// Refined heights above the first visible paragraph shift the offset by the same
+    /// amount, and at the very bottom the offset stays at the bottom: the visible text does not jump.
     pub fn window(
         &mut self,
         viewport: i32,
@@ -342,8 +342,8 @@ impl Pager {
         }
     }
 
-    /// Поиск по данным. Пустой запрос очищает. Без учёта регистра — по
-    /// `to_lowercase` знаков. Возвращает число совпадений.
+    /// A search over the data. An empty query clears it. Case-insensitive search goes by
+    /// the `to_lowercase` of characters. Returns the number of hits.
     pub fn search(&mut self, query: &str, case_sensitive: bool) -> usize {
         self.query = query.to_owned();
         self.case_sensitive = case_sensitive;
@@ -357,7 +357,7 @@ impl Pager {
         self.find_in(0);
     }
 
-    /// Дописывает совпадения запроса в абзацах начиная с `from`.
+    /// Appends the query's hits in the paragraphs starting from `from`.
     fn find_in(&mut self, from: usize) {
         if self.query.is_empty() {
             return;
@@ -387,8 +387,8 @@ impl Pager {
         true
     }
 
-    /// Следующее совпадение по кругу. Пока текущего нет — первое совпадение,
-    /// чей абзац начинается не выше текущего смещения (иначе первое).
+    /// The next hit, wrapping around. While there is no current one, the first hit
+    /// whose paragraph starts no higher than the current offset (otherwise the first).
     pub fn next_hit(&mut self) -> Option<&Hit> {
         let n = self.hits.len();
         if n == 0 {
@@ -407,8 +407,8 @@ impl Pager {
         self.hits.get(index)
     }
 
-    /// Предыдущее совпадение по кругу. Пока текущего нет — последнее
-    /// совпадение выше текущего смещения (иначе последнее).
+    /// The previous hit, wrapping around. While there is no current one, the last
+    /// hit above the current offset (otherwise the last).
     pub fn prev_hit(&mut self) -> Option<&Hit> {
         let n = self.hits.len();
         if n == 0 {
@@ -427,9 +427,9 @@ impl Pager {
         self.hits.get(index)
     }
 
-    /// Ставит смещение так, что верх абзаца совпадения лежит на трети экрана;
-    /// абзацы между верхом экрана и совпадением измеряются, если не были.
-    /// Совпадение становится текущим.
+    /// Sets the offset so that the top of the hit's paragraph lies at a third of the screen;
+    /// the paragraphs between the top of the screen and the hit are measured if they were not.
+    /// The hit becomes the current one.
     pub fn reveal_hit(
         &mut self,
         hit: usize,
@@ -465,7 +465,7 @@ impl Pager {
         }
     }
 
-    /// Совпадения одного абзаца (для подсветки видимых).
+    /// The hits of one paragraph (for highlighting the visible ones).
     pub fn hits_in(&self, item: usize) -> &[Hit] {
         let from = self.hits.partition_point(|h| h.item < item);
         let to = self.hits.partition_point(|h| h.item <= item);

@@ -188,11 +188,11 @@ fn topdir_is_topmost_dir_with_same_device() {
 #[test]
 fn volume_trash_choice() {
     let top = Path::new("/mnt/usb");
-    // .Trash со sticky-битом (и не ссылка) -> .Trash/$uid, запасной .Trash-$uid следом.
+    // .Trash with the sticky bit (and not a link) -> .Trash/$uid, with the fallback .Trash-$uid after it.
     let ok = volume_trash_candidates(top, 1000, &|_| true);
     assert_eq!(ok[0], PathBuf::from("/mnt/usb/.Trash/1000"));
     assert_eq!(ok[1], PathBuf::from("/mnt/usb/.Trash-1000"));
-    // Без sticky или ссылка -> только .Trash-$uid.
+    // Without sticky, or a link -> only .Trash-$uid.
     let bad = volume_trash_candidates(top, 1000, &|_| false);
     assert_eq!(bad, vec![PathBuf::from("/mnt/usb/.Trash-1000")]);
 }
@@ -218,6 +218,6 @@ fn sticky_real_dir_check_on_disk() {
     assert_eq!(pick(&root.join("vol-plain")), root.join("vol-plain/.Trash-1000"));
     assert_eq!(pick(&root.join("vol-link")), root.join("vol-link/.Trash-1000"));
     assert_eq!(pick(&root.join("vol-missing")), root.join("vol-missing/.Trash-1000"));
-    // Устройство файла и корзины в песочнице одно (проверка, что тесты не лезут на другой том).
+    // The file and the trash in the sandbox share one device (a check that the tests do not reach another volume).
     assert_eq!(fs::metadata(&sticky).unwrap().dev(), fs::metadata(&plain).unwrap().dev());
 }

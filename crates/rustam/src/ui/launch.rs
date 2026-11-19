@@ -572,7 +572,7 @@ impl Ui {
         let (dir, name, project_id) = (project.dir.clone(), project.name.clone(), project.id);
         self.begin(dir, project_id, &name, None, None, None, cx)
     }
-    /// "Возобновить" on the card of the selected dead tab: the same launch as "+", with the tab's name and its conversation.
+    /// "Resume" on the card of the selected dead tab: the same launch as "+", with the tab's name and its conversation.
     pub fn resume_tab(&mut self, cx: &mut Cx) -> bool {
         let Some(session) = selected_card(&self.model, &self.state).filter(|c| c.can_resume).map(|c| c.session.clone()) else { return false };
         self.resume_dead(&session, cx)
@@ -808,7 +808,7 @@ impl Ui {
     /// resumed conversation (the reader's composer); it is not used without `resume`.
     ///
     /// Every start goes through here (the "+" button, the menu's Resume and Fork, `--open-resume`, the reader's Send, the
-    /// card's "Возобновить"), so here is where a conversation is not opened twice (the old hub's dedupe, not for Fork):
+    /// card's "Resume"), so here is where a conversation is not opened twice (the old hub's dedupe, not for Fork):
     /// when a tab runs it, that tab is selected and nothing starts; its dead tabs are replaced by the new one once it is up.
     /// A conversation that runs outside this window (in another terminal, as a background session) is not resumed a second
     /// time: a toast says where it runs (`refuse_running`).

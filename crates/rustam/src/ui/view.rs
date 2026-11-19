@@ -35,7 +35,7 @@ pub struct ViewState {
     pub note: Option<String>,
     /// A session started from this window has not shown up yet: the "+" button is dimmed.
     pub launching: bool,
-    /// The lists "кто жив" of the rustam sessions and their requests (see `bar.rs`).
+    /// The lists "Who's alive" of the rustam sessions and their requests (see `bar.rs`).
     pub bars: Bars,
     /// The row of a conversation running in another terminal whose reader the owner opened with "Read" (its card shows
     /// otherwise). Cleared by every change of the selection, so the card is what a chosen row shows first.

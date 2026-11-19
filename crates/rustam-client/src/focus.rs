@@ -11,7 +11,7 @@ const SCRIPTING_IFACE: &str = "org.kde.kwin.Scripting";
 const SCRIPT_IFACE: &str = "org.kde.kwin.Script";
 const SCRIPT_NAME: &str = "rustam-focus";
 
-// оригинал: `hub/sys/focus.rs:5` (разбор строки stat вынесен в `parent_from_stat`)
+// original: `hub/sys/focus.rs:5` (parsing the stat line is moved out into `parent_from_stat`)
 pub fn ancestors(pid: u32) -> Vec<u32> {
     let mut chain = Vec::new();
     let mut current = pid;
@@ -27,19 +27,19 @@ pub fn ancestors(pid: u32) -> Vec<u32> {
 }
 
 /// Parent pid from a `/proc/<pid>/stat` line. The command name is parenthesized and may itself contain spaces or ')'.
-// оригинал: `hub/sys/focus.rs:13-15`
+// original:`hub/sys/focus.rs:13-15`
 fn parent_from_stat(stat: &str) -> Option<u32> {
     let (_, rest) = stat.rsplit_once(')')?;
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
-// оригинал: `hub/sys/focus.rs:21`
+// original:`hub/sys/focus.rs:21`
 fn kwin_script(pids: &[u32]) -> String {
     let list = pids.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
     format!("const pids = [{list}];\nfor (const w of workspace.windowList()) {{\n    if (pids.indexOf(w.pid) >= 0) {{\n        w.minimized = false;\n        workspace.activeWindow = w;\n        break;\n    }}\n}}\n")
 }
 
-// оригинал: `hub/sys/focus.rs:26` (зовёт KWin через zbus; у blocking-прокси нет тайм-аута 5000 мс на вызов)
+// original: `hub/sys/focus.rs:26` (it calls KWin through zbus; the blocking proxy has no 5000 ms timeout per call)
 fn kwin_proxy<'a>(connection: &'a Connection, path: &'a str, interface: &'a str) -> Result<Proxy<'a>, String> {
     Proxy::new(connection, KWIN, path, interface).map_err(|e| e.to_string())
 }
@@ -62,7 +62,7 @@ fn script_object(number: i32, name: &str) -> Result<String, String> {
     Ok(format!("/Scripting/Script{number}"))
 }
 
-// оригинал: `hub/sys/focus.rs:31` (там имя скрипта постоянное; здесь — своё у каждого запроса, `script_for_request`)
+// original: `hub/sys/focus.rs:31` (there the script name is constant; here each request has its own, `script_for_request`)
 /// `connection`: the session bus connection to call KWin on (`None`: one of its own, opened here).
 fn activate_kwin(pids: &[u32], connection: Option<&Connection>) -> Result<(), String> {
     let dir = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(env::temp_dir);
@@ -85,7 +85,7 @@ fn activate_kwin(pids: &[u32], connection: Option<&Connection>) -> Result<(), St
     result
 }
 
-// оригинал: `hub/sys/focus.rs:50`
+// original:`hub/sys/focus.rs:50`
 fn activate_x11(pids: &[u32]) -> Result<(), String> {
     for pid in pids {
         let output = Command::new("xdotool").args(["search", "--pid", &pid.to_string()])
@@ -100,7 +100,7 @@ fn activate_x11(pids: &[u32]) -> Result<(), String> {
     Err("No window found for this process".into())
 }
 
-// оригинал: `hub/sys/focus.rs:64`
+// original:`hub/sys/focus.rs:64`
 pub fn activate_window_for(pids: &[u32]) -> Result<(), String> { activate_window_on(pids, None) }
 /// `activate_window_for` with KWin called on this bus connection (the window's one, `Sessions`); blocking, so it runs
 /// on a worker thread there.
@@ -109,14 +109,14 @@ pub fn activate_window_on(pids: &[u32], connection: Option<&Connection>) -> Resu
 }
 
 /// Process monitor for `pid`: btop when `btop_installed`, otherwise htop. Returns (program, args).
-// оригинал: `hub/sys/focus.rs:76`
+// original:`hub/sys/focus.rs:76`
 fn monitor_command(pid: u32, btop_installed: bool) -> (&'static str, Vec<String>) {
     let number = pid.to_string();
     if btop_installed { ("btop", vec!["--filter".into(), number]) } else { ("htop", vec!["-p".into(), number]) }
 }
 
 /// Terminal command line: kitty (`--title "<monitor> pid <pid>" <monitor> <args>`) or, as fallback, xterm (`-e <monitor> <args>`).
-// оригинал: `hub/sys/focus.rs:77-79,83-84`
+// original:`hub/sys/focus.rs:77-79,83-84`
 fn terminal_args(terminal: &str, pid: u32, monitor: &str, monitor_args: &[String]) -> Vec<String> {
     let mut args = if terminal == "kitty" { vec!["--title".to_owned(), format!("{monitor} pid {pid}"), monitor.to_owned()] } else { vec!["-e".to_owned(), monitor.to_owned()] };
     args.extend(monitor_args.iter().cloned());
@@ -127,7 +127,7 @@ fn terminal_args(terminal: &str, pid: u32, monitor: &str, monitor_args: &[String
 /// xterm when kitty is not installed; btop when installed, otherwise htop. The caller launches the first one that
 /// starts through its own event loop (`rustam_data::sys::proc::spawn_detached`: the child is reaped by a pidfd
 /// source, no waiting thread) — this crate starts nothing itself.
-// оригинал: `hub/sys/focus.rs:69`
+// original:`hub/sys/focus.rs:69`
 pub fn monitor_commands(pid: u32) -> Vec<Command> {
     let (monitor, monitor_args) = monitor_command(pid, which("btop"));
     ["kitty", "xterm"].into_iter().map(|terminal| {
@@ -137,7 +137,7 @@ pub fn monitor_commands(pid: u32) -> Vec<Command> {
     }).collect()
 }
 
-// оригинал: `hub/sys/focus.rs:91`
+// original:`hub/sys/focus.rs:91`
 fn which(program: &str) -> bool {
     env::var_os("PATH").map(|path| env::split_paths(&path).any(|dir| dir.join(program).is_file())).unwrap_or(false)
 }

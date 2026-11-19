@@ -18,7 +18,7 @@ fn type_chars(e: &mut Editor, s: &str) {
     }
 }
 
-/// «é» из двух кодовых точек, эмодзи с модификатором, флаг, «й» в обоих видах.
+/// An «é» made of two code points, an emoji with a modifier, a flag, a «й» in both forms.
 const CLUSTERS: [&str; 5] = ["e\u{301}", "👍🏽", "🇺🇦", "й", "и\u{306}"];
 
 #[test]
@@ -140,7 +140,7 @@ fn shift_arrows_select_across_lines() {
     assert_eq!(e.selection(), Some((p(0, 1), p(2, 1))));
     assert_eq!(e.selected_text().as_deref(), Some("b\ncd\ne"));
     e.move_caret(Move::Left, false);
-    assert_eq!(e.caret(), p(0, 1), "Left без Shift сворачивает выделение к его началу");
+    assert_eq!(e.caret(), p(0, 1), "Left without Shift collapses the selection to its start");
     assert_eq!(e.selection(), None);
 }
 
@@ -312,10 +312,10 @@ fn preedit_is_not_text_not_undo_not_revision() {
     assert_eq!(e.preedit(), Some(("你", Some(3))));
     e.move_caret(Move::Left, false);
     e.insert("x");
-    assert_eq!(e.preedit(), Some(("你", Some(3))), "предпросмотр остаётся при правке и движении");
+    assert_eq!(e.preedit(), Some(("你", Some(3))), "the preview stays through edits and movement");
     assert!(e.undo());
     assert_eq!(e.text(), "ab");
-    assert!(!e.undo(), "в отмену предпросмотр не попал");
+    assert!(!e.undo(), "the preview did not get into the undo history");
     assert_eq!(e.preedit(), Some(("你", Some(3))));
     e.set_preedit("", None);
     assert_eq!(e.preedit(), None);
@@ -392,7 +392,7 @@ fn cut_returns_the_selection_and_removes_it() {
     assert_eq!(e.text(), "hello world");
 }
 
-// ---- проверка-свойство: случайные действия против наивной модели ----
+// ---- property check: random actions against a naive model ----
 
 struct Rng(u64);
 
@@ -411,7 +411,7 @@ impl Rng {
     }
 }
 
-/// Наивная модель: текст — вектор графем (перевод строки — тоже графема), каретка и якорь — номера в нём.
+/// The naive model: the text is a vector of graphemes (a line break is a grapheme too), the caret and the anchor are indices into it.
 #[derive(Default)]
 struct Model {
     g: Vec<String>,
@@ -511,18 +511,18 @@ fn assert_inside(e: &Editor) {
         assert!(!l.contains('\n') && !l.contains('\r'));
     }
     let ok = |p: Pos| p.line < e.lines().len() && p.col <= e.lines()[p.line].graphemes(true).count();
-    assert!(ok(e.caret()), "каретка вне текста: {:?}", e.caret());
+    assert!(ok(e.caret()), "the caret is outside the text: {:?}", e.caret());
     if let Some((a, b)) = e.selection() {
-        assert!(ok(a) && ok(b) && a < b, "выделение вне текста: {a:?} {b:?}");
+        assert!(ok(a) && ok(b) && a < b, "the selection is outside the text: {a:?} {b:?}");
     }
 }
 
 fn assert_same(e: &Editor, m: &Model, what: &str) {
     assert_eq!(e.text(), m.text(), "{what}");
-    assert_eq!(flat(e, e.caret()), m.caret, "каретка после {what}");
+    assert_eq!(flat(e, e.caret()), m.caret, "the caret after {what}");
     let want = m.sel();
     let got = e.selection().map(|(a, b)| (flat(e, a), flat(e, b)));
-    assert_eq!(got, want, "выделение после {what}");
+    assert_eq!(got, want, "the selection after {what}");
     assert_inside(e);
 }
 
@@ -550,7 +550,7 @@ fn random_actions_match_a_naive_model() {
         let mut e = Editor::new();
         let mut m = Model::default();
         for _segment in 0..4 {
-            // начало отрезка: история пуста, модель переписана с редактора
+            // the start of a segment: the history is empty, the model is copied from the editor
             let start_text = e.text();
             e.set_text(&start_text);
             m = Model::from_text(&start_text);
@@ -654,13 +654,13 @@ fn random_actions_match_a_naive_model() {
             }
             let end_text = e.text();
             while e.undo() {}
-            assert_eq!(e.text(), start_text, "отменить всё, seed {seed}");
+            assert_eq!(e.text(), start_text, "undo everything, seed {seed}");
             if start_text.is_empty() {
                 assert!(e.is_empty());
             }
             assert_inside(&e);
             while e.redo() {}
-            assert_eq!(e.text(), end_text, "вернуть всё, seed {seed}");
+            assert_eq!(e.text(), end_text, "redo everything, seed {seed}");
             assert_inside(&e);
         }
         assert_eq!(e.text(), m.text());

@@ -6,11 +6,11 @@
 //! - the answer to `WhoIsAlive` and whether it is shown: `Bars` (in `ViewState`, so that `view` stays a function of its
 //!   inputs); the list is a copy of the last answer with its own time and is never refreshed by itself;
 //! - the request in flight: `Entry::inflight`, one per session; it is set when `WhoIsAlive` is sent and cleared by
-//!   the `Alive` that comes back (or by a failed send). While it is set, "закрыть" is dimmed and asks for nothing;
-//! - what to do when the answer comes: `Entry::then`. "Закрыть" asks first; no signal goes out before the answer.
+//!   the `Alive` that comes back (or by a failed send). While it is set, "Close" is dimmed and asks for nothing;
+//! - what to do when the answer comes: `Entry::then`. "Close" asks first; no signal goes out before the answer.
 //!   Only the program is alive: `End(Close)` at once; otherwise the list and a choice, and nothing is sent until a
 //!   button is pressed;
-//! - entering "остались процессы" asks for the list by itself, once per entry into the state (`Bars::leftover`);
+//! - entering "processes left" asks for the list by itself, once per entry into the state (`Bars::leftover`);
 //! - "this window's connection to the session is closed while the session may run": `Entry::lost` (the reason), set by
 //!   `Disconnected` (not ending) or `ConnectFailed`, cleared by the session's `Added` (attached again) or a reconnect
 //!   that went out. A request in flight ends with the connection. While it is set the bar says "Disconnected", its
@@ -153,7 +153,7 @@ impl Bars {
         true
     }
     fn unasked(&mut self, id: &str) { if let Some(entry) = self.by.get_mut(id) { entry.inflight = false; } }
-    /// The answer came. When it was asked for, it is shown, or (for "закрыть" with only the program alive) the polite
+    /// The answer came. When it was asked for, it is shown, or (for "Close" with only the program alive) the polite
     /// close is returned to be sent. An answer nobody asked for only replaces the copy.
     fn answered(&mut self, id: &str, alive: Alive) -> Option<Message> {
         let entry = self.by.entry(id.to_string()).or_default();
@@ -193,7 +193,7 @@ impl Bars {
     pub fn stopping(&mut self, id: &str, on: bool) {
         if on { self.by.entry(id.to_string()).or_default().stopping = true; } else if let Some(entry) = self.by.get_mut(id) { entry.stopping = false; }
     }
-    /// The program's state as the session news gave it: true when the session has just entered "остались процессы".
+    /// The program's state as the session news gave it: true when the session has just entered "processes left".
     fn entered_leftover(&mut self, id: &str, state: Option<&ProgramState>) -> bool {
         if matches!(state, Some(ProgramState::Leftover)) { self.leftover.insert(id.to_string()) } else { self.leftover.remove(id); false }
     }
@@ -403,7 +403,7 @@ impl Ui {
         if let Some(close) = self.state.bars.answered(id, alive) && !self.bar_send(id, close) { self.after_close_dropped(id); }
         true
     }
-    /// The program's state came in the news: entering "остались процессы" asks for the list.
+    /// The program's state came in the news: entering "processes left" asks for the list.
     pub(super) fn bar_state(&mut self, id: &str, state: Option<&ProgramState>) -> bool {
         if self.state.bars.entered_leftover(id, state) { self.bar_ask(id, Then::Show) } else { false }
     }

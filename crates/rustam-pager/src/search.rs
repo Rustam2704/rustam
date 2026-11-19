@@ -1,20 +1,20 @@
-//! Поиск подстроки по абзацам. Границы совпадений — байтовые, по границам
-//! знаков исходного текста.
+//! A substring search over paragraphs. The hit bounds are in bytes, on the character
+//! boundaries of the source text.
 
 use crate::Hit;
 
-/// Искомое: для поиска без учёта регистра уже приведено к нижнему регистру по знакам.
+/// What is searched for: for a case-insensitive search it is already lowercased character by character.
 pub(crate) struct Needle {
     text: String,
     sensitive: bool,
     ascii: bool,
 }
 
-/// Буферы, переиспользуемые между абзацами.
+/// Buffers reused between paragraphs.
 #[derive(Default)]
 pub(crate) struct Scratch {
     lower: String,
-    /// Для каждого байта нижнего регистра — начало исходного знака.
+    /// For each byte of the lowercase text, the start of the source character.
     map: Vec<usize>,
 }
 
@@ -33,7 +33,7 @@ impl Needle {
         }
     }
 
-    /// Дописывает в `out` все непересекающиеся совпадения абзаца `item`.
+    /// Appends to `out` all non-overlapping hits of the paragraph `item`.
     pub fn find_all(&self, text: &str, item: usize, scratch: &mut Scratch, out: &mut Vec<Hit>) {
         if self.text.is_empty() {
             return;
