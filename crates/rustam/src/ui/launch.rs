@@ -30,7 +30,7 @@ use super::Ui;
 use super::columns::Column;
 use super::data::stable_id;
 use super::model::{Card, Model, SessionRow, Status};
-use super::view::{Held, SESSION_SCROLL, selected_card, selected_terminal};
+use super::view::{Held, selected_card, selected_terminal};
 use crate::app::Cx;
 use crate::wl::Win;
 use calloop::LoopHandle;
@@ -545,7 +545,7 @@ impl Ui {
         Some(id)
     }
     /// Select the wanted tab when its row exists. `Some(by_owner)` when it did; the caller connects the node.
-    pub fn resolve_want(&mut self) -> Option<bool> {
+    pub fn resolve_want(&mut self, cx: &mut Cx) -> Option<bool> {
         let want = self.link.want.as_ref()?;
         let Some(row) = self.wanted_row(&want.session) else {
             // The saved conversation of the last run is no longer in the store (the store's rows come whole with the
@@ -555,15 +555,12 @@ impl Ui {
             return None;
         };
         let (row_id, row_project, by_owner, project_id) = (row.id, row.project_id, want.by_owner, want.project_id);
-        if by_owner {
-            let target = project_id.unwrap_or(row_project);
-            if self.state.selected_project != target { self.state.selected_project = target; self.state.delegates_open = false; self.state.tree.scroll.remove(&SESSION_SCROLL); }
-        } else if self.state.selected_project != row_project || self.state.selected_session.is_some() {
+        let project = if by_owner { project_id.unwrap_or(row_project) } else if self.state.selected_project != row_project || self.state.selected_session.is_some() {
             // The owner already looks at something else: nothing is taken from him.
             self.link.want = None;
             return None;
-        }
-        self.state.selected_session = Some(row_id);
+        } else { row_project };
+        self.reselect(cx, |s| { s.project = project; s.session = Some(row_id); });
         self.link.want = None;
         if by_owner { self.persist_project(); self.persist_tab(); }
         Some(by_owner)
@@ -588,15 +585,15 @@ impl Ui {
         self.begin(dir, project_id, "", Some(name), id, Some(session), cx)
     }
     /// "Discard" on the card of the selected dead tab: the tab leaves the file, the row and the card go, the project summary shows.
-    pub fn drop_tab(&mut self) -> bool {
+    pub fn drop_tab(&mut self, cx: &mut Cx) -> bool {
         let Some(session) = selected_card(&self.model, &self.state).map(|c| c.session.clone()) else { return false };
-        self.drop_dead(&session)
+        self.drop_dead(&session, cx)
     }
-    fn drop_dead(&mut self, session: &str) -> bool {
+    fn drop_dead(&mut self, session: &str, cx: &mut Cx) -> bool {
         self.write(|w| w.remove_tab(session));
         self.link.dead.retain(|d| d.tab.session != session);
         if self.state.held.as_ref().is_some_and(|h| h.session == session) { self.state.held = None; }
-        self.state.selected_session = None;
+        self.reselect(cx, |s| s.session = None);
         self.reinject_dead();
         self.persist_tab();
         true
@@ -618,7 +615,7 @@ impl Ui {
         for s in &ended { self.bar_send(s, Message::Remove); }
         self.link.dead.retain(|d| !dead.contains(&d.tab.session));
         if self.state.held.as_ref().is_some_and(|h| gone(&h.session)) { self.state.held = None; }
-        if shown_goes { self.state.selected_session = None; }
+        if shown_goes { self.reselect(cx, |s| s.session = None); }
         // A stored row made a reader by `order_tabs` goes back to what the data says of it (as `close_reader`).
         let model = self.data.as_ref().map_or_else(|| self.model.clone(), super::data::Data::model_now);
         self.apply_model(model, cx);
@@ -627,10 +624,11 @@ impl Ui {
         true
     }
     /// "Read transcript" on the card of the selected dead tab: its row's transcript opens in the reader (dimmed without one).
-    pub fn read_tab(&mut self) -> bool {
+    pub fn read_tab(&mut self, cx: &mut Cx) -> bool {
         let Some(row) = self.state.selected_session.and_then(|id| self.model.sessions.iter().find(|s| s.id == id && s.project_id == self.state.selected_project)) else { return false };
         if row.card.is_none() || row.transcript.is_none() { return false; }
-        self.state.reading = Some(row.id);
+        let id = row.id;
+        self.reselect(cx, |s| s.reading = Some(id));
         self.sync_pane(true);
         true
     }
@@ -652,12 +650,12 @@ impl Ui {
     }
     /// "Close" of the strip "Session ended": the tab leaves the file (so the session going away leaves no card) and the
     /// session that keeps the screen is told to go (`Remove`); over a held last screen, the dead tab is dropped.
-    pub fn ended_close(&mut self) -> bool {
-        if let Some(session) = self.held_selected() { return self.drop_dead(&session); }
+    pub fn ended_close(&mut self, cx: &mut Cx) -> bool {
+        if let Some(session) = self.held_selected() { return self.drop_dead(&session, cx); }
         let Some(session) = self.ended_row().and_then(|r| r.terminal.clone()) else { return false };
         self.write(|w| w.remove_tab(&session));
         self.bar_send(&session, Message::Remove);
-        self.state.selected_session = None;
+        self.reselect(cx, |s| s.session = None);
         self.persist_tab();
         self.sync_pane(false);
         true
@@ -672,7 +670,7 @@ impl Ui {
     /// made: into the dead list (it never has a session) and the state file (after the last tab, as the old hub appends its
     /// page), and its row ("Read-only", the running tab's transcript) is selected. False when the row is no running tab
     /// with a known conversation and a transcript.
-    pub(super) fn read_live(&mut self, id: u64) -> bool {
+    pub(super) fn read_live(&mut self, id: u64, cx: &mut Cx) -> bool {
         let Some((project_id, name, conversation)) = self.model.sessions.iter().find(|s| s.id == id && s.terminal.is_some() && s.transcript.is_some())
             .and_then(|s| s.claude.clone().map(|c| (s.project_id, s.name.clone(), c))) else { return false };
         let open = self.link.dead.iter().filter(|d| d.resume_id().as_deref() == Some(conversation.as_str())).find_map(|d| self.tab_row(&d.tab.session)).map(|r| r.id);
@@ -690,8 +688,7 @@ impl Ui {
                 reader
             }
         };
-        self.state.selected_session = Some(reader);
-        self.state.reading = None;
+        self.reselect(cx, |s| { s.session = Some(reader); s.reading = None; });
         self.persist_tab();
         self.sync_pane(true);
         true
@@ -713,7 +710,7 @@ impl Ui {
         if tabs.is_empty() { return false; }
         for session in &tabs { self.write(|w| w.remove_tab(session)); }
         self.link.dead.retain(|d| !tabs.contains(&d.tab.session));
-        if self.state.selected_session == Some(id) { self.state.selected_session = None; }
+        if self.state.selected_session == Some(id) { self.reselect(cx, |s| s.session = None); }
         // The shown row of a saved conversation was made a reader ("Read-only", open) by `order_tabs`: the data's own row
         // comes back from the data (the sample has no data: its shown model is all there is).
         let model = self.data.as_ref().map_or_else(|| self.model.clone(), super::data::Data::model_now);
@@ -755,7 +752,7 @@ impl Ui {
         self.reader.compose_done(reader);
         self.close_reader(reader, cx);
         self.link.want = Some(Want { session: session.to_string(), by_owner: true, project_id: None });
-        if let Some(by_owner) = self.resolve_want() { self.sync_pane(by_owner); }
+        if let Some(by_owner) = self.resolve_want(cx) { self.sync_pane(by_owner); }
         self.rebuild(cx);
     }
     /// The reader's message went into the start just asked for (`link.waiting`): its field waits for that start (it
@@ -821,7 +818,7 @@ impl Ui {
         if let Some(conversation) = resume.as_deref().filter(|_| !fork) {
             if let Some(session) = self.live_tab_of(conversation) {
                 self.link.want = Some(Want { session, by_owner: true, project_id: None });
-                if let Some(by_owner) = self.resolve_want() { self.sync_pane(by_owner); }
+                if let Some(by_owner) = self.resolve_want(cx) { self.sync_pane(by_owner); }
                 return true;
             }
             if self.refuse_running(conversation, cx) { return true; }
@@ -834,7 +831,7 @@ impl Ui {
         if let Some(job) = program.get(1).filter(|a| *a == "attach").and_then(|_| program.get(2)) {
             if let Some(session) = self.live_attach_tab(job) {
                 self.link.want = Some(Want { session, by_owner: true, project_id: None });
-                if let Some(by_owner) = self.resolve_want() { self.sync_pane(by_owner); }
+                if let Some(by_owner) = self.resolve_want(cx) { self.sync_pane(by_owner); }
                 return true;
             }
             for dead in self.link.dead.iter().filter(|d| d.tab.kind == TabKind::Attach && attached_job(&d.tab.program) == Some(job.as_str())) {
@@ -1089,7 +1086,7 @@ impl Ui {
             // whose message this start carries; another start coming up leaves a draft alone).
             if let Some(reader) = absorbed.reader { self.reader.compose_done(reader); }
             self.reinject_dead();
-            if let Some(by_owner) = self.resolve_want() { self.sync_pane(by_owner); }
+            if let Some(by_owner) = self.resolve_want(cx) { self.sync_pane(by_owner); }
         }
         if absorbed.changed || self.state.note != *note_before { self.rebuild(cx); }
     }

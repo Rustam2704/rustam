@@ -381,9 +381,8 @@ impl Ui {
         true
     }
     /// The field's page went (another row or project chosen, the project gone): the field loses the keyboard and is left
-    /// (and saved), as the old hub's field saves when it loses the focus (`project_page.rs:287`, `:477`). Asked at the
-    /// end of each event of the loop (an input, a wake, a time), where the keyboard is given to what is on the screen
-    /// (`Ui::sync_pane_focus` next to it) — never by a rebuild, which writes nothing.
+    /// (and saved), as the old hub's field saves when it loses the focus (`project_page.rs:287`, `:477`). Asked by the
+    /// selection's one writer at each change of it (`Ui::reselect`) — never by a rebuild, which writes nothing.
     pub(super) fn overview_leave(&mut self, cx: &mut Cx) {
         let shown = self.overview.edit.as_ref().is_none_or(|e| self.state.selected_session.is_none() && self.selected_row().is_some_and(|p| p.dir == e.project));
         if !shown { self.end_edit(true, cx); }
@@ -837,24 +836,96 @@ mod tests {
     /// The page goes while the field has the keyboard (another project chosen without a click: the model, a key, a
     /// command): the field is left and saved at the end of that event, never by a rebuild.
     #[test]
-    fn a_rebuild_writes_nothing_and_the_page_that_went_saves_its_field_at_the_end_of_the_event() {
+    fn a_rebuild_or_a_new_model_without_a_change_of_the_selection_writes_nothing() {
+        let mut r = two_projects();
+        editing(&mut r);
+        r.ui.rebuild(&mut r.cx);
+        let mut model = r.ui.model.clone();
+        model.projects[1].subtitle = "changed".into();
+        assert!(r.ui.apply_model(model, &mut r.cx));
+        r.ui.wake(&mut r.cx);
+        assert!(r.ui.overview.edit.is_some() && calls(&r).is_empty(), "the page is shown: nothing left the field");
+    }
+    /// Project 0 (`/tmp/p`, a conversation with a transcript, row 9) and project 5 (`/tmp/q`); the page of project 0 shows.
+    fn two_projects() -> Rig {
         let mut r = rig(true);
         let mut other = project(false, "");
-        (other.id, other.name, other.dir) = (5, "q".into(), "/tmp/q".into());
+        (other.id, other.name, other.path, other.dir) = (5, "q".into(), "~/q".into(), "/tmp/q".into());
         let mut model = r.ui.model.clone();
         model.projects.push(other);
+        model.index.projects = vec![crate::ui::search::ProjectText { id: 5, name: "q".into(), path: "~/q".into(), title: String::new(), summary: String::new(), tags: Vec::new() }];
+        model.sessions.push(crate::ui::model::SessionRow { id: 9, project_id: 0, name: "talk".into(), subtitle: String::new(), live: false, status: Status::Idle,
+            time: String::new(), terminal: None, card: None, own: None, claude: Some("c-9".into()), transcript: Some("/tmp/p/c-9.jsonl".into()), foreign_pid: None });
         r.ui.apply_model(model, &mut r.cx);
-        click(&mut r, title_key());
-        typed(&mut r, "New");
+        r
+    }
+    /// The page of project 0 again, its title being edited to "New".
+    fn editing(r: &mut Rig) {
+        (r.ui.state.selected_project, r.ui.state.selected_session, r.ui.state.reading) = (0, None, None);
+        r.ui.sync_pane(false);
         r.ui.rebuild(&mut r.cx);
-        assert!(r.ui.overview.edit.is_some() && calls(&r).is_empty(), "the page is shown: the rebuild left the field alone");
-        assert!(r.ui.select_project(5));
-        r.ui.rebuild(&mut r.cx);
-        assert!(calls(&r).is_empty(), "the page went, but a rebuild writes nothing");
-        r.ui.wake(&mut r.cx);
-        assert!(r.ui.overview.edit.is_none(), "the field is left with its page");
-        assert_eq!(calls(&r), ["title /tmp/p Some(\"New\")"]);
-        assert!(matches!(r.cx.take_ime(), Some(None)), "its input method goes with it");
+        click(r, title_key());
+        typed(r, "New");
+        assert!(r.ui.overview.edit.is_some() && calls(r).is_empty());
+    }
+    /// A5b-13: the field is saved by the change of the selection itself (`Ui::reselect`), on every path that takes its page
+    /// away, before any later event, wake or rebuild; its input method goes with it.
+    #[test]
+    fn every_change_of_the_selection_saves_the_field_at_the_change() {
+        let saved = |r: &mut Rig, path: &str| {
+            assert!(r.ui.overview.edit.is_none(), "{path}: the field is left with its page");
+            assert!(calls(r).contains(&"title /tmp/p Some(\"New\")".to_string()), "{path}: saved at the change, {:?}", calls(r));
+            assert!(matches!(r.cx.take_ime(), Some(None)), "{path}: its input method goes");
+            r.calls.borrow_mut().clear();
+        };
+        let mut r = two_projects();
+        editing(&mut r);
+        r.ui.run_script(ScriptAction::SelectProject(1), &mut r.cx);
+        saved(&mut r, "script select-project");
+        editing(&mut r);
+        r.ui.run_script(ScriptAction::SelectSession(0), &mut r.cx);
+        saved(&mut r, "script select-session");
+        editing(&mut r);
+        // The saved conversation is in the keys' ring with its group open.
+        r.ui.state.sessions_open = true;
+        r.ui.run_script(ScriptAction::StepSession(1), &mut r.cx);
+        saved(&mut r, "the keys' next session");
+        editing(&mut r);
+        r.ui.search.editor.set_text("q");
+        r.ui.script_search_pick(0, &mut r.cx);
+        assert_eq!(r.ui.state.selected_project, 5, "the search chose project q");
+        saved(&mut r, "a search result");
+        r.ui.search.editor.set_text("");
+        editing(&mut r);
+        r.ui.run_script(ScriptAction::Menu(crate::ui::menu::RowKind::Session, 0), &mut r.cx);
+        let read = r.ui.menu.as_ref().and_then(|m| m.items.iter().position(|i| i.label == "Read")).expect("the row's menu has Read");
+        r.ui.run_script(ScriptAction::MenuItem(read), &mut r.cx);
+        assert_eq!(r.ui.state.selected_session, Some(9), "the menu's Read chose the row");
+        saved(&mut r, "the menu's Read");
+        editing(&mut r);
+        r.ui.event(InputEvent::KeyboardFocus(true), &mut r.cx);
+        let (x, y) = centre(&r, project_key(5));
+        r.ui.event(InputEvent::PointerMove { x, y }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, &mut r.cx);
+        saved(&mut r, "a click on another project");
+        editing(&mut r);
+        let c = r.calls.clone();
+        r.ui.registry = Gate::granted(Box::new(move || Ok(Box::new(Rec(c.clone())) as Box<dyn Sink>))).with_delete();
+        r.ui.delete_project_now(0, &mut r.cx);
+        assert_eq!(r.ui.state.selected_project, 5, "the deletion chose the other project");
+        saved(&mut r, "the deletion of the project");
+        // The project gone from the model: another one is chosen, or none is left under the same id.
+        editing(&mut r);
+        let mut model = r.ui.model.clone();
+        model.projects.retain(|p| p.id == 0);
+        r.ui.apply_model(model, &mut r.cx);
+        assert!(r.ui.overview.edit.is_some() && calls(&r).is_empty(), "the other project went: the page stays");
+        let mut model = r.ui.model.clone();
+        model.projects.clear();
+        r.ui.apply_model(model, &mut r.cx);
+        assert_eq!(r.ui.state.selected_project, 0, "no project is left to choose: the id stays");
+        saved(&mut r, "the project gone from the model");
     }
     #[test]
     fn the_summary_saves_when_the_field_is_left_and_only_if_it_changed() {
@@ -892,10 +963,8 @@ mod tests {
         let mut next = r.ui.model.clone();
         next.projects.push(ProjectRow { id: 7, dir: "/tmp/q".into(), name: "q".into(), ..project(false, "") });
         r.ui.apply_model(next, &mut r.cx);
-        r.ui.state.selected_project = 7;
-        r.ui.rebuild(&mut r.cx);
-        // The end of the event that chose it (here a wake of the loop) leaves the field.
-        r.ui.wake(&mut r.cx);
+        // The choice itself leaves the field (`Ui::reselect`).
+        assert!(r.ui.select_project(7, &mut r.cx));
         assert!(r.ui.overview.edit.is_none());
         assert_eq!(calls(&r)[1], "summary /tmp/p \"changed outsidez\"");
     }
