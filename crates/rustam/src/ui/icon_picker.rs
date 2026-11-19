@@ -192,7 +192,7 @@ fn tab(page: Page, label: &str, shown: Page) -> Node {
     n.size.w = fixed(TAB_W); n.size.h = fixed(LINE);
     n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
     n.style.radius = 5.0;
-    n.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: Some(rgba(13, 52, 73)) });
+    n.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: Some(rgba(13, 52, 73)) });
     n.behave = Behave { hover: true, click: true, selected: page == shown, cursor: Cursor::Arrow, ..Behave::default() };
     n.children.push(super::widgets::text(key.child_text("label"), label, super::widgets::TEXT, 13.0, false));
     n
@@ -203,7 +203,7 @@ fn cell(page: Page, choice: &Choice) -> Node {
     n.size.w = fixed(CELL); n.size.h = fixed(CELL);
     n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
     n.style.radius = 5.0;
-    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     let side = if page == Page::Icons { ICON_PX } else { EMOJI_PX };
     let mut image = Node::new(key.child_text("image"), Kind::Leaf(Leaf::Image(ImageSpec { source: icons::grid_source(&choice.value), tint: None, round: false })));
@@ -234,8 +234,8 @@ fn branch(p: &Popup) -> Node {
     col.flex.gap = GAP;
     col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
     col.style.radius = 8.0;
-    col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
-    col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
+    col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
+    col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
     col.overlay = Some(Overlay { anchor: Anchor::Point(p.at), min_width_of_anchor: false, prefer: Side::Below, modal: true });
     col.children.push(field(search_key(), &p.search, p.field == Field::Search, SEARCH_PLACEHOLDER));
     let mut tabs = Node::new(Key::from_text("icon-tabs"), Kind::Row);

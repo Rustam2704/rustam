@@ -279,19 +279,6 @@ impl Pane {
         (0..rows).map(|r| laid_row(self.core.row_cells(r))).collect()
     }
 
-    /// The last screenful of the content, whatever the view is scrolled to. (original `bottom_rows`, :614)
-    fn bottom_rows(&mut self) -> Vec<LaidRow> {
-        let offset = self.core.display_offset();
-        if offset > 0 {
-            self.core.scroll_to_bottom();
-        }
-        let rows = self.screen_rows();
-        if offset > 0 {
-            self.core.scroll(i32::try_from(offset).unwrap_or(i32::MAX));
-        }
-        rows
-    }
-
     fn cell_and_half(&self, at: (f64, f64)) -> ((u32, u32), bool) {
         let cell = cell_at(at.0, at.1, self.rect, self.image.cell_w, self.image.cell_h, self.image.cols, self.image.rows);
         let within = (at.0 - f64::from(self.rect.x0)).max(0.0) as u32 % self.image.cell_w.max(1);
@@ -562,10 +549,6 @@ impl Pane {
     /// The claude of this node was started with the input-redo plugin: Ctrl+Shift+Z gives the redo key.
     pub fn set_redo(&mut self, redo: bool) {
         self.redo = redo;
-    }
-
-    pub fn font_scale(&self) -> f64 {
-        self.font_scale
     }
 
     // ---- mouse ----

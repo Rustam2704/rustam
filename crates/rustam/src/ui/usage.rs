@@ -339,7 +339,7 @@ impl Usage {
         button.size.w = fixed(BUTTON); button.size.h = fixed(BUTTON);
         button.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
         button.style.radius = BUTTON / 2.0;
-        button.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+        button.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
         button.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(self.tooltip()), ..Behave::default() };
         let mut ring = Node::new(ring_key().child_text("ring"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Raster(RING_ASSET), tint: None, round: false })));
         ring.size.w = fixed(RING); ring.size.h = fixed(RING);
@@ -420,7 +420,7 @@ impl Usage {
             let note = key.child_text("note");
             if let Some(error) = &slot.error {
                 let line = if slot.pools.is_empty() { error.clone() } else { format!("Not updated — the last read failed: {error}") };
-                let mut message = Self::message(note, &line, rgba(240, 106, 96));
+                let mut message = Self::message(note, &line, super::widgets::DANGER);
                 message.1.behave.tooltip = Some(line);
                 out.push(message);
             }
@@ -439,8 +439,8 @@ impl Usage {
         col.flex.gap = FOOTER_GAP;
         col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
         col.style.radius = 8.0;
-        col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
-        col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
+        col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
+        col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
         col.overlay = Some(Overlay { anchor: Anchor::NodeRect(ring_key()), min_width_of_anchor: false, prefer: Side::Below, modal: true });
         col.children.push(vscroll(USAGE_SCROLL, entries, offset_px, logical_px(list, scale120), scale120));
         col.children.push(self.footer());
@@ -458,7 +458,7 @@ impl Usage {
         button.size.w = fixed(76.0); button.size.h = fixed(26.0);
         button.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
         button.style.radius = 6.0;
-        button.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+        button.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
         button.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
         button.children.push(text(refresh_key().child_text("label"), "Refresh", TEXT, 12.0, false));
         row.children.push(button);

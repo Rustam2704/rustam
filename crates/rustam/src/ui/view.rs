@@ -4,7 +4,7 @@ use super::model::{Card, Model, SessionRow, Status, split_sections};
 use super::text::rgba;
 use super::data::stable_id;
 use super::columns::{Column, DIVIDER, FULL_MIN, MIN_WORK};
-use super::widgets::{BG, ACCENT, MUTED, TEXT, Mark, divider, fill, fixed, icon_button, panel, rail_badge, rail_letters, row_item, section_header, text, text_button, vscroll, with_badge, with_mark};
+use super::widgets::{BG, ACCENT, MUTED, TEXT, ROW_H, HEAD_H, TOP_H, Mark, divider, fill, fixed, icon_button, panel, rail_badge, rail_letters, row_item, section_header, text, text_button, vscroll, with_badge, with_mark};
 
 pub const PROJECT_SCROLL: Key = Key(101);
 pub const SESSION_SCROLL: Key = Key(102);
@@ -109,7 +109,7 @@ pub(super) fn dimmed(mut button: Node) -> Node {
 
 fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     let mut out = Vec::new();
-    if model.loading { out.push((40.0, note_row(Key::from_text("loading"), "Loading…"))); return out; }
+    if model.loading { out.push((ROW_H,note_row(Key::from_text("loading"), "Loading…"))); return out; }
     let sections = split_sections(&model.projects);
     for (section, rows) in sections.iter().enumerate() {
         if rows.is_empty() { continue; }
@@ -121,7 +121,7 @@ fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
             head.children.insert(0, super::theme_icons::symbol(key, "package-x-generic-symbolic", "", MUTED));
             head.flex.gap = 6.0;
         }
-        out.push((48.0, head));
+        out.push((HEAD_H,head));
         if state.collapsed[section] { continue; }
         for &i in rows {
             let p = &model.projects[i];
@@ -129,7 +129,7 @@ fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
             // Only the pinned rows are dragged (to reorder them); the line shows where a drop would put the row.
             if section == 0 && lane.drags(p.id) { row.behave.drag = true; row = lane.look(p.id, row); }
             let line = lane.line.filter(|slot| section == 0 && slot.row == p.id);
-            out.push((40.0, match line { Some(slot) => super::reorder::mark(row, slot.after), None => row }));
+            out.push((ROW_H,match line { Some(slot) => super::reorder::mark(row, slot.after), None => row }));
         }
     }
     out
@@ -140,22 +140,22 @@ pub(super) fn project_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32
     if model.loading { return out; }
     for (section, rows) in split_sections(&model.projects).iter().enumerate() {
         if rows.is_empty() { continue; }
-        out.push((48.0, section_header(Key::from_text("section").child_number(section as u64), "", !state.collapsed[section])));
+        out.push((HEAD_H,section_header(Key::from_text("section").child_number(section as u64), "", !state.collapsed[section])));
         if state.collapsed[section] { continue; }
         for &i in rows {
             let p = &model.projects[i];
-            out.push((40.0, with_badge(rail_badge(project_key(p.id), &p.name, p.status, state.selected_project == p.id), &p.name, p.icon.as_deref())));
+            out.push((ROW_H,with_badge(rail_badge(project_key(p.id), &p.name, p.status, state.selected_project == p.id), &p.name, p.icon.as_deref())));
         }
     }
     out
 }
 /// The rail of the session column: a row per session with letters (the headers are left out).
 fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
-    let mut out = vec![(40.0, rail_letters(Key::from_text("overview"), "Overview", Status::Gone, state.selected_session.is_none()))];
+    let mut out = vec![(ROW_H,rail_letters(Key::from_text("overview"), "Overview", Status::Gone, state.selected_session.is_none()))];
     for id in session_ring(model, state) {
-        if let Some(s) = model.sessions.iter().find(|s| s.id == id) { out.push((40.0, rail_letters(session_key(s.id), &s.name, s.status, state.selected_session == Some(s.id)))); }
+        if let Some(s) = model.sessions.iter().find(|s| s.id == id) { out.push((ROW_H,rail_letters(session_key(s.id), &s.name, s.status, state.selected_session == Some(s.id)))); }
     }
-    for b in model.background.iter().filter(|b| b.project_id == state.selected_project) { out.push((40.0, rail_letters(background_key(b.id), &b.name, b.status, false))); }
+    for b in model.background.iter().filter(|b| b.project_id == state.selected_project) { out.push((ROW_H,rail_letters(background_key(b.id), &b.name, b.status, false))); }
     out
 }
 /// The sessions of the selected project in the order of the column (open, then saved while "Sessions" is open, then the
@@ -183,7 +183,7 @@ pub fn delegates_key() -> Key { Key::from_text("delegates") }
 /// with its title in the old hub).
 pub(super) fn plain_row(key: Key, label: &str, tooltip: Option<String>) -> Node {
     let mut n = Node::new(key, Kind::Row);
-    n.size.w = fill(); n.size.h = fixed(40.0);
+    n.size.w = fill(); n.size.h = fixed(ROW_H);
     n.flex.align = Align::Center;
     n.style.padding = Edges { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None });
@@ -193,19 +193,19 @@ pub(super) fn plain_row(key: Key, label: &str, tooltip: Option<String>) -> Node 
 }
 fn note_row(key: Key, label: &str) -> Node {
     let mut n = text(key, label, MUTED, 11.0, true);
-    n.size.h = fixed(40.0); n.style.padding = Edges { left: 12.0, top: 12.0, right: 8.0, bottom: 0.0 };
+    n.size.h = fixed(ROW_H); n.style.padding = Edges { left: 12.0, top: 12.0, right: 8.0, bottom: 0.0 };
     n
 }
 fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     let mut out = Vec::new();
-    out.push((40.0, row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false)));
+    out.push((ROW_H,row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false)));
     let (open, saved, delegates) = column_groups(model, state);
     let row = |s: &SessionRow| {
         let item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
-        (40.0, match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item })
+        (ROW_H,match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item })
     };
     if !open.is_empty() {
-        out.push((48.0, super::widgets::section_title(Key::from_text("open-header"), "Open")));
+        out.push((HEAD_H,super::widgets::section_title(Key::from_text("open-header"), "Open")));
         // The open rows are dragged to a new place (the order of the tabs); the line shows where a drop would put the row.
         out.extend(open.into_iter().map(|s| {
             let (h, mut item) = row(s);
@@ -216,17 +216,17 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     // "Sessions" folds the saved conversations and the delegates' runs with their own fold (the old hub's rule: the fold
     // of the runs is there only while "Sessions" is open); both are folded until clicked. The header is there always, with
     // nothing under it too (the old hub's `workspace.rs:448`).
-    out.push((48.0, section_header(sessions_header_key(), "Sessions", state.sessions_open)));
+    out.push((HEAD_H,section_header(sessions_header_key(), "Sessions", state.sessions_open)));
     if state.sessions_open { out.extend(saved.into_iter().map(&row)); }
     if state.sessions_open && !delegates.is_empty() {
         let label = format!("{} Delegate runs ({})", if state.delegates_open { "▾" } else { "▸" }, delegates.len());
-        out.push((40.0, plain_row(delegates_key(), &label, None)));
+        out.push((ROW_H,plain_row(delegates_key(), &label, None)));
         if state.delegates_open { out.extend(delegates.into_iter().map(&row)); }
     }
     let rows: Vec<_> = model.background.iter().filter(|b| b.project_id == state.selected_project).collect();
     let label = if model.background_total > rows.len() { format!("Background  {} of {}", rows.len(), model.background_total) } else { "Background".to_string() };
-    if !rows.is_empty() || model.background_total > 0 { out.push((48.0, section_header(Key::from_text("background-header"), &label, true))); }
-    for b in rows { out.push((40.0, row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false))); }
+    if !rows.is_empty() || model.background_total > 0 { out.push((HEAD_H,section_header(Key::from_text("background-header"), &label, true))); }
+    for b in rows { out.push((ROW_H,row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false))); }
     out
 }
 /// Where the row `key` lies in the list that holds it, as `view` makes the lists: the list's scroller and the row's top
@@ -381,7 +381,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     root.style.fill = Some(Fills { normal: BG, hover: None, pressed: None, disabled: None, selected: None });
     let scale = state.scale120;
     let mut project_top = Node::new(Key::from_text("project-top"), Kind::Row);
-    project_top.size.w = fill(); project_top.size.h = fixed(52.0); project_top.flex.align = Align::Center;
+    project_top.size.w = fill(); project_top.size.h = fixed(TOP_H); project_top.flex.align = Align::Center;
     project_top.style.padding = Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 };
     project_top.children.push(header_button("fold-projects", if state.project_folded { "›" } else { "‹" }, if state.project_folded { "Show project list" } else { "Hide project list" }));
     if !state.project_folded {
@@ -397,7 +397,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let list_key = if chrome.search_rows.is_some() && !state.project_folded { SEARCH_SCROLL } else { PROJECT_SCROLL };
     let project_offset = state.tree.scroll.get(&list_key).copied().unwrap_or(Offset::default()).y;
     let mut project_children = vec![project_top];
-    let mut head = 52.0;
+    let mut head = TOP_H;
     let note = [model.note.as_deref(), state.note.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
     if !note.is_empty() && !state.project_folded {
         let mut line = text(Key::from_text("registry-note"), note, rgba(240, 138, 60), 11.0, true);
@@ -416,7 +416,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     }
 
     let mut session_top = Node::new(Key::from_text("session-top"), Kind::Row);
-    session_top.size.w = fill(); session_top.size.h = fixed(52.0); session_top.flex.align = Align::Center;
+    session_top.size.w = fill(); session_top.size.h = fixed(TOP_H); session_top.flex.align = Align::Center;
     session_top.style.padding = Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 };
     session_top.children.push(header_button("fold-sessions", if state.session_folded { "›" } else { "‹" }, if state.session_folded { "Show session list" } else { "Hide session list" }));
     if !state.session_folded {
@@ -427,7 +427,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     }
     let session_entries = if state.session_folded { session_rail_entries(model, state) } else { session_entries(model, state, &chrome.reorder.open) };
     let session_offset = state.tree.scroll.get(&SESSION_SCROLL).copied().unwrap_or_default().y;
-    let session_height = (state.viewport.h - rustam_tree::logical_px(52.0, scale)).max(0);
+    let session_height = (state.viewport.h - rustam_tree::logical_px(TOP_H, scale)).max(0);
     root.children.push(panel(Key::from_text("sessions-panel"), Some(state.shown_columns().1.shown()), vec![session_top, vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale)]));
     root.children.push(divider(Key::from_text("session-divider")));
 

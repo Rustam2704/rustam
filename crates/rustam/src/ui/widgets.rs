@@ -11,6 +11,22 @@ pub const TEXT: Color = Color { r: 0xd8, g: 0xd8, b: 0xd8, a: 255 };
 /// The dimmed text of the old hub (`style.css`: `.dim-label`, `.section-title { color: #8a8a8a }`).
 pub const MUTED: Color = Color { r: 0x8a, g: 0x8a, b: 0x8a, a: 255 };
 const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 };
+/// The fill of a button, a menu item or a list choice under the pointer.
+pub const HOVER: Color = Color { r: 28, g: 50, b: 62, a: 255 };
+/// The fill of a pressed button, menu item or list choice (and of a chosen one in a dialog's list).
+pub const PRESSED: Color = Color { r: 20, g: 65, b: 87, a: 255 };
+/// The one-pixel edge of the popups, the fields and the dialogs' buttons.
+pub const EDGE: Color = Color { r: 58, g: 66, b: 73, a: 255 };
+/// The ground of the popups: the menus, the usage and account panels, the pickers, the dialogs.
+pub const POPUP_BG: Color = Color { r: 24, g: 29, b: 33, a: 255 };
+/// The red of an error and of a dangerous item.
+pub const DANGER: Color = Color { r: 240, g: 106, b: 96, a: 255 };
+/// The height of a row of the lists (projects, sessions, the rail) and of an icon button.
+pub const ROW_H: f32 = 40.0;
+/// The height of a section head of the lists (`section_header`).
+pub const HEAD_H: f32 = 48.0;
+/// The height of the head of a column (the project and session columns' tops with their "+").
+pub const TOP_H: f32 = 52.0;
 
 pub fn fixed(n: f32) -> AxisRule { AxisRule::new(SizeRule::Fixed(n)) }
 pub fn fill() -> AxisRule { AxisRule::new(SizeRule::Fill(1)) }
@@ -39,10 +55,10 @@ pub fn divider(key: Key) -> Node {
 }
 pub fn icon_button(key: Key, label: &str) -> Node {
     let mut n = Node::new(key, Kind::Row);
-    n.size.w = fixed(40.0); n.size.h = fixed(40.0);
+    n.size.w = fixed(40.0); n.size.h = fixed(ROW_H);
     n.flex.align = Align::Center;
     n.style.radius = 6.0;
-    n.style.fill = Some(Fills { normal: CLEAR, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: CLEAR, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(label.into()), ..Behave::default() };
     n.children.push(text(key.child_text("label"), label, TEXT, 13.0, false)); n
 }
@@ -50,13 +66,13 @@ pub fn icon_button(key: Key, label: &str) -> Node {
 pub fn text_button(key: Key, label: &str) -> Node {
     let mut n = icon_button(key, label);
     n.size.w = fixed(170.0); n.style.padding.left = 12.0;
-    n.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
     n.behave.tooltip = None;
     n
 }
 pub fn section_header(key: Key, label: &str, expanded: bool) -> Node {
     let mut n = Node::new(key, Kind::Row);
-    n.size.w = fill(); n.size.h = fixed(48.0);
+    n.size.w = fill(); n.size.h = fixed(HEAD_H);
     n.style.padding = Edges { left: 12.0, top: 14.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: rgba(22, 22, 22), hover: Some(rgba(30, 37, 41)), pressed: None, disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
@@ -76,7 +92,7 @@ pub fn status_color(status: Status) -> Color {
 }
 fn rail_row(key: Key, title: &str, selected: bool) -> Node {
     let mut n = Node::new(key, Kind::Row);
-    n.size.w = fill(); n.size.h = fixed(40.0);
+    n.size.w = fill(); n.size.h = fixed(ROW_H);
     n.flex = Flex { gap: 2.0, align: Align::Center, ..Flex::default() };
     n.style.padding = Edges { left: 6.0, top: 3.0, right: 2.0, bottom: 3.0 };
     n.style.fill = Some(Fills { normal: CLEAR, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: Some(rgba(13, 52, 73)) });
@@ -149,7 +165,7 @@ pub fn abbreviation(name: &str) -> String {
 }
 pub fn row_item(key: Key, title: &str, subtitle: &str, trailing: &str, status: Status, selected: bool, animated: bool) -> Node {
     let mut n = Node::new(key, Kind::Row);
-    n.size.w = fill(); n.size.h = fixed(40.0);
+    n.size.w = fill(); n.size.h = fixed(ROW_H);
     n.flex = Flex { gap: 7.0, align: Align::Center, ..Flex::default() };
     n.style.padding = Edges { left: 6.0, top: 3.0, right: 8.0, bottom: 3.0 };
     n.style.fill = Some(Fills { normal: CLEAR, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: Some(rgba(13, 52, 73)) });
@@ -193,7 +209,7 @@ pub fn with_mark(mut row: Node, mark: Mark, tip: &str) -> Node {
 
 // Fixed-height rows permit a small overscan. Spacers preserve full scroll extent.
 pub fn vscroll(key: Key, entries: Vec<(f32, Node)>, offset_px: i32, viewport_px: i32, scale120: u32) -> Node {
-    let approximate = visible_range(entries.len(), (40 * scale120 / 120) as i32, offset_px, viewport_px);
+    let approximate = visible_range(entries.len(), (ROW_H as u32 * scale120 / 120) as i32, offset_px, viewport_px);
     let mut prefix = Vec::with_capacity(entries.len() + 1); prefix.push(0_i32);
     for (height, _) in &entries { prefix.push(prefix.last().copied().unwrap_or(0) + rustam_tree::logical_px(*height, scale120)); }
     let mut start = approximate.start.min(entries.len());

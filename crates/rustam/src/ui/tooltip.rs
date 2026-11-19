@@ -135,7 +135,7 @@ impl Tip {
         n.style.radius = 6.0;
         n.style.padding = Edges { left: PAD_X, top: PAD_Y, right: PAD_X, bottom: PAD_Y };
         n.style.fill = Some(Fills { normal: rgba(32, 40, 46), hover: None, pressed: None, disabled: None, selected: None });
-        n.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
+        n.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
         // The plate takes no pointer: a pointer that comes onto it still points at what lies below.
         n.behave = Behave { no_pointer: true, ..Behave::default() };
         let mut label = text(tip_key().child_text("text"), t.text.as_str(), TEXT, SIZE, false);

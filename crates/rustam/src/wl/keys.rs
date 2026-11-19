@@ -72,7 +72,6 @@ pub fn keypad_keysym(keysym: u32) -> bool {
     (0xff80..=0xffbd).contains(&keysym)
 }
 
-#[allow(dead_code)] // The window-to-encoder adapter is consumed in a later step.
 pub fn key_event(ev: &InputEvent) -> Option<rustam_keys::KeyEvent> {
     let InputEvent::Key {
         keysym,

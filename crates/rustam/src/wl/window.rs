@@ -103,10 +103,8 @@ pub struct Stats {
     pub timers: u64,
     pub damage_pixels: u64,
 }
-#[allow(dead_code)]
 #[derive(Clone, Copy, Default)]
 struct States {
-    activated: bool,
     suspended: bool,
     maximized: bool,
     fullscreen: bool,
@@ -114,7 +112,6 @@ struct States {
 impl States {
     fn from_flags(f: WindowState) -> Self {
         Self {
-            activated: f.contains(WindowState::ACTIVATED),
             suspended: f.contains(WindowState::SUSPENDED),
             maximized: f.contains(WindowState::MAXIMIZED),
             fullscreen: f.contains(WindowState::FULLSCREEN),

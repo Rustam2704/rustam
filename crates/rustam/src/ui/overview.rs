@@ -166,7 +166,7 @@ fn button(key: Key, value: &str, on: bool, off: Option<&str>) -> Node {
     // The old hub's label of a button ends in "…" when the button is narrower than it (`project_page.rs:105-108`): a
     // flow narrows a button wider than its line (`flow`).
     if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { spec.ellipsis = true; label.size.w = fill(); }
-    n.style.fill = Some(Fills { normal: if on { rgba(13, 52, 73) } else { rgba(18, 28, 34) }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: if on { rgba(13, 52, 73) } else { rgba(18, 28, 34) }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
     n.behave.selected = on;
     match off {
         None => n,
@@ -196,7 +196,7 @@ fn framed(key: Key, (spans, caret): (Vec<Span>, Option<Caret>), wrap: bool, focu
     n.style.radius = 6.0;
     n.style.padding = Edges { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 };
     n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
-    n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { rgba(58, 66, 73) }, width: if focused { 2.0 } else { 1.0 } });
+    n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
     n.behave.click = enabled && !focused; n.behave.hover = n.behave.click;
     // the old hub's entry (the title being edited) and text view (the summary): the text bar, editable or not
     n.behave.cursor = rustam_tree::Cursor::Text;

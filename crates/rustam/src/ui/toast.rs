@@ -137,7 +137,7 @@ impl Toasts {
         let shown = self.shown.as_ref()?;
         // One look for every toast: the old hub's toasts are all a plain `adw::Toast` (no style class of their own, its
         // `style.css` has none for toasts), an error included; an error differs only in how long it stays.
-        let (fill, edge) = (rgba(32, 40, 46), rgba(58, 66, 73));
+        let (fill, edge) = (rgba(32, 40, 46), super::widgets::EDGE);
         let mut n = Node::new(toast_key(), Kind::Row);
         n.flex.align = Align::Center;
         n.style.radius = 8.0;

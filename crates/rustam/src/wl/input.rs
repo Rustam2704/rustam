@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Modifiers {
     pub shift: bool,

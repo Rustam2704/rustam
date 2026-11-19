@@ -18,7 +18,6 @@ use super::Ui;
 use super::dialog::{Dialog, DialogAct};
 use super::bar;
 use super::model::{BgRow, Model, ProjectRow, SessionRow};
-use super::text::rgba;
 use super::view::{background_key, dimmed, project_key, session_key};
 use super::widgets::{fill, fixed, text, vscroll};
 use crate::app::{Board, Cx};
@@ -233,9 +232,9 @@ fn item_node(k: usize, it: &Item, width: f32) -> Node {
     n.flex.align = Align::Center;
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
-    let color = if it.danger { rgba(240, 106, 96) } else { super::widgets::TEXT };
+    let color = if it.danger { super::widgets::DANGER } else { super::widgets::TEXT };
     // Ends in "…" only when the window is narrower than the menu's own width.
     n.children.push(text(key.child_text("label"), it.shown.as_deref().unwrap_or(it.label), color, 13.0, true));
     if it.act.is_some() { return n; }
@@ -251,8 +250,8 @@ fn branch(menu: &Menu, offset_px: i32, viewport: SizePx, scale120: u32) -> Node 
     col.size.w = fixed(w); col.size.h = fixed(h);
     col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
     col.style.radius = 8.0;
-    col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
-    col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
+    col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
+    col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
     col.overlay = Some(Overlay { anchor: Anchor::Point(anchor(menu, viewport, scale120)), min_width_of_anchor: false, prefer: Side::Below, modal: true });
     let entries = menu.items.iter().enumerate().map(|(k, it)| (ROW, item_node(k, it, w))).collect();
     col.children.push(vscroll(scroll_key(), entries, offset_px, px(h - 2.0 * PAD, scale120), scale120));

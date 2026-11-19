@@ -302,7 +302,7 @@ fn nums(params: &[u8]) -> Vec<Option<u32>> {
 /// out, as the bytes a program sends and what the session answers. `OSC 7501 ; state=...` is not a request:
 /// it is the program's status, unknown to a foreign terminal, and goes the same way. The tests run every
 /// line of this table.
-#[allow(dead_code)] // The rules below are code; the tests run every line of this table through them.
+#[cfg(test)] // The rules are code (`OutputRules`); this table is the tests' list of what they must cut out.
 pub const ANSWERED_BY_SESSION: &[(&str, &str)] = &[
     ("\x1b[c", "DA1"), ("\x1b[0c", "DA1"), ("\x1bZ", "DA1 (DECID)"),
     ("\x1b[>c", "DA2"), ("\x1b[>0c", "DA2"),
