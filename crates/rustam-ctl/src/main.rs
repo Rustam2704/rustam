@@ -87,7 +87,7 @@ pub(crate) mod exit {
     pub const BUSY: i32 = 4;
     /// The session refused the view.
     pub const REFUSED: i32 = 5;
-    /// `attach`: there is no session with this id.
+    /// `attach`, `end`, `paste`: there is no session with this id.
     pub const NO_SESSION: i32 = 6;
     /// Code and meaning, in the order `--help` lists them.
     pub const LIST: [(i32, &str); 6] = [
@@ -96,7 +96,7 @@ pub(crate) mod exit {
         (NOT_TAKEN, "the session did not take it (paste refused; attach cut off: the terminal read too slowly)"),
         (BUSY, "attach --no-take: the view is taken"),
         (REFUSED, "the session refused the view"),
-        (NO_SESSION, "attach: no such session"),
+        (NO_SESSION, "attach, end, paste: no such session"),
     ];
 }
 

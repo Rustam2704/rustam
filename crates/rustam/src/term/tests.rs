@@ -111,16 +111,41 @@ fn messages_move_the_state() {
     push(&p, Message::ProgramState(ProgramState::Exited { code: Some(2), signal: None }));
     p.wake(&mut cx);
     assert!(matches!(p.state, PaneState::Ended(_)));
+    // A rebuilt session core sends no snapshot: the ended screen stays ended, it does not wait for one.
     push(&p, Message::CoreReset);
-    p.wake(&mut cx);
-    assert_eq!(p.state, PaneState::Snapshot);
-    // The program state that came before the snapshot ended is applied at its end.
-    push(&p, Message::SnapshotEnd);
     p.wake(&mut cx);
     assert!(matches!(p.state, PaneState::Ended(_)));
     p.inbox.borrow_mut().push_back((p.generation, ConnEvent::Closed("eof".into())));
     p.wake(&mut cx);
     assert!(matches!(p.state, PaneState::Ended(_)));
+}
+
+/// The session rebuilds its core after a panic, sends `CoreReset` and a `winch`, and the program's redraw comes as
+/// plain `Output`: no snapshot follows. The view empties its own core and stays live.
+#[test]
+fn after_a_core_reset_the_view_stays_live_input_goes_and_output_shows() {
+    let (mut p, mut cx) = pane();
+    push(&p, welcome());
+    push(&p, Message::Snapshot(b"old screen".to_vec()));
+    push(&p, Message::SnapshotEnd);
+    p.wake(&mut cx);
+    p.tick(Instant::now(), &mut cx);
+    assert_eq!(p.state, PaneState::Live);
+    assert_eq!(p.core.row_text(0), "old screen");
+    push(&p, Message::CoreReset);
+    p.wake(&mut cx);
+    assert_eq!(p.state, PaneState::Live, "no snapshot comes after a reset");
+    assert_eq!(status_text(&p.state, false), None, "no \"Loading…\" label");
+    assert_eq!(p.core.row_text(0), "", "the view's core is emptied as the session's was");
+    p.event(key('x'), &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"x".to_vec()], "typed input goes at once, it is not queued");
+    assert!(p.queue.is_empty());
+    p.tick(Instant::now(), &mut cx);
+    let base = p.stats.frames();
+    push(&p, Message::Output(b"redrawn".to_vec()));
+    p.wake(&mut cx);
+    assert_eq!(p.core.row_text(0), "redrawn");
+    assert_eq!(p.stats.frames(), base + 1, "the redraw is painted");
 }
 
 #[test]

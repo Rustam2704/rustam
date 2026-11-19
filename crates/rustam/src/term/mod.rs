@@ -483,10 +483,12 @@ impl Pane {
                     self.apply(Ev::Program(p), cx);
                 }
             }
+            // The session rebuilt its core after a panic: that core is empty, and the program redraws itself on the
+            // `winch` the session sent it; the redraw comes as plain `Output`, no snapshot follows. The view empties
+            // its own core the same way and keeps its state: a live view stays live, its input goes at once.
             Message::CoreReset => {
                 self.core.reset();
-                self.unconsumed = false;
-                self.apply(Ev::CoreReset, cx);
+                self.unconsumed = true;
             }
             // The session's answer to a text this node asked it to paste: a refusal is told as the original told it.
             Message::Pasted(answer) => {

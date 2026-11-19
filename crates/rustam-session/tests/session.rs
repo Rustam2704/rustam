@@ -111,6 +111,7 @@ fn no_cgroup_waits_for_late_view() {
     assert_eq!(welcome.state, Some(ProgramState::Exited { code: Some(3), signal: None }));
     assert!(received.iter().any(|m| matches!(m, Message::SnapshotEnd)));
     assert_eq!(session.wait().code(), Some(0));
+    assert!(!runtime.join("sock").exists(), "the session without a cgroup left its socket behind");
     assert!(journal_started(&journal, "aaaaaaaaaaaa"), "the start record went elsewhere");
 }
 
@@ -277,6 +278,7 @@ fn sigterm_ends_an_ended_session_that_waits_for_a_reader() {
     assert!(std::process::Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
     for _ in 0..100 {
         if session.exited() {
+            assert!(!dir.path().join("run").join("sock").exists(), "SIGTERM left the socket behind");
             return;
         }
         std::thread::sleep(Duration::from_millis(20));

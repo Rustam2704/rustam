@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// How far a view may fall behind the live stream before it is told `TooSlow` and closed.
 const MAX_PENDING: usize = 4 * 1024 * 1024;
@@ -126,22 +126,35 @@ impl Connection {
     }
 }
 
+/// The listening socket and its file: `bind` makes the file, and dropping the connections removes it, on every way
+/// out of the session (end, error, signal). Under systemd `RuntimeDirectory` removes the directory too; under
+/// `--no-cgroup` nothing else would.
 pub struct Connections {
     pub listener: UnixListener,
     pub peers: BTreeMap<u64, Connection>,
     next_id: u64,
+    path: PathBuf,
+}
+impl Drop for Connections {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.path) && e.kind() != io::ErrorKind::NotFound {
+            eprintln!("rustam-session: {}: {e}", self.path.display());
+        }
+    }
 }
 impl Connections {
     pub fn bind(runtime: &Path) -> io::Result<Self> {
         let path = runtime.join("sock");
         let listener = UnixListener::bind(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
-        Ok(Self {
+        let this = Self {
             listener,
             peers: BTreeMap::new(),
             next_id: 1,
-        })
+            path,
+        };
+        std::fs::set_permissions(&this.path, std::fs::Permissions::from_mode(0o600))?;
+        this.listener.set_nonblocking(true)?;
+        Ok(this)
     }
     pub fn accept(&mut self) -> io::Result<Vec<u64>> {
         let mut ids = Vec::new();

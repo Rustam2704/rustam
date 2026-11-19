@@ -29,7 +29,6 @@ pub enum Ev {
     TooSlow,
     Closing,
     Program(ProgramState),
-    CoreReset,
     Closed(String),
     PeerNewer,
     Reconnect,
@@ -66,7 +65,6 @@ pub fn next(state: &PaneState, ev: &Ev) -> PaneState {
         (S::Connecting | S::Snapshot, Ev::Busy) => S::Busy,
         (S::Ended(_), Ev::Program(ProgramState::Running)) => S::Live,
         (S::Live | S::Ended(_), Ev::Program(p)) if *p != ProgramState::Running => S::Ended(p.clone()),
-        (S::Live | S::Ended(_) | S::Snapshot, Ev::CoreReset) => S::Snapshot,
         _ => state.clone(),
     }
 }
@@ -159,13 +157,6 @@ mod tests {
         assert_eq!(next(&S::Snapshot, &Ev::Program(exited(1))), S::Snapshot);
         // The screen stays after the socket closes behind an ended program.
         assert_eq!(next(&S::Ended(exited(3)), &Ev::Closed("eof".into())), S::Ended(exited(3)));
-    }
-
-    #[test]
-    fn core_reset_goes_back_to_snapshot() {
-        assert_eq!(next(&S::Live, &Ev::CoreReset), S::Snapshot);
-        assert_eq!(next(&S::Ended(ProgramState::Leftover), &Ev::CoreReset), S::Snapshot);
-        assert_eq!(next(&S::Busy, &Ev::CoreReset), S::Busy);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use crate::{exit, filter::{Input, OutputFilter, StdinEvent, StdinFilter}, state_words, systemd};
-use rustam_client::blocking::{self, connect};
+use rustam_client::blocking::{self, RequestError, connect};
 pub(crate) use rustam_client::blocking::{read_message, send};
-use rustam_proto::{End, EndMode, Focus, Hello, PROTO, Resize, Role, frame::{FrameParser, Message}, names};
+use rustam_proto::{End, EndMode, Focus, Hello, PROTO, Resize, Role, frame::{FrameParser, Message}};
 use rustix::{event::{PollFd, PollFlags, poll}, termios::{self, OptionalActions, Termios}};
 use std::{collections::{BTreeMap, VecDeque}, env, fs::File, io::{Read, Write}, os::fd::FromRawFd, os::unix::net::UnixStream, time::{Duration, Instant}};
 
@@ -26,20 +26,33 @@ fn hello(role: Role, take: bool) -> Message {
 
 /// `None`: there is no such session (no socket, or nobody listens on it).
 fn open(id: &str) -> Result<Option<UnixStream>, String> {
-    let runtime = env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
-    open_in(std::path::Path::new(&runtime), id)
+    open_in(&runtime()?, id)
+}
+fn runtime() -> Result<std::path::PathBuf, String> {
+    Ok(env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?.into())
 }
 fn open_in(runtime: &std::path::Path, id: &str) -> Result<Option<UnixStream>, String> {
-    let path = names::socket_path(runtime, id).ok_or_else(|| "invalid session id".to_owned())?;
-    match UnixStream::connect(&path) {
+    match blocking::connect_in(runtime, id) {
         Ok(stream) => Ok(Some(stream)),
-        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+        Err(RequestError::NoSession) => Ok(None),
+        Err(RequestError::Failed(e)) => Err(e),
+    }
+}
+/// A request's answer, or `exit::NO_SESSION` when there is no such session.
+fn answered(id: &str, response: Result<Message, RequestError>) -> Result<Result<Message, i32>, String> {
+    match response {
+        Ok(message) => Ok(Ok(message)),
+        Err(RequestError::NoSession) => say(exit::NO_SESSION, &format!("no session {id}")).map(Err),
+        Err(RequestError::Failed(e)) => Err(e),
     }
 }
 pub fn end(id: &str, all: bool) -> Result<i32, String> {
-    let response = blocking::request_until(id, Message::End(End { mode: if all { EndMode::All } else { EndMode::Close } }),
-        Duration::from_secs(5), |message| matches!(message, Message::ProgramState(_) | Message::Closing))?;
+    end_in(&runtime()?, id, all)
+}
+fn end_in(runtime: &std::path::Path, id: &str, all: bool) -> Result<i32, String> {
+    let response = blocking::request_until_in(runtime, id, Message::End(End { mode: if all { EndMode::All } else { EndMode::Close } }),
+        Duration::from_secs(5), |message| matches!(message, Message::ProgramState(_) | Message::Closing));
+    let response = match answered(id, response)? { Ok(message) => message, Err(code) => return Ok(code) };
     println!("{}", end_words(response)?);
     Ok(0)
 }
@@ -55,8 +68,12 @@ fn end_words(response: Message) -> Result<String, String> {
 /// `paste ID TEXT`: the text into Claude Code's input box of the session, now or never — the same request the window
 /// sends (`Message::Paste`), asked as an observer, so a view keeps its screen. `exit::NOT_TAKEN` when the session refused.
 pub fn paste(id: &str, text: &str) -> Result<i32, String> {
+    paste_in(&runtime()?, id, text)
+}
+fn paste_in(runtime: &std::path::Path, id: &str, text: &str) -> Result<i32, String> {
     let ask = Message::Paste(rustam_proto::Paste { id: 1, text: text.to_owned(), wait: false });
-    let response = blocking::request_until(id, ask, Duration::from_secs(5), |message| matches!(message, Message::Pasted(_) | Message::Closing))?;
+    let response = blocking::request_until_in(runtime, id, ask, Duration::from_secs(5), |message| matches!(message, Message::Pasted(_) | Message::Closing));
+    let response = match answered(id, response)? { Ok(message) => message, Err(code) => return Ok(code) };
     match response {
         Message::Pasted(rustam_proto::Pasted { refused: None, .. }) => { println!("pasted"); Ok(0) }
         Message::Pasted(rustam_proto::Pasted { refused: Some(why), .. }) => say(exit::NOT_TAKEN, &format!("not pasted: {why}")),
@@ -325,6 +342,7 @@ pub fn attach(id: &str, options: &AttachOptions) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustam_proto::names;
     #[test]
     fn a_terminal_of_another_size_only_watches_unless_told() {
         assert_eq!(choose_plan((138, 53), Some((138, 53)), false), Plan::View);
@@ -383,5 +401,22 @@ mod tests {
         assert_eq!(code, exit::NO_SESSION);
         assert_ne!(code, exit::ERROR);
         assert_eq!(text, "no session abc123def456; live sessions:");
+    }
+    /// `end` and `paste` to a session that is not there exit with the same code as `attach`, not the general error.
+    #[test]
+    fn end_and_paste_to_a_session_that_is_not_there_exit_with_no_session() {
+        let runtime = env::temp_dir().join(format!("rustam-w80-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        assert_eq!(end_in(&runtime, "abc123def456", false), Ok(exit::NO_SESSION));
+        assert_eq!(paste_in(&runtime, "abc123def456", "hi"), Ok(exit::NO_SESSION));
+        // A socket file left behind with nobody on it is no session too.
+        let path = names::socket_path(&runtime, "abc123def456").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert_eq!(end_in(&runtime, "abc123def456", true), Ok(exit::NO_SESSION));
+        assert_eq!(paste_in(&runtime, "abc123def456", "hi"), Ok(exit::NO_SESSION));
+        // Any other failure stays the general error.
+        assert!(end_in(&runtime, "not-an-id", false).is_err());
+        std::fs::remove_dir_all(&runtime).unwrap();
     }
 }
