@@ -1,5 +1,6 @@
-//! The pointer in a field held by a `rustam_edit::Editor` (the search field, the composer): the place of the editor under a
-//! point, and the clicks and the drag of the left button (`FieldPointer`).
+//! The pointer in a field held by a `rustam_edit::Editor` (the search field, the composer, and the window's one-line fields
+//! through `ui::field_mouse`): the place of the editor under a point, and the clicks and the drag of the left button
+//! (`FieldPointer`).
 use super::*;
 
 /// The place in a field's editor nearest to the device point (`x`, `y`) inside the field's text node: the node's text as the
@@ -7,7 +8,7 @@ use super::*;
 /// has the keyboard), laid out as the painter lays it in the node's `width`, the boundary of characters nearest (`spot_in`). The
 /// preview is not the editor's text: a point on it is the caret's place. For any field of the window drawn with
 /// `edit_spans_with`.
-pub(super) fn field_pos(editor: &Editor, spec: &TextSpec, width: i32, scale: u32, cx: &Cx, point: (i32, i32)) -> Pos {
+pub(in crate::ui) fn field_pos(editor: &Editor, spec: &TextSpec, width: i32, scale: u32, cx: &Cx, point: (i32, i32)) -> Pos {
     field_pos_by(editor, spec, Some(width), scale, |s: &str, st: &TextStyle| cx.measure_text(s, st), point)
 }
 fn field_pos_by(editor: &Editor, spec: &TextSpec, width: Option<i32>, scale: u32, measure: impl Fn(&str, &TextStyle) -> crate::app::Size + Copy, (x, y): (i32, i32)) -> Pos {
@@ -52,7 +53,7 @@ pub(super) fn pos_of(editor: &Editor, byte: usize) -> Pos {
 /// bytes of the editor's text joined by new lines that the press selected. For any field of the window: its owner keeps one of
 /// these next to the editor.
 #[derive(Default)]
-pub(super) struct FieldPointer { last: Option<(Instant, (f64, f64), u8)>, held: bool, origin: Option<(Unit, usize, usize)> }
+pub(in crate::ui) struct FieldPointer { last: Option<(Instant, (f64, f64), u8)>, held: bool, origin: Option<(Unit, usize, usize)> }
 /// The part of a field's text `full` that `unit` takes at the byte `at`; a field's line is its whole text (three clicks in a
 /// GTK entry select all of it).
 fn field_unit_at(full: &str, unit: Unit, at: usize) -> (usize, usize) {
@@ -66,7 +67,7 @@ fn select_bytes(editor: &mut Editor, anchor: usize, caret: usize) {
 }
 impl FieldPointer {
     /// A press of the left button at the logical point `at` on the place `pos` of `editor`.
-    pub(super) fn press(&mut self, editor: &mut Editor, pos: Pos, at: (f64, f64), now: Instant, shift: bool) {
+    pub(in crate::ui) fn press(&mut self, editor: &mut Editor, pos: Pos, at: (f64, f64), now: Instant, shift: bool) {
         let n = self.count(at, now);
         let full = editor.lines().join("\n");
         let byte = text_offset(editor.lines(), pos).min(full.len());
@@ -93,11 +94,11 @@ impl FieldPointer {
         n
     }
     /// The button is held since a press in the field.
-    pub(super) fn held(&self) -> bool { self.held }
+    pub(in crate::ui) fn held(&self) -> bool { self.held }
     /// The pointer moved with the button held, to the place `pos`: the selection runs from the part the press selected to the
     /// unit there (`gtk_text_view_extend_selection`, as the composer: before it, the caret at the unit's start; after, at its
     /// end). True when the caret or the selection moved.
-    pub(super) fn drag(&mut self, editor: &mut Editor, pos: Pos) -> bool {
+    pub(in crate::ui) fn drag(&mut self, editor: &mut Editor, pos: Pos) -> bool {
         let Some((unit, a, b)) = self.origin.filter(|_| self.held) else { return false };
         let full = editor.lines().join("\n");
         let (s, e) = field_unit_at(&full, unit, text_offset(editor.lines(), pos).min(full.len()));
@@ -106,7 +107,7 @@ impl FieldPointer {
         before != (editor.caret(), editor.selection())
     }
     /// The button went up: the press is over. True when it was held.
-    pub(super) fn release(&mut self) -> bool { self.origin = None; std::mem::take(&mut self.held) }
+    pub(in crate::ui) fn release(&mut self) -> bool { self.origin = None; std::mem::take(&mut self.held) }
 }
 
 #[cfg(test)]

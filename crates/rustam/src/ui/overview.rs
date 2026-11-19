@@ -360,6 +360,8 @@ impl Ui {
         let Some((dir, archived)) = self.model.projects.iter().find(|p| p.id == id).map(|p| (p.dir.clone(), p.archived)) else { return };
         self.registry_write("archive state", cx, |sink| sink.set_archived(&dir, !archived));
     }
+    /// The editor of the title while it is edited (a one-line field, `field_mouse.rs`); the summary is a text of lines.
+    pub(super) fn overview_title_editor(&mut self) -> Option<&mut Editor> { self.overview.edit.as_mut().filter(|e| e.field == Field::Title).map(|e| &mut e.editor) }
     /// The field takes the keyboard, with the text the model shows now; another field that had it is left first.
     fn begin_edit(&mut self, field: Field, cx: &mut Cx) -> bool {
         if !self.registry_writable() { return false; }

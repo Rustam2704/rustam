@@ -125,6 +125,16 @@ impl Dialog {
             Dialog::Alert { .. } | Dialog::Settings(_) => None,
         }
     }
+    /// The editor of the field `k` (as `field_n_key` names it), whoever has the focus: the pointer's place in it
+    /// (`field_mouse.rs`). `None` when the dialog has no such field.
+    pub(super) fn field_editor_mut(&mut self, k: usize) -> Option<&mut Editor> {
+        match self {
+            Dialog::Prompt { editor, .. } => (k == 0).then_some(&mut **editor),
+            Dialog::Form(form) => form.fields.get_mut(k).filter(|_| k < 2).map(|f| &mut f.editor),
+            Dialog::NewProject(form) => form.fields.get_mut(k).filter(|_| k < 2).map(|f| &mut f.editor),
+            Dialog::Alert { .. } | Dialog::Settings(_) => None,
+        }
+    }
     /// After an edit of a form: its default name follows the folder, its error goes (a new project: the checks run again).
     fn edited(&mut self) {
         if let Dialog::Form(form) = self { form.sync(); }

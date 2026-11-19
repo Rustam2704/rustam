@@ -11,7 +11,7 @@ use super::text::TextMeasure;
 use super::view::{PROJECT_SCROLL, READER_SCROLL};
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave, Key(KeyStep) }
 /// A scripted left-button step in logical window coordinates; it goes through the same input route as the real pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PointerStep { Press, Move, Release }
@@ -176,6 +176,9 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
                 "end" => Ok(ScriptAction::DialogKey(0xff57)),
                 _ => Err(format!("invalid dialog key: {name}")),
             },
+            // `key COMBO`: one press and release of a key with its modifiers (`ctrl+a`, `shift+left`, `ctrl+shift+end`, `a`),
+            // to whatever has the keyboard, as the compositor would bring it.
+            ["key", combo] => parse_key(combo).map(ScriptAction::Key),
             ["reader-next"] => Ok(ScriptAction::ReaderStep(1)),
             ["reader-prev"] => Ok(ScriptAction::ReaderStep(-1)),
             ["reader-tools"] => Ok(ScriptAction::ReaderTools),
@@ -220,6 +223,56 @@ pub(super) fn key_events(ch: char) -> [InputEvent; 2] {
     let unshifted = ch.to_lowercase().next().map_or(keysym, |c| if ch == '\n' || ch == '\t' { keysym } else { c as u32 });
     let key = |pressed| InputEvent::Key { raw: 0, keysym, unshifted, base: unshifted, keypad: false, text: if pressed { text.clone() } else { None }, mods: Modifiers::default(), pressed, repeat: false };
     [key(true), key(false)]
+}
+
+/// The script's `key COMBO`: the key's symbol as the layout gives it with the modifiers held, the symbol without them, the
+/// modifiers and the text the key types (none with Ctrl or Alt held).
+#[derive(Clone, Debug)]
+pub struct KeyStep { keysym: u32, unshifted: u32, mods: Modifiers, text: Option<String> }
+/// `ctrl+shift+left`: the modifiers (`ctrl`, `shift`, `alt`, `super`) and one key — a named one (`enter`, `esc`, `tab`,
+/// `space`, `backspace`, `delete`, `left`, `right`, `up`, `down`, `home`, `end`, `pageup`, `pagedown`) or one character.
+fn parse_key(combo: &str) -> Result<KeyStep, String> {
+    let mut parts: Vec<&str> = combo.split('+').collect();
+    let name = parts.pop().filter(|n| !n.is_empty()).ok_or_else(|| format!("invalid key: {combo}"))?;
+    let mut mods = Modifiers::default();
+    for m in parts {
+        match m.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods.ctrl = true,
+            "shift" => mods.shift = true,
+            "alt" => mods.alt = true,
+            "super" | "logo" => mods.logo = true,
+            _ => return Err(format!("invalid modifier: {m}")),
+        }
+    }
+    let named = match name.to_ascii_lowercase().as_str() {
+        "enter" => Some(0xff0d), "esc" | "escape" => Some(0xff1b), "tab" => Some(0xff09), "space" => Some(0x20),
+        "backspace" => Some(0xff08), "delete" => Some(0xffff), "left" => Some(0xff51), "right" => Some(0xff53),
+        "up" => Some(0xff52), "down" => Some(0xff54), "home" => Some(0xff50), "end" => Some(0xff57),
+        "pageup" => Some(0xff55), "pagedown" => Some(0xff56), _ => None,
+    };
+    let mut chars = name.chars();
+    let (keysym, unshifted, ch) = match (named, chars.next(), chars.next()) {
+        // Shift+Tab is ISO_Left_Tab, as xkb gives it.
+        (Some(0xff09), ..) if mods.shift => (0xfe20, 0xff09, None),
+        (Some(0x20), ..) => (0x20, 0x20, Some(' ')),
+        (Some(sym), ..) => (sym, sym, None),
+        (None, Some(c), None) => {
+            let lower = c.to_lowercase().next().unwrap_or(c);
+            let shown = if mods.shift { c.to_uppercase().next().unwrap_or(c) } else { lower };
+            (shown as u32, lower as u32, Some(shown))
+        }
+        _ => return Err(format!("invalid key: {name}")),
+    };
+    let text = ch.filter(|_| !mods.ctrl && !mods.alt).map(String::from);
+    Ok(KeyStep { keysym, unshifted, mods, text })
+}
+impl KeyStep {
+    /// The modifiers going down, the key's press and release with them held, the modifiers going up (as a compositor sends
+    /// them: `wl_keyboard.modifiers` around the key).
+    fn events(&self) -> [InputEvent; 4] {
+        let key = |pressed| InputEvent::Key { raw: 0, keysym: self.keysym, unshifted: self.unshifted, base: self.unshifted, keypad: false, text: if pressed { self.text.clone() } else { None }, mods: self.mods, pressed, repeat: false };
+        [InputEvent::Modifiers(self.mods), key(true), key(false), InputEvent::Modifiers(Modifiers::default())]
+    }
 }
 
 /// One press and release of a key that has no text.
@@ -309,6 +362,10 @@ impl Ui {
             ScriptAction::TermMenu(x, y) => self.script_term_menu(x, y, cx),
             ScriptAction::ReaderMenu(x, y) => self.script_reader_menu(x, y, cx),
             ScriptAction::Leave => { self.event(InputEvent::PointerLeave, cx); (0, 0) }
+            ScriptAction::Key(step) => {
+                for ev in step.events() { self.event(ev, cx); }
+                (0, 0)
+            }
             ScriptAction::TermText(text) => { self.with_pane(cx, |pane, cx| pane.script_output(text.as_bytes(), cx)); (0, 0) }
             ScriptAction::ReaderSearch(text) => { let m = TextMeasure::new(cx, &self.measures); let done = self.reader.search(&text, &m, self.state.scale120); if done { self.rebuild(cx) } else { (0, 0) } }
             ScriptAction::ReaderStep(dir) => { let m = TextMeasure::new(cx, &self.measures); let done = self.reader.step(dir, &m, self.state.scale120); if done { self.rebuild(cx) } else { (0, 0) } }
