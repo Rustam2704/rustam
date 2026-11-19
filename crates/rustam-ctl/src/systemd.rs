@@ -19,13 +19,13 @@ pub fn list_sessions(json: bool) -> Result<i32, String> {
     for (unit, welcome) in units.iter().zip(welcomes) {
         let id = &unit.id;
         let mut row = serde_json::json!({
-            "id": id, "name": unit.description, "state": "не отвечает", "program": null, "pid": null,
+            "id": id, "name": unit.description, "state": "not responding", "program": null, "pid": null,
             "cwd": null, "agents": 0, "tasks": 0, "status": null
         });
         match welcome {
-            Ok(welcome) if welcome.proto > rustam_proto::PROTO => row["state"] = "запущена более новой версией".into(),
+            Ok(welcome) if welcome.proto > rustam_proto::PROTO => row["state"] = "started by a newer version".into(),
             Ok(welcome) => {
-                row["state"] = welcome.state.as_ref().map(state_words).unwrap_or_else(|| "работает".into()).into();
+                row["state"] = welcome.state.as_ref().map(state_words).unwrap_or_else(|| "running".into()).into();
                 row["program"] = serde_json::json!(welcome.program_name);
                 row["pid"] = serde_json::json!(welcome.program_pid);
                 row["cwd"] = serde_json::json!(welcome.cwd);
@@ -39,7 +39,7 @@ pub fn list_sessions(json: bool) -> Result<i32, String> {
     }
     if json { println!("{}", serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?); }
     else { for row in rows {
-        println!("{}\t{}\t{}\t{}\t{}\t{}\tагенты: {}\tзадачи: {}\t{}",
+        println!("{}\t{}\t{}\t{}\t{}\t{}\tagents: {}\ttasks: {}\t{}",
             row["id"].as_str().unwrap_or(""), row["name"].as_str().unwrap_or(""),
             row["state"].as_str().unwrap_or(""), row["program"].as_str().unwrap_or("—"),
             row["pid"].as_u64().map(|v| v.to_string()).unwrap_or_else(|| "—".into()),
