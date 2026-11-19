@@ -72,7 +72,7 @@ impl Attached {
     }
     /// The script starts with the window.
     pub fn initial(&mut self, cx: &mut Cx) {
-        if let Some(due) = self.schedule.start(Instant::now()) { cx.request_timer_at(due); }
+        if let Some(due) = self.schedule.start(cx.now()) { cx.request_timer_at(due); }
     }
     /// The tree of the window: the terminal's leaf over the whole window, over it the node's menu, then the toast centred
     /// at the bottom of the window.
@@ -125,7 +125,7 @@ impl Attached {
         }
     }
     fn toast(&mut self, text: impl Into<String>, cx: &mut Cx) {
-        if self.toasts.push_with(text, false, None, Instant::now()) { self.request_dues(cx); self.rebuild(cx); }
+        if self.toasts.push_with(text, false, None, cx.now()) { self.request_dues(cx); self.rebuild(cx); }
     }
     fn request_dues(&self, cx: &mut Cx) {
         for due in self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()) { cx.request_timer_at(due); }
@@ -150,7 +150,7 @@ impl Attached {
                 Action::DismissOverlay(id) if id == menu::menu_key() => { self.menu = None; changed = true; }
                 Action::Click(key) | Action::DoubleClick(key) => {
                     if let Some(k) = menu::item_index(key) { self.choose_item(k, cx); }
-                    else if key == toast::toast_key() && self.toasts.dismiss(Instant::now()) { self.request_dues(cx); changed = true; }
+                    else if key == toast::toast_key() && self.toasts.dismiss(cx.now()) { self.request_dues(cx); changed = true; }
                 }
                 _ => {}
             }
@@ -188,7 +188,7 @@ impl Attached {
         let out = match ev {
             InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => self.tree.pointer_move(&self.laid, self.point(x, y)),
             InputEvent::PointerButton { x, y, button, pressed } if button == 0x110 || button == RIGHT => {
-                self.tree.button(&self.laid, pressed, self.point(x, y), if button == 0x110 { Button::Primary } else { Button::Secondary }, Instant::now().saturating_duration_since(self.started))
+                self.tree.button(&self.laid, pressed, self.point(x, y), if button == 0x110 { Button::Primary } else { Button::Secondary }, cx.now().saturating_duration_since(self.started))
             }
             _ => Outcome::default(),
         };
@@ -260,7 +260,7 @@ impl Content for Attached {
         let mut painter = CanvasPainter::new(canvas, &mut self.players, Some((self.tree_id, &mut self.pane)), None);
         paint(&self.laid, &self.root, &rects, &mut painter);
     }
-    fn attach(&mut self, handle: &LoopHandle<'static, Win>) { self.pane.attach(handle); }
+    fn attach(&mut self, handle: &LoopHandle<'static, Win>, cx: &mut Cx) { self.pane.attach(handle, cx); }
     fn wake(&mut self, cx: &mut Cx) { self.with_pane(cx, |pane, cx| pane.wake(cx)); }
     fn accepts_drop(&self, x: f64, y: f64) -> bool { self.menu.is_none() && self.pane.accepts_drop(x, y) }
 }

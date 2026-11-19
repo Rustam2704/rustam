@@ -166,7 +166,7 @@ impl super::Ui {
     /// The plate takes no pointer (`Behave::no_pointer`): a pointer on it points at the node below, as anywhere else.
     pub(super) fn tip_moved(&mut self, p: Point, cx: &mut crate::app::Cx) {
         let under = rustam_tree::tooltip_at(&self.laid, p);
-        if self.tip.moved(under, p, Instant::now()) { self.rebuild(cx); }
+        if self.tip.moved(under, p, cx.now()) { self.rebuild(cx); }
         self.request_dues(cx);
     }
 }

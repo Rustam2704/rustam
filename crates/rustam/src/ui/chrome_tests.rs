@@ -325,11 +325,10 @@ fn the_reset_column_is_the_time_of_the_reset_and_a_sections_line_stands_under_it
 fn the_ring_reads_claude_every_five_minutes_on_one_time_of_its_own() {
     let (mut ui, mut cx) = rig();
     let five = Duration::from_secs(300);
-    let t0 = Instant::now();
     cx.take_timer();
     ui.initial(&mut cx);
     let due = ui.usage.due().expect("set when the window starts");
-    assert!(due >= t0 + five && due <= Instant::now() + five);
+    assert_eq!(due, cx.now() + five, "counted from the start's pass");
     assert_eq!(cx.take_timer(), Some(due), "handed to the loop's one slot");
     ui.timer(due - Duration::from_millis(1), &mut cx);
     assert!(ui.usage.asked.is_empty(), "nothing before its time");

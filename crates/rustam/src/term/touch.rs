@@ -78,7 +78,7 @@ impl Pane {
                 self.stop_fling();
                 let mut tracker = Tracker::new();
                 tracker.push(time_ms, y);
-                let long_due = Some(Instant::now() + LONG_PRESS);
+                let long_due = Some(cx.now() + LONG_PRESS);
                 self.touch.finger =
                     Some(Finger { id, down: (x, y), down_ms: time_ms, last_y: y, scrolling: false, long_due, long_done: false, tracker });
                 self.touch.applied_px = 0.0;
@@ -119,7 +119,7 @@ impl Pane {
                     return;
                 }
                 if finger.scrolling {
-                    let now = Instant::now();
+                    let now = cx.now();
                     self.touch.fling = Fling::start(finger.tracker.velocity(time_ms), now);
                     if self.touch.fling.is_some() {
                         cx.request_tick_at(now);

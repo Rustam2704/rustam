@@ -185,10 +185,9 @@ fn a_long_touch_opens_the_menu_and_its_lift_is_no_click() {
     let (mut p, mut cx) = live(40, 6);
     out(&mut p, &mut cx, b"see /tmp/a.rs now");
     let at = pt(&p, 6, 0);
-    let before = Instant::now();
     p.event(finger(TouchPhase::Down, at, 1000), &mut cx);
     let due = cx.take_timer().expect("the one-shot time is asked for");
-    assert!(due >= before + LONG_PRESS && due <= Instant::now() + LONG_PRESS);
+    assert_eq!(due, cx.now() + LONG_PRESS, "counted from the time of the pass the finger went down in");
     p.timer(due - Duration::from_millis(1), &mut cx);
     assert!(p.take_asks().is_empty(), "not yet");
     assert_eq!(cx.take_timer(), Some(due), "and asked for again");

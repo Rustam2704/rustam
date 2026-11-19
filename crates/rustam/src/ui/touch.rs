@@ -162,7 +162,7 @@ impl Ui {
     /// script clock's. `touch-up` has no point: it is the last one of the finger.
     pub(super) fn script_touch(&mut self, phase: TouchPhase, at: Option<(f64, f64)>, cx: &mut Cx) {
         let (x, y) = at.or_else(|| self.touch.finger.as_ref().map(|f| f.at)).unwrap_or_default();
-        let time_ms = u32::try_from(Instant::now().saturating_duration_since(self.started).as_millis()).unwrap_or(u32::MAX);
+        let time_ms = u32::try_from(cx.now().saturating_duration_since(self.started).as_millis()).unwrap_or(u32::MAX);
         self.event(InputEvent::Touch { id: 0, phase, x, y, time_ms }, cx);
     }
 

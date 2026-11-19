@@ -145,7 +145,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
     let render_stats = Arc::new(RenderStats::default());
-    let mut cx = Cx::default();
+    // The start's own pass: `initial` and `attach` of the content share this "now" (the window applies what they asked).
+    let mut cx = Cx::new(std::time::Instant::now());
     let ui_stats = Arc::new(UiStats::default());
     let term_stats = term::Stats::default();
     let mut before: wl::BeforeWindow = Box::new(|_| Ok(Some(Box::new(()) as wl::Guard)));

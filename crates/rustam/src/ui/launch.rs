@@ -155,6 +155,9 @@ pub struct Link {
     dead_checked: bool,
     /// When the changes in the state's memory are to be written; `None`: nothing waits.
     save_due: Option<Instant>,
+    /// A change made in this pass of the loop that has no save time yet: `ask_save_time`, at the end of the pass, gives
+    /// it the pass's "now" plus `SAVE_DELAY` (the change itself is made where the pass's time is not at hand).
+    save_changed: bool,
     /// The last size of the window that was neither maximized nor fullscreen (the first one is the start's own).
     size_seen: Option<[u32; 2]>,
     /// The message of a reader went into the input box of the tab that runs its conversation and the session has not
@@ -381,13 +384,15 @@ impl Ui {
     fn write(&mut self, change: impl FnOnce(&mut WindowState)) -> bool {
         let Some(store) = self.link.store.as_mut() else { return false };
         let changed = store.change(change);
-        if changed { self.link.save_due = Some(Instant::now() + SAVE_DELAY); }
+        // The save time goes from this change: the earlier one is dropped, the new one is set at the end of the pass.
+        if changed { self.link.save_due = None; self.link.save_changed = true; }
         changed
     }
     /// The save time came, or the window closes: what the memory has and the file has not is written now. True when the
     /// file was written. A failed write keeps the change in memory and says so in the note; the next change tries again.
     pub fn flush_state(&mut self) -> bool {
         self.link.save_due = None;
+        self.link.save_changed = false;
         let Some(store) = self.link.store.as_mut() else { return false };
         match store.flush() {
             Ok(written) => { self.link.notes.write = None; self.refresh_note(); written }
@@ -398,7 +403,9 @@ impl Ui {
     #[cfg(test)]
     pub(super) fn save_due(&self) -> Option<Instant> { self.link.save_due }
     /// The loop is asked for the save time (asking again for the same time costs nothing: the slot keeps the earliest).
-    pub(super) fn ask_save_time(&self, cx: &mut Cx) {
+    /// A change of this pass gets its save time here, from the pass's "now".
+    pub(super) fn ask_save_time(&mut self, cx: &mut Cx) {
+        if std::mem::take(&mut self.link.save_changed) { self.link.save_due = Some(cx.now() + SAVE_DELAY); }
         if let Some(due) = self.link.save_due { cx.request_timer_at(due); }
     }
     /// The window's exact time came: the file is written when the save time is among what came. True when the note changed.
@@ -1274,7 +1281,7 @@ mod tests {
         let before = std::fs::metadata(&path).unwrap().modified().unwrap();
         ui.floating_size(Size { w: 1405, h: 942 }, &mut cx);
         assert!(ui.save_due().is_none(), "the size the window started with is not a change");
-        let t0 = Instant::now();
+        let t0 = cx.now();
         for (w, h) in [(1300, 900), (1200, 850), (1100, 700)] { ui.floating_size(Size { w, h }, &mut cx); }
         let due = ui.save_due().expect("one save time");
         assert!(due >= t0 + SAVE_DELAY && cx.take_timer().is_some_and(|at| at <= due), "the loop is asked for it");

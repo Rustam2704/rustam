@@ -145,7 +145,7 @@ impl super::Ui {
     fn toast_with(&mut self, text: impl Into<String>, error: bool, cx: &mut crate::app::Cx) { self.toast_button_with(text, error, None, cx); }
     /// A toast with a button (`label`, `action`): it stays 8 s, a click on the button runs the action and closes it.
     pub fn toast_button_with(&mut self, text: impl Into<String>, error: bool, button: Option<ToastButton>, cx: &mut crate::app::Cx) {
-        if self.toasts.push_with(text, error, button, Instant::now()) { self.request_dues(cx); self.rebuild(cx); }
+        if self.toasts.push_with(text, error, button, cx.now()) { self.request_dues(cx); self.rebuild(cx); }
     }
     /// A problem of the hub's `config.toml` (at the start, and when a new load brings a new one): a toast with "OK", as
     /// the old hub's `config_problem`.
@@ -154,7 +154,7 @@ impl super::Ui {
     }
     /// A click on the button of the toast (the script's `toast-button`): the toast goes, its action runs.
     pub(super) fn toast_button(&mut self, cx: &mut crate::app::Cx) -> bool {
-        let Some(action) = self.toasts.press(Instant::now()) else { return false };
+        let Some(action) = self.toasts.press(cx.now()) else { return false };
         self.request_dues(cx);
         action(self, cx);
         true
@@ -166,7 +166,7 @@ impl super::Ui {
     }
     /// A click on the toast closes it at once.
     pub(super) fn toast_clicked(&mut self, cx: &mut crate::app::Cx) -> bool {
-        let changed = self.toasts.dismiss(Instant::now());
+        let changed = self.toasts.dismiss(cx.now());
         if changed { self.request_dues(cx); }
         changed
     }
@@ -310,11 +310,11 @@ mod tests {
     #[test]
     fn a_config_problem_is_a_toast_with_ok_for_eight_seconds() {
         let (mut ui, mut cx) = ui();
-        let t0 = Instant::now();
+        let t0 = cx.now();
         ui.config_problem("/x/config.toml is not used — built-in defaults apply: line 2", &mut cx);
         assert_eq!((ui.toasts.current(), ui.toasts.button()), (Some(("/x/config.toml is not used — built-in defaults apply: line 2", true)), Some("OK")));
         let due = ui.toasts.due().unwrap();
-        assert!(due >= t0 + ERROR && due <= Instant::now() + ERROR && ERROR == secs(8));
+        assert!(due == t0 + ERROR && ERROR == secs(8));
         let mut t = Toasts::default();
         t.push_with("plain with a button", false, Some(ToastButton { label: "OK".into(), action: Box::new(|_, _| {}) }), t0);
         assert_eq!(t.due(), Some(t0 + ERROR), "a button keeps any toast 8 s");
