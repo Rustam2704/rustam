@@ -26,6 +26,9 @@ pub struct Loaded {
     pub projects: Vec<Project>,
     pub live: Vec<LiveSession>,
     pub registry_unreadable: Option<String>,
+    /// The hub's names of conversations (the registry's `session_names`), by Claude Code's id; empty when the registry
+    /// could not be read (it is not read twice: `registry::load` sets a broken file aside, which is a write).
+    pub session_names: std::collections::BTreeMap<String, String>,
 }
 
 pub fn load_readonly(paths: &Paths) -> Loaded {
@@ -53,7 +56,7 @@ pub fn load_readonly(paths: &Paths) -> Loaded {
     sessions.retain(|s| !s.headless);
     let projects = projects::discover(&config, sessions, &registry);
     let live = store::read_live(&paths.claude.join("sessions"));
-    Loaded { config, projects, live, registry_unreadable }
+    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names }
 }
 
 /// The folder of the input-redo plugin when it is already in the hub's data folder (`store::mods::input_redo` writes
