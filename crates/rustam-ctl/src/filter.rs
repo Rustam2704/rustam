@@ -43,6 +43,9 @@ pub trait Rules {
     fn body(&mut self, _kind: u8, _prefix: &[u8]) -> Body { Body::Pass }
     /// A whole string sequence's body, terminator excluded.
     fn string(&mut self, _kind: u8, _body: &[u8]) -> Verdict<Self::Event> { Verdict::Keep }
+    /// True when an ESC that is the last byte of a chunk is a whole key, not the start of a sequence: a
+    /// terminal writes a sequence in one go, so only the Esc key leaves a lone ESC at the end of a read.
+    fn lone_esc_at_end(&self) -> bool { false }
 }
 
 pub enum Piece<E> {
@@ -89,6 +92,14 @@ impl<R: Rules> Scanner<R> {
     pub fn push(&mut self, input: &[u8]) -> Vec<Piece<R::Event>> {
         let mut out = Out { pieces: Vec::new(), bytes: Vec::new() };
         for &byte in input { self.step(byte, &mut out) }
+        // The chunk ended on a lone ESC: under rules that read that as the Esc key it goes now, not with the
+        // next key (which would turn Esc and then `j` into Alt+j).
+        if matches!(self.state, State::Esc) && self.raw == [ESC] && self.rules.lone_esc_at_end() {
+            let verdict = self.rules.ground(ESC);
+            self.raw.clear();
+            self.state = State::Ground;
+            self.settle(verdict, &[ESC], &mut out);
+        }
         out.flush();
         out.pieces
     }
@@ -452,6 +463,8 @@ impl Rules for StdinRules {
         let number = body.split(|b| *b == b';').next().unwrap_or(&[]);
         if kind == b']' && matches!(number, b"4" | b"10" | b"11" | b"12" | b"52" | b"7501") { Verdict::Drop } else { Verdict::Keep }
     }
+    /// Not inside a paste: a big paste may be read in pieces, one of which ends on the ESC of `ESC [ 201 ~`.
+    fn lone_esc_at_end(&self) -> bool { !self.in_paste }
 }
 
 pub struct StdinFilter(Scanner<StdinRules>);
@@ -540,8 +553,8 @@ mod tests {
 
     #[test]
     fn the_recorded_claude_code_stream_loses_only_requests() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../work/2026-11-18-impl/probe/p3/rec-cc-inline/out.bin");
-        let Ok(recording) = std::fs::read(path) else { eprintln!("recording is not there: {path}"); return };
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../rustam-session/tests/data/rec-cc-inline.bin");
+        let recording = std::fs::read(path).unwrap_or_else(|e| panic!("the recording {path}: {e}"));
         let run = |chunk: usize| {
             let mut scanner = Scanner::new(OutputRules);
             let mut out = Vec::new();
@@ -603,6 +616,9 @@ mod tests {
             input.extend_from_slice(reply);
             input.extend_from_slice(b"cd");
             for cut in 0..=input.len() {
+                // A reply torn right after its first ESC is a lone ESC at the end of a read, the Esc key
+                // (`a_lone_esc_at_the_end_of_a_read_is_the_esc_key`): a terminal writes a reply in one go.
+                if cut == 3 { continue }
                 assert_eq!(stdin_all(&[&input[..cut], &input[cut..]]), keys(b"abcd"), "cut {cut} {:?}", String::from_utf8_lossy(reply));
             }
         }
@@ -619,6 +635,8 @@ mod tests {
         ];
         for sample in samples {
             for cut in 0..=sample.len() {
+                // Torn after the ESC of the paste start, the ESC is the Esc key and no paste begins.
+                if sample[cut..].starts_with(b"[200~") { continue }
                 assert_eq!(stdin_all(&[&sample[..cut], &sample[cut..]]), keys(sample), "cut {cut} {:?}", String::from_utf8_lossy(sample));
             }
         }
@@ -634,8 +652,44 @@ mod tests {
         assert_eq!(stdin_all(&[b"\x1b[92;5:1u"]), vec![Input::Event(StdinEvent::Detach)]);
         assert_eq!(stdin_all(&[b"\x1b[92;5:3u"]), keys(b"\x1b[92;5:3u"));
         assert_eq!(stdin_all(&[b"\x1b[92;1u"]), keys(b"\x1b[92;1u"));
-        for cut in 0..5 {
+        for cut in [0, 2, 3, 4] {
             assert_eq!(stdin_all(&[&b"\x1b[92;5u"[..cut], &b"\x1b[92;5u"[cut..]]), vec![Input::Event(StdinEvent::Detach)]);
         }
+    }
+
+    /// Every chunk's pieces separately, not merged: to see what goes to the program at once.
+    fn stdin_each(chunks: &[&[u8]]) -> Vec<Vec<Input>> {
+        let mut filter = StdinFilter::default();
+        chunks.iter().map(|chunk| filter.push(chunk)).collect()
+    }
+
+    #[test]
+    fn a_lone_esc_at_the_end_of_a_read_is_the_esc_key() {
+        // The Esc key alone goes at once, not with the next key.
+        assert_eq!(stdin_each(&[b"\x1b"]), vec![keys(b"\x1b")]);
+        assert_eq!(stdin_each(&[b"\x1b", b"j"]), vec![keys(b"\x1b"), keys(b"j")]);
+        assert_eq!(stdin_each(&[b"ab\x1b", b"j"]), vec![keys(b"ab\x1b"), keys(b"j")]);
+        // Esc twice, or Esc after a whole sequence, in one read.
+        assert_eq!(stdin_each(&[b"\x1b\x1b"]), vec![keys(b"\x1b\x1b")]);
+        assert_eq!(stdin_each(&[b"\x1b[A\x1b"]), vec![keys(b"\x1b[A\x1b")]);
+        // ESC followed by `j` in the same read is Alt+j, one key.
+        let mut alt = StdinFilter::default();
+        let pieces = alt.push(b"\x1bj");
+        assert_eq!(pieces, keys(b"\x1bj"));
+        assert_eq!(alt.0.raw, b"", "nothing is held");
+        // Inside a bracketed paste a read that ends on ESC is not the Esc key: the paste may go on, or end
+        // with the ESC of `ESC [ 201 ~`, and the terminal-side state must see the end of the paste.
+        let mut paste = StdinFilter::default();
+        assert_eq!(paste.push(b"\x1b[200~text\x1b"), keys(b"\x1b[200~text"));
+        assert_eq!(paste.push(b"[201~\x1c"), vec![Input::Keys(b"\x1b[201~".to_vec()), Input::Event(StdinEvent::Detach)]);
+        let mut inside = StdinFilter::default();
+        assert_eq!(inside.push(b"\x1b[200~a\x1b"), keys(b"\x1b[200~a"));
+        assert_eq!(inside.push(b"[0n b\x1b[201~"), keys(b"\x1b[0n b\x1b[201~"), "the ESC stays part of the paste");
+        // After the paste ended in this read, a last ESC is the Esc key again.
+        assert_eq!(stdin_each(&[b"\x1b[200~x\x1b[201~\x1b"]), vec![keys(b"\x1b[200~x\x1b[201~\x1b")]);
+        // The output side keeps holding: a program's sequence may be cut anywhere by a pipe.
+        let mut output = OutputFilter::default();
+        assert_eq!(output.push(b"x\x1b"), b"x");
+        assert_eq!(output.push(b"[c"), b"");
     }
 }

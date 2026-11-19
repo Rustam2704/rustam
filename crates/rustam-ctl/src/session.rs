@@ -40,12 +40,16 @@ fn open(id: &str) -> Result<Option<UnixStream>, String> {
 pub fn end(id: &str, all: bool) -> Result<i32, String> {
     let response = blocking::request_until(id, Message::End(End { mode: if all { EndMode::All } else { EndMode::Close } }),
         Duration::from_secs(5), |message| matches!(message, Message::ProgramState(_) | Message::Closing))?;
-    match response {
-        Message::ProgramState(state) => println!("{}", state_words(&state)),
-        Message::Closing => println!("закрывается"),
-        _ => unreachable!(),
-    }
+    println!("{}", end_words(response)?);
     Ok(0)
+}
+/// The line `end` prints for the session's answer; any other answer is an error, not a panic.
+fn end_words(response: Message) -> Result<String, String> {
+    match response {
+        Message::ProgramState(state) => Ok(state_words(&state)),
+        Message::Closing => Ok("закрывается".into()),
+        other => Err(format!("unexpected answer {other:?}")),
+    }
 }
 
 /// `paste ID TEXT`: the text into Claude Code's input box of the session, now or never — the same request the window
@@ -349,5 +353,11 @@ mod tests {
             "\x1b[<99u", "\x1b[?25h", "\x1b[0m"] {
             assert!(RESTORE.contains(part), "{part:?}");
         }
+    }
+    #[test]
+    fn end_answers_any_message_without_a_panic() {
+        assert_eq!(end_words(Message::ProgramState(rustam_proto::ProgramState::Running)), Ok("работает".into()));
+        assert_eq!(end_words(Message::Closing), Ok("закрывается".into()));
+        assert!(end_words(Message::Bell).unwrap_err().contains("unexpected answer Bell"));
     }
 }
