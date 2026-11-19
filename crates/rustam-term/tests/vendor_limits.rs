@@ -6,7 +6,7 @@ use alacritty_terminal::term::cell::Cell as TermCell;
 use rustam_term::{Palette, TermCore};
 
 fn core(cols: u16, rows: u16) -> TermCore {
-    let palette = Palette { fg: [0xF3; 3], bg: [0x0C; 3], cursor: [0xF3; 3], ansi: [[0x80; 3]; 16] };
+    let palette = Palette { fg: [0xF3; 3], bg: [0x0C; 3], cursor: [0xF3; 3], selection_fg: [0x0C; 3], selection_bg: [0xF3; 3], ansi: [[0x80; 3]; 16] };
     TermCore::new(cols, rows, 100, palette)
 }
 
