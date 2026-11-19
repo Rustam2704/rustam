@@ -139,7 +139,10 @@ impl Composer {
         let mut out = Vec::new();
         let mut moved = None;
         let n = spans.len();
+        // Where each span's pieces start among the spans given out (the selected spans keep theirs, `Caret::selection`).
+        let mut starts = Vec::with_capacity(n + 1);
         for (k, span) in spans.into_iter().enumerate() {
+            starts.push(out.len());
             let mut run = String::new();
             let mut b = 0;
             for c in span.text.chars() {
@@ -158,6 +161,9 @@ impl Composer {
             if moved.is_none() && caret.is_some_and(|x| x.span == k) { moved = caret.map(|x| Caret { span: out.len(), at: 0, ..x }); }
         }
         if caret.is_some_and(|x| x.span >= n) { moved = caret.map(|x| Caret { span: out.len(), at: 0, ..x }); }
+        starts.push(out.len());
+        let at = |k: usize| starts[k.min(n)];
+        if let Some(c) = moved.as_mut() { c.selection = c.selection.map(|(from, to, ground)| (at(from), at(to), ground)); }
         (out, moved)
     }
     /// Puts the pieces at the caret (replacing the selection), each as `text ` with a blank in front when the caret follows a
@@ -207,7 +213,7 @@ impl Composer {
         let mut head = full[..at].to_string();
         if let Some((preview, _)) = self.editor.preedit() { head.push_str(preview); }
         let (head, _) = self.with_thumbs(Self::plain(head, size), None);
-        let caret = Caret { span: head.len(), at: 0, color: CLEAR, size, scroll: None };
+        let caret = Caret { span: head.len(), at: 0, color: CLEAR, size, scroll: None, selection: None };
         let caret_bottom = m.text(&Self::wrapped((head, Some(caret))), Some(width), scale).h;
         self.line_h = m.text(&Self::wrapped((Self::plain("Mg".into(), size), None)), Some(width), scale).h.max(1);
         let mark = (self.editor.revision(), self.editor.caret());

@@ -26,22 +26,22 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use rustam_edit::Editor;
 use super::Ui;
-use super::dialog::{Dialog, Geom};
+use super::dialog::Dialog;
 use crate::app::Cx;
 
 /// The program the new session runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Program { Claude, Codex }
 
-/// One line of the form: its caption, its text and where the caret is (measured when the window is rebuilt).
+/// One line of the form: its caption and its text (the editor also keeps the scroll its text is drawn with, `dialog_ime`).
 #[derive(Clone, Debug)]
 /// `placeholder`: the grey text the field shows while it is empty (the old hub's `set_placeholder_text`).
-pub struct Field { pub label: &'static str, pub placeholder: &'static str, pub editor: Editor, pub geom: Geom }
+pub struct Field { pub label: &'static str, pub placeholder: &'static str, pub editor: Editor }
 impl Field {
     pub(super) fn new(label: &'static str, placeholder: &'static str, text: &str) -> Self {
         let mut editor = Editor::new();
         editor.set_text(text);
-        Field { label, placeholder, editor, geom: Geom::default() }
+        Field { label, placeholder, editor }
     }
 }
 /// The line under the fields of a new session (the old hub's `hint`, `new_session.rs:61`).

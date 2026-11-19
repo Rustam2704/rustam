@@ -23,6 +23,13 @@ pub const POPUP_BG: Color = Color { r: 24, g: 29, b: 33, a: 255 };
 pub const DANGER: Color = Color { r: 240, g: 106, b: 96, a: 255 };
 /// The fill of a selected row, a chosen choice and the account plate.
 pub const SELECTED: Color = Color { r: 13, g: 52, b: 73, a: 255 };
+/// The ground under the selected text of a field with the keyboard. The old hub runs libadwaita (1.10, `ForceDark`, no
+/// selection colours of its own in `style.css`): `selection:focus-within { background-color: color-mix(in srgb,
+/// var(--accent-bg-color) 30%, transparent) }`, the accent "blue" `#3584e4`; the text keeps its colour (`color: transparent`).
+pub const SELECTION_BG: Color = Color { r: 0x35, g: 0x84, b: 0xe4, a: 77 };
+/// The same without the keyboard: `selection { background-color: color-mix(in srgb, var(--view-fg-color) 10%, transparent) }`,
+/// the dark view's text `#ffffff`.
+pub const SELECTION_BG_BACKDROP: Color = Color { r: 255, g: 255, b: 255, a: 26 };
 /// The fill of a pressed list row and of the pressed account plate.
 pub const ROW_PRESSED: Color = Color { r: 24, g: 58, b: 75, a: 255 };
 /// The ground of a choice that is not chosen (the reader's tool buttons, the pickers' tiles).

@@ -295,6 +295,10 @@ pub struct Caret {
     /// ellipsis): it is scrolled left by this many device pixels, moved only as far as brings the caret inside the text's
     /// width (`gtk_text_adjust_scroll`). The field's owner keeps the scroll as laid out (`Lines::scroll`) for the next one.
     pub scroll: Option<i32>,
+    /// The selection of the editable text: the spans `from..to` (`(from, to, background)`) are selected and drawn on
+    /// `background` boxes under their text, as GTK's `selection` node is drawn (the text keeps its colour); `None`: nothing
+    /// is selected.
+    pub selection: Option<(usize, usize, Color)>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageSpec {

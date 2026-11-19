@@ -121,8 +121,9 @@ pub(super) fn offset(lines: &[String], pos: Pos) -> usize {
 }
 fn first_line(text: &str) -> &str { text.split(['\r', '\n']).next().unwrap_or("") }
 
-/// The editor's text as spans (the selection in the accent colour, the input method's preview at the caret) and its caret
-/// (`TextSpec::caret`: after the preview; drawn as a line over the text that takes no room, `caret.rs`).
+/// The editor's text as spans (the selected text a span of its own, the input method's preview at the caret) and its caret
+/// (`TextSpec::caret`: after the preview; drawn as a line over the text that takes no room, `caret.rs`). The selected spans
+/// are named in `Caret::selection` and drawn on boxes of the selection's ground from the same layout (GTK's `selection`).
 fn edit_spans(editor: &Editor, size: f32) -> (Vec<Span>, Option<Caret>) { let (spans, caret) = edit_spans_with(editor, size, ACCENT); (spans, Some(caret)) }
 /// The same with the colour of the caret's line given (clear: the field has no keyboard and shows no caret). A field with the
 /// keyboard keeps its caret in view from the editor's scroll (`Caret::scroll`; a one-line field scrolls, a wrapped one does not
@@ -142,15 +143,19 @@ pub(super) fn edit_spans_with(editor: &Editor, size: f32, caret_color: Color) ->
     // The preview, and the caret at the start of what follows it.
     let put_caret = |out: &mut Vec<Span>| {
         if let Some((preview, _)) = editor.preedit() { out.push(span(preview, ACCENT)); }
-        Caret { span: out.len(), at: 0, color: caret_color, size, scroll }
+        Caret { span: out.len(), at: 0, color: caret_color, size, scroll, selection: None }
     };
+    // The selected spans: one cut piece, the preview never inside it (an edit with a preview has no selection).
+    let mut selected_spans = None;
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
         if a == caret && placed.is_none() { placed = Some(put_caret(&mut out)); }
-        let selected = selection.is_some_and(|(s, t)| a >= s && b <= t);
-        out.push(span(&full[a..b], if selected { ACCENT } else { TEXT }));
+        if selection.is_some_and(|(s, t)| a >= s && b <= t) { selected_spans = Some((out.len(), out.len() + 1)); }
+        out.push(span(&full[a..b], TEXT));
     }
-    let caret = match placed { Some(c) => c, None => put_caret(&mut out) };
+    let mut caret = match placed { Some(c) => c, None => put_caret(&mut out) };
+    let ground = if caret_color.a > 0 { super::widgets::SELECTION_BG } else { super::widgets::SELECTION_BG_BACKDROP };
+    caret.selection = selected_spans.map(|(from, to)| (from, to, ground));
     (out, caret)
 }
 
@@ -1209,7 +1214,12 @@ mod tests {
         assert_eq!(spans.iter().map(|s| s.text.as_str()).collect::<String>(), "ab\ncd", "the caret adds no text");
         assert_eq!(caret.map(|c| (c.span, c.at, c.color)), Some((spans.len(), 0, ACCENT)), "it stands after the last span");
         e.select_all();
-        let (spans, _) = edit_spans(&e, 13.0);
-        assert!(spans.iter().any(|s| s.color == ACCENT && s.text == "ab\ncd"));
+        let (spans, caret) = edit_spans(&e, 13.0);
+        let selection = caret.and_then(|c| c.selection);
+        let (from, to, ground) = selection.expect("a selection");
+        assert_eq!((spans[from..to].iter().map(|s| s.text.as_str()).collect::<String>(), ground), ("ab\ncd".to_string(), super::super::widgets::SELECTION_BG), "the selected spans, on the ground of a field with the keyboard");
+        assert!(spans.iter().all(|s| s.color == super::super::widgets::TEXT), "the selected text keeps its colour (GTK's `selection {{ color: transparent }}`)");
+        let (_, without) = edit_spans_with(&e, 13.0, Color { r: 0, g: 0, b: 0, a: 0 });
+        assert_eq!(without.selection.map(|s| s.2), Some(super::super::widgets::SELECTION_BG_BACKDROP), "without the keyboard: the backdrop ground");
     }
 }

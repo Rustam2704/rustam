@@ -58,7 +58,7 @@ mod tests {
     use super::super::text::{layout, rgba};
     fn stub(s: &str, _: &TextStyle) -> Size { Size { w: s.chars().count() as u32 * 8, h: 16 } }
     fn plain(s: &str) -> Span { Span::plain(s, rgba(255, 255, 255), 13.0) }
-    fn at(span: usize, at: usize) -> Option<Caret> { Some(Caret { span, at, color: rgba(1, 2, 3), size: 13.0, scroll: None }) }
+    fn at(span: usize, at: usize) -> Option<Caret> { Some(Caret { span, at, color: rgba(1, 2, 3), size: 13.0, scroll: None, selection: None }) }
 
     /// The caret inside a word takes no room: the text stands where it stands without it (the old "▏" took the width of a
     /// character and left a gap, "sa▏ mple"), and the caret's place is the end of the text before it.
@@ -123,6 +123,31 @@ mod tests {
         assert_eq!(layout(&field("abc", 3, end.scroll), Some(48), 120, stub).scroll, 0, "a text that fits is not scrolled");
         let again = layout(&field("abcdefghij", 10, end.scroll), Some(48), 120, stub);
         assert_eq!((again.scroll, again.caret), (end.scroll, end.caret), "laid out again from its own scroll: the same place");
+    }
+    /// The selection is a box of its ground under exactly the selected characters, a line of text high, from the same layout
+    /// as the caret (GTK's `selection` node): in a plain text, in a scrolled field (moved with the text), on two wrapped lines,
+    /// and through the editor (`edit_spans_with`).
+    #[test]
+    fn the_selection_is_a_box_under_the_selected_characters_from_the_same_layout() {
+        let ground = rgba(9, 9, 9);
+        let spec = |spans: Vec<Span>, sel, scroll, wrap| TextSpec { spans, wrap, ellipsis: !wrap, caret: Some(Caret { scroll, selection: Some(sel), ..at(1, 0).unwrap() }), ..TextSpec::default() };
+        let plain3 = || vec![plain("ab"), plain("cde"), plain("fg")];
+        let laid = layout(&spec(plain3(), (1, 2, ground), None, false), Some(500), 120, stub);
+        assert_eq!(laid.selection, [RectPx { x: 16, y: 0, w: 24, h: 16 }], "under \"cde\": after 2 × 8, 3 × 8 wide");
+        assert_eq!(super::super::text::selection_boxes(&laid, (100, 50)).collect::<Vec<_>>(), [Rect::new(116, 50, 140, 66)]);
+        let scrolled = layout(&spec(vec![plain("abcdefghij"), plain("kl")], (1, 2, ground), Some(0), false), Some(48), 120, stub);
+        assert_eq!(scrolled.scroll, 33, "the caret before \"kl\" at 80 brought in at the right edge");
+        assert_eq!(scrolled.selection, [RectPx { x: 80 - 33, y: 0, w: 16, h: 16 }], "the box moves with the scrolled text");
+        let wrapped = layout(&spec(vec![plain("one "), plain("two three"), plain(" four")], (1, 2, ground), None, true), Some(64), 120, stub);
+        assert_eq!(wrapped.selection, [RectPx { x: 32, y: 0, w: 32, h: 16 }, RectPx { x: 0, y: 16, w: 40, h: 16 }], "a box on each line of the selected text");
+        assert!(layout(&TextSpec { spans: plain3(), caret: at(1, 0), ..TextSpec::default() }, Some(500), 120, stub).selection.is_empty(), "nothing selected: no box");
+        let mut e = rustam_edit::Editor::new();
+        e.set_text("hello world");
+        e.set_caret(rustam_edit::Pos { line: 0, col: 0 }, false);
+        e.set_caret(rustam_edit::Pos { line: 0, col: 5 }, true);
+        let (spans, caret) = super::super::overview::edit_spans_with(&e, 13.0, rgba(1, 2, 3));
+        let lines = layout(&TextSpec { spans, caret: Some(caret), ..TextSpec::default() }, Some(500), 120, stub);
+        assert_eq!(lines.selection, [RectPx { x: 0, y: 0, w: 40, h: 16 }], "\"hello\" selected in the editor: the box under its five characters");
     }
     #[test]
     fn the_input_method_box_is_one_pixel_wide_and_at_least_one_high() {

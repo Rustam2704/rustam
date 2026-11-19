@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use crate::app::{Cx, Size};
 use crate::panel_render::text::TextStyle;
-use rustam_tree::{Color, ImageSpec, Measure, SizePx, Span, TextSpec};
+use rustam_tree::{Color, ImageSpec, Measure, RectPx, SizePx, Span, TextSpec};
 use unicode_segmentation::UnicodeSegmentation;
 
 const CACHE_LIMIT: usize = 1024;
@@ -22,8 +22,10 @@ pub fn style(span: &Span, opacity: f32) -> TextStyle {
 pub struct Piece { pub x: i32, pub y: i32, pub span: Span, pub text: String }
 /// `caret`: where the text's caret stands, when it has one: the left edge of its line, its top and its height, device pixels
 /// inside the text. `scroll`: how far a one-line field that keeps its caret in view (`Caret::scroll`) has its text scrolled to
-/// the left, device pixels (the pieces and the caret stand where they are drawn); 0 for any other text.
-pub struct Lines { pub pieces: Vec<Piece>, pub size: SizePx, pub caret: Option<(i32, i32, i32)>, pub scroll: i32 }
+/// the left, device pixels (the pieces and the caret stand where they are drawn); 0 for any other text. `selection`: the boxes
+/// under the selected spans (`Caret::selection`), one per laid piece of them, a line of its text high, device pixels inside
+/// the text (scrolled with it).
+pub struct Lines { pub pieces: Vec<Piece>, pub size: SizePx, pub caret: Option<(i32, i32, i32)>, pub scroll: i32, pub selection: Vec<RectPx> }
 
 fn clusters(s: &str) -> Vec<&str> {
     UnicodeSegmentation::graphemes(s, true).collect()
@@ -45,7 +47,10 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
     macro_rules! here { ($i:expr, $b:expr) => {
         if placed.is_none() && caret.is_some_and(|c| c.span == $i && c.at == $b) { placed = Some((x, y)); line_h = line_h.max(caret_h); }
     } }
+    // The first piece of each span (and the end): the selected spans' pieces are `firsts[from]..firsts[to]`.
+    let mut firsts = Vec::with_capacity(spec.spans.len() + 1);
     for (i, span) in spec.spans.iter().enumerate() {
+        firsts.push(pieces.len());
         here!(i, 0);
         // A picture in the text (the reader's thumbnails): a piece of its own size with no text; it goes to the next line
         // when it does not fit, and the line is as high as its highest piece. `PICTURE_GAP` follows it (the old hub's
@@ -82,6 +87,7 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
         here!(i, span.text.len());
     }
     here!(spec.spans.len(), 0);
+    firsts.push(pieces.len());
     // A one-line field with the keyboard (`Caret::scroll`) is not shortened: its text scrolls so that the caret is inside its
     // width, as `gtk_text_adjust_scroll` does it: the scroll it had, held between no scroll and the end of the text (with room
     // for the caret's line after it, so that the text does not move when the caret leaves the end) at the right edge, then
@@ -117,7 +123,24 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
     max_w = max_w.max(x);
     let h = y + line_h.max(if spec.spans.is_empty() { 0 } else { (13.0 * scale120 as f32 / 120.0).ceil() as i32 });
     centre_picture_lines(&mut pieces, &mut placed, caret_h, scale120, &mut measure);
-    Lines { pieces, size: SizePx { w: max_w.min(limit), h }, caret: placed.map(|(x, y)| (x, y, caret_h.max(1))), scroll }
+    let selection = caret.and_then(|c| c.selection).map_or_else(Vec::new, |(from, to, _)| {
+        // A shortened line has lost pieces at its end: what is left of the selected ones.
+        let first = |k: usize| firsts.get(k).copied().unwrap_or(pieces.len()).min(pieces.len());
+        pieces[first(from)..first(to).max(first(from))].iter().map(|p| {
+            let (w, h) = match &p.span.image {
+                Some(image) => (rustam_tree::logical_px(image.width, scale120), rustam_tree::logical_px(image.height, scale120)),
+                None => { let st = style(&p.span, 1.0); (measure(&p.text, &st).w as i32, measure("Mg", &st).h as i32) }
+            };
+            RectPx { x: p.x, y: p.y, w, h }
+        }).filter(|r| r.w > 0).collect()
+    });
+    Lines { pieces, size: SizePx { w: max_w.min(limit), h }, caret: placed.map(|(x, y)| (x, y, caret_h.max(1))), scroll, selection }
+}
+
+/// The boxes of `lines`' selection laid out with its top left at (`left`, `top`), device pixels of the window: what the painter
+/// fills under the selected text.
+pub fn selection_boxes(lines: &Lines, (left, top): (i32, i32)) -> impl Iterator<Item = crate::app::Rect> + '_ {
+    lines.selection.iter().map(move |r| crate::app::Rect::new(left + r.x, top + r.y, left + r.x + r.w, top + r.y + r.h))
 }
 
 /// A line that holds a picture (a thumbnail of the reader's composer) is as high as its highest piece; every piece of it

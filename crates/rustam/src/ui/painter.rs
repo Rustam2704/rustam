@@ -114,6 +114,10 @@ impl Painter for CanvasPainter<'_, '_> {
         self.canvas.with_clip(clip, |canvas| {
             // The caret: a line over the text at its place from the same layout (`caret::line`), drawn after the text.
             let caret = spec.caret.filter(|c| c.color.a > 0).and_then(|c| Some((super::caret::line(&lines, (rect.x, rect.y), scale120)?, c.color)));
+            // The selection: its ground under the selected text, from the same layout (GTK's `selection` node), drawn first.
+            if let Some((_, _, ground)) = spec.caret.and_then(|c| c.selection) {
+                for b in super::text::selection_boxes(&lines, (rect.x, rect.y)) { canvas.fill_rect(b, color(ground, opacity)); }
+            }
             for piece in lines.pieces {
                 // A picture in the text: the reader's thumbnail, drawn from its pixels (nearest pixel) into its piece.
                 if let Some(image) = &piece.span.image {

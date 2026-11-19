@@ -5,14 +5,15 @@
 //!   one field `Ui.dialog`. The tree is made from it every time (`branch`): a modal branch "over" the root, no surface of
 //!   its own, with the dimming of the whole window under it. The pointer and the keys below it go nowhere (`event_inner`
 //!   in `mod.rs`), an open menu is closed when a dialog opens;
-//! - the text of the field: `rustam_edit::Editor` (kept to one line), the caret and the selection are drawn from it;
-//!   their places are measured when the window is rebuilt (`fit`) and kept in `Geom`, because only then the text
-//!   measurer is at hand;
+//! - the text of the field: `rustam_edit::Editor` (kept to one line). Its text, caret and selection are drawn as every
+//!   field of the window draws them (`overview::edit_spans_with`, one text leaf with `TextSpec::caret`): the window's one
+//!   text layout places them, and with the keyboard it scrolls the text to the caret (`Caret::scroll`). The editor keeps
+//!   that scroll as laid out, and the input method stands at the caret of the same layout (`Ui::dialog_ime`);
 //! - the answer: the dialog only says what the owner chose (`Reaction`); `Ui` closes it and runs the act (`run_dialog`).
 use rustam_edit::{Editor, Move};
-use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Measure, Node, Overlay, Point, Side, SizePx, Span, Stroke, TextSpec, logical_px};
-use unicode_segmentation::UnicodeSegmentation;
+use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, Overlay, Point, Side, SizePx, Span, Stroke, TextSpec, logical_px};
 use super::Ui;
+use super::overview::edit_spans_with;
 use super::menu::Target;
 use super::new_session::{Field, Form, Program};
 use super::text::rgba;
@@ -26,7 +27,8 @@ const FORM_WIDTH: f32 = 560.0;
 const PAD: f32 = 20.0;
 const FIELD_PAD: f32 = 10.0;
 const FIELD_H: f32 = 32.0;
-const LINE_H: f32 = 18.0;
+/// The size of a field's text.
+const FIELD_TEXT: f32 = 13.0;
 
 /// What a button does when it is chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,17 +61,12 @@ fn walk(focus: usize, back: bool) -> usize {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Button { pub label: String, pub act: DialogAct, pub danger: bool }
 
-/// Where the caret and the selection of the field are (logical points from the left edge of the text) and the text as
-/// shown (with the preview of the input method inside).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Geom { shown: String, caret: f32, selection: Option<(f32, f32)> }
-
 #[derive(Clone, Debug)]
 pub enum Dialog {
     /// `focus` is the button Enter presses.
     Alert { title: String, body: String, buttons: Vec<Button>, focus: usize },
     /// `focus`: 0 the field, 1 Cancel, 2 the OK button.
-    Prompt { title: String, label: String, editor: Box<Editor>, ok_label: String, act: DialogAct, focus: usize, geom: Geom },
+    Prompt { title: String, label: String, editor: Box<Editor>, ok_label: String, act: DialogAct, focus: usize },
     /// The new session: the folder, the name and the program (see `new_session.rs`).
     Form(Box<Form>),
     /// The settings: the trash of the old hub (see `settings_dialog.rs`). `focus`: 0 Empty, 1 Close.
@@ -97,10 +94,6 @@ pub fn button_key(k: usize) -> Key { Key::from_text("dialog-button").child_numbe
 pub fn button_index(key: Key) -> Option<usize> { (0..8).find(|k| button_key(*k) == key) }
 
 fn first_line(text: &str) -> &str { text.split(['\r', '\n']).next().unwrap_or("") }
-fn byte_of(line: &str, col: usize) -> usize { line.grapheme_indices(true).nth(col).map_or(line.len(), |(i, _)| i) }
-fn spec(value: &str) -> TextSpec {
-    TextSpec { spans: vec![Span { text: value.to_string(), color: TEXT, size: 13.0, weight: 400, italic: false, image: None, family: None }], ..TextSpec::default() }
-}
 
 impl Dialog {
     /// A question with buttons. Enter presses the last button; when one of them is dangerous it presses the first
@@ -114,7 +107,7 @@ impl Dialog {
         let mut editor = Editor::new();
         editor.set_text(first_line(initial));
         editor.select_all();
-        Dialog::Prompt { title: title.into(), label: label.into(), editor: Box::new(editor), ok_label: ok_label.into(), act, focus: 0, geom: Geom::default() }
+        Dialog::Prompt { title: title.into(), label: label.into(), editor: Box::new(editor), ok_label: ok_label.into(), act, focus: 0 }
     }
     #[cfg(test)]
     pub fn editor(&self) -> Option<&Editor> { if let Dialog::Prompt { editor, .. } = self { Some(&**editor) } else { None } }
@@ -273,74 +266,34 @@ impl Dialog {
         true
     }
 
-    /// Measure the fields (device pixels in, logical points kept): where the text, the caret and the selection are.
-    pub fn fit(&mut self, measure: &impl Measure, scale120: u32) {
-        match self {
-            Dialog::Prompt { editor, geom, .. } => *geom = fit_editor(editor, measure, scale120),
-            Dialog::Form(form) => for field in &mut form.fields { field.geom = fit_editor(&field.editor, measure, scale120); },
-            Dialog::NewProject(form) => for field in &mut form.fields { field.geom = fit_editor(&field.editor, measure, scale120); },
-            Dialog::Alert { .. } | Dialog::Settings(_) => {}
-        }
-    }
     /// The field the input method stands at: a `Prompt`'s, a form's focused one.
     pub fn ime_field(&self) -> Option<usize> { match self { Dialog::Prompt { .. } => Some(0), Dialog::Form(form) => (form.focus < 2).then_some(form.focus), Dialog::NewProject(form) => (form.focus < 2).then_some(form.focus), Dialog::Alert { .. } | Dialog::Settings(_) => None } }
-    /// The caret's place from the left edge of the field's text, logical points.
-    pub fn caret_x(&self) -> Option<f32> {
-        match self {
-            Dialog::Prompt { geom, .. } => Some(FIELD_PAD + geom.caret),
-            Dialog::Form(form) => (form.focus < 2).then(|| FIELD_PAD + form.fields[form.focus].geom.caret),
-            Dialog::NewProject(form) => (form.focus < 2).then(|| FIELD_PAD + form.fields[form.focus].geom.caret),
-            Dialog::Alert { .. } | Dialog::Settings(_) => None,
-        }
-    }
 }
 
-/// Where the text, the caret and the selection of one field are (logical points from the left edge of the text).
-pub(super) fn fit_editor(editor: &Editor, measure: &impl Measure, scale120: u32) -> Geom {
-    let width = |s: &str| if s.is_empty() { 0.0 } else { measure.text(&spec(s), None, scale120).w as f32 * 120.0 / scale120.max(1) as f32 };
-    let line = editor.lines().first().cloned().unwrap_or_default();
-    let caret = byte_of(&line, editor.caret().col);
-    let (pre, post) = line.split_at(caret);
-    match editor.preedit() {
-        Some((preview, at)) => {
-            let inside = at.and_then(|at| preview.get(..at)).unwrap_or(preview);
-            Geom { shown: format!("{pre}{preview}{post}"), caret: width(&format!("{pre}{inside}")), selection: None }
-        }
-        None => {
-            let selection = editor.selection().map(|(a, b)| (width(&line[..byte_of(&line, a.col.min(b.col))]), width(&line[..byte_of(&line, a.col.max(b.col))])));
-            Geom { caret: width(pre), selection: selection.filter(|(a, b)| b > a), shown: line }
-        }
-    }
-}
-
-fn wrapper(key: Key, left: f32, child: Node) -> Node {
+/// A one-line field, its text drawn as every field of the window draws it (`edit_spans_with`, one text leaf `text`): with the
+/// keyboard the caret's line stands at its place and the text scrolls to keep it in view (GTK's entry); without it the text
+/// is shown from its start and shortened with "…". `placeholder`: the grey text shown while the field is empty, focused or
+/// not, with the caret before it while it has the keyboard (as GTK's entry).
+fn field(key: Key, focused: bool, editor: &Editor, placeholder: &str) -> Node {
     let mut n = Node::new(key, Kind::Row);
-    n.size.w = fill(); n.size.h = fill();
-    n.flex.align = Align::Center;
-    n.style.padding.left = left;
-    n.children.push(child);
-    n
-}
-fn bar(key: Key, w: f32, color: Color) -> Node {
-    let mut n = Node::new(key, Kind::Col);
-    n.size.w = fixed(w); n.size.h = fixed(LINE_H);
-    n.style.fill = Some(Fills { normal: color, hover: None, pressed: None, disabled: None, selected: None });
-    n
-}
-/// A one-line field; `placeholder`: the grey text shown while the field is empty, focused or not (as GTK's entry).
-fn field(key: Key, focused: bool, geom: &Geom, placeholder: &str) -> Node {
-    let mut n = Node::new(key, Kind::Stack);
     n.size.w = fill(); n.size.h = fixed(FIELD_H);
+    n.flex.align = Align::Center;
     n.style.radius = 6.0;
     n.style.padding = Edges { left: FIELD_PAD, top: 0.0, right: FIELD_PAD, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
     n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
     n.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
-    let (from, to) = geom.selection.unwrap_or((0.0, 0.0));
-    n.children.push(wrapper(key.child_text("selection-row"), from, bar(key.child_text("selection"), to - from, rgba(13, 82, 118))));
-    let (shown, color) = if geom.shown.is_empty() { (placeholder, MUTED) } else { (geom.shown.as_str(), TEXT) };
-    n.children.push(wrapper(key.child_text("text-row"), 0.0, text(key.child_text("text"), shown, color, 13.0, false)));
-    if focused { n.children.push(wrapper(key.child_text("caret-row"), geom.caret, bar(key.child_text("caret"), 1.0, TEXT))); }
+    // The caret's line is the text's colour (GTK's entry); a clear one (no keyboard) is not drawn and does not scroll.
+    let (mut spans, caret) = if focused || !editor.text().is_empty() || editor.preedit().is_some() {
+        let (spans, caret) = edit_spans_with(editor, FIELD_TEXT, if focused { TEXT } else { Color { r: 0, g: 0, b: 0, a: 0 } });
+        (spans, Some(caret))
+    } else { (Vec::new(), None) };
+    if editor.text().is_empty() && editor.preedit().is_none() {
+        spans.push(Span { text: placeholder.into(), color: MUTED, size: FIELD_TEXT, weight: 400, italic: false, image: None, family: None });
+    }
+    let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, caret, ..TextSpec::default() })));
+    body.size.w = fill();
+    n.children.push(body);
     n
 }
 fn button(k: usize, label: &str, danger: bool, focused: bool) -> Node { button_with(button_key(k), label, danger, focused) }
@@ -397,7 +350,7 @@ fn chooser_row(f: &Field, focus: usize, k: usize) -> Node {
     let mut row = Node::new(dialog_key().child_text("field-row").child_number(0), Kind::Row);
     row.size.w = fill(); row.size.h = fixed(FIELD_H);
     row.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: None };
-    row.children.push(field(field_n_key(0), focus == 0, &f.geom, f.placeholder));
+    row.children.push(field(field_n_key(0), focus == 0, &f.editor, f.placeholder));
     row.children.push(button(k, "Choose…", false, focus == FOCUS_CHOOSE));
     row
 }
@@ -415,10 +368,10 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             col.children.push(b);
             buttons.extend(list.iter().enumerate().map(|(k, b)| button(k, &b.label, b.danger, *focus == k)));
         }
-        Dialog::Prompt { title, label, ok_label, focus, geom, .. } => {
+        Dialog::Prompt { title, label, ok_label, editor, focus, .. } => {
             col.children.push(text(dialog_key().child_text("title"), title.as_str(), TEXT, 16.0, false));
             col.children.push(text(dialog_key().child_text("label"), label.as_str(), MUTED, 12.0, false));
-            col.children.push(field(field_key(), *focus == 0, geom, ""));
+            col.children.push(field(field_key(), *focus == 0, editor, ""));
             buttons.push(button(0, "Cancel", false, *focus == 1));
             buttons.push(button(1, ok_label, false, *focus == 2));
         }
@@ -436,7 +389,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             for (k, f) in form.fields.iter().enumerate() {
                 col.children.push(text(dialog_key().child_text("label").child_number(k as u64), f.label, MUTED, 12.0, false));
                 // The folder and its "Choose…" (button 4) stand in one row.
-                if k == 0 { col.children.push(chooser_row(f, form.focus, 4)); } else { col.children.push(field(field_n_key(k), form.focus == k, &f.geom, f.placeholder)); }
+                if k == 0 { col.children.push(chooser_row(f, form.focus, 4)); } else { col.children.push(field(field_n_key(k), form.focus == k, &f.editor, f.placeholder)); }
             }
             col.children.push(wrapped(dialog_key().child_text("hint"), super::new_session::HINT, MUTED));
             col.children.push(text(dialog_key().child_text("label-program"), "Program", MUTED, 12.0, false));
@@ -465,7 +418,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
                 let mut row = Node::new(dialog_key().child_text("field-row").child_number(k as u64), Kind::Row);
                 row.size.w = fill(); row.size.h = fixed(FIELD_H);
                 row.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::Start, wrap: None };
-                row.children.push(field(field_n_key(k), form.focus == k, &f.geom, f.placeholder));
+                row.children.push(field(field_n_key(k), form.focus == k, &f.editor, f.placeholder));
                 if k == 0 { row.children.push(button(3, "Choose…", false, form.focus == FOCUS_CHOOSE)); }
                 col.children.push(row);
             }
@@ -574,15 +527,16 @@ impl Ui {
         if let Some(reaction) = reaction { self.dialog_reacted(reaction, cx); }
         true
     }
-    /// After every layout: the input method is asked to stand at the caret.
-    pub(super) fn dialog_ime(&self, cx: &mut Cx) {
-        let Some(dialog) = &self.dialog else { return };
-        let Some(field) = dialog.ime_field().and_then(|k| self.laid.get(field_n_key(k))) else { return };
-        let Some(x) = dialog.caret_x() else { return };
+    /// After every layout: the field with the keyboard keeps the scroll its text is drawn with (`caret::scroll`), so the next
+    /// layout moves the text from where it is on screen; the input method is asked to stand at the caret of the same layout
+    /// (`caret::ime_area`).
+    pub(super) fn dialog_ime(&mut self, cx: &mut Cx) {
+        let Some(k) = self.dialog.as_ref().and_then(Dialog::ime_field) else { return };
+        let text = field_n_key(k).child_text("text");
         let scale = self.state.scale120;
-        let left = field.rect.x + logical_px(x, scale);
-        let (top, bottom) = (field.rect.y + logical_px(6.0, scale), field.rect.bottom() - logical_px(6.0, scale));
-        cx.ime(Some(super::caret::ime_box(left, top, bottom - top)));
+        if let Some(px) = super::caret::scroll(&self.root, &self.laid, text, scale, cx) && let Some(editor) = self.dialog.as_mut().and_then(|d| d.editor_mut(false)) { editor.set_scroll(px); }
+        let Some(area) = super::caret::ime_area(&self.root, &self.laid, text, scale, cx) else { return };
+        cx.ime(Some(area));
     }
 }
 
@@ -765,12 +719,12 @@ mod tests {
         r.0.open_new_dialog(&mut r.1);
         let Some(Dialog::Form(form)) = r.0.dialog.as_mut() else { panic!("no form") };
         form.fields[1].editor.set_text("");
-        form.fields[1].geom = Geom::default();
         form.focus = 1;
         let view = SizePx { w: 1405, h: 942 };
         let node = branch(r.0.dialog.as_ref().unwrap(), view, 120);
         assert_eq!(find(&node, field_n_key(1).child_text("text")).map(spans), Some(("session name (for @mentions)".to_string(), MUTED)), "shown while empty, in focus too");
-        assert!(find(&node, field_n_key(1).child_text("caret")).is_some());
+        let caret = find(&node, field_n_key(1).child_text("text")).and_then(|n| if let Kind::Leaf(Leaf::Text(s)) = &n.kind { s.caret } else { None });
+        assert_eq!(caret.map(|c| (c.span, c.at, c.color)), Some((0, 0, TEXT)), "the caret's line before the placeholder");
         assert_eq!(find(&node, dialog_key().child_text("hint")).map(|n| spans(n).0).as_deref(), Some(super::super::new_session::HINT));
         // A field with text shows the text.
         r.0.dialog = None;
@@ -779,9 +733,45 @@ mod tests {
         assert_eq!(find(&node, field_n_key(1).child_text("text")).map(|n| spans(n).0).as_deref(), Some("project-folder"));
         let Some(Dialog::NewProject(form)) = r.0.dialog.as_ref() else { panic!("no form") };
         assert_eq!((form.fields[0].placeholder, form.fields[1].placeholder), ("/path/to/parent", "project-folder"));
-        let parent = form.fields[0].geom.shown.clone();
+        let parent = form.fields[0].editor.text();
         assert!(!parent.is_empty());
         assert_eq!(find(&node, field_n_key(0).child_text("text")).map(|n| spans(n).0), Some(parent));
+    }
+    /// The folder field of a new session with a long path and the caret at its end (a GtkEntry): with the keyboard the text is
+    /// scrolled, not shortened, and the caret's line, the drawn one and the input method's, is inside the field; the editor
+    /// keeps the scroll as laid out, and laying out again from it gives the same place. Without the keyboard the field shows
+    /// the path from its start with "…".
+    #[test]
+    fn a_long_path_in_a_dialogs_field_keeps_the_caret_at_its_end_in_view() {
+        use std::{cell::RefCell, path::Path, rc::Rc, time::Instant};
+        if !Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let (mut ui, _) = rig();
+        let mut cx = Cx::with_text(Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, Instant::now());
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        ui.open_new_dialog(&mut cx);
+        let path = "/home/someone/projects/".to_string() + &"a-rather-long-folder-name/".repeat(8) + "end";
+        assert!(ui.dialog_set_field(0, &path));
+        ui.rebuild(&mut cx);
+        let text = field_n_key(0).child_text("text");
+        let lay = |ui: &Ui, cx: &Cx| { let (spec, inner) = super::super::caret::laid_text(&ui.root, &ui.laid, text).unwrap(); (super::super::text::layout(spec, Some(inner.w), 120, |s: &str, st: &crate::panel_render::text::TextStyle| cx.measure_text(s, st)), inner) };
+        let (lines, inner) = lay(&ui, &cx);
+        assert!(lines.scroll > 0, "the text is scrolled: {}", lines.scroll);
+        assert!(lines.pieces.iter().all(|p| !p.text.contains('…')), "not shortened");
+        let caret = super::super::caret::line(&lines, (inner.x, inner.y), 120).expect("the caret is drawn");
+        assert!(caret.x0 >= inner.x && caret.x1 <= inner.x + inner.w, "the caret {caret:?} is inside the field {inner:?}");
+        let ime = super::super::caret::ime_area(&ui.root, &ui.laid, text, 120, &cx).expect("the input method's box").rect;
+        assert_eq!(ime.x0, caret.x0, "the input method stands at the drawn caret");
+        let Some(Dialog::Form(form)) = ui.dialog.as_ref() else { panic!("no form") };
+        assert_eq!(form.fields[0].editor.scroll(), lines.scroll, "the editor keeps the scroll as laid out");
+        ui.rebuild(&mut cx);
+        assert_eq!(lay(&ui, &cx).0.scroll, lines.scroll, "laid out again from it: the same place");
+        // The keyboard goes to the name: the folder shows its start, shortened.
+        let Some(Dialog::Form(form)) = ui.dialog.as_mut() else { panic!("no form") };
+        form.focus = 1;
+        ui.rebuild(&mut cx);
+        let (lines, _) = lay(&ui, &cx);
+        assert_eq!(lines.scroll, 0);
+        assert!(lines.pieces.first().is_some_and(|p| p.text.starts_with("/home/someone")) && lines.pieces.iter().any(|p| p.text.ends_with('…')), "from the start with \"…\"");
     }
     #[test]
     fn the_script_drives_toasts_and_dialogs() {
