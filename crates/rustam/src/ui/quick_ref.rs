@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use rustam_edit::Editor;
 use rustam_tree::{Behave, Color, Cursor, Edges, Fills, Key, Kind, Leaf, Node, Point, ScrollAxis, ScrollSpec, Span, TextSpec, logical_px};
 use super::Ui;
-use super::header_menu;
 use super::icon_picker::text_field;
 use super::menu::Target;
 use super::model::{Model, ProjectRow};
@@ -35,7 +34,7 @@ const LINE: f32 = 30.0;
 /// A flat button with one line.
 const ROW: f32 = 32.0;
 const INNER: f32 = WIDTH - 2.0 * PAD;
-/// The header's height in the view (the top rows of the columns), where the popup hangs when there is no menu button.
+/// The header's height in the view (the top rows of the columns), where the popup hangs when the session column is hidden.
 const HEADER: f32 = 52.0;
 
 /// One result: the line shown and what its reference is of.
@@ -127,7 +126,8 @@ impl Ui {
     pub(super) fn quick_open(&mut self, cx: &mut Cx) -> bool {
         if self.quick.is_open() { return false; }
         let scale = self.state.scale120;
-        let top = self.laid.get(header_menu::button_key()).map_or(logical_px(HEADER, scale), |b| b.rect.y + b.rect.h);
+        // Under the head of the session column (the old hub's popover hung under its header bar).
+        let top = self.laid.get(Key::from_text("session-top")).map_or(logical_px(HEADER, scale), |b| b.rect.y + b.rect.h);
         let at = Point { x: ((self.state.viewport.w - logical_px(WIDTH, scale)) / 2).max(0), y: top };
         self.close_menu();
         self.end_edit(true, cx);
@@ -334,6 +334,6 @@ mod tests {
         let steps: Vec<Step> = parse_script("quick-open;quick-search Hub X;quick-pick 2;quick-search").unwrap().into_iter().map(|s| match s { ScriptAction::Quick(step) => step, other => panic!("{other:?}") }).collect();
         assert_eq!(steps, vec![Step::Open, Step::Search("Hub X".into()), Step::Pick(2), Step::Search(String::new())]);
         assert!(parse_script("quick-pick x").is_err());
-        assert!(matches!(parse_script("header-menu").unwrap()[..], [ScriptAction::HeaderMenu]));
+        assert!(matches!(parse_script("account-item 3").unwrap()[..], [ScriptAction::AccountItem(3)]));
     }
 }

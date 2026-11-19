@@ -191,7 +191,8 @@ fn the_account_menu_opens_upward_and_only_quit_works() {
     let (bar, menu) = (ui.laid.get(account::bar_key()).unwrap().rect, ui.laid.get(account::menu_key()).unwrap().rect);
     assert!(menu.bottom() <= bar.y + 1 && menu.x == bar.x, "{menu:?} over {bar:?}");
     assert!(has(&ui, "zed@example.com") && has(&ui, "Settings…") && has(&ui, "Quit"));
-    click(&mut ui, &mut cx, account::item_key(1));
+    // "Quit" is the last item: Settings…, the separator, the old header menu's three (`header_menu.rs`).
+    click(&mut ui, &mut cx, account::item_key(3));
     assert!(!ui.account.open && cx.take_quit());
 }
 #[test]
@@ -319,4 +320,50 @@ fn the_reset_column_is_the_time_of_the_reset_and_a_sections_line_stands_under_it
     let line = ui.laid.get(codex.child_text("note")).unwrap().inner;
     assert_eq!(line.x, title.x, "the error line begins where the title of its section does");
     assert!(line.y > title.y);
+}
+#[test]
+fn the_ring_reads_claude_every_five_minutes_on_one_time_of_its_own() {
+    let (mut ui, mut cx) = rig();
+    let five = Duration::from_secs(300);
+    let t0 = Instant::now();
+    cx.take_timer();
+    ui.initial(&mut cx);
+    let due = ui.usage.due().expect("set when the window starts");
+    assert!(due >= t0 + five && due <= Instant::now() + five);
+    assert_eq!(cx.take_timer(), Some(due), "handed to the loop's one slot");
+    ui.timer(due - Duration::from_millis(1), &mut cx);
+    assert!(ui.usage.asked.is_empty(), "nothing before its time");
+    assert_eq!(cx.take_timer(), Some(due), "asked for again");
+    ui.timer(due, &mut cx);
+    assert_eq!(ui.usage.asked, [Source::Claude], "the time came: Claude is read, nothing else");
+    assert_eq!((ui.usage.due(), cx.take_timer()), (Some(due + five), Some(due + five)), "and the time is set again");
+    // Its reading still goes: the next time does not ask a second one, and is set again.
+    ui.timer(due + five, &mut cx);
+    assert_eq!(ui.usage.asked, [Source::Claude]);
+    assert_eq!(ui.usage.due(), Some(due + 2 * five));
+    ui.usage.finish(Source::Claude, Ok(vec![pool(CLAUDE_WEEK, "Week", 40.0, None)]), due + five);
+    ui.timer(due + 2 * five, &mut cx);
+    assert_eq!(ui.usage.asked, [Source::Claude, Source::Claude], "a fresh reading does not hold it back (the old hub's tick ignores the age)");
+}
+#[test]
+fn the_sample_window_sets_no_ring_time() {
+    let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+    let mut cx = Cx::default();
+    ui.initial(&mut cx);
+    assert!(ui.usage.due().is_none() && cx.take_timer().is_none());
+}
+#[test]
+fn every_row_of_a_limit_carries_its_tooltip() {
+    let (mut ui, mut cx) = rig();
+    ui.run_script(ScriptAction::UsageOpen, &mut cx);
+    let mut off = pool("Codex — week", "Week", 0.0, None);
+    (off.used_percent, off.detail) = (None, "disabled".into());
+    ui.usage.finish(Source::Codex, Ok(vec![pool("Codex — 5 hours", "5h", 40.0, None), off]), Instant::now());
+    ui.rebuild(&mut cx);
+    let rows = Key::from_text("usage-section").child_number(Source::ALL.iter().position(|s| *s == Source::Codex).unwrap() as u64);
+    for (k, part, tip) in [(0, "percent", "Codex — 5 hours\nresets 5h · 60% remaining"), (0, "short", "Codex — 5 hours\nresets 5h · 60% remaining"), (1, "off", "Codex — week\ndisabled")] {
+        let r = ui.laid.get(rows.child_number(k).child_text(part)).unwrap_or_else(|| panic!("{part} is laid out")).rect;
+        let under = rustam_tree::tooltip_at(&ui.laid, rustam_tree::Point { x: r.x + r.w / 2, y: r.y + r.h / 2 }).map(|(_, t)| t);
+        assert_eq!(under.as_deref(), Some(tip), "row {k}, {part}");
+    }
 }

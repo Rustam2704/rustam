@@ -3,12 +3,14 @@
 //! Who owns what:
 //! - what was read from each source, whether a source is being read now, and whether the window is open: `Usage`
 //!   (the field `Ui.usage`), nobody else. "Is being read" lives only here, so a source is never read twice at once;
-//! - when a source is read — by events only, never on a timer: Codex (a local file, no network) once when the window
-//!   starts; when the window of limits opens, every source whose reading is older than its limit (Claude 120 s, Flow
-//!   600 s; the others at every opening) and that is not being read; and the "Refresh" button of the window: every
-//!   source at once whatever the age of its reading, ignored while any reading is still going. A reading is one
-//!   worker thread that ends with it; the result comes to the loop through a channel and is taken in `Ui::wake`.
-//!   The 5-minute re-read of the old hub is not carried over: nothing is read on a timer;
+//! - when a source is read: Codex (a local file, no network) once when the window starts; when the window of limits
+//!   opens, every source whose reading is older than its limit (Claude 120 s, Flow 600 s; the others at every opening)
+//!   and that is not being read; the "Refresh" button of the window: every source at once whatever the age of its
+//!   reading, ignored while any reading is still going; and Claude every 5 minutes, as the old hub's ring
+//!   (`usage.rs:242-247`): one time of `Usage` (`ring_due`), set when the window starts (`arm`) and again each time it
+//!   comes (`ring_timer`), handed to the loop's one exact-time slot with the window's other times (`Ui::request_dues`);
+//!   a Claude reading that still goes is not asked twice. A reading is one worker thread that ends with it; the result
+//!   comes to the loop through a channel and is taken in `Ui::wake`;
 //! - the footer of the window: "Refreshing…" while a reading goes, else "Updated HH:MM" — the wall-clock time the
 //!   last reading came back (good or failed, as in the old hub) — or "Not updated yet";
 //! - the sections: only the sources that have answered have one (a source being read for the first time has none, the
@@ -44,6 +46,8 @@ const BAR: f32 = 100.0;
 /// The footer under the list ("Updated HH:MM" and "Refresh") and the space over it.
 const FOOTER: f32 = 30.0;
 const FOOTER_GAP: f32 = 6.0;
+/// The ring's re-read of Claude (the old hub's `timeout_add_local(300 s)`).
+const RING_EVERY: Duration = Duration::from_secs(300);
 
 pub fn ring_key() -> Key { Key::from_text("usage-ring") }
 pub fn popup_key() -> Key { Key::from_text("usage-popup") }
@@ -184,6 +188,9 @@ pub struct Usage {
     updated: Option<DateTime<Local>>,
     /// A fixed point of the wall clock against the loop's clock (a test sets it); `None`: the real clocks.
     clock: Option<(Instant, DateTime<Local>)>,
+    /// When the ring reads Claude again (the old hub's 5-minute timer); `None` on the sample window.
+    /// названное владельцем исключение (карточка usage-ring-refresh, 19.11)
+    ring_due: Option<Instant>,
     /// The readings asked for, for the tests (the worker is not started without a loop).
     #[cfg(test)]
     pub asked: Vec<Source>,
@@ -205,8 +212,24 @@ impl Usage {
     }
     /// The window now reads the real sources: what the sample showed goes away.
     pub fn go_live(&mut self) {
-        self.slots = Default::default(); self.live = true; self.open = false; self.updated = None;
+        self.slots = Default::default(); self.live = true; self.open = false; self.updated = None; self.ring_due = None;
         self.picture.set(Vec::new());
+    }
+    /// The window starts: the ring's re-read is set for 5 minutes on (the old hub's timer starts with its button). The
+    /// sample window sets nothing.
+    pub fn arm(&mut self, now: Instant) {
+        self.ring_due = self.live.then_some(now + RING_EVERY);
+    }
+    /// The ring's time, for the loop's slot.
+    pub fn due(&self) -> Option<Instant> { self.ring_due }
+    /// The loop's exact time came: when it is the ring's, Claude is read (unless its reading still goes: the tick and
+    /// "Refresh" do not stack, as in the old hub) and the time is set again. True when the screen changes.
+    pub fn ring_timer(&mut self, now: Instant) -> bool {
+        if !self.ring_due.is_some_and(|due| due <= now) { return false; }
+        self.ring_due = Some(now + RING_EVERY);
+        if self.slots[Source::Claude.index()].reading { return false; }
+        self.request(Source::Claude);
+        true
     }
     pub fn attach(&mut self, handle: &LoopHandle<'static, Win>) { self.tx = pipe(handle, self.inbox.clone(), "usage"); }
     /// Whether `source` is to be read at `now`: it is not being read, and its last reading is older than its limit.
@@ -321,13 +344,14 @@ impl Usage {
         row.size.w = fill(); row.size.h = fixed(24.0);
         row.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
         row.style.padding = Edges { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 };
+        // Every part of the row carries the limit's tooltip, as the old hub's `pool_row` (label, bar, percent, reset, "off").
+        row.behave.tooltip = Some(tooltip(pool));
         let mut short = text(key.child_text("short"), pool.short.as_str(), TEXT, 12.0, true);
         short.size.w = fixed(96.0);
         row.children.push(short);
         if pool.used_percent.is_none() {
             // no number to draw: a limit that is switched off, or a row the source prints without saying what it counts
-            let mut off = text(key.child_text("off"), if pool.detail == "disabled" { "off" } else { pool.detail.as_str() }, MUTED, 11.0, true);
-            off.behave.tooltip = Some(tooltip(pool));
+            let off = text(key.child_text("off"), if pool.detail == "disabled" { "off" } else { pool.detail.as_str() }, MUTED, 11.0, true);
             row.children.push(off);
             return (24.0, row);
         }
