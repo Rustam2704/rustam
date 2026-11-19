@@ -6,29 +6,31 @@
 //!   tree by `menu::wrap`, the toasts are a `toast::Toasts` that makes its own branch; the same nodes of the tree, laid
 //!   out and painted by the same tree as in `Ui`; what both windows do with the node, its menu and the input the same
 //!   way is `node_host`'s, used by both (the node's time and asks after a call, how a menu opens and takes the input,
-//!   points and wheel steps, the marks of a new layout, the script step's line);
+//!   what the overlays make of the node's asks and of the clicks on their keys, the pointer's route between the node
+//!   and the tree and the tree's outcome of the pointer, points and wheel steps, the marks of a new layout, the script
+//!   step's line);
 //! - the state is this window's own: the open menu (`menu`, one field), the toast queue (`toasts`), the tree's hover and
-//!   press (`tree`); `Ui` keeps its own of each;
+//!   press (`tree`), the pointer's route (`route`); `Ui` keeps its own of each;
 //! - the loop's one exact-time slot is shared by the node, the toasts and the script: each holds its own time and the
 //!   window reads the earliest of them after every call (`Content::dues`), as in `Ui`;
 //! - the input: an open menu takes the keyboard whole (Esc closes it) and the pointer; a right press outside it
-//!   closes it and goes on to the terminal (which may open the next one); otherwise everything is the node's, the
-//!   whole window being the terminal (as in `Ui`, the toast over the terminal takes no click and goes by its time;
-//!   over an open menu it is painted after the menu and a click closes it).
+//!   closes it and goes on to the terminal (which may open the next one); otherwise the keyboard is the node's, and the
+//!   pointer goes by `Ui`'s route with the whole window inside the terminal (as in `Ui`, the toast over the terminal
+//!   takes no click and goes by its time; over an open menu it is painted after the menu and a click closes it).
 use std::sync::Arc;
 use std::time::Instant;
 use calloop::LoopHandle;
-use rustam_tree::{Action, Button, Kind, Laid, Leaf, Node, Outcome, Point, RectPx, SizePx, TermSpec, TreeState, layout_with_state, paint, reconcile};
+use rustam_tree::{Action, Kind, Laid, Leaf, Node, Outcome, RectPx, SizePx, TermSpec, TreeState, layout_with_state, paint, reconcile};
 use crate::anim::{Players, RenderStats};
 use crate::app::{Canvas, Content, Cx, Dues, Rect, Size};
 use crate::term::{Ask, Pane};
 use crate::wl::Win;
-use crate::wl::input::{InputEvent, TouchPhase};
+use crate::wl::input::InputEvent;
 use super::menu::{self, Act, Menu};
-use super::node_host::{self, RIGHT};
+use super::node_host::{self, Overlays, Picked, PointerRoute, RIGHT};
 use super::painter::{CanvasPainter, app_rect, tree_rect};
 use super::text::{MeasureCache, TextMeasure};
-use super::toast::{self, Toasts};
+use super::toast::Toasts;
 use super::view::TERM_VIEW;
 use super::widgets::fill;
 use super::{PointerStep, Schedule, ScriptAction};
@@ -52,10 +54,9 @@ pub struct Attached {
     pane_due: Option<Instant>,
     schedule: Schedule,
     started: Instant,
-    /// A button pressed while the menu was open is still down: its moves and its release are the tree's.
-    tree_grab: bool,
-    /// The pointer was last given to the node: a move that goes to the menu tells the node it left.
-    over_term: bool,
+    /// The pointer's way between the node and the menu: a held button's side, the node's fingers, whether the pointer
+    /// was last the node's (`node_host::PointerRoute`, as in `Ui`).
+    route: PointerRoute,
     /// The rectangle and the scale the node was last given.
     placed: Option<(Rect, u32)>,
 }
@@ -66,7 +67,7 @@ impl Attached {
         let mut s = Self {
             pane, tree_id: super::data::stable_id(session), tree: TreeState::default(), viewport: SizePx::default(), scale120: 120,
             root: Node::new(TERM_VIEW, Kind::Col), laid: Laid::default(), measures: MeasureCache::default(), players: Players::new(now, render_stats),
-            menu: None, toasts: Toasts::default(), pane_due: None, schedule: Schedule::new(script), started: now, tree_grab: false, over_term: false, placed: None,
+            menu: None, toasts: Toasts::default(), pane_due: None, schedule: Schedule::new(script), started: now, route: PointerRoute::default(), placed: None,
         };
         s.root = s.compose();
         s
@@ -110,14 +111,11 @@ impl Attached {
         for ask in node_host::after_call(&mut self.pane, &mut self.pane_due) { self.pane_asked(ask, cx); }
         out
     }
+    /// This window's overlays lent for one call to the rules both windows share (`node_host::Overlays`).
+    fn overlays(&mut self) -> Overlays<'_> { Overlays { menu: &mut self.menu, toasts: &mut self.toasts, tree: &mut self.tree, route: &mut self.route } }
+    /// What the node asked: a toast, or its menu at the point (`node_host::Overlays::asked`, as in `Ui`).
     fn pane_asked(&mut self, ask: Ask, cx: &mut Cx) {
-        match ask {
-            Ask::Toast(text) => self.toast(text, cx),
-            Ask::Menu { at, items } => {
-                node_host::show_menu(&mut self.menu, &mut self.tree, menu::term_menu(at, items));
-                self.rebuild(cx);
-            }
-        }
+        if self.overlays().asked(ask, cx.now()) { self.rebuild(cx); }
     }
     fn toast(&mut self, text: impl Into<String>, cx: &mut Cx) {
         if self.toasts.push_with(text, false, None, cx.now()) { self.rebuild(cx); }
@@ -131,64 +129,48 @@ impl Attached {
         self.rebuild(cx);
         true
     }
-    /// An item of the menu chosen: the menu closes and the node runs the item; a dimmed item does nothing.
-    fn choose_item(&mut self, k: usize, cx: &mut Cx) -> bool {
-        let Some(Act::Term(act)) = self.menu.as_ref().and_then(|m| m.items.get(k)).and_then(|i| i.act) else { return false };
-        self.menu = None;
-        self.rebuild(cx);
-        self.with_pane(cx, |pane, cx| pane.menu_act(act, cx));
-        true
-    }
+    /// The tree's actions: the menu it dismissed closes; a click on the toast or on an item of the menu is parsed as in
+    /// `Ui` (`node_host::Overlays::click`) — a chosen item closes the menu and the node runs it.
     fn apply(&mut self, out: Outcome, cx: &mut Cx) -> (usize, u64) {
         let mut changed = out.changed;
         for action in out.actions {
             match action {
-                Action::DismissOverlay(id) if id == menu::menu_key() => { self.menu = None; changed = true; }
-                Action::Click(key) | Action::DoubleClick(key) => {
-                    if let Some(k) = self.menu.as_ref().and_then(|m| menu::item_index(key, m.items.len())) { self.choose_item(k, cx); }
-                    // The toast is painted over the open menu and takes the pointer there: a click closes it.
-                    else if key == toast::toast_key() && self.toasts.dismiss(cx.now()) { changed = true; }
-                }
+                Action::DismissOverlay(id) => changed |= self.overlays().dismiss(id),
+                Action::Click(key) | Action::DoubleClick(key) => match self.overlays().click(key, cx.now()) {
+                    Some(Picked::Changed(c)) => changed |= c,
+                    Some(Picked::Chosen(act, _)) => {
+                        changed = true;
+                        // This window's only menu is the node's: its items are the node's acts.
+                        if let Act::Term(act) = act { self.with_pane(cx, |pane, cx| pane.menu_act(act, cx)); }
+                    }
+                    None => {}
+                },
                 _ => {}
             }
         }
         if changed { self.rebuild(cx) } else { (0, 0) }
     }
-    fn point(&self, x: f64, y: f64) -> Point { node_host::device_point(x, y, self.scale120) }
     fn event_inner(&mut self, ev: InputEvent, cx: &mut Cx) {
         let gate = node_host::open_menu_input(&mut self.menu, &mut self.tree, &self.laid, &ev, self.scale120);
         if gate.changed { self.rebuild(cx); }
         if gate.taken { return; }
+        // The keyboard is the node's; the pointer goes by `Ui`'s route, the whole window being the terminal.
         let open = self.menu.is_some();
-        let to_pane = match &ev {
-            InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. } | InputEvent::Wheel { .. } | InputEvent::Dropped { .. } => !open && !self.tree_grab,
-            InputEvent::PointerButton { pressed, .. } if open => { self.tree_grab = *pressed; false }
-            InputEvent::PointerButton { pressed: false, .. } if self.tree_grab => { self.tree_grab = false; false }
-            InputEvent::Touch { phase: TouchPhase::Down, .. } => !open,
-            _ => true,
-        };
-        if to_pane {
-            if matches!(ev, InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. }) { self.over_term = true; }
+        let Some(routed) = self.route.route(&ev, true, open) else {
             self.with_pane(cx, |pane, cx| pane.event(ev, cx));
             return;
+        };
+        let leave = matches!(ev, InputEvent::PointerLeave);
+        if routed.node {
+            self.with_pane(cx, |pane, cx| pane.event(ev.clone(), cx));
+            if routed.entered { let out = self.tree.pointer_leave(&self.laid); self.apply(out, cx); }
+            // Leaving the window also clears the tree's hover.
+            if !leave { return; }
         }
         // The pointer went from the terminal to the menu: the node is told it left (the slider's highlight goes).
-        if matches!(ev, InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. }) && std::mem::take(&mut self.over_term) {
-            self.with_pane(cx, |pane, cx| pane.event(InputEvent::PointerLeave, cx));
-        }
-        let out = match ev {
-            InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => self.tree.pointer_move(&self.laid, self.point(x, y)),
-            InputEvent::PointerButton { x, y, button, pressed } if button == 0x110 || button == RIGHT => {
-                self.tree.button(&self.laid, pressed, self.point(x, y), if button == 0x110 { Button::Primary } else { Button::Secondary }, cx.now().saturating_duration_since(self.started))
-            }
-            // The wheel over an open menu moves its items (the same steps as `Ui`'s wheel).
-            InputEvent::Wheel { x, y, horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels } => {
-                let (dx, dy) = node_host::wheel_delta(horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels);
-                self.tree.wheel(&self.laid, self.point(x, y), dx, dy)
-            }
-            _ => Outcome::default(),
-        };
-        self.apply(out, cx);
+        if routed.left { self.with_pane(cx, |pane, cx| pane.event(InputEvent::PointerLeave, cx)); }
+        // Over an open menu: its items' hover and press, the wheel moves its items (the same steps as `Ui`'s).
+        if let Some(out) = node_host::tree_pointer(&mut self.tree, &self.laid, &ev, self.scale120, cx.now().saturating_duration_since(self.started)) { self.apply(out, cx); }
     }
     /// One step of `--script` in this window: the steps that act on a terminal (`term-text`, `press`/`move`/`release`,
     /// `hover`, `term-menu`, `menu-item`, `menu-close`, `toast`, `wait`); any other step names a part of the hub's window
@@ -229,6 +211,9 @@ impl Content for Attached {
     fn event(&mut self, ev: InputEvent, cx: &mut Cx) {
         // Losing the window's keyboard focus closes the menu, as in `Ui`; the node is told either way.
         if let InputEvent::KeyboardFocus(false) = ev { self.close_menu(cx); }
+        // The pointer left the window (a compositor that breaks the grab sends no release): a held button is no longer
+        // either side's, as in `Ui`.
+        if matches!(ev, InputEvent::PointerLeave) { self.route.let_go(); }
         if matches!(ev, InputEvent::KeyboardFocus(_) | InputEvent::Modifiers(_)) {
             self.with_pane(cx, |pane, cx| pane.event(ev, cx));
             return;
@@ -264,7 +249,10 @@ impl Content for Attached {
 mod tests {
     use super::*;
     use super::node_host::ESC;
+    use crate::ui::toast;
     use crate::term::Stats;
+    use crate::wl::input::TouchPhase;
+    use rustam_tree::Point;
 
     fn window(name: &str) -> (Attached, Cx) {
         let pane = Pane::new(format!("attached-{name}"), false, Stats::default()).unwrap();
@@ -351,6 +339,23 @@ mod tests {
         let r = w.laid.get(toast::toast_key()).expect("the toast is laid out").rect;
         press(&mut w, &mut cx, 0x110, f64::from(r.x + r.w / 2), f64::from(r.y + r.h / 2));
         assert!(!w.toasts.is_shown() && w.laid.get(toast::toast_key()).is_none(), "the click closed the toast");
+    }
+    /// The pointer goes by `Ui`'s route: a button pressed over the open menu and never released (the compositor broke
+    /// the grab: the leave comes without the release) is let go with the leave, so after the menu closes the moves are the
+    /// node's again (before, this window kept the button as the tree's and the terminal saw no move until a release).
+    #[test]
+    fn a_leave_without_the_release_gives_the_pointer_back_to_the_node() {
+        let (mut w, mut cx) = window("leave");
+        w.run_script(ScriptAction::TermText("hello".into()), &mut cx);
+        press(&mut w, &mut cx, RIGHT, 30.0, 8.0);
+        let r = w.laid.get(menu::menu_key()).expect("open").rect;
+        w.event(InputEvent::PointerButton { x: f64::from(r.x + 2), y: f64::from(r.y + 2), button: 0x110, pressed: true }, &mut cx);
+        assert!(w.route.tree_grab, "the press over the menu is the tree's");
+        w.event(InputEvent::PointerLeave, &mut cx);
+        w.event(InputEvent::Key { raw: 1, keysym: ESC, unshifted: ESC, base: ESC, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, &mut cx);
+        assert!(w.menu.is_none());
+        w.event(InputEvent::PointerEnter { x: 400.0, y: 200.0 }, &mut cx);
+        assert!(w.route.over_term && !w.route.tree_grab, "the move is the node's");
     }
     /// The window's frame ticks are the full set its owners hold, as in `Ui`: the glide of a flick holds its next tick,
     /// and a finger that stops the glide between ticks leaves the window no tick to take (before, the window only asked,

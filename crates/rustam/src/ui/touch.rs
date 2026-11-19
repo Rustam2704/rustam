@@ -464,13 +464,13 @@ mod tests {
     fn a_finger_that_began_in_the_terminal_does_not_reach_the_list() {
         let (mut ui, mut cx) = fresh();
         let (x, y) = spot(&ui);
-        ui.touch_term.push(7);
+        ui.route.touch_term.push(7);
         ui.event(InputEvent::Touch { id: 7, phase: TouchPhase::Move, x, y: y - 60.0, time_ms: 10 }, &mut cx);
         ui.event(InputEvent::Touch { id: 7, phase: TouchPhase::Move, x, y: y - 120.0, time_ms: 20 }, &mut cx);
         assert_eq!(offset(&ui), 0);
         assert!(ui.touch.finger.is_none());
         ui.event(InputEvent::Touch { id: 7, phase: TouchPhase::Up, x, y: y - 120.0, time_ms: 30 }, &mut cx);
-        assert!(ui.touch_term.is_empty() && ui.touch.glide.is_none());
+        assert!(ui.route.touch_term.is_empty() && ui.touch.glide.is_none());
     }
     #[test]
     fn a_finger_on_a_divider_drags_it_as_the_pointer_does_and_the_width_is_written_on_the_lift() {

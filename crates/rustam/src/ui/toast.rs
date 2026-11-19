@@ -200,10 +200,6 @@ impl super::Ui {
     pub(super) fn due(&self) -> Option<Instant> {
         self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).chain(self.touch.due()).chain(self.tip.due()).chain(self.usage.due()).chain(self.reader.edge_due()).chain(self.save_due()).min()
     }
-    /// A click on the toast closes it at once.
-    pub(super) fn toast_clicked(&mut self, cx: &mut crate::app::Cx) -> bool {
-        self.toasts.dismiss(cx.now())
-    }
 }
 
 #[cfg(test)]

@@ -59,7 +59,7 @@ use crate::app::{Canvas, Content, Cx, Rect, Size};
 use crate::term::{Pane, Stats as TermStats};
 use crate::wl::Win;
 use crate::wl::input::{InputEvent, Modifiers};
-use rustam_tree::{Action, Button, Cursor, Key, KeyInput, Laid, Node, Outcome, Point, RectPx, SizePx, anim_rects, layout_with_state, paint, reconcile};
+use rustam_tree::{Action, Cursor, Key, KeyInput, Laid, Node, Outcome, Point, RectPx, SizePx, anim_rects, layout_with_state, paint, reconcile};
 pub use self::commands::Inbox;
 use self::data::{Data, initial_selection, stable_id};
 use self::dialog::Dialog;
@@ -120,18 +120,18 @@ impl Clicked { fn changed(changed: bool) -> Self { Self { changed, ..Self::defau
 /// One owner of clicked keys: `None` when the key is not its own (and nothing is done).
 type ClickOwner = fn(&mut Ui, Key, &mut Cx) -> Option<Clicked>;
 /// The owners of a clicked key, asked in this order; the first that knows the key takes the click. The order is the
-/// window's: the dialog and the toast over everything, then the popups, the account and usage chrome and the open menu
-/// above the overview, the search, the rows of the lists, the reader, the window's fixed buttons, the bar and the toggles.
-const CLICK_OWNERS: [ClickOwner; 18] = [
+/// window's: the dialog over everything, then the toast's button, the toast and the open menu (their keys are parsed as
+/// in `--attach`, `node_host::Overlays::click`), the popups, the account and usage chrome above the overview, the
+/// search, the rows of the lists, the reader, the window's fixed buttons, the bar and the toggles.
+const CLICK_OWNERS: [ClickOwner; 17] = [
     |ui, key, cx| dialog::button_index(key).or_else(|| settings_dialog::question_button(key)).map(|k| Clicked::changed(ui.dialog_button(k, cx))),
     |ui, key, _| dialog::field_index(key).map(|k| Clicked::changed(ui.dialog_field_clicked(k))),
     |ui, key, cx| (key == toast::toast_button_key()).then(|| Clicked::changed(ui.toast_button(cx))),
-    |ui, key, cx| (key == toast::toast_key()).then(|| Clicked::changed(ui.toast_clicked(cx))),
+    |ui, key, cx| ui.overlay_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.icon_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.move_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.quick_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.chrome_click(key, cx).map(Clicked::changed),
-    |ui, key, cx| ui.menu.as_ref().and_then(|m| menu::item_index(key, m.items.len())).map(|k| Clicked::changed(ui.choose_item(k, cx))),
     |ui, key, cx| ui.overview_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.search_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.click_project(key, cx),
@@ -238,13 +238,11 @@ pub struct Ui {
     pane_due: Option<Instant>,
     /// The keyboard goes to the terminal.
     focus_term: bool,
-    /// A button pressed inside the terminal is still down: moves and the release belong to the node.
-    grab: bool,
-    /// Fingers that went down inside the terminal and have not lifted yet.
-    touch_term: Vec<i32>,
+    /// The pointer's way between the terminal and the tree: a held button's side, the node's fingers, whether the
+    /// pointer was last the node's (the rules are `node_host::PointerRoute`'s, the same as in `--attach`).
+    route: node_host::PointerRoute,
     /// The finger outside the terminal, its glide and the time of the long touch (see `touch.rs`).
     touch: touch::Touch,
-    over_term: bool,
     /// The state file, the launch of a session from "+" and the tab to return to (see `launch.rs`).
     link: launch::Link,
     /// Requests from the instance transport (filled by its source in the loop, taken in `wake`), and the commands
@@ -255,8 +253,6 @@ pub struct Ui {
     activation: Option<String>,
     /// The divider the pointer holds (set by the tree's `DragStart`, cleared by `DragEnd`).
     drag: Option<Drag>,
-    /// A button pressed outside the terminal is still down: moves and the release belong to the tree.
-    tree_grab: bool,
     /// Keys the window took (by scancode): their release is not the terminal's either.
     swallowed: Vec<u32>,
     /// The context menu that is open, if any: the only copy of that fact (see `menu.rs`).
@@ -313,7 +309,7 @@ impl Ui {
         let now = Instant::now();
         let state = ViewState::default();
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, touch_term: Vec::new(), touch: touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, grab: false, over_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, tree_grab: false, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -374,7 +370,7 @@ impl Ui {
         let wanted = view::selected_screen(&self.model, &self.state).map(str::to_string);
         if self.pane.as_ref().map(|o| &o.session) == wanted.as_ref() { return; }
         self.state.held = None;
-        self.pane = None; self.pane_due = None; self.touch_term.clear(); self.grab = false; self.over_term = false; self.focus_term = false; self.pane_focus_told = false;
+        self.pane = None; self.pane_due = None; self.route.node_gone(); self.focus_term = false; self.pane_focus_told = false;
         let Some(session) = wanted else { return };
         let redo = self.redo_for(&session);
         match Pane::with_look(session.clone(), by_owner, self.term_stats.clone(), self.settings.look.clone()) {
@@ -654,62 +650,38 @@ impl Ui {
         if self.reader_key(&ev, cx) { return; }
         if self.bar_enter(&ev, cx) { return; }
         let menu =self.menu.is_some() || self.dialog.is_some() || self.chrome_open() || self.icon_picker.is_open() || self.move_picker.is_open() || self.quick.is_open();
+        // The pointer, the fingers and a drop go by the route's rules (the same as in `--attach`): inside the terminal's
+        // rectangle, a held button on its side, a finger where it went down; a press decides where the keyboard goes.
+        let inside = node_host::point_of(&ev).is_some_and(|(x, y)| self.in_term(x, y));
+        let routed = self.route.route(&ev, inside, menu);
+        if let Some(focus) = routed.and_then(|r| r.focus) { self.focus_term = focus; }
         let to_pane = match &ev {
             // Window focus never comes here: `event` turns it into the node's focus through `sync_pane_focus`.
             InputEvent::KeyboardFocus(_) => false,
             InputEvent::Modifiers(_) => true,
             InputEvent::Key { .. } | InputEvent::Pasted { .. } | InputEvent::Preedit { .. } | InputEvent::Commit(_) => self.focus_term,
-            InputEvent::Dropped { x, y, .. } => !menu && self.in_term(*x, *y),
-            InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => !menu && (self.grab || (!self.tree_grab && self.in_term(*x, *y))),
-            InputEvent::PointerButton { pressed, .. } if menu => { self.tree_grab = *pressed; false }
-            InputEvent::PointerButton { x, y, pressed, .. } => {
-                let inside = self.in_term(*x, *y);
-                if *pressed { self.focus_term = inside; self.grab = inside; self.tree_grab = !inside; inside }
-                else { let held = std::mem::take(&mut self.grab); let tree = std::mem::take(&mut self.tree_grab); held || (inside && !tree) }
-            }
-            InputEvent::Wheel { x, y, .. } => !menu && self.in_term(*x, *y),
-            InputEvent::PointerLeave => std::mem::take(&mut self.over_term),
-            // A finger belongs to the terminal from its touch-down inside the terminal until it lifts, wherever it moves.
-            InputEvent::Touch { id, phase, x, y, .. } => match phase {
-                crate::wl::input::TouchPhase::Down => {
-                    let inside = !menu && self.in_term(*x, *y);
-                    if inside { if !self.touch_term.contains(id) { self.touch_term.push(*id); } self.focus_term = true; }
-                    inside
-                }
-                crate::wl::input::TouchPhase::Move => self.touch_term.contains(id),
-                crate::wl::input::TouchPhase::Up | crate::wl::input::TouchPhase::Cancel => {
-                    let owned = self.touch_term.contains(id);
-                    self.touch_term.retain(|t| t != id);
-                    owned
-                }
-            },
+            _ => routed.is_some_and(|r| r.node),
         };
         if to_pane && self.pane.is_some() {
             let pointer = matches!(ev, InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. });
-            let entering = pointer && !std::mem::replace(&mut self.over_term, true);
             // over the terminal the text bar, as over VTE's view in the old hub
             if pointer { self.set_cursor(Cursor::Text, cx); }
             self.with_pane(cx, |pane, cx| pane.event(for_pane, cx));
-            if entering { let out = self.state.tree.pointer_leave(&self.laid); self.apply(out, cx); }
+            if routed.is_some_and(|r| r.entered) { let out = self.state.tree.pointer_leave(&self.laid); self.apply(out, cx); }
             // Leaving the window also clears the tree's hover.
             if !matches!(ev, InputEvent::PointerLeave) { return; }
         }
         // The pointer went from the terminal to the window's own nodes (or under a menu or a dialog): the node is told it
         // left, as when the pointer leaves the window, so what it shows under the pointer (the slider's highlight) goes.
-        if matches!(ev, InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. }) && std::mem::take(&mut self.over_term) {
-            self.with_pane(cx, |pane, cx| pane.event(InputEvent::PointerLeave, cx));
+        if routed.is_some_and(|r| r.left) { self.with_pane(cx, |pane, cx| pane.event(InputEvent::PointerLeave, cx)); }
+        // The events whose outcome the tree computes at the pointer's place, and so names its shape (the leave: the
+        // gestures held were let go in `event`, the tree forgets its hover and capture).
+        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started)) {
+            self.set_cursor(out.cursor, cx);
+            self.apply(out, cx);
+            return;
         }
-        // The events whose outcome the tree computes at the pointer's place, and so names its shape.
-        let pointer = matches!(ev, InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. } | InputEvent::PointerLeave | InputEvent::Wheel { .. } | InputEvent::PointerButton { button: 0x110 | 0x111, .. });
         let out = match ev {
-            InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => self.state.tree.pointer_move(&self.laid, self.point(x, y)),
-            // The pointer left the window (the gestures held were let go in `event`): the tree forgets its hover and capture.
-            InputEvent::PointerLeave => self.state.tree.pointer_leave(&self.laid),
-            InputEvent::PointerButton { x, y, button, pressed } if button == 0x110 || button == 0x111 => self.state.tree.button(&self.laid, pressed, self.point(x, y), if button == 0x110 { Button::Primary } else { Button::Secondary }, cx.now().saturating_duration_since(self.started)),
-            InputEvent::Wheel { x, y, horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels } => {
-                let (dx, dy) = node_host::wheel_delta(horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels);
-                self.state.tree.wheel(&self.laid, self.point(x, y), dx, dy)
-            }
             // A finger of the terminal is the node's; any other is the window's own (`touch.rs`).
             InputEvent::Touch { .. } if to_pane => Outcome::default(),
             InputEvent::Touch { id, phase, x, y, time_ms } => { self.finger_event(touch::Sample { id, phase, x, y, time_ms }, cx.now(), cx); return; }
@@ -721,7 +693,6 @@ impl Ui {
             }
             _ => Outcome::default(),
         };
-        if pointer { self.set_cursor(out.cursor, cx); }
         self.apply(out, cx);
     }
     /// The terminal has the keyboard only when the window has it AND the focus inside the window is in the terminal.
@@ -748,7 +719,7 @@ impl Content for Ui {
         // reader's text with its scroll past the edge, the press in its search field, the row in the hand; and, on the leave,
         // which side a held button belongs to (the tree forgets its capture, the terminal node is told the leave below).
         if matches!(ev, InputEvent::PointerLeave | InputEvent::KeyboardFocus(false)) && (self.reader_let_go(cx) | self.reorder_cancel()) { self.rebuild(cx); }
-        if matches!(ev, InputEvent::PointerLeave) { self.grab = false; self.tree_grab = false; }
+        if matches!(ev, InputEvent::PointerLeave) { self.route.let_go(); }
         if let InputEvent::KeyboardFocus(focused) = ev {
             self.win_focus = focused;
             if !focused && (self.close_menu() | self.close_chrome() | self.icon_close(cx) | self.move_close(cx) | self.quick_close(cx) | self.end_edit(true, cx) | self.search_blur(cx)) { self.rebuild(cx); }
