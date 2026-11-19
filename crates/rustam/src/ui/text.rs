@@ -59,11 +59,15 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
         }
     }
     if spec.ellipsis && !spec.wrap && x > limit {
-        while let Some(last) = pieces.last_mut() {
+        while let Some(alone) = pieces.last().map(|_| pieces.len() == 1) {
+            let Some(last) = pieces.last_mut() else { break };
             let st = style(&last.span, 1.0);
             let ell_w = measure("…", &st).w as i32;
             if last.x + measure(&last.text, &st).w as i32 + ell_w <= limit { last.text.push('…'); break; }
             let mut c = clusters(&last.text);
+            // Pango ellipsizes even when that needs more space (GTK's `gtklabel.c` `get_static_size`): the first text
+            // keeps the "…" alone where not even it fits, so a label too narrow for its name says "…", not nothing.
+            if c.is_empty() && alone && last.span.image.is_none() { last.text = "…".into(); break; }
             if c.is_empty() { pieces.pop(); continue; }
             c.pop(); last.text = c.concat();
         }
@@ -172,6 +176,13 @@ mod tests {
         let wrapped = layout(&spec("hello world", true, false), Some(50), 120, stub);
         assert!(wrapped.size.h >= 32);
         assert!(wrapped.pieces.iter().any(|p| p.y > 0));
+    }
+    /// A name in a place narrower than "…" (a sessions column of 90 px leaves its labels 3 px) still says "…", as Pango does.
+    #[test]
+    fn a_place_narrower_than_the_ellipsis_keeps_the_ellipsis_alone() {
+        let cut = layout(&spec("Session 3", false, true), Some(3), 120, stub);
+        assert_eq!(cut.pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["…"]);
+        assert_eq!(cut.size.w, 3, "the label keeps the width it was given");
     }
     #[test]
     fn ellipsis_fits_width_and_wrap_height_grows_when_narrower() {

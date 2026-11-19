@@ -393,7 +393,9 @@ fn a_held_trough_pages_again_after_750_ms_and_every_250_ms_until_the_release() {
     assert_eq!(cx.take_timer(), Some(ms(1000)));
     p.timer(ms(1000), &mut cx);
     assert_eq!(p.core.display_offset(), 15, "the direction stays the press's, older lines");
+    assert_eq!(p.due(), Some(ms(1250)), "the node's term, as its host reads it");
     p.event(InputEvent::PointerButton { x, y: above, button: MIDDLE, pressed: false }, &mut cx);
+    assert_eq!(p.due(), None, "the release drops the term");
     cx.take_timer();
     p.timer(ms(1250), &mut cx);
     assert_eq!(p.core.display_offset(), 15, "released: no more pages");

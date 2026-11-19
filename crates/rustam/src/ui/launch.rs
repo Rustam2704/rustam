@@ -318,7 +318,7 @@ impl Ui {
                     time: String::new(), terminal: None, card: None, own: None, transcript: live.transcript.clone(), claude: Some(c.to_string()), foreign_pid: None });
                 if let Some(reader) = reader { model.readers.insert(reader.id); model.sessions.push(reader); continue; }
             }
-            model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name: dead.tab.launch_name.clone(), subtitle: "ended".into(),
+            model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name: dead.tab.launch_name.clone(), subtitle: super::data::ENDED.into(),
                 live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(dead.card(&self.settings.claude_bin)), own: None, transcript: None, claude: None, foreign_pid: None });
         }
         self.order_tabs(model);

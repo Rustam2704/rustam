@@ -526,9 +526,15 @@ impl Pane {
     /// of them (the window keeps one slot for the node, the last request's); when the timer comes, `timer` serves the
     /// due ones and asks again.
     pub(super) fn request_timer(&self, cx: &mut Cx) {
-        for at in [self.core.sync_deadline(), self.touch_due(), self.bar_repeat_due()].into_iter().flatten() {
+        if let Some(at) = self.due() {
             cx.request_timer_at(at);
         }
+    }
+
+    /// The earliest of the node's terms, `None` when it waits for none (a released trough, a lifted finger). A window
+    /// that hosts the node reads it after every call, so a term the node dropped is dropped from the window's slot too.
+    pub fn due(&self) -> Option<Instant> {
+        [self.core.sync_deadline(), self.touch_due(), self.bar_repeat_due()].into_iter().flatten().min()
     }
 
     // ---- font scale ----

@@ -109,7 +109,9 @@ impl Attached {
     fn with_pane<R>(&mut self, cx: &mut Cx, f: impl FnOnce(&mut Pane, &mut Cx) -> R) -> R {
         let others = cx.take_timer();
         let out = f(&mut self.pane, cx);
-        if let Some(at) = cx.take_timer() { self.pane_due = Some(at); }
+        // The node's own request is read from it: a term it dropped (a released trough) is not asked for again.
+        cx.take_timer();
+        self.pane_due = self.pane.due();
         for at in others.into_iter().chain(self.pane_due) { cx.request_timer_at(at); }
         for ask in self.pane.take_asks() { self.pane_asked(ask, cx); }
         out
@@ -357,5 +359,14 @@ mod tests {
         w.timer(due, &mut cx);
         assert!(!w.toasts.is_shown() && w.laid.get(toast::toast_key()).is_none());
         assert!(cx.take_marks(Rect::new(0, 0, 800, 500)).iter().any(|r| r.y1 > 380), "the place of the toast is drawn again");
+    }
+    /// A term the node drops (a finger lifted before its long touch) leaves this window's slot too.
+    #[test]
+    fn a_term_the_node_drops_leaves_the_slot_of_this_window_too() {
+        let (mut w, mut cx) = window("dropped-term");
+        w.event(InputEvent::Touch { id: 1, phase: TouchPhase::Down, x: 100.0, y: 100.0, time_ms: 100 }, &mut cx);
+        assert!(w.pane_due.is_some(), "the node's long touch");
+        w.event(InputEvent::Touch { id: 1, phase: TouchPhase::Up, x: 100.0, y: 100.0, time_ms: 700 }, &mut cx);
+        assert_eq!(w.pane_due, None, "the node waits for nothing after the lift");
     }
 }
