@@ -8,15 +8,18 @@
 //!   (name, badge) pair (`Cache::retain`). The scale is part of the size, so a change of scale makes new pictures;
 //! - the node in the tree only says which badge it is (`source`): the painter asks the cache for the picture.
 //!
-//! - the named badge (`icon:<name>`): the file of that name is found once per name by `Themes` (the rule of GTK's icon
-//!   lookup the old hub used, see `Themes`) and kept in `Cache.found`; it is drawn light on clear, at 5/8 of the side
-//!   as the old hub's tile shows it (`project_icon`). A name with no file is the initials, as in the old hub.
+//! - the named badge (`icon:<name>`): the file of that name is found by the one icon lookup of the window
+//!   (`theme_icons::Themes`, the freedesktop rule GTK's lookup in the old hub follows), once per (name, side), and kept
+//!   with the buttons' icons (`theme_icons::Cache`); it is drawn light on clear, at 5/8 of the side as the old hub's
+//!   tile shows it (`project_icon`). A name with no file is the initials, as in the old hub.
 //! - the pictures of the icon chooser's grid are kept here too, under the name `GRID` (drawn the whole side).
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tiny_skia::{IntSize, Pixmap, PixmapPaint, Transform};
 use rustam_tree::ImageSource;
 use super::model::ProjectRow;
+#[cfg(test)]
+use super::theme_icons::Themes;
 
 /// Between the name and the badge in the text of a node's source.
 const SEP: char = '\u{1f}';
@@ -82,13 +85,13 @@ const SYMBOLIC: [u8; 3] = [super::widgets::TEXT.r, super::widgets::TEXT.g, super
 
 /// The pictures made so far, the files found for the names, and how many files were opened to make them.
 #[derive(Default)]
-pub struct Cache { entries: HashMap<Key, Picture>, reads: usize, themes: Option<Themes>, found: HashMap<String, Option<PathBuf>>, symbols: super::theme_icons::Cache }
+pub struct Cache { entries: HashMap<Key, Picture>, reads: usize, symbols: super::theme_icons::Cache }
 impl Cache {
     /// The pictures of the theme icons of the buttons (see `theme_icons.rs`), kept with the badges' for the painter.
     pub fn symbols(&mut self) -> &mut super::theme_icons::Cache { &mut self.symbols }
-    /// A cache that looks the named badges up in `themes` (and not in the folders of the environment).
+    /// A cache that looks the named badges (and the buttons' icons) up in `themes`, not in the folders of the environment.
     #[cfg(test)]
-    pub fn with_themes(themes: Themes) -> Self { Self { themes: Some(themes), ..Self::default() } }
+    pub fn with_themes(themes: Themes) -> Self { Self { symbols: super::theme_icons::Cache::with_themes(themes), ..Self::default() } }
     /// The picture of badge `icon` of project `name` at `size` device pixels; made now when it is not there yet.
     pub fn picture(&mut self, name: &str, icon: Option<&str>, size: u32) -> &Picture {
         let key = Key { name: name.to_owned(), icon: icon.map(str::to_owned), size };
@@ -103,22 +106,20 @@ impl Cache {
     pub fn retain(&mut self, projects: &[ProjectRow]) {
         self.entries.retain(|k, _| k.name == GRID || projects.iter().any(|p| p.name == k.name && p.icon == k.icon));
     }
-    /// The file of the named badge `name`, looked up once (the themes are read at the first name asked).
-    pub fn named_file(&mut self, name: &str) -> Option<PathBuf> {
-        if let Some(found) = self.found.get(name) { return found.clone(); }
-        let found = self.themes.get_or_insert_with(Themes::from_env).find(name);
-        self.found.insert(name.to_owned(), found.clone());
-        found
-    }
+    /// The file of the named badge `name` drawn `side` device pixels wide: the lookup of the buttons' icons, at scale 1
+    /// (the side is already in device pixels), done once per (name, side).
+    pub fn named_file(&mut self, name: &str, side: u32) -> Option<PathBuf> { self.symbols.file_of(name, side.max(1), 1) }
     fn make(&mut self, name: &str, icon: Option<&str>, size: u32) -> Picture {
         let pixels = match parse(icon) {
             Icon::Emoji(value) => emoji(&value, size),
             Icon::File(path) => { self.reads += 1; file(&path, size) }
-            Icon::Named(theme_name) => self.named_file(&theme_name).and_then(|path| {
-                self.reads += 1;
+            Icon::Named(theme_name) => {
                 let side = if name == GRID { size } else { (size * 5 / 8).max(1) };
-                named(&path, theme_name.ends_with("-symbolic"), side, size)
-            }),
+                self.named_file(&theme_name, side.min(size)).and_then(|path| {
+                    self.reads += 1;
+                    named(&path, theme_name.ends_with("-symbolic"), side, size)
+                })
+            }
             Icon::Initials => None,
         };
         pixels.map_or_else(|| Picture::Plate { color: plate_color(name), letters: initials(name) }, Picture::Pixels)
@@ -128,73 +129,6 @@ impl Cache {
     pub fn reads(&self) -> usize { self.reads }
     #[cfg(test)]
     pub fn len(&self) -> usize { self.entries.len() }
-}
-
-/// Where the named badges are found: the old hub asked GTK (`gtk::Image::from_icon_name`), and this is GTK's lookup
-/// as far as these names need it:
-/// - the folders searched, in order: `$XDG_DATA_HOME/icons` (`~/.local/share/icons`), `~/.icons`, then
-///   `<each of $XDG_DATA_DIRS>/icons` (`/usr/local/share/icons`, `/usr/share/icons`);
-/// - the themes, in order: the theme GTK is set to (`gtk-icon-theme-name` of `gtk-4.0/settings.ini`, then of
-///   `gtk-3.0/settings.ini`, in `$XDG_CONFIG_HOME`), then the themes it inherits (`Inherits=` of its `index.theme`, depth
-///   first, each once), then `hicolor`, then `Adwaita` (the theme the old hub's set was checked against);
-/// - in a theme: every folder of every root that holds it, the subfolders in the order of `Directories=` of the first
-///   `index.theme` found; the first `<name>.svg` is the badge. Only SVG files are taken.
-pub struct Themes { order: Vec<(PathBuf, Vec<String>)> }
-impl Themes {
-    /// The themes of this machine and of the GTK setting of this user.
-    pub fn from_env() -> Self {
-        let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let home = var("HOME");
-        let data_home = var("XDG_DATA_HOME").or_else(|| home.as_ref().map(|h| h.join(".local/share")));
-        let mut roots: Vec<PathBuf> = data_home.into_iter().map(|d| d.join("icons")).collect();
-        roots.extend(home.as_ref().map(|h| h.join(".icons")));
-        let dirs = std::env::var("XDG_DATA_DIRS").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-        roots.extend(dirs.split(':').filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("icons")));
-        let config = var("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|h| h.join(".config")));
-        let start = config.and_then(|c| ["gtk-4.0", "gtk-3.0"].iter().find_map(|v| gtk_theme(&c.join(v).join("settings.ini"))));
-        Self::new(&roots, start.as_deref())
-    }
-    /// The themes found under `roots`, starting from the theme `start`.
-    pub fn new(roots: &[PathBuf], start: Option<&str>) -> Self {
-        let mut names: Vec<String> = Vec::new();
-        // Depth first: a theme, then what it inherits, before the next theme it was inherited beside.
-        let mut stack: VecDeque<String> = start.map(str::to_owned).into_iter().collect();
-        while let Some(theme) = stack.pop_front() {
-            if theme == "hicolor" || names.contains(&theme) { continue; }
-            let inherits = index(roots, &theme).map(|i| i.0).unwrap_or_default();
-            names.push(theme);
-            for parent in inherits.into_iter().rev() { stack.push_front(parent); }
-        }
-        for last in ["hicolor", "Adwaita"] { if !names.iter().any(|n| n == last) { names.push(last.to_owned()); } }
-        let mut order = Vec::new();
-        for theme in names {
-            let Some((_, dirs)) = index(roots, &theme) else { continue };
-            order.extend(roots.iter().map(|r| r.join(&theme)).filter(|d| d.is_dir()).map(|d| (d, dirs.clone())));
-        }
-        Self { order }
-    }
-    /// The file of the named badge `name`, or `None`.
-    pub fn find(&self, name: &str) -> Option<PathBuf> {
-        if name.is_empty() || name.contains('/') { return None; }
-        let file = format!("{name}.svg");
-        self.order.iter().find_map(|(theme, dirs)| dirs.iter().map(|d| theme.join(d).join(&file)).find(|p| p.is_file()))
-    }
-}
-/// `Inherits=` and `Directories=` (with `ScaledDirectories=`) of the first `index.theme` of `theme` under `roots`.
-fn index(roots: &[PathBuf], theme: &str) -> Option<(Vec<String>, Vec<String>)> {
-    let text = roots.iter().find_map(|r| std::fs::read_to_string(r.join(theme).join("index.theme")).ok())?;
-    let list = |key: &str| -> Vec<String> {
-        text.lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| k.trim() == key)
-            .flat_map(|(_, v)| v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>()).collect()
-    };
-    let mut dirs = list("Directories");
-    dirs.extend(list("ScaledDirectories").into_iter().filter(|d| !dirs.contains(d)).collect::<Vec<_>>());
-    Some((list("Inherits"), dirs))
-}
-/// `gtk-icon-theme-name` of a GTK `settings.ini`.
-fn gtk_theme(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "gtk-icon-theme-name").map(|(_, v)| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
 /// An SVG drawn into a square of `side` pixels: whole and centred (`cover` false), or filling it (`cover` true).
@@ -209,16 +143,12 @@ fn svg(bytes: &[u8], side: u32, cover: bool) -> Option<Pixmap> {
     Some(pixmap)
 }
 
-/// The named badge's file drawn `glyph` pixels wide in the middle of a clear square of `size`; a symbolic one is
-/// drawn in one light colour (GTK colours symbolic icons with the text colour). `None` when nothing was drawn.
+/// The named badge's file (SVG or PNG, drawn as the buttons' icons are) `glyph` pixels wide in the middle of a clear
+/// square of `size`; a symbolic one is drawn in one light colour (GTK colours symbolic icons with the text colour).
+/// `None` when nothing was drawn.
 fn named(path: &Path, symbolic: bool, glyph: u32, size: u32) -> Option<Pixmap> {
-    let mut drawn = svg(&std::fs::read(path).ok()?, glyph.min(size), false)?;
-    if symbolic {
-        for px in drawn.data_mut().as_chunks_mut::<4>().0 {
-            let a = u32::from(px[3]);
-            for (k, c) in SYMBOLIC.iter().enumerate() { px[k] = (u32::from(*c) * a / 255) as u8; }
-        }
-    }
+    let mut drawn = super::theme_icons::draw(&std::fs::read(path).ok()?, glyph.min(size).max(1))?;
+    if symbolic { super::theme_icons::recolour(&mut drawn, SYMBOLIC); }
     if drawn.pixels().iter().all(|p| p.alpha() == 0) { return None; }
     let mut out = Pixmap::new(size, size)?;
     let at = ((size - drawn.width()) / 2) as i32;
@@ -452,28 +382,48 @@ mod tests {
     }
 
     const SQUARE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="#2e3436" d="M2 2h12v12H2z"/></svg>"##;
-    /// Two icon roots of a test: theme `T` (set by GTK) inherits `U`; `U` has the file in one root, `hicolor` in the other.
+    /// Two icon roots of a test: theme `T` (set by the desktop) inherits `U`; `U` has the file in one root, `hicolor`
+    /// and `Adwaita` in the other.
     fn themes(test: &str) -> (Vec<PathBuf>, PathBuf, TestDir) {
         let base = TestDir::new("icons-themes", test);
         let (a, b) = (base.join("a"), base.join("b"));
         let put = |path: PathBuf, text: &str| { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, text).unwrap(); };
-        put(a.join("T/index.theme"), "[Icon Theme]\nName=T\nInherits=U,hicolor\nDirectories=16/actions\n");
-        put(b.join("U/index.theme"), "[Icon Theme]\nInherits=hicolor\nDirectories=scalable/places,16/places\n");
+        put(a.join("T/index.theme"), "[Icon Theme]\nName=T\nInherits=U,hicolor\nDirectories=16/actions\n\n[16/actions]\nSize=16\nType=Fixed\n");
+        put(b.join("U/index.theme"), "[Icon Theme]\nInherits=hicolor\nDirectories=scalable/places,16/places\n\n[scalable/places]\nSize=16\nMinSize=64\nMaxSize=512\nType=Scalable\n\n[16/places]\nSize=16\nType=Threshold\nThreshold=8\n");
         put(b.join("U/16/places/folder-symbolic.svg"), SQUARE);
-        put(b.join("hicolor/index.theme"), "[Icon Theme]\nDirectories=scalable/apps\n");
+        let scalable = "[Icon Theme]\nDirectories=scalable/apps\n\n[scalable/apps]\nSize=48\nMinSize=8\nMaxSize=512\nType=Scalable\n";
+        put(b.join("hicolor/index.theme"), scalable);
         put(b.join("hicolor/scalable/apps/folder-symbolic.svg"), SQUARE);
         put(b.join("hicolor/scalable/apps/only-here.svg"), SQUARE);
+        put(b.join("hicolor/scalable/apps/both.svg"), SQUARE);
+        put(b.join("Adwaita/index.theme"), scalable);
+        put(b.join("Adwaita/scalable/apps/both.svg"), SQUARE);
         (vec![a, b.clone()], b, base)
     }
     #[test]
     fn a_name_is_found_along_the_set_theme_what_it_inherits_and_hicolor() {
         let (roots, b, _dir) = themes("find");
-        let t = Themes::new(&roots, Some("T"));
-        assert_eq!(t.find("folder-symbolic"), Some(b.join("U/16/places/folder-symbolic.svg")), "the inherited theme comes before hicolor");
-        assert_eq!(t.find("only-here"), Some(b.join("hicolor/scalable/apps/only-here.svg")));
-        assert_eq!(t.find("no-such-name"), None);
-        assert_eq!(t.find("../U/16/places/folder-symbolic"), None, "a name is not a path");
-        assert_eq!(Themes::new(&roots, None).find("folder-symbolic"), Some(b.join("hicolor/scalable/apps/folder-symbolic.svg")), "no setting: hicolor");
+        let mut cache = Cache::with_themes(Themes::new(&roots, Some("T")));
+        assert_eq!(cache.named_file("folder-symbolic", 20), Some(b.join("U/16/places/folder-symbolic.svg")), "the inherited theme comes before hicolor");
+        assert_eq!(cache.named_file("only-here", 20), Some(b.join("hicolor/scalable/apps/only-here.svg")));
+        assert_eq!(cache.named_file("no-such-name", 20), None);
+        assert_eq!(cache.named_file("../U/16/places/folder-symbolic", 20), None, "a name is not a path");
+        let mut fallback = Cache::with_themes(Themes::new(&roots, None));
+        assert_eq!(fallback.named_file("folder-symbolic", 20), Some(b.join("hicolor/scalable/apps/folder-symbolic.svg")), "no setting: hicolor");
+    }
+    #[test]
+    fn a_badge_is_looked_up_as_a_buttons_icon_is_hicolor_last_and_png_too() {
+        let (roots, b, _dir) = themes("one-lookup");
+        let mut cache = Cache::with_themes(Themes::new(&roots, Some("T")));
+        // The specification's order, the buttons' order: hicolor is the last theme, after the fallback Adwaita.
+        assert_eq!(cache.named_file("both", 20), Some(b.join("Adwaita/scalable/apps/both.svg")));
+        assert_eq!(cache.symbols().file_of("both", 20, 1), cache.named_file("both", 20), "one lookup for the badges and the buttons");
+        // A PNG icon is a badge too (GTK draws it), not the initials.
+        let mut pixmap = Pixmap::new(16, 16).expect("a pixmap");
+        pixmap.fill(tiny_skia::Color::from_rgba8(200, 30, 30, 255));
+        std::fs::write(b.join("U/16/places/png-only.png"), pixmap.encode_png().expect("png bytes")).expect("write the test file");
+        let Picture::Pixels(p) = cache.picture("x", Some("icon:png-only"), 32) else { panic!("the PNG is drawn") };
+        assert_eq!(alpha(p, 16, 16), 255);
     }
     #[test]
     fn a_named_badge_is_a_light_symbol_at_five_eighths_and_the_grid_draws_it_whole() {
@@ -500,7 +450,7 @@ mod tests {
         if !usr.join("Adwaita/index.theme").is_file() { eprintln!("skipped: no Adwaita theme here"); return; }
         let mut cache = Cache::with_themes(Themes::new(&[usr], None));
         for name in super::super::icon_picker::PROJECT_ICONS {
-            assert!(cache.named_file(name).is_some(), "{name}");
+            assert!(cache.named_file(name, 25).is_some(), "{name}");
             let Picture::Pixels(p) = cache.picture("x", Some(&format!("icon:{name}")), 40) else { panic!("{name} is drawn") };
             assert_eq!((p.width(), p.height()), (40, 40));
             assert!(p.pixels().iter().filter(|c| c.alpha() > 0).count() > 20, "{name}: the picture is not empty");

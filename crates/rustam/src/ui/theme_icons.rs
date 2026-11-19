@@ -192,7 +192,7 @@ fn desktop_theme(config: &Path) -> Option<String> {
 }
 
 /// The bytes of an icon file drawn whole and centred into a clear square of `side` pixels (SVG by resvg, PNG scaled).
-fn draw(bytes: &[u8], side: u32) -> Option<Pixmap> {
+pub(super) fn draw(bytes: &[u8], side: u32) -> Option<Pixmap> {
     let mut out = Pixmap::new(side, side)?;
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         let png = Pixmap::decode_png(bytes).ok()?;
@@ -213,7 +213,7 @@ fn draw(bytes: &[u8], side: u32) -> Option<Pixmap> {
 /// A symbolic icon in one colour, as GTK draws one: every painted pixel takes the colour of the text, its coverage
 /// stays (Breeze and Papirus paint `currentColor` of `ColorScheme-Text`, Adwaita one fill `#2e3436`; both come out the
 /// same, and the parts drawn half-transparent stay half-transparent).
-fn recolour(pixmap: &mut Pixmap, color: [u8; 3]) {
+pub(super) fn recolour(pixmap: &mut Pixmap, color: [u8; 3]) {
     for px in pixmap.data_mut().as_chunks_mut::<4>().0 {
         let a = u32::from(px[3]);
         for (k, c) in color.iter().enumerate() { px[k] = (u32::from(*c) * a / 255) as u8; }
@@ -265,12 +265,13 @@ impl Cache {
         if name.ends_with("-symbolic") { recolour(&mut pixmap, color); }
         pixmap.pixels().iter().any(|p| p.alpha() > 0).then_some(pixmap)
     }
-    /// The file of `name` at `size` and `scale`, looked up once (the themes are read at the first name asked).
-    fn file_of(&mut self, name: &str, size: u32, scale: u32) -> Option<PathBuf> {
+    /// The file of `name` at `size` and `scale`, looked up once (the themes are read at the first name asked). The one
+    /// lookup of the window's theme icons: the buttons' (here) and the projects' named badges (`icons::Cache`).
+    pub(super) fn file_of(&mut self, name: &str, size: u32, scale: u32) -> Option<PathBuf> {
         let lookup = Lookup { name: name.to_owned(), size, scale };
         if let Some(found) = self.found.get(&lookup) { return found.clone(); }
         let found = self.themes.get_or_insert_with(Themes::from_env).find(name, size, scale);
-        if found.is_none() { eprintln!("rustam: no icon theme has {name} ({size} px, scale {scale}); its glyph stands in"); }
+        if found.is_none() { eprintln!("rustam: no icon theme has {name} ({size} px, scale {scale}); its stand-in is drawn"); }
         self.found.insert(lookup, found.clone());
         found
     }

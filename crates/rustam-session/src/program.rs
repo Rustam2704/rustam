@@ -73,8 +73,7 @@ impl Program {
     pub fn reap(&mut self) -> io::Result<Option<ExitStatus>> {
         self.child.try_wait()
     }
-    // Next piece may request a graceful hangup, always addressed through the pidfd.
-    #[allow(dead_code)] // Graceful end hook for the next piece.
+    // A graceful hangup, always addressed through the pidfd.
     pub fn hangup(&self) -> io::Result<()> {
         pidfd_send_signal(&self.pidfd, Signal::HUP).map_err(io::Error::from)
     }

@@ -50,7 +50,7 @@ fn menu_row(key: Key, label: &'static str) -> Node {
     row.flex.align = Align::Center;
     row.style.radius = 5.0;
     row.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    row.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+    row.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
     row.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     row.children.push(text(key.child_text("label"), label, TEXT, 13.0, false));
     row
@@ -175,8 +175,8 @@ impl Strip {
         col.size.w = fixed(MENU_W); col.size.h = fixed(2.0 * PAD + if head { HEAD } else { 0.0 } + ROW * (ITEMS.len() + window.len()) as f32 + separator);
         col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
         col.style.radius = 8.0;
-        col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
-        col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
+        col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
+        col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
         col.overlay = Some(Overlay { anchor: Anchor::NodeRect(bar_key()), min_width_of_anchor: false, prefer: Side::Above, modal: true });
         if head {
             let mut line = text(menu_key().child_text("email"), self.email(), MUTED, 11.0, true);
@@ -200,7 +200,7 @@ impl Strip {
         strip.flex.justify = Justify::Center;
         let mut line = Node::new(menu_key().child_text("separator-line"), Kind::Row);
         line.size.w = fill(); line.size.h = fixed(1.0);
-        line.style.fill = Some(Fills { normal: rgba(58, 66, 73), hover: None, pressed: None, disabled: None, selected: None });
+        line.style.fill = Some(Fills { normal: super::widgets::EDGE, hover: None, pressed: None, disabled: None, selected: None });
         strip.children.push(line);
         col.children.push(strip);
         for (k, item) in window.iter().enumerate() {

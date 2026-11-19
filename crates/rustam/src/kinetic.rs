@@ -1,6 +1,5 @@
 //! Scroll inertia: the finger's speed while it moves, and the glide after it lifts. Pure arithmetic, no Wayland and
 //! no clock of its own: the caller passes the time, so a skipped frame changes nothing.
-#![allow(dead_code)] // the lists and the terminal take it in the next piece
 
 use std::time::Instant;
 
@@ -73,6 +72,7 @@ impl Tracker {
     }
 
     /// A new finger: forget the old points.
+    #[cfg(test)]
     pub fn reset(&mut self) {
         self.len = 0;
         self.head = 0;

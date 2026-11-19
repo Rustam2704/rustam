@@ -22,6 +22,13 @@ fn glyph_style(tint: Color, opacity: f32) -> TextStyle {
     TextStyle { family: crate::fonts::UI.into(), size_px: super::theme_icons::GLYPH_SIZE, colour: [tint.r, tint.g, tint.b, tint.a], tabular_figures: false, bold: false, dpr: 1.0, opacity: f64::from(opacity) }
 }
 
+/// A picture (a badge, a theme icon, the ring) as it is, one pixel for one, from the top left `(x0, y0)` of a square of
+/// `side` that cuts it, inside `clip`.
+fn square(canvas: &mut Canvas, clip: Rect, (x0, y0): (i32, i32), side: i32, picture: &tiny_skia::Pixmap, opacity: f32) {
+    let at = Rect::new(x0, y0, x0 + picture.width() as i32, y0 + picture.height() as i32);
+    canvas.with_clip(clip.intersect(Rect::new(x0, y0, x0 + side, y0 + side)), |canvas| canvas.blend_picture(at, picture, opacity));
+}
+
 pub struct CanvasPainter<'a, 'b> {
     canvas: &'a mut Canvas<'b>,
     players: &'a mut Players,
@@ -47,14 +54,7 @@ impl<'a, 'b> CanvasPainter<'a, 'b> {
         let Some(icons) = self.icons.as_deref_mut() else { return };
         let (opacity, scale120) = (opacity.clamp(0.0, 1.0), self.scale120);
         match icons.picture(name, icon, side as u32) {
-            IconPicture::Pixels(pixmap) => self.canvas.with_clip(clip, |canvas| {
-                for y in 0..side {
-                    for x in 0..side {
-                        let Some(p) = pixmap.pixel(x as u32, y as u32).map(|p| p.demultiply()).filter(|p| p.alpha() > 0) else { continue };
-                        canvas.fill_rect(Rect::new(x0 + x, y0 + y, x0 + x + 1, y0 + y + 1), [p.red(), p.green(), p.blue(), (f32::from(p.alpha()) * opacity).round() as u8]);
-                    }
-                }
-            }),
+            IconPicture::Pixels(pixmap) => square(self.canvas, clip, (x0, y0), side, pixmap, opacity),
             IconPicture::Plate { color: [r, g, b], letters } => self.canvas.with_clip(clip, |canvas| {
                 let plate = [*r, *g, *b, (255.0 * opacity).round() as u8];
                 canvas.rounded_rect(Rect::new(x0, y0, x0 + side, y0 + side), (side / 2) as u32, plate, plate, 0.0);
@@ -72,14 +72,7 @@ impl<'a, 'b> CanvasPainter<'a, 'b> {
         let picture = self.icons.as_deref_mut().and_then(|icons| icons.symbols().picture(name, side as u32, self.scale120, [tint.r, tint.g, tint.b]));
         let alpha = f32::from(tint.a) / 255.0 * opacity;
         match picture {
-            Some(pixmap) => self.canvas.with_clip(clip, |canvas| {
-                for y in 0..side {
-                    for x in 0..side {
-                        let Some(p) = pixmap.pixel(x as u32, y as u32).map(|p| p.demultiply()).filter(|p| p.alpha() > 0) else { continue };
-                        canvas.fill_rect(Rect::new(x0 + x, y0 + y, x0 + x + 1, y0 + y + 1), [p.red(), p.green(), p.blue(), (f32::from(p.alpha()) * alpha).round() as u8]);
-                    }
-                }
-            }),
+            Some(pixmap) => square(self.canvas, clip, (x0, y0), side, pixmap, alpha),
             None => {
                 let st = glyph_style(tint, opacity);
                 self.canvas.with_clip(clip, |canvas| {
@@ -127,13 +120,7 @@ impl Painter for CanvasPainter<'_, '_> {
                     let Some(pixmap) = thumbs.and_then(|t| t.get(id)) else { continue };
                     let (w, h) = (rustam_tree::logical_px(image.width, scale120).max(1), rustam_tree::logical_px(image.height, scale120).max(1));
                     let (x0, y0) = (rect.x + piece.x, rect.y + piece.y);
-                    for y in 0..h {
-                        for x in 0..w {
-                            let (sx, sy) = ((x as u32 * pixmap.width()) / w as u32, (y as u32 * pixmap.height()) / h as u32);
-                            let Some(p) = pixmap.pixel(sx, sy).map(|p| p.demultiply()).filter(|p| p.alpha() > 0) else { continue };
-                            canvas.fill_rect(Rect::new(x0 + x, y0 + y, x0 + x + 1, y0 + y + 1), [p.red(), p.green(), p.blue(), (f32::from(p.alpha()) * opacity.clamp(0.0, 1.0)).round() as u8]);
-                        }
-                    }
+                    canvas.blend_picture(Rect::new(x0, y0, x0 + w, y0 + h), pixmap, opacity);
                     continue;
                 }
                 let st = super::text::style(&piece.span, opacity);
@@ -149,15 +136,7 @@ impl Painter for CanvasPainter<'_, '_> {
             let side = rect.w.min(rect.h).max(1);
             let Some(pixmap) = self.ring.as_mut().and_then(|ring| ring.pixmap(side as u32)) else { return };
             let (x0, y0) = (rect.x + (rect.w - side) / 2, rect.y + (rect.h - side) / 2);
-            self.canvas.with_clip(clip, |canvas| {
-                for y in 0..side {
-                    for x in 0..side {
-                        let Some(pixel) = pixmap.pixel(x as u32, y as u32).map(|p| p.demultiply()).filter(|p| p.alpha() > 0) else { continue };
-                        let alpha = (f32::from(pixel.alpha()) * opacity.clamp(0.0, 1.0)).round() as u8;
-                        canvas.fill_rect(Rect::new(x0 + x, y0 + y, x0 + x + 1, y0 + y + 1), [pixel.red(), pixel.green(), pixel.blue(), alpha]);
-                    }
-                }
-            });
+            square(self.canvas, clip, (x0, y0), side, pixmap, opacity);
             return;
         }
         if let ImageSource::Theme(text) = &spec.source && let Some((name, glyph)) = super::theme_icons::decode(text) {

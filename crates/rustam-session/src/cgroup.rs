@@ -96,7 +96,6 @@ impl Job {
             "missing populated value",
         ))
     }
-    #[allow(dead_code)] // Next piece uses process membership for WhoIsAlive.
     pub fn procs(&self) -> io::Result<Vec<u32>> {
         let Some(path) = &self.path else {
             return Ok(Vec::new());
@@ -109,8 +108,7 @@ impl Job {
             })
             .collect()
     }
-    // Next piece: explicit end of every process in the delegated job.
-    #[allow(dead_code)] // Explicit cleanup hook for the next piece.
+    // Explicit end of every process in the delegated job.
     pub fn kill_all(&self) -> io::Result<()> {
         if let Some(path) = &self.path {
             fs::write(path.join("cgroup.kill"), "1")?;

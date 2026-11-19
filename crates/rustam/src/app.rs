@@ -175,6 +175,7 @@ pub enum Dues {
 }
 impl Dues {
     /// The full set of these times: the earliest of them, or none.
+    #[cfg(test)]
     pub fn of(times: impl IntoIterator<Item = Instant>) -> Self { Self::Full(times.into_iter().min()) }
 }
 
@@ -369,6 +370,13 @@ impl<'a> Canvas<'a> {
             }
         }
     }
+    /// Lay a premultiplied picture (badges, theme icons, the usage ring, thumbnails) over `dst`, inside the clip, its
+    /// coverage times `opacity`; scaled to `dst` by the nearest pixel (1:1 when the sizes match). See [`blend_rows`].
+    pub fn blend_picture(&mut self, dst: Rect, picture: &Pixmap, opacity: f32) {
+        let clip = self.clip;
+        let stride = self.frame.pixmap.width() as usize;
+        blend_rows(self.frame.pixmap.data_mut(), stride, clip, dst, picture, opacity);
+    }
     pub fn rounded_rect(
         &mut self,
         rect: Rect,
@@ -509,6 +517,31 @@ fn blend(dst: &mut [u8], src: [u8; 4]) {
         dst[i] = ((src[i] as u16 * a + dst[i] as u16 * inv + 127) / 255) as u8;
     }
     dst[3] = (a + (dst[3] as u16 * inv + 127) / 255) as u8;
+}
+/// The blending of [`Canvas::blend_picture`] on the canvas's bytes (`stride` pixels a row), row by row over the part of
+/// `dst` inside `clip`: the picture's pixel under each canvas pixel (nearest), taken back from premultiplied, is laid
+/// over with its alpha times `opacity`, as `fill_rect` lays a colour; a clear pixel leaves the canvas as it is.
+fn blend_rows(data: &mut [u8], stride: usize, clip: Rect, dst: Rect, picture: &Pixmap, opacity: f32) {
+    let r = dst.intersect(clip);
+    if r.empty() {
+        return;
+    }
+    let (pw, ph) = (picture.width() as usize, picture.height() as usize);
+    let (w, h) = (dst.width() as usize, dst.height() as usize);
+    let opacity = opacity.clamp(0.0, 1.0);
+    let pixels = picture.pixels();
+    for y in r.y0..r.y1 {
+        let row = ((y - dst.y0) as usize * ph / h) * pw;
+        let di = y as usize * stride;
+        for x in r.x0..r.x1 {
+            let p = pixels[row + (x - dst.x0) as usize * pw / w].demultiply();
+            if p.alpha() == 0 {
+                continue;
+            }
+            let i = (di + x as usize) * 4;
+            blend(&mut data[i..i + 4], [p.red(), p.green(), p.blue(), (f32::from(p.alpha()) * opacity).round() as u8]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -653,5 +686,38 @@ mod tests {
         // two areas far apart stay two
         let two = merge_damage([Rect::new(0, 0, 10, 10), Rect::new(1900, 1300, 1910, 1310)], bounds);
         assert_eq!(two.len(), 2);
+    }
+    /// A picture is laid over the canvas as the painter laid it pixel by pixel before (each pixel taken back from
+    /// premultiplied, `fill_rect` of one pixel with its alpha times the opacity): the same bytes, 1:1 and scaled by the
+    /// nearest pixel, cut by the clip, clear pixels leaving the canvas untouched.
+    #[test]
+    fn a_picture_is_blended_row_by_row_as_one_pixel_fills_laid_it() {
+        let (cw, ch) = (24usize, 20usize);
+        let canvas: Vec<u8> = (0..cw * ch * 4).map(|i| (i * 37 % 251) as u8).collect();
+        let mut picture = Pixmap::new(7, 5).unwrap();
+        for (i, px) in picture.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let a = [0usize, 255, 128, 3, 200][i % 5];
+            let c = |k: usize| ((i * k) % 256 * a / 255) as u8;
+            *px = [c(53), c(91), c(17), a as u8];
+        }
+        let clip = Rect::new(3, 2, 20, 15);
+        for (dst, opacity) in [(Rect::new(1, 1, 8, 6), 1.0), (Rect::new(5, 4, 19, 19), 0.6), (Rect::new(-2, -1, 4, 3), 0.3)] {
+            let mut want = canvas.clone();
+            let (w, h) = (dst.width(), dst.height());
+            for y in 0..h {
+                for x in 0..w {
+                    let (sx, sy) = ((x as u32 * picture.width()) / w as u32, (y as u32 * picture.height()) / h as u32);
+                    let Some(p) = picture.pixel(sx, sy).map(|p| p.demultiply()).filter(|p| p.alpha() > 0) else { continue };
+                    let px = Rect::new(dst.x0 + x, dst.y0 + y, dst.x0 + x + 1, dst.y0 + y + 1).intersect(clip);
+                    if px.empty() { continue; }
+                    let i = (px.y0 as usize * cw + px.x0 as usize) * 4;
+                    blend(&mut want[i..i + 4], [p.red(), p.green(), p.blue(), (f32::from(p.alpha()) * opacity).round() as u8]);
+                }
+            }
+            let mut got = canvas.clone();
+            blend_rows(&mut got, cw, clip, dst, &picture, opacity);
+            assert_eq!(got, want, "{dst:?} at {opacity}");
+            assert_ne!(got, canvas, "{dst:?}: something was laid");
+        }
     }
 }

@@ -334,7 +334,7 @@ fn field(key: Key, focused: bool, geom: &Geom, placeholder: &str) -> Node {
     n.style.radius = 6.0;
     n.style.padding = Edges { left: FIELD_PAD, top: 0.0, right: FIELD_PAD, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
-    n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { rgba(58, 66, 73) }, width: if focused { 2.0 } else { 1.0 } });
+    n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
     n.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
     let (from, to) = geom.selection.unwrap_or((0.0, 0.0));
     n.children.push(wrapper(key.child_text("selection-row"), from, bar(key.child_text("selection"), to - from, rgba(13, 82, 118))));
@@ -353,9 +353,9 @@ pub(super) fn button_with(key: Key, label: &str, danger: bool, focused: bool) ->
     n.style.padding = Edges { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 };
     let (normal, hover, pressed) = if danger { (rgba(78, 32, 32), rgba(104, 40, 38), rgba(130, 48, 44)) } else { (rgba(30, 38, 44), rgba(28, 50, 62), rgba(20, 65, 87)) };
     n.style.fill = Some(Fills { normal, hover: Some(hover), pressed: Some(pressed), disabled: None, selected: None });
-    n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { rgba(58, 66, 73) }, width: if focused { 2.0 } else { 1.0 } });
+    n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
-    n.children.push(text(key.child_text("label"), label, if danger { rgba(240, 106, 96) } else { TEXT }, 13.0, false));
+    n.children.push(text(key.child_text("label"), label, if danger { super::widgets::DANGER } else { TEXT }, 13.0, false));
     n
 }
 /// One of two buttons of a choice (the program of a new session): the chosen one is filled.
@@ -447,7 +447,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             ];
             col.children.push(choices);
             if let Some(error) = &form.error {
-                let mut e = text(dialog_key().child_text("error"), error.as_str(), rgba(240, 106, 96), 12.0, false);
+                let mut e = text(dialog_key().child_text("error"), error.as_str(), super::widgets::DANGER, 12.0, false);
                 if let Kind::Leaf(Leaf::Text(spec)) = &mut e.kind { spec.wrap = true; }
                 e.size.w = fill();
                 col.children.push(e);
@@ -470,7 +470,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             col.children.push(wrapped(dialog_key().child_text("preview"), &form.preview, MUTED));
             col.children.push(check(2, "Start a session", form.start_session, form.focus == 2));
             if let Some(note) = &form.note {
-                col.children.push(wrapped(dialog_key().child_text("error"), &note.text, if note.error { rgba(240, 106, 96) } else { TEXT }));
+                col.children.push(wrapped(dialog_key().child_text("error"), &note.text, if note.error { super::widgets::DANGER } else { TEXT }));
             }
             if let Some(why) = &form.denied {
                 col.children.push(wrapped(dialog_key().child_text("denied"), why, rgba(240, 138, 60)));
@@ -490,7 +490,7 @@ pub(super) fn card(key: Key, width: f32) -> Node {
     col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
     col.style.radius = 10.0;
     col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
-    col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
+    col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
     col
 }
 /// The row of `buttons` at the bottom of the frame `col`, and the frame made a modal branch in the upper third of the

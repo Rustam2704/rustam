@@ -20,7 +20,6 @@ use super::icon_picker::text_field;
 use super::menu::NO_MOVE;
 use super::model::Model;
 use super::overview::edit_key;
-use super::text::rgba;
 use super::view::session_key;
 use super::widgets::{MUTED, fill, fixed};
 use crate::app::{Cx, Pasted};
@@ -90,7 +89,7 @@ fn row(c: &Choice) -> Node {
     n.flex = Flex { justify: Justify::Center, gap: 2.0, ..Flex::default() };
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     n.children.push(line(key.child_text("title"), &c.title, super::widgets::TEXT, 13.0));
     n.children.push(line(key.child_text("path"), &c.path, MUTED, 11.0));
@@ -104,8 +103,8 @@ pub(super) fn popup_frame(key: Key, width: f32, height: f32, at: Point) -> Node 
     col.flex.gap = GAP;
     col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
     col.style.radius = 8.0;
-    col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
-    col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
+    col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
+    col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
     col.overlay = Some(Overlay { anchor: Anchor::Point(at), min_width_of_anchor: false, prefer: Side::Below, modal: true });
     col
 }
