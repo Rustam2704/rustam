@@ -12,9 +12,14 @@ impl Ui {
     /// "Show its window": the window of the terminal that holds the process (the process or one of its ancestors) comes forward.
     pub(super) fn foreign_show(&mut self) -> bool {
         let Some(pid) = self.foreign_pid() else { return false };
+        self.show_window_of(pid);
+        true
+    }
+    /// The window of the terminal that holds process `pid` comes forward (the card's "Show its window", the "Show" of the
+    /// toast that refuses to resume a conversation running there).
+    pub(super) fn show_window_of(&mut self, pid: u32) {
         let result = (self.link.hooks.focus)(&rustam_client::focus::ancestors(pid));
         self.set_command_note(result.err().map(|e| format!("окно не выведено: {e}")));
-        true
     }
     /// "Process monitor": the first of the monitor commands that starts.
     pub(super) fn foreign_monitor(&mut self) -> bool {
@@ -148,6 +153,32 @@ pub(super) mod tests {
         click(&mut r, session_key(3));
         click(&mut r, session_key(2));
         assert!(card_shown(&r), "the card is what a chosen row shows first");
+    }
+    /// The old hub's refusals of Resume (`sessions.rs:724-766`): a conversation running in another terminal or as a
+    /// background session is not started a second time; the toast says where it runs. Any other Resume starts.
+    #[test]
+    fn resume_of_a_conversation_running_elsewhere_is_refused_with_its_toast() {
+        let mut r = rig("refuse");
+        let (dir, pid) = (r.dir.clone(), std::process::id());
+        assert!(r.ui.begin(dir.clone(), 0, "p", None, Some("c2".into()), None, &mut r.cx));
+        assert!(r.started.borrow().is_empty() && !r.ui.link.is_waiting(), "nothing starts");
+        let text = format!("This conversation is running in another terminal (pid {pid})");
+        assert_eq!((r.ui.toasts.current(), r.ui.toasts.button()), (Some((text.as_str(), false)), Some("Show")));
+        click(&mut r, super::super::toast::toast_button_key());
+        assert_eq!(*r.focused.borrow(), vec![rustam_client::focus::ancestors(pid)], "Show is the card's \"Show its window\"");
+        assert!(!r.ui.toasts.is_shown());
+        r.ui.deleting.bg = vec![rustam_data::store::BgSession { id: "bg-7".into(), state: String::new(), status: String::new(), cwd: dir.clone(), name: None,
+            session_id: Some("c3".into()), waiting_for: None, pid: Some(pid), started_at: chrono::Utc::now() }];
+        assert!(r.ui.begin(dir.clone(), 0, "p", None, Some("c3".into()), None, &mut r.cx));
+        assert!(r.started.borrow().is_empty() && !r.ui.link.is_waiting());
+        assert_eq!((r.ui.toasts.current(), r.ui.toasts.button()), (Some(("This conversation is running as background session bg-7", false)), None));
+        // Fork of a running conversation is a new conversation: it starts; so does a Resume of one that runs nowhere.
+        assert!(r.ui.launch_program(vec!["claude".into()], dir.clone(), 0, "p", None, Some("c3".into()), None, true, None, &mut r.cx));
+        assert_eq!(r.started.borrow().len(), 1);
+        let mut r = rig("refuse-plain");
+        assert!(r.ui.begin(r.dir.clone(), 0, "p", None, Some("c3".into()), None, &mut r.cx));
+        assert_eq!(r.started.borrow().iter().map(|s| s.resume.clone()).collect::<Vec<_>>(), vec![Some("c3".to_string())]);
+        assert!(!r.ui.toasts.is_shown());
     }
     #[test]
     fn a_click_on_a_background_row_attaches_like_the_menu_item_and_a_second_one_waits() {

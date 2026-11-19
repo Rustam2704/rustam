@@ -47,22 +47,25 @@ impl Ui {
     /// As the old hub's `apply_actions`: `--select` empties the search of projects first, whether the project is known or
     /// not; `--open-new` makes its folder (with the folders above it) when there is none, and a folder that is no project
     /// yet becomes one (the registry's owner registers it, as the dialog of a new project does) before its session starts.
+    /// Making the folder and registering it are one act under the one right to write: without it nothing is made.
     fn run_command(&mut self, command: Command, cx: &mut Cx) -> bool {
         let mut cleared = false;
         let new = matches!(command, Command::OpenNew(_));
         let (path, start) = match command {
             Command::Select(path) => { cleared = self.search_clear(); (path, None) }
-            Command::OpenNew(path) => {
-                if let Err(error) = std::fs::create_dir_all(&path) { eprintln!("rustam: --open-new {}: {error}", path.display()); }
-                (path, Some(None))
-            }
+            Command::OpenNew(path) => (path, Some(None)),
             Command::OpenResume(path, id) => (path, Some(Some(id))),
         };
         let before = self.state.note.clone();
         let path: PathBuf = path.canonicalize().unwrap_or(path);
         let known = self.model.projects.iter().find(|p| p.dir == path).map(|p| (p.id, p.name.clone()));
         let (id, name, registered) = match known {
-            Some((id, name)) => (id, name, false),
+            Some((id, name)) => {
+                // A project of the registry whose folder is gone: as the old hub, the folder is made and the start goes on
+                // whatever came of it (its failure is the start's to tell) — but only under the right to write.
+                if new && !path.is_dir() && self.registry_writable() && let Err(error) = std::fs::create_dir_all(&path) { eprintln!("rustam: --open-new {}: {error}", path.display()); }
+                (id, name, false)
+            }
             None if new => match self.register_folder(&path) {
                 Ok(id) => (id, path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()), true),
                 // Without the right (or a folder the store refuses) the reason is told and no session starts.
@@ -73,6 +76,8 @@ impl Ui {
                 return true;
             }
         };
+        // A folder just made has its canonical path only now.
+        let path: PathBuf = path.canonicalize().unwrap_or(path);
         self.set_command_note(None);
         self.link.cancel_restore();
         let mut changed = cleared;
@@ -84,15 +89,19 @@ impl Ui {
             changed |= self.select_project(id);
             if changed { self.persist_project(); }
         }
-        if let Some(resume) = start { changed |= self.begin(path, id, &name, None, resume, None); }
+        if let Some(resume) = start { changed |= self.begin(path, id, &name, None, resume, None, cx); }
         changed || self.state.note != before
     }
     /// Register the folder of `--open-new` with the window's one registry owner, as the dialog of a new project does (its
     /// texts); the id the project gets in the model (`data::stable_id` of the canonical path), or why it cannot be one.
+    /// Making a missing folder (with the folders above it, as the old hub's `create_dir_all`) is part of the same act and
+    /// of the same right: without the right, or for a folder that cannot be a project, nothing is made.
     fn register_folder(&mut self, path: &std::path::Path) -> Result<u64, String> {
         let registry = self.registry.sink().map_err(|e| format!("Could not register project: {e}"))?;
         if let Some(reason) = registry.registration_blocker(path) { return Err(format!("Cannot be a project: {reason}")); }
-        registry.register_project(path).map_err(|e| format!("Could not register project: {e}"))?;
+        std::fs::create_dir_all(path).map_err(|e| format!("Could not create folder: {e}"))?;
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        registry.register_project(&path).map_err(|e| format!("Could not register project: {e}"))?;
         Ok(super::data::stable_id(&path.display().to_string()))
     }
 }
@@ -140,12 +149,21 @@ mod tests {
     }
     #[test]
     fn open_new_makes_its_folder_when_there_is_none() {
+        // Without the right to write (the window on sample data): nothing is made, the toast says why.
         let (mut ui, mut cx) = window();
         let root = std::env::temp_dir().join(format!("rustam-u-k1-open-new-{}", std::process::id()));
         let dir = root.join("a").join("b");
         assert!(!dir.exists());
         run(&mut ui, &mut cx, Command::OpenNew(dir.clone()));
-        assert!(dir.is_dir(), "made with the folders above it, as the old hub's create_dir_all");
+        assert!(!root.exists(), "no folder without the right to register it");
+        assert_eq!(ui.toasts.current(), Some(("Could not register project: sample data", true)));
+        // With the right: made with the folders above it, as the old hub's create_dir_all, and registered.
+        let registered = Registered::default();
+        let log = registered.clone();
+        ui.registry = Gate::granted(Box::new(move || Ok(Box::new(Rec(log.clone())) as Box<dyn Sink>)));
+        run(&mut ui, &mut cx, Command::OpenNew(dir.clone()));
+        assert!(dir.is_dir(), "made with the folders above it");
+        assert_eq!(*registered.borrow(), vec![dir.canonicalize().unwrap()]);
     }
 
     type Registered = std::rc::Rc<RefCell<Vec<PathBuf>>>;

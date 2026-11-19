@@ -1492,11 +1492,11 @@ mod ui_tests {
     #[test]
     fn another_program_gets_neither_the_plugin_nor_the_renderer() {
         let w = world(vec![]);
-        let (mut ui, _, requests, _, _) = ui_with_state(&w, "cfg-sh");
+        let (mut ui, mut cx, requests, _, _) = ui_with_state(&w, "cfg-sh");
         ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "claude", true));
         ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
         let id = ui.model.projects[0].id;
-        ui.begin_program(vec!["sh".into()], PathBuf::from("/w/pinned"), id, "pinned", None, None, None);
+        ui.begin_program(vec!["sh".into()], PathBuf::from("/w/pinned"), id, "pinned", None, None, None, &mut cx);
         let log = requests.borrow();
         assert_eq!((log[0].fullscreen, log[0].plugin_dirs.is_empty()), (false, true));
     }

@@ -180,7 +180,7 @@ impl Ui {
                     let name = dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned());
                     // The id the project gets in the model (`data::path_id` of the registry's canonical path).
                     let id = self.model.projects.iter().find(|p| p.dir == dir).map_or_else(|| super::data::stable_id(&dir.display().to_string()), |p| p.id);
-                    self.begin(dir, id, &name, None, None, None);
+                    self.begin(dir, id, &name, None, None, None, cx);
                 }
             }
         }

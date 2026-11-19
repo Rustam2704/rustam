@@ -105,7 +105,7 @@ fn ended_by(event: &SessionEvent) -> Option<&str> {
 
 impl Ui {
     /// The background jobs alive now, as the window knows them (the original's `store.bg`).
-    fn running_bg(&self) -> Vec<BgSession> {
+    pub(super) fn running_bg(&self) -> Vec<BgSession> {
         #[cfg(test)]
         if self.data.is_none() { return self.deleting.bg.clone(); }
         self.data.as_ref().map(super::data::Data::running_bg).unwrap_or_default()
