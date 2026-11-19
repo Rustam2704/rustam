@@ -893,6 +893,8 @@ impl Ui {
                 }
             }
             SessionEvent::Bell(_) | SessionEvent::NewerPeer(_) | SessionEvent::Pasted(..) => {}
+            // W6-1a: the window's answer to these client events is wave 6's piece.
+            SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack => {}
         }
         out
     }
