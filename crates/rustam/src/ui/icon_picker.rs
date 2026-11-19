@@ -15,14 +15,14 @@
 use std::path::{Path, PathBuf};
 use rustam_client::portal::{Answer, Filter, Pattern, Request};
 use rustam_edit::Editor;
-use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, ImageSpec, Justify, Key, Kind, Leaf, Node, Overlay, Point, ScrollAxis, ScrollSpec, Side, Span, Stroke, TextSpec, logical_px};
+use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, ImageSpec, Justify, Key, Kind, Leaf, Node, Overlay, Point, ScrollAxis, ScrollSpec, Side, Span, Stroke, TextSpec};
 use super::Ui;
 use super::icons;
 use super::overview::{edit_key, edit_spans_with};
 use super::text::rgba;
 use super::view::project_key;
 use super::widgets::{ACCENT, MUTED, fixed, text_button};
-use crate::app::{Cx, ImeArea, Pasted, Rect};
+use crate::app::{Cx, Pasted};
 use crate::wl::input::InputEvent;
 
 // Verified with ls /usr/share/icons/Adwaita/symbolic/*/<name>.svg for every entry (81 found). — the old hub's set.
@@ -174,13 +174,14 @@ pub(super) fn text_field(key: Key, width: f32, editor: &Editor, focused: bool, p
     if focused { n.style.stroke = Some(Stroke { color: ACCENT, width: 1.0 }); }
     n.behave = Behave { click: true, hover: true, cursor: Cursor::Text, ..Behave::default() };
     // An empty field shows its label, with the caret before it while it has the keyboard (a GTK entry's placeholder).
-    let mut spans = if focused || !editor.text().is_empty() || editor.preedit().is_some() {
-        edit_spans_with(editor, 11.0, if focused { ACCENT } else { Color { r: 0, g: 0, b: 0, a: 0 } })
-    } else { Vec::new() };
+    let (mut spans, caret) = if focused || !editor.text().is_empty() || editor.preedit().is_some() {
+        let (spans, caret) = edit_spans_with(editor, 11.0, if focused { ACCENT } else { Color { r: 0, g: 0, b: 0, a: 0 } });
+        (spans, Some(caret))
+    } else { (Vec::new(), None) };
     if editor.text().is_empty() && editor.preedit().is_none() {
         spans.push(Span { text: placeholder.into(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None, family: None });
     }
-    let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, ..TextSpec::default() })));
+    let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, caret, ..TextSpec::default() })));
     body.size.w = super::widgets::fill();
     n.children.push(body);
     n
@@ -426,13 +427,12 @@ impl Ui {
         self.rebuild(cx);
         true
     }
-    /// After every layout: the input method stands at the start of the field that has the keyboard.
+    /// After every layout: the input method stands at the caret of the field that has the keyboard (`caret::ime_area`).
     pub(super) fn icon_ime(&self, cx: &mut Cx) {
         let Some(p) = self.icon_picker.open.as_ref() else { return };
-        let Some(field) = self.laid.get(if p.field == Field::Search { search_key() } else { custom_key() }) else { return };
-        let scale = self.state.scale120;
-        let (left, top) = (field.rect.x + logical_px(7.0, scale), field.rect.y + logical_px(6.0, scale));
-        cx.ime(Some(ImeArea { rect: Rect::new(left, top, left + 1, top + logical_px(18.0, scale).max(1)) }));
+        let field = if p.field == Field::Search { search_key() } else { custom_key() };
+        let Some(area) = super::caret::ime_area(&self.root, &self.laid, field.child_text("text"), self.state.scale120, cx) else { return };
+        cx.ime(Some(area));
     }
     /// The script's steps.
     pub(super) fn script_icon(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {

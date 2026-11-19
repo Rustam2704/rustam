@@ -118,6 +118,8 @@ impl Painter for CanvasPainter<'_, '_> {
         let lines = layout(spec, Some(rect.w), self.scale120, |s, st| self.canvas.measure_text(s, st));
         let (thumbs, scale120) = (self.thumbs, self.scale120);
         self.canvas.with_clip(clip, |canvas| {
+            // The caret: a line over the text at its place from the same layout (`caret::line`), drawn after the text.
+            let caret = spec.caret.filter(|c| c.color.a > 0).and_then(|c| Some((super::caret::line(&lines, (rect.x, rect.y), scale120)?, c.color)));
             for piece in lines.pieces {
                 // A picture in the text: the reader's thumbnail, drawn from its pixels (nearest pixel) into its piece.
                 if let Some(image) = &piece.span.image {
@@ -137,6 +139,7 @@ impl Painter for CanvasPainter<'_, '_> {
                 let st = super::text::style(&piece.span, opacity);
                 canvas.draw_text(rect.x + piece.x, rect.y + piece.y, &piece.text, &st);
             }
+            if let Some((line, c)) = caret { canvas.fill_rect(line, color(c, opacity)); }
         });
     }
     fn image(&mut self, rect: RectPx, spec: &ImageSpec, opacity: f32) {

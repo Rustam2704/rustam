@@ -20,7 +20,7 @@ use std::rc::Rc;
 use calloop::{LoopHandle, channel};
 use rustam_data::store::{SUMMARY_GAP, summary};
 use rustam_edit::{Editor, Move, Pos};
-use rustam_tree::{Align, AxisRule, Color, Edges, Fills, Flex, ImageSpec, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Span, Stroke, TextSpec, Wrap, logical_px};
+use rustam_tree::{Align, AxisRule, Caret, Color, Edges, Fills, Flex, ImageSpec, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Span, Stroke, TextSpec, Wrap};
 use unicode_segmentation::UnicodeSegmentation;
 use super::Ui;
 use super::menu::Target;
@@ -28,14 +28,12 @@ use super::model::ProjectRow;
 use super::text::rgba;
 use super::view::dimmed;
 use super::widgets::{ACCENT, MUTED, fill, fixed, panel, text, text_button};
-use crate::app::{Board, Cx, ImeArea, Pasted, Rect};
+use crate::app::{Board, Cx, Pasted};
 use crate::wl::Win;
 use crate::wl::input::{InputEvent, Modifiers};
 
 use super::widgets::TEXT;
 const WARN: Color = Color { r: 240, g: 138, b: 60, a: 255 };
-/// The caret drawn inside the text (the page needs no measuring of the text to place it).
-pub(super) const CARET: &str = "▏";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Field { Title, Summary }
@@ -123,11 +121,11 @@ pub(super) fn offset(lines: &[String], pos: Pos) -> usize {
 }
 fn first_line(text: &str) -> &str { text.split(['\r', '\n']).next().unwrap_or("") }
 
-/// The editor's text as spans: the selection in the accent colour, the caret (and the input method's preview) inside.
-fn edit_spans(editor: &Editor, size: f32) -> Vec<Span> { edit_spans_with(editor, size, ACCENT) }
-/// The same with the colour of the caret mark given (the reader's composer draws it clear when it has no focus, so that the
-/// text keeps its place).
-pub(super) fn edit_spans_with(editor: &Editor, size: f32, caret_color: Color) -> Vec<Span> {
+/// The editor's text as spans (the selection in the accent colour, the input method's preview at the caret) and its caret
+/// (`TextSpec::caret`: after the preview; drawn as a line over the text that takes no room, `caret.rs`).
+fn edit_spans(editor: &Editor, size: f32) -> (Vec<Span>, Option<Caret>) { let (spans, caret) = edit_spans_with(editor, size, ACCENT); (spans, Some(caret)) }
+/// The same with the colour of the caret's line given (clear: the field has no keyboard and shows no caret).
+pub(super) fn edit_spans_with(editor: &Editor, size: f32, caret_color: Color) -> (Vec<Span>, Caret) {
     let lines = editor.lines();
     let full = lines.join("\n");
     let caret = offset(lines, editor.caret()).min(full.len());
@@ -137,19 +135,20 @@ pub(super) fn edit_spans_with(editor: &Editor, size: f32, caret_color: Color) ->
     if let Some((a, b)) = selection { cuts.extend([a, b]); }
     cuts.sort_unstable(); cuts.dedup();
     let mut out = Vec::new();
-    let mut placed = false;
-    let put_caret =|out: &mut Vec<Span>| {
+    let mut placed = None;
+    // The preview, and the caret at the start of what follows it.
+    let put_caret = |out: &mut Vec<Span>| {
         if let Some((preview, _)) = editor.preedit() { out.push(span(preview, ACCENT)); }
-        out.push(span(CARET, caret_color));
+        Caret { span: out.len(), at: 0, color: caret_color, size }
     };
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
-        if a == caret && !placed { put_caret(&mut out); placed = true; }
+        if a == caret && placed.is_none() { placed = Some(put_caret(&mut out)); }
         let selected = selection.is_some_and(|(s, t)| a >= s && b <= t);
         out.push(span(&full[a..b], if selected { ACCENT } else { TEXT }));
     }
-    if !placed { put_caret(&mut out); }
-    out
+    let caret = match placed { Some(c) => c, None => put_caret(&mut out) };
+    (out, caret)
 }
 
 fn wrapped(key: Key, value: impl Into<String>, color: Color, size: f32) -> Node {
@@ -191,7 +190,7 @@ fn flow(key: &str, gap: f32) -> Node {
     n
 }
 /// A box that holds text: the title field and the summary field.
-fn framed(key: Key, spans: Vec<Span>, wrap: bool, focused: bool, enabled: bool) -> Node {
+fn framed(key: Key, (spans, caret): (Vec<Span>, Option<Caret>), wrap: bool, focused: bool, enabled: bool) -> Node {
     let mut n = Node::new(key, Kind::Col);
     n.size.w = fill();
     n.style.radius = 6.0;
@@ -201,7 +200,7 @@ fn framed(key: Key, spans: Vec<Span>, wrap: bool, focused: bool, enabled: bool) 
     n.behave.click = enabled && !focused; n.behave.hover = n.behave.click;
     // the old hub's entry (the title being edited) and text view (the summary): the text bar, editable or not
     n.behave.cursor = rustam_tree::Cursor::Text;
-    let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap, ellipsis: !wrap, ..TextSpec::default() })));
+    let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap, ellipsis: !wrap, caret, ..TextSpec::default() })));
     body.size.w = fill();
     n.children.push(body);
     n
@@ -261,8 +260,8 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     col.children.push(label("ov-summary-label", "Summary"));
     col.children.push(match editing(Field::Summary) {
         Some(e) => framed(summary_key(), edit_spans(&e.editor, 13.0), true, true, true),
-        None if p.summary.is_empty() => framed(summary_key(), vec![Span { text: "No summary yet".into(), color: MUTED, size: 13.0, weight: 400, italic: true, image: None, family: None }], true, false, writable),
-        None => framed(summary_key(), vec![Span { text: p.summary.clone(), color: if writable { TEXT } else { MUTED }, size: 13.0, weight: 400, italic: false, image: None, family: None }], true, false, writable),
+        None if p.summary.is_empty() => framed(summary_key(), (vec![Span { text: "No summary yet".into(), color: MUTED, size: 13.0, weight: 400, italic: true, image: None, family: None }], None), true, false, writable),
+        None => framed(summary_key(), (vec![Span { text: p.summary.clone(), color: if writable { TEXT } else { MUTED }, size: 13.0, weight: 400, italic: false, image: None, family: None }], None), true, false, writable),
     });
     let mut tools = flow("ov-tools", 8.0);
     // While Claude writes this project's summary the button is held down and dimmed (the old hub: insensitive, with a
@@ -389,13 +388,11 @@ impl Ui {
         let shown = self.overview.edit.as_ref().is_none_or(|e| self.state.selected_session.is_none() && self.selected_row().is_some_and(|p| p.dir == e.project));
         if !shown { self.end_edit(true, cx); }
     }
-    /// After every layout: the input method stands at the start of the field that has the keyboard.
+    /// After every layout: the input method stands at the caret of the field that has the keyboard (`caret::ime_area`).
     pub(super) fn overview_ime(&self, cx: &mut Cx) {
         let Some(edit) = &self.overview.edit else { return };
-        let Some(field) = self.laid.get(field_key(edit.field)) else { return };
-        let scale = self.state.scale120;
-        let (left, top) = (field.rect.x + logical_px(10.0, scale), field.rect.y + logical_px(8.0, scale));
-        cx.ime(Some(ImeArea { rect: Rect::new(left, top, left + 1, top + logical_px(18.0, scale).max(1)) }));
+        let Some(area) = super::caret::ime_area(&self.root, &self.laid, field_key(edit.field).child_text("text"), self.state.scale120, cx) else { return };
+        cx.ime(Some(area));
     }
     /// A click on a control of the page. `None` when the key is not the page's.
     pub(super) fn overview_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
@@ -666,6 +663,28 @@ mod tests {
         r.ui.event(InputEvent::Key { raw: 5, keysym, unshifted: keysym, base: keysym, keypad: false, text: None, mods: Modifiers::default(), pressed: false, repeat: false }, &mut r.cx);
     }
     fn typed(r: &mut Rig, s: &str) { for c in s.chars() { press(r, c as u32, Some(&c.to_string())); } }
+    /// A5b-19: the input method stands at the caret of the field (the place of the caret's line in the field's text as laid
+    /// out and drawn), not at the field's start; it goes with the caret. Measured with a real font (DejaVu), as the window does.
+    #[test]
+    fn the_input_method_stands_at_the_fields_caret_and_goes_with_it() {
+        use std::{cell::RefCell, path::Path, rc::Rc};
+        if !Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let mut r = rig(true);
+        r.cx = Cx::with_text(Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, std::time::Instant::now());
+        r.ui.resize(Size { w: 1405, h: 942 }, 120, &mut r.cx);
+        click(&mut r, title_key());
+        typed(&mut r, "abc");
+        let ime = |r: &mut Rig| r.cx.take_ime().flatten().map(|a| (a.rect.x0, a.rect.y0)).expect("the field asks for the input method");
+        let text = r.ui.laid.get(title_key().child_text("text")).unwrap().inner;
+        let end = ime(&mut r);
+        press(&mut r, 0xff50, None);
+        let start = ime(&mut r);
+        assert_eq!(start, (text.x, text.y), "Home: at the start of the text");
+        assert!(end.0 > start.0 + 20 && end.1 == start.1, "after \"pabc\" the box stands further right on the same line: {end:?} {start:?}");
+        press(&mut r, 0xff53, None);
+        let one = ime(&mut r);
+        assert!(one.0 > start.0 && one.0 < end.0, "one character in: between them, {one:?}");
+    }
     fn disabled(r: &Rig, key: Key) -> bool { r.ui.laid.get(key).is_some_and(|i| i.behave.disabled) }
     fn with_model(r: &mut Rig, row: ProjectRow) { let mut next = r.ui.model.clone(); next.projects = vec![row]; r.ui.apply_model(next, &mut r.cx); }
     fn calls(r: &Rig) -> Vec<String> { r.calls.borrow().clone() }
@@ -1103,10 +1122,11 @@ mod tests {
     fn the_caret_and_the_selection_are_drawn_inside_the_text() {
         let mut e = Editor::new();
         e.set_text("ab\ncd");
-        let spans = edit_spans(&e, 13.0);
-        assert_eq!(spans.iter().map(|s| s.text.as_str()).collect::<String>(), format!("ab\ncd{CARET}"));
+        let (spans, caret) = edit_spans(&e, 13.0);
+        assert_eq!(spans.iter().map(|s| s.text.as_str()).collect::<String>(), "ab\ncd", "the caret adds no text");
+        assert_eq!(caret.map(|c| (c.span, c.at, c.color)), Some((spans.len(), 0, ACCENT)), "it stands after the last span");
         e.select_all();
-        let spans = edit_spans(&e, 13.0);
+        let (spans, _) = edit_spans(&e, 13.0);
         assert!(spans.iter().any(|s| s.color == ACCENT && s.text == "ab\ncd"));
     }
 }

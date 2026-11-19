@@ -20,7 +20,9 @@ pub fn style(span: &Span, opacity: f32) -> TextStyle {
 
 #[derive(Clone)]
 pub struct Piece { pub x: i32, pub y: i32, pub span: Span, pub text: String }
-pub struct Lines { pub pieces: Vec<Piece>, pub size: SizePx }
+/// `caret`: where the text's caret stands, when it has one: the left edge of its line, its top and its height, device pixels
+/// inside the text.
+pub struct Lines { pub pieces: Vec<Piece>, pub size: SizePx, pub caret: Option<(i32, i32, i32)> }
 
 fn clusters(s: &str) -> Vec<&str> {
     UnicodeSegmentation::graphemes(s, true).collect()
@@ -33,7 +35,17 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
     let mut line_h = 0_i32;
     let mut max_w = 0_i32;
     let limit = width.unwrap_or(i32::MAX).max(0);
-    for span in &spec.spans {
+    // The caret (`TextSpec::caret`): its place is taken where the layout passes its byte; it takes no room, so the text after
+    // it stands where it would stand without it. Its line is at least a line of text of its size high (an empty field).
+    let caret = spec.caret;
+    let caret_h = caret.map_or(0, |c| measure("Mg", &style(&Span::plain("", c.color, c.size), 1.0)).h as i32);
+    let mut placed: Option<(i32, i32)> = None;
+    // The caret stands here (the layout is at the byte `$b` of the span `$i`).
+    macro_rules! here { ($i:expr, $b:expr) => {
+        if placed.is_none() && caret.is_some_and(|c| c.span == $i && c.at == $b) { placed = Some((x, y)); line_h = line_h.max(caret_h); }
+    } }
+    for (i, span) in spec.spans.iter().enumerate() {
+        here!(i, 0);
         // A picture in the text (the reader's thumbnails): a piece of its own size with no text; it goes to the next line
         // when it does not fit, and the line is as high as its highest piece. `PICTURE_GAP` follows it (the old hub's
         // thumbnail had `margin_end(4)`).
@@ -47,17 +59,28 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
         let st = style(span, 1.0);
         let empty_h = measure("Mg", &st).h as i32;
         let tokens: Vec<&str> = if spec.wrap { span.text.split_inclusive(char::is_whitespace).collect() } else { vec![span.text.as_str()] };
+        let mut b = 0;
         for token in tokens {
-            if token.is_empty() { continue; }
-            if token.contains('\n') {
-                for part in token.split_inclusive('\n') {
-                    let clean = part.trim_end_matches('\n');
-                    if !clean.is_empty() { push_token(clean, span, &st, limit, spec.wrap, &mut measure, &mut pieces, &mut x, &mut y, &mut line_h, &mut max_w, empty_h); }
-                    if part.ends_with('\n') { max_w = max_w.max(x); x = 0; y += line_h.max(empty_h); line_h = 0; }
+            for part in token.split_inclusive('\n') {
+                here!(i, b);
+                let clean = part.trim_end_matches('\n');
+                let first = pieces.len();
+                if !clean.is_empty() { push_token(clean, span, &st, limit, spec.wrap, &mut measure, &mut pieces, &mut x, &mut y, &mut line_h, &mut max_w, empty_h); }
+                // The caret inside the text just laid out (or at its end, before its new line): after the text before it.
+                if placed.is_none() && let Some(c) = caret.filter(|c| c.span == i && c.at > b && c.at <= b + clean.len()) {
+                    let (rel, mut o) = (c.at - b, 0);
+                    for p in &pieces[first..] {
+                        if rel <= o + p.text.len() { placed = Some((p.x + measure(p.text.get(..rel - o).unwrap_or(&p.text), &st).w as i32, p.y)); break; }
+                        o += p.text.len();
+                    }
                 }
-            } else { push_token(token, span, &st, limit, spec.wrap, &mut measure, &mut pieces, &mut x, &mut y, &mut line_h, &mut max_w, empty_h); }
+                if part.ends_with('\n') { max_w = max_w.max(x); x = 0; y += line_h.max(empty_h); line_h = 0; }
+                b += part.len();
+            }
         }
+        here!(i, span.text.len());
     }
+    here!(spec.spans.len(), 0);
     if spec.ellipsis && !spec.wrap && x > limit {
         while let Some(alone) = pieces.last().map(|_| pieces.len() == 1) {
             let Some(last) = pieces.last_mut() else { break };
@@ -72,17 +95,21 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
             c.pop(); last.text = c.concat();
         }
         x = limit;
+        // The caret past the shortened text is cut off with it (a shortened line has no end to stand at).
+        let end = pieces.last().map_or(0, |p| p.x + measure(p.text.trim_end_matches('…'), &style(&p.span, 1.0)).w as i32);
+        placed = placed.filter(|&(cx, _)| cx <= end);
     }
     max_w = max_w.max(x);
     let h = y + line_h.max(if spec.spans.is_empty() { 0 } else { (13.0 * scale120 as f32 / 120.0).ceil() as i32 });
-    centre_picture_lines(&mut pieces, scale120, &mut measure);
-    Lines { pieces, size: SizePx { w: max_w.min(limit), h } }
+    centre_picture_lines(&mut pieces, &mut placed, caret_h, scale120, &mut measure);
+    Lines { pieces, size: SizePx { w: max_w.min(limit), h }, caret: placed.map(|(x, y)| (x, y, caret_h.max(1))) }
 }
 
 /// A line that holds a picture (a thumbnail of the reader's composer) is as high as its highest piece; every piece of it
 /// stands at the line's middle, so the text of the line is level with the middle of the thumbnail. Other lines keep their
 /// pieces at the top.
-fn centre_picture_lines(pieces: &mut [Piece], scale120: u32, measure: &mut impl FnMut(&str, &TextStyle) -> Size) {
+/// The caret (`caret`, `caret_h` high) on such a line stands with its text.
+fn centre_picture_lines(pieces: &mut [Piece], caret: &mut Option<(i32, i32)>, caret_h: i32, scale120: u32, measure: &mut impl FnMut(&str, &TextStyle) -> Size) {
     if !pieces.iter().any(|p| p.span.image.is_some()) { return; }
     let mut start = 0;
     while start < pieces.len() {
@@ -96,6 +123,7 @@ fn centre_picture_lines(pieces: &mut [Piece], scale120: u32, measure: &mut impl 
             }).collect();
             let top = heights.iter().copied().max().unwrap_or(0);
             for (p, h) in line.iter_mut().zip(heights) { p.y += (top - h) / 2; }
+            if let Some(c) = caret.as_mut().filter(|c| c.1 == y) { c.1 += (top - caret_h) / 2; }
         }
         start = end;
     }
@@ -152,7 +180,7 @@ pub fn rgba(r: u8, g: u8, b: u8) -> Color { Color { r, g, b, a: 255 } }
 mod tests {
     use super::*;
     fn stub(s: &str, _: &TextStyle) -> Size { Size { w: s.chars().count() as u32 * 8, h: 16 } }
-    fn spec(value: &str, wrap: bool, ellipsis: bool) -> TextSpec { TextSpec { spans: vec![Span { text: value.into(), color: rgba(255, 255, 255), size: 13.0, weight: 400, italic: false, image: None, family: None }], wrap, ellipsis, selectable: false } }
+    fn spec(value: &str, wrap: bool, ellipsis: bool) -> TextSpec { TextSpec { spans: vec![Span { text: value.into(), color: rgba(255, 255, 255), size: 13.0, weight: 400, italic: false, image: None, family: None }], wrap, ellipsis, selectable: false, caret: None } }
     #[test]
     fn the_text_of_a_line_with_a_picture_stands_at_its_middle() {
         let mut two = spec("ab ", true, false);

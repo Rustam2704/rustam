@@ -17,7 +17,7 @@ use super::menu::Target;
 use super::new_session::{Field, Form, Program};
 use super::text::rgba;
 use super::widgets::{ACCENT, MUTED, TEXT, fill, fixed, text};
-use crate::app::{Board, Cx, ImeArea};
+use crate::app::{Board, Cx};
 use crate::wl::input::Modifiers;
 
 pub const WIDTH: f32 = 420.0;
@@ -580,7 +580,7 @@ impl Ui {
         let scale = self.state.scale120;
         let left = field.rect.x + logical_px(x, scale);
         let (top, bottom) = (field.rect.y + logical_px(6.0, scale), field.rect.bottom() - logical_px(6.0, scale));
-        cx.ime(Some(ImeArea { rect: crate::app::Rect::new(left, top, left + 1, bottom.max(top + 1)) }));
+        cx.ime(Some(super::caret::ime_box(left, top, bottom - top)));
     }
 }
 

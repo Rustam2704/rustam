@@ -64,6 +64,7 @@ fn text_node(n: u64, chars: usize, wrap: bool, ellipsis: bool) -> Node {
         wrap,
         ellipsis,
         selectable: false,
+        caret: None,
     };
     node(n, Kind::Leaf(Leaf::Text(spec)))
 }

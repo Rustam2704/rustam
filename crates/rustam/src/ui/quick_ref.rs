@@ -19,7 +19,7 @@ use super::model::{Model, ProjectRow};
 use super::move_picker::{field_input, popup_frame};
 use super::text::rgba;
 use super::widgets::{fill, fixed};
-use crate::app::{Cx, ImeArea, Rect};
+use crate::app::Cx;
 use crate::wl::input::InputEvent;
 
 /// The old hub's texts and numbers: a body of 420 x 250, at most 30 results.
@@ -180,13 +180,11 @@ impl Ui {
         self.rebuild(cx);
         true
     }
-    /// After every layout: the input method stands at the start of the field.
+    /// After every layout: the input method stands at the field's caret (`caret::ime_area`).
     pub(super) fn quick_ime(&self, cx: &mut Cx) {
         if !self.quick.is_open() { return; }
-        let Some(field) = self.laid.get(search_key()) else { return };
-        let scale = self.state.scale120;
-        let (left, top) = (field.rect.x + logical_px(7.0, scale), field.rect.y + logical_px(6.0, scale));
-        cx.ime(Some(ImeArea { rect: Rect::new(left, top, left + 1, top + logical_px(18.0, scale).max(1)) }));
+        let Some(area) = super::caret::ime_area(&self.root, &self.laid, search_key().child_text("text"), self.state.scale120, cx) else { return };
+        cx.ime(Some(area));
     }
     /// Ctrl+Shift+R.
     pub(super) fn quick_chord(&mut self, cx: &mut Cx) -> (usize, u64) {

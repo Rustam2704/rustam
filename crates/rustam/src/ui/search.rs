@@ -18,7 +18,7 @@ use super::text::rgba;
 use super::view::{SEARCH_SCROLL, plain_row};
 use super::widgets::{ACCENT, MUTED, fill, fixed, row_item, text};
 use super::Ui;
-use crate::app::{Cx, ImeArea, Pasted, Rect};
+use crate::app::{Cx, Pasted};
 use crate::wl::input::InputEvent;
 
 const PLACEHOLDER: &str = "Search projects and sessions";
@@ -170,12 +170,13 @@ pub fn field_node(search: &Search) -> Node {
     n.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: Some(rgba(28, 33, 38)), pressed: None, disabled: None, selected: None });
     if search.focused { n.style.stroke = Some(Stroke { color: ACCENT, width: 1.0 }); }
     n.behave.click = true; n.behave.hover = true; n.behave.cursor = rustam_tree::Cursor::Text;
-    let spans = if search.editor.text().is_empty() && !search.focused && search.editor.preedit().is_none() {
-        vec![Span { text: PLACEHOLDER.into(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None, family: None }]
+    let (spans, caret) = if search.editor.text().is_empty() && !search.focused && search.editor.preedit().is_none() {
+        (vec![Span { text: PLACEHOLDER.into(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None, family: None }], None)
     } else {
-        edit_spans_with(&search.editor, 11.0, if search.focused { ACCENT } else { Color { r: 0, g: 0, b: 0, a: 0 } })
+        let (spans, caret) = edit_spans_with(&search.editor, 11.0, if search.focused { ACCENT } else { Color { r: 0, g: 0, b: 0, a: 0 } });
+        (spans, Some(caret))
     };
-    let mut body = Node::new(field_key().child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, ..TextSpec::default() })));
+    let mut body = Node::new(field_key().child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, caret, ..TextSpec::default() })));
     body.size.w = fill();
     n.children.push(body);
     n
@@ -291,13 +292,11 @@ impl Ui {
         let wanted = if top < offset { top } else if bottom > offset + view { bottom - view } else { offset };
         if wanted != offset { self.state.tree.scroll.insert(SEARCH_SCROLL, Offset { x: 0, y: wanted }); }
     }
-    /// After every layout: the input method stands at the start of the field while it has the keyboard.
+    /// After every layout: the input method stands at the field's caret while it has the keyboard (`caret::ime_area`).
     pub(super) fn search_ime(&self, cx: &mut Cx) {
         if !self.search.focused { return; }
-        let Some(field) = self.laid.get(field_key()) else { return };
-        let scale = self.state.scale120;
-        let (left, top) = (field.rect.x + logical_px(7.0, scale), field.rect.y + logical_px(6.0, scale));
-        cx.ime(Some(ImeArea { rect: Rect::new(left, top, left + 1, top + logical_px(18.0, scale).max(1)) }));
+        let Some(area) = super::caret::ime_area(&self.root, &self.laid, field_key().child_text("text"), self.state.scale120, cx) else { return };
+        cx.ime(Some(area));
     }
     /// Everything the keyboard, the input method and the pointer bring while the field has the keyboard. True when the
     /// event was taken. A press outside the field gives the keyboard up and goes on to what it hit.

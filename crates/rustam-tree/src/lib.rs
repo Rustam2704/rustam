@@ -280,6 +280,17 @@ pub struct TextSpec {
     pub wrap: bool,
     pub ellipsis: bool,
     pub selectable: bool,
+    /// The caret of an editable text: drawn as a line at its place, taking no room in the text.
+    pub caret: Option<Caret>,
+}
+/// Where the caret of a text stands and how it is drawn: before the byte `at` of the span `span` (`at` up to the span's
+/// length; `span` equal to the number of spans: after the last), a line of `color` as high as a line of text of `size`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Caret {
+    pub span: usize,
+    pub at: usize,
+    pub color: Color,
+    pub size: f32,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageSpec {

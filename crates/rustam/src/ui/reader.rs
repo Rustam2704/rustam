@@ -57,14 +57,14 @@ use chrono::{Duration, Local, Utc};
 use rustam_data::store::transcript::{self, Block, Role, Transcript};
 use rustam_edit::{Editor, Move, Pos};
 use rustam_pager::{Hit, Item, Pager};
-use rustam_tree::{Align, Behave, Color, Cursor, Edges, Fills, Flex, ImageRef, ImageSource, Key, Kind, Leaf, Measure, Node, Offset, RectPx, ScrollAxis, ScrollSpec, Span, Stroke, TextSpec, Point, logical_px};
+use rustam_tree::{Align, Behave, Caret, Color, Cursor, Edges, Fills, Flex, ImageRef, ImageSource, Key, Kind, Leaf, Measure, Node, Offset, RectPx, ScrollAxis, ScrollSpec, Span, Stroke, TextSpec, Point, logical_px};
 use tiny_skia::{IntSize, Pixmap};
-use crate::app::{Board, Cx, ImeArea, Pasted, Rect};
+use crate::app::{Board, Cx, Pasted};
 use crate::panel_render::text::TextStyle;
 use crate::wl::Win;
 use super::Ui;
 use super::menu::{Act, Target};
-use super::overview::{CARET, edit_spans_with, offset as text_offset};
+use super::overview::{edit_spans_with, offset as text_offset};
 use super::text::{self, MeasureCache, TextMeasure, rgba};
 use super::view::{READER_SCROLL, ViewState, dimmed};
 use super::widgets::{ACCENT, MUTED, TEXT, fill, fixed, panel, text as text_node, text_button};
@@ -74,6 +74,8 @@ use crate::wl::input::{InputEvent, Modifiers};
 pub const READER_TOOLS: &str = "reader-tools";
 /// The box of the composer (a click on it gives it the keyboard), its scrolling text and its "Send" button.
 pub fn compose_field_key() -> Key { Key::from_text("reader-compose") }
+/// The composer's text leaf (inside its scroll).
+fn compose_text_key() -> Key { Key::from_text("reader-compose-text") }
 pub fn compose_scroll_key() -> Key { Key::from_text("reader-compose-scroll") }
 pub fn compose_send_key() -> Key { Key::from_text("reader-compose-send") }
 pub fn find_key() -> Key { Key::from_text("reader-find") }
@@ -173,7 +175,7 @@ fn spec_of(block: &Block, size: f32, family: Option<&Arc<str>>) -> (TextSpec, us
     }
     let color = match block.role { Role::User | Role::Assistant => TEXT, _ => MUTED };
     spans.push(Span { text: block.text.clone(), color, size, weight: 400, italic: matches!(block.role, Role::System | Role::Summary), image: None, family: family.cloned() });
-    (TextSpec { spans, wrap: true, ellipsis: false, selectable: false }, body_at)
+    (TextSpec { spans, wrap: true, ellipsis: false, selectable: false, caret: None }, body_at)
 }
 
 /// The font zoom of the readers and their composers, a factor between `ZOOM_MIN` and `ZOOM_MAX`; 1.0 is the size they have at the start.
@@ -314,16 +316,35 @@ pub(super) fn field_pos(editor: &Editor, look: (f32, bool, Option<i32>), scale: 
     field_pos_by(editor, look, scale, |s: &str, st: &TextStyle| cx.measure_text(s, st), point)
 }
 fn field_pos_by(editor: &Editor, (size, wrap, width): (f32, bool, Option<i32>), scale: u32, measure: impl Fn(&str, &TextStyle) -> crate::app::Size + Copy, (x, y): (i32, i32)) -> Pos {
-    let spans = edit_spans_with(editor, size, TEXT);
-    let spec = TextSpec { spans, wrap, ellipsis: false, selectable: false };
+    let (spans, caret) = edit_spans_with(editor, size, TEXT);
+    let spec = TextSpec { spans, wrap, ellipsis: false, selectable: false, caret: Some(caret) };
     let lines = text::layout(&spec, width, scale.max(1), measure);
     let drawn: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
     // A field of one line: wherever the point is in its height, it is on its line.
     let at = spot_in(&drawn, &lines, measure, (x, if wrap { y } else { 0 }));
-    let caret = text_offset(editor.lines(), editor.caret());
-    let extra = editor.preedit().map_or(0, |(p, _)| p.len()) + CARET.len();
-    let byte = if at <= caret { at } else if at < caret + extra { caret } else { at - extra };
-    // The byte of the text joined by new lines, as a line and a column of characters (graphemes, as the editor counts).
+    pos_of(editor, editor_byte(editor, |_| false, at))
+}
+/// The byte of the editor's text joined by new lines that the byte `at` of its drawn text stands for. The drawn text is the
+/// editor's without the characters `hidden` (the composer's thumbnail anchors: a picture or nothing in their place), with the
+/// input method's preview at the caret (the caret's mark adds no text). A place inside the preview is the caret's; a place at
+/// hidden characters is after them.
+fn editor_byte(editor: &Editor, hidden: impl Fn(char) -> bool, at: usize) -> usize {
+    let full = editor.lines().join("\n");
+    let caret = text_offset(editor.lines(), editor.caret()).min(full.len());
+    let shown = |s: &str| s.chars().filter(|c| !hidden(*c)).map(char::len_utf8).sum::<usize>();
+    let (caret_drawn, extra) = (shown(&full[..caret]), editor.preedit().map_or(0, |(p, _)| p.len()));
+    let at = if at <= caret_drawn { at } else if at < caret_drawn + extra { caret_drawn } else { at - extra };
+    let mut seen = 0;
+    for (i, c) in full.char_indices() {
+        if hidden(c) { continue; }
+        if seen >= at { return i; }
+        seen += c.len_utf8();
+    }
+    full.len()
+}
+/// The byte `byte` of the editor's text joined by new lines, as a line and a column of characters (graphemes, as the editor
+/// counts).
+fn pos_of(editor: &Editor, byte: usize) -> Pos {
     let mut rest = byte;
     for (line, text) in editor.lines().iter().enumerate() {
         if rest <= text.len() { return Pos { line, col: text.get(..rest).unwrap_or(text).graphemes(true).count() }; }
@@ -340,13 +361,17 @@ pub(super) struct FieldPointer { last: Option<(Instant, (f64, f64), u8)>, held: 
 impl FieldPointer {
     /// A press of the left button at the logical point `at` on the place `pos` of `editor`.
     pub(super) fn press(&mut self, editor: &mut Editor, pos: Pos, at: (f64, f64), now: Instant, shift: bool) {
+        match self.count(at, now) { 1 => editor.set_caret(pos, shift), 2 => editor.select_word_at(pos), _ => editor.select_all() }
+    }
+    /// A press at the logical point `at`: which click of a run it is (1, 2 or 3; a fourth begins again), the button held.
+    fn count(&mut self, at: (f64, f64), now: Instant) -> u8 {
         let n = match self.last {
             Some((t, p, n)) if now.saturating_duration_since(t) <= MULTI_CLICK && (p.0 - at.0).abs() <= CLICK_SLOP && (p.1 - at.1).abs() <= CLICK_SLOP => if n >= 3 { 1 } else { n + 1 },
             _ => 1,
         };
         self.last = Some((now, at, n));
         self.held = true;
-        match n { 1 => editor.set_caret(pos, shift), 2 => editor.select_word_at(pos), _ => editor.select_all() }
+        n
     }
     /// The button is held since a press in the field.
     pub(super) fn held(&self) -> bool { self.held }
@@ -358,6 +383,18 @@ impl FieldPointer {
     }
     /// The button went up: the press is over. True when it was held.
     pub(super) fn release(&mut self) -> bool { std::mem::take(&mut self.held) }
+}
+/// The left button in the composer, as the old hub's text view (`GtkTextView`, `gtk_text_view_click_gesture_pressed` and
+/// `gtk_text_view_extend_selection`, GTK 4.24) takes it: one click puts the caret at the place (with Shift it carries the
+/// selection there from its other end), two select the word, three the line on screen (`display_line_at`); a drag with the
+/// button held carries the selection on by the same unit, from the part the press selected. The clicks are counted as in
+/// any field (`FieldPointer`); `origin`: the unit and the bytes of the editor's joined text the press selected.
+#[derive(Default)]
+struct ViewPointer { clicks: FieldPointer, origin: Option<(Unit, usize, usize)> }
+impl ViewPointer {
+    fn held(&self) -> bool { self.clicks.held() }
+    /// The button went up (or the window let the gesture go). True when it was held.
+    fn release(&mut self) -> bool { self.origin = None; self.clicks.release() }
 }
 
 /// A place in the text of the conversation: the block (its index in the conversation, which is also its paragraph's id) and the
@@ -741,10 +778,68 @@ struct Composer {
     /// id. They are kept while their anchors are deleted: an undo puts an anchor back, and its thumbnail with it.
     thumbs: Vec<Thumb>,
     pictures: Thumbs,
+    /// The left button held on the field (its caret and selection are the editor's).
+    pointer: ViewPointer,
 }
 impl Composer {
     fn new() -> Self {
-        Self { editor: Editor::new(), sending: false, top: 0, seen: (u64::MAX, Pos::START), box_h: FIELD_MIN, zoom: 1.0, caret_y: 0, line_h: 0, thumbs: Vec::new(), pictures: Thumbs::new() }
+        Self { editor: Editor::new(), sending: false, top: 0, seen: (u64::MAX, Pos::START), box_h: FIELD_MIN, zoom: 1.0, caret_y: 0, line_h: 0, thumbs: Vec::new(), pictures: Thumbs::new(), pointer: ViewPointer::default() }
+    }
+    /// The place of the editor's joined text under the point (`x`, `y`), device pixels inside the field's text laid out
+    /// `width` wide, as the painter lays it out (the thumbnails in it); with the lines on screen, as bytes of the same text.
+    fn spot(&self, (x, y): (i32, i32), width: i32, scale: u32, measure: impl Fn(&str, &TextStyle) -> crate::app::Size + Copy) -> (usize, Rows) {
+        let spec = Self::wrapped(self.spans(TEXT_SIZE * self.zoom, TEXT));
+        let lines = text::layout(&spec, Some(width), scale.max(1), measure);
+        let drawn: String = spec.spans.iter().map(|s| s.text.as_str()).collect();
+        let hidden = |c: char| self.anchor_of(c).is_some();
+        let to_editor = |at: usize| editor_byte(&self.editor, hidden, at);
+        let rows = display_rows(&drawn, &lines).into_iter().map(|(a, b)| (to_editor(a), to_editor(b))).collect();
+        (to_editor(spot_in(&drawn, &lines, measure, (x, y))), rows)
+    }
+    /// The part of the editor's joined text `full` that `unit` takes at the byte `at`.
+    fn unit_at(full: &str, rows: &[(usize, usize)], unit: Unit, at: usize) -> (usize, usize) {
+        match unit { Unit::Char => (at, at), Unit::Word => word_at(full, at), Unit::Line => display_line_at(full, rows, at) }
+    }
+    /// The selection from the byte `anchor` to the byte `caret` (the caret at the moving end).
+    fn select_bytes(&mut self, anchor: usize, caret: usize) {
+        let (a, c) = (pos_of(&self.editor, anchor), pos_of(&self.editor, caret));
+        self.editor.set_caret(a, false);
+        self.editor.set_caret(c, true);
+    }
+    /// A press of the left button at the point `at` (device pixels inside the field's text, see `spot`; `logical`: the same in
+    /// logical points of the window, to count the clicks).
+    fn press(&mut self, at: (i32, i32), width: i32, scale: u32, (logical, now, shift): ((f64, f64), Instant, bool), measure: impl Fn(&str, &TextStyle) -> crate::app::Size + Copy) {
+        let (byte, rows) = self.spot(at, width, scale, measure);
+        let full = self.editor.lines().join("\n");
+        let n = self.pointer.clicks.count(logical, now);
+        if n == 1 && shift {
+            // Shift: the selection runs from its other end (the anchor stays) to the place, and a drag goes on by characters.
+            let pos = pos_of(&self.editor, byte);
+            self.editor.set_caret(pos, true);
+            let anchor = self.editor.selection().map_or(byte, |(a, b)| text_offset(self.editor.lines(), if a == pos { b } else { a }));
+            self.pointer.origin = Some((Unit::Char, anchor, anchor));
+            return;
+        }
+        let unit = match n { 1 => Unit::Char, 2 => Unit::Word, _ => Unit::Line };
+        let (a, b) = Self::unit_at(&full, &rows, unit, byte);
+        self.select_bytes(a, b);
+        self.pointer.origin = Some((unit, a, b));
+    }
+    /// The pointer moved with the button held since a press in the field: the selection runs from the part the press selected
+    /// to the unit under the pointer (`gtk_text_view_extend_selection`: before it, the caret at its start; after, at its end).
+    /// True when the caret or the selection moved.
+    fn drag(&mut self, at: (i32, i32), width: i32, scale: u32, measure: impl Fn(&str, &TextStyle) -> crate::app::Size + Copy) -> bool {
+        let Some((unit, a, b)) = self.pointer.origin.filter(|_| self.pointer.held()) else { return false };
+        let (byte, rows) = self.spot(at, width, scale, measure);
+        let (s, e) = Self::unit_at(&self.editor.lines().join("\n"), &rows, unit, byte);
+        let before = (self.editor.caret(), self.editor.selection());
+        if s < a { self.select_bytes(b, s) } else { self.select_bytes(a, e.max(b)) }
+        before != (self.editor.caret(), self.editor.selection())
+    }
+    /// The button went up: the text the press selected (without the anchors), for the primary selection.
+    fn release(&mut self) -> Option<String> {
+        if !self.pointer.release() { return None; }
+        self.editor.selected_text().map(|t| self.without_anchors(&t)).filter(|t| !t.is_empty())
     }
     /// The thumbnail whose anchor `c` is.
     fn anchor_of(&self, c: char) -> Option<&Thumb> { self.thumbs.iter().find(|t| t.anchor == c) }
@@ -767,24 +862,34 @@ impl Composer {
             t.size.is_some() && self.pictures.contains_key(&t.id) && text[i + c.len_utf8()..].starts_with(&t.text)
         })).map(|(_, c)| c).collect()
     }
-    /// The spans with every anchor in them replaced: by its thumbnail when it shows, by nothing when it does not.
-    fn with_thumbs(&self, spans: Vec<Span>) -> Vec<Span> {
-        if self.thumbs.is_empty() { return spans; }
+    /// The spans with every anchor in them replaced: by its thumbnail when it shows, by nothing when it does not; the caret
+    /// goes with them (to the start of what follows its place: a picture whose anchor follows it, or the text).
+    fn with_thumbs(&self, spans: Vec<Span>, caret: Option<Caret>) -> (Vec<Span>, Option<Caret>) {
+        if self.thumbs.is_empty() { return (spans, caret); }
         let shown = self.shown();
         let mut out = Vec::new();
-        for span in spans {
-            if !span.text.chars().any(|c| self.anchor_of(c).is_some()) { out.push(span); continue; }
+        let mut moved = None;
+        let n = spans.len();
+        for (k, span) in spans.into_iter().enumerate() {
             let mut run = String::new();
+            let mut b = 0;
             for c in span.text.chars() {
-                let Some(t) = self.anchor_of(c) else { run.push(c); continue };
-                if !run.is_empty() { out.push(Span { text: std::mem::take(&mut run), ..span.clone() }); }
+                let anchor = self.anchor_of(c);
+                let here = caret.is_some_and(|x| x.span == k && x.at == b);
+                if (anchor.is_some() || here) && !run.is_empty() { out.push(Span { text: std::mem::take(&mut run), ..span.clone() }); }
+                if here { moved = caret.map(|x| Caret { span: out.len(), at: 0, ..x }); }
+                b += c.len_utf8();
+                let Some(t) = anchor else { run.push(c); continue };
                 if let Some((w, h)) = t.size.filter(|_| shown.contains(&c)) {
                     out.push(image_span(&span, ImageRef { source: ImageSource::Raster(t.id), width: w as f32, height: h as f32 }));
                 }
             }
             if !run.is_empty() { out.push(Span { text: run, ..span }); }
+            // At the span's end (or in an empty span): after what it gave.
+            if moved.is_none() && caret.is_some_and(|x| x.span == k) { moved = caret.map(|x| Caret { span: out.len(), at: 0, ..x }); }
         }
-        out
+        if caret.is_some_and(|x| x.span >= n) { moved = caret.map(|x| Caret { span: out.len(), at: 0, ..x }); }
+        (out, moved)
     }
     /// Puts the pieces at the caret (replacing the selection), each as `text ` with a blank in front when the caret follows a
     /// non-blank; a picture's piece gets its thumbnail's anchor in front of its text (the old hub's `insert_pieces` and its
@@ -815,8 +920,8 @@ impl Composer {
         jobs
     }
     /// The field's text as spans (selection, caret) with the thumbnails in it.
-    fn spans(&self, size: f32, caret: Color) -> Vec<Span> { self.with_thumbs(edit_spans_with(&self.editor, size, caret)) }
-    fn wrapped(spans: Vec<Span>) -> TextSpec { TextSpec { spans, wrap: true, ellipsis: false, selectable: false } }
+    fn spans(&self, size: f32, caret: Color) -> (Vec<Span>, Option<Caret>) { let (spans, at) = edit_spans_with(&self.editor, size, caret); self.with_thumbs(spans, Some(at)) }
+    fn wrapped((spans, caret): (Vec<Span>, Option<Caret>)) -> TextSpec { TextSpec { spans, wrap: true, ellipsis: false, selectable: false, caret } }
     fn plain(text: String, size: f32) -> Vec<Span> { vec![Span { text, color: TEXT, size, weight: 400, italic: false, image: None, family: None }] }
     /// Measure the field for this window: the height of the box, the scroll that keeps the caret in view and the caret's line.
     /// Returns the height of the whole composer, device pixels.
@@ -832,9 +937,10 @@ impl Composer {
         let at = text_offset(lines, self.editor.caret()).min(full.len());
         let mut head = full[..at].to_string();
         if let Some((preview, _)) = self.editor.preedit() { head.push_str(preview); }
-        head.push_str(CARET);
-        let caret_bottom = m.text(&Self::wrapped(self.with_thumbs(Self::plain(head, size))), Some(width), scale).h;
-        self.line_h = m.text(&Self::wrapped(Self::plain("Mg".into(), size)), Some(width), scale).h.max(1);
+        let (head, _) = self.with_thumbs(Self::plain(head, size), None);
+        let caret = Caret { span: head.len(), at: 0, color: CLEAR, size };
+        let caret_bottom = m.text(&Self::wrapped((head, Some(caret))), Some(width), scale).h;
+        self.line_h = m.text(&Self::wrapped((Self::plain("Mg".into(), size), None)), Some(width), scale).h.max(1);
         let mark = (self.editor.revision(), self.editor.caret());
         if mark != self.seen {
             self.seen = mark;
@@ -1635,8 +1741,8 @@ fn bar(c: &Controls) -> Node {
     // The field's text with its caret (drawn while it has the keyboard) and its selection, as the composer's; the hint while it is empty.
     match c.find.filter(|e| searching || !e.is_empty() || e.preedit().is_some()) {
         Some(editor) => {
-            let spans = edit_spans_with(editor, FIND_SIZE, if searching { ACCENT } else { CLEAR });
-            let mut line = Node::new(find_text_key(), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: false, selectable: false })));
+            let (spans, caret) = edit_spans_with(editor, FIND_SIZE, if searching { ACCENT } else { CLEAR });
+            let mut line = Node::new(find_text_key(), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: false, selectable: false, caret: Some(caret) })));
             line.size.w = fill();
             field.children.push(line);
         }
@@ -1668,7 +1774,7 @@ fn composer(c: &Composer, focused: bool, waiting: bool) -> Node {
     field.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
     let size = TEXT_SIZE * c.zoom;
     if c.editor.is_empty() && c.editor.preedit().is_none() { field.children.push(text_node(Key::from_text("reader-compose-hint"), HINT, MUTED, size, true)); }
-    let mut body = Node::new(Key::from_text("reader-compose-text"), Kind::Leaf(Leaf::Text(Composer::wrapped(c.spans(size, if focused { ACCENT } else { CLEAR })))));
+    let mut body = Node::new(compose_text_key(), Kind::Leaf(Leaf::Text(Composer::wrapped(c.spans(size, if focused { ACCENT } else { CLEAR })))));
     body.size.w = fill();
     let mut content = Node::new(Key::from_text("reader-compose-content"), Kind::Col);
     content.size.w = fill();
@@ -1810,7 +1916,10 @@ impl Ui {
                 let hit = rustam_tree::hit(&self.laid, point);
                 // The field clicked gets the keyboard from its own click (`reader_click`); a press elsewhere takes it away.
                 // A press on the search field also puts its caret under the pointer (`FieldPointer`).
+                // A press on the composer puts its caret under the pointer, or selects (`ViewPointer`); it takes the keyboard
+                // without its caret going to the end (`reader_click` then finds the focus there).
                 let moved = if hit.contains(&find_key()) { self.reader.set_focus(Focus::Search) | self.reader_find_press(point, (*x, *y), cx) }
+                    else if hit.contains(&compose_field_key()) { self.reader_compose_press(point, (*x, *y), cx) }
                     else if composing && !hit.contains(&compose_field_key()) && !hit.contains(&compose_send_key()) { self.reader.set_focus(Focus::Text) }
                     else { false };
                 // A press on a paragraph gives the text the keyboard and begins a selection there.
@@ -1828,6 +1937,15 @@ impl Ui {
                 let copy = self.reader.text_selection().is_some();
                 self.open_reader_menu(point, copy, cx);
                 return true;
+            }
+            InputEvent::PointerMove { x, y } if self.reader.open.as_ref().is_some_and(|r| r.compose.pointer.held()) => {
+                if self.reader_compose_drag(self.point(*x, *y), cx) { self.rebuild(cx); }
+                return true;
+            }
+            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.reader.open.as_ref().is_some_and(|r| r.compose.pointer.held()) => {
+                // The selection made in the composer goes to the primary selection, as a GTK text view's does.
+                if let Some(text) = self.reader.open.as_mut().and_then(|r| r.compose.release()) { cx.copy(Board::Primary, text); }
+                return false;
             }
             InputEvent::PointerMove { x, y } if self.reader.ready().is_some_and(|r| r.find_pointer.held()) => {
                 if self.reader_find_drag(self.point(*x, *y), cx) { self.rebuild(cx); }
@@ -1999,6 +2117,8 @@ impl Ui {
     /// selection, and with the drag goes the moment of its scroll past the edge (`edge_due`); a press held in the search field
     /// ends the same way. True when the view changed.
     pub(super) fn reader_let_go(&mut self, cx: &mut Cx) -> bool {
+        // A press held in the composer ends the same way.
+        if let Some(text) = self.reader.open.as_mut().and_then(|r| r.compose.release()) { cx.copy(Board::Primary, text); }
         let Some(ready) = self.reader.ready_mut() else { return false };
         let field = if ready.find_pointer.release() { ready.find.selected_text() } else { None };
         let (cleared, text) = ready.release();
@@ -2017,6 +2137,37 @@ impl Ui {
         let Some(ready) = self.reader.ready_mut() else { return false };
         ready.find_pointer.press(&mut ready.find, pos, at, cx.now(), shift);
         true
+    }
+    /// A press of the left button on the composer at the device point `p` (`at`: logical): the field takes the keyboard (its caret
+    /// staying where the press puts it) and the caret goes under the pointer, or two and three clicks select
+    /// (`Composer::press`). The place is found in the field's text as laid out now (its content box, scrolled). True when a
+    /// reader is open.
+    fn reader_compose_press(&mut self, p: Point, at: (f64, f64), cx: &Cx) -> bool {
+        let (scale, shift, now) = (self.state.scale120, self.reader.mods.shift, cx.now());
+        let text = self.laid.get(compose_text_key()).map(|i| i.inner);
+        let Some(reader) = self.reader.open.as_mut() else { return false };
+        reader.focus = Focus::Compose;
+        if let Some(t) = text { reader.compose.press((p.x - t.x, p.y - t.y), t.w, scale, (at, now, shift), |s: &str, st: &TextStyle| cx.measure_text(s, st)); }
+        true
+    }
+    /// The pointer moved with the button held since a press in the composer: the selection runs on to the place under it.
+    fn reader_compose_drag(&mut self, p: Point, cx: &Cx) -> bool {
+        let scale = self.state.scale120;
+        let Some(t) = self.laid.get(compose_text_key()).map(|i| i.inner) else { return false };
+        self.reader.open.as_mut().is_some_and(|r| r.compose.drag((p.x - t.x, p.y - t.y), t.w, scale, |s: &str, st: &TextStyle| cx.measure_text(s, st)))
+    }
+    /// The script's `compose-press DX,DY` (and `compose-move`, `compose-release`): the pointer step at the point DX, DY logical
+    /// points from the top left of the composer's text as laid out now.
+    pub(super) fn script_compose_pointer(&mut self, step: super::PointerStep, (dx, dy): (f64, f64), cx: &mut Cx) -> (usize, u64) {
+        let Some(t) = self.laid.get(compose_text_key()).map(|i| i.inner) else { return (0, 0) };
+        let k = f64::from(self.state.scale120.max(1)) / 120.0;
+        let (x, y) = (f64::from(t.x) / k + dx, f64::from(t.y) / k + dy);
+        let ev = match step {
+            super::PointerStep::Move => InputEvent::PointerMove { x, y },
+            super::PointerStep::Press | super::PointerStep::Release => InputEvent::PointerButton { x, y, button: 0x110, pressed: step == super::PointerStep::Press },
+        };
+        crate::app::Content::event(self, ev, cx);
+        (0, 0)
     }
     /// The pointer moved with the button held since a press in the search field: the selection runs to the place under it.
     fn reader_find_drag(&mut self, p: Point, cx: &Cx) -> bool {
@@ -2094,25 +2245,14 @@ impl Ui {
     /// field), and is let go when neither has it.
     pub(super) fn reader_ime(&mut self, cx: &mut Cx) {
         let free = self.dialog.is_none() && self.menu.is_none();
-        let scale = self.state.scale120;
-        let area = match (free, self.reader.open.as_ref()) {
-            (true, Some(reader)) if reader.focus == Focus::Compose => self.laid.get(compose_field_key()).map(|f| {
-                let (left, top) = (f.rect.x + px(FIELD_PAD_X, scale), f.rect.y + px(FIELD_PAD_Y, scale) + reader.compose.caret_y);
-                Rect::new(left, top, left + 1, top + reader.compose.line_h.max(1))
-            }),
-            (true, Some(Reader { focus: Focus::Search, body: Body::Ready(ready), .. })) => self.laid.get(find_text_key()).map(|t| {
-                // The caret stands after the text before it, measured as the field draws it.
-                let lines = ready.find.lines();
-                let head = lines.join("\n");
-                let head = head.get(..text_offset(lines, ready.find.caret()).min(head.len())).unwrap_or_default();
-                let st = text::style(&Span { text: String::new(), color: CLEAR, size: FIND_SIZE, weight: 400, italic: false, image: None, family: None }, 1.0);
-                let left = t.rect.x + cx.measure_text(head, &st).w as i32;
-                Rect::new(left, t.rect.y, left + 1, t.rect.bottom().max(t.rect.y + 1))
-            }),
+        // The caret's place in the field's text as laid out now (`caret::ime_area`): the composer's scrolled with its text.
+        let field = match (free, self.reader.open.as_ref()) {
+            (true, Some(reader)) if reader.focus == Focus::Compose => Some(compose_text_key()),
+            (true, Some(Reader { focus: Focus::Search, body: Body::Ready(_), .. })) => Some(find_text_key()),
             _ => None,
         };
-        match area {
-            Some(rect) => { cx.ime(Some(ImeArea { rect })); self.reader.ime_on.set(true); }
+        match field.and_then(|key| super::caret::ime_area(&self.root, &self.laid, key, self.state.scale120, cx)) {
+            Some(area) => { cx.ime(Some(area)); self.reader.ime_on.set(true); }
             None => if self.reader.ime_on.replace(false) { cx.ime(None); },
         }
     }
@@ -2821,7 +2961,7 @@ mod tests {
         let at = spans.iter().position(|s| s.image.is_some()).expect("the thumbnail is a piece of the text");
         assert_eq!(spans[at].image.as_ref().map(|i| (&i.source, i.width, i.height)), Some((&ImageSource::Raster(id), 72.0, 36.0)));
         assert!(spans[at].text.is_empty() && spans[at + 1].text.starts_with('@'), "it stands in front of its path");
-        let text: String = spans.iter().map(|s| s.text.as_str()).collect::<String>().replace(CARET, "");
+        let text: String = spans.iter().map(|s| s.text.as_str()).collect::<String>();
         assert_eq!(text, value(&ui), "the thumbnail adds nothing to the text");
         assert_eq!(ui.reader.compose_text(), Some(format!("see {mention}")));
         type_in(&mut ui, &mut cx, "\n");
@@ -2860,7 +3000,7 @@ mod tests {
         c
     }
     fn pieces_of(c: &Composer) -> Vec<(String, bool)> {
-        c.with_thumbs(Composer::plain(c.editor.text(), 13.0)).into_iter().map(|s| (s.text, s.image.is_some())).collect()
+        c.with_thumbs(Composer::plain(c.editor.text(), 13.0), None).0.into_iter().map(|s| (s.text, s.image.is_some())).collect()
     }
     #[test]
     fn backspace_right_after_a_thumbnail_deletes_it_and_undo_puts_it_back() {
@@ -3193,11 +3333,11 @@ mod tests {
         let pos = at(&e, 17);
         p.press(&mut e, pos, (17.0, 5.0), t0, false);
         assert_eq!((e.caret(), e.selection()), (Pos { line: 0, col: 2 }, None));
-        assert_eq!(at(&e, 41), Pos { line: 0, col: 4 }, "the caret's mark at col 2 is not counted");
-        assert_eq!(at(&e, 20), Pos { line: 0, col: 2 }, "on the mark: the caret's place");
+        assert_eq!(at(&e, 41), Pos { line: 0, col: 5 }, "the caret's mark at col 2 takes no room: the text after it has not moved");
+        assert_eq!(at(&e, 19), Pos { line: 0, col: 2 }, "next to the mark: the caret's place");
         let pos = at(&e, 41);
         assert!(p.drag(&mut e, pos) && p.release());
-        assert_eq!(e.selected_text().as_deref(), Some("cd"), "the drag selects to the pointer");
+        assert_eq!(e.selected_text().as_deref(), Some("cde"), "the drag selects to the pointer");
         assert!(!p.drag(&mut e, Pos { line: 0, col: 0 }), "the button is up");
         let t1 = t0 + Interval::from_millis(1000);
         p.press(&mut e, Pos { line: 0, col: 8 }, (60.0, 5.0), t1, false);
@@ -3217,6 +3357,88 @@ mod tests {
         assert!(ready_of(&ui).find_pointer.held());
         ui.event(InputEvent::PointerButton { x: field.0, y: field.1, button: 0x110, pressed: false }, &mut cx);
         assert!(!ready_of(&ui).find_pointer.held());
+    }
+    /// A5a-04: the composer takes the pointer as the old hub's text view: a click puts the caret at the place, a drag selects,
+    /// Shift+click carries the selection from its other end, two clicks select the word (a drag then goes by words), three the
+    /// line on screen.
+    #[test]
+    fn a_click_in_the_composer_puts_the_caret_at_the_place_and_a_drag_two_and_three_clicks_select() {
+        fn stub(s: &str, _: &TextStyle) -> crate::app::Size { crate::app::Size { w: s.chars().count() as u32 * 8, h: 16 } }
+        let mut c = Composer::new();
+        c.editor.set_text("hello world again");
+        let x = |n: i32| 8 * n + 1;
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Interval::from_millis(s * 1000);
+        let sel = |c: &Composer| c.editor.selected_text();
+        c.press((x(3), 5), 1000, 120, ((25.0, 5.0), at(0), false), stub);
+        assert_eq!((c.editor.caret(), sel(&c)), (Pos { line: 0, col: 3 }, None), "the caret under the pointer, not at the end");
+        assert!(c.drag((x(9), 5), 1000, 120, stub));
+        assert_eq!(c.release().as_deref(), Some("lo wor"), "the drag selects, and its text goes to the primary selection");
+        assert!(!c.drag((x(1), 5), 1000, 120, stub), "the button is up");
+        c.press((x(7), 5), 1000, 120, ((57.0, 5.0), at(1), true), stub);
+        assert_eq!(sel(&c).as_deref(), Some("lo w"), "Shift+click: from the selection's other end to the place");
+        assert!(c.drag((x(1), 5), 1000, 120, stub));
+        assert_eq!(sel(&c).as_deref(), Some("el"), "a drag from there keeps that end");
+        c.release();
+        c.press((x(8), 5), 1000, 120, ((65.0, 5.0), at(2), false), stub);
+        c.press((x(8), 5), 1000, 120, ((65.0, 5.0), at(2), false), stub);
+        assert_eq!(sel(&c).as_deref(), Some("world"), "two clicks: the word");
+        assert!(c.drag((x(13), 5), 1000, 120, stub));
+        assert_eq!(sel(&c).as_deref(), Some("world again"), "a drag after two clicks goes by whole words");
+        c.release();
+        c.press((x(8), 5), 1000, 120, ((65.0, 5.0), at(2), false), stub);
+        assert_eq!(sel(&c).as_deref(), Some("hello world again"), "three: the line");
+        c.release();
+        // Wrapped 12 characters wide: "hello world " / "again". Three clicks select the line on screen, without the blank where
+        // it wraps (as `GtkTextView`).
+        for (y, line) in [(5, "hello world"), (20, "again")] {
+            for _ in 0..3 { c.press((x(1), y), 96, 120, ((9.0, f64::from(y)), at(10 + y as u64), false), stub); }
+            assert_eq!(sel(&c).as_deref(), Some(line));
+            c.release();
+        }
+        c.press((x(2), 20), 96, 120, ((17.0, 20.0), at(50), false), stub);
+        assert_eq!((c.editor.caret(), sel(&c)), (Pos { line: 0, col: 14 }, None), "a click on the second line on screen");
+    }
+    /// The composer's drawn text leaves the thumbnails' anchors out (a picture or nothing in their place) and has the input
+    /// method's preview at the caret: a place in it is turned back into the editor's.
+    #[test]
+    fn a_place_in_the_drawn_text_is_the_editors_place_past_anchors_and_the_preview() {
+        let mut e = Editor::new();
+        e.set_text("a\u{E000}@p bc");
+        let anchor = |c: char| c == '\u{E000}';
+        assert_eq!([0, 1, 2, 5].map(|d| editor_byte(&e, anchor, d)), [0, 4, 5, 8], "past the anchor (3 bytes) after \"a\"");
+        e.set_caret(Pos { line: 0, col: 5 }, false);
+        e.set_preedit("xy", None);
+        assert_eq!([4, 5, 6, 7].map(|d| editor_byte(&e, anchor, d)), [7, 7, 7, 8], "the preview after \"a@p \" is the caret's place");
+        assert_eq!(pos_of(&e, editor_byte(&e, anchor, 7)), Pos { line: 0, col: 6 });
+    }
+    /// In the window: a press on the composer while the text has the keyboard gives the composer the keyboard without moving
+    /// the caret to the end (the old `set_focus` did), holds the pointer until the button goes up, and the window letting the
+    /// gesture go ends it too. The script's `compose-press DX,DY` presses there.
+    #[test]
+    fn a_press_on_the_composer_takes_the_keyboard_where_it_is_and_holds_the_pointer_until_release() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        ui.run_script(ScriptAction::Compose("hi there".into()), &mut cx);
+        ui.reader.open.as_mut().unwrap().compose.editor.set_caret(Pos::START, false);
+        ui.reader.set_focus(Focus::Text);
+        ui.rebuild(&mut cx);
+        let held = |ui: &Ui| ui.reader.open.as_ref().unwrap().compose.pointer.held();
+        assert!(matches!(crate::ui::parse_script("compose-press 0,4;compose-move 3,4;compose-release 3,4").unwrap().as_slice(), [ScriptAction::ComposePointer(crate::ui::PointerStep::Press, 0.0, 4.0), ScriptAction::ComposePointer(crate::ui::PointerStep::Move, 3.0, 4.0), ScriptAction::ComposePointer(crate::ui::PointerStep::Release, 3.0, 4.0)]));
+        ui.run_script(ScriptAction::ComposePointer(crate::ui::PointerStep::Press, -1.0, 4.0), &mut cx);
+        assert_eq!(ui.reader.focus(), Focus::Compose);
+        assert!(held(&ui));
+        assert_eq!(ui.reader.open.as_ref().unwrap().compose.editor.caret(), Pos::START, "before the text: its start, not the end");
+        ui.run_script(ScriptAction::ComposePointer(crate::ui::PointerStep::Release, -1.0, 4.0), &mut cx);
+        assert!(!held(&ui));
+        ui.run_script(ScriptAction::ComposePointer(crate::ui::PointerStep::Press, -1.0, 4.0), &mut cx);
+        ui.event(InputEvent::PointerLeave, &mut cx);
+        assert!(!held(&ui), "the leave ends the press in the composer");
+        // The input method stands at the caret's place in the composer's text, from the same layout the painter draws.
+        let text = ui.laid.get(compose_text_key()).unwrap().inner;
+        cx.take_ime();
+        ui.rebuild(&mut cx);
+        assert_eq!(cx.take_ime().flatten().map(|a| (a.rect.x0, a.rect.y0)), Some((text.x, text.y)), "at the start of the first line");
     }
     #[test]
     fn the_selection_lives_through_scrolling_zoom_and_the_same_reading_and_goes_with_another_conversation() {
@@ -3467,7 +3689,7 @@ mod tests {
         let caret = |ui: &Ui| ready_of(ui).find.caret();
         press(&mut ui, &mut cx, 0xff50, false);
         assert_eq!(caret(&ui), rustam_edit::Pos::START, "Home");
-        assert!(find(&ui.root, find_text_key()).is_some_and(|n| has_text(n, CARET)), "the caret is drawn in the field");
+        assert!(find(&ui.root, find_text_key()).is_some_and(|n| matches!(&n.kind, Kind::Leaf(Leaf::Text(s)) if s.caret.is_some_and(|c| c.span == 0 && c.at == 0 && c.color == ACCENT))), "the caret is drawn in the field, at its start");
         // Copy, cut, paste.
         chord(&mut ui, &mut cx, 'a', false);
         chord(&mut ui, &mut cx, 'c', false);
