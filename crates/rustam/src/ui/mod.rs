@@ -463,6 +463,9 @@ impl Ui {
     /// The reader follows the same row: a saved conversation has one, a row with a terminal or none has not.
     fn sync_pane(&mut self, by_owner: bool) {
         self.reader.sync(selected_reader(&self.model, &self.state));
+        // A kept reader tab whose row went from the model goes with it.
+        let model = &self.model;
+        self.reader.retain(|row| model.sessions.iter().any(|s| s.id == row));
         // A held last screen (the session ended while it was shown) keeps its node; with the node it goes for good.
         let wanted = view::selected_screen(&self.model, &self.state).map(str::to_string);
         if self.pane.as_ref().map(|o| &o.session) == wanted.as_ref() { return; }

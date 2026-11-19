@@ -115,14 +115,16 @@ const HINT: &str = "Message — sending resumes this session";
 const TEXT_SIZE: f32 = 13.0;
 const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 };
 
-/// The result of one reading: the row it was made for, and the conversation or the error text.
+/// The result of one reading: the number of its request (`Reading::ask`), and the conversation or the error text.
 pub type Done = (u64, Result<Transcript, String>);
 
 /// The path the sample model (`--sample`) gives its conversation: it is made in memory, no file is read.
 pub fn sample_path() -> PathBuf { PathBuf::from("/rustam-sample/transcript.jsonl") }
 /// A conversation of 300 blocks, made in memory.
 pub fn sample_transcript() -> Transcript {
-    let now = Utc::now();
+    // The sample is one file read again and again: its times are the same at every reading (taken at the first one), as a file's are.
+    static FIRST_READ: std::sync::LazyLock<chrono::DateTime<Utc>> = std::sync::LazyLock::new(Utc::now);
+    let now = *FIRST_READ;
     let blocks = (0..300).map(|i| {
         let role = match i % 6 { 0 => Role::User, 1 | 4 => Role::Assistant, 2 => Role::Tool, 3 => Role::ToolResult, 5 => Role::Assistant, _ => Role::System };
         let text = match role {
@@ -389,6 +391,44 @@ struct Para { id: u64, spec: TextSpec, height: i32, boxes: Vec<Box4>, chosen: Ve
 #[derive(Default)]
 struct Frame { scale: u32, first_y: i64, total: i64, paras: Vec<Para> }
 
+/// Where the next layout puts the view of a conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// Where the pager stands.
+    Kept,
+    /// At the end of the conversation.
+    End,
+    /// The paragraph of block `id` at `screen` device px (at most zero) from the top of the view, as measured at `scale`.
+    At { id: u64, screen: i64, scale: u32 },
+}
+/// The pager to `place` (`shown`: the blocks that are its paragraphs; `scale`: the scale now).
+fn put(pager: &mut Pager, shown: &[usize], place: Place, viewport: i32, scale: u32) {
+    match place {
+        Place::Kept => {}
+        Place::End => pager.scroll_to_end(viewport),
+        Place::At { id, screen, scale: was } => {
+            // The block, or the first one shown after it when the switch hides it now.
+            let index = shown.partition_point(|&b| (b as u64) < id);
+            if index >= pager.len() { pager.scroll_to_end(viewport); return; }
+            let screen = screen * i64::from(scale) / i64::from(was.max(1));
+            pager.scroll_by(pager.y_of(index) - screen - pager.offset(), viewport);
+        }
+    }
+}
+/// What a reader keeps of its conversation while its row is not shown (the text itself is read again when the row comes back):
+/// the "Tool output" switch, the search field and its current hit, the selection with the fingerprint of the blocks it
+/// covers, and the place of the view.
+struct Held { tools: bool, find: Editor, hit: Option<usize>, chosen: Option<((Spot, Spot), u64)>, place: Place }
+/// The fingerprint of `blocks`: the selection given back to a text read again stays only on the same blocks.
+fn fingerprint(blocks: &[Block]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for b in blocks { (b.role as u8).hash(&mut h); b.time.hash(&mut h); b.text.hash(&mut h); }
+    h.finish()
+}
+/// The text searched for: the first line of the search field.
+fn query_of(find: &Editor) -> String { find.text().split(['\r', '\n']).next().unwrap_or("").to_string() }
+
 struct Ready {
     blocks: Vec<Block>,
     truncated: bool,
@@ -416,8 +456,9 @@ struct Ready {
     scale: u32,
     width: i32,
     viewport: i32,
-    /// The reader has just been opened: the first layout puts it at the end of the conversation.
-    to_end: bool,
+    /// Where the next layout puts the view: the reader just opened goes to the end of the conversation; one given back to its
+    /// row, or at another scale, to the paragraph that was at the top.
+    place: Place,
     frame: Frame,
     /// The file this conversation says it continues, when that is an existing file other than the one shown.
     previous: Option<PathBuf>,
@@ -429,7 +470,7 @@ struct Ready {
 }
 impl Ready {
     fn new(t: Transcript, zoom: f32, (pt, family): (f64, Option<Arc<str>>)) -> Self {
-        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), find_pointer: FieldPointer::default(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, to_end: true, frame: Frame::default(), previous: t.previous, zoom, measured: 0 };
+        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), find_pointer: FieldPointer::default(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, place: Place::End, frame: Frame::default(), previous: t.previous, zoom, measured: 0 };
         ready.reshow();
         ready
     }
@@ -562,8 +603,7 @@ impl Ready {
     }
     /// The search text follows the field: when the first line of the field changed, the hits are found again and the first one shown.
     fn sync_query(&mut self, m: &dyn Measure, scale: u32) {
-        let text = self.find.text();
-        let line = text.split(['\r', '\n']).next().unwrap_or("").to_string();
+        let line = query_of(&self.find);
         if line == self.query { return; }
         self.query = line;
         if self.query.is_empty() { self.pager.search("", false); } else { self.research(m, scale); }
@@ -588,14 +628,38 @@ impl Ready {
         self.pager.reveal_hit(hit, self.viewport, &mut measure);
     }
     fn counter(&self) -> String { format!("{} of {}", self.pager.current_hit().map_or(0, |c| c + 1), self.pager.hits().len()) }
+    /// The place of the view now: the end when it stands at the end (a conversation that grew meanwhile is seen at its new end),
+    /// else the paragraph at the top. A place not laid out yet stays what it is.
+    fn place_now(&self) -> Place {
+        if self.scale == 0 || self.place != Place::Kept { return self.place; }
+        if self.viewport > 0 && self.pager.at_end(self.viewport) { return Place::End; }
+        self.pager.first_visible().map_or(Place::End, |(index, screen)| Place::At { id: self.pager.item(index).id, screen, scale: self.scale })
+    }
+    /// What the reader keeps while its row is not shown.
+    fn held(&self) -> Held {
+        let chosen = self.chosen.and_then(|(a, b)| self.blocks.get(a.block.min(b.block)..=a.block.max(b.block)).map(|covered| ((a, b), fingerprint(covered))));
+        Held { tools: self.tools, find: self.find.clone(), hit: self.pager.current_hit(), chosen, place: self.place_now() }
+    }
+    /// The text of a row read again when the row came back: what the reader kept goes on it. The selection comes back only when
+    /// the blocks it covers are the same.
+    fn give_back(&mut self, held: Held) {
+        self.tools = held.tools;
+        self.query = query_of(&held.find);
+        self.find = held.find;
+        self.reshow();
+        if let Some(hit) = held.hit { self.pager.set_current_hit(hit); }
+        self.chosen = held.chosen.filter(|((a, b), print)| self.blocks.get(a.block.min(b.block)..=a.block.max(b.block)).is_some_and(|covered| fingerprint(covered) == *print)).map(|(c, _)| c);
+        self.place = held.place;
+    }
     /// Everything that depends on the window: scale, width, the font, the position, the paragraphs of the view.
     fn prepare(&mut self, state: &mut ViewState, cx: &Cx, cache: &MeasureCache, composer: i32, (zoom, pt, family): (f32, f64, &Option<Arc<str>>)) {
         let scale = state.scale120.max(1);
         if self.scale != scale {
+            // Another scale: the estimate and the gap are other device px. The pager keeps its paragraphs, the search and its hit;
+            // the paragraph at the top of the view stays at the top (the end stays the end).
+            self.place = self.place_now();
             self.scale = scale;
-            self.pager = Pager::new(px(ESTIMATE, scale), px(GAP, scale));
-            self.width = 0; self.to_end = true;
-            self.reshow();
+            self.pager.set_metrics(px(ESTIMATE, scale), px(GAP, scale));
         }
         if self.zoom != zoom || self.pt != pt || self.family != *family {
             // A text of another size or font has other heights at the same width: the pager forgets them and keeps the first visible
@@ -609,11 +673,17 @@ impl Ready {
         let note = if self.truncated { px(NOTE, scale) } else { 0 };
         let viewport = (state.viewport.h - px(BAR + HEAD, scale) - note - composer).max(1);
         self.viewport = viewport;
-        if std::mem::take(&mut self.to_end) { self.pager.scroll_to_end(viewport); }
+        let place = std::mem::replace(&mut self.place, Place::Kept);
+        put(&mut self.pager, &self.shown, place, viewport, scale);
         let m = TextMeasure::new(cx, cache);
         let (blocks, mut asked, family) = (&self.blocks, 0u64, self.family.as_ref());
         let mut measure = |item: &Item, w: i32| { asked += 1; m.text(&spec_of(&blocks[item.id as usize], size, family).0, Some(w), scale).h };
-        let window = self.pager.window(viewport, px(MARGIN, scale), &mut measure);
+        let mut window = self.pager.window(viewport, px(MARGIN, scale), &mut measure);
+        // A paragraph put at its place by estimated heights is put there again once the paragraphs around it are measured.
+        if matches!(place, Place::At { .. }) {
+            put(&mut self.pager, &self.shown, place, viewport, scale);
+            window = self.pager.window(viewport, px(MARGIN, scale), &mut measure);
+        }
         self.measured += asked;
         state.tree.scroll.insert(READER_SCROLL, Offset { x: 0, y: i32::try_from(window.offset).unwrap_or(i32::MAX) });
         let current = self.pager.current_hit();
@@ -957,7 +1027,20 @@ fn image_span(like: &Span, image: ImageRef) -> Span { Span { text: String::new()
 fn thumbable(path: &Path) -> bool { std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= THUMB_FILE_LIMIT) }
 
 /// A reading that has been asked for and is not answered: the file, and what it looked like when the reading was asked.
-struct Reading { path: PathBuf, stamp: Option<Stamp> }
+/// `ask`: the number of the request; only the answer of the same number is taken (an older one for the row comes late).
+struct Reading { ask: u64, path: PathBuf, stamp: Option<Stamp> }
+
+/// A reader tab whose row is not shown (the old hub kept a reader's tab page, its composer with it, until the tab was closed):
+/// its composer, what had the keyboard, the file it showed and what it kept of the text. The tab's closing (`Host::forget`) or
+/// its row going from the model (`Host::retain`) takes it away.
+struct Kept { compose: Composer, focus: Focus, shown: PathBuf, held: Option<Held> }
+
+/// The readings asked of the reader's worker: one runs, the newest one asked meanwhile waits (an older waiting one is not
+/// wanted any more: its row asked again or went).
+#[derive(Default)]
+struct Reads { running: bool, waiting: Option<(u64, PathBuf)> }
+/// A job for the reader's worker thread.
+type Job = Box<dyn FnOnce() + Send>;
 
 struct Reader {
     row: u64,
@@ -971,6 +1054,8 @@ struct Reader {
     stamp: Option<Stamp>,
     /// The reading in flight. One at a time; the body stays as it is until it comes.
     reading: Option<Reading>,
+    /// What the reader kept of the text while its row was not shown: it goes on the text when the reading comes.
+    held: Option<Held>,
 }
 
 /// What "Refresh" (or a second choice of the row) came to.
@@ -987,10 +1072,17 @@ pub enum Refresh {
 /// What the header of the reader says of its row (made by `Ui::reader_head` from the model).
 pub struct Head { title: String, cwd: String, resumable: bool }
 
-/// The reader of the window: at most one conversation open, and the way its reading comes to the loop.
+/// The reader of the window: at most one conversation open, the reader tabs not shown, and the way its reading comes to the loop.
 #[derive(Default)]
 pub struct Host {
     open: Option<Reader>,
+    /// The reader tabs whose rows are not shown, by row.
+    kept: HashMap<u64, Kept>,
+    /// The number of the last reading asked for.
+    asks: u64,
+    reads: Reads,
+    /// The reader's one worker thread (readings, pictures saved, thumbnails made), one job after another; it ends with the window.
+    jobs: Option<std::sync::mpsc::Sender<Job>>,
     inbox: Rc<RefCell<VecDeque<Done>>>,
     tx: Option<channel::Sender<Done>>,
     /// The input method was asked to stand at the composer's caret (and has to be let go when the composer loses the keyboard).
@@ -1012,7 +1104,7 @@ pub struct Host {
     next_thumb: u64,
     /// Where pasted pictures are saved; `None`: `paste_dir()` (a test gives its own folder).
     paste_dir: Option<PathBuf>,
-    /// The readings asked for, as (row, file), and the file stamps as the test gives them (no file is looked at when it is set).
+    /// The readings given to the worker, as (request number, file), and the file stamps as the test gives them (no file is looked at when it is set).
     #[cfg(test)]
     asked: Vec<(u64, PathBuf)>,
     #[cfg(test)]
@@ -1036,33 +1128,43 @@ impl Host {
             Ok(_) => self.work_tx = Some(tx),
             Err(error) => eprintln!("rustam: reader work channel: {error}"),
         }
-        // Old pasted pictures go when the window starts (the old hub's `prune_paste_cache`), on a worker that ends with it.
+        // The reader's one worker: the jobs one after another (a hundred pictures dropped at once are decoded one by one, not on
+        // a hundred threads). A job that panics takes only itself; the thread ends when the window drops its end of the queue.
+        let (jobs, queue) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || { for job in queue { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)); } });
+        // Old pasted pictures go when the window starts (the old hub's `prune_paste_cache`), as the worker's first job.
         let dir = self.paste_folder();
-        std::thread::spawn(move || prune_pastes(&dir, SystemTime::now()));
+        let _ = jobs.send(Box::new(move || prune_pastes(&dir, SystemTime::now())));
+        self.jobs = Some(jobs);
     }
     fn paste_folder(&self) -> PathBuf { self.paste_dir.clone().unwrap_or_else(paste_dir) }
-    /// A job of the composer for `row`: on a worker that ends with it, the answer coming through the work channel. Without a
-    /// loop (a test, a window not attached yet) it is done at once and waits in the inbox for `take`.
+    /// A job of the composer for `row`: on the reader's worker, the answer coming through the work channel. Without a loop (a
+    /// test, a window not attached yet) it is done at once and waits in the inbox for `take`.
     fn run(&self, row: u64, job: impl FnOnce() -> Work + Send + 'static) {
-        match self.work_tx.clone() {
-            Some(tx) => { std::thread::spawn(move || { let _ = tx.send((row, job())); }); }
-            None => self.work.borrow_mut().push_back((row, job())),
+        match (self.jobs.as_ref(), self.work_tx.clone()) {
+            (Some(jobs), Some(tx)) => { let _ = jobs.send(Box::new(move || { let _ = tx.send((row, job())); })); }
+            _ => self.work.borrow_mut().push_back((row, job())),
         }
     }
-    /// A job's answer: a saved picture is put at the caret of the row's composer, a made thumbnail shows, a failure is told.
+    /// The composer of `row`: the open reader's, or a kept tab's.
+    fn composer_of<'a>(open: &'a mut Option<Reader>, kept: &'a mut HashMap<u64, Kept>, row: u64) -> Option<&'a mut Composer> {
+        match open.as_mut().filter(|r| r.row == row) { Some(reader) => Some(&mut reader.compose), None => kept.get_mut(&row).map(|k| &mut k.compose) }
+    }
+    /// A job's answer: a saved picture is put at the caret of the row's composer (shown or kept), a made thumbnail shows, a
+    /// failure is told.
     fn apply_work(&mut self, row: u64, work: Work) -> bool {
         let mut jobs = Vec::new();
         let changed = match work {
             Work::Saved(Err(why)) => { self.errors.push(why); true }
-            Work::Saved(Ok((path, thumb))) => match self.open.as_mut().filter(|r| r.row == row) {
-                Some(reader) => {
-                    jobs = reader.compose.insert_pieces(vec![Piece { text: mention(&path), thumb: thumb.map(Source::Made) }], &mut self.next_thumb);
+            Work::Saved(Ok((path, thumb))) => match Self::composer_of(&mut self.open, &mut self.kept, row) {
+                Some(compose) => {
+                    jobs = compose.insert_pieces(vec![Piece { text: mention(&path), thumb: thumb.map(Source::Made) }], &mut self.next_thumb);
                     true
                 }
                 None => false,
             },
             Work::Thumb(id, made) => {
-                let Some(compose) = self.open.as_mut().filter(|r| r.row == row).map(|r| &mut r.compose) else { return false };
+                let Some(compose) = Self::composer_of(&mut self.open, &mut self.kept, row) else { return false };
                 let Some(at) = compose.thumbs.iter().position(|t| t.id == id) else { return false };
                 // No picture made (the file could not be decoded): the text stays and the anchor shows nothing.
                 let Some(t) = made else { return false };
@@ -1081,13 +1183,28 @@ impl Host {
     /// The selected text of the conversation.
     fn text_selection(&self) -> Option<String> { self.ready()?.selected_text() }
     /// The reader follows `want`: the same row keeps its reader (and reads nothing again); another row, or none, replaces it.
-    /// True when the open reader changed.
+    /// The reader that goes is kept for its row (its composer, focus, file, switch, search, selection and place; its reading in
+    /// flight is not wanted any more); a kept row that comes back gets all that back on its file read again. True when the open
+    /// reader changed.
     pub fn sync(&mut self, want: Option<(u64, &Path)>) -> bool {
         if self.open.as_ref().map(|r| r.row) == want.map(|w| w.0) { return false; }
-        self.open = want.map(|(row, path)| Reader { row, body: Body::Loading, focus: Focus::Text, compose: Composer::new(), origin: path.to_path_buf(), shown: path.to_path_buf(), stamp: None, reading: None });
-        if let Some((_, path)) = want { self.request(path.to_path_buf()); }
+        if let Some(Reader { row, body, focus, compose, shown, held, .. }) = self.open.take() {
+            let held = match body { Body::Ready(ready) => Some(ready.held()), Body::Loading => held, Body::Failed(_) => None };
+            self.kept.insert(row, Kept { compose, focus, shown, held });
+        }
+        let Some((row, path)) = want else { return true };
+        let (compose, focus, shown, held) = match self.kept.remove(&row) {
+            Some(k) => (k.compose, k.focus, k.shown, k.held),
+            None => (Composer::new(), Focus::Text, path.to_path_buf(), None),
+        };
+        self.open = Some(Reader { row, body: Body::Loading, focus, compose, origin: path.to_path_buf(), shown: shown.clone(), stamp: None, reading: None, held });
+        self.request(shown);
         true
     }
+    /// The reader tab of `row` was closed: what it kept goes.
+    pub fn forget(&mut self, row: u64) { self.kept.remove(&row); }
+    /// The rows of the model now (`alive`): a kept tab whose row went from the model goes with it.
+    pub fn retain(&mut self, alive: impl Fn(u64) -> bool) { self.kept.retain(|row, _| alive(*row)); }
     /// The stamp of a file: looked at on disk (the test gives its own).
     fn stamp_of(&self, path: &Path) -> Option<Stamp> {
         #[cfg(test)]
@@ -1095,28 +1212,54 @@ impl Host {
         stat(path)
     }
     /// Ask for the reading of `path` for the open row: its stamp is taken now, before the file is read, so a change during the reading
-    /// is seen by the next "Refresh". The reading is made on one worker thread that ends with it; the sample conversation is made at once.
+    /// is seen by the next "Refresh". The request gets the next number; the reading is a job of the reader's worker (one runs, the
+    /// newest asked meanwhile waits); the sample conversation is made at once.
     fn request(&mut self, path: PathBuf) {
         let stamp = self.stamp_of(&path);
         let Some(reader) = self.open.as_mut() else { return };
-        let row = reader.row;
-        reader.reading = Some(Reading { path: path.clone(), stamp });
+        self.asks += 1;
+        let ask = self.asks;
+        reader.reading = Some(Reading { ask, path: path.clone(), stamp });
+        if path == sample_path() { self.accept(ask, Ok(sample_transcript())); return; }
+        self.reads.waiting = Some((ask, path));
+        self.next_read();
+    }
+    /// The waiting reading goes to the worker when none runs. Without a loop (a test, a window not attached yet) the row waits
+    /// for `finish`.
+    fn next_read(&mut self) {
+        if self.reads.running { return; }
+        let Some((ask, path)) = self.reads.waiting.take() else { return };
+        self.reads.running = true;
         #[cfg(test)]
-        self.asked.push((row, path.clone()));
-        if path == sample_path() { self.finish(row, Ok(sample_transcript())); return; }
-        // Without a loop (a test, a window not attached yet) the row waits for `finish`.
-        if let Some(tx) = self.tx.clone() {
-            std::thread::spawn(move || {
+        self.asked.push((ask, path.clone()));
+        if let (Some(jobs), Some(tx)) = (self.jobs.as_ref(), self.tx.clone()) {
+            let _ = jobs.send(Box::new(move || {
                 let result = std::panic::catch_unwind(|| transcript::read(&path, LIMIT).map_err(|e| e.to_string())).unwrap_or_else(|_| Err("worker panicked".into()));
-                let _ = tx.send((row, result));
-            });
+                let _ = tx.send((ask, result));
+            }));
         }
     }
-    /// A reading is done: it is shown when its row is still the open one and it was waiting for one. The same file read again keeps
-    /// the place of the reader; another file (the previous transcript) opens as a reader of its own, at its end.
+    /// The worker's answer to the reading `ask`: the next one waiting goes to the worker, the answer is shown when it is the open
+    /// reader's own request.
+    fn landed(&mut self, ask: u64, result: Result<Transcript, String>) -> bool {
+        self.reads.running = false;
+        let shown = self.accept(ask, result);
+        self.next_read();
+        shown
+    }
+    /// The test's stand-in for the worker: the answer to the reading the open reader of `row` waits for.
+    #[cfg(test)]
     pub fn finish(&mut self, row: u64, result: Result<Transcript, String>) -> bool {
-        let waiting = self.open.as_ref().filter(|r| r.row == row && (matches!(r.body, Body::Loading) || r.reading.is_some()));
-        let Some(path) = waiting.map(|r| r.reading.as_ref().map_or_else(|| r.shown.clone(), |g| g.path.clone())) else { return false };
+        let Some(ask) = self.open.as_ref().filter(|r| r.row == row).and_then(|r| r.reading.as_ref()).map(|g| g.ask) else { return false };
+        // Answered before it went to the (absent) worker: it waits no more.
+        if self.reads.waiting.as_ref().is_some_and(|w| w.0 == ask) { self.reads.waiting = None; }
+        self.landed(ask, result)
+    }
+    /// A reading is done: it is shown only when it answers the open reader's request in flight (an answer to an older request of
+    /// the row, or of another row, is thrown away). The same file read again keeps the place of the reader; another file (the
+    /// previous transcript) opens as a reader of its own, at its end; a row given back gets what it kept.
+    fn accept(&mut self, ask: u64, result: Result<Transcript, String>) -> bool {
+        let Some(path) = self.open.as_ref().and_then(|r| r.reading.as_ref()).filter(|g| g.ask == ask).map(|g| g.path.clone()) else { return false };
         let result = result.map(|mut t| { t.previous = t.previous.take().filter(|p| *p != path && self.stamp_of(p).is_some()); t });
         let zoom = self.zoom.0;
         let Some(reader) = self.open.as_mut() else { return false };
@@ -1124,8 +1267,12 @@ impl Host {
         let same = reader.shown == path;
         reader.shown = path;
         match result {
-            Ok(t) => if let (true, Body::Ready(ready)) = (same, &mut reader.body) { ready.update(t); } else { reader.body = Body::Ready(Box::new(Ready::new(t, zoom, (self.pt, self.family.clone())))); },
-            Err(e) => reader.body = Body::Failed(e),
+            Ok(t) => if let (true, Body::Ready(ready)) = (same, &mut reader.body) { ready.update(t); } else {
+                let mut ready = Ready::new(t, zoom, (self.pt, self.family.clone()));
+                if let Some(held) = reader.held.take() { ready.give_back(held); }
+                reader.body = Body::Ready(Box::new(ready));
+            },
+            Err(e) => { reader.held = None; reader.body = Body::Failed(e); }
         }
         true
     }
@@ -1170,8 +1317,8 @@ impl Host {
         let mut changed = false;
         loop {
             let done = self.inbox.borrow_mut().pop_front();
-            let Some((row, result)) = done else { break };
-            changed |= self.finish(row, result);
+            let Some((ask, result)) = done else { break };
+            changed |= self.landed(ask, result);
         }
         loop {
             let done = self.work.borrow_mut().pop_front();
@@ -1278,10 +1425,10 @@ impl Host {
     pub fn compose_text(&self) -> Option<String> { self.open.as_ref()?.compose.sendable() }
     /// The message went into a start that is not answered yet.
     pub fn compose_sent(&mut self) { if let Some(reader) = self.open.as_mut() { reader.compose.sending = true; } }
-    /// The session of the message came up: the field is empty.
-    pub fn compose_done(&mut self) { if let Some(reader) = self.open.as_mut().filter(|r| r.compose.sending) { reader.compose.clear(); } }
-    /// The start failed: the text stays and can be sent again.
-    pub fn compose_failed(&mut self) { if let Some(reader) = self.open.as_mut() { reader.compose.sending = false; } }
+    /// The message of `row`'s composer (shown or kept) reached its session: the field is empty.
+    pub fn compose_done(&mut self, row: u64) { if let Some(compose) = Self::composer_of(&mut self.open, &mut self.kept, row).filter(|c| c.sending) { compose.clear(); } }
+    /// The start of `row`'s message (shown or kept) failed: the text stays and can be sent again.
+    pub fn compose_failed(&mut self, row: u64) { if let Some(compose) = Self::composer_of(&mut self.open, &mut self.kept, row) { compose.sending = false; } }
     #[cfg(test)]
     pub fn compose_value(&self) -> Option<String> { self.open.as_ref().map(|r| r.compose.text()) }
     /// Whether the open reader's field waits for the answer of its message.
@@ -1940,7 +2087,7 @@ impl Ui {
     /// A start the window waited for failed: the owner is told; when it carried a reader's message (`reader`, its row),
     /// that field keeps its text and can send again (another reader's field is not touched).
     pub(super) fn reader_start_failed(&mut self, reader: Option<u64>, cx: &mut Cx) {
-        if reader.is_some() && self.reader.row() == reader { self.reader.compose_failed(); }
+        if let Some(reader) = reader { self.reader.compose_failed(reader); }
         if let Some(why) = self.state.note.clone() { self.toast_error(why, cx); }
     }
     /// After every layout: the input method stands at the caret of the field that has the keyboard (the composer or the search
@@ -2108,7 +2255,7 @@ mod tests {
         let (mut ui, mut cx) = rig();
         open(&mut ui, &mut cx, transcript());
         ui.run_script(ScriptAction::ReaderSearch("NEEDLE".into()), &mut cx);
-        assert!(ui.reader.counter().unwrap().ends_with("of 2"));
+        assert!(matches!(ui.reader.counter().as_deref(), Some("1 of 2" | "2 of 2")), "the counter in English: {:?}", ui.reader.counter());
         let first = ui.reader.current_block().unwrap();
         assert!(first == 10 || first == 990);
         assert!(laid(&ui, first), "the current hit is in the tree");
@@ -3100,12 +3247,111 @@ mod tests {
         ui.run_script(ScriptAction::ReaderSelect(1, 1), &mut cx);
         assert!(chosen_text(&ui).is_some());
         ui.reader.sync(None);
+        ui.reader.forget(1);
         ui.reader.sync(Some((1, Path::new("/nowhere/a.jsonl"))));
         assert!(ui.reader.finish(1, Ok(transcript())));
-        assert!(chosen_text(&ui).is_none(), "another opening: nothing selected");
+        assert!(chosen_text(&ui).is_none(), "the tab closed and opened again: nothing selected");
         let list = crate::ui::parse_script("reader-select 3 7;reader-copy").unwrap();
         assert!(matches!(list.as_slice(), [ScriptAction::ReaderSelect(3, 7), ScriptAction::ReaderCopy]));
         assert!(crate::ui::parse_script("reader-select 4 2").is_err() && crate::ui::parse_script("reader-select 0 2").is_err());
+    }
+    /// The paragraph at the top of the view (its block) and its place on the screen.
+    fn top(ui: &Ui) -> (u64, i64) { let r = ready_of(ui); let (i, s) = r.pager.first_visible().unwrap(); (r.pager.item(i).id, s) }
+    fn wheel(ui: &mut Ui, cx: &mut Cx, steps: f64) {
+        let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
+        ui.event(InputEvent::Wheel { x: f64::from(scroll.x + 60), y: f64::from(scroll.y + 60), horizontal_steps: 0.0, vertical_steps: steps, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, cx);
+    }
+    fn ask_of(ui: &Ui) -> u64 { ui.reader.open.as_ref().unwrap().reading.as_ref().unwrap().ask }
+    /// A5a-03: the answer of an older request of the row (the previous transcript asked, the row left and chosen again before
+    /// it came) is thrown away, and the newest one is shown. A5a-14: while one reading runs, only the newest one asked waits.
+    #[test]
+    fn a_late_answer_of_an_older_request_is_thrown_away_and_only_the_newest_waits() {
+        let (mut ui, mut cx, _) = file_rig(&Rc::default(), Some("/nowhere/old.jsonl"));
+        ui.run_script(ScriptAction::ReaderPrevious, &mut cx);
+        let older = ask_of(&ui);
+        assert_eq!(asked(&ui), ["/nowhere/a.jsonl", "/nowhere/old.jsonl"], "the previous one runs");
+        for _ in 0..3 { ui.reader.sync(None); ui.reader.sync(Some((1, Path::new("/nowhere/a.jsonl")))); }
+        let newest = ask_of(&ui);
+        assert!(newest > older);
+        assert_eq!(asked(&ui).len(), 2, "one runs: the others wait, and only the newest of them");
+        let mut old = transcript();
+        old.blocks[0].text = "the old file".into();
+        assert!(!ui.reader.landed(older, Ok(old)), "the older answer is not shown");
+        assert!(!ui.reader.is_ready());
+        assert_eq!(asked(&ui), ["/nowhere/a.jsonl", "/nowhere/old.jsonl", "/nowhere/a.jsonl"], "the newest one went to the worker");
+        assert_eq!(ui.reader.asked.last().map(|a| a.0), Some(newest));
+        assert!(!ui.reader.landed(newest - 1, Ok(transcript())), "a number not in flight");
+        assert!(ui.reader.landed(newest, Ok(transcript())));
+        assert_eq!(shown_file(&ui), "/nowhere/a.jsonl");
+        assert_eq!(ready_of(&ui).blocks[0].text, "message 0");
+    }
+    /// A5a-05: the reader of a row left for another and chosen again gets back its draft, its selection, its search and its
+    /// place (the text itself is read again); a kept composer takes the work and the answers of its row; the closed tab and the
+    /// row gone from the model lose it all.
+    #[test]
+    fn a_row_left_and_chosen_again_gives_back_its_draft_selection_search_and_place() {
+        let (mut ui, mut cx, _) = file_rig(&Rc::default(), None);
+        ui.run_script(ScriptAction::ReaderSelect(3, 5), &mut cx);
+        ui.run_script(ScriptAction::ReaderSearch("needle".into()), &mut cx);
+        ui.run_script(ScriptAction::ReaderStep(1), &mut cx);
+        wheel(&mut ui, &mut cx, -30.0);
+        ui.reader.compose_type("draft");
+        ui.rebuild(&mut cx);
+        let (chosen, counter, place) = (chosen_text(&ui), ui.reader.counter(), top(&ui));
+        assert!(chosen.is_some() && counter.as_deref().is_some_and(|c| c.ends_with(" of 2")) && !ready_of(&ui).pager.at_end(ready_of(&ui).viewport));
+        ui.reader.compose_sent();
+        ui.reader.sync(None);
+        assert!(ui.reader.compose_value().is_none(), "nothing is open");
+        // The kept composer: a picture saved meanwhile lands in it; the start of its message failed.
+        ui.reader.apply_work(1, Work::Saved(Ok((PathBuf::from("/tmp/p.png"), None))));
+        ui.reader.compose_failed(1);
+        ui.reader.retain(|_| true);
+        ui.reader.sync(Some((1, Path::new("/nowhere/a.jsonl"))));
+        assert_eq!(asked(&ui).len(), 2, "the text is read again");
+        assert_eq!((value(&ui).as_str(), ui.reader.compose_sending()), ("draft @/tmp/p.png ", Some(false)), "the draft is there before the text");
+        assert!(ui.reader.finish(1, Ok(transcript())));
+        ui.rebuild(&mut cx);
+        assert_eq!(chosen_text(&ui), chosen, "the selection");
+        assert_eq!((ui.reader.query(), ui.reader.counter()), (Some("needle"), counter), "the search and its hit");
+        assert_eq!(top(&ui), place, "the paragraph at the top, at its place");
+        // Changed blocks under the selection: it does not come back.
+        ui.reader.sync(None);
+        ui.reader.sync(Some((1, Path::new("/nowhere/a.jsonl"))));
+        let mut changed = transcript();
+        changed.blocks[1].text = "another text".into();
+        assert!(ui.reader.finish(1, Ok(changed)));
+        assert!(chosen_text(&ui).is_none() && ui.reader.query() == Some("needle"));
+        // The row went from the model / the tab closed: nothing is kept.
+        for gone in [true, false] {
+            ui.reader.sync(None);
+            if gone { ui.reader.retain(|row| row != 1); } else { ui.reader.forget(1); }
+            ui.reader.sync(Some((1, Path::new("/nowhere/a.jsonl"))));
+            assert!(ui.reader.finish(1, Ok(transcript())));
+            assert_eq!((value(&ui).as_str(), ui.reader.query()), ("", Some("")), "gone: {gone}");
+            ui.reader.compose_type("x");
+        }
+    }
+    /// The sample conversation read again is the same file (a selection given back to it stays).
+    #[test]
+    fn the_sample_read_twice_is_the_same_text() {
+        let a = sample_transcript();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert_eq!(fingerprint(&a.blocks), fingerprint(&sample_transcript().blocks));
+    }
+    /// A5a-11: another scale keeps the paragraph at the top of the view (at its place, in the new px) and the search's hit.
+    #[test]
+    fn a_new_scale_keeps_the_paragraph_at_the_top_and_the_hit() {
+        let (mut ui, mut cx, _) = file_rig(&Rc::default(), None);
+        ui.run_script(ScriptAction::ReaderSearch("needle".into()), &mut cx);
+        wheel(&mut ui, &mut cx, -30.0);
+        let (id, screen) = top(&ui);
+        let counter = ui.reader.counter();
+        assert!(id > 0 && !ready_of(&ui).pager.at_end(ready_of(&ui).viewport));
+        ui.resize(Size { w: 1405, h: 942 }, 168, &mut cx);
+        assert_eq!(ready_of(&ui).scale, 168);
+        assert_eq!(top(&ui), (id, screen * 168 / 120), "the same paragraph at the top");
+        assert_eq!(ui.reader.counter(), counter);
+        assert!(!ready_of(&ui).pager.at_end(ready_of(&ui).viewport), "not sent to the end");
     }
     /// The right button on the text opens its menu: Copy (dimmed without a selection) puts the selection on the clipboard,
     /// Select All selects all of it; the menu goes with the text.
