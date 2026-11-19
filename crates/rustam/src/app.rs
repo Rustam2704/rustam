@@ -379,11 +379,11 @@ impl<'a> Canvas<'a> {
         }
     }
     /// Put a picture in the canvas's own byte order (premultiplied R, G, B, A, rows of `src_width` pixels) at `dst`,
-    /// inside the clip; see [`copy_rows`].
-    pub fn copy_block(&mut self, dst: Rect, src: &[u8], src_width: u32) {
+    /// inside the clip; see [`copy_rows`]. Returns the bytes copied (for `--stats`).
+    pub fn copy_block(&mut self, dst: Rect, src: &[u8], src_width: u32) -> usize {
         let clip = self.clip;
         let stride = self.frame.pixmap.width() as usize;
-        copy_rows(self.frame.pixmap.data_mut(), stride, clip, dst, src, src_width);
+        copy_rows(self.frame.pixmap.data_mut(), stride, clip, dst, src, src_width)
     }
     pub fn measure_text(&mut self, value: &str, style: &text::TextStyle) -> Size {
         measure_text(self.text, value, style, self.scale120)
@@ -422,19 +422,20 @@ impl<'a> Canvas<'a> {
 }
 /// Copy the part of the picture `src` (rows of `src_width` pixels, 4 bytes each, the same byte order as `data`) that
 /// lands on `dst` ∩ `clip` into `data` (rows of `stride` pixels), one `copy_from_slice` per row. Pixels right of the
-/// picture's width and below its end are left as they were. `clip` lies inside `data`.
-fn copy_rows(data: &mut [u8], stride: usize, clip: Rect, dst: Rect, src: &[u8], src_width: u32) {
+/// picture's width and below its end are left as they were. `clip` lies inside `data`. Returns the bytes copied.
+fn copy_rows(data: &mut [u8], stride: usize, clip: Rect, dst: Rect, src: &[u8], src_width: u32) -> usize {
     let r = dst.intersect(clip);
     if r.empty() || src_width == 0 {
-        return;
+        return 0;
     }
     let src_width = src_width as usize;
     let sx0 = (r.x0 - dst.x0) as usize;
     // the columns of the picture that land in the rectangle
     let cols = ((r.x1 - r.x0) as usize).min(src_width.saturating_sub(sx0));
     if cols == 0 {
-        return;
+        return 0;
     }
+    let mut copied = 0;
     for y in r.y0..r.y1 {
         let si = ((y - dst.y0) as usize * src_width + sx0) * 4;
         let n = cols.min(src.len().saturating_sub(si) / 4);
@@ -443,7 +444,9 @@ fn copy_rows(data: &mut [u8], stride: usize, clip: Rect, dst: Rect, src: &[u8], 
         }
         let di = (y as usize * stride + r.x0 as usize) * 4;
         data[di..di + n * 4].copy_from_slice(&src[si..si + n * 4]);
+        copied += n * 4;
     }
+    copied
 }
 fn measure_text(engine: &mut Fonts, value: &str, style: &text::TextStyle, scale120: u32) -> Size {
     let mut style = style.clone();

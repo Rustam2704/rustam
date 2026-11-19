@@ -1322,3 +1322,35 @@ fn cancel_sends_nothing_and_a_second_finger_is_ignored() {
     p.event(finger(0, TouchPhase::Move, (5.0, 4.0 * h), 22), &mut cx);
     assert_eq!(p.core.display_offset(), 4, "the first finger still scrolls");
 }
+
+/// One changed row is copied into the canvas alone: the node marks the picture rows it painted, the window draws only
+/// what was marked, and the copy is cut by that clip. The rest of the canvas keeps what it held (a frame buffer of the
+/// compositor already shows it), and the bytes counted for `--stats` are one row's.
+#[test]
+fn one_changed_row_copies_only_its_pixels() {
+    let Ok(mut fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"\x1b[?25lL0\r\nL1\r\nL2\r\nL3\r\nL4\x1b[1;1H");
+    let bounds = Rect::new(0, 0, p.rect.x1, p.rect.y1);
+    let mut frame = crate::panel_render::frame::Canvas::new((bounds.x1 as u32, bounds.y1 as u32)).expect("a frame");
+    let marks = cx.take_marks(bounds);
+    p.draw(&mut Canvas::new(&mut frame, &mut fonts, 120), &marks);
+    let base = p.stats.copied();
+    // the canvas is painted over with a colour the terminal never draws: what the next pass copies shows through
+    let stamp = [1u8, 2, 3, 4];
+    frame.pixmap.data_mut().as_chunks_mut::<4>().0.fill(stamp);
+    // the frame signal of the first pass lets the next frame through
+    p.tick(Instant::now(), &mut cx);
+    out(&mut p, &mut cx, b"X");
+    let marks = cx.take_marks(bounds);
+    p.draw(&mut Canvas::new(&mut frame, &mut fonts, 120), &marks);
+    let (w, ch) = (p.image.width() as usize, p.image.cell_h as usize);
+    assert_eq!(p.stats.copied() - base, (w * ch * 4) as u64, "the bytes of one picture row of cells");
+    let stride = frame.pixmap.width() as usize;
+    let data = frame.pixmap.data();
+    for y in 0..p.image.height() as usize {
+        let row: Vec<&[u8]> = (0..w).map(|x| &data[(y * stride + x) * 4..(y * stride + x) * 4 + 4]).collect();
+        let stamped = row.iter().all(|px| *px == stamp);
+        assert_eq!(stamped, y >= ch, "pixel row {y}: only the first row of cells is copied");
+    }
+}

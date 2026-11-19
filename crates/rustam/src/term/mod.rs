@@ -64,6 +64,10 @@ struct StatsInner {
     take_us: Cell<u64>,
     paint_us: Cell<u64>,
     bytes: Cell<u64>,
+    /// Bytes of picture rows the node marked for redraw (row ranges × the picture's row bytes).
+    marked: Cell<u64>,
+    /// Bytes the node copied from its picture into the canvas.
+    copied: Cell<u64>,
 }
 
 /// Counters for `--stats`; clones share the numbers.
@@ -82,16 +86,21 @@ impl Stats {
     pub fn shifts(&self) -> u64 {
         self.0.shifts.get()
     }
+    pub fn copied(&self) -> u64 {
+        self.0.copied.get()
+    }
     pub fn print(&self) {
         let s = &self.0;
         println!(
-            "term: frames={} rows_painted={} shifts={} take_frame_us={} paint_row_us={} bytes_in={}",
+            "term: frames={} rows_painted={} shifts={} take_frame_us={} paint_row_us={} bytes_in={} marked_bytes={} copied_bytes={}",
             s.frames.get(),
             s.rows.get(),
             s.shifts.get(),
             s.take_us.get(),
             s.paint_us.get(),
-            s.bytes.get()
+            s.bytes.get(),
+            s.marked.get(),
+            s.copied.get()
         );
     }
 }
@@ -543,6 +552,8 @@ impl Pane {
         let (x0, x1) = (self.rect.x0, self.rect.x0 + self.image.width() as i32);
         let ch = self.image.cell_h as i32;
         for (top, bottom) in dirty {
+            let rows = u64::from(bottom - top) * u64::from(self.image.cell_h);
+            self.stats.bump(&self.stats.0.marked, rows * u64::from(self.image.width()) * 4);
             cx.mark(Rect::new(x0, self.rect.y0 + i32::from(top) * ch, x1, self.rect.y0 + i32::from(bottom) * ch));
         }
         true
@@ -748,7 +759,8 @@ impl Pane {
         let image = Rect::new(rect.x0, rect.y0, rect.x0 + self.image.width() as i32, rect.y0 + self.image.height() as i32);
         canvas.fill_rect(Rect::new(image.x1, rect.y0, strip.x0, rect.y1), bg);
         canvas.fill_rect(Rect::new(rect.x0, image.y1, strip.x0, rect.y1), bg);
-        canvas.copy_block(image, &self.image.data, self.image.width());
+        let copied = canvas.copy_block(image, &self.image.data, self.image.width());
+        self.stats.bump(&self.stats.0.copied, copied as u64);
         scrollbar::paint(canvas, strip, self.bar, scale);
         if let Some(text) = status {
             let bar = Rect::new(rect.x0, (rect.y1 - edge_px(24, scale) as i32).max(rect.y0), rect.x1, rect.y1);
