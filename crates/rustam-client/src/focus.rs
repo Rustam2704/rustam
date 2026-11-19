@@ -1,7 +1,8 @@
 //! Show the window of a foreign terminal (KWin script on Wayland, `xdotool` on X11) and open a process monitor.
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::{env, fs, path::PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::{env, fs, path::{Path, PathBuf}};
 use zbus::blocking::{Connection, Proxy};
 
 const KWIN: &str = "org.kde.KWin";
@@ -43,20 +44,31 @@ fn kwin_proxy<'a>(connection: &'a Connection, path: &'a str, interface: &'a str)
     Proxy::new(connection, KWIN, path, interface).map_err(|e| e.to_string())
 }
 
-// оригинал: `hub/sys/focus.rs:31`
+/// The name and the file of one request's KWin script, unique per request (this process's pid and its count of
+/// requests). KWin's `loadScript` refuses a name that is still loaded (it answers −1), so one fixed name made a request
+/// fail whenever an earlier script of that name was left loaded (its `unloadScript` did not go through) or a request
+/// ran at the same moment; a name of its own has nothing to collide with. The file is the request's own too.
+fn script_for_request(dir: &Path) -> (String, PathBuf) {
+    static REQUESTS: AtomicU64 = AtomicU64::new(0);
+    let name = format!("{SCRIPT_NAME}-{}-{}", std::process::id(), REQUESTS.fetch_add(1, Ordering::Relaxed));
+    let path = dir.join(format!("{name}.js"));
+    (name, path)
+}
+
+// оригинал: `hub/sys/focus.rs:31` (там имя скрипта постоянное; здесь — своё у каждого запроса, `script_for_request`)
 fn activate_kwin(pids: &[u32]) -> Result<(), String> {
     let dir = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).unwrap_or_else(env::temp_dir);
-    let script_path = dir.join(format!("rustam-focus-{}.js", std::process::id()));
+    let (script_name, script_path) = script_for_request(&dir);
     fs::write(&script_path, kwin_script(pids)).map_err(|e| e.to_string())?;
     let result = (|| {
         let connection = Connection::session().map_err(|e| e.to_string())?;
         let path = script_path.to_str().ok_or("Invalid script path")?;
         let scripting = kwin_proxy(&connection, SCRIPTING_PATH, SCRIPTING_IFACE)?;
-        let number: i32 = scripting.call("loadScript", &(path, SCRIPT_NAME)).map_err(|e| e.to_string())?;
+        let number: i32 = scripting.call("loadScript", &(path, script_name.as_str())).map_err(|e| e.to_string())?;
         let script_object = format!("/Scripting/Script{number}");
         let run = kwin_proxy(&connection, &script_object, SCRIPT_IFACE)
             .and_then(|script| script.call::<_, _, ()>("run", &()).map_err(|e| e.to_string()));
-        let unload = scripting.call::<_, _, bool>("unloadScript", &(SCRIPT_NAME,)).map(|_| ()).map_err(|e| e.to_string());
+        let unload = scripting.call::<_, _, bool>("unloadScript", &(script_name.as_str(),)).map(|_| ()).map_err(|e| e.to_string());
         run.and(unload)
     })();
     let _ = fs::remove_file(&script_path);
@@ -148,6 +160,18 @@ mod tests {
     fn script_text() {
         let expected = "const pids = [5, 7];\nfor (const w of workspace.windowList()) {\n    if (pids.indexOf(w.pid) >= 0) {\n        w.minimized = false;\n        workspace.activeWindow = w;\n        break;\n    }\n}\n";
         assert_eq!(kwin_script(&[5, 7]), expected);
+    }
+
+    #[test]
+    fn every_request_loads_its_script_under_a_name_of_its_own() {
+        let dir = Path::new("/run/user/test");
+        let (first, first_path) = script_for_request(dir);
+        let (second, second_path) = script_for_request(dir);
+        assert_ne!(first, second, "a script left loaded by one request would make KWin refuse the next");
+        assert_ne!(first_path, second_path);
+        let prefix = format!("rustam-focus-{}-", std::process::id());
+        assert!(first.starts_with(&prefix) && second.starts_with(&prefix), "{first} {second}");
+        assert_eq!(first_path, dir.join(format!("{first}.js")));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use calloop::{LoopHandle, RegistrationToken, channel};
 use zbus::{
-    blocking::{Connection, Proxy, connection::Builder},
+    blocking::{Connection, Proxy, connection::Builder, fdo::DBusProxy},
     fdo::{RequestNameFlags, RequestNameReply},
 };
 
@@ -57,15 +57,11 @@ pub fn parse_cli(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<C
     let mut cli = Cli { commands: Vec::new(), instance: None, rest: Vec::new() };
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            // Every path is only made absolute here; the window makes it canonical when it serves the command
+            // (`ui/commands.rs`), after `--open-new` has made a missing folder, which only then has a canonical path.
             "--select" | "--open-new" => {
-                let value = option_value(&mut args, &arg)?;
-                let path = resolve(cwd, &value);
-                let command = if arg == "--select" {
-                    Command::Select(path.canonicalize().unwrap_or(path))
-                } else {
-                    Command::OpenNew(path)
-                };
-                cli.commands.push(command);
+                let path = resolve(cwd, &option_value(&mut args, &arg)?);
+                cli.commands.push(if arg == "--select" { Command::Select(path) } else { Command::OpenNew(path) });
             }
             "--open-resume" => {
                 let path = resolve(cwd, &option_value(&mut args, &arg)?);
@@ -119,6 +115,9 @@ pub enum Claim<'l, D> {
 
 struct Hub { sender: channel::Sender<Request> }
 
+/// The answer of a first instance whose window loop is gone: it is closing, its name is about to be free.
+const CLOSING: &str = "window event loop is unavailable";
+
 #[zbus::interface(name = "dev.rustam.Hub1")]
 impl Hub {
     fn run(&self, commands: Vec<WireCommand>, activation_token: String) -> zbus::fdo::Result<()> {
@@ -127,12 +126,28 @@ impl Hub {
             .map_err(zbus::fdo::Error::InvalidArgs)?;
         let activation_token = if activation_token.is_empty() { None } else { Some(activation_token) };
         self.sender.send(Request { commands, activation_token })
-            .map_err(|_| zbus::fdo::Error::Failed("window event loop is unavailable".to_owned()))
+            .map_err(|_| zbus::fdo::Error::Failed(CLOSING.to_owned()))
     }
 }
 
 /// Claims the bus name, or forwards `own` to its current owner.
+///
+/// A launch that comes while the first instance is closing (its loop is gone, its connection not yet) is not a
+/// failure: the owner answers `CLOSING` (or leaves the bus before it answers), and this launch waits for the bus to
+/// announce that the name changed hands (`NameOwnerChanged`, subscribed to before the name is asked for, so no change
+/// is missed), then asks again: it becomes the first, or forwards to whoever took the name meanwhile.
 pub fn claim<'l, D: 'l>(
+    handle: &LoopHandle<'l, D>,
+    instance: Option<&str>,
+    own: Request,
+    on_request: impl FnMut(Request) + 'l,
+) -> Result<Claim<'l, D>, String> {
+    claim_on(Builder::session(), handle, instance, own, on_request)
+}
+
+/// `claim` on the bus that `bus` connects to (the session bus; a private bus in tests).
+fn claim_on<'l, D: 'l>(
+    bus: zbus::Result<Builder<'_>>,
     handle: &LoopHandle<'l, D>,
     instance: Option<&str>,
     own: Request,
@@ -140,41 +155,64 @@ pub fn claim<'l, D: 'l>(
 ) -> Result<Claim<'l, D>, String> {
     let name = bus_name(instance)?;
     let (sender, receiver) = channel::channel();
-    let connection = Builder::session()
+    let connection = bus
         .map_err(|e| e.to_string())?
         .serve_at(OBJECT_PATH, Hub { sender: sender.clone() })
         .map_err(|e| e.to_string())?
         .build()
         .map_err(|e| e.to_string())?;
-    match connection.request_name_with_flags(name.as_str(), RequestNameFlags::DoNotQueue.into()) {
-        Ok(RequestNameReply::PrimaryOwner) => {
-            let mut on_request = on_request;
-            let token = handle.insert_source(receiver, move |event, _, _| {
-                if let channel::Event::Msg(request) = event { on_request(request); }
-            }).map_err(|e| e.to_string())?;
-            if sender.send(own).is_err() {
-                handle.remove(token);
-                return Err("window event loop is unavailable".to_owned());
+    let mut changes = DBusProxy::new(&connection)
+        .and_then(|bus| bus.receive_name_owner_changed_with_args(&[(0, name.as_str())]))
+        .map_err(|e| e.to_string())?;
+    loop {
+        match connection.request_name_with_flags(name.as_str(), RequestNameFlags::DoNotQueue.into()) {
+            Ok(RequestNameReply::PrimaryOwner) => {
+                let mut on_request = on_request;
+                let token = handle.insert_source(receiver, move |event, _, _| {
+                    if let channel::Event::Msg(request) = event { on_request(request); }
+                }).map_err(|e| e.to_string())?;
+                if sender.send(own).is_err() {
+                    handle.remove(token);
+                    return Err(CLOSING.to_owned());
+                }
+                return Ok(Claim::First(Instance { _connection: connection, handle: handle.clone(), token }));
             }
-            Ok(Claim::First(Instance { connection, handle: handle.clone(), token }))
+            // With `DoNotQueue`, zbus reports an already-owned name as `NameTaken`.
+            Err(zbus::Error::NameTaken) | Ok(RequestNameReply::Exists) => {
+                let commands = own.commands.iter().map(Command::to_wire).collect::<Result<Vec<_>, _>>()?;
+                let proxy = Proxy::new(&connection, name.as_str(), OBJECT_PATH, INTERFACE)
+                    .map_err(|e| e.to_string())?;
+                match proxy.call::<_, _, ()>("Run", &(commands, own.activation_token.clone().unwrap_or_default())) {
+                    Ok(()) => return Ok(Claim::Forwarded),
+                    // The name was owned when it was asked for, so its leaving is (or will be) in `changes`.
+                    Err(error) if owner_leaving(&error) => {
+                        changes.next().ok_or("the bus closed while the first instance was closing")?;
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            Ok(reply) => return Err(format!("unexpected D-Bus name claim reply: {reply}")),
+            Err(e) => return Err(e.to_string()),
         }
-        // With `DoNotQueue`, zbus reports an already-owned name as `NameTaken`.
-        Err(zbus::Error::NameTaken) | Ok(RequestNameReply::Exists) => {
-            let commands = own.commands.iter().map(Command::to_wire).collect::<Result<Vec<_>, _>>()?;
-            let proxy = Proxy::new(&connection, name.as_str(), OBJECT_PATH, INTERFACE)
-                .map_err(|e| e.to_string())?;
-            proxy.call::<_, _, ()>("Run", &(commands, own.activation_token.unwrap_or_default()))
-                .map_err(|e| e.to_string())?;
-            Ok(Claim::Forwarded)
-        }
-        Ok(reply) => Err(format!("unexpected D-Bus name claim reply: {reply}")),
-        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The owner of the name is closing or already gone: its loop answered `CLOSING`, it left the bus without answering,
+/// or it was gone by the time the call came.
+fn owner_leaving(error: &zbus::Error) -> bool {
+    let zbus::Error::MethodError(name, text, _) = error else { return false };
+    match name.as_str() {
+        "org.freedesktop.DBus.Error.Failed" => text.as_deref() == Some(CLOSING),
+        "org.freedesktop.DBus.Error.NoReply" | "org.freedesktop.DBus.Error.ServiceUnknown"
+        | "org.freedesktop.DBus.Error.NameHasNoOwner" => true,
+        _ => false,
     }
 }
 
 /// Keeps the bus connection and calloop source alive for the first instance.
 pub struct Instance<'l, D> {
-    connection: Connection,
+    /// Held, not used: the name is the instance's while the connection lives; dropping it gives the name back.
+    _connection: Connection,
     handle: LoopHandle<'l, D>,
     token: RegistrationToken,
 }
@@ -182,7 +220,6 @@ pub struct Instance<'l, D> {
 impl<D> Drop for Instance<'_, D> {
     fn drop(&mut self) {
         self.handle.remove(self.token);
-        let _ = &self.connection;
     }
 }
 
@@ -207,9 +244,87 @@ mod tests {
     }
 
     #[test]
-    fn select_canonicalizes_existing_path() {
-        let cli = parse_cli(["--select".into(), "..".into()], Path::new("/tmp")).unwrap();
-        assert_eq!(cli.commands, vec![Command::Select(PathBuf::from("/"))]);
+    fn select_and_open_new_take_their_path_alike_and_leave_canonical_to_the_window() {
+        let args = ["--select", "..", "--open-new", ".."].map(str::to_owned);
+        let cli = parse_cli(args, Path::new("/tmp")).unwrap();
+        assert_eq!(cli.commands, vec![Command::Select(PathBuf::from("/tmp/..")), Command::OpenNew(PathBuf::from("/tmp/.."))]);
+    }
+
+    /// A bus of the test's own (`dbus-daemon` on a socket in a folder of its own); it ends with the value.
+    struct PrivateBus { daemon: std::process::Child, address: String, dir: PathBuf }
+    impl PrivateBus {
+        fn start(tag: &str) -> Self {
+            use std::io::BufRead;
+            let dir = std::env::temp_dir().join(format!("rustam-instance-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let config = dir.join("bus.conf");
+            std::fs::write(&config, format!(
+                "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \
+                 \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n<busconfig><type>session</type>\
+                 <listen>unix:path={}</listen><auth>EXTERNAL</auth><policy context=\"default\">\
+                 <allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/><allow own=\"*\"/></policy>\
+                 </busconfig>\n", dir.join("bus").display())).unwrap();
+            let mut daemon = std::process::Command::new("dbus-daemon")
+                .args(["--nofork", "--print-address"]).arg(format!("--config-file={}", config.display()))
+                .stdout(std::process::Stdio::piped()).spawn().expect("dbus-daemon");
+            let mut address = String::new();
+            std::io::BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address).unwrap();
+            Self { daemon, address: address.trim().to_owned(), dir }
+        }
+    }
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+            let _ = std::fs::remove_file(self.dir.join("bus"));
+            let _ = std::fs::remove_file(self.dir.join("bus.conf"));
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+
+    /// The first instance at the moment it closes: its loop is gone (the receiver dropped, as `Instance::drop` leaves
+    /// it), its connection still holds the name. It tells the test when a launch's request came.
+    struct Closing { hub: Hub, told: std::sync::mpsc::Sender<()> }
+    #[zbus::interface(name = "dev.rustam.Hub1")]
+    impl Closing {
+        fn run(&self, commands: Vec<WireCommand>, activation_token: String) -> zbus::fdo::Result<()> {
+            let _ = self.told.send(());
+            self.hub.run(commands, activation_token)
+        }
+    }
+
+    #[test]
+    fn a_launch_while_the_first_instance_closes_becomes_the_first() {
+        let bus = PrivateBus::start("closing");
+        let name = bus_name(Some("closing")).unwrap();
+        let (sender, receiver) = channel::channel();
+        drop(receiver);
+        let (told, came) = std::sync::mpsc::channel();
+        let first = Builder::address(bus.address.as_str()).unwrap()
+            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender }, told }).unwrap()
+            .name(name.as_str()).unwrap().build().unwrap();
+        let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: Some("t".into()) };
+        let address = bus.address.clone();
+        let sent = own.clone();
+        let second = std::thread::spawn(move || {
+            let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+            let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let log = std::rc::Rc::clone(&got);
+            let claim = claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some("closing"), sent,
+                move |request| log.borrow_mut().push(request));
+            let instance = match claim {
+                Ok(Claim::First(instance)) => instance,
+                Ok(Claim::Forwarded) => panic!("forwarded to an instance that is closing"),
+                Err(error) => panic!("the second launch failed: {error}"),
+            };
+            event_loop.dispatch(Some(std::time::Duration::ZERO), &mut ()).unwrap();
+            drop(instance);
+            got.take()
+        });
+        // The second launch reached the closing first; now the first leaves the bus.
+        came.recv_timeout(std::time::Duration::from_secs(20)).expect("the second launch never called the first");
+        drop(first);
+        assert_eq!(second.join().expect("the second launch"), [own], "the second launch serves its own request");
     }
 
     #[test]

@@ -2,15 +2,17 @@
 //!
 //! Who owns what:
 //! - the item on the bus, its pictures and the clock of its glow belong to `rustam-tray::Tray`; this file only names
-//!   the state that the model stands for (`summary`) and tells it when it changes (`Badge`);
-//! - the one copy of "what the icon shows" is `Badge::shown`; the model is the only source of the state, so the
-//!   icon is set from `apply_model` and from nowhere else, and not at all when the summary stayed the same;
-//! - without `--tray` there is no `Tray` and no `Badge`: nothing is put on the bus (the old hub's icon is the owner's
-//!   until it is replaced).
+//!   the state that the model stands for (`summary`) and hands it the summary on every new model;
+//! - the one copy of "what the icon shows" is the tray's own (`rustam-tray`, its clock): the same state again changes
+//!   nothing there, so this file keeps no second copy. The model is the only source of the state, so the icon is set
+//!   from `apply_model` and from nowhere else;
+//! - without `--tray` there is no `Tray`: nothing is put on the bus (the old hub's icon is the owner's until it is
+//!   replaced).
 //!
 //! A click on the icon puts an empty request into the inbox of the instance transport: the loop wakes and `wake`
-//! takes it as it takes a request of a second launch. The tray item gives no activation token (the panel sends only
-//! the pointer position), so there is no token for the compositor to raise the window with; see the report.
+//! takes it as it takes a request of a second launch. The request carries the XDG activation token the panel handed
+//! the item just before the click (`ProvideXdgActivationToken`, which Plasma's tray sends before `Activate`), and the
+//! window raises itself with it.
 use calloop::LoopHandle;
 use rustam_instance::Request;
 use rustam_tray::{AppState, Tray, TrayConfig, strongest};
@@ -39,18 +41,7 @@ pub fn summary(model: &Model) -> AppState {
     strongest(sessions.chain(background))
 }
 
-/// What the icon shows now: `change` answers whether the state is a new one.
-#[derive(Default)]
-pub struct Badge { shown: Option<AppState> }
-impl Badge {
-    pub fn change(&mut self, state: AppState) -> Option<AppState> {
-        if self.shown == Some(state) { return None; }
-        self.shown = Some(state);
-        Some(state)
-    }
-}
-
-/// Where a new state goes: the tray item, or (in tests) a record of the calls.
+/// Where the summary goes: the tray item, or (in tests) a record of the calls.
 pub enum Sink {
     Item(Tray<'static, Win>),
     #[cfg(test)]
@@ -65,7 +56,7 @@ impl Sink {
         }
     }
 }
-pub struct Link { badge: Badge, sink: Sink }
+pub struct Link { sink: Sink }
 
 /// The name of the item: the window's name on the bus, with the instance suffix when there is one.
 pub fn config(instance: Option<&str>) -> Result<TrayConfig, String> {
@@ -80,19 +71,18 @@ impl Ui {
         let Some(config) = self.tray_wanted.take() else { return };
         let Some(inbox) = self.inbox.clone() else { return };
         match Tray::new(handle, config, move |token| click(&inbox, token)) {
-            Ok(tray) => { self.tray = Some(Link { badge: Badge::default(), sink: Sink::Item(tray) }); self.sync_tray(); }
+            Ok(tray) => { self.tray = Some(Link { sink: Sink::Item(tray) }); self.sync_tray(); }
             Err(error) => eprintln!("rustam: tray: {error}"),
         }
     }
-    /// The model changed: the icon follows when the summary is another one.
+    /// The model changed: the tray gets the summary; it changes the icon only when the summary is another one.
     pub(super) fn sync_tray(&mut self) {
-        let state = summary(&self.model);
-        if let Some(link) = &mut self.tray && let Some(state) = link.badge.change(state) { link.sink.set(state); }
+        if let Some(link) = &self.tray { link.sink.set(summary(&self.model)); }
     }
     #[cfg(test)]
     pub fn record_tray(&mut self) -> std::rc::Rc<std::cell::RefCell<Vec<AppState>>> {
         let log = std::rc::Rc::default();
-        self.tray = Some(Link { badge: Badge::default(), sink: Sink::Record(std::rc::Rc::clone(&log)) });
+        self.tray = Some(Link { sink: Sink::Record(std::rc::Rc::clone(&log)) });
         self.sync_tray();
         log
     }
@@ -137,27 +127,17 @@ mod tests {
     }
 
     #[test]
-    fn the_icon_is_set_only_when_the_summary_changes() {
-        let mut badge = Badge::default();
-        assert_eq!(badge.change(AppState::Quiet), Some(AppState::Quiet), "the first state is shown");
-        assert_eq!(badge.change(AppState::Quiet), None);
-        assert_eq!(badge.change(AppState::Working), Some(AppState::Working));
-        assert_eq!(badge.change(AppState::Working), None);
-        assert_eq!(badge.change(AppState::Quiet), Some(AppState::Quiet));
-    }
-
-    #[test]
-    fn the_window_tells_the_tray_when_its_model_changes_and_not_when_the_summary_stays() {
+    fn the_window_hands_the_tray_the_summary_of_every_model_and_keeps_no_copy_of_it() {
+        // The one copy of what the icon shows is the tray's (`rustam-tray`: the same state again changes nothing
+        // there); the window keeps none, so a model with the same summary still goes to the tray, which ignores it.
         let mut ui = ui_with_model(with(vec![], vec![]));
         let calls = ui.record_tray();
         assert_eq!(calls.borrow().as_slice(), [AppState::Quiet]);
         let mut cx = crate::app::Cx::default();
         ui.apply_model(with(vec![row(Status::Working, None)], vec![]), &mut cx);
         ui.apply_model(with(vec![row(Status::Working, None), row(Status::Working, None)], vec![]), &mut cx);
-        assert_eq!(calls.borrow().as_slice(), [AppState::Quiet, AppState::Working], "a second working session changes nothing");
         ui.apply_model(with(vec![row(Status::Blocked, None)], vec![]), &mut cx);
-        assert_eq!(calls.borrow().last(), Some(&AppState::Attention));
-        assert_eq!(calls.borrow().len(), 3);
+        assert_eq!(calls.borrow().as_slice(), [AppState::Quiet, AppState::Working, AppState::Working, AppState::Attention]);
     }
 
     #[test]
