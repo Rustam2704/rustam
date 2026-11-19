@@ -23,11 +23,16 @@ pub fn char_width(c: char) -> Option<usize> {
     unicode_width::UnicodeWidthChar::width(c)
 }
 
+/// The colors the core draws its cells with, all of them: the window hands the one table in (`TermCore::new`,
+/// `set_palette`), the core keeps no colors of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub fg: [u8; 3],
     pub bg: [u8; 3],
     pub cursor: [u8; 3],
+    /// Text and background of selected cells (VTE's highlight colors).
+    pub selection_fg: [u8; 3],
+    pub selection_bg: [u8; 3],
     pub ansi: [[u8; 3]; 16],
 }
 
@@ -178,8 +183,6 @@ pub struct TermCore {
     /// The window draws something of its own on the cursor's cell (`set_caret_drawn`).
     caret_drawn: bool,
     full: bool,
-    selection_fg: [u8; 3],
-    selection_bg: [u8; 3],
 }
 
 impl TermCore {
@@ -215,8 +218,6 @@ impl TermCore {
             shown_colors: Colors::default(),
             caret_drawn: false,
             full: true,
-            selection_fg: [0x0C; 3],
-            selection_bg: [0xF3; 3],
         }
     }
 
@@ -416,8 +417,8 @@ impl TermCore {
             fg = bg;
         }
         if selected {
-            fg = self.selection_fg;
-            bg = self.selection_bg;
+            fg = self.palette.selection_fg;
+            bg = self.palette.selection_bg;
         }
         let underline = if flags.contains(Flags::DOUBLE_UNDERLINE) {
             Underline::Double
@@ -644,12 +645,6 @@ impl TermCore {
         self.term
             .selection_to_string()
             .filter(|text| !text.is_empty())
-    }
-
-    pub fn set_selection_colors(&mut self, fg: [u8; 3], bg: [u8; 3]) {
-        self.selection_fg = fg;
-        self.selection_bg = bg;
-        self.full = true;
     }
 
     /// Characters of a visible row without trailing blanks.
@@ -967,6 +962,8 @@ mod tests {
             fg: [230, 231, 232],
             bg: [1, 2, 3],
             cursor: [255; 3],
+            selection_fg: [0x0C; 3],
+            selection_bg: [0xF3; 3],
             ansi,
         }
     }
@@ -1239,7 +1236,8 @@ mod tests {
         assert_eq!(cells.len(), 6);
         assert_eq!((cells[0].fg, cells[0].bg), ([0x0C; 3], [0xF3; 3]));
         assert_eq!((cells[5].c, cells[5].bg), (' ', [0xF3; 3]));
-        term.set_selection_colors([1, 2, 3], [4, 5, 6]);
+        // the selection's colors are the palette's, not the core's own
+        term.set_palette(Palette { selection_fg: [1, 2, 3], selection_bg: [4, 5, 6], ..palette() });
         assert_eq!(
             (term.row(0)[4].fg, term.row(0)[4].bg),
             ([1, 2, 3], [4, 5, 6])
@@ -1381,7 +1379,7 @@ mod tests {
         term.take_frame();
         term.feed(b"\x1b]104\x07");
         assert!(term.take_frame().full, "a reset of the whole table");
-        term.set_selection_colors([1; 3], [2; 3]);
+        term.set_palette(Palette { selection_fg: [1; 3], selection_bg: [2; 3], ..palette() });
         assert!(term.take_frame().full, "the selection's colors");
     }
 

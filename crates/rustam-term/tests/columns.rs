@@ -3,7 +3,7 @@
 use rustam_term::{Palette, RowChar, TermCore};
 
 fn core(cols: u16, rows: u16) -> TermCore {
-    let palette = Palette { fg: [255; 3], bg: [0; 3], cursor: [255; 3], ansi: [[0; 3]; 16] };
+    let palette = Palette { fg: [255; 3], bg: [0; 3], cursor: [255; 3], selection_fg: [0; 3], selection_bg: [255; 3], ansi: [[0; 3]; 16] };
     TermCore::new(cols, rows, 100, palette)
 }
 
