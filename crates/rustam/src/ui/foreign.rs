@@ -6,6 +6,7 @@
 //! The calls to the outside world (the window activation, the start of the monitor) are `Hooks`, replaceable in tests.
 use super::Ui;
 use super::view::selected_foreign;
+use crate::app::Cx;
 
 impl Ui {
     fn foreign_pid(&self) -> Option<u32> { selected_foreign(&self.model, &self.state).and_then(|row| row.foreign_pid) }
@@ -41,9 +42,9 @@ impl Ui {
         true
     }
     /// "Read": the reader of this conversation takes the work area in place of the card.
-    pub(super) fn foreign_read(&mut self) -> bool {
+    pub(super) fn foreign_read(&mut self, cx: &mut Cx) -> bool {
         let Some(id) = selected_foreign(&self.model, &self.state).filter(|row| row.transcript.is_some()).map(|row| row.id) else { return false };
-        self.state.reading = Some(id);
+        self.reselect(cx, |s| s.reading = Some(id));
         self.sync_pane(true);
         true
     }

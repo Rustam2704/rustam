@@ -36,6 +36,7 @@ pub use self::script::{PointerStep, Schedule, ScriptAction, parse_script};
 #[cfg(test)]
 use self::script::key_events;
 mod search;
+mod selection;
 mod settings;
 mod settings_dialog;
 mod text;
@@ -133,7 +134,7 @@ const CLICK_OWNERS: [ClickOwner; 18] = [
     |ui, key, cx| ui.menu.as_ref().and_then(|m| menu::item_index(key, m.items.len())).map(|k| Clicked::changed(ui.choose_item(k, cx))),
     |ui, key, cx| ui.overview_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.search_click(key, cx).map(Clicked::changed),
-    |ui, key, _| ui.click_project(key),
+    |ui, key, cx| ui.click_project(key, cx),
     Ui::click_session,
     |ui, key, cx| ui.click_background(key, cx),
     |ui, key, cx| ui.reader_click(key, cx).map(Clicked::changed),
@@ -156,17 +157,17 @@ impl Fixed {
     fn from_key(key: Key) -> Option<Fixed> { Fixed::ALL.into_iter().find(|f| Key::from_text(f.name()) == key) }
 }
 impl Ui {
-    fn click_project(&mut self, key: Key) -> Option<Clicked> {
+    fn click_project(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
         let id = self.model.projects.iter().find(|p| project_key(p.id) == key).map(|p| p.id)?;
         self.link.cancel_restore();
-        let moved = self.select_project(id);
+        let moved = self.select_project(id, cx);
         if moved { self.persist_project(); }
         Some(Clicked::changed(moved))
     }
     fn click_session(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
         let (id, has_terminal) = self.model.sessions.iter().find(|s| session_key(s.id) == key).map(|s| (s.id, s.terminal.is_some()))?;
         self.link.cancel_restore();
-        let moved = self.select_session(id);
+        let moved = self.select_session(id, cx);
         let mut changed = moved;
         if moved { self.persist_tab(); }
         // The row of the open reader chosen again: back from the previous transcript, or the file read again.
@@ -184,8 +185,8 @@ impl Ui {
             Fixed::ReaderTools => self.reader.tools(),
             Fixed::Overview => {
                 self.link.cancel_restore();
-                self.state.reading = None;
-                let left = self.state.selected_session.take().is_some();
+                let left = self.state.selected_session.is_some();
+                self.reselect(cx, |s| { s.session = None; s.reading = None; });
                 if left { self.persist_tab(); }
                 left
             }
@@ -195,10 +196,10 @@ impl Ui {
             Fixed::NewProject => self.open_new_project(None, cx),
             Fixed::ForeignShow => self.foreign_show(),
             Fixed::ForeignMonitor => self.foreign_monitor(),
-            Fixed::ForeignRead => self.foreign_read(),
+            Fixed::ForeignRead => self.foreign_read(cx),
             Fixed::ResumeTab => self.resume_tab(cx),
-            Fixed::DropTab => self.drop_tab(),
-            Fixed::ReadTab => self.read_tab(),
+            Fixed::DropTab => self.drop_tab(cx),
+            Fixed::ReadTab => self.read_tab(cx),
         }
     }
     /// The headers that fold: the four sections of the project column, the delegates, the sessions.
@@ -333,15 +334,16 @@ impl Ui {
             // The project of the last run, when it is still there; otherwise the one of the launch folder.
             let restored = if first { self.restored_project() } else { None };
             let cwd = std::env::current_dir().unwrap_or_default();
-            if let Some(id) = restored.or_else(|| initial_selection(&self.model, &cwd)) { self.state.selected_project = id; self.state.tree.scroll.remove(&view::SESSION_SCROLL); }
+            if let Some(id) = restored.or_else(|| initial_selection(&self.model, &cwd)) { self.reselect(cx, |s| s.project = id); }
             // The home project, as the old hub at start: registered when missing, selected without a project of the last run.
             if first && let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) { self.start_home(&home, restored.is_some(), cx); }
         }
         // The project the dialog just made, once the model holds it.
-        self.resolve_new_project();
-        if self.state.selected_session.is_some_and(|id| !self.model.sessions.iter().any(|s| s.id == id && s.project_id == self.state.selected_project)) { self.state.selected_session = None; }
-        if self.state.reading.is_some() && self.state.reading != self.state.selected_session { self.state.reading = None; }
-        let by_owner = self.resolve_want().unwrap_or(false);
+        self.resolve_new_project(cx);
+        // A row that went from the model is no longer chosen, nor read; the page of a project that went is left (`reselect`).
+        let row_went = self.state.selected_session.is_some_and(|id| !self.model.sessions.iter().any(|s| s.id == id && s.project_id == self.state.selected_project));
+        self.reselect(cx, |s| if row_went { s.session = None; });
+        let by_owner = self.resolve_want(cx).unwrap_or(false);
         self.sync_pane(by_owner);
         // The row in the hand stays while the new lists (and the selection they follow) still have it.
         self.reorder_keep();
@@ -478,19 +480,14 @@ impl Ui {
         self.players.sync(&placements, cx.now(), cx);
         (count, area)
     }
-    fn select_project(&mut self, id: u64) -> bool {
+    fn select_project(&mut self, id: u64, cx: &mut Cx) -> bool {
         if self.state.selected_project == id || !self.model.projects.iter().any(|p| p.id == id) { return false; }
-        self.state.selected_project = id;
-        self.state.selected_session = None;
-        self.state.delegates_open = false;
-        self.state.reading = None;
-        self.state.tree.scroll.remove(&view::SESSION_SCROLL);
-        true
+        self.reselect(cx, |s| *s = selection::Selection { project: id, session: None, reading: None })
     }
     /// The script's `open-session ID`: the row whose terminal is the session ID is selected (its project first). A window
     /// without data behind it (the sample) has no row for a session started beside it: the row comes in the selected
     /// project as the data makes the row of a rustam session that has no transcript yet (`data::own_row`), then it is selected.
-    fn open_session(&mut self, session: &str) -> bool {
+    fn open_session(&mut self, session: &str, cx: &mut Cx) -> bool {
         let found = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(session)).map(|s| (s.project_id, s.id));
         let (project, id) = match found {
             Some(found) => found,
@@ -504,12 +501,12 @@ impl Ui {
             }
             None => return false,
         };
-        if self.state.selected_project != project && self.select_project(project) { self.persist_project(); }
-        self.select_session(id)
+        if self.state.selected_project != project && self.select_project(project, cx) { self.persist_project(); }
+        self.select_session(id, cx)
     }
-    fn select_session(&mut self, id: u64) -> bool {
+    fn select_session(&mut self, id: u64, cx: &mut Cx) -> bool {
         if self.state.selected_session == Some(id) || !self.model.sessions.iter().any(|s| s.id == id && s.project_id == self.state.selected_project) { return false; }
-        self.state.selected_session = Some(id); self.state.reading = None; true
+        self.reselect(cx, |s| { s.session = Some(id); s.reading = None; })
     }
     fn apply(&mut self, outcome: Outcome, cx: &mut Cx) -> (usize, u64) {
         let mut changed = outcome.changed;
@@ -569,7 +566,7 @@ impl Ui {
     /// A row of the session column chosen by the owner (a click, Ctrl+Tab, Ctrl+1..9): the same steps as the click.
     fn choose_session(&mut self, id: u64, cx: &mut Cx) -> (usize, u64) {
         self.link.cancel_restore();
-        if !self.select_session(id) { return (0, 0); }
+        if !self.select_session(id, cx) { return (0, 0); }
         self.persist_tab(); self.sync_pane(true);
         if self.pane.is_some() { self.focus_term = true; }
         self.rebuild(cx)
@@ -756,7 +753,6 @@ impl Content for Ui {
             self.win_focus = focused;
             if !focused && (self.close_menu() | self.close_chrome() | self.icon_close(cx) | self.move_close(cx) | self.quick_close(cx) | self.end_edit(true, cx) | self.search_blur(cx)) { self.rebuild(cx); }
         } else { self.event_inner(ev, cx); }
-        self.overview_leave(cx);
         self.sync_pane_focus(cx);
         self.ask_save_time(cx);
     }
@@ -812,7 +808,6 @@ impl Content for Ui {
         self.session_news(model, events, cx);
         self.take_registry(cx);
         self.run_commands(cx);
-        self.overview_leave(cx);
         self.sync_pane_focus(cx);
         self.with_pane(cx, |pane, cx| pane.wake(cx));
         self.ask_save_time(cx);
@@ -839,7 +834,6 @@ impl Content for Ui {
         if self.usage.ring_timer(now) { self.rebuild(cx); }
         self.reader_edge(now, cx);
         if self.save_timer(now) { self.rebuild(cx); }
-        self.overview_leave(cx);
         self.sync_pane_focus(cx);
         self.ask_save_time(cx);
     }

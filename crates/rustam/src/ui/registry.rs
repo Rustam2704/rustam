@@ -353,7 +353,7 @@ impl Ui {
         if listed.is_none() && self.registry.reading() { self.registry.home = Some((home.to_path_buf(), restored)); return; }
         match listed {
             Some(_) if restored => {}
-            Some(id) => { self.state.selected_project = id; self.state.tree.scroll.remove(&super::view::SESSION_SCROLL); }
+            Some(id) => { self.reselect(cx, |s| s.project = id); }
             None if !self.registry_writable() => {}
             None => {
                 let (dir, select) = (home.to_path_buf(), (!restored).then_some(self.state.selected_project));

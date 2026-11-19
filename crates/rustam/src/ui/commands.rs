@@ -84,9 +84,9 @@ impl Ui {
         if registered {
             // The model holds the project once the watch brings the registry's change: it is chosen then.
             self.new_project.want = Some(super::new_project::Want { dir: path.clone(), from: self.state.selected_project });
-            self.resolve_new_project();
+            self.resolve_new_project(cx);
         } else {
-            changed |= self.select_project(id);
+            changed |= self.select_project(id, cx);
             if changed { self.persist_project(); }
         }
         if let Some(resume) = start { changed |= self.begin(path, id, &name, None, resume, None, cx); }

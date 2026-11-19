@@ -182,7 +182,7 @@ impl Ui {
             Ok(dir) => {
                 self.close_dialog(cx);
                 self.new_project.want = Some(Want { dir: dir.clone(), from: self.state.selected_project });
-                self.resolve_new_project();
+                self.resolve_new_project(cx);
                 if start {
                     let name = dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned());
                     // The id the project gets in the model (`data::path_id` of the registry's canonical path).
@@ -194,12 +194,12 @@ impl Ui {
         self.rebuild(cx);
     }
     /// The project the dialog made is chosen as soon as the model holds it (unless the owner chose another one since).
-    pub(super) fn resolve_new_project(&mut self) {
+    pub(super) fn resolve_new_project(&mut self, cx: &mut Cx) {
         let Some(want) = &self.new_project.want else { return };
         if self.state.selected_project != want.from { self.new_project.want = None; return; }
         let Some(id) = self.model.projects.iter().find(|p| p.dir == want.dir).map(|p| p.id) else { return };
         self.new_project.want = None;
-        if self.select_project(id) { self.persist_project(); }
+        if self.select_project(id, cx) { self.persist_project(); }
     }
 }
 

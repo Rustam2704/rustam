@@ -246,17 +246,17 @@ impl Ui {
             ScriptAction::SelectProject(n) => {
                 let id = usize::try_from(n).ok().and_then(|n| self.model.projects.get(n)).map(|p| p.id);
                 self.link.cancel_restore();
-                if id.is_some_and(|id| self.select_project(id)) { self.persist_project(); self.sync_pane(false); self.rebuild(cx) } else { (0, 0) }
+                if id.is_some_and(|id| self.select_project(id, cx)) { self.persist_project(); self.sync_pane(false); self.rebuild(cx) } else { (0, 0) }
             }
             ScriptAction::SelectSession(n) => {
                 let selected = self.state.selected_project;
                 let id = usize::try_from(n).ok().and_then(|n| self.model.sessions.iter().filter(|s| s.project_id == selected).nth(n)).map(|s| s.id);
                 self.link.cancel_restore();
-                if id.is_some_and(|id| self.select_session(id)) { self.persist_tab(); self.sync_pane(true); self.rebuild(cx) } else { (0, 0) }
+                if id.is_some_and(|id| self.select_session(id, cx)) { self.persist_tab(); self.sync_pane(true); self.rebuild(cx) } else { (0, 0) }
             }
             ScriptAction::OpenSession(session) => {
                 self.link.cancel_restore();
-                if self.open_session(&session) { self.persist_tab(); self.sync_pane(true); self.rebuild(cx) } else { (0, 0) }
+                if self.open_session(&session, cx) { self.persist_tab(); self.sync_pane(true); self.rebuild(cx) } else { (0, 0) }
             }
             ScriptAction::Fold(side) => { self.fold(side); self.rebuild(cx) }
             ScriptAction::TogglePanel => self.run_chord(Chord::TogglePanel, cx),
@@ -285,10 +285,10 @@ impl Ui {
             ScriptAction::Quick(step) => self.script_quick(step, cx),
             ScriptAction::AccountItem(k) => if self.chrome_click(account::item_key(k), cx) == Some(true) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ResumeTab => if self.resume_tab(cx) { self.rebuild(cx) } else { (0, 0) },
-            ScriptAction::DropTab => if self.drop_tab() { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::DropTab => if self.drop_tab(cx) { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
             ScriptAction::Bar(act) => if self.bar_do(act) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::BarTool(tool) => if self.bar_tool(tool, cx) { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
-            ScriptAction::ReadTab => if self.read_tab() { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ReadTab => if self.read_tab(cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ScrollProjects(dy) => {
                 let Some(item) = self.laid.get(PROJECT_SCROLL) else { return (0, 0) };
                 let p = Point { x: item.rect.x + 8, y: item.rect.y + 8 };

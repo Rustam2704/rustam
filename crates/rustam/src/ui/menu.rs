@@ -400,8 +400,8 @@ impl Ui {
                 // a held last screen the reader takes its place; otherwise the same steps as a click on the row: the reader
                 // opens in the work area.
                 self.link.cancel_restore();
-                if self.read_live(id) || self.read_held(id) { return; }
-                if self.select_session(id) { self.persist_tab(); self.sync_pane(true); }
+                if self.read_live(id, cx) || self.read_held(id) { return; }
+                if self.select_session(id, cx) { self.persist_tab(); self.sync_pane(true); }
             }
             (Act::Attach, Target::Background(id)) => { self.attach_background(id, cx); }
             (Act::GenerateSummaries, Target::Window) => { self.generate_summaries(cx); }

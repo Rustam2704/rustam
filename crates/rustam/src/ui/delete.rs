@@ -231,7 +231,7 @@ impl Ui {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let next = self.model.projects.iter().find(|p| p.id != id && home.as_ref().is_some_and(|h| *h == p.dir))
             .or_else(|| self.model.projects.iter().find(|p| p.id != id)).map(|p| p.id);
-        if let Some(next) = next && self.select_project(next) { self.persist_project(); self.persist_tab(); self.sync_pane(false); }
+        if let Some(next) = next && self.select_project(next, cx) { self.persist_project(); self.persist_tab(); self.sync_pane(false); }
     }
 
     // ---- a background job ----

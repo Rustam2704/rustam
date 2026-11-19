@@ -319,7 +319,7 @@ impl Ui {
     pub(super) fn bar_tool(&mut self, tool: Tool, cx: &mut Cx) -> bool {
         match tool {
             Tool::EndedResume => self.ended_resume(cx),
-            Tool::EndedClose => self.ended_close(),
+            Tool::EndedClose => self.ended_close(cx),
             _ => {
                 // The row of the bar: the live session's, or the one that stands for a held last screen.
                 let live = self.bar_target().and_then(|(id, _)| self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id.as_str())).map(|s| s.id));
@@ -678,7 +678,7 @@ mod tests {
         assert_eq!(labels, ["Resume session", "Read transcript", "Discard"]);
         assert!(disabled(&ui, Key::from_text("resume-tab")) && disabled(&ui, Key::from_text("read-tab")) && !disabled(&ui, Key::from_text("drop-tab")));
         assert_eq!(find(&ui.root, Key::from_text("resume-tab")).unwrap().behave.tooltip.as_deref(), Some("No conversation id was recorded for this tab"));
-        assert!(!ui.read_tab(), "no transcript: nothing to read");
+        assert!(!ui.read_tab(&mut cx), "no transcript: nothing to read");
         let mark = find(&ui.root, session_key(9)).unwrap();
         assert!(find(mark, session_key(9).child_text("ring")).is_some() && find(mark, session_key(9).child_text("stop")).is_none());
         // With a transcript file "Read transcript" opens the reader of the row.

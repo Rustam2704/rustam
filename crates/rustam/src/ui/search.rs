@@ -249,22 +249,22 @@ impl Ui {
         if key == delegates_group_key() { return Some(self.search_toggle_delegates()); }
         let (picks, delegates) = found(&self.model, &self.search.query());
         // A delegate's run is chosen as a found conversation is; it is no row of the arrows' walk, the highlight stays.
-        if let Some(&(project, row)) = delegates.iter().find(|(_, row)| delegate_hit_key(*row) == key) { return Some(self.search_choose(project, Some(row))); }
+        if let Some(&(project, row)) = delegates.iter().find(|(_, row)| delegate_hit_key(*row) == key) { return Some(self.search_choose(project, Some(row), cx)); }
         let at = picks.iter().position(|p| p.key() == key)?;
-        Some(self.search_pick(at, picks[at]))
+        Some(self.search_pick(at, picks[at], cx))
     }
     /// The choice of a result: the same steps as a click on a row of the lists. The project is chosen; a conversation
     /// is chosen in it, and a conversation with a terminal takes the keyboard.
-    fn search_pick(&mut self, at: usize, pick: Pick) -> bool {
+    fn search_pick(&mut self, at: usize, pick: Pick, cx: &mut Cx) -> bool {
         let (project, row) = match pick { Pick::Project(id) => (id, None), Pick::Session { project, row } => (project, Some(row)) };
-        self.search_choose(project, row) | self.search.cursor.replace(at).is_none_or(|old| old != at)
+        self.search_choose(project, row, cx) | self.search.cursor.replace(at).is_none_or(|old| old != at)
     }
     /// The project, and a conversation in it, chosen from the results. True when the selection moved.
-    fn search_choose(&mut self, project: u64, row: Option<u64>) -> bool {
+    fn search_choose(&mut self, project: u64, row: Option<u64>, cx: &mut Cx) -> bool {
         self.link.cancel_restore();
-        let mut changed = self.select_project(project);
+        let mut changed = self.select_project(project, cx);
         if changed { self.persist_project(); }
-        let moved = row.is_some_and(|row| self.select_session(row));
+        let moved = row.is_some_and(|row| self.select_session(row, cx));
         if moved { self.persist_tab(); changed = true; }
         self.sync_pane(moved);
         if moved && self.pane.is_some() { self.focus_term = true; }
@@ -274,7 +274,7 @@ impl Ui {
     fn search_enter(&mut self, at: usize, cx: &mut Cx) -> bool {
         let Some(&pick) = self.search_picks().get(at) else { return false };
         self.search_blur(cx);
-        self.search_pick(at, pick);
+        self.search_pick(at, pick, cx);
         true
     }
     /// The highlighted row one step on (`delta` is 1 or -1); the list scrolls to show it.
