@@ -157,6 +157,8 @@ impl World {
     pub fn failed(&mut self, error: &str) { self.note = Some(format!("Could not load: {error}")); self.loaded = true; }
     pub fn loaded(&self) -> bool { self.loaded }
     pub fn live(&self) -> &[LiveSession] { &self.live }
+    /// The folder a conversation (Claude Code's id) was held in, as the store's list says (`SessionMeta::cwd`).
+    pub fn conversation_cwd(&self, id: &str) -> Option<std::path::PathBuf> { self.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).map(|s| s.cwd.clone()) }
     fn known_ids(&self) -> HashSet<&str> { self.projects.iter().flat_map(|p| p.sessions.iter().map(|s| s.id.as_str())).collect() }
     /// New records of live sessions. `unknown`: a live session the loaded transcripts do not have appeared or changed.
     pub fn records(&mut self, fresh: Vec<LiveSession>) -> RecordsOutcome {
@@ -341,6 +343,8 @@ impl Data {
     /// The conversations a running background agent holds (the original's `running_bg_ids`: the list keeps only the jobs
     /// that are alive, `set_bg`).
     pub fn running_bg_ids(&self) -> Vec<String> { self.world.bg.iter().filter_map(|b| b.session_id.clone()).collect() }
+    /// The folder of a conversation as the store's list says (`World::conversation_cwd`).
+    pub fn conversation_cwd(&self, id: &str) -> Option<std::path::PathBuf> { self.world.conversation_cwd(id) }
     /// The background jobs alive now (the original's `store.bg`): the store's rules of deleting are given this list.
     pub fn running_bg(&self) -> Vec<BgSession> { self.world.bg.clone() }
     /// Send a message to a session through the window's observer connection.
@@ -467,6 +471,16 @@ mod tests {
     pub(super) fn world(live: Vec<LiveSession>) -> World { let mut w = World::default(); w.replace(loaded(live, None)); w }
     const NOW: u32 = 12;
 
+    #[test]
+    fn a_conversations_folder_is_the_stores_cwd() {
+        let mut l = loaded(Vec::new(), None);
+        l.projects[0].sessions[1].cwd = "/w/pinned/sub".into();
+        let mut w = World::default();
+        w.replace(l);
+        assert_eq!(w.conversation_cwd("a1"), Some(PathBuf::from("/w/pinned")));
+        assert_eq!(w.conversation_cwd("a2"), Some(PathBuf::from("/w/pinned/sub")), "a subfolder stays as the store has it");
+        assert_eq!(w.conversation_cwd("zz"), None);
+    }
     #[test]
     fn loaded_data_becomes_rows_in_store_order_with_statuses() {
         let w = world(vec![live("a2", 1, "busy", "/w/pinned"), live("a3", 2, "idle", "/w/pinned"), live("b1", 3, "needs-input", "/w/plain")]);

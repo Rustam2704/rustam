@@ -39,8 +39,16 @@ const ROW: f32 = 42.0;
 const INNER: f32 = WIDTH - 2.0 * PAD;
 
 /// The open chooser: the conversation (Claude Code's id; none on data that cannot be written, opened only to look),
-/// the project it is in, where it stands and the search field.
-pub struct Popup { conversation: Option<String>, from: u64, at: Point, search: Editor }
+/// what its own project is, where it stands and the search field.
+pub struct Popup { conversation: Option<String>, own: Own, at: Point, search: Editor }
+/// The project a conversation is in, which the list leaves out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Own {
+    /// The folder the store's list holds the conversation in (the original's `session.cwd`): the project of that folder.
+    Folder(PathBuf),
+    /// No folder known (the sample, a conversation the store does not list yet): the project the row is shown in.
+    Project(u64),
+}
 #[derive(Default)]
 pub struct MovePicker { open: Option<Popup> }
 impl MovePicker {
@@ -50,11 +58,14 @@ impl MovePicker {
 /// One project of the list: the title and the folder shown, the folder the conversation goes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice { pub project: u64, pub title: String, pub path: String, pub dir: PathBuf }
-/// The projects a conversation of the project `from` can go to, by the old hub's rule: not archived, not its own, in
-/// the store's order; a query keeps those whose title or folder holds it (lowercased, as typed).
-pub fn choices(model: &Model, from: u64, query: &str) -> Vec<Choice> {
+/// The projects a conversation can go to, by the old hub's rule (`workspace.rs:701`): not archived, not its own (`own`:
+/// the one whose folder is the conversation's, `p.path != session.cwd`; a conversation shown in a project but held in
+/// its subfolder keeps that project in the list), in the store's order; a query keeps those whose title or folder holds
+/// it (lowercased, as typed).
+pub fn choices(model: &Model, own: &Own, query: &str) -> Vec<Choice> {
     let q = query.to_lowercase();
-    model.projects.iter().filter(|p| !p.archived && p.id != from).map(|p| {
+    let is_own = |p: &&super::model::ProjectRow| match own { Own::Folder(dir) => p.dir == *dir, Own::Project(id) => p.id == *id };
+    model.projects.iter().filter(|p| !p.archived && !is_own(p)).map(|p| {
         let path = if p.dir.as_os_str().is_empty() { p.path.clone() } else { p.dir.display().to_string() };
         Choice { project: p.id, title: p.name.clone(), path, dir: p.dir.clone() }
     }).filter(|c| q.is_empty() || c.title.to_lowercase().contains(&q) || c.path.to_lowercase().contains(&q)).collect()
@@ -119,7 +130,7 @@ fn branch(p: &Popup, model: &Model) -> Node {
     let mut content = Node::new(list_key().child_text("content"), Kind::Col);
     content.size.w = fixed(INNER);
     content.flex.gap = 2.0;
-    content.children = choices(model, p.from, &p.search.text()).iter().map(row).collect();
+    content.children = choices(model, &p.own, &p.search.text()).iter().map(row).collect();
     let mut scroll = Node::new(list_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
     scroll.size.w = fixed(INNER); scroll.size.h = fixed(HEIGHT - 2.0 * PAD - LINE - GAP);
     scroll.children.push(content);
@@ -161,6 +172,10 @@ impl Ui {
         let look = look && self.registry.why_delete_off().is_some();
         let Some((conversation, from)) = self.model.sessions.iter().find(|s| s.id == row).map(|s| (s.claude.clone(), s.project_id)) else { return false };
         if conversation.is_none() && !look { return false; }
+        // The conversation's folder as the store lists it (the original's `session.cwd`); without it, the row's project.
+        let own = conversation.as_deref().and_then(|c| self.data.as_ref().and_then(|d| d.conversation_cwd(c))).map_or(Own::Project(from), Own::Folder);
+        // The menu opens on a row on screen only, so the row is laid out; a point of the window is kept for a row that
+        // is not (the old hub has no such case: its popover is always opened from a row on screen).
         let at = self.laid.get(session_key(row)).map_or(Point { x: self.state.viewport.w / 4, y: self.state.viewport.h / 8 }, |r| Point { x: r.rect.x + r.rect.w, y: r.rect.y });
         self.close_menu();
         self.end_edit(true, cx);
@@ -169,7 +184,7 @@ impl Ui {
         // The modal branch dims the window by default; this one does not (a popover).
         self.state.tree.set_overlay_dim(popup_key(), Color { r: 0, g: 0, b: 0, a: 0 });
         self.state.tree.scroll.remove(&list_key());
-        self.move_picker.open = Some(Popup { conversation, from, at, search: Editor::new() });
+        self.move_picker.open = Some(Popup { conversation, own, at, search: Editor::new() });
         true
     }
     /// The chooser closes (true when it was open); the input method is let go.
@@ -204,7 +219,7 @@ impl Ui {
     pub(super) fn move_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         let p = self.move_picker.open.as_ref()?;
         if key == search_key() { return Some(false); }
-        let project = choices(&self.model, p.from, &p.search.text()).into_iter().find(|c| row_key(c.project) == key)?.project;
+        let project = choices(&self.model, &p.own, &p.search.text()).into_iter().find(|c| row_key(c.project) == key)?.project;
         Some(self.move_choose(project, cx))
     }
     /// While the chooser is open it takes the keyboard and the input method whole: Esc closes it, the rest edits the
@@ -234,7 +249,8 @@ impl Ui {
     pub(super) fn script_move(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {
         let changed = match step {
             Step::Open(n) => match self.model.sessions.iter().filter(|s| s.project_id == self.state.selected_project).nth(n).map(|s| s.id) {
-                Some(row) => self.move_open(row, true, cx),
+                // The row's folds open first, so the chooser stands beside the row as its menu item opens it.
+                Some(row) => { if self.unfold_for(row) { self.rebuild(cx); } self.move_open(row, true, cx) }
                 None => false,
             },
             Step::Search(text) => match self.move_picker.open.as_mut() {
@@ -242,7 +258,7 @@ impl Ui {
                 None => false,
             },
             Step::Pick(k) => {
-                let project = self.move_picker.open.as_ref().and_then(|p| choices(&self.model, p.from, &p.search.text()).get(k).map(|c| c.project));
+                let project = self.move_picker.open.as_ref().and_then(|p| choices(&self.model, &p.own, &p.search.text()).get(k).map(|c| c.project));
                 match project { Some(project) => self.move_choose(project, cx), None => false }
             }
         };
@@ -322,13 +338,51 @@ mod tests {
     #[test]
     fn the_list_is_every_other_project_not_archived_in_order_and_the_search_narrows_it() {
         let (r, _, q) = window("m4-list", true);
-        let all = choices(&r.ui.model, 0, "");
+        let home = Own::Folder(r.ui.model.projects.iter().find(|p| p.id == 0).unwrap().dir.clone());
+        let all = choices(&r.ui.model, &home, "");
         assert_eq!(all, vec![Choice { project: 5, title: "Quarry".into(), path: q.display().to_string(), dir: q.clone() }]);
-        assert_eq!(choices(&r.ui.model, 5, "").iter().map(|c| c.project).collect::<Vec<_>>(), [0], "its own project and the archived one are not listed");
-        assert_eq!(choices(&r.ui.model, 0, "QUAR").len(), 1, "the title, any case");
-        assert_eq!(choices(&r.ui.model, 0, "/quarry").len(), 1, "the folder");
-        assert!(choices(&r.ui.model, 0, "zz").is_empty());
-        assert!(choices(&r.ui.model, 0, " quarry").is_empty(), "the query is taken as typed");
+        assert_eq!(choices(&r.ui.model, &Own::Project(0), ""), all, "no folder known: the project the row is shown in");
+        assert_eq!(choices(&r.ui.model, &Own::Folder(q.clone()), "").iter().map(|c| c.project).collect::<Vec<_>>(), [0], "its own project and the archived one are not listed");
+        assert_eq!(choices(&r.ui.model, &home, "QUAR").len(), 1, "the title, any case");
+        assert_eq!(choices(&r.ui.model, &home, "/quarry").len(), 1, "the folder");
+        assert!(choices(&r.ui.model, &home, "zz").is_empty());
+        assert!(choices(&r.ui.model, &home, " quarry").is_empty(), "the query is taken as typed");
+    }
+    #[test]
+    fn its_own_project_is_the_one_of_the_conversations_folder_not_the_one_it_is_shown_in() {
+        let (mut r, _, q) = window("m7-own", true);
+        let home = r.ui.model.projects.iter().find(|p| p.id == 0).unwrap().dir.clone();
+        let sub = home.join("sub");
+        let mut model = r.ui.model.clone();
+        model.projects.push(project(7, "Sub", &sub, false));
+        r.ui.apply_model(model, &mut r.cx);
+        // A conversation shown in project 0 but held in its subfolder (the project of the subfolder is "its own"):
+        // the old hub lists project 0 and leaves out the subfolder's project.
+        assert_eq!(choices(&r.ui.model, &Own::Folder(sub), "").iter().map(|c| c.project).collect::<Vec<_>>(), [0, 5]);
+        assert_eq!(choices(&r.ui.model, &Own::Folder(home), "").iter().map(|c| c.project).collect::<Vec<_>>(), [5, 7]);
+        // Without the store's list (no data) its own project is the one the row is shown in.
+        run(&mut r, "move-open 2");
+        assert!(open(&r));
+        assert_eq!(r.ui.move_picker.open.as_ref().map(|p| p.own.clone()), Some(Own::Project(0)));
+        assert_eq!(shown(&r), [5], "{:?}", q);
+    }
+    #[test]
+    fn a_step_on_a_saved_row_in_the_folded_sessions_opens_the_fold_first() {
+        let (mut r, _, _) = window("m7-fold", true);
+        let mut model = r.ui.model.clone();
+        model.sessions.iter_mut().filter(|s| s.id == 3).for_each(|s| s.live = false);
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.state.sessions_open = false;
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(session_key(3)).is_none(), "folded: the saved row is not laid out");
+        run(&mut r, "menu session 2");
+        assert!(r.ui.state.sessions_open && r.ui.menu.as_ref().is_some_and(|m| m.items[8].label == "Move to project…"), "the menu of the saved row");
+        run(&mut r, "menu-close");
+        r.ui.state.sessions_open = false;
+        r.ui.rebuild(&mut r.cx);
+        run(&mut r, "move-open 2");
+        let (row, popup) = (r.ui.laid.get(session_key(3)).expect("unfolded").rect, r.ui.laid.get(popup_key()).expect("laid out").rect);
+        assert!(popup.x >= row.x + row.w - 1, "beside its row: {popup:?} {row:?}");
     }
     #[test]
     fn the_saved_conversations_item_opens_the_chooser_beside_its_row_and_a_choice_moves_it() {
