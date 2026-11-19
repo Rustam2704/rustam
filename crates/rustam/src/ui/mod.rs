@@ -1332,10 +1332,14 @@ mod tests {
         ui.rebuild(&mut cx);
         let second = cx.take_marks(full);
         assert_eq!(first, second, "the wall clock moved, the pass's time did not: nothing new is marked");
+        // The dot's next key is tick 2 (133 ms): tick 1 differs from tick 0 by less than a step of the film.
+        cx.set_now(cx.now() + Duration::from_millis(70));
+        ui.rebuild(&mut cx);
+        assert_eq!(cx.take_marks(full), first, "tick 1 is not a key of the dot: nothing new is marked");
         cx.set_now(cx.now() + Duration::from_millis(70));
         ui.rebuild(&mut cx);
         let dots = cx.take_marks(full);
-        assert_eq!(dots.len(), 3, "a frame later the three status dots turn: {dots:?}");
+        assert_eq!(dots.len(), 3, "at the next key the three status dots turn: {dots:?}");
         assert!(dots.iter().all(|d| d.area() <= 20 * 20), "only the dots: {dots:?}");
     }
     #[test]

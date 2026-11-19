@@ -44,8 +44,76 @@ struct CacheKey {
     fps_bits: u64,
 }
 
+/// The side of the square the key ticks of an asset are found at (`Assets::keys`): the films are drawn 10–16 px, a
+/// bigger square keeps the edges of a shape from rounding a step away.
+const KEY_SIDE: u32 = 32;
+
+/// The ticks of one cycle at which the picture of a film is changed (`Assets::keys`), found once from the drawn frames
+/// of its file: a tick whose picture differs from the one shown by no more than the largest step between two neighbour
+/// ticks is left out, the first tick and the brightest and darkest ones always stay. The picture shown at a tick is the
+/// one of the last key at or before it, so between keys the window commits nothing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Keys {
+    /// Ticks in one cycle.
+    cycle: u64,
+    /// Key ticks in the cycle, ascending; the first is 0.
+    ticks: Vec<u64>,
+}
+impl Keys {
+    /// The tick (counted from the start) whose picture is shown at `tick`.
+    fn shown(&self, tick: u64) -> u64 {
+        let at = tick % self.cycle;
+        let key = self.ticks.iter().rev().find(|&&k| k <= at).copied().unwrap_or(0);
+        tick - (at - key)
+    }
+    /// The next tick (counted from the start) after `tick` at which the picture changes; none for a still film.
+    fn next(&self, tick: u64) -> Option<u64> {
+        if self.ticks.len() < 2 { return None; }
+        let (base, at) = (tick - tick % self.cycle, tick % self.cycle);
+        Some(base + self.ticks.iter().copied().find(|&k| k > at).unwrap_or(self.cycle))
+    }
+    /// The key ticks of a cycle of `frames` (premultiplied RGBA pictures of its ticks, all of one size).
+    fn find(frames: &[Vec<u8>]) -> Self {
+        let n = frames.len();
+        let cycle = n as u64;
+        if n < 2 { return Self { cycle: cycle.max(1), ticks: vec![0] }; }
+        // A step is measured twice: by its largest change of one pixel channel (a fade) and by the sum of all changes
+        // (a moving shape, whose largest one-pixel change is the whole range at any shift). Neither may exceed the
+        // largest one between two neighbour ticks.
+        let step = |a: usize, b: usize| diff(&frames[a], &frames[b]);
+        let (mut most_peak, mut most_sum) = (0, 0);
+        for i in 0..n {
+            let (peak, sum) = step(i, (i + 1) % n);
+            most_peak = most_peak.max(peak);
+            most_sum = most_sum.max(sum);
+        }
+        let light: Vec<u64> = frames.iter().map(|f| lightness(f)).collect();
+        let brightest = (0..n).max_by_key(|&i| (light[i], std::cmp::Reverse(i))).unwrap_or(0);
+        let darkest = (0..n).min_by_key(|&i| (light[i], i)).unwrap_or(0);
+        let mut ticks = vec![0];
+        let mut shown = 0;
+        for at in 1..n {
+            let (peak, sum) = step(shown, (at + 1) % n);
+            if at == brightest || at == darkest || peak > most_peak || sum > most_sum {
+                ticks.push(at as u64);
+                shown = at;
+            }
+        }
+        Self { cycle, ticks }
+    }
+}
+/// The largest change of one channel and the sum of all changes between two pictures.
+fn diff(a: &[u8], b: &[u8]) -> (u8, u64) {
+    a.iter().zip(b).fold((0, 0), |(peak, sum), (x, y)| { let d = x.abs_diff(*y); (peak.max(d), sum + u64::from(d)) })
+}
+/// How light a premultiplied RGBA picture is over a black ground (Rec. 709 weights).
+fn lightness(picture: &[u8]) -> u64 {
+    picture.as_chunks::<4>().0.iter().map(|p| 2126 * u64::from(p[0]) + 7152 * u64::from(p[1]) + 722 * u64::from(p[2])).sum()
+}
+
 pub struct Assets {
     renderers: HashMap<AssetId, RenderAsset>,
+    keys: HashMap<(AssetId, u64), Keys>,
     frames: HashMap<CacheKey, Vec<u8>>,
     cache_bytes: HashMap<AssetId, usize>,
     stats: Arc<RenderStats>,
@@ -59,7 +127,31 @@ struct RenderAsset {
 }
 impl Assets {
     pub fn new(stats: Arc<RenderStats>) -> Self {
-        Self { renderers: HashMap::new(), frames: HashMap::new(), cache_bytes: HashMap::new(), stats, scratch: Vec::new() }
+        Self { renderers: HashMap::new(), keys: HashMap::new(), frames: HashMap::new(), cache_bytes: HashMap::new(), stats, scratch: Vec::new() }
+    }
+    /// The key ticks of `id` played at `fps`: found once, from the file's frames drawn at those ticks.
+    fn keys(&mut self, id: AssetId, fps: f64) -> &Keys {
+        if !self.keys.contains_key(&(id, fps.to_bits())) {
+            let cycle = self.ticks_per_cycle(id, fps);
+            let frames: Vec<Vec<u8>> = (0..cycle).map(|tick| self.render(id, KEY_SIDE, KEY_SIDE, tick, fps)).collect();
+            self.keys.insert((id, fps.to_bits()), Keys::find(&frames));
+        }
+        &self.keys[&(id, fps.to_bits())]
+    }
+    /// Ticks of one cycle from the file's own numbers (frames × ticks a second ÷ frames a second): through the f32
+    /// duration of the file 18 frames at 15 a second came out 1.2000000477 s, 19 ticks, a jump at every seam.
+    fn ticks_per_cycle(&mut self, id: AssetId, fps: f64) -> u64 {
+        let renderer = self.renderer(id);
+        (f64::from(renderer.frame_count) * fps / renderer.rate).ceil().max(1.0) as u64
+    }
+    /// The picture of tick `tick` (of its cycle) at `fps`, premultiplied RGBA.
+    fn render(&mut self, id: AssetId, width: u32, height: u32, tick: u64, fps: f64) -> Vec<u8> {
+        let renderer = self.renderer(id);
+        let frame = ((tick as f64 * renderer.rate / fps) % f64::from(renderer.frame_count)) as f32;
+        let mut pixels = vec![0_u32; width as usize * height as usize];
+        renderer.renderer.render(frame, &mut pixels, width, height, RenderOptions::default())
+            .expect("validated animation frame must render");
+        pixels.into_iter().flat_map(u32::to_le_bytes).collect()
     }
     #[cfg(test)]
     pub fn names() -> impl Iterator<Item = AssetId> {
@@ -80,23 +172,14 @@ impl Assets {
         })
     }
     fn frame(&mut self, id: AssetId, width: u32, height: u32, tick: u64, fps: f64) -> &[u8] {
-        let renderer = self.renderer(id);
-        let (rate, count) = (renderer.rate, renderer.frame_count);
-        // Ticks of one cycle from the file's own numbers (frames × ticks a second ÷ frames a second): through the f32
-        // duration of the file 18 frames at 15 a second came out 1.2000000477 s, 19 ticks, a jump at every seam.
-        let ticks_per_cycle = (f64::from(count) * fps / rate).ceil().max(1.0) as u64;
-        let cycle_tick = tick % ticks_per_cycle;
+        let cycle_tick = tick % self.ticks_per_cycle(id, fps);
         let key = CacheKey { asset: id, width, height, tick_in_cycle: cycle_tick, fps_bits: fps.to_bits() };
         if self.frames.contains_key(&key) {
             self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
             return &self.frames[&key];
         }
-        let frame = ((cycle_tick as f64 * rate / fps) % f64::from(count)) as f32;
-        let mut pixels = vec![0_u32; width as usize * height as usize];
-        self.renderer(id).renderer.render(frame, &mut pixels, width, height, RenderOptions::default())
-            .expect("validated animation frame must render");
+        let rgba = self.render(id, width, height, cycle_tick, fps);
         self.stats.renders.fetch_add(1, Ordering::Relaxed);
-        let rgba: Vec<u8> = pixels.into_iter().flat_map(u32::to_le_bytes).collect();
         let used = self.cache_bytes.entry(id).or_default();
         if *used + rgba.len() <= CACHE_LIMIT_PER_ASSET {
             *used += rgba.len();
@@ -159,14 +242,19 @@ impl Players {
     pub fn tick(&mut self, now: Instant, cx: &mut Cx) {
         let elapsed = now.saturating_duration_since(self.origin);
         let mut next = None;
+        let assets = &mut self.assets;
         for node in self.nodes.values_mut() {
             if !node.running || node.rect.empty() { continue; }
+            // The picture changes only at a key tick of the film; between keys the last key's picture stays.
+            let keys = assets.keys(node.asset, node.fps);
             let tick = tick_number(elapsed, node.fps);
-            if node.last_tick != Some(tick) {
-                node.last_tick = Some(tick);
+            let shown = keys.shown(tick);
+            if node.last_tick != Some(shown) {
+                node.last_tick = Some(shown);
                 cx.mark(node.rect);
             }
-            let due = self.origin + next_tick(elapsed, node.fps);
+            let Some(key) = keys.next(tick) else { continue };
+            let due = self.origin + tick_time(key, elapsed, node.fps);
             next = Some(next.map_or(due, |old: Instant| old.min(due)));
         }
         if let Some(due) = next { cx.request_tick_at(due); }
@@ -211,9 +299,9 @@ impl Players {
 fn tick_number(elapsed: Duration, fps: f64) -> u64 {
     (elapsed.as_secs_f64() * fps).floor() as u64
 }
-fn next_tick(elapsed: Duration, fps: f64) -> Duration {
-    let tick = tick_number(elapsed, fps);
-    let mut due = Duration::from_secs_f64((tick + 1) as f64 / fps);
+/// When tick `tick` (a later one than at `elapsed`) begins.
+fn tick_time(tick: u64, elapsed: Duration, fps: f64) -> Duration {
+    let mut due = Duration::from_secs_f64(tick as f64 / fps);
     if due <= elapsed { due += Duration::from_nanos(1); }
     due
 }
@@ -267,6 +355,86 @@ mod tests {
         let (full, dim) = (shot(1.0, &mut fonts), shot(0.4, &mut fonts));
         assert_eq!(full, [0xe8, 0xc5, 0x47], "the yellow dot over the black frame");
         for (f, d) in full.iter().zip(dim) { assert!((i32::from(*f) * 2 / 5 - i32::from(d)).abs() <= 1, "{full:?} at 0.4 is {dim:?}"); }
+    }
+    /// The working dot (18 pictures a cycle, a cosine 255 -> 64 -> 255) changes at 14 ticks of 18: the ticks whose
+    /// picture stands by no more than the largest step at 15 a second from the one shown are left out, the brightest
+    /// (tick 0) and the darkest (tick 9) stay.
+    #[test]
+    fn the_working_dot_keeps_its_brightest_and_darkest_pictures_and_drops_the_ones_no_step_needs() {
+        let mut assets = Assets::new(Arc::default());
+        let keys = assets.keys(STATUS_WORKING, 15.0).clone();
+        assert_eq!(keys.cycle, 18);
+        assert_eq!(keys.ticks, [0, 2, 3, 4, 5, 6, 7, 9, 11, 12, 13, 14, 15, 16], "keys of a cycle");
+        // Found once: a second ask draws nothing.
+        assert_eq!(assets.keys(STATUS_WORKING, 15.0), &keys);
+    }
+    /// At the size a dot is drawn (10 px), no step between two shown pictures (the seam of the cycle included) is
+    /// bigger than the biggest one between two neighbour ticks at 15 a second.
+    #[test]
+    fn no_shown_step_of_the_dot_is_bigger_than_its_biggest_step_at_15_a_second() {
+        let mut assets = Assets::new(Arc::default());
+        let pictures: Vec<Vec<u8>> = (0..18).map(|t| assets.frame(STATUS_WORKING, 10, 10, t, 15.0).to_vec()).collect();
+        let biggest = (0..18).map(|t| diff(&pictures[t], &pictures[(t + 1) % 18])).fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+        assert!(biggest.0 >= 30, "the dot blinks: {biggest:?}");
+        let keys = assets.keys(STATUS_WORKING, 15.0).ticks.clone();
+        for (i, &k) in keys.iter().enumerate() {
+            let next = keys[(i + 1) % keys.len()];
+            let (peak, sum) = diff(&pictures[k as usize], &pictures[next as usize]);
+            assert!(peak <= biggest.0 && sum <= biggest.1, "step {k} -> {next}: ({peak}, {sum}) over {biggest:?}");
+        }
+    }
+    /// The spinner turns: every tick moves its arc further than the one before did, so none is left out.
+    #[test]
+    fn the_spinner_keeps_every_tick() {
+        let mut assets = Assets::new(Arc::default());
+        let keys = assets.keys(SPINNER, 15.0);
+        assert_eq!(keys.ticks, (0..keys.cycle).collect::<Vec<_>>());
+    }
+    #[test]
+    fn a_still_film_has_one_key_and_no_next() {
+        let keys = Keys::find(&[vec![9; 16], vec![9; 16], vec![9; 16]]);
+        assert_eq!(keys.ticks, [0]);
+        assert_eq!(keys.next(5), None);
+        assert_eq!(keys.shown(5), 3);
+    }
+    /// A running dot marks its square and asks for a tick only at its keys: 14 times a cycle of 18 ticks, the deadline
+    /// at tick 0 is the key tick 2 (tick 1 is left out), and a tick between keys draws nothing.
+    #[test]
+    fn a_running_dot_wakes_and_marks_only_at_its_keys() {
+        let now = Instant::now();
+        let mut p = Players::new(now, Arc::default());
+        let r = Rect::new(0, 0, 10, 10);
+        let at = |tick: u64| now + Duration::from_secs_f64(tick as f64 / 15.0) + Duration::from_micros(10);
+        let mut cx = Cx::default();
+        p.sync(&[(1, STATUS_WORKING, r, 15.0, true)], now, &mut cx);
+        assert_eq!(cx.take_deadline(), Some(now + Duration::from_secs_f64(2.0 / 15.0)));
+        let mut quiet = Cx::default();
+        p.tick(at(1), &mut quiet);
+        assert!(quiet.take_marks(r).is_empty(), "tick 1 is not a key");
+        let mut marks = 0;
+        let mut wakes = 0;
+        let mut tick = 0;
+        while tick < 18 * 3 {
+            let mut cx = Cx::default();
+            p.tick(at(tick), &mut cx);
+            if !cx.take_marks(r).is_empty() { marks += 1; }
+            let due = cx.take_deadline().expect("a running dot has a next key");
+            tick = ((due - now).as_secs_f64() * 15.0).round() as u64;
+            wakes += 1;
+        }
+        // Three cycles of 14 keys; the key at tick 0 was shown by the sync already.
+        assert_eq!((marks, wakes), (14 * 3 - 1, 14 * 3));
+    }
+    /// A dot laid with no area (its row scrolled away or folded) asks for no tick, as before.
+    #[test]
+    fn a_dot_without_area_asks_for_no_tick() {
+        let now = Instant::now();
+        let mut p = Players::new(now, Arc::default());
+        let mut cx = Cx::default();
+        p.sync(&[(1, STATUS_WORKING, Rect::new(5, 5, 5, 5), 15.0, true)], now, &mut cx);
+        assert_eq!(cx.take_deadline(), None);
+        p.tick(now + Duration::from_secs(1), &mut cx);
+        assert_eq!(cx.take_deadline(), None);
     }
     #[test]
     fn second_cycle_uses_cache() {
