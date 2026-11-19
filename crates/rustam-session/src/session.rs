@@ -33,7 +33,7 @@ pub fn choose_view(current: Option<u64>, incoming: u64, take: bool) -> ViewChoic
 /// the pids of `job/cgroup.procs`. A peer that cannot be identified is not refused.
 pub fn refusal(peer: Option<u32>, job_procs: &[u32]) -> Option<String> {
     peer.filter(|pid| job_procs.contains(pid))
-        .map(|_| "подключение изнутри самой сессии: её вывод пошёл бы по кругу".to_owned())
+        .map(|_| "a connection from inside the session itself: its output would go round in a loop".to_owned())
 }
 
 pub struct Session {
@@ -151,7 +151,9 @@ impl Session {
                 focused: hello.focused,
                 colors: hello.colors.clone(),
             });
-            result.core_actions = core.resize(size);
+            // The held bytes of an open synchronized block belong to the screen before the snapshot is taken.
+            result.core_actions = core.end_sync();
+            result.core_actions.extend(core.resize(size));
             result.outgoing.push((id, self.welcome(version, core)));
             for piece in core.snapshot() {
                 result.outgoing.push((id, Message::Snapshot(piece)));
@@ -423,6 +425,33 @@ mod tests {
         assert_eq!(refusal(Some(999), &procs), None);
         assert_eq!(refusal(None, &procs), None);
         assert_eq!(refusal(Some(4101), &[]), None);
+    }
+    /// A view that connects inside an open synchronized block gets the held bytes in its snapshot: it receives only
+    /// what is printed after it, so without them its screen would differ from the session's.
+    #[test]
+    fn the_snapshot_has_the_bytes_of_an_open_synchronized_block() {
+        let size = Resize { cols: 40, rows: 5, cell_w: 10, cell_h: 20 };
+        let mut pty = Pty::open(size.clone()).unwrap();
+        let mut core = Core::new(size.clone(), 100, "cdd6f4".into(), "1e1e2e".into());
+        core.feed(b"\x1b[?2026hheld back");
+        assert!(core.sync_deadline().is_some(), "the block is open");
+        let hello = Hello { proto: rustam_proto::PROTO, role: Role::View, cols: Some(40), rows: Some(5),
+            cell_w: Some(10), cell_h: Some(20), colors: Default::default(), focused: true, take: false };
+        let mut s = Session::new("id".into(), "sh".into(), "/".into(), 100, false);
+        let result = s.hello(1, &hello, &mut pty, &mut core, None).unwrap();
+        let mut view = Core::new(size, 100, "cdd6f4".into(), "1e1e2e".into());
+        for (_, message) in &result.outgoing {
+            if let Message::Snapshot(piece) = message {
+                view.feed(piece);
+            }
+        }
+        assert_eq!(view.screen_rows()[0], "held back");
+        assert_eq!(view.screen_rows(), core.screen_rows());
+        assert!(core.sync_deadline().is_none(), "the block stays open in the session");
+        // The rest of the block reaches both screens alike.
+        core.feed(b" and more\x1b[?2026l");
+        view.feed(b" and more\x1b[?2026l");
+        assert_eq!(view.screen_rows(), core.screen_rows());
     }
     #[test]
     fn view_choices() {
