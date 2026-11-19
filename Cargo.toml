@@ -33,3 +33,8 @@ alacritty_terminal = { path = "vendor/alacritty_terminal" }
 
 [workspace.lints.clippy]
 all = "deny"
+
+# panic stays "unwind": the session process and the window's worker threads catch panics.
+[profile.release]
+lto = "thin"
+codegen-units = 1
