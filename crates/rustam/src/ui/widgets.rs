@@ -97,8 +97,14 @@ pub fn rail_badge(key: Key, title: &str, status: Status, selected: bool) -> Node
     if status != Status::Gone { n.children.push(dot(key.child_text("dot"), Dot::Disc(status_color(status)))); }
     n
 }
-/// The side of every status mark of a row (the still dot, the blinking one, the ring, the stop).
+/// The side of the status marks of a row (the still dot, the blinking one, the ring; the stop is `STOP`).
 pub const DOT: f32 = 10.0;
+/// How many times a second the picture of a film (the blinking dot, a button's spinner) changes (the owner, 19.11).
+pub const FILM_FPS: u16 = 15;
+/// The line of the ring: the old hub's `ring_width` of a dot `DOT` across (`(d * 0.12).max(1.0)`).
+pub const RING_LINE: f32 = DOT * 0.12;
+/// The side of the stop square (the old hub's `media-playback-stop` icon).
+pub const STOP: f32 = 9.0;
 /// What a status mark is: a disc, the film of the blinking dot of a working session (from its TGS file), a ring or a
 /// stop square.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,14 +114,22 @@ pub enum Dot { Disc(Color), Blink, Ring(Color), Stop(Color) }
 pub fn dot(key: Key, look: Dot) -> Node {
     let plain = |color: Color| Some(Fills { normal: color, hover: None, pressed: None, disabled: None, selected: None });
     let mut n = match look {
-        Dot::Blink => Node::new(key, Kind::Leaf(Leaf::Anim(AnimSpec { asset: 1, running: true, fps: 5 }))),
+        Dot::Blink => Node::new(key, Kind::Leaf(Leaf::Anim(AnimSpec { asset: crate::anim::number(crate::anim::STATUS_WORKING), running: true, fps: FILM_FPS }))),
         Dot::Disc(color) => { let mut n = Node::new(key, Kind::Col); n.style.fill = plain(color); n.style.radius = DOT / 2.0; n }
-        Dot::Ring(color) => { let mut n = Node::new(key, Kind::Col); n.style.stroke = Some(Stroke { color, width: 1.0 }); n.style.radius = DOT / 2.0; n }
-        Dot::Stop(color) => { let mut n = Node::new(key, Kind::Col); n.style.fill = plain(color); n }
+        Dot::Ring(color) => { let mut n = Node::new(key, Kind::Col); n.style.stroke = Some(Stroke { color, width: RING_LINE }); n.style.radius = DOT / 2.0; n }
+        Dot::Stop(color) => { let mut n = Node::new(key, Kind::Col); n.style.fill = plain(color); n.size.w = fixed(STOP); n.size.h = fixed(STOP); return n }
     };
     n.size.w = fixed(DOT); n.size.h = fixed(DOT);
     n
 }
+/// The spinner of a button whose work runs: the old hub's `gtk::Spinner` (16 px, beside the label, 6 px apart).
+pub fn spinner(key: Key) -> Node {
+    let mut n = Node::new(key, Kind::Leaf(Leaf::Anim(AnimSpec { asset: crate::anim::number(crate::anim::SPINNER), running: true, fps: FILM_FPS })));
+    n.size.w = fixed(SPINNER); n.size.h = fixed(SPINNER);
+    n
+}
+/// The side of a button's spinner (GTK's spinner of 16 px).
+pub const SPINNER: f32 = 16.0;
 /// A session in the rail: two or three letters of its name, in the colour of its status.
 pub fn rail_letters(key: Key, title: &str, status: Status, selected: bool) -> Node {
     let mut n = rail_row(key, title, selected);
@@ -217,7 +231,9 @@ mod tests {
         for (row, name) in marks {
             let mark = ui.laid.get(row.child_text(name)).unwrap_or_else(|| panic!("{row:?} has no {name}")).rect;
             let right = ui.laid.get(row.child_text("right")).unwrap().rect;
-            assert_eq!((mark.w, mark.h), (10, 10), "{row:?} {name}");
+            // The stop is the old hub's 9 px square; every other mark is 10 px.
+            let side = if name == "stop" { 9 } else { 10 };
+            assert_eq!((mark.w, mark.h), (side, side), "{row:?} {name}");
             assert!(mark.x > right.x && mark.x + mark.w < right.x + right.w, "{row:?} {name} lies inside its column: {mark:?} in {right:?}");
         }
     }

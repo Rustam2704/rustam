@@ -135,7 +135,7 @@ pub(super) fn paint(canvas: &mut Canvas<'_>, strip: Rect, view: View, scale120: 
     canvas.fill_rect(Rect::new(strip.x0, strip.y0, (strip.x0 + line).min(strip.x1), strip.y1), LINE_COLOUR);
     if let Some(thumb) = thumb(strip, view, scale120) {
         let colour = if view.hot { SLIDER_HOT } else { SLIDER_COLOUR };
-        canvas.rounded_rect(thumb, edge_px(RADIUS, scale120), colour, colour, 0);
+        canvas.rounded_rect(thumb, edge_px(RADIUS, scale120), colour, colour, 0.0);
     }
 }
 
