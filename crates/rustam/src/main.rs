@@ -169,7 +169,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     let stats = wl::run(content, cx, options.exit_after, before, &options.ui_font)?;
     if options.stats {
-        println!("present_bytes={} stale_outside_bytes={}", stats.present_bytes, stats.stale_outside_bytes);
+        println!("present_bytes={} stale_outside_bytes={} buffers={}", stats.present_bytes, stats.stale_outside_bytes, stats.buffers);
         if options.attach.is_some() {
             term_stats.print();
             return Ok(());

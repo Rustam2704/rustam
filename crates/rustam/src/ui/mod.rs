@@ -8,6 +8,8 @@ mod caret;
 mod field_mouse;
 #[cfg(test)]
 mod chrome_tests;
+#[cfg(test)]
+mod stamp_tests;
 mod columns;
 mod icons;
 mod theme_icons;

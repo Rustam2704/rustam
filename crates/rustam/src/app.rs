@@ -131,14 +131,14 @@ fn cheapest_pair(rects: &[Rect]) -> (usize, usize) {
     (best.0, best.1)
 }
 
-/// The area (pixels) of what `rects` cover outside every rectangle of `cut`. `rects` must not overlap one another (a
-/// damage set as `merge_damage` leaves it); `cut` may.
-pub fn area_outside(rects: &[Rect], cut: &[Rect]) -> u64 {
+/// What `rects` cover outside every rectangle of `cut`, as rectangles that do not overlap. `rects` must not overlap one
+/// another (a damage set as `merge_damage` leaves it); `cut` may.
+pub fn outside(rects: &[Rect], cut: &[Rect]) -> Vec<Rect> {
     let mut left: Vec<Rect> = rects.iter().copied().filter(|r| !r.empty()).collect();
     for c in cut {
         left = left.into_iter().flat_map(|r| r.minus(*c)).collect();
     }
-    left.iter().map(|r| r.area()).sum()
+    left
 }
 
 /// Logical points to device pixels: `wp_fractional_scale_v1` — the logical size times the scale (`scale120 / 120`),
@@ -377,7 +377,7 @@ pub fn rgba_row_to_canvas(dst: &mut [u8], src: &[u8]) {
 }
 
 /// The pixels a canvas draws into: the canvas's order (`canvas_px`: premultiplied B, G, R, A), rows of `w` pixels,
-/// `h` rows (`data` holds exactly `w * h * 4` bytes). The window's is its picture (`wl::present::Chain::picture_mut`).
+/// `h` rows (`data` holds exactly `w * h * 4` bytes). The window's is the shm buffer it commits next (`wl::present::Frame`).
 pub struct Target<'a> {
     pub data: &'a mut [u8],
     pub w: u32,
@@ -505,6 +505,30 @@ impl<'a> Canvas<'a> {
             }
         }
     }
+}
+
+/// The window draws straight into the shm buffer it commits, over what that buffer held (`wl::present`): the content
+/// must paint every pixel of the damage it is given. Test aid: `picture` (`size`) has `damage` painted with two
+/// different stamps and `draw` is run over each; the two results must be equal, so nothing in the damage shows what
+/// lay under it (a stamp, or a picture blended over it). `picture` becomes the result. `what` names the pass.
+#[cfg(test)]
+pub(crate) fn draw_over_stamps(picture: &mut Vec<u8>, size: Size, damage: &[Rect], what: &str, mut draw: impl FnMut(Target<'_>)) {
+    let stride = size.w as usize * 4;
+    let mut out = [[1u8, 2, 3, 4], [0xF0, 0x0F, 0xAA, 0x55]].map(|stamp| {
+        let mut data = picture.clone();
+        for r in damage.iter().map(|r| r.intersect(Rect::full(size))).filter(|r| !r.empty()) {
+            for y in r.y0 as usize..r.y1 as usize {
+                data[y * stride + r.x0 as usize * 4..y * stride + r.x1 as usize * 4].as_chunks_mut::<4>().0.fill(stamp);
+            }
+        }
+        draw(Target { data: &mut data, w: size.w, h: size.h });
+        data
+    });
+    if let Some(i) = (0..out[0].len() / 4).find(|i| out[0][i * 4..i * 4 + 4] != out[1][i * 4..i * 4 + 4]) {
+        let (x, y) = (i % size.w as usize, i / size.w as usize);
+        panic!("{what}: pixel {x},{y} keeps what lay under it ({:?} over one stamp, {:?} over the other)", &out[0][i * 4..i * 4 + 4], &out[1][i * 4..i * 4 + 4]);
+    }
+    *picture = std::mem::take(&mut out[0]);
 }
 /// Lay the premultiplied `color` (in the canvas's order) over `r` (inside `data`, rows of `stride` pixels) as [`blend`]
 /// lays it on each pixel.
@@ -637,6 +661,7 @@ mod tests {
             Rect::new(0, 6, 20, 20), Rect::new(0, 0, 20, 20), Rect::new(20, 20, 30, 30), Rect::new(5, 5, 5, 9),
         ];
         let inside = |r: Rect, x: i32, y: i32| x >= r.x0 && x < r.x1 && y >= r.y0 && y < r.y1;
+        let area_outside = |rects: &[Rect], cut: &[Rect]| outside(rects, cut).iter().map(|r| r.area()).sum::<u64>();
         for cut in cuts {
             let parts: Vec<Rect> = a.minus(cut).collect();
             for y in 0..12 {
@@ -651,6 +676,24 @@ mod tests {
         // two cuts that overlap each other take their union away once
         assert_eq!(area_outside(&[a], &[Rect::new(0, 0, 6, 20), Rect::new(4, 0, 7, 20)]), 2 * 5);
         assert_eq!(area_outside(&[a, Rect::new(20, 0, 22, 2)], &[]), 35 + 4);
+    }
+    /// The stamp check of `draw_over_stamps` finds a pixel of the damage left as it was and one blended over what lay
+    /// under it; a draw that paints the damage whole passes and becomes the picture.
+    #[test]
+    fn the_stamp_check_catches_a_pixel_the_draw_leaves_or_blends() {
+        let size = Size { w: 6, h: 5 };
+        let damage = [Rect::new(1, 1, 5, 4)];
+        let mut picture = vec![0u8; 6 * 5 * 4];
+        draw_over_stamps(&mut picture, size, &damage, "whole", |t| fill_rows(t.data, 6, damage[0], [9, 9, 9, 255]));
+        assert!(picture.as_chunks::<4>().0.iter().filter(|p| **p == [9, 9, 9, 255]).count() == 12);
+        for (what, color, hole) in [("a hole", [9, 9, 9, 255], true), ("a blend", [9, 9, 9, 128], false)] {
+            let caught = std::panic::catch_unwind(|| {
+                draw_over_stamps(&mut vec![0u8; 6 * 5 * 4], size, &damage, what, |t| {
+                    fill_rows(t.data, 6, if hole { Rect::new(1, 1, 5, 3) } else { damage[0] }, color)
+                })
+            });
+            assert!(caught.is_err(), "{what} is caught");
+        }
     }
     /// The block lands shifted by its rectangle, is cut by the clip and by the canvas, comes in as R, G, B, A and lands
     /// with red and blue swapped (the canvas's order) and nothing else changed, and leaves what lies right of a

@@ -61,7 +61,7 @@ use super::clock::Clock;
 use super::input::{InputEvent, Modifiers as InputMods, TouchTable};
 use super::text_input::TextInput;
 use crate::app::{Board, Canvas, Content, Cx, Pasted, Rect, Size, device_size};
-use super::present::{Chain, NoBuffer, ShmBuffer};
+use super::present::{Chain, Frame, NoBuffer, ShmBuffer};
 
 struct Plain;
 impl<I: Proxy> Dispatch2<I, Win> for Plain {
@@ -102,9 +102,11 @@ pub struct Stats {
     /// The passes in which the exact-time slot came (`Content::timer` was called).
     pub timers: u64,
     pub damage_pixels: u64,
-    /// Bytes written from the window's picture into the shm buffers (`present::Taken::present_bytes`).
+    /// Bytes copied into the shm buffers from the one shown (`present::Frame::present_bytes`).
     pub present_bytes: u64,
-    /// Bytes a buffer lacked outside its commit's damage (`present::Taken::stale_outside_bytes`).
+    /// The most shm buffers one chain made (`present::Chain::buffers`).
+    pub buffers: u64,
+    /// Bytes a buffer lacked outside its commit's damage (`present::Frame::stale_outside_bytes`).
     pub stale_outside_bytes: u64,
 }
 #[derive(Clone, Copy, Default)]
@@ -328,18 +330,13 @@ impl Win {
             return Ok(());
         }
         let chain = self.chain.as_mut().ok_or("missing window picture")?;
-        let mut text = self.text.borrow_mut();
-        let mut canvas = Canvas::new(chain.picture_mut(), &mut text, self.scale120);
-        self.content.draw(&mut canvas, &rects);
-        drop(text);
-        // The chain brings a free buffer up to date by the exact damage rectangles (and what that buffer lacked from
-        // earlier commits); Wayland receives the same rectangles.
-        let taken = match chain.take(&self.shm, &rects) {
-            Ok(taken) => taken,
+        // The chain hands out a free buffer, caught up from the one shown for what it lacks outside the damage; the
+        // content draws the damage straight into it, and Wayland receives the same rectangles.
+        let frame = match chain.begin(&self.shm, &rects) {
+            Ok(frame) => frame,
             Err(e) => {
-                // No buffer to commit this time (all held by the compositor, or none could be made): the picture
-                // already holds the image and every buffer keeps the rectangles as stale (`take`), so the damage
-                // goes back to the pending set and the next pass commits it. A release of a buffer wakes the loop.
+                // No buffer this time (all held by the compositor, or none could be made): nothing is drawn, the
+                // damage goes back to the pending set and the next pass draws it. A release of a buffer wakes the loop.
                 if let NoBuffer::Create(why) = &e {
                     eprintln!("rustam: SHM buffer: {why}");
                 }
@@ -347,9 +344,12 @@ impl Win {
                 return Ok(());
             }
         };
-        self.stats.present_bytes += taken.present_bytes;
-        self.stats.stale_outside_bytes += taken.stale_outside_bytes;
-        let idx = taken.index;
+        let Frame { target, index: idx, damage: rects, present_bytes, stale_outside_bytes } = frame;
+        let mut text = self.text.borrow_mut();
+        self.content.draw(&mut Canvas::new(target, &mut text, self.scale120), &rects);
+        drop(text);
+        self.stats.present_bytes += present_bytes;
+        self.stats.stale_outside_bytes += stale_outside_bytes;
         let surface = self.window.wl_surface();
         if let Some(v) = &self.viewport {
             surface.set_buffer_scale(1);
@@ -366,6 +366,8 @@ impl Win {
         }
         surface.frame(&self.qh, FrameCallbackData(surface.clone()));
         self.window.commit();
+        chain.finish(idx, &rects);
+        self.stats.buffers = self.stats.buffers.max(chain.buffers() as u64);
         self.clock.on_commit();
         self.stats.commits += 1;
         Ok(())

@@ -1389,6 +1389,37 @@ fn one_changed_row_copies_only_its_pixels() {
     }
 }
 
+/// The window draws straight into the buffer it commits (d117 K3): every pixel the terminal marks is painted, also
+/// where the picture of cells does not reach (the pane is not a whole number of cells wide and high) and after a shift.
+#[test]
+fn the_terminal_paints_every_pixel_it_marks_whatever_lay_under_it() {
+    let Ok(mut fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+    let mut p = Pane::new("t".into(), false, Stats::default()).unwrap();
+    p.sink = Sink::Record(Vec::new());
+    let m = p.glyphs.metrics();
+    let mut cx = Cx::default();
+    let size = crate::app::Size { w: m.cell_w * 20 + scrollbar::width(120) as u32 + 7, h: m.cell_h * 5 + 5 };
+    let bounds = Rect::full(size);
+    let mut picture = vec![0u8; size.w as usize * size.h as usize * 4];
+    let mut pass = |p: &mut Pane, cx: &mut Cx, what: &str, whole: bool| {
+        let marks = cx.take_marks(bounds);
+        let damage = if whole { vec![bounds] } else { marks };
+        assert!(!damage.is_empty(), "{what}: something is marked");
+        crate::app::draw_over_stamps(&mut picture, size, &damage, what, |t| p.draw(&mut Canvas::new(t, &mut fonts, 120), &damage));
+    };
+    p.set_rect(bounds, 120, &mut cx);
+    pass(&mut p, &mut cx, "before the session answers", true);
+    sent(&mut p).clear();
+    go_live(&mut p, &mut cx);
+    pass(&mut p, &mut cx, "live", true);
+    out(&mut p, &mut cx, b"\x1b[?25lL0\r\nL1\r\nL2\r\nL3\r\nL4 \x1b[41mred\x1b[0m");
+    pass(&mut p, &mut cx, "five rows", false);
+    p.tick(Instant::now(), &mut cx);
+    out(&mut p, &mut cx, b"\r\nL5\r\nL6");
+    assert_eq!(p.stats.shifts(), 1, "the picture's ring is turned");
+    pass(&mut p, &mut cx, "a shift", false);
+}
+
 /// After a shift the picture's ring of rows is turned: the canvas gets both runs, each at its own rows, and shows the
 /// screen in order (rows of the second run copied at the top would show the oldest rows below the newest).
 #[test]

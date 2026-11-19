@@ -1,27 +1,33 @@
-//! The window's picture and the shm buffers that carry it to the compositor (decision d117, step K1).
+//! The shm buffers that carry the window's picture to the compositor, drawn into straight (decision d117, step K3).
 //!
-//! * `Chain.picture` is the one truth of what the window looks like: the bytes the content draws into (`app::Canvas`
-//!   over `picture_mut`), in the canvas's order (`app::canvas_px`: premultiplied B G R A). One chain per buffer size; a
-//!   new size replaces it whole.
-//! * The compositor gets the picture in shm buffers, `wl_shm` ARGB8888 (bytes B G R A, the picture's own order, so it
-//!   is copied as it is), the one format every compositor has. There are as many buffers as the compositor keeps busy: KWin holds the one shown until the next commit (two
-//!   in turn), mutter and wlroots let it go once read (one). Each remembers what changed since it was last written
-//!   (`stale`); `take` brings a free one up to date for its `stale` and the frame's damage, and the window attaches it.
+//! * There is no picture of the window apart from its buffers. The one truth of what the window looks like is the
+//!   buffer committed last (`front`): it is whole. Every other buffer is `front` minus what it lacks (`stale`). One
+//!   chain per buffer size; a new size replaces it whole.
+//! * The buffers are `wl_shm` ARGB8888 (bytes B G R A, the canvas's own order, `app::canvas_px`), the one format every
+//!   compositor has. There are as many as the compositor keeps busy: KWin holds the one shown until the next commit
+//!   (two in turn), mutter and wlroots let it go once read (one, which lacks nothing).
+//! * A frame: `begin` hands out a free buffer brought up to date from `front` for what it lacks outside the frame's
+//!   damage (the content paints the damage itself, every pixel of it: `app::draw_over_stamps` checks the content);
+//!   the window draws the damage into it, attaches and commits it, and `finish` makes it `front` and adds the damage
+//!   to what every other buffer lacks. A frame that is begun and not finished leaves its buffer lacking everything.
 //! * A buffer is free when sctk has seen its `wl_buffer.release` (that event wakes the loop): nothing here polls or
-//!   waits. All busy and `MAX_BUFFERS` made: the commit is dropped and the damage stays pending.
-//! * The bookkeeping (which buffer, what is stale, what is counted) does not know Wayland: it runs over any `Held`
+//!   waits. All busy and `MAX_BUFFERS` made: `Busy`, nothing is drawn and the damage stays pending in the window.
+//! * The bookkeeping (which buffer, what is stale, what is copied) does not know Wayland: it runs over any `Held`
 //!   buffer, so tests drive it with buffers that act as each compositor does.
 
 use smithay_client_toolkit::shm::Shm;
-use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
+use smithay_client_toolkit::shm::slot::{Buffer, Slot as PoolSlot, SlotPool};
 use wayland_client::protocol::wl_shm;
 
-use crate::app::{Rect, Size, Target, area_outside, merge_damage};
+use crate::app::{Rect, Size, Target, merge_damage, outside};
 
 /// One buffer the compositor may hold.
 pub trait Held {
-    /// The buffer's bytes (B G R A, rows of the chain's width) while the compositor does not hold it; `None` while it does.
+    /// The buffer's bytes (B G R A, rows of the chain's width) to write into while the compositor does not hold it;
+    /// `None` while it does.
     fn bytes(&mut self) -> Option<&mut [u8]>;
+    /// The buffer's bytes as last written, held or not: a compositor only reads a buffer it holds.
+    fn shown(&mut self) -> &[u8];
 }
 
 /// More buffers than this are never made: the compositor holds at most the one shown, the one it will show next and one
@@ -30,18 +36,19 @@ pub const MAX_BUFFERS: usize = 6;
 
 struct Slot<B> {
     buf: B,
-    /// What changed since this buffer was last written (rectangles that do not overlap); empty: it equals the picture.
+    /// What this buffer lacks of `front` (rectangles that do not overlap); empty: it equals `front`.
     stale: Vec<Rect>,
 }
 
-/// The picture and its buffers for one buffer size.
+/// The buffers of one buffer size.
 pub struct Chain<B> {
-    picture: Vec<u8>,
     size: Size,
     slots: Vec<Slot<B>>,
+    /// The buffer committed last, whole; `None` before the first commit and while it is drawn into again.
+    front: Option<usize>,
 }
 
-/// Why no buffer was handed out. The damage is kept by every buffer's `stale`; the window keeps it pending.
+/// Why no buffer was handed out. Nothing was drawn; the window keeps the damage pending.
 #[derive(Debug)]
 pub enum NoBuffer {
     /// Every buffer is held by the compositor and `MAX_BUFFERS` are made: a `release` wakes the loop.
@@ -49,14 +56,16 @@ pub enum NoBuffer {
     Create(String),
 }
 
-/// A buffer handed out by `take`, with what the hand-out cost (`--stats`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Taken {
+/// A buffer handed out by `begin`: the content draws `damage` into `target`, every pixel of it.
+pub struct Frame<'a> {
+    pub target: Target<'a>,
     pub index: usize,
-    /// Bytes written into the buffer from the picture.
+    /// What the content must draw: the frame's damage, and with no whole buffer to copy from (`front`) also what the
+    /// buffer lacks. The same rectangles go to `damage_buffer` and to `finish`.
+    pub damage: Vec<Rect>,
+    /// Bytes copied into the buffer from `front` (`--stats`).
     pub present_bytes: u64,
-    /// Bytes of what the buffer lacked outside this frame's damage: what a chain drawing straight into the buffer would
-    /// copy from the buffer shown last (d117 K3).
+    /// Bytes the buffer lacked outside the frame's damage (`--stats`; equals `present_bytes` once there is a `front`).
     pub stale_outside_bytes: u64,
 }
 
@@ -66,79 +75,96 @@ impl<B: Held> Chain<B> {
         if size.w == 0 || size.h == 0 {
             return None;
         }
-        let len = (size.w as usize).checked_mul(size.h as usize)?.checked_mul(4)?;
-        Some(Self { picture: vec![0; len], size, slots: Vec::new() })
-    }
-    /// The picture to draw into.
-    pub fn picture_mut(&mut self) -> Target<'_> {
-        Target { data: &mut self.picture, w: self.size.w, h: self.size.h }
+        (size.w as usize).checked_mul(size.h as usize)?.checked_mul(4)?;
+        Some(Self { size, slots: Vec::new(), front: None })
     }
     pub fn buffer(&self, index: usize) -> &B {
         &self.slots[index].buf
     }
-    /// Hand out a buffer that shows the picture as of now. `damage` is what changed since the last commit (clipped to
-    /// the picture here). A free buffer is taken, or a new one made with `create` (it lacks everything); the damage is
-    /// added to what every buffer lacks, and what the taken one lacks is written into it.
-    pub fn take_with(&mut self, damage: &[Rect], create: impl FnOnce(Size) -> Result<B, String>) -> Result<Taken, NoBuffer> {
+    /// How many buffers are made (`--stats`).
+    pub fn buffers(&self) -> usize {
+        self.slots.len()
+    }
+    /// Hand out a free buffer to draw `damage` (what changed since the last commit, as the window merged it) into: the
+    /// free one that lacks least, or a new one made with `create` (it lacks everything). What it lacks outside the
+    /// damage is copied from `front`; with no `front` it is added to the frame's damage instead. Until `finish` the
+    /// buffer counts as lacking everything.
+    pub fn begin_with(&mut self, damage: &[Rect], create: impl FnOnce(Size) -> Result<B, String>) -> Result<Frame<'_>, NoBuffer> {
         let bounds = Rect::full(self.size);
-        let free = self.slots.iter_mut().position(|s| s.buf.bytes().is_some());
+        let free = self
+            .slots
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, s)| s.buf.bytes().is_some().then(|| (s.stale.iter().map(|r| r.area()).sum::<u64>(), i)))
+            .min()
+            .map(|(_, i)| i);
         let index = match free {
             Some(i) => i,
+            None if self.slots.len() >= MAX_BUFFERS => return Err(NoBuffer::Busy),
             None => {
-                let made = if self.slots.len() >= MAX_BUFFERS { Err(NoBuffer::Busy) } else { create(self.size).map_err(NoBuffer::Create) };
-                match made {
-                    Ok(buf) => {
-                        self.slots.push(Slot { buf, stale: vec![bounds] });
-                        self.slots.len() - 1
-                    }
-                    Err(e) => {
-                        self.mark(damage);
-                        return Err(e);
-                    }
-                }
+                let buf = create(self.size).map_err(NoBuffer::Create)?;
+                self.slots.push(Slot { buf, stale: vec![bounds] });
+                self.slots.len() - 1
             }
         };
-        let stale_outside_bytes = area_outside(&self.slots[index].stale, damage) * 4;
-        self.mark(damage);
-        let size = self.size;
-        let slot = &mut self.slots[index];
-        let Some(bytes) = slot.buf.bytes() else {
-            // found free a moment ago; it keeps what it lacks
-            return Err(NoBuffer::Busy);
+        let lacks = outside(&std::mem::replace(&mut self.slots[index].stale, vec![bounds]), damage);
+        let stale_outside_bytes = lacks.iter().map(|r| r.area()).sum::<u64>() * 4;
+        let stride = self.size.w as usize * 4;
+        let len = stride * self.size.h as usize;
+        let mut damage = damage.to_vec();
+        let mut present_bytes = 0;
+        let source = self.front.filter(|&f| f != index);
+        if self.front == Some(index) {
+            // `front` itself is free (mutter, wlroots): it lacks nothing, and is not whole until `finish`
+            debug_assert!(lacks.is_empty(), "front lacks nothing");
+            self.front = None;
+        }
+        let target = match source {
+            Some(f) => {
+                let [dst, src] = self.slots.get_disjoint_mut([index, f]).map_err(|_| NoBuffer::Busy)?;
+                let (src, dst) = (&src.buf.shown()[..len], dst.buf.bytes().ok_or(NoBuffer::Busy)?);
+                for r in &lacks {
+                    copy_rect(dst, stride, src, *r);
+                }
+                present_bytes = stale_outside_bytes;
+                dst
+            }
+            None => {
+                damage = merge_damage(damage.into_iter().chain(lacks), bounds);
+                self.slots[index].buf.bytes().ok_or(NoBuffer::Busy)?
+            }
         };
-        let stale = std::mem::take(&mut slot.stale);
-        let stride = size.w as usize * 4;
-        for r in &stale {
-            copy_rect(bytes, stride, &self.picture, *r);
-        }
-        let present_bytes = stale.iter().map(|r| r.area()).sum::<u64>() * 4;
-        Ok(Taken { index, present_bytes, stale_outside_bytes })
+        let target = Target { data: &mut target[..len], w: self.size.w, h: self.size.h };
+        Ok(Frame { target, index, damage, present_bytes, stale_outside_bytes })
     }
-    /// Add `damage` to what every buffer lacks.
-    fn mark(&mut self, damage: &[Rect]) {
+    /// The frame drawn into buffer `index` is committed with `damage` (`Frame::damage`): it is `front` now, and every
+    /// other buffer lacks the damage too.
+    pub fn finish(&mut self, index: usize, damage: &[Rect]) {
         let bounds = Rect::full(self.size);
-        for s in &mut self.slots {
-            let stale = std::mem::take(&mut s.stale);
-            s.stale = merge_damage(stale.into_iter().chain(damage.iter().copied()), bounds);
+        for (i, s) in self.slots.iter_mut().enumerate() {
+            s.stale = if i == index { Vec::new() } else { merge_damage(std::mem::take(&mut s.stale).into_iter().chain(damage.iter().copied()), bounds) };
         }
+        self.front = Some(index);
     }
 }
 
-/// An shm buffer in its own pool: a buffer can be read while another is written (two pools, two borrows), and its
+/// An shm buffer in its own pool: `front` can be read while another buffer is written (two pools, two borrows), and its
 /// offset in the pool is 0 (a compositor that imports shm without a copy wants a page-aligned offset).
 pub struct ShmBuffer {
     pool: SlotPool,
+    slot: PoolSlot,
     buffer: Buffer,
+    len: usize,
 }
 impl ShmBuffer {
     pub fn new(shm: &Shm, size: Size) -> Result<Self, String> {
         let (w, h) = (i32::try_from(size.w).map_err(|e| e.to_string())?, i32::try_from(size.h).map_err(|e| e.to_string())?);
         let stride = w.checked_mul(4).ok_or("buffer too wide")?;
+        let len = size.w as usize * size.h as usize * 4;
         // sctk rounds a slot up to 64 bytes: the pool is made that size, so it never grows
-        let len = (size.w as usize * size.h as usize * 4).div_ceil(64) * 64;
-        let mut pool = SlotPool::new(len, shm).map_err(|e| e.to_string())?;
+        let mut pool = SlotPool::new(len.div_ceil(64) * 64, shm).map_err(|e| e.to_string())?;
         let (buffer, _) = pool.create_buffer(w, h, stride, wl_shm::Format::Argb8888).map_err(|e| e.to_string())?;
-        Ok(Self { pool, buffer })
+        Ok(Self { slot: buffer.slot(), pool, buffer, len })
     }
     pub fn buffer(&self) -> &Buffer {
         &self.buffer
@@ -148,16 +174,18 @@ impl Held for ShmBuffer {
     fn bytes(&mut self) -> Option<&mut [u8]> {
         self.buffer.canvas(&mut self.pool)
     }
+    fn shown(&mut self) -> &[u8] {
+        &self.pool.raw_data_mut(&self.slot)[..self.len]
+    }
 }
 impl Chain<ShmBuffer> {
-    /// `take_with` making shm buffers.
-    pub fn take(&mut self, shm: &Shm, damage: &[Rect]) -> Result<Taken, NoBuffer> {
-        self.take_with(damage, |size| ShmBuffer::new(shm, size))
+    /// `begin_with` making shm buffers.
+    pub fn begin(&mut self, shm: &Shm, damage: &[Rect]) -> Result<Frame<'_>, NoBuffer> {
+        self.begin_with(damage, |size| ShmBuffer::new(shm, size))
     }
 }
 
-/// Rows of `rect` from the picture into the buffer, one `copy_from_slice` a row: the picture is already in the buffer's
-/// byte order (ARGB8888, little endian: B G R A).
+/// Rows of `rect` from `src` into `dst` (both rows of `stride` bytes), one `copy_from_slice` a row.
 fn copy_rect(dst: &mut [u8], stride: usize, src: &[u8], rect: Rect) {
     if rect.empty() {
         return;
@@ -184,15 +212,30 @@ mod tests {
         fn bytes(&mut self) -> Option<&mut [u8]> {
             if self.held.borrow()[self.id] { None } else { Some(&mut self.bytes) }
         }
+        fn shown(&mut self) -> &[u8] {
+            &self.bytes
+        }
+    }
+    fn maker(held: &Rc<RefCell<Vec<bool>>>) -> impl FnOnce(Size) -> Result<FakeBuf, String> {
+        let held = held.clone();
+        move |s: Size| {
+            let id = held.borrow().len();
+            held.borrow_mut().push(false);
+            // a new buffer holds junk until it is written
+            Ok(FakeBuf { bytes: vec![0xEE; s.w as usize * s.h as usize * 4], held, id })
+        }
     }
 
     /// When the compositor lets a committed buffer go.
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     enum Policy {
         /// KWin: the buffer shown is held until the next commit replaces it.
         NextCommit,
         /// mutter, wlroots: the buffer is let go once read.
         AtOnce,
+        /// Buffers kept for a while after they are replaced (up to `MAX_BUFFERS` held, so some frames find none), and
+        /// now and then a frame begun and never committed.
+        Random,
     }
 
     /// A tiny random walk (fixed seed) so the sequences are the same on every run.
@@ -204,108 +247,173 @@ mod tests {
         }
     }
 
-    /// Commit after commit, each changing the picture inside its damage only, the buffer handed out equals the picture
-    /// byte for byte (both B G R A) under either release policy; KWin's needs two buffers, mutter's one, and the bytes written are the
-    /// damage alone once every buffer has been filled.
-    fn run(policy: Policy) -> (usize, u64, u64) {
+    #[derive(Debug, Default)]
+    struct Run {
+        buffers: usize,
+        commits: u32,
+        busy: u32,
+        dropped: u32,
+        present: u64,
+        outside: u64,
+    }
+
+    /// The window's loop over the chain against a picture kept apart (`want`): each pass the content changes the
+    /// picture inside random rectangles (fixed seed), which join the pending damage; a frame copies nothing it will
+    /// draw, the buffer handed out already equals the picture outside the frame's damage, the content draws that
+    /// damage only, and the buffer committed equals the picture byte for byte, under each release policy.
+    fn run(policy: Policy, passes: u32) -> Run {
         let size = Size { w: 23, h: 17 };
+        let (bounds, w) = (Rect::full(size), size.w as usize);
         let mut chain: Chain<FakeBuf> = Chain::new(size).expect("a chain");
         let held = Rc::new(RefCell::new(Vec::new()));
         let mut rng = Lcg(7);
-        let mut shown: Option<usize> = None;
-        let (mut present, mut outside) = (0, 0);
-        for frame in 0..200u32 {
-            let damage: Vec<Rect> = if frame == 0 {
-                vec![Rect::full(size)]
-            } else {
-                (0..1 + rng.next(3))
-                    .map(|_| {
-                        let (x, y) = (rng.next(23), rng.next(17));
-                        Rect::new(x, y, x + 1 + rng.next(8), y + 1 + rng.next(6))
-                    })
-                    .collect()
-            };
-            let damage = merge_damage(damage, Rect::full(size));
-            // the content draws inside the damage only
-            let target = chain.picture_mut();
-            for r in &damage {
-                for y in r.y0..r.y1 {
-                    for x in r.x0..r.x1 {
-                        let i = (y as usize * size.w as usize + x as usize) * 4;
-                        target.data[i..i + 4].copy_from_slice(&[frame as u8, (x * 7) as u8, (y * 11) as u8, 255 - frame as u8]);
-                    }
+        let mut want = vec![0u8; w * size.h as usize * 4];
+        let mut pending = vec![bounds];
+        let mut shown: Vec<usize> = Vec::new();
+        let mut out = Run::default();
+        for pass in 0..passes {
+            let changed: Vec<Rect> = (0..rng.next(4))
+                .map(|_| {
+                    let (x, y) = (rng.next(23), rng.next(17));
+                    Rect::new(x, y, x + 1 + rng.next(9), y + 1 + rng.next(7))
+                })
+                .collect();
+            for r in merge_damage(changed.iter().copied(), bounds) {
+                for (x, y) in (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))) {
+                    let i = (y as usize * w + x as usize) * 4;
+                    want[i..i + 4].copy_from_slice(&[pass as u8, (x * 7) as u8, (y * 11) as u8, 255 - pass as u8]);
                 }
             }
-            let taken = chain
-                .take_with(&damage, |s| {
-                    let id = held.borrow().len();
-                    held.borrow_mut().push(false);
-                    Ok(FakeBuf { bytes: vec![0xEE; s.w as usize * s.h as usize * 4], held: held.clone(), id })
-                })
-                .expect("a buffer");
-            assert_eq!(chain.buffer(taken.index).bytes, chain.picture, "{policy:?} frame {frame}: the buffer is the picture");
-            if frame > 2 {
-                present += taken.present_bytes;
-                outside += taken.stale_outside_bytes;
+            pending = merge_damage(pending.into_iter().chain(changed), bounds);
+            if policy == Policy::Random {
+                // the compositor lets some of the buffers it kept go, now and then the one shown too (as mutter)
+                let keep: Vec<usize> = shown.iter().copied().filter(|_| rng.next(4) != 0).collect();
+                for &i in &shown {
+                    held.borrow_mut()[i] = keep.contains(&i);
+                }
+                shown.retain(|i| held.borrow()[*i]);
             }
+            if pending.is_empty() {
+                continue;
+            }
+            let frame = match chain.begin_with(&pending, maker(&held)) {
+                Ok(frame) => frame,
+                Err(NoBuffer::Busy) => {
+                    assert_eq!(policy, Policy::Random, "{policy:?} pass {pass}: a free buffer");
+                    out.busy += 1;
+                    continue;
+                }
+                Err(NoBuffer::Create(e)) => panic!("{e}"),
+            };
+            let Frame { target, index, damage, present_bytes, stale_outside_bytes } = frame;
+            let inside = |x: usize, y: usize| damage.iter().any(|r| (r.x0..r.x1).contains(&(x as i32)) && (r.y0..r.y1).contains(&(y as i32)));
+            for i in 0..w * size.h as usize {
+                let (x, y) = (i % w, i / w);
+                if !inside(x, y) {
+                    assert_eq!(&target.data[i * 4..i * 4 + 4], &want[i * 4..i * 4 + 4], "{policy:?} pass {pass}: pixel {x},{y} outside the damage is caught up");
+                }
+            }
+            for &p in &pending {
+                assert!(area_in(&damage, p) == p.area(), "{policy:?} pass {pass}: the frame draws all that is pending");
+            }
+            if policy == Policy::Random && rng.next(12) == 0 {
+                // a frame begun, half drawn and never committed: the pending damage stays
+                target.data.iter_mut().step_by(3).for_each(|b| *b = 0x5A);
+                out.dropped += 1;
+                continue;
+            }
+            // the content draws its damage, every pixel of it
+            for r in &damage {
+                for y in r.y0 as usize..r.y1 as usize {
+                    target.data[(y * w + r.x0 as usize) * 4..(y * w + r.x1 as usize) * 4].copy_from_slice(&want[(y * w + r.x0 as usize) * 4..(y * w + r.x1 as usize) * 4]);
+                }
+            }
+            chain.finish(index, &damage);
+            assert_eq!(chain.buffer(index).bytes, want, "{policy:?} pass {pass}: the buffer committed is the picture");
+            pending.clear();
+            out.commits += 1;
+            out.present += present_bytes;
+            out.outside += stale_outside_bytes;
             // the commit: the compositor takes the buffer and, by its policy, lets one go
             match policy {
                 Policy::NextCommit => {
-                    if let Some(old) = shown.replace(taken.index) {
+                    if let Some(old) = shown.pop() {
                         held.borrow_mut()[old] = false;
                     }
-                    held.borrow_mut()[taken.index] = true;
+                    held.borrow_mut()[index] = true;
+                    shown.push(index);
                 }
                 Policy::AtOnce => {}
+                Policy::Random => {
+                    held.borrow_mut()[index] = true;
+                    shown.retain(|&i| i != index);
+                    shown.push(index);
+                }
             }
         }
-        (chain.slots.len(), present, outside)
+        out.buffers = chain.buffers();
+        out
+    }
+    /// The area of `r` that `rects` (which do not overlap) cover.
+    fn area_in(rects: &[Rect], r: Rect) -> u64 {
+        rects.iter().map(|d| d.intersect(r)).filter(|c| !c.empty()).map(|c| c.area()).sum()
     }
 
     #[test]
-    fn the_buffer_handed_out_is_the_picture_when_the_compositor_lets_go_at_the_next_commit() {
-        let (buffers, present, outside) = run(Policy::NextCommit);
-        assert_eq!(buffers, 2, "KWin's buffers take turns");
-        assert!(outside > 0 && outside < present, "what a buffer lacks outside the frame is counted: {outside} of {present}");
+    fn the_buffer_committed_is_the_picture_when_the_compositor_lets_go_at_the_next_commit() {
+        let r = run(Policy::NextCommit, 400);
+        assert_eq!(r.buffers, 2, "KWin's buffers take turns");
+        assert!(r.present > 0 && r.present == r.outside, "what a buffer lacks outside the frame is copied, nothing else: {r:?}");
     }
 
     #[test]
-    fn the_buffer_handed_out_is_the_picture_when_the_compositor_lets_go_at_once() {
-        let (buffers, present, outside) = run(Policy::AtOnce);
-        assert_eq!(buffers, 1, "one buffer serves every commit");
-        assert_eq!(outside, 0, "the one buffer lacks only the frame's damage");
-        assert!(present > 0);
+    fn the_buffer_committed_is_the_picture_when_the_compositor_lets_go_at_once() {
+        let r = run(Policy::AtOnce, 400);
+        assert_eq!(r.buffers, 1, "one buffer serves every commit");
+        assert_eq!((r.present, r.outside), (0, 0), "the one buffer is `front` and lacks nothing: {r:?}");
     }
 
-    /// Everything held and `MAX_BUFFERS` made: no buffer, nothing written, and the damage is kept by every buffer, so
-    /// the next hand-out after a release brings it in.
     #[test]
-    fn all_held_is_busy_and_the_damage_waits_in_every_buffer() {
+    fn the_buffer_committed_is_the_picture_when_buffers_are_kept_and_frames_dropped() {
+        let r = run(Policy::Random, 3000);
+        assert!(r.buffers <= MAX_BUFFERS && r.busy > 0 && r.dropped > 0 && r.commits > 1000, "every case was met: {r:?}");
+    }
+
+    /// Everything held and `MAX_BUFFERS` made: no buffer and nothing written; after a release the buffer let go is
+    /// handed out and caught up from `front` for what it lacks.
+    #[test]
+    fn all_held_is_busy_and_a_released_buffer_is_caught_up_from_the_one_shown() {
         let size = Size { w: 4, h: 3 };
         let mut chain: Chain<FakeBuf> = Chain::new(size).expect("a chain");
         let held = Rc::new(RefCell::new(Vec::new()));
-        let make = |held: &Rc<RefCell<Vec<bool>>>| {
-            let held = held.clone();
-            move |s: Size| {
-                let id = held.borrow().len();
-                held.borrow_mut().push(false);
-                Ok(FakeBuf { bytes: vec![0; s.w as usize * s.h as usize * 4], held, id })
-            }
-        };
-        for i in 0..MAX_BUFFERS {
-            let damage = if i == 0 { vec![Rect::full(size)] } else { Vec::new() };
-            let t = chain.take_with(&damage, make(&held)).expect("a buffer");
-            held.borrow_mut()[t.index] = true;
+        let full = Rect::full(size);
+        for _ in 0..MAX_BUFFERS {
+            let f = chain.begin_with(&[full], maker(&held)).expect("a buffer");
+            let index = f.index;
+            f.target.data.fill(index as u8);
+            chain.finish(index, &[full]);
+            held.borrow_mut()[index] = true;
         }
         let r = Rect::new(1, 1, 2, 2);
-        chain.picture_mut().data[(4 + 1) * 4..(4 + 1) * 4 + 4].copy_from_slice(&[9, 8, 7, 6]);
-        assert!(matches!(chain.take_with(&[r], make(&held)), Err(NoBuffer::Busy)));
+        assert!(matches!(chain.begin_with(&[r], maker(&held)), Err(NoBuffer::Busy)));
         assert_eq!(chain.slots.len(), MAX_BUFFERS);
         held.borrow_mut()[3] = false;
-        let t = chain.take_with(&[], make(&held)).expect("the released buffer");
-        assert_eq!(t.index, 3);
-        assert_eq!(t.present_bytes, 4, "the waiting pixel only");
-        assert_eq!(&chain.buffer(3).bytes[(4 + 1) * 4..(4 + 1) * 4 + 4], &[9, 8, 7, 6]);
+        let f = chain.begin_with(&[r], maker(&held)).expect("the released buffer");
+        assert_eq!((f.index, f.damage.as_slice()), (3, &[r][..]));
+        assert_eq!(f.present_bytes, 4 * (12 - 1), "all but the pixel the frame draws, from the buffer shown (5)");
+        assert!(f.target.data[..4].iter().all(|&b| b == 5));
+        assert!(f.target.data[(4 + 1) * 4..(4 + 1) * 4 + 4].iter().all(|&b| b == 3), "the damage is left to the content");
+    }
+
+    /// The first frame of a chain has nothing to copy from: whatever the window marked, the frame draws the whole buffer.
+    #[test]
+    fn with_no_buffer_shown_yet_the_frame_draws_what_the_buffer_lacks() {
+        let size = Size { w: 5, h: 4 };
+        let mut chain: Chain<FakeBuf> = Chain::new(size).expect("a chain");
+        let held = Rc::new(RefCell::new(Vec::new()));
+        let f = chain.begin_with(&[Rect::new(1, 1, 2, 2)], maker(&held)).expect("a buffer");
+        assert_eq!(f.damage, vec![Rect::full(size)]);
+        assert_eq!(f.present_bytes, 0);
     }
 
     #[test]
