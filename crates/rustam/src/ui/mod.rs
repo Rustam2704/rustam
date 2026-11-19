@@ -81,7 +81,7 @@ impl UiStats {
 }
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave }
 /// The two side columns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side { Projects, Sessions }
@@ -192,6 +192,9 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["search-pick", n] => n.parse().map(ScriptAction::SearchPick).map_err(|_| format!("invalid result number: {n}")),
             ["select-project", n] => n.parse().map(ScriptAction::SelectProject).map_err(|_| format!("invalid project number: {n}")),
             ["select-session", n] => n.parse().map(ScriptAction::SelectSession).map_err(|_| format!("invalid session number: {n}")),
+            // `open-session ID`: the tab of the live rustam session ID is selected as by the owner (see `open_session`).
+            ["open-session", id] if rustam_proto::names::valid_id(id) => Ok(ScriptAction::OpenSession(id.to_string())),
+            ["open-session", id] => Err(format!("invalid session id: {id}")),
             ["scroll-projects", n] => n.parse().map(ScriptAction::ScrollProjects).map_err(|_| format!("invalid scroll amount: {n}")),
             ["hover", xy] => { let (x, y) = xy.split_once(',').ok_or("hover requires X,Y")?; Ok(ScriptAction::Hover(x.parse().map_err(|_| "invalid hover X")?, y.parse().map_err(|_| "invalid hover Y")?)) },
             // `compose-press DX,DY` / `compose-move DX,DY` / `compose-release DX,DY`: the pointer at DX, DY logical points from
@@ -598,6 +601,26 @@ impl Ui {
         self.state.tree.scroll.remove(&view::SESSION_SCROLL);
         true
     }
+    /// The script's `open-session ID`: the row whose terminal is the session ID is selected (its project first). A window
+    /// without data behind it (the sample) has no row for a session started beside it: the row comes in the selected
+    /// project as the data makes the row of a rustam session that has no transcript yet (`data::own_row`), then it is selected.
+    fn open_session(&mut self, session: &str) -> bool {
+        let found = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(session)).map(|s| (s.project_id, s.id));
+        let (project, id) = match found {
+            Some(found) => found,
+            None if self.data.is_none() => {
+                let (project, id) = (self.state.selected_project, stable_id(session));
+                let running = Some(rustam_proto::ProgramState::Running);
+                self.model.sessions.push(model::SessionRow { id, project_id: project, name: "session".into(), subtitle: data::program_words(running.as_ref()), live: true,
+                    status: model::Status::Idle, time: String::new(), terminal: Some(session.to_string()), card: None,
+                    own: Some(model::OwnState { state: running, agents: 0, tasks: 0 }), claude: None, transcript: None, foreign_pid: None });
+                (project, id)
+            }
+            None => return false,
+        };
+        if self.state.selected_project != project && self.select_project(project) { self.persist_project(); }
+        self.select_session(id)
+    }
     fn select_session(&mut self, id: u64) -> bool {
         if self.state.selected_session == Some(id) || !self.model.sessions.iter().any(|s| s.id == id && s.project_id == self.state.selected_project) { return false; }
         self.state.selected_session = Some(id); self.state.reading = None; true
@@ -768,6 +791,10 @@ impl Ui {
                 let id = usize::try_from(n).ok().and_then(|n| self.model.sessions.iter().filter(|s| s.project_id == selected).nth(n)).map(|s| s.id);
                 self.link.cancel_restore();
                 if id.is_some_and(|id| self.select_session(id)) { self.persist_tab(); self.sync_pane(true); self.rebuild(cx) } else { (0, 0) }
+            }
+            ScriptAction::OpenSession(session) => {
+                self.link.cancel_restore();
+                if self.open_session(&session) { self.persist_tab(); self.sync_pane(true); self.rebuild(cx) } else { (0, 0) }
             }
             ScriptAction::Fold(side) => { self.fold(side); self.rebuild(cx) }
             ScriptAction::TogglePanel => self.run_chord(Chord::TogglePanel, cx),
@@ -1401,6 +1428,27 @@ mod tests {
         for _ in 0..5 { ui.timer(Instant::now(), &mut cx); }
         assert_eq!(ui.state.selected_project, 1);
         assert_eq!(ui.schedule.done(), 4);
+    }
+    /// `open-session ID` on the sample (no data behind the window): the tab of the live session ID comes in the selected
+    /// project and is selected, so the work area holds its terminal node; a second `open-session` of it selects the same row.
+    /// A session id the session would refuse is refused by the parser.
+    #[test]
+    fn script_open_session_shows_the_terminal_of_a_live_session_on_the_sample() {
+        assert!(parse_script("open-session sample-tab").is_err() && parse_script("open-session").is_err());
+        let stats = Arc::new(UiStats::default());
+        let mut ui = Ui::new(Model::sample(), stats, Arc::default(), Vec::new());
+        let mut cx = Cx::default(); ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        ui.initial(&mut cx);
+        let rows = ui.model.sessions.len();
+        let Some(ScriptAction::OpenSession(id)) = parse_script("open-session abc123def456").unwrap().pop() else { panic!("not open-session") };
+        ui.run_script(ScriptAction::OpenSession(id), &mut cx);
+        assert_eq!(view::selected_screen(&ui.model, &ui.state), Some("abc123def456"));
+        assert_eq!(ui.pane.as_ref().map(|o| o.session.as_str()), Some("abc123def456"));
+        assert!(ui.focus_term, "opened as by the owner: the terminal has the keyboard");
+        ui.run_script(ScriptAction::SelectSession(0), &mut cx);
+        ui.run_script(ScriptAction::OpenSession("abc123def456".into()), &mut cx);
+        assert_eq!(ui.model.sessions.len(), rows + 1, "one row for the session");
+        assert_eq!(view::selected_screen(&ui.model, &ui.state), Some("abc123def456"));
     }
 
     // ---- the columns: fold, rail, divider, F9, window keys ----
