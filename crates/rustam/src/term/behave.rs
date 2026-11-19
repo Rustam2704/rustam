@@ -273,6 +273,23 @@ pub(super) struct Local {
     pub(super) launched: Vec<(String, Vec<String>)>,
 }
 
+impl Local {
+    /// The screen these marks stood on is gone (the core was rebuilt after a panic): the clicks counted on it, the
+    /// anchor, a selection being made and the highlighted input box go with it. A press reported to the program
+    /// keeps its release; the folder, the pastes, the menu and the swallowed keys are not the screen's.
+    pub(super) fn forget_screen(&mut self) {
+        self.clicks = None;
+        self.anchor = None;
+        self.tap = None;
+        if self.left == Left::Select {
+            self.left = Left::None;
+        }
+        self.moved = false;
+        self.keep = false;
+        self.box_draft = None;
+    }
+}
+
 impl Pane {
     fn screen_rows(&self) -> Vec<LaidRow> {
         let rows = self.core.size().1;
@@ -668,14 +685,13 @@ impl Pane {
                 self.unconsumed = true;
             }
         }
-        self.frame_step(cx);
+        self.settle(cx);
     }
 
     /// The script's `term-text`: bytes on the screen as if the session had printed them (the stand has no session).
     pub fn script_output(&mut self, bytes: &[u8], cx: &mut Cx) {
         self.feed(bytes, cx);
-        self.frame_step(cx);
-        self.sync_pointer_shape(cx);
+        self.settle(cx);
     }
 
     /// The pointer's shape at its place, as VTE's `apply_mouse_cursor` picks it (vte.cc; the old hub turns hyperlinks

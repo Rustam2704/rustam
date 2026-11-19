@@ -11,5 +11,9 @@ unicode-width = "0.2"
 # The rows' fingerprints on every frame: a fast hasher (already in the lock through other crates).
 rustc-hash = "2"
 
+[features]
+# `TermCore::inject`: tests of the window plant a panic where the terminal crate could raise one.
+inject = []
+
 [lints]
 workspace = true

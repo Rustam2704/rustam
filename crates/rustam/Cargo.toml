@@ -43,6 +43,8 @@ serde_json.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+# The window's tests plant panics in the terminal core (`TermCore::inject`).
+rustam-term = { path = "../rustam-term", features = ["inject"] }
 
 [lints]
 workspace = true

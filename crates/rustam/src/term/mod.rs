@@ -311,9 +311,53 @@ impl Pane {
         cx.mark(rect);
         self.ensure_connected(cx);
         self.announce_size(cx);
+        self.settle(cx);
+    }
+
+    /// The end of every call the window makes into the node: the frame, the input method, the pointer's shape — and
+    /// the one place the node learns that its core panicked during the call (`TermCore::take_fault`). The core cannot
+    /// call its owner back while the owner is inside it, so it keeps the fault until the owner, at the end of the same
+    /// call, takes it; nothing waits or asks for it otherwise. A fault in the second round is taken at the next call.
+    fn settle(&mut self, cx: &mut Cx) {
         self.frame_step(cx);
         self.sync_ime(cx);
         self.sync_pointer_shape(cx);
+        if let Some(reason) = self.core.take_fault() {
+            self.core_failed(&reason, cx);
+            self.frame_step(cx);
+            self.sync_ime(cx);
+            self.sync_pointer_shape(cx);
+        }
+    }
+
+    /// The core panicked and was rebuilt empty: the picture and what was marked on the old screen (clicks, selection,
+    /// the slider's drag, a glide) go, and a node that held the session's view connects again the way Enter does —
+    /// the new connection's snapshot (`Welcome` → `Snapshot…` → `SnapshotEnd`) puts the session's screen into the new
+    /// core, and input typed meanwhile waits for it as while connecting. The window and its other nodes go on.
+    fn core_failed(&mut self, reason: &str, cx: &mut Cx) {
+        let holds_view = matches!(self.state, PaneState::Snapshot | PaneState::Live | PaneState::Ended(_));
+        let then = if holds_view { "reconnecting" } else { "its screen was emptied" };
+        eprintln!("rustam: the terminal core of {} panicked ({reason}); {then}", self.id);
+        // A core that could not be built at the node's grid fell back to 80×24: the grid is the node's, it is set again.
+        let (cols, rows) = (self.image.cols, self.image.rows);
+        if self.core.size() != (cols, rows) {
+            self.core.resize(cols, rows);
+        }
+        let preedit = self.image.preedit.take();
+        self.image = Image::new(cols, rows, self.glyphs.metrics());
+        self.image.preedit = preedit;
+        self.painted = false;
+        self.unconsumed = true;
+        self.local.forget_screen();
+        self.bar_drag = None;
+        self.bar_repeat = None;
+        self.last_cell = None;
+        self.stop_fling();
+        cx.mark(self.rect);
+        if holds_view {
+            // This node held the view: it takes it back, whether or not the session has seen the old socket close.
+            self.reconnect(true, cx);
+        }
     }
 
     /// Where the input method is wanted: only with the keyboard focus and a live session, at the cursor's cell
@@ -869,18 +913,14 @@ impl Content for Pane {
             InputEvent::Dropped { .. } => {}
             InputEvent::Touch { id, phase, x, y, time_ms } => self.touch_event(*id, *phase, *x, *y, *time_ms, cx),
         }
-        self.frame_step(cx);
-        self.sync_ime(cx);
-        self.sync_pointer_shape(cx);
+        self.settle(cx);
     }
 
     fn tick(&mut self, now: Instant, cx: &mut Cx) {
         self.armed = None;
         // The glide of a lifted finger goes on the frame clock and asks for its own next tick, whatever `armed` says.
         self.fling_step(now, cx);
-        self.frame_step(cx);
-        self.sync_ime(cx);
-        self.sync_pointer_shape(cx);
+        self.settle(cx);
     }
 
     fn accepts_drop(&self, x: f64, y: f64) -> bool {
@@ -916,9 +956,7 @@ impl Content for Pane {
                 self.on_conn(event, cx);
             }
         }
-        self.frame_step(cx);
-        self.sync_ime(cx);
-        self.sync_pointer_shape(cx);
+        self.settle(cx);
     }
 
     /// The end of a synchronized-output block (the core checks its own deadline), the long touch of a finger and the
@@ -930,9 +968,7 @@ impl Content for Pane {
         self.bar_repeat_step(now);
         self.core.expire_sync();
         self.unconsumed = true;
-        self.frame_step(cx);
-        self.sync_ime(cx);
-        self.sync_pointer_shape(cx);
+        self.settle(cx);
         self.request_timer(cx);
     }
 }

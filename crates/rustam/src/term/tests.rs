@@ -1412,3 +1412,78 @@ fn a_shifted_picture_reaches_the_canvas_in_screen_order() {
         assert!(data[y * stride..y * stride + w] == picture[y * w..(y + 1) * w], "pixel row {y} is the picture's");
     }
 }
+
+/// A second connection as the test stands in for the socket: welcome, the session's screen, the end of the snapshot.
+fn snapshot_again(p: &mut Pane, cx: &mut Cx, screen: &[u8]) {
+    p.sink = Sink::Record(Vec::new());
+    push(p, welcome());
+    push(p, Message::Snapshot(screen.to_vec()));
+    push(p, Message::SnapshotEnd);
+    p.wake(cx);
+}
+
+/// The core panics in the parse of the session's output: only this node empties its picture and what was marked on
+/// it and connects again; the snapshot of the new connection shows the session's screen, and a key typed meanwhile
+/// goes after it. The neighbour node goes on as it was.
+#[test]
+fn a_panic_in_the_parse_reconnects_this_node_only_and_the_snapshot_brings_the_screen_back() {
+    let (mut other, mut other_cx) = pane();
+    go_live(&mut other, &mut other_cx);
+    out(&mut other, &mut other_cx, b"neighbour");
+    let (mut p, mut cx) = pane();
+    go_live(&mut p, &mut cx);
+    out(&mut p, &mut cx, b"old screen");
+    drag(&mut p, &mut cx, (0, 0), (2, 0));
+    assert!(p.core.has_selection() && p.local.anchor.is_some() && p.painted);
+    let old = p.generation;
+    p.core.inject(rustam_term::Inject::Feed);
+    out(&mut p, &mut cx, b"more");
+    assert_eq!(p.state, PaneState::Connecting, "the node connects again");
+    assert_eq!((p.generation, p.take), (old + 1, true), "a new connection that takes back the view it held");
+    assert!(!p.painted, "the picture is emptied: the label shows until the snapshot");
+    let blank = Image::new(p.image.cols, p.image.rows, p.glyphs.metrics());
+    assert!(p.image.in_order() == blank.in_order());
+    assert!(!p.core.has_selection() && p.local.anchor.is_none() && p.local.clicks.is_none());
+    assert_eq!(p.core.row_text(0), "");
+    // The dropped connection's events are not this one's; a key waits for the snapshot.
+    p.inbox.borrow_mut().push_back((old, ConnEvent::Message(Message::Output(b"stale".to_vec()))));
+    p.event(key('k'), &mut cx);
+    p.wake(&mut cx);
+    assert_eq!(p.queue.len(), 1);
+    snapshot_again(&mut p, &mut cx, b"session screen");
+    assert_eq!(p.state, PaneState::Live);
+    assert_eq!(p.core.row_text(0), "session screen");
+    assert_eq!(inputs(&mut p), vec![b"k".to_vec()], "the key typed while reconnecting goes");
+    assert!(p.painted, "the snapshot is painted");
+    assert_eq!((&other.state, other.core.row_text(0).as_str()), (&PaneState::Live, "neighbour"));
+    assert!(other.painted && other.core.take_fault().is_none());
+}
+
+/// A panic in a read of the grid (the cursor's cell when the focus changes) is met the same way.
+#[test]
+fn a_panic_in_a_read_of_the_grid_reconnects_the_node_the_same_way() {
+    let (mut p, mut cx) = pane();
+    go_live(&mut p, &mut cx);
+    out(&mut p, &mut cx, b"old screen");
+    p.core.inject(rustam_term::Inject::Read);
+    p.event(InputEvent::KeyboardFocus(true), &mut cx);
+    assert_eq!(p.state, PaneState::Connecting);
+    assert!(!p.painted);
+    p.event(key('k'), &mut cx);
+    snapshot_again(&mut p, &mut cx, b"session screen");
+    assert_eq!((&p.state, p.core.row_text(0).as_str()), (&PaneState::Live, "session screen"));
+    assert_eq!(inputs(&mut p), vec![b"k".to_vec()]);
+}
+
+/// The new core could not be built at the node's grid and fell back to 80×24: the node sets its own grid again.
+#[test]
+fn a_core_rebuilt_at_80_by_24_gets_the_nodes_grid_back() {
+    let (mut p, mut cx) = pane();
+    go_live(&mut p, &mut cx);
+    let grid = p.core.size();
+    assert_ne!(grid, (80, 24));
+    p.core.inject(rustam_term::Inject::FeedAndBuild);
+    out(&mut p, &mut cx, b"x");
+    assert_eq!(p.state, PaneState::Connecting);
+    assert_eq!((p.core.size(), (p.image.cols, p.image.rows)), (grid, grid));
+}

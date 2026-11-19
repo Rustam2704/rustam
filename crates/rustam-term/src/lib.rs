@@ -1,6 +1,9 @@
 //! Window-side terminal state and row-oriented frame changes.
 
+use std::any::Any;
+use std::cell::RefCell;
 use std::hash::Hasher;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
@@ -169,7 +172,8 @@ impl CellView<'_> {
     }
 }
 
-pub struct TermCore {
+/// The terminal crate's state and what the frames are compared with: everything `TermCore` guards.
+struct Screen {
     term: Term<NoEvents>,
     parser: Processor,
     cols: u16,
@@ -185,7 +189,7 @@ pub struct TermCore {
     full: bool,
 }
 
-impl TermCore {
+impl Screen {
     fn terminal(cols: u16, rows: u16, scrollback: usize) -> (Term<NoEvents>, Processor) {
         let config = Config {
             kitty_keyboard: true,
@@ -272,6 +276,15 @@ impl TermCore {
 
     pub fn reset(&mut self) {
         (self.term, self.parser) = Self::terminal(self.cols, self.rows, self.scrollback);
+        self.full = true;
+    }
+
+    /// A term built after a panic takes the place of the one that panicked: nothing of the picture is known to match
+    /// it, so the next frame is full. The palette, the size asked for and the caret stay: they are the window's.
+    fn rebuilt(&mut self, cols: u16, rows: u16, (term, parser): (Term<NoEvents>, Processor)) {
+        (self.term, self.parser, self.cols, self.rows) = (term, parser, cols, rows);
+        self.shown.clear();
+        self.shown_colors = Colors::default();
         self.full = true;
     }
 
@@ -867,6 +880,234 @@ impl TermCore {
     }
 }
 
+/// The window's terminal core: every touch of the terminal crate's state (the parse of output, a read of the grid)
+/// goes through one guard, `read` or `run`, as the session's core does (`rustam-session/src/core.rs`). A panic in it
+/// rebuilds the term at once, empty and of the same size, and leaves its reason for the owner (`take_fault`); the call
+/// that panicked gives an empty answer, the next one works on the new term.
+pub struct TermCore {
+    /// Inside a cell so that a read through `&self` (the picture reads the rows) can put a new term in place of the
+    /// one that panicked under it.
+    screen: RefCell<Screen>,
+    /// The reason of the first panic the owner has not taken yet.
+    fault: std::cell::Cell<Option<String>>,
+    #[cfg(any(test, feature = "inject"))]
+    inject: std::cell::Cell<Inject>,
+}
+
+/// Panics planted by a test where the terminal crate could panic (`TermCore::inject`).
+#[cfg(any(test, feature = "inject"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Inject {
+    #[default]
+    None,
+    /// The next parse of output.
+    Feed,
+    /// The next read of the grid.
+    Read,
+    /// The next parse, and the build of the term after it at the size it had.
+    FeedAndBuild,
+}
+
+/// The text a panic was raised with.
+fn panic_reason(payload: &(dyn Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic without a message".into())
+}
+
+impl TermCore {
+    pub fn new(cols: u16, rows: u16, scrollback: usize, palette: Palette) -> Self {
+        Self {
+            screen: RefCell::new(Screen::new(cols, rows, scrollback, palette)),
+            fault: std::cell::Cell::new(None),
+            #[cfg(any(test, feature = "inject"))]
+            inject: std::cell::Cell::new(Inject::None),
+        }
+    }
+
+    /// Plants a panic where the terminal crate could raise one, as a fault inside it would.
+    #[cfg(any(test, feature = "inject"))]
+    pub fn inject(&self, at: Inject) {
+        self.inject.set(at);
+    }
+
+    #[cfg(any(test, feature = "inject"))]
+    fn injected(&self, at: Inject) -> bool {
+        let planted = self.inject.get();
+        let hit = planted == at || at == Inject::Feed && planted == Inject::FeedAndBuild;
+        if hit && planted != Inject::FeedAndBuild {
+            self.inject.set(Inject::None);
+        }
+        hit
+    }
+
+    /// The reason of a panic inside the terminal crate since the last call; the term was rebuilt empty then.
+    pub fn take_fault(&mut self) -> Option<String> {
+        self.fault.get_mut().take()
+    }
+
+    /// A read of the term under the guard: a panic rebuilds it (`recover`) and this read gives the empty answer.
+    fn read<R: Default>(&self, f: impl FnOnce(&Screen) -> R) -> R {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let screen = self.screen.borrow();
+            #[cfg(any(test, feature = "inject"))]
+            if self.injected(Inject::Read) {
+                panic!("injected read panic");
+            }
+            f(&screen)
+        }));
+        result.unwrap_or_else(|payload| {
+            self.recover(payload.as_ref());
+            R::default()
+        })
+    }
+
+    /// A change of the term under the same guard.
+    fn run<R: Default>(&mut self, f: impl FnOnce(&mut Screen) -> R) -> R {
+        let screen = self.screen.get_mut();
+        match catch_unwind(AssertUnwindSafe(|| f(screen))) {
+            Ok(result) => result,
+            Err(payload) => {
+                self.recover(payload.as_ref());
+                R::default()
+            }
+        }
+    }
+
+    /// A new term of the same size takes the place of the one that panicked. A size the term cannot be built at falls
+    /// back to 80×24 until the window sets the next one; a term that cannot be built at all is a fault of the terminal
+    /// crate itself, and the window ends with it (as the session does).
+    fn recover(&self, payload: &(dyn Any + Send)) {
+        let reason = panic_reason(payload);
+        let first = self.fault.take();
+        self.fault.set(first.or(Some(reason)));
+        let mut screen = self.screen.borrow_mut();
+        let (cols, rows, scrollback) = (screen.cols, screen.rows, screen.scrollback);
+        #[cfg(any(test, feature = "inject"))]
+        let fail = self.inject.replace(Inject::None) == Inject::FeedAndBuild;
+        let built = catch_unwind(move || {
+            #[cfg(any(test, feature = "inject"))]
+            if fail {
+                panic!("injected Term::new panic");
+            }
+            Screen::terminal(cols, rows, scrollback)
+        });
+        match built {
+            Ok(built) => screen.rebuilt(cols, rows, built),
+            Err(_) => screen.rebuilt(80, 24, Screen::terminal(80, 24, scrollback)),
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) {
+        #[cfg(any(test, feature = "inject"))]
+        let inject = self.injected(Inject::Feed);
+        self.run(|s| {
+            #[cfg(any(test, feature = "inject"))]
+            if inject {
+                panic!("injected parse panic");
+            }
+            s.feed(bytes)
+        });
+    }
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        self.read(Screen::sync_deadline)
+    }
+    pub fn in_sync_block(&self) -> bool {
+        self.read(Screen::in_sync_block)
+    }
+    pub fn expire_sync(&mut self) {
+        self.run(Screen::expire_sync);
+    }
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.run(|s| s.resize(cols, rows));
+    }
+    pub fn reset(&mut self) {
+        self.run(Screen::reset);
+    }
+    /// Not the term's: no guard.
+    pub fn set_palette(&mut self, palette: Palette) {
+        self.screen.get_mut().set_palette(palette);
+    }
+    /// Not the term's: no guard.
+    pub fn size(&self) -> (u16, u16) {
+        self.screen.borrow().size()
+    }
+    pub fn display_offset(&self) -> usize {
+        self.read(Screen::display_offset)
+    }
+    pub fn history_len(&self) -> usize {
+        self.read(Screen::history_len)
+    }
+    pub fn scroll(&mut self, lines: i32) {
+        self.run(|s| s.scroll(lines));
+    }
+    pub fn scroll_to_bottom(&mut self) {
+        self.run(Screen::scroll_to_bottom);
+    }
+    pub fn modes(&self) -> Modes {
+        self.read(Screen::modes)
+    }
+    /// See `Screen::cursor_cell`.
+    pub fn cursor_cell(&self) -> Option<(u16, u16)> {
+        self.read(Screen::cursor_cell)
+    }
+    /// See `Screen::set_caret_drawn`; not the term's: no guard.
+    pub fn set_caret_drawn(&mut self, drawn: bool) {
+        self.screen.get_mut().set_caret_drawn(drawn);
+    }
+    pub fn cursor(&self) -> Option<Cursor> {
+        self.read(Screen::cursor)
+    }
+    /// See `Screen::cursor_color`.
+    pub fn cursor_color(&self) -> [u8; 3] {
+        self.read(Screen::cursor_color)
+    }
+    pub fn row(&self, row: u16) -> Vec<Cell> {
+        self.read(|s| s.row(row))
+    }
+    /// See `Screen::row_repainted`.
+    pub fn row_repainted(&mut self, row: u16) {
+        self.run(|s| s.row_repainted(row));
+    }
+    /// See `Screen::select_start`.
+    pub fn select_start(&mut self, row: u16, col: u16, right_half: bool, kind: SelectKind) {
+        self.run(|s| s.select_start(row, col, right_half, kind));
+    }
+    pub fn select_update(&mut self, row: u16, col: u16, right_half: bool) {
+        self.run(|s| s.select_update(row, col, right_half));
+    }
+    pub fn select_clear(&mut self) {
+        self.run(Screen::select_clear);
+    }
+    /// See `Screen::select_all`.
+    pub fn select_all(&mut self) {
+        self.run(Screen::select_all);
+    }
+    pub fn has_selection(&self) -> bool {
+        self.read(Screen::has_selection)
+    }
+    pub fn selection_text(&self) -> Option<String> {
+        self.read(Screen::selection_text)
+    }
+    /// See `Screen::row_text`.
+    pub fn row_text(&self, row: u16) -> String {
+        self.read(|s| s.row_text(row))
+    }
+    /// See `Screen::row_cells`.
+    pub fn row_cells(&self, row: u16) -> Vec<RowChar> {
+        self.read(|s| s.row_cells(row))
+    }
+    /// See `Screen::link_at`.
+    pub fn link_at(&self, row: u16, col: u16) -> Option<Link> {
+        self.read(|s| s.link_at(row, col))
+    }
+    pub fn take_frame(&mut self) -> Frame {
+        self.run(Screen::take_frame)
+    }
+}
+
 /// A dimmed colour (SGR 2, the Dim* colors): each component × 2/3, as alacritty does.
 fn dim(c: [u8; 3]) -> [u8; 3] {
     c.map(|v| (u16::from(v) * 2 / 3) as u8)
@@ -1117,7 +1358,7 @@ mod tests {
     #[test]
     fn dim_foreground_is_the_text_dimmed() {
         let mut term = core(12, 2);
-        let dim_fg = |t: &TermCore| t.color(Color::Named(NamedColor::DimForeground));
+        let dim_fg = |t: &TermCore| t.screen.borrow().color(Color::Named(NamedColor::DimForeground));
         assert_eq!(dim_fg(&term), dim(palette().fg));
         assert_ne!(dim_fg(&term), palette().bg);
         term.feed(b"\x1b]10;rgb:c0/90/60\x07");
@@ -1449,6 +1690,56 @@ mod tests {
         term.feed(b"\x1b[?25h");
         assert_eq!(term.take_frame().rows, [3], "shown");
         assert!(term.take_frame().rows.is_empty());
+    }
+
+    /// A panic in the parse rebuilds the term empty at the same size and leaves its reason once; the next output
+    /// lands in the new term, and the next frame is whole.
+    #[test]
+    fn a_panic_in_the_parse_rebuilds_the_term_and_says_why_once() {
+        let mut term = core(12, 4);
+        term.feed(b"\x1b[?1049h\x1b[?2004hold");
+        term.take_frame();
+        term.inject(Inject::Feed);
+        term.feed(b"more");
+        let reason = term.take_fault().expect("the fault is told");
+        assert!(reason.contains("injected parse panic"), "{reason}");
+        assert_eq!(term.take_fault(), None, "told once");
+        assert_eq!((term.size(), term.row_text(0)), ((12, 4), String::new()), "empty, the same size");
+        assert!(!term.modes().alt_screen && !term.modes().bracketed_paste, "the modes went with the term");
+        assert!(term.take_frame().full);
+        term.feed(b"new");
+        assert_eq!(term.row_text(0), "new");
+        assert_eq!(term.take_fault(), None);
+    }
+
+    /// A panic in a read of the grid through `&self` (the picture reads rows so) gives the empty answer and rebuilds
+    /// the term under it; the reads after it see the new term.
+    #[test]
+    fn a_panic_in_a_read_gives_nothing_and_rebuilds_the_term() {
+        let mut term = core(12, 4);
+        term.feed(b"hello");
+        term.select_start(0, 0, false, SelectKind::Cell);
+        term.select_update(0, 3, true);
+        term.inject(Inject::Read);
+        assert_eq!(term.row(0), Vec::new());
+        assert!(term.take_fault().unwrap().contains("injected read panic"));
+        assert_eq!(term.row_text(0), "");
+        assert!(!term.has_selection(), "the selection went with the term");
+        assert!(term.take_frame().full);
+    }
+
+    /// The build of the new term panics too: it falls back to 80×24 (the session's rule); the window sets its size
+    /// again afterwards.
+    #[test]
+    fn a_term_that_cannot_be_built_at_its_size_falls_back_to_80_by_24() {
+        let mut term = core(12, 4);
+        term.inject(Inject::FeedAndBuild);
+        term.feed(b"x");
+        assert!(term.take_fault().is_some());
+        assert_eq!(term.size(), (80, 24));
+        term.resize(12, 4);
+        term.feed(b"ok");
+        assert_eq!((term.size(), term.row_text(0).as_str()), ((12, 4), "ok"));
     }
 
     /// The status line of an agent: a full screen of text, one row rewritten in place per frame.
