@@ -3,7 +3,7 @@
 //! Who owns what:
 //! - what was read from each source, whether a source is being read now, and whether the window is open: `Usage`
 //!   (the field `Ui.usage`), nobody else. "Is being read" lives only here, so a source is never read twice at once;
-//! - when a source is read: Codex (a local file, no network) once when the window starts; when the window of limits
+//! - when a source is read: Codex (a local file, no network) and Claude (the ring) once when the window starts; when the window of limits
 //!   opens, every source whose reading is older than its limit (Claude 120 s, Flow 600 s; the others at every opening)
 //!   and that is not being read; the "Refresh" button of the window: every source at once whatever the age of its
 //!   reading, ignored while any reading is still going; and Claude every 5 minutes, as the old hub's ring
@@ -251,9 +251,12 @@ impl Usage {
             let _ = tx.send((source, result));
         });
     }
-    /// The start of the window: only Codex, which reads a local file.
+    /// The start of the window: Codex (a local file) and Claude, so the ring is filled at once, as the old hub's
+    /// `ring_refresh()` when its button is made (`usage.rs:242`), not only at the first 5-minute time.
     pub fn startup(&mut self, now: Instant) {
-        if self.wanted(Source::Codex, now) { self.request(Source::Codex); }
+        for source in [Source::Codex, Source::Claude] {
+            if self.wanted(source, now) { self.request(source); }
+        }
     }
     /// The window of limits opens: the sources that are due are read. True when the screen changed.
     pub fn open_window(&mut self, now: Instant) -> bool {

@@ -185,7 +185,10 @@ impl Players {
         for y in 0..rect.height() as usize {
             for x in 0..rect.width() as usize {
                 let src = (y * rect.width() as usize + x) * 4;
-                let dst = ((rect.y0 as usize + y) * stride + rect.x0 as usize + x) * 4;
+                // The film is laid whole (`anim_rects`): a part of it may stand off the frame, which has no pixel there.
+                let (Ok(row), Ok(col)) = (usize::try_from(rect.y0 + y as i32), usize::try_from(rect.x0 + x as i32)) else { continue };
+                if col >= stride { continue; }
+                let dst = (row * stride + col) * 4;
                 if dst + 4 > background.len() { continue; }
                 let inv = 255 - u16::from(composed[src + 3]);
                 for channel in 0..3 {

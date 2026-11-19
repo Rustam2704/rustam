@@ -630,6 +630,53 @@ fn animation_rects_only_include_running_visible_items() {
         )]
     );
 }
+/// A dot half under the edge of a scrolling list: its whole rectangle (the film keeps its shape, the clip cuts it); a
+/// dot wholly outside is not there.
+#[test]
+fn an_animation_cut_by_a_scroll_keeps_its_whole_rectangle() {
+    let mut root = Node::new(Key(100), Kind::Col);
+    let mut scroll = Node::new(
+        Key(50),
+        Kind::Scroll(ScrollSpec {
+            axis: ScrollAxis::Vertical,
+            external: false,
+            bar: false,
+        }),
+    );
+    fixed(&mut scroll, 10.0, 25.0);
+    let mut col = Node::new(Key(60), Kind::Col);
+    for key in 1..=4 {
+        let mut child = Node::new(
+            Key(key),
+            Kind::Leaf(Leaf::Anim(AnimSpec {
+                asset: 7,
+                running: true,
+                fps: 30,
+            })),
+        );
+        fixed(&mut child, 10.0, 10.0);
+        col.children.push(child);
+    }
+    scroll.children.push(col);
+    root.children.push(scroll);
+    let a = layout(
+        &root,
+        SizePx { w: 10, h: 40 },
+        120,
+        &MeasureStub,
+        &ScrollOffsets::default(),
+    );
+    let rects: Vec<(Key, RectPx)> = anim_rects(&a).into_iter().map(|(k, _, r, _)| (k, r)).collect();
+    assert_eq!(
+        rects,
+        vec![
+            (Key(1), RectPx { x: 0, y: 0, w: 10, h: 10 }),
+            (Key(2), RectPx { x: 0, y: 10, w: 10, h: 10 }),
+            (Key(3), RectPx { x: 0, y: 20, w: 10, h: 10 }),
+        ],
+        "the third is 5 px on the screen and keeps its 10 × 10; the fourth is off the list"
+    );
+}
 #[test]
 fn key_route_bubbles_and_double_click_uses_supplied_time() {
     let mut root = list(1);
