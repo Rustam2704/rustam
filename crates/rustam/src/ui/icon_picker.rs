@@ -428,9 +428,11 @@ impl Ui {
         true
     }
     /// After every layout: the input method stands at the caret of the field that has the keyboard (`caret::ime_area`).
-    pub(super) fn icon_ime(&self, cx: &mut Cx) {
-        let Some(p) = self.icon_picker.open.as_ref() else { return };
-        let field = if p.field == Field::Search { search_key() } else { custom_key() };
+    /// The field keeps the scroll its text is drawn with (`caret::scroll`).
+    pub(super) fn icon_ime(&mut self, cx: &mut Cx) {
+        let Some(p) = self.icon_picker.open.as_mut() else { return };
+        let (field, editor) = if p.field == Field::Search { (search_key(), &mut p.search) } else { (custom_key(), &mut p.custom) };
+        if let Some(px) = super::caret::scroll(&self.root, &self.laid, field.child_text("text"), self.state.scale120, cx) { editor.set_scroll(px); }
         let Some(area) = super::caret::ime_area(&self.root, &self.laid, field.child_text("text"), self.state.scale120, cx) else { return };
         cx.ime(Some(area));
     }

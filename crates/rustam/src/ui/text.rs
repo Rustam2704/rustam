@@ -21,8 +21,9 @@ pub fn style(span: &Span, opacity: f32) -> TextStyle {
 #[derive(Clone)]
 pub struct Piece { pub x: i32, pub y: i32, pub span: Span, pub text: String }
 /// `caret`: where the text's caret stands, when it has one: the left edge of its line, its top and its height, device pixels
-/// inside the text.
-pub struct Lines { pub pieces: Vec<Piece>, pub size: SizePx, pub caret: Option<(i32, i32, i32)> }
+/// inside the text. `scroll`: how far a one-line field that keeps its caret in view (`Caret::scroll`) has its text scrolled to
+/// the left, device pixels (the pieces and the caret stand where they are drawn); 0 for any other text.
+pub struct Lines { pub pieces: Vec<Piece>, pub size: SizePx, pub caret: Option<(i32, i32, i32)>, pub scroll: i32 }
 
 fn clusters(s: &str) -> Vec<&str> {
     UnicodeSegmentation::graphemes(s, true).collect()
@@ -81,7 +82,21 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
         here!(i, span.text.len());
     }
     here!(spec.spans.len(), 0);
-    if spec.ellipsis && !spec.wrap && x > limit {
+    // A one-line field with the keyboard (`Caret::scroll`) is not shortened: its text scrolls so that the caret is inside its
+    // width, as `gtk_text_adjust_scroll` does it: the scroll it had, held between no scroll and the end of the text (with room
+    // for the caret's line after it, so that the text does not move when the caret leaves the end) at the right edge, then
+    // moved only as far as brings the caret in at the edge it went past.
+    let follow = caret.and_then(|c| c.scroll).filter(|_| !spec.wrap);
+    let mut scroll = 0;
+    if let (Some(from), Some((at, top))) = (follow, placed) {
+        let room = rustam_tree::logical_px(super::caret::CARET_W, scale120).max(1);
+        let far = (x.max(at) + room - limit).max(0);
+        scroll = from.clamp(0, far);
+        if at < scroll { scroll = at; } else if at + room > scroll.saturating_add(limit) { scroll = at + room - limit; }
+        for p in &mut pieces { p.x -= scroll; }
+        placed = Some((at - scroll, top));
+    }
+    if spec.ellipsis && !spec.wrap && x > limit && follow.is_none() {
         while let Some(alone) = pieces.last().map(|_| pieces.len() == 1) {
             let Some(last) = pieces.last_mut() else { break };
             let st = style(&last.span, 1.0);
@@ -102,7 +117,7 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
     max_w = max_w.max(x);
     let h = y + line_h.max(if spec.spans.is_empty() { 0 } else { (13.0 * scale120 as f32 / 120.0).ceil() as i32 });
     centre_picture_lines(&mut pieces, &mut placed, caret_h, scale120, &mut measure);
-    Lines { pieces, size: SizePx { w: max_w.min(limit), h }, caret: placed.map(|(x, y)| (x, y, caret_h.max(1))) }
+    Lines { pieces, size: SizePx { w: max_w.min(limit), h }, caret: placed.map(|(x, y)| (x, y, caret_h.max(1))), scroll }
 }
 
 /// A line that holds a picture (a thumbnail of the reader's composer) is as high as its highest piece; every piece of it

@@ -283,10 +283,10 @@ impl Ui {
         for text in field.into_iter().chain(text) { cx.copy(Board::Primary, text); }
         cleared
     }
-    /// The place of the search field's editor under the device point `p` (see `field_pos`).
+    /// The place of the search field's editor under the device point `p` in its text as drawn now (see `field_pos`).
     fn find_pos_at(&self, p: Point, cx: &Cx) -> Option<Pos> {
-        let text = self.laid.get(find_text_key())?.rect;
-        Some(field_pos(&self.reader.ready()?.find, (FIND_SIZE, false, None), self.state.scale120, cx, (p.x - text.x, p.y - text.y)))
+        let (spec, text) = super::caret::laid_text(&self.root, &self.laid, find_text_key())?;
+        Some(field_pos(&self.reader.ready()?.find, spec, text.w, self.state.scale120, cx, (p.x - text.x, p.y - text.y)))
     }
     /// A press of the left button on the search field at the device point `p` (`at`: logical): its caret goes under the pointer,
     /// or two and three clicks select (`FieldPointer::press`). True when the reader is ready.
@@ -402,6 +402,9 @@ impl Ui {
     /// After every layout: the input method stands at the caret of the field that has the keyboard (the composer or the search
     /// field), and is let go when neither has it.
     pub(in crate::ui) fn reader_ime(&mut self, cx: &mut Cx) {
+        // The search field keeps the scroll its text is drawn with (`caret::scroll`; 0 without the keyboard: drawn from its
+        // start), so that the next layout and a press on it take the text where it is on screen.
+        if let Some(px) = super::caret::scroll(&self.root, &self.laid, find_text_key(), self.state.scale120, cx) && let Some(ready) = self.reader.ready_mut() { ready.find.set_scroll(px); }
         let free = self.dialog.is_none() && self.menu.is_none();
         // The caret's place in the field's text as laid out now (`caret::ime_area`): the composer's scrolled with its text.
         let field = match (free, self.reader.open.as_ref()) {

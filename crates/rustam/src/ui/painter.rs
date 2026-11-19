@@ -107,7 +107,8 @@ impl Painter for CanvasPainter<'_, '_> {
     /// `rect` is the content box of the leaf; the tree has already cut the drawing at the leaf's own edge (its padding
     /// stays drawable, as a CSS overflow is cut at the padding box).
     fn text(&mut self, rect: RectPx, spec: &TextSpec, opacity: f32) {
-        let clip = self.clip();
+        // A field's text that scrolls to its caret (`Caret::scroll`) is cut at its own box, as a GTK entry's text area.
+        let clip = if !spec.wrap && spec.caret.is_some_and(|c| c.scroll.is_some()) { self.clip().intersect(app_rect(rect)) } else { self.clip() };
         let lines = layout(spec, Some(rect.w), self.scale120, |s, st| self.canvas.measure_text(s, st));
         let (thumbs, scale120) = (self.thumbs, self.scale120);
         self.canvas.with_clip(clip, |canvas| {
