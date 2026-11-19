@@ -52,13 +52,13 @@ pub fn strip_indent(line: &str, n: usize) -> &str {
 /// the row starting with ❯ down to the bottom border. `None` when no box is on screen. The one detector behind
 /// Ctrl+Shift+A, copy-input.py's twin `draft_from_rows`, and click-to-move.
 // оригинал: `hub/ui/terminal.rs:333`
-pub fn input_box_rows(rows: &[String]) -> Option<(usize, usize)> {
-    let bottom = rows.iter().rposition(|l| is_border(l))?;
+pub fn input_box_rows<R: ScreenRow>(rows: &[R]) -> Option<(usize, usize)> {
+    let bottom = rows.iter().rposition(|l| is_border(l.text()))?;
     for i in (0..bottom).rev() {
-        if rows[i].trim_start().starts_with(PROMPT) {
+        if rows[i].text().trim_start().starts_with(PROMPT) {
             return Some((i, bottom));
         }
-        if is_border(&rows[i]) {
+        if is_border(rows[i].text()) {
             return None;
         }
     }
@@ -68,13 +68,13 @@ pub fn input_box_rows(rows: &[String]) -> Option<(usize, usize)> {
 /// The input box on screen: (first row, last row with text, typed text). `None` when no box is on screen.
 /// Mirrors draft_from_rows in copy-input.py.
 // оригинал: `hub/ui/terminal.rs:343`
-pub fn draft_from_rows(rows: &[String]) -> Option<(usize, usize, String)> {
+pub fn draft_from_rows<R: ScreenRow>(rows: &[R]) -> Option<(usize, usize, String)> {
     let (prompt, bottom) = input_box_rows(rows)?;
     // Claude Code pads the box with no-break spaces (U+00A0), so "whitespace" here covers both
-    let after = &rows[prompt].trim_start()[PROMPT.len_utf8()..];
+    let after = &rows[prompt].text().trim_start()[PROMPT.len_utf8()..];
     let mut out = vec![strip_indent(after, 1).trim_end().to_owned()];
     for line in &rows[prompt + 1..bottom] {
-        out.push(strip_indent(line, 2).trim_end().to_owned());
+        out.push(strip_indent(line.text(), 2).trim_end().to_owned());
     }
     while out.len() > 1 && out.last().is_some_and(|l| l.is_empty()) {
         out.pop();
@@ -83,8 +83,73 @@ pub fn draft_from_rows(rows: &[String]) -> Option<(usize, usize, String)> {
     Some((prompt, last, out.join("\n").trim_end().to_owned()))
 }
 
+/// A screen row as the functions here read it: its text, and every character of it with the column it starts at and
+/// the cells it takes. The terminal's rows carry the places its core gave the characters (`LaidRow`); a bare text
+/// (`String`, `str`) is laid out by `cell_width`, the original's way.
+pub trait ScreenRow {
+    fn text(&self) -> &str;
+    /// `(character, first column, cells)`; combining marks take 0 cells.
+    fn cells(&self) -> Vec<(char, usize, usize)>;
+}
+
+/// The original's layout of a bare text: the characters one after another, `cell_width` cells each.
+fn laid_by_table(text: &str) -> Vec<(char, usize, usize)> {
+    let mut col = 0;
+    text.chars()
+        .map(|c| {
+            let width = cell_width(c);
+            let cell = (c, col, width);
+            col += width;
+            cell
+        })
+        .collect()
+}
+
+impl ScreenRow for str {
+    fn text(&self) -> &str {
+        self
+    }
+    fn cells(&self) -> Vec<(char, usize, usize)> {
+        laid_by_table(self)
+    }
+}
+
+impl ScreenRow for String {
+    fn text(&self) -> &str {
+        self
+    }
+    fn cells(&self) -> Vec<(char, usize, usize)> {
+        laid_by_table(self)
+    }
+}
+
+/// A row laid out by the terminal's core: the characters with the columns and widths the core gave them (a wide
+/// character's second cell is not a character).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaidRow {
+    text: String,
+    cells: Vec<(char, usize, usize)>,
+}
+
+impl FromIterator<(char, usize, usize)> for LaidRow {
+    fn from_iter<I: IntoIterator<Item = (char, usize, usize)>>(iter: I) -> Self {
+        let cells: Vec<(char, usize, usize)> = iter.into_iter().collect();
+        Self { text: cells.iter().map(|&(c, ..)| c).collect(), cells }
+    }
+}
+
+impl ScreenRow for LaidRow {
+    fn text(&self) -> &str {
+        &self.text
+    }
+    fn cells(&self) -> Vec<(char, usize, usize)> {
+        self.cells.clone()
+    }
+}
+
 /// Display width of a character in terminal cells: 0 for combining marks and joiners (they belong to the
 /// character before them), 2 for East Asian wide and emoji, else 1. Enough for what gets typed in a prompt.
+/// Only for rows that come as bare text; the terminal's rows carry the core's widths (`LaidRow`).
 // оригинал: `hub/ui/terminal.rs:502`
 pub fn cell_width(c: char) -> usize {
     match c as u32 {
@@ -103,6 +168,8 @@ pub fn cell_width(c: char) -> usize {
 pub struct BoxRow {
     pub cells: Vec<(char, usize)>,
     pub text_end: usize,
+    /// The cells each of `cells` takes, as the row was laid out.
+    widths: Vec<usize>,
 }
 
 // оригинал: `hub/ui/terminal.rs:516`
@@ -111,14 +178,13 @@ pub fn is_blank(c: char) -> bool {
 }
 
 // оригинал: `hub/ui/terminal.rs:517`
-pub fn parse_box_row(row: &str, first: bool) -> BoxRow {
-    let mut col = 0;
+pub fn parse_box_row<R: ScreenRow + ?Sized>(row: &R, first: bool) -> BoxRow {
     let mut all: Vec<(char, usize)> = Vec::new(); // (char, end column), zero-width marks left out
-    for c in row.chars() {
-        let w = cell_width(c);
-        col += w;
+    let mut widths = Vec::new();
+    for (c, start, w) in row.cells() {
         if w > 0 {
-            all.push((c, col));
+            all.push((c, start + w));
+            widths.push(w);
         }
     }
     // prefix: first row = blanks, ❯, one blank; the other rows = two blanks (draft_from_rows strips the same)
@@ -141,18 +207,23 @@ pub fn parse_box_row(row: &str, first: bool) -> BoxRow {
         }
     }
     let start = if skip == 0 { 0 } else { all[skip - 1].1 };
-    let mut body = &all[skip.min(all.len())..];
+    let skip = skip.min(all.len());
+    let mut body = &all[skip..];
     while body.last().is_some_and(|(c, _)| is_blank(*c)) {
         body = &body[..body.len() - 1];
     }
-    BoxRow { text_end: body.last().map_or(start, |(_, end)| *end), cells: body.to_vec() }
+    BoxRow { text_end: body.last().map_or(start, |(_, end)| *end), cells: body.to_vec(), widths: widths[skip..skip + body.len()].to_vec() }
 }
 
 impl BoxRow {
     /// Column where the first character starts.
     // оригинал: `hub/ui/terminal.rs:541`
     pub fn first_start(&self) -> usize {
-        self.cells.first().map_or(self.text_end, |(c, end)| end - cell_width(*c))
+        self.start(0)
+    }
+    /// Column where character `k` starts; the end of the text past the last one.
+    pub fn start(&self, k: usize) -> usize {
+        self.cells.get(k).map_or(self.text_end, |(_, end)| end - self.widths[k])
     }
     /// Cells of the last word of the row (the characters after its last blank).
     // оригинал: `hub/ui/terminal.rs:543`
@@ -212,7 +283,7 @@ pub fn join_chars(row: &BoxRow, next: &BoxRow, cols: usize) -> usize {
 /// full by coincidence of a long word. Trailing blanks of the caret's own row (the caret stands after them)
 /// are kept; on other rows they cannot be seen.
 // оригинал: `hub/ui/terminal.rs:589`
-pub fn caret_steps(rows: &[String], box_rows: (usize, usize), caret: (usize, usize), target: (usize, usize), cols: usize) -> Option<i64> {
+pub fn caret_steps<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), caret: (usize, usize), target: (usize, usize), cols: usize) -> Option<i64> {
     let (first, end) = box_rows;
     if end > rows.len() || first >= end || !(first..end).contains(&caret.0) || !(first..end).contains(&target.0) {
         return None;
@@ -237,11 +308,11 @@ pub fn caret_steps(rows: &[String], box_rows: (usize, usize), caret: (usize, usi
 /// point"): the input box has its top rule right above the ❯ row, a question has its header and its text between the
 /// rule and the first option (both seen on screen, Claude Code 2.1.322, 12.11).
 // оригинал: `hub/ui/terminal.rs:672`
-pub fn looks_like_menu(rows: &[String], prompt: usize) -> bool {
-    if prompt.checked_sub(1).is_some_and(|above| is_border(&rows[above])) {
+pub fn looks_like_menu<R: ScreenRow>(rows: &[R], prompt: usize) -> bool {
+    if prompt.checked_sub(1).is_some_and(|above| is_border(rows[above].text())) {
         return false;
     }
-    let after = rows[prompt].trim_start()[PROMPT.len_utf8()..].trim_start_matches([' ', '\u{a0}']);
+    let after = rows[prompt].text().trim_start()[PROMPT.len_utf8()..].trim_start_matches([' ', '\u{a0}']);
     let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
     digits > 0 && after[digits..].starts_with(['.', ')'])
 }
@@ -262,7 +333,7 @@ pub fn looks_like_menu(rows: &[String], prompt: usize) -> bool {
 /// the press, when two do and the press cannot tell which, or when the text is empty: the selection is then not
 /// ours to edit.
 // оригинал: `hub/ui/terminal.rs:798`
-pub fn selection_in_box(rows: &[String], box_rows: (usize, usize), anchor: Option<(usize, usize)>, selected: &str, cols: usize) -> Option<(usize, usize, (usize, usize))> {
+pub fn selection_in_box<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), anchor: Option<(usize, usize)>, selected: &str, cols: usize) -> Option<(usize, usize, (usize, usize))> {
     let (first, end) = box_rows;
     if end > rows.len() || first >= end {
         return None;
@@ -298,7 +369,7 @@ pub fn selection_in_box(rows: &[String], box_rows: (usize, usize), anchor: Optio
         }
     }
     // the cell where character `k` of row `r` begins / where the characters before `k` end
-    let begin_col = |r: usize, k: usize| parsed[r].cells.get(k).map_or(parsed[r].text_end, |(c, e)| e - cell_width(*c));
+    let begin_col = |r: usize, k: usize| parsed[r].start(k);
     let end_col = |r: usize, k: usize| if k == 0 { parsed[r].first_start() } else { parsed[r].cells[k - 1].1 };
     let (arow, acol) = anchor?;
     let a = (arow.checked_sub(first)?, acol);
@@ -323,7 +394,7 @@ pub fn selection_in_box(rows: &[String], box_rows: (usize, usize), anchor: Optio
 /// view), `click` the clicked cell `(row, column)`. `None` — nothing is sent: no box, a menu, caret out of view, the
 /// click not on typed text, no move needed, or more than `MAX_ARROWS` presses.
 // оригинал: `hub/ui/terminal.rs:769` (move_caret_to_click)
-pub fn click_to_move(rows: &[String], cols: usize, caret: Option<(usize, usize)>, click: (usize, usize)) -> Option<Vec<u8>> {
+pub fn click_to_move<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<(usize, usize)>, click: (usize, usize)) -> Option<Vec<u8>> {
     let caret = caret?;
     let box_rows = input_box_rows(rows)?;
     if looks_like_menu(rows, box_rows.0) {
@@ -342,7 +413,7 @@ pub fn click_to_move(rows: &[String], cols: usize, caret: Option<(usize, usize)>
 /// character. `anchor` is the press cell as a screen cell of the view as it is now (`None` when unknown or scrolled
 /// out of sight), `selected` the selected text. `None` — nothing is sent and the key behaves as usual.
 // оригинал: `hub/ui/terminal.rs:847` (delete_selection_in_box)
-pub fn delete_selection(rows: &[String], cols: usize, caret: Option<(usize, usize)>, anchor: Option<(usize, usize)>, selected: &str) -> Option<Vec<u8>> {
+pub fn delete_selection<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<(usize, usize)>, anchor: Option<(usize, usize)>, selected: &str) -> Option<Vec<u8>> {
     let box_rows = input_box_rows(rows)?;
     if looks_like_menu(rows, box_rows.0) {
         return None;
@@ -372,7 +443,7 @@ pub enum SelectBox {
 }
 
 // оригинал: `hub/ui/terminal.rs:303` (select_input_box)
-pub fn select_box(rows: &[String]) -> SelectBox {
+pub fn select_box<R: ScreenRow>(rows: &[R]) -> SelectBox {
     match draft_from_rows(rows) {
         None => SelectBox::SendCtrlA,
         Some((_, _, draft)) if draft.is_empty() => SelectBox::Empty,
@@ -383,7 +454,7 @@ pub fn select_box(rows: &[String]) -> SelectBox {
 /// `true` while Claude Code shows its own input box (not a menu or a permission dialog) — the condition for pasting
 /// text into it. `rows` must be the bottom of the content, so a view scrolled up into the history does not hide it.
 // оригинал: `hub/ui/terminal.rs:609` (input_box_on_screen)
-pub fn input_ready(rows: &[String]) -> bool {
+pub fn input_ready<R: ScreenRow>(rows: &[R]) -> bool {
     input_box_rows(rows).is_some_and(|(prompt, _)| !looks_like_menu(rows, prompt))
 }
 

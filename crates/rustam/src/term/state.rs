@@ -71,12 +71,15 @@ pub fn next(state: &PaneState, ev: &Ev) -> PaneState {
     }
 }
 
-/// `Some(take)` when Enter on the label starts a new connection (`take` = the "take it" flag).
-pub fn enter_action(state: &PaneState) -> Option<bool> {
+/// `Some(take)` when Enter on the label starts a new connection (`take` = the "take it" flag). "Connecting…" and
+/// "Loading…" are left by Enter too, as "Disconnected" is: a session that accepted the connection and says nothing
+/// would hold the node there for good. That new connection asks what the waiting one asked (`asked`).
+pub fn enter_action(state: &PaneState, asked: bool) -> Option<bool> {
     use PaneState as S;
     match state {
         S::Busy | S::Evicted => Some(true),
         S::TooSlow | S::Closed(_) => Some(false),
+        S::Connecting | S::Snapshot => Some(asked),
         _ => None,
     }
 }
@@ -174,17 +177,27 @@ mod tests {
 
     #[test]
     fn enter_and_labels() {
-        assert_eq!(enter_action(&S::Busy), Some(true));
-        assert_eq!(enter_action(&S::Evicted), Some(true));
-        assert_eq!(enter_action(&S::TooSlow), Some(false));
-        assert_eq!(enter_action(&S::Closed("a".into())), Some(false));
-        assert_eq!(enter_action(&S::Live), None);
-        assert_eq!(enter_action(&S::Refused("r".into())), None);
+        assert_eq!(enter_action(&S::Busy, false), Some(true));
+        assert_eq!(enter_action(&S::Evicted, false), Some(true));
+        assert_eq!(enter_action(&S::TooSlow, true), Some(false));
+        assert_eq!(enter_action(&S::Closed("a".into()), true), Some(false));
+        assert_eq!(enter_action(&S::Live, false), None);
+        assert_eq!(enter_action(&S::Refused("r".into()), false), None);
         assert!(status_text(&S::Live, false).is_none());
         assert!(status_text(&S::Ended(exited(7)), false).unwrap().contains("code 7"));
         assert!(status_text(&S::Ended(ProgramState::CloseRequested), false).unwrap().contains("close"));
         assert!(status_text(&S::Ended(ProgramState::Leftover), false).unwrap().contains("Processes"));
         assert!(status_text(&S::PeerNewer, false).unwrap().contains("newer version"));
+    }
+
+    /// A2-22: a session that accepted the connection and says nothing does not hold the node: Enter on "Connecting…"
+    /// or "Loading…" connects again, asking what the waiting connection asked.
+    #[test]
+    fn enter_leaves_connecting_and_loading() {
+        assert_eq!(enter_action(&S::Connecting, false), Some(false));
+        assert_eq!(enter_action(&S::Snapshot, false), Some(false));
+        assert_eq!(enter_action(&S::Connecting, true), Some(true));
+        assert_eq!(enter_action(&S::Snapshot, true), Some(true));
     }
 
     /// In the hub the strip "Session ended" says that the program exited: the node's line does not say it twice. A lost
