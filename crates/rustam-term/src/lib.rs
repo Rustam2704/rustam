@@ -9,7 +9,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionRange, SelectionType};
 use alacritty_terminal::term::cell::{Cell as TermCell, Flags};
-use alacritty_terminal::term::{Config, Term, TermMode};
+use alacritty_terminal::term::{Config, MIN_COLUMNS, MIN_SCREEN_LINES, Term, TermMode};
 use alacritty_terminal::vte::ansi::{Color, Processor};
 use rustam_keys::{KittyFlags, Modes, MouseEncoding, MouseMode};
 
@@ -166,7 +166,14 @@ impl TermCore {
         )
     }
 
+    /// The core's grid cannot be smaller than `MIN_COLUMNS` × `MIN_SCREEN_LINES` (a zero-sized grid panics in it);
+    /// like alacritty's `SizeInfo`, the owner of the size clamps it before handing it to the core.
+    fn grid_size(cols: u16, rows: u16) -> (u16, u16) {
+        (cols.max(MIN_COLUMNS as u16), rows.max(MIN_SCREEN_LINES as u16))
+    }
+
     pub fn new(cols: u16, rows: u16, scrollback: usize, palette: Palette) -> Self {
+        let (cols, rows) = Self::grid_size(cols, rows);
         let (term, parser) = Self::terminal(cols, rows, scrollback);
         Self {
             term,
@@ -224,6 +231,7 @@ impl TermCore {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        let (cols, rows) = Self::grid_size(cols, rows);
         self.cols = cols;
         self.rows = rows;
         self.term.resize(Size { cols, rows });
