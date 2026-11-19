@@ -126,6 +126,8 @@ impl World {
             SessionEvent::Changed(id, info) => self.store_info(id, info, now),
             SessionEvent::Removed(id, _) => { self.changed.remove(&id); self.rustam.remove(&id).is_some() }
             SessionEvent::Bell(_) | SessionEvent::NewerPeer(_) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..) => false,
+            // W6-1a: the window's answer to these client events is wave 6's piece.
+            SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack => false,
         }
     }
     /// Keep the session's new state; its time of change moves when it is new, renamed or its program changed state (as
