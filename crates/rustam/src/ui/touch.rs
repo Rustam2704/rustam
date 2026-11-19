@@ -116,9 +116,10 @@ impl Ui {
                 if finger.long_done { return; }
                 if finger.scrolling {
                     if let Some(fling) = Fling::start(-finger.tracker.velocity(time_ms), now) {
-                        self.touch.glide = Some(Glide { fling, at: finger.down, applied: 0.0 });
+                        let glide = Glide { fling, at: finger.down, applied: 0.0 };
+                        self.touch.glide = Some(glide);
                         self.touch.rest = 0.0;
-                        cx.request_tick_at(now);
+                        cx.request_tick_at(self.next_glide_tick(&glide));
                     }
                 } else if time_ms.wrapping_sub(finger.down_ms) < TAP_MS {
                     self.pointer_click(finger.down, LEFT, cx);
@@ -139,10 +140,11 @@ impl Ui {
     pub(super) fn touch_tick(&mut self, now: Instant, cx: &mut Cx) {
         let Some(Glide { fling, at, applied }) = self.touch.glide else { return };
         let target = fling.offset(now);
-        self.touch.glide = Some(Glide { fling, at, applied: target });
+        let glide = Glide { fling, at, applied: target };
+        self.touch.glide = Some(glide);
         let moved = self.scroll_points(at, target - applied, cx);
         if moved && !fling.done(now) {
-            cx.request_tick_at(now);
+            cx.request_tick_at(self.next_glide_tick(&glide));
         } else {
             self.touch.stop_glide();
         }
@@ -177,6 +179,19 @@ impl Ui {
         let moved = out.actions.iter().any(|a| matches!(a, Action::Scrolled(..)));
         self.apply(out, cx);
         moved
+    }
+
+    /// When the glide's next tick is due: the moment the next whole device pixel has come (the inverse of the glide's
+    /// offset), or its end if it stops before. A tick between pixels would scroll nothing and commit nothing (no frame
+    /// signal follows), so it is never asked for: at most one tick per pixel and one for the end.
+    fn next_glide_tick(&self, glide: &Glide) -> Instant {
+        let end = glide.fling.done_at();
+        let px_per_point = f64::from(self.state.scale120) / 120.0;
+        if px_per_point <= 0.0 {
+            return end;
+        }
+        let next = glide.applied + (glide.fling.total().signum() - self.touch.rest) / px_per_point;
+        glide.fling.reach(next).map_or(end, |at| at.min(end))
     }
 
     /// The point (points of the window) is on one of the dividers of the columns.
@@ -302,6 +317,31 @@ mod tests {
         assert!(steps[0] > steps[5] && steps[5] > steps[steps.len() - 3], "the step shrinks: {steps:?}");
         assert!(last - 60 > 200 && last < max, "went on after the lift and stopped inside the list: {last}");
         assert!(cx.take_deadline().is_none());
+    }
+    /// The glide on the window's clock: a tick is taken only when it was asked for. Every tick it asks for lies ahead of
+    /// the one it got (a tick that scrolls no whole pixel marks nothing and gets no frame signal; asking for "now" then
+    /// was a stall at the window or a busy loop), and so driven it still runs to its end.
+    #[test]
+    fn the_glide_asks_for_its_next_pixel_and_runs_to_its_end() {
+        let (mut ui, mut cx) = fresh();
+        let t0 = Instant::now();
+        let at = spot(&ui);
+        swipe_up(&mut ui, &mut cx, at, 10.0, 6, t0);
+        let (mut ticks, mut next) = (0, cx.take_deadline());
+        while let Some(due) = next {
+            ticks += 1;
+            assert!(ticks < 5000, "a tick per pixel at most");
+            cx.set_now(due);
+            ui.touch_tick(due, &mut cx);
+            next = cx.take_deadline();
+            if ui.touch.glide.is_none() { break; }
+            assert!(next.is_some_and(|n| n > due), "the next tick lies ahead of {ticks}: {next:?}");
+        }
+        assert!(ui.touch.glide.is_none(), "the glide ends");
+        let moved = offset(&ui) - 60;
+        assert!(moved > 200, "it went on after the lift: {moved}");
+        // the dots of the sample model ask for their own ticks too; the glide adds at most one per pixel and the end
+        assert!(ticks <= 2 * moved, "{ticks} ticks for {moved} pixels");
     }
     #[test]
     fn the_end_of_the_list_stops_the_glide() {

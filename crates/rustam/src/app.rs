@@ -64,29 +64,62 @@ impl Rect {
     }
 }
 
+/// The most rectangles a damage set keeps: the tree's own limit (`rustam-tree` `draw.rs` `merge`), so a pass of only the
+/// tree's damage is never merged further, while the window's pending set stays this size however long it waits for a
+/// frame signal (suspended, minimized) and every commit sends at most this many `damage_buffer` requests and paint walks.
+pub const MAX_DAMAGE: usize = 16;
+
+/// The rectangles clipped to `bounds`, those that touch merged into one; above `MAX_DAMAGE` the two whose bounding box
+/// adds the least area are merged into it, so the set never grows past the limit.
 pub fn merge_damage(rects: impl IntoIterator<Item = Rect>, bounds: Rect) -> Vec<Rect> {
     let mut out: Vec<Rect> = Vec::new();
     for r in rects {
-        let mut r = r.intersect(bounds);
+        let r = r.intersect(bounds);
         if r.empty() {
             continue;
         }
-        let mut i = 0;
-        while i < out.len() {
-            if r.touches(out[i]) {
-                r = r.union(out.swap_remove(i));
-                i = 0;
-            } else {
-                i += 1;
-            }
+        absorb(&mut out, r);
+        while out.len() > MAX_DAMAGE {
+            let (i, j) = cheapest_pair(&out);
+            let b = out.swap_remove(j);
+            let a = out.swap_remove(i);
+            absorb(&mut out, a.union(b));
         }
-        out.push(r);
     }
     out
 }
+/// Add `r` to a set of rectangles that touch none of each other, merging every one it touches (a merge can reach more).
+fn absorb(out: &mut Vec<Rect>, mut r: Rect) {
+    let mut i = 0;
+    while i < out.len() {
+        if r.touches(out[i]) {
+            r = r.union(out.swap_remove(i));
+            i = 0;
+        } else {
+            i += 1;
+        }
+    }
+    out.push(r);
+}
+/// The pair (`i < j`) whose bounding box adds the least area to the two.
+fn cheapest_pair(rects: &[Rect]) -> (usize, usize) {
+    let mut best = (0, 1, u64::MAX);
+    for i in 0..rects.len() {
+        for j in i + 1..rects.len() {
+            let cost = rects[i].union(rects[j]).area().saturating_sub(rects[i].area() + rects[j].area());
+            if cost < best.2 {
+                best = (i, j, cost);
+            }
+        }
+    }
+    (best.0, best.1)
+}
 
+/// Logical points to device pixels: `wp_fractional_scale_v1` — the logical size times the scale (`scale120 / 120`),
+/// rounded halfway away from zero. The same rule as the tree's `rustam_tree::logical_px`, so the window's buffer and the
+/// tree's edges agree.
 pub fn edge_px(logical: u32, scale120: u32) -> u32 {
-    (u64::from(logical) * u64::from(scale120)).div_ceil(120) as u32
+    ((u64::from(logical) * u64::from(scale120) + 60) / 120) as u32
 }
 pub fn device_size(logical: Size, scale120: u32) -> Size {
     Size {
@@ -512,5 +545,46 @@ mod tests {
             assert_eq!(b.1, c.0);
             assert_eq!(c.1, device_size(Size { w: 1405, h: 942 }, scale).w);
         }
+    }
+    /// The buffer of a toplevel at a fractional scale: logical size × scale, rounded halfway away from zero
+    /// (`wp_fractional_scale_v1`), not up: 1101 points at 1.4 are 1541.4 → 1541 pixels (rounding up gave 1542 and the
+    /// compositor resampled the whole window). And the one rule of the tree and the window.
+    #[test]
+    fn the_buffer_size_is_the_protocols_rounding_and_the_trees() {
+        assert_eq!(edge_px(1101, 168), 1541);
+        assert_eq!(edge_px(1102, 168), 1543, "1542.8 → 1543");
+        assert_eq!(edge_px(5, 132), 6, "5.5 → 6: half away from zero");
+        assert_eq!(edge_px(1100, 168), 1540);
+        assert_eq!(device_size(Size { w: 1101, h: 740 }, 168), Size { w: 1541, h: 1036 });
+        for scale in [120, 132, 144, 150, 168, 180, 210, 240, 300] {
+            for logical in 0..3000u32 {
+                assert_eq!(edge_px(logical, scale) as i32, rustam_tree::logical_px(logical as f32, scale), "{logical} at {scale}");
+            }
+        }
+    }
+    /// A damage set never grows past `MAX_DAMAGE` (before, the window's pending set grew by every mark while it waited
+    /// for a frame signal, minimized for hours with a session printing) and still covers every marked pixel.
+    #[test]
+    fn the_damage_set_is_bounded_and_covers_all_marks() {
+        let bounds = Rect::new(0, 0, 2000, 1400);
+        // ten thousand small marks that touch none of each other, as a terminal's rows and a dot give
+        let marks: Vec<Rect> = (0..10_000).map(|i| {
+            let (x, y) = ((i % 100) * 20, (i / 100 % 70) * 20);
+            Rect::new(x, y, x + 5, y + 5)
+        }).collect();
+        let mut pending = Vec::new();
+        for chunk in marks.chunks(7) {
+            pending = merge_damage(pending.into_iter().chain(chunk.iter().copied()), bounds);
+            assert!(pending.len() <= MAX_DAMAGE, "{}", pending.len());
+        }
+        for m in &marks {
+            assert!(pending.iter().any(|r| r.intersect(*m) == *m), "{m:?} is covered");
+        }
+        for (i, a) in pending.iter().enumerate() {
+            assert!(pending[i + 1..].iter().all(|b| !a.touches(*b)), "the kept rectangles touch none of each other");
+        }
+        // two areas far apart stay two
+        let two = merge_damage([Rect::new(0, 0, 10, 10), Rect::new(1900, 1300, 1910, 1310)], bounds);
+        assert_eq!(two.len(), 2);
     }
 }

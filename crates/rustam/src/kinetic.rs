@@ -106,7 +106,29 @@ impl Fling {
 
     /// The speed has fallen below 20 points per second.
     pub fn done(&self, now: Instant) -> bool {
-        (self.v0 * (-self.secs(now) / TAU).exp()).abs() < STOP_BELOW
+        now >= self.done_at()
+    }
+
+    /// When the speed falls below 20 points per second: `TAU · ln(|v0| / 20)` after the lift.
+    pub fn done_at(&self) -> Instant {
+        self.after(TAU * (self.v0.abs() / STOP_BELOW).ln())
+    }
+
+    /// The inverse of `offset`: the first moment the glide has covered `distance` (points, the glide's own sign), or
+    /// `None` when it stops short of it. `t = -TAU · ln(1 - distance / total)`.
+    pub fn reach(&self, distance: f64) -> Option<Instant> {
+        let share = distance / self.total();
+        if !share.is_finite() || share >= 1.0 {
+            return None;
+        }
+        Some(self.after(-TAU * (1.0 - share.max(0.0)).ln()))
+    }
+
+    /// The lift plus `secs`, at least a whole microsecond past the exact moment: at the returned time the glide is
+    /// surely there, whatever the rounding of the floating point (it moves at least 20 points per second until done).
+    fn after(&self, secs: f64) -> Instant {
+        let micros = (secs.max(0.0) * 1e6).floor() as u64 + 2;
+        self.at + std::time::Duration::from_micros(micros)
     }
 
     /// The whole distance until the stop.
@@ -244,5 +266,26 @@ mod tests {
         let _ = (f.offset(a), f.done(a), f.offset(t0 + Duration::from_millis(400)));
         assert_eq!(f.offset(b), g.offset(b));
         assert_eq!(f.offset(a), g.offset(a));
+    }
+
+    /// `reach` is the inverse of `offset`: at the moment it gives the glide has covered the distance, a hair before
+    /// it has not; past the whole path there is no such moment. `done_at` is the moment `done` turns true.
+    #[test]
+    fn reach_inverts_the_offset_and_done_at_is_the_stop() {
+        let t0 = Instant::now();
+        for v in [1800.0, -1800.0, 60.0, -8000.0] {
+            let f = Fling::start(v, t0).unwrap();
+            for share in [0.0, 0.01, 0.3, 0.5, 0.9, 0.999] {
+                let d = f.total() * share;
+                let at = f.reach(d).expect("inside the path");
+                assert!(f.offset(at).abs() >= d.abs(), "{v} {share}: covered at the moment");
+                if share > 0.0 {
+                    assert!(f.offset(at - Duration::from_micros(10)).abs() < d.abs(), "{v} {share}: not before it");
+                }
+            }
+            assert_eq!(f.reach(f.total()), None, "the path ends before its total");
+            assert_eq!(f.reach(f.total() * 1.5), None);
+            assert!(f.done(f.done_at()) && !f.done(f.done_at() - Duration::from_micros(10)));
+        }
     }
 }

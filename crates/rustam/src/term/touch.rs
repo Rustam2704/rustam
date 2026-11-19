@@ -121,8 +121,8 @@ impl Pane {
                 if finger.scrolling {
                     let now = cx.now();
                     self.touch.fling = Fling::start(finger.tracker.velocity(time_ms), now);
-                    if self.touch.fling.is_some() {
-                        cx.request_tick_at(now);
+                    if let Some(fling) = self.touch.fling {
+                        cx.request_tick_at(self.next_glide_tick(&fling));
                     }
                 } else if time_ms.wrapping_sub(finger.down_ms) < TAP_MS {
                     self.tap(finger.down, cx);
@@ -182,6 +182,21 @@ impl Pane {
         }
     }
 
+    /// When the glide's next tick is due: the moment the next whole line has come (the inverse of the glide's offset),
+    /// or its end if it stops before that line. A tick between lines would move nothing, mark nothing and commit
+    /// nothing, so it is never asked for: a glide takes at most one tick per line and one for its end.
+    fn next_glide_tick(&self, fling: &Fling) -> Instant {
+        let end = fling.done_at();
+        let points_per_px = 1.0 / self.device(0.0, 1.0).1;
+        if !points_per_px.is_finite() {
+            return end;
+        }
+        // movement towards older lines is positive, as the glide's offset; the rest already counts towards the line
+        let line = f64::from(self.image.cell_h.max(1)) * fling.total().signum();
+        let next_px = self.touch.applied_px + line - self.touch.rest_px;
+        fling.reach(next_px * points_per_px).map_or(end, |at| at.min(end))
+    }
+
     /// One frame of the glide: the distance by `now`, less what was applied, in lines. Asks for the next tick while
     /// the glide runs and the history has not ended.
     pub(super) fn fling_step(&mut self, now: Instant, cx: &mut Cx) {
@@ -192,7 +207,7 @@ impl Pane {
         let lines = self.touch.take_lines(delta_px, self.image.cell_h);
         let more = self.finger_lines(lines, cx);
         if more && !fling.done(now) {
-            cx.request_tick_at(now);
+            cx.request_tick_at(self.next_glide_tick(&fling));
         } else {
             self.touch.fling = None;
             self.touch.rest_px = 0.0;
