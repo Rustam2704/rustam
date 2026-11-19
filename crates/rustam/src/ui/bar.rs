@@ -76,8 +76,20 @@ impl Tool {
 fn tool_button(tool: Tool, row: &SessionRow) -> Node {
     let mut n = icon_button(tool.key(), tool.glyph());
     n.size.w = fixed(26.0); n.size.h = fixed(22.0); n.style.radius = 4.0;
-    n.behave.tooltip = Some(tool.text().into());
-    if tool.works(row) { n } else { dimmed(n) }
+    if tool.works(row) { n.behave.tooltip = Some(tool.text().into()); return n; }
+    // A dimmed icon says what it is and why it does nothing now, as the dimmed buttons of the overview page do.
+    let mut n = dimmed(n);
+    n.behave.tooltip = Some(match off_reason(tool) { Some(why) => format!("{}\n{why}", tool.text()), None => tool.text().into() });
+    n
+}
+/// Why an icon of the bar is dimmed: the words the hub says when the same act cannot be done (the old hub's toast
+/// "Transcript is not available yet", `sessions.rs:850`; the reference's own reason, `conversation.rs`).
+fn off_reason(tool: Tool) -> Option<&'static str> {
+    match tool {
+        Tool::Read | Tool::ShowLocation => Some("Transcript is not available yet"),
+        Tool::CopyReference => Some("the session has no conversation yet"),
+        Tool::Rename | Tool::EndedResume | Tool::EndedClose => None,
+    }
 }
 /// The width of the terminal's scrollbar at the right of its rectangle (`term/scrollbar.rs`, `WIDTH`, private there).
 const SCROLLBAR: f32 = 15.0;
@@ -531,7 +543,8 @@ mod tests {
         let s = spawned.clone();
         ui.link.hooks.spawn = Box::new(move |_, c| { s.borrow_mut().push(format!("{} {}", c.get_program().to_string_lossy(), c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" "))); Ok(1) });
         let tips: Vec<_> = Tool::ICONS.iter().map(|t| find(&ui.root, t.key()).and_then(|n| n.behave.tooltip.clone()).unwrap()).collect();
-        assert_eq!(tips, ["Copy reference", "Read transcript", "Show location", "Rename…"]);
+        // A dimmed one says why under its name (no transcript yet for Read and Show location here).
+        assert_eq!(tips, ["Copy reference", "Read transcript\nTranscript is not available yet", "Show location\nTranscript is not available yet", "Rename…"]);
         let bar = ui.laid.get(Key::from_text("bar")).unwrap().rect;
         assert!(Tool::ICONS.iter().all(|t| { let r = ui.laid.get(t.key()).unwrap().rect; r.y >= bar.y && r.bottom() <= bar.bottom() }), "in the bar");
         // The open session's menu: Copy reference with a conversation, Rename always; Read and Show location with a transcript.
@@ -550,6 +563,7 @@ mod tests {
         let s = spawned.clone();
         ui.link.hooks.spawn = Box::new(move |_, c| { s.borrow_mut().push(format!("{} {}", c.get_program().to_string_lossy(), c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" "))); Ok(1) });
         assert!(disabled(&ui, Tool::CopyReference.key()) && !disabled(&ui, Tool::ShowLocation.key()) && !disabled(&ui, Tool::Read.key()));
+        assert_eq!(find(&ui.root, Tool::CopyReference.key()).and_then(|n| n.behave.tooltip.clone()).as_deref(), Some("Copy reference\nthe session has no conversation yet"));
         click(&mut ui, &mut cx, Tool::ShowLocation.key());
         assert_eq!(*spawned.borrow(), ["xdg-open /t/dir"]);
         // No bar, no buttons: a stored row.

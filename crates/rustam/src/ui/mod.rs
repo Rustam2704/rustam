@@ -73,7 +73,7 @@ impl UiStats {
 }
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), HeaderMenu, Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64) }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, SettingsCount(usize, u64), Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), HeaderMenu, Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64) }
 /// The two side columns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side { Projects, Sessions }
@@ -156,6 +156,10 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["usage-refresh"] => Ok(ScriptAction::UsageRefresh),
             ["settings-open"] => Ok(ScriptAction::SettingsOpen),
             ["settings-empty"] => Ok(ScriptAction::SettingsEmpty),
+            ["settings-count", n, bytes] => match (n.parse(), bytes.parse()) {
+                (Ok(n), Ok(bytes)) => Ok(ScriptAction::SettingsCount(n, bytes)),
+                _ => Err(format!("invalid trash count: {n} {bytes}")),
+            },
             ["toast-button"] => Ok(ScriptAction::ToastButton),
             ["account-menu"] => Ok(ScriptAction::AccountMenu),
             // `header-menu`: the click on the header's menu button; then `menu-item K` (see `header_menu.rs`).
@@ -490,12 +494,14 @@ impl Ui {
         tree.children.extend(self.quick_branch());
         tree.children.extend(self.usage.popup(self.state.tree.scroll.get(&usage::USAGE_SCROLL).copied().unwrap_or_default().y, self.state.scale120));
         tree.children.extend(self.account.menu_branch());
-        // The settings page has the toast over it (the old hub said the trash's result on the Settings dialog itself). The
-        // pointer stays the page's (the tree hits only inside the top modal branch): that toast goes by its time.
+        // The settings page has the toast over it (the old hub said the trash's result on the Settings dialog itself); a
+        // branch painted after the modal one takes the pointer, so a click closes that toast as anywhere else.
         let toast = self.toasts.branch(work, self.state.scale120);
         let (under, over) = if matches!(self.dialog, Some(dialog::Dialog::Settings(_))) { (None, toast) } else { (toast, None) };
         tree.children.extend(under);
         tree.children.extend(self.dialog.as_ref().map(|d| dialog::branch(d, self.state.viewport, self.state.scale120)));
+        // "Empty the hub trash?" over the settings page (the old hub's `AlertDialog` over its Settings dialog).
+        tree.children.extend(self.dialog.as_ref().and_then(|d| settings_dialog::question_branch(d, self.state.viewport, self.state.scale120)));
         tree.children.extend(over);
         // The tooltip over everything.
         tree.children.extend(self.tip.branch(self.state.scale120));
@@ -510,6 +516,7 @@ impl Ui {
         {
             let measure = TextMeasure::new(cx, &self.measures);
             self.toasts.fit(&measure, self.state.scale120);
+            self.tip.fit(&measure, self.state.scale120);
             if let Some(dialog) = self.dialog.as_mut() { dialog.fit(&measure, self.state.scale120); }
         }
         let work = self.work_rect(&self.laid);
@@ -570,7 +577,7 @@ impl Ui {
                 Action::DismissOverlay(id) if id == usage::popup_key() => changed |= self.usage.close(),
                 Action::DismissOverlay(id) if id == account::menu_key() => changed |= self.account.close(),
                 Action::Click(key) | Action::DoubleClick(key) => {
-                    if let Some(k) = dialog::button_index(key) { changed |= self.dialog_button(k, cx); }
+                    if let Some(k) = dialog::button_index(key).or_else(|| settings_dialog::question_button(key)) { changed |= self.dialog_button(k, cx); }
                     else if let Some(k) = dialog::field_index(key) { changed |= self.dialog_field_clicked(k); }
                     else if key == toast::toast_button_key() { changed |= self.toast_button(cx); }
                     else if key == toast::toast_key() { changed |= self.toast_clicked(cx); }
@@ -805,6 +812,7 @@ impl Ui {
             ScriptAction::UsageRefresh => if self.usage.refresh() { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::SettingsOpen => { self.open_settings(cx); (0, 0) }
             ScriptAction::SettingsEmpty => { self.empty_trash_now(cx); (0, 0) }
+            ScriptAction::SettingsCount(entries, bytes) => { self.script_trash_count(entries, bytes, cx); (0, 0) }
             ScriptAction::AccountMenu => if self.open_account_menu() { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::Search(text) => self.script_search(&text, cx),
             ScriptAction::SearchPick(n) => self.script_search_pick(n, cx),

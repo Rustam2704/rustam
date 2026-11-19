@@ -104,11 +104,11 @@ enum Field { #[default] Search, Custom }
 /// The open chooser.
 pub struct Popup { dir: PathBuf, at: Point, search: Editor, custom: Editor, field: Field, page: Page }
 #[derive(Default)]
-pub struct IconPicker { open: Option<Popup>, waiting: Option<(u64, PathBuf)> }
+pub struct IconPicker { open: Option<Popup>, waiting: Option<(u64, PathBuf, rustam_client::portal::Owner)> }
 impl IconPicker {
     pub fn is_open(&self) -> bool { self.open.is_some() }
     /// The file chooser's answer `id` is this chooser's.
-    pub fn waits_for(&self, id: u64) -> bool { self.waiting.as_ref().is_some_and(|(w, _)| *w == id) }
+    pub fn waits_for(&self, id: u64) -> bool { self.waiting.as_ref().is_some_and(|(w, _, _)| *w == id) }
 }
 
 /// One choice of a page: its value as the registry writes it.
@@ -354,13 +354,14 @@ impl Ui {
     fn icon_ask_file(&mut self, dir: PathBuf, cx: &mut Cx) {
         let filter = Filter { name: "Images (PNG, SVG, JPEG)".into(), patterns: ["image/png", "image/svg+xml", "image/jpeg"].into_iter().map(|m| Pattern::Mime(m.into())).collect() };
         match self.pick_ask(Request::file("Choose project icon", None, vec![filter])) {
-            Some(id) => self.icon_picker.waiting = Some((id, dir)),
+            // A request asked before is replaced: its owner's side goes, so its system window is closed.
+            Some((id, owner)) => self.icon_picker.waiting = Some((id, dir, owner)),
             None => self.toast_error("Could not open the file chooser: the window is not attached to its loop", cx),
         }
     }
     /// The file chooser's answer to the request this chooser waits for (see `picker.rs`).
     pub(super) fn icon_answer(&mut self, answer: Answer, cx: &mut Cx) {
-        let Some((_, dir)) = self.icon_picker.waiting.take() else { return };
+        let Some((_, dir, _)) = self.icon_picker.waiting.take() else { return };
         self.icon_file(&dir, answer, cx);
         self.rebuild(cx);
     }
@@ -433,7 +434,7 @@ impl Ui {
             Step::Close => self.icon_close(cx),
             Step::File(path) => {
                 // The request it waits for is answered by it; with none, the open chooser's project.
-                let dir = self.icon_picker.waiting.take().map(|(_, d)| d).or_else(|| self.icon_picker.open.as_ref().map(|p| p.dir.clone()));
+                let dir = self.icon_picker.waiting.take().map(|(_, d, _)| d).or_else(|| self.icon_picker.open.as_ref().map(|p| p.dir.clone()));
                 match dir { Some(dir) => { self.icon_file(&dir, Answer::Chosen(path), cx); true } None => false }
             }
             Step::Search(text) => match self.icon_picker.open.as_mut() {

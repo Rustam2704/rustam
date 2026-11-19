@@ -74,8 +74,8 @@ pub struct Form {
     pub exists: bool,
     /// Why Create is off (no right to write).
     pub denied: Option<String>,
-    /// The folder chooser is open for the parent field: the number of its request (see `picker.rs`).
-    pub choosing: Option<u64>,
+    /// The folder chooser is open for the parent field: the number of its request and its owner's side (see `picker.rs`).
+    pub choosing: Option<super::picker::Choosing>,
     /// The texts at the last check.
     seen: [String; 2],
 }

@@ -4,11 +4,15 @@
 //! The call waits for as long as the owner chooses, so `choose` is for a worker thread: it subscribes to the `Response`
 //! signal of the request object first (its path is known in advance from `handle_token`, as the portal's `Request`
 //! interface asks), then calls `OpenFile`, then waits for that one signal. No polling.
+//!
+//! A request has one owner — what asked (`Owner`); the worker holds the other side (`Handle`). The owner gone, the
+//! request is closed with the `Request` interface's `Close` and the wait ends with `Cancelled`.
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::hash::{BuildHasher, Hasher};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use zbus::blocking::{Connection, Proxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
@@ -119,29 +123,112 @@ pub fn answer(response: u32, results: &HashMap<String, OwnedValue>) -> Answer {
     }
 }
 
-fn wait(request: &Request) -> Result<Answer, String> {
-    let e = |e: zbus::Error| e.to_string();
-    let connection = Connection::session().map_err(e)?;
-    let token = token();
-    let unique = connection.unique_name().ok_or("no name on the session bus")?.as_str().to_owned();
-    let expected = request_path(&unique, &token);
-    // Subscribed before the call: the answer cannot come before we listen.
-    let listen = |path: &str| -> Result<_, String> {
-        let proxy = Proxy::new(&connection, DESKTOP, path.to_owned(), REQUEST).map_err(e)?;
-        proxy.receive_signal("Response").map_err(e)
-    };
-    let mut signals = listen(&expected)?;
-    let chooser = Proxy::new(&connection, DESKTOP, DESKTOP_PATH, CHOOSER).map_err(e)?;
-    let handle: OwnedObjectPath = chooser.call("OpenFile", &(request.parent_window.as_str(), request.title.as_str(), options(request, &token))).map_err(e)?;
-    // An older portal names the request itself: listen there instead.
-    if handle.as_str() != expected { signals = listen(handle.as_str())?; }
-    let message = signals.next().ok_or("the portal went away before it answered")?;
-    let (response, results): (u32, HashMap<String, OwnedValue>) = message.body().deserialize().map_err(e)?;
-    Ok(answer(response, &results))
+/// What closes one open request on the bus (`Request.Close`) and ends the wait for its answer.
+pub type Closer = Box<dyn FnOnce() + Send>;
+
+/// What the owner's side and the worker's side of one request share.
+#[derive(Default)]
+struct Link { closed: bool, closer: Option<Closer> }
+
+/// The owner's side of one request to the chooser: the dialog (or the icon chooser) that asked holds it. Dropping it —
+/// the dialog closed, or it asked again — closes the system's window (`Request.Close`) and the worker's wait ends with
+/// `Cancelled`. The closing itself is a call on the bus, so it runs on a thread of its own: the window never waits.
+pub struct Owner(Arc<Mutex<Link>>);
+/// The worker's side of the same request.
+#[derive(Clone)]
+pub struct Handle(Arc<Mutex<Link>>);
+
+/// A new request's two sides.
+pub fn pair() -> (Owner, Handle) { let link = Arc::new(Mutex::new(Link::default())); (Owner(link.clone()), Handle(link)) }
+
+fn lock(link: &Mutex<Link>) -> std::sync::MutexGuard<'_, Link> { link.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let closer = { let mut link = lock(&self.0); link.closed = true; link.closer.take() };
+        if let Some(closer) = closer { std::thread::spawn(closer); }
+    }
+}
+impl Handle {
+    /// The owner gave the request up.
+    pub fn is_closed(&self) -> bool { lock(&self.0).closed }
+    /// The request is open on the bus and `closer` closes it. False when the owner gave it up meanwhile: then it is
+    /// closed at once, here (the worker's thread).
+    fn opened(&self, closer: Closer) -> bool {
+        let closer = { let mut link = lock(&self.0); if !link.closed { link.closer = Some(closer); return true; } closer };
+        closer();
+        false
+    }
 }
 
-/// Open the chooser and wait for the owner (blocking: call it from a worker thread).
-pub fn choose(request: &Request) -> Answer { wait(request).unwrap_or_else(Answer::Failed) }
+/// The body of the `Response` signal: the response code and the results.
+type Response = (u32, HashMap<String, OwnedValue>);
+/// The two steps of a request on the bus: open the chooser (and say how to close it), then wait for its one answer
+/// (`None`: the wait ended without one — the request was closed, or the portal went away).
+trait Portal {
+    fn open(&mut self, request: &Request) -> Result<Closer, String>;
+    fn response(&mut self) -> Option<Result<Response, String>>;
+}
+
+/// One request from the start to its answer, as the owner's side allows: given up before it opened, it opens nothing;
+/// given up while it is open, it is closed and the answer is `Cancelled`.
+fn run(portal: &mut impl Portal, request: &Request, handle: &Handle) -> Result<Answer, String> {
+    if handle.is_closed() { return Ok(Answer::Cancelled); }
+    let closer = portal.open(request)?;
+    if !handle.opened(closer) { return Ok(Answer::Cancelled); }
+    let response = portal.response();
+    // The wait is over: the request has nothing left for its owner to close.
+    drop(lock(&handle.0).closer.take());
+    match response {
+        Some(Ok((response, results))) => Ok(answer(response, &results)),
+        Some(Err(error)) => Err(error),
+        None if handle.is_closed() => Ok(Answer::Cancelled),
+        None => Err("the portal went away before it answered".into()),
+    }
+}
+
+/// The desktop portal on the session bus: a connection of the request's own, so closing the request ends it.
+struct Bus { connection: Connection, signals: Option<zbus::blocking::proxy::SignalIterator<'static>> }
+fn e(e: zbus::Error) -> String { e.to_string() }
+impl Bus {
+    fn listen(&self, path: &str) -> Result<zbus::blocking::proxy::SignalIterator<'static>, String> {
+        let proxy = Proxy::new(&self.connection, DESKTOP, path.to_owned(), REQUEST).map_err(e)?;
+        proxy.receive_signal("Response").map_err(e)
+    }
+}
+impl Portal for Bus {
+    fn open(&mut self, request: &Request) -> Result<Closer, String> {
+        let token = token();
+        let unique = self.connection.unique_name().ok_or("no name on the session bus")?.as_str().to_owned();
+        let expected = request_path(&unique, &token);
+        // Subscribed before the call: the answer cannot come before we listen.
+        let mut signals = self.listen(&expected)?;
+        let chooser = Proxy::new(&self.connection, DESKTOP, DESKTOP_PATH, CHOOSER).map_err(e)?;
+        let handle: OwnedObjectPath = chooser.call("OpenFile", &(request.parent_window.as_str(), request.title.as_str(), options(request, &token))).map_err(e)?;
+        // An older portal names the request itself: listen there instead.
+        if handle.as_str() != expected { signals = self.listen(handle.as_str())?; }
+        self.signals = Some(signals);
+        let (connection, path) = (self.connection.clone(), handle.as_str().to_owned());
+        Ok(Box::new(move || {
+            // The portal sends no `Response` to a closed request: the connection goes too, which ends the wait. A portal
+            // that is gone answers the call with an error; the connection goes all the same.
+            if let Ok(proxy) = Proxy::new(&connection, DESKTOP, path, REQUEST) { let _: Result<(), _> = proxy.call("Close", &()); }
+            let _ = connection.close();
+        }))
+    }
+    fn response(&mut self) -> Option<Result<Response, String>> {
+        let message = self.signals.as_mut()?.next()?;
+        Some(message.body().deserialize().map_err(e))
+    }
+}
+
+/// Open the chooser and wait for the owner (blocking: call it from a worker thread). `handle` is the worker's side of
+/// the request: when its owner gives it up, the chooser is closed and the answer is `Cancelled`.
+pub fn choose(request: &Request, handle: &Handle) -> Answer {
+    if handle.is_closed() { return Answer::Cancelled; }
+    let mut bus = match Connection::session() { Ok(connection) => Bus { connection, signals: None }, Err(error) => return Answer::Failed(error.to_string()) };
+    run(&mut bus, request, handle).unwrap_or_else(Answer::Failed)
+}
 
 /// The folder the chooser should start in: `dir` when it is one.
 pub fn start_in(dir: &Path) -> Option<PathBuf> { dir.is_dir().then(|| dir.to_path_buf()) }
@@ -196,5 +283,75 @@ mod tests {
         assert_eq!(answer(2, &HashMap::new()), Answer::Cancelled);
         assert!(matches!(answer(0, &HashMap::new()), Answer::Failed(_)));
         assert!(matches!(answer(0, &uris(vec!["sftp://h/x"])), Answer::Failed(_)));
+    }
+
+    use std::sync::mpsc;
+    use std::time::Duration;
+    /// The portal replaced: `open` counts the openings, and its closer — the portal's `Close` — says so on `closed` and
+    /// ends the wait, as closing the real request's connection does; `answer` is what the owner chooses, when it does.
+    struct Fake { opened: usize, closed: mpsc::Sender<&'static str>, wait: Option<mpsc::Receiver<()>>, answer: Option<u32> }
+    impl Portal for Fake {
+        fn open(&mut self, _: &Request) -> Result<Closer, String> {
+            self.opened += 1;
+            let _ = self.closed.send("OpenFile");
+            let (keep, wait) = mpsc::channel::<()>();
+            self.wait = Some(wait);
+            let closed = self.closed.clone();
+            Ok(Box::new(move || { let _ = closed.send("Close"); drop(keep); }))
+        }
+        fn response(&mut self) -> Option<Result<Response, String>> {
+            // The owner's answer when there is one; otherwise the wait lasts until the closer drops its end.
+            if let Some(response) = self.answer.take() { return Some(Ok((response, HashMap::new()))); }
+            self.wait.as_ref()?.recv().ok().map(|()| Ok((0, HashMap::new())))
+        }
+    }
+    fn fake() -> (Fake, mpsc::Receiver<&'static str>) { let (closed, said) = mpsc::channel(); (Fake { opened: 0, closed, wait: None, answer: None }, said) }
+    const WAIT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn the_owner_gone_while_the_chooser_is_open_closes_the_request_and_the_worker_ends_with_cancelled() {
+        let (owner, handle) = pair();
+        let (mut portal, said) = fake();
+        let (done, result) = mpsc::channel();
+        let worker = std::thread::spawn(move || { let answer = run(&mut portal, &Request::folder("t", None), &handle); let _ = done.send(portal.opened); answer });
+        // The chooser is open and no answer comes; the dialog that asked closes (before or after the worker has put its
+        // closer in: either way the request is closed).
+        assert_eq!(said.recv_timeout(WAIT), Ok("OpenFile"));
+        drop(owner);
+        assert_eq!(said.recv_timeout(WAIT), Ok("Close"), "`Request.Close` is called");
+        assert_eq!(worker.join().unwrap(), Ok(Answer::Cancelled), "the worker's wait ends with a cancel");
+        assert_eq!(result.recv_timeout(WAIT), Ok(1));
+        assert!(said.try_recv().is_err(), "closed once");
+    }
+    /// The worker has put its closer in the link: the request is open on the "bus".
+    fn handle_opened(owner: &Owner) -> bool { lock(&owner.0).closer.is_some() }
+    #[test]
+    fn an_owner_gone_before_the_request_opened_opens_nothing_or_closes_it_at_once() {
+        // Gone before the worker started: nothing is opened, the answer is a cancel.
+        let (owner, handle) = pair();
+        drop(owner);
+        let (mut portal, said) = fake();
+        assert_eq!(run(&mut portal, &Request::folder("t", None), &handle), Ok(Answer::Cancelled));
+        assert_eq!(portal.opened, 0);
+        assert!(choose(&Request::folder("t", None), &handle) == Answer::Cancelled, "the real call asks no bus for a given-up request");
+        assert!(said.try_recv().is_err());
+        // Gone while `OpenFile` was on its way: the worker closes what it has just opened, at once, itself.
+        let (owner, handle) = pair();
+        drop(owner);
+        let (ran, seen) = mpsc::channel();
+        assert!(!handle.opened(Box::new(move || { let _ = ran.send(()); })) && handle.is_closed());
+        assert_eq!(seen.try_recv(), Ok(()));
+    }
+    #[test]
+    fn an_answer_that_comes_ends_the_request_and_the_owner_gone_afterwards_closes_nothing() {
+        let (owner, handle) = pair();
+        let (mut portal, said) = fake();
+        // The owner's "no" in the chooser: the portal's own cancel (1).
+        portal.answer = Some(1);
+        assert_eq!(run(&mut portal, &Request::folder("t", None), &handle), Ok(Answer::Cancelled));
+        assert!(!handle_opened(&owner), "an answered request has nothing left to close");
+        assert_eq!(said.try_recv(), Ok("OpenFile"));
+        drop(owner);
+        assert!(said.recv_timeout(Duration::from_millis(200)).is_err(), "no `Close` for an answered request");
     }
 }

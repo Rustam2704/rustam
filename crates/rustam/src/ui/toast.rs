@@ -105,7 +105,9 @@ impl Toasts {
     /// The toast as a branch over the root, centred over `work` at its bottom edge; `None` when nothing is shown.
     pub fn branch(&self, work: RectPx, scale120: u32) -> Option<Node> {
         let shown = self.shown.as_ref()?;
-        let (fill, edge) = if shown.entry.error { (rgba(74, 28, 28), rgba(150, 60, 56)) } else { (rgba(32, 40, 46), rgba(58, 66, 73)) };
+        // One look for every toast: the old hub's toasts are all a plain `adw::Toast` (no style class of their own, its
+        // `style.css` has none for toasts), an error included; an error differs only in how long it stays.
+        let (fill, edge) = (rgba(32, 40, 46), rgba(58, 66, 73));
         let mut n = Node::new(toast_key(), Kind::Row);
         n.flex.align = Align::Center;
         n.style.radius = 8.0;
@@ -138,7 +140,7 @@ fn spec(value: &str) -> TextSpec {
 impl super::Ui {
     /// A toast: a line over the work area that goes by itself.
     pub fn toast(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) { self.toast_with(text, false, cx); }
-    /// The same, for the error of an action (another colour, stays longer).
+    /// The same, for the error of an action (the same look, stays longer).
     pub fn toast_error(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) { self.toast_with(text, true, cx); }
     fn toast_with(&mut self, text: impl Into<String>, error: bool, cx: &mut crate::app::Cx) { self.toast_button_with(text, error, None, cx); }
     /// A toast with a button (`label`, `action`): it stays 8 s, a click on the button runs the action and closes it.
@@ -212,6 +214,12 @@ mod tests {
         let mut t = Toasts::default();
         t.push("bad", true, t0); t.push("next", false, t0);
         assert_eq!(t.due(), Some(t0 + ERROR));
+        // The same look as a plain toast (the old hub's toasts are all a plain `adw::Toast`): only the time differs.
+        let look = |t: &Toasts| t.branch(RectPx { x: 0, y: 0, w: 800, h: 600 }, 120).map(|n| (n.style.fill.map(|f| f.normal), n.style.stroke.map(|s| s.color)));
+        let error = look(&t);
+        let mut plain = Toasts::default();
+        plain.push("fine", false, t0);
+        assert!(error.is_some() && error == look(&plain), "{error:?}");
         assert!(t.dismiss(t0 + secs(1)));
         assert_eq!((t.current(), t.due()), (Some(("next", false)), Some(t0 + secs(1) + PLAIN)));
         assert!(t.dismiss(t0 + secs(2)));

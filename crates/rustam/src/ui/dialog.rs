@@ -343,8 +343,9 @@ fn field(key: Key, focused: bool, geom: &Geom, placeholder: &str) -> Node {
     if focused { n.children.push(wrapper(key.child_text("caret-row"), geom.caret, bar(key.child_text("caret"), 1.0, TEXT))); }
     n
 }
-fn button(k: usize, label: &str, danger: bool, focused: bool) -> Node {
-    let key = button_key(k);
+fn button(k: usize, label: &str, danger: bool, focused: bool) -> Node { button_with(button_key(k), label, danger, focused) }
+/// A button of a dialog under its own `key` (the buttons of the question over the settings page).
+pub(super) fn button_with(key: Key, label: &str, danger: bool, focused: bool) -> Node {
     let mut n = Node::new(key, Kind::Row);
     n.size.h = fixed(32.0);
     n.flex.align = Align::Center;
@@ -400,14 +401,8 @@ fn chooser_row(f: &Field, focus: usize, k: usize) -> Node {
 }
 /// The dialog as a modal branch over the root, in the upper third of the window, centred across.
 pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
-    let width = if matches!(dialog, Dialog::Form(_) | Dialog::NewProject(_)) || matches!(dialog, Dialog::Settings(page) if page.asking.is_none()) { FORM_WIDTH } else { WIDTH };
-    let mut col = Node::new(dialog_key(), Kind::Col);
-    col.size.w = fixed(width);
-    col.flex = Flex { gap: 12.0, align: Align::Stretch, justify: Justify::Start, wrap: None };
-    col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
-    col.style.radius = 10.0;
-    col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
-    col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
+    let width = if matches!(dialog, Dialog::Form(_) | Dialog::NewProject(_) | Dialog::Settings(_)) { FORM_WIDTH } else { WIDTH };
+    let mut col = card(dialog_key(), width);
     let mut buttons: Vec<Node> = Vec::new();
     match dialog {
         Dialog::Alert { title, body, buttons: list, focus } => {
@@ -425,16 +420,14 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             buttons.push(button(0, "Cancel", false, *focus == 1));
             buttons.push(button(1, ok_label, false, *focus == 2));
         }
-        // The question "Empty the hub trash?" stands in the page's place until it is answered.
-        Dialog::Settings(page) => if let Some(sizes) = &page.asking {
-            col.children.extend(super::settings_dialog::question(sizes));
-            buttons.push(button(0, "Cancel", false, page.focus == 0));
-            buttons.push(button(1, "Empty", true, page.focus == 1));
-        } else {
+        // The page stays drawn under the question "Empty the hub trash?" (`settings_dialog::question_branch`); while it is
+        // asked, the focus is the question's.
+        Dialog::Settings(page) => {
+            let asking = page.asking.is_some();
             col.children.extend(super::settings_dialog::content(page));
-            let empty = button(0, "Empty…", true, page.focus == 0);
+            let empty = button(0, "Empty…", true, !asking && page.focus == 0);
             buttons.push(if page.can_empty() { empty } else { super::view::dimmed(empty) });
-            buttons.push(button(1, "Close", false, page.focus == 1));
+            buttons.push(button(1, "Close", false, !asking && page.focus == 1));
         },
         Dialog::Form(form) => {
             col.children.push(text(dialog_key().child_text("title"), "New session", TEXT, 16.0, false));
@@ -487,7 +480,23 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             buttons.push(if form.denied.is_some() { super::view::dimmed(create) } else { create });
         }
     }
-    let mut row = Node::new(dialog_key().child_text("buttons"), Kind::Row);
+    finish(col, dialog_key(), buttons, width, viewport, scale120)
+}
+/// The frame of a dialog (`key`, `width` logical px): its fill, edge, corners and inner padding.
+pub(super) fn card(key: Key, width: f32) -> Node {
+    let mut col = Node::new(key, Kind::Col);
+    col.size.w = fixed(width);
+    col.flex = Flex { gap: 12.0, align: Align::Stretch, justify: Justify::Start, wrap: None };
+    col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
+    col.style.radius = 10.0;
+    col.style.fill = Some(Fills { normal: rgba(24, 29, 33), hover: None, pressed: None, disabled: None, selected: None });
+    col.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
+    col
+}
+/// The row of `buttons` at the bottom of the frame `col`, and the frame made a modal branch in the upper third of the
+/// window, centred across.
+pub(super) fn finish(mut col: Node, key: Key, buttons: Vec<Node>, width: f32, viewport: SizePx, scale120: u32) -> Node {
+    let mut row = Node::new(key.child_text("buttons"), Kind::Row);
     row.size.w = fill(); row.size.h = fixed(34.0);
     row.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::End, wrap: None };
     row.children = buttons;
