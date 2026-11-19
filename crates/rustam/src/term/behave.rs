@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use rustam_inputbox::{self as inputbox, LaidRow, SelectBox};
 use rustam_keys::MouseMode;
 use rustam_term::{Link, RowChar, SelectKind};
+use rustam_tree::Cursor;
 
 use super::input::cell_at;
 use super::{Pane, PaneState, Pending, glyphs_at};
@@ -525,7 +526,7 @@ impl Pane {
     /// of them (the window keeps one slot for the node, the last request's); when the timer comes, `timer` serves the
     /// due ones and asks again.
     pub(super) fn request_timer(&self, cx: &mut Cx) {
-        for at in [self.core.sync_deadline(), self.touch_due()].into_iter().flatten() {
+        for at in [self.core.sync_deadline(), self.touch_due(), self.bar_repeat_due()].into_iter().flatten() {
             cx.request_timer_at(at);
         }
     }
@@ -678,6 +679,56 @@ impl Pane {
     pub fn script_output(&mut self, bytes: &[u8], cx: &mut Cx) {
         self.feed(bytes, cx);
         self.frame_step(cx);
+        self.sync_pointer_shape(cx);
+    }
+
+    /// The pointer's shape at its place, as VTE's `apply_mouse_cursor` picks it (vte.cc; the old hub turns hyperlinks
+    /// on, `terminal.rs:46`): over an OSC 8 link the hand, while the program has the mouse ("mousing", any tracking
+    /// mode) the arrow, else the text bar. The scrollbar is a GtkScrollbar beside VTE: no cursor of its own, the arrow.
+    /// A press held by the bar or by the cells keeps its owner's shape wherever the pointer goes (the grab).
+    pub(super) fn pointer_shape(&self) -> Cursor {
+        let held_by_cells = self.local.left != Left::None || self.held.is_some();
+        if self.bar_pressed.is_some() || (!held_by_cells && self.over_bar()) {
+            return Cursor::Arrow;
+        }
+        let ((col, row), _) = self.cell_and_half(self.pointer);
+        if self.core.link_at(row as u16, col as u16).is_some() {
+            Cursor::Hand
+        } else if self.core.modes().mouse != MouseMode::Off {
+            Cursor::Arrow
+        } else {
+            Cursor::Text
+        }
+    }
+
+    /// Name the shape to the window while the pointer is over the node, when it differs from the one named last: on
+    /// every move (the window named the text bar before it) and when the program turns its mouse on or off, or a
+    /// link comes under a resting pointer (VTE calls `apply_mouse_cursor` on a change of the tracking mode).
+    pub(super) fn sync_pointer_shape(&mut self, cx: &mut Cx) {
+        if !self.pointer_in {
+            return;
+        }
+        let shape = self.pointer_shape();
+        if self.shape_said != Some(shape) {
+            self.shape_said = Some(shape);
+            cx.cursor(shape);
+        }
+    }
+
+    /// The pointer left the node with a selection's drag going: it ends as at the button's release, without the
+    /// click it is not (w63a's rule for the window): a dragged or kept selection stays and goes to PRIMARY, a press
+    /// that never moved leaves none. A press reported to the program or a Ctrl+click has nothing held of the node's.
+    pub(super) fn selection_let_go(&mut self, cx: &mut Cx) {
+        self.local.tap = None;
+        if std::mem::take(&mut self.local.left) != Left::Select {
+            return;
+        }
+        if !self.local.moved && !self.local.keep {
+            self.core.select_clear();
+            self.unconsumed = true;
+        } else if let Some(text) = self.core.selection_text() {
+            cx.copy(Board::Primary, text);
+        }
     }
 
     /// What the node asked of the window since the last call.

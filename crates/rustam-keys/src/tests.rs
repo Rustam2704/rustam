@@ -165,7 +165,9 @@ fn kitty_flag_matrix() {
         ("alt_x", 1, b"\x1b[120;3u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 1, b"\x1b[13;2u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 1, b"\x1b[112;6u"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 1, b"\x1b[57400u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        // kitty key_encoding.c `encode_glfw_key_event`: a keypad digit with Num Lock has text, and without flag 8 a
+        // key with text is sent as the text; the spec disambiguates only "non text keypad keys"
+        ("kp1", 1, b"1"),
         ("shift_left", 1, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 2, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 2, b"\x09"),   // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -181,7 +183,7 @@ fn kitty_flag_matrix() {
         ("alt_x", 2, b"\x1bx"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 2, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 2, b"\x10"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 2, b"\x1b[57400u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        ("kp1", 2, b"1"), // kitty key_encoding.c: text without flag 8
         ("shift_left", 2, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 3, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 3, b"\x09"),   // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -197,7 +199,7 @@ fn kitty_flag_matrix() {
         ("alt_x", 3, b"\x1b[120;3u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 3, b"\x1b[13;2u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 3, b"\x1b[112;6u"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 3, b"\x1b[57400u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        ("kp1", 3, b"1"), // kitty key_encoding.c: text without flag 8
         ("shift_left", 3, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 4, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 4, b"\x09"),   // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -213,7 +215,7 @@ fn kitty_flag_matrix() {
         ("alt_x", 4, b"\x1bx"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 4, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 4, b"\x10"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 4, b"\x1b[57400u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        ("kp1", 4, b"1"), // kitty key_encoding.c: text without flag 8
         ("shift_left", 4, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 5, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 5, b"\x09"),   // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -229,7 +231,7 @@ fn kitty_flag_matrix() {
         ("alt_x", 5, b"\x1b[120;3u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 5, b"\x1b[13;2u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 5, b"\x1b[112:80;6u"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 5, b"\x1b[57400u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        ("kp1", 5, b"1"), // kitty key_encoding.c: text without flag 8
         ("shift_left", 5, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 6, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 6, b"\x09"),   // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -245,7 +247,7 @@ fn kitty_flag_matrix() {
         ("alt_x", 6, b"\x1bx"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 6, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 6, b"\x10"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 6, b"\x1b[57400u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        ("kp1", 6, b"1"), // kitty key_encoding.c: text without flag 8
         ("shift_left", 6, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 7, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 7, b"\x09"),   // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -261,7 +263,7 @@ fn kitty_flag_matrix() {
         ("alt_x", 7, b"\x1b[120;3u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 7, b"\x1b[13;2u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 7, b"\x1b[112:80;6u"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 7, b"\x1b[57400u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        ("kp1", 7, b"1"), // kitty key_encoding.c: text without flag 8
         ("shift_left", 7, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 8, b"\x1b[13u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 8, b"\x1b[9u"), // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -405,7 +407,7 @@ fn kitty_flag_matrix() {
         ("alt_x", 16, b"\x1bx"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 16, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 16, b"\x10"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 16, b"\x1b[57400;1;49u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        ("kp1", 16, b"1"), // kitty key_encoding.c: text without flag 8, flag 16 alone included
         ("shift_left", 16, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 17, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 17, b"\x09"), // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -421,7 +423,7 @@ fn kitty_flag_matrix() {
         ("alt_x", 17, b"\x1b[120;3;120u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 17, b"\x1b[13;2u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 17, b"\x1b[112;6u"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 17, b"\x1b[57400;1;49u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        ("kp1", 17, b"1"), // kitty key_encoding.c: text without flag 8
         ("shift_left", 17, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 18, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 18, b"\x09"), // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -437,7 +439,7 @@ fn kitty_flag_matrix() {
         ("alt_x", 18, b"\x1bx"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 18, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 18, b"\x10"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 18, b"\x1b[57400;1;49u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        ("kp1", 18, b"1"), // kitty key_encoding.c: text without flag 8
         ("shift_left", 18, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 19, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 19, b"\x09"), // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -453,7 +455,7 @@ fn kitty_flag_matrix() {
         ("alt_x", 19, b"\x1b[120;3;120u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 19, b"\x1b[13;2u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 19, b"\x1b[112;6u"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 19, b"\x1b[57400;1;49u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        ("kp1", 19, b"1"), // kitty key_encoding.c: text without flag 8
         ("shift_left", 19, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 20, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 20, b"\x09"), // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -469,7 +471,7 @@ fn kitty_flag_matrix() {
         ("alt_x", 20, b"\x1bx"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 20, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 20, b"\x10"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 20, b"\x1b[57400;1;49u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        ("kp1", 20, b"1"), // kitty key_encoding.c: text without flag 8
         ("shift_left", 20, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 21, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 21, b"\x09"), // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -485,7 +487,7 @@ fn kitty_flag_matrix() {
         ("alt_x", 21, b"\x1b[120;3;120u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 21, b"\x1b[13;2u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 21, b"\x1b[112:80;6u"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 21, b"\x1b[57400;1;49u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        ("kp1", 21, b"1"), // kitty key_encoding.c: text without flag 8
         ("shift_left", 21, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 22, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 22, b"\x09"), // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -501,7 +503,7 @@ fn kitty_flag_matrix() {
         ("alt_x", 22, b"\x1bx"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 22, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 22, b"\x10"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 22, b"\x1b[57400;1;49u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        ("kp1", 22, b"1"), // kitty key_encoding.c: text without flag 8
         ("shift_left", 22, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 23, b"\x0d"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 23, b"\x09"), // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -517,7 +519,7 @@ fn kitty_flag_matrix() {
         ("alt_x", 23, b"\x1b[120;3;120u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("shift_enter", 23, b"\x1b[13;2u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("ctrl_shift_p", 23, b"\x1b[112:80;6u"), // kitty keyboard protocol § Progressive enhancement and key encoding
-        ("kp1", 23, b"\x1b[57400;1;49u"), // kitty keyboard protocol § Progressive enhancement and key encoding
+        ("kp1", 23, b"1"), // kitty key_encoding.c: text without flag 8
         ("shift_left", 23, b""), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("enter", 24, b"\x1b[13u"), // kitty keyboard protocol § Progressive enhancement and key encoding
         ("tab", 24, b"\x1b[9u"), // kitty keyboard protocol § Progressive enhancement and key encoding
@@ -661,9 +663,13 @@ fn kitty_flag_matrix() {
 fn keyboard_events_and_legacy_modes() {
     let event_cases: &[(&str, u8, KeyKind, &[u8])] = &[
         ("a", 1, KeyKind::Repeat, b"a"), // kitty protocol § Report event types
-        ("a", 3, KeyKind::Repeat, b"\x1b[97;1:2u"), // Alacritty keyboard.rs:305-342
+        // kitty key_encoding.c `encode_glfw_key_event`: without flag 8 a text key's press and repeat are its text
+        // (SEND_TEXT_TO_CHILD); only its release is an escape code
+        ("a", 3, KeyKind::Repeat, b"a"),
+        ("a", 11, KeyKind::Repeat, b"\x1b[97;1:2u"), // flag 8: every key is an escape code
         ("a", 3, KeyKind::Release, b"\x1b[97;1:3u"), // Alacritty keyboard.rs:252-274
-        ("A", 3, KeyKind::Repeat, b"\x1b[97;2:2u"), // kitty protocol § Report event types
+        ("A", 3, KeyKind::Repeat, b"A"), // kitty key_encoding.c: Shift leaves the text
+        ("A", 11, KeyKind::Repeat, b"\x1b[97;2:2u"), // kitty protocol § Report event types
         ("A", 3, KeyKind::Release, b"\x1b[97;2:3u"), // kitty protocol § Report event types
         ("enter", 3, KeyKind::Repeat, b"\x1b[13;1:2u"), // kitty protocol § Report event types
         ("enter", 3, KeyKind::Release, b"\x1b[13;1:3u"), // kitty protocol § Report event types

@@ -366,6 +366,19 @@ pub fn encode_key(e: &KeyEvent, m: &Modes) -> Vec<u8> {
     if is_mod && !flags.report_all_as_esc {
         return Vec::new();
     }
+    // kitty `encode_glfw_key_event` (key_encoding.c): unless "report all keys as escape codes" (8) is on, a key that
+    // gives text goes as that text on a press and on a repeat (SEND_TEXT_TO_CHILD), whatever flags 1, 2, 4 and 16 say:
+    // a held letter repeats as the letter, a keypad digit with Num Lock is the digit. kitty's glfw gives a key text only
+    // without Ctrl, Alt and Super (`xkb_glfw.c`), and a text that starts with an ASCII control character is no text.
+    let text = e
+        .text
+        .as_deref()
+        .filter(|t| !t.is_empty() && !t.starts_with(|c: char| c.is_ascii_control()));
+    if let Some(text) = text {
+        if !flags.report_all_as_esc && e.kind != KeyKind::Release && !(e.mods.ctrl || e.mods.alt || e.mods.logo) {
+            return text.as_bytes().to_vec();
+        }
+    }
     // XKB clients can deliver the modifier state before updating it for the
     // modifier key itself. Kitty encodes the state after this event.
     let mut key_mods = e.mods;

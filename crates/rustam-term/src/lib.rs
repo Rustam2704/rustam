@@ -15,6 +15,13 @@ use rustam_keys::{KittyFlags, Modes, MouseEncoding, MouseMode};
 
 pub use alacritty_terminal::vte::ansi::CursorShape;
 
+/// The cells a character takes on this core's grid, as the core counts them when it is printed (`Term::input`:
+/// `c.width()` of `unicode-width`): `None` is not printed (a control character), 0 rides on the cell before it,
+/// 2 is a wide character. Text the core does not hold (the input method's preview) is laid out by the same count.
+pub fn char_width(c: char) -> Option<usize> {
+    unicode_width::UnicodeWidthChar::width(c)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub fg: [u8; 3],
