@@ -33,6 +33,11 @@ struct Args {
     fg: String,
     bg: String,
     scrollback: usize,
+    /// `--journal`: the socket the journal records go to; `None` — the user's journal (`journal::SYSTEM`).
+    journal: Option<std::path::PathBuf>,
+    /// `--claude`: the program is Claude Code (its launcher says so, whatever the file is called): the session takes
+    /// the events of its plugin.
+    claude: bool,
     command: Vec<String>,
 }
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -54,11 +59,18 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut fg = "cdd6f4".to_owned();
     let mut bg = "1e1e2e".to_owned();
     let mut scrollback = 10_000;
+    let mut journal = None;
+    let mut claude = false;
     let mut i = 0;
     while i < split {
         let key = args[i].as_str();
         if key == "--no-cgroup" {
             no_cgroup = true;
+            i += 1;
+            continue;
+        }
+        if key == "--claude" {
+            claude = true;
             i += 1;
             continue;
         }
@@ -81,6 +93,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--scrollback" => {
                 scrollback = value.parse::<usize>().map_err(|_| "invalid scrollback")?;
             }
+            "--journal" => journal = Some(value.into()),
             _ => return Err(format!("unknown option: {key}")),
         }
         i += 2;
@@ -110,6 +123,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         fg,
         bg,
         scrollback,
+        journal,
+        claude,
         command,
     })
 }
@@ -639,7 +654,8 @@ fn run(args: Args) -> io::Result<()> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let journal = journal::Journal::new(args.id.clone());
+    let to = args.journal.unwrap_or_else(|| journal::SYSTEM.into());
+    let journal = journal::Journal::new(args.id.clone(), journal::To::Socket(to));
     journal.record(
         "start",
         "Session started",
@@ -651,7 +667,7 @@ fn run(args: Args) -> io::Result<()> {
         ],
     );
     let core = Core::new(args.size, args.scrollback, args.fg, args.bg);
-    let session = session::Session::new(args.id, program_name, cwd, program.child.id());
+    let session = session::Session::new(args.id, program_name, cwd, program.child.id(), args.claude);
     let mut app = App {
         job,
         pty,
@@ -722,6 +738,25 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The receiver of a test session's journal records (`--journal`): a test run writes nothing to the user's journal.
+    fn journal_receiver(path: &Path) -> UnixDatagram {
+        let _ = fs::remove_file(path);
+        let socket = UnixDatagram::bind(path).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    }
+    /// After the session has exited: whether its "start" record for `id` reached the receiver.
+    fn journal_started(socket: &UnixDatagram, id: &str) -> bool {
+        let mut buffer = vec![0u8; 65536];
+        let mut found = false;
+        while let Ok(size) = socket.recv(&mut buffer) {
+            let record = String::from_utf8_lossy(&buffer[..size]);
+            found |= record.contains("RUSTAM_EVENT=start\n") && record.contains(&format!("RUSTAM_SESSION={id}\n"));
+        }
+        found
+    }
+
     #[test]
     fn arguments() {
         let args = [
@@ -744,6 +779,12 @@ mod tests {
             parse_args(&args.map(str::to_owned)).unwrap().command,
             ["sh"]
         );
+        assert_eq!(parse_args(&args.map(str::to_owned)).unwrap().journal, None, "the user's journal unless named");
+        let named: Vec<String> = ["--journal", "/tmp/j"].into_iter().chain(args).map(str::to_owned).collect();
+        assert_eq!(parse_args(&named).unwrap().journal, Some("/tmp/j".into()));
+        assert!(!parse_args(&named).unwrap().claude, "not Claude Code unless the launcher says so");
+        let claude: Vec<String> = ["--claude"].into_iter().chain(args).map(str::to_owned).collect();
+        assert!(parse_args(&claude).unwrap().claude);
         assert!(
             parse_args(
                 &args[..args.len() - 2]
@@ -774,8 +815,12 @@ mod tests {
             return;
         }
         let runtime = std::env::temp_dir().join(format!("rustam-s2-smoke-{}", std::process::id()));
+        let journal_path = std::env::temp_dir().join(format!("rustam-s2-journal-{}", std::process::id()));
+        let journal = journal_receiver(&journal_path);
         let mut child = Command::new(binary)
             .env("RUNTIME_DIRECTORY", &runtime)
+            .arg("--journal")
+            .arg(&journal_path)
             .args([
                 "--no-cgroup",
                 "--id",
@@ -843,6 +888,8 @@ mod tests {
         );
         assert!(received.iter().any(|m| matches!(m, Message::SnapshotEnd)));
         assert_eq!(child.wait().unwrap().code(), Some(0));
+        assert!(journal_started(&journal, "aaaaaaaaaaaa"), "the start record went elsewhere");
+        let _ = fs::remove_file(&journal_path);
         std::fs::remove_file(runtime.join("sock")).unwrap();
         std::fs::remove_dir(&runtime).unwrap();
     }
@@ -873,8 +920,12 @@ mod tests {
             "stty raw -echo; printf '\\033]7501;?\\007\\033[c\\033[>0q'; timeout --foreground 1 cat > {}",
             out.display()
         );
+        let journal_path = dir.join("journal");
+        let journal = journal_receiver(&journal_path);
         let mut child = Command::new(binary)
             .env("RUNTIME_DIRECTORY", &runtime)
+            .arg("--journal")
+            .arg(&journal_path)
             .args(["--no-cgroup", "--id", "bbbbbbbbbbbb", "--name", "probe", "--cols", "80",
                 "--rows", "24", "--cell-w", "10", "--cell-h", "20", "--", "sh", "-c", &script])
             .spawn()
@@ -915,13 +966,15 @@ mod tests {
         let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("no {needle:?} in {text:?}"));
         let (status, da1, version) = (at("\x1b]7501;?\x07"), at("\x1b[?"), at("\x1bP>|rustam"));
         assert!(status < da1 && da1 < version, "wrong order: {text:?}");
+        assert!(journal_started(&journal, "bbbbbbbbbbbb"), "the start record went elsewhere");
+        let _ = fs::remove_file(&journal_path);
         let _ = fs::remove_file(&out);
         let _ = fs::remove_file(runtime.join("sock"));
         let _ = fs::remove_dir(&runtime);
         let _ = fs::remove_dir(&dir);
     }
 
-    /// The program (a shell named `claude`) calls `rustam-ctl event` itself and through a grandchild. Only
+    /// The program (a shell the launcher calls Claude Code, `--claude`) calls `rustam-ctl event` itself and through a grandchild. Only
     /// the direct child is accepted; the observer sees one agent.
     #[test]
     fn event_sender_must_be_a_child_of_the_program() {
@@ -945,8 +998,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rustam-s7-events-{}", std::process::id()));
         let runtime = dir.join("rustam/s").join(id);
         fs::create_dir_all(&dir).unwrap();
-        // The program must be called `claude`; a link to the shell is enough.
-        let claude = dir.join("claude");
+        // The program is Claude Code by the launcher's `--claude`, whatever it is called; a link to the shell is enough.
+        let claude = dir.join("cc-wrapper");
         std::os::unix::fs::symlink("/bin/sh", &claude).unwrap();
         let ctl = ctl_bin.display();
         let event = |agent: &str| {
@@ -961,12 +1014,15 @@ mod tests {
             direct = event("direct"),
             d = dir.display()
         );
+        let journal = journal_receiver(&dir.join("journal"));
         let mut child = Command::new(&session_bin)
             .env("RUNTIME_DIRECTORY", &runtime)
             .env("XDG_RUNTIME_DIR", &dir)
             .env("RUSTAM_SESSION", id)
             .env("RUSTAM_PROTO", "1")
-            .args(["--no-cgroup", "--id", id, "--name", "probe", "--cols", "80", "--rows", "24",
+            .arg("--journal")
+            .arg(dir.join("journal"))
+            .args(["--no-cgroup", "--claude", "--id", id, "--name", "probe", "--cols", "80", "--rows", "24",
                 "--cell-w", "10", "--cell-h", "20", "--"])
             .arg(&claude)
             .args(["-c", &script])
@@ -1011,7 +1067,8 @@ mod tests {
             let _ = child.wait();
         }
         let results = (read("direct.code"), read("direct.err"), read("grandchild.err"));
-        for name in ["direct.code", "direct.err", "grandchild.err", "done", "claude"] {
+        let journaled = journal_started(&journal, id);
+        for name in ["direct.code", "direct.err", "grandchild.err", "done", "cc-wrapper", "journal"] {
             let _ = fs::remove_file(dir.join(name));
         }
         let _ = fs::remove_file(runtime.join("sock"));
@@ -1023,5 +1080,6 @@ mod tests {
         assert_eq!(results.1, "", "the direct child was refused");
         assert!(results.2.contains("rejected"), "the grandchild was not refused: {:?}", results.2);
         assert_eq!(agents, ["direct"]);
+        assert!(journaled, "the start record went elsewhere");
     }
 }

@@ -81,7 +81,7 @@ impl Dead {
         let seen = self.record.as_ref().ok().and_then(Option::as_ref).and_then(|r| r.claude_session_id.clone());
         seen.or_else(|| self.tab.claude_session_id.clone())
     }
-    fn card(&self) -> Card {
+    fn card(&self, claude_bin: &str) -> Card {
         let tab = &self.tab;
         let mut lines = vec![format!("program: {}", tab.program), format!("folder: {}", tab.project.display())];
         match &self.record {
@@ -99,11 +99,18 @@ impl Dead {
             Err(error) => lines.push(format!("no records in the journal (could not read the journal: {error})")),
         }
         let id = self.resume_id();
-        Card { session: tab.session.clone(), title: tab.launch_name.clone(), lines, can_resume: self.can_resume(), no_id: id.is_none(), ended: self.ended,
+        Card { session: tab.session.clone(), title: tab.launch_name.clone(), lines, can_resume: self.can_resume(claude_bin), no_id: id.is_none(), ended: self.ended,
             tip: format!("{}{}", tab.project.display(), id.map(|id| format!("\n{id}")).unwrap_or_default()) }
     }
-    /// A `claude` tab with a known conversation can be resumed.
-    fn can_resume(&self) -> bool { self.tab.program.split(' ').next().is_some_and(rustam_client::launch::is_claude) && self.resume_id().is_some() }
+    /// A Claude Code tab (`tab_runs_claude`) with a known conversation can be resumed.
+    fn can_resume(&self, claude_bin: &str) -> bool { tab_runs_claude(&self.tab.program, claude_bin) && self.resume_id().is_some() }
+}
+/// Whether the program of a tab (the words joined by spaces, as the file keeps them) is Claude Code: it starts with
+/// `claude_bin` of the settings — the program the owner names, under any file name —, or it came from a run outside
+/// the window (`rustam-ctl run`), where the file name `claude` decides (`rustam_client::launch::is_claude`).
+pub(super) fn tab_runs_claude(program: &str, claude_bin: &str) -> bool {
+    program.strip_prefix(claude_bin).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        || program.split(' ').next().is_some_and(rustam_client::launch::is_claude)
 }
 /// The background job a tab's program attaches (`claude attach <job>`, as the file keeps it: the words joined by spaces).
 fn attached_job(program: &str) -> Option<&str> {
@@ -204,7 +211,7 @@ impl Ui {
     /// input-redo plugin is in the hub's data folder. Worked out again whenever a node is made: the tab keeps nothing.
     pub(super) fn redo_for(&mut self, session: &str) -> bool {
         let claude = self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == session).map(|t| t.program.clone()))
-            .is_some_and(|program| program.split(' ').next().is_some_and(rustam_client::launch::is_claude));
+            .is_some_and(|program| tab_runs_claude(&program, &self.settings.claude_bin));
         claude && (self.link.hooks.plugin)().is_some()
     }
     /// Open the window's state file (live mode only): the sections come back folded as they were left.
@@ -256,7 +263,7 @@ impl Ui {
                 if let Some(reader) = reader { model.sessions.push(reader); continue; }
             }
             model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name: dead.tab.launch_name.clone(), subtitle: "ended".into(),
-                live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(dead.card()), own: None, transcript: None, claude: None, foreign_pid: None });
+                live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(dead.card(&self.settings.claude_bin)), own: None, transcript: None, claude: None, foreign_pid: None });
         }
         self.order_tabs(model);
     }
@@ -485,7 +492,7 @@ impl Ui {
     }
     /// Resume a dead tab's conversation in a new tab that replaces it (the card's button, the strip over a held screen).
     fn resume_dead(&mut self, session: &str) -> bool {
-        let Some(dead) = self.link.dead.iter().find(|d| d.tab.session == session).filter(|d| d.can_resume()) else { return false };
+        let Some(dead) = self.link.dead.iter().find(|d| d.tab.session == session).filter(|d| d.can_resume(&self.settings.claude_bin)) else { return false };
         let (dir, name, id, session) = (dead.tab.project.clone(), dead.tab.launch_name.clone(), dead.resume_id(), dead.tab.session.clone());
         let Some(project_id) = self.model.projects.iter().find(|p| p.dir == dir).map(|p| p.id) else { return false };
         self.begin(dir, project_id, "", Some(name), id, Some(session))
@@ -712,7 +719,8 @@ impl Ui {
         }
         if self.link.waiting.is_some() || self.link.store.is_none() { return false; }
         self.link.notes.launch = None;
-        let is_claude = program.first().is_some_and(|p| rustam_client::launch::is_claude(p));
+        // Claude Code is the program of the settings (`claude_bin`), whatever its file is called.
+        let is_claude = program.first().is_some_and(|p| *p == self.settings.claude_bin);
         // The trust of a folder is Claude Code's own setting: another program does not need it.
         if is_claude && let Err(error) = (self.link.hooks.trust)(&dir) { self.link.notes.launch = Some(format!("Could not record folder trust for {}: {error}", dir.display())); }
         let launch_name = match launch_name {
@@ -728,7 +736,7 @@ impl Ui {
         let plugin_dirs = if is_claude { (self.link.hooks.plugin)().into_iter().collect() } else { Vec::new() };
         let fullscreen = is_claude && self.settings.fullscreen;
         let request = SessionRequest { program: program.clone(), project_dir: dir.clone(), launch_name: launch_name.clone(), cols, rows, cell_w, cell_h,
-            colors: crate::term::palette::hello_colors(), plugin_dirs, fullscreen, resume: resume.clone(), fork, prompt };
+            colors: crate::term::palette::hello_colors(), plugin_dirs, fullscreen, resume: resume.clone(), fork, prompt, claude: is_claude };
         // The call to the session bus waits for systemd's answer (milliseconds) with the window's loop stopped.
         match (self.link.hooks.start)(request) {
             Ok(PendingSession { id, job }) => { self.link.waiting = Some(Waiting { id, job, dir, launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind, paste: None }); self.state.launching = true; }
@@ -818,7 +826,7 @@ impl Ui {
                     // The terminal node of this session keeps its last screen: the tab shows it with the strip "Session
                     // ended" until another row is chosen, and the row that stands for the tab now is chosen in its place.
                     if self.pane.as_ref().is_some_and(|open| open.session == *id) {
-                        self.state.held = Some(Held { session: id.clone(), conversation: dead.resume_id(), can_resume: dead.can_resume() });
+                        self.state.held = Some(Held { session: id.clone(), conversation: dead.resume_id(), can_resume: dead.can_resume(&self.settings.claude_bin) });
                         self.link.want = Some(Want { session: id.clone(), by_owner: false, project_id: None });
                     }
                     self.link.dead.push(dead);

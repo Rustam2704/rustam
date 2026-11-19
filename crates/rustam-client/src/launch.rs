@@ -16,6 +16,10 @@ pub struct SessionRequest {
     pub prompt: Option<String>,
     /// `claude_fullscreen` of the hub's config: Claude Code's own full-screen renderer; only for a `claude` program.
     pub fullscreen: bool,
+    /// The program is Claude Code: it gets the event plugin, the launch keys and the renderer, the Claude Code daemon is
+    /// started for it, and its session takes the plugin's events. Said by whoever starts it: the window — the program is
+    /// `claude_bin` of its settings, under any file name; `rustam-ctl run` — the file is called `claude` (`is_claude`).
+    pub claude: bool,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartError { Message(String), NameTaken, JobFailed }
@@ -51,7 +55,7 @@ pub fn add_environment(properties: &mut [(String, PropValue)], extra: &[(String,
 fn prepared(request: &SessionRequest, id: &str) -> Result<Vec<(String, OwnedValue)>, String> {
     if request.program.is_empty() { return Err("empty program".into()); }
     let project = request.project_dir.to_str().ok_or("project path is not UTF-8")?;
-    let (program, extra_env) = if is_claude(&request.program[0]) {
+    let (program, extra_env) = if request.claude {
         // The extra arguments of the program come after the message, which would make them part of it.
         if request.prompt.is_some() && request.resume.is_some() && request.program.len() > 1 { return Err("a first message cannot go with extra program arguments".into()); }
         let mut plugin_dirs = vec![plugin::plugin_dir()?];
@@ -65,7 +69,9 @@ fn prepared(request: &SessionRequest, id: &str) -> Result<Vec<(String, OwnedValu
     let session_bin = session_bin.to_str().ok_or("session binary path is not UTF-8")?;
     let mut command = vec![session_bin.into(), "--id".into(), id.into(), "--name".into(), request.launch_name.clone(),
         "--cols".into(), request.cols.to_string(), "--rows".into(), request.rows.to_string(),
-        "--cell-w".into(), request.cell_w.to_string(), "--cell-h".into(), request.cell_h.to_string(), "--".into()];
+        "--cell-w".into(), request.cell_w.to_string(), "--cell-h".into(), request.cell_h.to_string()];
+    if request.claude { command.push("--claude".into()); }
+    command.push("--".into());
     command.extend(program);
     let inherited_env: Vec<_> = env::vars().collect();
     let mut properties = session_properties(SessionUnit { id, project_dir: project, launch_name: &request.launch_name,
@@ -92,14 +98,14 @@ fn start_with_proxy(proxy: &zbus::blocking::Proxy<'_>, request: &SessionRequest)
     Err(StartError::NameTaken)
 }
 pub fn start_session_nowait(request: SessionRequest) -> Result<PendingSession, StartError> {
-    if request.program.first().is_some_and(|p| is_claude(p)) { ensure_claude_daemon()?; }
+    if request.claude { ensure_claude_daemon()?; }
     let connection = units::connection()?;
     let proxy = units::proxy(&connection)?;
     units::subscribe(&proxy)?;
     start_with_proxy(&proxy, &request).map(|(pending, _)| pending)
 }
 pub fn start_session(request: SessionRequest) -> Result<SessionId, StartError> {
-    if request.program.first().is_some_and(|p| is_claude(p)) { ensure_claude_daemon()?; }
+    if request.claude { ensure_claude_daemon()?; }
     let connection = units::connection()?;
     let proxy = units::proxy(&connection)?;
     units::subscribe(&proxy)?;
