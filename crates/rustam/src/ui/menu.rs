@@ -1223,10 +1223,9 @@ mod tests {
         let at = (f64::from(t.x + 60), f64::from(t.y + 60));
         ui.event(InputEvent::Touch { id: 3, phase: crate::wl::input::TouchPhase::Down, x: at.0, y: at.1, time_ms: 100 }, &mut cx);
         let due = ui.pane_due.expect("the node's long touch");
-        cx.take_timer();
         ui.event(InputEvent::Touch { id: 3, phase: crate::wl::input::TouchPhase::Up, x: at.0, y: at.1, time_ms: 700 }, &mut cx);
         assert_eq!(ui.pane_due, None, "the node waits for nothing after the lift");
-        assert_ne!(cx.take_timer(), Some(due), "its dropped term is not asked for again");
+        assert_ne!(ui.due(), Some(due), "its dropped term is not asked for again");
         ui.timer(due, &mut cx);
         assert!(ui.menu.is_none());
     }

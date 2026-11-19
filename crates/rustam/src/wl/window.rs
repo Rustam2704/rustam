@@ -99,6 +99,8 @@ pub struct Stats {
     pub commits: u64,
     pub frames: u64,
     pub ticks: u64,
+    /// The passes in which the exact-time slot came (`Content::timer` was called).
+    pub timers: u64,
     pub damage_pixels: u64,
 }
 #[allow(dead_code)]
@@ -213,9 +215,8 @@ impl Win {
         if let Some(at) = cx.take_deadline() {
             self.clock.request_tick_at(at);
         }
-        if let Some(at) = cx.take_timer() {
-            self.timer = Some(self.timer.map_or(at, |old| old.min(at)));
-        }
+        let asked = cx.take_timer();
+        self.timer = timer_slot(self.timer, self.content.dues(), asked);
         if cx.take_quit() {
             self.exit = true;
         }
@@ -288,6 +289,7 @@ impl Win {
         self.flush_events(&mut cx);
         if self.timer.is_some_and(|at| at <= now) {
             self.timer = None;
+            self.stats.timers += 1;
             let mut cx = Cx::with_text(self.text.clone(), self.scale120, now);
             self.content.timer(now, &mut cx);
             self.flush_events(&mut cx);
@@ -505,6 +507,16 @@ fn next_wake(tick: Option<Instant>, timer: Option<Instant>, exit_at: Option<Inst
     [tick, timer, exit_at].into_iter().flatten().min()
 }
 
+/// The exact-time slot after a call of the content. A content that names its full set (`Dues::Full`) replaces the slot
+/// with it: a time its owner dropped leaves the slot, and an empty set leaves no time for the loop to wake at
+/// (`next_wake`). A content that asks (`Dues::Asked`) adds the time it asked to what the slot holds.
+fn timer_slot(slot: Option<Instant>, dues: crate::app::Dues, asked: Option<Instant>) -> Option<Instant> {
+    match dues {
+        crate::app::Dues::Full(set) => set,
+        crate::app::Dues::Asked => [slot, asked].into_iter().flatten().min(),
+    }
+}
+
 /// A commit that found no buffer: its damage joins what is pending, so none of it is lost (the window stays open).
 fn keep_damage(pending: Vec<Rect>, unsent: Vec<Rect>, bounds: Rect) -> Vec<Rect> {
     crate::app::merge_damage(unsent.into_iter().chain(pending), bounds)
@@ -578,6 +590,24 @@ mod wake_tests {
         assert_eq!(next_wake(None, None, at(8000)), at(8000), "after the script the window waits for the exit time");
         assert_eq!(next_wake(None, at(9000), at(8000)), at(8000), "a later script time does not postpone exit");
         assert_eq!(next_wake(None, None, None), None);
+    }
+    /// A content that names its full set replaces the slot: a dropped time (a released trough) leaves it, and with an empty
+    /// set the loop has no time to wake at. Before, the slot kept the minimum of every request and woke once for nothing.
+    #[test]
+    fn a_full_set_of_times_replaces_the_slot_and_an_empty_one_wakes_nothing() {
+        use crate::app::Dues;
+        let t0 = Instant::now();
+        let at = |ms| Some(t0 + Duration::from_millis(ms));
+        let slot = timer_slot(None, Dues::of([t0 + Duration::from_millis(300), t0 + Duration::from_millis(100)]), None);
+        assert_eq!(slot, at(100), "two times: the nearer wakes");
+        let slot = timer_slot(slot, Dues::of([t0 + Duration::from_millis(300)]), None);
+        assert_eq!(slot, at(300), "the nearer dropped: the other stays");
+        let slot = timer_slot(slot, Dues::of([]), at(50));
+        assert_eq!(slot, None, "none left: the slot is empty, and what the content asked besides is not read");
+        assert_eq!(next_wake(None, slot, None), None, "nothing wakes the loop");
+        // A content that only asks keeps the earliest asked, as before.
+        assert_eq!(timer_slot(at(300), Dues::Asked, at(100)), at(100));
+        assert_eq!(timer_slot(at(100), Dues::Asked, None), at(100));
     }
     /// The damage of a commit that got no buffer stays pending with what was marked meanwhile (before, `render` returned
     /// the error, the loop ended and the window closed with the damage thrown away).

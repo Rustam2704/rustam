@@ -8,7 +8,7 @@
 //!   and that is not being read; the "Refresh" button of the window: every source at once whatever the age of its
 //!   reading, ignored while any reading is still going; and Claude every 5 minutes, as the old hub's ring
 //!   (`usage.rs:242-247`): one time of `Usage` (`ring_due`), set when the window starts (`arm`) and again each time it
-//!   comes (`ring_timer`), handed to the loop's one exact-time slot with the window's other times (`Ui::request_dues`);
+//!   comes (`ring_timer`), handed to the loop's one exact-time slot with the window's other times (`Ui::due`);
 //!   a Claude reading that still goes is not asked twice. A reading is one worker thread that ends with it; the result
 //!   comes to the loop through a channel and is taken in `Ui::wake`;
 //! - the footer of the window: "Refreshing…" while a reading goes, else "Updated HH:MM" — the wall-clock time the

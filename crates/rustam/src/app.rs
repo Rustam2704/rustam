@@ -143,6 +143,9 @@ pub trait Content {
     fn wake(&mut self, _cx: &mut Cx) {}
     /// Called when a time asked for with `Cx::request_timer_at` has come (not tied to frame callbacks).
     fn timer(&mut self, _now: Instant, _cx: &mut Cx) {}
+    /// The content's exact times, read by the window after every call it makes (`Dues`). `Dues::Asked`: the content asks
+    /// with `Cx::request_timer_at` and the window keeps the earliest asked.
+    fn dues(&self) -> Dues { Dues::Asked }
     /// An activation token that came with a request from another launch: the window asks the compositor to raise itself with it.
     fn take_activation(&mut self) -> Option<String> { None }
     /// The compositor exported the window (xdg-foreign): `handle` names it to other programs (the folder chooser of the
@@ -158,6 +161,21 @@ pub trait Content {
     fn floating_size(&mut self, _logical: Size, _cx: &mut Cx) {}
     /// The window is closing (its loop has ended): the last chance to write what the content keeps.
     fn close(&mut self) {}
+}
+
+/// Who owns the window's exact-time slot (`Content::dues`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dues {
+    /// The content asks with `Cx::request_timer_at`; the window keeps the earliest time asked until it comes.
+    Asked,
+    /// The earliest of all the times the content's owners hold now (`None`: it waits for none). The window reads it after
+    /// every call and replaces its slot with it, so a time an owner dropped wakes nothing; the content's
+    /// `Cx::request_timer_at` calls are not read.
+    Full(Option<Instant>),
+}
+impl Dues {
+    /// The full set of these times: the earliest of them, or none.
+    pub fn of(times: impl IntoIterator<Item = Instant>) -> Self { Self::Full(times.into_iter().min()) }
 }
 
 /// Which Wayland selection: the clipboard (copy/paste keys) or primary (select, middle button).

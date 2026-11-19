@@ -4,7 +4,7 @@
 //! Who owns what:
 //! - `Tip` (the field `Ui.tip`) is the only copy of "whose tooltip waits or is shown, at what point, until when";
 //! - the wait is one exact moment (`Tip::due`) handed to the loop's single exact-time slot with the script's, the node's,
-//!   the toasts' and the long touch's (`Ui::request_dues`). It is asked for only when the pointer moves onto a node with a
+//!   the toasts' and the long touch's (`Ui::due`). It is asked for only when the pointer moves onto a node with a
 //!   tooltip: a window nobody moves over asks for no time. A move on the same node starts the wait again: the tooltip
 //!   comes when the pointer rests;
 //! - on screen: `branch` is an overlay over everything (after the dialogs) anchored at the pointer's cursor box: below and
@@ -173,7 +173,6 @@ impl super::Ui {
     pub(super) fn tip_moved(&mut self, p: Point, cx: &mut crate::app::Cx) {
         let under = rustam_tree::tooltip_at(&self.laid, p);
         if self.tip.moved(under, p, cx.now()) { self.rebuild(cx); }
-        self.request_dues(cx);
     }
 }
 
@@ -194,7 +193,6 @@ mod tests {
         let mut cx = Cx::default();
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         cx.take_marks(Rect::new(0, 0, 1405, 942));
-        cx.take_timer();
         (ui, cx)
     }
     /// A node of the window with a tooltip and the point (logical = device at scale 120) at its middle.
@@ -234,16 +232,16 @@ mod tests {
         ui.event(InputEvent::PointerMove { x, y }, &mut cx);
         cx.take_marks(Rect::new(0, 0, 1405, 942));
         let due = ui.tip.due().expect("the move over the node starts the wait");
-        assert_eq!(cx.take_timer(), Some(due), "its moment goes to the loop's slot");
+        assert_eq!(ui.due(), Some(due), "its moment goes to the loop's slot");
         ui.timer(due - ms(1), &mut cx);
         assert!(ui.tip.shown().is_none() && ui.laid.get(tip_key()).is_none(), "not before its time");
-        assert_eq!(cx.take_timer(), Some(due), "the wait is asked for again");
+        assert_eq!(ui.due(), Some(due), "the wait is asked for again");
         ui.timer(due, &mut cx);
         assert_eq!(ui.tip.shown(), Some(text.as_str()));
         let plate = ui.laid.get(tip_key()).expect("the plate is laid out").rect;
         assert_eq!(cx.take_marks(Rect::new(0, 0, 1405, 942)), vec![app_rect(plate)], "only the plate is drawn again");
         assert!(plate.y >= y as i32 + 20 && ((plate.x + plate.w / 2 - x as i32).abs() <= 1 || plate.x == 0), "centred below the pointer (slid in at the left edge): {plate:?} {x}");
-        assert!(ui.tip.due().is_none() && cx.take_timer().is_none(), "nothing more is asked of the loop");
+        assert!(ui.tip.due().is_none() && ui.due().is_none(), "nothing more is asked of the loop");
         // Going away marks only the plate too (a key: the pointer stays, so the node keeps its hover).
         ui.event(InputEvent::Key { raw: 38, keysym: 0x61, unshifted: 0x61, base: 0x61, keypad: false, text: Some("a".into()), mods: Default::default(), pressed: true, repeat: false }, &mut cx);
         assert!(ui.laid.get(tip_key()).is_none());
@@ -252,12 +250,12 @@ mod tests {
     #[test]
     fn without_a_move_over_a_node_with_a_tooltip_no_time_is_asked() {
         let (mut ui, mut cx) = ui();
-        assert!(ui.tip.due().is_none() && cx.take_timer().is_none());
+        assert!(ui.tip.due().is_none() && ui.due().is_none());
         // A point with no tooltip (the far bottom right of the work area).
         let p = Point { x: 1400, y: 937 };
         assert!(rustam_tree::tooltip_at(&ui.laid, p).is_none());
         ui.event(InputEvent::PointerMove { x: 1400.0, y: 937.0 }, &mut cx);
-        assert!(ui.tip.due().is_none() && cx.take_timer().is_none());
+        assert!(ui.tip.due().is_none() && ui.due().is_none());
     }
     #[test]
     fn every_other_input_hides_it_and_drops_the_wait() {

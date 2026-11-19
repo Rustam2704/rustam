@@ -999,7 +999,10 @@ impl Context<'_> {
             let (min, max) = self.limits(axis);
             match axis.rule {
                 SizeRule::Fill(weight) => {
-                    lengths[i] = min;
+                    // GTK's `size_allocate` never gives a child less than its minimum: along a row a fill starts from its
+                    // content's least width (`min_width`), and a row too narrow for it overflows, clipped by the clip
+                    // or scroll around it, instead of squeezing a name's "…" to a sliver.
+                    lengths[i] = if row { self.min_width(child) } else { min };
                     fill.push((i, weight, max));
                 }
                 SizeRule::Fixed(v) => lengths[i] = self.px(v).clamp(min, max),
@@ -1110,6 +1113,41 @@ impl Context<'_> {
             Kind::Leaf(Leaf::Text(text)) => text.wrap || text.ellipsis,
             _ => node.children.iter().any(Self::shrinkable),
         }
+    }
+    /// The least width of a node (GTK's minimum width). A text that ends in "…" needs the "…" whole: Pango ellipsizes even
+    /// when that needs more room (`gtklabel.c` `get_static_size` 1177-1182). A text that wraps, a terminal, an animation
+    /// and anything that clips or scrolls may go down to nothing (the old hub's `clip.rs` reports a minimum of 0); any other
+    /// text and a picture need their own width. A row needs the sum of its children's and its gaps, a column or a stack
+    /// the widest of its children's; then the node's padding, and its own `min`/`max` and fixed width decide.
+    fn min_width(&self, node: &Node) -> i32 {
+        let (min, max) = self.limits(node.size.w);
+        if let SizeRule::Fixed(v) = node.size.w.rule {
+            return self.px(v).clamp(min, max);
+        }
+        let (l, _, r, _) = self.padding(node);
+        let children = node.children.iter().filter(|c| c.overlay.is_none()).map(|c| self.min_width(c));
+        let content = match &node.kind {
+            Kind::Leaf(Leaf::Text(spec)) if spec.wrap => 0,
+            Kind::Leaf(Leaf::Text(spec)) if spec.ellipsis => self.ellipsis_width(spec),
+            Kind::Leaf(Leaf::Text(spec)) => self.measure.text(spec, None, self.scale120).w,
+            Kind::Leaf(Leaf::Image(spec)) => self.measure.image(spec, self.scale120).w,
+            Kind::Leaf(Leaf::Anim(_) | Leaf::Term(_)) | Kind::Clip | Kind::Scroll(_) => 0,
+            // A row that wraps puts its children on more lines (a flow narrows its widest to the line): like a text that
+            // wraps, it may go down to nothing.
+            Kind::Row if node.flex.wrap.is_some() => 0,
+            Kind::Row => {
+                let gaps = self.px(node.flex.gap).saturating_mul(node.children.len().saturating_sub(1) as i32);
+                children.fold(gaps, i32::saturating_add)
+            }
+            Kind::Col | Kind::Stack => children.max().unwrap_or(0),
+        };
+        content.saturating_add(l).saturating_add(r).clamp(min, max)
+    }
+    /// The width of the "…" of an ellipsizing text, in the style of its first piece of text.
+    fn ellipsis_width(&self, spec: &TextSpec) -> i32 {
+        let Some(first) = spec.spans.iter().find(|s| s.image.is_none()) else { return 0 };
+        let dots = TextSpec { spans: vec![Span { text: "…".into(), ..first.clone() }], wrap: false, ellipsis: false, selectable: false };
+        self.measure.text(&dots, None, self.scale120).w
     }
     fn allocate_fill(&self, lengths: &mut [i32], fill: &[(usize, u16, i32)], mut free: i32) {
         let mut active: Vec<_> = fill.to_vec();

@@ -91,7 +91,6 @@ impl Ui {
                     self.event_inner(InputEvent::PointerMove { x, y }, cx);
                     self.event_inner(InputEvent::PointerButton { x, y, button: LEFT, pressed: true }, cx);
                 }
-                if let Some(due) = due { cx.request_timer_at(due); }
             }
             TouchPhase::Move => {
                 let Some(finger) = self.touch.finger.as_mut().filter(|f| f.id == id) else { return };
@@ -381,7 +380,7 @@ mod tests {
         let t0 = Instant::now();
         finger(&mut ui, &mut cx, TouchPhase::Down, at, 0, t0);
         assert_eq!(ui.touch.due(), Some(t0 + LONG_PRESS));
-        assert!(cx.take_timer().is_some_and(|due| due == t0 + LONG_PRESS), "the one-shot time is asked for");
+        assert!(ui.due().is_some_and(|due| due == t0 + LONG_PRESS), "the one-shot time is asked for");
         ui.timer(t0 + Duration::from_millis(499), &mut cx);
         assert!(ui.menu.is_none());
         ui.timer(t0 + LONG_PRESS, &mut cx);
@@ -422,20 +421,17 @@ mod tests {
         ui.pane_due = Some(now + Duration::from_millis(1234));
         let at = spot(&ui);
         finger(&mut ui, &mut cx, TouchPhase::Down, at, 0, now);
+        // The window reads the full set after every call: the nearest wakes, a dropped one leaves and the others stay.
         for _ in 0..4 {
-            cx.take_timer();
-            ui.request_dues(&mut cx);
             let all = [ui.schedule.due(), ui.pane_due, ui.toasts.due(), ui.touch.due()];
             let min = all.iter().flatten().min().copied().unwrap();
-            assert_eq!(cx.take_timer(), Some(min));
+            assert_eq!(ui.dues(), crate::app::Dues::Full(Some(min)));
             if ui.touch.due() == Some(min) { ui.touch.finger = None; }
             else if ui.pane_due == Some(min) { ui.pane_due = None; }
             else if ui.toasts.due() == Some(min) { ui.toasts = Default::default(); }
             else { ui.schedule = Schedule::new(Vec::new()); }
         }
-        cx.take_timer();
-        ui.request_dues(&mut cx);
-        assert!(cx.take_timer().is_none(), "all four were in the slot, one after the other");
+        assert_eq!(ui.dues(), crate::app::Dues::Full(None), "all four were in the slot, one after the other; none is left to wake at");
     }
     #[test]
     fn a_finger_that_began_in_the_terminal_does_not_reach_the_list() {

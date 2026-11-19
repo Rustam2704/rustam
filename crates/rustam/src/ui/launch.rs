@@ -449,14 +449,11 @@ impl Ui {
             Err(error) => { self.link.notes.write = Some(format!("Could not write the state file: {error}")); self.refresh_note(); false }
         }
     }
-    /// The save time, when one waits.
-    #[cfg(test)]
+    /// The save time, when one waits (one of the times the window reads, `Ui::due`).
     pub(super) fn save_due(&self) -> Option<Instant> { self.link.save_due }
-    /// The loop is asked for the save time (asking again for the same time costs nothing: the slot keeps the earliest).
     /// A change of this pass gets its save time here, from the pass's "now".
     pub(super) fn ask_save_time(&mut self, cx: &mut Cx) {
         if std::mem::take(&mut self.link.save_changed) { self.link.save_due = Some(cx.now() + SAVE_DELAY); }
-        if let Some(due) = self.link.save_due { cx.request_timer_at(due); }
     }
     /// The window's exact time came: the file is written when the save time is among what came. True when the note changed.
     pub(super) fn save_timer(&mut self, now: Instant) -> bool {
@@ -1426,7 +1423,7 @@ mod tests {
         let t0 = cx.now();
         for (w, h) in [(1300, 900), (1200, 850), (1100, 700)] { ui.floating_size(Size { w, h }, &mut cx); }
         let due = ui.save_due().expect("one save time");
-        assert!(due >= t0 + SAVE_DELAY && cx.take_timer().is_some_and(|at| at <= due), "the loop is asked for it");
+        assert!(due >= t0 + SAVE_DELAY && ui.due().is_some_and(|at| at <= due), "the loop is told it");
         ui.timer(t0, &mut cx);
         assert_eq!(saved(&path).window_size, None, "not before the time");
         ui.timer(due, &mut cx);
