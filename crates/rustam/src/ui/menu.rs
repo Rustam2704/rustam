@@ -397,10 +397,25 @@ impl Ui {
         self.model.projects.iter().find(|p| p.id == id).filter(|p| !p.dir.as_os_str().is_empty()).map(|p| (p.dir.clone(), p.name.clone()))
     }
     /// The script's `menu project N` / `session N` / `background N`: the same step as the right button on that row.
+    /// A saved or delegate row is counted by the script but laid out only while its folds are open ("Sessions", folded
+    /// at start, and "Delegate runs"): before a step acts on such a row, its folds open, as the owner opens them
+    /// before he can press the row (the folds are kept in memory only, as a click on them keeps them). True when a fold
+    /// opened (the caller lays the window out again).
+    pub(super) fn unfold_for(&mut self, row: u64) -> bool {
+        let Some(s) = self.model.sessions.iter().find(|s| s.id == row) else { return false };
+        if s.live { return false; }
+        let delegate = self.model.delegates.contains(&row);
+        let opened = !self.state.sessions_open || (delegate && !self.state.delegates_open);
+        self.state.sessions_open = true;
+        if delegate { self.state.delegates_open = true; }
+        opened
+    }
     pub(super) fn script_menu(&mut self, kind: RowKind, n: usize, cx: &mut Cx) -> (usize, u64) {
+        let session = self.model.sessions.iter().filter(|s| s.project_id == self.state.selected_project).nth(n).map(|s| s.id);
+        if kind == RowKind::Session && session.is_some_and(|id| self.unfold_for(id)) { self.rebuild(cx); }
         let key = match kind {
             RowKind::Project => self.model.projects.get(n).map(|p| project_key(p.id)),
-            RowKind::Session => self.model.sessions.iter().filter(|s| s.project_id == self.state.selected_project).nth(n).map(|s| session_key(s.id)),
+            RowKind::Session => session.map(session_key),
             RowKind::Background => self.model.background.iter().filter(|b| b.project_id == self.state.selected_project).nth(n).map(|b| background_key(b.id)),
         };
         let Some((key, rect)) = key.and_then(|k| self.laid.get(k).map(|i| (k, i.rect))) else { return (0, 0) };
@@ -882,7 +897,8 @@ mod tests {
             r.ui.model.projects[0].dir = folder.clone();
             let asked: Rc<RefCell<Vec<String>>> = Rc::default();
             let (log, at) = (asked.clone(), folder.clone());
-            r.ui.link.hooks.continued = Box::new(move |id| { log.borrow_mut().push(id.to_owned()); Ok((at.clone(), format!("Continue from {id}. Task: "))) });
+            // The text says how many times it was asked for: the one pasted must be the one made at Start.
+            r.ui.link.hooks.continued = Box::new(move |id| { log.borrow_mut().push(id.to_owned()); Ok((at.clone(), format!("Continue from {id} #{}. Task: ", log.borrow().len()))) });
             let conversation = match place {
                 0 => { choose(&mut r, session_key(1), 2); "conv-1" }
                 1 => { choose(&mut r, session_key(2), 5); "conv-2" }
@@ -899,12 +915,13 @@ mod tests {
             assert!(form.text(1).starts_with("p-r"), "{name}: with the folder's next name: {}", form.text(1));
             r.ui.run_script(ScriptAction::DialogKey(0xff0d), &mut r.cx);
             assert!(r.ui.dialog.is_none(), "{name}: Start");
+            assert_eq!(*asked.borrow(), [conversation, conversation], "{name}: the text is made again at Start");
             assert_eq!(r.started.borrow().len(), 1);
             assert_eq!((r.started.borrow()[0].project_dir.clone(), r.started.borrow()[0].resume.clone()), (folder.clone(), None), "{name}: a new conversation there");
             r.sent.borrow_mut().clear();
             r.ui.session_event(rustam_client::sessions::SessionEvent::Added("n1".into(), welcome()), &mut r.cx);
             let pasted: Vec<_> = r.sent.borrow().iter().filter_map(|m| match m { Message::Paste(p) => Some((p.text.clone(), p.wait)), _ => None }).collect();
-            assert_eq!(pasted, [(format!("Continue from {conversation}. Task: "), true)], "{name}: the text waits for the input box");
+            assert_eq!(pasted, [(format!("Continue from {conversation} #2. Task: "), true)], "{name}: the text of Start waits for the input box");
         }
     }
     #[test]

@@ -183,11 +183,21 @@ impl Ui {
     }
     /// "Continue in new session…" (original `window.rs:208`, `sessions.rs:695`): the dialog of a new session opens on
     /// the conversation's folder with the folder's next name; its Start starts the session there and, once the session is
-    /// up, its input box gets "Continue from session …. Task: " (`paste_when_ready`).
+    /// up, its input box gets "Continue from session …. Task: " (`paste_when_ready`). The folder is the conversation's at
+    /// the choice of the item; the text is made at Start (`continue_at_start`), as the original makes it then.
     pub(super) fn continue_new(&mut self, id: u64, cx: &mut Cx) {
         let Some(conversation) = self.conversation_of(id) else { return };
         match (self.link.hooks.continued)(&conversation) {
-            Ok((folder, text)) => { self.open_new_dialog_at(folder.display().to_string(), Some(text), cx); }
+            Ok((folder, _)) => { self.open_new_dialog_at(folder.display().to_string(), Some(conversation), cx); }
+            Err(why) => self.toast_error(format!("Could not continue: {why}"), cx),
+        }
+    }
+    /// Start of the dialog opened by "Continue in new session…" (the start was just asked for): the text of the
+    /// conversation as it is now (the original's `open_session_with_reference` at Start: the hub name the conversation
+    /// has then) goes to the starting session, pasted once it is up. Without it the session starts bare and says why.
+    pub(super) fn continue_at_start(&mut self, conversation: &str, cx: &mut Cx) {
+        match (self.link.hooks.continued)(conversation) {
+            Ok((_, text)) => self.paste_when_up(text),
             Err(why) => self.toast_error(format!("Could not continue: {why}"), cx),
         }
     }

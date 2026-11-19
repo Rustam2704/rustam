@@ -61,8 +61,9 @@ pub struct Form {
     armed: Option<PathBuf>,
     /// The texts the window's checks last ran for (`Ui::recheck_new_session`).
     checked: Option<[String; 2]>,
-    /// "Continue in new session…": the text the started session's input box gets once it is up.
-    pub paste: Option<String>,
+    /// "Continue in new session…": the conversation (Claude Code's id) whose text the started session's input box gets
+    /// once it is up; the text is made at Start, as the original's `open_session_with_reference` makes it.
+    pub continues: Option<String>,
 }
 
 /// The old hub's texts of the checks.
@@ -80,7 +81,7 @@ pub fn expand(raw: &str) -> PathBuf {
 
 impl Form {
     pub fn new(folder: String, projects: Vec<(PathBuf, String)>, counters: BTreeMap<String, u32>) -> Self {
-        let mut form = Form { fields: [Field::new("Folder", "/path/to/project", &folder), Field::new("Name", "session name (for @mentions)", "")], program: Program::Claude, error: None, focus: 1, choosing: None, last_auto: String::new(), seen: [folder.clone(), String::new()], projects, counters, armed: None, checked: None, paste: None };
+        let mut form = Form { fields: [Field::new("Folder", "/path/to/project", &folder), Field::new("Name", "session name (for @mentions)", "")], program: Program::Claude, error: None, focus: 1, choosing: None, last_auto: String::new(), seen: [folder.clone(), String::new()], projects, counters, armed: None, checked: None, continues: None };
         let name = form.default_name(&folder);
         form.fields[1].editor.set_text(&name);
         form.fields[1].editor.select_all();
@@ -164,11 +165,12 @@ impl Ui {
         let folder = self.selected_dir().map(|d| d.display().to_string()).unwrap_or_default();
         self.open_new_dialog_at(folder, None, cx)
     }
-    /// Open the dialog on `folder`; `paste`: the text the started session's input box gets ("Continue in new session…").
-    pub(super) fn open_new_dialog_at(&mut self, folder: String, paste: Option<String>, cx: &mut Cx) -> bool {
+    /// Open the dialog on `folder`; `continues`: the conversation whose text the started session's input box gets
+    /// ("Continue in new session…").
+    pub(super) fn open_new_dialog_at(&mut self, folder: String, continues: Option<String>, cx: &mut Cx) -> bool {
         let projects = self.model.projects.iter().filter(|p| !p.dir.as_os_str().is_empty()).map(|p| (p.dir.clone(), p.name.clone())).collect();
         let mut form = Form::new(folder, projects, self.link.name_counters());
-        form.paste = paste;
+        form.continues = continues;
         let line = self.line_of(&form);
         form.window_checked(line);
         self.open_dialog(Dialog::Form(Box::new(form)), cx);
@@ -231,7 +233,7 @@ impl Ui {
     /// session. A folder that is not there is made first (`make_folder`).
     pub(super) fn submit_new_session(&mut self, cx: &mut Cx) {
         let Some(Dialog::Form(form)) = &self.dialog else { return };
-        let (program, paste, mut found) = (form.program, form.paste.clone(), self.check_new_session(form));
+        let (program, continues, mut found) = (form.program, form.continues.clone(), self.check_new_session(form));
         if let Found::Missing(missing) = found {
             found = match self.make_folder(missing) {
                 Err(text) => Found::Bad(text),
@@ -244,7 +246,7 @@ impl Ui {
             Found::Ready(Checked { dir, project_id, base, launch_name }) => {
                 self.close_dialog(cx);
                 let program = match program { Program::Claude => vec![self.settings.claude_bin.clone()], Program::Codex => vec!["codex".to_owned()] };
-                if self.begin_program(program, dir, project_id, &base, launch_name, None, None) && let Some(text) = paste { self.paste_when_up(text); }
+                if self.begin_program(program, dir, project_id, &base, launch_name, None, None) && let Some(conversation) = continues { self.continue_at_start(&conversation, cx); }
             }
         }
         self.rebuild(cx);

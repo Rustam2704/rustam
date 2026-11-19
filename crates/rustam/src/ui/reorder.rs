@@ -8,7 +8,9 @@
 //!   places go to the file by the window's one save time;
 //! - the right to drag: pinned rows only with the overview's gate (`registry_writable`); open rows only when their
 //!   place can be kept (`keeps_place`: the row of a tab of the state file). Rows without it are not marked
-//!   draggable, so the tree never starts a drag;
+//!   draggable, so the tree never starts a drag. The old hub drags every row of its "Open" section, and every one of
+//!   them is a tab (`workspace.rs:434`, `Action::Open`); a conversation running in another terminal is not among its
+//!   open rows at all, so rustam's row of one (no tab, no place to keep) stays where the model puts it;
 //! - the row in the hand, the place the line shows and where the ghost stands: `Ui.reorder`, one value. It ends with
 //!   the release, the pointer leaving the window and any new model; the line and the ghost are drawn from it and from
 //!   nothing else.
@@ -66,6 +68,8 @@ struct Held {
     at: Option<Point>,
 }
 
+/// The opacity of the old hub's row in the hand (`style.css`: `.workspace-list row.drag-source { opacity: 0.4; }`).
+pub const GHOST_OPACITY: f32 = 0.4;
 /// The key of the ghost (its children are keyed from it, so nothing of it shares a key with the row it shows).
 pub fn ghost_key() -> Key { Key::from_text("drag-ghost") }
 
@@ -191,6 +195,9 @@ impl Ui {
         row.size.w = fixed(held.width as f32 * k);
         row.style.fill = Some(Fills { normal: rgba(13, 52, 73), hover: None, pressed: None, disabled: None, selected: None });
         row.style.radius = 4.0;
+        // The old hub's drag icon is a live picture of the row (`WidgetPaintable`), and the row in the hand is drawn at
+        // `opacity: 0.4` (`style.css`, `row.drag-source`) for the whole drag: the icon shows it at that opacity too.
+        row.style.opacity = GHOST_OPACITY;
         row.behave = Default::default();
         row.overlay = Some(Overlay { anchor: Anchor::Point(Point { x: at.x - held.grab.x, y: at.y - held.grab.y }), min_width_of_anchor: false, prefer: rustam_tree::Side::Below, modal: false });
         Some(row)
@@ -468,6 +475,7 @@ mod tests {
         assert_eq!((ghost.w, ghost.h), (row.w, row.h), "the size of the row");
         assert_eq!((ghost.x, ghost.y), (lower.0 as i32 - row.w / 2, lower.1 as i32 - row.h / 2), "taken by its middle, it stays under the pointer");
         assert!(r.ui.laid.get(ghost_key().child_text("labels")).is_some(), "the picture of the row: its labels");
+        assert_eq!(r.ui.laid.get(ghost_key()).map(|i| i.opacity), Some(GHOST_OPACITY), "drawn as the old hub's row in the hand");
         // Two points over the work area: no line before or after, the ghost alone moves.
         let work = rect(&r, Key::from_text("work-panel"));
         let (a, b) = ((f64::from(work.x + 300), 200.0), (f64::from(work.x + 300), 600.0));
