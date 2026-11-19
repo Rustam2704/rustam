@@ -16,6 +16,8 @@ mod tests;
 #[cfg(test)]
 mod tests_bar;
 #[cfg(test)]
+mod tests_input;
+#[cfg(test)]
 mod tests_menu;
 
 use std::cell::{Cell, RefCell};
@@ -26,7 +28,7 @@ use std::time::Instant;
 use calloop::LoopHandle;
 use rustam_client::conn::{Conn, ConnEvent, ViewHello};
 use rustam_glyphs::{FontSpec, Glyphs};
-use rustam_keys::{Modes, MouseEvent, MouseKind, MouseMode, Mods, encode_key, encode_mouse};
+use rustam_keys::{Modes, MouseEvent, MouseKind, MouseMode, Mods, encode_key, encode_mouse, encode_paste};
 use rustam_proto::{Focus, ProgramState, Resize, frame::Message};
 use rustam_term::TermCore;
 
@@ -120,6 +122,17 @@ impl Sink {
 
 type Inbox = Rc<RefCell<VecDeque<(u64, ConnEvent)>>>;
 
+/// Input typed before the snapshot ended. A key and a paste are kept as they came, not as bytes: their bytes depend on
+/// the modes of the session's screen (bracketed paste, application cursor, the kitty flags), which the node's core
+/// knows only when the snapshot has been fed into it.
+#[derive(Clone, Debug, PartialEq)]
+enum Pending {
+    /// Bytes that are the same in every mode.
+    Bytes(Vec<u8>),
+    Key(rustam_keys::KeyEvent),
+    Paste(String),
+}
+
 pub struct Pane {
     id: String,
     take: bool,
@@ -146,7 +159,7 @@ pub struct Pane {
     inbox: Inbox,
     /// Events of a connection that was dropped carry an older number and are ignored.
     generation: u64,
-    queue: Vec<Vec<u8>>,
+    queue: Vec<Pending>,
     announced: Option<Resize>,
     armed: bool,
     unconsumed: bool,
@@ -385,7 +398,10 @@ impl Pane {
         self.sink = Sink::Off;
         self.generation += 1;
         self.inbox.borrow_mut().clear();
-        self.queue.clear();
+        // Input typed while connecting was never sent: the new connection takes it. A dead state's queue is stale.
+        if !matches!(self.state, PaneState::Connecting | PaneState::Snapshot) {
+            self.queue.clear();
+        }
         self.announced = None;
         self.started = false;
         self.take = take;
@@ -441,8 +457,9 @@ impl Pane {
             Message::SnapshotEnd => {
                 self.apply(Ev::SnapshotEnd, cx);
                 if self.state == PaneState::Live {
-                    for input in std::mem::take(&mut self.queue) {
-                        self.send(Message::Input(input), cx);
+                    // the core now holds the session's screen and its modes: the waiting input is encoded by them
+                    for pending in std::mem::take(&mut self.queue) {
+                        self.send_pending(pending, cx);
                     }
                     self.unconsumed = true;
                     if self.program != ProgramState::Running {
@@ -478,9 +495,11 @@ impl Pane {
         !matches!(self.state, PaneState::Connecting | PaneState::Snapshot)
     }
 
-    /// At most one frame per frame signal: `armed` is set by a taken frame and cleared by `tick`.
+    /// At most one frame per frame signal: `armed` is set by a taken frame and cleared by `tick`. A picture with
+    /// nothing painted in it (a new grid makes a blank one) is not held back: `armed` paces frames, and waiting for the
+    /// tick would show the empty background for a frame.
     fn frame_step(&mut self, cx: &mut Cx) {
-        if !self.unconsumed || !self.frames_allowed() || self.armed {
+        if !self.unconsumed || !self.frames_allowed() || (self.armed && self.painted) {
             return;
         }
         // Inside an unclosed synchronized block no frame can be taken: the bytes stay unconsumed until the block
@@ -532,9 +551,24 @@ impl Pane {
     }
 
     fn send_input(&mut self, bytes: Vec<u8>, cx: &mut Cx) {
+        self.send_pending(Pending::Bytes(bytes), cx);
+    }
+
+    /// Input for the program: encoded by the core's modes and sent when live, kept as it is until the snapshot ends
+    /// while connecting, dropped in the other states.
+    fn send_pending(&mut self, pending: Pending, cx: &mut Cx) {
         match self.state {
-            PaneState::Live => self.send(Message::Input(bytes), cx),
-            PaneState::Connecting | PaneState::Snapshot => self.queue.push(bytes),
+            PaneState::Live => {
+                let bytes = match pending {
+                    Pending::Bytes(bytes) => bytes,
+                    Pending::Key(key) => encode_key(&key, &self.core.modes()),
+                    Pending::Paste(text) => encode_paste(&text, &self.core.modes()),
+                };
+                if !bytes.is_empty() {
+                    self.send(Message::Input(bytes), cx);
+                }
+            }
+            PaneState::Connecting | PaneState::Snapshot => self.queue.push(pending),
             _ => {}
         }
     }
@@ -555,12 +589,19 @@ impl Pane {
             return;
         }
         let Some(key) = key_event(ev) else { return };
-        let bytes = encode_key(&key, &self.core.modes());
-        if bytes.is_empty() {
-            return;
-        }
+        // Live, a key that gives no bytes in the current modes is nothing; before the snapshot's end the modes are
+        // not known yet and the key waits whole.
+        let pending = if self.state == PaneState::Live {
+            let bytes = encode_key(&key, &self.core.modes());
+            if bytes.is_empty() {
+                return;
+            }
+            Pending::Bytes(bytes)
+        } else {
+            Pending::Key(key)
+        };
         self.scroll_to_bottom();
-        self.send_input(bytes, cx);
+        self.send_pending(pending, cx);
     }
 
     fn device(&self, x: f64, y: f64) -> (f64, f64) {
@@ -733,9 +774,9 @@ impl Content for Pane {
             InputEvent::KeyboardFocus(focused) => self.set_focus(*focused, cx),
             InputEvent::Modifiers(m) => self.mods = *m,
             InputEvent::Key { keysym, pressed: true, repeat: false, .. }
-                if matches!(*keysym, KEY_ENTER | KEY_KP_ENTER) && enter_action(&self.state).is_some() =>
+                if matches!(*keysym, KEY_ENTER | KEY_KP_ENTER) && enter_action(&self.state, self.take).is_some() =>
             {
-                if let Some(take) = enter_action(&self.state) {
+                if let Some(take) = enter_action(&self.state, self.take) {
                     self.reconnect(take, cx);
                 }
             }

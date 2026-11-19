@@ -47,6 +47,16 @@ pub struct Cell {
     pub wide: bool,
 }
 
+/// One character of a row with its place (see `TermCore::row_cells`): the one table of widths is the core's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowChar {
+    pub c: char,
+    /// The column of the cell the character stands in.
+    pub col: u16,
+    /// The cells it takes: 1, 2 for a wide character, 0 for a combining mark.
+    pub width: u16,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cursor {
     pub row: u16,
@@ -566,6 +576,34 @@ impl TermCore {
         }
         text.truncate(text.trim_end().len());
         text
+    }
+
+    /// The characters of a visible row as the core laid them out: each with the column it starts at and the cells it
+    /// takes (2 for a wide character, 0 for a combining mark riding on the character before it), from the cells'
+    /// flags. The second cell of a wide character is not a character; trailing blanks are dropped, as in `row_text`.
+    pub fn row_cells(&self, row: u16) -> Vec<RowChar> {
+        if row >= self.rows {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for col in 0..self.cols {
+            let source = self.visible_cell(row, col);
+            if source
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let width = if source.flags.contains(Flags::WIDE_CHAR) { 2 } else { 1 };
+            out.push(RowChar { c: source.c, col, width });
+            if let Some(extra) = source.zerowidth() {
+                out.extend(extra.iter().map(|&c| RowChar { c, col, width: 0 }));
+            }
+        }
+        while out.last().is_some_and(|last| last.c.is_whitespace()) {
+            out.pop();
+        }
+        out
     }
 
     /// The link under a visible cell: an OSC 8 link first, otherwise an address in the text.

@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use rustam_inputbox::{self as inputbox, SelectBox};
-use rustam_keys::{MouseMode, encode_paste};
-use rustam_term::{Link, SelectKind};
+use rustam_inputbox::{self as inputbox, LaidRow, SelectBox};
+use rustam_keys::MouseMode;
+use rustam_term::{Link, RowChar, SelectKind};
 
 use super::input::cell_at;
-use super::{Pane, PaneState, glyphs_at};
+use super::{Pane, PaneState, Pending, glyphs_at};
 use crate::app::{Board, Cx, Pasted};
 use crate::wl::input::InputEvent;
 
@@ -196,44 +196,31 @@ fn is_path_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || WORD_CHARS.contains(c)
 }
 
-/// The characters of a row with the column where each starts and the cells it takes.
-fn row_cells(text: &str) -> Vec<(char, u32, u32)> {
-    let mut col = 0;
-    text.chars()
-        .map(|c| {
-            let width = inputbox::cell_width(c) as u32;
-            let cell = (c, col, width);
-            col += width;
-            cell
-        })
-        .collect()
-}
-
-/// The path word under a column, as the original's `PATH_REGEX` match. (original :25, :113)
-fn word_in_row(text: &str, col: u32) -> Option<String> {
-    let cells = row_cells(text);
-    let at = cells.iter().position(|&(_, start, width)| col >= start && col < start + width.max(1))?;
-    if !is_path_char(cells[at].0) {
+/// The path word under a column, as the original's `PATH_REGEX` match. (original :25, :113) The characters' columns
+/// are the core's (`TermCore::row_cells`), so a wide character before the word does not shift it.
+fn word_in_row(cells: &[RowChar], col: u16) -> Option<String> {
+    let at = cells.iter().position(|c| col >= c.col && col < c.col + c.width.max(1))?;
+    if !is_path_char(cells[at].c) {
         return None;
     }
-    let from = cells[..at].iter().rposition(|&(c, ..)| !is_path_char(c)).map_or(0, |i| i + 1);
-    let to = cells[at..].iter().position(|&(c, ..)| !is_path_char(c)).map_or(cells.len(), |i| at + i);
-    Some(cells[from..to].iter().map(|&(c, ..)| c).collect())
+    let from = cells[..at].iter().rposition(|c| !is_path_char(c.c)).map_or(0, |i| i + 1);
+    let to = cells[at..].iter().position(|c| !is_path_char(c.c)).map_or(cells.len(), |i| at + i);
+    Some(cells[from..to].iter().map(|c| c.c).collect())
 }
 
 /// The text a link's spans cover on screen.
-fn span_text(rows: &[String], link: &Link) -> String {
+fn span_text(rows: &[Vec<RowChar>], link: &Link) -> String {
     let mut out = String::new();
     for &(row, from, to) in &link.spans {
-        let Some(text) = rows.get(usize::from(row)) else { continue };
-        out.extend(
-            row_cells(text)
-                .into_iter()
-                .filter(|&(_, start, _)| start >= u32::from(from) && start < u32::from(to))
-                .map(|(c, ..)| c),
-        );
+        let Some(cells) = rows.get(usize::from(row)) else { continue };
+        out.extend(cells.iter().filter(|c| c.col >= from && c.col < to).map(|c| c.c));
     }
     out
+}
+
+/// A row of the core as the input box's rules read it: the core's columns and widths.
+fn laid_row(cells: Vec<RowChar>) -> LaidRow {
+    cells.into_iter().map(|c| (c.c, usize::from(c.col), usize::from(c.width))).collect()
 }
 
 /// The press of the left button that is waiting for its release.
@@ -286,13 +273,13 @@ pub(super) struct Local {
 }
 
 impl Pane {
-    fn screen_rows(&self) -> Vec<String> {
+    fn screen_rows(&self) -> Vec<LaidRow> {
         let rows = self.core.size().1;
-        (0..rows).map(|r| self.core.row_text(r)).collect()
+        (0..rows).map(|r| laid_row(self.core.row_cells(r))).collect()
     }
 
     /// The last screenful of the content, whatever the view is scrolled to. (original `bottom_rows`, :614)
-    fn bottom_rows(&mut self) -> Vec<String> {
+    fn bottom_rows(&mut self) -> Vec<LaidRow> {
         let offset = self.core.display_offset();
         if offset > 0 {
             self.core.scroll_to_bottom();
@@ -502,9 +489,9 @@ impl Pane {
         match content {
             Pasted::Text(text) => {
                 if !text.is_empty() {
-                    let bytes = encode_paste(&text, &self.core.modes());
+                    // encoded by the modes of the screen it lands on: before the snapshot's end they are not known yet
                     self.scroll_to_bottom();
-                    self.send_input(bytes, cx);
+                    self.send_pending(Pending::Paste(text), cx);
                 }
             }
             Pasted::Files(files) => {
@@ -799,7 +786,7 @@ impl Pane {
     // ---- Ctrl+click ----
 
     fn word_at(&self, row: u16, col: u16) -> Option<String> {
-        word_in_row(&self.core.row_text(row), u32::from(col))
+        word_in_row(&self.core.row_cells(row), col)
     }
 
     /// An explicit link (OSC 8) of the cell: the core also finds addresses written in the text, and those are
@@ -807,7 +794,7 @@ impl Pane {
     /// not its address is explicit.
     fn explicit_link_at(&self, row: u16, col: u16) -> Option<String> {
         let link = self.core.link_at(row, col)?;
-        let rows = self.screen_rows();
+        let rows: Vec<Vec<RowChar>> = (0..self.core.size().1).map(|r| self.core.row_cells(r)).collect();
         (span_text(&rows, &link) != link.url).then_some(link.url)
     }
 
@@ -846,8 +833,11 @@ mod unit {
 
     #[test]
     fn words_and_quotes() {
-        assert_eq!(word_in_row("see /tmp/a.rs: now", 6).as_deref(), Some("/tmp/a.rs:"));
-        assert_eq!(word_in_row("see /tmp/a.rs: now", 3), None);
+        let narrow = |text: &str| -> Vec<RowChar> {
+            text.chars().zip(0..).map(|(c, col)| RowChar { c, col, width: 1 }).collect()
+        };
+        assert_eq!(word_in_row(&narrow("see /tmp/a.rs: now"), 6).as_deref(), Some("/tmp/a.rs:"));
+        assert_eq!(word_in_row(&narrow("see /tmp/a.rs: now"), 3), None);
         assert_eq!(shell_quote(Path::new("/a/b c")), "'/a/b c'");
         assert_eq!(shell_quote(Path::new("/a/it's")), "'/a/it'\\''s'");
         assert_eq!(shell_quote(Path::new("/a/b")), "/a/b");
