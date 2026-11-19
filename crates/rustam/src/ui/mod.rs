@@ -73,7 +73,7 @@ impl UiStats {
 }
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), HeaderMenu, Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64) }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf), ComposeDrop(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), HeaderMenu, Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64) }
 /// The two side columns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side { Projects, Sessions }
@@ -126,6 +126,8 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
         if let Some(text) = part.trim().strip_prefix("compose ") { return Ok(ScriptAction::Compose(text.replace("\\n", "\n"))); }
         // `compose-attach PATH`: the composer takes the keyboard and the file is pasted into it (a picture with its thumbnail).
         if let Some(path) = part.trim().strip_prefix("compose-attach ") { return Ok(ScriptAction::ComposeAttach(path.trim().into())); }
+        // `compose-drop PATH`: the file is dropped on the composer's box, as from a file manager.
+        if let Some(path) = part.trim().strip_prefix("compose-drop ") { return Ok(ScriptAction::ComposeDrop(path.trim().into())); }
         // `toast TEXT` / `dialog-type TEXT`: the rest of the part is the text.
         if let Some(text) = part.trim().strip_prefix("toast ") { return Ok(ScriptAction::Toast(text.to_string())); }
         if let Some(text) = part.trim().strip_prefix("toast-ok ") { return Ok(ScriptAction::ToastOk(text.to_string())); }
@@ -792,6 +794,7 @@ impl Ui {
             ScriptAction::Compose(text) => if self.reader.compose_type(&text) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ComposeSend => if self.reader_send(cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ComposeAttach(path) => if self.reader_attach(path, cx) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::ComposeDrop(path) => self.script_compose_drop(path, cx),
             ScriptAction::OverviewPin => { let id = self.state.selected_project; self.toggle_pinned(id, cx); (0, 0) }
             ScriptAction::OverviewArchive => { let id = self.state.selected_project; self.toggle_archived(id, cx); (0, 0) }
             ScriptAction::OverviewTitle(text) => self.script_title(&text, cx),
@@ -962,7 +965,7 @@ impl Ui {
     }
 }
 impl Content for Ui {
-    fn accepts_drop(&self, x: f64, y: f64) -> bool { self.in_term(x, y) }
+    fn accepts_drop(&self, x: f64, y: f64) -> bool { self.in_term(x, y) || self.over_composer(x, y) }
     fn resize(&mut self, logical: Size, scale120: u32, cx: &mut Cx) {
         self.state.viewport = SizePx { w: crate::app::device_size(logical, scale120).w as i32, h: crate::app::device_size(logical, scale120).h as i32 };
         self.state.scale120 = scale120;

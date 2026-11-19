@@ -239,15 +239,33 @@ fn file(path: &Path, size: u32) -> Option<Pixmap> {
     circle(size as usize, size as usize, square.data(), size)
 }
 
-/// The bytes of a PNG or a JPEG (told by their first bytes) as width, height and premultiplied RGBA; the one decoder of
-/// the window's pictures (the badges, and the reader's pasted pictures and thumbnails).
+/// The bytes of a PNG, a JPEG, a GIF (its first frame), a WebP or a BMP (told by their first bytes) as width, height and
+/// premultiplied RGBA; the one decoder of the window's pictures (the badges, and the reader's pasted pictures and thumbnails).
 pub(crate) fn decode_picture(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         let pixmap = Pixmap::decode_png(bytes).ok()?;
         Some((pixmap.width() as usize, pixmap.height() as usize, pixmap.data().to_vec()))
     } else if bytes.starts_with(&[0xff, 0xd8]) {
         decode_jpeg(bytes)
+    } else if bytes.starts_with(b"GIF8") {
+        decode_other(bytes, image::ImageFormat::Gif)
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        decode_other(bytes, image::ImageFormat::WebP)
+    } else if bytes.starts_with(b"BM") {
+        decode_other(bytes, image::ImageFormat::Bmp)
     } else { None }
+}
+
+/// Premultiplied RGBA of a GIF (the first frame, as gdk-pixbuf's static image of it), a WebP or a BMP.
+fn decode_other(bytes: &[u8], format: image::ImageFormat) -> Option<(usize, usize, Vec<u8>)> {
+    let picture = image::load_from_memory_with_format(bytes, format).ok()?.into_rgba8();
+    let (w, h) = (picture.width() as usize, picture.height() as usize);
+    let mut pixels = picture.into_raw();
+    for p in pixels.as_chunks_mut::<4>().0 {
+        let a = u16::from(p[3]);
+        for c in &mut p[..3] { *c = ((u16::from(*c) * a + 127) / 255) as u8; }
+    }
+    (w > 0 && h > 0 && pixels.len() == w * h * 4).then_some((w, h, pixels))
 }
 
 /// Opaque RGBA of a JPEG.
@@ -296,6 +314,32 @@ mod tests {
 
     fn row(name: &str, icon: Option<&str>) -> ProjectRow {
         ProjectRow { id: 0, name: name.into(), path: String::new(), dir: PathBuf::new(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: icon.map(str::to_owned) }
+    }
+    #[test]
+    fn a_gif_a_webp_and_a_bmp_are_read_as_premultiplied_rgba() {
+        use image::{ImageFormat, Rgba, RgbaImage};
+        // an opaque orange pixel, and a see-through one beside it
+        let picture = RgbaImage::from_fn(3, 2, |x, _| Rgba(if x == 0 { [200, 100, 40, 255] } else { [200, 100, 40, 0] }));
+        for format in [ImageFormat::Gif, ImageFormat::WebP, ImageFormat::Bmp] {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            picture.write_to(&mut bytes, format).unwrap();
+            let (w, h, rgba) = decode_picture(bytes.get_ref()).unwrap_or_else(|| panic!("{format:?} is read"));
+            assert_eq!((w, h, rgba.len()), (3, 2, 24), "{format:?}");
+            let near = |a: u8, b: u8| a.abs_diff(b) <= 8;
+            assert!(rgba[3] == 255 && near(rgba[0], 200) && near(rgba[1], 100) && near(rgba[2], 40), "{format:?}: {:?}", &rgba[..4]);
+            assert_eq!(&rgba[4..8], &[0, 0, 0, 0], "{format:?}: see-through is premultiplied to nothing");
+        }
+        assert!(decode_picture(b"GIF89a broken").is_none() && decode_picture(b"RIFF0000WEBP").is_none() && decode_picture(b"BM").is_none());
+    }
+    #[test]
+    fn a_gif_gives_its_first_frame() {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, Rgba, RgbaImage};
+        let frame = |c: [u8; 4]| Frame::from_parts(RgbaImage::from_pixel(2, 2, Rgba(c)), 0, 0, Delay::from_numer_denom_ms(100, 1));
+        let mut bytes = Vec::new();
+        GifEncoder::new(&mut bytes).encode_frames([frame([0, 0, 255, 255]), frame([255, 0, 0, 255])]).unwrap();
+        let (_, _, rgba) = decode_picture(&bytes).unwrap();
+        assert!(rgba[2] > 200 && rgba[0] < 50, "the first frame (blue), not the last: {:?}", &rgba[..4]);
     }
     /// A PNG of `w` x `h` opaque red pixels in a file of its own (named by the test), and its path.
     fn red_png(test: &str, w: u32, h: u32) -> PathBuf {

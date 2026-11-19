@@ -6,6 +6,8 @@ use rustam_tree::{Color, ImageSpec, Measure, SizePx, Span, TextSpec};
 use unicode_segmentation::UnicodeSegmentation;
 
 const CACHE_LIMIT: usize = 1024;
+/// The room after a picture in the text, logical points.
+const PICTURE_GAP: f32 = 4.0;
 
 /// How a piece is drawn: its family (none: the interface font, `fonts::UI`; `fonts::Fonts` finds the file of either), size,
 /// colour and weight.
@@ -33,12 +35,13 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
     let limit = width.unwrap_or(i32::MAX).max(0);
     for span in &spec.spans {
         // A picture in the text (the reader's thumbnails): a piece of its own size with no text; it goes to the next line
-        // when it does not fit, and the line is as high as its highest piece.
+        // when it does not fit, and the line is as high as its highest piece. `PICTURE_GAP` follows it (the old hub's
+        // thumbnail had `margin_end(4)`).
         if let Some(image) = &span.image {
             let (w, h) = (rustam_tree::logical_px(image.width, scale120), rustam_tree::logical_px(image.height, scale120));
             if spec.wrap && x > 0 && x + w > limit { max_w = max_w.max(x); x = 0; y += line_h; line_h = 0; }
             pieces.push(Piece { x, y, span: span.clone(), text: String::new() });
-            x += w; line_h = line_h.max(h);
+            x += w + rustam_tree::logical_px(PICTURE_GAP, scale120); line_h = line_h.max(h);
             continue;
         }
         let st = style(span, 1.0);
@@ -68,7 +71,30 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
     }
     max_w = max_w.max(x);
     let h = y + line_h.max(if spec.spans.is_empty() { 0 } else { (13.0 * scale120 as f32 / 120.0).ceil() as i32 });
+    centre_picture_lines(&mut pieces, scale120, &mut measure);
     Lines { pieces, size: SizePx { w: max_w.min(limit), h } }
+}
+
+/// A line that holds a picture (a thumbnail of the reader's composer) is as high as its highest piece; every piece of it
+/// stands at the line's middle, so the text of the line is level with the middle of the thumbnail. Other lines keep their
+/// pieces at the top.
+fn centre_picture_lines(pieces: &mut [Piece], scale120: u32, measure: &mut impl FnMut(&str, &TextStyle) -> Size) {
+    if !pieces.iter().any(|p| p.span.image.is_some()) { return; }
+    let mut start = 0;
+    while start < pieces.len() {
+        let y = pieces[start].y;
+        let end = start + pieces[start..].iter().take_while(|p| p.y == y).count();
+        let line = &mut pieces[start..end];
+        if line.iter().any(|p| p.span.image.is_some()) {
+            let heights: Vec<i32> = line.iter().map(|p| match &p.span.image {
+                Some(image) => rustam_tree::logical_px(image.height, scale120),
+                None => measure("Mg", &style(&p.span, 1.0)).h as i32,
+            }).collect();
+            let top = heights.iter().copied().max().unwrap_or(0);
+            for (p, h) in line.iter_mut().zip(heights) { p.y += (top - h) / 2; }
+        }
+        start = end;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -123,6 +149,19 @@ mod tests {
     use super::*;
     fn stub(s: &str, _: &TextStyle) -> Size { Size { w: s.chars().count() as u32 * 8, h: 16 } }
     fn spec(value: &str, wrap: bool, ellipsis: bool) -> TextSpec { TextSpec { spans: vec![Span { text: value.into(), color: rgba(255, 255, 255), size: 13.0, weight: 400, italic: false, image: None, family: None }], wrap, ellipsis, selectable: false } }
+    #[test]
+    fn the_text_of_a_line_with_a_picture_stands_at_its_middle() {
+        let mut two = spec("ab ", true, false);
+        let picture = rustam_tree::ImageRef { source: rustam_tree::ImageSource::Raster(1), width: 24.0, height: 36.0 };
+        two.spans.push(Span { text: String::new(), image: Some(picture), ..two.spans[0].clone() });
+        two.spans.push(Span { text: "cd\nnext".into(), ..two.spans[0].clone() });
+        let lines = layout(&two, Some(1000), 120, stub);
+        let at: Vec<(&str, i32, i32)> = lines.pieces.iter().map(|p| (p.text.as_str(), p.x, p.y)).collect();
+        assert_eq!(at, [("ab ", 0, 10), ("", 24, 0), ("cd", 52, 10), ("next", 0, 36)], "36 high, the text of 16 at 10, 4 after the picture; the next line at the top");
+        assert_eq!(lines.size.h, 52);
+        let plain = layout(&spec("ab\ncd", true, false), Some(1000), 120, stub);
+        assert_eq!(plain.pieces.iter().map(|p| p.y).collect::<Vec<_>>(), [0, 16], "a line without a picture is as it was");
+    }
     #[test]
     fn ellipsis_preserves_graphemes_and_wraps_words() {
         let shortened = layout(&spec("a\u{301}bcdef", false, true), Some(40), 120, stub);
