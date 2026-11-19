@@ -16,10 +16,12 @@
 //! - GTK's "browse mode": once a tooltip was shown, the next node's tooltip is shown at once — while the pointer goes from
 //!   node to node, and for `BROWSE` after the last one went because the pointer left its node.
 use std::time::{Duration, Instant};
-use rustam_tree::{Anchor, Behave, Edges, Fills, Key, Kind, Laid, Node, Overlay, Point, RectPx, Side, Stroke, logical_px};
+use rustam_tree::{Anchor, Behave, Edges, Fills, Key, Kind, Laid, Leaf, Measure, Node, Overlay, Point, RectPx, Side, Span, Stroke, TextSpec, logical_px};
 use crate::wl::input::InputEvent;
 use super::text::rgba;
-use super::widgets::{TEXT, text};
+use super::widgets::{TEXT, fixed, text};
+
+fn spec(value: &str) -> TextSpec { TextSpec { spans: vec![Span::plain(value, TEXT, SIZE)], ..TextSpec::default() } }
 
 /// How long the pointer rests on a node before its tooltip shows (GTK's hover timeout).
 pub const DELAY: Duration = Duration::from_millis(500);
@@ -32,7 +34,17 @@ const PAD_Y: f32 = 5.0;
 
 pub fn tip_key() -> Key { Key::from_text("tooltip") }
 
-struct Target { key: Key, text: String, point: Point, due: Option<Instant> }
+/// The widest a tooltip's line gets before it wraps, in characters: GTK's tooltip label (`gtktooltipwindow.c`,
+/// `max-width-chars` 50).
+const MAX_CHARS: i32 = 50;
+/// The text the width of "a character" is taken from (Pango's approximate character width is an average of the like).
+const CHAR_SAMPLE: &str = "abcdefghijklmnopqrstuvwxyz";
+const SIZE: f32 = 12.0;
+
+/// The measured plate (device px): its width, and the width its text wraps at (`None`: one line is narrow enough).
+#[derive(Clone, Copy, Default)]
+struct Fit { plate_w: i32, wrap_px: Option<i32> }
+struct Target { key: Key, text: String, point: Point, due: Option<Instant>, fit: Fit }
 
 #[derive(Default)]
 pub struct Tip {
@@ -64,7 +76,7 @@ impl Tip {
         if let Some(t) = self.target.as_mut().filter(|t| t.key == key) {
             if t.due.is_some() {
                 // Still waiting: the pointer has not rested yet.
-                *t = Target { key, text, point, due: Some(now + DELAY) };
+                *t = Target { key, text, point, due: Some(now + DELAY), fit: Fit::default() };
                 return false;
             }
             // Shown: it stays where it is; a new text of the same node is drawn.
@@ -75,7 +87,7 @@ impl Tip {
         let was_shown = self.is_shown();
         let at_once = was_shown || self.browse_until.is_some_and(|until| now < until);
         self.browse_until = None;
-        self.target = Some(Target { key, text, point, due: (!at_once).then_some(now + DELAY) });
+        self.target = Some(Target { key, text, point, due: (!at_once).then_some(now + DELAY), fit: Fit::default() });
         was_shown || at_once
     }
     /// The node whose tooltip waits or is shown.
@@ -98,7 +110,19 @@ impl Tip {
         t.due = None;
         true
     }
-    /// The shown tooltip as a branch over the root; `None` when none is shown.
+    /// Measure the shown tooltip (device px), when the window is rebuilt: the plate is centred under the pointer, so its
+    /// width is needed, and a text wider than `MAX_CHARS` characters wraps at that width (GTK's tooltip label).
+    pub fn fit(&mut self, measure: &impl Measure, scale120: u32) {
+        let Some(t) = self.target.as_mut().filter(|t| t.due.is_none()) else { return };
+        let natural = measure.text(&spec(&t.text), None, scale120).w;
+        let sample = measure.text(&spec(CHAR_SAMPLE), None, scale120).w;
+        let max = (sample * MAX_CHARS + CHAR_SAMPLE.len() as i32 / 2) / CHAR_SAMPLE.len() as i32;
+        let wrap_px = (max > 0 && natural > max).then_some(max);
+        t.fit = Fit { plate_w: wrap_px.unwrap_or(natural) + 2 * logical_px(PAD_X, scale120), wrap_px };
+    }
+    /// The shown tooltip as a branch over the root; `None` when none is shown. It stands centred below the pointer's
+    /// cursor box, above it when there is no room below, moved in at the side edges (GTK's tooltip: the middle of its
+    /// top edge at the bottom of the cursor, flipped at the bottom edge, slid along the side ones).
     pub fn branch(&self, scale120: u32) -> Option<Node> {
         let t = self.target.as_ref().filter(|t| t.due.is_none())?;
         let mut n = Node::new(tip_key(), Kind::Row);
@@ -108,8 +132,13 @@ impl Tip {
         n.style.stroke = Some(Stroke { color: rgba(58, 66, 73), width: 1.0 });
         // The plate takes no pointer: a pointer that comes onto it still points at what lies below.
         n.behave = Behave { no_pointer: true, ..Behave::default() };
-        n.children.push(text(tip_key().child_text("text"), t.text.as_str(), TEXT, 12.0, false));
-        let cursor = RectPx { x: t.point.x, y: t.point.y, w: 0, h: logical_px(CURSOR, scale120) };
+        let mut label = text(tip_key().child_text("text"), t.text.as_str(), TEXT, SIZE, false);
+        if let Some(px) = t.fit.wrap_px {
+            if let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { spec.wrap = true; }
+            label.size.w = fixed(px as f32 * 120.0 / scale120.max(1) as f32);
+        }
+        n.children.push(label);
+        let cursor = RectPx { x: t.point.x - t.fit.plate_w / 2, y: t.point.y, w: 0, h: logical_px(CURSOR, scale120) };
         n.overlay = Some(Overlay { anchor: Anchor::Rect(cursor), min_width_of_anchor: false, prefer: Side::Below, modal: false });
         Some(n)
     }
@@ -186,7 +215,7 @@ mod tests {
         assert_eq!(ui.tip.shown(), Some(text.as_str()));
         let plate = ui.laid.get(tip_key()).expect("the plate is laid out").rect;
         assert_eq!(cx.take_marks(Rect::new(0, 0, 1405, 942)), vec![app_rect(plate)], "only the plate is drawn again");
-        assert!(plate.y >= y as i32 + 20 && plate.x == x as i32, "below and right of the pointer: {plate:?}");
+        assert!(plate.y >= y as i32 + 20 && ((plate.x + plate.w / 2 - x as i32).abs() <= 1 || plate.x == 0), "centred below the pointer (slid in at the left edge): {plate:?} {x}");
         assert!(ui.tip.due().is_none() && cx.take_timer().is_none(), "nothing more is asked of the loop");
         // Going away marks only the plate too (a key: the pointer stays, so the node keeps its hover).
         ui.event(InputEvent::Key { raw: 38, keysym: 0x61, unshifted: 0x61, base: 0x61, keypad: false, text: Some("a".into()), mods: Default::default(), pressed: true, repeat: false }, &mut cx);
@@ -268,6 +297,46 @@ mod tests {
         // A move on the same node starts the wait again.
         tip.moved(Some((k, "A".into())), Point { x: 2, y: 1 }, t0 + ms(40));
         assert_eq!(tip.due(), Some(t0 + ms(40) + DELAY));
+    }
+    #[test]
+    fn a_long_tooltip_wraps_at_fifty_characters_and_stands_centred_below_the_pointer_flipped_and_slid_at_the_edges() {
+        // Every character 7 px wide, a line 14 px high; a wrapped text is as many lines as its width needs.
+        struct M;
+        impl Measure for M {
+            fn text(&self, spec: &TextSpec, max: Option<i32>, _: u32) -> SizePx {
+                let w = spec.spans.iter().map(|s| s.text.chars().count() as i32 * 7).sum::<i32>();
+                match max { Some(m) if spec.wrap && w > m => SizePx { w: m, h: 14 * ((w + m - 1) / m) }, _ => SizePx { w, h: 14 } }
+            }
+            fn image(&self, _: &ImageSpec, _: u32) -> SizePx { SizePx { w: 10, h: 10 } }
+        }
+        let window = SizePx { w: 1000, h: 600 };
+        let place = |text: &str, at: Point| {
+            let mut tip = Tip::default();
+            let t0 = Instant::now();
+            tip.moved(Some((Key::from_text("b"), text.into())), at, t0);
+            tip.moved(Some((Key::from_text("b"), text.into())), at, t0);
+            let mut root = Node::new(Key::from_text("root"), Kind::Stack);
+            root.children.push(Node::new(Key::from_text("b"), Kind::Row));
+            let laid = layout(&root, window, 120, &M, &ScrollOffsets::new());
+            assert!(tip.expire(t0 + DELAY, &laid));
+            tip.fit(&M, 120);
+            root.children.extend(tip.branch(120));
+            let laid = layout(&root, window, 120, &M, &ScrollOffsets::new());
+            (laid.get(tip_key()).unwrap().rect, laid.get(tip_key().child_text("text")).unwrap().rect)
+        };
+        let long = "word ".repeat(30);
+        // 150 characters: the line is 50 characters (350 px) wide and wraps into three.
+        let (plate, text) = place(&long, Point { x: 500, y: 100 });
+        assert_eq!((text.w, text.h), (350, 42), "{text:?}");
+        assert_eq!((plate.w, plate.x + plate.w / 2, plate.y), (350 + 16, 500, 120), "centred under the pointer, below its cursor box");
+        // A short one stays one line, as wide as it is.
+        let (plate, text) = place("Rename…", Point { x: 500, y: 100 });
+        assert_eq!((text.w, text.h, plate.x + plate.w / 2), (49, 14, 500));
+        // At the right edge it is slid in; at the bottom edge it goes above the pointer.
+        let (plate, _) = place(&long, Point { x: 990, y: 590 });
+        assert_eq!((plate.right(), plate.bottom()), (1000, 590), "{plate:?}");
+        let (plate, _) = place(&long, Point { x: 5, y: 100 });
+        assert_eq!(plate.x, 0);
     }
     #[test]
     fn a_dimmed_button_shows_its_tooltip() {

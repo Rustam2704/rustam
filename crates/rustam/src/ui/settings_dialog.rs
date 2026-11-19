@@ -7,7 +7,8 @@
 //! - which page is open, what it shows (counting, the count, the failure, emptying), the question and which button has
 //!   the focus: the page `Page`, held by `Dialog::Settings` in `Ui.dialog` (so the dialog's modality, keys and Esc are
 //!   the dialog's). `Ui.dialog` holds one dialog, not a stack: the question is the page's own state (`Page.asking`) and
-//!   is drawn in the page's place until it is answered; Cancel and Esc give the page back as it was.
+//!   is drawn over the page, which stays seen and dimmed under it (`question_branch`), until it is answered; Cancel
+//!   and Esc give the page back as it was.
 //!   Whether the count is being made is the page's state `Counting`, nobody else's;
 //! - the right to empty and the one worker: `Trash` (the field `Ui.trash`). The right is given once, when the window
 //!   starts to read real data (`go_live`), by `write::empty_trash_access`; the emptying itself checks it again
@@ -178,13 +179,28 @@ pub fn content(page: &Page) -> Vec<Node> {
     if let (Some(phrase), false) = (page.denied, page.state == State::Sample) { out.push(wrapped(key.child_text("denied"), phrase, 12.0)); }
     out
 }
-/// The lines of the question asked by "Empty…" (the old hub's `AlertDialog`).
-pub fn question(sizes: &Sizes) -> Vec<Node> {
-    let key = dialog_key();
+/// The question asked by "Empty…" over the page (the old hub's `AlertDialog` over its Settings dialog).
+pub fn question_key() -> Key { Key::from_text("settings-question") }
+/// The buttons of the question: 0 Cancel, 1 Empty.
+pub fn question_button_key(k: usize) -> Key { question_key().child_text("button").child_number(k as u64) }
+pub fn question_button(key: Key) -> Option<usize> { (0..2).find(|k| question_button_key(*k) == key) }
+/// The question as a modal branch of its own over the page: the page stays drawn under it, dimmed by it, and takes no
+/// pointer while it is asked. `None` when the dialog is not a page that asks.
+pub fn question_branch(dialog: &Dialog, viewport: rustam_tree::SizePx, scale120: u32) -> Option<Node> {
+    let Dialog::Settings(page) = dialog else { return None };
+    let sizes = page.asking.as_ref()?;
+    let key = question_key();
+    let mut col = super::dialog::card(key, super::dialog::WIDTH);
     let mut body = text(key.child_text("body"), format!("{} copies ({}) are removed for good.", sizes.entries, human_size(sizes.bytes)), TEXT, 13.0, false);
     if let Kind::Leaf(Leaf::Text(spec)) = &mut body.kind { spec.wrap = true; }
     body.size.w = fill();
-    vec![text(key.child_text("title"), "Empty the hub trash?", TEXT, 16.0, false), body]
+    col.children.push(text(key.child_text("title"), "Empty the hub trash?", TEXT, 16.0, false));
+    col.children.push(body);
+    let buttons = vec![
+        super::dialog::button_with(question_button_key(0), "Cancel", false, page.focus == 0),
+        super::dialog::button_with(question_button_key(1), "Empty", true, page.focus == 1),
+    ];
+    Some(super::dialog::finish(col, key, buttons, super::dialog::WIDTH, viewport, scale120))
 }
 
 impl super::Ui {
@@ -211,6 +227,13 @@ impl super::Ui {
             page.state = State::Emptying;
         }
         self.rebuild(cx);
+    }
+    /// The script's `settings-count N BYTES`: as if the count of the open page came back with `N` copies of `BYTES`
+    /// (the way to see the question on the sample window, which counts nothing). It only fills the page: an emptying is
+    /// still asked of `Trash`, which the sample window refuses.
+    pub(super) fn script_trash_count(&mut self, entries: usize, bytes: u64, cx: &mut crate::app::Cx) {
+        if !matches!(self.dialog, Some(Dialog::Settings(_))) { return; }
+        self.trash_done(Done::Counted(Ok(Sizes { entries, bytes, root: sessions_fs::trash_root() })), cx);
     }
     /// What the workers finished, taken in `wake`.
     pub(super) fn take_trash(&mut self, cx: &mut crate::app::Cx) {
@@ -336,7 +359,7 @@ mod tests {
         feed(&mut ui, &mut cx, Done::Counted(Ok(found(2, 2048))));
         click(&mut ui, &mut cx, button_key(0));
         assert!(has(&ui, "Empty the hub trash?") && has(&ui, "2 copies (2.0 KB) are removed for good."), "Empty… asks first");
-        click(&mut ui, &mut cx, button_key(1));
+        click(&mut ui, &mut cx, question_button_key(1));
         assert_eq!(ui.trash.asked, vec![Job::Count, Job::Count, Job::Empty]);
         assert!(has(&ui, "Emptying…") && ui.dialog.is_some());
         feed(&mut ui, &mut cx, Done::Emptied(Ok(found(2, 2048))));
@@ -361,11 +384,19 @@ mod tests {
         click(&mut ui, &mut cx, button_key(0));
         assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.focus == 0 && p.asking == Some(found(3, 3 << 20))), "Cancel has the focus");
         for line in ["Empty the hub trash?", "3 copies (3.0 MB) are removed for good.", "Cancel", "Empty"] { assert!(has(&ui, line), "{line}"); }
+        // The question is a modal branch over the page: the page stays drawn under it, both dim what is under them, and
+        // the page's own buttons take no click while it is asked.
+        let at = |key: Key| ui.root.children.iter().position(|n| n.key == key);
+        assert!(at(dialog_key()).is_some() && at(question_key()) > at(dialog_key()), "the question is over the page");
+        assert!(has(&ui, "Deleted and moved sessions") && has(&ui, "3 copies · 3.0 MB · /x/trash"), "the page is seen under the question");
+        assert!(ui.laid.get(question_key()).unwrap().dim.is_some() && ui.laid.get(dialog_key()).unwrap().dim.is_some());
+        click(&mut ui, &mut cx, button_key(1));
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking.is_some()), "Close under the question did nothing");
         // Enter on Cancel, then a click on Cancel, then Esc: each gives the page back and asks nothing.
         ui.event(InputEvent::Key { raw: 7, keysym: 0xff0d, unshifted: 0xff0d, base: 0xff0d, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, &mut cx);
-        assert!(has(&ui, "3 copies · 3.0 MB · /x/trash") && !has(&ui, "Empty the hub trash?"));
+        assert!(has(&ui, "3 copies · 3.0 MB · /x/trash") && !has(&ui, "Empty the hub trash?") && ui.laid.get(question_key()).is_none());
         click(&mut ui, &mut cx, button_key(0));
-        click(&mut ui, &mut cx, button_key(0));
+        click(&mut ui, &mut cx, question_button_key(0));
         assert!(has(&ui, "Empty…") && !has(&ui, "Empty the hub trash?"));
         click(&mut ui, &mut cx, button_key(0));
         ui.event(InputEvent::Key { raw: 9, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, &mut cx);
@@ -373,7 +404,7 @@ mod tests {
         assert_eq!(ui.trash.asked, vec![Job::Count], "nothing was emptied");
         // The result is said over the page, and goes by its time; the page stays.
         click(&mut ui, &mut cx, button_key(0));
-        click(&mut ui, &mut cx, button_key(1));
+        click(&mut ui, &mut cx, question_button_key(1));
         feed(&mut ui, &mut cx, Done::Emptied(Ok(found(3, 3 << 20))));
         assert_eq!(ui.toasts.current(), Some(("Trash emptied: 3.0 MB freed", false)));
         let toast = ui.root.children.iter().position(|n| n.key == super::super::toast::toast_key());
@@ -382,6 +413,10 @@ mod tests {
         let due = ui.toasts.due().unwrap();
         crate::app::Content::timer(&mut ui, due, &mut cx);
         assert!(!ui.toasts.is_shown() && matches!(ui.dialog, Some(Dialog::Settings(_))), "the toast went by its time, the page stays");
+        // A toast over the page takes the pointer as anywhere else: a click closes it, the page stays.
+        ui.toast("Trash emptied: 1 B freed", &mut cx);
+        click(&mut ui, &mut cx, super::super::toast::toast_key());
+        assert!(!ui.toasts.is_shown() && matches!(ui.dialog, Some(Dialog::Settings(_))), "the click closed the toast over the page");
     }
     #[test]
     fn esc_closes_the_page_and_a_closed_page_takes_a_late_count_without_opening() {
@@ -400,6 +435,13 @@ mod tests {
         assert!(ui.trash.asked.is_empty());
         click(&mut ui, &mut cx, button_key(0));
         assert!(ui.trash.asked.is_empty() && !ui.trash.ask(Job::Count) && !ui.toasts.is_shown());
+        // The script's count fills the page so the question can be seen; its Empty still empties nothing here.
+        for step in parse_script("settings-count 4 5120;settings-empty").unwrap() { ui.run_script(step, &mut cx); }
+        assert!(has(&ui, "Empty the hub trash?") && has(&ui, "4 copies (5.0 KB) are removed for good."));
+        click(&mut ui, &mut cx, question_button_key(1));
+        assert!(ui.trash.asked.is_empty() && matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking.is_some()), "the sample window empties nothing");
+        assert!(parse_script("settings-count 4").is_err() && parse_script("settings-count x 1").is_err());
+        click(&mut ui, &mut cx, question_button_key(0));
         click(&mut ui, &mut cx, button_key(1));
         assert!(ui.dialog.is_none());
     }

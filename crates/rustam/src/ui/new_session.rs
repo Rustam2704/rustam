@@ -50,8 +50,8 @@ pub struct Form {
     pub program: Program,
     pub error: Option<String>,
     pub focus: usize,
-    /// The folder chooser is open for the folder field: the number of its request (see `picker.rs`).
-    pub choosing: Option<u64>,
+    /// The folder chooser is open for the folder field: the number of its request and its owner's side (see `picker.rs`).
+    pub choosing: Option<super::picker::Choosing>,
     /// The name the form itself wrote last: while the name field still holds it, a new folder brings a new name.
     last_auto: String,
     /// The texts at the last `sync`: what an edit is told from.

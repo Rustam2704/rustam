@@ -111,7 +111,9 @@ pub fn hit(laid: &Laid, point: Point) -> Vec<Key> {
         {
             continue;
         }
-        if modal.is_some_and(|m| !descendant(laid, index, m)) || takes_no_pointer(laid, index) {
+        // The top modal branch shuts off what is painted under it (the items before it), not what is painted over it:
+        // the items are in paint order, so a branch after the modal one (a toast drawn over a dialog) is hit as it is seen.
+        if modal.is_some_and(|m| index < m) || takes_no_pointer(laid, index) {
             continue;
         }
         let mut path = Vec::with_capacity(item.depth + 1);

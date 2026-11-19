@@ -4,7 +4,9 @@
 //! Who owns what:
 //! - "the chooser is open for this field": the form itself (`choosing`, the number of the request). While it is set a
 //!   second "Choose…" asks nothing; the answer is taken only by the form that still waits for that number, so an answer
-//!   that comes after the dialog was closed (or another one opened) is dropped;
+//!   that comes after the dialog was closed (or another one opened) is dropped. `choosing` also holds the owner's side
+//!   of the request (`Choosing`): the dialog gone, the system's window is closed (`Request.Close`) and the worker ends
+//!   with a cancel, so a chooser left open (or a dead portal's endless wait) does not outlive the dialog;
 //! - the way to the portal and back: `Picker` — the window's handle for `parent_window` (given by the window when the
 //!   compositor exported its surface), the channel the worker thread answers through, the request numbers;
 //! - the call itself: `link.hooks.pick` (a worker thread with `portal::choose` by default; replaced in tests).
@@ -20,22 +22,36 @@ use super::dialog::Dialog;
 use crate::app::Cx;
 use crate::wl::Win;
 
-/// Where the answer of one request goes: the window's loop, with the request's number.
-pub struct Reply { id: u64, tx: channel::Sender<(u64, Answer)> }
+/// Where the answer of one request goes: the window's loop, with the request's number; and the worker's side of the
+/// request (`portal::Handle`: its owner gone, the chooser closes and the answer is a cancel).
+pub struct Reply { id: u64, tx: channel::Sender<(u64, Answer)>, handle: portal::Handle }
 impl Reply {
     #[cfg(test)]
     pub fn id(&self) -> u64 { self.id }
+    #[cfg(test)]
+    pub fn handle(&self) -> &portal::Handle { &self.handle }
     pub fn send(self, answer: Answer) { let _ = self.tx.send((self.id, answer)); }
 }
 /// Ask the chooser; the answer goes back through `Reply` (from whatever thread).
 pub type PickFn = Box<dyn FnMut(Request, Reply)>;
 
-/// The real call: a worker thread waits for the portal's answer as long as the owner chooses.
+/// The real call: a worker thread waits for the portal's answer as long as the owner chooses, or until the request's
+/// owner gives it up (then the system's window is closed and the worker ends).
 pub fn portal_pick(request: Request, reply: Reply) {
     std::thread::spawn(move || {
-        let answer = std::panic::catch_unwind(|| portal::choose(&request)).unwrap_or_else(|_| Answer::Failed("the chooser's worker stopped".into()));
+        let answer = std::panic::catch_unwind(|| portal::choose(&request, &reply.handle)).unwrap_or_else(|_| Answer::Failed("the chooser's worker stopped".into()));
         reply.send(answer);
     });
+}
+
+/// "The chooser is open for this form": the request's number and its owner's side. The form holds it, so the request
+/// lives as long as the form waits: the dialog closed (dropped, replaced) or the answer taken, the owner goes and an
+/// open system window is closed with it (`portal::Owner`). `Rc` only because a dialog is `Clone`; nothing clones one
+/// outside the tests.
+#[derive(Clone)]
+pub struct Choosing { pub id: u64, _owner: Rc<portal::Owner> }
+impl std::fmt::Debug for Choosing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Choosing({})", self.id) }
 }
 
 #[derive(Default)]
@@ -54,13 +70,13 @@ impl Picker {
 
 /// What the form of a dialog says to "Choose…" and to its answer.
 trait Chooser {
-    fn choosing(&mut self) -> &mut Option<u64>;
+    fn choosing(&mut self) -> &mut Option<Choosing>;
     fn request(&self) -> Request;
     /// The chosen folder goes into the field (the live checks run); an error goes into the dialog's line.
     fn chosen(&mut self, answer: Answer) -> bool;
 }
 impl Chooser for super::new_session::Form {
-    fn choosing(&mut self) -> &mut Option<u64> { &mut self.choosing }
+    fn choosing(&mut self) -> &mut Option<Choosing> { &mut self.choosing }
     fn request(&self) -> Request { Request::folder("Choose the session folder", portal::start_in(&PathBuf::from(self.text(0)))) }
     fn chosen(&mut self, answer: Answer) -> bool {
         match answer {
@@ -72,7 +88,7 @@ impl Chooser for super::new_session::Form {
     }
 }
 impl Chooser for super::new_project::Form {
-    fn choosing(&mut self) -> &mut Option<u64> { &mut self.choosing }
+    fn choosing(&mut self) -> &mut Option<Choosing> { &mut self.choosing }
     fn request(&self) -> Request { Request::folder("Choose parent folder", portal::start_in(&super::new_project::target_path(&self.text(0), ""))) }
     fn chosen(&mut self, answer: Answer) -> bool {
         match answer {
@@ -105,24 +121,27 @@ impl Ui {
             return;
         };
         let request = Request { parent_window: self.picker.parent.clone(), ..form.request() };
-        *form.choosing() = Some(id);
+        let (owner, handle) = portal::pair();
+        *form.choosing() = Some(Choosing { id, _owner: Rc::new(owner) });
         self.picker.next += 1;
-        (self.link.hooks.pick)(request, Reply { id, tx });
+        (self.link.hooks.pick)(request, Reply { id, tx, handle });
     }
-    /// Ask the chooser `request` over this window (the icon chooser's "Image file…"); the request's number, or `None`
-    /// when the window is not attached to its loop (no answer could come).
-    pub(super) fn pick_ask(&mut self, request: Request) -> Option<u64> {
+    /// Ask the chooser `request` over this window (the icon chooser's "Image file…"); the request's number and its
+    /// owner's side (the asker holds it: dropped, the request is closed), or `None` when the window is not attached to
+    /// its loop (no answer could come).
+    pub(super) fn pick_ask(&mut self, request: Request) -> Option<(u64, portal::Owner)> {
         let tx = self.picker.tx.clone()?;
         let id = self.picker.next;
         self.picker.next += 1;
-        (self.link.hooks.pick)(Request { parent_window: self.picker.parent.clone(), ..request }, Reply { id, tx });
-        Some(id)
+        let (owner, handle) = portal::pair();
+        (self.link.hooks.pick)(Request { parent_window: self.picker.parent.clone(), ..request }, Reply { id, tx, handle });
+        Some((id, owner))
     }
     /// The answer to request `id`: taken by the form (or the icon chooser) that waits for it, dropped otherwise.
     pub(super) fn picked(&mut self, id: u64, answer: Answer, cx: &mut Cx) {
         if self.icon_picker.waits_for(id) { return self.icon_answer(answer, cx); }
         let Some(form) = chooser(self.dialog.as_mut()) else { return };
-        if *form.choosing() != Some(id) { return; }
+        if form.choosing().as_ref().map(|c| c.id) != Some(id) { return; }
         *form.choosing() = None;
         if form.chosen(answer) { self.rebuild(cx); }
     }
@@ -148,28 +167,49 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use calloop::channel;
-    use rustam_client::portal::{Answer, Request};
+    use rustam_client::portal::{Answer, Handle, Request};
     use rustam_tree::Key;
     use super::super::dialog::{Dialog, FOCUS_CHOOSE, button_key};
     use super::super::foreign::tests::{Rig, click, rig};
     use super::super::{ScriptAction, parse_script};
     use crate::app::Content;
 
-    type Asked = Rc<RefCell<Vec<(Request, u64)>>>;
+    type Asked = Rc<RefCell<Vec<(Request, u64, Handle)>>>;
     /// The chooser replaced by a record of what it was asked; the channel stands for the window's loop.
     fn chooser(r: &mut Rig) -> (Asked, channel::Channel<(u64, Answer)>) {
         let (tx, rx) = channel::channel();
         r.ui.picker.tx = Some(tx);
         let asked = Asked::default();
         let log = asked.clone();
-        r.ui.link.hooks.pick = Box::new(move |request, reply| log.borrow_mut().push((request, reply.id())));
+        r.ui.link.hooks.pick = Box::new(move |request, reply| log.borrow_mut().push((request, reply.id(), reply.handle().clone())));
         (asked, rx)
+    }
+    fn choosing(f: &Option<super::Choosing>) -> Option<u64> { f.as_ref().map(|c| c.id) }
+    #[test]
+    fn the_dialog_closed_or_replaced_while_the_chooser_is_open_gives_its_request_up() {
+        let mut r = rig("pick-close");
+        let (asked, _loop) = chooser(&mut r);
+        run(&mut r, "new-dialog");
+        click(&mut r, button_key(4));
+        let handle = |asked: &Asked, k: usize| asked.borrow()[k].2.clone();
+        assert!(!handle(&asked, 0).is_closed(), "open while the form waits");
+        run(&mut r, "dialog-key esc");
+        assert!(handle(&asked, 0).is_closed(), "Esc closed the dialog: the request is given up (the worker closes the chooser)");
+        // A form replaced by another dialog gives its request up too; an answered one has nothing open.
+        run(&mut r, "new-project");
+        click(&mut r, button_key(3));
+        assert!(!handle(&asked, 1).is_closed());
+        run(&mut r, "new-dialog");
+        assert!(handle(&asked, 1).is_closed(), "the new dialog took the old one's place");
+        click(&mut r, button_key(4));
+        r.ui.picked(last(&asked).1, Answer::Cancelled, &mut r.cx);
+        assert!(handle(&asked, 2).is_closed() && r.ui.dialog.is_some(), "the answer was taken: the request is over, the dialog stays");
     }
     fn run(r: &mut Rig, line: &str) { for a in parse_script(line).unwrap() { r.ui.run_script(a, &mut r.cx); } }
     fn session(r: &Rig) -> &super::super::new_session::Form { match r.ui.dialog.as_ref() { Some(Dialog::Form(f)) => f, other => panic!("no form: {other:?}") } }
     fn project(r: &Rig) -> &super::super::new_project::Form { match r.ui.dialog.as_ref() { Some(Dialog::NewProject(f)) => f, other => panic!("no form: {other:?}") } }
     fn folder(r: &Rig, name: &str) -> PathBuf { let d = r.dir.parent().unwrap().join(name); std::fs::create_dir_all(&d).unwrap(); d }
-    fn last(asked: &Asked) -> (Request, u64) { asked.borrow().last().cloned().expect("the chooser was asked") }
+    fn last(asked: &Asked) -> (Request, u64) { asked.borrow().last().map(|(r, id, _)| (r.clone(), *id)).expect("the chooser was asked") }
 
     #[test]
     fn choose_of_a_new_session_asks_for_the_folder_and_the_answer_goes_through_the_live_check() {
@@ -181,11 +221,11 @@ mod tests {
         let (request, id) = last(&asked);
         assert_eq!((request.title.as_str(), request.folder, request.current_folder.as_deref(), request.parent_window.as_str()),
             ("Choose the session folder", true, Some(r.dir.as_path()), "wayland:h-7"), "the title and the start folder of the old hub, over this window");
-        assert_eq!(session(&r).choosing, Some(id));
+        assert_eq!(choosing(&session(&r).choosing), Some(id));
         let alpha = folder(&r, "alpha");
         r.ui.picked(id, Answer::Chosen(alpha.clone()), &mut r.cx);
         assert_eq!((session(&r).text(0), session(&r).text(1)), (alpha.display().to_string(), "alpha-r1".to_string()), "the path is in the field and the name followed it");
-        assert_eq!(session(&r).choosing, None);
+        assert_eq!(choosing(&session(&r).choosing), None);
         assert_eq!(session(&r).focus, FOCUS_CHOOSE, "the keyboard stays on the button that was pressed");
         click(&mut r, button_key(1));
         assert_eq!(r.started.borrow()[0].project_dir, alpha.canonicalize().unwrap(), "Start takes the chosen folder");
@@ -216,7 +256,7 @@ mod tests {
         let before = (session(&r).text(0), session(&r).text(1));
         click(&mut r, button_key(4));
         r.ui.picked(last(&asked).1, Answer::Cancelled, &mut r.cx);
-        assert_eq!(((session(&r).text(0), session(&r).text(1)), session(&r).error.clone(), session(&r).choosing), (before, None, None));
+        assert_eq!(((session(&r).text(0), session(&r).text(1)), session(&r).error.clone(), choosing(&session(&r).choosing)), (before, None, None));
         click(&mut r, button_key(4));
         r.ui.picked(last(&asked).1, Answer::Failed("no portal".into()), &mut r.cx);
         assert_eq!(session(&r).error.as_deref(), Some("Could not open the folder chooser: no portal"));
@@ -278,7 +318,7 @@ mod tests {
         run(&mut r, "new-dialog");
         click(&mut r, button_key(4));
         assert_eq!(session(&r).error.as_deref(), Some("Could not open the folder chooser: the window is not attached to its loop"));
-        assert_eq!(session(&r).choosing, None, "nothing waits for an answer that cannot come");
+        assert_eq!(choosing(&session(&r).choosing), None, "nothing waits for an answer that cannot come");
         let beta = folder(&r, "beta");
         run(&mut r, &format!("dialog-choose {}", beta.display()));
         assert_eq!((session(&r).text(0), session(&r).text(1), session(&r).error.clone()), (beta.display().to_string(), "beta-r1".to_string(), None));
