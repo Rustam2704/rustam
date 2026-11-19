@@ -1157,7 +1157,7 @@ impl Context<'_> {
     /// The width of the "…" of an ellipsizing text, in the style of its first piece of text.
     fn ellipsis_width(&self, spec: &TextSpec) -> i32 {
         let Some(first) = spec.spans.iter().find(|s| s.image.is_none()) else { return 0 };
-        let dots = TextSpec { spans: vec![Span { text: "…".into(), ..first.clone() }], wrap: false, ellipsis: false, selectable: false };
+        let dots = TextSpec { spans: vec![Span { text: "…".into(), ..first.clone() }], wrap: false, ellipsis: false, selectable: false, caret: None };
         self.measure.text(&dots, None, self.scale120).w
     }
     fn allocate_fill(&self, lengths: &mut [i32], fill: &[(usize, u16, i32)], mut free: i32) {
