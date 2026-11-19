@@ -155,7 +155,7 @@ impl Session {
             result.core_actions = core.end_sync();
             result.core_actions.extend(core.resize(size));
             result.outgoing.push((id, self.welcome(version, core)));
-            for piece in core.snapshot() {
+            for piece in core.snapshot(&mut result.core_actions) {
                 result.outgoing.push((id, Message::Snapshot(piece)));
             }
             result.outgoing.push((id, Message::SnapshotEnd));
@@ -445,13 +445,15 @@ mod tests {
                 view.feed(piece);
             }
         }
-        assert_eq!(view.screen_rows()[0], "held back");
-        assert_eq!(view.screen_rows(), core.screen_rows());
+        let mut actions = Vec::new();
+        assert_eq!(rustam_inputbox::ScreenRow::text(&view.screen_rows(&mut actions)[0]), "held back");
+        assert_eq!(view.screen_rows(&mut actions), core.screen_rows(&mut actions));
         assert!(core.sync_deadline().is_none(), "the block stays open in the session");
         // The rest of the block reaches both screens alike.
         core.feed(b" and more\x1b[?2026l");
         view.feed(b" and more\x1b[?2026l");
-        assert_eq!(view.screen_rows(), core.screen_rows());
+        assert_eq!(view.screen_rows(&mut actions), core.screen_rows(&mut actions));
+        assert!(actions.is_empty());
     }
     #[test]
     fn view_choices() {

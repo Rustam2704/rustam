@@ -505,7 +505,9 @@ impl App {
             // From the view or any observer: the view keeps its screen, the session decides from its own.
             Message::Paste(paste) => {
                 let exited = self.session.rules.exit.is_some();
-                let step = self.pastes.ask(id, paste, &self.core, exited, std::time::Instant::now());
+                let mut actions = Vec::new();
+                let step = self.pastes.ask(id, paste, &mut self.core, &mut actions, exited, std::time::Instant::now());
+                self.core_actions(actions)?;
                 self.paste_step(step)?;
             }
             Message::ClipboardData(data) if self.session.view == Some(id) => {
@@ -550,7 +552,9 @@ impl App {
                         self.send(id, msg);
                     }
                 }
-                self.pastes.screen_changed(&self.core, std::time::Instant::now());
+                let mut actions = Vec::new();
+                self.pastes.screen_changed(&mut self.core, &mut actions, std::time::Instant::now());
+                self.core_actions(actions)?;
                 self.sync_timer(handle)?;
                 self.pty.flush()?;
                 if !open && let Some(token) = self.pty_token.take() {
@@ -594,16 +598,18 @@ impl App {
             Event::Sync => {
                 self.sync_token = None;
                 self.sync_deadline = None;
-                let actions = self.core.expire_sync();
-                self.core_actions(actions)?;
+                let mut actions = self.core.expire_sync();
                 // The end of a synchronized block shows what the block held back.
-                self.pastes.screen_changed(&self.core, std::time::Instant::now());
+                self.pastes.screen_changed(&mut self.core, &mut actions, std::time::Instant::now());
+                self.core_actions(actions)?;
                 self.sync_timer(handle)?;
             }
             Event::Paste => {
                 self.paste_token = None;
                 self.paste_deadline = None;
-                let step = self.pastes.serve(&self.core, std::time::Instant::now());
+                let mut actions = Vec::new();
+                let step = self.pastes.serve(&mut self.core, &mut actions, std::time::Instant::now());
+                self.core_actions(actions)?;
                 self.paste_step(step)?;
             }
             Event::Peer(id) => {
