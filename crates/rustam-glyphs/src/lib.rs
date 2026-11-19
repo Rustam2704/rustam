@@ -1,4 +1,5 @@
-//! Device-pixel terminal cell rasterizer. The caller owns the XRGB8888 row buffer.
+//! Device-pixel terminal cell rasterizer. The caller owns the row buffer: opaque pixels in byte order R, G, B, A
+//! (A = 255), the order of the window's canvas, so the picture is copied into it row by row without a swap.
 mod drawing;
 
 use std::collections::HashMap;
@@ -110,13 +111,13 @@ impl Glyphs {
         &self.cache[&key]
     }
 
-    /// Paint one opaque row in byte order B, G, R, X. A short buffer is left untouched.
+    /// Paint one opaque row in byte order R, G, B, A (A = 255). A short buffer is left untouched.
     pub fn paint_row(&mut self, buf: &mut [u8], cols: u16, default_bg: [u8; 3], cells: &[Cell<'_>], cursor: Option<CursorPaint>) {
         let m = self.metrics;
         let len = cols as usize * m.cell_w as usize * m.cell_h as usize * 4;
         if buf.len() < len { return; }
         let buf = &mut buf[..len];
-        for p in buf.as_chunks_mut::<4>().0 { p.copy_from_slice(&[default_bg[2], default_bg[1], default_bg[0], 255]); }
+        for p in buf.as_chunks_mut::<4>().0 { p.copy_from_slice(&[default_bg[0], default_bg[1], default_bg[2], 255]); }
         for cell in cells {
             if cell.col >= cols { continue; }
             let width = if cell.wide { 2 } else { 1 };
@@ -164,9 +165,10 @@ impl Glyphs {
             if dx < x as i32 || dx >= (x + area_w).min(cols as u32 * m.cell_w) as i32 || dy < 0 || dy >= m.cell_h as i32 { continue; }
             let off = (dy as usize * cols as usize * m.cell_w as usize + dx as usize) * 4;
             match img {
-                GlyphImage::Mask { w, data, .. } => blend(&mut buf[off..off+4], [fg[2],fg[1],fg[0],255], data[sy * w + sx]),
+                GlyphImage::Mask { w, data, .. } => blend(&mut buf[off..off+4], [fg[0],fg[1],fg[2],255], data[sy * w + sx]),
+                // FreeType's colour images are B, G, R, A: channel k of the row is byte 2-k of the image
                 GlyphImage::Color { w, data, .. } => { let p = &data[(sy*w+sx)*4..][..4]; let inv=255-p[3] as u16;
-                    for k in 0..3 { buf[off+k]=(p[k] as u16+(buf[off+k] as u16*inv+127)/255).min(255) as u8; } },
+                    for k in 0..3 { buf[off+k]=(p[2-k] as u16+(buf[off+k] as u16*inv+127)/255).min(255) as u8; } },
                 GlyphImage::Empty => {}
             }
         }}

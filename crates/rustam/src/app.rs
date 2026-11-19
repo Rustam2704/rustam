@@ -302,13 +302,6 @@ impl Cx {
     }
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug)]
-pub enum PixelOrder {
-    Rgba,
-    Bgra,
-}
-
 pub struct Canvas<'a> {
     pub(crate) frame: &'a mut frame::Canvas,
     pub(crate) text: &'a mut Fonts,
@@ -385,30 +378,12 @@ impl<'a> Canvas<'a> {
             }
         }
     }
-    #[allow(dead_code)]
-    pub fn copy_block(&mut self, dst: Rect, src: &[u8], src_width: u32, order: PixelOrder) {
-        let r = dst.intersect(self.clip);
-        if r.empty() || src_width == 0 {
-            return;
-        }
+    /// Put a picture in the canvas's own byte order (premultiplied R, G, B, A, rows of `src_width` pixels) at `dst`,
+    /// inside the clip; see [`copy_rows`].
+    pub fn copy_block(&mut self, dst: Rect, src: &[u8], src_width: u32) {
+        let clip = self.clip;
         let stride = self.frame.pixmap.width() as usize;
-        let data = self.frame.pixmap.data_mut();
-        for y in r.y0..r.y1 {
-            for x in r.x0..r.x1 {
-                let sx = (x - dst.x0) as usize;
-                let sy = (y - dst.y0) as usize;
-                let si = (sy * src_width as usize + sx) * 4;
-                if sx >= src_width as usize || si + 4 > src.len() {
-                    continue;
-                }
-                let color = match order {
-                    PixelOrder::Rgba => [src[si], src[si + 1], src[si + 2], src[si + 3]],
-                    PixelOrder::Bgra => [src[si + 2], src[si + 1], src[si], src[si + 3]],
-                };
-                let di = (y as usize * stride + x as usize) * 4;
-                data[di..di + 4].copy_from_slice(&color);
-            }
-        }
+        copy_rows(self.frame.pixmap.data_mut(), stride, clip, dst, src, src_width);
     }
     pub fn measure_text(&mut self, value: &str, style: &text::TextStyle) -> Size {
         measure_text(self.text, value, style, self.scale120)
@@ -443,6 +418,31 @@ impl<'a> Canvas<'a> {
                     (src[3] as u16 + (data[di + 3] as u16 * inv + 127) / 255).min(255) as u8;
             }
         }
+    }
+}
+/// Copy the part of the picture `src` (rows of `src_width` pixels, 4 bytes each, the same byte order as `data`) that
+/// lands on `dst` ∩ `clip` into `data` (rows of `stride` pixels), one `copy_from_slice` per row. Pixels right of the
+/// picture's width and below its end are left as they were. `clip` lies inside `data`.
+fn copy_rows(data: &mut [u8], stride: usize, clip: Rect, dst: Rect, src: &[u8], src_width: u32) {
+    let r = dst.intersect(clip);
+    if r.empty() || src_width == 0 {
+        return;
+    }
+    let src_width = src_width as usize;
+    let sx0 = (r.x0 - dst.x0) as usize;
+    // the columns of the picture that land in the rectangle
+    let cols = ((r.x1 - r.x0) as usize).min(src_width.saturating_sub(sx0));
+    if cols == 0 {
+        return;
+    }
+    for y in r.y0..r.y1 {
+        let si = ((y - dst.y0) as usize * src_width + sx0) * 4;
+        let n = cols.min(src.len().saturating_sub(si) / 4);
+        if n == 0 {
+            break;
+        }
+        let di = (y as usize * stride + r.x0 as usize) * 4;
+        data[di..di + n * 4].copy_from_slice(&src[si..si + n * 4]);
     }
 }
 fn measure_text(engine: &mut Fonts, value: &str, style: &text::TextStyle, scale120: u32) -> Size {
@@ -493,6 +493,52 @@ fn blend(dst: &mut [u8], src: [u8; 4]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The block lands shifted by its rectangle, is cut by the clip and by the canvas, keeps its bytes as they are
+    /// (the picture is in the canvas's order: no channel is swapped), and leaves what lies right of a narrower
+    /// picture and below a shorter one untouched.
+    #[test]
+    fn a_block_is_copied_row_by_row_shifted_clipped_and_unswapped() {
+        let (stride, h) = (8usize, 6usize);
+        let px = |x: usize, y: usize| [x as u8 * 10 + 1, y as u8 * 10 + 2, 200, 255 - x as u8];
+        // a 3x3 picture: pixel (x, y) is px(x, y)
+        let src: Vec<u8> = (0..3).flat_map(|y| (0..3).flat_map(move |x| px(x, y))).collect();
+        let at = |data: &[u8], x: usize, y: usize| <[u8; 4]>::try_from(&data[(y * stride + x) * 4..][..4]).unwrap();
+        let empty = [7u8; 4];
+        let fresh = || empty.repeat(stride * h);
+        let full = Rect::full(Size { w: stride as u32, h: h as u32 });
+
+        // shifted to (2, 1), whole
+        let mut data = fresh();
+        copy_rows(&mut data, stride, full, Rect::new(2, 1, 5, 4), &src, 3);
+        for y in 0..h {
+            for x in 0..stride {
+                let inside = (2..5).contains(&x) && (1..4).contains(&y);
+                assert_eq!(at(&data, x, y), if inside { px(x - 2, y - 1) } else { empty }, "{x},{y}");
+            }
+        }
+        // the clip cuts the left column and the top row: the rest stays where it was, from the right source pixels
+        let mut data = fresh();
+        copy_rows(&mut data, stride, Rect::new(3, 2, 8, 6), Rect::new(2, 1, 5, 4), &src, 3);
+        for y in 0..h {
+            for x in 0..stride {
+                let inside = (3..5).contains(&x) && (2..4).contains(&y);
+                assert_eq!(at(&data, x, y), if inside { px(x - 2, y - 1) } else { empty }, "clipped {x},{y}");
+            }
+        }
+        // the rectangle is wider than the picture and runs past its end; a cut-short last row is copied as far as it goes
+        let mut data = fresh();
+        copy_rows(&mut data, stride, full, Rect::new(6, 4, 8, 6), &src[..(3 + 1) * 4], 3);
+        assert_eq!((at(&data, 6, 4), at(&data, 7, 4)), (px(0, 0), px(1, 0)));
+        assert_eq!((at(&data, 6, 5), at(&data, 7, 5)), (px(0, 1), empty), "the source ends after one pixel of row 1");
+        let mut data = fresh();
+        copy_rows(&mut data, stride, full, Rect::new(0, 0, 8, 6), &src, 3);
+        assert_eq!((at(&data, 2, 2), at(&data, 3, 0), at(&data, 0, 3)), (px(2, 2), empty, empty));
+        // nothing for an empty intersection or a picture without width
+        let mut data = fresh();
+        copy_rows(&mut data, stride, Rect::new(0, 0, 2, 2), Rect::new(4, 4, 7, 7), &src, 3);
+        copy_rows(&mut data, stride, full, Rect::new(0, 0, 3, 3), &src, 0);
+        assert!(data == fresh());
+    }
     #[test]
     fn merge_overlapping_nested_empty() {
         let b = Rect::new(0, 0, 100, 100);

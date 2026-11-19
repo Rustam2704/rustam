@@ -32,7 +32,7 @@ use rustam_keys::{Modes, MouseEvent, MouseKind, MouseMode, Mods, encode_key, enc
 use rustam_proto::{Focus, ProgramState, Resize, frame::Message};
 use rustam_term::TermCore;
 
-use crate::app::{Canvas, Content, Cx, ImeArea, PixelOrder, Rect, Size, device_size, edge_px};
+use crate::app::{Canvas, Content, Cx, ImeArea, Rect, Size, device_size, edge_px};
 use crate::panel_render::text::TextStyle;
 use crate::wl::Win;
 use crate::wl::input::{InputEvent, Modifiers};
@@ -748,7 +748,7 @@ impl Pane {
         let image = Rect::new(rect.x0, rect.y0, rect.x0 + self.image.width() as i32, rect.y0 + self.image.height() as i32);
         canvas.fill_rect(Rect::new(image.x1, rect.y0, strip.x0, rect.y1), bg);
         canvas.fill_rect(Rect::new(rect.x0, image.y1, strip.x0, rect.y1), bg);
-        canvas.copy_block(image, &self.image.data, self.image.width(), PixelOrder::Bgra);
+        canvas.copy_block(image, &self.image.data, self.image.width());
         scrollbar::paint(canvas, strip, self.bar, scale);
         if let Some(text) = status {
             let bar = Rect::new(rect.x0, (rect.y1 - edge_px(24, scale) as i32).max(rect.y0), rect.x1, rect.y1);
