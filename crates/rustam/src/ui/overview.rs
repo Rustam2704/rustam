@@ -20,7 +20,7 @@ use std::rc::Rc;
 use calloop::{LoopHandle, channel};
 use rustam_data::store::{SUMMARY_GAP, summary};
 use rustam_edit::{Editor, Move, Pos};
-use rustam_tree::{Align, Color, Edges, Fills, Flex, ImageSpec, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, Span, Stroke, TextSpec, logical_px};
+use rustam_tree::{Align, AxisRule, Color, Edges, Fills, Flex, ImageSpec, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Span, Stroke, TextSpec, Wrap, logical_px};
 use unicode_segmentation::UnicodeSegmentation;
 use super::Ui;
 use super::menu::Target;
@@ -164,6 +164,9 @@ fn label(key: &str, value: &str) -> Node { text(Key::from_text(key), value, MUTE
 fn button(key: Key, value: &str, on: bool, off: Option<&str>) -> Node {
     let mut n = text_button(key, value);
     n.size.w = fixed(28.0 + value.chars().count() as f32 * 7.5); n.size.h = fixed(34.0);
+    // The old hub's label of a button ends in "…" when the button is narrower than it (`project_page.rs:105-108`): a
+    // flow narrows a button wider than its line (`flow`).
+    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { spec.ellipsis = true; label.size.w = fill(); }
     n.style.fill = Some(Fills { normal: if on { rgba(13, 52, 73) } else { rgba(18, 28, 34) }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
     n.behave.selected = on;
     match off {
@@ -177,6 +180,14 @@ fn row(key: &str, gap: f32) -> Node {
     let mut n = Node::new(Key::from_text(key), Kind::Row);
     n.size.w = fill();
     n.flex = Flex { gap, align: Align::Center, ..Flex::default() };
+    n
+}
+/// A row of buttons as the old hub's `action_row` (`project_page.rs:122`, a `GtkFlowBox`): the buttons keep their widths
+/// and go on to the next line when the work area is too narrow for them; one wider than the line is narrowed to it and
+/// its label ends in "…". Never cut at the edge.
+fn flow(key: &str, gap: f32) -> Node {
+    let mut n = row(key, gap);
+    n.flex.wrap = Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true });
     n
 }
 /// A box that holds text: the title field and the summary field.
@@ -206,7 +217,8 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     col.flex = Flex { gap: 12.0, align: Align::Stretch, ..Flex::default() };
 
     let mut head = row("ov-head", 12.0);
-    head.size.h = fixed(48.0);
+    // At least the badge's height; taller when the buttons beside the title go on to more lines (a narrow work area).
+    head.size.h = AxisRule { rule: SizeRule::Content, min: Some(48.0), max: None };
     let mut icon = Node::new(Key::from_text("ov-icon"), Kind::Leaf(Leaf::Image(ImageSpec { source: super::icons::source(&p.name, p.icon.as_deref()), tint: None, round: true })));
     icon.size.w = fixed(48.0); icon.size.h = fixed(48.0);
     head.children.push(icon);
@@ -218,8 +230,10 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
             title
         }
     });
-    head.children.push(button(pin_key(), if p.pinned { "Unpin" } else { "Pin" }, p.pinned, off));
-    head.children.push(button(archive_key(), if p.archived { "Unarchive" } else { "Archive" }, p.archived, off));
+    // The old hub's `project_controls` (a flow of Pin, Archive and the trash beside the title, `project_page.rs:304-323`).
+    let mut controls = flow("ov-controls", 12.0);
+    controls.children.push(button(pin_key(), if p.pinned { "Unpin" } else { "Pin" }, p.pinned, off));
+    controls.children.push(button(archive_key(), if p.archived { "Unarchive" } else { "Archive" }, p.archived, off));
     // "Delete" (`delete.rs`): without the right to delete it is dimmed, says why and still takes the click, to say why.
     let mut delete = button(delete_key(), "✕", false, delete_off);
     if delete_off.is_some() { delete.behave.disabled = false; delete.behave.click = true; }
@@ -227,7 +241,12 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     let mut delete = super::theme_icons::with_symbol(delete, "user-trash-symbolic");
     delete.size.w = fixed(34.0); delete.style.padding.left = 0.0;
     if delete_off.is_none() { delete.behave.tooltip = Some("Move the project folder to the Trash and its session history to the hub trash".into()); }
-    head.children.push(delete);
+    controls.children.push(delete);
+    // The buttons take one line of theirs and the title the rest (its name ends in "…"). Narrower than that, the title
+    // gives up its room first (as before) and then the buttons, which go on to more lines (their labels end in "…",
+    // so the tree may narrow them).
+    controls.size.w = AxisRule::new(SizeRule::Content);
+    head.children.push(controls);
     col.children.push(head);
     if let Some(phrase) = off { col.children.push(wrapped(off_key(), phrase, WARN, 12.0)); }
 
@@ -245,7 +264,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
         None if p.summary.is_empty() => framed(summary_key(), vec![Span { text: "No summary yet".into(), color: MUTED, size: 13.0, weight: 400, italic: true, image: None, family: None }], true, false, writable),
         None => framed(summary_key(), vec![Span { text: p.summary.clone(), color: if writable { TEXT } else { MUTED }, size: 13.0, weight: 400, italic: false, image: None, family: None }], true, false, writable),
     });
-    let mut tools = row("ov-tools", 8.0);
+    let mut tools = flow("ov-tools", 8.0);
     // While Claude writes this project's summary the button is held down and dimmed (the old hub: insensitive, with a
     // spinner); without the right to write it is dimmed and the line above says why.
     let running = ov.summaries.is_running(&p.dir);
@@ -265,15 +284,14 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     col.children.push(tools);
 
     col.children.push(label("ov-actions-label", "Actions"));
-    let mut actions = row("ov-actions", 8.0);
+    let mut actions = flow("ov-actions", 8.0);
     actions.children.push(button(new_key(), "New session", false, None));
     col.children.push(actions);
 
     if !p.key_files.is_empty() {
         col.children.push(label("ov-files-label", "Key files"));
-        let mut files = Node::new(Key::from_text("ov-files"), Kind::Col);
-        files.size.w = fill();
-        files.flex = Flex { gap: 6.0, align: Align::Start, ..Flex::default() };
+        // The old hub's key files are a flow too (`project_page.rs:580-583`, 6 px apart).
+        let mut files = flow("ov-files", 6.0);
         for (i, file) in p.key_files.iter().enumerate() {
             let name = file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned());
             files.children.push(button(file_key(i), &name, false, None));
@@ -648,6 +666,32 @@ mod tests {
     fn disabled(r: &Rig, key: Key) -> bool { r.ui.laid.get(key).is_some_and(|i| i.behave.disabled) }
     fn with_model(r: &mut Rig, row: ProjectRow) { let mut next = r.ui.model.clone(); next.projects = vec![row]; r.ui.apply_model(next, &mut r.cx); }
     fn calls(r: &Rig) -> Vec<String> { r.calls.borrow().clone() }
+    /// w65e: in a narrow work area the page's buttons go on to more lines (the old hub's `GtkFlowBox` rows), and one
+    /// wider than the line is narrowed to it: none passes the work area's edge, and what follows a row comes under it.
+    #[test]
+    fn in_a_narrow_work_area_the_buttons_wrap_and_none_passes_the_edge() {
+        let mut r = rig(true);
+        r.ui.resize(Size { w: 640, h: 942 }, 120, &mut r.cx);
+        let rect = |r: &Rig, key: Key| r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect;
+        let work = rect(&r, Key::from_text("work-panel"));
+        assert!(work.w <= 260, "a narrow work area: {work:?}");
+        for key in [pin_key(), archive_key(), delete_key(), folder_key(), regenerate_key(), reference_key(), send_key(), new_key()] {
+            let b = rect(&r, key);
+            assert!(b.x >= work.x && b.right() <= work.right(), "{key:?} {b:?} passes the work area {work:?}");
+            let label = rect(&r, key.child_text("label"));
+            assert!(label.right() <= b.right(), "the label of {key:?} stays in its button");
+        }
+        let (regenerate, reference, send) = (rect(&r, regenerate_key()), rect(&r, reference_key()), rect(&r, send_key()));
+        assert!(reference.y > regenerate.y && send.y > regenerate.y, "the buttons went on to more lines");
+        let controls = rect(&r, Key::from_text("ov-controls"));
+        assert!(rect(&r, Key::from_text("ov-place")).y >= controls.bottom(), "the head grew by its lines");
+        // Wide, each row is one line as before.
+        r.ui.resize(Size { w: 1405, h: 942 }, 120, &mut r.cx);
+        let (regenerate, send, pin, delete) = (rect(&r, regenerate_key()), rect(&r, send_key()), rect(&r, pin_key()), rect(&r, delete_key()));
+        let head = rect(&r, Key::from_text("ov-head"));
+        assert!(regenerate.y == send.y && pin.y == delete.y && head.h == 48, "{regenerate:?} {send:?} {pin:?} {delete:?} {head:?} {:?}", rect(&r, Key::from_text("ov-controls")));
+        assert_eq!(delete.right(), rect(&r, Key::from_text("ov-head")).right(), "the head's buttons end at the page's right edge");
+    }
 
     #[test]
     fn the_page_is_in_the_tree_when_overview_is_selected_and_gone_with_a_session() {

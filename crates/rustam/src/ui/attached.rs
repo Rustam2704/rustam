@@ -86,6 +86,7 @@ impl Attached {
     /// Lay the tree out again and mark what moved; the node gets its rectangle. Returns the marks and their area.
     fn rebuild(&mut self, cx: &mut Cx) -> (usize, u64) {
         self.toasts.fit(&TextMeasure::new(cx, &self.measures), self.scale120);
+        if let Some(menu) = self.menu.as_mut() { menu.fit(&TextMeasure::new(cx, &self.measures), self.scale120); }
         self.root = self.compose();
         let next = layout_with_state(&self.root, self.viewport, self.scale120, &TextMeasure::new(cx, &self.measures), &self.tree);
         let dirty = diff(&self.laid, &next);

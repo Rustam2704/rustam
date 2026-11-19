@@ -195,6 +195,10 @@ pub enum Justify {
 pub struct Wrap {
     pub cell_w: f32,
     pub columns: usize,
+    /// A flow (GTK's `GtkFlowBox` line by line): each child keeps its own width instead of a cell of `cell_w`, a child
+    /// that does not fit after the others starts the next line, and a child wider than the line is narrowed to it
+    /// (`cell_w` and `columns` are not used). The children give their width themselves (fixed or content).
+    pub own_widths: bool,
 } // columns = 0: fit available width
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Flex {
@@ -564,6 +568,22 @@ impl Context<'_> {
                 Kind::Leaf(Leaf::Text(spec)) => self.measure.text(spec, child_w, self.scale120),
                 Kind::Leaf(Leaf::Image(spec)) => self.measure.image(spec, self.scale120),
                 Kind::Leaf(Leaf::Anim(_)) | Kind::Leaf(Leaf::Term(_)) => SizePx::default(),
+                Kind::Row if node.flex.wrap.is_some_and(|w| w.own_widths) => {
+                    let lines = self.flow_lines(node, child_w);
+                    let width = |line: &[(usize, i32)]| {
+                        line.iter().map(|&(_, w)| w).sum::<i32>().saturating_add(
+                            gap.saturating_mul(line.len().saturating_sub(1) as i32),
+                        )
+                    };
+                    let heights: Vec<_> =
+                        lines.iter().map(|line| self.flow_line_height(node, line)).collect();
+                    SizePx {
+                        w: lines.iter().map(|line| width(line)).max().unwrap_or(0),
+                        h: heights.iter().sum::<i32>().saturating_add(
+                            gap.saturating_mul(heights.len().saturating_sub(1) as i32),
+                        ),
+                    }
+                }
                 Kind::Row if node.flex.wrap.is_some() => {
                     let wrap = node.flex.wrap.expect("checked");
                     let cell = self.px(wrap.cell_w).max(1);
@@ -595,11 +615,26 @@ impl Context<'_> {
                         .iter()
                         .map(|c| self.intrinsic(c, None))
                         .collect();
+                    // A flow among the children is as tall as its lines in the width the row gives it (as it is
+                    // placed), not as one line: the row's height is taken at those widths.
+                    let flows = node.children.iter().any(|c| c.flex.wrap.is_some_and(|w| w.own_widths));
+                    let h = match child_w {
+                        Some(w) if flows => {
+                            let lengths = self.linear_lengths(node, w, 0, true);
+                            node.children
+                                .iter()
+                                .zip(lengths)
+                                .map(|(c, len)| self.intrinsic(c, Some(len)).h)
+                                .max()
+                                .unwrap_or(0)
+                        }
+                        _ => sizes.iter().map(|s| s.h).max().unwrap_or(0),
+                    };
                     SizePx {
                         w: sizes.iter().map(|s| s.w).sum::<i32>().saturating_add(
                             gap.saturating_mul(sizes.len().saturating_sub(1) as i32),
                         ),
-                        h: sizes.iter().map(|s| s.h).max().unwrap_or(0),
+                        h,
                     }
                 }
                 Kind::Col => {
@@ -720,6 +755,9 @@ impl Context<'_> {
                 path,
                 matches!(node.kind, Kind::Row),
             ),
+            Kind::Row if node.flex.wrap.is_some_and(|w| w.own_widths) => {
+                self.place_flow(node, inner, child_clip, index, path)
+            }
             Kind::Row => self.place_wrap(node, inner, child_clip, index, path),
             Kind::Col => self.place_linear(node, inner, child_clip, index, path, false),
             Kind::Stack => {
@@ -883,22 +921,72 @@ impl Context<'_> {
             y = y.saturating_add(row_h + gap);
         }
     }
-    fn place_linear(
+    /// The lines of a flow (`Wrap::own_widths`) `width` wide (`None`: one line), as (child, width) in order: each child
+    /// at its own width, narrowed to the line when it is wider; a child that does not fit after the others of a line
+    /// starts the next one.
+    fn flow_lines(&self, node: &Node, width: Option<i32>) -> Vec<Vec<(usize, i32)>> {
+        let gap = self.px(node.flex.gap);
+        let mut lines: Vec<Vec<(usize, i32)>> = Vec::new();
+        let mut used = 0_i32;
+        for (i, child) in node.children.iter().enumerate() {
+            let natural = self.intrinsic(child, None).w;
+            let w = width.map_or(natural, |line| natural.min(line.max(0)));
+            match lines.last_mut() {
+                Some(line) if width.is_none_or(|line_w| used.saturating_add(gap).saturating_add(w) <= line_w) => {
+                    line.push((i, w));
+                    used = used.saturating_add(gap).saturating_add(w);
+                }
+                _ => {
+                    lines.push(vec![(i, w)]);
+                    used = w;
+                }
+            }
+        }
+        lines
+    }
+    /// A line of a flow is as tall as its tallest child at the width the line gives it.
+    fn flow_line_height(&self, node: &Node, line: &[(usize, i32)]) -> i32 {
+        line.iter()
+            .map(|&(i, w)| self.intrinsic(&node.children[i], Some(w)).h)
+            .max()
+            .unwrap_or(0)
+    }
+    fn place_flow(
         &mut self,
         node: &Node,
         inner: RectPx,
         clip: RectPx,
         parent: usize,
         path: &mut Vec<usize>,
-        row: bool,
     ) {
-        let count = node.children.len();
-        if count == 0 {
-            return;
-        }
         let gap = self.px(node.flex.gap);
-        let main = if row { inner.w } else { inner.h };
-        let cross = if row { inner.h } else { inner.w };
+        let mut y = inner.y;
+        for line in self.flow_lines(node, Some(inner.w)) {
+            let line_h = self.flow_line_height(node, &line);
+            let mut x = inner.x;
+            for (i, w) in line {
+                let child = &node.children[i];
+                let h = self.intrinsic(child, Some(w)).h.min(line_h);
+                let dy = match node.flex.align {
+                    Align::Center => (line_h - h) / 2,
+                    Align::End => line_h - h,
+                    Align::Start | Align::Stretch => 0,
+                };
+                let h = if matches!(node.flex.align, Align::Stretch) { line_h } else { h };
+                path.push(i);
+                self.place(child, RectPx { x, y: y.saturating_add(dy), w, h }, clip, Some(parent), path);
+                path.pop();
+                x = x.saturating_add(w).saturating_add(gap);
+            }
+            y = y.saturating_add(line_h).saturating_add(gap);
+        }
+    }
+    /// The length of each child of a row (`row`) or a column along it, in `main` (the cross extent `cross`): the fixed
+    /// and content ones first, the fills share what is left, and content that can shrink (a text that wraps or ends in
+    /// "…") gives up what does not fit.
+    fn linear_lengths(&self, node: &Node, main: i32, cross: i32, row: bool) -> Vec<i32> {
+        let count = node.children.len();
+        let gap = self.px(node.flex.gap);
         let budget = main
             .saturating_sub(gap.saturating_mul(count.saturating_sub(1) as i32))
             .max(0);
@@ -934,6 +1022,25 @@ impl Context<'_> {
                 }
             }
         }
+        lengths
+    }
+    fn place_linear(
+        &mut self,
+        node: &Node,
+        inner: RectPx,
+        clip: RectPx,
+        parent: usize,
+        path: &mut Vec<usize>,
+        row: bool,
+    ) {
+        let count = node.children.len();
+        if count == 0 {
+            return;
+        }
+        let gap = self.px(node.flex.gap);
+        let main = if row { inner.w } else { inner.h };
+        let cross = if row { inner.h } else { inner.w };
+        let lengths = self.linear_lengths(node, main, cross, row);
         let remaining = main
             .saturating_sub(lengths.iter().sum::<i32>())
             .saturating_sub(gap.saturating_mul(count.saturating_sub(1) as i32))

@@ -541,6 +541,7 @@ impl Ui {
             self.toasts.fit(&measure, self.state.scale120);
             self.tip.fit(&measure, self.state.scale120);
             if let Some(dialog) = self.dialog.as_mut() { dialog.fit(&measure, self.state.scale120); }
+            if let Some(menu) = self.menu.as_mut() { menu.fit(&measure, self.state.scale120); }
         }
         let work = self.work_rect(&self.laid);
         self.root = self.compose(work);
