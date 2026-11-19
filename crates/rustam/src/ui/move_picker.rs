@@ -14,7 +14,7 @@
 //!   (`Data::running_bg_ids`). The rows follow when the window's watch brings the new model, as after a deletion.
 use std::path::PathBuf;
 use rustam_edit::Editor;
-use rustam_tree::{Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, Overlay, Point, ScrollAxis, ScrollSpec, Side, Span, Stroke, TextSpec, logical_px};
+use rustam_tree::{Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, Overlay, Point, ScrollAxis, ScrollSpec, Side, Span, Stroke, TextSpec};
 use super::Ui;
 use super::icon_picker::text_field;
 use super::menu::NO_MOVE;
@@ -23,7 +23,7 @@ use super::overview::edit_key;
 use super::text::rgba;
 use super::view::session_key;
 use super::widgets::{MUTED, fill, fixed};
-use crate::app::{Cx, ImeArea, Pasted, Rect};
+use crate::app::{Cx, Pasted};
 use crate::wl::input::InputEvent;
 
 /// The text of the old hub.
@@ -246,13 +246,11 @@ impl Ui {
         self.rebuild(cx);
         true
     }
-    /// After every layout: the input method stands at the start of the search field.
+    /// After every layout: the input method stands at the search field's caret (`caret::ime_area`).
     pub(super) fn move_ime(&self, cx: &mut Cx) {
         if self.move_picker.open.is_none() { return; }
-        let Some(field) = self.laid.get(search_key()) else { return };
-        let scale = self.state.scale120;
-        let (left, top) = (field.rect.x + logical_px(7.0, scale), field.rect.y + logical_px(6.0, scale));
-        cx.ime(Some(ImeArea { rect: Rect::new(left, top, left + 1, top + logical_px(18.0, scale).max(1)) }));
+        let Some(area) = super::caret::ime_area(&self.root, &self.laid, search_key().child_text("text"), self.state.scale120, cx) else { return };
+        cx.ime(Some(area));
     }
     /// The script's steps.
     pub(super) fn script_move(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {
