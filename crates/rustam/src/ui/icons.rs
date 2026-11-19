@@ -313,6 +313,7 @@ fn circle(sw: usize, sh: usize, src: &[u8], size: u32) -> Option<Pixmap> {
 mod tests {
     use super::*;
     use crate::ui::model::Status;
+    use crate::ui::test_dir::TestDir;
 
     fn row(name: &str, icon: Option<&str>) -> ProjectRow {
         ProjectRow { id: 0, name: name.into(), path: String::new(), dir: PathBuf::new(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: icon.map(str::to_owned) }
@@ -343,12 +344,12 @@ mod tests {
         let (_, _, rgba) = decode_picture(&bytes).unwrap();
         assert!(rgba[2] > 200 && rgba[0] < 50, "the first frame (blue), not the last: {:?}", &rgba[..4]);
     }
-    /// A PNG of `w` x `h` opaque red pixels in a file of its own (named by the test), and its path.
-    fn red_png(test: &str, w: u32, h: u32) -> PathBuf {
+    /// A PNG of `w` x `h` opaque red pixels in a folder of its own (named by the test), read as the file; dropping it removes the folder.
+    fn red_png(test: &str, w: u32, h: u32) -> TestDir {
         let mut pixmap = Pixmap::new(w, h).expect("a pixmap");
         pixmap.fill(tiny_skia::Color::from_rgba8(200, 30, 30, 255));
-        let path = std::env::temp_dir().join(format!("rustam-icons-{test}-{}.png", std::process::id()));
-        std::fs::write(&path, pixmap.encode_png().expect("png bytes")).expect("write the test file");
+        let path = TestDir::new("icons", test).file("red.png");
+        std::fs::write(&*path, pixmap.encode_png().expect("png bytes")).expect("write the test file");
         path
     }
     fn alpha(p: &Pixmap, x: u32, y: u32) -> u8 { p.pixel(x, y).map_or(0, |c| c.alpha()) }
@@ -411,7 +412,6 @@ mod tests {
         assert_eq!(middle, Some((200, 30, 30)));
         // The middle of the long side is cut from the middle: the same colour at the edges of the circle.
         assert!(alpha(p, 16, 1) > 200 && alpha(p, 1, 16) > 200);
-        std::fs::remove_file(&path).expect("remove the test file");
     }
     #[test]
     fn a_file_that_is_not_there_or_not_a_picture_is_the_initials() {
@@ -434,7 +434,6 @@ mod tests {
         assert_eq!(cache.reads(), 1);
         cache.picture("x", Some(&icon), 48);
         assert_eq!((cache.reads(), cache.len()), (2, 2));
-        std::fs::remove_file(&path).expect("remove the test file");
     }
     #[test]
     fn a_new_model_drops_only_the_pictures_whose_badge_changed() {
@@ -454,8 +453,8 @@ mod tests {
 
     const SQUARE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="#2e3436" d="M2 2h12v12H2z"/></svg>"##;
     /// Two icon roots of a test: theme `T` (set by GTK) inherits `U`; `U` has the file in one root, `hicolor` in the other.
-    fn themes(test: &str) -> (Vec<PathBuf>, PathBuf) {
-        let base = std::env::temp_dir().join(format!("rustam-icons-themes-{test}-{}", std::process::id()));
+    fn themes(test: &str) -> (Vec<PathBuf>, PathBuf, TestDir) {
+        let base = TestDir::new("icons-themes", test);
         let (a, b) = (base.join("a"), base.join("b"));
         let put = |path: PathBuf, text: &str| { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); std::fs::write(path, text).unwrap(); };
         put(a.join("T/index.theme"), "[Icon Theme]\nName=T\nInherits=U,hicolor\nDirectories=16/actions\n");
@@ -464,11 +463,11 @@ mod tests {
         put(b.join("hicolor/index.theme"), "[Icon Theme]\nDirectories=scalable/apps\n");
         put(b.join("hicolor/scalable/apps/folder-symbolic.svg"), SQUARE);
         put(b.join("hicolor/scalable/apps/only-here.svg"), SQUARE);
-        (vec![a, b.clone()], b)
+        (vec![a, b.clone()], b, base)
     }
     #[test]
     fn a_name_is_found_along_the_set_theme_what_it_inherits_and_hicolor() {
-        let (roots, b) = themes("find");
+        let (roots, b, _dir) = themes("find");
         let t = Themes::new(&roots, Some("T"));
         assert_eq!(t.find("folder-symbolic"), Some(b.join("U/16/places/folder-symbolic.svg")), "the inherited theme comes before hicolor");
         assert_eq!(t.find("only-here"), Some(b.join("hicolor/scalable/apps/only-here.svg")));
@@ -478,7 +477,7 @@ mod tests {
     }
     #[test]
     fn a_named_badge_is_a_light_symbol_at_five_eighths_and_the_grid_draws_it_whole() {
-        let (roots, _) = themes("draw");
+        let (roots, _, _dir) = themes("draw");
         let mut cache = Cache::with_themes(Themes::new(&roots, Some("T")));
         let Picture::Pixels(p) = cache.picture("x", Some("icon:folder-symbolic"), 32) else { panic!("the file is drawn") };
         assert_eq!((p.width(), p.height()), (32, 32));
@@ -509,11 +508,10 @@ mod tests {
     }
     #[test]
     fn an_svg_file_badge_is_a_circle_too() {
-        let path = std::env::temp_dir().join(format!("rustam-icons-svg-{}.svg", std::process::id()));
-        std::fs::write(&path, SQUARE.replace("M2 2h12v12H2z", "M0 0h16v16H0z")).unwrap();
+        let path = TestDir::new("icons-svg", "badge").file("badge.svg");
+        std::fs::write(&*path, SQUARE.replace("M2 2h12v12H2z", "M0 0h16v16H0z")).unwrap();
         let mut cache = Cache::default();
         let Picture::Pixels(p) = cache.picture("x", Some(&format!("file:{}", path.display())), 32) else { panic!("the SVG is read") };
         assert_eq!((alpha(p, 0, 0), alpha(p, 16, 16)), (0, 255));
-        std::fs::remove_file(&path).unwrap();
     }
 }

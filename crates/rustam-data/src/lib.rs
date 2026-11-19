@@ -10,3 +10,5 @@ pub mod load;
 pub mod trash;
 pub mod watch;
 pub mod write;
+#[cfg(test)]
+mod test_dir;

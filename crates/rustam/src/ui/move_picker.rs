@@ -485,12 +485,12 @@ mod tests {
     /// copies under a folder of the test (the registry takes its folders from the environment; this process's
     /// environment is not changed).
     fn in_copy(name: &str) {
-        let root = std::env::temp_dir().join(format!("rustam-m4-{}-{name}", std::process::id()));
+        let root = super::super::test_dir::TestDir::new("m4", name);
         for dir in ["cfg/claude-hub", "cache", "data", "claude/projects", "work"] { fs::create_dir_all(root.join(dir)).unwrap(); }
         fs::write(root.join("cfg/claude-hub/config.toml"), "roots = []\n").unwrap();
         let out = Command::new(std::env::current_exe().unwrap())
             .args([format!("ui::move_picker::tests::{name}").as_str(), "--exact", "--ignored", "--nocapture", "--test-threads=1"])
-            .env(COPY, &root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
+            .env(COPY, &*root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
             .env("XDG_DATA_HOME", root.join("data")).env("CLAUDE_HUB_CLAUDE_DIR", root.join("claude"))
             .output().unwrap();
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));

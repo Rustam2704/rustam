@@ -392,11 +392,7 @@ mod tests {
         send::<Registry>();
     }
 
-    fn temp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rustam-t39-{}-{name}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    fn temp(name: &str) -> crate::test_dir::TestDir { crate::test_dir::TestDir::new("t39", name) }
     fn real_paths() -> Paths {
         let home = real_home().expect("a home folder");
         Paths { config: home.join(".config").join("claude-hub"), cache: home.join(".cache").join("claude-hub"), claude: home.join(".claude") }
@@ -464,12 +460,12 @@ mod tests {
             project_delete_guard_for(&copies, false, &copy_trash, Some(&home)),
             project_delete_guard_for(&copies, false, &copy_trash, Some(&home.join("."))),
             project_delete_guard_for(&copies, false, &copy_trash, None),
-            project_delete_guard_for(&real, true, &copy_trash, Some(&root)),
+            project_delete_guard_for(&real, true, &copy_trash, Some(root.as_path())),
         ] {
             let error = result.expect_err("refused");
             assert_eq!((error.kind(), error.to_string().as_str()), (io::ErrorKind::PermissionDenied, DELETE_DENIED));
         }
-        assert!(project_delete_guard_for(&copies, false, &copy_trash, Some(&root)).is_ok(), "copies and a copied home: allowed");
+        assert!(project_delete_guard_for(&copies, false, &copy_trash, Some(root.as_path())).is_ok(), "copies and a copied home: allowed");
     }
 
     /// The first line of `Registry::move_session`: the right to delete, with the move's own phrase.

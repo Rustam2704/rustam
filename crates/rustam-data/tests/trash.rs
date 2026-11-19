@@ -10,12 +10,18 @@ use rustam_data::trash::{
     volume_trash_candidates,
 };
 
-/// Свежий каталог теста: `<tmp>/rustam-t33-<pid>-<имя>`; в нём `src/` и `home/Trash`.
-fn sandbox(name: &str) -> (PathBuf, PathBuf, PathBuf) {
-    let root = std::env::temp_dir().join(format!("rustam-t33-{}-{name}", std::process::id()));
+#[path = "../src/test_dir.rs"]
+mod test_dir;
+use test_dir::TestDir;
+
+/// A fresh folder of the test, `<tmp>/rustam-t33-<pid>-<name>`, with `src/` and `home/Trash` in it; removed when the
+/// test drops the first part, whatever way the test ends.
+fn sandbox(name: &str) -> (TestDir, PathBuf, PathBuf) {
+    let root = TestDir::new("t33", name);
     let src = root.join("src");
     fs::create_dir_all(&src).unwrap();
-    (root.clone(), src, root.join("home").join("Trash"))
+    let home = root.join("home").join("Trash");
+    (root, src, home)
 }
 
 fn read_info(p: &Path) -> (String, String) {
