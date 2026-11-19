@@ -643,6 +643,7 @@ pub fn run(
     mut initial: Cx,
     exit_after: Option<Duration>,
     before_window: BeforeWindow,
+    ui_font: &crate::fonts::UiFont,
 ) -> Result<Stats, Box<dyn Error>> {
     let mut event_loop: EventLoop<Win> = EventLoop::try_new()?;
     let handle = event_loop.handle();
@@ -693,8 +694,8 @@ pub fn run(
         exporter.export_toplevel(window.wl_surface(), &qh, Exported);
     }
     set_icon(&globals, &qh, &shm, &window);
-    // The interface font the desktop names (read once: the window has no event of changed desktop settings).
-    let ui_family = crate::fonts::config_home().and_then(|home| crate::fonts::desktop_ui_family(&home));
+    // The interface font `--ui-font` asks for (the desktop's is read once: the window has no event of changed desktop settings).
+    let ui_family = ui_font.family(crate::fonts::config_home().as_deref());
     let text = crate::fonts::Fonts::new(ui_family.as_deref())?;
     let start_size = start_size(content.initial_size());
     let pool = SlotPool::new(start_size.w as usize * start_size.h as usize * 4, &shm)?;

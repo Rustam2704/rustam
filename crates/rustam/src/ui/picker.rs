@@ -50,6 +50,11 @@ pub fn portal_pick(request: Request, reply: Reply) {
 /// outside the tests.
 #[derive(Clone)]
 pub struct Choosing { pub id: u64, _owner: Rc<portal::Owner> }
+#[cfg(test)]
+impl Choosing {
+    /// A request `id` with no system window behind it: for a test that only needs the form to wait for an answer.
+    pub fn waiting(id: u64) -> Self { Self { id, _owner: Rc::new(portal::pair().0) } }
+}
 impl std::fmt::Debug for Choosing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "Choosing({})", self.id) }
 }

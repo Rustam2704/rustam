@@ -23,6 +23,40 @@ use tiny_skia::Pixmap;
 pub const UI: &str = "";
 /// The interface font when the desktop names none, or names one fontconfig cannot find: the font the window had before.
 pub const FALLBACK_UI: &str = "DejaVu Sans";
+/// The interface font of the window unless `--ui-font` names another: DejaVu Sans, the owner's decision of 19.11
+/// (TASK.md item 25: "the interface font is DejaVu Sans for now"; Inter is switched on by `--ui-font desktop`).
+pub const DEFAULT_UI: &str = "DejaVu Sans";
+
+/// Which interface font the window asks for (`--ui-font`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum UiFont {
+    /// No key: `DEFAULT_UI`.
+    #[default]
+    Default,
+    /// `--ui-font desktop`: the font the desktop names (`desktop_ui_family`; the owner's Inter).
+    Desktop,
+    /// `--ui-font NAME`: the family NAME.
+    Named(String),
+}
+
+impl UiFont {
+    /// The value of `--ui-font`: `desktop` or a family name (not empty: fontconfig would give its default font for it).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim() {
+            "" => Err("--ui-font needs a family name or desktop".into()),
+            "desktop" => Ok(Self::Desktop),
+            name => Ok(Self::Named(name.to_string())),
+        }
+    }
+    /// The family to ask fontconfig for; `None`: the desktop names none (the window then draws in `FALLBACK_UI`).
+    pub fn family(&self, config_home: Option<&Path>) -> Option<String> {
+        match self {
+            Self::Default => Some(DEFAULT_UI.to_string()),
+            Self::Desktop => config_home.and_then(desktop_ui_family),
+            Self::Named(name) => Some(name.clone()),
+        }
+    }
+}
 
 pub struct Fonts {
     engine: TextEngine,

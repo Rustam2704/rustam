@@ -42,6 +42,8 @@ struct Options {
     instance: Option<String>,
     tray: bool,
     commands: Vec<Command>,
+    /// `--ui-font desktop|NAME`; none: `fonts::DEFAULT_UI`.
+    ui_font: fonts::UiFont,
 }
 /// The options of the old hub (`--select`, `--open-new`, `--open-resume`) and `--instance` are taken by `rustam-instance`;
 /// the rest are the window's own.
@@ -60,6 +62,7 @@ fn parse(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<Option<Op
         instance: None,
         tray: false,
         commands: Vec::new(),
+        ui_font: fonts::UiFont::Default,
     };
     let cli = rustam_instance::parse_cli(args, cwd)?;
     out.commands = cli.commands;
@@ -69,8 +72,8 @@ fn parse(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<Option<Op
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "rustam — Wayland window\n\nUsage: rustam [--attach ID [--take]] [--sample] [--freeze-anim] [--demo] [--instance NAME] [--tray] [--select DIR] [--open-new DIR] [--open-resume DIR ID] [--script ACTIONS] [--exit-after S] [--stats]\n\nOptions:\n  --attach ID       Show one terminal view of the session\n  --take            Take the terminal view from another window\n  --instance NAME   A separate window of its own: its own name on the bus and window-NAME.json instead of window.json (for tests)\n  --tray            Put an icon in the tray that glows while a session works (not in the --sample, --demo and --attach modes)
-  --select DIR      Show the project of DIR (an open window takes it; so do --open-new and --open-resume)\n  --open-new DIR    Select the project of DIR and start a session in it, as the + button does\n  --open-resume DIR ID  Select the project of DIR and start a session that resumes the Claude conversation ID\n  --sample          Show built-in sample projects instead of the hub data\n  --freeze-anim     Draw status dots as a still first frame; no animation clock\n  --demo            Show the old animation demo\n  --script ACTIONS  Semicolon-separated actions: select-project N;select-session N;scroll-projects DY;hover X,Y;new-session;type TEXT (\\n is Enter);resume-tab;drop-tab;wait MS (N is zero-based)\n  --exit-after S    Exit after S seconds\n  --stats           Print statistics\n  --blink N         Demo animation ticks per second (default: 5)\n  --blink-on-start  Start demo animations immediately\n  --help            Show this help\n  --version, -V     Print the name and the version"
+                    "rustam — Wayland window\n\nUsage: rustam [--attach ID [--take]] [--sample] [--freeze-anim] [--ui-font desktop|NAME] [--demo] [--instance NAME] [--tray] [--select DIR] [--open-new DIR] [--open-resume DIR ID] [--script ACTIONS] [--exit-after S] [--stats]\n\nOptions:\n  --attach ID       Show one terminal view of the session\n  --take            Take the terminal view from another window\n  --instance NAME   A separate window of its own: its own name on the bus and window-NAME.json instead of window.json (for tests)\n  --tray            Put an icon in the tray that glows while a session works (not in the --sample, --demo and --attach modes)
+  --select DIR      Show the project of DIR (an open window takes it; so do --open-new and --open-resume)\n  --open-new DIR    Select the project of DIR and start a session in it, as the + button does\n  --open-resume DIR ID  Select the project of DIR and start a session that resumes the Claude conversation ID\n  --sample          Show built-in sample projects instead of the hub data\n  --freeze-anim     Draw status dots as a still first frame; no animation clock\n  --ui-font desktop|NAME  Draw the interface in the desktop's font (desktop) or in NAME; without it: DejaVu Sans\n  --demo           Show the old animation demo\n  --script ACTIONS  Semicolon-separated actions: select-project N;select-session N;scroll-projects DY;hover X,Y;new-session;type TEXT (\\n is Enter);resume-tab;drop-tab;wait MS (N is zero-based)\n  --exit-after S    Exit after S seconds\n  --stats           Print statistics\n  --blink N         Demo animation ticks per second (default: 5)\n  --blink-on-start  Start demo animations immediately\n  --help            Show this help\n  --version, -V     Print the name and the version"
                 );
                 return Ok(None);
             }
@@ -81,6 +84,7 @@ fn parse(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<Option<Op
             "--demo" => out.demo = true,
             "--sample" => out.sample = true,
             "--freeze-anim" => out.freeze_anim = true,
+            "--ui-font" => out.ui_font = fonts::UiFont::parse(&args.next().ok_or("--ui-font needs a family name or desktop")?)?,
             "--script" => out.script = parse_script(&args.next().ok_or("--script needs ACTIONS")?)?,
             "--blink-on-start" => out.blink_on_start = true,
             "--blink" => {
@@ -168,7 +172,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ui.initial(&mut cx);
         Box::new(ui)
     };
-    let stats = wl::run(content, cx, options.exit_after, before)?;
+    let stats = wl::run(content, cx, options.exit_after, before, &options.ui_font)?;
     if options.stats {
         if options.attach.is_some() {
             term_stats.print();
@@ -219,6 +223,14 @@ mod tests {
         let options = parse(args(&["--wat", "--select", "rustam-no-such-folder-u-k1", "-x", "--sample"]), &cwd).unwrap().unwrap();
         assert!(options.sample && options.commands == vec![Command::Select(cwd.join("rustam-no-such-folder-u-k1"))]);
         assert!(parse(args(&["--wat", "--select"]), &cwd).is_err(), "--select without its value is an error");
+    }
+    #[test]
+    fn the_interface_font_is_dejavu_unless_the_key_names_another() {
+        let cwd = std::env::temp_dir();
+        assert_eq!(parse(Vec::new(), &cwd).unwrap().unwrap().ui_font, fonts::UiFont::Default);
+        assert_eq!(parse(args(&["--ui-font", "desktop"]), &cwd).unwrap().unwrap().ui_font, fonts::UiFont::Desktop);
+        assert_eq!(parse(args(&["--ui-font", "Noto Sans", "--sample"]), &cwd).unwrap().unwrap().ui_font, fonts::UiFont::Named("Noto Sans".into()));
+        assert!(parse(args(&["--ui-font"]), &cwd).is_err() && parse(args(&["--ui-font", " "]), &cwd).is_err());
     }
     #[test]
     fn the_tray_is_off_unless_the_key_is_given() {

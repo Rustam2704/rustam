@@ -356,7 +356,7 @@ mod tests {
         let alpha = other_folder(&r, "alpha");
         run(&mut r, &format!("new-dialog;dialog-field 0 {alpha};dialog-field 1 s1"));
         assert_eq!(line(&r), None, "\"s1\" runs in no session of this folder");
-        if let Some(Dialog::Form(form)) = r.ui.dialog.as_mut() { form.choosing = Some(7); }
+        if let Some(Dialog::Form(form)) = r.ui.dialog.as_mut() { form.choosing = Some(crate::ui::picker::Choosing::waiting(7)); }
         r.ui.picked(7, rustam_client::portal::Answer::Chosen(r.dir.clone()), &mut r.cx);
         assert_eq!((form(&r).text(0), form(&r).text(1)), (r.dir.display().to_string(), "s1".to_string()));
         assert_eq!(line(&r).as_deref(), Some(NAME_RUNNING), "the chosen folder runs \"s1\": said without another edit");
