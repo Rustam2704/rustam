@@ -124,8 +124,11 @@ fn first_line(text: &str) -> &str { text.split(['\r', '\n']).next().unwrap_or(""
 /// The editor's text as spans (the selection in the accent colour, the input method's preview at the caret) and its caret
 /// (`TextSpec::caret`: after the preview; drawn as a line over the text that takes no room, `caret.rs`).
 fn edit_spans(editor: &Editor, size: f32) -> (Vec<Span>, Option<Caret>) { let (spans, caret) = edit_spans_with(editor, size, ACCENT); (spans, Some(caret)) }
-/// The same with the colour of the caret's line given (clear: the field has no keyboard and shows no caret).
+/// The same with the colour of the caret's line given (clear: the field has no keyboard and shows no caret). A field with the
+/// keyboard keeps its caret in view from the editor's scroll (`Caret::scroll`; a one-line field scrolls, a wrapped one does not
+/// use it); one without shows its text from the start, shortened as before.
 pub(super) fn edit_spans_with(editor: &Editor, size: f32, caret_color: Color) -> (Vec<Span>, Caret) {
+    let scroll = (caret_color.a > 0).then(|| editor.scroll());
     let lines = editor.lines();
     let full = lines.join("\n");
     let caret = offset(lines, editor.caret()).min(full.len());
@@ -139,7 +142,7 @@ pub(super) fn edit_spans_with(editor: &Editor, size: f32, caret_color: Color) ->
     // The preview, and the caret at the start of what follows it.
     let put_caret = |out: &mut Vec<Span>| {
         if let Some((preview, _)) = editor.preedit() { out.push(span(preview, ACCENT)); }
-        Caret { span: out.len(), at: 0, color: caret_color, size }
+        Caret { span: out.len(), at: 0, color: caret_color, size, scroll }
     };
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
@@ -388,8 +391,10 @@ impl Ui {
         if !shown { self.end_edit(true, cx); }
     }
     /// After every layout: the input method stands at the caret of the field that has the keyboard (`caret::ime_area`).
-    pub(super) fn overview_ime(&self, cx: &mut Cx) {
-        let Some(edit) = &self.overview.edit else { return };
+    /// The field keeps the scroll its text is drawn with (`caret::scroll`).
+    pub(super) fn overview_ime(&mut self, cx: &mut Cx) {
+        let Some(edit) = self.overview.edit.as_mut() else { return };
+        if let Some(px) = super::caret::scroll(&self.root, &self.laid, field_key(edit.field).child_text("text"), self.state.scale120, cx) { edit.editor.set_scroll(px); }
         let Some(area) = super::caret::ime_area(&self.root, &self.laid, field_key(edit.field).child_text("text"), self.state.scale120, cx) else { return };
         cx.ime(Some(area));
     }

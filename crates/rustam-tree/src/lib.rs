@@ -291,6 +291,10 @@ pub struct Caret {
     pub at: usize,
     pub color: Color,
     pub size: f32,
+    /// `Some`: the text is one line of a field with the keyboard and keeps its caret in view (GTK's `GtkText`, which has no
+    /// ellipsis): it is scrolled left by this many device pixels, moved only as far as brings the caret inside the text's
+    /// width (`gtk_text_adjust_scroll`). The field's owner keeps the scroll as laid out (`Lines::scroll`) for the next one.
+    pub scroll: Option<i32>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageSpec {

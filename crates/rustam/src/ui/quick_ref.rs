@@ -180,8 +180,10 @@ impl Ui {
         true
     }
     /// After every layout: the input method stands at the field's caret (`caret::ime_area`).
-    pub(super) fn quick_ime(&self, cx: &mut Cx) {
-        if !self.quick.is_open() { return; }
+    /// The field keeps the scroll its text is drawn with (`caret::scroll`).
+    pub(super) fn quick_ime(&mut self, cx: &mut Cx) {
+        let Some(p) = self.quick.open.as_mut() else { return };
+        if let Some(px) = super::caret::scroll(&self.root, &self.laid, search_key().child_text("text"), self.state.scale120, cx) { p.search.set_scroll(px); }
         let Some(area) = super::caret::ime_area(&self.root, &self.laid, search_key().child_text("text"), self.state.scale120, cx) else { return };
         cx.ime(Some(area));
     }

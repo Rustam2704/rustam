@@ -88,6 +88,8 @@ pub struct Editor {
     /// (текст, положение курсора в нём в байтах — как отдаёт метод ввода)
     preedit: Option<(String, Option<usize>)>,
     revision: u64,
+    /// the view's scroll of a one-line field (`scroll`)
+    scroll: i32,
 }
 
 fn glen(s: &str) -> usize {
@@ -163,7 +165,18 @@ impl Editor {
             open: false,
             preedit: None,
             revision: 0,
+            scroll: 0,
         }
+    }
+
+    /// How far the view of a one-line field scrolls its text to the left, device pixels (GTK's `GtkText::scroll_offset`): kept
+    /// here for the view, which sets it from its layout after drawing. The editor itself does not use it.
+    pub fn scroll(&self) -> i32 {
+        self.scroll
+    }
+
+    pub fn set_scroll(&mut self, px: i32) {
+        self.scroll = px;
     }
 
     // ---- чтение ----

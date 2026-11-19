@@ -207,7 +207,7 @@ impl Composer {
         let mut head = full[..at].to_string();
         if let Some((preview, _)) = self.editor.preedit() { head.push_str(preview); }
         let (head, _) = self.with_thumbs(Self::plain(head, size), None);
-        let caret = Caret { span: head.len(), at: 0, color: CLEAR, size };
+        let caret = Caret { span: head.len(), at: 0, color: CLEAR, size, scroll: None };
         let caret_bottom = m.text(&Self::wrapped((head, Some(caret))), Some(width), scale).h;
         self.line_h = m.text(&Self::wrapped((Self::plain("Mg".into(), size), None)), Some(width), scale).h.max(1);
         let mark = (self.editor.revision(), self.editor.caret());

@@ -353,13 +353,17 @@ fn bar(c: &Controls) -> Node {
     field.size.w = fill(); field.size.h = fixed(32.0);
     field.flex.align = Align::Center;
     field.style.radius = 5.0; field.style.padding.left = FIND_PAD;
+    // The room on the right as on the left (a GTK entry's): the caret at the end of a text scrolled to it stands inside the frame.
+    field.style.padding.right = FIND_PAD;
     field.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: None, pressed: None, disabled: None, selected: None });
     if searching { field.style.stroke = Some(Stroke { color: ACCENT, width: 2.0 }); }
     // The field's text with its caret (drawn while it has the keyboard) and its selection, as the composer's; the hint while it is empty.
     match c.find.filter(|e| searching || !e.is_empty() || e.preedit().is_some()) {
         Some(editor) => {
             let (spans, caret) = edit_spans_with(editor, FIND_SIZE, if searching { ACCENT } else { CLEAR });
-            let mut line = Node::new(find_text_key(), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: false, selectable: false, caret: Some(caret) })));
+            // Shortened with "…" without the keyboard, scrolled to the caret with it (`Caret::scroll`), as the window's other
+            // fields: a long text never makes the field (and the page with it) wider than the room it has.
+            let mut line = Node::new(find_text_key(), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, selectable: false, caret: Some(caret) })));
             line.size.w = fill();
             field.children.push(line);
         }

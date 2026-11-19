@@ -7,12 +7,12 @@
 
 use crate::app::{Cx, ImeArea, Rect};
 use crate::panel_render::text::TextStyle;
-use rustam_tree::{Kind, Laid, Leaf, Node, logical_px};
+use rustam_tree::{Kind, Laid, Leaf, Node, RectPx, TextSpec, logical_px};
 use super::text::{self, Lines};
 
 /// The width of the line, logical points (GTK's caret is one pixel wide at the text sizes of the window: its width is the font's
 /// height × `gtk-cursor-aspect-ratio` 0.04, rounded).
-const CARET_W: f32 = 1.0;
+pub(super) const CARET_W: f32 = 1.0;
 
 /// The drawn line of the caret of `lines` laid out with its top left at (`left`, `top`), device pixels of the window.
 pub fn line(lines: &Lines, (left, top): (i32, i32), scale120: u32) -> Option<Rect> {
@@ -29,12 +29,25 @@ pub fn ime_box(left: i32, top: i32, height: i32) -> ImeArea { ImeArea { rect: Re
 /// laid out again in its content box (as `CanvasPainter::text` does) and the caret's place taken from it. `None` when the leaf
 /// is not laid out or has no caret.
 pub fn ime_area(root: &Node, laid: &Laid, key: rustam_tree::Key, scale120: u32, cx: &Cx) -> Option<ImeArea> {
+    let (spec, inner) = laid_text(root, laid, key)?;
+    let (x, y, h) = text::layout(spec, Some(inner.w), scale120.max(1), |s: &str, st: &TextStyle| cx.measure_text(s, st)).caret?;
+    Some(ime_box(inner.x + x, inner.y + y, h))
+}
+
+/// The scroll of the one-line field's text leaf `key` as the window laid it out and the painter draws it (`Lines::scroll`; 0
+/// when it does not follow its caret now: no keyboard). Its owner keeps it in the field's editor (`Editor::set_scroll`) after
+/// every layout, so the next layout moves the text from where it is on screen. `None` when the leaf is not laid out.
+pub fn scroll(root: &Node, laid: &Laid, key: rustam_tree::Key, scale120: u32, cx: &Cx) -> Option<i32> {
+    let (spec, inner) = laid_text(root, laid, key)?;
+    Some(text::layout(spec, Some(inner.w), scale120.max(1), |s: &str, st: &TextStyle| cx.measure_text(s, st)).scroll)
+}
+
+/// The text leaf `key` of the tree `root` as laid out in `laid`: its text and its content box (where the painter lays it out).
+pub(super) fn laid_text<'a>(root: &'a Node, laid: &Laid, key: rustam_tree::Key) -> Option<(&'a TextSpec, RectPx)> {
     let item = laid.get(key)?;
     let node = item.node.iter().try_fold(root, |node, &i| node.children.get(i))?;
     let Kind::Leaf(Leaf::Text(spec)) = &node.kind else { return None };
-    let lines = text::layout(spec, Some(item.inner.w), scale120.max(1), |s: &str, st: &TextStyle| cx.measure_text(s, st));
-    let (x, y, h) = lines.caret?;
-    Some(ime_box(item.inner.x + x, item.inner.y + y, h))
+    Some((spec, item.inner))
 }
 
 #[cfg(test)]
@@ -45,7 +58,7 @@ mod tests {
     use super::super::text::{layout, rgba};
     fn stub(s: &str, _: &TextStyle) -> Size { Size { w: s.chars().count() as u32 * 8, h: 16 } }
     fn plain(s: &str) -> Span { Span::plain(s, rgba(255, 255, 255), 13.0) }
-    fn at(span: usize, at: usize) -> Option<Caret> { Some(Caret { span, at, color: rgba(1, 2, 3), size: 13.0 }) }
+    fn at(span: usize, at: usize) -> Option<Caret> { Some(Caret { span, at, color: rgba(1, 2, 3), size: 13.0, scroll: None }) }
 
     /// The caret inside a word takes no room: the text stands where it stands without it (the old "▏" took the width of a
     /// character and left a gap, "sa▏ mple"), and the caret's place is the end of the text before it.
@@ -91,6 +104,25 @@ mod tests {
         let spec = |c| TextSpec { spans: vec![plain("abcdefghij")], ellipsis: true, caret: at(0, c), ..TextSpec::default() };
         assert_eq!(layout(&spec(2), Some(48), 120, stub).caret, Some((16, 0, 16)));
         assert_eq!(layout(&spec(10), Some(48), 120, stub).caret, None);
+    }
+    /// A one-line field with the keyboard (`Caret::scroll`) is not shortened: a long text with the caret at its end scrolls so
+    /// that the caret's line is inside the field; from there the text stays while the caret goes back inside it, and follows
+    /// it past the left edge (`gtk_text_adjust_scroll`); a shorter text comes back to the start.
+    #[test]
+    fn a_field_with_the_keyboard_scrolls_its_text_to_the_caret() {
+        let field = |text: &str, c, from| TextSpec { spans: vec![plain(text)], ellipsis: true, caret: Some(Caret { scroll: Some(from), ..at(0, c).unwrap() }), ..TextSpec::default() };
+        let end = layout(&field("abcdefghij", 10, 0), Some(48), 120, stub);
+        assert_eq!(end.pieces.iter().map(|p| (p.text.as_str(), p.x)).collect::<Vec<_>>(), [("abcdefghij", -33)], "no \"…\": the whole text, 80 wide, scrolled left");
+        assert_eq!((end.scroll, end.caret), (33, Some((47, 0, 16))), "the caret's line, 1 wide, ends at the field's right edge, 48");
+        let line = line(&end, (100, 0), 120).unwrap();
+        assert!(line.x0 >= 100 && line.x1 <= 148, "the drawn caret is inside the field: {line:?}");
+        let back = layout(&field("abcdefghij", 9, end.scroll), Some(48), 120, stub);
+        assert_eq!((back.scroll, back.caret.map(|c| c.0)), (33, Some(39)), "one back: the text stays, the caret moves");
+        let start = layout(&field("abcdefghij", 0, end.scroll), Some(48), 120, stub);
+        assert_eq!((start.scroll, start.caret.map(|c| c.0)), (0, Some(0)), "to the start: the text follows it");
+        assert_eq!(layout(&field("abc", 3, end.scroll), Some(48), 120, stub).scroll, 0, "a text that fits is not scrolled");
+        let again = layout(&field("abcdefghij", 10, end.scroll), Some(48), 120, stub);
+        assert_eq!((again.scroll, again.caret), (end.scroll, end.caret), "laid out again from its own scroll: the same place");
     }
     #[test]
     fn the_input_method_box_is_one_pixel_wide_and_at_least_one_high() {

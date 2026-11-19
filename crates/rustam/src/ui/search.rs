@@ -293,8 +293,10 @@ impl Ui {
         if wanted != offset { self.state.tree.scroll.insert(SEARCH_SCROLL, Offset { x: 0, y: wanted }); }
     }
     /// After every layout: the input method stands at the field's caret while it has the keyboard (`caret::ime_area`).
-    pub(super) fn search_ime(&self, cx: &mut Cx) {
+    /// The field keeps the scroll its text is drawn with (`caret::scroll`).
+    pub(super) fn search_ime(&mut self, cx: &mut Cx) {
         if !self.search.focused { return; }
+        if let Some(px) = super::caret::scroll(&self.root, &self.laid, field_key().child_text("text"), self.state.scale120, cx) { self.search.editor.set_scroll(px); }
         let Some(area) = super::caret::ime_area(&self.root, &self.laid, field_key().child_text("text"), self.state.scale120, cx) else { return };
         cx.ime(Some(area));
     }
