@@ -2,6 +2,7 @@ pub mod data;
 mod account;
 mod attached;
 pub use self::attached::Attached;
+mod node_host;
 mod bar;
 mod caret;
 #[cfg(test)]
@@ -53,7 +54,7 @@ use crate::app::{Canvas, Content, Cx, Rect, Size};
 use crate::term::{Pane, Stats as TermStats};
 use crate::wl::Win;
 use crate::wl::input::{InputEvent, Modifiers, TouchPhase};
-use rustam_tree::{Action, Button, Cursor, Key, KeyInput, Laid, Node, Outcome, Point, RectPx, SizePx, anim_rects, diff, layout_with_state, paint, reconcile};
+use rustam_tree::{Action, Button, Cursor, Key, KeyInput, Laid, Node, Outcome, Point, RectPx, SizePx, anim_rects, layout_with_state, paint, reconcile};
 pub use self::commands::Inbox;
 use self::data::{Data, initial_selection, stable_id};
 use self::dialog::Dialog;
@@ -465,11 +466,9 @@ impl Ui {
         let open = self.pane.as_mut()?;
         let out = f(&mut open.pane, cx);
         // The node's times are read from it (`Pane::due`), not from what it asked: a term it dropped leaves `pane_due`,
-        // and with it the window's slot (`Ui::due`).
-        self.pane_due = open.pane.due();
-        // What the node asked of the window meanwhile (its toast, its context menu: `term::Ask`).
-        let asks = self.pane.as_mut().map(|open| open.pane.take_asks()).unwrap_or_default();
-        for ask in asks { self.pane_asked(ask, cx); }
+        // and with it the window's slot (`Ui::due`). What the node asked of the window meanwhile (its toast, its context
+        // menu: `term::Ask`) is shown.
+        for ask in node_host::after_call(&mut open.pane, &mut self.pane_due) { self.pane_asked(ask, cx); }
         Some(out)
     }
     /// The node follows the selected row: a row with a terminal has exactly one node, any other row has none.
@@ -573,11 +572,9 @@ impl Ui {
             next = layout_with_state(&self.root, self.state.viewport, self.state.scale120, &TextMeasure::new(cx, &self.measures), &self.state.tree);
             self.stats.layouts.fetch_add(1, Ordering::Relaxed);
         }
-        let dirty = diff(&self.laid, &next);
-        let area: u64 = dirty.iter().map(|r| (r.w.max(0) as u64) * (r.h.max(0) as u64)).sum();
+        let (count, area) = node_host::mark_moved(&self.laid, &next, cx);
         self.stats.marked_area.fetch_add(area, Ordering::Relaxed);
-        self.stats.marks.fetch_add(dirty.len() as u64, Ordering::Relaxed);
-        for &r in &dirty { cx.mark(app_rect(r)); }
+        self.stats.marks.fetch_add(count as u64, Ordering::Relaxed);
         self.laid = next;
         reconcile(&mut self.state.tree, &self.laid);
         self.place_pane(cx);
@@ -590,7 +587,7 @@ impl Ui {
         self.quick_ime(cx);
         let placements: Vec<_> = anim_rects(&self.laid).into_iter().filter_map(|(key, asset, rect, fps)| Some((key.0, crate::anim::numbered(asset)?, app_rect(rect), f64::from(fps), !self.freeze_anim))).collect();
         self.players.sync(&placements, cx.now(), cx);
-        (dirty.len(), area)
+        (count, area)
     }
     fn select_project(&mut self, id: u64) -> bool {
         if self.state.selected_project == id || !self.model.projects.iter().any(|p| p.id == id) { return false; }
@@ -747,7 +744,7 @@ impl Ui {
     /// Only an outcome of a pointer event knows it: the tree names it from the nodes under the point (or the node that
     /// holds the pointer while a drag goes on); any other outcome carries the default and says nothing.
     fn set_cursor(&self, cursor: Cursor, cx: &mut Cx) { cx.cursor(cursor); }
-    fn point(&self, x: f64, y: f64) -> Point { let s = self.state.scale120 as f64 / 120.0; Point { x: (x * s).floor() as i32, y: (y * s).floor() as i32 } }
+    fn point(&self, x: f64, y: f64) -> Point { node_host::device_point(x, y, self.state.scale120) }
     /// One step of the script and what it changed on the screen: the rectangles and the area every rebuild of the step
     /// marked, whoever made it. A step that opens a dialog, presses the pointer or shows a toast rebuilds inside the act it
     /// calls, and its branch of `run_script` has no rebuild of its own to return.
@@ -918,18 +915,9 @@ impl Ui {
         if self.icon_event(&ev, cx) { return; }
         if self.move_event(&ev, cx) { return; }
         if self.quick_event(&ev, cx) { return; }
-        if self.menu.is_some() {
-            match &ev {
-                InputEvent::Key { keysym, pressed, .. } => {
-                    if *pressed && *keysym == 0xff1b { self.close_menu(); self.rebuild(cx); }
-                    else if *pressed && menu::scroll_by_key(&mut self.state.tree, &self.laid, *keysym, self.state.scale120) { self.rebuild(cx); }
-                    return;
-                }
-                InputEvent::Pasted { .. } | InputEvent::Preedit { .. } | InputEvent::Commit(_) => return,
-                InputEvent::PointerButton { x, y, button: 0x111, pressed: true } if rustam_tree::hit(&self.laid, self.point(*x, *y)).is_empty() => { self.close_menu(); self.rebuild(cx); }
-                _ => {}
-            }
-        }
+        let gate = node_host::open_menu_input(&mut self.menu, &mut self.state.tree, &self.laid, &ev, self.state.scale120);
+        if gate.changed { self.rebuild(cx); }
+        if gate.taken { return; }
         // Window focus and modifiers always reach the node; the keyboard only when the focus is in the terminal;
         // the pointer and the wheel inside its rectangle (and a held button wherever it moves).
         // The window's own key combinations come before the terminal, whoever has the keyboard; so do their releases.
@@ -1000,8 +988,7 @@ impl Ui {
             InputEvent::PointerLeave => self.state.tree.pointer_leave(&self.laid),
             InputEvent::PointerButton { x, y, button, pressed } if button == 0x110 || button == 0x111 => self.state.tree.button(&self.laid, pressed, self.point(x, y), if button == 0x110 { Button::Primary } else { Button::Secondary }, cx.now().saturating_duration_since(self.started)),
             InputEvent::Wheel { x, y, horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels } => {
-                let dx = if horizontal_pixels != 0.0 { horizontal_pixels as i32 } else { (horizontal_steps * 40.0) as i32 };
-                let dy = if vertical_pixels != 0.0 { vertical_pixels as i32 } else { (vertical_steps * 40.0) as i32 };
+                let (dx, dy) = node_host::wheel_delta(horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels);
                 self.state.tree.wheel(&self.laid, self.point(x, y), dx, dy)
             }
             // A finger of the terminal is the node's; any other is the window's own (`touch.rs`).
@@ -1119,14 +1106,11 @@ impl Content for Ui {
     /// and the later time of the other is asked for again.
     fn timer(&mut self, now: Instant, cx: &mut Cx) {
         if let Some(action) = self.schedule.take_due(now) {
-            let (count, area) = self.run_step(action.clone(), cx);
-            eprintln!("script {:?}: marks={} area={}", action, count, area);
+            let marked = self.run_step(action.clone(), cx);
+            node_host::script_done(&action, marked);
             self.sync_pane_focus(cx);
         }
-        if self.pane_due.is_some_and(|due| due <= now) {
-            self.pane_due = None;
-            self.with_pane(cx, |pane, cx| pane.timer(now, cx));
-        }
+        if node_host::node_due(&mut self.pane_due, now) { self.with_pane(cx, |pane, cx| pane.timer(now, cx)); }
         if self.toasts.expire(now) { self.rebuild(cx); }
         self.touch_timer(now, cx);
         if self.tip.expire(now, &self.laid) { self.rebuild(cx); }
@@ -1150,7 +1134,7 @@ impl Content for Ui {
 mod tests {
     use super::*;
     use super::view::view;
-    use rustam_tree::{Color, ImageSpec, Measure, Painter, Stroke, TermSpec, TextSpec};
+    use rustam_tree::{Color, ImageSpec, Measure, Painter, Stroke, TermSpec, TextSpec, diff};
     struct MockMeasure;
     impl Measure for MockMeasure {
         fn text(&self, spec: &TextSpec, width: Option<i32>, scale: u32) -> SizePx {

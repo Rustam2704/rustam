@@ -299,13 +299,8 @@ impl Ui {
         self.show_menu(Menu { anchor: at, target, items, actions: false, sends: false, width: WIDTH });
         true
     }
-    /// Every menu opens here (a menu already open is replaced): it does not dim the window (the modal branch dims by
-    /// default), and its items start from the top — the scroll of the menu before it goes with it.
-    fn show_menu(&mut self, menu: Menu) {
-        self.state.tree.set_overlay_dim(menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
-        self.state.tree.scroll.remove(&scroll_key());
-        self.menu = Some(menu);
-    }
+    /// Every menu of this window opens here, the same way as in the window of `--attach` (`node_host::show_menu`).
+    fn show_menu(&mut self, menu: Menu) { super::node_host::show_menu(&mut self.menu, &mut self.state.tree, menu); }
     /// The page's "Send to session" with several live sessions: their list opens at the point (original
     /// `project_page.rs:551`, a popover under the button). Nothing opens without two sessions to choose from.
     pub(super) fn open_send_menu(&mut self, project: u64, at: Point) -> bool {

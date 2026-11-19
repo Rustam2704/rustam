@@ -4,33 +4,34 @@
 //! Who owns what:
 //! - the code of the menu and the toast is `Ui`'s own, not a copy: the menu is made by `menu::term_menu`, put into the
 //!   tree by `menu::wrap`, the toasts are a `toast::Toasts` that makes its own branch; the same nodes of the tree, laid
-//!   out and painted by the same tree as in `Ui`;
+//!   out and painted by the same tree as in `Ui`; what both windows do with the node, its menu and the input the same
+//!   way is `node_host`'s, used by both (the node's time and asks after a call, how a menu opens and takes the input,
+//!   points and wheel steps, the marks of a new layout, the script step's line);
 //! - the state is this window's own: the open menu (`menu`, one field), the toast queue (`toasts`), the tree's hover and
 //!   press (`tree`); `Ui` keeps its own of each;
 //! - the loop's one exact-time slot is shared by the node, the toasts and the script: each holds its own time and the
 //!   window reads the earliest of them after every call (`Content::dues`), as in `Ui`;
 //! - the input: an open menu takes the keyboard whole (Esc closes it) and the pointer; a right press outside it
 //!   closes it and goes on to the terminal (which may open the next one); otherwise everything is the node's, the
-//!   whole window being the terminal (as in `Ui`, the toast over the terminal takes no click and goes by its time).
+//!   whole window being the terminal (as in `Ui`, the toast over the terminal takes no click and goes by its time;
+//!   over an open menu it is painted after the menu and a click closes it).
 use std::sync::Arc;
 use std::time::Instant;
 use calloop::LoopHandle;
-use rustam_tree::{Action, Button, Color, Kind, Laid, Leaf, Node, Outcome, Point, RectPx, SizePx, TermSpec, TreeState, diff, layout_with_state, paint, reconcile};
+use rustam_tree::{Action, Button, Kind, Laid, Leaf, Node, Outcome, Point, RectPx, SizePx, TermSpec, TreeState, layout_with_state, paint, reconcile};
 use crate::anim::{Players, RenderStats};
 use crate::app::{Canvas, Content, Cx, Dues, Rect, Size};
 use crate::term::{Ask, Pane};
 use crate::wl::Win;
 use crate::wl::input::{InputEvent, TouchPhase};
 use super::menu::{self, Act, Menu};
+use super::node_host::{self, RIGHT};
 use super::painter::{CanvasPainter, app_rect, tree_rect};
 use super::text::{MeasureCache, TextMeasure};
 use super::toast::{self, Toasts};
 use super::view::TERM_VIEW;
 use super::widgets::fill;
 use super::{PointerStep, Schedule, ScriptAction};
-
-const RIGHT: u32 = 0x111;
-const ESC: u32 = 0xff1b;
 
 pub struct Attached {
     pane: Pane,
@@ -89,13 +90,11 @@ impl Attached {
         if let Some(menu) = self.menu.as_mut() { menu.fit(&TextMeasure::new(cx, &self.measures), self.scale120); }
         self.root = self.compose();
         let next = layout_with_state(&self.root, self.viewport, self.scale120, &TextMeasure::new(cx, &self.measures), &self.tree);
-        let dirty = diff(&self.laid, &next);
-        let area = dirty.iter().map(|r| (r.w.max(0) as u64) * (r.h.max(0) as u64)).sum();
-        for &r in &dirty { cx.mark(app_rect(r)); }
+        let marked = node_host::mark_moved(&self.laid, &next, cx);
         self.laid = next;
         reconcile(&mut self.tree, &self.laid);
         self.place_pane(cx);
-        (dirty.len(), area)
+        marked
     }
     fn place_pane(&mut self, cx: &mut Cx) {
         let Some(rect) = self.laid.get(TERM_VIEW).map(|item| app_rect(item.rect)) else { return };
@@ -105,23 +104,17 @@ impl Attached {
         self.with_pane(cx, |pane, cx| pane.set_rect(rect, scale, cx));
     }
     /// Run a call on the node: its own exact time is read from it and kept apart from the others; what it asked of the
-    /// window meanwhile is shown.
+    /// window meanwhile is shown (`node_host::after_call`, as in `Ui`).
     fn with_pane<R>(&mut self, cx: &mut Cx, f: impl FnOnce(&mut Pane, &mut Cx) -> R) -> R {
         let out = f(&mut self.pane, cx);
-        // Read from the node, not from what it asked: a term it dropped (a released trough) leaves the window's slot.
-        self.pane_due = self.pane.due();
-        for ask in self.pane.take_asks() { self.pane_asked(ask, cx); }
+        for ask in node_host::after_call(&mut self.pane, &mut self.pane_due) { self.pane_asked(ask, cx); }
         out
     }
     fn pane_asked(&mut self, ask: Ask, cx: &mut Cx) {
         match ask {
             Ask::Toast(text) => self.toast(text, cx),
             Ask::Menu { at, items } => {
-                // The modal branch dims the window by default; this one does not (as in `Ui`).
-                self.tree.set_overlay_dim(menu::menu_key(), Color { r: 0, g: 0, b: 0, a: 0 });
-                // Its items start from the top: the scroll of the menu before it goes with it.
-                self.tree.scroll.remove(&menu::scroll_key());
-                self.menu = Some(menu::term_menu(at, items));
+                node_host::show_menu(&mut self.menu, &mut self.tree, menu::term_menu(at, items));
                 self.rebuild(cx);
             }
         }
@@ -153,6 +146,7 @@ impl Attached {
                 Action::DismissOverlay(id) if id == menu::menu_key() => { self.menu = None; changed = true; }
                 Action::Click(key) | Action::DoubleClick(key) => {
                     if let Some(k) = self.menu.as_ref().and_then(|m| menu::item_index(key, m.items.len())) { self.choose_item(k, cx); }
+                    // The toast is painted over the open menu and takes the pointer there: a click closes it.
                     else if key == toast::toast_key() && self.toasts.dismiss(cx.now()) { changed = true; }
                 }
                 _ => {}
@@ -160,21 +154,11 @@ impl Attached {
         }
         if changed { self.rebuild(cx) } else { (0, 0) }
     }
-    fn point(&self, x: f64, y: f64) -> Point { let s = f64::from(self.scale120) / 120.0; Point { x: (x * s).floor() as i32, y: (y * s).floor() as i32 } }
+    fn point(&self, x: f64, y: f64) -> Point { node_host::device_point(x, y, self.scale120) }
     fn event_inner(&mut self, ev: InputEvent, cx: &mut Cx) {
-        let open = self.menu.is_some();
-        if open {
-            match &ev {
-                InputEvent::Key { keysym, pressed, .. } => {
-                    if *pressed && *keysym == ESC { self.close_menu(cx); }
-                    else if *pressed && menu::scroll_by_key(&mut self.tree, &self.laid, *keysym, self.scale120) { self.rebuild(cx); }
-                    return;
-                }
-                InputEvent::Pasted { .. } | InputEvent::Preedit { .. } | InputEvent::Commit(_) => return,
-                InputEvent::PointerButton { x, y, button: RIGHT, pressed: true } if rustam_tree::hit(&self.laid, self.point(*x, *y)).is_empty() => { self.close_menu(cx); }
-                _ => {}
-            }
-        }
+        let gate = node_host::open_menu_input(&mut self.menu, &mut self.tree, &self.laid, &ev, self.scale120);
+        if gate.changed { self.rebuild(cx); }
+        if gate.taken { return; }
         let open = self.menu.is_some();
         let to_pane = match &ev {
             InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. } | InputEvent::Wheel { .. } | InputEvent::Dropped { .. } => !open && !self.tree_grab,
@@ -199,8 +183,7 @@ impl Attached {
             }
             // The wheel over an open menu moves its items (the same steps as `Ui`'s wheel).
             InputEvent::Wheel { x, y, horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels } => {
-                let dx = if horizontal_pixels != 0.0 { horizontal_pixels as i32 } else { (horizontal_steps * 40.0) as i32 };
-                let dy = if vertical_pixels != 0.0 { vertical_pixels as i32 } else { (vertical_steps * 40.0) as i32 };
+                let (dx, dy) = node_host::wheel_delta(horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels);
                 self.tree.wheel(&self.laid, self.point(x, y), dx, dy)
             }
             _ => Outcome::default(),
@@ -258,13 +241,10 @@ impl Content for Attached {
     }
     fn timer(&mut self, now: Instant, cx: &mut Cx) {
         if let Some(action) = self.schedule.take_due(now) {
-            let (count, area) = self.run_script(action.clone(), cx);
-            eprintln!("script {action:?}: marks={count} area={area}");
+            let marked = self.run_script(action.clone(), cx);
+            node_host::script_done(&action, marked);
         }
-        if self.pane_due.is_some_and(|due| due <= now) {
-            self.pane_due = None;
-            self.with_pane(cx, |pane, cx| pane.timer(now, cx));
-        }
+        if node_host::node_due(&mut self.pane_due, now) { self.with_pane(cx, |pane, cx| pane.timer(now, cx)); }
         if self.toasts.expire(now) { self.rebuild(cx); }
     }
     fn dues(&self) -> Dues { Dues::Full(self.due()) }
@@ -281,6 +261,7 @@ impl Content for Attached {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::node_host::ESC;
     use crate::term::Stats;
 
     fn window(name: &str) -> (Attached, Cx) {
@@ -357,6 +338,17 @@ mod tests {
         w.timer(due, &mut cx);
         assert!(!w.toasts.is_shown() && w.laid.get(toast::toast_key()).is_none());
         assert!(cx.take_marks(Rect::new(0, 0, 800, 500)).iter().any(|r| r.y1 > 380), "the place of the toast is drawn again");
+    }
+    /// The toast is painted over the open menu, so it takes the pointer as it is seen: a click on it closes it (as in `Ui`).
+    #[test]
+    fn a_click_on_the_toast_over_an_open_menu_closes_the_toast() {
+        let (mut w, mut cx) = window("toast-over-menu");
+        w.run_script(ScriptAction::TermText("hello".into()), &mut cx);
+        press(&mut w, &mut cx, RIGHT, 30.0, 8.0);
+        w.pane_asked(Ask::Toast("The input box is empty"), &mut cx);
+        let r = w.laid.get(toast::toast_key()).expect("the toast is laid out").rect;
+        press(&mut w, &mut cx, 0x110, f64::from(r.x + r.w / 2), f64::from(r.y + r.h / 2));
+        assert!(!w.toasts.is_shown() && w.laid.get(toast::toast_key()).is_none(), "the click closed the toast");
     }
     /// A term the node drops (a finger lifted before its long touch) leaves this window's slot too.
     #[test]
