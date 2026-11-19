@@ -174,8 +174,15 @@ impl Ui {
         }
         true
     }
-    /// Forget the row in the hand (a new model, the pointer left the window); true when there was one.
+    /// Forget the row in the hand (the pointer left the window, the row is no longer in its list); true when there was one.
     pub(super) fn reorder_cancel(&mut self) -> bool { self.reorder.held.take().is_some() }
+    /// A new model is shown: the row in the hand stays while its list still has it (the hand keeps ids, not places: the
+    /// next move finds the line's place again and the release counts the order anew, `reorder_end`); a row the list no
+    /// longer has (gone, unpinned, the right to write the registry lost) is let go. True when it was let go.
+    pub(super) fn reorder_keep(&mut self) -> bool {
+        let gone = self.reorder.held.as_ref().is_some_and(|h| !self.rows_of(h.list).contains(&h.id));
+        gone && self.reorder_cancel()
+    }
     /// The picture of the held row under the pointer, once the drag has moved: a node over the window, anchored where
     /// the pointer took the row.
     pub(super) fn reorder_ghost(&self) -> Option<Node> {
@@ -367,21 +374,46 @@ mod tests {
         assert!(r.ui.reorder.held.is_none());
     }
     #[test]
-    fn a_new_model_and_the_pointer_leaving_end_the_drag() {
+    fn a_new_model_that_still_has_the_row_keeps_it_in_the_hand() {
         let mut r = rig(true);
         let lower = on(&r, pk(2), 0.75);
         hold(&mut r, pk(0), lower);
         assert!(r.ui.reorder.held.is_some());
+        // Another project's time and status change, as at every event of a running session.
         let mut next = r.ui.model.clone();
         next.projects[5].time = "9h".into();
+        next.projects[5].status = Status::Working;
         assert!(r.ui.apply_model(next, &mut r.cx));
-        assert!(r.ui.reorder.held.is_none() && r.ui.laid.get(line_key(pk(2))).is_none() && r.ui.laid.get(ghost_key()).is_none(), "a rebuilt model drops the row in the hand");
+        assert_eq!(r.ui.reorder.held.as_ref().map(|h| (h.id, h.slot)), Some((0, Some(Slot { row: 2, after: true }))), "the row stays in the hand");
+        assert!(r.ui.laid.get(line_key(pk(2))).is_some() && r.ui.laid.get(ghost_key()).is_some(), "the line and the ghost stay");
+        release(&mut r, lower);
+        assert_eq!(moves(&r), ["move /p/0 2"], "the release moves the row");
+    }
+    #[test]
+    fn a_new_model_without_the_row_and_the_pointer_leaving_end_the_drag() {
+        let mut r = rig(true);
+        let lower = on(&r, pk(2), 0.75);
+        hold(&mut r, pk(0), lower);
+        let mut next = r.ui.model.clone();
+        next.projects.retain(|p| p.id != 0);
+        assert!(r.ui.apply_model(next, &mut r.cx));
+        assert!(r.ui.reorder.held.is_none() && r.ui.laid.get(line_key(pk(2))).is_none() && r.ui.laid.get(ghost_key()).is_none(), "the row is gone from the list: the hand lets it go");
         release(&mut r, lower);
         assert!(moves(&r).is_empty(), "the release after it asks nothing");
         let mut r = rig(true);
         hold(&mut r, pk(0), lower);
+        assert!(r.ui.tree_grab, "the press on the row: the button is the tree's");
         r.ui.event(InputEvent::PointerLeave, &mut r.cx);
         assert!(r.ui.reorder.held.is_none() && r.ui.laid.get(line_key(pk(2))).is_none() && r.ui.laid.get(ghost_key()).is_none());
+        assert!(!r.ui.tree_grab && !r.ui.grab, "after the leave no button is held on either side (the tooltip and the terminal see the moves again)");
+        assert!(matches!(crate::ui::parse_script("leave").as_deref(), Ok([crate::ui::ScriptAction::Leave])), "the leave has its step of the script");
+        release(&mut r, lower);
+        assert!(moves(&r).is_empty());
+        // The window losing the keyboard lets the row go too.
+        let mut r = rig(true);
+        hold(&mut r, pk(0), lower);
+        r.ui.event(InputEvent::KeyboardFocus(false), &mut r.cx);
+        assert!(r.ui.reorder.held.is_none() && r.ui.laid.get(ghost_key()).is_none());
         release(&mut r, lower);
         assert!(moves(&r).is_empty());
     }
