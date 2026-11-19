@@ -5,6 +5,7 @@ mod bar;
 mod chrome_tests;
 mod columns;
 mod icons;
+mod theme_icons;
 mod conversation;
 mod delete;
 mod dialog;

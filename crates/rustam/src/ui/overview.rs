@@ -219,8 +219,12 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     head.children.push(button(pin_key(), if p.pinned { "Unpin" } else { "Pin" }, p.pinned, off));
     head.children.push(button(archive_key(), if p.archived { "Unarchive" } else { "Archive" }, p.archived, off));
     // "Delete" (`delete.rs`): without the right to delete it is dimmed, says why and still takes the click, to say why.
-    let mut delete = button(delete_key(), "Delete", false, delete_off);
+    let mut delete = button(delete_key(), "✕", false, delete_off);
     if delete_off.is_some() { delete.behave.disabled = false; delete.behave.click = true; }
+    // The old hub's button is the theme's `user-trash-symbolic` alone (`project_page.rs:320-323`), with its tooltip.
+    let mut delete = super::theme_icons::with_symbol(delete, "user-trash-symbolic");
+    delete.size.w = fixed(34.0); delete.style.padding.left = 0.0;
+    if delete_off.is_none() { delete.behave.tooltip = Some("Move the project folder to the Trash and its session history to the hub trash".into()); }
     head.children.push(delete);
     col.children.push(head);
     if let Some(phrase) = off { col.children.push(wrapped(off_key(), phrase, WARN, 12.0)); }

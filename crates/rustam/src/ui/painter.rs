@@ -54,6 +54,32 @@ impl<'a, 'b> CanvasPainter<'a, 'b> {
             }),
         }
     }
+    /// The theme icon `name` in `rect` (a square, centred in it) in `tint`, or `glyph` in that colour when no theme has it.
+    fn symbol(&mut self, rect: RectPx, clip: Rect, name: &str, glyph: &str, tint: Color, opacity: f32) {
+        let side = rect.w.min(rect.h).max(1);
+        let (x0, y0) = (rect.x + (rect.w - side) / 2, rect.y + (rect.h - side) / 2);
+        let opacity = opacity.clamp(0.0, 1.0);
+        let picture = self.icons.as_deref_mut().and_then(|icons| icons.symbols().picture(name, side as u32, self.scale120, [tint.r, tint.g, tint.b]));
+        let alpha = f32::from(tint.a) / 255.0 * opacity;
+        match picture {
+            Some(pixmap) => self.canvas.with_clip(clip, |canvas| {
+                for y in 0..side {
+                    for x in 0..side {
+                        let Some(p) = pixmap.pixel(x as u32, y as u32).map(|p| p.demultiply()).filter(|p| p.alpha() > 0) else { continue };
+                        canvas.fill_rect(Rect::new(x0 + x, y0 + y, x0 + x + 1, y0 + y + 1), [p.red(), p.green(), p.blue(), (f32::from(p.alpha()) * alpha).round() as u8]);
+                    }
+                }
+            }),
+            None => {
+                let size_px = super::theme_icons::GLYPH_SIZE * self.scale120 as f32 / 120.0;
+                let st = TextStyle { family: crate::fonts::UI.into(), size_px, colour: [tint.r, tint.g, tint.b, tint.a], tabular_figures: false, bold: false, dpr: 1.0, opacity: f64::from(opacity) };
+                self.canvas.with_clip(clip, |canvas| {
+                    let drawn = canvas.measure_text(glyph, &st);
+                    canvas.draw_text(rect.x + (rect.w - drawn.w as i32) / 2, rect.y + (rect.h - drawn.h as i32) / 2, glyph, &st);
+                });
+            }
+        }
+    }
     fn clip(&self) -> Rect { self.clips.last().copied().unwrap_or(Rect::new(0, 0, i32::MAX, i32::MAX)) }
     // Radii and stroke widths in the tree are logical; the canvas works in device pixels.
     fn device(&self, logical: f32) -> u32 { (logical * self.scale120 as f32 / 120.0).ceil().max(0.0) as u32 }
@@ -119,6 +145,10 @@ impl Painter for CanvasPainter<'_, '_> {
                     }
                 }
             });
+            return;
+        }
+        if let ImageSource::Theme(text) = &spec.source && let Some((name, glyph)) = super::theme_icons::decode(text) {
+            self.symbol(rect, clip, name, glyph, spec.tint.unwrap_or(super::widgets::TEXT), opacity);
             return;
         }
         if let ImageSource::Theme(text) = &spec.source && let Some((name, icon)) = super::icons::decode(text) {

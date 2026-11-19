@@ -60,9 +60,14 @@ impl Tool {
     fn text(self) -> &'static str {
         match self { Tool::CopyReference => "Copy reference", Tool::Read => "Read transcript", Tool::ShowLocation => "Show location", Tool::Rename => "Rename…", Tool::EndedResume => "Resume", Tool::EndedClose => "Close" }
     }
-    /// What stands for the old hub's symbolic icon (the window has no icon theme): a glyph of the bar's font.
+    /// What stands in for the old hub's symbolic icon where no icon theme has it: a glyph of the bar's font.
     fn glyph(self) -> &'static str {
         match self { Tool::CopyReference => "❐", Tool::Read => "☰", Tool::ShowLocation => "⌂", Tool::Rename => "✎", Tool::EndedResume | Tool::EndedClose => "" }
+    }
+    /// The old hub's icon of the button (`sessions.rs:840-843`), drawn from the icon theme (`theme_icons.rs`); the glyph
+    /// stands in where no theme has it.
+    fn icon(self) -> &'static str {
+        match self { Tool::CopyReference => "edit-copy-symbolic", Tool::Read => "text-x-generic-symbolic", Tool::ShowLocation => "folder-open-symbolic", Tool::Rename => "document-edit-symbolic", Tool::EndedResume | Tool::EndedClose => "" }
     }
     /// The menu act an icon button runs.
     fn act(self) -> Option<menu::Act> {
@@ -74,7 +79,7 @@ impl Tool {
     }
 }
 fn tool_button(tool: Tool, row: &SessionRow) -> Node {
-    let mut n = icon_button(tool.key(), tool.glyph());
+    let mut n = super::theme_icons::with_symbol(icon_button(tool.key(), tool.glyph()), tool.icon());
     n.size.w = fixed(26.0); n.size.h = fixed(22.0); n.style.radius = 4.0;
     n.behave.tooltip = Some(tool.text().into());
     if tool.works(row) { n } else { dimmed(n) }

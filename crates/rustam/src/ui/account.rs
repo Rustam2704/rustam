@@ -161,6 +161,11 @@ impl Strip {
             row.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
             row.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
             row.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+            // The old hub's "Settings…" line has its icon before the name (`account.rs:26-65`: 16 px, 10 px to the text).
+            if matches!(ITEMS[k].1, Act::Settings) {
+                row.children.push(super::theme_icons::symbol(key.child_text("icon"), "emblem-system-symbolic", "", TEXT));
+                row.flex.gap = 10.0;
+            }
             row.children.push(text(key.child_text("label"), *label, TEXT, 13.0, false));
             col.children.push(if *works { row } else { dimmed(row) });
         }

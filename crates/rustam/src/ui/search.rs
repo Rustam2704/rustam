@@ -122,8 +122,13 @@ pub fn rows(model: &Model, picks: &[Pick], cursor: Option<usize>, delegates: &[(
     }
     if delegates.is_empty() { return out; }
     if !shown.1 { out.push(header("search-sessions-header", "Sessions")); }
-    let label = format!("{} Delegate runs ({})", if open { "▾" } else { "▸" }, delegates.len());
-    out.push((ROW, plain_row(delegates_group_key(), &label, None)));
+    // The old hub's fold here is a `gtk::Expander` (`sidebar.rs:525`): its arrow is the theme's `pan-end-symbolic` /
+    // `pan-down-symbolic` before the words; the glyph stands in where no theme has it.
+    let mut fold = plain_row(delegates_group_key(), &format!("Delegate runs ({})", delegates.len()), None);
+    let (arrow, glyph) = if open { ("pan-down-symbolic", "▾") } else { ("pan-end-symbolic", "▸") };
+    fold.children.insert(0, super::theme_icons::symbol(delegates_group_key().child_text("arrow"), arrow, glyph, super::widgets::TEXT));
+    fold.flex.gap = 6.0;
+    out.push((ROW, fold));
     if open {
         for &(project, row) in delegates {
             let Some(s) = sessions.get(&row) else { continue };
@@ -506,7 +511,11 @@ mod tests {
         assert_eq!(delegates, vec![(0, 100), (0, 101), (0, 102)]);
         let folded = rows(&model, &walk, None, &delegates, false);
         assert_eq!(folded.iter().map(|(_, n)| n.key).collect::<Vec<_>>(), vec![Key::from_text("search-sessions-header"), delegates_group_key()], "\"Sessions\", then the folded fold");
-        assert_eq!(label(&folded, delegates_group_key()).as_deref(), Some("▸ Delegate runs (3)"));
+        assert_eq!(label(&folded, delegates_group_key()).as_deref(), Some("Delegate runs (3)"));
+        let fold = &folded[1].1.children[0];
+        let Kind::Leaf(Leaf::Image(spec)) = &fold.kind else { panic!("the fold's arrow is the theme's icon") };
+        let rustam_tree::ImageSource::Theme(text) = &spec.source else { panic!("a theme source") };
+        assert_eq!(crate::ui::theme_icons::decode(text), Some(("pan-end-symbolic", "▸")), "folded: the arrow to the end, as GtkExpander's");
         let mut r = rig(model);
         r.ui.run_script(ScriptAction::SelectProject(5), &mut r.cx);
         r.ui.run_script(ScriptAction::Search("delegate".into()), &mut r.cx);

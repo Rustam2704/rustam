@@ -82,8 +82,10 @@ const SYMBOLIC: [u8; 3] = [super::widgets::TEXT.r, super::widgets::TEXT.g, super
 
 /// The pictures made so far, the files found for the names, and how many files were opened to make them.
 #[derive(Default)]
-pub struct Cache { entries: HashMap<Key, Picture>, reads: usize, themes: Option<Themes>, found: HashMap<String, Option<PathBuf>> }
+pub struct Cache { entries: HashMap<Key, Picture>, reads: usize, themes: Option<Themes>, found: HashMap<String, Option<PathBuf>>, symbols: super::theme_icons::Cache }
 impl Cache {
+    /// The pictures of the theme icons of the buttons (see `theme_icons.rs`), kept with the badges' for the painter.
+    pub fn symbols(&mut self) -> &mut super::theme_icons::Cache { &mut self.symbols }
     /// A cache that looks the named badges up in `themes` (and not in the folders of the environment).
     #[cfg(test)]
     pub fn with_themes(themes: Themes) -> Self { Self { themes: Some(themes), ..Self::default() } }
