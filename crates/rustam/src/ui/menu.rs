@@ -211,7 +211,7 @@ fn item_node(k: usize, it: &Item) -> Node {
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
-    n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     let color = if it.danger { rgba(240, 106, 96) } else { super::widgets::TEXT };
     n.children.push(text(key.child_text("label"), it.shown.as_deref().unwrap_or(it.label), color, 13.0, false));
     if it.act.is_some() { return n; }

@@ -192,7 +192,7 @@ fn tab(page: Page, label: &str, shown: Page) -> Node {
     n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
     n.style.radius = 5.0;
     n.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: Some(rgba(13, 52, 73)) });
-    n.behave = Behave { hover: true, click: true, selected: page == shown, cursor: Cursor::Hand, ..Behave::default() };
+    n.behave = Behave { hover: true, click: true, selected: page == shown, cursor: Cursor::Arrow, ..Behave::default() };
     n.children.push(super::widgets::text(key.child_text("label"), label, super::widgets::TEXT, 13.0, false));
     n
 }
@@ -203,7 +203,7 @@ fn cell(page: Page, choice: &Choice) -> Node {
     n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
     n.style.radius = 5.0;
     n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
-    n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     let side = if page == Page::Icons { ICON_PX } else { EMOJI_PX };
     let mut image = Node::new(key.child_text("image"), Kind::Leaf(Leaf::Image(ImageSpec { source: icons::grid_source(&choice.value), tint: None, round: false })));
     image.size.w = fixed(side); image.size.h = fixed(side);

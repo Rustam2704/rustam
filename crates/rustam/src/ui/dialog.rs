@@ -354,7 +354,7 @@ pub(super) fn button_with(key: Key, label: &str, danger: bool, focused: bool) ->
     let (normal, hover, pressed) = if danger { (rgba(78, 32, 32), rgba(104, 40, 38), rgba(130, 48, 44)) } else { (rgba(30, 38, 44), rgba(28, 50, 62), rgba(20, 65, 87)) };
     n.style.fill = Some(Fills { normal, hover: Some(hover), pressed: Some(pressed), disabled: None, selected: None });
     n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { rgba(58, 66, 73) }, width: if focused { 2.0 } else { 1.0 } });
-    n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     n.children.push(text(key.child_text("label"), label, if danger { rgba(240, 106, 96) } else { TEXT }, 13.0, false));
     n
 }
@@ -380,7 +380,7 @@ fn check(k: usize, label: &str, on: bool, focused: bool) -> Node {
     n.style.radius = 6.0;
     n.style.padding = Edges { left: 4.0, top: 0.0, right: 8.0, bottom: 0.0 };
     n.style.stroke = focused.then_some(Stroke { color: ACCENT, width: 2.0 });
-    n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     let mut mark = Node::new(key.child_text("box"), Kind::Stack);
     mark.size.w = fixed(16.0); mark.size.h = fixed(16.0);
     mark.style.radius = 3.0;

@@ -171,7 +171,7 @@ impl Content for Demo {
                     let _measured = canvas.measure_text(label, &style);
                     canvas.draw_text(tx, ty, label, &style);
                     if i < 2 {
-                        self.players.draw(i as u64, canvas, damage);
+                        self.players.draw(i as u64, canvas, damage, 1.0);
                     }
                 });
             }

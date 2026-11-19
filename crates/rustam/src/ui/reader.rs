@@ -1457,7 +1457,7 @@ fn button(key: Key, label: &'static str, width: f32, selected: bool, works: bool
     button.flex.align = Align::Center;
     button.style.radius = 6.0; button.style.padding.left = 12.0;
     button.style.fill = Some(Fills { normal: rgba(18, 28, 34), hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: Some(rgba(13, 52, 73)) });
-    button.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Hand, ..Behave::default() };
+    button.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Arrow, ..Behave::default() };
     button.children.push(text_node(key.child_text("label"), label, TEXT, 12.0, false));
     if works { button } else { dimmed(button) }
 }

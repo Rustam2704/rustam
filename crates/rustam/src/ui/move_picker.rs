@@ -91,7 +91,7 @@ fn row(c: &Choice) -> Node {
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
-    n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     n.children.push(line(key.child_text("title"), &c.title, super::widgets::TEXT, 13.0));
     n.children.push(line(key.child_text("path"), &c.path, MUTED, 11.0));
     n

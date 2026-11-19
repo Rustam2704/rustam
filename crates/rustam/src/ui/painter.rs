@@ -176,9 +176,9 @@ impl Painter for CanvasPainter<'_, '_> {
             canvas.draw_text(rect.x + (rect.w - glyph.w as i32) / 2, rect.y + (rect.h - glyph.h as i32) / 2, &initial, &st);
         });
     }
-    fn anim(&mut self, _rect: RectPx, _spec: &AnimSpec, key: Key) {
+    fn anim(&mut self, _rect: RectPx, _spec: &AnimSpec, key: Key, opacity: f32) {
         let clip = self.clip();
-        self.canvas.with_clip(clip, |canvas| self.players.draw(key.0, canvas, &[clip]));
+        self.canvas.with_clip(clip, |canvas| self.players.draw(key.0, canvas, &[clip], opacity));
     }
     fn term(&mut self, rect: RectPx, spec: &TermSpec, damage: RectPx) {
         let clip = self.clip();

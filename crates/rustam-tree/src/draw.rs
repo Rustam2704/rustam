@@ -9,7 +9,8 @@ pub trait Painter {
     fn stroke(&mut self, rect: RectPx, stroke: &Stroke, radius: f32, opacity: f32);
     fn text(&mut self, rect: RectPx, spec: &TextSpec, opacity: f32);
     fn image(&mut self, rect: RectPx, spec: &ImageSpec, opacity: f32);
-    fn anim(&mut self, rect: RectPx, spec: &AnimSpec, key: Key);
+    /// The film of `key` in `rect`, at `opacity` (its own and its ancestors', as a picture's).
+    fn anim(&mut self, rect: RectPx, spec: &AnimSpec, key: Key, opacity: f32);
     fn term(&mut self, rect: RectPx, spec: &TermSpec, damage: RectPx);
 }
 
@@ -326,7 +327,7 @@ pub fn paint(laid: &Laid, root: &Node, damage: &[RectPx], painter: &mut dyn Pain
                             painter.pop_clip();
                         }
                         Kind::Leaf(Leaf::Image(spec)) => painter.image(item.inner, spec, opacity),
-                        Kind::Leaf(Leaf::Anim(spec)) => painter.anim(item.rect, spec, item.key),
+                        Kind::Leaf(Leaf::Anim(spec)) => painter.anim(item.rect, spec, item.key, opacity),
                         Kind::Leaf(Leaf::Term(spec)) => painter.term(item.rect, spec, seen),
                         _ => {}
                     }

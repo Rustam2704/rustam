@@ -110,6 +110,8 @@ pub struct World {
 fn stream_to_status(s: &StreamStatus) -> Status {
     match s.state { StreamState::Working => Status::Working, StreamState::Done => Status::Done, StreamState::Blocked | StreamState::Error => Status::Blocked, StreamState::Idle | StreamState::Clear | StreamState::Other(_) => Status::Idle }
 }
+/// The one word of a row whose program ended (the old hub's "Session ended" of the strip, in a subtitle).
+pub const ENDED: &str = "ended";
 /// What the program of a rustam session is doing, in words.
 pub fn program_words(state: Option<&ProgramState>) -> String {
     match state {
@@ -118,7 +120,7 @@ pub fn program_words(state: Option<&ProgramState>) -> String {
         Some(ProgramState::Leftover) => "processes left".into(),
         Some(ProgramState::Exited { code: Some(code), .. }) => format!("exited with code {code}"),
         Some(ProgramState::Exited { code: None, signal: Some(signal) }) => format!("killed by signal {signal}"),
-        Some(ProgramState::Exited { code: None, signal: None }) => "ended".into(),
+        Some(ProgramState::Exited { code: None, signal: None }) => ENDED.into(),
         None => "state unknown".into(),
     }
 }
@@ -1337,7 +1339,7 @@ mod ui_tests {
         assert_eq!(*reads.borrow(), ["d1"], "the journal is read once, for the dead one");
         assert!(ui.apply_model(w.model(now()), &mut cx));
         let row = row_of(&ui, stable_id("d1")).expect("the row");
-        assert_eq!((row.name.as_str(), row.subtitle.as_str(), row.live, row.status, row.terminal.as_deref()), ("pinned-r4", "ended", true, Status::Gone, None));
+        assert_eq!((row.name.as_str(), row.subtitle.as_str(), row.live, row.status, row.terminal.as_deref()), ("pinned-r4", super::ENDED, true, Status::Gone, None));
         assert_eq!(row.project_id, ui.model.projects[0].id);
         let n = ui.model.sessions.iter().filter(|s| s.project_id == row.project_id).position(|s| s.id == row.id).unwrap() as u64;
         ui.run_script(ScriptAction::SelectSession(n), &mut cx);
@@ -1361,7 +1363,7 @@ mod ui_tests {
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")), "the selection stays on the row");
         assert!(ui.pane.is_some(), "the node keeps the last screen (u-t3: the old hub's ended tab)");
         let row = row_of(&ui, stable_id("n1")).unwrap();
-        assert_eq!((row.subtitle.as_str(), row.terminal.as_deref()), ("ended", None));
+        assert_eq!((row.subtitle.as_str(), row.terminal.as_deref()), (super::ENDED, None));
         assert!(ui.laid.get(super::super::bar::ended_key()).is_some() && ui.laid.get(TERM_VIEW).is_some() && ui.laid.get(Key::from_text("dead-card")).is_none());
         // Another row and back: the node is gone with its screen, the tab is its card.
         click(&mut ui, &mut cx, Key::from_text("overview"));

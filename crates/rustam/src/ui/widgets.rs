@@ -43,7 +43,7 @@ pub fn icon_button(key: Key, label: &str) -> Node {
     n.flex.align = Align::Center;
     n.style.radius = 6.0;
     n.style.fill = Some(Fills { normal: CLEAR, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
-    n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(label.into()), ..Behave::default() };
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(label.into()), ..Behave::default() };
     n.children.push(text(key.child_text("label"), label, TEXT, 13.0, false)); n
 }
 /// A labelled button for the work area (the icon button is a 40 px square).
@@ -59,7 +59,7 @@ pub fn section_header(key: Key, label: &str, expanded: bool) -> Node {
     n.size.w = fill(); n.size.h = fixed(48.0);
     n.style.padding = Edges { left: 12.0, top: 14.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: rgba(22, 22, 22), hover: Some(rgba(30, 37, 41)), pressed: None, disabled: None, selected: None });
-    n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, ..Behave::default() };
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     n.children.push(text(key.child_text("label"), format!("{}  {}", if expanded { "▾" } else { "▸" }, label), MUTED, 11.0, false)); n
 }
 /// A heading of a section that does not fold (the old hub's "Open" of the session column has no action): the band of
@@ -80,7 +80,7 @@ fn rail_row(key: Key, title: &str, selected: bool) -> Node {
     n.flex = Flex { gap: 2.0, align: Align::Center, ..Flex::default() };
     n.style.padding = Edges { left: 6.0, top: 3.0, right: 2.0, bottom: 3.0 };
     n.style.fill = Some(Fills { normal: CLEAR, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: Some(rgba(13, 52, 73)) });
-    n.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Hand, tab_stop: true, tooltip: Some(title.into()), ..Behave::default() };
+    n.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Arrow, tab_stop: true, tooltip: Some(title.into()), ..Behave::default() };
     n
 }
 /// The badge of a project in place of the plain plate of a row's first child (the image of `row_item` and `rail_badge`).
@@ -97,18 +97,22 @@ pub fn rail_badge(key: Key, title: &str, status: Status, selected: bool) -> Node
     if status != Status::Gone { n.children.push(dot(key.child_text("dot"), Dot::Disc(status_color(status)))); }
     n
 }
-/// The side of the status marks of a row (the still dot, the blinking one, the ring; the stop is `STOP`).
+/// The side of the status marks of a row (the still dot, the blinking one, the ring; the stop is a theme icon, `stop`).
 pub const DOT: f32 = 10.0;
 /// How many times a second the picture of a film (the blinking dot, a button's spinner) changes (the owner, 19.11).
 pub const FILM_FPS: u16 = 15;
 /// The line of the ring: the old hub's `ring_width` of a dot `DOT` across (`(d * 0.12).max(1.0)`).
 pub const RING_LINE: f32 = DOT * 0.12;
-/// The side of the stop square (the old hub's `media-playback-stop` icon).
-pub const STOP: f32 = 9.0;
-/// What a status mark is: a disc, the film of the blinking dot of a working session (from its TGS file), a ring or a
-/// stop square.
+/// The theme icon of a tab whose program ended (the old hub's page icon, `sessions.rs`: `media-playback-stop-symbolic`).
+pub const STOP_ICON: &str = "media-playback-stop-symbolic";
+/// What stands in for `STOP_ICON` when no theme has it: a square of the text font.
+pub const STOP_GLYPH: &str = "■";
+/// The stop mark of an ended tab: the theme icon `STOP_ICON` (`theme_icons::SIZE` square, like every theme icon of the
+/// window), in `color`; `STOP_GLYPH` stands in for it.
+pub fn stop(key: Key, color: Color) -> Node { super::theme_icons::symbol(key, STOP_ICON, STOP_GLYPH, color) }
+/// What a status mark is: a disc, the film of the blinking dot of a working session (from its TGS file) or a ring.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Dot { Disc(Color), Blink, Ring(Color), Stop(Color) }
+pub enum Dot { Disc(Color), Blink, Ring(Color) }
 /// A status mark `DOT` × `DOT`: its shape is the node's fill, stroke and radius; the film plays in the same square.
 /// The parent places it (a column stretching its children across would make it a bar: `row_item` centres it).
 pub fn dot(key: Key, look: Dot) -> Node {
@@ -117,7 +121,6 @@ pub fn dot(key: Key, look: Dot) -> Node {
         Dot::Blink => Node::new(key, Kind::Leaf(Leaf::Anim(AnimSpec { asset: crate::anim::number(crate::anim::STATUS_WORKING), running: true, fps: FILM_FPS }))),
         Dot::Disc(color) => { let mut n = Node::new(key, Kind::Col); n.style.fill = plain(color); n.style.radius = DOT / 2.0; n }
         Dot::Ring(color) => { let mut n = Node::new(key, Kind::Col); n.style.stroke = Some(Stroke { color, width: RING_LINE }); n.style.radius = DOT / 2.0; n }
-        Dot::Stop(color) => { let mut n = Node::new(key, Kind::Col); n.style.fill = plain(color); n.size.w = fixed(STOP); n.size.h = fixed(STOP); return n }
     };
     n.size.w = fixed(DOT); n.size.h = fixed(DOT);
     n
@@ -150,7 +153,7 @@ pub fn row_item(key: Key, title: &str, subtitle: &str, trailing: &str, status: S
     n.flex = Flex { gap: 7.0, align: Align::Center, ..Flex::default() };
     n.style.padding = Edges { left: 6.0, top: 3.0, right: 8.0, bottom: 3.0 };
     n.style.fill = Some(Fills { normal: CLEAR, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: Some(rgba(13, 52, 73)) });
-    n.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Hand, tab_stop: true, ..Behave::default() };
+    n.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Arrow, tab_stop: true, ..Behave::default() };
     let mut icon = Node::new(key.child_text("icon"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Theme(title.into()), tint: None, round: true })));
     icon.size.w = fixed(32.0); icon.size.h = fixed(32.0);
     n.children.push(icon);
@@ -179,7 +182,7 @@ pub enum Mark { Stop, Ring }
 pub fn with_mark(mut row: Node, mark: Mark, tip: &str) -> Node {
     let key = row.key;
     let node = match mark {
-        Mark::Stop => dot(key.child_text("stop"), Dot::Stop(MUTED)),
+        Mark::Stop => stop(key.child_text("stop"), MUTED),
         Mark::Ring => dot(key.child_text("ring"), Dot::Ring(MUTED)),
     };
     // Centred across the column, as the dot of `row_item` is.
@@ -231,11 +234,45 @@ mod tests {
         for (row, name) in marks {
             let mark = ui.laid.get(row.child_text(name)).unwrap_or_else(|| panic!("{row:?} has no {name}")).rect;
             let right = ui.laid.get(row.child_text("right")).unwrap().rect;
-            // The stop is the old hub's 9 px square; every other mark is 10 px.
-            let side = if name == "stop" { 9 } else { 10 };
+            // The stop is the old hub's theme icon, 16 px as every theme icon; every other mark is 10 px.
+            let side = if name == "stop" { 16 } else { 10 };
             assert_eq!((mark.w, mark.h), (side, side), "{row:?} {name}");
             assert!(mark.x > right.x && mark.x + mark.w < right.x + right.w, "{row:?} {name} lies inside its column: {mark:?} in {right:?}");
         }
+    }
+    /// The stop of an ended tab is the old hub's theme icon `media-playback-stop-symbolic` in the muted colour, drawn by
+    /// the theme icons' path; a square glyph stands in for it where no theme has it (not a filled box of the tree).
+    #[test]
+    fn the_stop_of_an_ended_tab_is_the_theme_icon_with_a_square_standing_in() {
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        let stop = find(&ui.root, session_key(14).child_text("stop")).expect("the ended tab 14 has the stop");
+        let Kind::Leaf(Leaf::Image(spec)) = &stop.kind else { panic!("the stop is a picture: {:?}", stop.kind) };
+        let rustam_tree::ImageSource::Theme(text) = &spec.source else { panic!("a theme icon: {:?}", spec.source) };
+        assert_eq!(super::super::theme_icons::decode(text), Some(("media-playback-stop-symbolic", "■")));
+        assert_eq!(spec.tint, Some(super::MUTED));
+        assert!(stop.style.fill.is_none(), "no square of the tree's own fill");
+    }
+    /// GTK's buttons and rows of the old hub keep the arrow (it sets no cursor; GTK gives the hand to links only, and
+    /// the hub has none): no node of the window, its menus, popovers and dialogs asks for the hand.
+    #[test]
+    fn buttons_and_rows_keep_the_arrow_as_in_gtk() {
+        fn hands(node: &rustam_tree::Node, out: &mut Vec<Key>) {
+            if node.behave.cursor == rustam_tree::Cursor::Hand { out.push(node.key); }
+            for c in &node.children { hands(c, out); }
+        }
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        let steps = ["account-menu", "usage-open", "menu session 1", "new-project"];
+        let mut found = Vec::new();
+        hands(&ui.root, &mut found);
+        for step in steps {
+            for action in super::super::parse_script(step).unwrap() { ui.run_script(action, &mut cx); }
+            hands(&ui.root, &mut found);
+        }
+        assert!(found.is_empty(), "nodes with the hand: {found:?}");
     }
     fn find(node: &rustam_tree::Node, key: Key) -> Option<&rustam_tree::Node> {
         if node.key == key { return Some(node); }

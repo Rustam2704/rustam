@@ -127,7 +127,7 @@ fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
             let p = &model.projects[i];
             let mut row = with_badge(row_item(project_key(p.id), &p.name, &p.subtitle, &p.time, p.status, state.selected_project == p.id, false), &p.name, p.icon.as_deref());
             // Only the pinned rows are dragged (to reorder them); the line shows where a drop would put the row.
-            if section == 0 && lane.drags(p.id) { row.behave.drag = true; }
+            if section == 0 && lane.drags(p.id) { row.behave.drag = true; row = lane.look(p.id, row); }
             let line = lane.line.filter(|slot| section == 0 && slot.row == p.id);
             out.push((40.0, match line { Some(slot) => super::reorder::mark(row, slot.after), None => row }));
         }
@@ -187,7 +187,7 @@ pub(super) fn plain_row(key: Key, label: &str, tooltip: Option<String>) -> Node 
     n.flex.align = Align::Center;
     n.style.padding = Edges { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None });
-    n.behave.click = true; n.behave.hover = true; n.behave.cursor = rustam_tree::Cursor::Hand; n.behave.tooltip = tooltip;
+    n.behave.click = true; n.behave.hover = true; n.behave.cursor = rustam_tree::Cursor::Arrow; n.behave.tooltip = tooltip;
     n.children.push(text(key.child_text("label"), label, TEXT, 13.0, true));
     n
 }
@@ -209,7 +209,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         // The open rows are dragged to a new place (the order of the tabs); the line shows where a drop would put the row.
         out.extend(open.into_iter().map(|s| {
             let (h, mut item) = row(s);
-            if lane.drags(s.id) { item.behave.drag = true; }
+            if lane.drags(s.id) { item.behave.drag = true; item = lane.look(s.id, item); }
             (h, match lane.line.filter(|slot| slot.row == s.id) { Some(slot) => super::reorder::mark(item, slot.after), None => item })
         }));
     }

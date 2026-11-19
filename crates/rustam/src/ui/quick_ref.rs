@@ -77,7 +77,7 @@ fn row(k: usize, hit: &Hit) -> Node {
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 50, 62)), pressed: Some(rgba(20, 65, 87)), disabled: None, selected: None });
-    n.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(hit.label.clone()), ..Behave::default() };
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(hit.label.clone()), ..Behave::default() };
     let spans = vec![Span { text: hit.label.clone(), color: super::widgets::TEXT, size: 13.0, weight: 400, italic: false, image: None, family: None }];
     let mut text = Node::new(key.child_text("label"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, ..TextSpec::default() })));
     text.size.w = fill();

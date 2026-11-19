@@ -43,12 +43,19 @@ impl List {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Slot { pub row: u64, pub after: bool }
 
-/// What a list needs to know: whether its rows may be dragged at all, which of them, and where the line is.
+/// What a list needs to know: whether its rows may be dragged at all, which of them, where the line is and which row
+/// is in the hand (`held`).
 #[derive(Default)]
-pub struct Lane { pub draggable: bool, pub rows: Vec<u64>, pub line: Option<Slot> }
+pub struct Lane { pub draggable: bool, pub rows: Vec<u64>, pub line: Option<Slot>, pub held: Option<u64> }
 impl Lane {
     /// The row `id` is marked draggable.
     pub fn drags(&self, id: u64) -> bool { self.draggable && self.rows.contains(&id) }
+    /// The row `id` as its list draws it: dimmed to `GHOST_OPACITY` while it is in the hand (the old hub's
+    /// `row.drag-source { opacity: 0.4 }`, from the drag's start to its end).
+    pub fn look(&self, id: u64, mut row: Node) -> Node {
+        if self.held == Some(id) { row.style.opacity = GHOST_OPACITY; }
+        row
+    }
 }
 /// The lanes of the two lists.
 #[derive(Default)]
@@ -123,7 +130,8 @@ impl Ui {
     /// What `list` draws now. The pinned rows need the right to write the registry; the open rows need none.
     fn lane(&self, list: List) -> Lane {
         let draggable = match list { List::Pinned => self.registry_writable(), List::Open => true };
-        Lane { draggable, rows: self.rows_of(list), line: self.reorder.held.as_ref().filter(|h| h.list == list).and_then(|h| h.slot) }
+        let held = self.reorder.held.as_ref().filter(|h| h.list == list);
+        Lane { draggable, rows: self.rows_of(list), line: held.and_then(|h| h.slot), held: held.map(|h| h.id) }
     }
     /// What the lists draw now.
     pub(super) fn reorder_lanes(&self) -> Lanes { Lanes { pinned: self.lane(List::Pinned), open: self.lane(List::Open) } }
@@ -521,6 +529,32 @@ mod tests {
         release(&mut r, b);
         assert!(r.ui.laid.get(ghost_key()).is_none() && r.ui.reorder.held.is_none(), "the ghost goes with the drop");
         assert_eq!(&open(&r)[..2], &[0, 1], "a drop outside the list moved nothing");
+    }
+    /// The row in the hand is dimmed in its own list to 0.4 from the drag's start (the first move past the threshold,
+    /// before any other move) to the drop, as the old hub's `row.drag-source`; the other rows and the ghost keep theirs.
+    #[test]
+    fn the_row_in_the_hand_is_dimmed_in_its_list_until_the_drop() {
+        use crate::ui::PointerStep::*;
+        let opacity = |r: &Rig, key: Key| r.ui.laid.get(key).map(|i| i.opacity);
+        let mut r = rig(true);
+        let (start, lower) = (on(&r, sk(1), 0.5), on(&r, sk(3), 0.75));
+        at(&mut r, Move, start); at(&mut r, Press, start);
+        assert_eq!(opacity(&r, sk(1)), Some(1.0), "pressed, not yet in the hand");
+        at(&mut r, Move, lower);
+        assert!(r.ui.reorder.held.is_some());
+        assert_eq!(opacity(&r, sk(1)), Some(GHOST_OPACITY), "dimmed at the drag's start");
+        at(&mut r, Move, lower);
+        assert_eq!((opacity(&r, sk(1)), opacity(&r, sk(0)), opacity(&r, sk(3))), (Some(GHOST_OPACITY), Some(1.0), Some(1.0)));
+        assert_eq!(opacity(&r, ghost_key()), Some(GHOST_OPACITY), "the ghost is not dimmed twice");
+        release(&mut r, lower);
+        assert!(r.ui.reorder.held.is_none());
+        assert_eq!(opacity(&r, sk(1)), Some(1.0), "not dimmed after the drop");
+        // A pinned row, the same.
+        let (start, lower) = (on(&r, pk(0), 0.5), on(&r, pk(2), 0.75));
+        hold(&mut r, pk(0), lower);
+        assert_eq!((opacity(&r, pk(0)), opacity(&r, pk(1))), (Some(GHOST_OPACITY), Some(1.0)));
+        release(&mut r, start);
+        assert_eq!(opacity(&r, pk(0)), Some(1.0));
     }
     #[test]
     fn a_pinned_row_has_its_ghost_too() {
