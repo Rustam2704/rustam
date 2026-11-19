@@ -482,7 +482,7 @@ mod tests {
             assert_eq!(started[0].program, vec!["claude".to_string()]);
             assert_eq!((started[0].launch_name.as_str(), started[0].project_dir.clone()), ("p-r1", r.dir.clone().canonicalize().unwrap()));
         }
-        assert_eq!(r.trusted.get(), 1, "Claude Code: the folder is trusted as before");
+        assert_eq!(r.trusted.load(std::sync::atomic::Ordering::Relaxed), 1, "Claude Code: the folder is trusted as before");
         let mut r = rig("dlg-codex");
         run(&mut r, "new-dialog;dialog-program codex");
         enter(&mut r);
@@ -491,7 +491,7 @@ mod tests {
         assert_eq!(started[0].program, vec!["codex".to_string()]);
         assert!(started[0].plugin_dirs.is_empty() && !started[0].fullscreen && started[0].resume.is_none());
         assert_eq!(started[0].launch_name, "p-r1");
-        assert_eq!(r.trusted.get(), 0, "Codex: no trust of Claude Code is written");
+        assert_eq!(r.trusted.load(std::sync::atomic::Ordering::Relaxed), 0, "Codex: no trust of Claude Code is written");
     }
     #[test]
     fn a_name_of_the_owner_is_used_as_it_is_and_the_program_row_can_be_clicked() {

@@ -138,6 +138,9 @@ impl World {
             // (`launch.rs` `absorb`, the bar's "Disconnected"); the session's end comes as `Removed`, a new list of the
             // units as `Removed` and `Added`.
             SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack => false,
+            // The session bus could not be reached at the start (the opening is off the window's loop): the note says so.
+            SessionEvent::UnitsReady(Err(error)) => { self.sessions_failed(&error); true }
+            SessionEvent::UnitsReady(Ok(_)) => false,
             // The answers to the window's own calls (`launch.rs` `absorb`).
             SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_) => false,
         }
@@ -370,8 +373,6 @@ impl Data {
     pub fn new(paths: Paths, stats: Arc<UiStats>) -> Self {
         Self { paths, stats, inbox: Rc::default(), world: World::default(), watch: None, sender: None, sessions: None, running: false, pending: false, live_read: LiveRead::default(), events: Vec::new() }
     }
-    /// The sessions the window is connected to; `None` when the session bus could not be reached (nothing can be judged dead then).
-    pub fn live_ids(&self) -> Option<Vec<String>> { self.sessions.as_ref().map(Sessions::live_ids) }
     /// The conversations a running background agent holds (the original's `running_bg_ids`: the list keeps only the jobs
     /// that are alive, `set_bg`).
     pub fn running_bg_ids(&self) -> Vec<String> { self.world.bg.iter().filter_map(|b| b.session_id.clone()).collect() }
@@ -501,9 +502,12 @@ impl Data {
                     changed |= self.world.set_bg(list.into_iter().filter(BgSession::alive).collect());
                 }
                 Inbound::Session(event) => {
+                    // The bus could not be reached: the window goes on without its sessions, as when they cannot be had
+                    // at all (the hooks answer then); what was asked meanwhile has had its answer before this.
+                    if matches!(*event, SessionEvent::UnitsReady(Err(_))) { self.sessions = None; }
                     changed |= self.world.session_event((*event).clone());
                     if matches!(*event, SessionEvent::Added(..) | SessionEvent::Changed(..) | SessionEvent::Removed(..) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..)
-                        | SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack
+                        | SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack | SessionEvent::UnitsReady(_)
                         | SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_)) { self.events.push(*event); }
                 }
                 // A task file of an idle session changed: whether its tasks still run is read again.
@@ -1068,13 +1072,15 @@ mod ui_tests {
     fn state_file(name: &str) -> TestDir { TestDir::new("t7c", name).file("window.json") }
     /// The file as the next start reads it, once the window's save time has come (the window writes it then).
     fn stored(ui: &mut Ui, path: &Path) -> rustam_state::WindowState { ui.flush_state(); Store::open(path.to_path_buf()).0.state().clone() }
+    /// The folders whose trust a test's window wrote (`Trusts::work`, which may run on a worker).
+    type Trusted = Arc<std::sync::Mutex<Vec<PathBuf>>>;
     /// A window with a state file, whose launches are recorded and answered `n1`, `n2`… (or with an error).
-    fn ui_with_state(w: &World, name: &str) -> (Ui, Cx, Requests, Rc<RefCell<Vec<PathBuf>>>, TestDir) {
+    fn ui_with_state(w: &World, name: &str) -> (Ui, Cx, Requests, Trusted, TestDir) {
         let (mut ui, _, cx) = ui_for(w);
         let path = state_file(name);
         ui.open_state(path.clone());
         let requests: Requests = Rc::default();
-        let trusted: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
+        let trusted: Trusted = Arc::default();
         let log = requests.clone();
         ui.link.hooks.plugin = Box::new(|| None);
         // A start that cannot be attached has its unit stopped (`launch.rs`): never the real systemd here.
@@ -1085,7 +1091,7 @@ mod ui_tests {
             Ok(PendingSession { id: format!("n{n}"), job: n as u32 })
         });
         let seen = trusted.clone();
-        ui.link.hooks.trust = Box::new(move |dir| { seen.borrow_mut().push(dir.to_path_buf()); Ok(true) });
+        ui.link.trusts.work = Arc::new(move |dir| { seen.lock().unwrap().push(dir.to_path_buf()); Ok(true) });
         (ui, cx, requests, trusted, path)
     }
     fn click(ui: &mut Ui, cx: &mut Cx, key: Key) {
@@ -1133,6 +1139,8 @@ mod ui_tests {
         let (mut ui, mut cx, requests, trusted, path) = ui_with_state(&w, "plus");
         // The "+" button now opens the dialog (see `new_session.rs`); the start without it is the script's `new-session`.
         ui.run_script(crate::ui::ScriptAction::NewSession, &mut cx);
+        // The start goes with the answer of its folder's trust, in the loop's pass.
+        ui.take_trusts(&mut cx);
         {
             let log = requests.borrow();
             assert_eq!(log.len(), 1);
@@ -1141,7 +1149,7 @@ mod ui_tests {
             assert_eq!((r.cols, r.rows, r.cell_w, r.cell_h), (138, 53, 10, 20), "no terminal was shown yet");
             assert!(r.plugin_dirs.is_empty() && r.colors["foreground"].starts_with('#') && r.colors.contains_key("color15") && r.colors.contains_key("cursor") && r.colors.contains_key("background"));
         }
-        assert_eq!(*trusted.borrow(), [PathBuf::from("/w/pinned")]);
+        assert_eq!(*trusted.lock().unwrap(), [PathBuf::from("/w/pinned")]);
         assert!(ui.link.is_waiting() && ui.state.launching);
         let plus = find(&ui.root, Key::from_text("new-session")).unwrap();
         assert!(plus.behave.disabled && !plus.behave.click, "the button is dimmed");
@@ -1508,11 +1516,12 @@ mod ui_tests {
         let (mut ui, mut cx, requests, trusted, _state) = ui_with_state(&w, "cmd-new");
         ui.submit(request(vec![Command::OpenNew("/w/plain".into())], None));
         ui.run_commands(&mut cx);
+        ui.take_trusts(&mut cx);
         assert_eq!(ui.state.selected_project, project_id(&ui, "/w/plain"));
         let log = requests.borrow();
         assert_eq!(log.len(), 1);
         assert_eq!((log[0].launch_name.as_str(), log[0].project_dir.as_path(), log[0].resume.as_deref()), ("plain-r1", Path::new("/w/plain"), None));
-        assert_eq!(*trusted.borrow(), [PathBuf::from("/w/plain")]);
+        assert_eq!(*trusted.lock().unwrap(), [PathBuf::from("/w/plain")]);
         assert!(ui.state.launching && ui.link.is_waiting());
     }
     #[test]
@@ -1592,6 +1601,8 @@ mod ui_tests {
         let there = plugin.clone();
         ui.link.hooks.plugin = Box::new(move || Some(there.clone()));
         ui.run_script(crate::ui::ScriptAction::NewSession, &mut cx);
+        // The start goes with the answer of its folder's trust, in the loop's pass.
+        ui.take_trusts(&mut cx);
         {
             let log = requests.borrow();
             let r = &log[0];
@@ -1603,18 +1614,16 @@ mod ui_tests {
     #[test]
     fn the_program_of_the_settings_is_claude_code_under_any_file_name() {
         let w = world(vec![]);
-        let (mut ui, mut cx, requests, _, _state) = ui_with_state(&w, "cfg-wrapper");
+        let (mut ui, mut cx, requests, trusted, _state) = ui_with_state(&w, "cfg-wrapper");
         ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "/opt/x/cc-wrapper", true));
         ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
-        let trusted = Rc::new(RefCell::new(Vec::new()));
-        let seen = trusted.clone();
-        ui.link.hooks.trust = Box::new(move |dir| { seen.borrow_mut().push(dir.to_path_buf()); Ok(true) });
         ui.run_script(crate::ui::ScriptAction::NewSession, &mut cx);
+        ui.take_trusts(&mut cx);
         let log = requests.borrow();
         let r = &log[0];
         assert_eq!((r.program.as_slice(), r.claude, r.fullscreen), (["/opt/x/cc-wrapper".to_string()].as_slice(), true, true));
         assert_eq!(r.plugin_dirs, [PathBuf::from("/p")]);
-        assert_eq!(trusted.borrow().len(), 1, "the folder is trusted for Claude Code");
+        assert_eq!(trusted.lock().unwrap().len(), 1, "the folder is trusted for Claude Code");
         // a tab of that program resumes and takes the redo key like a `claude` tab
         assert!(super::super::launch::tab_runs_claude("/opt/x/cc-wrapper attach j", "/opt/x/cc-wrapper"));
         assert!(super::super::launch::tab_runs_claude("/usr/bin/claude", "/opt/x/cc-wrapper"), "a run outside the window: the name decides");
@@ -1706,5 +1715,19 @@ mod ui_tests {
         assert!(data.pump().is_none(), "nothing in the copy changed");
         let taken = data.take_events();
         assert!(matches!(taken.as_slice(), [SessionEvent::ConnectFailed(..), SessionEvent::Disconnected { ending: false, .. }, SessionEvent::UnitsLost(_), SessionEvent::UnitsBack]), "{taken:?}");
+    }
+    /// The sessions' bus opens off the loop: when it cannot be reached, the note says so (as when the sessions could not
+    /// be had at all) and the window gets the news to judge its tabs; a bus that opened changes nothing in the copy.
+    #[test]
+    fn a_sessions_bus_that_cannot_be_reached_is_the_note_and_reaches_the_window() {
+        let root = std::env::temp_dir().join(format!("rustam-w85-ready-{}", std::process::id()));
+        let mut data = Data::new(Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, Arc::new(UiStats::default()));
+        data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(SessionEvent::UnitsReady(Ok(vec!["a".into()])))));
+        assert!(data.pump().is_none(), "nothing in the copy changed");
+        data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(SessionEvent::UnitsReady(Err("no bus".into())))));
+        assert!(data.pump().is_some(), "the note changed");
+        assert_eq!(data.world.sessions_error.as_deref(), Some("rustam sessions are unavailable: no bus"));
+        assert!(data.sessions().is_none());
+        assert!(matches!(data.take_events().as_slice(), [SessionEvent::UnitsReady(Ok(_)), SessionEvent::UnitsReady(Err(_))]));
     }
 }

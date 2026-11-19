@@ -1,4 +1,4 @@
-use crate::{conn::{Conn, ConnEvent}, journal::SessionRecord, launch::{PendingSession, SessionRequest, StartError}, units::{UnitEvent, UnitInfo, UnitSource}};
+use crate::{conn::{Conn, ConnEvent}, journal::SessionRecord, launch::{PendingSession, SessionRequest, StartError}, units::{BusNews, UnitEvent, UnitInfo, UnitSource}};
 use calloop::{channel, LoopHandle, RegistrationToken};
 use rustam_proto::{frame::Message, osc7501::StreamStatus, Agents, Alive, Pasted, ProgramState, Welcome};
 use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc};
@@ -45,6 +45,10 @@ pub enum SessionEvent { Added(String, Welcome), Changed(String, SessionInfo), Be
     /// (`Sessions::reconnect`). `ending`: the session said `Closing` first, so it is ending and its unit goes next;
     /// otherwise it dropped this observer (`TooSlow`, a broken socket) and may still run.
     Disconnected { id: String, reason: String, ending: bool },
+    /// The window's bus connection opened (off the window's loop) and the first list of units was compared: the
+    /// sessions this window is attached to now (the ones still starting come later as `Added`); or the session bus could
+    /// not be reached — the window works without rustam sessions. Told once, first of the unit news.
+    UnitsReady(Result<Vec<String>, String>),
     /// Sessions can no longer be heard start and end: the bus connection closed or the systemd manager left the bus.
     UnitsLost(String),
     /// The manager is back on the bus: subscribed again and its list compared once (units gone meanwhile come next as
@@ -74,14 +78,14 @@ impl Call {
             Call::Focus(pids) => SessionEvent::Focused(crate::focus::activate_window_on(&pids, Some(connection))),
         }
     }
-    /// The answer a call gets when its worker panicked: an error, so nothing waits for it forever.
-    fn panicked(self) -> SessionEvent {
-        const WHY: &str = "the worker thread panicked";
+    /// The answer a call gets when it cannot be made (its worker panicked, the bus could not be reached): an error, so
+    /// nothing waits for it forever.
+    fn failed(self, why: &str) -> SessionEvent {
         match self {
-            Call::Start(ticket, ..) => SessionEvent::Started(ticket, Err(WHY.into())),
-            Call::Stop(id) => SessionEvent::Stopped(id, Err(WHY.into())),
-            Call::Journal(id) => SessionEvent::Journal(id, Err(WHY.into())),
-            Call::Focus(_) => SessionEvent::Focused(Err(WHY.into())),
+            Call::Start(ticket, ..) => SessionEvent::Started(ticket, Err(why.into())),
+            Call::Stop(id) => SessionEvent::Stopped(id, Err(why.into())),
+            Call::Journal(id) => SessionEvent::Journal(id, Err(why.into())),
+            Call::Focus(_) => SessionEvent::Focused(Err(why.into())),
         }
     }
 }
@@ -106,8 +110,11 @@ struct State<'l, D> {
     /// them says it is gone (`reconcile`), as for the attached ones. Cleared by its `Added`, `Removed`, `ConnectFailed`.
     launched: HashSet<String>,
     next_ticket: Ticket,
-    /// How the blocking calls are sent off; `None` until `Sessions::new` has the bus connection.
+    /// How the blocking calls are sent off; `None` while the window's bus connection is not open (`Hub::opened`).
     run: Option<Run<'l>>,
+    /// The calls asked while the window's bus connection is being opened the first time (`Sessions::new` to the first
+    /// `Hub::opened`): sent off once it is open, answered with its error when it cannot be. `None` outside that time.
+    queued: Option<Vec<Call>>,
 }
 /// The handler lives apart from the state: it is called with the state released, so it may call `Sessions::get`.
 type Emit<'l> = Rc<RefCell<Box<dyn FnMut(SessionEvent) + 'l>>>;
@@ -171,14 +178,54 @@ impl<D> Clone for Hub<'_, D> { fn clone(&self) -> Self { Self { state: self.stat
 impl<'l, D: 'l> Hub<'l, D> {
     fn new(handle: &LoopHandle<'l, D>, connect: Connect<'l, D>, on_event: impl FnMut(SessionEvent) + 'l) -> Self {
         let state = State { handle: handle.clone(), connect, conns: HashMap::new(), info: HashMap::new(), closing: HashSet::new(),
-            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, run: None };
+            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, run: None, queued: None };
         Self { state: Rc::new(RefCell::new(state)), emit: Rc::new(RefCell::new(Box::new(on_event))) }
     }
     fn emit(&self, event: SessionEvent) { (self.emit.borrow_mut())(event); }
-    /// Send a blocking call off; false when there is nothing to send it with.
+    /// Send a blocking call off (or keep it while the bus connection is being opened); false when there is nothing to
+    /// send it with.
     fn run(&self, call: Call) -> bool {
-        let run = self.state.borrow().run.clone();
-        run.map(|run| run(call)).is_some()
+        let run = {
+            let mut state = self.state.borrow_mut();
+            match (state.run.clone(), state.queued.as_mut()) {
+                (Some(run), _) => run,
+                (None, Some(queued)) => { queued.push(call); return true; }
+                (None, None) => return false,
+            }
+        };
+        run(call);
+        true
+    }
+    /// The bus reader opened the window's bus connection (`run` sends the calls over it), with its first list of units,
+    /// or could not. The first opening: the calls kept meanwhile go (or get its error), the list is compared, and
+    /// `UnitsReady` tells what the window is attached to. A later one (the connection had closed, `Lost`): the manager is
+    /// back as after the return of its name (`UnitsBack` and the comparison), or it is lost (`UnitsLost`).
+    fn opened(&self, result: Result<(Run<'l>, Vec<UnitInfo>), String>) {
+        let queued = self.state.borrow_mut().queued.take();
+        match (result, queued) {
+            (Ok((run, units)), queued) => {
+                self.state.borrow_mut().run = Some(run.clone());
+                let first = queued.is_some();
+                for call in queued.into_iter().flatten() { run(call); }
+                if first {
+                    self.reconcile(units);
+                    let live = self.live_ids();
+                    self.emit(SessionEvent::UnitsReady(Ok(live)));
+                } else {
+                    self.emit(SessionEvent::UnitsBack);
+                    self.reconcile(units);
+                }
+            }
+            (Err(reason), Some(queued)) => {
+                for call in queued { self.answer(call.failed(&reason)); }
+                self.emit(SessionEvent::UnitsReady(Err(reason)));
+            }
+            (Err(reason), None) => {
+                // The closed connection takes no more calls: a start says the bus is not connected.
+                self.state.borrow_mut().run = None;
+                self.emit(SessionEvent::UnitsLost(reason));
+            }
+        }
     }
     /// Ask systemd for a session: the ids of its tries are made here, so the news of its unit that comes before the
     /// answer is kept and told after it (`answer`). The answer is `SessionEvent::Started` with this ticket.
@@ -275,7 +322,7 @@ fn worker_run<'l>(connection: Connection, answers: channel::Sender<SessionEvent>
     Rc::new(move |call: Call| {
         let (connection, answers) = (connection.clone(), answers.clone());
         std::thread::spawn(move || {
-            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call.clone().run(&connection))).unwrap_or_else(|_| call.panicked());
+            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call.clone().run(&connection))).unwrap_or_else(|_| call.failed("the worker thread panicked"));
             let _ = answers.send(answer);
         });
     })
@@ -286,14 +333,18 @@ impl<'l, D: 'l> Sessions<'l, D> {
         let connect: Connect<'l, D> = Rc::new(|handle: &LoopHandle<'l, D>, id: &str, on_event: Box<dyn FnMut(ConnEvent) + 'l>|
             Conn::observer(handle, id, on_event));
         let hub = Hub::new(handle, connect, on_event);
-        let units_hub = hub.clone();
-        let (units, initial) = UnitSource::new(handle, move |event| units_hub.unit_event(event))?;
+        // Nothing waits for the bus here: the bus reader opens it on its thread and its news comes as `BusNews::Opened`
+        // (`SessionEvent::UnitsReady`); the calls asked before that are kept until then.
+        hub.state.borrow_mut().queued = Some(Vec::new());
         let (sender, receiver) = channel::channel();
+        let units_hub = hub.clone();
+        let units = UnitSource::new(handle, move |news| match news {
+            BusNews::Opened(result) => units_hub.opened(result.map(|(connection, units)| (worker_run(connection, sender.clone()), units))),
+            BusNews::Unit(event) => units_hub.unit_event(event),
+        })?;
         let answers_hub = hub.clone();
         let answers = handle.insert_source(receiver, move |event, _, _| { if let channel::Event::Msg(answer) = event { answers_hub.answer(answer); } })
             .map_err(|e| e.to_string())?;
-        hub.state.borrow_mut().run = Some(worker_run(units.connection().clone(), sender));
-        hub.reconcile(initial);
         Ok(Self { hub, handle: handle.clone(), answers, _units: units })
     }
     /// Start a session over the window's bus connection, without waiting: systemd's answer is `SessionEvent::Started`
@@ -442,6 +493,54 @@ mod tests {
         // Nothing is kept any more: the next news of that id is told at once.
         hub.unit_event(UnitEvent::Gone(id.clone()));
         assert!(matches!(events.borrow().last(), Some(SessionEvent::Removed(gone, None)) if *gone == id));
+    }
+    /// A runner that keeps the calls it is given (the bus connection the bus reader opened, in a test).
+    fn kept_run<'l>() -> (Run<'l>, Calls) {
+        let calls: Calls = Rc::default();
+        let kept = calls.clone();
+        (Rc::new(move |call| kept.borrow_mut().push(call)), calls)
+    }
+    #[test]
+    fn the_bus_opens_off_the_loop_calls_wait_for_it_and_the_first_list_is_ready_news() {
+        let loop_ = EventLoop::<()>::try_new().unwrap();
+        let (client, _peer) = UnixStream::pair().unwrap();
+        let (hub, events, _) = rig(&loop_.handle(), vec![client]);
+        hub.state.borrow_mut().queued = Some(Vec::new());
+        // Asked before the bus is open: kept, nothing fails, nothing is told.
+        let ticket = hub.start(request()).unwrap();
+        hub.run(Call::Journal("j".into()));
+        assert!(events.borrow().is_empty());
+        let (run, calls) = kept_run();
+        hub.opened(Ok((run, vec![unit("a", "active"), unit("b", "activating")])));
+        assert!(matches!(&calls.borrow()[..], [Call::Start(t, ..), Call::Journal(j)] if *t == ticket && j == "j"), "the kept calls go, in order");
+        assert!(matches!(&events.borrow()[..], [SessionEvent::UnitsReady(Ok(live))] if *live == vec!["a".to_string()]),
+            "the first list is compared and the window learns what it is attached to: {:?}", events.borrow());
+        hub.run(Call::Journal("k".into()));
+        assert_eq!(calls.borrow().len(), 3, "after the opening a call goes at once");
+        // The connection closed and was opened again: the manager is back, its list compared.
+        hub.unit_event(UnitEvent::Lost("the session bus connection closed".into()));
+        let (run, again) = kept_run();
+        hub.opened(Ok((run, Vec::new())));
+        let seen = events.borrow().clone();
+        assert!(matches!(&seen[1..], [SessionEvent::UnitsLost(_), SessionEvent::UnitsBack, SessionEvent::Removed(gone, _)] if gone == "a"), "{seen:?}");
+        hub.run(Call::Journal("l".into()));
+        assert_eq!((calls.borrow().len(), again.borrow().len()), (3, 1), "the calls go over the new connection");
+        // It closed once more and the bus is not there: lost, and a start says so.
+        hub.opened(Err("no bus".into()));
+        assert!(matches!(events.borrow().last(), Some(SessionEvent::UnitsLost(why)) if why == "no bus"));
+        assert!(hub.start(request()).is_err());
+    }
+    #[test]
+    fn a_bus_that_cannot_be_reached_at_the_start_answers_the_kept_calls_and_is_ready_news() {
+        let loop_ = EventLoop::<()>::try_new().unwrap();
+        let (hub, events, _) = rig(&loop_.handle(), Vec::new());
+        hub.state.borrow_mut().queued = Some(Vec::new());
+        let ticket = hub.start(request()).unwrap();
+        hub.opened(Err("no bus".into()));
+        let seen = events.borrow().clone();
+        assert!(matches!(&seen[..], [SessionEvent::Started(t, Err(why)), SessionEvent::UnitsReady(Err(ready))] if *t == ticket && why.to_string().contains("no bus") && ready == "no bus"), "{seen:?}");
+        assert!(hub.state.borrow().starting.is_empty(), "the start is not waited for any more");
+        assert!(hub.start(request()).is_err(), "nothing to send a start with");
     }
     #[test]
     fn a_started_unit_that_went_while_the_manager_was_away_is_removed_by_the_comparison() {

@@ -556,7 +556,7 @@ mod tests {
         ui.link.hooks.send = Some(Box::new(move |_, message| { log.borrow_mut().push(message); Ok(()) }));
         let requests = started.clone();
         ui.link.hooks.start = Box::new(move |request| { requests.borrow_mut().push(request); Ok(PendingSession { id: "n1".into(), job: 1 }) });
-        ui.link.hooks.trust = Box::new(|_| Ok(true));
+        ui.link.trusts.work = std::sync::Arc::new(|_| Ok(true));
         let programs = spawned.clone();
         ui.link.hooks.spawn = Box::new(move |_, command| {
             programs.borrow_mut().push((command.get_program().to_string_lossy().into_owned(), command.get_args().map(|a| a.to_string_lossy().into_owned()).collect()));

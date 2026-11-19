@@ -1,0 +1,52 @@
+//! The trust of a folder for Claude Code (its own setting in `~/.claude.json`), written before each Claude start.
+//! The write reads and rewrites that file, so it is made off the window's loop and its answer comes back to the loop;
+//! the start waits for it (`launch.rs`: `Link::trusting`, `Ui::take_trusts`), as Claude Code reads the file when it
+//! starts. One path: every answer lands in the inbox and is taken by its number; `work` is the one thing a test replaces.
+use std::{cell::RefCell, collections::VecDeque, io, path::{Path, PathBuf}, rc::Rc, sync::Arc};
+use calloop::{channel, LoopHandle};
+
+/// What is done with a folder: `rustam_data::store::trust::ensure_trusted` (a test gives its own).
+pub type Work = Arc<dyn Fn(&Path) -> io::Result<bool> + Send + Sync>;
+/// The answer of one trust: the number it was asked under, its folder, what the write said.
+pub struct Answer { pub number: u64, pub dir: PathBuf, pub result: io::Result<bool> }
+/// The owner of the trust writes on their way: the channel their answers come back by, and those not taken yet.
+pub struct Trusts { inbox: Rc<RefCell<VecDeque<Answer>>>, tx: Option<channel::Sender<Answer>>, pub work: Work }
+impl Default for Trusts {
+    fn default() -> Self { Self { inbox: Rc::default(), tx: None, work: default_work() } }
+}
+#[cfg(not(test))]
+fn default_work() -> Work { Arc::new(rustam_data::store::trust::ensure_trusted) }
+/// Tests never write the owner's `~/.claude.json`: a test that starts Claude gives its own `work`.
+#[cfg(test)]
+fn default_work() -> Work { Arc::new(|_| Err(io::Error::other("this test gives no trust work"))) }
+impl Trusts {
+    /// Join the window's loop: an answer lands in the inbox and wakes the loop.
+    pub fn attach<D: 'static>(&mut self, handle: &LoopHandle<'static, D>) {
+        let (tx, rx) = channel::channel();
+        let inbox = self.inbox.clone();
+        match handle.insert_source(rx, move |event, _, _| { if let channel::Event::Msg(answer) = event { inbox.borrow_mut().push_back(answer); } }) {
+            Ok(_) => self.tx = Some(tx),
+            Err(error) => eprintln!("rustam: trust channel: {error}"),
+        }
+    }
+    /// Write the trust of `dir`; its answer comes as `take`. With the loop the write is on a worker thread; before the
+    /// window joins its loop (tests) it is written now and its answer waits in the inbox all the same, for the loop's
+    /// pass (`take_trusts`) to take.
+    pub fn ask(&self, number: u64, dir: &Path) {
+        let (work, dir) = (self.work.clone(), dir.to_path_buf());
+        let write = move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&dir)))
+                .unwrap_or_else(|_| Err(io::Error::other("the worker thread panicked")));
+            Answer { number, dir, result }
+        };
+        match self.tx.clone() {
+            Some(tx) => { std::thread::spawn(move || { let _ = tx.send(write()); }); }
+            None => self.inbox.borrow_mut().push_back(write()),
+        }
+    }
+    /// The next answer that came, in order.
+    pub fn take(&self) -> Option<Answer> { self.inbox.borrow_mut().pop_front() }
+    /// An answer as the loop would hand it in (a test's late or stray answer).
+    #[cfg(test)]
+    pub fn hand_in(&self, answer: Answer) { self.inbox.borrow_mut().push_back(answer); }
+}

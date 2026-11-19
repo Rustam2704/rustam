@@ -45,7 +45,7 @@ pub const READ_ONLY: &str = "Read-only";
 const MIN_WINDOW: [u32; 2] = [640, 400];
 
 /// The calls to the outside world, replaceable in tests.
-pub struct Hooks { pub plugin: PluginFn, pub start: StartFn, pub trust: TrustFn, pub journal: JournalFn, pub send: Option<SendFn>, pub stop: StopFn, pub spawn: SpawnFn, pub reference: super::conversation::ReferenceFn, pub focus: FocusFn, pub pick: super::picker::PickFn, pub continued: super::conversation::ContinueFn,
+pub struct Hooks { pub plugin: PluginFn, pub start: StartFn, pub journal: JournalFn, pub send: Option<SendFn>, pub stop: StopFn, pub spawn: SpawnFn, pub reference: super::conversation::ReferenceFn, pub focus: FocusFn, pub pick: super::picker::PickFn, pub continued: super::conversation::ContinueFn,
     pub reconnect: Option<ReconnectFn> }
 /// Attach this window's observer to a session once more (one try); `None` uses the window's own session connections (`Data`).
 pub type ReconnectFn = Box<dyn FnMut(&str) -> Result<(), String>>;
@@ -59,11 +59,10 @@ pub type SpawnFn = Box<dyn FnMut(Option<&LoopHandle<'static, Win>>, std::process
 pub type SendFn = Box<dyn FnMut(&str, Message) -> Result<(), String>>;
 pub type StopFn = Box<dyn FnMut(&str) -> Result<(), String>>;
 pub type StartFn = Box<dyn FnMut(SessionRequest) -> Result<PendingSession, StartError>>;
-pub type TrustFn = Box<dyn FnMut(&Path) -> io::Result<bool>>;
 pub type JournalFn = Box<dyn FnMut(&str) -> Result<Option<SessionRecord>, String>>;
 impl Default for Hooks {
     fn default() -> Self {
-        Self { plugin: Box::new(rustam_data::load::existing_input_redo), start: Box::new(rustam_client::launch::start_session_nowait), trust: Box::new(rustam_data::store::trust::ensure_trusted), journal: Box::new(rustam_client::journal::read_session), send: None, stop: Box::new(rustam_client::units::stop_session),
+        Self { plugin: Box::new(rustam_data::load::existing_input_redo), start: Box::new(rustam_client::launch::start_session_nowait), journal: Box::new(rustam_client::journal::read_session), send: None, stop: Box::new(rustam_client::units::stop_session),
             reference: Box::new(|_| Err("the window has no data source".to_owned())),
             continued: Box::new(|_| Err("the window has no data source".to_owned())),
             focus: Box::new(rustam_client::focus::activate_window_for),
@@ -183,6 +182,13 @@ pub struct Link {
     reader_sent: Option<(String, u64, u64)>,
     /// The tickets of the starts answered by `hooks.start` (no client: tests, the sample).
     tickets: u64,
+    /// The trust writes of Claude starts, made off the window's loop.
+    pub(super) trusts: super::trust::Trusts,
+    /// The start that waits for the trust of its folder (the number it was asked under, the start itself): it goes when
+    /// that answer comes (`take_trusts`). `waiting` is already set for it, so "+" is dimmed meanwhile.
+    trusting: Option<(u64, Box<SessionRequest>)>,
+    /// The number of the last trust asked.
+    trust_asks: u64,
     /// A test's hold on the hooks' answers: kept here instead of taken at once, to be given as news when the test likes.
     #[cfg(test)]
     pub deferred: Option<Vec<SessionEvent>>,
@@ -842,8 +848,6 @@ impl Ui {
         self.link.notes.launch = None;
         // Claude Code is the program of the settings (`claude_bin`), whatever its file is called.
         let is_claude = program.first().is_some_and(|p| *p == self.settings.claude_bin);
-        // The trust of a folder is Claude Code's own setting: another program does not need it.
-        if is_claude && let Err(error) = (self.link.hooks.trust)(&dir) { self.link.notes.launch = Some(format!("Could not record folder trust for {}: {error}", dir.display())); }
         let launch_name = match launch_name {
             Some(name) => name,
             None => {
@@ -858,18 +862,53 @@ impl Ui {
         let fullscreen = is_claude && self.settings.fullscreen;
         let request = SessionRequest { program: program.clone(), project_dir: dir.clone(), launch_name: launch_name.clone(), cols, rows, cell_w, cell_h,
             colors: crate::term::palette::hello_colors(), plugin_dirs, fullscreen, resume: resume.clone(), fork, prompt, claude: is_claude };
-        // The start goes to the client's worker over the window's own bus connection and the window's loop goes on; the
-        // answer is `SessionEvent::Started` of this ticket. Without the window's sessions (tests, the sample) the hook
-        // answers at once.
+        // The ticket comes with the start (`send_start`); until then it is 0, which no answer has.
+        self.link.waiting = Some(Waiting { ticket: 0, session: None, dir: dir.clone(), launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind, paste: None, reader: None });
+        self.state.launching = true;
+        // The trust of a folder is Claude Code's own setting: another program does not need it. Claude Code reads it when
+        // it starts, so the start goes after it: written off the loop (`Trusts`), the start goes when its answer comes
+        // (`take_trusts`, in the loop's pass).
+        if is_claude {
+            self.link.trust_asks += 1;
+            let number = self.link.trust_asks;
+            self.link.trusting = Some((number, Box::new(request)));
+            self.link.trusts.ask(number, &dir);
+            self.refresh_note();
+            // The answers already in (only before the window joins its loop: then the write is made in `ask`) are taken
+            // the way the loop's pass takes them; with the loop the answer is on its way and comes in a later pass.
+            self.take_trusts(cx);
+            return true;
+        }
+        if let Some(answer) = self.send_start(request) { self.answer_now(answer); }
+        self.refresh_note();
+        true
+    }
+    /// A failed trust write is the launch note; the start goes on (as in the old hub).
+    fn trusted(&mut self, dir: &Path, result: io::Result<bool>) {
+        if let Err(error) = result { self.link.notes.launch = Some(format!("Could not record folder trust for {}: {error}", dir.display())); }
+    }
+    /// The start of the session the window waits for (`link.waiting` gets its ticket). It goes to the client's worker
+    /// over the window's own bus connection and the window's loop goes on; the answer is `SessionEvent::Started` of this
+    /// ticket. Without the window's sessions (tests, the sample) the hook answers at once: that answer is returned.
+    fn send_start(&mut self, request: SessionRequest) -> Option<SessionEvent> {
         let (ticket, now) = match self.data.as_ref().and_then(super::data::Data::sessions) {
             Some(sessions) => match sessions.start(request) { Ok(ticket) => (ticket, None), Err(error) => (0, Some(Err(error))) },
             None => { self.link.tickets += 1; (self.link.tickets, Some((self.link.hooks.start)(request))) }
         };
-        self.link.waiting = Some(Waiting { ticket, session: None, dir, launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind, paste: None, reader: None });
-        self.state.launching = true;
-        if let Some(answer) = now { self.answer_now(SessionEvent::Started(ticket, answer)); }
-        self.refresh_note();
-        true
+        if let Some(waiting) = self.link.waiting.as_mut() { waiting.ticket = ticket; }
+        now.map(|answer| SessionEvent::Started(ticket, answer))
+    }
+    /// The answers of the trust writes: the start that waited for one goes now (an answer of no start waiting is let go).
+    pub(super) fn take_trusts(&mut self, cx: &mut Cx) {
+        while let Some(answer) = self.link.trusts.take() {
+            let Some((_, request)) = self.link.trusting.take_if(|(number, _)| *number == answer.number) else { continue };
+            self.trusted(&answer.dir, answer.result);
+            self.refresh_note();
+            // A hook's answer (no client: tests, the sample) is taken as at the start itself (`launch_program`).
+            if let Some(answer) = self.send_start(*request) { self.answer_now(answer); }
+            self.refresh_note();
+            self.rebuild(cx);
+        }
     }
     /// The old hub's two refusals of Resume (`sessions.rs:724-766`), in its order: the conversation runs in another
     /// terminal (the store's live record of it, the same the card of `foreign.rs` is built from: the row's `foreign_pid`)
@@ -985,6 +1024,13 @@ impl Ui {
             SessionEvent::UnitsLost(reason) => eprintln!("rustam: sessions: lost the session manager: {reason}"),
             // The client compares its list itself and sends what changed (`Removed`, `Added`).
             SessionEvent::UnitsBack => {}
+            // The sessions' bus is open and its first list compared: the tabs of the file without a live session are the
+            // dead ones now (none are judged when the bus could not be reached).
+            SessionEvent::UnitsReady(result) => {
+                let before = self.link.dead.len();
+                self.sessions_up(result.as_ref().ok().cloned());
+                out.changed |= self.link.dead.len() != before;
+            }
             // The row goes away with the model; a tab of the file becomes a dead one, with what the journal knows of it.
             SessionEvent::Alive(id, alive) => out.changed |= self.bar_alive(id, alive.clone()),
             SessionEvent::Removed(id, _) => {
@@ -1104,7 +1150,7 @@ mod tests {
         let log = starts.clone();
         ui.link.hooks.journal = Box::new(|_| Ok(None));
         ui.link.hooks.plugin = Box::new(|| None);
-        ui.link.hooks.trust = Box::new(|_| Ok(true));
+        ui.link.trusts.work = Arc::new(|_| Ok(true));
         ui.link.hooks.stop = Box::new(|_| Ok(()));
         ui.link.hooks.start = Box::new(move |request| { log.borrow_mut().push(request); let n = log.borrow().len(); Ok(PendingSession { id: format!("n{n}"), job: n as u32 }) });
         let mut cx = Cx::default();
@@ -1456,6 +1502,74 @@ mod tests {
         for pressed in [true, false] {
             ui.event(InputEvent::Key { raw: 28, keysym: 0xff0d, unshifted: 0xff0d, base: 0xff0d, keypad: false, text: None, mods: Default::default(), pressed, repeat: repeat && pressed }, cx);
         }
+    }
+    /// The sessions' bus opens off the loop: the dead tabs are judged when its first list is in (`UnitsReady`), once, and
+    /// none when the bus could not be reached.
+    #[test]
+    fn the_dead_tabs_are_judged_when_the_sessions_bus_is_ready_and_not_before() {
+        for (name, ready, dead) in [("w85-ready", Ok(vec!["t-live".to_string()]), vec!["t-dead"]), ("w85-no-bus", Err("no bus".to_string()), vec![])] {
+            let path = dir(name).file("window.json");
+            let (mut store, _) = Store::open(path.to_path_buf());
+            store.update(|w| w.tabs = vec![tab("t-live", "c-live", TabKind::New, 0), tab("t-dead", "c-x", TabKind::Resume, 1)]).unwrap();
+            let mut ui = Ui::new(Model::loading(), Arc::default(), Arc::default(), Vec::new());
+            ui.link.hooks.journal = Box::new(|_| Ok(None));
+            let mut cx = Cx::default();
+            ui.open_state(path.to_path_buf());
+            assert!(ui.link.dead.is_empty(), "{name}: the bus is not open yet, nothing is judged");
+            ui.session_event(SessionEvent::UnitsReady(ready), &mut cx);
+            let ids: Vec<&str> = ui.link.dead.iter().map(|d| d.tab.session.as_str()).collect();
+            assert_eq!(ids, dead, "{name}");
+            if !dead.is_empty() {
+                ui.session_event(SessionEvent::UnitsReady(Ok(Vec::new())), &mut cx);
+                assert_eq!(ui.link.dead.len(), dead.len(), "{name}: judged once");
+            }
+        }
+    }
+    /// A Claude start writes the trust of its folder on a worker and goes when the answer is back ("+" dimmed meanwhile);
+    /// a failed write is the launch note and the start still goes.
+    #[test]
+    fn a_claude_start_waits_for_its_folder_trust_written_off_the_loop() {
+        let (mut ui, mut cx, starts, _path) = window("w85-trust", |_| {});
+        let mut loop_ = calloop::EventLoop::<()>::try_new().unwrap();
+        ui.link.trusts.attach(&loop_.handle());
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = written.clone();
+        ui.link.trusts.work = Arc::new(move |dir| { seen.lock().unwrap().push(dir.to_path_buf()); Err(io::Error::other("read-only file")) });
+        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert!(ui.link.is_waiting() && ui.state.launching, "\"+\" is dimmed while the trust is written");
+        assert!(starts.borrow().is_empty(), "the start waits for the trust: Claude Code reads it when it starts");
+        assert!(!ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx), "no second start meanwhile");
+        loop_.dispatch(Some(Duration::from_secs(10)), &mut ()).unwrap();
+        ui.take_trusts(&mut cx);
+        assert_eq!(*written.lock().unwrap(), [PathBuf::from(P)]);
+        assert_eq!(starts.borrow().len(), 1, "the start went after the answer");
+        assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("Could not record folder trust for /w/p: read-only file")), "{:?}", ui.state.note);
+        ui.session_event(SessionEvent::Added("n1".into(), welcome()), &mut cx);
+        assert!(!ui.link.is_waiting() && !ui.state.launching, "the start answered by its ticket came up");
+    }
+    /// The start waits for the answer of its own trust: a stray answer (another number) is let go, and the start goes
+    /// only with its own; a Codex start asks no trust and goes at once.
+    #[test]
+    fn a_claude_start_goes_only_with_the_answer_of_its_own_trust() {
+        let (mut ui, mut cx, starts, _path) = window("w85-trust-number", |_| {});
+        let mut loop_ = calloop::EventLoop::<()>::try_new().unwrap();
+        ui.link.trusts.attach(&loop_.handle());
+        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        loop_.dispatch(Some(Duration::from_secs(10)), &mut ()).unwrap();
+        let own = ui.link.trusts.take().expect("the trust was answered");
+        ui.take_trusts(&mut cx);
+        assert!(starts.borrow().is_empty() && ui.link.is_waiting(), "no answer taken: the start waits");
+        ui.link.trusts.hand_in(super::super::trust::Answer { number: own.number + 7, dir: own.dir.clone(), result: Ok(true) });
+        ui.take_trusts(&mut cx);
+        assert!(starts.borrow().is_empty() && ui.link.is_waiting(), "an answer of another number is not this start's");
+        ui.link.trusts.hand_in(own);
+        ui.take_trusts(&mut cx);
+        assert_eq!(starts.borrow().len(), 1, "its own answer lets it go");
+        assert!(ui.state.note.is_none(), "{:?}", ui.state.note);
+        ui.session_event(SessionEvent::Added("n1".into(), welcome()), &mut cx);
+        ui.link.trusts.work = Arc::new(|_| panic!("Codex needs no trust of Claude Code"));
+        assert!(ui.begin_program(vec!["codex".into()], P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert_eq!(starts.borrow().len(), 2, "not Claude Code: no trust to wait for");
     }
     /// A4-01: a start whose session ends before this window is attached to it, or whose socket does not take the window,
     /// is over: "+" works again, the reason is told, and the next start goes.
