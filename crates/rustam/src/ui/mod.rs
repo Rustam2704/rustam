@@ -423,10 +423,9 @@ impl Ui {
         Self { win_focus: false, pane_focus_told: false, touch_term: Vec::new(), touch: touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, grab: false, over_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, tree_grab: false, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
-        if let Some(due) = self.schedule.start(cx.now()) { cx.request_timer_at(due); }
+        self.schedule.start(cx.now());
         // The ring's 5-minute re-read starts with the window (`Usage::arm`; nothing on the sample window).
         self.usage.arm(cx.now());
-        self.request_dues(cx);
     }
     /// Take the data from the hub's store and watch it for changes (joins the loop in `attach`).
     pub fn live_data(&mut self, paths: rustam_data::load::Paths) { self.registry = registry::Gate::real(paths.clone()); self.data =Some(Data::new(paths, self.stats.clone())); self.model = Model::loading(); self.account = account::Strip::default(); self.usage.go_live(); self.trash.go_live(&rustam_data::write::empty_trash_access(&rustam_data::store::sessions_fs::trash_root())); self.root = self.compose(self.work_rect(&self.laid)); }
@@ -462,11 +461,10 @@ impl Ui {
     /// (`Pane::due`): a term the node dropped (a released trough) is not asked for again.
     fn with_pane<R>(&mut self, cx: &mut Cx, f: impl FnOnce(&mut Pane, &mut Cx) -> R) -> Option<R> {
         let open = self.pane.as_mut()?;
-        let others = cx.take_timer();
         let out = f(&mut open.pane, cx);
-        cx.take_timer();
+        // The node's times are read from it (`Pane::due`), not from what it asked: a term it dropped leaves `pane_due`,
+        // and with it the window's slot (`Ui::due`).
         self.pane_due = open.pane.due();
-        for at in others.into_iter().chain(self.pane_due) { cx.request_timer_at(at); }
         // What the node asked of the window meanwhile (its toast, its context menu: `term::Ask`).
         let asks = self.pane.as_mut().map(|open| open.pane.take_asks()).unwrap_or_default();
         for ask in asks { self.pane_asked(ask, cx); }
@@ -1135,9 +1133,9 @@ impl Content for Ui {
         if self.save_timer(now) { self.rebuild(cx); }
         self.overview_leave(cx);
         self.sync_pane_focus(cx);
-        self.request_dues(cx);
         self.ask_save_time(cx);
     }
+    fn dues(&self) -> crate::app::Dues { crate::app::Dues::Full(self.due()) }
     fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]) {
         let rects: Vec<RectPx> = damage.iter().copied().map(tree_rect).collect();
         let pane = self.pane.as_mut().map(|open| (open.tree_id, &mut open.pane));
@@ -1383,9 +1381,9 @@ mod tests {
         let mut cx = Cx::default(); ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         cx.take_deadline();
         ui.initial(&mut cx);
-        assert!(cx.take_timer().is_some() && cx.take_deadline().is_none());
+        assert!(ui.due().is_some() && cx.take_deadline().is_none());
         ui.timer(Instant::now(), &mut cx);
-        assert!(cx.take_timer().is_some_and(|due| due > t0 + Duration::from_millis(250)), "next action asked for by timer, after the wait");
+        assert!(ui.due().is_some_and(|due| due > t0 + Duration::from_millis(250)), "next action told to the timer, after the wait");
         assert!(cx.take_deadline().is_none());
     }
     #[test]

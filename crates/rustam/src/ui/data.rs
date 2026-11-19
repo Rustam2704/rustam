@@ -1010,22 +1010,21 @@ mod ui_tests {
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         ui.run_script(ScriptAction::SelectSession(0), &mut cx);
         assert!(ui.pane.is_some());
-        cx.take_timer();
-        ui.initial(&mut cx); cx.take_timer();
+        ui.initial(&mut cx);
         ui.timer(Instant::now(), &mut cx);
-        let script_due = cx.take_timer().expect("the next script action is asked for");
+        let script_due = ui.due().expect("the next script action is asked for");
         let node_due = script_due - std::time::Duration::from_millis(200);
         ui.pane_due = Some(node_due);
         ui.timer(node_due, &mut cx);
         assert_eq!(ui.pane_due, None, "the node's time was served");
         assert_eq!(ui.schedule.done(), 1, "the script's time had not come");
-        assert_eq!(cx.take_timer(), Some(script_due), "and it is asked for again");
+        assert_eq!(ui.due(), Some(script_due), "and it is asked for again");
         let node_next = script_due + std::time::Duration::from_millis(400);
         ui.pane_due = Some(node_next);
         ui.timer(script_due, &mut cx);
         assert_eq!(ui.schedule.done(), 2, "the script's action ran");
         assert_eq!(ui.pane_due, Some(node_next), "the node's later time stays");
-        assert_eq!(cx.take_timer(), Some(node_next));
+        assert_eq!(ui.due(), Some(node_next));
         assert!(ui.pane.is_some());
     }
     #[test]

@@ -236,6 +236,43 @@ fn text_wrap_changes_column_height_and_ellipsis_shrinks() {
     assert_eq!(rect(&laid, 12).w, 20);
 }
 
+/// The row of a session in a narrow column (the old hub's `clip.rs` lets the column go to 0, GTK's `size_allocate` still
+/// gives the row its minimum): the name keeps a whole "…" and what does not fit on the right is clipped by the clip around
+/// the row. Before, the fill got only its `min` (0): 3 px at 90, nothing at 62.
+#[test]
+fn a_fill_in_a_narrow_row_keeps_its_contents_least_width_and_the_rest_is_clipped() {
+    let session_row = |w: i32| {
+        let mut labels = node(3, Kind::Col);
+        labels.size.w = AxisRule::new(SizeRule::Fill(1));
+        labels.children = vec![text_node(4, 10, false, true), text_node(5, 12, false, true)];
+        let mut row = node(1, Kind::Row);
+        row.size.w = AxisRule::new(SizeRule::Fill(1));
+        row.flex.gap = 7.0;
+        row.style.padding = Edges { left: 6.0, top: 0.0, right: 8.0, bottom: 0.0 };
+        row.children = vec![fixed(node(2, Kind::Stack), 32.0, 32.0), labels, fixed(node(6, Kind::Stack), 27.0, 34.0)];
+        let mut clip = node(0, Kind::Clip);
+        clip.children = vec![row];
+        layout_at(&clip, w, 40)
+    };
+    for w in [90, 62] {
+        let laid = session_row(w);
+        // TestMeasure: 7 px a character, so the "…" is 7 px.
+        assert_eq!((rect(&laid, 3).x, rect(&laid, 3).w), (45, 7), "at {w} px the labels keep the width of the \"…\"");
+        assert_eq!(rect(&laid, 4).w, 7, "the name is as wide as its \"…\"");
+        assert_eq!(rect(&laid, 6).x, 59, "the right column follows; past the edge it is clipped");
+        let right = laid.items.iter().find(|i| i.key == key(6)).unwrap();
+        assert_eq!(right.clip.right(), w, "clipped by the clip around the row");
+    }
+    // A wide column: the fill takes what is left, as before.
+    assert_eq!(rect(&session_row(300), 3).w, 300 - 14 - 14 - 32 - 27);
+    // A fill whose content cannot shrink (a plain text) keeps its whole width beside a fixed child.
+    let mut row = node(10, Kind::Row);
+    let mut plain = text_node(12, 5, false, false);
+    plain.size.w = AxisRule::new(SizeRule::Fill(1));
+    row.children = vec![fixed(node(11, Kind::Stack), 80.0, 10.0), plain];
+    assert_eq!(rect(&layout_at(&row, 100, 20), 12).w, 35);
+}
+
 #[test]
 fn wrap_eight_columns() {
     let mut row = node(0, Kind::Row);

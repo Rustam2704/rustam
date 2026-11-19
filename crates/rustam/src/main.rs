@@ -179,8 +179,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         let [records, gone, bg_changed, bg, tasks, loads] = ui_stats.events();
         println!("cpu_ms={} events: records={records} gone={gone} bg_changed={bg_changed} bg={bg} tasks={tasks} full_loads={loads}", ui::data::cpu_ms().map_or_else(|| "?".to_string(), |v| v.to_string()));
         println!(
-            "commits={} frame_signals={} ticks={} damage_pixels={} tree_rebuilds={} layouts={} marked_area={} player_renders={} cache_hits={}",
-            stats.commits, stats.frames, stats.ticks, stats.damage_pixels, rebuilds, layouts, marked_area, renders, cache_hits
+            "commits={} frame_signals={} ticks={} timers={} damage_pixels={} tree_rebuilds={} layouts={} marked_area={} player_renders={} cache_hits={}",
+            stats.commits, stats.frames, stats.ticks, stats.timers, stats.damage_pixels, rebuilds, layouts, marked_area, renders, cache_hits
         );
     }
     Ok(())

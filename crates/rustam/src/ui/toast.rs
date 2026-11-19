@@ -175,12 +175,12 @@ impl super::Ui {
     fn toast_with(&mut self, text: impl Into<String>, error: bool, cx: &mut crate::app::Cx) { self.toast_button_with(text, error, None, cx); }
     /// A toast with a button (`label`, `action`): it stays 8 s, a click on the button runs the action and closes it.
     pub fn toast_button_with(&mut self, text: impl Into<String>, error: bool, button: Option<ToastButton>, cx: &mut crate::app::Cx) {
-        if self.toasts.push_with(text, error, button, cx.now()) { self.request_dues(cx); self.rebuild(cx); }
+        if self.toasts.push_with(text, error, button, cx.now()) { self.rebuild(cx); }
     }
     /// A step of a long run of the window (the batch of summaries): it replaces the run's step before it instead of
     /// waiting behind it (`Toasts::push_progress`).
     pub(super) fn toast_progress(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) {
-        if self.toasts.push_progress(text, cx.now()) { self.request_dues(cx); self.rebuild(cx); }
+        if self.toasts.push_progress(text, cx.now()) { self.rebuild(cx); }
     }
     /// A problem of the hub's `config.toml` (at the start, and when a new load brings a new one): a toast with "OK", as
     /// the old hub's `config_problem`.
@@ -190,20 +190,19 @@ impl super::Ui {
     /// A click on the button of the toast (the script's `toast-button`): the toast goes, its action runs.
     pub(super) fn toast_button(&mut self, cx: &mut crate::app::Cx) -> bool {
         let Some(action) = self.toasts.press(cx.now()) else { return false };
-        self.request_dues(cx);
         action(self, cx);
         true
     }
-    /// The exact times of the four owners of the loop's one slot — the script, the terminal node, the toasts, the
-    /// finger's long touch — are asked together, so whoever asks last does not wipe the others out.
-    pub(super) fn request_dues(&self, cx: &mut crate::app::Cx) {
-        for due in self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).chain(self.touch.due()).chain(self.tip.due()).chain(self.usage.due()).chain(self.reader.edge_due()) { cx.request_timer_at(due); }
+    /// The earliest exact time of all the owners of the loop's one slot — the script, the terminal node, the toasts, the
+    /// finger's long touch, the tooltip, the usage ring, the reader's scroll past the edge, the state file's save. Each owner
+    /// holds its own time; the window reads them all after every call (`Content::dues`), so a time an owner dropped (a
+    /// toast clicked away, a released trough) wakes nothing, and nobody's time wipes another's out.
+    pub(super) fn due(&self) -> Option<Instant> {
+        self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).chain(self.touch.due()).chain(self.tip.due()).chain(self.usage.due()).chain(self.reader.edge_due()).chain(self.save_due()).min()
     }
     /// A click on the toast closes it at once.
     pub(super) fn toast_clicked(&mut self, cx: &mut crate::app::Cx) -> bool {
-        let changed = self.toasts.dismiss(cx.now());
-        if changed { self.request_dues(cx); }
-        changed
+        self.toasts.dismiss(cx.now())
     }
 }
 
@@ -288,16 +287,16 @@ mod tests {
         ui.pane_due = Some(t0 + secs(20));
         ui.toast("Path copied!", &mut cx);
         let (toast_due, script_due) = (ui.toasts.due().unwrap(), ui.schedule.due().unwrap());
-        assert_eq!(cx.take_timer(), Some(toast_due.min(script_due)), "the earliest of the three is asked");
+        assert_eq!(ui.due(), Some(toast_due.min(script_due)), "the earliest of the three is asked");
         assert!(toast_due < script_due);
         // The toast's moment comes: it goes, the others stay in their owners and are asked again, the toast's is not.
         ui.timer(toast_due + Duration::from_millis(1), &mut cx);
         assert!(ui.toasts.current().is_none() && ui.toasts.due().is_none());
         assert_eq!((ui.schedule.due(), ui.pane_due), (Some(script_due), Some(t0 + secs(20))));
-        assert_eq!(cx.take_timer(), Some(script_due));
+        assert_eq!(ui.due(), Some(script_due));
         // Asked together again: the earliest wins and nothing is lost in the owners.
         ui.toast("again", &mut cx);
-        assert_eq!(cx.take_timer(), ui.schedule.due().into_iter().chain(ui.pane_due).chain(ui.toasts.due()).min());
+        assert_eq!(ui.due(), ui.schedule.due().into_iter().chain(ui.pane_due).chain(ui.toasts.due()).min());
         assert!(ui.pane_due.is_some() && ui.toasts.due().is_some() && ui.schedule.due().is_some());
     }
     #[test]

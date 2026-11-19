@@ -325,17 +325,16 @@ fn the_reset_column_is_the_time_of_the_reset_and_a_sections_line_stands_under_it
 fn the_ring_reads_claude_every_five_minutes_on_one_time_of_its_own() {
     let (mut ui, mut cx) = rig();
     let five = Duration::from_secs(300);
-    cx.take_timer();
     ui.initial(&mut cx);
     let due = ui.usage.due().expect("set when the window starts");
     assert_eq!(due, cx.now() + five, "counted from the start's pass");
-    assert_eq!(cx.take_timer(), Some(due), "handed to the loop's one slot");
+    assert_eq!(ui.due(), Some(due), "handed to the loop's one slot");
     ui.timer(due - Duration::from_millis(1), &mut cx);
     assert!(ui.usage.asked.is_empty(), "nothing before its time");
-    assert_eq!(cx.take_timer(), Some(due), "asked for again");
+    assert_eq!(ui.due(), Some(due), "asked for again");
     ui.timer(due, &mut cx);
     assert_eq!(ui.usage.asked, [Source::Claude], "the time came: Claude is read, nothing else");
-    assert_eq!((ui.usage.due(), cx.take_timer()), (Some(due + five), Some(due + five)), "and the time is set again");
+    assert_eq!((ui.usage.due(), ui.due()), (Some(due + five), Some(due + five)), "and the time is set again");
     // Its reading still goes: the next time does not ask a second one, and is set again.
     ui.timer(due + five, &mut cx);
     assert_eq!(ui.usage.asked, [Source::Claude]);
@@ -349,7 +348,7 @@ fn the_sample_window_sets_no_ring_time() {
     let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
     let mut cx = Cx::default();
     ui.initial(&mut cx);
-    assert!(ui.usage.due().is_none() && cx.take_timer().is_none());
+    assert!(ui.usage.due().is_none() && ui.due().is_none());
 }
 #[test]
 fn every_row_of_a_limit_carries_its_tooltip() {

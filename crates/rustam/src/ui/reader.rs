@@ -2102,7 +2102,6 @@ impl Ui {
         }
         let inside = Point { x: p.x, y: p.y.clamp(area.y, (area.bottom() - 1).max(area.y)) };
         if let Some((spot, rows)) = self.reader_spot(inside, cx) && self.reader.ready_mut().is_some_and(|r| r.drag_to(spot, &rows)) { self.rebuild(cx); }
-        self.request_dues(cx);
     }
     /// The loop's slot came: when the moment of the drag's next step is here, the reader scrolls on to the held pointer
     /// (`reader_drag` at its last point). True when it was the drag's moment.
@@ -3255,12 +3254,12 @@ mod tests {
         let end = |ui: &Ui| { let (a, b) = ready_of(ui).chosen.unwrap(); a.min(b) };
         let (o1, e1) = (offset(&ui), end(&ui));
         let due = ui.reader.edge_due().expect("out and scrolled: the moment of the next step");
-        assert!(cx.take_timer().is_some_and(|t| t <= due), "the moment goes to the loop's slot");
+        assert!(ui.due().is_some_and(|t| t <= due), "the moment goes to the loop's slot");
         ui.timer(due, &mut cx);
         let (o2, e2) = (offset(&ui), end(&ui));
         assert!(o2 < o1 && e2 < e1, "the first moment: scrolled up, the selection grew ({o1} {o2} {e1:?} {e2:?})");
         let next = ui.reader.edge_due().expect("still out: the next moment");
-        assert!(next > due && cx.take_timer().is_some_and(|t| t <= next));
+        assert!(next > due && ui.due().is_some_and(|t| t <= next));
         ui.timer(next, &mut cx);
         let (o3, e3) = (offset(&ui), end(&ui));
         assert!(o3 < o2 && e3 < e2, "the second moment: again ({o2} {o3} {e2:?} {e3:?})");

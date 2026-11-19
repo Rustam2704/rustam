@@ -7,8 +7,8 @@
 //!   out and painted by the same tree as in `Ui`;
 //! - the state is this window's own: the open menu (`menu`, one field), the toast queue (`toasts`), the tree's hover and
 //!   press (`tree`); `Ui` keeps its own of each;
-//! - the loop's one exact-time slot is shared by the node, the toasts and the script: their times are asked together
-//!   (`request_dues`), as in `Ui`;
+//! - the loop's one exact-time slot is shared by the node, the toasts and the script: each holds its own time and the
+//!   window reads the earliest of them after every call (`Content::dues`), as in `Ui`;
 //! - the input: an open menu takes the keyboard whole (Esc closes it) and the pointer; a right press outside it
 //!   closes it and goes on to the terminal (which may open the next one); otherwise everything is the node's, the
 //!   whole window being the terminal (as in `Ui`, the toast over the terminal takes no click and goes by its time).
@@ -17,7 +17,7 @@ use std::time::Instant;
 use calloop::LoopHandle;
 use rustam_tree::{Action, Button, Color, Kind, Laid, Leaf, Node, Outcome, Point, RectPx, SizePx, TermSpec, TreeState, diff, layout_with_state, paint, reconcile};
 use crate::anim::{Players, RenderStats};
-use crate::app::{Canvas, Content, Cx, Rect, Size};
+use crate::app::{Canvas, Content, Cx, Dues, Rect, Size};
 use crate::term::{Ask, Pane};
 use crate::wl::Win;
 use crate::wl::input::{InputEvent, TouchPhase};
@@ -72,7 +72,7 @@ impl Attached {
     }
     /// The script starts with the window.
     pub fn initial(&mut self, cx: &mut Cx) {
-        if let Some(due) = self.schedule.start(cx.now()) { cx.request_timer_at(due); }
+        self.schedule.start(cx.now());
     }
     /// The tree of the window: the terminal's leaf over the whole window, over it the node's menu, then the toast centred
     /// at the bottom of the window.
@@ -104,15 +104,12 @@ impl Attached {
         let scale = self.scale120;
         self.with_pane(cx, |pane, cx| pane.set_rect(rect, scale, cx));
     }
-    /// Run a call on the node: its own exact time is kept apart and asked again with the others; what it asked of the
+    /// Run a call on the node: its own exact time is read from it and kept apart from the others; what it asked of the
     /// window meanwhile is shown.
     fn with_pane<R>(&mut self, cx: &mut Cx, f: impl FnOnce(&mut Pane, &mut Cx) -> R) -> R {
-        let others = cx.take_timer();
         let out = f(&mut self.pane, cx);
-        // The node's own request is read from it: a term it dropped (a released trough) is not asked for again.
-        cx.take_timer();
+        // Read from the node, not from what it asked: a term it dropped (a released trough) leaves the window's slot.
         self.pane_due = self.pane.due();
-        for at in others.into_iter().chain(self.pane_due) { cx.request_timer_at(at); }
         for ask in self.pane.take_asks() { self.pane_asked(ask, cx); }
         out
     }
@@ -130,10 +127,11 @@ impl Attached {
         }
     }
     fn toast(&mut self, text: impl Into<String>, cx: &mut Cx) {
-        if self.toasts.push_with(text, false, None, cx.now()) { self.request_dues(cx); self.rebuild(cx); }
+        if self.toasts.push_with(text, false, None, cx.now()) { self.rebuild(cx); }
     }
-    fn request_dues(&self, cx: &mut Cx) {
-        for due in self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()) { cx.request_timer_at(due); }
+    /// The earliest time of the window's three owners of the loop's slot.
+    fn due(&self) -> Option<Instant> {
+        self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).min()
     }
     fn close_menu(&mut self, cx: &mut Cx) -> bool {
         if self.menu.take().is_none() { return false; }
@@ -155,7 +153,7 @@ impl Attached {
                 Action::DismissOverlay(id) if id == menu::menu_key() => { self.menu = None; changed = true; }
                 Action::Click(key) | Action::DoubleClick(key) => {
                     if let Some(k) = self.menu.as_ref().and_then(|m| menu::item_index(key, m.items.len())) { self.choose_item(k, cx); }
-                    else if key == toast::toast_key() && self.toasts.dismiss(cx.now()) { self.request_dues(cx); changed = true; }
+                    else if key == toast::toast_key() && self.toasts.dismiss(cx.now()) { changed = true; }
                 }
                 _ => {}
             }
@@ -268,8 +266,8 @@ impl Content for Attached {
             self.with_pane(cx, |pane, cx| pane.timer(now, cx));
         }
         if self.toasts.expire(now) { self.rebuild(cx); }
-        self.request_dues(cx);
     }
+    fn dues(&self) -> Dues { Dues::Full(self.due()) }
     fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]) {
         let rects: Vec<RectPx> = damage.iter().copied().map(tree_rect).collect();
         let mut painter = CanvasPainter::new(canvas, &mut self.players, Some((self.tree_id, &mut self.pane)), None);
@@ -355,7 +353,7 @@ mod tests {
         let item = w.laid.get(toast::toast_key()).expect("the toast is laid out");
         assert!(item.overlay.is_some_and(|o| !o.modal) && item.rect.bottom() <= 500 && item.rect.y > 380, "{:?}", item.rect);
         let due = w.toasts.due().expect("the toast asks for its time");
-        assert!(cx.take_timer().is_some_and(|at| at <= due), "its time goes to the loop's one slot");
+        assert!(matches!(w.dues(), Dues::Full(Some(at)) if at <= due), "its time goes to the loop's one slot");
         w.timer(due, &mut cx);
         assert!(!w.toasts.is_shown() && w.laid.get(toast::toast_key()).is_none());
         assert!(cx.take_marks(Rect::new(0, 0, 800, 500)).iter().any(|r| r.y1 > 380), "the place of the toast is drawn again");
