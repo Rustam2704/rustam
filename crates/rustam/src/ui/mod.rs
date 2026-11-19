@@ -76,7 +76,7 @@ impl UiStats {
 }
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64) }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave }
 /// The two side columns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side { Projects, Sessions }
@@ -201,6 +201,8 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
                 Ok(ScriptAction::Touch(phase, Some((x.parse().map_err(|_| "invalid touch X")?, y.parse().map_err(|_| "invalid touch Y")?))))
             },
             ["touch-up"] => Ok(ScriptAction::Touch(TouchPhase::Up, None)),
+            // `leave`: the pointer leaves the window without the release (a compositor that breaks the grab).
+            ["leave"] => Ok(ScriptAction::Leave),
             ["new-session"] => Ok(ScriptAction::NewSession),
             ["new-dialog"] => Ok(ScriptAction::NewDialog),
             // `new-project`: the dialog of a new project; `new-project-here N`: the same from the menu of project N.
@@ -413,8 +415,6 @@ impl Ui {
     pub fn apply_model(&mut self, mut next: Model, cx: &mut Cx) -> bool {
         self.inject_dead(&mut next);
         if next == self.model { return false; }
-        // The row in the hand was taken from the old list: a new model ends the drag.
-        self.reorder_cancel();
         let first = self.model.loading && !next.loading;
         self.model = next;
         self.icons.retain(&self.model.projects);
@@ -433,6 +433,8 @@ impl Ui {
         if self.state.reading.is_some() && self.state.reading != self.state.selected_session { self.state.reading = None; }
         let by_owner = self.resolve_want().unwrap_or(false);
         self.sync_pane(by_owner);
+        // The row in the hand stays while the new lists (and the selection they follow) still have it.
+        self.reorder_keep();
         self.rebuild(cx);
         true
     }
@@ -791,6 +793,7 @@ impl Ui {
             ScriptAction::MenuClose => self.script_menu_close(cx),
             ScriptAction::TermMenu(x, y) => self.script_term_menu(x, y, cx),
             ScriptAction::ReaderMenu(x, y) => self.script_reader_menu(x, y, cx),
+            ScriptAction::Leave => { self.event(InputEvent::PointerLeave, cx); (0, 0) }
             ScriptAction::TermText(text) => { self.with_pane(cx, |pane, cx| pane.script_output(text.as_bytes(), cx)); (0, 0) }
             ScriptAction::ReaderSearch(text) => { let m = TextMeasure::new(cx, &self.measures); let done = self.reader.search(&text, &m, self.state.scale120); if done { self.rebuild(cx) } else { (0, 0) } }
             ScriptAction::ReaderStep(dir) => { let m = TextMeasure::new(cx, &self.measures); let done = self.reader.step(dir, &m, self.state.scale120); if done { self.rebuild(cx) } else { (0, 0) } }
@@ -955,8 +958,8 @@ impl Ui {
         let pointer = matches!(ev, InputEvent::PointerEnter { .. } | InputEvent::PointerMove { .. } | InputEvent::PointerLeave | InputEvent::Wheel { .. } | InputEvent::PointerButton { button: 0x110 | 0x111, .. });
         let out = match ev {
             InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => self.state.tree.pointer_move(&self.laid, self.point(x, y)),
-            // The pointer left the window: a row in the hand is let go with nothing asked of the registry.
-            InputEvent::PointerLeave => { let held = self.reorder_cancel(); let mut out = self.state.tree.pointer_leave(&self.laid); out.changed |= held; out }
+            // The pointer left the window (the gestures held were let go in `event`): the tree forgets its hover and capture.
+            InputEvent::PointerLeave => self.state.tree.pointer_leave(&self.laid),
             InputEvent::PointerButton { x, y, button, pressed } if button == 0x110 || button == 0x111 => self.state.tree.button(&self.laid, pressed, self.point(x, y), if button == 0x110 { Button::Primary } else { Button::Secondary }, cx.now().saturating_duration_since(self.started)),
             InputEvent::Wheel { x, y, horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels } => {
                 let dx = if horizontal_pixels != 0.0 { horizontal_pixels as i32 } else { (horizontal_steps * 40.0) as i32 };
@@ -995,6 +998,13 @@ impl Content for Ui {
         self.rebuild(cx);
     }
     fn event(&mut self, ev: InputEvent, cx: &mut Cx) {
+        // The pointer left the window or the window lost the keyboard: a button held over the window is no longer its own (a
+        // compositor that breaks the grab, as the overview, Alt+Tab or the lock screen, sends the leave without the release).
+        // Every gesture the window holds is let go here, in one place, before anything takes the event: the drag on the
+        // reader's text with its scroll past the edge, the press in its search field, the row in the hand; and, on the leave,
+        // which side a held button belongs to (the tree forgets its capture, the terminal node is told the leave below).
+        if matches!(ev, InputEvent::PointerLeave | InputEvent::KeyboardFocus(false)) && (self.reader_let_go(cx) | self.reorder_cancel()) { self.rebuild(cx); }
+        if matches!(ev, InputEvent::PointerLeave) { self.grab = false; self.tree_grab = false; }
         if let InputEvent::KeyboardFocus(focused) = ev {
             self.win_focus = focused;
             if !focused && (self.close_menu() | self.close_chrome() | self.icon_close(cx) | self.move_close(cx) | self.quick_close(cx) | self.end_edit(true, cx) | self.search_blur(cx)) { self.rebuild(cx); }

@@ -1847,6 +1847,17 @@ impl Ui {
         self.reader_drag(p, now, cx);
         true
     }
+    /// The window lets go every gesture it holds (`Ui::event`: the pointer left the window or the window lost the keyboard, so
+    /// the release will not come): the drag on the text ends as its release would, its selection kept and given to the primary
+    /// selection, and with the drag goes the moment of its scroll past the edge (`edge_due`); a press held in the search field
+    /// ends the same way. True when the view changed.
+    pub(super) fn reader_let_go(&mut self, cx: &mut Cx) -> bool {
+        let Some(ready) = self.reader.ready_mut() else { return false };
+        let field = if ready.find_pointer.release() { ready.find.selected_text() } else { None };
+        let (cleared, text) = ready.release();
+        for text in field.into_iter().chain(text) { cx.copy(Board::Primary, text); }
+        cleared
+    }
     /// The place of the search field's editor under the device point `p` (see `field_pos`).
     fn find_pos_at(&self, p: Point, cx: &Cx) -> Option<Pos> {
         let text = self.laid.get(find_text_key())?.rect;
@@ -2978,6 +2989,48 @@ mod tests {
         ui.event(InputEvent::PointerMove { x: from.0, y: from.1 }, &mut cx);
         assert!(ui.reader.edge_due().is_none(), "back inside: no moment");
         ui.event(InputEvent::PointerButton { x: from.0, y: from.1, button: 0x110, pressed: false }, &mut cx);
+    }
+    /// The compositor broke the grab (the overview, Alt+Tab): the leave comes without the release. The drag on the text ends
+    /// there as its release would (the selection kept, given to the primary selection), the scroll past the edge has no moment
+    /// any more, and the moves after it select nothing; a press held in the search field ends the same way.
+    #[test]
+    fn the_pointer_leaving_mid_drag_ends_the_drag_its_scroll_and_the_press_in_the_search_field() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let ids = ui.reader.paragraphs();
+        let from = centre(&ui, para_key(*ids.last().unwrap()).child_text("text"));
+        let top = ui.laid.get(READER_SCROLL).unwrap().rect;
+        ui.event(InputEvent::PointerMove { x: from.0, y: from.1 }, &mut cx);
+        ui.event(InputEvent::PointerButton { x: from.0, y: from.1, button: 0x110, pressed: true }, &mut cx);
+        let above = f64::from(top.y) - 300.0;
+        ui.event(InputEvent::PointerMove { x: from.0, y: above }, &mut cx);
+        let due = ui.reader.edge_due().expect("out and scrolled: the moment of the next step");
+        let chosen = ready_of(&ui).chosen;
+        assert!(chosen.is_some());
+        cx.take_copies();
+        ui.event(InputEvent::PointerLeave, &mut cx);
+        assert!(!ui.reader.dragging() && ui.reader.edge_due().is_none(), "the leave ends the drag and its moment");
+        assert_eq!(ready_of(&ui).chosen, chosen, "the selection made stays");
+        assert!(matches!(cx.take_copies().as_slice(), [(Board::Primary, _)]), "and goes to the primary selection, as at the release");
+        let offset = ready_of(&ui).pager.offset();
+        ui.timer(due, &mut cx);
+        assert_eq!(ready_of(&ui).pager.offset(), offset, "the slot that comes after the leave scrolls nothing");
+        ui.event(InputEvent::PointerEnter { x: from.0, y: from.1 }, &mut cx);
+        ui.event(InputEvent::PointerMove { x: from.0, y: f64::from(top.y) + 5.0 }, &mut cx);
+        assert_eq!(ready_of(&ui).chosen, chosen, "a move without the button selects nothing");
+        // The same with the press in the search field.
+        let field = centre(&ui, find_key());
+        ui.event(InputEvent::PointerMove { x: field.0, y: field.1 }, &mut cx);
+        ui.event(InputEvent::PointerButton { x: field.0, y: field.1, button: 0x110, pressed: true }, &mut cx);
+        assert!(ready_of(&ui).find_pointer.held());
+        ui.event(InputEvent::PointerLeave, &mut cx);
+        assert!(!ready_of(&ui).find_pointer.held(), "the leave ends the press in the field");
+        // The window losing the keyboard lets the drag on the text go too.
+        ui.event(InputEvent::PointerMove { x: from.0, y: from.1 }, &mut cx);
+        ui.event(InputEvent::PointerButton { x: from.0, y: from.1, button: 0x110, pressed: true }, &mut cx);
+        assert!(ui.reader.dragging());
+        ui.event(InputEvent::KeyboardFocus(false), &mut cx);
+        assert!(!ui.reader.dragging(), "the focus lost ends the drag");
     }
     /// A click in the search field puts its caret between the characters nearest to the pointer (not on the caret's mark);
     /// two clicks select the word, three the whole text, a drag the characters to the pointer.
