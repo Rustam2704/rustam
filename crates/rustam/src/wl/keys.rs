@@ -7,11 +7,29 @@ use super::input::InputEvent;
 pub struct Layouts {
     keymap: Option<xkb::Keymap>,
     layout: u32,
+    /// The layout that stands for the kitty protocol's base layout key.
+    base: u32,
+}
+
+/// The kitty protocol defines the base layout key by the standard PC-101 (US) layout.
+/// The compositor's set has no such fixed member, so the first layout whose A key
+/// gives a Latin letter stands for it; without one, the first layout.
+fn latin_layout(keymap: &xkb::Keymap) -> u32 {
+    let key_a = xkb::Keycode::new(30 + 8);
+    (0..keymap.num_layouts())
+        .find(|&layout| {
+            keymap
+                .key_get_syms_by_level(key_a, layout, 0)
+                .first()
+                .is_some_and(|sym| (u32::from(b'a')..=u32::from(b'z')).contains(&sym.raw()))
+        })
+        .unwrap_or(0)
 }
 
 impl Layouts {
     pub fn set_keymap(&mut self, text: &str) {
         self.layout = 0;
+        self.base = 0;
         self.keymap = if text.contains('\0') {
             None
         } else {
@@ -22,6 +40,9 @@ impl Layouts {
                 xkb::KEYMAP_COMPILE_NO_FLAGS,
             )
         };
+        if let Some(keymap) = &self.keymap {
+            self.base = latin_layout(keymap);
+        }
     }
 
     pub fn set_layout(&mut self, layout: u32) {
@@ -43,7 +64,7 @@ impl Layouts {
                 .first()
                 .map_or(0, |sym| sym.raw())
         };
-        (symbol(self.layout), symbol(0))
+        (symbol(self.layout), symbol(self.base))
     }
 }
 
@@ -96,20 +117,38 @@ mod tests {
     use super::*;
     use crate::wl::input::Modifiers;
 
-    fn test_layouts() -> Layouts {
+    fn layouts_of(names: &str) -> Layouts {
         let keymap = xkb::Keymap::new_from_names(
             &xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             "",
             "",
-            "us,ru",
+            names,
             "",
             None,
             xkb::KEYMAP_COMPILE_NO_FLAGS,
         )
-        .expect("us,ru keymap");
+        .expect("keymap");
         let mut layouts = Layouts::default();
         layouts.set_keymap(&keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1));
         layouts
+    }
+
+    fn test_layouts() -> Layouts {
+        layouts_of("us,ru")
+    }
+
+    #[test]
+    fn the_base_layout_is_the_first_latin_one_not_layout_zero() {
+        let es = |sym: u32| xkb::keysym_to_utf32(xkb::Keysym::new(sym));
+        let mut layouts = layouts_of("ru,us");
+        let (unshifted, base) = layouts.levels(46);
+        assert_eq!(es(unshifted), 'с' as u32);
+        assert_eq!(base, b'c' as u32);
+        layouts.set_layout(1);
+        assert_eq!(layouts.levels(46), (b'c' as u32, b'c' as u32));
+        // No Latin layout at all: the first layout stays the base.
+        let (unshifted, base) = layouts_of("ru,ua").levels(46);
+        assert_eq!((es(unshifted), es(base)), ('с' as u32, 'с' as u32));
     }
 
     #[test]
