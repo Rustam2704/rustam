@@ -8,10 +8,11 @@
 //! event of changed desktop settings.
 //!
 //! The engine (the panel's, used as it is) is given its font files when it is made and picks a face by family name and
-//! boldness: the first face of the family in loading order whose boldness is the style's. A new family therefore makes a
-//! new engine with one file more (its glyph caches start empty; it happens once per family). A family whose files would make
-//! the engine draw another face than fontconfig chose (a collection of many weights such as Inter.ttc: its first bold face is
-//! Black, not Bold) is refused, and its pieces are drawn in the interface font, or the interface in `FALLBACK_UI`.
+//! boldness by its own rule; it says which face it draws a style with (`TextEngine::face_for`). A new family therefore makes
+//! a new engine with one file more (its glyph caches start empty; it happens once per family). A family the new engine would
+//! draw with another face than fontconfig chose (an engine whose rule is "the first heavy face of the file" and a collection
+//! of many weights such as Inter.ttc: Black, not Bold) is refused — the new engine is dropped, and the family's pieces are
+//! drawn in the interface font, or the interface in `FALLBACK_UI`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -80,12 +81,9 @@ fn faces_of(path: &Path) -> Vec<Face> {
     db.faces().filter_map(|f| Some(Face { index: f.index as i32, family: f.families.first()?.0.clone(), bold: f.weight.0 >= 700 })).collect()
 }
 
-/// The face the engine draws `family` in boldness `bold` with, given its files: the first face of the family of that
-/// boldness, else the family's first face (`TextEngine::file_for`).
-fn engine_choice(files: &[PathBuf], family: &str, bold: bool) -> Option<(PathBuf, i32)> {
-    let all: Vec<(PathBuf, Face)> = files.iter().flat_map(|p| faces_of(p).into_iter().map(move |f| (p.clone(), f))).filter(|(_, f)| f.family == family).collect();
-    let pick = all.iter().find(|(_, f)| f.bold == bold).or(all.first())?;
-    Some((pick.0.clone(), pick.1.index))
+/// The face `engine` draws `family` in boldness `bold` with (file and index): the engine's own answer.
+fn engine_choice(engine: &TextEngine, family: &str, bold: bool) -> Option<(PathBuf, i32)> {
+    engine.face_for(&TextStyle { family: family.into(), size_px: 13.0, colour: [0; 4], tabular_figures: false, bold, dpr: 1.0, opacity: 1.0 })
 }
 
 impl Fonts {
@@ -119,14 +117,19 @@ impl Fonts {
         let bold = fc::match_pattern(&config, &format!("{family}:bold"))
             .filter(|b| faces_of(&b.file).iter().any(|f| f.index == b.index && f.family == name && f.bold));
         if let Some(b) = &bold && !files.contains(&b.file) { files.push(b.file.clone()); }
-        let wanted_bold = bold.map_or_else(|| engine_choice(&files, &name, false), |b| Some((b.file, b.index)));
-        if engine_choice(&files, &name, false) != Some((regular.file, regular.index)) || engine_choice(&files, &name, true) != wanted_bold {
+        // the engine with the files added, asked which faces it would draw; kept only when they are fontconfig's
+        let candidate = if files == self.files { None } else {
+            let paths: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+            Some(TextEngine::new(&paths).ok()?)
+        };
+        let engine = candidate.as_ref().unwrap_or(&self.engine);
+        let wanted_bold = bold.map_or_else(|| engine_choice(engine, &name, false), |b| Some((b.file, b.index)));
+        if engine_choice(engine, &name, false) != Some((regular.file, regular.index)) || engine_choice(engine, &name, true) != wanted_bold {
             eprintln!("rustam: the font \"{family}\" ({name}) is not used: the text engine would draw it with other faces than fontconfig chose");
             return None;
         }
-        if files != self.files {
-            let paths: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
-            self.engine = TextEngine::new(&paths).ok()?;
+        if let Some(engine) = candidate {
+            self.engine = engine;
             self.files = files;
         }
         Some(name)
@@ -229,6 +232,11 @@ mod tests {
         assert_eq!(desktop_ui_family(&dir).as_deref(), Some("Noto Sans"));
         std::fs::write(dir.join("gtk-4.0/settings.ini"), "[Settings]\ngtk-font-name=Inter,  10\n").unwrap();
         assert_eq!(desktop_ui_family(&dir).as_deref(), Some("Inter"));
+        // the desktop's font is taken only when `--ui-font desktop` asks for it (the owner's decision of 19.11)
+        assert_eq!(UiFont::Default.family(Some(&dir)).as_deref(), Some(DEFAULT_UI));
+        assert_eq!(UiFont::Desktop.family(Some(&dir)).as_deref(), Some("Inter"));
+        assert_eq!(UiFont::Desktop.family(None), None);
+        assert_eq!(UiFont::Named("Noto Sans".into()).family(Some(&dir)).as_deref(), Some("Noto Sans"));
         std::fs::remove_file(dir.join("gtk-4.0/settings.ini")).unwrap();
         std::fs::remove_file(dir.join("kdeglobals")).unwrap();
         std::fs::remove_dir(dir.join("gtk-4.0")).unwrap();
@@ -240,8 +248,9 @@ mod tests {
     }
 
     /// Separate regular and bold files (DejaVu Sans Mono, as Consolas): both are loaded and the engine draws each with its
-    /// own face. A collection whose first bold face is not the one fontconfig gives for bold (Inter.ttc: Black before Bold)
-    /// is refused: the interface stays in `FALLBACK_UI` rather than drawing bold text in Black.
+    /// own face. A collection of many weights (Inter.ttc) is used when the engine draws the faces fontconfig gives for
+    /// regular and bold (an engine that took the first heavy face of the file, Black, would be refused: the interface would
+    /// stay in `FALLBACK_UI` rather than drawing bold text in Black).
     #[test]
     fn a_family_is_used_only_when_the_engine_draws_the_faces_fontconfig_chose() {
         if !fonts_present() { eprintln!("skipped: DejaVu fonts missing"); return; }
@@ -250,17 +259,31 @@ mod tests {
         assert!(fonts.files.iter().any(|f| f.ends_with("DejaVuSansMono-Bold.ttf")), "the bold file is loaded: {:?}", fonts.files);
         let inter = Path::new("/usr/share/fonts/inter/Inter.ttc");
         if !inter.is_file() { return; }
-        let black = engine_choice(&[inter.to_path_buf()], "Inter", true);
-        let bold = fc::match_pattern(&fc::FcConfig::current(), "Inter:bold").map(|m| (m.file, m.index));
-        eprintln!("Inter: the engine's bold face {black:?}, fontconfig's {bold:?}");
+        let config = fc::FcConfig::current();
+        let alone = TextEngine::new(&[inter]).unwrap();
+        let (drawn, drawn_bold) = (engine_choice(&alone, "Inter", false), engine_choice(&alone, "Inter", true));
+        let regular = fc::match_pattern(&config, "Inter").map(|m| (m.file, m.index));
+        let bold = fc::match_pattern(&config, "Inter:bold").map(|m| (m.file, m.index));
+        eprintln!("Inter: the engine's faces {drawn:?} {drawn_bold:?}, fontconfig's {regular:?} {bold:?}");
         let used = Fonts::new(Some("Inter")).unwrap();
-        assert_eq!(used.ui(), if black == bold { "Inter" } else { FALLBACK_UI });
+        assert_eq!(used.ui(), if (&drawn, &drawn_bold) == (&regular, &bold) { "Inter" } else { FALLBACK_UI });
+        // the engine of this window picks a collection's face by weight: Bold (700) for bold, Regular (400) upright for regular
+        let weight = |face: &Option<(PathBuf, i32)>| { let (path, index) = face.clone().unwrap(); let mut db = cosmic_text::fontdb::Database::new(); db.load_font_file(&path).unwrap(); db.faces().find(|f| f.index as i32 == index).map(|f| (f.weight.0, f.style == cosmic_text::fontdb::Style::Normal)) };
+        assert_eq!((weight(&drawn), weight(&drawn_bold)), (Some((400, true)), Some((700, true))));
+        assert_eq!(used.ui(), "Inter", "fontconfig gives Inter's Regular and Bold faces, and the engine draws them");
     }
 
+    /// Without a desktop font the window draws in DejaVu Sans with the faces it had: its regular file for regular text and
+    /// its bold file for bold (the engine's choice by weight gives the same files as its earlier "first face of that
+    /// boldness").
     #[test]
     fn no_desktop_font_is_the_font_the_window_had() {
         if !fonts_present() { eprintln!("skipped: DejaVu fonts missing"); return; }
-        assert_eq!(Fonts::new(None).unwrap().ui(), "DejaVu Sans");
+        let fonts = Fonts::new(None).unwrap();
+        assert_eq!(fonts.ui(), "DejaVu Sans");
+        let file = |bold: bool| engine_choice(&fonts.engine, "DejaVu Sans", bold).map(|(path, index)| (path.file_name().unwrap().to_string_lossy().into_owned(), index));
+        assert_eq!(file(false), Some(("DejaVuSans.ttf".into(), 0)));
+        assert_eq!(file(true), Some(("DejaVuSans-Bold.ttf".into(), 0)));
     }
 
     fn style_of(family: &str, bold: bool) -> TextStyle {
