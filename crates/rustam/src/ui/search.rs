@@ -353,6 +353,22 @@ mod tests {
     use crate::ui::model::Model;
     use crate::ui::view::project_key;
     use crate::ui::{ScriptAction, UiStats, parse_script};
+
+    /// As the old hub's GtkSearchEntry under `.sidebar { color: #d8d8d8 }`: the typed text is the window's text colour, with
+    /// the keyboard and without it; grey is only the hint of the empty field.
+    #[test]
+    fn the_typed_text_is_the_text_colour_and_only_the_empty_fields_hint_is_grey() {
+        let colours = |s: &Search| match &field_node(s).children[0].kind {
+            Kind::Leaf(Leaf::Text(t)) => t.spans.iter().filter(|s| !s.text.is_empty()).map(|s| s.color).collect::<Vec<_>>(),
+            _ => panic!("the field's text leaf"),
+        };
+        let mut s = Search::default();
+        assert_eq!(colours(&s), [MUTED], "the hint");
+        s.editor.set_text("sample words");
+        assert_eq!(colours(&s), [super::super::widgets::TEXT], "the text without the keyboard");
+        s.focused = true;
+        assert_eq!(colours(&s), [super::super::widgets::TEXT], "the text with the keyboard");
+    }
     use crate::wl::input::Modifiers;
 
     fn project(id: u64, name: &str, path: &str, title: &str, summary: &str, tags: &[&str]) -> ProjectText {

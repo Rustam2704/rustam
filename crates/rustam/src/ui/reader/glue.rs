@@ -13,11 +13,6 @@ impl Ui {
     /// What the reader does with an event, when one is open: the keyboard goes to the field that has it, the focus moves on
     /// Ctrl+F, Esc and a press of the pointer. True when the event was taken.
     pub(in crate::ui) fn reader_key(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
-        // The modifiers are followed while the reader is closed too: a Shift held when it opens is known.
-        match ev {
-            InputEvent::Modifiers(mods) | InputEvent::Key { mods, .. } => self.reader.mods = *mods,
-            _ => {}
-        }
         if !self.reader.is_open() { return false; }
         let focus = self.reader.focus();
         let (composing, searching) = (focus == Focus::Compose, focus == Focus::Search);
@@ -84,7 +79,8 @@ impl Ui {
                 // A press on a paragraph gives the text the keyboard and begins a selection there.
                 let on_text = self.reader.ready().is_some_and(|r| r.frame.paras.iter().any(|p| hit.contains(&para_key(p.id))));
                 let moved = moved | (on_text && self.reader.set_focus(Focus::Text));
-                let chose = on_text && self.reader_spot(point, cx).is_some_and(|spot| self.reader.text_press(spot, (*x, *y), cx.now()));
+                let shift = self.fields.shift();
+                let chose = on_text && self.reader_spot(point, cx).is_some_and(|spot| self.reader.text_press(spot, (*x, *y), cx.now(), shift));
                 if moved || chose { self.rebuild(cx); }
                 return false;
             }
@@ -291,7 +287,7 @@ impl Ui {
     /// A press of the left button on the search field at the device point `p` (`at`: logical): its caret goes under the pointer,
     /// or two and three clicks select (`FieldPointer::press`). True when the reader is ready.
     fn reader_find_press(&mut self, p: Point, at: (f64, f64), cx: &Cx) -> bool {
-        let (shift, pos) = (self.reader.mods.shift, self.find_pos_at(p, cx).unwrap_or(Pos::START));
+        let (shift, pos) = (self.fields.shift(), self.find_pos_at(p, cx).unwrap_or(Pos::START));
         let Some(ready) = self.reader.ready_mut() else { return false };
         ready.find_pointer.press(&mut ready.find, pos, at, cx.now(), shift);
         true
@@ -301,7 +297,7 @@ impl Ui {
     /// (`Composer::press`). The place is found in the field's text as laid out now (its content box, scrolled). True when a
     /// reader is open.
     fn reader_compose_press(&mut self, p: Point, at: (f64, f64), cx: &Cx) -> bool {
-        let (scale, shift, now) = (self.state.scale120, self.reader.mods.shift, cx.now());
+        let (scale, shift, now) = (self.state.scale120, self.fields.shift(), cx.now());
         let text = self.laid.get(compose_text_key()).map(|i| i.inner);
         let Some(reader) = self.reader.open.as_mut() else { return false };
         reader.focus = Focus::Compose;
@@ -554,5 +550,27 @@ mod tests {
         let program = crate::term::OPEN_PATH.to_string();
         assert_eq!(*spawned.borrow(), vec![(program.clone(), vec!["/tmp/x.txt".to_string()]), (program.clone(), vec!["--menu".to_string(), "/tmp/x.txt".to_string()]), (program, vec!["/tmp/own".to_string()])],
             "the conversation's selection, also from the composer without its own; the composer's when it has one");
+    }
+    /// Shift is followed in one place of the window (`FieldMouse`, before anything takes an event): a Shift+press on the
+    /// reader's text carries the selection with the Shift that owner knows; the reader keeps no copy of its own.
+    #[test]
+    fn a_shift_press_on_the_text_reads_the_windows_one_shift() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
+        let on_screen: Vec<u64> = ui.reader.paragraphs().into_iter().filter(|id| ui.laid.get(para_key(*id)).is_some_and(|i| i.rect.y >= scroll.y && i.rect.bottom() <= scroll.bottom())).collect();
+        let at = |ui: &Ui, id: u64| centre(ui, para_key(id).child_text("text"));
+        let (from, to, last) = (at(&ui, on_screen[0]), at(&ui, on_screen[1]), at(&ui, on_screen[2]));
+        ui.event(InputEvent::PointerMove { x: from.0, y: from.1 }, &mut cx);
+        ui.event(InputEvent::PointerButton { x: from.0, y: from.1, button: 0x110, pressed: true }, &mut cx);
+        ui.event(InputEvent::PointerMove { x: to.0, y: to.1 }, &mut cx);
+        ui.event(InputEvent::PointerButton { x: to.0, y: to.1, button: 0x110, pressed: false }, &mut cx);
+        let two = chosen_text(&ui).expect("the drag selected");
+        // Only the window's owner of Shift hears of it.
+        assert!(!ui.field_mouse_event(&InputEvent::Modifiers(Modifiers { shift: true, ..Modifiers::default() }), &mut cx));
+        click(&mut ui, &mut cx, last);
+        let three = chosen_text(&ui).expect("the Shift+press carries the selection");
+        let tail = full_of(&ready_of(&ui).blocks[on_screen[2] as usize]);
+        assert_eq!(three, format!("{two}\n\n{tail}"), "the selection runs on to the end of the third paragraph");
     }
 }

@@ -863,6 +863,25 @@ mod tests {
         r.ui.wake(&mut r.cx);
         assert!(r.ui.overview.edit.is_some() && calls(&r).is_empty(), "the page is shown: nothing left the field");
     }
+    /// w116: the dialog of the row menu's "Delete…" takes the keyboard, so the title's field is left and saved as the old hub's
+    /// entry on the leave of its focus — Cancel finds the page with its label, the new title written once.
+    #[test]
+    fn the_delete_dialog_takes_the_keyboard_so_cancel_finds_the_title_saved_and_its_field_gone() {
+        let mut r = two_projects();
+        let c = r.calls.clone();
+        r.ui.registry = Gate::granted(Box::new(move || Ok(Box::new(Rec(c.clone())) as Box<dyn Sink>))).with_delete();
+        editing(&mut r);
+        r.ui.run_script(ScriptAction::Menu(crate::ui::menu::RowKind::Project, 0), &mut r.cx);
+        let delete = r.ui.menu.as_ref().and_then(|m| m.items.iter().position(|i| i.label == "Delete…")).expect("the row's menu has Delete…");
+        assert!(r.ui.overview.edit.is_some(), "the menu leaves the field as it is");
+        r.ui.run_script(ScriptAction::MenuItem(delete), &mut r.cx);
+        assert!(r.ui.dialog.is_some(), "the question is asked");
+        assert!(r.ui.overview.edit.is_none(), "the dialog took the keyboard: the field is left");
+        assert_eq!(calls(&r).iter().filter(|c| c.starts_with("title ")).cloned().collect::<Vec<_>>(), ["title /tmp/p Some(\"New\")"], "and saved");
+        r.ui.run_script(ScriptAction::DialogKey(0xff1b), &mut r.cx);
+        assert!(r.ui.dialog.is_none() && r.ui.overview.edit.is_none(), "Cancel: the page shows its label");
+        assert_eq!(calls(&r).iter().filter(|c| c.starts_with("title ")).count(), 1, "written once");
+    }
     /// Project 0 (`/tmp/p`, a conversation with a transcript, row 9) and project 5 (`/tmp/q`); the page of project 0 shows.
     fn two_projects() -> Rig {
         let mut r = rig(true);
