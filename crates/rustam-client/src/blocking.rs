@@ -40,7 +40,7 @@ pub fn request(id: &str, message: Message, timeout: Duration) -> Result<Message,
 }
 pub fn request_until(id: &str, message: Message, timeout: Duration, mut accept: impl FnMut(&Message) -> bool) -> Result<Message, String> {
     let (mut stream, mut parser, mut pending, welcome) = open_observer(id, Instant::now() + timeout.min(Duration::from_secs(1)))?;
-    if welcome.proto > PROTO { return Err("запущена более новой версией".into()); }
+    if welcome.proto > PROTO { return Err("started by a newer version".into()); }
     send(&mut stream, &message)?;
     let deadline = Instant::now() + timeout;
     loop {

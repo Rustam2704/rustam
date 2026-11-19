@@ -95,7 +95,7 @@ impl<'l, D: 'l> Sessions<'l, D> {
     }
     /// Send one message to a session through this window's observer connection (`WhoIsAlive`, `End`, `Remove`).
     pub fn send(&self, id: &str, message: Message) -> Result<(), String> {
-        self.state.borrow_mut().conns.get_mut(id).ok_or_else(|| format!("нет связи с сессией {id}"))?.send(message)
+        self.state.borrow_mut().conns.get_mut(id).ok_or_else(|| format!("no connection to session {id}"))?.send(message)
     }
     pub fn get(&self, id: &str) -> Option<SessionInfo> { self.state.borrow().info.get(id).cloned() }
     /// The sessions the window is connected to as an observer right now (units that are still starting are not there yet).

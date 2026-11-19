@@ -35,7 +35,7 @@ impl Act {
     pub fn key(self) -> Key { Key::from_text(self.name()) }
     fn from_key(key: Key) -> Option<Act> { Act::ALL.into_iter().find(|a| a.key() == key) }
     fn label(self) -> &'static str {
-        match self { Act::Who => "кто жив", Act::Close => "закрыть", Act::CloseProgram => "Закрыть программу", Act::EndAll => "Завершить всех", Act::Cancel => "Отмена", Act::StopUnit => "Остановить единицу", Act::Remove => "Убрать" }
+        match self { Act::Who => "Who's alive", Act::Close => "Close", Act::CloseProgram => "Close program", Act::EndAll => "Kill all", Act::Cancel => "Cancel", Act::StopUnit => "Stop unit", Act::Remove => "Remove" }
     }
     fn width(self) -> f32 {
         match self { Act::Who | Act::Close | Act::Remove => 86.0, Act::Cancel => 80.0, Act::EndAll => 130.0, Act::CloseProgram => 150.0, Act::StopUnit => 160.0 }
@@ -187,17 +187,17 @@ fn button(act: Act, dim: bool) -> Node {
 const LINE: f32 = 18.0;
 const LIST_MAX: usize = 20;
 fn lines(alive: &Alive) -> Vec<String> {
-    let mut out = vec![format!("список на {}", alive.time)];
-    if alive.processes.is_empty() { out.push("процессов нет".into()); }
-    for p in &alive.processes { out.push(format!("pid {} · {}{}", p.pid, p.comm, if p.detached { " · отделился" } else { "" })); }
-    for (id, agent) in &alive.agents.by_id { out.push(format!("агент {id}{}", if agent.background { " · фоновый" } else { "" })); }
-    for task in &alive.agents.tasks { out.push(format!("задача {} · {}", task.kind, task.id)); }
+    let mut out = vec![format!("list at {}", alive.time)];
+    if alive.processes.is_empty() { out.push("no processes".into()); }
+    for p in &alive.processes { out.push(format!("pid {} · {}{}", p.pid, p.comm, if p.detached { " · detached" } else { "" })); }
+    for (id, agent) in &alive.agents.by_id { out.push(format!("agent {id}{}", if agent.background { " · background" } else { "" })); }
+    for task in &alive.agents.tasks { out.push(format!("task {} · {}", task.kind, task.id)); }
     out
 }
 fn list(entry: &Entry, alive: &Alive, choice: &[Act]) -> Node {
     let mut all = lines(alive);
-    if all.len() > LIST_MAX { let more = all.len() - LIST_MAX; all.truncate(LIST_MAX); all.push(format!("…ещё {more}")); }
-    if entry.choice { all.insert(0, "В сессии ещё работают:".into()); }
+    if all.len() > LIST_MAX { let more = all.len() - LIST_MAX; all.truncate(LIST_MAX); all.push(format!("…{more} more")); }
+    if entry.choice { all.insert(0, "Still running in the session:".into()); }
     let mut panel = Node::new(Key::from_text("bar-list"), Kind::Col);
     panel.size.w = fill();
     panel.size.h = fixed(12.0 + LINE * all.len() as f32 + if choice.is_empty() { 0.0 } else { 34.0 });
@@ -303,7 +303,7 @@ impl Ui {
             Act::Cancel => { self.after_close_dropped(&id); self.state.bars.hide(&id) }
             Act::StopUnit => {
                 let result = (self.link.hooks.stop)(&id);
-                self.set_command_note(result.err().map(|e| format!("единица {id} не остановлена: {e}")));
+                self.set_command_note(result.err().map(|e| format!("Could not stop {id}: {e}")));
                 true
             }
             Act::Remove => { self.bar_send(&id, Message::Remove); true }
@@ -324,10 +324,10 @@ impl Ui {
         let result = match (&mut self.link.hooks.send, &self.data) {
             (Some(send), _) => send(id, message),
             (None, Some(data)) => data.send(id, message),
-            (None, None) => Err("сессии недоступны".to_string()),
+            (None, None) => Err("sessions are unavailable".to_string()),
         };
         let ok = result.is_ok();
-        self.set_command_note(result.err().map(|e| format!("сессии {id} не отправлено: {e}")));
+        self.set_command_note(result.err().map(|e| format!("Could not send to session {id}: {e}")));
         ok
     }
     /// The answer of a session to `WhoIsAlive`. True when the picture changes.
@@ -362,7 +362,7 @@ mod tests {
         ProjectRow { id: 0, name: "p".into(), path: "/p".into(), dir: "/p".into(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: None }
     }
     fn own_row(state: ProgramState) -> SessionRow {
-        SessionRow { id: 5, project_id: 0, name: "работа".into(), subtitle: String::new(), live: true, status: Status::Idle, time: String::new(), terminal: Some("s1".into()), card: None,
+        SessionRow { id: 5, project_id: 0, name: "work".into(), subtitle: String::new(), live: true, status: Status::Idle, time: String::new(), terminal: Some("s1".into()), card: None,
             own: Some(OwnState { state: Some(state), agents: 0, tasks: 0 }), transcript: None, claude: None, foreign_pid: None }
     }
     fn window(rows: Vec<SessionRow>, selected: u64) -> (Ui, Cx, Log, Stops) {

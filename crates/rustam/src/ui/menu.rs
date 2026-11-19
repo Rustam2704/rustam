@@ -300,7 +300,7 @@ impl Ui {
                 let mut command = std::process::Command::new("xdg-open");
                 command.arg(dir);
                 let result = (self.link.hooks.spawn)(self.handle.as_ref(), command);
-                self.set_command_note(result.err().map(|e| format!("папка не открыта: {e}")));
+                self.set_command_note(result.err().map(|e| format!("Could not open the folder: {e}")));
             }
             (Act::CopyPath, Target::Project(id)) => {
                 if let Some(p) = self.model.projects.iter().find(|p| p.id == id) {

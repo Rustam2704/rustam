@@ -83,20 +83,20 @@ impl Dead {
     }
     fn card(&self) -> Card {
         let tab = &self.tab;
-        let mut lines = vec![format!("программа: {}", tab.program), format!("каталог: {}", tab.project.display())];
+        let mut lines = vec![format!("program: {}", tab.program), format!("folder: {}", tab.project.display())];
         match &self.record {
             Ok(Some(r)) => {
                 lines.push(match &r.ended {
                     Some((time, reason)) => format!("{}: {}", clock(*time), reason_words(reason, r.state.as_ref())),
-                    None => "оборвалась без записи о конце (перезагрузка или сбой)".into(),
+                    None => "cut off with no end record (a reboot or a crash)".into(),
                 });
                 if let Some((time, alive)) = &r.alive {
                     let names: Vec<_> = alive.processes.iter().map(|p| p.comm.as_str()).collect();
-                    lines.push(if names.is_empty() { format!("последний список процессов, {}: пуст", clock(*time)) } else { format!("последний список процессов, {}: {}", clock(*time), names.join(", ")) });
+                    lines.push(if names.is_empty() { format!("last process list, {}: empty", clock(*time)) } else { format!("last process list, {}: {}", clock(*time), names.join(", ")) });
                 }
             }
-            Ok(None) => lines.push("в журнале записей нет".into()),
-            Err(error) => lines.push(format!("в журнале записей нет (журнал не прочитан: {error})")),
+            Ok(None) => lines.push("no records in the journal".into()),
+            Err(error) => lines.push(format!("no records in the journal (could not read the journal: {error})")),
         }
         let id = self.resume_id();
         Card { session: tab.session.clone(), title: tab.launch_name.clone(), lines, can_resume: self.can_resume(), no_id: id.is_none(), ended: self.ended,
@@ -115,12 +115,12 @@ fn clock(time: SystemTime) -> String { chrono::DateTime::<chrono::Local>::from(t
 fn reason_words(reason: &str, state: Option<&ProgramState>) -> String {
     match reason {
         "ProgramExited" => match state {
-            Some(ProgramState::Exited { code: Some(code), .. }) => format!("программа завершилась с кодом {code}"),
-            Some(ProgramState::Exited { code: None, signal: Some(signal) }) => format!("программа завершилась по сигналу {signal}"),
-            _ => "программа завершилась".into(),
+            Some(ProgramState::Exited { code: Some(code), .. }) => format!("the program exited with code {code}"),
+            Some(ProgramState::Exited { code: None, signal: Some(signal) }) => format!("the program was killed by signal {signal}"),
+            _ => "the program exited".into(),
         },
-        "KilledAll" => "завершена вместе с процессами".into(),
-        "ViewedAfterExit" => "программа завершилась, окно это видело".into(),
+        "KilledAll" => "ended together with its processes".into(),
+        "ViewedAfterExit" => "the program exited, the window saw it".into(),
         other => other.into(),
     }
 }
@@ -255,7 +255,7 @@ impl Ui {
                     time: String::new(), terminal: None, card: None, own: None, transcript: live.transcript.clone(), claude: Some(c.to_string()), foreign_pid: None });
                 if let Some(reader) = reader { model.sessions.push(reader); continue; }
             }
-            model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name: dead.tab.launch_name.clone(), subtitle: "завершена".into(),
+            model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name: dead.tab.launch_name.clone(), subtitle: "ended".into(),
                 live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(dead.card()), own: None, transcript: None, claude: None, foreign_pid: None });
         }
         self.order_tabs(model);
@@ -379,7 +379,7 @@ impl Ui {
         let Some(store) = self.link.store.as_mut() else { return false };
         match store.flush() {
             Ok(written) => { self.link.notes.write = None; self.refresh_note(); written }
-            Err(error) => { self.link.notes.write = Some(format!("файл состояния не записан: {error}")); self.refresh_note(); false }
+            Err(error) => { self.link.notes.write = Some(format!("Could not write the state file: {error}")); self.refresh_note(); false }
         }
     }
     /// The save time, when one waits.
@@ -714,7 +714,7 @@ impl Ui {
         self.link.notes.launch = None;
         let is_claude = program.first().is_some_and(|p| rustam_client::launch::is_claude(p));
         // The trust of a folder is Claude Code's own setting: another program does not need it.
-        if is_claude && let Err(error) = (self.link.hooks.trust)(&dir) { self.link.notes.launch = Some(format!("доверие к папке {} не записано: {error}", dir.display())); }
+        if is_claude && let Err(error) = (self.link.hooks.trust)(&dir) { self.link.notes.launch = Some(format!("Could not record folder trust for {}: {error}", dir.display())); }
         let launch_name = match launch_name {
             Some(name) => name,
             None => {
@@ -732,7 +732,7 @@ impl Ui {
         // The call to the session bus waits for systemd's answer (milliseconds) with the window's loop stopped.
         match (self.link.hooks.start)(request) {
             Ok(PendingSession { id, job }) => { self.link.waiting = Some(Waiting { id, job, dir, launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind, paste: None }); self.state.launching = true; }
-            Err(error) => self.link.notes.launch = Some(format!("запуск сессии не удался: {error}")),
+            Err(error) => self.link.notes.launch = Some(format!("Could not start the session: {error}")),
         }
         self.refresh_note();
         true
@@ -802,7 +802,7 @@ impl Ui {
             SessionEvent::StartFailed(job) => {
                 if self.link.waiting.take_if(|w| w.job == *job).is_some() {
                     self.state.launching = false;
-                    self.link.notes.launch = Some(format!("запуск сессии не удался: {}", StartError::JobFailed));
+                    self.link.notes.launch = Some(format!("Could not start the session: {}", StartError::JobFailed));
                     self.refresh_note();
                     out.changed = true; out.failed = true;
                 }

@@ -1488,9 +1488,9 @@ mod tests {
     fn with_session() -> (Ui, Cx, Sent) {
         use model::{OwnState, ProjectRow, SessionRow, Status};
         let project = ProjectRow { id: 0, name: "p".into(), path: "/p".into(), dir: "/p".into(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: None };
-        let mut rows = vec![SessionRow { id: 5, project_id: 0, name: "работа".into(), subtitle: String::new(), live: true, status: Status::Idle, time: String::new(), terminal: Some("s1".into()), card: None,
+        let mut rows = vec![SessionRow { id: 5, project_id: 0, name: "work".into(), subtitle: String::new(), live: true, status: Status::Idle, time: String::new(), terminal: Some("s1".into()), card: None,
             own: Some(OwnState { state: Some(rustam_proto::ProgramState::Running), agents: 0, tasks: 0 }), transcript: None, claude: None, foreign_pid: None }];
-        rows.push(SessionRow { id: 6, terminal: None, own: None, live: false, name: "старый разговор".into(), ..rows[0].clone() });
+        rows.push(SessionRow { id: 6, terminal: None, own: None, live: false, name: "old conversation".into(), ..rows[0].clone() });
         let mut ui = Ui::new(Model { projects: vec![project], sessions: rows, ..Model::default() }, Arc::new(UiStats::default()), Arc::default(), Vec::new());
         ui.state.selected_session = Some(5);
         let sent: Sent = Default::default();

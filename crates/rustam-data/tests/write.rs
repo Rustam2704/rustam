@@ -134,7 +134,7 @@ fn writes_on_a_copy_are_seen_by_the_readonly_chain() {
     let other = Paths { config: root.join("elsewhere").join("claude-hub"), ..paths.clone() };
     let granted = access(&other, false);
     assert_eq!(granted, Access::Granted(Why::Copy));
-    assert!(Registry::open(&other, &granted).is_err_and(|e| e.contains("не тот")));
+    assert!(Registry::open(&other, &granted).is_err_and(|e| e.contains("is not the one")));
 
     let granted = access(&paths, false);
     assert_eq!(granted, Access::Granted(Why::Copy));

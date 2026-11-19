@@ -28,9 +28,9 @@ pub enum Access {
     Denied(&'static str),
 }
 
-const DENIED_REAL: &str = "Реестр проектов сейчас ведёт старый хаб: изменения из этого окна выключены, пока оно не заменит его.";
-const DENIED_NO_HOME: &str = "Не удалось определить настоящий каталог настроек старого хаба: изменения реестра выключены.";
-const DENIED_ENV: &str = "Каталог настроек процесса не тот, на который выдано право: изменения реестра выключены.";
+const DENIED_REAL: &str = "The old hub owns the project registry: changes from this window are off until it replaces the hub.";
+const DENIED_NO_HOME: &str = "Could not find the old hub's real settings folder: registry changes are off.";
+const DENIED_ENV: &str = "This process's settings folder is not the one the right was granted for: registry changes are off.";
 
 /// The real home folder: the one the password database names. The environment is not used: a run on a copy
 /// replaces `XDG_CONFIG_HOME` (and `HOME`) on purpose.

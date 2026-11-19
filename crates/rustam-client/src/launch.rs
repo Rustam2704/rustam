@@ -21,7 +21,7 @@ pub struct SessionRequest {
 pub enum StartError { Message(String), NameTaken, JobFailed }
 impl std::fmt::Display for StartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self { Self::Message(s) => f.write_str(s), Self::NameTaken => f.write_str("session unit name is occupied after three attempts"), Self::JobFailed => f.write_str("процесс сессии упал до готовности") }
+        match self { Self::Message(s) => f.write_str(s), Self::NameTaken => f.write_str("session unit name is occupied after three attempts"), Self::JobFailed => f.write_str("the session process failed before it was ready") }
     }
 }
 impl std::error::Error for StartError {}

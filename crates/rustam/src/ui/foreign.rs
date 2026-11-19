@@ -13,7 +13,7 @@ impl Ui {
     pub(super) fn foreign_show(&mut self) -> bool {
         let Some(pid) = self.foreign_pid() else { return false };
         let result = (self.link.hooks.focus)(&rustam_client::focus::ancestors(pid));
-        self.set_command_note(result.err().map(|e| format!("окно не выведено: {e}")));
+        self.set_command_note(result.err().map(|e| format!("Could not bring the window forward: {e}")));
         true
     }
     /// "Process monitor": the first of the monitor commands that starts.
@@ -27,7 +27,7 @@ impl Ui {
                 Err(error) => last = Some(error.to_string()),
             }
         }
-        self.set_command_note((!started).then(|| format!("монитор процесса не запущен: {}", last.unwrap_or_else(|| "нет команд".into()))));
+        self.set_command_note((!started).then(|| format!("Could not open a process monitor for pid {pid}: {}", last.unwrap_or_else(|| "no commands".into()))));
         true
     }
     /// "Read": the reader of this conversation takes the work area in place of the card.

@@ -38,7 +38,7 @@ pub(crate) fn list_with_proxy(proxy: &Proxy<'_>) -> Result<Vec<UnitInfo>, String
 
 /// Stop the unit of a session (`StopUnit(unit, "replace")` at the systemd manager of the user's bus).
 pub fn stop_session(id: &str) -> Result<(), String> {
-    let unit = names::session_unit(id).ok_or_else(|| format!("неверный номер сессии: {id}"))?;
+    let unit = names::session_unit(id).ok_or_else(|| format!("invalid session id: {id}"))?;
     let connection = connection()?;
     let _job: OwnedObjectPath = proxy(&connection)?.call("StopUnit", &(unit.as_str(), "replace")).map_err(|e| e.to_string())?;
     Ok(())
