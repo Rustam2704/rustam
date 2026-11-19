@@ -274,8 +274,8 @@ impl Players {
         let raw = self.assets.frame(node.asset, rect.width() as u32, rect.height() as u32, tick, node.fps);
         // tlottie returns premultiplied RGBA. Composite over the already drawn panel,
         // then let Canvas copy the resulting opaque block under its damage clip.
-        let stride = canvas.frame.pixmap.width() as usize;
-        let background = canvas.frame.pixmap.data();
+        let stride = canvas.target.w as usize;
+        let background = &*canvas.target.data;
         let mut composed = raw.to_vec();
         let opacity = opacity.clamp(0.0, 1.0);
         // Premultiplied: the opacity scales every channel of the film's pixel alike.
@@ -366,10 +366,9 @@ mod tests {
         let shot = |opacity: f32, fonts: &mut crate::fonts::Fonts| {
             let mut p = Players::new(now, Arc::default());
             p.sync(&[(1, STATUS_WORKING, r, 15.0, false)], now, &mut Cx::default());
-            let mut frame = crate::panel_render::frame::Canvas::new((10, 10)).expect("a frame");
-            let mut canvas = Canvas::new(&mut frame, fonts, 120);
+            let mut d = vec![0u8; 10 * 10 * 4];
+            let mut canvas = Canvas::new(crate::app::Target { data: &mut d, w: 10, h: 10 }, fonts, 120);
             p.draw(1, &mut canvas, &[r], opacity);
-            let d = frame.pixmap.data();
             let i = (5 * 10 + 5) * 4;
             [d[i], d[i + 1], d[i + 2]]
         };

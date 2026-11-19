@@ -1365,22 +1365,23 @@ fn one_changed_row_copies_only_its_pixels() {
     let (mut p, mut cx) = pane_sized(20, 5);
     out(&mut p, &mut cx, b"\x1b[?25lL0\r\nL1\r\nL2\r\nL3\r\nL4\x1b[1;1H");
     let bounds = Rect::new(0, 0, p.rect.x1, p.rect.y1);
-    let mut frame = crate::panel_render::frame::Canvas::new((bounds.x1 as u32, bounds.y1 as u32)).expect("a frame");
+    let (fw, fh) = (bounds.x1 as u32, bounds.y1 as u32);
+    let mut frame = vec![0u8; fw as usize * fh as usize * 4];
     let marks = cx.take_marks(bounds);
-    p.draw(&mut Canvas::new(&mut frame, &mut fonts, 120), &marks);
+    p.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: fw, h: fh }, &mut fonts, 120), &marks);
     let base = p.stats.copied();
     // the canvas is painted over with a colour the terminal never draws: what the next pass copies shows through
     let stamp = [1u8, 2, 3, 4];
-    frame.pixmap.data_mut().as_chunks_mut::<4>().0.fill(stamp);
+    frame.as_chunks_mut::<4>().0.fill(stamp);
     // the frame signal of the first pass lets the next frame through
     p.tick(Instant::now(), &mut cx);
     out(&mut p, &mut cx, b"X");
     let marks = cx.take_marks(bounds);
-    p.draw(&mut Canvas::new(&mut frame, &mut fonts, 120), &marks);
+    p.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: fw, h: fh }, &mut fonts, 120), &marks);
     let (w, ch) = (p.image.width() as usize, p.image.cell_h as usize);
     assert_eq!(p.stats.copied() - base, (w * ch * 4) as u64, "the bytes of one picture row of cells");
-    let stride = frame.pixmap.width() as usize;
-    let data = frame.pixmap.data();
+    let stride = fw as usize;
+    let data = &frame;
     for y in 0..p.image.height() as usize {
         let row: Vec<&[u8]> = (0..w).map(|x| &data[(y * stride + x) * 4..(y * stride + x) * 4 + 4]).collect();
         let stamped = row.iter().all(|px| *px == stamp);
@@ -1396,18 +1397,19 @@ fn a_shifted_picture_reaches_the_canvas_in_screen_order() {
     let (mut p, mut cx) = pane_sized(20, 5);
     out(&mut p, &mut cx, b"\x1b[?25lL0\r\nL1\r\nL2\r\nL3\r\nL4");
     let bounds = Rect::new(0, 0, p.rect.x1, p.rect.y1);
-    let mut frame = crate::panel_render::frame::Canvas::new((bounds.x1 as u32, bounds.y1 as u32)).expect("a frame");
+    let (fw, fh) = (bounds.x1 as u32, bounds.y1 as u32);
+    let mut frame = vec![0u8; fw as usize * fh as usize * 4];
     let marks = cx.take_marks(bounds);
-    p.draw(&mut Canvas::new(&mut frame, &mut fonts, 120), &marks);
+    p.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: fw, h: fh }, &mut fonts, 120), &marks);
     p.tick(Instant::now(), &mut cx);
     out(&mut p, &mut cx, b"\r\nL5\r\nL6");
     assert_eq!(p.stats.shifts(), 1);
     assert!(!p.image.parts()[1].1.is_empty(), "the ring is turned: the picture comes in two runs");
     let marks = cx.take_marks(bounds);
-    p.draw(&mut Canvas::new(&mut frame, &mut fonts, 120), &marks);
+    p.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: fw, h: fh }, &mut fonts, 120), &marks);
     let picture = p.image.in_order();
-    let (w, stride) = (p.image.width() as usize * 4, frame.pixmap.width() as usize * 4);
-    let data = frame.pixmap.data();
+    let (w, stride) = (p.image.width() as usize * 4, fw as usize * 4);
+    let data = &frame;
     for y in 0..p.image.height() as usize {
         assert!(data[y * stride..y * stride + w] == picture[y * w..(y + 1) * w], "pixel row {y} is the picture's");
     }
