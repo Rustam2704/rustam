@@ -8,6 +8,8 @@ pub mod plugin;
 pub mod portal;
 pub mod sessions;
 pub mod units;
+#[cfg(test)]
+mod testbus;
 
 pub type SessionId = String;
 

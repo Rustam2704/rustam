@@ -66,8 +66,12 @@ fn bg_status(b: &BgSession) -> Status {
     else if b.status == "busy" || b.state == "running" || b.state == "busy" { Status::Working }
     else { Status::Idle }
 }
-fn session_name(meta: &SessionMeta, live: Option<&LiveSession>) -> String {
-    let named = live.and_then(|l| l.name.as_deref()).map(str::trim).filter(|n| !n.is_empty());
+/// The name of a conversation's row: the live session's own name, else the name the hub keeps for the conversation
+/// (the registry's `session_names`: "Rename…", the names taken from the old hub — its `history_spec` put that name
+/// first too), else Claude Code's title, else the first request.
+fn session_name(meta: &SessionMeta, live: Option<&LiveSession>, hub: Option<&str>) -> String {
+    let named = live.and_then(|l| l.name.as_deref()).map(str::trim).filter(|n| !n.is_empty())
+        .or_else(|| hub.map(str::trim).filter(|n| !n.is_empty()));
     if let Some(n) = named { return clip(n, 80); }
     if !meta.title.trim().is_empty() { return clip(&meta.title, 80); }
     let prompt = clip(&meta.first_prompt, 80);
@@ -266,6 +270,7 @@ impl World {
             });
             let row = |s: &SessionMeta, owner: Option<&str>| {
                 let live = live_by_id.get(s.id.as_str()).copied();
+                let hub = self.session_names.get(&s.id).map(String::as_str);
                 let (mut status, wait_text) = session_status(live);
                 if let Some(over) = stream.as_ref().and_then(|m| m.get(&s.id)) { status = *over; }
                 let subtitle = wait_text.unwrap_or_else(|| clip(&s.last_text, 120));
@@ -274,9 +279,9 @@ impl World {
                         let info = self.rustam.get(rid);
                         let subtitle = match info { Some(i) => with_marks(Some(subtitle), i), None => subtitle };
                         // The tab runs a conversation of the store: its transcript is the store's (read and shown by "Read transcript").
-                        SessionRow { id: stable_id(rid), project_id: id, name: session_name(s, live), subtitle, live: true, status, time: self.changed_ago(rid, now), terminal: Some(rid.to_string()), card: None, own: info.map(own_state), transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: None }
+                        SessionRow { id: stable_id(rid), project_id: id, name: session_name(s, live, hub), subtitle, live: true, status, time: self.changed_ago(rid, now), terminal: Some(rid.to_string()), card: None, own: info.map(own_state), transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: None }
                     }
-                    None => SessionRow { id: stable_id(&s.id), project_id: id, name: session_name(s, live), subtitle, live: live.is_some(), status,
+                    None => SessionRow { id: stable_id(&s.id), project_id: id, name: session_name(s, live, hub), subtitle, live: live.is_some(), status,
                         time: ago(now, s.last_activity), terminal: None, card: None, own: None, transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: live.map(|l| l.pid) },
                 }
             };
@@ -444,6 +449,10 @@ impl Data {
         }
         self.start_load();
     }
+    /// The window itself changed the set of transcripts (a conversation went to the trash or to another project's
+    /// folder): the lists are read again, as the old hub's `reload()` after its delete and its move. No watch tells
+    /// this: the folders of transcripts are not watched.
+    pub fn transcripts_changed(&mut self) { self.start_load(); }
     /// One load runs, at most one more waits.
     fn start_load(&mut self) {
         if self.running { self.pending = true; return; }
@@ -573,6 +582,20 @@ mod tests {
         assert_eq!(w.conversation_cwd("a1"), Some(PathBuf::from("/w/pinned")));
         assert_eq!(w.conversation_cwd("a2"), Some(PathBuf::from("/w/pinned/sub")), "a subfolder stays as the store has it");
         assert_eq!(w.conversation_cwd("zz"), None);
+    }
+    /// A conversation the hub has a name for ("Rename…", the old hub's names) shows that name on its row; a live
+    /// session's own name still comes first, and a conversation without one keeps Claude Code's title.
+    #[test]
+    fn the_hubs_name_of_a_conversation_is_the_name_of_its_row() {
+        let mut l = loaded(vec![{ let mut s = live("a2", 1, "idle", "/w/pinned"); s.name = Some("running-name".into()); s }], None);
+        l.session_names.insert("a1".into(), "Mine".into());
+        l.session_names.insert("a2".into(), "Hub name of a2".into());
+        let mut w = World::default(); w.replace(l);
+        let m = w.model(at(NOW));
+        let name = |title: &str| m.sessions.iter().map(|s| s.name.as_str()).any(|n| n == title);
+        assert!(name("Mine") && !name("title a1"), "the hub's name replaces the title: {:?}", m.sessions.iter().map(|s| &s.name).collect::<Vec<_>>());
+        assert!(name("running-name") && !name("Hub name of a2"), "the live session's own name comes first");
+        assert!(name("title a3"), "no name of the hub: the title");
     }
     #[test]
     fn loaded_data_becomes_rows_in_store_order_with_statuses() {
@@ -711,6 +734,14 @@ mod registry_tests {
     fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default(), session_counters: Default::default() })))); }
     fn loads(data: &Data) -> u64 { data.stats.loads.load(Ordering::Relaxed) }
 
+    #[test]
+    fn a_change_of_the_transcripts_made_by_the_window_starts_a_load() {
+        let (mut data, _receiver, _root) = data();
+        data.transcripts_changed();
+        assert_eq!((loads(&data), data.running, data.pending), (1, true, false));
+        data.transcripts_changed();
+        assert_eq!((loads(&data), data.pending), (1, true), "a load runs: one more waits");
+    }
     #[test]
     fn a_registry_event_starts_a_load_and_a_second_one_during_it_gives_exactly_one_more() {
         let (mut data, _receiver, _root) = data();
@@ -1299,7 +1330,9 @@ mod ui_tests {
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("r1".into(), welcome("/w/plain", None, None, Some(ProgramState::Running))));
         assert_eq!(ui.state.selected_session, Some(stable_id("r1")));
         assert!(ui.pane.is_some(), "the node shows the tab");
-        assert!(!ui.focus_term, "no action of the owner: the node is not taken and the keyboard stays where it was");
+        // No action of the owner: the node is not taken from another view; the keyboard, which nothing held, goes to the
+        // returned terminal as the old hub's selected page took it (`select_page` → `focus_page`).
+        assert!(ui.focus_term, "the returned tab's terminal has the keyboard");
         // The owner chose something before the tab came up: nothing is taken from him.
         let mut w = world(vec![]);
         let (mut ui, mut cx) = build();
@@ -1539,6 +1572,25 @@ mod ui_tests {
         assert!(ui.laid.get(Key::from_text("dead-card")).is_none() && ui.laid.get(super::super::overview::title_key()).is_some());
         assert_eq!(ui.run_script(ScriptAction::DropTab, &mut cx), (0, 0), "nothing selected: nothing to drop");
         assert!(parse_script("resume-tab;drop-tab").is_ok());
+    }
+    #[test]
+    fn close_tab_takes_away_a_tab_that_runs_nothing_as_discard_does() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, _, _, path) = ui_with_journal(&w, "close-tab-dead", Ok(None));
+        tab_up(&mut ui, &mut cx, &mut w);
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
+        assert_eq!(stored(&mut ui, &path).tabs.len(), 1);
+        ui.submit(Request { commands: vec![Command::CloseTab("n1".into())], activation_token: None });
+        ui.run_commands(&mut cx);
+        assert!(stored(&mut ui, &path).tabs.is_empty(), "the tab left the file");
+        assert!(ui.pane.is_none() && ui.link.dead_sessions().is_empty() && row_of(&ui, stable_id("n1")).is_none());
+        assert_eq!(ui.state.selected_session, None);
+        assert!(!ui.toasts.is_shown(), "a tab that existed is no error");
+        // The same id again: the tab is gone, so it is the unknown id's toast.
+        ui.submit(Request { commands: vec![Command::CloseTab("n1".into())], activation_token: None });
+        ui.run_commands(&mut cx);
+        assert_eq!(ui.toasts.current(), Some(("No tab with id n1", true)));
+        assert!(parse_script("close-tab n1").is_ok() && parse_script("close-tab").is_err());
     }
     #[test]
     fn a_session_started_from_outside_leaves_no_card_when_it_ends() {

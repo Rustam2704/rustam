@@ -170,7 +170,9 @@ impl Attached {
         // The pointer went from the terminal to the menu: the node is told it left (the slider's highlight goes).
         if routed.left { self.with_pane(cx, |pane, cx| pane.event(InputEvent::PointerLeave, cx)); }
         // Over an open menu: its items' hover and press, the wheel moves its items (the same steps as `Ui`'s).
-        if let Some(out) = node_host::tree_pointer(&mut self.tree, &self.laid, &ev, self.scale120, cx.now().saturating_duration_since(self.started)) { self.apply(out, cx); }
+        // The tree names the pointer's shape over its own nodes (a menu item, a toast: the arrow), as in `Ui`: without
+        // it the text bar of the terminal's last move stayed over the menu.
+        if let Some(out) = node_host::tree_pointer(&mut self.tree, &self.laid, &ev, self.scale120, cx.now().saturating_duration_since(self.started)) { cx.cursor(out.cursor); self.apply(out, cx); }
     }
     /// One step of `--script` in this window: the steps that act on a terminal (`term-text`, `press`/`move`/`release`,
     /// `hover`, `term-menu`, `menu-item`, `menu-close`, `toast`, `wait`); any other step names a part of the hub's window
@@ -303,6 +305,16 @@ mod tests {
         w.run_script(ScriptAction::MenuItem(1), &mut cx);
         let copies = cx.take_copies();
         assert!(copies.iter().any(|(board, text)| *board == crate::app::Board::Clipboard && text.contains("hello world")), "{copies:?}");
+    }
+    #[test]
+    fn the_pointer_over_a_menu_item_is_the_arrow_not_the_terminals_text_bar() {
+        let (mut w, mut cx) = window("shape");
+        w.run_script(ScriptAction::TermText("hello".into()), &mut cx);
+        press(&mut w, &mut cx, RIGHT, 400.0, 200.0);
+        let r = w.laid.get(menu::item_key(1)).unwrap().rect;
+        cx.take_cursor();
+        w.event(InputEvent::PointerMove { x: f64::from(r.x + r.w / 2), y: f64::from(r.y + r.h / 2) }, &mut cx);
+        assert_eq!(cx.take_cursor(), Some(rustam_tree::Cursor::Arrow), "the tree names the shape over its own nodes");
     }
     #[test]
     fn a_click_outside_closes_the_menu_and_a_right_press_outside_opens_the_next_one() {
