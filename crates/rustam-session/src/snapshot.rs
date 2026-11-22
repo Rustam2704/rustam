@@ -128,12 +128,20 @@ fn color_param(s: &mut String, color: Color, base: u32) {
 }
 
 /// Writes one cell (and its zero-width characters) at the receiver's cursor, which is at `col`.
-fn put_cell(o: &mut Out, cell: &Cell, col: usize, cols: usize) {
+/// `keep_pending`: a tab in the last column leaves the wrap pending, as the character before it did. That needs
+/// the receiver's saved cursor slot, so the caller passes it only while that slot is free to be overwritten.
+fn put_cell(o: &mut Out, cell: &Cell, col: usize, cols: usize, keep_pending: bool) {
     o.set_pen(&Pen::of(cell));
     if cell.c == '\t' {
         // The core stores a tab as a character in the cell where it started. Put a blank in, then
         // let a real tab mark it, then come back to the next cell.
         o.put(b" ");
+        if col + 1 == cols && keep_pending {
+            // The blank left a wrap pending and the column jump clears it: save the cursor in that state and
+            // restore it after the tab, so the next character wraps and marks this cell as wrapped.
+            o.w(format_args!("\x1b7\x1b[{}G\t\x1b8", col + 1));
+            return;
+        }
         o.w(format_args!("\x1b[{}G\t", col + 1));
         if col + 1 < cols { o.w(format_args!("\x1b[{}G", col + 2)); }
         return;
@@ -154,20 +162,28 @@ fn rows(o: &mut Out, grid: &Grid<Cell>) {
     let blank = Cell::default();
     let plain = Pen::plain();
     let mut prev_wrapped = false;
+    let mut prev_leading_spacer = false;
     for line in top..=bottom {
         let row = &grid[Line(line)];
         let mut last = (0..cols).rev().find(|&c| row[Column(c)] != blank);
         // A row that continues a wrapped one must exist for the receiver to set the wrap flag.
         if last.is_none() && prev_wrapped { last = Some(0); }
+        let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
         if let Some(last) = last {
+            if prev_wrapped && !prev_leading_spacer && (o.pen != plain || Pen::of(&row[Column(0)]) != plain) {
+                // The receiver makes this row when its first character wraps, and a new row is born with the
+                // background of the pen that writes that character. Wrap with a blank in the plain pen; the
+                // first cell is written over it.
+                o.set_pen(&plain);
+                o.put(b" \x1b[1G");
+            }
             for col in 0..=last {
                 let cell = &row[Column(col)];
                 if cell.flags.intersects(SPACERS) { continue; }
-                put_cell(o, cell, col, cols);
+                put_cell(o, cell, col, cols, wrapped);
                 o.tick();
             }
         }
-        let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
         if line < bottom && !wrapped {
             // New rows are born with the pen's background: leave the pen plain before scrolling.
             o.set_pen(&plain);
@@ -175,12 +191,14 @@ fn rows(o: &mut Out, grid: &Grid<Cell>) {
         }
         o.tick();
         prev_wrapped = wrapped;
+        // A wide character that did not fit leaves a spacer, not a pending wrap: only a wide character wraps there.
+        prev_leading_spacer = row[Column(cols - 1)].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER);
     }
 }
 
 /// Puts the receiver's cursor, attributes and character sets into the state of `cur`.
 /// `line_offset` is the scrolling region top while origin mode is on, else 0.
-fn place_cursor(o: &mut Out, cur: &Cursor<Cell>, grid: &Grid<Cell>, line_offset: i32) {
+fn place_cursor(o: &mut Out, cur: &Cursor<Cell>, grid: &Grid<Cell>, line_offset: i32, saved_slot_free: bool) {
     let (line, col) = (cur.point.line.0, cur.point.column.0);
     o.w(format_args!("\x1b[{};{}H", line - line_offset + 1, col + 1));
     if cur.input_needs_wrap {
@@ -192,7 +210,7 @@ fn place_cursor(o: &mut Out, cur: &Cursor<Cell>, grid: &Grid<Cell>, line_offset:
             o.w(format_args!("\x1b[{}G", start + 1));
         }
         o.set_charsets(&ASCII);
-        put_cell(o, &row[Column(start)], start, grid.columns());
+        put_cell(o, &row[Column(start)], start, grid.columns(), saved_slot_free);
     }
     o.set_pen(&Pen::of(&cur.template));
     o.set_charsets(&[
@@ -256,7 +274,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>) -> Vec<Vec<u8>> {
     // 4. Alternate screen. Entering it copies the primary cursor and saved cursor, so the primary
     //    cursor is placed first.
     let active: &Grid<Cell> = if alt {
-        place_cursor(&mut o, &primary.cursor, primary, 0);
+        place_cursor(&mut o, &primary.cursor, primary, 0, true);
         o.put(b"\x1b[?1049h");
         o.push_levels(alt_stack);
         o.set_charsets(&ASCII);
@@ -274,7 +292,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>) -> Vec<Vec<u8>> {
     if region.start.0 != 0 || region.end.0 != active.screen_lines() as i32 {
         o.w(format_args!("\x1b[{};{}r", region.start.0 + 1, region.end.0));
     }
-    place_cursor(&mut o, &active.saved_cursor, active, 0);
+    place_cursor(&mut o, &active.saved_cursor, active, 0, true);
     o.put(b"\x1b7");
 
     // 6. Tab stops.
@@ -299,6 +317,12 @@ pub fn snapshot<T: EventListener>(term: &Term<T>) -> Vec<Vec<u8>> {
             _ => (),
         }
     }
+    // Saved titles, oldest first: each is made the title and pushed. An unset title can only sit below the set
+    // ones (it is the title before the first was ever set), so the receiver's title is still unset for it.
+    for saved in term.title_stack() {
+        if let Some(saved) = saved { o.w(format_args!("\x1b]2;{saved}\x1b\\")); }
+        o.put(b"\x1b[22t");
+    }
     if let Some(title) = term.title() { o.w(format_args!("\x1b]2;{title}\x1b\\")); }
     let style = term.cursor_style();
     let shape = match style.shape {
@@ -315,7 +339,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>) -> Vec<Vec<u8>> {
 
     // 9. The cursor itself, last: origin mode and the region make positions relative.
     let offset = if mode.contains(TermMode::ORIGIN) { region.start.0 } else { 0 };
-    place_cursor(&mut o, &active.cursor, active, offset);
+    place_cursor(&mut o, &active.cursor, active, offset, false);
     o.put(match term.active_charset() {
         CharsetIndex::G0 => b"\x0f".as_slice(),
         CharsetIndex::G1 => b"\x0e",

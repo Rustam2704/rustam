@@ -737,6 +737,11 @@ impl<T> Term<T> {
         self.title.as_deref()
     }
 
+    /// Titles saved by `CSI 22 t`, oldest first (`None` is the unset title).
+    pub fn title_stack(&self) -> &[Option<String>] {
+        &self.title_stack
+    }
+
     /// Character set (G0..G3) that ASCII is currently mapped through.
     pub fn active_charset(&self) -> CharsetIndex {
         self.active_charset
@@ -3321,6 +3326,31 @@ mod tests {
         term.title = Some("Test".into());
         term.set_title(None);
         assert_eq!(term.title, None);
+    }
+
+    #[test]
+    fn full_keyboard_mode_stack_drops_its_own_bottom_not_a_title() {
+        let size = TermSize::new(7, 17);
+        let config = Config { kitty_keyboard: true, ..Config::default() };
+        let mut term = Term::new(config, &size, VoidListener);
+        assert!(term.title_stack.is_empty());
+
+        // One push more than the stack holds, with the title stack empty: no panic.
+        for i in 0..=KEYBOARD_MODE_STACK_MAX_DEPTH {
+            let mode = if i == 0 { KeyboardModes::DISAMBIGUATE_ESC_CODES } else { KeyboardModes::REPORT_EVENT_TYPES };
+            term.push_keyboard_mode(mode);
+        }
+        assert_eq!(term.keyboard_mode_stack.len(), KEYBOARD_MODE_STACK_MAX_DEPTH);
+        // The bottom entry (the first, distinct push) is the one that went.
+        assert!(term.keyboard_mode_stack.iter().all(|m| *m == KeyboardModes::REPORT_EVENT_TYPES));
+        assert!(term.title_stack.is_empty(), "the title stack is not touched");
+
+        // A filled title stack stays as it was, too.
+        term.set_title(Some("kept".into()));
+        term.push_title();
+        term.push_keyboard_mode(KeyboardModes::REPORT_ALL_KEYS_AS_ESC);
+        assert_eq!(term.keyboard_mode_stack.len(), KEYBOARD_MODE_STACK_MAX_DEPTH);
+        assert_eq!(term.title_stack, vec![Some("kept".to_string())]);
     }
 
     #[test]
