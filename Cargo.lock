@@ -1275,6 +1275,7 @@ version = "0.1.0"
 dependencies = [
  "calloop",
  "rustam-proto",
+ "rustam-testdir",
  "serde_json",
  "zbus",
 ]
@@ -1286,6 +1287,7 @@ dependencies = [
  "libc",
  "rustam-client",
  "rustam-proto",
+ "rustam-testdir",
  "rustix",
  "serde_json",
 ]
@@ -1328,6 +1330,7 @@ name = "rustam-instance"
 version = "0.1.0"
 dependencies = [
  "calloop",
+ "rustam-testdir",
  "zbus",
 ]
 

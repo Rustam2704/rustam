@@ -251,12 +251,11 @@ mod tests {
     }
 
     /// A bus of the test's own (`dbus-daemon` on a socket in a folder of its own); it ends with the value.
-    struct PrivateBus { daemon: std::process::Child, address: String, dir: PathBuf }
+    struct PrivateBus { daemon: std::process::Child, address: String, _dir: rustam_testdir::TestDir }
     impl PrivateBus {
         fn start(tag: &str) -> Self {
             use std::io::BufRead;
-            let dir = std::env::temp_dir().join(format!("rustam-instance-{tag}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
+            let dir = rustam_testdir::TestDir::new("instance", tag);
             let config = dir.join("bus.conf");
             std::fs::write(&config, format!(
                 "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \
@@ -269,16 +268,13 @@ mod tests {
                 .stdout(std::process::Stdio::piped()).spawn().expect("dbus-daemon");
             let mut address = String::new();
             std::io::BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address).unwrap();
-            Self { daemon, address: address.trim().to_owned(), dir }
+            Self { daemon, address: address.trim().to_owned(), _dir: dir }
         }
     }
     impl Drop for PrivateBus {
         fn drop(&mut self) {
             let _ = self.daemon.kill();
             let _ = self.daemon.wait();
-            let _ = std::fs::remove_file(self.dir.join("bus"));
-            let _ = std::fs::remove_file(self.dir.join("bus.conf"));
-            let _ = std::fs::remove_dir(&self.dir);
         }
     }
 
