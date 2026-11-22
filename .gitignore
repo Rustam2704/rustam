@@ -1,0 +1,7 @@
+target/
+work/*/src/
+work/*/probe/*/target/
+work/*/probe/*/.cargo/
+work/*/probe/*/venv/
+desktop
+wt/
