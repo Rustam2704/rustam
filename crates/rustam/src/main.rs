@@ -119,6 +119,9 @@ fn take_activation_token() -> Option<String> {
     token
 }
 /// The one-window rule: take the bus name before the window exists, or give the commands to the window that has it.
+impl wl::Leaving for rustam_instance::Instance<'static, wl::Win> {
+    fn closing(&mut self) { rustam_instance::Instance::closing(self); }
+}
 fn single_instance(instance: Option<String>, own: Request, inbox: ui::Inbox) -> wl::BeforeWindow {
     Box::new(move |handle| {
         let claim = rustam_instance::claim(handle, instance.as_deref(), own, move |request| inbox.borrow_mut().push(request))?;

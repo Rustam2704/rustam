@@ -186,7 +186,7 @@ fn claim_on<'l, D: 'l>(
                     handle.remove(token);
                     return Err(CLOSING.to_owned());
                 }
-                return Ok(Claim::First(Instance { _connection: connection, handle: handle.clone(), token }));
+                return Ok(Claim::First(Instance { _connection: connection, handle: handle.clone(), token: Some(token) }));
             }
             // With `DoNotQueue`, zbus reports an already-owned name as `NameTaken`.
             Err(zbus::Error::NameTaken) | Ok(RequestNameReply::Exists) => {
@@ -275,12 +275,22 @@ pub struct Instance<'l, D> {
     /// Held, not used: the name is the instance's while the connection lives; dropping it gives the name back.
     _connection: Connection,
     handle: LoopHandle<'l, D>,
-    token: RegistrationToken,
+    /// The source that takes requests; `None` once `closing` has removed it.
+    token: Option<RegistrationToken>,
+}
+
+impl<D> Instance<'_, D> {
+    /// The window is leaving: no more requests are taken. The source (and with it the receiver) goes, so `Hub::run`
+    /// answers `CLOSING` from now on and a launch that comes waits for the name; the connection — and the name —
+    /// stay until the instance is dropped. Once only: a second call does nothing.
+    pub fn closing(&mut self) {
+        if let Some(token) = self.token.take() { self.handle.remove(token); }
+    }
 }
 
 impl<D> Drop for Instance<'_, D> {
     fn drop(&mut self) {
-        self.handle.remove(self.token);
+        self.closing();
     }
 }
 
@@ -386,6 +396,36 @@ mod tests {
         came.recv_timeout(std::time::Duration::from_secs(20)).expect("the second launch never called the first");
         drop(first);
         assert_eq!(second.join().expect("the second launch"), [own], "the second launch serves its own request");
+    }
+
+    #[test]
+    fn after_closing_the_instance_takes_no_requests_but_keeps_the_name_until_dropped() {
+        let bus = PrivateBus::start("leaving");
+        let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let taken = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = std::rc::Rc::clone(&taken);
+        let own = Request { commands: vec![Command::Select("/first".into())], activation_token: None };
+        let Ok(Claim::First(mut first)) = claim_on(Builder::address(bus.address.as_str()), &event_loop.handle(), Some("leaving"), own,
+            move |request| log.borrow_mut().push(request)) else { panic!("the first launch did not become the first") };
+        first.closing();
+        first.closing(); // once only: the drop below removes nothing twice
+        let (outcome, seen) = std::sync::mpsc::channel();
+        let address = bus.address.clone();
+        let second = std::thread::spawn(move || {
+            let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+            let own = Request { commands: vec![Command::Select("/second".into())], activation_token: None };
+            let claim = claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some("leaving"), own, |_| {});
+            let first = matches!(claim, Ok(Claim::First(_)));
+            outcome.send(if first { "first" } else { "not the first" }).unwrap();
+            event_loop.dispatch(Some(std::time::Duration::ZERO), &mut ()).unwrap();
+        });
+        // the second launch is not answered `Forwarded` while the closing instance holds the name: it waits
+        assert!(seen.recv_timeout(std::time::Duration::from_millis(700)).is_err(), "the second launch was served by an instance that is closing");
+        drop(first);
+        assert_eq!(seen.recv_timeout(std::time::Duration::from_secs(20)), Ok("first"));
+        second.join().unwrap();
+        event_loop.dispatch(Some(std::time::Duration::ZERO), &mut ()).unwrap();
+        assert!(taken.borrow().iter().all(|r| r.commands != [Command::Select("/second".into())]), "the closing instance took a request");
     }
 
     #[test]
