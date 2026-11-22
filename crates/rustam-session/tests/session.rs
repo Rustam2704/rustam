@@ -45,7 +45,7 @@ fn read_until_closing(stream: &mut UnixStream) -> Vec<Message> {
 fn a_failed_test_leaves_no_session_and_no_directory() {
     let (pid, path) = std::sync::mpsc::channel();
     let failed = std::panic::catch_unwind(move || {
-        let dir = TempDir::new("s2-guard");
+        let dir = TempDir::new("session", "s2-guard");
         let session = Session::spawn(
             session_command()
                 .env("RUNTIME_DIRECTORY", dir.path().join("run"))
@@ -65,7 +65,7 @@ fn a_failed_test_leaves_no_session_and_no_directory() {
 
 #[test]
 fn no_cgroup_waits_for_late_view() {
-    let dir = TempDir::new("s2-smoke");
+    let dir = TempDir::new("session", "s2-smoke");
     let runtime = dir.path().join("run");
     let journal_path = dir.path().join("journal");
     let journal = journal_receiver(&journal_path);
@@ -120,7 +120,7 @@ fn no_cgroup_waits_for_late_view() {
 /// fails after making it (here the socket path is too long to bind).
 #[test]
 fn an_error_after_the_runtime_directory_is_made_removes_it() {
-    let dir = TempDir::new("w96-rundir-error");
+    let dir = TempDir::new("session", "w96-rundir-error");
     let top = dir.path().join("made");
     let runtime = top.join("x".repeat(120));
     let mut session = Session::spawn(
@@ -138,7 +138,7 @@ fn an_error_after_the_runtime_directory_is_made_removes_it() {
 /// A runtime directory that was there before the session is not the session's: it stays, only the socket goes.
 #[test]
 fn a_runtime_directory_made_by_someone_else_stays() {
-    let dir = TempDir::new("w96-rundir-given");
+    let dir = TempDir::new("session", "w96-rundir-given");
     let runtime = dir.path().join("run");
     fs::create_dir(&runtime).unwrap();
     let mut session = Session::spawn(
@@ -159,7 +159,7 @@ fn a_runtime_directory_made_by_someone_else_stays() {
 
 #[test]
 fn program_receives_three_replies_in_order() {
-    let dir = TempDir::new("s3-replies");
+    let dir = TempDir::new("session", "s3-replies");
     let runtime = dir.path().join("run");
     let out = dir.path().join("read.bin");
     let script = format!(
@@ -273,7 +273,7 @@ fn snapshot_bytes(received: &[Message]) -> Vec<u8> {
 /// not the part the socket buffer held when the process went away.
 #[test]
 fn a_view_of_an_ended_session_gets_the_whole_snapshot() {
-    let dir = TempDir::new("w52-ended");
+    let dir = TempDir::new("session", "w52-ended");
     let journal = journal_receiver(&dir.path().join("journal"));
     let mut session = spawn_session(&dir, "cccccccccccc", "20", "100000", &["sh", "-c", "seq 1 100000; exit 3"]);
     let received = hello_and_read_after_the_end(&dir, &journal, 20);
@@ -291,7 +291,7 @@ fn a_view_of_an_ended_session_gets_the_whole_snapshot() {
 /// stream, the snapshot is handed over whole.
 #[test]
 fn a_snapshot_bigger_than_the_slow_view_limit_still_opens() {
-    let dir = TempDir::new("w52-big");
+    let dir = TempDir::new("session", "w52-big");
     let journal = journal_receiver(&dir.path().join("journal"));
     let mut session = spawn_session(&dir, "eeeeeeeeeeee", "8", "600000", &["sh", "-c", "seq 1 600000; exit 3"]);
     let received = hello_and_read_after_the_end(&dir, &journal, 8);
@@ -307,7 +307,7 @@ fn a_snapshot_bigger_than_the_slow_view_limit_still_opens() {
 /// process at once, without the queue.
 #[test]
 fn sigterm_ends_an_ended_session_that_waits_for_a_reader() {
-    let dir = TempDir::new("w52-term");
+    let dir = TempDir::new("session", "w52-term");
     let journal = journal_receiver(&dir.path().join("journal"));
     let mut session = spawn_session(&dir, "abababababab", "20", "100000", &["sh", "-c", "seq 1 100000; exit 3"]);
     let mut stream = connect(&dir);
@@ -332,7 +332,7 @@ fn sigterm_ends_an_ended_session_that_waits_for_a_reader() {
 /// A zero size from a view is that connection's error: it is closed, the session and its program live on.
 #[test]
 fn a_zero_resize_closes_the_connection_not_the_session() {
-    let dir = TempDir::new("w52-resize");
+    let dir = TempDir::new("session", "w52-resize");
     let mut session = spawn_session(&dir, "ffffffffffff", "80", "1000", &["cat"]);
     let mut stream = connect(&dir);
     stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();

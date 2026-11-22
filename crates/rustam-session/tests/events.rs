@@ -107,7 +107,7 @@ fn deliver(name: &str) -> Result<(), String> {
 /// Only the direct child is accepted; the observer sees one agent.
 fn event_sender_must_be_a_child_of_the_program() {
     let id = "cccccccccccc";
-    let tmp = TempDir::new("s7-events");
+    let tmp = TempDir::new("session", "s7-events");
     let dir = tmp.path();
     let runtime = dir.join("rustam/s").join(id);
     // The program is Claude Code by the launcher's `--claude`, whatever it is called; a link to the shell is enough.

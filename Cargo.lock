@@ -1255,6 +1255,7 @@ dependencies = [
  "rustam-proto",
  "rustam-state",
  "rustam-term",
+ "rustam-testdir",
  "rustam-tray",
  "rustam-tree",
  "serde_json",
@@ -1297,6 +1298,7 @@ dependencies = [
  "chrono",
  "dirs",
  "libc",
+ "rustam-testdir",
  "serde",
  "serde_json",
  "toml",
@@ -1364,6 +1366,7 @@ dependencies = [
  "rustam-inputbox",
  "rustam-keys",
  "rustam-proto",
+ "rustam-testdir",
  "rustix",
  "serde_json",
 ]
@@ -1373,6 +1376,7 @@ name = "rustam-state"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustam-testdir",
  "serde",
  "serde_json",
 ]
@@ -1386,6 +1390,10 @@ dependencies = [
  "rustc-hash",
  "unicode-width",
 ]
+
+[[package]]
+name = "rustam-testdir"
+version = "0.1.0"
 
 [[package]]
 name = "rustam-tray"

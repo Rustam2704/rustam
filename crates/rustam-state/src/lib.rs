@@ -453,25 +453,8 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
 
     /// A test's temporary directory: removed with its contents when the test lets it go (also when the test fails).
-    pub(super) struct TestDir(PathBuf);
-
-    impl std::ops::Deref for TestDir {
-        type Target = Path;
-        fn deref(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    pub(super) fn dir(name: &str) -> TestDir {
-        let d = std::env::temp_dir().join(format!("rustam-state-test-{}-{name}", std::process::id()));
-        fs::create_dir_all(&d).unwrap();
-        TestDir(d)
+    pub(super) fn dir(name: &str) -> rustam_testdir::TestDir {
+        rustam_testdir::TestDir::new("state", name)
     }
 
     fn tab(session: &str, program: &str) -> Tab {

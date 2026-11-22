@@ -45,6 +45,7 @@ serde_json.workspace = true
 serde_json.workspace = true
 # The window's tests plant panics in the terminal core (`TermCore::inject`).
 rustam-term = { path = "../rustam-term", features = ["inject"] }
+rustam-testdir = { path = "../rustam-testdir" }
 
 [lints]
 workspace = true
