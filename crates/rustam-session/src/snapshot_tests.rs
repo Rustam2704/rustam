@@ -59,6 +59,7 @@ fn assert_same(name: &str, src: &Term<VoidListener>, dst: &Term<VoidListener>) {
     assert_eq!(src.scroll_region(), dst.scroll_region(), "{name}: scroll region");
     assert_eq!(src.tab_stops(), dst.tab_stops(), "{name}: tab stops");
     assert_eq!(src.title(), dst.title(), "{name}: title");
+    assert_eq!(src.title_stack(), dst.title_stack(), "{name}: title stack");
     for i in 0..COUNT {
         assert_eq!(src.colors()[i], dst.colors()[i], "{name}: colour {i}");
     }
@@ -239,6 +240,97 @@ fn keyboard_stacks_of_both_screens() {
 }
 
 #[test]
+fn wrapped_continuation_row_with_coloured_first_cell_and_empty_tail() {
+    // A 10-column row filled to the end, then a coloured cell that wraps; the rest of the new row stays default.
+    // The first variant is on the screen, the second pushed up into history.
+    for (name, text) in [("char", "\x1b[44mb\x1b[0m"), ("blank", "\x1b[44m \x1b[0m"), ("pen-carried", "\x1b[41maaaaaaaaaa\x1b[44mb\x1b[0m")] {
+        for lines_after in [0, 12] {
+            let mut src = rig(10, 5, 50);
+            // Enough rows above that the receiver's screen is full, and scrolls, when it reaches the wrap.
+            // The wrap in the source happens inside the screen (no scrolling, the new row stays plain).
+            src.feed(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n\x1b[2;1H");
+            if name == "pen-carried" { src.feed(b"\x1b[0m"); } else { src.feed(b"aaaaaaaaaa"); }
+            src.feed(text.as_bytes());
+            if lines_after > 0 { src.feed(b"\x1b[5;1H"); }
+            for i in 0..lines_after { src.feed(format!("\r\nl{i}").as_bytes()); }
+            let g = src.term.grid();
+            assert!(count(g, |c| c.flags.contains(Flags::WRAPLINE)) >= 1, "{name}: the stream wraps");
+            let mut dst = roundtrip(&format!("coloured continuation {name} +{lines_after}"), &src);
+            tail_check("coloured continuation", &mut src, &mut dst, &tail());
+        }
+    }
+}
+
+#[test]
+fn tab_in_the_last_column_of_a_wrapped_row() {
+    // "x" in the last column leaves a wrap pending; the cursor is saved there, the cell is blanked and given a tab,
+    // and the restored cursor wraps on the next character: the tab cell carries the wrap flag.
+    for lines_after in [0, 12] {
+        let mut src = rig(10, 5, 50);
+        src.feed(b"abcdefghix\x1b7\x1b[10G\x1b[X\t\x1b8y\x1b[2;3H\x1b7");
+        for i in 0..lines_after { src.feed(format!("\r\nl{i}").as_bytes()); }
+        let g = src.term.grid();
+        assert!(count(g, |c| c.c == '\t' && c.flags.contains(Flags::WRAPLINE)) == 1, "the stream makes a wrapped tab");
+        let mut dst = roundtrip(&format!("tab in last column +{lines_after}"), &src);
+        tail_check("tab in last column", &mut src, &mut dst, &tail());
+    }
+}
+
+#[test]
+fn small_screens_with_random_wraps_colours_and_tabs() {
+    let pieces = ["a", "b", " ", "\t", "\r\n", "\r", "\x1b[44m", "\x1b[41m", "\x1b[0m", "\x1b[1;32m", "\x1b[K",
+        "\x1b[3G", "\x1b[7G", "\x1b[8G", "\x1b[A", "\x1b[2;1H", "\x1b[?7l", "\x1b[?7h"];
+    let mut r = Rng(0xDEAD_BEEF_1234_5678);
+    for case in 0..3000 {
+        let mut src = rig(8, 4, 20);
+        let mut text = String::new();
+        for _ in 0..(10 + r.next() % 60) { text.push_str(pieces[r.next() % pieces.len()]); }
+        src.feed(text.as_bytes());
+        let mut dst = src.empty_twin();
+        for piece in snapshot(&src.term) { dst.feed(&piece); }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| assert_same("random", &src.term, &dst.term)));
+        assert!(result.is_ok(), "case {case}: {text:?}");
+    }
+}
+
+/// RU-27 through the public parser: a full keyboard-mode stack drops its own bottom entry, with the title stack
+/// empty (the term's own unit test of `push_keyboard_mode` sits beside the title-stack test in `term/mod.rs`).
+#[test]
+fn a_full_keyboard_mode_stack_does_not_touch_the_title_stack() {
+    let mut src = rig(20, 5, 10);
+    src.feed(b"\x1b[>8u");
+    for _ in 0..4096 { src.feed(b"\x1b[>2u"); }
+    let (active, _) = src.term.keyboard_mode_stacks();
+    assert_eq!(active.len(), 4096);
+    assert!(active.iter().all(|m| m.bits() == 2), "the first push (8) was the bottom and went");
+    assert!(src.term.title_stack().is_empty());
+}
+
+#[test]
+fn title_stack_and_hidden_alternate_screen_are_carried() {
+    // Titles pushed with CSI 22 t: the first while no title is set, then two set ones.
+    let mut src = rig(20, 5, 10);
+    src.feed(b"\x1b[22t\x1b]2;one\x07\x1b[22t\x1b]2;two\x07\x1b[22t\x1b]2;three\x07");
+    assert_eq!(src.term.title_stack().len(), 3);
+    let mut dst = roundtrip("title stack", &src);
+    tail_check("title stack popped", &mut src, &mut dst, b"\x1b[23t");
+    assert_eq!(src.term.title(), Some("two"));
+    tail_check("title stack popped to the unset title", &mut src, &mut dst, b"\x1b[23t\x1b[23t");
+    // The alternate screen holds drawn content while the primary one is shown: entering it again clears it,
+    // so what a view sees is the same either way.
+    let mut src = rig(20, 5, 10);
+    src.feed(b"primary\x1b[?1049h\x1b[2;3Halt text\x1b[1;31mred\x1b[0m\x1b[?1049l\x1b[3;1Hmore");
+    assert!(!src.term.mode().contains(TermMode::ALT_SCREEN));
+    let mut dst = roundtrip("hidden alt content", &src);
+    tail_check("hidden alt entered again", &mut src, &mut dst, b"\x1b[?1049h\x1b[Hnew\x1b[?1049l");
+    // And the other way round: alternate shown, the primary one with its own state hidden.
+    let mut src = rig(20, 5, 10);
+    src.feed(b"\x1b]2;main\x07\x1b[22tprimary\r\nrow\x1b[?1049h\x1b[2;3Halt\x1b[22t\x1b]2;alt\x07");
+    let mut dst = roundtrip("alt shown, titles", &src);
+    tail_check("alt left", &mut src, &mut dst, b"\x1b[?1049l\x1b[23t");
+}
+
+#[test]
 #[should_panic(expected = "cell line")]
 fn assert_same_notices_a_different_cell() {
     let mut src = rig(20, 5, 10);
@@ -331,4 +423,41 @@ fn measure_full_history_138_columns() {
     assert_same("measure", &src.term, &dst.term);
     eprintln!("MEASURE build {:.1} ms, parse {:.1} ms, {} bytes in {} pieces, history {} rows",
         build.as_secs_f64() * 1e3, parse.as_secs_f64() * 1e3, bytes, pieces.len(), src.term.grid().history_size());
+}
+
+/// The visible rows of `a` and `b` (no history) hold the same cells.
+fn same_screen(name: &str, a: &Grid<Cell>, b: &Grid<Cell>) {
+    assert_eq!((a.columns(), a.screen_lines()), (b.columns(), b.screen_lines()), "{name}: size");
+    for line in 0..a.screen_lines() as i32 {
+        for col in 0..a.columns() {
+            let (x, y) = (&a[Line(line)][Column(col)], &b[Line(line)][Column(col)]);
+            assert!(x == y, "{name}: cell line {line} col {col}\n src={x:?}\n dst={y:?}");
+        }
+    }
+}
+
+#[test]
+fn the_screen_stream_gives_the_same_rows_and_colours_without_history() {
+    let mut src = rig(30, 8, 100);
+    src.feed(colored_lines(60, 3).as_bytes());
+    src.feed("\x1b[2J\x1b[H\x1b[31mred \x1b[1;48;2;1;2;3mbold on rgb\x1b[0m\r\n\x1b[38;5;99mидея 漢字 e\u{301}\x1b[0m\r\n\x1b[4:3mcurly\x1b[0m end".as_bytes());
+    assert!(src.term.grid().history_size() > 0, "the source must have history");
+    let stream = crate::snapshot::screen_snapshot(&src.term);
+    assert!(std::str::from_utf8(&stream).is_ok(), "the stream is text");
+    assert!(stream.windows(2).any(|w| w == b"\x1b["), "the stream carries escapes");
+    let mut dst = src.empty_twin();
+    dst.feed(&stream);
+    assert_eq!(dst.term.grid().history_size(), 0, "the screen stream holds no history");
+    same_screen("screen", src.term.grid(), dst.term.grid());
+}
+
+#[test]
+fn the_screen_stream_of_the_alternate_screen_is_the_alternate_screen() {
+    let mut src = rig(20, 5, 10);
+    src.feed(b"primary text\x1b[?1049h\x1b[2J\x1b[H\x1b[32malt text\x1b[0m\r\nsecond");
+    assert!(src.term.mode().contains(TermMode::ALT_SCREEN));
+    let mut dst = src.empty_twin();
+    dst.feed(&crate::snapshot::screen_snapshot(&src.term));
+    same_screen("alt", src.term.grid(), dst.term.grid());
+    assert!(!dst.term.mode().contains(TermMode::ALT_SCREEN), "the receiver shows its one screen");
 }

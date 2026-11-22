@@ -36,6 +36,11 @@ impl Pty {
         let slave = unsafe { File::from_raw_fd(slave) };
         let flags = fcntl_getfl(&master)?;
         fcntl_setfl(&master, flags | OFlags::NONBLOCK)?;
+        // `openpty` gives descriptors that pass through exec. The program gets the terminal as its three standard
+        // descriptors only: neither end goes to it, or to what it starts, under another number.
+        for end in [&master, &slave] {
+            rustix::io::fcntl_setfd(end, rustix::io::fcntl_getfd(end)? | rustix::io::FdFlags::CLOEXEC)?;
+        }
         Ok(Self {
             master,
             slave,
