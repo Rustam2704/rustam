@@ -11,13 +11,13 @@ pub(super) fn shell_quote(path: &Path) -> String {
 
 // ---- the composer's attachments: pasted pictures, picture files and their thumbnails (old hub transcript_page.rs:240-396) ----
 
-/// Pasted pictures are saved here until the message is sent (and pruned after `PASTE_KEEP`). It is the old hub's folder
-/// (`dirs::cache_dir()/demon-watcher/paste`), so the two windows share it.
+/// Pasted pictures are saved here until the message is sent (and pruned after `PASTE_KEEP`):
+/// `dirs::cache_dir()/rustam/paste`.
 pub fn paste_dir() -> PathBuf {
     let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
         .unwrap_or_else(|| PathBuf::from("."));
-    cache.join("demon-watcher").join("paste")
+    cache.join("rustam").join("paste")
 }
 const PASTE_KEEP: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 3600);
 const THUMB_HEIGHT: i32 = 36;
@@ -291,7 +291,7 @@ mod tests {
         assert!(is_image_file(Path::new("/a/Shot.PNG")) && is_image_file(Path::new("c.jpeg")) && !is_image_file(Path::new("/a/png")));
         let t = Local.with_ymd_and_hms(2026, 11, 3, 15, 8, 12).unwrap();
         assert_eq!(pasted_png_path(Path::new("/c/paste"), t), PathBuf::from("/c/paste/20261103-150812-000.png"));
-        assert!(paste_dir().ends_with("demon-watcher/paste"));
+        assert!(paste_dir().ends_with("rustam/paste"));
     }
     #[test]
     fn a_big_file_gets_no_thumbnail_and_an_unreadable_or_unsavable_picture_says_the_old_hubs_text() {

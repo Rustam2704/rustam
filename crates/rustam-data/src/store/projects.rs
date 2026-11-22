@@ -1,0 +1,381 @@
+use super::{registry::Registry, types::{Project, SessionMeta, Source}};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::{collections::{BTreeMap, HashSet}, fs, path::{Path, PathBuf}, time::SystemTime};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub roots: Vec<PathBuf>,
+    pub depth: usize,
+    pub exclude: Vec<String>,
+    pub claude_bin: String,
+    pub font: String,
+    pub scrollback_lines: i64,
+    /// `true` keeps Claude Code's alt-screen ("fullscreen") renderer; `false` (default) runs the classic renderer
+    /// so the terminal scrollbar and VTE scrollback work.
+    pub claude_fullscreen: bool,
+    /// Why config.toml was not used (it does not parse or cannot be read): everything above is then the built-in
+    /// default, and the window says so once instead of quietly running with other roots.
+    #[serde(skip)]
+    pub load_error: Option<String>,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            roots: vec!["/home/user/ai/claude".into(), "/home/user/ai".into()],
+            depth: 1,
+            exclude: vec!["google-gen".into(), "claude-hub/app/target".into()],
+            claude_bin: "claude".into(),
+            font: "monospace 11".into(),
+            scrollback_lines: 10_000,
+            claude_fullscreen: false,
+            load_error: None,
+        }
+    }
+}
+pub fn load_config(path: &Path) -> Config {
+    match fs::read_to_string(path) {
+        Ok(raw) => match toml::from_str::<Config>(&raw) {
+            Ok(c) => c.tidy(),
+            Err(e) => {
+                eprintln!("Failed to parse config {}: {e}", path.display());
+                // the place of the mistake is counted from the error's position in the text (toml's `message()` is
+                // the bare sentence, without it)
+                let place = e.span().and_then(|span| raw.get(..span.start)).map(|before| format!("line {}, column {}: ",
+                    before.matches('\n').count() + 1, before.rsplit('\n').next().unwrap_or_default().chars().count() + 1)).unwrap_or_default();
+                Config { load_error: Some(format!("{} is not used — built-in defaults apply: {place}{}", path.display(), e.message())), ..Config::default() }
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let config = Config::default();
+            if let Ok(raw) = toml::to_string_pretty(&config) { let _ = super::atomic_write(path, raw.as_bytes()); }
+            config
+        }
+        Err(e) => {
+            eprintln!("Failed to read config {}: {e}", path.display());
+            Config { load_error: Some(format!("{} cannot be read — built-in defaults apply: {e}", path.display())), ..Config::default() }
+        }
+    }
+}
+impl Config {
+    /// Path values as the owner writes them, made what the rest compares: "~" and "~/…" are the home folder (in
+    /// `roots` and in `exclude`), and an empty `exclude` entry — it would match every folder — is no entry.
+    fn tidy(mut self) -> Self {
+        let home = dirs::home_dir();
+        let expand = |path: &Path| match (path.strip_prefix("~"), &home) {
+            (Ok(rest), Some(home)) if rest.as_os_str().is_empty() => home.clone(),
+            (Ok(rest), Some(home)) => home.join(rest),
+            _ => path.to_path_buf(),
+        };
+        self.roots = self.roots.iter().map(|root| expand(root)).collect();
+        self.exclude = self.exclude.iter().map(|entry| entry.trim()).filter(|entry| !entry.is_empty())
+            .map(|entry| expand(Path::new(entry)).to_string_lossy().into_owned()).collect();
+        self
+    }
+}
+fn normalize(path: &Path) -> PathBuf { fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()) }
+/// The `exclude` rule of config.toml, for every way a folder can become a project (root walk, a transcript, a
+/// registry record): the folder or a folder above it is named like an `exclude` entry, or its last folders are the
+/// entry's ("hub/app/target"); a full path names that one folder. Whole folder names are compared, never letters:
+/// "old" does not hide "bold". What lies inside an excluded folder is excluded with it — the root walk never
+/// descends there either.
+pub fn excluded(path: &Path, config: &Config) -> bool {
+    path.ancestors().any(|dir| config.exclude.iter().any(|entry| !entry.is_empty() && dir.ends_with(entry)))
+}
+fn root_dirs(config: &Config) -> Vec<PathBuf> {
+    let roots: HashSet<PathBuf> = config.roots.iter().map(|p| normalize(p)).collect();
+    let mut result = Vec::new();
+    for root in &config.roots {
+        let mut frontier = vec![normalize(root)];
+        for _ in 0..config.depth {
+            let mut next = Vec::new();
+            for parent in frontier {
+                if let Ok(entries) = fs::read_dir(&parent) { for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_dir() || excluded(&path, config) { continue; }
+                    let path = normalize(&path);
+                    if !roots.contains(&path) { result.push(path.clone()); }
+                    next.push(path);
+                } }
+            }
+            frontier = next;
+        }
+    }
+    result
+}
+fn newest_work_resume(path: &Path) -> Option<PathBuf> {
+    let mut files: Vec<_> = fs::read_dir(path.join("work")).ok()?.flatten()
+        .map(|e| e.path().join("RESUME.md")).filter(|p| p.is_file()).collect();
+    files.sort_by(|a, b| {
+        let a_name = a.parent().and_then(|p| p.file_name());
+        let b_name = b.parent().and_then(|p| p.file_name());
+        b_name.cmp(&a_name).then_with(|| mtime(b).cmp(&mtime(a)))
+    });
+    files.into_iter().next()
+}
+fn key_files(path: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    if let Ok(entries) = fs::read_dir(path) { for entry in entries.flatten() {
+        let p = entry.path(); if !p.is_file() { continue; }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("README") || name == "CLAUDE.md" || name == "RESUME.md" || name == "NEXT.md" || name.starts_with("HUMAN") && name.ends_with(".md") { files.push(p); }
+    } }
+    if let Some(p) = newest_work_resume(path) { files.push(p); }
+    files.sort_by_key(|a| std::cmp::Reverse(mtime(a)));
+    files
+}
+fn mtime(path: &Path) -> Option<SystemTime> { fs::metadata(path).ok()?.modified().ok() }
+fn plain_paragraph(raw: &str) -> Option<String> {
+    let mut paragraph = String::new();
+    for line in raw.lines() {
+        let s = line.trim();
+        if s.is_empty() { if !paragraph.is_empty() { break; } continue; }
+        if s.starts_with('#') || s.starts_with("![") || s.starts_with("[![") || s.starts_with('<')
+            || (s.starts_with('[') && s.contains("](") && s.ends_with(')')) {
+            if !paragraph.is_empty() { break; }
+            continue;
+        }
+        if !paragraph.is_empty() { paragraph.push(' '); }
+        paragraph.push_str(s);
+    }
+    (!paragraph.is_empty()).then(|| paragraph.chars().take(240).collect())
+}
+const MAX_SCAN_BYTES: u64 = 64 * 1024;
+
+fn read_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    let file = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    match std::str::from_utf8(&buf) {
+        Ok(s) => Some(s.to_string()),
+        Err(e) if e.valid_up_to() > 0 => {
+            Some(std::str::from_utf8(&buf[..e.valid_up_to()]).unwrap().to_string())
+        }
+        Err(_) => None,
+    }
+}
+
+fn seed(path: &Path) -> String {
+    let read = |name: &str| read_capped(&path.join(name), MAX_SCAN_BYTES);
+    if let Some(readme) = read("README.md") {
+        if let Some(text) = plain_paragraph(&readme) { return text; }
+        if let Some(heading) = readme.lines().map(str::trim).find_map(|line| line.strip_prefix("# ").filter(|s| !s.trim().is_empty())) {
+            return heading.trim().chars().take(240).collect();
+        }
+    }
+    for name in ["CLAUDE.md", "RESUME.md", "NEXT.md"] {
+        if let Some(text) = read(name).and_then(|raw| plain_paragraph(&raw)) { return text; }
+    }
+    if let Some(raw) = newest_work_resume(path).and_then(|file| read_capped(&file, MAX_SCAN_BYTES)) {
+        if let Some(goal) = raw.lines().map(str::trim).find(|line| line.starts_with("Goal:") && line.len() > 5) {
+            return goal.chars().take(240).collect();
+        }
+        if let Some(text) = plain_paragraph(&raw) { return text; }
+    }
+    String::new()
+}
+/// Directories whose sub-folders are scratch space, never projects by themselves.
+pub fn temp_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = vec![std::env::temp_dir(), PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
+    if let Some(cache) = dirs::cache_dir() { roots.push(cache); }
+    roots.into_iter().map(|p| normalize(&p)).collect()
+}
+pub fn discover(config: &Config, sessions: Vec<SessionMeta>, registry: &Registry) -> Vec<Project> {
+    let mut map: BTreeMap<PathBuf, Source> = BTreeMap::new();
+    for path in root_dirs(config) { map.insert(path, Source::Roots); }
+    // A session alone makes a project only outside temp/cache dirs: delegates' throwaway `claude` runs in a scratchpad
+    // or /tmp must not appear as projects (owner 03.11). Roots and registered (opened/created) projects still count.
+    let temp = temp_roots();
+    for s in &sessions {
+        if s.cwd.as_os_str().is_empty() { continue; }
+        let path = normalize(&s.cwd);
+        if temp.iter().any(|t| path.starts_with(t)) { continue; }
+        map.entry(path).or_insert(Source::Transcript);
+    }
+    for path in registry.projects.keys() { map.entry(normalize(path)).or_insert(Source::Registry); }
+    // hidden in config.toml means hidden (owner 12.11), also when claude was run there or the hub once opened it
+    map.retain(|path, _| !excluded(path, config));
+    if !registry.deleted_projects.is_empty() {
+        let deleted: HashSet<PathBuf> = registry.deleted_projects.iter().map(|p| normalize(p)).collect();
+        map.retain(|path, _| !deleted.contains(path));
+    }
+    let mut grouped: BTreeMap<PathBuf, Vec<SessionMeta>> = BTreeMap::new();
+    for s in sessions { grouped.entry(normalize(&s.cwd)).or_default().push(s); }
+    let mut projects = Vec::new();
+    for (path, source) in map {
+        let key = key_files(&path);
+        let mut sess = grouped.remove(&path).unwrap_or_default();
+        sess.sort_by_key(|a| std::cmp::Reverse(a.last_activity));
+        let last_activity: Option<DateTime<Utc>> = key.iter().filter_map(|f| mtime(f)).map(DateTime::<Utc>::from)
+            .chain(sess.iter().map(|s| s.last_activity)).max();
+        let record = registry.projects.get(&path);
+        let summary = match record { Some(r) if !r.summary_source.is_empty() && r.summary_source != "seed" => r.summary.clone(), _ => seed(&path) };
+        let name = if path == dirs::home_dir().unwrap_or_default() { "Home".into() }
+            else { path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string()) };
+        projects.push(Project { path, name, source, summary, title: record.and_then(|r| r.title.clone()), icon: record.and_then(|r| r.icon.clone()),
+            tags: record.map(|r| r.tags.clone()).unwrap_or_default(), pinned: record.is_some_and(|r| r.pinned), pin_order: record.and_then(|r| r.pin_order),
+            archived: record.is_some_and(|r| r.archived), last_activity, last_opened: record.and_then(|r| r.last_opened),
+            key_files: key, sessions: sess });
+    }
+    projects.sort_by(project_order);
+    projects
+}
+/// Pinned projects first; among them the manual `pin_order` (ranked before unranked), then — also for every project
+/// without a rank — newest activity, then name, so the order is always deterministic.
+pub fn project_order(a: &Project, b: &Project) -> std::cmp::Ordering {
+    let rank = |p: &Project| if p.pinned { p.pin_order.map_or((1, 0), |r| (0, r)) } else { (2, 0) };
+    b.pinned.cmp(&a.pinned).then_with(|| rank(a).cmp(&rank(b)))
+        .then_with(|| b.last_activity.cmp(&a.last_activity)).then_with(|| a.name.cmp(&b.name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn seed_uses_newest_work_resume_when_root_docs_missing() {
+        let root = std::env::temp_dir().join(format!("hub-seed-{}", std::process::id()));
+        let older = root.join("work/2026-01-01-old/RESUME.md");
+        let newer = root.join("work/2026-10-29-new/RESUME.md");
+        fs::create_dir_all(older.parent().unwrap()).unwrap();
+        fs::create_dir_all(newer.parent().unwrap()).unwrap();
+        fs::write(&older, "Old state.").unwrap();
+        fs::write(&newer, "# Resume\n\nCurrent state and next step.").unwrap();
+        assert_eq!(seed(&root), "Current state and next step.");
+        assert!(key_files(&root).contains(&newer));
+        let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn seed_fallbacks() {
+        let root = std::env::temp_dir().join(format!("hub-seed-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        type FileFixture<'a> = (&'a str, &'a str);
+        type TestCase<'a> = (&'a str, &'a [FileFixture<'a>], &'a str);
+        let cases: &[TestCase] = &[
+            ("work-resume", &[("work/2026-10-29-test/RESUME.md", "# RESUME — test\n\nGoal: Current work\n")], "Goal: Current work"),
+            ("next", &[("NEXT.md", "Next step.")], "Next step."),
+            ("root-resume", &[("RESUME.md", "Root resume.")], "Root resume."),
+            ("claude", &[("CLAUDE.md", "Claude guidance.")], "Claude guidance."),
+            ("readme-paragraph", &[("README.md", "# README heading\n\n[![badge](url)](url)\n![image](url)\n<div>ignored</div>\n\nREADME paragraph.")], "README paragraph."),
+            ("readme-h1", &[("README.md", "# Heading only\n")], "Heading only"),
+        ];
+        for (name, files, expected) in cases {
+            let fixture = root.join(name);
+            for (file, content) in *files {
+                let path = fixture.join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, content).unwrap();
+            }
+            assert_eq!(seed(&fixture), *expected, "fixture: {name}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn discover_skips_deleted_projects() {
+        let root = std::env::temp_dir().join(format!("hub-deleted-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let keep = root.join("keep"); let gone = root.join("gone");
+        fs::create_dir_all(&keep).unwrap(); fs::create_dir_all(&gone).unwrap();
+        let config = Config { roots: vec![root.clone()], depth: 1, exclude: vec![], ..Config::default() };
+        let mut registry = Registry::default();
+        registry.projects.insert(gone.clone(), Default::default());
+        let names = |r: &Registry| discover(&config, vec![], r).into_iter().map(|p| p.name).collect::<Vec<_>>();
+        let mut before = names(&registry); before.sort();
+        assert_eq!(before, vec!["gone".to_string(), "keep".to_string()]);
+        registry.deleted_projects.insert(normalize(&gone));
+        registry.projects.remove(&gone);
+        assert_eq!(names(&registry), vec!["keep".to_string()]);
+        // a session whose cwd is the deleted folder does not bring it back
+        let stamp = Utc::now();
+        let session = SessionMeta { id: "s".into(), path: "/tmp/s.jsonl".into(), cwd: gone.clone(), title: String::new(), first_prompt: String::new(),
+            last_text: String::new(), last_activity: stamp, started: stamp, git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false };
+        assert_eq!(discover(&config, vec![session], &registry).len(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+    #[test]
+    fn excluded_folders_stay_hidden_whatever_names_them() {
+        let config = Config { roots: vec![], exclude: vec!["hidden-x".into(), "hub/app/target".into()], ..Config::default() };
+        let stamp = Utc::now();
+        let session = |cwd: &str| SessionMeta { id: cwd.into(), path: "/nonexistent/s.jsonl".into(), cwd: cwd.into(), title: String::new(), first_prompt: String::new(),
+            last_text: String::new(), last_activity: stamp, started: stamp, git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false };
+        let mut registry = Registry::default();
+        for path in ["/nonexistent-hub/opened", "/nonexistent-hub/hidden-x", "/nonexistent-hub/hub/app/target"] { registry.projects.insert(path.into(), Default::default()); }
+        let sessions = vec![session("/nonexistent-hub/work"), session("/nonexistent-hub/hidden-x"), session("/nonexistent-hub/hidden-x/inner"), session("/nonexistent-hub/hub/app/target/debug")];
+        let mut shown: Vec<String> = discover(&config, sessions, &registry).into_iter().map(|p| p.path.display().to_string()).collect();
+        shown.sort();
+        assert_eq!(shown, ["/nonexistent-hub/opened", "/nonexistent-hub/work"]);
+    }
+    #[test]
+    fn exclude_compares_folder_names_not_letters() {
+        let config = Config { exclude: vec!["old".into(), "hub/app/target".into(), "/srv/exact".into(), "tail/".into()], ..Config::default() };
+        for hidden in ["/a/old", "/a/old/inner", "/x/hub/app/target", "/x/hub/app/target/debug", "/srv/exact", "/srv/exact/in", "/a/tail"] {
+            assert!(excluded(Path::new(hidden), &config), "{hidden}");
+        }
+        for shown in ["/a/bold", "/a/bold/inner", "/a/older", "/x/subhub/app/target", "/other/srv/exact", "/a/detail"] {
+            assert!(!excluded(Path::new(shown), &config), "{shown}");
+        }
+    }
+    #[test]
+    fn config_paths_with_a_tilde_are_the_home_folder_and_an_empty_exclude_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("hub-tidy-config-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "roots = [\"~/work\", \"~\", \"/srv/x\"]\nexclude = [\"\", \" \", \"~/old\", \"target\"]\n").unwrap();
+        let config = load_config(&path);
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(config.roots, [home.join("work"), home.clone(), PathBuf::from("/srv/x")]);
+        assert_eq!(config.exclude, [home.join("old").to_string_lossy().into_owned(), "target".to_owned()]);
+        assert!(excluded(&home.join("old/inner"), &config) && !excluded(&home.join("bold"), &config));
+        fs::write(&path, "depth = 1\nroots = 5\n").unwrap();
+        let problem = load_config(&path).load_error.unwrap();
+        assert!(problem.contains("line 2, column 9: "), "{problem}");
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn corrupt_config_toml_untouched() {
+        let dir = std::env::temp_dir().join(format!("hub-corrupt-config-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let bad_content = "roots = [invalid toml";
+        fs::write(&path, bad_content).unwrap();
+        let config = load_config(&path);
+        assert_eq!(config.claude_bin, "claude");
+        assert_eq!(fs::read_to_string(&path).unwrap(), bad_content);
+        let _ = fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn seed_caps_large_files_at_64kib() {
+        let dir = std::env::temp_dir().join(format!("hub-seed-cap-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("README.md");
+        let header = "# Huge README\n\nShort first paragraph.\n\n";
+        let mut large = header.to_string();
+        large.push_str(&"x".repeat(100 * 1024));
+        fs::write(&path, &large).unwrap();
+        assert_eq!(seed(&dir), "Short first paragraph.");
+        let read = read_capped(&path, MAX_SCAN_BYTES).unwrap();
+        assert_eq!(read.len(), 64 * 1024);
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+    #[test]
+    fn a_config_that_does_not_parse_says_so_and_names_the_place() {
+        let dir = std::env::temp_dir().join(format!("hub-config-error-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "depth = 2\nroots = [oops\n").unwrap();
+        let config = load_config(&path);
+        let problem = config.load_error.expect("the problem is kept for the window");
+        assert!(problem.contains("config.toml") && problem.contains("built-in defaults"), "{problem}");
+        assert_eq!(config.depth, Config::default().depth, "nothing of a broken file is used");
+        fs::write(&path, "depth = 2\n").unwrap();
+        let config = load_config(&path);
+        assert_eq!((config.depth, config.load_error), (2, None));
+        let _ = fs::remove_dir_all(dir);
+    }
+}

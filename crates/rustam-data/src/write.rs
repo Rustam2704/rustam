@@ -52,9 +52,9 @@ pub fn real_home() -> Option<PathBuf> {
     Some(PathBuf::from(home))
 }
 
-/// The real settings folder of the old hub: `<home from passwd>/.config/claude-hub`.
+/// The real settings folder of the old hub: `<home from passwd>/.config/rustam`.
 pub fn real_config_dir() -> Option<PathBuf> {
-    real_home().map(|home| home.join(".config").join("claude-hub"))
+    real_home().map(|home| home.join(".config").join("rustam"))
 }
 
 fn same_folder(a: &Path, b: &Path) -> bool {
@@ -98,7 +98,7 @@ fn delete_guard_for(paths: &Paths, owns_hub_name: bool, trash: &Path) -> io::Res
     if !matches!(delete_access(paths, owns_hub_name), Access::Granted(_)) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, DELETE_DENIED));
     }
-    let real_trash = real_home().map(|home| home.join(".local").join("share").join("claude-hub").join("trash"));
+    let real_trash = real_home().map(|home| home.join(".local").join("share").join("rustam").join("trash"));
     if real_trash.is_none_or(|real| same_folder(trash, &real)) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, DELETE_DENIED));
     }
@@ -128,11 +128,11 @@ fn move_guard_for(paths: &Paths, owns_hub_name: bool, trash: &Path) -> io::Resul
 const EMPTY_DENIED: &str = "Emptying is available after the old hub is replaced";
 
 /// The whole rule of emptying the hub's trash, with the folder given: it must not be the real one,
-/// `<home from passwd>/.local/share/claude-hub/trash` after `canonicalize` (so a run on a copy of the data folder is
+/// `<home from passwd>/.local/share/rustam/trash` after `canonicalize` (so a run on a copy of the data folder is
 /// allowed, a run on the real data folder is not, whoever owns the hub's name). Takes nothing from the process
 /// environment, so it is checked without changing it. Nothing is opened for writing here.
 fn empty_guard_for(trash: &Path) -> io::Result<()> {
-    let real_trash = real_home().map(|home| home.join(".local").join("share").join("claude-hub").join("trash"));
+    let real_trash = real_home().map(|home| home.join(".local").join("share").join("rustam").join("trash"));
     if real_trash.is_none_or(|real| same_folder(trash, &real)) {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, EMPTY_DENIED));
     }
@@ -245,7 +245,7 @@ impl Registry {
         self.write(call)
     }
     /// `Store::load` takes its folders from the process environment (`dirs::config_dir`, `dirs::cache_dir`,
-    /// `CLAUDE_HUB_CLAUDE_DIR`), not from an argument; they must be the folders of `paths`. The environment is not
+    /// `RUSTAM_CLAUDE_DIR`), not from an argument; they must be the folders of `paths`. The environment is not
     /// changed here. Loading writes in the config folder (`config.toml` when missing, `projects.json` when missing,
     /// `PROJECTS.md`, a renamed corrupt file) and in the cache folder (`index.json`): harmless on a copy, and on the
     /// real folder done by the owner of the hub.
@@ -395,7 +395,7 @@ mod tests {
     fn temp(name: &str) -> crate::test_dir::TestDir { crate::test_dir::TestDir::new("t39", name) }
     fn real_paths() -> Paths {
         let home = real_home().expect("a home folder");
-        Paths { config: home.join(".config").join("claude-hub"), cache: home.join(".cache").join("claude-hub"), claude: home.join(".claude") }
+        Paths { config: home.join(".config").join("rustam"), cache: home.join(".cache").join("rustam"), claude: home.join(".claude") }
     }
 
     #[test]
@@ -429,9 +429,9 @@ mod tests {
         let root = temp("delete");
         let real = real_paths();
         let home = real_home().expect("a home folder");
-        let real_trash = home.join(".local").join("share").join("claude-hub").join("trash");
-        let copy_trash = root.join("data/claude-hub/trash");
-        let copies = Paths { config: root.join("config/claude-hub"), cache: root.join("cache/claude-hub"), claude: root.join("claude") };
+        let real_trash = home.join(".local").join("share").join("rustam").join("trash");
+        let copy_trash = root.join("data/rustam/trash");
+        let copies = Paths { config: root.join("config/rustam"), cache: root.join("cache/rustam"), claude: root.join("claude") };
         let refused = [
             delete_guard_for(&real, false, &copy_trash),
             delete_guard_for(&real, true, &copy_trash),
@@ -454,8 +454,8 @@ mod tests {
         let root = temp("project");
         let real = real_paths();
         let home = real_home().expect("a home folder");
-        let copy_trash = root.join("data/claude-hub/trash");
-        let copies = Paths { config: root.join("config/claude-hub"), cache: root.join("cache/claude-hub"), claude: root.join("claude") };
+        let copy_trash = root.join("data/rustam/trash");
+        let copies = Paths { config: root.join("config/rustam"), cache: root.join("cache/rustam"), claude: root.join("claude") };
         for result in [
             project_delete_guard_for(&copies, false, &copy_trash, Some(&home)),
             project_delete_guard_for(&copies, false, &copy_trash, Some(&home.join("."))),
@@ -474,9 +474,9 @@ mod tests {
         let root = temp("move");
         let real = real_paths();
         let home = real_home().expect("a home folder");
-        let real_trash = home.join(".local").join("share").join("claude-hub").join("trash");
-        let copy_trash = root.join("data/claude-hub/trash");
-        let copies = Paths { config: root.join("config/claude-hub"), cache: root.join("cache/claude-hub"), claude: root.join("claude") };
+        let real_trash = home.join(".local").join("share").join("rustam").join("trash");
+        let copy_trash = root.join("data/rustam/trash");
+        let copies = Paths { config: root.join("config/rustam"), cache: root.join("cache/rustam"), claude: root.join("claude") };
         for result in [
             move_guard_for(&real, true, &copy_trash),
             move_guard_for(&Paths { claude: real.claude.clone(), ..copies.clone() }, false, &copy_trash),
@@ -492,8 +492,8 @@ mod tests {
     fn emptying_the_trash_is_refused_for_the_real_one_and_allowed_for_a_copy() {
         let root = temp("empty");
         let home = real_home().expect("a home folder");
-        let real_trash = home.join(".local").join("share").join("claude-hub").join("trash");
-        let copy_trash = root.join("data/claude-hub/trash");
+        let real_trash = home.join(".local").join("share").join("rustam").join("trash");
+        let copy_trash = root.join("data/rustam/trash");
         assert_eq!(empty_trash_access(&real_trash), Access::Denied(EMPTY_DENIED));
         assert!(matches!(empty_trash_access(&copy_trash), Access::Granted(_)));
         // The real trash under another spelling (with `..`) is still the real one.

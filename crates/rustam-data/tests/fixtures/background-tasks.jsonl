@@ -1,0 +1,4 @@
+{"type":"user","timestamp":"2026-11-02T10:00:01.000Z","message":{"content":[{"type":"tool_result","content":"Command running in background with ID: b123. Output is being written to: /tmp/task.output"}]},"toolUseResult":{"backgroundTaskId":"b123"}}
+{"type":"user","timestamp":"2026-11-02T10:00:02.000Z","message":{"content":[{"type":"tool_result","content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a456 (internal ID)"}]}]},"toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"a456"}}
+{"type":"queue-operation","timestamp":"2026-11-02T10:00:03.000Z","content":"<task-notification><task-id>b123</task-id><status>completed</status></task-notification>"}
+{"type":"user","timestamp":"2026-11-02T10:00:04.000Z","message":{"content":"<task-notification><task-id>a456</task-id><status>failed</status></task-notification>"}}

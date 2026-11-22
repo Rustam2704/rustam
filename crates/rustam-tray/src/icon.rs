@@ -1,6 +1,6 @@
 //! Hub state -> the picture of the tray icon: translation of the decision part of the old hub's `ui/app_icon.rs`.
 //!
-//! The Demon Watcher icon with a glow behind it — yellow while any project works, red while a session has a problem
+//! The rustam icon with a glow behind it — yellow while any project works, red while a session has a problem
 //! or waits for the owner's input, green while sessions are open and their work is finished, no glow (the plain theme
 //! icon, by name) when nothing runs. The glow is drawn in code (`glow`); the icon itself is a PNG, scaled once to the
 //! side of the picture and painted over the glow. The old hub embedded `data/icons/app-icon-96.png` with
@@ -12,8 +12,8 @@ use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 use crate::glow::{Glow, Motion};
 use std::time::Duration;
 
-/// The theme name of the plain icon.
-pub const APP_ID: &str = "io.github.user.DemonWatcher";
+/// The theme name of the plain icon: the icon installed with the launcher (`dist/rustam.desktop`, `Icon=rustam`).
+pub const APP_ID: &str = "rustam";
 /// Side of the picture sent to the panel, px: a tray icon is drawn at 22-32 logical px, up to 45 device px.
 pub const SIDE: u32 = 48;
 /// The icon itself, drawn over the glow (96 px, scaled to the side).

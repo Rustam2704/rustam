@@ -18,7 +18,7 @@ use test_dir::TestDir;
 /// first part, whatever way the test ends.
 fn sandbox(name: &str) -> (TestDir, Paths) {
     let root = TestDir::new("t31", name);
-    let paths = Paths { config: root.join("cfg").join("claude-hub"), cache: root.join("cache").join("claude-hub"), claude: root.join("claude") };
+    let paths = Paths { config: root.join("cfg").join("rustam"), cache: root.join("cache").join("rustam"), claude: root.join("claude") };
     fs::create_dir_all(&paths.config).unwrap();
     fs::create_dir_all(&paths.cache).unwrap();
     fs::create_dir_all(paths.claude.join("projects")).unwrap();
@@ -60,7 +60,7 @@ fn access_rule() {
     assert_eq!(access(&copy, false), Access::Granted(Why::Copy));
     assert_eq!(access(&copy, true), Access::Granted(Why::Copy));
     // a path that reaches the real folder through `..` is still the real folder
-    let around = Paths { config: root.join("..").join(root.file_name().unwrap()).join("cfg").join("claude-hub"), ..copy.clone() };
+    let around = Paths { config: root.join("..").join(root.file_name().unwrap()).join("cfg").join("rustam"), ..copy.clone() };
     assert_eq!(access(&around, false), Access::Granted(Why::Copy));
 }
 
@@ -81,7 +81,7 @@ fn a_project_newer_than_the_open_copy_is_found() {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["newer_project_in_the_copy", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
         .env(NEWER, &*root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_DATA_HOME", root.join("data")).env("CLAUDE_HUB_CLAUDE_DIR", &paths.claude)
+        .env("XDG_DATA_HOME", root.join("data")).env("RUSTAM_CLAUDE_DIR", &paths.claude)
         .output().unwrap();
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && stdout.contains("1 passed"), "in the copy:\n{stdout}\n{stderr}");
@@ -122,7 +122,7 @@ fn a_write_waits_for_another_writer_of_the_folder() {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["write_under_a_held_lock_in_the_copy", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
         .env(LOCKED, &*root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_DATA_HOME", root.join("data")).env("CLAUDE_HUB_CLAUDE_DIR", &paths.claude)
+        .env("XDG_DATA_HOME", root.join("data")).env("RUSTAM_CLAUDE_DIR", &paths.claude)
         .output().unwrap();
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && stdout.contains("1 passed"), "in the copy:\n{stdout}\n{stderr}");
@@ -179,7 +179,7 @@ fn writes_on_a_copy_are_seen_by_the_readonly_chain() {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["readonly_chain_in_the_copy", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
         .env(CHAIN, &*root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_DATA_HOME", root.join("data")).env("CLAUDE_HUB_CLAUDE_DIR", &paths.claude)
+        .env("XDG_DATA_HOME", root.join("data")).env("RUSTAM_CLAUDE_DIR", &paths.claude)
         .output().unwrap();
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && stdout.contains("1 passed"), "in the copy:\n{stdout}\n{stderr}");
@@ -194,7 +194,7 @@ fn readonly_chain_in_the_copy() {
     let beta = project_dir(&root, "beta");
 
     // a process whose environment points elsewhere than `paths` is refused
-    let other = Paths { config: root.join("elsewhere").join("claude-hub"), ..paths.clone() };
+    let other = Paths { config: root.join("elsewhere").join("rustam"), ..paths.clone() };
     let granted = access(&other, false);
     assert_eq!(granted, Access::Granted(Why::Copy));
     assert!(Registry::open(&other, &granted).is_err_and(|e| e.contains("is not the one")));

@@ -525,8 +525,8 @@ const DEFAULT_SIZE: Size = Size { w: 1100, h: 740 };
 /// choose another.
 fn start_size(saved: Option<Size>) -> Size { saved.unwrap_or(DEFAULT_SIZE) }
 
-/// The old hub's icon (`data/icons/app-icon-96.png`, the picture its `app_icon.rs` draws for the app).
-const ICON_PNG: &[u8] = include_bytes!("/home/user/ai/claude/claude-hub/app/data/icons/app-icon-96.png");
+/// The window's icon: the one picture the tray draws too (`rustam-tray/assets/app-icon-96.png`).
+const ICON_PNG: &[u8] = rustam_tray::icon::ICON_PNG;
 /// The side of the icon and its pixels as `wl_shm` ARGB8888 wants them: little-endian words, B G R A bytes, colour multiplied
 /// by alpha (tiny-skia's pixels are multiplied already).
 fn icon_argb(png: &[u8]) -> Option<(i32, Vec<u8>)> {

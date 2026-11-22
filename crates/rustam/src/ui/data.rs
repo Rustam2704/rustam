@@ -1596,7 +1596,7 @@ mod ui_tests {
         let w = world(vec![]);
         let (mut ui, mut cx, requests, _, _state) = ui_with_state(&w, "cfg-launch");
         ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "/opt/claude/bin/claude", true));
-        let plugin = PathBuf::from("/data/claude-hub/mods/input-redo");
+        let plugin = PathBuf::from("/data/rustam/mods/input-redo");
         let there = plugin.clone();
         ui.link.hooks.plugin = Box::new(move || Some(there.clone()));
         ui.run_script(crate::ui::ScriptAction::NewSession, &mut cx);

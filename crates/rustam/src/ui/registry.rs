@@ -152,7 +152,7 @@ const HOME_FAILED: &str = "Could not register the home folder";
 
 /// The right to write to the registry and the registry once it is open.
 /// `icons`: the folder the chosen badge pictures are copied to (`icons` of the settings folder, the old hub's
-/// `~/.config/claude-hub/icons`); known only with the right to write, so a picture is never copied into the real
+/// `~/.config/rustam/icons`); known only with the right to write, so a picture is never copied into the real
 /// settings folder without it.
 /// The heavy work of the real registry (`Store::load` when it is opened or read again, a move of a transcript, a copy
 /// of a picture) is done on a worker and comes back as an event (`take`); the gate is the one owner of where the
@@ -584,13 +584,13 @@ pub(in crate::ui) mod tests {
     /// environment of this process is not changed.
     fn in_copy(name: &str) {
         let root = super::super::test_dir::TestDir::new("g1", name);
-        for dir in ["cfg/claude-hub", "cache", "data", "claude/projects", "work"] { fs::create_dir_all(root.join(dir)).unwrap(); }
+        for dir in ["cfg/rustam", "cache", "data", "claude/projects", "work"] { fs::create_dir_all(root.join(dir)).unwrap(); }
         // No roots: the store lists only what its registry holds (nothing of the real home is looked at).
-        fs::write(root.join("cfg/claude-hub/config.toml"), "roots = []\n").unwrap();
+        fs::write(root.join("cfg/rustam/config.toml"), "roots = []\n").unwrap();
         let out = Command::new(std::env::current_exe().unwrap())
             .args([format!("ui::registry::tests::{name}").as_str(), "--exact", "--ignored", "--nocapture", "--test-threads=1"])
             .env(COPY, &*root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
-            .env("XDG_DATA_HOME", root.join("data")).env("CLAUDE_HUB_CLAUDE_DIR", root.join("claude"))
+            .env("XDG_DATA_HOME", root.join("data")).env("RUSTAM_CLAUDE_DIR", root.join("claude"))
             .output().unwrap();
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success() && stdout.contains("1 passed"), "{name} in the copy:\n{stdout}\n{stderr}");

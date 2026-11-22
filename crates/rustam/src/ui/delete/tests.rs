@@ -241,12 +241,12 @@ fn in_copy(name: &str) {
     let exe = std::env::current_exe().unwrap();
     let root = exe.parent().unwrap().join(format!("u-m5-copy-{}-{name}", std::process::id()));
     let home = root.join("home");
-    for dir in ["cfg/claude-hub", "cache", "data", "claude/projects", "work"] { fs::create_dir_all(home.join(dir)).unwrap(); }
-    fs::write(home.join("cfg/claude-hub/config.toml"), "roots = []\n").unwrap();
+    for dir in ["cfg/rustam", "cache", "data", "claude/projects", "work"] { fs::create_dir_all(home.join(dir)).unwrap(); }
+    fs::write(home.join("cfg/rustam/config.toml"), "roots = []\n").unwrap();
     let out = Command::new(exe)
         .args([format!("ui::delete::tests::{name}").as_str(), "--exact", "--ignored", "--nocapture", "--test-threads=1"])
         .env(COPY, &home).env("HOME", &home).env("XDG_CONFIG_HOME", home.join("cfg")).env("XDG_CACHE_HOME", home.join("cache"))
-        .env("XDG_DATA_HOME", home.join("data")).env("CLAUDE_HUB_CLAUDE_DIR", home.join("claude"))
+        .env("XDG_DATA_HOME", home.join("data")).env("RUSTAM_CLAUDE_DIR", home.join("claude"))
         .output().unwrap();
     let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success() && stdout.contains("1 passed"), "{name} in the copy:\n{stdout}\n{stderr}");
@@ -298,7 +298,7 @@ fn project_in_the_copy() {
     assert_eq!(toast(&r).as_deref(), Some("Project deleted (1 session moved to the hub trash)"));
     assert!(!b.exists() && home.join("data/Trash/files/b/notes.txt").is_file(), "the folder is in the (copied) system Trash");
     assert!(!file.exists(), "the transcript went");
-    assert_eq!(fs::read_dir(home.join("data/claude-hub/trash")).map(|d| d.count()).unwrap_or(0), 1, "to the hub's trash");
+    assert_eq!(fs::read_dir(home.join("data/rustam/trash")).map(|d| d.count()).unwrap_or(0), 1, "to the hub's trash");
     let registry = rustam_data::store::registry::load(&paths.config.join("projects.json"));
     assert!(!registry.projects.contains_key(&b) && registry.deleted_projects.contains(&b), "the record goes, the path is remembered as deleted");
     assert_eq!(r.ui.state.selected_project, 2, "another project is shown");

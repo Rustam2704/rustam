@@ -1,0 +1,11 @@
+{
+  "status": "ok",
+  "profile": "default",
+  "is_default": false,
+  "authenticated": true,
+  "credits": 931,
+  "subscription_credits": null,
+  "user_paygate_tier": null,
+  "service_tier": null,
+  "sku": null
+}

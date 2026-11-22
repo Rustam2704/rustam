@@ -1,0 +1,370 @@
+use chrono::{DateTime, Local, TimeZone};
+use serde_json::Value;
+use crate::sys::proc;
+use std::{fs, io, path::{Path, PathBuf}, process::Command, time::Duration};
+
+#[derive(Clone, Debug)]
+pub struct Pool {
+    pub name: String,
+    /// Compact row label for the usage popover ("5h", "Week", "Fable" for a per-model weekly limit, "Gemini 5h", "Claude+GPT Week"; always "Week", never "wk"); Flow: the credits value.
+    pub short: String,
+    pub used_percent: Option<f64>,
+    pub detail: String,
+    /// When the window resets; the popover shows HH:MM within 24 h, otherwise the weekday.
+    pub resets_at: Option<DateTime<Local>>,
+    /// For a limit of one model inside Claude's week (Fable): how much of the WEEK limit this model's use is, in
+    /// percent of the week limit. `used_percent` of the same pool is the use of the model's own limit.
+    pub week_share: Option<f64>,
+}
+/// The name of the pool of Claude's week limit for all models: the gauge in the header shows this pool.
+pub const CLAUDE_WEEK: &str = "Claude — week (all models)";
+
+fn reset_at(value: &Value) -> Option<DateTime<Local>> {
+    value.as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Local))
+        .or_else(|| value.as_i64().and_then(|n| Local.timestamp_opt(n, 0).single()))
+}
+fn reset_time(value: &Value) -> String {
+    reset_at(value).map(|d| format!("resets {}", d.format("%a %H:%M"))).unwrap_or_default()
+}
+/// Reset column text: `HH:MM` when the reset is less than 24 h away (or already past), else the weekday (`Thu`).
+pub fn reset_label(at: DateTime<Local>, now: DateTime<Local>) -> String {
+    if at - now < chrono::Duration::hours(24) { at.format("%H:%M").to_string() } else { at.format("%a").to_string() }
+}
+fn percent(value: &Value) -> Option<f64> { value.as_f64().filter(|n| n.is_finite()) }
+fn pool(name: impl Into<String>, short: impl Into<String>, used_percent: Option<f64>, detail: String, resets_at: Option<DateTime<Local>>) -> Pool {
+    Pool { name: name.into(), short: short.into(), used_percent, detail, resets_at, week_share: None }
+}
+fn trim_label(text: &str, max: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max { text.to_owned() } else { text.chars().take(max - 1).collect::<String>() + "…" }
+}
+
+pub fn parse_claude(bytes: &[u8]) -> Result<Vec<Pool>, String> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if v.get("error").is_some() { return Err("Claude usage response: error".into()); }
+    let mut out = Vec::new();
+    // `five_hour` is null since the 5-hour limit went (seen 16.11.2026); an account that still has one gets its row
+    for (key, name, short) in [("five_hour", "Claude — 5 hours", "5h"), ("seven_day", CLAUDE_WEEK, "Week")] {
+        if let Some(w) = v.get(key).filter(|x| x.is_object()) {
+            out.push(pool(name, short, percent(&w["utilization"]), reset_time(&w["resets_at"]), reset_at(&w["resets_at"])));
+        }
+    }
+    if let Some(limits) = v["limits"].as_array() {
+        for (index, w) in limits.iter().enumerate() {
+            if w["kind"].as_str() != Some("weekly_scoped") { continue; }
+            let model = w["scope"]["model"]["display_name"].as_str().unwrap_or("model");
+            let mut scoped = pool(format!("Claude — {model} week"), trim_label(model, 14), percent(&w["percent"]), reset_time(&w["resets_at"]), reset_at(&w["resets_at"]));
+            // `weekly_scoped_shares` says how much of the week limit this model's use is (and may be at most:
+            // `allowance_percent_of_weekly`, 50 for Fable on 16.11.2026); it names the limit by its place in `limits`
+            scoped.week_share = v["weekly_scoped_shares"].as_array().into_iter().flatten()
+                .find(|share| share["limit_index"].as_u64() == Some(index as u64))
+                .and_then(|share| percent(&share["used_percent_of_weekly"]));
+            out.push(scoped);
+        }
+    }
+    if out.is_empty() { Err("Claude usage windows missing".into()) } else { Ok(out) }
+}
+
+/// The newest rate-limit event of a Codex session file, as of `now`: a window whose reset time has passed since that
+/// event has had no use (a use would have written a newer event) and is shown empty, not with the old percent.
+pub fn parse_codex(bytes: &[u8], now: DateTime<Local>) -> Result<Vec<Pool>, String> {
+    for line in bytes.split(|b| *b == b'\n').rev() {
+        let Ok(v) = serde_json::from_slice::<Value>(line) else { continue; };
+        let limits = &v["payload"]["rate_limits"];
+        if !limits.is_object() { continue; }
+        let mut out = Vec::new();
+        for (key, default, default_short) in [("primary", "5 hours", "5h"), ("secondary", "week", "Week")] {
+            let w = &limits[key];
+            if !w.is_object() { continue; }
+            let (title, short) = match w["window_minutes"].as_i64() {
+                Some(300) => ("5 hours".to_owned(), "5h".to_owned()), Some(10080) => ("week".to_owned(), "Week".to_owned()),
+                Some(n) => (format!("{n} minutes"), format!("{n}m")), None => (default.to_owned(), default_short.to_owned()),
+            };
+            let (used, resets) = (percent(&w["used_percent"]), reset_at(&w["resets_at"]));
+            if used.is_some() && resets.is_some_and(|at| at <= now) {
+                out.push(pool(format!("Codex — {title}"), short, Some(0.0), "not used since the window reset".to_owned(), None));
+            } else {
+                out.push(pool(format!("Codex — {title}"), short, used, reset_time(&w["resets_at"]), resets));
+            }
+        }
+        if !out.is_empty() { return Ok(out); }
+    }
+    Err("Codex rate limits missing".into())
+}
+
+pub fn parse_agy(bytes: &[u8], account: &str) -> Result<Vec<Pool>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let mut buckets: Vec<String> = Vec::new();
+    // (bucket index, 0 = 5h / 1 = week / 2 = other, pool): the popover wants 5h first, then the week row, per bucket.
+    let mut rows: Vec<(usize, u8, Pool)> = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<_> = line.split('\t').collect();
+        if fields.len() < 3 { continue; }
+        // a number is what is LEFT only where the row says so ("… Limit Remaining"); "Gemini 4 Argon Weekly Limit 0%"
+        // (16.11.2026) does not say whether it is used or left, and is shown as printed, without a bar
+        let says_remaining = fields[1].contains("Remaining");
+        let remaining = fields[2].trim().trim_end_matches('%').parse::<f64>().ok().filter(|_| says_remaining);
+        let reset_value = fields.get(3).map(|s| Value::String((*s).to_owned()));
+        let reset = reset_value.as_ref().map(reset_time).unwrap_or_default();
+        let detail = if fields[2].trim() == "disabled" { "disabled".to_owned() }
+            else if !says_remaining { format!("{} (agy does not say: used or left)", fields[2].trim()) } else { reset };
+        let window = fields[1].trim_end_matches(" Remaining");
+        let bucket = fields[0].trim();
+        // "Gemini Models" is the bucket of the ordinary Gemini models; a bucket of one model ("Gemini 4 Argon") is
+        // named by the model, or the two would both read "Gemini Week"
+        let bucket_short = if bucket == "Gemini Models" { "Gemini".to_owned() }
+            else if let Some(model) = bucket.strip_prefix("Gemini ") { trim_label(model.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' '), 14) }
+            else if bucket.starts_with("Claude and GPT") { "Claude+GPT".to_owned() }
+            else { trim_label(bucket, 14) };
+        let (window_short, rank) = if window.contains("Five Hour") { ("5h", 0) } else if window.contains("Week") { ("Week", 1) } else { ("", 2) };
+        let short = if window_short.is_empty() { trim_label(&format!("{bucket_short} {window}"), 14) } else { format!("{bucket_short} {window_short}") };
+        let index = buckets.iter().position(|b| b == bucket).unwrap_or_else(|| { buckets.push(bucket.to_owned()); buckets.len() - 1 });
+        let name = format!("Antigravity {account} — {bucket} · {window}");
+        rows.push((index, rank, pool(name, short, remaining.map(|n| 100.0 - n), detail, reset_value.as_ref().and_then(reset_at))));
+    }
+    rows.sort_by_key(|(index, rank, _)| (*index, *rank));
+    let out: Vec<Pool> = rows.into_iter().map(|(_, _, p)| p).collect();
+    if out.is_empty() { Err("Antigravity usage rows missing".into()) } else { Ok(out) }
+}
+
+pub fn parse_flow(bytes: &[u8], account: &str) -> Result<Vec<Pool>, String> {
+    let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if v["status"] != "ok" { return Err(v["error"]["title"].as_str().or_else(|| v["error"].as_str()).unwrap_or("Flow credits unavailable").to_owned()); }
+    let credits = v["credits"].as_f64().ok_or("Flow credits missing")?;
+    Ok(vec![pool(format!("Flow {account} — credits"), format_credits(credits), None, format!("{credits} remaining"), None)])
+}
+
+/// "1 240 cr" (thin groups of three, no decimals unless the value has them).
+fn format_credits(credits: f64) -> String {
+    let digits = format!("{}", credits.round() as i64);
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 && c != '-' && digits.as_bytes()[i - 1] != b'-' { out.push('\u{202f}'); }
+        out.push(c);
+    }
+    format!("{out} cr")
+}
+
+/// The most a usage source may print (they answer with a screen of text or a small JSON).
+const SOURCE_OUTPUT_CAP: usize = 1024 * 1024;
+
+fn command(cmd: Command, limit: Duration) -> Result<Vec<u8>, String> {
+    let done = proc::run_bounded(cmd, None, limit, SOURCE_OUTPUT_CAP).map_err(|e| {
+        if e.kind() != io::ErrorKind::TimedOut { return e.to_string(); }
+        // a source that waits for a sign-in says so and then waits (agy: "Authentication required…", 60 s)
+        let said = e.get_ref().and_then(|inner| inner.downcast_ref::<proc::Unfinished>())
+            .map(|u| [u.stdout.as_slice(), u.stderr.as_slice()].concat()).unwrap_or_default();
+        if String::from_utf8_lossy(&said).contains("Authentication required") { return "not signed in — sign this account in again".to_owned(); }
+        format!("source did not answer in {} s", limit.as_secs())
+    })?;
+    if done.status.success() { return Ok(done.stdout); }
+    if serde_json::from_slice::<Value>(&done.stdout).ok().is_some_and(|v| v["status"] == "fail") {
+        return Ok(done.stdout);
+    }
+    Err(format!("source exited with {}", done.status))
+}
+
+/// The last good answer of the Claude usage endpoint lives on disk (`~/.cache/rustam/claude-usage.json`, with the
+/// time it was read and, after an HTTP 429, the time before which the endpoint must not be asked again). The endpoint
+/// rate-limits, and other clients (Claude Code's own /usage) share the limit: a refused or failed read returns the
+/// stored numbers marked with their age, so the gauge never goes blank after a restart.
+fn claude_cache() -> Option<PathBuf> { dirs::cache_dir().map(|d| d.join("rustam").join("claude-usage.json")) }
+fn read_claude_cache() -> Option<Value> { claude_cache().and_then(|p| fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()) }
+fn write_claude_cache(v: &Value) {
+    if let Some(p) = claude_cache() {
+        let _ = super::atomic_write(&p, v.to_string().as_bytes());
+    }
+}
+/// Pools from the stored answer, each detail marked "as of HH:MM" plus why it was not re-read.
+fn cached_claude(cache: &Value, why: &str) -> Option<Vec<Pool>> {
+    let body = cache["body"].as_str()?;
+    let mut pools = parse_claude(body.as_bytes()).ok()?;
+    let at = cache["read_at"].as_i64().and_then(|t| Local.timestamp_opt(t, 0).single())?;
+    let age = if at.date_naive() == Local::now().date_naive() { at.format("%H:%M").to_string() } else { at.format("%a %H:%M").to_string() };
+    for p in &mut pools { p.detail = format!("{} · as of {age} ({why})", p.detail); }
+    Some(pools)
+}
+pub fn fetch_claude() -> Result<Vec<Pool>, String> {
+    let now = Local::now().timestamp();
+    let cache = read_claude_cache().unwrap_or(Value::Null);
+    if let Some(until) = cache["retry_after"].as_i64().filter(|t| *t > now) {
+        if let Some(pools) = cached_claude(&cache, "rate limited") { return Ok(pools); }
+        return Err(format!("Claude usage rate limited for {} s", until - now));
+    }
+    let result = request_claude();
+    match result {
+        Ok(body) => match parse_claude(body.as_bytes()) {
+            Ok(pools) => { write_claude_cache(&serde_json::json!({ "body": body, "read_at": now })); Ok(pools) }
+            // an answer that is no usage answer (an error page sent as a success) is a failed read like any other
+            Err(error) => cached_claude(&cache, "last read failed").ok_or(error),
+        },
+        Err((error, retry)) => {
+            let mut cache = if cache.is_object() { cache } else { serde_json::json!({}) };
+            if let Some(secs) = retry { cache["retry_after"] = Value::from(now + secs); write_claude_cache(&cache); }
+            cached_claude(&cache, if retry.is_some() { "rate limited" } else { "last read failed" }).ok_or(error)
+        }
+    }
+}
+/// One request to the usage endpoint: the body on HTTP 200; otherwise the error and, for HTTP 429, how many seconds to
+/// wait (the server's Retry-After, at least 60 s, 300 s when it sends none).
+fn request_claude() -> Result<String, (String, Option<i64>)> {
+    let fail = |e: String| (e, None);
+    let home = dirs::home_dir().ok_or_else(|| fail("home directory missing".into()))?;
+    let credentials = fs::read(home.join(".claude/.credentials.json")).map_err(|_| fail("Claude: re-login needed".into()))?;
+    let v: Value = serde_json::from_slice(&credentials).map_err(|_| fail("Claude: re-login needed".into()))?;
+    let token = v["claudeAiOauth"]["accessToken"].as_str().ok_or_else(|| fail("Claude: re-login needed".into()))?;
+    let mut curl = Command::new("curl");
+    curl.args(["-sS", "--max-time", "15", "-K", "-", "-w", "\n%{http_code} %header{retry-after}", "https://api.anthropic.com/api/oauth/usage"]);
+    // The bearer token travels only through curl's stdin pipe, never its arguments or logs.
+    let config = format!("header = \"Authorization: Bearer {token}\"\nheader = \"anthropic-beta: oauth-2025-04-20\"\n");
+    let output = proc::run_bounded(curl, Some(config.as_bytes()), Duration::from_secs(20), SOURCE_OUTPUT_CAP).map_err(|e| fail(e.to_string()))?;
+    if !output.status.success() { return Err(fail("Claude usage request failed".into())); }
+    let split = output.stdout.iter().rposition(|b| *b == b'\n').ok_or_else(|| fail("Claude response missing status".into()))?;
+    let (body, tail) = (&output.stdout[..split], String::from_utf8_lossy(&output.stdout[split + 1..]).to_string());
+    let mut tail = tail.split_whitespace();
+    let status = tail.next().unwrap_or("000");
+    if status == "401" || status == "403" { return Err(fail("Claude: re-login needed".into())); }
+    if status == "429" {
+        let wait = tail.next().and_then(|v| v.parse::<i64>().ok()).unwrap_or(300).max(60);
+        return Err(("Claude usage request failed (HTTP 429)".into(), Some(wait)));
+    }
+    if status != "200" { return Err(fail(format!("Claude usage request failed (HTTP {status})"))); }
+    Ok(String::from_utf8_lossy(body).into_owned())
+}
+
+fn rollout_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() { rollout_files(&path, files); }
+            else if path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("rollout-") && n.to_string_lossy().ends_with(".jsonl")) { files.push(path); }
+        }
+    }
+}
+pub fn fetch_codex() -> Result<Vec<Pool>, String> {
+    let home = dirs::home_dir().ok_or("home directory missing")?;
+    let mut files = Vec::new(); rollout_files(&home.join(".codex/sessions"), &mut files);
+    files.sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
+    for path in files {
+        if let Ok(bytes) = fs::read(path) { if let Ok(pools) = parse_codex(&bytes, Local::now()) { return Ok(pools); } }
+    }
+    Err("No Codex rate limit event found".into())
+}
+pub fn fetch_agy(account: &str) -> Result<Vec<Pool>, String> {
+    // How each account is started (its HOME and session bus) is said in one place only: ~/.local/bin/agy-as.
+    // Setting HOME here alone once answered with the MAIN account under "second" and cost the second account its
+    // login (15.–16.11.2026, setup register P250).
+    let mut cmd = Command::new("agy-as");
+    cmd.args([account, "-p", "/usage"]);
+    // a sign-in prompt waits 60 s; it is recognised after 20
+    parse_agy(&command(cmd, Duration::from_secs(20))?, account)
+}
+pub fn fetch_flow(account: &str) -> Result<Vec<Pool>, String> {
+    let script = dirs::home_dir().ok_or("home directory missing")?.join("ai/claude/google-gen/flow/run.sh");
+    let mut cmd = Command::new(script);
+    cmd.args(["credits", "user", "--json"]).env("FLOW_ACCOUNT", account).env("GFLOW_CLI_LEASE_WAIT_SECONDS", "20");
+    parse_flow(&command(cmd, Duration::from_secs(60))?, account)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn shorts(p: &[Pool]) -> Vec<&str> { p.iter().map(|x| x.short.as_str()).collect() }
+    #[test] fn claude_fixture() {
+        let p=parse_claude(include_bytes!("../../tests/fixtures/usage/claude.json")).unwrap();
+        assert!(p.iter().any(|x| x.name=="Claude — 5 hours")); assert!(p.iter().any(|x| x.name.contains("Fable")));
+        assert_eq!(shorts(&p), ["5h", "Week", "Fable"]);
+        assert!(p.iter().all(|x| x.resets_at.is_some()));
+    }
+    #[test] fn claude_week_without_the_five_hours_and_with_the_share_of_one_model() {
+        // the shape of the answer of 16.11.2026: no 5-hour window, the Fable limit and its share of the week
+        let body = br#"{"five_hour":null,"seven_day":{"utilization":37.0,"resets_at":"2026-11-19T01:00:00+00:00"},
+            "limits":[{"kind":"weekly_all","percent":37,"resets_at":"2026-11-19T01:00:00+00:00","scope":null},
+                {"kind":"weekly_scoped","percent":24,"resets_at":"2026-11-19T01:00:00+00:00","scope":{"model":{"display_name":"Fable"}}}],
+            "weekly_scoped_shares":[{"limit_index":1,"used_percent_of_weekly":12,"allowance_percent_of_weekly":50}]}"#;
+        let p = parse_claude(body).unwrap();
+        assert_eq!(shorts(&p), ["Week", "Fable"]);
+        assert_eq!((p[0].name.as_str(), p[0].used_percent, p[0].week_share), (CLAUDE_WEEK, Some(37.0), None));
+        assert_eq!((p[1].used_percent, p[1].week_share), (Some(24.0), Some(12.0)));
+    }
+    #[test] fn a_bucket_of_one_gemini_model_is_named_by_the_model() {
+        // `agy -p /usage` of 16.11.2026
+        let text = "Gemini Models\tWeekly Limit Remaining\t46%\t2026-11-22T00:11:09Z\nGemini Models\tFive Hour Limit Remaining\t100%\t2026-11-16T06:39:43Z\nClaude and GPT models\tWeekly Limit Remaining\t3%\t2026-11-22T00:03:23Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t2026-11-16T06:39:43Z\nGemini 4 Argon\tGemini 4 Argon Weekly Limit\t0%\t2026-11-22T00:11:04Z\n";
+        let p = parse_agy(text.as_bytes(), "main").unwrap();
+        assert_eq!(shorts(&p), ["Gemini 5h", "Gemini Week", "Claude+GPT 5h", "Claude+GPT Week", "Argon Week"]);
+        assert_eq!(p[3].used_percent, Some(97.0));
+        assert_eq!((p[4].used_percent, p[4].detail.as_str()), (None, "0% (agy does not say: used or left)"));
+    }
+    #[test] fn codex_fixture() {
+        let fixture = include_bytes!("../../tests/fixtures/usage/codex.jsonl");
+        let before = Local.timestamp_opt(0, 0).single().unwrap();
+        let p=parse_codex(fixture, before).unwrap(); assert_eq!(p.len(),2);
+        assert_eq!(shorts(&p), ["5h", "Week"]);
+        assert!(p.iter().all(|pool| pool.resets_at.is_some_and(|at| at > before)), "the fixture's windows carry reset times");
+        // read after both windows have reset: nothing used since, and no reset time of a window that is over
+        let later = parse_codex(fixture, p.iter().filter_map(|pool| pool.resets_at).max().unwrap()).unwrap();
+        assert!(later.iter().all(|pool| pool.used_percent == Some(0.0) && pool.resets_at.is_none()), "{later:?}");
+    }
+    #[test] fn agy_fixture() {
+        for (account, bytes) in [("second", include_bytes!("../../tests/fixtures/usage/agy-second.txt").as_slice()), ("main", include_bytes!("../../tests/fixtures/usage/agy-main.txt").as_slice())] {
+            let p=parse_agy(bytes,account).unwrap(); assert_eq!(p.len(),4); assert!(p[0].used_percent.is_some());
+            assert_eq!(shorts(&p), ["Gemini 5h", "Gemini Week", "Claude+GPT 5h", "Claude+GPT Week"]);
+            assert_eq!(p[2].used_percent, None); assert_eq!(p[2].detail, "disabled");
+            assert!(p[1].resets_at.is_some());
+        }
+    }
+    #[test] fn flow_fixture() {
+        for (account, bytes) in [("second", include_bytes!("../../tests/fixtures/usage/flow-second.json").as_slice()), ("main", include_bytes!("../../tests/fixtures/usage/flow-main.json").as_slice())] {
+            let p=parse_flow(bytes,account).unwrap(); assert!(p[0].detail.contains("remaining"));
+        }
+        let p=parse_flow(include_bytes!("../../tests/fixtures/usage/flow-second.json"),"second").unwrap();
+        assert_eq!(p[0].short, "1\u{202f}050 cr");
+    }
+    #[test] fn reset_column() {
+        let now = Local.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+        assert_eq!(reset_label(now + chrono::Duration::hours(4), now), (now + chrono::Duration::hours(4)).format("%H:%M").to_string());
+        let later = now + chrono::Duration::hours(30);
+        assert_eq!(reset_label(later, now), later.format("%a").to_string());
+    }
+    #[test] fn labels_trim() { assert_eq!(trim_label("A very long bucket name", 14).chars().count(), 14); assert_eq!(trim_label(" ab ", 14), "ab"); }
+    #[test]
+    #[ignore = "queries live account usage; run explicitly with --ignored --nocapture"]
+    fn live_usage_smoke() {
+        std::thread::scope(|scope| {
+            type Fetch = fn() -> Result<Vec<Pool>, String>;
+            let tasks: [(&str, Fetch); 6] = [
+                ("Claude", fetch_claude), ("Codex", fetch_codex),
+                ("Antigravity second", || fetch_agy("second")),
+                ("Antigravity main", || fetch_agy("main")),
+                ("Flow second", || fetch_flow("second")),
+                ("Flow main", || fetch_flow("main")),
+            ];
+            let handles: Vec<_> = tasks.into_iter().map(|(name, fetch)| scope.spawn(move || (name, fetch()))).collect();
+            for handle in handles {
+                let (name, result) = handle.join().unwrap();
+                match result {
+                    Ok(pools) => for p in pools { println!("{name}: [{}] {} | {} | {}", p.short, p.name, p.used_percent.map(|n| format!("{n:.0}%")).unwrap_or_else(|| "—".into()), p.detail); },
+                    Err(error) => println!("{name}: ERROR {error}"),
+                }
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod live {
+    /// Not a check: asks every usage source once, as the hub does, and prints what came back.
+    #[test]
+    #[ignore]
+    fn live_usage_sources() {
+        let t = std::time::Instant::now();
+        println!("claude: {:?} ({:?})", super::request_claude().map(|b| b.len()), t.elapsed());
+        for account in ["second", "main"] {
+            let t = std::time::Instant::now(); println!("agy {account}: {:?} ({:?})", super::fetch_agy(account).map(|p| p.len()), t.elapsed());
+            let t = std::time::Instant::now(); println!("flow {account}: {:?} ({:?})", super::fetch_flow(account).map(|p| p.len()), t.elapsed());
+        }
+        let t = std::time::Instant::now();
+        println!("claude agents: {:?} ({:?})", crate::store::read_bg("claude").map(|b| b.len()), t.elapsed());
+    }
+}

@@ -13,8 +13,8 @@ pub struct Paths {
 impl Paths {
     pub fn from_env() -> Self {
         Self {
-            config: dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("claude-hub"),
-            cache: dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".")).join("claude-hub"),
+            config: dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("rustam"),
+            cache: dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".")).join("rustam"),
             claude: store::claude_dir(),
         }
     }
@@ -62,7 +62,7 @@ pub fn load_readonly(paths: &Paths) -> Loaded {
 /// The folder of the input-redo plugin when it is already in the hub's data folder (`store::mods::input_redo` writes
 /// it; this only looks, so a window that runs beside the old hub never writes into the hub's data folder).
 pub fn existing_input_redo() -> Option<PathBuf> {
-    let dir = dirs::data_dir()?.join("claude-hub").join("mods").join("input-redo");
+    let dir = dirs::data_dir()?.join("rustam").join("mods").join("input-redo");
     dir.join(".claude-plugin").join("plugin.json").is_file().then_some(dir)
 }
 

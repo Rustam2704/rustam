@@ -1,0 +1,1 @@
+{ "name": "input-redo", "version": "0.1.0", "description": "Redo for the prompt box: gives back what an undo (chat:undo) took away. Used by rustam for Ctrl+Shift+Z." }

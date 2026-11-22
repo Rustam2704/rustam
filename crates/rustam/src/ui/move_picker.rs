@@ -489,12 +489,12 @@ mod tests {
     /// environment is not changed).
     fn in_copy(name: &str) {
         let root = super::super::test_dir::TestDir::new("m4", name);
-        for dir in ["cfg/claude-hub", "cache", "data", "claude/projects", "work"] { fs::create_dir_all(root.join(dir)).unwrap(); }
-        fs::write(root.join("cfg/claude-hub/config.toml"), "roots = []\n").unwrap();
+        for dir in ["cfg/rustam", "cache", "data", "claude/projects", "work"] { fs::create_dir_all(root.join(dir)).unwrap(); }
+        fs::write(root.join("cfg/rustam/config.toml"), "roots = []\n").unwrap();
         let out = Command::new(std::env::current_exe().unwrap())
             .args([format!("ui::move_picker::tests::{name}").as_str(), "--exact", "--ignored", "--nocapture", "--test-threads=1"])
             .env(COPY, &*root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
-            .env("XDG_DATA_HOME", root.join("data")).env("CLAUDE_HUB_CLAUDE_DIR", root.join("claude"))
+            .env("XDG_DATA_HOME", root.join("data")).env("RUSTAM_CLAUDE_DIR", root.join("claude"))
             .output().unwrap();
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success() && stdout.contains("1 passed"), "{name} in the copy:\n{stdout}\n{stderr}");
@@ -545,7 +545,7 @@ mod tests {
         assert_eq!(toast(&mut r), Some(format!("Moved to {}", dest.display())));
         assert!(dest.is_file() && !file.exists(), "the transcript went to the other project's folder");
         assert!(fs::read_to_string(&dest).unwrap().contains(&format!("\"cwd\":\"{}\"", c.display())), "its lines name the new folder");
-        let trash = root.join("data/claude-hub/trash");
+        let trash = root.join("data/rustam/trash");
         assert_eq!(fs::read_dir(&trash).map(|d| d.count()).unwrap_or(0), 1, "a copy stays in the hub's trash");
         assert!(!listed(&paths, &b, "conv-m") && listed(&paths, &c, "conv-m"), "the list: gone from b, in c");
         // The refusals of the store, with its texts; nothing moves. (The moved file is new: the store refuses a

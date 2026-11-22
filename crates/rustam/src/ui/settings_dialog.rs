@@ -316,7 +316,7 @@ mod tests {
     fn feed(ui: &mut Ui, cx: &mut Cx, done: Done) { ui.trash.inbox.borrow_mut().push_back(done); ui.take_trash(cx); }
     fn granted() -> Option<Access> { Some(Access::Granted(write::Why::Copy)) }
     fn denied() -> Option<Access> {
-        let real = write::real_home().expect("a home folder").join(".local/share/claude-hub/trash");
+        let real = write::real_home().expect("a home folder").join(".local/share/rustam/trash");
         Some(write::empty_trash_access(&real))
     }
 
