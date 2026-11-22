@@ -6,9 +6,11 @@
 //! there is none; a failure is no error, the cache is rebuilt), and the settings, put together next to `<config>/rustam`
 //! and renamed into it at once, which is the point where the move is done. A failure before it is returned, and the
 //! next start repeats the move from the beginning.
+use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use rustam_data::import::{self, Settings};
 use rustam_data::load::Paths;
@@ -95,6 +97,40 @@ pub fn run(dirs: &Dirs) -> io::Result<Outcome> {
         Settings::Imported { projects } => Outcome::Imported { projects, tabs, skipped_tabs, state_error },
         Settings::AlreadyThere => Outcome::AlreadyThere,
     })
+}
+
+/// The shared cell the import window gives its end through: `Some` when a retry moved the data, `None` when the window
+/// was left without it (Quit, the close button, a signal).
+pub type End = Rc<RefCell<Option<Outcome>>>;
+
+/// The state of a failed import that waits for the owner's decision (the import-error window, `ui/import_gate.rs`). The
+/// window only shows it and forwards its two buttons; what the error was, where the data goes and what a retry does
+/// belong here.
+pub struct Gate {
+    dirs: Dirs,
+    error: String,
+    end: End,
+}
+
+impl Gate {
+    pub fn new(dirs: Dirs, error: &io::Error, end: End) -> Self { Self { dirs, error: error.to_string(), end } }
+    pub fn title(&self) -> &'static str { "Could not import the data of Demon Watcher" }
+    /// The error text, then what to do.
+    pub fn body(&self) -> String {
+        let parent = self.dirs.new_config.parent().unwrap_or(&self.dirs.new_config);
+        format!(
+            "{}\n\nrustam moves the projects and tabs of Demon Watcher into its own folders once, at its first start. Nothing was changed. Free some disk space or fix the permissions of {}, then press Retry.",
+            self.error,
+            parent.display()
+        )
+    }
+    /// Run the move again. True when it is done (the outcome is in the cell); on an error the body shows the new text.
+    pub fn retry(&mut self) -> bool {
+        match run(&self.dirs) {
+            Ok(outcome) => { *self.end.borrow_mut() = Some(outcome); true }
+            Err(e) => { self.error = e.to_string(); false }
+        }
+    }
 }
 
 #[cfg(test)]

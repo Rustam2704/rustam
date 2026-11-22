@@ -147,7 +147,74 @@ fn serve_control(options: &Options) -> Result<(), Box<dyn Error>> {
         }
     }
 }
-fn main() -> Result<(), Box<dyn Error>> {
+/// How the import phase of the start ended.
+enum Import {
+    /// The old hub's data is in rustam (or there was none to move): go on. The commands that other launches handed to
+    /// the import-error window meanwhile come along, to be served by the main window.
+    Done(Vec<Command>),
+    /// The import-error window was left without a move (Quit, the close button, a signal, or the launch was handed to a
+    /// window that was already there): start nothing.
+    Quit,
+}
+/// Phase one of the start of the main window: the one-time import (`migrate.rs`). When it fails, a window of its own
+/// (`ui/import_gate.rs`) shows the error with Retry and Quit, on an empty model, with no state file, no live data and
+/// no tray, and holds the bus name like the main window, so a second launch raises it. Phase two (the main window)
+/// starts only after a move that worked.
+///
+/// `script`: the launch's `--script` goes to the import-error window when it opens (its steps `import-retry` and
+/// `import-quit` act there); the main window that follows a retry then starts without one.
+fn import_phase(state: &Path, token: &Option<String>, render_stats: &Arc<RenderStats>, ui_font: &fonts::UiFont, script: &mut Vec<ui::ScriptAction>, exit_after: Option<Duration>) -> Result<Import, Box<dyn Error>> {
+    let dirs = migrate::Dirs::from_env(state.to_path_buf());
+    let (outcome, carried) = match migrate::run(&dirs) {
+        Ok(outcome) => (outcome, Vec::new()),
+        Err(e) => {
+            eprintln!("rustam: the import from Demon Watcher failed: {e}");
+            let end: migrate::End = Rc::new(RefCell::new(None));
+            let inbox: ui::Inbox = Rc::new(RefCell::new(Vec::new()));
+            let mut cx = Cx::new(std::time::Instant::now());
+            let mut ui = Ui::new(Model::default(), Arc::new(UiStats::default()), render_stats.clone(), std::mem::take(script));
+            ui.import_gate(migrate::Gate::new(dirs, &e, end.clone()), &mut cx);
+            ui.initial(&mut cx);
+            let before = single_instance(None, Request { commands: Vec::new(), activation_token: token.clone() }, inbox.clone());
+            // `--exit-after` ends this window too (a test's window must not wait for an answer for ever).
+            wl::run(Box::new(ui), cx, exit_after, before, ui_font)?;
+            let Some(outcome) = end.borrow_mut().take() else { return Ok(Import::Quit) };
+            let carried = inbox.borrow_mut().drain(..).flat_map(|request| request.commands).collect();
+            (outcome, carried)
+        }
+    };
+    if let Some(line) = outcome.line() {
+        eprintln!("{line}");
+    }
+    Ok(Import::Done(carried))
+}
+/// SIGTERM, SIGINT and SIGHUP are held for this thread from here on, before the process has started any thread (the
+/// data loader, the bus, the workers): every thread started later inherits the mask, so such a signal can only wait for
+/// the window's signal source (`wl::window::run`), which reads it as an event and leaves through `leave`. Held only by
+/// `wl::run`, as before, a thread started earlier (the first data load) stood without the mask, and a signal the kernel
+/// gave to it ended the process at once: no state written, helpers left behind. A program the window starts does not
+/// keep the mask: the standard library clears it in the child.
+fn hold_exit_signals() {
+    // SAFETY: plain calls on a set of this stack frame; called before the process has a second thread.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] { libc::sigaddset(&mut set, signal); }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+    }
+}
+/// A failed start says why in one readable line (`rustam: …`, the error's own text) and exits with 1; returned from
+/// `main` as it is, the error was printed in its debug form (`Error: "…"`, `Error: NoCompositor`).
+fn main() -> std::process::ExitCode {
+    match start() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("rustam: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+fn start() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if wants_version(&args) {
         println!("{}", version());
@@ -155,10 +222,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let token = take_activation_token();
     let cwd = std::env::current_dir()?;
-    let Some(options) = parse(args, &cwd).map_err(|e| format!("{e}; try --help"))? else {
+    let Some(mut options) = parse(args, &cwd).map_err(|e| format!("{e}; try --help"))? else {
         return Ok(());
     };
     if is_control_launch(&options) { return serve_control(&options); }
+    hold_exit_signals();
     let render_stats = Arc::new(RenderStats::default());
     // The start's own pass: `initial` and `attach` of the content share this "now" (the window applies what they asked).
     let mut cx = Cx::new(std::time::Instant::now());
@@ -175,18 +243,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         demo.initial(&mut cx);
         Box::new(demo)
     } else {
-        let mut ui = Ui::new(Model::sample(), ui_stats.clone(), render_stats.clone(), options.script);
-        ui.freeze_anim = options.freeze_anim;
-        if !options.sample {
-            let state = rustam_state::state_path(options.instance.as_deref(), &|name| std::env::var_os(name))?;
-            // The first start of the owner's own window takes the old hub's data; an error stops the start (nothing is
-            // left half done, the next start repeats the move).
-            if options.instance.is_none()
-                && let Some(line) = migrate::run(&migrate::Dirs::from_env(state.clone()))
-                    .map_err(|e| format!("the import from Demon Watcher failed: {e}"))?.line()
-            {
-                eprintln!("{line}");
+        let mut script = options.script;
+        let state = if options.sample { None } else { Some(rustam_state::state_path(options.instance.as_deref(), &|name| std::env::var_os(name))?) };
+        if let Some(state) = &state {
+            // A window that runs already takes this launch's commands and its token now, before anything of a window is
+            // made here: a launch that only hands them over (`rustam --select DIR` from a script) reads no state, starts
+            // no data load and no import. No window (or one that is closing): the start goes on, and the claim of the
+            // name in `single_instance` settles who is first.
+            let request = Request { commands: options.commands.clone(), activation_token: token.clone() };
+            if rustam_instance::send(options.instance.as_deref(), &request)? == Sent::Delivered { return Ok(()); }
+            // The first start of the owner's own window takes the old hub's data. An error opens a window of its own that
+            // shows it (Retry / Quit) before this window is made; nothing is left half done, the next start repeats the move.
+            if options.instance.is_none() {
+                match import_phase(state, &token, &render_stats, &options.ui_font, &mut script, options.exit_after)? {
+                    Import::Done(carried) => options.commands.extend(carried),
+                    Import::Quit => return Ok(()),
+                }
             }
+        }
+        let mut ui = Ui::new(Model::sample(), ui_stats.clone(), render_stats.clone(), script);
+        ui.freeze_anim = options.freeze_anim;
+        if let Some(state) = state {
             ui.open_state(state);
             ui.live_data(rustam_data::load::Paths::from_env(), options.instance.is_none());
             let inbox: ui::Inbox = Rc::new(RefCell::new(Vec::new()));
