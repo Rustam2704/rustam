@@ -90,7 +90,10 @@ fn branch(p: &Popup, model: &Model) -> Node {
     let mut content = Node::new(list_key().child_text("content"), Kind::Col);
     content.size.w = fixed(INNER);
     content.flex.gap = 2.0;
-    content.children = hits(model, &p.search.text()).iter().enumerate().map(|(k, h)| row(k, h, k == p.cursor)).collect();
+    // The list may have shrunk under the cursor (a new model, the same text): the chosen row is then the last one.
+    let found = hits(model, &p.search.text());
+    let chosen = p.cursor.min(found.len().saturating_sub(1));
+    content.children = found.iter().enumerate().map(|(k, h)| row(k, h, k == chosen)).collect();
     let mut scroll = Node::new(list_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
     scroll.size.w = fixed(INNER); scroll.size.h = fixed(HEIGHT - 2.0 * PAD - LINE - GAP);
     scroll.children.push(content);
@@ -175,7 +178,7 @@ impl Ui {
             // The release of Ctrl+Shift+R that opened it (the window's combinations take their releases too).
             InputEvent::Key { raw, pressed: false, .. } => { self.swallowed.retain(|r| r != raw); return true; }
             InputEvent::Key { keysym: 0xff1b, pressed: true, .. } => { self.quick_close(cx); self.rebuild(cx); return true; }
-            InputEvent::Key { keysym: 0xff0d | 0xff8d, pressed: true, .. } => { let k = p.cursor; if self.quick_choose(k, cx) { self.rebuild(cx); } return true; }
+            InputEvent::Key { keysym: 0xff0d | 0xff8d, pressed: true, .. } => { let k = p.cursor.min(hits(&self.model, &before).len().saturating_sub(1)); if self.quick_choose(k, cx) { self.rebuild(cx); } return true; }
             InputEvent::Key { keysym: delta @ (0xff52 | 0xff54), pressed: true, .. } => { let down = *delta == 0xff54; self.quick_step(down); self.rebuild(cx); return true; }
             _ => match field_input(&mut p.search, ev, cx) { None => return false, Some(false) => return true, Some(true) => {} },
         }
@@ -187,7 +190,7 @@ impl Ui {
     fn quick_step(&mut self, down: bool) {
         let Some(p) = self.quick.open.as_mut() else { return };
         let last = hits(&self.model, &p.search.text()).len().saturating_sub(1);
-        p.cursor = if down { (p.cursor + 1).min(last) } else { p.cursor.saturating_sub(1) };
+        p.cursor = if down { (p.cursor + 1).min(last) } else { p.cursor.min(last).saturating_sub(1) };
         let Some(view) = self.laid.get(list_key()).map(|item| item.rect.h) else { return };
         let scale = self.state.scale120;
         let top = logical_px(p.cursor as f32 * (ROW + 2.0), scale);
@@ -348,6 +351,23 @@ mod tests {
         key(&mut r, 0xff0d, None, Modifiers::default());
         assert_eq!(sent.borrow().len(), 1);
         assert_eq!(sent.borrow()[0].1, "project /proj10", "Enter took the row that was drawn chosen, the second of 'proj 1', 'proj 10'..");
+    }
+    /// The list shrinks under the cursor (a new model, the same text): the last row is the chosen one and Enter takes it.
+    #[test]
+    fn a_list_that_shrinks_under_the_cursor_keeps_a_chosen_row() {
+        let (mut r, sent) = window("k2-shrink");
+        let chosen = |r: &Rig| r.ui.quick_branch().unwrap().children[1].children[0].children.iter().enumerate().filter(|(_, n)| n.behave.selected).map(|(k, _)| k).collect::<Vec<_>>();
+        run(&mut r, "select-session 0;quick-open;quick-search proj 1");
+        for _ in 0..5 { key(&mut r, 0xff54, None, Modifiers::default()); }
+        assert_eq!(chosen(&r), [5]);
+        let mut model = r.ui.model.clone();
+        model.projects.retain(|p| p.id <= 110);
+        model.index.projects.retain(|p| p.id <= 110);
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(chosen(&r), [1], "'proj 1' and 'proj 10' are left: the last is chosen");
+        key(&mut r, 0xff0d, None, Modifiers::default());
+        assert_eq!(sent.borrow().len(), 1, "Enter takes it");
     }
     fn typed_enter(r: &mut Rig, s: &str) {
         r.ui.run_script(ScriptAction::Quick(Step::Open), &mut r.cx);
