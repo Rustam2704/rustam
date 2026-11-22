@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn gtk_first_then_kde_else_none() {
-        let dir = std::env::temp_dir().join(format!("rustam-fonts-{}", std::process::id()));
+        let dir = crate::ui::test_dir::TestDir::new("fonts", "gtk_first");
         std::fs::create_dir_all(dir.join("gtk-4.0")).unwrap();
         assert_eq!(desktop_ui_family(&dir), None, "nothing names a font: the window keeps the one it had");
         std::fs::write(dir.join("kdeglobals"), "[General]\nfont=Noto Sans,10,-1,5,50,0,0,0,0,0\n").unwrap();
@@ -237,10 +237,6 @@ mod tests {
         assert_eq!(UiFont::Desktop.family(Some(&dir)).as_deref(), Some("Inter"));
         assert_eq!(UiFont::Desktop.family(None), None);
         assert_eq!(UiFont::Named("Noto Sans".into()).family(Some(&dir)).as_deref(), Some("Noto Sans"));
-        std::fs::remove_file(dir.join("gtk-4.0/settings.ini")).unwrap();
-        std::fs::remove_file(dir.join("kdeglobals")).unwrap();
-        std::fs::remove_dir(dir.join("gtk-4.0")).unwrap();
-        std::fs::remove_dir(&dir).unwrap();
     }
 
     fn fonts_present() -> bool {

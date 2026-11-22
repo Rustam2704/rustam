@@ -666,7 +666,7 @@ mod tests {
     }
     #[test]
     fn a_dormant_card_has_the_three_buttons_read_opens_the_transcript_and_the_row_a_ring() {
-        let file = std::env::temp_dir().join(format!("rustam-u-t3-{}.jsonl", std::process::id()));
+        let file = crate::ui::test_dir::TestDir::new("bar", "dormant").file("t.jsonl");
         std::fs::write(&file, "{}\n").unwrap();
         let card = Card { session: "s9".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: false, tip: "/p".into() };
         let row = |transcript: Option<std::path::PathBuf>| SessionRow { id: 9, terminal: None, own: None, card: Some(card.clone()), transcript, ..own_row(ProgramState::Running) };
@@ -682,17 +682,16 @@ mod tests {
         let mark = find(&ui.root, session_key(9)).unwrap();
         assert!(find(mark, session_key(9).child_text("ring")).is_some() && find(mark, session_key(9).child_text("stop")).is_none());
         // With a transcript file "Read transcript" opens the reader of the row.
-        let (mut ui, _, _, _) = window(vec![row(Some(file.clone()))], 9);
+        let (mut ui, _, _, _) = window(vec![row(Some(file.to_path_buf()))], 9);
         assert!(!disabled(&ui, Key::from_text("read-tab")));
         ui.run_script(crate::ui::ScriptAction::ReadTab, &mut cx);
         assert_eq!(ui.state.reading, Some(9));
-        assert!(crate::ui::view::selected_reader(&ui.model, &ui.state).is_some_and(|(id, p)| id == 9 && p == file));
+        assert!(crate::ui::view::selected_reader(&ui.model, &ui.state).is_some_and(|(id, p)| id == 9 && p == file.as_path()));
         assert_eq!(ui.reader.row(), Some(9), "the reader follows the row");
         // An ended tab's card has the stop mark.
         let ended = SessionRow { card: Some(Card { ended: true, ..card.clone() }), ..row(None) };
         let (ui, _, _, _) = window(vec![ended], 9);
         assert!(find(&ui.root, session_key(9)).and_then(|m| find(m, session_key(9).child_text("stop"))).is_some());
-        let _ = std::fs::remove_file(&file);
     }
     #[test]
     fn script_actions_take_the_same_paths_as_the_buttons() {
