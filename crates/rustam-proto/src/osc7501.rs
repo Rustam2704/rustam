@@ -148,15 +148,11 @@ pub struct Found {
 pub enum Hit {
     /// An `OSC 7501` ended; its body after `7501;`.
     Osc7501(String),
-    /// XTVERSION (`CSI > q`, `CSI > 0 q`) was dispatched.
-    Version,
 }
 
 /// The longest `OSC 7501` body kept; a longer one is dropped whole (the terminal core still gets every byte).
 pub const OSC7501_MAX_BODY: usize = 4096;
 const OSC_PREFIX: &[u8] = b"7501;";
-/// CSI parameter and intermediate bytes kept: one more than the longest XTVERSION (`>0`), so a longer one never matches.
-const CSI_KEEP: usize = 3;
 
 /// The parser states of vte (`vte-0.15.0/src/lib.rs`) that decide where a sequence begins and ends.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -176,13 +172,11 @@ enum State {
 }
 
 /// Feed terminal output before asking the terminal core for its own replies. The scanner follows the same state
-/// machine as the core's parser (vte), so an `OSC 7501` ends where vte ends any OSC (BEL, CAN, SUB or ESC), and
-/// XTVERSION is seen only as a real CSI, never inside an OSC, DCS or APC string. It only watches: every byte still
-/// goes to the core.
+/// machine as the core's parser (vte), so an `OSC 7501` ends where vte ends any OSC (BEL, CAN, SUB or ESC), and is
+/// seen only as a real OSC, never inside a DCS or APC string. It only watches: every byte still goes to the core.
 #[derive(Default)]
 pub struct Osc7501Scanner {
     state: State,
-    csi: Vec<u8>,
     /// The OSC's bytes while they can still be an `OSC 7501` that fits `OSC7501_MAX_BODY`.
     osc: Vec<u8>,
     osc_dropped: bool,
@@ -206,10 +200,7 @@ impl Osc7501Scanner {
             (State::Escape, _) => {
                 self.state = match byte {
                     0x20..=0x2f => State::EscapeIntermediate,
-                    b'[' => {
-                        self.csi.clear();
-                        State::Csi
-                    }
+                    b'[' => State::Csi,
                     b']' => {
                         self.osc.clear();
                         self.osc_dropped = false;
@@ -223,17 +214,7 @@ impl Osc7501Scanner {
             }
             (State::EscapeIntermediate, 0x30..=0x7e) => self.state = State::Ground,
             (State::EscapeIntermediate, _) => {}
-            (State::Csi, 0x20..=0x3f) => {
-                if self.csi.len() < CSI_KEEP {
-                    self.csi.push(byte);
-                }
-            }
-            (State::Csi, 0x40..=0x7e) => {
-                self.state = State::Ground;
-                if byte == b'q' && matches!(self.csi.as_slice(), b">" | b">0") {
-                    return Some(Hit::Version);
-                }
-            }
+            (State::Csi, 0x40..=0x7e) => self.state = State::Ground,
             (State::Csi, _) => {}
             (State::DcsEntry | State::DcsParam | State::DcsIntermediate, 0x40..=0x7e) => {
                 self.state = State::DcsPassthrough
@@ -387,13 +368,11 @@ mod tests {
         assert!(scanner.osc.capacity() < 64, "a foreign OSC body is not stored");
     }
     #[test]
-    fn version_is_a_real_csi_only() {
-        assert_eq!(hits(b"\x1b[>q\x1b[>0q"), [Hit::Version, Hit::Version]);
-        // vte executes a C0 control inside a CSI and still dispatches it; the old byte match missed this.
-        assert_eq!(hits(b"\x1b[>\x070q"), [Hit::Version]);
-        assert!(hits(b"\x1b[>1q\x1b[?>0q\x1b[ q").is_empty());
-        // Inside an APC string the bytes `[>0q` are text, not a CSI.
-        assert!(hits(b"\x1b_[>0q\x1b\\").is_empty());
-        assert!(hits(b"\x1bP1$r[>0q\x1b\\").is_empty());
+    fn an_osc_inside_a_csi_or_a_string_is_not_one() {
+        // A CSI ends at its final byte; the OSC after it is a real one.
+        assert_eq!(hits(b"\x1b[>0q\x1b]7501;state=idle\x07"), [Hit::Osc7501("state=idle".into())]);
+        // Inside an APC or DCS string the bytes `]7501;…` are text, not an OSC.
+        assert!(hits(b"\x1b_]7501;state=idle\x07\x1b\\").is_empty());
+        assert!(hits(b"\x1bP1$r]7501;state=idle\x07\x1b\\").is_empty());
     }
 }

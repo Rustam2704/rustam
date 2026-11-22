@@ -31,6 +31,29 @@ pub struct SessionRecord {
     /// Time and reason of the `end` record; `None` means no end was recorded
     /// (the session crashed or is still alive).
     pub ended: Option<(SystemTime, String)>,
+    /// The program's last screen, from the `end` record; `None` for a record of an older session or one whose
+    /// screen was too big to be written.
+    pub last_screen: Option<LastScreen>,
+}
+
+/// The visible screen of a program at the end of its session: a stream of control sequences that an empty terminal
+/// core of `cols` x `rows` turns into the screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastScreen {
+    pub cols: u16,
+    pub rows: u16,
+    pub bytes: Vec<u8>,
+}
+
+impl LastScreen {
+    /// From the `RUSTAM_SCREEN_SIZE` (`<cols>x<rows>`) and `RUSTAM_SCREEN` fields; `None` when either is missing
+    /// or the size does not parse or is zero.
+    fn from_fields(fields: &BTreeMap<String, String>) -> Option<Self> {
+        let (cols, rows) = fields.get("RUSTAM_SCREEN_SIZE")?.split_once('x')?;
+        let (cols, rows) = (cols.parse::<u16>().ok()?, rows.parse::<u16>().ok()?);
+        let bytes = fields.get("RUSTAM_SCREEN")?.as_bytes().to_vec();
+        (cols > 0 && rows > 0).then_some(Self { cols, rows, bytes })
+    }
 }
 
 impl SessionRecord {
@@ -46,6 +69,7 @@ impl SessionRecord {
             state: None,
             alive: None,
             ended: None,
+            last_screen: None,
         }
     }
 
@@ -95,6 +119,7 @@ impl SessionRecord {
             "end" => {
                 let reason = fields.get("RUSTAM_REASON").cloned().unwrap_or_default();
                 self.ended = Some((time, reason));
+                self.last_screen = LastScreen::from_fields(fields);
             }
             _ => {}
         }
@@ -355,6 +380,21 @@ mod tests {
         assert_eq!(t, at(14));
         assert_eq!(alive.processes[0].pid, 7);
         assert_eq!(r.ended, Some((at(15), "ProgramExited".to_string())));
+    }
+
+    #[test]
+    fn the_end_record_gives_the_last_screen_and_an_old_one_gives_none() {
+        let screen = "\x1b[0m\x1b[0;31mred\r\nидея\x1b[0m";
+        let with = vec![
+            start(1, "s"),
+            rec(2, "s", "end", &[("RUSTAM_REASON", "ProgramExited"), ("RUSTAM_SCREEN_SIZE", "80x24"), ("RUSTAM_SCREEN", screen)]),
+        ];
+        let r = fold(with.into_iter()).unwrap();
+        assert_eq!(r.last_screen, Some(LastScreen { cols: 80, rows: 24, bytes: screen.as_bytes().to_vec() }));
+        let old = vec![start(1, "s"), rec(2, "s", "end", &[("RUSTAM_REASON", "ProgramExited")])];
+        assert_eq!(fold(old.into_iter()).unwrap().last_screen, None);
+        let bad = vec![start(1, "s"), rec(2, "s", "end", &[("RUSTAM_SCREEN_SIZE", "0x24"), ("RUSTAM_SCREEN", screen)])];
+        assert_eq!(fold(bad.into_iter()).unwrap().last_screen, None);
     }
 
     #[test]

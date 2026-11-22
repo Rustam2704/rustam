@@ -39,6 +39,9 @@ struct Args {
     /// `--claude`: the program is Claude Code (its launcher says so, whatever the file is called): the session takes
     /// the events of its plugin.
     claude: bool,
+    /// `--env-hex` (repeatable): variables for the program whose name or value is not UTF-8, which the unit's own
+    /// environment cannot carry. The session's own environment is not changed.
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     command: Vec<String>,
 }
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -62,6 +65,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut scrollback = 10_000;
     let mut journal = None;
     let mut claude = false;
+    let mut env = Vec::new();
     let mut i = 0;
     while i < split {
         let key = args[i].as_str();
@@ -95,6 +99,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 scrollback = value.parse::<usize>().map_err(|_| "invalid scrollback")?;
             }
             "--journal" => journal = Some(value.into()),
+            "--env-hex" => env.push(rustam_proto::names::parse_env_hex(value)?),
             _ => return Err(format!("unknown option: {key}")),
         }
         i += 2;
@@ -126,6 +131,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         scrollback,
         journal,
         claude,
+        env,
         command,
     })
 }
@@ -141,7 +147,15 @@ enum Event {
     Sync,
     /// The settle time of a text waiting for Claude Code's input box (`paste::Pastes`).
     Paste,
+    /// The end of the grace period after SIGTERM to the group (`rules::Event::GraceExpired`).
+    Grace,
 }
+
+/// How long the group gets to leave on SIGTERM before SIGKILL (the old hub's `GRACE`).
+/// The biggest last-screen stream the record of the end carries; a bigger one is left out (a journal datagram
+/// must stay far below the socket's send limit, and the reader's field threshold is 64 KiB).
+const MAX_SCREEN_FIELD: usize = 48 * 1024;
+const GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 struct App {
     job: cgroup::Job,
@@ -160,6 +174,8 @@ struct App {
     pastes: paste::Pastes,
     paste_token: Option<RegistrationToken>,
     paste_deadline: Option<std::time::Instant>,
+    /// The end of a grace period `TermAll` has asked for and `grace_timer` has not yet armed.
+    grace_due: Option<std::time::Instant>,
     clipboard_loads: std::collections::VecDeque<core::ClipboardFormatter>,
     term: File,
     /// The end is decided (`finish`): nothing new is started, every connection writes out its queue and closes.
@@ -316,6 +332,16 @@ impl App {
         }
         Ok(())
     }
+    /// Arms the one-shot grace timer asked for by `TermAll`; run after every round of events.
+    fn grace_timer(&mut self, handle: &calloop::LoopHandle<'_, App>) -> io::Result<()> {
+        if let Some(deadline) = self.grace_due.take() {
+            handle.insert_source(Timer::from_deadline(deadline), |_, _, app| {
+                app.pending.push(Event::Grace);
+                TimeoutAction::Drop
+            }).map_err(|e| io::Error::other(format!("calloop: {}", e.error)))?;
+        }
+        Ok(())
+    }
     /// What the owner of the texts asked for: the bytes to the program, each answer to its asker while connected.
     fn paste_step(&mut self, step: paste::Step) -> io::Result<()> {
         self.pty.queue(step.bytes)?;
@@ -337,7 +363,27 @@ impl App {
                         return Err(e);
                     }
                 }
-                rules::Action::KillAll => self.job.kill_all()?,
+                rules::Action::TermAll => {
+                    if self.job.path.is_some() {
+                        self.job.term_all()?;
+                    } else if let Err(e) = self.program.terminate()
+                        && e.raw_os_error() != Some(libc::ESRCH)
+                    {
+                        return Err(e);
+                    }
+                    // The grace period is one event, armed by `grace_timer` after this round.
+                    self.grace_due = Some(std::time::Instant::now() + GRACE);
+                }
+                rules::Action::KillAll => {
+                    self.job.kill_all()?;
+                    // Without a cgroup the program is the whole job.
+                    if self.job.path.is_none()
+                        && let Err(e) = self.program.kill()
+                        && e.raw_os_error() != Some(libc::ESRCH)
+                    {
+                        return Err(e);
+                    }
+                }
                 rules::Action::StateChanged(state) => {
                     self.journal.record(
                         "state",
@@ -373,11 +419,21 @@ impl App {
     /// goes once its queue has been written (`Event::Peer`), or at once when the queue is empty or the peer is gone.
     /// The process exits when no connection is left (`exits`); SIGTERM does not wait for the queues.
     fn finish(&mut self, reason: rules::EndReason) {
-        self.journal.record(
-            "end",
-            "Session ended",
-            &[("RUSTAM_REASON", reason.as_str().to_owned())],
-        );
+        let mut fields = vec![("RUSTAM_REASON", reason.as_str().to_owned())];
+        // The last screen belongs to the record of the end: the card of an ended session is built from it. The
+        // core is the owner of the screen; a panic of the term gives no screen (the actions of its recovery are
+        // moot, the session is ending).
+        let mut moot = self.core.end_sync();
+        let screen = self.core.screen(&mut moot);
+        if !screen.is_empty()
+            && screen.len() <= MAX_SCREEN_FIELD
+            && let Ok(text) = String::from_utf8(screen)
+        {
+            let size = self.core.size();
+            fields.push(("RUSTAM_SCREEN", text));
+            fields.push(("RUSTAM_SCREEN_SIZE", format!("{}x{}", size.cols, size.rows)));
+        }
+        self.journal.record("end", "Session ended", &fields);
         self.broadcast_closing();
         self.ended = true;
         let ids: Vec<u64> = self.conns.peers.keys().copied().collect();
@@ -536,9 +592,20 @@ impl App {
                         self.conns.peers.remove(&id);
                         continue;
                     }
-                    let stream = self.conns.peers.get(&id).unwrap().stream.try_clone()?;
-                    let token = register(handle, stream, Interest::BOTH, Event::Peer(id))?;
-                    self.conns.peers.get_mut(&id).unwrap().token = Some(token);
+                    // A client whose connection cannot be watched is dropped; the session and the others go on.
+                    let token = match self.conns.peers.get(&id).map(|conn| conn.stream.try_clone()) {
+                        Some(Ok(stream)) => register(handle, stream, Interest::BOTH, Event::Peer(id)),
+                        Some(Err(e)) => Err(e),
+                        None => continue,
+                    };
+                    match (token, self.conns.peers.get_mut(&id)) {
+                        (Ok(token), Some(conn)) => conn.token = Some(token),
+                        (Ok(token), None) => handle.remove(token),
+                        (Err(e), _) => {
+                            eprintln!("rustam-session: a connection was dropped: {e}");
+                            self.conns.peers.remove(&id);
+                        }
+                    }
                 }
             }
             Event::Pty => {
@@ -605,6 +672,10 @@ impl App {
                 self.core_actions(actions)?;
                 self.sync_timer(handle)?;
             }
+            Event::Grace => {
+                let actions = self.session.apply(rules::Event::GraceExpired);
+                self.execute(actions, None)?;
+            }
             Event::Paste => {
                 self.paste_token = None;
                 self.paste_deadline = None;
@@ -614,7 +685,7 @@ impl App {
                 self.paste_step(step)?;
             }
             Event::Peer(id) => {
-                let messages = match self.conns.peers.get_mut(&id) {
+                let (messages, open) = match self.conns.peers.get_mut(&id) {
                     Some(conn) => {
                         if conn.flush().is_err() {
                             self.disconnect(id);
@@ -627,8 +698,8 @@ impl App {
                             return Ok(());
                         }
                         match conn.read_messages() {
-                            Ok(Some(messages)) => messages,
-                            _ => {
+                            Ok(read) => read,
+                            Err(_) => {
                                 self.disconnect(id);
                                 return Ok(());
                             }
@@ -640,6 +711,10 @@ impl App {
                     if self.conns.peers.contains_key(&id) {
                         self.handle_message(id, message)?;
                     }
+                }
+                // The peer closed its end: what it asked before that has been done above.
+                if !open && self.conns.peers.contains_key(&id) {
+                    self.disconnect(id);
                 }
             }
         }
@@ -687,7 +762,7 @@ fn run(args: Args) -> io::Result<()> {
     let job = cgroup::Job::create(args.no_cgroup)?;
     let pty = pty::Pty::open(args.size.clone())?;
     let program =
-        program::Program::start(&args.command, &pty.slave, &pty.master, job.path.as_deref())?;
+        program::Program::start(&args.command, &args.env, &pty.slave, &pty.master, job.path.as_deref())?;
     let runtime = std::env::var_os("RUNTIME_DIRECTORY")
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "RUNTIME_DIRECTORY missing"))?;
     let runtime = if args.no_cgroup {
@@ -732,6 +807,7 @@ fn run(args: Args) -> io::Result<()> {
         pastes: paste::Pastes::default(),
         paste_token: None,
         paste_deadline: None,
+        grace_due: None,
         clipboard_loads: std::collections::VecDeque::new(),
         term,
         ended: false,
@@ -767,6 +843,7 @@ fn run(args: Args) -> io::Result<()> {
             app.process(event, &handle)?;
         }
         app.paste_timer(&handle)?;
+        app.grace_timer(&handle)?;
         for token in std::mem::take(&mut app.to_remove) {
             handle.remove(token);
         }
@@ -789,6 +866,25 @@ mod tests {
     use super::*;
 
     // The live tests of the session process are integration tests (`tests/`): cargo builds this binary before them.
+
+    #[test]
+    fn env_hex_arguments() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = ["--id", "aaaaaaaaaaaa", "--name", "t", "--cols", "80", "--rows", "24", "--cell-w", "10", "--cell-h", "20"];
+        let with = |extra: &[&str]| -> Vec<String> {
+            base.iter().chain(extra).chain(&["--", "sh"]).map(|s| s.to_string()).collect()
+        };
+        assert!(parse_args(&with(&[])).unwrap().env.is_empty());
+        let parsed = parse_args(&with(&["--env-hex", "41ff=80", "--env-hex", "42=", "--claude"])).unwrap();
+        assert_eq!(parsed.env.len(), 2);
+        assert_eq!(parsed.env[0].0.as_bytes(), b"A\xff");
+        assert_eq!(parsed.env[0].1.as_bytes(), b"\x80");
+        assert_eq!((parsed.env[1].0.as_bytes(), parsed.env[1].1.as_bytes()), (&b"B"[..], &b""[..]));
+        for bad in ["zz=41", "41=4", "=41", "41", "3d=41"] {
+            let error = parse_args(&with(&["--env-hex", bad])).unwrap_err();
+            assert!(error.contains("--env-hex"), "{bad:?}: {error}");
+        }
+    }
 
     #[test]
     fn arguments() {

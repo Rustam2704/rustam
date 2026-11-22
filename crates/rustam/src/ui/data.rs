@@ -1349,7 +1349,8 @@ mod ui_tests {
             claude_session_id: claude.map(String::from),
             state: code.map(|c| ProgramState::Exited { code: Some(c), signal: None }),
             alive: (!alive.is_empty()).then(|| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(1500), Alive { time: "t".into(), processes: alive.iter().map(|n| Process { pid: 9, comm: (*n).into(), detached: false }).collect(), agents: Agents::default() })),
-            ended: ended.map(|r| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(2000), r.to_string())) }
+            ended: ended.map(|r| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(2000), r.to_string())),
+            last_screen: None }
     }
     type Reads = Rc<RefCell<Vec<String>>>;
     /// A window with a state file whose journal answers `answer` (and remembers which sessions it was asked about).
