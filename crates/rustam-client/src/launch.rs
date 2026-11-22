@@ -46,11 +46,20 @@ pub fn is_claude(program: &str) -> bool { Path::new(program).file_name().is_some
 const UNIT_EXISTS: &str = "org.freedesktop.systemd1.UnitExists";
 /// The unit name is taken: told by the D-Bus error name, not by its text (the text is free-form and may be translated).
 fn unit_exists(error: &zbus::Error) -> bool { matches!(error, zbus::Error::MethodError(name, ..) if name.as_str() == UNIT_EXISTS) }
-/// The environment a unit can carry. D-Bus strings, and with them systemd's `Environment=` entries, are UTF-8 only, so a
-/// variable whose name or value is not UTF-8 cannot be handed to the unit and is left out; reading the environment
-/// with `env::vars()` would panic on it instead.
-fn unit_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Vec<(String, String)> {
-    vars.into_iter().filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?))).collect()
+/// The environment of a launch in two parts. D-Bus strings, and with them systemd's `Environment=` entries, are UTF-8
+/// only: the variables whose name and value are UTF-8 go in `Environment=` (`utf8`); the others (`raw`) cannot, and
+/// go to the session as `--env-hex` arguments, as bytes. Reading the environment with `env::vars()` would panic on them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct LaunchEnv { utf8: Vec<(String, String)>, raw: Vec<(OsString, OsString)> }
+fn unit_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> LaunchEnv {
+    let mut env = LaunchEnv::default();
+    for (key, value) in vars {
+        match (key.into_string(), value.into_string()) {
+            (Ok(key), Ok(value)) => env.utf8.push((key, value)),
+            (key, value) => env.raw.push((key.map_or_else(|k| k, OsString::from), value.map_or_else(|v| v, OsString::from))),
+        }
+    }
+    env
 }
 pub fn add_environment(properties: &mut [(String, PropValue)], extra: &[(String, String)]) -> Result<(), String> {
     if extra.is_empty() { return Ok(()) }
@@ -62,7 +71,8 @@ pub fn add_environment(properties: &mut [(String, PropValue)], extra: &[(String,
     }
     Ok(())
 }
-fn prepared(request: &SessionRequest, id: &str, inherited_env: &[(String, String)]) -> Result<Vec<(String, PropValue)>, String> {
+fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv) -> Result<Vec<(String, PropValue)>, String> {
+    let inherited_env = &inherited.utf8[..];
     if request.program.is_empty() { return Err("empty program".into()); }
     let project = request.project_dir.to_str().ok_or("project path is not UTF-8")?;
     let (program, extra_env) = if request.claude {
@@ -81,6 +91,7 @@ fn prepared(request: &SessionRequest, id: &str, inherited_env: &[(String, String
         "--cols".into(), request.cols.to_string(), "--rows".into(), request.rows.to_string(),
         "--cell-w".into(), request.cell_w.to_string(), "--cell-h".into(), request.cell_h.to_string()];
     if request.claude { command.push("--claude".into()); }
+    for (name, value) in &inherited.raw { command.push("--env-hex".into()); command.push(names::env_hex_arg(name, value)); }
     command.push("--".into());
     command.extend(program);
     let mut properties = session_properties(SessionUnit { id, project_dir: project, launch_name: &request.launch_name,
@@ -145,7 +156,8 @@ pub fn start_session(request: SessionRequest) -> Result<SessionId, StartError> {
 pub fn ensure_claude_daemon(program: &str) -> Result<(), StartError> { ensure_daemon_on(&units::connection()?, program) }
 fn ensure_daemon_on(connection: &zbus::blocking::Connection, program: &str) -> Result<(), StartError> {
     let proxy = units::proxy(connection)?;
-    ensure_daemon_with(program, env::var_os("PATH"), unit_env(env::vars_os()),
+    // The daemon's unit takes the UTF-8 variables only: it is not a session and has no `--env-hex`.
+    ensure_daemon_with(program, env::var_os("PATH"), unit_env(env::vars_os()).utf8,
         || Ok(!units::rows(&proxy, names::CLAUDE_DAEMON_UNIT)?.is_empty()),
         |properties| {
             let properties = units::dbus_properties(properties)?;
@@ -203,13 +215,20 @@ mod tests {
     }
 
     #[test]
-    fn a_variable_that_is_not_utf8_is_left_out_of_the_launch() {
+    fn a_variable_that_is_not_utf8_goes_to_the_session_as_bytes() {
         let vars = vec![("PATH".into(), "/bin".into()), ("BAD_VALUE".into(), bad()), (bad(), "x".into()), ("HOME".into(), "/home/u".into())];
         let inherited = unit_env(vars);
-        assert_eq!(inherited, vec![("PATH".to_owned(), "/bin".to_owned()), ("HOME".to_owned(), "/home/u".to_owned())]);
-        let env = environment(&prepared(&request(false), "abc123def456", &inherited).unwrap());
+        assert_eq!(inherited.utf8, vec![("PATH".to_owned(), "/bin".to_owned()), ("HOME".to_owned(), "/home/u".to_owned())]);
+        assert_eq!(inherited.raw, vec![("BAD_VALUE".into(), bad()), (bad(), "x".into())]);
+        let properties = prepared(&request(false), "abc123def456", &inherited).unwrap();
+        let env = environment(&properties);
         assert!(env.contains(&"PATH=/bin".to_owned()) && env.contains(&"HOME=/home/u".to_owned()), "{env:?}");
         assert!(!env.iter().any(|entry| entry.starts_with("BAD_VALUE")), "{env:?}");
+        let Some((_, PropValue::Strings(exec))) = properties.iter().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
+        let split = exec.iter().position(|a| a == "--").expect("no -- in the session command");
+        let hex: Vec<&str> = exec[..split].windows(2).filter(|w| w[0] == "--env-hex").map(|w| w[1].as_str()).collect();
+        assert_eq!(hex, vec!["4241445f56414c5545=61ff62", "61ff62=78"], "{exec:?}");
+        assert!(exec[..split].iter().all(|a| a.is_ascii()), "{exec:?}");
     }
     #[test]
     fn a_taken_unit_name_is_told_by_the_error_name_in_any_language() {

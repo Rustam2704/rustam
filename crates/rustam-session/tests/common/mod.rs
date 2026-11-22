@@ -14,7 +14,18 @@ pub fn session_command() -> Command {
 
 /// A test's own directory in the system temporary directory, removed with everything in it when the guard is dropped.
 /// Declare it before the [`Session`] guard: locals drop in reverse order, so the process ends before its files go.
-pub use rustam_testdir::TestDir as TempDir;
+/// The folder itself is the workspace's one test folder type (`rustam_testdir::TestDir`); this is its name here.
+pub struct TempDir(rustam_testdir::TestDir);
+
+impl TempDir {
+    /// `rustam-<tag>-<pid>-d`; a leftover of an earlier run with the same pid is cleared first.
+    pub fn new(tag: &str) -> Self {
+        TempDir(rustam_testdir::TestDir::new(tag, "d"))
+    }
+    pub fn path(&self) -> &Path {
+        self.0.root()
+    }
+}
 
 /// A running `rustam-session`. Dropping the guard kills the process and reaps it, so a failed test leaves nothing alive.
 pub struct Session(pub Child);

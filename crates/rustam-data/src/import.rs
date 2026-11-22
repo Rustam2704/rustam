@@ -277,13 +277,47 @@ pub fn import_cache_index(old_cache: &Path, new_cache: &Path) -> io::Result<bool
     if target.symlink_metadata().is_ok() {
         return Ok(false);
     }
+    // The cache folder is made only for an index to put in it: without the old hub's index nothing is made.
+    let source = old_cache.join("index.json");
+    if !source.is_file() {
+        return Ok(false);
+    }
+    let made = !new_cache.exists();
     fs::create_dir_all(new_cache)?;
-    let linked = copy_synced(&old_cache.join("index.json"), &tmp).and_then(|()| fs::hard_link(&tmp, &target));
+    let linked = copy_synced(&source, &tmp).and_then(|()| fs::hard_link(&tmp, &target));
     let removed = fs::remove_file(&tmp);
     match linked {
         Ok(()) => removed.map(|()| true),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(e),
+        Err(e) => {
+            // A folder this call made and could not fill does not stay (`remove_dir` takes only an empty one).
+            if made {
+                let _ = fs::remove_dir(new_cache);
+            }
+            if e.kind() == io::ErrorKind::AlreadyExists { Ok(false) } else { Err(e) }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cache_folder_tests {
+    use super::*;
+    use crate::test_dir::TestDir;
+
+    #[test]
+    fn without_an_old_index_no_cache_folder_is_made() {
+        let d = TestDir::new("import", "no-old-index");
+        let (old, new) = (d.join("cache/claude-hub"), d.join("cache/rustam"));
+        fs::create_dir_all(&old).unwrap();
+        assert!(!import_cache_index(&old, &new).unwrap());
+        assert!(!new.exists(), "nothing to put in it: no folder");
+        // an index that cannot be copied (a folder in its place is no file) makes nothing either
+        fs::create_dir(old.join("index.json")).unwrap();
+        assert!(!import_cache_index(&old, &new).unwrap());
+        assert!(!new.exists());
+        fs::remove_dir(old.join("index.json")).unwrap();
+        fs::write(old.join("index.json"), b"{}").unwrap();
+        assert!(import_cache_index(&old, &new).unwrap());
+        assert_eq!(fs::read_dir(&new).unwrap().count(), 1, "the index alone, no temporary copy");
     }
 }
 
@@ -516,6 +550,6 @@ mod tests {
         assert!(!import_cache_index(&old, &new).unwrap());
         assert_eq!(fs::read_to_string(new.join("index.json")).unwrap(), "own");
         assert_eq!(fs::read_dir(&new).unwrap().count(), 1, "no temporary copy is left");
-        assert!(import_cache_index(&d.join("none"), &d.join("new2")).is_err());
+        assert!(!import_cache_index(&d.join("none"), &d.join("new2")).unwrap(), "no old index: nothing to copy");
     }
 }

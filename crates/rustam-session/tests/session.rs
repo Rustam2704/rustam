@@ -45,7 +45,7 @@ fn read_until_closing(stream: &mut UnixStream) -> Vec<Message> {
 fn a_failed_test_leaves_no_session_and_no_directory() {
     let (pid, path) = std::sync::mpsc::channel();
     let failed = std::panic::catch_unwind(move || {
-        let dir = TempDir::new("session", "s2-guard");
+        let dir = TempDir::new("s2-guard");
         let session = Session::spawn(
             session_command()
                 .env("RUNTIME_DIRECTORY", dir.path().join("run"))
@@ -65,7 +65,7 @@ fn a_failed_test_leaves_no_session_and_no_directory() {
 
 #[test]
 fn no_cgroup_waits_for_late_view() {
-    let dir = TempDir::new("session", "s2-smoke");
+    let dir = TempDir::new("s2-smoke");
     let runtime = dir.path().join("run");
     let journal_path = dir.path().join("journal");
     let journal = journal_receiver(&journal_path);
@@ -117,12 +117,12 @@ fn no_cgroup_waits_for_late_view() {
 }
 
 /// Under `--no-cgroup` the session removes the runtime directory it made, folders above it included, also when it
-/// fails after making it (here the socket path is too long to bind).
+/// fails while making it (here a folder name is too long for the file system: the folders made before it go).
 #[test]
 fn an_error_after_the_runtime_directory_is_made_removes_it() {
-    let dir = TempDir::new("session", "w96-rundir-error");
+    let dir = TempDir::new("w96-rundir-error");
     let top = dir.path().join("made");
-    let runtime = top.join("x".repeat(120));
+    let runtime = top.join("x".repeat(300));
     let mut session = Session::spawn(
         session_command()
             .env("RUNTIME_DIRECTORY", &runtime)
@@ -131,14 +131,14 @@ fn an_error_after_the_runtime_directory_is_made_removes_it() {
             .args(["--no-cgroup", "--id", "cdcdcdcdcdcd", "--name", "w96", "--cols", "80", "--rows", "24",
                 "--cell-w", "10", "--cell-h", "20", "--", "sh", "-c", "exit 0"]),
     );
-    assert_eq!(session.wait().code(), Some(1), "binding a too long socket path did not fail");
+    assert_eq!(session.wait().code(), Some(1), "making a folder with a too long name did not fail");
     assert!(!top.exists(), "the failed session left the runtime directory it made");
 }
 
 /// A runtime directory that was there before the session is not the session's: it stays, only the socket goes.
 #[test]
 fn a_runtime_directory_made_by_someone_else_stays() {
-    let dir = TempDir::new("session", "w96-rundir-given");
+    let dir = TempDir::new("w96-rundir-given");
     let runtime = dir.path().join("run");
     fs::create_dir(&runtime).unwrap();
     let mut session = Session::spawn(
@@ -159,7 +159,7 @@ fn a_runtime_directory_made_by_someone_else_stays() {
 
 #[test]
 fn program_receives_three_replies_in_order() {
-    let dir = TempDir::new("session", "s3-replies");
+    let dir = TempDir::new("s3-replies");
     let runtime = dir.path().join("run");
     let out = dir.path().join("read.bin");
     let script = format!(
@@ -273,7 +273,7 @@ fn snapshot_bytes(received: &[Message]) -> Vec<u8> {
 /// not the part the socket buffer held when the process went away.
 #[test]
 fn a_view_of_an_ended_session_gets_the_whole_snapshot() {
-    let dir = TempDir::new("session", "w52-ended");
+    let dir = TempDir::new("w52-ended");
     let journal = journal_receiver(&dir.path().join("journal"));
     let mut session = spawn_session(&dir, "cccccccccccc", "20", "100000", &["sh", "-c", "seq 1 100000; exit 3"]);
     let received = hello_and_read_after_the_end(&dir, &journal, 20);
@@ -291,7 +291,7 @@ fn a_view_of_an_ended_session_gets_the_whole_snapshot() {
 /// stream, the snapshot is handed over whole.
 #[test]
 fn a_snapshot_bigger_than_the_slow_view_limit_still_opens() {
-    let dir = TempDir::new("session", "w52-big");
+    let dir = TempDir::new("w52-big");
     let journal = journal_receiver(&dir.path().join("journal"));
     let mut session = spawn_session(&dir, "eeeeeeeeeeee", "8", "600000", &["sh", "-c", "seq 1 600000; exit 3"]);
     let received = hello_and_read_after_the_end(&dir, &journal, 8);
@@ -307,7 +307,7 @@ fn a_snapshot_bigger_than_the_slow_view_limit_still_opens() {
 /// process at once, without the queue.
 #[test]
 fn sigterm_ends_an_ended_session_that_waits_for_a_reader() {
-    let dir = TempDir::new("session", "w52-term");
+    let dir = TempDir::new("w52-term");
     let journal = journal_receiver(&dir.path().join("journal"));
     let mut session = spawn_session(&dir, "abababababab", "20", "100000", &["sh", "-c", "seq 1 100000; exit 3"]);
     let mut stream = connect(&dir);
@@ -332,7 +332,7 @@ fn sigterm_ends_an_ended_session_that_waits_for_a_reader() {
 /// A zero size from a view is that connection's error: it is closed, the session and its program live on.
 #[test]
 fn a_zero_resize_closes_the_connection_not_the_session() {
-    let dir = TempDir::new("session", "w52-resize");
+    let dir = TempDir::new("w52-resize");
     let mut session = spawn_session(&dir, "ffffffffffff", "80", "1000", &["cat"]);
     let mut stream = connect(&dir);
     stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
@@ -358,4 +358,204 @@ fn a_zero_resize_closes_the_connection_not_the_session() {
 
 fn parser_first_is_welcome(bytes: &[u8]) -> bool {
     matches!(FrameParser::default().push(bytes).unwrap().first(), Some(Message::Welcome(_)))
+}
+
+/// A session directory whose socket path is over the 108 bytes `sun_path` holds: the session binds it and a client
+/// connects to it, by the shared helper (RU-67).
+#[test]
+fn a_session_in_a_long_directory_takes_a_view() {
+    let dir = TempDir::new("ru67-long");
+    let runtime = dir.path().join("a".repeat(60)).join("b".repeat(60)).join("c".repeat(60));
+    let socket = runtime.join("sock");
+    assert!(socket.as_os_str().len() > 150);
+    let mut session = Session::spawn(
+        session_command()
+            .env("RUNTIME_DIRECTORY", &runtime)
+            .arg("--journal")
+            .arg(dir.path().join("journal"))
+            .args(["--no-cgroup", "--id", "eeeeeeeeeeee", "--name", "ru67", "--cols", "80", "--rows", "24",
+                "--cell-w", "10", "--cell-h", "20", "--", "sh", "-c", "echo long; exit 0"]),
+    );
+    let mut connected = None;
+    for _ in 0..100 {
+        match rustam_proto::sock::connect_socket(&socket) {
+            Ok(s) => { connected = Some(s); break; }
+            Err(_) if !session.exited() => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!("the session exited without a socket: {e}"),
+        }
+    }
+    let mut stream = connected.expect("session socket");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    let received = read_until_closing(&mut stream);
+    assert!(received.iter().any(|m| matches!(m, Message::Welcome(_))));
+    assert_eq!(session.wait().code(), Some(0));
+    assert!(!socket.exists(), "the session left its socket behind");
+}
+
+/// A variable whose value is not UTF-8 reaches the program through `--env-hex` as the bytes it was (RU-54), and the
+/// session's own environment is not changed by it.
+#[test]
+fn env_hex_reaches_the_program_as_bytes() {
+    let dir = TempDir::new("ru54-env");
+    let out = dir.path().join("env.txt");
+    let script = format!("printf %s \"$RU54_NAME\" | od -An -tx1 > {}; test -z \"$RU54_UNSET\"", out.display());
+    let mut session = Session::spawn(
+        session_command()
+            .env("RUNTIME_DIRECTORY", dir.path().join("run"))
+            .arg("--journal")
+            .arg(dir.path().join("journal"))
+            .args(["--no-cgroup", "--id", "ffffffffffff", "--name", "ru54", "--cols", "80", "--rows", "24",
+                "--cell-w", "10", "--cell-h", "20",
+                // hex("RU54_NAME") = value bytes 61 ff 62 80; the second pair has a non-UTF-8 name.
+                "--env-hex", "525535345f4e414d45=61ff6280", "--env-hex", "52553534ff=31", "--", "sh", "-c", &script]),
+    );
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    read_until_closing(&mut stream);
+    assert_eq!(session.wait().code(), Some(0));
+    assert_eq!(fs::read_to_string(&out).unwrap().trim(), "61 ff 62 80");
+}
+
+/// What a client sent before it closed its sending end is still done: the hello and the input come in one write, the
+/// end of its stream right after it, and the program gets the input. (A client that is gone altogether is dropped at
+/// the first answer that cannot be written to it.)
+#[test]
+fn a_request_followed_by_the_end_of_the_stream_is_served() {
+    let dir = TempDir::new("eof-req");
+    let out = dir.path().join("out");
+    let mut session = spawn_session(&dir, "abababababab", "80", "100", &["sh"]);
+    let mut bytes = encode_frame(&view_hello()).unwrap();
+    bytes.extend(encode_frame(&Message::Input(format!("echo served > {}\n", out.display()).into_bytes())).unwrap());
+    let mut stream = connect(&dir);
+    stream.write_all(&bytes).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    wait_for_file(&out);
+    assert!(out.exists(), "the input sent before the end of the stream was dropped");
+    drop(stream);
+    assert!(!session.exited(), "the session went with its client");
+}
+
+/// The program has the terminal as its standard descriptors only: no end of the pty under another number.
+#[test]
+fn the_program_gets_no_spare_descriptor_of_the_terminal() {
+    let dir = TempDir::new("pty-fds");
+    let out = dir.path().join("fds");
+    // Output to the file and errors to nowhere: descriptor 0 is then the only one that may name the terminal.
+    let script = format!("ls -l /proc/self/fd 2>/dev/null > {0}.part; mv {0}.part {0}", out.display());
+    let mut session = spawn_session(&dir, "bababababab0", "80", "100", &["sh", "-c", &script]);
+    wait_for_file(&out);
+    let listing = fs::read_to_string(&out).unwrap();
+    let terminals = listing.lines().filter(|line| line.contains("/dev/pts/") || line.contains("ptmx")).count();
+    assert_eq!(terminals, 1, "{listing}");
+    drop(session.0.kill());
+    session.wait();
+}
+
+fn observer_hello() -> Message {
+    let Message::Hello(hello) = view_hello() else { unreachable!() };
+    Message::Hello(Hello { role: Role::Observer, cols: None, rows: None, cell_w: None, cell_h: None, focused: false, ..hello })
+}
+
+fn wait_for_file(path: &Path) {
+    for _ in 0..500 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{} did not appear", path.display());
+}
+
+/// "End all" sends the program SIGTERM first (RU-35): a program that cleans up on it does, and the session ends
+/// without waiting for the grace period.
+#[test]
+fn end_all_terms_first_and_the_program_cleans_up() {
+    let dir = TempDir::new("ru35-term");
+    let journal = journal_receiver(&dir.path().join("journal"));
+    let (ready, bye) = (dir.path().join("ready"), dir.path().join("bye"));
+    let script = format!(
+        "trap 'echo bye > {}; exit 0' TERM; : > {}; while :; do sleep 0.1; done",
+        bye.display(),
+        ready.display()
+    );
+    let mut session = spawn_session(&dir, "cdcdcdcdcdcd", "80", "100", &["sh", "-c", &script]);
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&observer_hello()).unwrap()).unwrap();
+    wait_for_file(&ready);
+    let started = std::time::Instant::now();
+    stream.write_all(&encode_frame(&Message::End(rustam_proto::End { mode: rustam_proto::EndMode::All })).unwrap()).unwrap();
+    wait_for_record(&journal, "end", "KilledAll");
+    assert!(started.elapsed() < Duration::from_secs(3), "the end waited for the grace period");
+    assert_eq!(fs::read_to_string(&bye).unwrap().trim(), "bye", "SIGTERM did not reach the program");
+    session.wait();
+}
+
+/// A program that ignores SIGTERM is killed when the grace period (3 s) is over, and not before.
+#[test]
+fn end_all_kills_a_program_that_ignores_term_after_the_grace_period() {
+    let dir = TempDir::new("ru35-kill");
+    let journal = journal_receiver(&dir.path().join("journal"));
+    let ready = dir.path().join("ready");
+    let script = format!("trap '' TERM; : > {}; while :; do sleep 0.1; done", ready.display());
+    let mut session = spawn_session(&dir, "dededededede", "80", "100", &["sh", "-c", &script]);
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&observer_hello()).unwrap()).unwrap();
+    wait_for_file(&ready);
+    let started = std::time::Instant::now();
+    stream.write_all(&encode_frame(&Message::End(rustam_proto::End { mode: rustam_proto::EndMode::All })).unwrap()).unwrap();
+    wait_for_record(&journal, "end", "KilledAll");
+    assert!(started.elapsed() >= Duration::from_millis(2900), "killed before the grace period was over: {:?}", started.elapsed());
+    session.wait();
+}
+
+/// The next `end` record the session journals, whole (bytes, not text).
+fn end_record(journal: &std::os::unix::net::UnixDatagram) -> Vec<u8> {
+    journal.set_nonblocking(false).unwrap();
+    journal.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let mut buffer = vec![0u8; 262144];
+    loop {
+        let size = journal.recv(&mut buffer).expect("no end record in time");
+        if buffer[..size].windows(b"RUSTAM_EVENT=end\n".len()).any(|w| w == b"RUSTAM_EVENT=end\n") {
+            return buffer[..size].to_vec();
+        }
+    }
+}
+
+fn has(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// RU-45 / RU-33: the program prints a coloured line and exits while a view is connected; the record of the end
+/// carries the last screen, with the colour escape and the text, and its size.
+#[test]
+fn the_end_record_carries_the_last_screen() {
+    let dir = TempDir::new("ru45-screen");
+    let journal = journal_receiver(&dir.path().join("journal"));
+    let script = "sleep 1; printf '\\033[31mLASTLINE идея\\033[0m\\n'";
+    let mut session = spawn_session(&dir, "efefefefefef", "80", "100", &["sh", "-c", script]);
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    let record = end_record(&journal);
+    assert!(has(&record, b"RUSTAM_SCREEN_SIZE=80x24\n"), "no size field");
+    assert!(has(&record, b"RUSTAM_SCREEN\n"), "the screen field is not in the binary form");
+    assert!(has(&record, "\x1b[0;31mLASTLINE идея".as_bytes()), "no coloured last line in the record");
+    read_until_closing(&mut stream);
+    session.wait();
+}
+
+/// A screen stream over the limit is left out; the end record still goes.
+#[test]
+fn an_oversized_last_screen_is_left_out_of_the_end_record() {
+    let dir = TempDir::new("ru45-big");
+    let journal = journal_receiver(&dir.path().join("journal"));
+    let script = "sleep 1; awk 'BEGIN{for(i=0;i<1920;i++) printf \"\\033[38;2;%d;%d;%dm\\033[48;2;%d;%d;%dmx\", i%256,(i*7)%256,(i*13)%256,(i*3)%256,(i*5)%256,(i*11)%256}'";
+    let mut session = spawn_session(&dir, "f0f0f0f0f0f0", "80", "100", &["sh", "-c", script]);
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    let record = end_record(&journal);
+    assert!(has(&record, b"RUSTAM_REASON="), "no reason");
+    assert!(!has(&record, b"RUSTAM_SCREEN"), "an oversized screen was written");
+    read_until_closing(&mut stream);
+    session.wait();
 }
