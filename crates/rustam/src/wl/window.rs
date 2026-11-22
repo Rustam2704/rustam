@@ -831,6 +831,12 @@ pub fn run(
         error: None,
         stats: Stats::default(),
     };
+    // A seat the compositor announced before this state existed is bound by `SeatState::new`, and `new_seat` is called
+    // only for a seat that comes later: the clipboard gets its devices (clipboard, primary selection, drag and drop)
+    // from the seats of the start here. Without it the window had no data device at all.
+    for seat in win.seat_state.seats().collect::<Vec<_>>() {
+        win.clipboard.seat_added(&qh, &seat);
+    }
     let loop_handle = win.loop_handle.clone();
     win.content.attach(&loop_handle, &mut initial);
     win.apply_cx(&mut initial);

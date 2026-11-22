@@ -355,8 +355,12 @@ impl Ui {
         // A row that went from the model is no longer chosen, nor read; the page of a project that went is left (`reselect`).
         let row_went = self.state.selected_session.is_some_and(|id| !self.model.sessions.iter().any(|s| s.id == id && s.project_id == self.state.selected_project));
         self.reselect(cx, |s| if row_went { s.session = None; });
-        let by_owner = self.resolve_want(cx).unwrap_or(false);
-        self.sync_pane(by_owner);
+        let restored = self.resolve_want(cx);
+        self.sync_pane(restored.unwrap_or(false));
+        // The tab of the last run takes the keyboard as the old hub's selected page did (`select_page` → `focus_page`):
+        // the owner types into it without a click. Nothing is taken from a field that holds the keyboard, and the
+        // node still connects without `take`.
+        if restored == Some(false) && self.pane.is_some() && !self.search.focused && self.dialog.is_none() { self.focus_term = true; }
         // The row in the hand stays while the new lists (and the selection they follow) still have it.
         self.reorder_keep();
         self.rebuild(cx);

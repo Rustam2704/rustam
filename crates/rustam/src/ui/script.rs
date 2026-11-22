@@ -228,7 +228,14 @@ pub(super) fn key_events(ch: char) -> [InputEvent; 2] {
 /// The script's `key COMBO`: the key's symbol as the layout gives it with the modifiers held, the symbol without them, the
 /// modifiers and the text the key types (none with Ctrl or Alt held).
 #[derive(Clone, Debug)]
-pub struct KeyStep { keysym: u32, unshifted: u32, mods: Modifiers, text: Option<String> }
+pub struct KeyStep { keysym: u32, unshifted: u32, base: u32, mods: Modifiers, text: Option<String> }
+/// The Latin letter of the same physical key for a letter of the Russian layout: what the keyboard adapter gives as
+/// `base` (`wl/keys.rs`), so `key ctrl+с` (the Cyrillic letter) is the chord the owner presses on that layout.
+fn latin_of_russian(c: char) -> Option<char> {
+    const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбю";
+    const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.";
+    RU.chars().zip(EN.chars()).find(|(r, _)| *r == c).map(|(_, e)| e)
+}
 /// `ctrl+shift+left`: the modifiers (`ctrl`, `shift`, `alt`, `super`) and one key — a named one (`enter`, `esc`, `tab`,
 /// `space`, `backspace`, `delete`, `left`, `right`, `up`, `down`, `home`, `end`, `pageup`, `pagedown`) or one character.
 fn parse_key(combo: &str) -> Result<KeyStep, String> {
@@ -264,13 +271,14 @@ fn parse_key(combo: &str) -> Result<KeyStep, String> {
         _ => return Err(format!("invalid key: {name}")),
     };
     let text = ch.filter(|_| !mods.ctrl && !mods.alt).map(String::from);
-    Ok(KeyStep { keysym, unshifted, mods, text })
+    let base = char::from_u32(unshifted).and_then(latin_of_russian).map_or(unshifted, u32::from);
+    Ok(KeyStep { keysym, unshifted, base, mods, text })
 }
 impl KeyStep {
     /// The modifiers going down, the key's press and release with them held, the modifiers going up (as a compositor sends
     /// them: `wl_keyboard.modifiers` around the key).
     fn events(&self) -> [InputEvent; 4] {
-        let key = |pressed| InputEvent::Key { raw: 0, keysym: self.keysym, unshifted: self.unshifted, base: self.unshifted, keypad: false, text: if pressed { self.text.clone() } else { None }, mods: self.mods, pressed, repeat: false };
+        let key = |pressed| InputEvent::Key { raw: 0, keysym: self.keysym, unshifted: self.unshifted, base: self.base, keypad: false, text: if pressed { self.text.clone() } else { None }, mods: self.mods, pressed, repeat: false };
         [InputEvent::Modifiers(self.mods), key(true), key(false), InputEvent::Modifiers(Modifiers::default())]
     }
 }
@@ -453,6 +461,15 @@ mod tests {
         assert_eq!((s.done(), s.due()), (6, None), "the schedule ends by itself and asks for no more time");
         assert!(s.take_due(t0 + ms(60_000)).is_none());
         assert_eq!(Schedule::new(Vec::new()).start(t0), None);
+    }
+    #[test]
+    fn a_key_of_the_russian_layout_carries_the_latin_letter_of_its_physical_key() {
+        let step = |combo: &str| match parse_script(&format!("key {combo}")).unwrap().remove(0) { ScriptAction::Key(step) => step, other => panic!("{other:?}") };
+        let ru = step("ctrl+с");
+        assert_eq!((ru.keysym, ru.base, ru.mods.ctrl, ru.text.clone()), ('с' as u32, 'c' as u32, true, None), "Cyrillic es is the key of Latin c");
+        let en = step("ctrl+c");
+        assert_eq!((en.keysym, en.base), ('c' as u32, 'c' as u32));
+        assert_eq!(step("left").base, 0xff51, "a named key is its own base");
     }
     #[test]
     fn script_parses_and_runs_one_action_per_due_tick() {

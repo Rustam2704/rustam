@@ -1194,6 +1194,16 @@ mod tests {
         assert!(super::super::view::selected_reader(&ui.model, &ui.state).is_some_and(|(_, p)| p.is_file()));
         assert_eq!(ui.tab_row("t-reader").map(|r| r.id), Some(stable_id("c-b")), "a tab opened only to read is the reader again");
     }
+    /// The live tab of the last run comes back with the keyboard in its terminal (the old hub's `select_page` →
+    /// `focus_page`): the owner types without a click first. A reader that comes back has no terminal to give it to.
+    #[test]
+    fn the_live_tab_of_the_last_run_comes_back_with_the_keyboard() {
+        let (ui, _, _, _state) = window("restore-keys", |w| { w.selected_tab.insert(P.into(), "t-live".into()); });
+        assert_eq!(ui.state.selected_session, Some(stable_id("t-live")));
+        assert!(ui.pane.is_some() && ui.focus_term, "the returned terminal has the keyboard");
+        let (ui, _, _, _state) = window("restore-keys-reader", |w| { w.selected_tab.insert(P.into(), "t-read".into()); });
+        assert!(ui.pane.is_none() && !ui.focus_term, "a reader came back: no terminal, no keyboard for one");
+    }
     /// The readers of dead tabs are open rows that say "Read-only"; dragging an open row moves the places of the tabs in
     /// the file (the other tabs' numbers are reused, nothing else changes), Ctrl+Tab follows, and a new model keeps it.
     #[test]
