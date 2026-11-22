@@ -117,12 +117,12 @@ fn no_cgroup_waits_for_late_view() {
 }
 
 /// Under `--no-cgroup` the session removes the runtime directory it made, folders above it included, also when it
-/// fails after making it (here the socket path is too long to bind).
+/// fails while making it (here a folder name is too long for the file system: the folders made before it go).
 #[test]
 fn an_error_after_the_runtime_directory_is_made_removes_it() {
     let dir = TempDir::new("w96-rundir-error");
     let top = dir.path().join("made");
-    let runtime = top.join("x".repeat(120));
+    let runtime = top.join("x".repeat(300));
     let mut session = Session::spawn(
         session_command()
             .env("RUNTIME_DIRECTORY", &runtime)
@@ -131,7 +131,7 @@ fn an_error_after_the_runtime_directory_is_made_removes_it() {
             .args(["--no-cgroup", "--id", "cdcdcdcdcdcd", "--name", "w96", "--cols", "80", "--rows", "24",
                 "--cell-w", "10", "--cell-h", "20", "--", "sh", "-c", "exit 0"]),
     );
-    assert_eq!(session.wait().code(), Some(1), "binding a too long socket path did not fail");
+    assert_eq!(session.wait().code(), Some(1), "making a folder with a too long name did not fail");
     assert!(!top.exists(), "the failed session left the runtime directory it made");
 }
 
@@ -358,4 +358,61 @@ fn a_zero_resize_closes_the_connection_not_the_session() {
 
 fn parser_first_is_welcome(bytes: &[u8]) -> bool {
     matches!(FrameParser::default().push(bytes).unwrap().first(), Some(Message::Welcome(_)))
+}
+
+/// A session directory whose socket path is over the 108 bytes `sun_path` holds: the session binds it and a client
+/// connects to it, by the shared helper (RU-67).
+#[test]
+fn a_session_in_a_long_directory_takes_a_view() {
+    let dir = TempDir::new("ru67-long");
+    let runtime = dir.path().join("a".repeat(60)).join("b".repeat(60)).join("c".repeat(60));
+    let socket = runtime.join("sock");
+    assert!(socket.as_os_str().len() > 150);
+    let mut session = Session::spawn(
+        session_command()
+            .env("RUNTIME_DIRECTORY", &runtime)
+            .arg("--journal")
+            .arg(dir.path().join("journal"))
+            .args(["--no-cgroup", "--id", "eeeeeeeeeeee", "--name", "ru67", "--cols", "80", "--rows", "24",
+                "--cell-w", "10", "--cell-h", "20", "--", "sh", "-c", "echo long; exit 0"]),
+    );
+    let mut connected = None;
+    for _ in 0..100 {
+        match rustam_proto::sock::connect_socket(&socket) {
+            Ok(s) => { connected = Some(s); break; }
+            Err(_) if !session.exited() => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!("the session exited without a socket: {e}"),
+        }
+    }
+    let mut stream = connected.expect("session socket");
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    let received = read_until_closing(&mut stream);
+    assert!(received.iter().any(|m| matches!(m, Message::Welcome(_))));
+    assert_eq!(session.wait().code(), Some(0));
+    assert!(!socket.exists(), "the session left its socket behind");
+}
+
+/// A variable whose value is not UTF-8 reaches the program through `--env-hex` as the bytes it was (RU-54), and the
+/// session's own environment is not changed by it.
+#[test]
+fn env_hex_reaches_the_program_as_bytes() {
+    let dir = TempDir::new("ru54-env");
+    let out = dir.path().join("env.txt");
+    let script = format!("printf %s \"$RU54_NAME\" | od -An -tx1 > {}; test -z \"$RU54_UNSET\"", out.display());
+    let mut session = Session::spawn(
+        session_command()
+            .env("RUNTIME_DIRECTORY", dir.path().join("run"))
+            .arg("--journal")
+            .arg(dir.path().join("journal"))
+            .args(["--no-cgroup", "--id", "ffffffffffff", "--name", "ru54", "--cols", "80", "--rows", "24",
+                "--cell-w", "10", "--cell-h", "20",
+                // hex("RU54_NAME") = value bytes 61 ff 62 80; the second pair has a non-UTF-8 name.
+                "--env-hex", "525535345f4e414d45=61ff6280", "--env-hex", "52553534ff=31", "--", "sh", "-c", &script]),
+    );
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    read_until_closing(&mut stream);
+    assert_eq!(session.wait().code(), Some(0));
+    assert_eq!(fs::read_to_string(&out).unwrap().trim(), "61 ff 62 80");
 }

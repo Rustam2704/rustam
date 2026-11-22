@@ -39,6 +39,9 @@ struct Args {
     /// `--claude`: the program is Claude Code (its launcher says so, whatever the file is called): the session takes
     /// the events of its plugin.
     claude: bool,
+    /// `--env-hex` (repeatable): variables for the program whose name or value is not UTF-8, which the unit's own
+    /// environment cannot carry. The session's own environment is not changed.
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     command: Vec<String>,
 }
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -62,6 +65,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut scrollback = 10_000;
     let mut journal = None;
     let mut claude = false;
+    let mut env = Vec::new();
     let mut i = 0;
     while i < split {
         let key = args[i].as_str();
@@ -95,6 +99,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 scrollback = value.parse::<usize>().map_err(|_| "invalid scrollback")?;
             }
             "--journal" => journal = Some(value.into()),
+            "--env-hex" => env.push(rustam_proto::names::parse_env_hex(value)?),
             _ => return Err(format!("unknown option: {key}")),
         }
         i += 2;
@@ -126,6 +131,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         scrollback,
         journal,
         claude,
+        env,
         command,
     })
 }
@@ -687,7 +693,7 @@ fn run(args: Args) -> io::Result<()> {
     let job = cgroup::Job::create(args.no_cgroup)?;
     let pty = pty::Pty::open(args.size.clone())?;
     let program =
-        program::Program::start(&args.command, &pty.slave, &pty.master, job.path.as_deref())?;
+        program::Program::start(&args.command, &args.env, &pty.slave, &pty.master, job.path.as_deref())?;
     let runtime = std::env::var_os("RUNTIME_DIRECTORY")
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "RUNTIME_DIRECTORY missing"))?;
     let runtime = if args.no_cgroup {
@@ -789,6 +795,25 @@ mod tests {
     use super::*;
 
     // The live tests of the session process are integration tests (`tests/`): cargo builds this binary before them.
+
+    #[test]
+    fn env_hex_arguments() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = ["--id", "aaaaaaaaaaaa", "--name", "t", "--cols", "80", "--rows", "24", "--cell-w", "10", "--cell-h", "20"];
+        let with = |extra: &[&str]| -> Vec<String> {
+            base.iter().chain(extra).chain(&["--", "sh"]).map(|s| s.to_string()).collect()
+        };
+        assert!(parse_args(&with(&[])).unwrap().env.is_empty());
+        let parsed = parse_args(&with(&["--env-hex", "41ff=80", "--env-hex", "42=", "--claude"])).unwrap();
+        assert_eq!(parsed.env.len(), 2);
+        assert_eq!(parsed.env[0].0.as_bytes(), b"A\xff");
+        assert_eq!(parsed.env[0].1.as_bytes(), b"\x80");
+        assert_eq!((parsed.env[1].0.as_bytes(), parsed.env[1].1.as_bytes()), (&b"B"[..], &b""[..]));
+        for bad in ["zz=41", "41=4", "=41", "41", "3d=41"] {
+            let error = parse_args(&with(&["--env-hex", bad])).unwrap_err();
+            assert!(error.contains("--env-hex"), "{bad:?}: {error}");
+        }
+    }
 
     #[test]
     fn arguments() {
