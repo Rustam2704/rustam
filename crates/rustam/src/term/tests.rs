@@ -743,6 +743,11 @@ fn history_chords_scroll_the_view() {
     assert_eq!(p.core.display_offset(), p.core.history_len());
     p.event(named(0xff57, true, true, false), &mut cx);
     assert_eq!(p.core.display_offset(), 0);
+    // Shift+Page Up / Page Down without Ctrl, as VTE scrolled in the old hub.
+    p.event(named(0xff55, false, true, false), &mut cx);
+    assert_eq!(p.core.display_offset(), 5, "Shift+Page Up scrolls one page back");
+    p.event(named(0xff56, false, true, false), &mut cx);
+    assert_eq!(p.core.display_offset(), 0, "Shift+Page Down scrolls it forward again");
     assert!(inputs(&mut p).is_empty());
 }
 

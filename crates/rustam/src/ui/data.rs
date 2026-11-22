@@ -1299,7 +1299,9 @@ mod ui_tests {
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("r1".into(), welcome("/w/plain", None, None, Some(ProgramState::Running))));
         assert_eq!(ui.state.selected_session, Some(stable_id("r1")));
         assert!(ui.pane.is_some(), "the node shows the tab");
-        assert!(!ui.focus_term, "no action of the owner: the node is not taken and the keyboard stays where it was");
+        // No action of the owner: the node is not taken from another view; the keyboard, which nothing held, goes to the
+        // returned terminal as the old hub's selected page took it (`select_page` → `focus_page`).
+        assert!(ui.focus_term, "the returned tab's terminal has the keyboard");
         // The owner chose something before the tab came up: nothing is taken from him.
         let mut w = world(vec![]);
         let (mut ui, mut cx) = build();
