@@ -20,10 +20,10 @@ use crate::{Tab, TabKind, WindowState, reader_session, serialize, sibling, write
 #[serde(default)]
 struct SavedTab {
     /// Read only so that an entry reads or not exactly as in the old hub (a tab of any kind becomes a reader).
-    #[allow(dead_code)]
-    kind: String,
-    #[allow(dead_code)]
-    bg_id: Option<String>,
+    #[serde(rename = "kind")]
+    _kind: String,
+    #[serde(rename = "bg_id")]
+    _bg_id: Option<String>,
     cwd: PathBuf,
     session_id: Option<String>,
     title: String,
