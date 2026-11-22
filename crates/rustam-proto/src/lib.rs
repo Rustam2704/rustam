@@ -4,6 +4,7 @@ pub mod claude_launch;
 pub mod frame;
 pub mod names;
 pub mod osc7501;
+pub mod sock;
 pub mod unit;
 
 use serde::{Deserialize, Serialize};

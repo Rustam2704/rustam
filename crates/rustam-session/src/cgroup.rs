@@ -108,6 +108,22 @@ impl Job {
             })
             .collect()
     }
+    /// SIGTERM to every process of the job. Each is addressed through a pidfd opened now, so a signal never reaches
+    /// another process that later got the same number; a process already gone is skipped. The session process is not
+    /// in the job (`job/cgroup.procs` holds only the program's side), so it never signals itself.
+    pub fn term_all(&self) -> io::Result<()> {
+        for pid in self.procs()? {
+            let Some(pid) = rustix::process::Pid::from_raw(pid as i32) else { continue };
+            let Ok(fd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) else {
+                continue;
+            };
+            match rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::TERM) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
     // Explicit end of every process in the delegated job.
     pub fn kill_all(&self) -> io::Result<()> {
         if let Some(path) = &self.path {

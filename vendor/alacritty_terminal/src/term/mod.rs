@@ -351,6 +351,10 @@ pub struct Config {
 
     /// OSC52 support mode.
     pub osc52: Osc52,
+
+    /// rustam addition: name and version the terminal gives to XTVERSION (`CSI > q`); `None` does not
+    /// answer, as the published crate.
+    pub xtversion: Option<String>,
 }
 
 impl Default for Config {
@@ -362,6 +366,7 @@ impl Default for Config {
             vi_mode_cursor_style: Default::default(),
             kitty_keyboard: Default::default(),
             osc52: Default::default(),
+            xtversion: None,
         }
     }
 }
@@ -735,6 +740,11 @@ impl<T> Term<T> {
     /// Window title as set by the program, if any.
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    /// Titles saved by `CSI 22 t`, oldest first (`None` is the unset title).
+    pub fn title_stack(&self) -> &[Option<String>] {
+        &self.title_stack
     }
 
     /// Character set (G0..G3) that ASCII is currently mapped through.
@@ -1300,6 +1310,16 @@ impl<T: EventListener> Handler for Term<T> {
                 self.event_proxy.send_event(Event::PtyWrite(text));
             },
             _ => debug!("Unsupported device attributes intermediate"),
+        }
+    }
+
+    #[inline]
+    fn report_version(&mut self) {
+        // rustam addition: XTVERSION is answered only when the creator named the terminal.
+        if let Some(version) = &self.config.xtversion {
+            trace!("Reporting XTVERSION");
+            let text = format!("\x1bP>|{version}\x1b\\");
+            self.event_proxy.send_event(Event::PtyWrite(text));
         }
     }
 
@@ -3321,6 +3341,31 @@ mod tests {
         term.title = Some("Test".into());
         term.set_title(None);
         assert_eq!(term.title, None);
+    }
+
+    #[test]
+    fn full_keyboard_mode_stack_drops_its_own_bottom_not_a_title() {
+        let size = TermSize::new(7, 17);
+        let config = Config { kitty_keyboard: true, ..Config::default() };
+        let mut term = Term::new(config, &size, VoidListener);
+        assert!(term.title_stack.is_empty());
+
+        // One push more than the stack holds, with the title stack empty: no panic.
+        for i in 0..=KEYBOARD_MODE_STACK_MAX_DEPTH {
+            let mode = if i == 0 { KeyboardModes::DISAMBIGUATE_ESC_CODES } else { KeyboardModes::REPORT_EVENT_TYPES };
+            term.push_keyboard_mode(mode);
+        }
+        assert_eq!(term.keyboard_mode_stack.len(), KEYBOARD_MODE_STACK_MAX_DEPTH);
+        // The bottom entry (the first, distinct push) is the one that went.
+        assert!(term.keyboard_mode_stack.iter().all(|m| *m == KeyboardModes::REPORT_EVENT_TYPES));
+        assert!(term.title_stack.is_empty(), "the title stack is not touched");
+
+        // A filled title stack stays as it was, too.
+        term.set_title(Some("kept".into()));
+        term.push_title();
+        term.push_keyboard_mode(KeyboardModes::REPORT_ALL_KEYS_AS_ESC);
+        assert_eq!(term.keyboard_mode_stack.len(), KEYBOARD_MODE_STACK_MAX_DEPTH);
+        assert_eq!(term.title_stack, vec![Some("kept".to_string())]);
     }
 
     #[test]

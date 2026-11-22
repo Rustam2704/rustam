@@ -96,6 +96,17 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_with_escapes_and_non_ascii_passes_byte_for_byte() {
+        let screen = "\x1b[0m\x1b[31mred\r\nидея 漢\x1b[0m";
+        let bytes = datagram("abc", "end", "m", &[("RUSTAM_SCREEN", screen.to_owned())]);
+        let mut expected = b"RUSTAM_SCREEN\n".to_vec();
+        expected.extend_from_slice(&(screen.len() as u64).to_le_bytes());
+        expected.extend_from_slice(screen.as_bytes());
+        expected.push(b'\n');
+        assert!(bytes.windows(expected.len()).any(|w| w == expected.as_slice()));
+    }
+
+    #[test]
     fn records_go_to_the_receiver_given_at_creation() {
         let records = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let journal = Journal::new("abc".into(), To::Memory(records.clone()));
