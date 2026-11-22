@@ -11,8 +11,8 @@
 //!   and Esc give the page back as it was.
 //!   Whether the count is being made is the page's state `Counting`, nobody else's;
 //! - the right to empty and the one worker: `Trash` (the field `Ui.trash`). The right is given once, when the window
-//!   starts to read real data (`go_live`), by `write::empty_trash_access`; the emptying itself checks it again
-//!   (`write::empty_trash`). A worker is one thread that ends with its job (a count, or the emptying), one at a time;
+//!   starts to read real data (`go_live`), by `write::empty_trash_access` (the real folders are the main window's,
+//!   copies are any window's); the emptying itself checks it again against the same folders (`write::empty_trash`). A worker is one thread that ends with its job (a count, or the emptying), one at a time;
 //!   the result comes to the loop through a channel and is taken in `Ui::wake`. Counting happens when the page opens
 //!   and after an emptying: on no timer;
 //! - the sample window (`--sample`) counts nothing: the page says "sample data" and "Empty" is dimmed.
@@ -21,6 +21,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use calloop::{LoopHandle, channel};
+use rustam_data::load::Paths;
 use rustam_data::store::sessions_fs;
 use rustam_data::write::{self, Access};
 use rustam_tree::{Key, Kind, Leaf, Node};
@@ -31,6 +32,7 @@ use super::widgets::{MUTED, TEXT, fill, text};
 
 const COUNT_FAILED: &str = "Could not count the trash";
 const WORKER_STOPPED: &str = "the worker stopped";
+const NO_FOLDERS: &str = "the window's folders are not known";
 
 /// What a worker does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,20 +57,26 @@ fn sizes(usage: sessions_fs::TrashUsage) -> Sizes { Sizes { entries: usage.entri
 fn count_now() -> Done {
     Done::Counted(std::panic::catch_unwind(|| sizes(sessions_fs::trash_usage())).map_err(|_| COUNT_FAILED.to_owned()))
 }
-fn empty_now() -> Done {
-    Done::Emptied(match std::panic::catch_unwind(write::empty_trash) {
+fn empty_now(folders: &Folders) -> Done {
+    Done::Emptied(match std::panic::catch_unwind(|| write::empty_trash(&folders.0, folders.1)) {
         Ok(Ok(removed)) => Ok(sizes(removed)),
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err(WORKER_STOPPED.to_owned()),
     })
 }
 
+/// The folders of the window the emptying is checked against again, and whether it is the main window.
+type Folders = (Paths, bool);
+
 /// The right to empty and the one worker of the trash.
 #[derive(Default)]
 pub struct Trash {
     /// The window reads the real hub data (not the `--sample` one).
     live: bool,
-    /// Why emptying is off (a real folder), or `None` when it is allowed.
+    /// The window's folders, given with `go_live`: the emptying checks its right again against them.
+    folders: Option<Folders>,
+    /// Why emptying is off (a test window on the real folders, a mix of real folders and copies), or `None` when it
+    /// is allowed.
     denied: Option<&'static str>,
     /// A worker is running; `again`: a count was asked for meanwhile (the running one may be out of date).
     busy: bool,
@@ -84,8 +92,15 @@ pub struct Trash {
     pub no_loop: bool,
 }
 impl Trash {
-    /// The window reads real data: counting is on, and `access` says whether emptying is allowed.
-    pub fn go_live(&mut self, access: &Access) {
+    /// The window reads real data from `paths`: counting is on, and the rule of emptying (`write::empty_trash_access`,
+    /// with the store's trash) says whether emptying is allowed to this window (`main_window`).
+    pub fn go_live(&mut self, paths: Paths, main_window: bool) {
+        let access = write::empty_trash_access(&paths, main_window, &sessions_fs::trash_root());
+        self.go_live_as(&access);
+        self.folders = Some((paths, main_window));
+    }
+    /// Counting is on, and `access` says whether emptying is allowed (a test gives it directly).
+    fn go_live_as(&mut self, access: &Access) {
         self.live = true;
         self.denied = match access { Access::Granted(_) => None, Access::Denied(phrase) => Some(phrase) };
     }
@@ -104,7 +119,13 @@ impl Trash {
             return;
         };
         self.busy = true;
-        std::thread::spawn(move || { let _ = tx.send(match job { Job::Count => count_now(), Job::Empty => empty_now() }); });
+        let folders = self.folders.clone();
+        std::thread::spawn(move || { let _ = tx.send(match (job, folders) {
+            (Job::Count, _) => count_now(),
+            (Job::Empty, Some(folders)) => empty_now(&folders),
+            // Not live on real folders (`go_live_as` alone): the emptying has no folders to be checked against.
+            (Job::Empty, None) => Done::Emptied(Err(NO_FOLDERS.to_owned())),
+        }); });
     }
     /// Ask for a job; one worker at a time. A count asked for while a worker runs is made right after it (the running
     /// one is not shown). True when the job will run.
@@ -291,7 +312,7 @@ mod tests {
 
     fn rig(access: Option<Access>) -> (Ui, Cx) {
         let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
-        if let Some(access) = access { ui.trash.go_live(&access); }
+        if let Some(access) = access { ui.trash.go_live_as(&access); }
         let mut cx = Cx::default();
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         (ui, cx)
@@ -315,9 +336,11 @@ mod tests {
     fn found(entries: usize, bytes: u64) -> Sizes { Sizes { entries, bytes, root: PathBuf::from("/x/trash") } }
     fn feed(ui: &mut Ui, cx: &mut Cx, done: Done) { ui.trash.inbox.borrow_mut().push_back(done); ui.take_trash(cx); }
     fn granted() -> Option<Access> { Some(Access::Granted(write::Why::Copy)) }
+    /// A test window on the real folders (nothing of them is opened: the rule only compares the folders).
     fn denied() -> Option<Access> {
-        let real = write::real_home().expect("a home folder").join(".local/share/rustam/trash");
-        Some(write::empty_trash_access(&real))
+        let home = write::real_home().expect("a home folder");
+        let real = Paths { config: home.join(".config/rustam"), cache: home.join(".cache/rustam"), claude: home.join(".claude") };
+        Some(write::empty_trash_access(&real, false, &home.join(".local/share/rustam/trash")))
     }
 
     #[test]
@@ -377,7 +400,7 @@ mod tests {
         let (mut ui, mut cx) = rig(denied());
         ui.open_settings(&mut cx);
         feed(&mut ui, &mut cx, Done::Counted(Ok(found(2, 100))));
-        assert!(has(&ui, "Emptying is available after the old hub is replaced"));
+        assert!(has(&ui, write::TEST_WINDOW), "the page says it is a test window");
         click(&mut ui, &mut cx, button_key(0));
         ui.run_script(parse_script("settings-empty").unwrap().remove(0), &mut cx);
         assert_eq!(ui.trash.asked, vec![Job::Count], "nothing was asked");

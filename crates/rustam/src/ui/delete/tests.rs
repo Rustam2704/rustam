@@ -279,7 +279,7 @@ fn project_in_the_copy() {
     model.sessions = vec![SessionRow { id: 7, project_id: 1, name: "d".into(), subtitle: String::new(), live: false, status: Status::Idle, time: String::new(), terminal: None, card: None, own: None, claude: Some("conv-d".into()), transcript: Some(file.clone()), foreign_pid: None }];
     model.background.clear();
     r.ui.apply_model(model, &mut r.cx);
-    r.ui.registry = Gate::real(paths.clone());
+    r.ui.registry = Gate::real(paths.clone(), false);
     assert_eq!(r.ui.registry.why_delete_off(), None, "copies of every folder: deleting is allowed");
     r.ui.state.selected_project = 1;
     r.ui.state.selected_session = None;

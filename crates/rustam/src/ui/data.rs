@@ -11,7 +11,7 @@ use rustam_client::sessions::{SessionEvent, SessionInfo, Sessions};
 use rustam_proto::ProgramState;
 use rustam_proto::osc7501::{StreamState, StreamStatus};
 use chrono::{DateTime, Utc};
-use rustam_data::load::{Loaded, Paths, load_readonly};
+use rustam_data::load::{Loaded, Paths, load};
 use rustam_data::store::{BgSession, LiveSession, Project, SessionMeta, read_live_with_tasks};
 use rustam_data::watch::{Event, Watch};
 use crate::wl::Win;
@@ -357,6 +357,8 @@ struct LiveRead { sender: Option<channel::Sender<Option<Vec<LiveSession>>>>, run
 
 pub struct Data {
     paths: Paths,
+    /// The window has the right to write (`write::access`): each load brings the index cache up to date (`load`).
+    write_cache: bool,
     stats: Arc<UiStats>,
     inbox: Rc<RefCell<VecDeque<Inbound>>>,
     world: World,
@@ -370,8 +372,8 @@ pub struct Data {
     events: Vec<SessionEvent>,
 }
 impl Data {
-    pub fn new(paths: Paths, stats: Arc<UiStats>) -> Self {
-        Self { paths, stats, inbox: Rc::default(), world: World::default(), watch: None, sender: None, sessions: None, running: false, pending: false, live_read: LiveRead::default(), events: Vec::new() }
+    pub fn new(paths: Paths, write_cache: bool, stats: Arc<UiStats>) -> Self {
+        Self { paths, write_cache, stats, inbox: Rc::default(), world: World::default(), watch: None, sender: None, sessions: None, running: false, pending: false, live_read: LiveRead::default(), events: Vec::new() }
     }
     /// The conversations a running background agent holds (the original's `running_bg_ids`: the list keeps only the jobs
     /// that are alive, `set_bg`).
@@ -439,9 +441,9 @@ impl Data {
         let Some(sender) = self.sender.clone() else { return };
         self.running = true;
         self.stats.loads.fetch_add(1, Ordering::Relaxed);
-        let paths = self.paths.clone();
+        let (paths, write_cache) = (self.paths.clone(), self.write_cache);
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(|| load_readonly(&paths)).map_err(|_| "worker panicked".to_string());
+            let result = std::panic::catch_unwind(|| load(&paths, write_cache)).map_err(|_| "worker panicked".to_string());
             let _ = sender.send(result);
         });
     }
@@ -693,7 +695,7 @@ mod registry_tests {
         let root = super::super::foreign::tests::TestDir::new("t34-data", "registry");
         let paths = Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") };
         let (sender, receiver) = channel::channel();
-        let mut data = Data::new(paths, Arc::new(UiStats::default()));
+        let mut data = Data::new(paths, false, Arc::new(UiStats::default()));
         data.sender = Some(sender);
         (data, receiver, root)
     }
@@ -1707,7 +1709,7 @@ mod ui_tests {
     #[test]
     fn the_events_of_connections_reach_the_window_and_leave_the_copy_alone() {
         let root = std::env::temp_dir().join(format!("rustam-w61a-pump-{}", std::process::id()));
-        let mut data = Data::new(Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, Arc::new(UiStats::default()));
+        let mut data = Data::new(Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
         let events = [SessionEvent::ConnectFailed("a".into(), "refused".into()), SessionEvent::Disconnected { id: "a".into(), reason: "eof".into(), ending: false },
             SessionEvent::UnitsLost("bus".into()), SessionEvent::UnitsBack];
         for event in &events { data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(event.clone()))); }
@@ -1720,7 +1722,7 @@ mod ui_tests {
     #[test]
     fn a_sessions_bus_that_cannot_be_reached_is_the_note_and_reaches_the_window() {
         let root = std::env::temp_dir().join(format!("rustam-w85-ready-{}", std::process::id()));
-        let mut data = Data::new(Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, Arc::new(UiStats::default()));
+        let mut data = Data::new(Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
         data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(SessionEvent::UnitsReady(Ok(vec!["a".into()])))));
         assert!(data.pump().is_none(), "nothing in the copy changed");
         data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(SessionEvent::UnitsReady(Err("no bus".into())))));

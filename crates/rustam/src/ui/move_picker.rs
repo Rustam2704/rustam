@@ -284,7 +284,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::rc::Rc;
-    use rustam_data::load::{Paths, load_readonly};
+    use rustam_data::load::{Paths, load};
     use rustam_data::store::sessions_fs::encode;
     use rustam_data::write::{self, Registry};
     use super::*;
@@ -500,7 +500,7 @@ mod tests {
         assert!(out.status.success() && stdout.contains("1 passed"), "{name} in the copy:\n{stdout}\n{stderr}");
     }
     fn listed(paths: &Paths, project: &Path, id: &str) -> bool {
-        load_readonly(paths).projects.iter().find(|p| p.path == project).is_some_and(|p| p.sessions.iter().any(|s| s.id == id))
+        load(paths, false).projects.iter().find(|p| p.path == project).is_some_and(|p| p.sessions.iter().any(|s| s.id == id))
     }
 
     #[test]
@@ -531,7 +531,7 @@ mod tests {
         model.sessions = vec![SessionRow { id: 7, project_id: 1, name: "m".into(), subtitle: String::new(), live: false, status: Status::Idle, time: String::new(), terminal: None, card: None, own: None, claude: Some("conv-m".into()), transcript: Some(file.clone()), foreign_pid: None }];
         model.background.clear();
         r.ui.apply_model(model, &mut r.cx);
-        r.ui.registry = Gate::real(paths.clone());
+        r.ui.registry = Gate::real(paths.clone(), false);
         assert_eq!(r.ui.registry.why_delete_off(), None, "copies of every folder: moving is allowed");
         r.ui.state.selected_project = 1;
         r.ui.state.selected_session = None;

@@ -238,21 +238,21 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use rustam_data::load::{Paths, load_readonly};
+    use rustam_data::load::{Paths, load};
     use rustam_data::store::{registry, sessions_fs::encode};
     use super::super::data::World;
     use super::*;
 
     /// The lookups as they were before A4-03 (a fresh read-only load of the store per click): the oracle.
     fn old_reference(paths: &Paths, subject: Subject<'_>) -> Result<String, String> {
-        let loaded = load_readonly(paths);
+        let loaded = load(paths, false);
         match subject {
             Subject::Project(dir) => loaded.projects.iter().find(|p| p.path == dir).map(reference_text).ok_or_else(|| "the project is not in the list".to_owned()),
             Subject::Session(id) => loaded.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).map(session_reference_text).ok_or_else(|| "the conversation is not in the list".to_owned()),
         }
     }
     fn old_continue(paths: &Paths, id: &str) -> Result<(PathBuf, String), String> {
-        let loaded = load_readonly(paths);
+        let loaded = load(paths, false);
         let meta = loaded.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).ok_or("the conversation is not in the list")?;
         let names = if loaded.registry_unreadable.is_none() { registry::load(&paths.config.join("projects.json")).session_names } else { Default::default() };
         let name = names.get(id).cloned().unwrap_or_else(|| meta.title.clone());
@@ -273,7 +273,7 @@ mod tests {
         fs::write(folder.join("conv-r.jsonl"), format!("{{\"cwd\":\"{}\",\"type\":\"user\",\"timestamp\":\"2026-11-18T00:00:00Z\",\"message\":{{\"content\":\"hello there\"}}}}\n", dir.display())).unwrap();
         fs::write(paths.config.join("projects.json"), format!("{{\"projects\":{{\"{}\":{{\"title\":\"Proj\",\"last_opened\":null,\"summary\":\"About it\"}}}},\"session_names\":{{\"conv-r\":\"Named\"}}}}", dir.display())).unwrap();
         let mut world = World::default();
-        world.replace(load_readonly(&paths));
+        world.replace(load(&paths, false));
         let project = world.projects().iter().find(|p| p.sessions.iter().any(|s| s.id == "conv-r")).expect("the test's project is listed").path.clone();
         for subject in [Subject::Project(&project), Subject::Project(Path::new("/nowhere")), Subject::Session("conv-r"), Subject::Session("nope")] {
             assert_eq!(reference_in(world.projects(), subject), old_reference(&paths, subject), "{subject:?}");

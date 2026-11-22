@@ -319,8 +319,19 @@ impl Ui {
         // The ring's 5-minute re-read starts with the window (`Usage::arm`; nothing on the sample window).
         self.usage.arm(cx.now());
     }
-    /// Take the data from the hub's store and watch it for changes (joins the loop in `attach`).
-    pub fn live_data(&mut self, paths: rustam_data::load::Paths) { self.registry = registry::Gate::real(paths.clone()); self.data =Some(Data::new(paths, self.stats.clone())); self.model = Model::loading(); self.account = account::Strip::default(); self.usage.go_live(); self.trash.go_live(&rustam_data::write::empty_trash_access(&rustam_data::store::sessions_fs::trash_root())); self.root = self.compose(self.work_rect(&self.laid)); }
+    /// Take the data from the hub's store and watch it for changes (joins the loop in `attach`). `main_window`: this
+    /// process was started without `--instance` (it holds the hub's name on the bus), so the real folders are its own.
+    /// The right to write is the registry gate's (`Gate::real`); the loads write the index cache and the input-redo
+    /// plugin is written with it, a window without it only reads.
+    pub fn live_data(&mut self, paths: rustam_data::load::Paths, main_window: bool) {
+        self.registry = registry::Gate::real(paths.clone(), main_window);
+        let may_write = self.registry.may_write();
+        self.link.hooks.plugin = launch::plugin_hook(may_write);
+        self.data = Some(Data::new(paths.clone(), may_write, self.stats.clone()));
+        self.model = Model::loading(); self.account = account::Strip::default(); self.usage.go_live();
+        self.trash.go_live(paths, main_window);
+        self.root = self.compose(self.work_rect(&self.laid));
+    }
     /// Show a new model: rebuild only when it differs from the shown one.
     pub fn apply_model(&mut self, mut next: Model, cx: &mut Cx) -> bool {
         self.inject_dead(&mut next);
@@ -1359,7 +1370,7 @@ mod tests {
         ui.floating_size(Size { w: 1000, h: 700 }, &mut cx);
         assert!(!path.exists(), "the change waits for its time");
         let dir = super::test_dir::TestDir::new("u-k1", "leave");
-        ui.data = Some(Data::new(rustam_data::load::Paths { config: dir.join("config"), cache: dir.join("cache"), claude: dir.join("claude") }, Arc::new(UiStats::default())));
+        ui.data = Some(Data::new(rustam_data::load::Paths { config: dir.join("config"), cache: dir.join("cache"), claude: dir.join("claude") }, false, Arc::new(UiStats::default())));
         ui.close();
         let file = rustam_state::Store::open(path.to_path_buf()).0.state().clone();
         assert_eq!(file.window_size, Some([1000, 700]), "written at once, not at its time");

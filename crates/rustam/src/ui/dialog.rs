@@ -708,7 +708,7 @@ mod tests {
         typed(&mut r, "new");
         press(&mut r, 0xff0d);
         assert!(r.0.dialog.is_none());
-        assert_eq!(r.0.toasts.current(), Some(("Renaming is not available yet: the old hub owns the registry", true)), "the act got a name and said the registry is not ours");
+        assert_eq!(r.0.toasts.current(), Some(("Renaming is off: this window may not change the project list", true)), "the act got a name and said the registry is not ours");
         // An empty name asks for nothing.
         let mut r2 = rig();
         rename_prompt(&mut r2);
