@@ -776,6 +776,10 @@ impl Content for Ui {
     }
     fn attach(&mut self, handle: &LoopHandle<'static, Win>, cx: &mut Cx) {
         self.handle = Some(handle.clone());
+        if let Some(gate) = &mut self.import {
+            if let Err(error) = gate.attach(handle) { eprintln!("rustam: import channel: {error}"); }
+            return;
+        }
         self.reader.attach(handle);
         self.overview.summaries.attach(handle);
         self.account.attach(handle); self.usage.attach(handle); self.trash.attach(handle);
@@ -794,6 +798,14 @@ impl Content for Ui {
         if self.data.as_ref().and_then(Data::sessions).is_none() { self.sessions_up(None); }
     }
     fn wake(&mut self, cx: &mut Cx) {
+        if self.import.is_some() {
+            if let Some(inbox) = &self.inbox {
+                let requests = std::mem::take(&mut *inbox.borrow_mut());
+                if requests.iter().any(|request| request.commands.contains(&rustam_instance::Command::Quit)) { cx.quit(); return; }
+            }
+            self.import_finished(cx);
+            return;
+        }
         let model = self.data.as_mut().and_then(Data::pump);
         let events = self.data.as_mut().map(Data::take_events).unwrap_or_default();
         if let Some(config) = self.data.as_mut().and_then(Data::take_config) { self.settings = settings::Settings::from_config(&config); }

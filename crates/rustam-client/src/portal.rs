@@ -354,10 +354,11 @@ mod tests {
         assert_eq!(seen.try_recv(), Ok(()));
     }
     /// A portal that takes the call and never answers it.
-    struct Silent;
+    struct Silent(mpsc::Sender<()>);
     #[zbus::interface(name = "org.freedesktop.portal.FileChooser")]
     impl Silent {
         fn open_file(&self, _parent: &str, _title: &str, _options: HashMap<String, OwnedValue>) -> OwnedObjectPath {
+            self.0.send(()).unwrap();
             OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/x/y").unwrap()
         }
     }
@@ -365,7 +366,8 @@ mod tests {
     fn a_portal_that_dies_without_answering_ends_the_wait_with_an_error() {
         let bus = crate::testbus::PrivateBus::start("portal-dies");
         let on = || zbus::blocking::connection::Builder::address(bus.address.as_str()).unwrap();
-        let portal = on().serve_at(DESKTOP_PATH, Silent).unwrap().name(DESKTOP).unwrap().build().unwrap();
+        let (opened, seen_open) = mpsc::channel();
+        let portal = on().serve_at(DESKTOP_PATH, Silent(opened)).unwrap().name(DESKTOP).unwrap().build().unwrap();
         let (_owner, handle) = pair();
         let (done, result) = mpsc::channel();
         let connection = on().build().unwrap();
@@ -375,7 +377,7 @@ mod tests {
             let _ = done.send(answer);
         });
         // The chooser is open and unanswered (the worker waits); then the portal dies.
-        assert!(result.recv_timeout(Duration::from_millis(500)).is_err(), "the worker waits for the portal");
+        seen_open.recv_timeout(WAIT).expect("the worker never called OpenFile");
         drop(portal);
         let answer = result.recv_timeout(WAIT).expect("the wait never ended");
         assert_eq!(answer, Err("the portal went away before it answered".to_owned()));

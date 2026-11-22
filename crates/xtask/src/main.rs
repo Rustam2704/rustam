@@ -7,7 +7,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const BINARIES: [&str; 3] = ["rustam", "rustam-ctl", "rustam-session"];
+const BINARIES: [&str; 3] = ["rustam-session", "rustam-ctl", "rustam"];
 const ICON_SIZES: [u32; 8] = [16, 24, 32, 48, 64, 128, 256, 512];
 const USAGE: &str = "usage: xtask install [--prefix <dir>]\n\n\
     install   build rustam, rustam-ctl and rustam-session in release mode and install them\n\
@@ -105,11 +105,10 @@ fn collect_items(layout: &Layout) -> io::Result<Vec<Item>> {
     Ok(items)
 }
 
-/// Writes a temporary file beside `item.dest` and renames it over the final name.
-fn write_item(item: &Item) -> io::Result<Status> {
-    if fs::read(&item.dest).is_ok_and(|old| old == item.content) {
-        return Ok(Status::Unchanged);
-    }
+/// Stage a changed item beside its destination. The caller publishes all staged items only after every write succeeds.
+fn write_item(item: &Item) -> io::Result<Option<PathBuf>> {
+    if fs::symlink_metadata(&item.dest).is_ok_and(|meta| meta.file_type().is_file() && meta.permissions().mode() & 0o777 == item.mode)
+        && fs::read(&item.dest).is_ok_and(|old| old == item.content) { return Ok(None); }
     let dir = item.dest.parent().ok_or_else(|| io::Error::other("destination has no directory"))?;
     fs::create_dir_all(dir)?;
     let name = item.dest.file_name().unwrap_or_default().to_string_lossy();
@@ -117,28 +116,45 @@ fn write_item(item: &Item) -> io::Result<Status> {
     let result = (|| {
         let mut file = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(item.mode)
             .open(&tmp)?;
         // The creation mode is filtered by the umask; set it exactly.
         file.set_permissions(fs::Permissions::from_mode(item.mode))?;
         file.write_all(&item.content)?;
         file.sync_all()?;
-        fs::rename(&tmp, &item.dest)
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    result.map(|()| Status::Installed)
+    result.map(|()| Some(tmp))
 }
 
 fn install_files(layout: &Layout) -> io::Result<Vec<Step>> {
     let items = collect_items(layout)?;
-    items
-        .iter()
-        .map(|item| write_item(item).map(|status| Step { path: item.dest.clone(), status }))
-        .collect()
+    let mut staged = Vec::new();
+    for item in &items {
+        match write_item(item) {
+            Ok(tmp) => staged.push(tmp),
+            Err(error) => {
+                for path in staged.into_iter().flatten() { let _ = fs::remove_file(path); }
+                return Err(error);
+            }
+        }
+    }
+    let mut dirs = std::collections::BTreeSet::new();
+    let mut steps = Vec::new();
+    for (item, tmp) in items.iter().zip(staged) {
+        let status = if let Some(tmp) = tmp {
+            fs::rename(&tmp, &item.dest)?;
+            dirs.insert(item.dest.parent().unwrap().to_path_buf());
+            Status::Installed
+        } else { Status::Unchanged };
+        steps.push(Step { path: item.dest.clone(), status });
+    }
+    for dir in dirs { fs::File::open(dir)?.sync_all()?; }
+    Ok(steps)
 }
 
 fn build(root: &Path) -> io::Result<()> {
@@ -304,6 +320,40 @@ mod tests {
         assert!(err.to_string().contains("rustam-ctl"));
         assert!(!l.bin.exists());
         assert!(!l.data.exists());
+    }
+
+    #[test]
+    fn staging_failure_keeps_all_installed_binaries_and_removes_temporary_files() {
+        let tmp = Tmp::new("stage-fail");
+        let l = fixture(&tmp);
+        install_files(&l).unwrap();
+        let before: Vec<_> = BINARIES.iter().map(|name| fs::read(l.bin.join(name)).unwrap()).collect();
+        for name in BINARIES { fs::write(l.built.join(name), format!("changed {name}")).unwrap(); }
+        let icon = l.data.join("icons/hicolor/16x16/apps/rustam.png");
+        fs::remove_file(&icon).unwrap();
+        fs::create_dir(&icon).unwrap();
+        assert!(install_files(&l).is_err());
+        for (name, old) in BINARIES.iter().zip(before) { assert_eq!(fs::read(l.bin.join(name)).unwrap(), old); }
+        assert!(fs::read_dir(&l.bin).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().contains(".new-")));
+    }
+
+    #[test]
+    fn equal_bytes_with_wrong_mode_or_a_symlink_are_replaced() {
+        let tmp = Tmp::new("mode-link");
+        let l = fixture(&tmp);
+        install_files(&l).unwrap();
+        let window = l.bin.join("rustam");
+        fs::set_permissions(&window, fs::Permissions::from_mode(0o644)).unwrap();
+        let target = tmp.0.join("target-icon");
+        let icon = l.data.join("icons/hicolor/16x16/apps/rustam.png");
+        fs::rename(&icon, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &icon).unwrap();
+        let steps = install_files(&l).unwrap();
+        assert_eq!(steps.iter().filter(|step| step.status == Status::Installed).count(), 2);
+        assert_eq!(mode(&window), 0o755);
+        assert!(fs::symlink_metadata(&icon).unwrap().file_type().is_file());
+        assert_eq!(mode(&icon), 0o644);
+        assert_eq!(fs::read(&target).unwrap(), fs::read(&icon).unwrap());
     }
 
     #[test]

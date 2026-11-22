@@ -11,6 +11,8 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::collections::VecDeque;
+use calloop::{LoopHandle, channel};
 
 use rustam_data::import::{self, Settings};
 use rustam_data::load::Paths;
@@ -18,6 +20,7 @@ use rustam_data::store::projects::{Config, load_config};
 use rustam_state::old_hub;
 
 /// Every directory the move reads or writes.
+#[derive(Clone)]
 pub struct Dirs {
     /// `<config>/claude-hub`.
     pub old_config: PathBuf,
@@ -114,26 +117,51 @@ pub struct Gate {
     dirs: Dirs,
     error: String,
     end: End,
+    running: bool,
+    results: Rc<RefCell<VecDeque<io::Result<Outcome>>>>,
+    sender: Option<channel::Sender<io::Result<Outcome>>>,
 }
 
 impl Gate {
-    pub fn new(dirs: Dirs, error: &io::Error, end: End) -> Self { Self { dirs, error: error.to_string(), end } }
+    pub fn new(dirs: Dirs, error: &io::Error, end: End) -> Self { Self { dirs, error: error.to_string(), end, running: false, results: Rc::default(), sender: None } }
     pub fn title(&self) -> &'static str { "Could not import the data of Demon Watcher" }
+    pub fn running(&self) -> bool { self.running }
+    pub fn attach<D>(&mut self, handle: &LoopHandle<'_, D>) -> io::Result<()> {
+        let (sender, receiver) = channel::channel();
+        let results = self.results.clone();
+        handle.insert_source(receiver, move |event, _, _| {
+            if let channel::Event::Msg(result) = event { results.borrow_mut().push_back(result); }
+        }).map_err(|error| io::Error::other(error.to_string()))?;
+        self.sender = Some(sender);
+        Ok(())
+    }
     /// The error text, then what to do.
     pub fn body(&self) -> String {
         let parent = self.dirs.new_config.parent().unwrap_or(&self.dirs.new_config);
+        if self.running { return "Importing Demon Watcher data…\n\nYou can quit while the import runs.".to_owned(); }
         format!(
             "{}\n\nrustam moves the projects and tabs of Demon Watcher into its own folders once, at its first start. Nothing was changed. Free some disk space or fix the permissions of {}, then press Retry.",
             self.error,
             parent.display()
         )
     }
-    /// Run the move again. True when it is done (the outcome is in the cell); on an error the body shows the new text.
+    /// Start one import on a worker; the channel wakes the window when it finishes.
     pub fn retry(&mut self) -> bool {
-        match run(&self.dirs) {
+        if self.running { return false; }
+        let Some(sender) = self.sender.clone() else { self.error = "the import worker could not join the window".into(); return false; };
+        self.running = true;
+        let dirs = self.dirs.clone();
+        std::thread::spawn(move || { let _ = sender.send(run(&dirs)); });
+        true
+    }
+    /// Take the worker's result in the window loop. True when the import succeeded.
+    pub fn finish(&mut self) -> Option<bool> {
+        let result = self.results.borrow_mut().pop_front()?;
+        self.running = false;
+        Some(match result {
             Ok(outcome) => { *self.end.borrow_mut() = Some(outcome); true }
-            Err(e) => { self.error = e.to_string(); false }
-        }
+            Err(error) => { self.error = error.to_string(); false }
+        })
     }
 }
 

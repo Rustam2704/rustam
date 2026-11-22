@@ -21,10 +21,8 @@ impl Ui {
     /// which `import_reacted` turns into Quit.
     fn show_import_alert(&mut self, cx: &mut Cx) {
         let Some(gate) = &self.import else { return };
-        let buttons = vec![
-            Button { label: "Quit".into(), act: DialogAct::Close, danger: false },
-            Button { label: "Retry".into(), act: DialogAct::ImportRetry, danger: false },
-        ];
+        let mut buttons = vec![Button { label: "Quit".into(), act: DialogAct::Close, danger: false }];
+        if !gate.running() { buttons.push(Button { label: "Retry".into(), act: DialogAct::ImportRetry, danger: false }); }
         let dialog = Dialog::alert(gate.title(), gate.body(), buttons);
         self.open_dialog(dialog, cx);
     }
@@ -47,10 +45,18 @@ impl Ui {
             _ => false,
         }
     }
-    /// Run the move again: done, the window leaves (the outcome is in the gate's cell); failed, the alert shows the new error.
+    /// Start one worker; its result returns through the window loop.
     pub(super) fn import_retry(&mut self, cx: &mut Cx) {
         let Some(gate) = &mut self.import else { return };
-        if gate.retry() { cx.quit(); } else { self.show_import_alert(cx); }
+        if gate.retry() { self.show_import_alert(cx); }
+    }
+    pub(super) fn import_finished(&mut self, cx: &mut Cx) {
+        let Some(gate) = &mut self.import else { return };
+        match gate.finish() {
+            Some(true) => cx.quit(),
+            Some(false) => self.show_import_alert(cx),
+            None => {}
+        }
     }
     /// Leave without the move; the window's end is "Quit".
     pub(super) fn import_quit(&mut self, cx: &mut Cx) {

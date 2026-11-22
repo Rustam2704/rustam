@@ -1,6 +1,10 @@
 //! Single-instance transport for the rustam window.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+use std::future::Future;
+use std::pin::Pin;
 
 use calloop::{LoopHandle, RegistrationToken, channel};
 use zbus::{
@@ -29,6 +33,14 @@ pub enum Command {
 impl Command {
     /// A control command acts on a window that runs already; a launch that carries one never opens a window (`send`).
     pub fn is_control(&self) -> bool { matches!(self, Self::Quit | Self::CloseTab(_)) }
+
+    /// Only these commands can safely be sent again after a call goes unanswered.
+    pub fn is_idempotent(&self) -> bool {
+        match self {
+            Self::Select(_) => true,
+            Self::OpenNew(_) | Self::OpenResume(_, _) | Self::Quit | Self::CloseTab(_) => false,
+        }
+    }
 
     fn to_wire(&self) -> Result<WireCommand, String> {
         let text = |path: &PathBuf| path.to_str().map(str::to_owned).ok_or_else(|| "D-Bus cannot carry a non-UTF-8 path".to_owned());
@@ -124,20 +136,67 @@ pub enum Claim<'l, D> {
     Forwarded,
 }
 
-struct Hub { sender: channel::Sender<Request> }
+struct Hub { sender: channel::Sender<Request>, import: Option<ImportMailbox> }
+
+#[derive(Default)]
+struct ReplyState { answer: Option<bool>, waker: Option<Waker> }
+#[derive(Clone)]
+struct Reply(Arc<Mutex<ReplyState>>);
+impl Future for Reply {
+    type Output = bool;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
+        let mut state = self.0.lock().unwrap();
+        if let Some(answer) = state.answer { Poll::Ready(answer) } else { state.waker = Some(cx.waker().clone()); Poll::Pending }
+    }
+}
+
+#[derive(Default)]
+struct ImportState { requests: Vec<Request>, replies: Vec<(Reply, bool)>, outcome: Option<bool> }
+/// Requests accepted during import and the replies held until the phase has a result.
+#[derive(Clone, Default)]
+pub struct ImportMailbox(Arc<Mutex<ImportState>>);
+impl ImportMailbox {
+    pub fn new() -> Self { Self::default() }
+    fn accept(&self, request: Request) -> Reply {
+        let mut state = self.0.lock().unwrap();
+        let reply = Reply(Arc::new(Mutex::new(ReplyState::default())));
+        let quit = request.commands.contains(&Command::Quit);
+        state.requests.push(request);
+        if let Some(success) = state.outcome {
+            reply.0.lock().unwrap().answer = Some(success || quit);
+        } else { state.replies.push((reply.clone(), quit)); }
+        reply
+    }
+    /// End the phase after the window has released the bus name; return every request in arrival order.
+    pub fn finish(&self, success: bool) -> Vec<Request> {
+        let mut state = self.0.lock().unwrap();
+        state.outcome = Some(success);
+        for (reply, quit) in state.replies.drain(..) {
+            let mut answer = reply.0.lock().unwrap();
+            answer.answer = Some(success || quit);
+            if let Some(waker) = answer.waker.take() { waker.wake(); }
+        }
+        std::mem::take(&mut state.requests)
+    }
+}
 
 /// The answer of a first instance whose window loop is gone: it is closing, its name is about to be free.
 const CLOSING: &str = "window event loop is unavailable";
 
 #[zbus::interface(name = "dev.rustam.Hub1")]
 impl Hub {
-    fn run(&self, commands: Vec<WireCommand>, activation_token: String) -> zbus::fdo::Result<()> {
+    async fn run(&self, commands: Vec<WireCommand>, activation_token: String) -> zbus::fdo::Result<()> {
         let commands = commands.into_iter().map(Command::from_wire)
             .collect::<Result<Vec<_>, _>>()
             .map_err(zbus::fdo::Error::InvalidArgs)?;
         let activation_token = if activation_token.is_empty() { None } else { Some(activation_token) };
-        self.sender.send(Request { commands, activation_token })
-            .map_err(|_| zbus::fdo::Error::Failed(CLOSING.to_owned()))
+        let request = Request { commands, activation_token };
+        let reply = self.import.as_ref().map(|mailbox| mailbox.accept(request.clone()));
+        self.sender.send(request).map_err(|_| zbus::fdo::Error::Failed(CLOSING.to_owned()))?;
+        if let Some(reply) = reply && !reply.await {
+            return Err(zbus::fdo::Error::Failed("the import window quit before taking the command".to_owned()));
+        }
+        Ok(())
     }
 }
 
@@ -153,7 +212,12 @@ pub fn claim<'l, D: 'l>(
     own: Request,
     on_request: impl FnMut(Request) + 'l,
 ) -> Result<Claim<'l, D>, String> {
-    claim_on(Builder::session(), handle, instance, own, on_request)
+    claim_on(Builder::session(), handle, instance, own, on_request, None)
+}
+
+/// Claim the import window's name while holding replies until its outcome is known.
+pub fn claim_import<'l, D: 'l>(handle: &LoopHandle<'l, D>, own: Request, mailbox: ImportMailbox, on_request: impl FnMut(Request) + 'l) -> Result<Claim<'l, D>, String> {
+    claim_on(Builder::session(), handle, None, own, on_request, Some(mailbox))
 }
 
 /// `claim` on the bus that `bus` connects to (the session bus; a private bus in tests).
@@ -163,12 +227,13 @@ fn claim_on<'l, D: 'l>(
     instance: Option<&str>,
     own: Request,
     on_request: impl FnMut(Request) + 'l,
+    import: Option<ImportMailbox>,
 ) -> Result<Claim<'l, D>, String> {
     let name = bus_name(instance)?;
     let (sender, receiver) = channel::channel();
     let connection = bus
         .map_err(|e| e.to_string())?
-        .serve_at(OBJECT_PATH, Hub { sender: sender.clone() })
+        .serve_at(OBJECT_PATH, Hub { sender: sender.clone(), import })
         .map_err(|e| e.to_string())?
         .build()
         .map_err(|e| e.to_string())?;
@@ -201,6 +266,9 @@ fn claim_on<'l, D: 'l>(
                     Err(error) if no_reply(&error) => {
                         if is_frozen(before.as_deref(), owner_of(&connection, name.as_str())?.as_deref()) {
                             return Err(NOT_ANSWERING.to_owned());
+                        }
+                        if before.is_some() && own.commands.iter().any(|command| !command.is_idempotent()) {
+                            return Err(UNANSWERED_COMMAND.to_owned());
                         }
                     }
                     // The name was owned when it was asked for, so its leaving is (or will be) in `changes`.
@@ -256,6 +324,9 @@ fn send_on(bus: zbus::Result<Builder<'_>>, instance: Option<&str>, request: &Req
             if is_frozen(before.as_deref(), owner_of(&connection, name.as_str())?.as_deref()) {
                 return Err(NOT_ANSWERING.to_owned());
             }
+            if before.is_some() && request.commands.iter().any(|command| !command.is_idempotent()) && !quit {
+                return Err(UNANSWERED_COMMAND.to_owned());
+            }
             return Ok(if quit { Sent::Delivered } else { Sent::NoWindow });
         }
         Err(zbus::Error::MethodError(error, ..)) if matches!(error.as_str(),
@@ -264,7 +335,12 @@ fn send_on(bus: zbus::Result<Builder<'_>>, instance: Option<&str>, request: &Req
             return Err("the running window does not know this command (older build)".to_owned());
         }
         Err(error) if owner_leaving(&error) && quit => {}
-        Err(error) if owner_leaving(&error) => return Ok(Sent::NoWindow),
+        Err(error) if owner_leaving(&error) => {
+            if before.is_some() && request.commands.iter().any(|command| !command.is_idempotent()) && no_reply(&error) {
+                return Err(UNANSWERED_COMMAND.to_owned());
+            }
+            return Ok(Sent::NoWindow);
+        }
         Err(error) => return Err(error.to_string()),
     }
     if let Some(changes) = changes.as_mut() {
@@ -288,6 +364,7 @@ fn owner_leaving(error: &zbus::Error) -> bool {
 
 /// What a launch says when the name's owner is there and does not answer.
 const NOT_ANSWERING: &str = "the running window does not answer";
+const UNANSWERED_COMMAND: &str = "the window closed while taking the command; it may have been carried out";
 
 /// The call got no reply: the bus says so (`NoReply`), or the caller's own method timeout ran out.
 fn no_reply(error: &zbus::Error) -> bool {
@@ -339,6 +416,17 @@ impl<D> Drop for Instance<'_, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_command_declares_whether_replay_is_safe() {
+        for (command, safe) in [
+            (Command::Select("/a".into()), true),
+            (Command::OpenNew("/a".into()), false),
+            (Command::OpenResume("/a".into(), "id".into()), false),
+            (Command::Quit, false),
+            (Command::CloseTab("id".into()), false),
+        ] { assert_eq!(command.is_idempotent(), safe, "{command:?}"); }
+    }
 
     #[test]
     fn parses_all_commands_and_preserves_unknown_arguments() {
@@ -400,9 +488,9 @@ mod tests {
     struct Closing { hub: Hub, told: std::sync::mpsc::Sender<()> }
     #[zbus::interface(name = "dev.rustam.Hub1")]
     impl Closing {
-        fn run(&self, commands: Vec<WireCommand>, activation_token: String) -> zbus::fdo::Result<()> {
+        async fn run(&self, commands: Vec<WireCommand>, activation_token: String) -> zbus::fdo::Result<()> {
             let _ = self.told.send(());
-            self.hub.run(commands, activation_token)
+            self.hub.run(commands, activation_token).await
         }
     }
 
@@ -414,7 +502,7 @@ mod tests {
         drop(receiver);
         let (told, came) = std::sync::mpsc::channel();
         let first = Builder::address(bus.address.as_str()).unwrap()
-            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender }, told }).unwrap()
+            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, import: None }, told }).unwrap()
             .name(name.as_str()).unwrap().build().unwrap();
         let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: Some("t".into()) };
         let address = bus.address.clone();
@@ -424,7 +512,7 @@ mod tests {
             let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let log = std::rc::Rc::clone(&got);
             let claim = claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some("closing"), sent,
-                move |request| log.borrow_mut().push(request));
+                move |request| log.borrow_mut().push(request), None);
             let instance = match claim {
                 Ok(Claim::First(instance)) => instance,
                 Ok(Claim::Forwarded) => panic!("forwarded to an instance that is closing"),
@@ -448,7 +536,7 @@ mod tests {
         let log = std::rc::Rc::clone(&taken);
         let own = Request { commands: vec![Command::Select("/first".into())], activation_token: None };
         let Ok(Claim::First(mut first)) = claim_on(Builder::address(bus.address.as_str()), &event_loop.handle(), Some("leaving"), own,
-            move |request| log.borrow_mut().push(request)) else { panic!("the first launch did not become the first") };
+            move |request| log.borrow_mut().push(request), None) else { panic!("the first launch did not become the first") };
         first.closing();
         first.closing(); // once only: the drop below removes nothing twice
         let (outcome, seen) = std::sync::mpsc::channel();
@@ -456,7 +544,7 @@ mod tests {
         let second = std::thread::spawn(move || {
             let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
             let own = Request { commands: vec![Command::Select("/second".into())], activation_token: None };
-            let claim = claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some("leaving"), own, |_| {});
+            let claim = claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some("leaving"), own, |_| {}, None);
             let first = matches!(claim, Ok(Claim::First(_)));
             outcome.send(if first { "first" } else { "not the first" }).unwrap();
             event_loop.dispatch(Some(std::time::Duration::ZERO), &mut ()).unwrap();
@@ -491,7 +579,7 @@ mod tests {
         let started = std::time::Instant::now();
         let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
         let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: None };
-        let claimed = claim_on(short(), &event_loop.handle(), Some("frozen"), own, |_| {});
+        let claimed = claim_on(short(), &event_loop.handle(), Some("frozen"), own, |_| {}, None);
         assert_eq!(claimed.err().as_deref(), Some(NOT_ANSWERING), "claim_on");
         let quit = Request { commands: vec![Command::Quit], activation_token: None };
         assert_eq!(send_on(short(), Some("frozen"), &quit), Err(NOT_ANSWERING.to_owned()), "send_on with Quit");
@@ -574,7 +662,7 @@ mod tests {
             let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let log = std::rc::Rc::clone(&got);
             let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: None };
-            let claim = claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some("quit"), own, move |request| log.borrow_mut().push(request));
+            let claim = claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some("quit"), own, move |request| log.borrow_mut().push(request), None);
             let Ok(Claim::First(instance)) = claim else { panic!("the owner did not become the first") };
             ready.send(()).unwrap();
             while !got.borrow().iter().any(|r| r.commands.contains(&Command::Quit)) {
