@@ -739,11 +739,12 @@ pub fn run(
 ) -> Result<Stats, Box<dyn Error>> {
     let mut event_loop: EventLoop<Win> = EventLoop::try_new()?;
     let handle = event_loop.handle();
-    // SIGTERM and SIGINT are one more door out (`kill`, Ctrl+C in the terminal that started the window): they come as
-    // events of the loop and end it as the close button does, so the window leaves through `leave`. The source blocks
+    // SIGTERM, SIGINT and SIGHUP are one more door out (`kill`, Ctrl+C in the terminal that started the window, the
+    // terminal that started it going away): they come as events of the loop and end it as the close button does, so the
+    // window leaves through `leave`. The source blocks
     // them for this thread before the bus and the workers start their threads (they inherit the mask); a program the
     // window starts does not keep it: the standard library clears the mask in the child.
-    handle.insert_source(Signals::new(&[Signal::SIGTERM, Signal::SIGINT])?, |_, _, win: &mut Win| win.exit = true)
+    handle.insert_source(Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP])?, |_, _, win: &mut Win| win.exit = true)
         .map_err(|e| e.error)?;
     let Some(guard) = before_window(&handle)? else {
         return Ok(Stats::default());

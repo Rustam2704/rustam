@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::error::Error;
 use std::time::Duration;
 use term::Pane;
-use rustam_instance::{Claim, Command, Request};
+use rustam_instance::{Claim, Command, Request, Sent};
 
 struct Options {
     blink: f64,
@@ -67,8 +67,8 @@ fn parse(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<Option<Op
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "rustam — Wayland window\n\nUsage: rustam [--attach ID [--take]] [--sample] [--freeze-anim] [--ui-font desktop|NAME] [--demo] [--instance NAME] [--tray] [--select DIR] [--open-new DIR] [--open-resume DIR ID] [--script ACTIONS] [--exit-after S] [--stats]\n\nOptions:\n  --attach ID       Show one terminal view of the session\n  --take            Take the terminal view from another window\n  --instance NAME   A separate window of its own: its own name on the bus and window-NAME.json instead of window.json (for tests)\n  --tray            Put an icon in the tray that glows while a session works; the main window (no --instance) always has it (not in the --sample, --demo and --attach modes)
-  --select DIR      Show the project of DIR (an open window takes it; so do --open-new and --open-resume)\n  --open-new DIR    Select the project of DIR and start a session in it, as the + button does\n  --open-resume DIR ID  Select the project of DIR and start a session that resumes the Claude conversation ID\n  --sample          Show built-in sample projects instead of the hub data\n  --freeze-anim     Draw status dots as a still first frame; no animation clock\n  --ui-font desktop|NAME  Draw the interface in the desktop's font (desktop) or in NAME; without it: DejaVu Sans\n  --demo           Show the old animation demo\n  --script ACTIONS  Semicolon-separated actions: select-project N;select-session N;scroll-projects DY;hover X,Y;new-session;type TEXT (\\n is Enter);resume-tab;drop-tab;wait MS (N is zero-based)\n  --exit-after S    Exit after S seconds\n  --stats           Print statistics\n  --blink N         Demo animation ticks per second (default: 5)\n  --blink-on-start  Start demo animations immediately\n  --help            Show this help\n  --version, -V     Print the name and the version"
+                    "rustam — Wayland window\n\nUsage: rustam [--attach ID [--take]] [--sample] [--freeze-anim] [--ui-font desktop|NAME] [--demo] [--instance NAME] [--tray] [--select DIR] [--open-new DIR] [--open-resume DIR ID] [--quit] [--close-tab ID] [--script ACTIONS] [--exit-after S] [--stats]\n\nOptions:\n  --attach ID       Show one terminal view of the session\n  --take            Take the terminal view from another window\n  --instance NAME   A separate window of its own: its own name on the bus and window-NAME.json instead of window.json (for tests)\n  --tray            Put an icon in the tray that glows while a session works; the main window (no --instance) always has it (not in the --sample, --demo and --attach modes)
+  --select DIR      Show the project of DIR (an open window takes it; so do --open-new and --open-resume)\n  --open-new DIR    Select the project of DIR and start a session in it, as the + button does\n  --open-resume DIR ID  Select the project of DIR and start a session that resumes the Claude conversation ID\n  --quit            Tell the running window to leave (as Ctrl+Q) and return when it is gone; opens no window\n  --close-tab ID    Close the tab of session or conversation ID in the running window, as its close control does; opens no window\n  --sample          Show built-in sample projects instead of the hub data\n  --freeze-anim     Draw status dots as a still first frame; no animation clock\n  --ui-font desktop|NAME  Draw the interface in the desktop's font (desktop) or in NAME; without it: DejaVu Sans\n  --demo           Show the old animation demo\n  --script ACTIONS  Semicolon-separated actions: select-project N;select-session N;scroll-projects DY;hover X,Y;new-session;type TEXT (\\n is Enter);resume-tab;drop-tab;wait MS (N is zero-based)\n  --exit-after S    Exit after S seconds\n  --stats           Print statistics\n  --blink N         Demo animation ticks per second (default: 5)\n  --blink-on-start  Start demo animations immediately\n  --help            Show this help\n  --version, -V     Print the name and the version"
                 );
                 return Ok(None);
             }
@@ -128,6 +128,25 @@ fn single_instance(instance: Option<String>, own: Request, inbox: ui::Inbox) -> 
         })
     })
 }
+/// A control launch (`--quit`, `--close-tab ID`) only talks to the window that runs; it is not a window and does not
+/// touch the state, the data or the display. The modes that show something else (`--attach`, `--demo`, `--sample`) are not it.
+fn is_control_launch(options: &Options) -> bool {
+    options.attach.is_none() && !options.demo && !options.sample && options.commands.iter().any(Command::is_control)
+}
+/// Serves a control launch: hands its commands to the window and prints nothing on success. No window: `--quit` has
+/// nothing to do (exit code 0), `--close-tab` failed (exit code 1); both say so on stderr. For `--quit`, `send` returns
+/// only when the window has left the bus.
+fn serve_control(options: &Options) -> Result<(), Box<dyn Error>> {
+    let request = Request { commands: options.commands.clone(), activation_token: None };
+    match rustam_instance::send(options.instance.as_deref(), &request)? {
+        Sent::Delivered => Ok(()),
+        Sent::NoWindow => {
+            eprintln!("rustam: no window is running");
+            if options.commands.iter().any(|c| matches!(c, Command::CloseTab(_))) { std::process::exit(1); }
+            Ok(())
+        }
+    }
+}
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if wants_version(&args) {
@@ -139,6 +158,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let Some(options) = parse(args, &cwd).map_err(|e| format!("{e}; try --help"))? else {
         return Ok(());
     };
+    if is_control_launch(&options) { return serve_control(&options); }
     let render_stats = Arc::new(RenderStats::default());
     // The start's own pass: `initial` and `attach` of the content share this "now" (the window applies what they asked).
     let mut cx = Cx::new(std::time::Instant::now());
@@ -208,6 +228,22 @@ mod tests {
         assert_eq!(options.commands, vec![Command::OpenResume(cwd.join("beta"), "id1".into()), Command::Select(cwd.join("alpha")), Command::OpenNew(cwd.join("gamma"))]);
         assert_eq!(options.instance.as_deref(), Some("probe7e"));
         assert!(options.freeze_anim && options.exit_after == Some(Duration::from_secs(2)) && options.script.len() == 4);
+    }
+    #[test]
+    fn control_keys_parse_in_any_order_and_make_a_control_launch_unless_another_mode_is_asked() {
+        let cwd = std::env::temp_dir();
+        let options = parse(args(&["--close-tab", "s1", "--freeze-anim", "--instance", "p1", "--quit"]), &cwd).unwrap().unwrap();
+        assert_eq!(options.commands, vec![Command::CloseTab("s1".into()), Command::Quit]);
+        assert!(is_control_launch(&options) && options.freeze_anim);
+        let options = parse(args(&["--instance", "p1", "--quit"]), &cwd).unwrap().unwrap();
+        assert!(is_control_launch(&options));
+        assert!(!is_control_launch(&parse(args(&["--select", "a", "--open-new", "b"]), &cwd).unwrap().unwrap()), "hub keys open a window");
+        assert!(!is_control_launch(&parse(Vec::new(), &cwd).unwrap().unwrap()));
+        for mode in ["--sample", "--demo"] {
+            assert!(!is_control_launch(&parse(args(&["--quit", mode]), &cwd).unwrap().unwrap()), "{mode} is its own mode");
+        }
+        assert!(!is_control_launch(&parse(args(&["--quit", "--attach", "s1"]), &cwd).unwrap().unwrap()));
+        assert!(parse(args(&["--close-tab"]), &cwd).is_err(), "--close-tab needs its id");
     }
     #[test]
     fn no_keys_means_no_commands_and_bad_keys_are_errors() {
