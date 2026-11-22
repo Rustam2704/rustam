@@ -11,8 +11,9 @@
 //!   comes (`ring_timer`), handed to the loop's one exact-time slot with the window's other times (`Ui::due`);
 //!   a Claude reading that still goes is not asked twice. A reading is one worker thread that ends with it; the result
 //!   comes to the loop through a channel and is taken in `Ui::wake`;
-//! - the footer of the window: "Refreshing…" while a reading goes, else "Updated HH:MM" — the wall-clock time the
-//!   last reading came back (good or failed, as in the old hub) — or "Not updated yet";
+//! - the footer of the window: "Refreshing…" while Codex, Antigravity or Flow is being read (Claude's ring reading
+//!   does not set it), else "Updated HH:MM" — the wall-clock time any reading came back (good or failed, as in the old
+//!   hub) — or "Not updated yet";
 //! - the sections: only the sources that have answered have one (a source being read for the first time has none, the
 //!   footer says "Refreshing…"); before any has answered the window says "Open to load usage", as the old hub's `render`;
 //! - the ring: `Picture` keeps the arcs made from Claude's week and the picture made from them. The picture is made
@@ -298,9 +299,9 @@ impl Usage {
     /// The wall clock reads `wall` at the loop's `at` (for the tests).
     #[cfg(test)]
     pub fn set_clock(&mut self, at: Instant, wall: DateTime<Local>) { self.clock = Some((at, wall)); }
-    /// The footer: "Refreshing…" while a reading goes, else when the last one came back.
+    /// The footer: "Refreshing…" while a non-Claude reading goes, else when the last one came back.
     fn footer_text(&self) -> String {
-        if self.slots.iter().any(|s| s.reading) { return "Refreshing…".into(); }
+        if Source::ALL.iter().any(|source| *source != Source::Claude && self.slots[source.index()].reading) { return "Refreshing…".into(); }
         self.updated.map_or_else(|| "Not updated yet".into(), |at| format!("Updated {}", at.format("%H:%M")))
     }
     /// A reading is done. An error keeps the numbers of the last good reading. True when the screen changes.
@@ -471,6 +472,17 @@ impl Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_claude_ring_read_does_not_refresh_the_footer_but_codex_does() {
+        let mut usage = Usage::default();
+        usage.slots[Source::Claude.index()].reading = true;
+        assert_eq!(usage.footer_text(), "Not updated yet");
+        let at = DateTime::parse_from_rfc3339("2026-11-23T12:34:00+00:00").unwrap().with_timezone(&Local);
+        usage.updated = Some(at);
+        assert_eq!(usage.footer_text(), format!("Updated {}", at.format("%H:%M")));
+        usage.slots[Source::Codex.index()].reading = true;
+        assert_eq!(usage.footer_text(), "Refreshing…");
+    }
     #[test]
     fn the_short_name_column_holds_the_longest_pool_name_whole() {
         // The tests' layout has no fonts to measure with, so the rule is what is checked: 7 px a letter of 12 px text at the most.

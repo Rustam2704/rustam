@@ -273,10 +273,11 @@ mod tests {
     fn rig(granted: bool) -> Rig {
         let mut model = Model::sample();
         for p in &mut model.projects { p.dir = PathBuf::from(format!("/p/{}", p.id)); p.status = Status::Idle; }
-        let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let now = std::time::Instant::now();
+        let mut ui = Ui::new_at(model, Arc::new(UiStats::default()), Arc::default(), Vec::new(), now);
         let calls: Calls = Rc::default();
         if granted { let c = calls.clone(); ui.registry = Gate::granted(Box::new(move || Ok(Box::new(Rec(c.clone()))))); }
-        let mut cx = Cx::default();
+        let mut cx = Cx::new(now);
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         Rig { ui, cx, calls }
     }
@@ -508,6 +509,7 @@ mod tests {
     #[test]
     fn the_ghost_follows_the_pointer_and_goes_with_the_drop_and_a_move_marks_its_two_places() {
         let mut r = rig(false);
+        assert_eq!(r.ui.started, r.cx.now(), "the window and its context share one clock");
         let row = rect(&r, sk(1));
         let lower = on(&r, sk(3), 0.75);
         hold(&mut r, sk(1), lower);
