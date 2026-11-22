@@ -1784,7 +1784,7 @@ mod ui_tests {
     /// The client's events of connections reach the window (`take_events`); the copy of the data does not change.
     #[test]
     fn the_events_of_connections_reach_the_window_and_leave_the_copy_alone() {
-        let root = std::env::temp_dir().join(format!("rustam-w61a-pump-{}", std::process::id()));
+        let root = crate::ui::test_dir::TestDir::new("data", "pump");
         let mut data = Data::new(Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
         let events = [SessionEvent::ConnectFailed("a".into(), "refused".into()), SessionEvent::Disconnected { id: "a".into(), reason: "eof".into(), ending: false },
             SessionEvent::UnitsLost("bus".into()), SessionEvent::UnitsBack];
@@ -1797,7 +1797,7 @@ mod ui_tests {
     /// be had at all) and the window gets the news to judge its tabs; a bus that opened changes nothing in the copy.
     #[test]
     fn a_sessions_bus_that_cannot_be_reached_is_the_note_and_reaches_the_window() {
-        let root = std::env::temp_dir().join(format!("rustam-w85-ready-{}", std::process::id()));
+        let root = crate::ui::test_dir::TestDir::new("data", "ready");
         let mut data = Data::new(Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
         data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(SessionEvent::UnitsReady(Ok(vec!["a".into()])))));
         assert!(data.pump().is_none(), "nothing in the copy changed");

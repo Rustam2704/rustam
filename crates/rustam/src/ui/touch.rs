@@ -475,9 +475,8 @@ mod tests {
     #[test]
     fn a_finger_on_a_divider_drags_it_as_the_pointer_does_and_the_width_is_written_on_the_lift() {
         let (mut ui, mut cx) = fresh();
-        let path = std::env::temp_dir().join(format!("rustam-u-s2-touch-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        ui.open_state(path);
+        let path = crate::ui::test_dir::TestDir::new("touch", "divider").file("state.json");
+        ui.open_state(path.to_path_buf());
         ui.rebuild(&mut cx);
         let key = rustam_tree::Key::from_text("project-divider");
         let d = ui.laid.get(key).unwrap().rect;
