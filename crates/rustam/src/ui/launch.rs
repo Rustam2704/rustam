@@ -218,8 +218,9 @@ impl Link {
 fn reader_row<'a>(model: &'a Model, project_id: u64, conversation: &str) -> Option<&'a SessionRow> {
     model.sessions.iter().find(|s| s.project_id == project_id && s.terminal.is_none() && s.card.is_none() && s.transcript.is_some() && s.claude.as_deref() == Some(conversation))
 }
-/// The session id of the reader tab of a conversation (the old hub's tab of kind `reader`): one per transcript.
-pub fn reader_session(conversation: &str) -> String { format!("reader-{conversation}") }
+/// The session id of the reader tab of a conversation (the old hub's tab of kind `reader`): one per transcript. Its
+/// owner is the state format, which the import of the old hub's tabs builds with too.
+pub use rustam_state::reader_session;
 /// The row of the reader tab of a conversation that runs in a tab of this window (the store's row of that conversation
 /// stands for the running tab, so its reader is a row of its own).
 fn live_reader_row<'a>(model: &'a Model, conversation: &str) -> Option<&'a SessionRow> {

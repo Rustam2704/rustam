@@ -15,6 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+pub mod old_hub;
+
 /// The known version of the file format.
 pub const VERSION: u32 = 1;
 
@@ -153,6 +155,11 @@ pub struct Tab {
     pub position: u32,
 }
 
+/// The `session` of the reader tab of a conversation (one reader per conversation).
+pub fn reader_session(conversation: &str) -> String {
+    format!("reader-{conversation}")
+}
+
 /// `$XDG_STATE_HOME/rustam/window.json` (without the variable, `~/.local/state`); with an instance name,
 /// `…/rustam/window-<name>.json`. The name is `[A-Za-z0-9_]+`, otherwise an error.
 pub fn state_path(
@@ -203,6 +210,21 @@ fn parse(bytes: &[u8]) -> Result<WindowState, String> {
         ));
     }
     Ok(state)
+}
+
+/// A temporary file of the state with `bytes`: created with mode 0600 and given it once more explicitly (`fchmod`,
+/// independent of the umask and of a leftover from a past run with the same pid), then `fsync`ed.
+fn write_private(tmp: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(tmp)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 fn sibling(path: &Path, suffix: &str) -> PathBuf {
@@ -311,11 +333,9 @@ impl Store {
         Ok(true)
     }
 
-    /// The temporary file is created with mode 0600 and gets it once more explicitly (`fchmod`, independent of the umask and of
-    /// a leftover from a past run with the same pid); after `rename`, the directory is `fsync`ed so that the rename
+    /// The temporary file is written by [`write_private`]; after `rename`, the directory is `fsync`ed so that the rename
     /// survives a power cut.
     fn write(&self, bytes: &[u8]) -> io::Result<()> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let dir = match self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             Some(dir) => {
                 fs::create_dir_all(dir)?;
@@ -325,16 +345,7 @@ impl Store {
         };
         let tmp = sibling(&self.path, &format!(".tmp-{}", std::process::id()));
         let result = (|| {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
+            write_private(&tmp, bytes)?;
             fs::rename(&tmp, &self.path)?;
             fs::File::open(dir)?.sync_all()
         })();
@@ -376,7 +387,7 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
 
     /// A test's temporary directory: removed with its contents when the test lets it go (also when the test fails).
-    struct TestDir(PathBuf);
+    pub(super) struct TestDir(PathBuf);
 
     impl std::ops::Deref for TestDir {
         type Target = Path;
@@ -391,7 +402,7 @@ mod tests {
         }
     }
 
-    fn dir(name: &str) -> TestDir {
+    pub(super) fn dir(name: &str) -> TestDir {
         let d = std::env::temp_dir().join(format!("rustam-state-test-{}-{name}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         TestDir(d)

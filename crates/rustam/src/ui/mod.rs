@@ -41,12 +41,14 @@ use self::script::key_events;
 mod search;
 mod selection;
 mod settings;
+/// The program of a session as the window settles it from `config.toml` (the import of the old hub's tabs uses it too).
+pub(crate) use self::settings::Settings;
 mod settings_dialog;
 mod text;
 mod toast;
 mod tooltip;
 #[cfg(test)]
-mod test_dir;
+pub(crate) mod test_dir;
 mod touch;
 pub mod tray;
 mod usage;

@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 
 /// A test's own folder `rustam-TAG-PID-NAME` under the temporary folder, removed with everything in it when the test
 /// drops this. It reads as `path`: the folder itself, or a file in it after `file`.
-pub(in crate::ui) struct TestDir { root: PathBuf, path: PathBuf }
+pub(crate) struct TestDir { root: PathBuf, path: PathBuf }
 impl TestDir {
-    pub(in crate::ui) fn new(tag: &str, name: &str) -> Self {
+    pub(crate) fn new(tag: &str, name: &str) -> Self {
         let root = std::env::temp_dir().join(format!("rustam-{tag}-{}-{name}", std::process::id()));
         remove(&root);
         std::fs::create_dir_all(&root).unwrap();

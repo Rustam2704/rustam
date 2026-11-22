@@ -3,6 +3,7 @@ mod anim;
 mod demo;
 mod fonts;
 mod kinetic;
+mod migrate;
 mod term;
 mod ui;
 mod wl;
@@ -157,7 +158,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         let mut ui = Ui::new(Model::sample(), ui_stats.clone(), render_stats.clone(), options.script);
         ui.freeze_anim = options.freeze_anim;
         if !options.sample {
-            ui.open_state(rustam_state::state_path(options.instance.as_deref(), &|name| std::env::var_os(name))?);
+            let state = rustam_state::state_path(options.instance.as_deref(), &|name| std::env::var_os(name))?;
+            // The first start of the owner's own window takes the old hub's data; an error stops the start (nothing is
+            // left half done, the next start repeats the move).
+            if options.instance.is_none()
+                && let Some(line) = migrate::run(&migrate::Dirs::from_env(state.clone()))
+                    .map_err(|e| format!("the import from Demon Watcher failed: {e}"))?.line()
+            {
+                eprintln!("{line}");
+            }
+            ui.open_state(state);
             ui.live_data(rustam_data::load::Paths::from_env());
             let inbox: ui::Inbox = Rc::new(RefCell::new(Vec::new()));
             ui.set_inbox(inbox.clone());

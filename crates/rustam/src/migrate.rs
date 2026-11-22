@@ -1,0 +1,259 @@
+//! The one-time move of the old hub's (Demon Watcher's) data into rustam's own directories, at the first start of the
+//! main window. The old hub's files are only read; it stays a working program with its own data.
+//!
+//! The only sign that the move is due: `<config>/rustam` is not there and `<config>/claude-hub/projects.json` is. The
+//! steps, each safe to repeat: the window state file (made only when there is none), the cache index (made only when
+//! there is none; a failure is no error, the cache is rebuilt), and the settings, put together next to `<config>/rustam`
+//! and renamed into it at once, which is the point where the move is done. A failure before it is returned, and the
+//! next start repeats the move from the beginning.
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+use rustam_data::import::{self, Settings};
+use rustam_data::load::Paths;
+use rustam_data::store::projects::load_config;
+use rustam_state::old_hub;
+
+/// Every directory the move reads or writes.
+pub struct Dirs {
+    /// `<config>/claude-hub`.
+    pub old_config: PathBuf,
+    /// `<config>/rustam`.
+    pub new_config: PathBuf,
+    /// `<cache>/claude-hub`.
+    pub old_cache: PathBuf,
+    /// `<cache>/rustam`.
+    pub new_cache: PathBuf,
+    /// rustam's window state file (`<state>/rustam/window.json`).
+    pub window: PathBuf,
+}
+
+impl Dirs {
+    /// The directories of this user: rustam's ones as the data loader takes them, the old hub's ones next to them.
+    pub fn from_env(window: PathBuf) -> Self {
+        let paths = Paths::from_env();
+        Self {
+            old_config: paths.config.with_file_name("claude-hub"),
+            old_cache: paths.cache.with_file_name("claude-hub"),
+            new_config: paths.config,
+            new_cache: paths.cache,
+            window,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The old hub's data is in rustam now. `tabs` became reader tabs; `skipped_tabs` had no conversation;
+    /// `state_error` says why the old window state was not taken (its tabs and sizes), when it was not.
+    Imported { projects: usize, tabs: usize, skipped_tabs: usize, state_error: Option<String> },
+    /// rustam has its own settings: nothing was done.
+    AlreadyThere,
+    /// There is no old hub's data: nothing was done.
+    NoOldHub,
+}
+
+impl Outcome {
+    /// The line for stderr, for a move that happened.
+    pub fn line(&self) -> Option<String> {
+        let Outcome::Imported { projects, tabs, state_error, .. } = self else { return None };
+        let mut line = format!("rustam: imported {projects} projects and {tabs} tabs from Demon Watcher");
+        if let Some(why) = state_error {
+            line.push_str(&format!(" (the window state was not imported: {why})"));
+        }
+        Some(line)
+    }
+}
+
+/// The move, when it is due (see the module).
+pub fn run(dirs: &Dirs) -> io::Result<Outcome> {
+    if dirs.old_config.join("projects.json").symlink_metadata().is_err() {
+        return Ok(Outcome::NoOldHub);
+    }
+    // One import at a time; held to the end of the move (see `import::lock`).
+    let _lock = import::lock(&dirs.new_config)?;
+    if dirs.new_config.symlink_metadata().is_ok() {
+        return Ok(Outcome::AlreadyThere);
+    }
+    let program = crate::ui::Settings::from_config(&load_config(&dirs.old_config.join("config.toml"))).claude_bin;
+    let state = dirs.old_config.join("state.json");
+    let (tabs, skipped_tabs, state_error) = match fs::read(&state) {
+        Ok(bytes) => match old_hub::convert(&bytes, &program) {
+            Ok(converted) => {
+                let tabs = if old_hub::create_new(&dirs.window, &converted.state)? { converted.state.tabs.len() } else { 0 };
+                (tabs, converted.skipped_tabs, None)
+            }
+            Err(why) => (0, 0, Some(format!("{} could not be parsed ({why})", state.display()))),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (0, 0, None),
+        Err(e) => (0, 0, Some(format!("{} could not be read ({e})", state.display()))),
+    };
+    // The cache is rebuilt from the transcripts when its index is missing: a failed copy only costs that rebuild.
+    let _ = import::import_cache_index(&dirs.old_cache, &dirs.new_cache);
+    Ok(match import::import_settings(&dirs.old_config, &dirs.new_config)? {
+        Settings::Imported { projects } => Outcome::Imported { projects, tabs, skipped_tabs, state_error },
+        Settings::AlreadyThere => Outcome::AlreadyThere,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::test_dir::TestDir;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    fn dirs(root: &Path) -> Dirs {
+        Dirs {
+            old_config: root.join("config/claude-hub"),
+            new_config: root.join("config/rustam"),
+            old_cache: root.join("cache/claude-hub"),
+            new_cache: root.join("cache/rustam"),
+            window: root.join("state/rustam/window.json"),
+        }
+    }
+
+    const STATE: &str = r#"{"tabs":[{"kind":"resume","cwd":"/p/a","session_id":"c1","title":"a-r1","position":1},
+        {"kind":"new","cwd":"/p/a","session_id":null,"title":"fresh","position":0},
+        {"kind":"reader","cwd":"/p/b","session_id":"c2","title":"b","position":0}],
+        "selected":0,"width":1879,"height":994,"paned":185,"current_project":"/p/a","column_width":150,
+        "collapsed_sections":["Recent"]}"#;
+
+    /// The old hub as it is on disk: settings, two badge files, the window state, the cache index.
+    fn old_hub(root: &Path, state: &str) -> Dirs {
+        let d = dirs(root);
+        let icons = d.old_config.join("icons");
+        fs::create_dir_all(&icons).unwrap();
+        fs::write(icons.join("x.jpg"), [0xff, 0xd8, 0x00]).unwrap();
+        fs::write(icons.join("y.svg"), "<svg/>").unwrap();
+        fs::write(d.old_config.join("config.toml"), "claude_bin = \"/opt/claude\"\n# kept\n").unwrap();
+        let projects = serde_json::json!({
+            "projects": {
+                "/p/a": {"title": "A", "icon": format!("file:{}/x.jpg", icons.display()), "pinned": true, "future": [1, 2]},
+                "/p/b": {"title": "B", "icon": "emoji:🦊", "session_counter": 7},
+                "/p/c": {"title": "C", "icon": "folder"},
+            },
+            "session_names": {"c1": "first"},
+            "deleted_projects": ["/p/gone"],
+            "unknown_top": {"x": 1},
+        });
+        fs::write(d.old_config.join("projects.json"), serde_json::to_vec(&projects).unwrap()).unwrap();
+        fs::write(d.old_config.join("state.json"), state).unwrap();
+        fs::write(d.old_config.join("PROJECTS.md"), "# not moved").unwrap();
+        fs::create_dir_all(&d.old_cache).unwrap();
+        fs::write(d.old_cache.join("index.json"), "{\"cached\":true}").unwrap();
+        d
+    }
+
+    /// Every file under `dir` with its bytes.
+    fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for entry in fs::read_dir(&d).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { todo.push(path); } else { out.insert(path.clone(), fs::read(&path).unwrap()); }
+            }
+        }
+        out
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_whole_move_copies_everything_and_leaves_the_old_hub_as_it_was() {
+        let root = TestDir::new("m2", "full");
+        let d = old_hub(&root, STATE);
+        let before = (snapshot(&d.old_config), snapshot(&d.old_cache));
+        let outcome = run(&d).unwrap();
+        assert_eq!(outcome, Outcome::Imported { projects: 3, tabs: 2, skipped_tabs: 1, state_error: None });
+        assert_eq!(outcome.line().unwrap(), "rustam: imported 3 projects and 2 tabs from Demon Watcher");
+        assert_eq!((snapshot(&d.old_config), snapshot(&d.old_cache)), before, "not one byte of the old hub changed");
+        assert_eq!(listing(&d.new_config), ["config.toml", "icons", "projects.json"]);
+        assert_eq!(fs::read(d.new_config.join("config.toml")).unwrap(), fs::read(d.old_config.join("config.toml")).unwrap());
+        assert_eq!(listing(&d.new_config.join("icons")), ["x.jpg", "y.svg"]);
+        assert_eq!(fs::read(d.new_config.join("icons/x.jpg")).unwrap(), [0xff, 0xd8, 0x00]);
+        let old: serde_json::Value = serde_json::from_slice(&fs::read(d.old_config.join("projects.json")).unwrap()).unwrap();
+        let mut expected = old.clone();
+        expected["projects"]["/p/a"]["icon"] = format!("file:{}/x.jpg", d.new_config.join("icons").display()).into();
+        let new: serde_json::Value = serde_json::from_slice(&fs::read(d.new_config.join("projects.json")).unwrap()).unwrap();
+        assert_eq!(new, expected, "only the file badge moved; emoji, names and unknown fields as they were");
+        assert_eq!(fs::read_to_string(d.new_cache.join("index.json")).unwrap(), "{\"cached\":true}");
+        let (store, err) = rustam_state::Store::open(d.window.clone());
+        assert!(err.is_none(), "{err:?}");
+        let s = store.state();
+        let tabs: Vec<_> = s.tabs_in_order().iter().map(|t| (t.session.clone(), t.program.as_str(), t.launch_name.as_str())).collect();
+        assert_eq!(tabs, [(rustam_state::reader_session("c2"), "/opt/claude", "b"), (rustam_state::reader_session("c1"), "/opt/claude", "a-r1")]);
+        assert_eq!(s.selected_tab.get(Path::new("/p/a")), Some(&rustam_state::reader_session("c1")));
+        assert_eq!((s.window_size, s.project_width, s.session_width), (Some([1879, 994]), 185.0, 150.0));
+        assert_eq!(s.collapsed, [false, true, false, true]);
+        assert_eq!(s.selected_project.as_deref(), Some(Path::new("/p/a")));
+        assert_eq!(listing(&root.join("config")), ["claude-hub", "rustam"], "no temporary directory is left");
+    }
+
+    #[test]
+    fn a_second_run_finds_rustam_there_and_touches_nothing() {
+        let root = TestDir::new("m2", "again");
+        let d = old_hub(&root, STATE);
+        run(&d).unwrap();
+        fs::write(d.new_config.join("projects.json"), "{\"own\":{}}").unwrap();
+        fs::remove_file(&d.window).unwrap();
+        let before = snapshot(&root);
+        assert_eq!(run(&d).unwrap(), Outcome::AlreadyThere);
+        assert_eq!(snapshot(&root), before);
+        assert!(!d.window.exists());
+    }
+
+    #[test]
+    fn without_the_old_hub_nothing_is_made() {
+        let root = TestDir::new("m2", "none");
+        let d = dirs(&root);
+        assert_eq!(run(&d).unwrap(), Outcome::NoOldHub);
+        assert!(listing(&root).is_empty());
+    }
+
+    #[test]
+    fn an_existing_window_file_is_not_replaced() {
+        let root = TestDir::new("m2", "window");
+        let d = old_hub(&root, STATE);
+        fs::create_dir_all(d.window.parent().unwrap()).unwrap();
+        fs::write(&d.window, "{\"version\":1,\"project_width\":300.0}").unwrap();
+        let outcome = run(&d).unwrap();
+        assert_eq!(outcome, Outcome::Imported { projects: 3, tabs: 0, skipped_tabs: 1, state_error: None });
+        assert_eq!(fs::read_to_string(&d.window).unwrap(), "{\"version\":1,\"project_width\":300.0}");
+        assert_eq!(listing(d.window.parent().unwrap()), ["window.json"]);
+    }
+
+    #[test]
+    fn a_broken_state_file_still_moves_the_settings_without_tabs() {
+        let root = TestDir::new("m2", "broken");
+        let d = old_hub(&root, "{ not json");
+        let Outcome::Imported { projects: 3, tabs: 0, skipped_tabs: 0, state_error: Some(why) } = run(&d).unwrap() else { panic!("not imported") };
+        assert!(why.contains("state.json could not be parsed"), "{why}");
+        assert!(!d.window.exists());
+        assert!(d.new_config.join("projects.json").is_file() && d.new_config.join("icons/x.jpg").is_file());
+    }
+
+    #[test]
+    fn an_interrupted_move_is_done_again_by_the_next_run() {
+        let root = TestDir::new("m2", "interrupted");
+        let d = old_hub(&root, STATE);
+        // What a run that died before the rename leaves: its half-filled directory (its lock went with it).
+        let left = root.join("config/rustam.import");
+        fs::create_dir_all(left.join("icons")).unwrap();
+        fs::write(left.join("projects.json"), "{\"half").unwrap();
+        fs::write(left.join("icons/stale.png"), "old").unwrap();
+        assert!(matches!(run(&d).unwrap(), Outcome::Imported { projects: 3, .. }));
+        assert_eq!(listing(&root.join("config")), ["claude-hub", "rustam"], "the leftover is gone");
+        assert_eq!(listing(&d.new_config.join("icons")), ["x.jpg", "y.svg"], "nothing of the leftover got in");
+        let again = root.join("again");
+        fs::rename(&d.new_config, &again).unwrap();
+        assert_eq!(run(&d).unwrap(), Outcome::Imported { projects: 3, tabs: 0, skipped_tabs: 1, state_error: None });
+        assert_eq!(snapshot(&d.new_config).into_values().collect::<Vec<_>>(), snapshot(&again).into_values().collect::<Vec<_>>());
+    }
+}
