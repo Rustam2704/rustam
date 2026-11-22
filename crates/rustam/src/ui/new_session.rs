@@ -142,6 +142,8 @@ impl Form {
     /// The next name of this folder: `<folder>-<N>`, N one more than the registry's counter of the folder, past the names
     /// running in it (`store::next_session_name`).
     pub fn default_name(&self, folder: &str) -> String {
+        // No folder, no name: the rule would give "-1" (the stem of nothing).
+        if folder.trim().is_empty() { return String::new(); }
         rustam_data::store::next_session_name(&expand(folder), &self.counters, |cwd, name| self.running.iter().any(|(d, n)| d == cwd && n == name))
     }
     /// The name field still holds what the form wrote: the launch counts it as a name of the rule (the window names it
@@ -323,6 +325,13 @@ mod tests {
         r.ui.event(key(0x6e, Modifiers { ctrl: true, ..Modifiers::default() }), &mut r.cx);
         assert!(matches!(r.ui.dialog, Some(Dialog::Form(_))), "Ctrl+N (as in the old hub) opens it with the focus in the terminal");
         assert!(r.ui.swallowed.contains(&11), "the key was the window's: it does not go on to the terminal");
+    }
+    #[test]
+    fn an_empty_folder_has_an_empty_default_name() {
+        let mut r = rig("dlg-empty-name");
+        run(&mut r, "new-dialog;dialog-field 0 ");
+        assert_eq!(form(&r).text(0), "");
+        assert_eq!(form(&r).text(1), "", "no folder: no name (not \"-1\")");
     }
     #[test]
     fn the_name_follows_the_folder_until_it_is_touched() {
