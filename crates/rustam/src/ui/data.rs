@@ -1281,6 +1281,7 @@ mod ui_tests {
         let path = state_file("restore");
         let (mut store, _) = Store::open(path.clone());
         store.update(|s| { s.selected_project = Some(PathBuf::from("/w/plain")); s.selected_tab.insert(PathBuf::from("/w/plain"), "r1".into()); }).unwrap();
+        drop(store);
         let build = || {
             let stats = Arc::new(UiStats::default());
             let mut ui = Ui::new(Model::loading(), stats, Arc::default(), Vec::new());
@@ -1301,6 +1302,7 @@ mod ui_tests {
         assert!(ui.pane.is_some(), "the node shows the tab");
         assert!(!ui.focus_term, "no action of the owner: the node is not taken and the keyboard stays where it was");
         // The owner chose something before the tab came up: nothing is taken from him.
+        drop(ui);
         let mut w = world(vec![]);
         let (mut ui, mut cx) = build();
         ui.apply_model(w.model(now()), &mut cx);
@@ -1308,6 +1310,7 @@ mod ui_tests {
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("r1".into(), welcome("/w/plain", None, None, Some(ProgramState::Running))));
         assert_eq!((ui.state.selected_project, ui.state.selected_session), (ui.model.projects[0].id, None));
         // A project that is gone: the launch folder rule applies as before.
+        drop(ui);
         let (mut store, _) = Store::open(path.clone());
         store.update(|s| s.selected_project = Some(PathBuf::from("/w/gone"))).unwrap();
         let (mut ui, mut cx) = build();
@@ -1401,6 +1404,7 @@ mod ui_tests {
         let (mut store, _) = Store::open(path.clone());
         store.update(|s| s.tabs.push(Tab { session: "d1".into(), project: "/w/pinned".into(), launch_name: "pinned-r4".into(), program: "claude".into(), claude_session_id: Some("c-9".into()), ..Tab::default() })).unwrap();
         store.update(|s| s.tabs.push(Tab { session: "l1".into(), project: "/w/pinned".into(), launch_name: "pinned-r5".into(), program: "claude".into(), claude_session_id: None, ..Tab::default() })).unwrap();
+        drop(store);
         let (mut ui, mut cx, _, reads, _state) = ui_with_journal(&w, "dead-start-ui", Ok(None));
         ui.open_state(path.clone());
         assert!(ui.link.dead_sessions().is_empty(), "the sessions are not known yet");

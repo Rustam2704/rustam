@@ -1413,7 +1413,10 @@ mod tests {
         assert_eq!(ui.model.sessions.iter().filter(|s| s.id == reader).count(), 1);
         ui.flush_state();
         assert_eq!(readers(&saved(&path)).len(), 1);
-        // The next start: the reader tab comes back as the reader, chosen.
+        // The next start: the reader tab comes back as the reader, chosen. The earlier window has ended first: one owner of the file.
+        drop(ui);
+        let kept = path.with_file_name("window.kept");
+        std::fs::copy(&path, &kept).unwrap();
         let mut next = Ui::new(Model::loading(), Arc::default(), Arc::default(), Vec::new());
         next.link.hooks.journal = Box::new(|_| Ok(None));
         next.open_state(path.clone());
@@ -1428,7 +1431,16 @@ mod tests {
         assert!(next.model.sessions.iter().all(|s| s.id != reader) && next.state.selected_session.is_none());
         next.flush_state();
         assert!(readers(&saved(&path)).is_empty());
-        // The menu's Close the same.
+        drop(next);
+        // The menu's Close the same, in a start from the file as it was before.
+        std::fs::copy(&kept, &path).unwrap();
+        let mut ui = Ui::new(Model::loading(), Arc::default(), Arc::default(), Vec::new());
+        ui.link.hooks.journal = Box::new(|_| Ok(None));
+        ui.open_state(path.clone());
+        ui.sessions_up(Some(vec!["t-live".into()]));
+        let live = SessionRow { transcript: Some(file.clone()), ..live_row("t-live", "c-live") };
+        ui.apply_model(Model { projects: vec![project()], sessions: vec![live, stored_row("c-z", &d), stored_row("c-b", &d), stored_row("c-a", &d)], ..Model::default() }, &mut cx);
+        assert!(ui.model.sessions.iter().any(|s| s.id == reader));
         ui.run_act(menu::Act::Close, Target::Session(reader), &mut cx);
         assert!(ui.model.sessions.iter().all(|s| s.id != reader) && ui.link.dead_sessions().iter().all(|s| *s != reader_session("c-live")));
         ui.flush_state();
@@ -1498,11 +1510,15 @@ mod tests {
         ui.floating_size(Size { w: 1000, h: 600 }, &mut cx);
         ui.close();
         assert_eq!(saved(&path).window_size, Some([1000, 600]), "the close does not wait for the time");
+        drop(ui);
         let mut next = Ui::new(Model::loading(), Arc::default(), Arc::default(), Vec::new());
         next.open_state(path.clone());
         assert_eq!(Content::initial_size(&next), Some(Size { w: 1000, h: 600 }));
+        drop(next);
         let (mut store, _) = Store::open(path.clone());
         store.update(|w| w.window_size = Some([10, 10])).unwrap();
+        drop(store);
+        let mut next = Ui::new(Model::loading(), Arc::default(), Arc::default(), Vec::new());
         next.open_state(path.to_path_buf());
         assert_eq!(next.saved_window_size(), Some((640, 400)), "not below the window's minimum");
     }
