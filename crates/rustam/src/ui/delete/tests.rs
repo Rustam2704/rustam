@@ -110,6 +110,8 @@ fn a_refused_close_deletes_nothing_and_nothing_waits() {
     r.ui.link.hooks.send = Some(Box::new(|_, _| Err("gone".into())));
     r.ui.run_act(Act::Delete, Target::Session(1), &mut r.cx);
     r.ui.dialog_button(1, &mut r.cx);
+    assert_eq!(toast(&r).as_deref(), Some("Could not send to session s1: gone"), "the bar's own message of the failed send comes first");
+    r.ui.toasts.dismiss(std::time::Instant::now());
     assert_eq!(toast(&r).as_deref(), Some(NOT_NOW));
     assert_eq!(r.ui.deleting.waits_for("s1"), None);
     assert!(calls.borrow().is_empty());

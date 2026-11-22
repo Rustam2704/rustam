@@ -115,13 +115,16 @@ impl Ui {
         self.paste_to(&session, &name, text, announce)?;
         Ok(name)
     }
-    /// The live sessions of rustam a text can go to, as the original's `live_targets` (`sessions.rs:451`): every running
+    /// The label of a session in the "Send to session" list and the toast "Sent to …": "name — folder", the name alone when
+/// there is no folder to show.
+fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() { name.to_string() } else { format!("{name} — {dir}") } }
+/// The live sessions of rustam a text can go to, as the original's `live_targets` (`sessions.rs:451`): every running
     /// session with a terminal, each with its row and the label "name — folder".
     pub(super) fn live_targets(&self) -> Vec<(u64, String, String)> {
         self.model.sessions.iter().filter(|s| s.live && s.card.is_none()).filter_map(|s| {
             let terminal = s.terminal.clone()?;
             let dir = self.model.projects.iter().find(|p| p.id == s.project_id).map(|p| p.dir.display().to_string()).unwrap_or_default();
-            Some((s.id, terminal, format!("{} — {}", s.name, dir)))
+            Some((s.id, terminal, Self::target_label(&s.name, &dir)))
         }).collect()
     }
     /// The session the owner is in, or was in last: the selected row when it is a live session, otherwise the last live
@@ -242,6 +245,12 @@ mod tests {
     use rustam_data::store::{registry, sessions_fs::encode};
     use super::super::data::World;
     use super::*;
+
+    #[test]
+    fn the_send_label_has_no_dangling_dash() {
+        assert_eq!(Ui::target_label("Sample tab", ""), "Sample tab");
+        assert_eq!(Ui::target_label("Sample tab", "/work/x"), "Sample tab — /work/x");
+    }
 
     /// The lookups as they were before A4-03 (a fresh read-only load of the store per click): the oracle.
     fn old_reference(paths: &Paths, subject: Subject<'_>) -> Result<String, String> {
