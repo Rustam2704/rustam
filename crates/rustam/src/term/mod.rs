@@ -6,6 +6,9 @@
 mod behave;
 mod image;
 mod input;
+// Called by the card of an ended session (another section); until it is wired the items are unused.
+#[allow(dead_code)]
+pub mod last_screen;
 pub(crate) mod palette;
 mod scrollbar;
 mod state;

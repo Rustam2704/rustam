@@ -152,6 +152,9 @@ enum Event {
 }
 
 /// How long the group gets to leave on SIGTERM before SIGKILL (the old hub's `GRACE`).
+/// The biggest last-screen stream the record of the end carries; a bigger one is left out (a journal datagram
+/// must stay far below the socket's send limit, and the reader's field threshold is 64 KiB).
+const MAX_SCREEN_FIELD: usize = 48 * 1024;
 const GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 struct App {
@@ -416,11 +419,21 @@ impl App {
     /// goes once its queue has been written (`Event::Peer`), or at once when the queue is empty or the peer is gone.
     /// The process exits when no connection is left (`exits`); SIGTERM does not wait for the queues.
     fn finish(&mut self, reason: rules::EndReason) {
-        self.journal.record(
-            "end",
-            "Session ended",
-            &[("RUSTAM_REASON", reason.as_str().to_owned())],
-        );
+        let mut fields = vec![("RUSTAM_REASON", reason.as_str().to_owned())];
+        // The last screen belongs to the record of the end: the card of an ended session is built from it. The
+        // core is the owner of the screen; a panic of the term gives no screen (the actions of its recovery are
+        // moot, the session is ending).
+        let mut moot = self.core.end_sync();
+        let screen = self.core.screen(&mut moot);
+        if !screen.is_empty()
+            && screen.len() <= MAX_SCREEN_FIELD
+            && let Ok(text) = String::from_utf8(screen)
+        {
+            let size = self.core.size();
+            fields.push(("RUSTAM_SCREEN", text));
+            fields.push(("RUSTAM_SCREEN_SIZE", format!("{}x{}", size.cols, size.rows)));
+        }
+        self.journal.record("end", "Session ended", &fields);
         self.broadcast_closing();
         self.ended = true;
         let ids: Vec<u64> = self.conns.peers.keys().copied().collect();

@@ -118,6 +118,10 @@ impl Core {
     pub fn snapshot(&mut self, actions: &mut Vec<Action>) -> Vec<Vec<u8>> {
         self.read(actions, Vec::new(), crate::snapshot::snapshot)
     }
+    /// The visible screen alone as a stream (`snapshot::screen_snapshot`); empty after a panic of the term.
+    pub fn screen(&mut self, actions: &mut Vec<Action>) -> Vec<u8> {
+        self.read(actions, Vec::new(), crate::snapshot::screen_snapshot)
+    }
     pub fn sync_deadline(&self) -> Option<Instant> { self.parser.sync_timeout().sync_timeout() }
     /// Ends an open synchronized block now, as its deadline would: the bytes it held reach the screen, so a
     /// snapshot taken next has them (a new view gets only the bytes printed after its snapshot).

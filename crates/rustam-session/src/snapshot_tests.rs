@@ -424,3 +424,40 @@ fn measure_full_history_138_columns() {
     eprintln!("MEASURE build {:.1} ms, parse {:.1} ms, {} bytes in {} pieces, history {} rows",
         build.as_secs_f64() * 1e3, parse.as_secs_f64() * 1e3, bytes, pieces.len(), src.term.grid().history_size());
 }
+
+/// The visible rows of `a` and `b` (no history) hold the same cells.
+fn same_screen(name: &str, a: &Grid<Cell>, b: &Grid<Cell>) {
+    assert_eq!((a.columns(), a.screen_lines()), (b.columns(), b.screen_lines()), "{name}: size");
+    for line in 0..a.screen_lines() as i32 {
+        for col in 0..a.columns() {
+            let (x, y) = (&a[Line(line)][Column(col)], &b[Line(line)][Column(col)]);
+            assert!(x == y, "{name}: cell line {line} col {col}\n src={x:?}\n dst={y:?}");
+        }
+    }
+}
+
+#[test]
+fn the_screen_stream_gives_the_same_rows_and_colours_without_history() {
+    let mut src = rig(30, 8, 100);
+    src.feed(colored_lines(60, 3).as_bytes());
+    src.feed("\x1b[2J\x1b[H\x1b[31mred \x1b[1;48;2;1;2;3mbold on rgb\x1b[0m\r\n\x1b[38;5;99mидея 漢字 e\u{301}\x1b[0m\r\n\x1b[4:3mcurly\x1b[0m end".as_bytes());
+    assert!(src.term.grid().history_size() > 0, "the source must have history");
+    let stream = crate::snapshot::screen_snapshot(&src.term);
+    assert!(std::str::from_utf8(&stream).is_ok(), "the stream is text");
+    assert!(stream.windows(2).any(|w| w == b"\x1b["), "the stream carries escapes");
+    let mut dst = src.empty_twin();
+    dst.feed(&stream);
+    assert_eq!(dst.term.grid().history_size(), 0, "the screen stream holds no history");
+    same_screen("screen", src.term.grid(), dst.term.grid());
+}
+
+#[test]
+fn the_screen_stream_of_the_alternate_screen_is_the_alternate_screen() {
+    let mut src = rig(20, 5, 10);
+    src.feed(b"primary text\x1b[?1049h\x1b[2J\x1b[H\x1b[32malt text\x1b[0m\r\nsecond");
+    assert!(src.term.mode().contains(TermMode::ALT_SCREEN));
+    let mut dst = src.empty_twin();
+    dst.feed(&crate::snapshot::screen_snapshot(&src.term));
+    same_screen("alt", src.term.grid(), dst.term.grid());
+    assert!(!dst.term.mode().contains(TermMode::ALT_SCREEN), "the receiver shows its one screen");
+}
