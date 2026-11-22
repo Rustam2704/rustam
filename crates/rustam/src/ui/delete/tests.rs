@@ -303,3 +303,16 @@ fn project_in_the_copy() {
     assert!(!registry.projects.contains_key(&b) && registry.deleted_projects.contains(&b), "the record goes, the path is remembered as deleted");
     assert_eq!(r.ui.state.selected_project, 2, "another project is shown");
 }
+#[test]
+fn a_long_name_in_a_title_ends_in_an_ellipsis_and_the_title_text_ellipsizes() {
+    assert_eq!(shorten_name("short"), "short");
+    let long = "Continue from session \"rustam-s-bjftvt5rjeqh\" and go on with the work";
+    let cut = shorten_name(long);
+    assert_eq!(cut.chars().count(), 22);
+    assert!(cut.ends_with('…') && long.starts_with(&cut[..cut.len() - '…'.len_utf8()]));
+    let dialog = Dialog::alert(format!("Delete session \u{201c}{cut}\u{201d}?"), "body", Vec::new());
+    let node = super::super::dialog::branch(&dialog, rustam_tree::SizePx { w: 1405, h: 942 }, 120);
+    fn title(n: &rustam_tree::Node) -> Option<&rustam_tree::Node> { if n.key == super::super::dialog::dialog_key().child_text("title") { Some(n) } else { n.children.iter().find_map(title) } }
+    let Some(rustam_tree::Node { kind: rustam_tree::Kind::Leaf(rustam_tree::Leaf::Text(spec)), .. }) = title(&node) else { panic!("no title") };
+    assert!(spec.ellipsis, "a title longer than the card is cut with an ellipsis, not by the edge");
+}

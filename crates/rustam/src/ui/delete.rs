@@ -93,6 +93,14 @@ impl Deleting {
 }
 
 /// The news that `session` has ended: the program's state `Exited`, or the session gone.
+/// The most letters of a name in a dialog's title: a longer name ends in "…", so the quote and the "?" after it stay in view.
+const TITLE_NAME_LETTERS: usize = 22;
+/// `name` for a dialog's title: up to `TITLE_NAME_LETTERS` letters, then "…".
+pub(super) fn shorten_name(name: &str) -> String {
+    if name.chars().count() <= TITLE_NAME_LETTERS { return name.to_string(); }
+    let mut cut: String = name.chars().take(TITLE_NAME_LETTERS - 1).collect();
+    cut.push('…'); cut
+}
 fn ended_by(event: &SessionEvent) -> Option<&str> {
     let exited = |s: Option<&ProgramState>| matches!(s, Some(ProgramState::Exited { .. }));
     match event {
@@ -122,7 +130,7 @@ impl Ui {
         let live = row.terminal.is_some() && !ended(row);
         let trash = rustam_data::store::sessions_fs::trash_root().display().to_string();
         let body = if live { format!("It is closed (the running claude stops), moved to {trash} and disappears from /resume.") } else { format!("It is moved to {trash} and disappears from /resume.") };
-        let title = format!("Delete session \u{201c}{}\u{201d}?", row.name);
+        let title = format!("Delete session \u{201c}{}\u{201d}?", shorten_name(&row.name));
         let buttons = vec![
             Button { label: "Cancel".into(), act: DialogAct::Close, danger: false },
             Button { label: "Delete".into(), act: DialogAct::DeleteSession(target), danger: true },
@@ -211,7 +219,7 @@ impl Ui {
             Button { label: "Cancel".into(), act: DialogAct::Close, danger: false },
             Button { label: "Delete".into(), act: DialogAct::DeleteProject(id), danger: true },
         ];
-        self.open_dialog(Dialog::alert(format!("Delete project {name}?"), body, buttons), cx);
+        self.open_dialog(Dialog::alert(format!("Delete project {}?", shorten_name(&name)), body, buttons), cx);
         true
     }
     /// The «Delete» of the project's question: the right and the open tabs again, then the store's `delete_project` through

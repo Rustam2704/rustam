@@ -126,6 +126,8 @@ fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         for &i in rows {
             let p = &model.projects[i];
             let mut row = with_badge(row_item(project_key(p.id), &p.name, &p.subtitle, &p.time, p.status, state.selected_project == p.id, false), &p.name, p.icon.as_deref());
+            // The old hub's tooltip of a project row is its name (`sidebar.rs:669`): the row cuts a long name.
+            row.behave.tooltip = Some(p.name.clone());
             // Only the pinned rows are dragged (to reorder them); the line shows where a drop would put the row.
             if section == 0 && lane.drags(p.id) { row.behave.drag = true; row = lane.look(p.id, row); }
             let line = lane.line.filter(|slot| section == 0 && slot.row == p.id);
@@ -140,7 +142,11 @@ pub(super) fn project_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32
     if model.loading { return out; }
     for (section, rows) in split_sections(&model.projects).iter().enumerate() {
         if rows.is_empty() { continue; }
-        out.push((HEAD_H,section_header(Key::from_text("section").child_number(section as u64), "", !state.collapsed[section])));
+        // The old hub's rail shows the band alone, with the section's name as its tooltip (`sidebar.rs:375-382`); a lone arrow says nothing.
+        let name = match section { 0 => "Pinned", 1 => "Recent", 2 => "All", _ => "Archived" };
+        let mut band = section_header(Key::from_text("section").child_number(section as u64), "", !state.collapsed[section]);
+        band.children.clear(); band.behave.tooltip = Some(name.to_string());
+        out.push((HEAD_H,band));
         if state.collapsed[section] { continue; }
         for &i in rows {
             let p = &model.projects[i];
@@ -201,7 +207,9 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     out.push((ROW_H,row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false)));
     let (open, saved, delegates) = column_groups(model, state);
     let row = |s: &SessionRow| {
-        let item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
+        let mut item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
+        // The old hub's tooltip of a session row is its first line (`workspace.rs:498`); a mark's tip takes its place below.
+        item.behave.tooltip = Some(s.name.clone());
         (ROW_H,match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item })
     };
     if !open.is_empty() {
@@ -226,7 +234,11 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     let rows: Vec<_> = model.background.iter().filter(|b| b.project_id == state.selected_project).collect();
     let label = if model.background_total > rows.len() { format!("Background  {} of {}", rows.len(), model.background_total) } else { "Background".to_string() };
     if !rows.is_empty() || model.background_total > 0 { out.push((HEAD_H,section_header(Key::from_text("background-header"), &label, true))); }
-    for b in rows { out.push((ROW_H,row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false))); }
+    for b in rows {
+        let mut item = row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false);
+        item.behave.tooltip = Some(b.name.clone());
+        out.push((ROW_H,item));
+    }
     out
 }
 /// Where the row `key` lies in the list that holds it, as `view` makes the lists: the list's scroller and the row's top
@@ -573,6 +585,33 @@ pub(super) mod delegate_tests {
         let line = r.ui.laid.get(Key::from_text("registry-note")).unwrap();
         assert!(line.rect.h > 20, "more than one line: {}", line.rect.h);
         assert_eq!(line.behave.tooltip.as_deref(), Some(text));
+    }
+    #[test]
+    fn a_row_has_the_name_as_its_tooltip_and_a_row_without_a_second_line_has_no_node_for_it() {
+        let model = Model::sample();
+        let state = ViewState::default();
+        let sessions = session_entries(&model, &state, &crate::ui::reorder::Lane::default());
+        let overview = sessions.iter().map(|(_, n)| n).find(|n| n.key == Key::from_text("overview")).unwrap();
+        let labels = overview.children.iter().find(|c| c.key == Key::from_text("overview").child_text("labels")).unwrap();
+        assert_eq!(labels.children.len(), 1, "the title alone");
+        assert_eq!(labels.flex.justify, Justify::Center, "in the middle of the row");
+        if let Some(s) = model.sessions.iter().find(|s| s.project_id == state.selected_project) {
+            let row = sessions.iter().map(|(_, n)| n).find(|n| n.key == session_key(s.id)).unwrap();
+            assert!(row.behave.tooltip.is_some(), "a session row names itself: {}", s.name);
+        }
+        let projects = section_entries(&model, &state, &crate::ui::reorder::Lane::default());
+        let p = &model.projects[0];
+        let row = projects.iter().map(|(_, n)| n).find(|n| n.key == project_key(p.id)).unwrap();
+        assert_eq!(row.behave.tooltip.as_deref(), Some(p.name.as_str()));
+    }
+    #[test]
+    fn the_project_rail_bands_have_no_lone_arrow_and_name_their_section_as_the_tooltip() {
+        let model = Model::sample();
+        let entries = project_rail_entries(&model, &ViewState::default());
+        let band = entries.iter().map(|(_, n)| n).find(|n| n.key == Key::from_text("section").child_number(0)).unwrap();
+        assert!(band.children.is_empty(), "no text in the rail");
+        assert_eq!(band.behave.tooltip.as_deref(), Some("Pinned"));
+        assert!(band.behave.click, "the band still folds its section");
     }
     #[test]
     fn the_open_heading_has_no_arrow_no_hover_and_no_click() {
