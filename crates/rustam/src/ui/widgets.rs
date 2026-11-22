@@ -200,7 +200,9 @@ pub fn row_item(key: Key, title: &str, subtitle: &str, trailing: &str, status: S
     labels.children.push(text(key.child_text("subtitle"), subtitle, MUTED, 11.0, true));
     n.children.push(labels);
     let mut right = Node::new(key.child_text("right"), Kind::Col);
-    right.size.w = fixed(27.0); right.size.h = fixed(34.0);
+    // At least the dot's width, else as wide as the time ("Nov 17"): the time is never cut, the name gives way (the old hub's
+    // time label did not shrink).
+    right.size.w = AxisRule { rule: SizeRule::Content, min: Some(27.0), max: None }; right.size.h = fixed(34.0);
     if status == Status::Gone {
         right.children.push(text(key.child_text("time"), trailing, MUTED, 11.0, false));
         n.children.push(right); return n;

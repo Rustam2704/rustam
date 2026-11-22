@@ -428,9 +428,14 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let mut head = TOP_H;
     let note = [model.note.as_deref(), state.note.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
     if !note.is_empty() && !state.project_folded {
-        let mut line = text(Key::from_text("registry-note"), note, rgba(240, 138, 60), 11.0, true);
-        line.size.h = fixed(20.0); line.style.padding.left = 12.0;
-        project_children.push(line); head += 20.0;
+        // Wrapped to the panel's width, up to three lines (11 px text: about 6 px a letter, 14 px a line); the whole text is the tooltip.
+        let chars_per_line = (((state.shown_columns().0.shown() - 20.0) / 6.0).floor() as usize).max(1);
+        let lines = (note.chars().count().div_ceil(chars_per_line)).clamp(1, 3) as f32;
+        let height = lines * 13.0 + 2.0;
+        let mut line = text(Key::from_text("registry-note"), note.clone(), rgba(240, 138, 60), 11.0, true);
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut line.kind { spec.wrap = true; }
+        line.size.h = fixed(height); line.style.padding.left = 12.0; line.style.padding.right = 8.0; line.behave.tooltip = Some(note);
+        project_children.push(line); head += height;
     }
     let strip_height = if chrome.strip.is_some() { super::account::BAR } else { 0.0 };
     let project_height = (state.viewport.h - rustam_tree::logical_px(head + strip_height, scale)).max(0);
@@ -485,14 +490,16 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let mut work = panel(Key::from_text("work-panel"), None, Vec::new());
     work.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
     work.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
-    work.children.push(text(Key::from_text("work-title"), selected.map_or("Project", |p| &p.name), TEXT, 20.0, true));
-    work.children.push(text(Key::from_text("work-path"), selected.map_or("", |p| &p.path), ACCENT, 13.0, true));
-    work.children.push(text(Key::from_text("work-summary"), selected.map_or("", |p| &p.subtitle), MUTED, 13.0, true));
-    // The groups of the column (the old hub's `workspace.rs:447`): a saved session is no delegate's run.
-    let (open, saved, _) = column_groups(model, state);
-    let counts = if selected.is_some() { format!("{} open, {} saved sessions", open.len(), saved.len()) } else { String::new() };
-    work.children.push(text(Key::from_text("work-counts"), counts, MUTED, 13.0, true));
-    work.children.push(text(Key::from_text("work-placeholder"), "Terminal and pages are coming in the next steps", MUTED, 13.0, true));
+    // No project selected (the data is still loading, or there are none): the work area is the bare background, as the old
+    // hub's was (it had no empty-state text).
+    if let Some(p) = selected {
+        work.children.push(text(Key::from_text("work-title"), &p.name, TEXT, 20.0, true));
+        work.children.push(text(Key::from_text("work-path"), &p.path, ACCENT, 13.0, true));
+        work.children.push(text(Key::from_text("work-summary"), &p.subtitle, MUTED, 13.0, true));
+        // The groups of the column (the old hub's `workspace.rs:447`): a saved session is no delegate's run.
+        let (open, saved, _) = column_groups(model, state);
+        work.children.push(text(Key::from_text("work-counts"), format!("{} open, {} saved sessions", open.len(), saved.len()), MUTED, 13.0, true));
+    }
     root.children.push(work); root
 }
 
@@ -539,6 +546,34 @@ pub(super) mod delegate_tests {
         r.ui.event(InputEvent::PointerButton { x, y, button, pressed: false }, &mut r.cx);
     }
 
+    #[test]
+    fn a_long_time_is_not_cut_the_name_gives_way() {
+        // The column of the time asks for the time's own width (at least the dot's), not a fixed 27 px (the tests' layout has no
+        // fonts to measure with, so the rule is what is checked; the live window shows "Nov 17" whole).
+        let row = row_item(project_key(1), "name", "sub", "Nov 17", Status::Gone, false, false);
+        let right = row.children.iter().find(|c| c.key == project_key(1).child_text("right")).unwrap();
+        assert_eq!(right.size.w.rule, rustam_tree::SizeRule::Content);
+        assert_eq!(right.size.w.min, Some(27.0));
+        let labels = row.children.iter().find(|c| c.key == project_key(1).child_text("labels")).unwrap();
+        assert_eq!(labels.size.w.rule, rustam_tree::SizeRule::Fill(1), "the name takes what is left and gives way");
+    }
+    #[test]
+    fn nothing_is_drawn_in_the_work_area_without_a_project_and_no_placeholder_line_ever() {
+        let r = rig(Model::loading());
+        for k in ["work-title", "work-placeholder", "work-counts"] { assert!(r.ui.laid.get(Key::from_text(k)).is_none(), "{k}"); }
+        let r = rig(Model::sample());
+        assert!(r.ui.laid.get(Key::from_text("work-placeholder")).is_none());
+    }
+    #[test]
+    fn the_registry_note_wraps_and_holds_its_whole_text_as_the_tooltip() {
+        let mut model = Model::sample();
+        let text = "rustam sessions are unavailable: no bus to talk to the session service on this machine";
+        model.note = Some(text.into());
+        let r = rig(model);
+        let line = r.ui.laid.get(Key::from_text("registry-note")).unwrap();
+        assert!(line.rect.h > 20, "more than one line: {}", line.rect.h);
+        assert_eq!(line.behave.tooltip.as_deref(), Some(text));
+    }
     #[test]
     fn the_open_heading_has_no_arrow_no_hover_and_no_click() {
         let model = Model::sample();
