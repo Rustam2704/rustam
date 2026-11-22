@@ -52,9 +52,15 @@ pub type Generated = (PathBuf, Result<String, String>);
 /// before the window joins its loop). An error is a start that did not happen. A test puts its own.
 pub type Starter = Box<dyn FnMut(&str, &Path, Option<&channel::Sender<Generated>>) -> Result<(), String>>;
 
-/// The summaries Claude is writing: the folders whose generator runs and the way their results come to the loop.
+/// Who asked for the summary that is being written: the owner with the page's "Regenerate with Claude", or the batch
+/// "Generate missing summaries". The result is written by the asker's rule (the owner's text is kept under what he asked
+/// for; the batch replaces), whoever waits for it meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Asked { Owner, Batch }
+/// The summaries Claude is writing: the folders whose generator runs (each with who asked) and the way their results come
+/// to the loop.
 pub struct Summaries {
-    running: Vec<PathBuf>,
+    running: Vec<(PathBuf, Asked)>,
     inbox: Rc<RefCell<VecDeque<Generated>>>,
     tx: Option<channel::Sender<Generated>>,
     pub start: Starter,
@@ -83,19 +89,19 @@ impl Summaries {
         self.tx = Some(tx);
     }
     /// Whether Claude is writing the summary of `dir` now.
-    pub fn is_running(&self, dir: &Path) -> bool { self.running.iter().any(|d| d == dir) }
-    /// Start the generator for `dir`. False when it runs for that folder already (nothing more is started).
-    fn begin(&mut self, binary: &str, dir: &Path) -> Result<bool, String> {
+    pub fn is_running(&self, dir: &Path) -> bool { self.running.iter().any(|(d, _)| d == dir) }
+    /// Start the generator for `dir`, asked by `by`. False when it runs for that folder already (nothing more is started,
+    /// and the one who asked first stays its asker).
+    fn begin(&mut self, binary: &str, dir: &Path, by: Asked) -> Result<bool, String> {
         if self.is_running(dir) { return Ok(false); }
         (self.start)(binary, dir, self.tx.as_ref())?;
-        self.running.push(dir.to_path_buf());
+        self.running.push((dir.to_path_buf(), by));
         Ok(true)
     }
-    /// The result of `dir` came: the folder leaves the list. False when it was not waited for.
-    fn end(&mut self, dir: &Path) -> bool {
-        let before = self.running.len();
-        self.running.retain(|d| d != dir);
-        self.running.len() != before
+    /// The result of `dir` came: the folder leaves the list. Who asked for it; none when it was not waited for.
+    fn end(&mut self, dir: &Path) -> Option<Asked> {
+        let at = self.running.iter().position(|(d, _)| d == dir)?;
+        Some(self.running.remove(at).1)
     }
     fn take(&mut self) -> Vec<Generated> { self.inbox.borrow_mut().drain(..).collect() }
 }
@@ -467,17 +473,17 @@ impl Ui {
     /// worker thread and its result comes back as an event (`summary_done`). Nothing is started without the right to
     /// write, for a project with no folder, or when it runs for that folder already. True when it started.
     pub(super) fn generate_summary(&mut self, dir: PathBuf, cx: &mut Cx) -> bool {
-        match self.start_summary(&dir) {
+        match self.start_summary(&dir, Asked::Owner) {
             Ok(started) => { if started { self.rebuild(cx); } started }
             Err(why) => { self.toast_error(why, cx); false }
         }
     }
     /// The start itself: `Ok(true)` started, `Ok(false)` nothing started (no right, no folder, or it runs for that
     /// folder already — its result will come all the same), `Err` the start that failed.
-    pub(super) fn start_summary(&mut self, dir: &Path) -> Result<bool, String> {
+    pub(super) fn start_summary(&mut self, dir: &Path, by: Asked) -> Result<bool, String> {
         if !self.registry_writable() || dir.as_os_str().is_empty() { return Ok(false); }
         let binary = self.settings.claude_bin.clone();
-        self.overview.summaries.begin(&binary, dir)
+        self.overview.summaries.begin(&binary, dir, by)
     }
     /// Take the generated summaries from the loop.
     pub(super) fn take_summaries(&mut self, cx: &mut Cx) {
@@ -489,9 +495,12 @@ impl Ui {
     /// the result of a project that is not shown is written without a word on the screen; its error is a message that
     /// names the project ("Summary of {name}: …"), as the old hub's batch said its errors in a message.
     pub(super) fn summary_done(&mut self, dir: &Path, result: Result<String, String>, cx: &mut Cx) {
-        if !self.overview.summaries.end(dir) { return; }
-        // The project the batch "Generate missing summaries" waits for: written by the batch's rule, the batch goes on.
-        if self.batch_waits_for(dir) { self.batch_result(dir, result, cx); return; }
+        let Some(by) = self.overview.summaries.end(dir) else { return };
+        // The project the batch "Generate missing summaries" waits for. Asked by the batch: written by the batch's rule, the
+        // batch goes on. Asked by the owner on the page before the batch came to it: written by the page's rule below (his
+        // text is kept), and then the batch goes on.
+        let batch_waits = self.batch_waits_for(dir);
+        if batch_waits && by == Asked::Batch { self.batch_result(dir, result, cx); return; }
         let on_screen = self.state.selected_session.is_none() && self.selected_row().is_some_and(|p| p.dir == dir);
         let typing = |edit: &Edit| edit.field == Field::Summary && edit.project == dir;
         let shown = match self.overview.edit.as_ref().filter(|e| typing(e)) {
@@ -524,6 +533,7 @@ impl Ui {
                 self.toast_error(format!("Summary of {name}: {why}"), cx);
             }
         }
+        if batch_waits { self.batch_passes(cx); }
         self.rebuild(cx);
     }
     fn open_project_folder(&mut self) {
@@ -556,7 +566,8 @@ impl Ui {
         if self.summary_mouse(ev, cx) { return true; }
         let Some(field) = self.overview.edit.as_ref().map(|e| e.field) else { return false };
         match ev {
-            InputEvent::PointerButton { x, y, button: 0x110, pressed: true } => {
+            // Any button: the right one opens a menu elsewhere, and the field must not stay open under it.
+            InputEvent::PointerButton { x, y, button: 0x110 | 0x111 | 0x112, pressed: true } => {
                 let inside = rustam_tree::hit(&self.laid, self.point(*x, *y)).contains(&field_key(field));
                 if !inside { self.end_edit(true, cx); self.rebuild(cx); }
                 false
@@ -1125,6 +1136,19 @@ mod tests {
         assert_eq!(r.cx.take_copies(), vec![(Board::Primary, "first".to_string())]);
         r.ui.event(InputEvent::PointerMove { x: from.0, y: from.1 + 40.0 }, &mut r.cx);
         assert_eq!(summary_editor(&mut r).selected_text().as_deref(), Some("first"), "the gesture is over");
+    }
+    /// The right button opens a menu elsewhere in the window: the field does not stay open under it, and its text is saved.
+    #[test]
+    fn a_right_button_press_outside_the_field_leaves_and_saves_it_as_the_left_one_does() {
+        let mut r = rig(true);
+        click(&mut r, summary_key());
+        typed(&mut r, "ab");
+        let (x, y) = centre(&r, summary_key());
+        r.ui.event(InputEvent::PointerButton { x, y, button: 0x111, pressed: true }, &mut r.cx);
+        assert!(r.ui.overview.edit.is_some(), "a right press inside the field keeps it");
+        r.ui.event(InputEvent::PointerButton { x: 900.0, y: 900.0, button: 0x111, pressed: true }, &mut r.cx);
+        assert!(r.ui.overview.edit.is_none(), "a right press outside leaves it");
+        assert_eq!(calls(&r), ["summary /tmp/p \"old summaryab\""]);
     }
     #[test]
     fn a_new_model_does_not_touch_the_text_of_the_field_that_has_the_keyboard() {

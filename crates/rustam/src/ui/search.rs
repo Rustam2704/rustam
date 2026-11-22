@@ -170,8 +170,11 @@ pub fn field_node(search: &Search) -> Node {
     n.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: Some(rgba(28, 33, 38)), pressed: None, disabled: None, selected: None });
     if search.focused { n.style.stroke = Some(Stroke { color: ACCENT, width: 1.0 }); }
     n.behave.click = true; n.behave.hover = true; n.behave.cursor = rustam_tree::Cursor::Text;
-    let (spans, caret) = if search.editor.text().is_empty() && !search.focused && search.editor.preedit().is_none() {
-        (vec![Span { text: PLACEHOLDER.into(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None, family: None }], None)
+    // The hint stays while the field is empty, with the keyboard or without it (GTK 4's entry hides it only for text or
+    // an input method's preview); with the keyboard the caret stands before it.
+    let (spans, caret) = if search.editor.text().is_empty() && search.editor.preedit().is_none() {
+        let caret = search.focused.then(|| rustam_tree::Caret { span: 0, at: 0, color: ACCENT, size: 11.0, scroll: None, selection: None });
+        (vec![Span { text: PLACEHOLDER.into(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None, family: None }], caret)
     } else {
         let (spans, caret) = edit_spans_with(&search.editor, 11.0, if search.focused { ACCENT } else { Color { r: 0, g: 0, b: 0, a: 0 } });
         (spans, Some(caret))
@@ -364,6 +367,10 @@ mod tests {
         };
         let mut s = Search::default();
         assert_eq!(colours(&s), [MUTED], "the hint");
+        s.focused = true;
+        assert_eq!(colours(&s), [MUTED], "the hint stays under the caret of the empty field with the keyboard");
+        assert!(matches!(&field_node(&s).children[0].kind, Kind::Leaf(Leaf::Text(t)) if t.caret.is_some()), "and the caret is drawn");
+        s.focused = false;
         s.editor.set_text("sample words");
         assert_eq!(colours(&s), [super::super::widgets::TEXT], "the text without the keyboard");
         s.focused = true;

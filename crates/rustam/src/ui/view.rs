@@ -349,7 +349,8 @@ fn dead_card(card: &Card, row: &SessionRow) -> Node {
     let mut resume = text_button(Key::from_text(RESUME_TAB), "Resume session");
     if card.no_id { resume.behave.tooltip = Some("No conversation id was recorded for this tab".into()); }
     work.children.push(if card.can_resume { resume } else { dimmed(resume) });
-    let read = text_button(Key::from_text(READ_TAB), "Read transcript");
+    let mut read = text_button(Key::from_text(READ_TAB), "Read transcript");
+    if row.transcript.is_none() { read.behave.tooltip = Some("No transcript was found for this tab".into()); }
     work.children.push(if row.transcript.is_some() { read } else { dimmed(read) });
     work.children.push(text_button(Key::from_text(DROP_TAB), "Discard"));
     work

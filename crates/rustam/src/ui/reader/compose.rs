@@ -113,7 +113,8 @@ impl Composer {
                 b += c.len_utf8();
                 let Some(t) = anchor else { run.push(c); continue };
                 if let Some((w, h)) = t.size.filter(|_| shown.contains(&c)) {
-                    out.push(image_span(&span, ImageRef { source: ImageSource::Raster(t.id), width: w as f32, height: h as f32 }));
+                    // The thumbnail grows and shrinks with the text (the window's font zoom), keeping its place in the line.
+                    out.push(image_span(&span, ImageRef { source: ImageSource::Raster(t.id), width: w as f32 * self.zoom, height: h as f32 * self.zoom }));
                 }
             }
             if !run.is_empty() { out.push(Span { text: run, ..span }); }
