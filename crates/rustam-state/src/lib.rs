@@ -1,6 +1,10 @@
 //! The rustam window state file: what only the window itself owns.
 //!
-//! The only owner of the file is [`Store`]. It writes only on change, the whole file, through a temporary
+//! The owner of the file is the one [`Store`] that holds the exclusive lock `<name>.lock` for its whole life (the
+//! kernel drops the lock when the process ends). A second `Store` on the same path may read the file but never
+//! writes, renames or sets it aside: its writes fail with `PermissionDenied`.
+//!
+//! The owner writes only on change, the whole file, through a temporary
 //! file and a rename: at once (`update`) or when the owner's write deadline comes (`change`, then `flush`). A file that does not parse (including a `version` newer than the known one)
 //! or cannot be read (no permission, a directory in its place) is not silently overwritten but moved to
 //! `<name>.bad-<unix-seconds>`; if it cannot be moved aside, the file is not written at all in this run.
@@ -227,9 +231,51 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// The only owner of the state file.
+/// Takes the exclusive lock on `<path>.lock` without waiting. `Ok(Some(file))`: taken (held while the file is
+/// open); `Ok(None)`: another process holds it; `Err`: the folder or the lock file cannot be made or locked.
+fn take_lock(path: &Path) -> io::Result<Option<fs::File>> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(sibling(path, ".lock"))?;
+    loop {
+        // SAFETY: `flock` on a descriptor that `file` owns and keeps open for the whole call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(file));
+        }
+        let e = io::Error::last_os_error();
+        match e.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => return Ok(None),
+            _ => return Err(e),
+        }
+    }
+}
+
+/// Who owns the state file, as this `Store` last learned it.
+enum Owner {
+    /// This `Store`: the open lock file (the lock lives as long as the file is open).
+    Held(#[expect(dead_code, reason = "held, never read: closing it is what releases the lock")] fs::File),
+    /// Another `Store` held the lock when this one last asked. Asked again at each write: the window that starts
+    /// while the previous one is still closing becomes the owner once that one is gone.
+    Other,
+    /// The lock could not be set up (a read-only folder): there is nobody to ask, the writes report their own errors.
+    Unlocked,
+}
+
+/// The state file's owner is the one `Store` that holds the exclusive lock `<name>.lock`. A `Store` that does not
+/// hold it reads the file but never writes, renames or sets it aside.
 pub struct Store {
     path: PathBuf,
+    owner: Owner,
     state: WindowState,
     /// The bytes of the last write (or of the read or default state).
     last: Vec<u8>,
@@ -243,11 +289,22 @@ impl Store {
     /// renamed to `<name>.bad-<unix-seconds>` (nothing is deleted), the state is the default, and the error
     /// text is returned as the second value so that the window shows it to the owner. If the rename fails, the
     /// file stays in place, and this `Store` does not write it.
+    ///
+    /// The lock `<name>.lock` is taken first, then the file is read. If another process holds the lock, this
+    /// `Store` only reads (a file that does not parse is not set aside: it is the owner's), returns no message,
+    /// and refuses a write with `PermissionDenied` for as long as the other one holds it (`own`). If the lock
+    /// cannot be set up at all (a read-only folder), it behaves as if there were no lock.
     pub fn open(path: PathBuf) -> (Store, Option<String>) {
-        let make = |state: WindowState, refused: Option<String>| {
+        let mut owner = Some(match take_lock(&path) {
+            Ok(Some(file)) => Owner::Held(file),
+            Ok(None) => Owner::Other,
+            Err(_) => Owner::Unlocked,
+        });
+        let busy = matches!(owner, Some(Owner::Other));
+        let mut make = |state: WindowState, refused: Option<String>| {
             // It would not be written anyway, since `last` is empty: `pending` honestly says the file does not match memory.
             let last = serialize(&state).unwrap_or_default();
-            Store { path: path.clone(), state, last, refused }
+            Store { path: path.clone(), owner: owner.take().unwrap_or(Owner::Unlocked), state, last, refused }
         };
         let why = match fs::read(&path) {
             Ok(bytes) => match parse(&bytes) {
@@ -257,6 +314,12 @@ impl Store {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return (make(WindowState::default(), None), None),
             Err(e) => format!("could not be read ({e})"),
         };
+        if busy {
+            // The file is the other window's to set aside. It is never written from here, also after that window
+            // is gone: the defaults in memory are not what the file held.
+            let kept = format!("the state file {} {why} while another rustam window owned it; it is not overwritten in this run", path.display());
+            return (make(WindowState::default(), Some(kept)), None);
+        }
         let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -319,9 +382,28 @@ impl Store {
         if let Some(why) = &self.refused {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, why.clone()));
         }
+        self.own()?;
         self.write(&bytes)?;
         self.last = bytes;
         Ok(true)
+    }
+
+    /// The right to write, asked at the write itself. A `Store` that found the lock held asks again here: the
+    /// previous window may have ended since (a window started while the old one was closing), and then this one is
+    /// the owner from now on, with the state it shows. While another `Store` holds the lock: `PermissionDenied`.
+    fn own(&mut self) -> io::Result<()> {
+        if !matches!(self.owner, Owner::Other) {
+            return Ok(());
+        }
+        match take_lock(&self.path) {
+            Ok(Some(file)) => self.owner = Owner::Held(file),
+            Ok(None) => {
+                let why = format!("another rustam window owns the state file {}; this window does not write it", self.path.display());
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+            }
+            Err(_) => self.owner = Owner::Unlocked,
+        }
+        Ok(())
     }
 
     /// The temporary file is written by [`write_private`]; after `rename`, the directory is `fsync`ed so that the rename
@@ -722,6 +804,91 @@ mod tests {
         let kept = d.to_path_buf();
         drop(d);
         assert!(!kept.exists());
+    }
+
+    #[test]
+    fn a_second_store_on_the_same_file_reads_it_and_never_writes() {
+        let d = dir("second");
+        let path = d.join("window.json");
+        let (mut first, _) = Store::open(path.clone());
+        first.put_tab(tab("s1", "claude")).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let (mut second, msg) = Store::open(path.clone());
+        assert_eq!(msg, None, "a second start prints nothing");
+        assert_eq!(second.state().tabs.len(), 1);
+        let err = second.update(|w| w.project_width = 300.0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert_eq!(fs::read(&path).unwrap(), bytes, "the file is untouched");
+        first.put_tab(tab("s2", "claude")).unwrap();
+        let (third, _) = Store::open(path.clone());
+        assert_eq!(third.state().tabs.len(), 2, "the file is the first one's");
+        assert_eq!(&third.state().tabs, &first.state().tabs);
+    }
+
+    #[test]
+    fn the_lock_goes_with_its_store() {
+        let d = dir("lock-life");
+        let path = d.join("window.json");
+        let (mut first, _) = Store::open(path.clone());
+        first.put_tab(tab("s1", "claude")).unwrap();
+        drop(first);
+        let (mut next, msg) = Store::open(path.clone());
+        assert_eq!(msg, None);
+        assert!(next.put_tab(tab("s2", "claude")).unwrap());
+        assert_eq!(Store::open(path).0.state().tabs.len(), 2);
+    }
+
+    #[test]
+    fn a_bad_file_is_not_set_aside_by_a_store_that_does_not_own_it() {
+        let d = dir("not-owner-bad");
+        let path = d.join("window.json");
+        let (owner, _) = Store::open(path.clone());
+        fs::write(&path, "{ garbage").unwrap();
+        let (second, msg) = Store::open(path.clone());
+        assert_eq!(msg, None);
+        assert_eq!(second.state(), &WindowState::default());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ garbage");
+        assert!(bad_names(&d).is_empty());
+        drop(owner);
+        // also with the owner gone the defaults do not go over a file this store could not read
+        let mut second = second;
+        assert_eq!(second.update(|w| w.project_width = 300.0).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "{ garbage");
+    }
+
+    /// A window started while the previous one was still closing: it found the lock held, and its first write after
+    /// that one is gone makes it the owner, with the state it shows.
+    #[test]
+    fn a_store_that_found_the_lock_held_owns_the_file_once_the_holder_is_gone() {
+        let d = dir("late-owner");
+        let path = d.join("window.json");
+        let (mut old, _) = Store::open(path.clone());
+        old.put_tab(tab("s1", "claude")).unwrap();
+        let (mut new, _) = Store::open(path.clone());
+        assert_eq!(new.put_tab(tab("s2", "claude")).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        drop(old);
+        assert!(new.flush().unwrap(), "the write that was refused is done now");
+        let (mut third, _) = Store::open(path.clone());
+        assert_eq!(third.state().tabs.len(), 2);
+        let refused = third.update(|w| w.project_width = 300.0).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "the late owner holds the lock: {refused}");
+    }
+
+    #[test]
+    fn two_instance_names_are_two_files_and_both_write() {
+        let d = dir("instances");
+        let base = d.to_path_buf();
+        let env = |k: &str| (k == "XDG_STATE_HOME").then(|| base.clone().into_os_string());
+        let named = state_path(Some("a"), &env).unwrap();
+        let plain = state_path(None, &env).unwrap();
+        assert_ne!(named, plain);
+        let (mut a, _) = Store::open(named.clone());
+        let (mut b, _) = Store::open(plain.clone());
+        a.update(|w| w.project_width = 300.0).unwrap();
+        b.update(|w| w.project_width = 400.0).unwrap();
+        drop((a, b));
+        assert_eq!(Store::open(named).0.state().project_width, 300.0);
+        assert_eq!(Store::open(plain).0.state().project_width, 400.0);
     }
 
     #[test]
