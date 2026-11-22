@@ -77,7 +77,7 @@ impl Ui {
             }
             let (path, n, i) = (b.paths[b.at].clone(), b.paths.len(), b.at + 1);
             self.toast_progress(format!("{i}/{n} … {}", path.display()), cx);
-            match self.start_summary(&path) {
+            match self.start_summary(&path, super::overview::Asked::Batch) {
                 // Started, or it runs already (the page's button): its result comes as an event.
                 Ok(_) if self.overview.summaries.is_running(&path) => return,
                 Ok(_) => {}
@@ -85,6 +85,12 @@ impl Ui {
             }
             if let Some(b) = self.batch.as_mut() { b.at += 1; }
         }
+    }
+    /// The project the batch waited for was the owner's own "Regenerate" and is written by the page: the batch goes on to
+    /// the next one.
+    pub(super) fn batch_passes(&mut self, cx: &mut Cx) {
+        if let Some(b) = self.batch.as_mut() { b.at += 1; }
+        self.batch_next(cx);
     }
     /// The result of the project the batch waited for: written as the old hub's batch writes it (`set_claude_summary`),
     /// an error is told; then the next project.
@@ -209,6 +215,21 @@ mod tests {
         assert!(r.ui.batch.is_none());
         // A result that comes after the batch is the page's again.
         assert!(!r.ui.batch_waits_for(Path::new("/c")));
+    }
+    /// The owner pressed "Regenerate" for `/a`, then the batch came to `/a`: one generator, its result is written by the
+    /// page's rule (the owner's text is kept), and the batch goes on with `/b`.
+    #[test]
+    fn a_summary_the_owner_asked_for_is_written_by_the_pages_rule_though_the_batch_waits_for_it() {
+        let (mut r, log, started) = window("k2-own", None);
+        assert_eq!(r.ui.start_summary(Path::new("/a"), super::super::overview::Asked::Owner), Ok(true));
+        run(&mut r, "account-menu;account-item 1");
+        assert_eq!(*started.borrow(), [PathBuf::from("/a")], "the batch waits for the generator that runs");
+        assert!(r.ui.batch_waits_for(Path::new("/a")));
+        r.ui.summary_done(Path::new("/a"), Ok("A text".into()), &mut r.cx);
+        assert_eq!(*log.borrow(), ["apply /a A text"], "the page's rule, not the batch's");
+        assert_eq!(*started.borrow(), [PathBuf::from("/a"), PathBuf::from("/b")], "the batch goes on");
+        r.ui.summary_done(Path::new("/b"), Ok("B text".into()), &mut r.cx);
+        assert_eq!(*log.borrow(), ["apply /a A text", "claude /b B text"]);
     }
     #[test]
     fn cancel_stops_the_queue_after_the_project_that_runs_and_says_cancelled() {

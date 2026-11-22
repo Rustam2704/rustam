@@ -30,6 +30,8 @@ impl Ui {
                         Compose::Send => { self.reader_send(cx); true }
                     }
                 }
+                // Up, Down, Page Up, Page Down, Home and End in the text move the view (in the search field they are its own).
+                else if !searching && self.reader.ready_mut().is_some_and(|r| r.scroll_key(*keysym, *mods)) { true }
                 // Ctrl+C and Ctrl+Shift+C in the text copy its selection.
                 else if !searching && plain_ctrl && *unshifted == 0x63 { self.reader_copy(cx) }
                 // Ctrl+A in the text selects the whole conversation shown, as the old hub's text view does.
@@ -449,6 +451,72 @@ mod tests {
         click(&mut ui, &mut cx, (f64::from(scroll.x + 40), f64::from(scroll.y + 40)));
         assert_eq!(ui.reader.focus(), Focus::Text, "a click on the text");
         assert_eq!(value(&ui), "abc");
+    }
+    /// Esc in Find empties the field and gives the keyboard back to the text; the reader stays where it is.
+    #[test]
+    fn escape_in_find_keeps_the_place_of_the_reader() {
+        let (mut ui, mut cx, _, _dir) = compose_rig("esc-place");
+        chord(&mut ui, &mut cx, 'f', false);
+        type_in(&mut ui, &mut cx, "needle");
+        let at = top(&ui);
+        assert!(at.0 > 900, "the hit is shown: {at:?}");
+        press(&mut ui, &mut cx, 0xff1b, false);
+        assert_eq!((ui.reader.focus(), ui.reader.query()), (Focus::Text, Some("")));
+        assert_eq!(top(&ui), at, "Esc kept the place");
+        assert_eq!(ui.state.tree.scroll.get(&READER_SCROLL).map(|o| i64::from(o.y)), Some(ready_of(&ui).pager.offset()), "the tree shows what the pager holds");
+    }
+    /// Page Up and Page Down move the view by what is seen less a line, Up and Down by a line, Home and End to the ends; in the
+    /// composer and in the search field the same keys stay the field's.
+    #[test]
+    fn paging_keys_scroll_the_text_and_stay_the_fields_own_in_the_composer_and_find() {
+        let (mut ui, mut cx, _, _dir) = compose_rig("paging");
+        let offset = |ui: &Ui| ready_of(ui).pager.offset();
+        press(&mut ui, &mut cx, 0xff57, false);
+        let end = offset(&ui);
+        assert!(end > 1000);
+        // The amounts, before the layout measures the paragraphs the move reaches (that refines the heights above and moves the offset).
+        let mods = Modifiers::default();
+        let (viewport, step) = (i64::from(ready_of(&ui).viewport), |ui: &mut Ui, key: u32| { let r = ui.reader.ready_mut().unwrap(); let was = r.pager.offset(); assert!(r.scroll_key(key, Modifiers::default())); r.pager.offset() - was });
+        let (page, line) = (step(&mut ui, 0xff55), step(&mut ui, 0xff52));
+        assert!(-page > viewport / 2 && -page < viewport, "a page is the view less a line: {page} of {viewport}");
+        assert!(line < 0 && -line < -page / 4, "an arrow is a line: {line}");
+        assert_eq!(step(&mut ui, 0xff56), -page);
+        assert_eq!(step(&mut ui, 0xff54), -line);
+        assert!(!ui.reader.ready_mut().unwrap().scroll_key(0xff55, Modifiers { shift: true, ..mods }) && !ui.reader.ready_mut().unwrap().scroll_key(0x61, mods));
+        // By the keyboard: the view moves up and the tree shows it.
+        press(&mut ui, &mut cx, 0xff55, false);
+        assert!(offset(&ui) < end);
+        assert_eq!(ui.state.tree.scroll.get(&READER_SCROLL).map(|o| i64::from(o.y)), Some(offset(&ui)), "the tree shows it");
+        press(&mut ui, &mut cx, 0xff56, false);
+        press(&mut ui, &mut cx, 0xff52, false);
+        assert!(offset(&ui) < end);
+        press(&mut ui, &mut cx, 0xff54, false);
+        press(&mut ui, &mut cx, 0xff50, false);
+        assert_eq!(offset(&ui), 0, "Home");
+        press(&mut ui, &mut cx, 0xff57, false);
+        assert!(offset(&ui) > 1000, "End");
+        chord(&mut ui, &mut cx, '\u{ff50}', false);
+        assert_eq!(offset(&ui), 0, "Ctrl+Home");
+        // The composer and the search field keep them.
+        into_composer(&mut ui, &mut cx);
+        type_in(&mut ui, &mut cx, "ab");
+        press(&mut ui, &mut cx, 0xff57, false);
+        press(&mut ui, &mut cx, 0xff56, false);
+        assert_eq!(offset(&ui), 0, "in the composer the keys do not scroll the text");
+        chord(&mut ui, &mut cx, 'f', false);
+        press(&mut ui, &mut cx, 0xff56, false);
+        press(&mut ui, &mut cx, 0xff57, false);
+        assert_eq!((offset(&ui), ui.reader.focus()), (0, Focus::Search), "in Find neither");
+    }
+    #[test]
+    fn escape_after_the_scripts_search_keeps_the_place_too() {
+        let (mut ui, mut cx, _, _dir) = compose_rig("esc-script");
+        ui.run_script(ScriptAction::ReaderSearch("needle".into()), &mut cx);
+        ui.run_script(ScriptAction::ReaderStep(1), &mut cx);
+        let at = top(&ui);
+        press(&mut ui, &mut cx, 0xff1b, false);
+        assert_eq!(ui.reader.query(), Some(""));
+        assert_eq!(top(&ui), at, "Esc kept the place");
     }
     #[test]
     fn the_actions_menu_has_the_six_items_of_the_rows_menu_and_show_location_is_the_same_act() {

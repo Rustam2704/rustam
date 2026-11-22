@@ -123,7 +123,7 @@ pub(super) struct Drag { unit: Unit, origin: (Spot, Spot), moved: bool, keep: bo
 /// The time between two steps of the scroll while the pointer is held still above or below the reader: GTK's text view scrolls
 /// again at every frame there (the scroll moves its scrollbar, the window lays out anew and sends the pointer's place again,
 /// `gtk_window_native_layout` → `gdk_surface_request_motion`), so one frame of 60 Hz.
-pub(super) const EDGE_STEP: Interval = Interval::from_millis(16);
+pub(in crate::ui) const EDGE_STEP: Interval = Interval::from_millis(16);
 /// The last press on the text, to count two and three clicks.
 pub(super) struct Clicks { at: Instant, block: usize, point: (f64, f64), n: u8 }
 /// Clicks closer in time than this, on the same place, are one double or triple click (the terminal's value).

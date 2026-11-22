@@ -232,6 +232,14 @@ mod tests {
         c.with_thumbs(Composer::plain(c.editor.text(), 13.0), None).0.into_iter().map(|s| (s.text, s.image.is_some())).collect()
     }
     #[test]
+    fn a_thumbnail_grows_with_the_font_zoom_as_the_text_does() {
+        let mut c = composer_with_thumb();
+        let size = |c: &Composer| c.with_thumbs(Composer::plain(c.editor.text(), 13.0), None).0.into_iter().find_map(|s| s.image.map(|i| (i.width, i.height))).expect("the thumbnail");
+        let (w, h) = size(&c);
+        c.zoom = 1.5;
+        assert_eq!(size(&c), (w * 1.5, h * 1.5));
+    }
+    #[test]
     fn backspace_right_after_a_thumbnail_deletes_it_and_undo_puts_it_back() {
         let mut c = composer_with_thumb();
         let p = |s: &str, image| (s.to_owned(), image);

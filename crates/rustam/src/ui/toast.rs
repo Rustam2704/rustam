@@ -172,6 +172,9 @@ impl super::Ui {
     pub fn toast(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) { self.toast_with(text, false, cx); }
     /// The same, for the error of an action (the same look, stays longer).
     pub fn toast_error(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) { self.toast_with(text, true, cx); }
+    /// The error toast for a place that has no `Cx` (the bar's sends): queued with the time it is asked at; the caller's
+    /// rebuild after the action shows it.
+    pub(super) fn toast_error_queued(&mut self, text: impl Into<String>) { self.toasts.push_with(text, true, None, std::time::Instant::now()); }
     fn toast_with(&mut self, text: impl Into<String>, error: bool, cx: &mut crate::app::Cx) { self.toast_button_with(text, error, None, cx); }
     /// A toast with a button (`label`, `action`): it stays 8 s, a click on the button runs the action and closes it.
     pub fn toast_button_with(&mut self, text: impl Into<String>, error: bool, button: Option<ToastButton>, cx: &mut crate::app::Cx) {
@@ -194,11 +197,11 @@ impl super::Ui {
         true
     }
     /// The earliest exact time of all the owners of the loop's one slot — the script, the terminal node, the toasts, the
-    /// finger's long touch, the tooltip, the usage ring, the reader's scroll past the edge, the state file's save. Each owner
+    /// finger's long touch, the tooltip, the usage ring, the reader's and the summary's scroll past the edge, the state file's save. Each owner
     /// holds its own time; the window reads them all after every call (`Content::dues`), so a time an owner dropped (a
     /// toast clicked away, a released trough) wakes nothing, and nobody's time wipes another's out.
     pub(super) fn due(&self) -> Option<Instant> {
-        self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).chain(self.touch.due()).chain(self.tip.due()).chain(self.usage.due()).chain(self.reader.edge_due()).chain(self.save_due()).min()
+        self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).chain(self.touch.due()).chain(self.tip.due()).chain(self.usage.due()).chain(self.reader.edge_due()).chain(self.overview_edge_due()).chain(self.save_due()).min()
     }
 }
 

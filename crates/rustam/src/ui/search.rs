@@ -16,7 +16,7 @@ use super::columns::Column;
 use super::model::{Model, ProjectRow, SessionRow};
 use super::text::rgba;
 use super::view::{SEARCH_SCROLL, plain_row};
-use super::widgets::{ACCENT, MUTED, fill, fixed, row_item, text};
+use super::widgets::{ACCENT, MUTED, fill, fixed, row_item, text, with_badge};
 use super::Ui;
 use crate::app::{Cx, Pasted};
 use crate::wl::input::InputEvent;
@@ -111,7 +111,8 @@ pub fn rows(model: &Model, picks: &[Pick], cursor: Option<usize>, delegates: &[(
             Pick::Project(id) => {
                 let Some(p) = projects.get(&id) else { continue };
                 if !std::mem::replace(&mut shown.0, true) { out.push(header("search-projects-header", "Projects")); }
-                out.push((ROW, super::widgets::with_badge(row_item(pick.key(), &p.name, &p.subtitle, &p.time, p.status, selected, false), &p.name, p.icon.as_deref())));
+                // The badge of the project's own row in the list (same function), so the picture / initials match.
+                out.push((ROW, with_badge(row_item(pick.key(), &p.name, &p.subtitle, &p.time, p.status, selected, false), &p.name, p.icon.as_deref())));
             }
             Pick::Session { project, row } => {
                 let Some(s) = sessions.get(&row) else { continue };
@@ -172,8 +173,11 @@ pub fn field_node(search: &Search) -> Node {
     n.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: Some(rgba(28, 33, 38)), pressed: None, disabled: None, selected: None });
     if search.focused { n.style.stroke = Some(Stroke { color: ACCENT, width: 1.0 }); }
     n.behave.click = true; n.behave.hover = true; n.behave.cursor = rustam_tree::Cursor::Text;
-    let (spans, caret) = if search.editor.text().is_empty() && !search.focused && search.editor.preedit().is_none() {
-        (vec![Span { text: PLACEHOLDER.into(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None, family: None }], None)
+    // The hint stays while the field is empty, with the keyboard or without it (GTK 4's entry hides it only for text or
+    // an input method's preview); with the keyboard the caret stands before it.
+    let (spans, caret) = if search.editor.text().is_empty() && search.editor.preedit().is_none() {
+        let caret = search.focused.then_some(rustam_tree::Caret { span: 0, at: 0, color: ACCENT, size: 11.0, scroll: None, selection: None });
+        (vec![Span { text: PLACEHOLDER.into(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None, family: None }], caret)
     } else {
         let (spans, caret) = edit_spans_with(&search.editor, 11.0, if search.focused { ACCENT } else { Color { r: 0, g: 0, b: 0, a: 0 } });
         (spans, Some(caret))
@@ -366,6 +370,10 @@ mod tests {
         };
         let mut s = Search::default();
         assert_eq!(colours(&s), [MUTED], "the hint");
+        s.focused = true;
+        assert_eq!(colours(&s), [MUTED], "the hint stays under the caret of the empty field with the keyboard");
+        assert!(matches!(&field_node(&s).children[0].kind, Kind::Leaf(Leaf::Text(t)) if t.caret.is_some()), "and the caret is drawn");
+        s.focused = false;
         s.editor.set_text("sample words");
         assert_eq!(colours(&s), [super::super::widgets::TEXT], "the text without the keyboard");
         s.focused = true;
@@ -523,6 +531,14 @@ mod tests {
         click(&mut r, project_hit_key(ids[0]));
         assert_eq!(r.ui.state.selected_project, ids[0]);
         assert!(!r.ui.search.focused, "the press outside the field gave the keyboard up");
+    }
+    #[test]
+    fn a_project_found_wears_the_badge_of_its_row_in_the_project_list() {
+        let model = Model::sample();
+        let p = model.projects.iter().find(|p| p.icon.is_some()).expect("the sample has a project with a picture");
+        let rows = rows(&model, &[Pick::Project(p.id)], None, &[], false);
+        let Some(Kind::Leaf(Leaf::Image(spec))) = rows[1].1.children.first().map(|c| &c.kind) else { panic!("the row starts with the badge") };
+        assert_eq!(spec.source, crate::ui::icons::source(&p.name, p.icon.as_deref()));
     }
     #[test]
     fn the_script_types_into_the_field_picks_a_row_and_an_empty_text_clears() {

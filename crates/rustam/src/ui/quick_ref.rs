@@ -11,7 +11,7 @@
 //!   session"; the session answers, and its answer is the toast.
 use std::collections::HashMap;
 use rustam_edit::Editor;
-use rustam_tree::{Behave, Color, Cursor, Edges, Fills, Key, Kind, Leaf, Node, Point, ScrollAxis, ScrollSpec, Span, TextSpec, logical_px};
+use rustam_tree::{Behave, Color, Cursor, Edges, Fills, Key, Kind, Leaf, Node, Offset, Point, ScrollAxis, ScrollSpec, Span, TextSpec, logical_px};
 use super::Ui;
 use super::icon_picker::text_field;
 use super::menu::Target;
@@ -61,22 +61,23 @@ pub fn list_key() -> Key { Key::from_text("quick-list") }
 pub fn row_key(k: usize) -> Key { Key::from_text("quick-row").child_number(k as u64) }
 
 /// The open popup: where it stands and its field.
-pub struct Popup { at: Point, search: Editor }
+pub struct Popup { at: Point, search: Editor, /// The result Enter takes (an index into the list shown); back to the first when the text changes.
+    cursor: usize }
 #[derive(Default)]
 pub struct QuickRef { open: Option<Popup> }
 impl QuickRef {
     pub fn is_open(&self) -> bool { self.open.is_some() }
 }
 
-fn row(k: usize, hit: &Hit) -> Node {
+fn row(k: usize, hit: &Hit, chosen: bool) -> Node {
     let key = row_key(k);
     let mut n = Node::new(key, Kind::Row);
     n.size.w = fixed(INNER); n.size.h = fixed(ROW);
     n.flex.align = rustam_tree::Align::Center;
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
-    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(hit.label.clone()), ..Behave::default() };
+    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: Some(super::widgets::SELECTED) });
+    n.behave = Behave { hover: true, click: true, selected: chosen, cursor: Cursor::Arrow, tooltip: Some(hit.label.clone()), ..Behave::default() };
     let spans = vec![Span { text: hit.label.clone(), color: super::widgets::TEXT, size: 13.0, weight: 400, italic: false, image: None, family: None }];
     let mut text = Node::new(key.child_text("label"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, ..TextSpec::default() })));
     text.size.w = fill();
@@ -89,7 +90,10 @@ fn branch(p: &Popup, model: &Model) -> Node {
     let mut content = Node::new(list_key().child_text("content"), Kind::Col);
     content.size.w = fixed(INNER);
     content.flex.gap = 2.0;
-    content.children = hits(model, &p.search.text()).iter().enumerate().map(|(k, h)| row(k, h)).collect();
+    // The list may have shrunk under the cursor (a new model, the same text): the chosen row is then the last one.
+    let found = hits(model, &p.search.text());
+    let chosen = p.cursor.min(found.len().saturating_sub(1));
+    content.children = found.iter().enumerate().map(|(k, h)| row(k, h, k == chosen)).collect();
     let mut scroll = Node::new(list_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
     scroll.size.w = fixed(INNER); scroll.size.h = fixed(HEIGHT - 2.0 * PAD - LINE - GAP);
     scroll.children.push(content);
@@ -136,7 +140,7 @@ impl Ui {
         // The modal branch dims the window by default; this one does not (a popover).
         self.state.tree.set_overlay_dim(popup_key(), Color { r: 0, g: 0, b: 0, a: 0 });
         self.state.tree.scroll.remove(&list_key());
-        self.quick.open = Some(Popup { at, search: Editor::new() });
+        self.quick.open = Some(Popup { at, search: Editor::new(), cursor: 0 });
         true
     }
     /// The popup closes (true when it was open); the input method is let go.
@@ -174,12 +178,26 @@ impl Ui {
             // The release of Ctrl+Shift+R that opened it (the window's combinations take their releases too).
             InputEvent::Key { raw, pressed: false, .. } => { self.swallowed.retain(|r| r != raw); return true; }
             InputEvent::Key { keysym: 0xff1b, pressed: true, .. } => { self.quick_close(cx); self.rebuild(cx); return true; }
-            InputEvent::Key { keysym: 0xff0d | 0xff8d, pressed: true, .. } => { if self.quick_choose(0, cx) { self.rebuild(cx); } return true; }
+            InputEvent::Key { keysym: 0xff0d | 0xff8d, pressed: true, .. } => { let k = p.cursor.min(hits(&self.model, &before).len().saturating_sub(1)); if self.quick_choose(k, cx) { self.rebuild(cx); } return true; }
+            InputEvent::Key { keysym: delta @ (0xff52 | 0xff54), pressed: true, .. } => { let down = *delta == 0xff54; self.quick_step(down); self.rebuild(cx); return true; }
             _ => match field_input(&mut p.search, ev, cx) { None => return false, Some(false) => return true, Some(true) => {} },
         }
-        if p.search.text() != before { self.state.tree.scroll.remove(&list_key()); }
+        if p.search.text() != before { p.cursor = 0; self.state.tree.scroll.remove(&list_key()); }
         self.rebuild(cx);
         true
+    }
+    /// Up / Down: the chosen result one step on (stays at the ends); the list scrolls to show it.
+    fn quick_step(&mut self, down: bool) {
+        let Some(p) = self.quick.open.as_mut() else { return };
+        let last = hits(&self.model, &p.search.text()).len().saturating_sub(1);
+        p.cursor = if down { (p.cursor + 1).min(last) } else { p.cursor.min(last).saturating_sub(1) };
+        let Some(view) = self.laid.get(list_key()).map(|item| item.rect.h) else { return };
+        let scale = self.state.scale120;
+        let top = logical_px(p.cursor as f32 * (ROW + 2.0), scale);
+        let bottom = logical_px(p.cursor as f32 * (ROW + 2.0) + ROW, scale);
+        let offset = self.state.tree.scroll.get(&list_key()).copied().unwrap_or_default().y;
+        let wanted = if top < offset { top } else if bottom > offset + view { bottom - view } else { offset };
+        if wanted != offset { self.state.tree.scroll.insert(list_key(), Offset { x: 0, y: wanted }); }
     }
     /// After every layout: the input method stands at the field's caret (`caret::ime_area`).
     /// The field keeps the scroll its text is drawn with (`caret::scroll`).
@@ -198,7 +216,7 @@ impl Ui {
         let changed = match step {
             Step::Open => self.quick_open(cx),
             Step::Search(text) => match self.quick.open.as_mut() {
-                Some(p) => { p.search.set_text(&text); self.state.tree.scroll.remove(&list_key()); true }
+                Some(p) => { p.search.set_text(&text); p.cursor = 0; self.state.tree.scroll.remove(&list_key()); true }
                 None => false,
             },
             Step::Pick(k) => self.quick_choose(k, cx),
@@ -314,6 +332,42 @@ mod tests {
         assert_eq!(sent.borrow()[1..], [("s1".to_owned(), "project /proj7".to_owned()), ("s1".to_owned(), format!("project {dir}"))]);
         r.ui.paste_answered("s1", rustam_proto::Pasted { id: 2, refused: Some("The input box is not ready".into()) }, &mut r.cx);
         assert_eq!(toast(&mut r).as_deref(), Some("The input box is not ready"), "a refusal is the session's reason");
+    }
+    #[test]
+    fn the_row_enter_takes_is_drawn_chosen_and_the_arrows_move_it() {
+        let (mut r, sent) = window("k2-cursor");
+        // The rows as drawn: the scroll's content, the rows whose `selected` is set.
+        let chosen = |r: &Rig| r.ui.quick_branch().unwrap().children[1].children[0].children.iter().enumerate().filter(|(_, n)| n.behave.selected).map(|(k, _)| k).collect::<Vec<_>>();
+        run(&mut r, "select-session 0;quick-open;quick-search proj");
+        assert_eq!(chosen(&r), [0], "the first result is the chosen one");
+        key(&mut r, 0xff54, None, Modifiers::default());
+        key(&mut r, 0xff54, None, Modifiers::default());
+        assert_eq!(chosen(&r), [2], "Down twice");
+        key(&mut r, 0xff52, None, Modifiers::default());
+        assert_eq!(chosen(&r), [1], "Up once");
+        run(&mut r, "quick-search proj 1");
+        assert_eq!(chosen(&r), [0], "a new text goes back to the first");
+        key(&mut r, 0xff54, None, Modifiers::default());
+        key(&mut r, 0xff0d, None, Modifiers::default());
+        assert_eq!(sent.borrow().len(), 1);
+        assert_eq!(sent.borrow()[0].1, "project /proj10", "Enter took the row that was drawn chosen, the second of 'proj 1', 'proj 10'..");
+    }
+    /// The list shrinks under the cursor (a new model, the same text): the last row is the chosen one and Enter takes it.
+    #[test]
+    fn a_list_that_shrinks_under_the_cursor_keeps_a_chosen_row() {
+        let (mut r, sent) = window("k2-shrink");
+        let chosen = |r: &Rig| r.ui.quick_branch().unwrap().children[1].children[0].children.iter().enumerate().filter(|(_, n)| n.behave.selected).map(|(k, _)| k).collect::<Vec<_>>();
+        run(&mut r, "select-session 0;quick-open;quick-search proj 1");
+        for _ in 0..5 { key(&mut r, 0xff54, None, Modifiers::default()); }
+        assert_eq!(chosen(&r), [5]);
+        let mut model = r.ui.model.clone();
+        model.projects.retain(|p| p.id <= 110);
+        model.index.projects.retain(|p| p.id <= 110);
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(chosen(&r), [1], "'proj 1' and 'proj 10' are left: the last is chosen");
+        key(&mut r, 0xff0d, None, Modifiers::default());
+        assert_eq!(sent.borrow().len(), 1, "Enter takes it");
     }
     fn typed_enter(r: &mut Rig, s: &str) {
         r.ui.run_script(ScriptAction::Quick(Step::Open), &mut r.cx);

@@ -1,4 +1,4 @@
-use rustam_tree::{Align, Edges, Fills, Justify, Key, Kind, Leaf, Node, Offset, SizePx, TermSpec, TreeState};
+use rustam_tree::{Align, Edges, Fills, ImageSource, ImageSpec, Justify, Key, Kind, Leaf, Node, Offset, ScrollAxis, ScrollSpec, SizePx, TermSpec, TreeState};
 use super::bar::{self, Bars};
 use super::model::{Card, Model, SessionRow, Status, split_sections};
 use super::text::rgba;
@@ -348,12 +348,18 @@ pub const READ_TAB: &str = "read-tab";
 pub const DROP_TAB: &str = "drop-tab";
 /// The card of a tab without a session (the old hub's dormant card): its title, what is known of it, and "Resume session",
 /// "Read transcript" (the reader of the row's transcript, when there is one) and "Discard".
-fn dead_card(card: &Card, row: &SessionRow) -> Node {
-    let mut work = panel(Key::from_text("dead-card"), None, Vec::new());
-    work.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
-    work.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
+/// Under the buttons, the last screen of the program (`screen`: the picture's size in device pixels, when the card has one and
+/// it was made): its caption and the picture at its size, scaled down to the card's width when wider; the card then scrolls.
+pub(super) fn dead_card(card: &Card, row: &SessionRow, screen: Option<(u32, u32)>, state: &ViewState) -> Node {
+    let mut work_panel = panel(Key::from_text("dead-card"), None, Vec::new());
+    work_panel.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
+    work_panel.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
     // The buttons keep their width (the column would stretch them across the work area).
-    work.flex.gap = 6.0; work.flex.align = Align::Start;
+    work_panel.flex.gap = 6.0; work_panel.flex.align = Align::Start;
+    let screen = screen.filter(|_| card.screen.is_some());
+    let mut body = Node::new(Key::from_text("dead-body"), Kind::Col);
+    body.size.w = fill(); body.flex.gap = 6.0; body.flex.align = Align::Start;
+    let work = &mut body;
     work.children.push(text(Key::from_text("dead-title"), card.title.as_str(), TEXT, 20.0, true));
     for (i, line) in card.lines.iter().enumerate() {
         work.children.push(text(Key::from_text("dead-line").child_number(i as u64), line.as_str(), MUTED, 13.0, true));
@@ -361,10 +367,33 @@ fn dead_card(card: &Card, row: &SessionRow) -> Node {
     let mut resume = text_button(Key::from_text(RESUME_TAB), "Resume session");
     if card.no_id { resume.behave.tooltip = Some("No conversation id was recorded for this tab".into()); }
     work.children.push(if card.can_resume { resume } else { dimmed(resume) });
-    let read = text_button(Key::from_text(READ_TAB), "Read transcript");
+    let mut read = text_button(Key::from_text(READ_TAB), "Read transcript");
+    if row.transcript.is_none() { read.behave.tooltip = Some("No transcript was found for this tab".into()); }
     work.children.push(if row.transcript.is_some() { read } else { dimmed(read) });
     work.children.push(text_button(Key::from_text(DROP_TAB), "Discard"));
-    work
+    let Some((w, h)) = screen else { work_panel.children = body.children; return work_panel };
+    body.children.push(text(Key::from_text("dead-screen-caption"), "Last screen", MUTED, 13.0, true));
+    // The room the picture has: the work area less the card's padding and the frame's (device pixels).
+    let px = |logical: f32| rustam_tree::logical_px(logical, state.scale120);
+    let room = (state.work_width_px() - px(2.0 * 26.0) - px(2.0 * 9.0)).max(1) as u32;
+    let (w, h) = super::card_screen::fit(w, h, room);
+    let logical = |device: u32| device as f32 * 120.0 / state.scale120.max(1) as f32;
+    let mut picture = Node::new(Key::from_text("dead-screen"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Raster(super::card_screen::SCREEN_ASSET), tint: None, round: false })));
+    picture.size.w = fixed(logical(w)); picture.size.h = fixed(logical(h));
+    // The terminal's own ground, a 1 px border and 8 px of padding.
+    let mut frame = Node::new(Key::from_text("dead-screen-frame"), Kind::Col);
+    frame.style.fill = Some(Fills { normal: BG, hover: None, pressed: None, disabled: None, selected: None });
+    frame.style.stroke = Some(rustam_tree::Stroke { color: rgba(40, 46, 52), width: 1.0 });
+    frame.style.padding = Edges { left: 9.0, top: 9.0, right: 9.0, bottom: 9.0 };
+    frame.children.push(picture);
+    body.children.push(frame);
+    // The card scrolls when it is higher than the work area.
+    body.style.padding = Edges { left: 0.0, top: 0.0, right: 0.0, bottom: 26.0 };
+    let mut scroll = Node::new(Key::from_text("dead-scroll"), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
+    scroll.size.w = fill(); scroll.size.h = fill();
+    scroll.children.push(body);
+    work_panel.children.push(scroll);
+    work_panel
 }
 #[cfg(test)]
 pub fn view(model: &Model, state: &ViewState) -> Node { view_with(model, state, None, Chrome::default()) }
@@ -376,6 +405,8 @@ pub struct Chrome {
     pub search_field: Option<Node>, pub search_rows: Option<Vec<(f32, Node)>>,
     /// Which pinned and open rows may be dragged and where the line of a drag shows (made by `reorder.rs`).
     pub reorder: super::reorder::Lanes,
+    /// The size in device pixels of the picture of the shown card's last screen (`card_screen.rs`), when there is one.
+    pub card_screen: Option<(u32, u32)>,
 }
 /// The tooltip of the session column's "+": the old hub's header button "New session" (`window.rs:117`), which this
 /// "+" stands in for (its own column "+" said only "New session", `workspace.rs:89`).
@@ -496,7 +527,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
         return root;
     }
     if let Some(node) = reader { root.children.push(node); return root; }
-    if let Some((card, row)) = selected_row(model, state).and_then(|row| row.card.as_ref().map(|c| (c, row))) { root.children.push(dead_card(card, row)); return root; }
+    if let Some((card, row)) = selected_row(model, state).and_then(|row| row.card.as_ref().map(|c| (c, row))) { root.children.push(dead_card(card, row, chrome.card_screen, state)); return root; }
     if let Some((row, pid)) = selected_foreign(model, state).and_then(|row| row.foreign_pid.map(|pid| (row, pid))) { root.children.push(foreign_card(row, pid)); return root; }
     let selected = model.projects.iter().find(|p| p.id == state.selected_project);
     let mut work = panel(Key::from_text("work-panel"), None, Vec::new());

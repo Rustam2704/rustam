@@ -88,6 +88,7 @@ mod testing;
 use self::{attach::*, compose::*, field::*, host::*, page::*, select::*};
 pub(super) use self::{attach::Thumbs, host::Host};
 pub(super) use self::field::{FieldPointer, ViewPointer, field_pos, view_spot};
+pub(super) use self::select::EDGE_STEP;
 
 /// The key of the "Tool output" switch in the reader's bar.
 pub const READER_TOOLS: &str = "reader-tools";
