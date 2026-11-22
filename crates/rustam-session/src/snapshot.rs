@@ -152,12 +152,12 @@ fn put_cell(o: &mut Out, cell: &Cell, col: usize, cols: usize, keep_pending: boo
     for z in cell.zerowidth().unwrap_or(&[]) { o.put(z.encode_utf8(&mut utf8).as_bytes()); }
 }
 
-/// History (if any) and screen of `grid`, oldest row first. The receiver's cursor must be at the
+/// History (if `history`) and screen of `grid`, oldest row first. The receiver's cursor must be at the
 /// top left of an empty screen with default attributes.
-fn rows(o: &mut Out, grid: &Grid<Cell>) {
+fn rows(o: &mut Out, grid: &Grid<Cell>, history: bool) {
     let cols = grid.columns();
     if cols == 0 { return; }
-    let top = -(grid.history_size() as i32);
+    let top = if history { -(grid.history_size() as i32) } else { 0 };
     let bottom = grid.screen_lines() as i32 - 1;
     let blank = Cell::default();
     let plain = Pen::plain();
@@ -261,7 +261,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>) -> Vec<Vec<u8>> {
     o.put(b"\x1b[0m\x1b[H");
 
     // 2. Primary screen with history.
-    rows(&mut o, primary);
+    rows(&mut o, primary, true);
 
     // 3. Keyboard stacks. The stack of the screen that is not shown is filled by visiting it.
     if !alt && !alt_stack.is_empty() {
@@ -281,7 +281,7 @@ pub fn snapshot<T: EventListener>(term: &Term<T>) -> Vec<Vec<u8>> {
         o.put(b"\x1b[H");
         let plain = Pen::plain();
         o.set_pen(&plain);
-        rows(&mut o, term.grid());
+        rows(&mut o, term.grid(), true);
         term.grid()
     } else {
         primary
@@ -349,6 +349,19 @@ pub fn snapshot<T: EventListener>(term: &Term<T>) -> Vec<Vec<u8>> {
 
     if !o.buf.is_empty() { o.chunks.push(std::mem::take(&mut o.buf)); }
     o.chunks
+}
+
+/// The visible screen only (the alternate one while it is shown), no history: a stream that an EMPTY core of
+/// the same size turns into the same rows, colours and attributes. No modes, titles or cursor: it is what the
+/// card of an ended session draws. Pieces are joined; the stream is valid UTF-8 (cells are written as characters,
+/// everything else is ASCII).
+pub fn screen_snapshot<T: EventListener>(term: &Term<T>) -> Vec<u8> {
+    let mut o = Out { chunks: Vec::new(), buf: Vec::new(), pen: Pen::plain(), charsets: ASCII };
+    o.put(b"\x1b[0m\x1b[H");
+    rows(&mut o, term.grid(), false);
+    o.set_pen(&Pen::plain());
+    o.chunks.push(std::mem::take(&mut o.buf));
+    o.chunks.concat()
 }
 
 fn active_stack_top<T>(term: &Term<T>) -> u8 {

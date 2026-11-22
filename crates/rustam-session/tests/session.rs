@@ -508,3 +508,54 @@ fn end_all_kills_a_program_that_ignores_term_after_the_grace_period() {
     assert!(started.elapsed() >= Duration::from_millis(2900), "killed before the grace period was over: {:?}", started.elapsed());
     session.wait();
 }
+
+/// The next `end` record the session journals, whole (bytes, not text).
+fn end_record(journal: &std::os::unix::net::UnixDatagram) -> Vec<u8> {
+    journal.set_nonblocking(false).unwrap();
+    journal.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let mut buffer = vec![0u8; 262144];
+    loop {
+        let size = journal.recv(&mut buffer).expect("no end record in time");
+        if buffer[..size].windows(b"RUSTAM_EVENT=end\n".len()).any(|w| w == b"RUSTAM_EVENT=end\n") {
+            return buffer[..size].to_vec();
+        }
+    }
+}
+
+fn has(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// RU-45 / RU-33: the program prints a coloured line and exits while a view is connected; the record of the end
+/// carries the last screen, with the colour escape and the text, and its size.
+#[test]
+fn the_end_record_carries_the_last_screen() {
+    let dir = TempDir::new("ru45-screen");
+    let journal = journal_receiver(&dir.path().join("journal"));
+    let script = "sleep 1; printf '\\033[31mLASTLINE идея\\033[0m\\n'";
+    let mut session = spawn_session(&dir, "efefefefefef", "80", "100", &["sh", "-c", script]);
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    let record = end_record(&journal);
+    assert!(has(&record, b"RUSTAM_SCREEN_SIZE=80x24\n"), "no size field");
+    assert!(has(&record, b"RUSTAM_SCREEN\n"), "the screen field is not in the binary form");
+    assert!(has(&record, "\x1b[0;31mLASTLINE идея".as_bytes()), "no coloured last line in the record");
+    read_until_closing(&mut stream);
+    session.wait();
+}
+
+/// A screen stream over the limit is left out; the end record still goes.
+#[test]
+fn an_oversized_last_screen_is_left_out_of_the_end_record() {
+    let dir = TempDir::new("ru45-big");
+    let journal = journal_receiver(&dir.path().join("journal"));
+    let script = "sleep 1; awk 'BEGIN{for(i=0;i<1920;i++) printf \"\\033[38;2;%d;%d;%dm\\033[48;2;%d;%d;%dmx\", i%256,(i*7)%256,(i*13)%256,(i*3)%256,(i*5)%256,(i*11)%256}'";
+    let mut session = spawn_session(&dir, "f0f0f0f0f0f0", "80", "100", &["sh", "-c", script]);
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    let record = end_record(&journal);
+    assert!(has(&record, b"RUSTAM_REASON="), "no reason");
+    assert!(!has(&record, b"RUSTAM_SCREEN"), "an oversized screen was written");
+    read_until_closing(&mut stream);
+    session.wait();
+}
