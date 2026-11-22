@@ -449,6 +449,10 @@ impl Data {
         }
         self.start_load();
     }
+    /// The window itself changed the set of transcripts (a conversation went to the trash or to another project's
+    /// folder): the lists are read again, as the old hub's `reload()` after its delete and its move. No watch tells
+    /// this: the folders of transcripts are not watched.
+    pub fn transcripts_changed(&mut self) { self.start_load(); }
     /// One load runs, at most one more waits.
     fn start_load(&mut self) {
         if self.running { self.pending = true; return; }
@@ -730,6 +734,14 @@ mod registry_tests {
     fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default(), session_counters: Default::default() })))); }
     fn loads(data: &Data) -> u64 { data.stats.loads.load(Ordering::Relaxed) }
 
+    #[test]
+    fn a_change_of_the_transcripts_made_by_the_window_starts_a_load() {
+        let (mut data, _receiver, _root) = data();
+        data.transcripts_changed();
+        assert_eq!((loads(&data), data.running, data.pending), (1, true, false));
+        data.transcripts_changed();
+        assert_eq!((loads(&data), data.pending), (1, true), "a load runs: one more waits");
+    }
     #[test]
     fn a_registry_event_starts_a_load_and_a_second_one_during_it_gives_exactly_one_more() {
         let (mut data, _receiver, _root) = data();

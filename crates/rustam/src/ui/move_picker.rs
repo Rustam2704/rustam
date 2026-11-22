@@ -219,7 +219,11 @@ impl Ui {
     pub(super) fn move_done(&mut self, conversation: &str, result: Result<PathBuf, String>, cx: &mut Cx) {
         match result {
             // The conversation's tabs that run nothing go (the original's `close_nonlive_session` after the move).
-            Ok(dest) => { self.close_nonlive(Some(conversation), None, cx); self.toast(format!("Moved to {}", dest.display()), cx) }
+            Ok(dest) => {
+                self.close_nonlive(Some(conversation), None, cx);
+                if let Some(data) = self.data.as_mut() { data.transcripts_changed(); }
+                self.toast(format!("Moved to {}", dest.display()), cx)
+            }
             Err(why) => self.toast_error(why, cx),
         }
     }
