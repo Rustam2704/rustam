@@ -193,8 +193,16 @@ fn claim_on<'l, D: 'l>(
                 let commands = own.commands.iter().map(Command::to_wire).collect::<Result<Vec<_>, _>>()?;
                 let proxy = Proxy::new(&connection, name.as_str(), OBJECT_PATH, INTERFACE)
                     .map_err(|e| e.to_string())?;
+                let before = owner_of(&connection, name.as_str())?;
                 match proxy.call::<_, _, ()>("Run", &(commands, own.activation_token.clone().unwrap_or_default())) {
                     Ok(()) => return Ok(Claim::Forwarded),
+                    // No reply: the owner left without answering (the name is free or taken by another: ask again),
+                    // or it holds the name and does not answer (frozen): that is the launch's error, not a wait.
+                    Err(error) if no_reply(&error) => {
+                        if is_frozen(before.as_deref(), owner_of(&connection, name.as_str())?.as_deref()) {
+                            return Err(NOT_ANSWERING.to_owned());
+                        }
+                    }
                     // The name was owned when it was asked for, so its leaving is (or will be) in `changes`.
                     Err(error) if owner_leaving(&error) => {
                         changes.next().ok_or("the bus closed while the first instance was closing")?;
@@ -239,8 +247,17 @@ fn send_on(bus: zbus::Result<Builder<'_>>, instance: Option<&str>, request: &Req
     };
     let commands = request.commands.iter().map(Command::to_wire).collect::<Result<Vec<_>, _>>()?;
     let proxy = Proxy::new(&connection, name.as_str(), OBJECT_PATH, INTERFACE).map_err(|e| e.to_string())?;
+    let before = owner_of(&connection, name.as_str())?;
     match proxy.call::<_, _, ()>("Run", &(commands, request.activation_token.clone().unwrap_or_default())) {
         Ok(()) => {}
+        // No reply: the window that held the name is gone (for a `Quit`, it has taken it), or it still holds it and
+        // does not answer.
+        Err(error) if no_reply(&error) => {
+            if is_frozen(before.as_deref(), owner_of(&connection, name.as_str())?.as_deref()) {
+                return Err(NOT_ANSWERING.to_owned());
+            }
+            return Ok(if quit { Sent::Delivered } else { Sent::NoWindow });
+        }
         Err(zbus::Error::MethodError(error, ..)) if matches!(error.as_str(),
             "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner") => return Ok(Sent::NoWindow),
         Err(zbus::Error::MethodError(error, ..)) if error.as_str() == "org.freedesktop.DBus.Error.InvalidArgs" => {
@@ -264,11 +281,36 @@ fn owner_leaving(error: &zbus::Error) -> bool {
     let zbus::Error::MethodError(name, text, _) = error else { return false };
     match name.as_str() {
         "org.freedesktop.DBus.Error.Failed" => text.as_deref() == Some(CLOSING),
-        "org.freedesktop.DBus.Error.NoReply" | "org.freedesktop.DBus.Error.ServiceUnknown"
-        | "org.freedesktop.DBus.Error.NameHasNoOwner" => true,
+        "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner" => true,
         _ => false,
     }
 }
+
+/// What a launch says when the name's owner is there and does not answer.
+const NOT_ANSWERING: &str = "the running window does not answer";
+
+/// The call got no reply: the bus says so (`NoReply`), or the caller's own method timeout ran out.
+fn no_reply(error: &zbus::Error) -> bool {
+    match error {
+        zbus::Error::MethodError(name, ..) => name.as_str() == "org.freedesktop.DBus.Error.NoReply",
+        zbus::Error::InputOutput(io) => io.kind() == std::io::ErrorKind::TimedOut,
+        _ => false,
+    }
+}
+
+/// The unique name that owns `name` now; `None`: nobody does.
+fn owner_of(connection: &Connection, name: &str) -> Result<Option<String>, String> {
+    let name = zbus::names::BusName::try_from(name).map_err(|e| e.to_string())?;
+    let bus = DBusProxy::new(connection).map_err(|e| e.to_string())?;
+    match bus.get_name_owner(name) {
+        Ok(owner) => Ok(Some(owner.to_string())),
+        Err(zbus::fdo::Error::NameHasNoOwner(_)) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// A fact of the bus, not a timer: the owner before the call still holds the name after it went unanswered.
+fn is_frozen(before: Option<&str>, after: Option<&str>) -> bool { before.is_some() && before == after }
 
 /// Keeps the bus connection and calloop source alive for the first instance.
 pub struct Instance<'l, D> {
@@ -426,6 +468,34 @@ mod tests {
         second.join().unwrap();
         event_loop.dispatch(Some(std::time::Duration::ZERO), &mut ()).unwrap();
         assert!(taken.borrow().iter().all(|r| r.commands != [Command::Select("/second".into())]), "the closing instance took a request");
+    }
+
+    /// A window that is alive and frozen: it holds the name and never answers `Run`.
+    struct Frozen;
+    #[zbus::interface(name = "dev.rustam.Hub1")]
+    impl Frozen {
+        async fn run(&self, _commands: Vec<WireCommand>, _activation_token: String) -> zbus::fdo::Result<()> {
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_window_that_holds_the_name_and_does_not_answer_is_an_error_not_a_wait() {
+        let bus = PrivateBus::start("frozen");
+        let name = bus_name(Some("frozen")).unwrap();
+        let _owner = Builder::address(bus.address.as_str()).unwrap()
+            .serve_at(OBJECT_PATH, Frozen).unwrap().name(name.as_str()).unwrap().build().unwrap();
+        // The caller's connection gives up on a call after 500 ms: the owner still holds the name afterwards.
+        let short = || Builder::address(bus.address.as_str()).map(|b| b.method_timeout(std::time::Duration::from_millis(500)));
+        let started = std::time::Instant::now();
+        let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: None };
+        let claimed = claim_on(short(), &event_loop.handle(), Some("frozen"), own, |_| {});
+        assert_eq!(claimed.err().as_deref(), Some(NOT_ANSWERING), "claim_on");
+        let quit = Request { commands: vec![Command::Quit], activation_token: None };
+        assert_eq!(send_on(short(), Some("frozen"), &quit), Err(NOT_ANSWERING.to_owned()), "send_on with Quit");
+        assert!(started.elapsed() < std::time::Duration::from_secs(8), "took {:?}", started.elapsed());
     }
 
     #[test]
