@@ -109,9 +109,11 @@ fn chord(keysym: u32, unshifted: u32, mods: Modifiers) -> Option<Chord> {
         _ if mods.ctrl && mods.shift && unshifted == 0x66 => Some(Chord::FocusSearch),
         // As in the old hub: Ctrl+Shift+R the "Quick reference" popup.
         _ if mods.ctrl && mods.shift && unshifted == 0x72 => Some(Chord::QuickReference),
-        0xffc6 if !mods.ctrl => Some(Chord::TogglePanel),
+        // The old hub's accelerators are exact: "F9" is not Shift+F9 and "<Control>1" is not Ctrl+Shift+1 — those go to
+        // the program in the terminal.
+        0xffc6 if !mods.ctrl && !mods.shift => Some(Chord::TogglePanel),
         0xff09 | 0xfe20 if mods.ctrl => Some(Chord::Step(if mods.shift || keysym == 0xfe20 { -1 } else { 1 })),
-        _ if mods.ctrl && (0x31..=0x39).contains(&unshifted) => Some(Chord::Number((unshifted - 0x31) as usize)),
+        _ if mods.ctrl && !mods.shift && (0x31..=0x39).contains(&unshifted) => Some(Chord::Number((unshifted - 0x31) as usize)),
         _ => None,
     }
 }
@@ -1245,6 +1247,9 @@ mod tests {
         assert_eq!(chord(0x78, 0x78, Modifiers { ctrl: true, ..Modifiers::default() }), None, "other keys go to the terminal");
         assert_eq!(chord(0x39, 0x39, Modifiers { ctrl: true, ..Modifiers::default() }), Some(Chord::Number(8)));
         assert_eq!(chord(0x33, 0x33, Modifiers::default()), None, "a digit without Ctrl is typing");
+        assert_eq!(chord(0x23, 0x33, Modifiers { ctrl: true, shift: true, ..Modifiers::default() }), None, "Ctrl+Shift+3 is the terminal's, as in the old hub");
+        assert_eq!(chord(0xffc6, 0xffc6, Modifiers::default()), Some(Chord::TogglePanel));
+        assert_eq!(chord(0xffc6, 0xffc6, Modifiers { shift: true, ..Modifiers::default() }), None, "Shift+F9 is the terminal's, as in the old hub");
     }
     #[test]
     fn a_file_with_a_folded_column_starts_as_a_rail() {
