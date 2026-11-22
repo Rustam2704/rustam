@@ -6,7 +6,7 @@ use std::{
 };
 
 use rustam_data::{
-    load::{load, Paths},
+    load::{load, Paths, Places},
     write::{access, real_config_dir, Access, Registry, Why, TEST_WINDOW},
 };
 
@@ -20,11 +20,14 @@ fn sandbox(name: &str) -> (TestDir, Paths) {
     let root = TestDir::new("t31", name);
     let paths = Paths { config: root.join("cfg").join("rustam"), cache: root.join("cache").join("rustam"), claude: root.join("claude") };
     fs::create_dir_all(&paths.config).unwrap();
+    fs::write(paths.config.join("config.toml"), "roots = []\nexclude = []\n").unwrap();
     fs::create_dir_all(&paths.cache).unwrap();
     fs::create_dir_all(paths.claude.join("projects")).unwrap();
     fs::create_dir_all(paths.claude.join("sessions")).unwrap();
     (root, paths)
 }
+
+fn places(root: &Path, paths: &Paths) -> Places { Places { paths: paths.clone(), ..Places::under(root) } }
 
 fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (u64, Option<SystemTime>)> {
     let mut files = BTreeMap::new();
@@ -73,13 +76,8 @@ fn access_rule() {
     }
 }
 
-/// Set (to the copy's root) only in the child process of `a_project_newer_than_the_open_copy_is_found`.
-const NEWER: &str = "RUSTAM_TEST_NEWER_PROJECT_COPY";
-
 /// A project that appears while a registry is open, with no settings file changed (here a new folder under a root of
-/// the copy's `config.toml`; in the window, a new conversation in a new folder): the open registry pins it, instead of
-/// "project not found" until a restart. Run in a child process whose folders are the copy's, so the environment of
-/// this process is not changed.
+/// the copy's `config.toml`; in the window, a new conversation in a new folder): the open registry pins it.
 #[test]
 fn a_project_newer_than_the_open_copy_is_found() {
     let (root, paths) = sandbox("newer");
@@ -87,22 +85,8 @@ fn a_project_newer_than_the_open_copy_is_found() {
     fs::create_dir_all(&work).unwrap();
     let work = fs::canonicalize(work).unwrap();
     fs::write(paths.config.join("config.toml"), format!("roots = [{:?}]\ndepth = 1\n", work.display().to_string())).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["newer_project_in_the_copy", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
-        .env(NEWER, &*root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_DATA_HOME", root.join("data")).env("RUSTAM_CLAUDE_DIR", &paths.claude)
-        .output().unwrap();
-    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success() && stdout.contains("1 passed"), "in the copy:\n{stdout}\n{stderr}");
-}
-#[test]
-#[ignore = "run by a_project_newer_than_the_open_copy_is_found in a child process with copied folders"]
-fn newer_project_in_the_copy() {
-    let Some(root) = std::env::var_os(NEWER).map(PathBuf::from) else { return };
-    let paths = Paths::from_env();
-    assert!(paths.config.starts_with(&root) && paths.cache.starts_with(&root) && paths.claude.starts_with(&root), "only the copy is written");
     let alpha = project_dir(&root, "alpha");
-    let mut registry = Registry::open(&paths, &access(&paths, false)).expect("open on a copy");
+    let mut registry = Registry::open(&places(&root, &paths), &access(&paths, false)).expect("open on a copy");
     registry.set_pinned(&alpha, true).unwrap();
     let settings = || fs::read(paths.config.join("projects.json")).unwrap();
     let before = settings();
@@ -110,40 +94,22 @@ fn newer_project_in_the_copy() {
     let beta = project_dir(&root, "beta");
     assert_eq!(settings(), before);
     registry.set_pinned(&beta, true).expect("the new project is found");
-    registry.set_title(&beta, Some("Бета".into())).unwrap();
+    registry.set_title(&beta, Some("Beta".into())).unwrap();
     let loaded = load(&paths, false);
     assert!(find(&loaded, &alpha).pinned && find(&loaded, &beta).pinned);
-    assert_eq!(find(&loaded, &beta).title.as_deref(), Some("Бета"));
+    assert_eq!(find(&loaded, &beta).title.as_deref(), Some("Beta"));
     // A folder that is no project stays not found (after its one new reading).
     let nowhere = root.join("nowhere");
     assert_eq!(registry.set_pinned(&nowhere, true).unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
 
-/// Set (to the copy's root) only in the child process of `a_write_waits_for_another_writer_of_the_folder`.
-const LOCKED: &str = "RUSTAM_TEST_LOCKED_COPY";
-
 /// Another writer of the settings folder holds its lock (`flock` on the folder): a write of the registry waits for it,
-/// so the comparison of stamps, the write and the new stamps cannot be split by that writer's write. In a child process
-/// whose folders are the copy's, as above.
+/// so the comparison of stamps, the write and the new stamps cannot be split by that writer's write.
 #[test]
 fn a_write_waits_for_another_writer_of_the_folder() {
     let (root, paths) = sandbox("locked");
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["write_under_a_held_lock_in_the_copy", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
-        .env(LOCKED, &*root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_DATA_HOME", root.join("data")).env("RUSTAM_CLAUDE_DIR", &paths.claude)
-        .output().unwrap();
-    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success() && stdout.contains("1 passed"), "in the copy:\n{stdout}\n{stderr}");
-}
-#[test]
-#[ignore = "run by a_write_waits_for_another_writer_of_the_folder in a child process with copied folders"]
-fn write_under_a_held_lock_in_the_copy() {
     use std::os::fd::AsRawFd;
-    let Some(root) = std::env::var_os(LOCKED).map(PathBuf::from) else { return };
-    let paths = Paths::from_env();
-    assert!(paths.config.starts_with(&root) && paths.cache.starts_with(&root) && paths.claude.starts_with(&root), "only the copy is written");
-    let mut registry = Registry::open(&paths, &access(&paths, false)).expect("open on a copy");
+    let mut registry = Registry::open(&places(&root, &paths), &access(&paths, false)).expect("open on a copy");
     let other = fs::File::open(&paths.config).unwrap();
     // SAFETY: `other` is an open descriptor of the settings folder.
     assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
@@ -169,48 +135,54 @@ fn denied_open_changes_nothing() {
     fs::write(paths.config.join("projects.json"), b"{}").unwrap();
     fs::write(paths.config.join("config.toml"), b"").unwrap();
     let before = snapshot(&root);
-    let denied = Access::Denied("нельзя");
-    match Registry::open(&paths, &denied) {
-        Err(phrase) => assert_eq!(phrase, "нельзя"),
+    let denied = Access::Denied("denied");
+    match Registry::open(&places(&root, &paths), &denied) {
+        Err(phrase) => assert_eq!(phrase, "denied"),
         Ok(_) => panic!("open must fail when access is denied"),
     }
     assert_eq!(snapshot(&root), before);
 }
 
-/// Set (to the copy's root) only in the child process of `writes_on_a_copy_are_seen_by_the_readonly_chain`.
-const CHAIN: &str = "RUSTAM_TEST_READONLY_CHAIN_COPY";
+#[test]
+fn opening_a_missing_registry_writes_it_only_on_the_first_change() {
+    let (root, paths) = sandbox("missing-registry");
+    assert!(!paths.config.join("projects.json").exists());
+    let mut registry = Registry::open(&places(&root, &paths), &access(&paths, false)).unwrap();
+    assert!(!paths.config.join("projects.json").exists(), "opening is not a registry change");
+    assert!(paths.config.join("PROJECTS.md").exists(), "the catalog is still exported");
+    registry.set_session_name("id", "First".into()).unwrap();
+    assert!(paths.config.join("projects.json").exists());
+}
 
-/// `Store::load` takes the folders from the environment, so the writes and readings run in a child process whose
-/// folders are the copy's, as above; the environment of this process (whose tests run in threads beside) is not changed.
+#[test]
+fn a_corrupt_registry_blocks_writes_until_repaired() {
+    let (root, paths) = sandbox("corrupt-registry");
+    let file = paths.config.join("projects.json");
+    let broken = b"{bad json";
+    fs::write(&file, broken).unwrap();
+    let mut registry = Registry::open(&places(&root, &paths), &access(&paths, false)).unwrap();
+    let error = registry.set_session_name("id", "First".into()).unwrap_err().to_string();
+    assert!(error.contains("projects.json cannot be read (") && error.contains("nothing is written until the file is fixed or removed"), "{error}");
+    assert!(registry.delete_session("id", false, &[]).unwrap_err().to_string().contains("projects.json cannot be read"));
+    assert!(registry.move_session("id", &root.join("target"), &[]).unwrap_err().to_string().contains("projects.json cannot be read"));
+    assert!(registry.delete_project(&root.join("home/project"), &[]).unwrap_err().to_string().contains("projects.json cannot be read"));
+    assert_eq!(fs::read(&file).unwrap(), broken);
+    assert!(!fs::read_dir(&paths.config).unwrap().flatten().any(|entry| entry.file_name().to_string_lossy().contains("corrupt")));
+    fs::write(&file, br#"{"projects":{}}"#).unwrap();
+    let mut repaired = Registry::open(&places(&root, &paths), &access(&paths, false)).unwrap();
+    repaired.set_session_name("id", "First".into()).unwrap();
+    assert_eq!(load(&paths, false).session_names.get("id").map(String::as_str), Some("First"));
+}
+
+/// Writes on explicit copy folders are visible to the reader.
 #[test]
 fn writes_on_a_copy_are_seen_by_the_readonly_chain() {
     let (root, paths) = sandbox("copy");
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["readonly_chain_in_the_copy", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
-        .env(CHAIN, &*root).env("XDG_CONFIG_HOME", root.join("cfg")).env("XDG_CACHE_HOME", root.join("cache"))
-        .env("XDG_DATA_HOME", root.join("data")).env("RUSTAM_CLAUDE_DIR", &paths.claude)
-        .output().unwrap();
-    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success() && stdout.contains("1 passed"), "in the copy:\n{stdout}\n{stderr}");
-}
-#[test]
-#[ignore = "run by writes_on_a_copy_are_seen_by_the_readonly_chain in a child process with copied folders"]
-fn readonly_chain_in_the_copy() {
-    let Some(root) = std::env::var_os(CHAIN).map(PathBuf::from) else { return };
-    let paths = Paths::from_env();
-    assert!(paths.config.starts_with(&root) && paths.cache.starts_with(&root) && paths.claude.starts_with(&root), "only the copy is written");
     let alpha = project_dir(&root, "alpha");
     let beta = project_dir(&root, "beta");
-
-    // a process whose environment points elsewhere than `paths` is refused
-    let other = Paths { config: root.join("elsewhere").join("rustam"), ..paths.clone() };
-    let granted = access(&other, false);
-    assert_eq!(granted, Access::Granted(Why::Copy));
-    assert!(Registry::open(&other, &granted).is_err_and(|e| e.contains("is not the one")));
-
     let granted = access(&paths, false);
     assert_eq!(granted, Access::Granted(Why::Copy));
-    let mut registry = Registry::open(&paths, &granted).expect("open on a copy");
+    let mut registry = Registry::open(&places(&root, &paths), &granted).expect("open on a copy");
 
     registry.register_project(&alpha).unwrap();
     registry.register_project(&beta).unwrap();
@@ -238,6 +210,7 @@ fn readonly_chain_in_the_copy() {
     registry.set_archived(&alpha, false).unwrap();
     assert!(!find(&load(&paths, false), &alpha).archived);
 
+    // This title checks the registry's UTF-8 round trip.
     registry.set_title(&alpha, Some("Альфа".into())).unwrap();
     assert_eq!(find(&load(&paths, false), &alpha).title.as_deref(), Some("Альфа"));
     registry.set_title(&alpha, None).unwrap();
@@ -248,26 +221,26 @@ fn readonly_chain_in_the_copy() {
     registry.set_icon(&alpha, None).unwrap();
     assert_eq!(find(&load(&paths, false), &alpha).icon, None);
 
-    registry.set_summary(&alpha, "Сводка про альфу".into()).unwrap();
-    assert_eq!(find(&load(&paths, false), &alpha).summary, "Сводка про альфу");
+    registry.set_summary(&alpha, "Summary of alpha".into()).unwrap();
+    assert_eq!(find(&load(&paths, false), &alpha).summary, "Summary of alpha");
     // A generated summary (`apply_generated_summary`): the owner's text is never replaced, the generated one goes in front.
-    assert!(registry.apply_generated_summary(&alpha, "Сводка про альфу", "Сгенерировано").unwrap());
-    assert_eq!(find(&load(&paths, false), &alpha).summary, "Сгенерировано\n\nСводка про альфу");
+    assert!(registry.apply_generated_summary(&alpha, "Summary of alpha", "Generated").unwrap());
+    assert_eq!(find(&load(&paths, false), &alpha).summary, "Generated\n\nSummary of alpha");
     // An empty field gives way, and then a generated text still shown as stored gives way to the next one ...
-    assert!(!registry.apply_generated_summary(&alpha, "", "Второе").unwrap());
-    assert!(!registry.apply_generated_summary(&alpha, "Второе", "Третье").unwrap());
-    assert_eq!(find(&load(&paths, false), &alpha).summary, "Третье");
+    assert!(!registry.apply_generated_summary(&alpha, "", "Second").unwrap());
+    assert!(!registry.apply_generated_summary(&alpha, "Second", "Third").unwrap());
+    assert_eq!(find(&load(&paths, false), &alpha).summary, "Third");
     // ... but not a field the owner typed in while Claude was writing.
-    assert!(registry.apply_generated_summary(&alpha, "Третье и моё", "Четвёртое").unwrap());
-    assert_eq!(find(&load(&paths, false), &alpha).summary, "Четвёртое\n\nТретье и моё");
+    assert!(registry.apply_generated_summary(&alpha, "Third and my note", "Fourth").unwrap());
+    assert_eq!(find(&load(&paths, false), &alpha).summary, "Fourth\n\nThird and my note");
 
     registry.touch_opened(&alpha).unwrap();
     assert!(find(&load(&paths, false), &alpha).last_opened.is_some());
 
-    registry.set_session_name("sess-1", "первая".into()).unwrap();
+    registry.set_session_name("sess-1", "first".into()).unwrap();
     registry.record_started_name(&alpha, "alpha-7").unwrap();
     let raw: serde_json::Value = serde_json::from_slice(&fs::read(paths.config.join("projects.json")).unwrap()).unwrap();
-    assert_eq!(raw["session_names"]["sess-1"], "первая");
+    assert_eq!(raw["session_names"]["sess-1"], "first");
     let counter = raw["projects"][alpha.to_str().unwrap()]["session_counter"].as_u64();
     assert_eq!(counter, Some(7));
     // The load gives the counters to the window, and the next name is counted from them (the one rule).

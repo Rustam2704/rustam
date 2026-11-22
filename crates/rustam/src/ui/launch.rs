@@ -57,8 +57,8 @@ pub type PluginFn = Box<dyn FnMut() -> Option<PathBuf>>;
 /// build has them (`store::mods::input_redo` writes those that differ or are missing, at each ask). Without it: only
 /// the folder that is already there (`load::existing_input_redo`); a test window writes nothing.
 pub fn plugin_hook(may_write: bool) -> PluginFn {
-    if !may_write { return Box::new(rustam_data::load::existing_input_redo); }
-    Box::new(|| rustam_data::store::mods::input_redo().map_err(|error| eprintln!("rustam: input-redo plugin: {error}")).ok())
+    if !may_write { return Box::new(|| rustam_data::load::existing_input_redo(&rustam_data::load::Places::from_env().data)); }
+    Box::new(|| rustam_data::store::mods::input_redo(&rustam_data::load::Places::from_env().data).map_err(|error| eprintln!("rustam: input-redo plugin: {error}")).ok())
 }
 /// Start a helper program apart from the window (the loop handle is `None` until the window is attached to its loop).
 pub type SpawnFn = Box<dyn FnMut(Option<&LoopHandle<'static, Win>>, std::process::Command) -> io::Result<u32>>;

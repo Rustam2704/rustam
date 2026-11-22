@@ -198,7 +198,7 @@ mod tests {
 
     #[test]
     fn summary_prompt_prefix_marked_as_delegate() {
-        let dir = std::env::temp_dir().join(format!("hub-summary-delegate-{}", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("index", "summary-delegate");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("session.jsonl");
         let prompt_prefix: String = super::super::summary::PROMPT.chars().take(50).collect();
@@ -206,12 +206,11 @@ mod tests {
         fs::write(&path, content).unwrap();
         let meta = parse_session(&path).unwrap();
         assert!(meta.is_delegate);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn a_claude_p_run_is_headless_until_it_is_continued_in_a_terminal() {
-        let dir = std::env::temp_dir().join(format!("hub-headless-{}", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("index", "headless-run");
         fs::create_dir_all(&dir).unwrap();
         let record = |entrypoint: &str| format!("{{\"cwd\":\"/tmp\",\"entrypoint\":\"{entrypoint}\",\"type\":\"user\",\"timestamp\":\"2026-11-12T00:00:00Z\",\"message\":{{\"content\":\"hello\"}}}}\n");
         let path = dir.join("session.jsonl");
@@ -223,12 +222,11 @@ mod tests {
         assert!(!parse_session(&path).unwrap().headless, "the owner took it over in a terminal");
         fs::write(&path, "{\"cwd\":\"/tmp\",\"type\":\"user\",\"timestamp\":\"2026-11-12T00:00:00Z\",\"message\":{\"content\":\"hello\"}}\n").unwrap();
         assert!(!parse_session(&path).unwrap().headless, "a record without the field (an older Claude Code) hides nothing");
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn cache_prunes_deleted_transcripts() {
-        let root = std::env::temp_dir().join(format!("hub-cache-prune-{}", std::process::id()));
+        let root = crate::test_dir::TestDir::new("index", "cache-prune");
         fs::create_dir_all(&root).unwrap();
         let proj = root.join("transcripts/proj");
         fs::create_dir_all(&proj).unwrap();
@@ -253,12 +251,11 @@ mod tests {
         assert_eq!(cache_after.entries.len(), 1);
         assert!(!cache_after.entries.contains_key(&f1));
         assert!(cache_after.entries.contains_key(&f2));
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn first_record_over_256_kib_parses_cwd() {
-        let dir = std::env::temp_dir().join(format!("hub-large-first-{}", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("index", "large-first-record");
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("session.jsonl");
         let long_prompt = "a".repeat(300_000);
@@ -266,7 +263,6 @@ mod tests {
         fs::write(&file, content).unwrap();
         let meta = parse_session(&file).unwrap();
         assert_eq!(meta.cwd, PathBuf::from("/test/my/project"));
-        let _ = fs::remove_dir_all(dir);
     }
 
     fn line(kind: &str, id: &str, text: &str) -> String {

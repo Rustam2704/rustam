@@ -110,10 +110,11 @@ pub fn read(path: &Path, max_blocks: usize) -> io::Result<Transcript> {
 mod tests {
     use super::*;
     fn sample(lines: &[&str], max: usize) -> Transcript {
-        let path = std::env::temp_dir().join(format!("transcript-{}-{:?}.jsonl", std::process::id(), std::thread::current().id()));
+        let dir = crate::test_dir::TestDir::new("transcript", std::thread::current().name().unwrap_or("sample"));
+        let path = dir.join("sample.jsonl");
         std::fs::write(&path, lines.join("\n")).unwrap();
         let result = read(&path, max).unwrap();
-        std::fs::remove_file(path).unwrap(); result
+        result
     }
     #[test] fn string_user() { let t=sample(&[r#"{"type":"user","message":{"content":"hello"}}"#], 10); assert_eq!(t.blocks[0].text,"hello"); }
     #[test] fn array_and_result() { let t=sample(&[r#"{"type":"user","message":{"content":[{"type":"text","text":"hi"},{"type":"tool_result","content":[{"type":"text","text":"done"}]}]}}"#],10); assert!(t.blocks.iter().any(|b| b.role==Role::ToolResult && b.text=="done")); }

@@ -19,8 +19,8 @@ const INPUT_REDO: [(&str, &str); 3] = [
 ];
 
 /// The folder of the input-redo plugin, its files as this build has them (written when they differ or are missing).
-pub fn input_redo() -> io::Result<PathBuf> {
-    let dir = super::data_dir().join("mods").join("input-redo");
+pub fn input_redo(data: &std::path::Path) -> io::Result<PathBuf> {
+    let dir = data.join("mods").join("input-redo");
     for (name, text) in INPUT_REDO {
         let path = dir.join(name);
         if fs::read_to_string(&path).is_ok_and(|have| have == text) { continue; }

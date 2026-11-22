@@ -82,7 +82,7 @@ pub fn run(dirs: &Dirs) -> io::Result<Outcome> {
     if dirs.new_config.symlink_metadata().is_ok() && !import::is_unfinished(&dirs.new_config) {
         return Ok(Outcome::AlreadyThere);
     }
-    let program = crate::ui::Settings::from_config(&load_config(&dirs.old_config.join("config.toml"))).claude_bin;
+    let program = crate::ui::Settings::from_config(&load_config(&dirs.old_config.join("config.toml"), dirs.home.as_deref())).claude_bin;
     let state = dirs.old_config.join("state.json");
     let (tabs, skipped_tabs, state_error) = match fs::read(&state) {
         Ok(bytes) => match old_hub::convert(&bytes, &program) {

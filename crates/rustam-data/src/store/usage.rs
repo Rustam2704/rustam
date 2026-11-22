@@ -169,10 +169,11 @@ fn command(cmd: Command, limit: Duration) -> Result<Vec<u8>, String> {
 /// time it was read and, after an HTTP 429, the time before which the endpoint must not be asked again). The endpoint
 /// rate-limits, and other clients (Claude Code's own /usage) share the limit: a refused or failed read returns the
 /// stored numbers marked with their age, so the gauge never goes blank after a restart.
-fn claude_cache() -> Option<PathBuf> { dirs::cache_dir().map(|d| d.join("rustam").join("claude-usage.json")) }
-fn read_claude_cache() -> Option<Value> { claude_cache().and_then(|p| fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()) }
-fn write_claude_cache(v: &Value) {
-    if let Some(p) = claude_cache() {
+fn claude_cache(places: &crate::load::Places) -> PathBuf { places.paths.cache.join("claude-usage.json") }
+fn read_claude_cache(places: &crate::load::Places) -> Option<Value> { fs::read(claude_cache(places)).ok().and_then(|b| serde_json::from_slice(&b).ok()) }
+fn write_claude_cache(places: &crate::load::Places, v: &Value) {
+    {
+        let p = claude_cache(places);
         let _ = super::atomic_write(&p, v.to_string().as_bytes());
     }
 }
@@ -185,32 +186,32 @@ fn cached_claude(cache: &Value, why: &str) -> Option<Vec<Pool>> {
     for p in &mut pools { p.detail = format!("{} · as of {age} ({why})", p.detail); }
     Some(pools)
 }
-pub fn fetch_claude() -> Result<Vec<Pool>, String> {
+pub fn fetch_claude(places: &crate::load::Places) -> Result<Vec<Pool>, String> {
     let now = Local::now().timestamp();
-    let cache = read_claude_cache().unwrap_or(Value::Null);
+    let cache = read_claude_cache(places).unwrap_or(Value::Null);
     if let Some(until) = cache["retry_after"].as_i64().filter(|t| *t > now) {
         if let Some(pools) = cached_claude(&cache, "rate limited") { return Ok(pools); }
         return Err(format!("Claude usage rate limited for {} s", until - now));
     }
-    let result = request_claude();
+    let result = request_claude(places.home.as_deref());
     match result {
         Ok(body) => match parse_claude(body.as_bytes()) {
-            Ok(pools) => { write_claude_cache(&serde_json::json!({ "body": body, "read_at": now })); Ok(pools) }
+            Ok(pools) => { write_claude_cache(places, &serde_json::json!({ "body": body, "read_at": now })); Ok(pools) }
             // an answer that is no usage answer (an error page sent as a success) is a failed read like any other
             Err(error) => cached_claude(&cache, "last read failed").ok_or(error),
         },
         Err((error, retry)) => {
             let mut cache = if cache.is_object() { cache } else { serde_json::json!({}) };
-            if let Some(secs) = retry { cache["retry_after"] = Value::from(now + secs); write_claude_cache(&cache); }
+            if let Some(secs) = retry { cache["retry_after"] = Value::from(now + secs); write_claude_cache(places, &cache); }
             cached_claude(&cache, if retry.is_some() { "rate limited" } else { "last read failed" }).ok_or(error)
         }
     }
 }
 /// One request to the usage endpoint: the body on HTTP 200; otherwise the error and, for HTTP 429, how many seconds to
 /// wait (the server's Retry-After, at least 60 s, 300 s when it sends none).
-fn request_claude() -> Result<String, (String, Option<i64>)> {
+fn request_claude(home: Option<&Path>) -> Result<String, (String, Option<i64>)> {
     let fail = |e: String| (e, None);
-    let home = dirs::home_dir().ok_or_else(|| fail("home directory missing".into()))?;
+    let home = home.ok_or_else(|| fail("home directory missing".into()))?;
     let credentials = fs::read(home.join(".claude/.credentials.json")).map_err(|_| fail("Claude: re-login needed".into()))?;
     let v: Value = serde_json::from_slice(&credentials).map_err(|_| fail("Claude: re-login needed".into()))?;
     let token = v["claudeAiOauth"]["accessToken"].as_str().ok_or_else(|| fail("Claude: re-login needed".into()))?;
@@ -242,8 +243,8 @@ fn rollout_files(dir: &Path, files: &mut Vec<PathBuf>) {
         }
     }
 }
-pub fn fetch_codex() -> Result<Vec<Pool>, String> {
-    let home = dirs::home_dir().ok_or("home directory missing")?;
+pub fn fetch_codex(home: Option<&Path>) -> Result<Vec<Pool>, String> {
+    let home = home.ok_or("home directory missing")?;
     let mut files = Vec::new(); rollout_files(&home.join(".codex/sessions"), &mut files);
     files.sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
     for path in files {
@@ -260,8 +261,8 @@ pub fn fetch_agy(account: &str) -> Result<Vec<Pool>, String> {
     // a sign-in prompt waits 60 s; it is recognised after 20
     parse_agy(&command(cmd, Duration::from_secs(20))?, account)
 }
-pub fn fetch_flow(account: &str) -> Result<Vec<Pool>, String> {
-    let script = dirs::home_dir().ok_or("home directory missing")?.join("ai/claude/google-gen/flow/run.sh");
+pub fn fetch_flow(home: Option<&Path>, account: &str) -> Result<Vec<Pool>, String> {
+    let script = home.ok_or("home directory missing")?.join("ai/claude/google-gen/flow/run.sh");
     let mut cmd = Command::new(script);
     cmd.args(["credits", "user", "--json"]).env("FLOW_ACCOUNT", account).env("GFLOW_CLI_LEASE_WAIT_SECONDS", "20");
     parse_flow(&command(cmd, Duration::from_secs(60))?, account)
@@ -328,43 +329,4 @@ mod tests {
         assert_eq!(reset_label(later, now), later.format("%a").to_string());
     }
     #[test] fn labels_trim() { assert_eq!(trim_label("A very long bucket name", 14).chars().count(), 14); assert_eq!(trim_label(" ab ", 14), "ab"); }
-    #[test]
-    #[ignore = "queries live account usage; run explicitly with --ignored --nocapture"]
-    fn live_usage_smoke() {
-        std::thread::scope(|scope| {
-            type Fetch = fn() -> Result<Vec<Pool>, String>;
-            let tasks: [(&str, Fetch); 6] = [
-                ("Claude", fetch_claude), ("Codex", fetch_codex),
-                ("Antigravity second", || fetch_agy("second")),
-                ("Antigravity main", || fetch_agy("main")),
-                ("Flow second", || fetch_flow("second")),
-                ("Flow main", || fetch_flow("main")),
-            ];
-            let handles: Vec<_> = tasks.into_iter().map(|(name, fetch)| scope.spawn(move || (name, fetch()))).collect();
-            for handle in handles {
-                let (name, result) = handle.join().unwrap();
-                match result {
-                    Ok(pools) => for p in pools { println!("{name}: [{}] {} | {} | {}", p.short, p.name, p.used_percent.map(|n| format!("{n:.0}%")).unwrap_or_else(|| "—".into()), p.detail); },
-                    Err(error) => println!("{name}: ERROR {error}"),
-                }
-            }
-        });
-    }
-}
-
-#[cfg(test)]
-mod live {
-    /// Not a check: asks every usage source once, as the hub does, and prints what came back.
-    #[test]
-    #[ignore]
-    fn live_usage_sources() {
-        let t = std::time::Instant::now();
-        println!("claude: {:?} ({:?})", super::request_claude().map(|b| b.len()), t.elapsed());
-        for account in ["second", "main"] {
-            let t = std::time::Instant::now(); println!("agy {account}: {:?} ({:?})", super::fetch_agy(account).map(|p| p.len()), t.elapsed());
-            let t = std::time::Instant::now(); println!("flow {account}: {:?} ({:?})", super::fetch_flow(account).map(|p| p.len()), t.elapsed());
-        }
-        let t = std::time::Instant::now();
-        println!("claude agents: {:?} ({:?})", crate::store::read_bg("claude").map(|b| b.len()), t.elapsed());
-    }
 }

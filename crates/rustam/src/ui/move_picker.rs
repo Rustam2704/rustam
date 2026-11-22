@@ -514,7 +514,7 @@ mod tests {
         let work = root.join("work").canonicalize().unwrap();
         let (b, c) = (work.join("b"), work.join("c"));
         for p in [&b, &c] { fs::create_dir_all(p).unwrap(); }
-        let mut seed = Registry::open(&paths, &write::access(&paths, false)).expect("the copy may be written");
+        let mut seed = Registry::open(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &write::access(&paths, false)).expect("the copy may be written");
         for p in [&b, &c] { seed.register_project(p).unwrap(); }
         drop(seed);
         // The conversation `conv-m` of project b, last written two minutes ago (a newer one is refused as active).

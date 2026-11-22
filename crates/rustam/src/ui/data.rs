@@ -464,7 +464,7 @@ impl Data {
         let dir = self.paths.claude.join("sessions");
         std::thread::spawn(move || {
             // `None`: the read panicked; the sessions stay as last read and the next change reads again.
-            let _ = sender.send(std::panic::catch_unwind(|| read_live_with_tasks(&dir)).ok());
+            let _ = sender.send(std::panic::catch_unwind(|| read_live_with_tasks(&rustam_data::load::Places::from_env(), &dir)).ok());
         });
     }
     fn sync_watch(&mut self) {

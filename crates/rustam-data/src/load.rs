@@ -1,6 +1,6 @@
 //! Read the hub's project list. Nothing of the configuration directory is written; the cache of the transcript index
 //! (`cache/index.json`) is written only when the caller has the right to write (`load(paths, true)`).
-use std::{fs, path::PathBuf};
+use std::{fs, path::{Path, PathBuf}};
 
 use crate::store::{self, registry, projects, index, LiveSession, Project};
 
@@ -16,7 +16,54 @@ impl Paths {
         Self {
             config: dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("rustam"),
             cache: dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".")).join("rustam"),
-            claude: store::claude_dir(),
+            claude: std::env::var_os("RUSTAM_CLAUDE_DIR").map(PathBuf::from)
+                .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".claude")),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Places {
+    pub paths: Paths,
+    /// Rustam's data folder, containing trash and plugins.
+    pub data: PathBuf,
+    pub home: Option<PathBuf>,
+    pub claude_json: PathBuf,
+    pub user_cache: Option<PathBuf>,
+    pub user_data: Option<PathBuf>,
+    pub standard: Vec<PathBuf>,
+    pub temp_roots: Vec<PathBuf>,
+}
+
+impl Places {
+    pub fn from_env() -> Self {
+        let paths = Paths::from_env();
+        let home = dirs::home_dir();
+        let user_cache = dirs::cache_dir();
+        let user_data = dirs::data_dir();
+        let norm = |p: PathBuf| fs::canonicalize(&p).unwrap_or(p);
+        let standard = [user_cache.clone(), dirs::config_dir(), user_data.clone(), dirs::data_local_dir(),
+            dirs::download_dir(), dirs::desktop_dir(), dirs::document_dir(), dirs::picture_dir(),
+            dirs::video_dir(), dirs::audio_dir(), dirs::public_dir(), dirs::template_dir()]
+            .into_iter().flatten().collect();
+        let mut temp_roots = vec![std::env::temp_dir(), PathBuf::from("/tmp"), PathBuf::from("/var/tmp")];
+        if let Some(cache) = &user_cache { temp_roots.push(cache.clone()); }
+        Self {
+            paths,
+            data: user_data.clone().unwrap_or_else(|| PathBuf::from(".")).join("rustam"),
+            claude_json: std::env::var_os("RUSTAM_CLAUDE_JSON").map(PathBuf::from)
+                .unwrap_or_else(|| home.clone().unwrap_or_else(|| PathBuf::from(".")).join(".claude.json")),
+            home, user_cache, user_data, standard,
+            temp_roots: temp_roots.into_iter().map(norm).collect(),
+        }
+    }
+
+    pub fn under(root: &Path) -> Self {
+        Self {
+            paths: Paths { config: root.join("config/rustam"), cache: root.join("cache/rustam"), claude: root.join("claude") },
+            data: root.join("data/rustam"), home: Some(root.join("home")), claude_json: root.join("claude.json"),
+            user_cache: Some(root.join("cache")), user_data: Some(root.join("data")),
+            standard: Vec::new(), temp_roots: Vec::new(),
         }
     }
 }
@@ -28,7 +75,7 @@ pub struct Loaded {
     pub live: Vec<LiveSession>,
     pub registry_unreadable: Option<String>,
     /// The hub's names of conversations (the registry's `session_names`), by Claude Code's id; empty when the registry
-    /// could not be read (it is not read twice: `registry::load` sets a broken file aside, which is a write).
+    /// could not be read.
     pub session_names: std::collections::BTreeMap<String, String>,
     /// The counters of the names of new sessions (the registry's `session_counter` of each record), by the record's
     /// canonical folder: what the next name is counted from (`store::next_session_name`). Empty with `session_names`.
@@ -41,10 +88,10 @@ pub struct Loaded {
 pub fn load(paths: &Paths, write_cache: bool) -> Loaded {
     let config_path = paths.config.join("config.toml");
     // load_config initializes a missing file. Use the same in-memory default in that case.
-    let config = if config_path.exists() { projects::load_config(&config_path) } else { projects::Config::default() };
+    let places = Places { paths: paths.clone(), ..Places::from_env() };
+    let config = if config_path.exists() { projects::load_config(&config_path, places.home.as_deref()) } else { projects::Config::default() };
     let registry_path = paths.config.join("projects.json");
-    // The bytes read once are the registry (a second read could meet another writer's half and set the file aside as
-    // corrupt): both forms the store reads, the current one and the older map of projects.
+    // The bytes read once are the registry: both the current form and the older map of projects are accepted.
     let (registry, registry_unreadable) = match fs::read(&registry_path) {
         Ok(bytes) => match serde_json::from_slice::<registry::Registry>(&bytes) {
             Ok(registry) => (registry, None),
@@ -60,7 +107,7 @@ pub fn load(paths: &Paths, write_cache: bool) -> Loaded {
         .map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
     let (mut sessions, _) = index::scan_project_dirs(&transcripts, &paths.cache.join("index.json"), write_cache);
     sessions.retain(|s| !s.headless);
-    let projects = projects::discover(&config, sessions, &registry);
+    let projects = projects::discover(&config, sessions, &registry, &places);
     let live = store::read_live(&paths.claude.join("sessions"));
     let session_counters = registry.projects.iter().map(|(path, record)| (path.clone(), record.session_counter)).collect();
     Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_counters }
@@ -68,8 +115,8 @@ pub fn load(paths: &Paths, write_cache: bool) -> Loaded {
 
 /// The folder of the input-redo plugin when it is already in the hub's data folder (`store::mods::input_redo` writes
 /// it; this only looks, for a window without the right to write: a test window never writes into the data folder).
-pub fn existing_input_redo() -> Option<PathBuf> {
-    let dir = dirs::data_dir()?.join("rustam").join("mods").join("input-redo");
+pub fn existing_input_redo(data: &Path) -> Option<PathBuf> {
+    let dir = data.join("mods").join("input-redo");
     dir.join(".claude-plugin").join("plugin.json").is_file().then_some(dir)
 }
 
@@ -84,6 +131,7 @@ mod tests {
         let paths = Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") };
         fs::create_dir_all(&paths.config).unwrap();
         fs::create_dir_all(&paths.claude).unwrap();
+        fs::write(paths.config.join("config.toml"), "roots = []\nexclude = []\n").unwrap();
         (paths, root)
     }
 

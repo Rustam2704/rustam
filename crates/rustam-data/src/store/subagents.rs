@@ -43,15 +43,15 @@ fn apply_record(record: &serde_json::Value, since: Option<&str>, pending: &mut H
 }
 
 /// The transcript Claude Code writes for session `session_id` started in `cwd`.
-pub fn transcript_path(cwd: &Path, session_id: &str) -> PathBuf {
-    super::claude_dir().join("projects").join(super::sessions_fs::encode(cwd)).join(format!("{session_id}.jsonl"))
+pub fn transcript_path(claude: &Path, cwd: &Path, session_id: &str) -> PathBuf {
+    claude.join("projects").join(super::sessions_fs::encode(cwd)).join(format!("{session_id}.jsonl"))
 }
 
 /// Claude Code's task output files: `<cache>/claude-tmp/claude-<uid>/<encoded cwd>/<session id>/tasks/<task id>.output`.
-pub fn tasks_dir(cwd: &Path, session_id: &str) -> Option<PathBuf> {
+pub fn tasks_dir(user_cache: Option<&Path>, cwd: &Path, session_id: &str) -> Option<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let uid = fs::metadata("/proc/self").ok()?.uid();
-    Some(dirs::cache_dir()?.join("claude-tmp").join(format!("claude-{uid}")).join(super::sessions_fs::encode(cwd)).join(session_id).join("tasks"))
+    Some(user_cache?.join("claude-tmp").join(format!("claude-{uid}")).join(super::sessions_fs::encode(cwd)).join(session_id).join("tasks"))
 }
 
 /// A background command Claude Code killed (Esc, a stop, its own cleanup) gets no `<task-notification>` and no transcript
@@ -99,11 +99,11 @@ pub fn detect_running_tasks(path: &Path, since: Option<&str>, tracker: &mut Task
 }
 
 /// `since`: the live process start (RFC 3339, UTC, millisecond precision like the transcript timestamps).
-pub fn has_running_tasks(cwd: &Path, session_id: &str, since: Option<&str>) -> bool {
-    let path = transcript_path(cwd, session_id);
+pub fn has_running_tasks(places: &crate::load::Places, cwd: &Path, session_id: &str, since: Option<&str>) -> bool {
+    let path = transcript_path(&places.paths.claude, cwd, session_id);
     static CACHE: OnceLock<Mutex<HashMap<PathBuf, TaskTracker>>> = OnceLock::new();
     let Ok(mut cache) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() else { return false };
-    let tasks = tasks_dir(cwd, session_id);
+    let tasks = tasks_dir(places.user_cache.as_deref(), cwd, session_id);
     detect_running_tasks(&path, since, cache.entry(path.clone()).or_default(), tasks.as_deref()).unwrap_or(false)
 }
 
@@ -114,7 +114,8 @@ mod tests {
     fn launch_and_completion_are_tracked_incrementally() {
         let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/background-tasks.jsonl"));
         let lines: Vec<_> = fs::read_to_string(path).unwrap().lines().map(str::to_owned).collect();
-        let copy = std::env::temp_dir().join(format!("hub-background-tasks-{}.jsonl", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("subagents", "launch-completion");
+        let copy = dir.join("background-tasks.jsonl");
         fs::write(&copy, format!("{}\n{}\n", lines[0], lines[1])).unwrap();
         let mut tracker = TaskTracker::default();
         assert!(detect_running_tasks(&copy, None, &mut tracker, None).unwrap());
@@ -127,11 +128,10 @@ mod tests {
         writeln!(file, "{}\n{}", lines[2], lines[3]).unwrap();
         assert!(!detect_running_tasks(&copy, None, &mut tracker, None).unwrap());
         assert_eq!(tracker.offset, fs::metadata(&copy).unwrap().len());
-        fs::remove_file(copy).unwrap();
     }
     #[test]
     fn another_process_or_another_file_starts_the_tracker_over() {
-        let dir = std::env::temp_dir().join(format!("hub-tracker-subject-{}", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("subagents", "tracker-subject");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.jsonl");
         let launch = |id: &str| format!("{{\"type\":\"user\",\"timestamp\":\"2026-11-02T10:00:00.000Z\",\"toolUseResult\":{{\"backgroundTaskId\":\"{id}\"}}}}\n");
@@ -149,11 +149,11 @@ mod tests {
         fs::rename(&other, &path).unwrap();
         assert!(detect_running_tasks(&path, None, &mut tracker, None).unwrap());
         assert_eq!(tracker.pending.iter().map(String::as_str).collect::<Vec<_>>(), ["c7"]);
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn lines_without_markers_are_skipped_without_changing_the_result() {
-        let copy = std::env::temp_dir().join(format!("hub-markers-{}.jsonl", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("subagents", "marker-lines");
+        let copy = dir.join("markers.jsonl");
         fs::write(&copy, concat!(
             "{\"type\":\"assistant\",\"message\":{\"content\":\"hello\"}}\n",
             "{\"type\":\"user\",\"toolUseResult\":{\"backgroundTaskId\":\"b1\"}}\n",
@@ -162,7 +162,6 @@ mod tests {
         assert!(detect_running_tasks(&copy, None, &mut tracker, None).unwrap());
         assert_eq!(tracker.pending.len(), 1);
         assert_eq!(tracker.offset, fs::metadata(&copy).unwrap().len());
-        fs::remove_file(copy).unwrap();
     }
     #[test]
     fn stopped_task_is_finished() {
@@ -192,7 +191,7 @@ mod tests {
     fn killed_marker_in_the_output_file_finishes_the_task() {
         let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/background-tasks.jsonl"));
         let lines: Vec<_> = fs::read_to_string(path).unwrap().lines().map(str::to_owned).collect();
-        let dir = std::env::temp_dir().join(format!("hub-killed-{}", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("subagents", "killed-marker");
         fs::create_dir_all(&dir).unwrap();
         let copy = dir.join("t.jsonl");
         fs::write(&copy, format!("{}\n{}\n", lines[0], lines[1])).unwrap();
@@ -202,16 +201,5 @@ mod tests {
         for id in &ids { fs::write(dir.join(format!("{id}.output")), "some output\n\n[killed]\n").unwrap(); }
         // the transcript did not change: the marker alone finishes the tasks
         assert!(!detect_running_tasks(&copy, None, &mut tracker, Some(&dir)).unwrap());
-        fs::remove_dir_all(dir).unwrap();
-    }
-    #[test]
-    #[ignore]
-    fn live_background_task_signal() {
-        let cwd = Path::new("/home/user/ai/claude/claude-hub");
-        let id = "f3014830-286c-4e5e-9e45-aff02bc322a9";
-        let path = super::super::claude_dir().join("projects").join(super::super::sessions_fs::encode(cwd)).join(format!("{id}.jsonl"));
-        let mut tracker = TaskTracker::default();
-        let running = detect_running_tasks(&path, None, &mut tracker, None).unwrap();
-        println!("running={running}; signal=toolUseResult launch minus task-notification; pending={:?}", tracker.pending);
     }
 }

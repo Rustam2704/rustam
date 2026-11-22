@@ -87,9 +87,9 @@ impl Source {
     /// The real reading (a file, the network, a program): only a worker thread calls it.
     fn fetch(self) -> Result<Vec<Pool>, String> {
         match self {
-            Source::Claude => store::fetch_claude(), Source::Codex => store::fetch_codex(),
+            Source::Claude => store::fetch_claude(&rustam_data::load::Places::from_env()), Source::Codex => store::fetch_codex(rustam_data::load::Places::from_env().home.as_deref()),
             Source::AgySecond => store::fetch_agy("second"), Source::AgyMain => store::fetch_agy("main"),
-            Source::FlowSecond => store::fetch_flow("second"), Source::FlowMain => store::fetch_flow("main"),
+            Source::FlowSecond => store::fetch_flow(rustam_data::load::Places::from_env().home.as_deref(), "second"), Source::FlowMain => store::fetch_flow(rustam_data::load::Places::from_env().home.as_deref(), "main"),
         }
     }
 }

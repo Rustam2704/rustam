@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{load::Paths, store};
+use crate::{load::{Paths, Places}, store};
 
 /// Why the right to write was given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +34,6 @@ pub enum Access {
 /// The refusal of every right to a test window on the real folders.
 pub const TEST_WINDOW: &str = "This is a test window (--instance): the main rustam window owns the project list.";
 const DENIED_NO_HOME: &str = "Could not find the home folder: changes to the project list are off.";
-const DENIED_ENV: &str = "This process's settings folder is not the one the right was granted for: registry changes are off.";
 
 /// The real home folder: the one the password database names. The environment is not used: a run on a copy
 /// replaces `XDG_CONFIG_HOME` (and `HOME`) on purpose.
@@ -177,10 +176,10 @@ fn empty_trash_guarded(paths: &Paths, main_window: bool, trash: &Path, empty: im
 }
 
 /// Empty the hub's trash for good. The right is checked again here, at the call, for the very folder the store
-/// empties (`trash_root`, from the environment by the store) beside the window's folders `paths`, before anything is
+/// empties (`trash_root`, from `places`) beside the window's folders, before anything is
 /// touched.
-pub fn empty_trash(paths: &Paths, main_window: bool) -> io::Result<store::sessions_fs::TrashUsage> {
-    empty_trash_guarded(paths, main_window, &store::sessions_fs::trash_root(), store::sessions_fs::empty_trash)
+pub fn empty_trash(places: &Places, main_window: bool) -> io::Result<store::sessions_fs::TrashUsage> {
+    empty_trash_guarded(&places.paths, main_window, &store::sessions_fs::trash_root(places), || store::sessions_fs::empty_trash(places))
 }
 
 /// One settings file as the store last saw it: which file (device and inode: an atomic save is a new inode), its
@@ -211,7 +210,7 @@ fn settings_lock(config: &Path) -> io::Result<std::os::fd::OwnedFd> {
 pub struct Registry {
     store: store::Store,
     /// The folders the registry was opened for, kept for the deletion's own check.
-    paths: Paths,
+    places: Places,
     /// The registry was opened as the main window's (`Why::Owner`): the rule of deleting is asked with it.
     main_window: bool,
     /// The settings files as the store read them or as its own last write left them. The store writes the WHOLE
@@ -226,13 +225,19 @@ impl Registry {
     /// wrote them. Asked at every call, not on a timer: a stat per call, a new load only after a change of another
     /// writer.
     fn current(&mut self) {
-        if settings_stamps(&self.paths.config) != self.read { self.reload(); }
+        if settings_stamps(&self.places.paths.config) != self.read { self.reload(); }
     }
     /// Read the store again: the whole transcript scan (`Store::load`). Heavy: the window calls it on a worker
     /// (`ui/registry.rs`), when `behind` says the copy is older than the files or than the window's list.
-    pub fn reload(&mut self) {
-        self.store = store::Store::load();
-        self.read = settings_stamps(&self.paths.config);
+    pub fn reload(&mut self) { self.reload_with(store::Store::load) }
+    /// `reload` with the reading as a parameter. The stamps are taken BEFORE the files are read: the read takes
+    /// seconds (every transcript), and a write of another window that falls into it must show as a difference at the
+    /// next call — stamps taken after it would call a copy read before that write current, and the next write of this
+    /// registry would put the old registry over the other window's change.
+    fn reload_with(&mut self, load: impl FnOnce(&Places) -> store::Store) {
+        let read = settings_stamps(&self.places.paths.config);
+        self.store = load(&self.places);
+        self.read = read;
     }
     /// The copy is older than what it is about to be asked of: another writer changed the settings files since this
     /// copy read or wrote them, or `listed` (the projects of the window's own load, with their conversations) holds a
@@ -240,7 +245,7 @@ impl Registry {
     /// When it says no, the calls of this registry find the files and the list as they are without reading the store
     /// again on their own (`current`, `write_project`).
     pub fn behind(&self, listed: &[store::Project]) -> bool {
-        if settings_stamps(&self.paths.config) != self.read { return true; }
+        if settings_stamps(&self.places.paths.config) != self.read { return true; }
         let projects: std::collections::HashSet<&Path> = self.store.projects().iter().map(|p| p.path.as_path()).collect();
         let sessions: std::collections::HashSet<&str> = self.store.projects().iter().flat_map(|p| p.sessions.iter().map(|s| s.id.as_str())).collect();
         listed.iter().any(|p| !projects.contains(p.path.as_path()) || p.sessions.iter().any(|s| !sessions.contains(s.id.as_str())))
@@ -249,10 +254,11 @@ impl Registry {
     /// and the new stamps are one step for every writer of this folder (`settings_lock`): a write of another window
     /// cannot fall between them, so neither is lost and the stamps are those of this call's own write.
     fn write<T>(&mut self, call: impl FnOnce(&mut store::Store) -> io::Result<T>) -> io::Result<T> {
-        let _lock = settings_lock(&self.paths.config)?;
+        let _lock = settings_lock(&self.places.paths.config)?;
         self.current();
+        self.store.writable()?;
         let result = call(&mut self.store);
-        self.read = settings_stamps(&self.paths.config);
+        self.read = settings_stamps(&self.places.paths.config);
         result
     }
     /// The copy lists `project` (found as the store finds it: by the canonical path).
@@ -268,30 +274,23 @@ impl Registry {
         if !self.knows(project) { self.reload(); }
         self.write(call)
     }
-    /// `Store::load` takes its folders from the process environment (`dirs::config_dir`, `dirs::cache_dir`,
-    /// `RUSTAM_CLAUDE_DIR`), not from an argument; they must be the folders of `paths`. The environment is not
-    /// changed here. Loading writes in the config folder (`config.toml` when missing, `projects.json` when missing,
-    /// `PROJECTS.md`, a renamed corrupt file) and in the cache folder (`index.json`): harmless on a copy, and on the
-    /// real folder done only by the main window, which owns it (`access`).
-    pub fn open(paths: &Paths, access: &Access) -> Result<Registry, String> {
+    /// Open the registry for the folders supplied by the caller. The access rule is checked before loading.
+    pub fn open(places: &Places, access: &Access) -> Result<Registry, String> {
         match access {
             Access::Denied(phrase) => return Err((*phrase).to_owned()),
             Access::Granted(_) => {}
         }
-        let seen = Paths::from_env();
-        if !same_folder(&seen.config, &paths.config) || !same_folder(&seen.cache, &paths.cache) || !same_folder(&seen.claude, &paths.claude) {
-            return Err(DENIED_ENV.to_owned());
-        }
-        let store = store::Store::load();
-        // Taken after the load: a missing `projects.json` or `config.toml` is written by it.
-        let read = settings_stamps(&paths.config);
-        Ok(Registry { store, paths: paths.clone(), main_window: matches!(access, Access::Granted(Why::Owner)), read })
+        // Taken before the load, as in `reload_with`. A missing `config.toml` that the load itself writes is then a
+        // difference too, and costs one more reading at the first call.
+        let read = settings_stamps(&places.paths.config);
+        let store = store::Store::load(places);
+        Ok(Registry { store, places: places.clone(), main_window: matches!(access, Access::Granted(Why::Owner)), read })
     }
 
     /// The right to delete is checked again at the call, before anything is looked up or touched, with the trash folder
-    /// the store takes from the environment.
+    /// the store takes from this registry's places.
     fn delete_guard(&self) -> io::Result<()> {
-        delete_guard_for(&self.paths, self.main_window, &store::sessions_fs::trash_root())
+        delete_guard_for(&self.places.paths, self.main_window, &store::sessions_fs::trash_root(&self.places))
     }
     /// Move the transcript of the conversation `session` (Claude Code's id) to the hub's trash and drop its name.
     /// `closed`: the hub itself just closed the session. `bg`: the background jobs alive now, as the window knows them
@@ -324,12 +323,13 @@ impl Registry {
     /// call again finishes it. The number of conversations moved. The right is checked again here, before anything is
     /// looked up or touched: the rule of deleting, with the home folder of the process among the folders.
     pub fn delete_project(&mut self, project: &Path, bg: &[store::BgSession]) -> io::Result<usize> {
-        project_delete_guard_for(&self.paths, self.main_window,&store::sessions_fs::trash_root(), dirs::home_dir().as_deref())?;
+        project_delete_guard_for(&self.places.paths, self.main_window,&store::sessions_fs::trash_root(&self.places), self.places.home.as_deref())?;
         self.current();
         if !self.knows(project) { self.reload(); }
+        let user_data = self.places.user_data.clone();
         self.write(|store| {
             store.bg = bg.to_vec();
-            store.delete_project(project, |folder| crate::trash::trash(folder).map(|_| ())
+            store.delete_project(project, |folder| crate::trash::trash(folder, user_data.as_deref()).map(|_| ())
                 .map_err(|e| io::Error::other(format!("Could not move {} to the Trash: {e}", folder.display()))))
         })
     }
@@ -340,12 +340,13 @@ impl Registry {
     /// ("Choose another project"), a conversation that runs or that a background agent holds ("Close the session
     /// first"). The right is the right to delete, checked again here before anything is looked up or touched.
     pub fn move_session(&mut self, session: &str, target: &Path, bg_ids: &[String]) -> io::Result<PathBuf> {
-        move_guard_for(&self.paths, self.main_window,&store::sessions_fs::trash_root())?;
+        move_guard_for(&self.places.paths, self.main_window,&store::sessions_fs::trash_root(&self.places))?;
         self.current();
+        self.store.writable()?;
         if !self.store.projects().iter().any(|p| p.sessions.iter().any(|s| s.id == session)) { self.reload(); }
         let found = self.store.projects().iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == session).cloned();
         let Some(found) = found else { return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation is not in the list")) };
-        let moved = store::sessions_fs::move_to_with_bg(&found, target, bg_ids);
+        let moved = store::sessions_fs::move_to_with_bg(&self.places, &found, target, bg_ids);
         // The copy lists the conversations by their folders: after a move (a half-done one too) it is read again, so
         // the next call finds the conversation where it is now.
         self.reload();
@@ -417,6 +418,32 @@ mod tests {
     }
 
     fn temp(name: &str) -> crate::test_dir::TestDir { crate::test_dir::TestDir::new("t39", name) }
+
+    /// Another window writes the registry while this one is reading the store again (the reading takes seconds): the
+    /// copy read before that write must not pass for current, or the next write of this registry erases the other's.
+    #[test]
+    fn a_change_made_while_the_store_was_being_read_is_not_written_over() {
+        let root = temp("read-race");
+        let places = Places::under(&root);
+        fs::create_dir_all(&places.paths.config).unwrap();
+        fs::write(places.paths.config.join("config.toml"), "roots = []\nexclude = []\n").unwrap();
+        let project = |name: &str| { let dir = root.join("work").join(name); fs::create_dir_all(&dir).unwrap(); fs::canonicalize(dir).unwrap() };
+        let (a, b) = (project("a"), project("b"));
+        let granted = access(&places.paths, false);
+        let mut mine = Registry::open(&places, &granted).unwrap();
+        mine.register_project(&a).unwrap();
+        mine.register_project(&b).unwrap();
+        mine.reload_with(|places| {
+            let read_before = store::Store::load(places);
+            let mut other = Registry::open(places, &granted).unwrap();
+            other.set_title(&b, Some("theirs".into())).unwrap();
+            read_before
+        });
+        mine.set_title(&a, Some("mine".into())).unwrap();
+        let on_disk = store::registry::load(&places.paths.config.join("projects.json"));
+        assert_eq!(on_disk.projects[&a].title.as_deref(), Some("mine"));
+        assert_eq!(on_disk.projects[&b].title.as_deref(), Some("theirs"), "the other window's change is still there");
+    }
     fn real_paths() -> Paths {
         let home = real_home().expect("a home folder");
         Paths { config: home.join(".config").join("rustam"), cache: home.join(".cache").join("rustam"), claude: home.join(".claude") }

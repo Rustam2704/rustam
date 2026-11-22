@@ -30,8 +30,8 @@ const STICKY: u32 = 0o1000;
 ///
 /// # Errors
 /// The path does not exist, there is no suitable trash, or the move failed.
-pub fn trash(path: &Path) -> io::Result<Trashed> {
-    let home = dirs::data_dir()
+pub fn trash(path: &Path, user_data: Option<&Path>) -> io::Result<Trashed> {
+    let home = user_data
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no user data folder"))?
         .join("Trash");
     // SAFETY: getuid has no preconditions and cannot fail.

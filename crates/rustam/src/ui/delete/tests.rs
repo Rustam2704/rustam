@@ -192,7 +192,7 @@ fn deleting_a_project_asks_with_the_originals_words_and_shows_the_home_project_a
     run(&mut r, "overview-delete");
     let (title, body) = alert(&r);
     assert_eq!(title, "Delete project p?");
-    assert_eq!(body, format!("The folder {} is moved to the Trash and its Claude session history to {}.", r.dir.display(), rustam_data::store::sessions_fs::trash_root().display()));
+    assert_eq!(body, format!("The folder {} is moved to the Trash and its Claude session history to {}.", r.dir.display(), rustam_data::store::sessions_fs::trash_root(&rustam_data::load::Places::from_env()).display()));
     let Some(Dialog::Alert { buttons, focus, .. }) = r.ui.dialog.clone() else { unreachable!() };
     assert!(buttons[1].danger && buttons[1].label == "Delete" && focus == 0, "Cancel is the default");
     r.ui.dialog_button(1, &mut r.cx);
@@ -263,7 +263,7 @@ fn project_in_the_copy() {
     let (b, c) = (work.join("b"), work.join("c"));
     for p in [&b, &c] { fs::create_dir_all(p).unwrap(); }
     fs::write(b.join("notes.txt"), "kept in the Trash").unwrap();
-    let mut seed = Registry::open(&paths, &write::access(&paths, false)).expect("the copy may be written");
+    let mut seed = Registry::open(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &write::access(&paths, false)).expect("the copy may be written");
     for p in [&b, &c] { seed.register_project(p).unwrap(); }
     drop(seed);
     // The conversation `conv-d` of project b, last written two minutes ago.

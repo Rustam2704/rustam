@@ -2,9 +2,8 @@ use std::fs;
 
 pub struct Account { pub name: String, pub email: String, pub plan: String }
 
-pub fn read() -> Option<Account> {
-    let path = super::claude_dir().with_file_name(".claude.json");
-    parse(&fs::read(path).ok()?)
+pub fn read(claude_json: &std::path::Path) -> Option<Account> {
+    parse(&fs::read(claude_json).ok()?)
 }
 
 fn parse(bytes: &[u8]) -> Option<Account> {
