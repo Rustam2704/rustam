@@ -1,0 +1,329 @@
+//! Project tasks. `cargo run --release -p xtask -- install [--prefix <dir>]` builds and installs rustam.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+const BINARIES: [&str; 3] = ["rustam", "rustam-ctl", "rustam-session"];
+const ICON_SIZES: [u32; 8] = [16, 24, 32, 48, 64, 128, 256, 512];
+const USAGE: &str = "usage: xtask install [--prefix <dir>]\n\n\
+    install   build rustam, rustam-ctl and rustam-session in release mode and install them\n\
+    \x20         with the launcher and icons (default prefix: $HOME/.local)\n";
+
+/// Directories the installer works with; all of them are passed in.
+struct Layout {
+    /// Directory holding the built binaries.
+    built: PathBuf,
+    /// The `dist` directory of the workspace.
+    dist: PathBuf,
+    /// Absolute destination directory of the binaries.
+    bin: PathBuf,
+    /// Destination data directory (icons, applications).
+    data: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Status {
+    Installed,
+    Unchanged,
+}
+
+#[derive(Debug)]
+struct Step {
+    path: PathBuf,
+    status: Status,
+}
+
+/// One file to install: its content and where it goes.
+struct Item {
+    content: Vec<u8>,
+    dest: PathBuf,
+    mode: u32,
+}
+
+fn lookup_env(name: &str) -> Option<OsString> {
+    std::env::var_os(name)
+}
+
+/// Resolves `(bin, data)` from the optional `--prefix` and the environment.
+fn resolve_dirs(
+    prefix: Option<&Path>,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let home = || {
+        env("HOME")
+            .map(PathBuf::from)
+            .filter(|h| h.is_absolute())
+            .ok_or_else(|| io::Error::other("HOME is not set to an absolute path"))
+    };
+    let (root, data) = match prefix {
+        Some(p) => (p.to_path_buf(), p.join("share")),
+        None => {
+            let root = home()?.join(".local");
+            let data = match env("XDG_DATA_HOME").map(PathBuf::from) {
+                Some(d) if d.is_absolute() => d,
+                _ => root.join("share"),
+            };
+            (root, data)
+        }
+    };
+    Ok((root.join("bin"), data))
+}
+
+fn read_source(path: &Path) -> io::Result<Vec<u8>> {
+    fs::read(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+}
+
+/// Reads every source first, so a missing file leaves nothing written.
+fn collect_items(layout: &Layout) -> io::Result<Vec<Item>> {
+    let mut items = Vec::new();
+    for name in BINARIES {
+        items.push(Item {
+            content: read_source(&layout.built.join(name))?,
+            dest: layout.bin.join(name),
+            mode: 0o755,
+        });
+    }
+    for size in ICON_SIZES {
+        items.push(Item {
+            content: read_source(&layout.dist.join(format!("icons/rustam-{size}.png")))?,
+            dest: layout.data.join(format!("icons/hicolor/{size}x{size}/apps/rustam.png")),
+            mode: 0o644,
+        });
+    }
+    let desktop = String::from_utf8(read_source(&layout.dist.join("rustam.desktop"))?)
+        .map_err(io::Error::other)?
+        .replace("@BIN@", &layout.bin.to_string_lossy());
+    items.push(Item {
+        content: desktop.into_bytes(),
+        dest: layout.data.join("applications/rustam.desktop"),
+        mode: 0o644,
+    });
+    Ok(items)
+}
+
+/// Writes a temporary file beside `item.dest` and renames it over the final name.
+fn write_item(item: &Item) -> io::Result<Status> {
+    if fs::read(&item.dest).is_ok_and(|old| old == item.content) {
+        return Ok(Status::Unchanged);
+    }
+    let dir = item.dest.parent().ok_or_else(|| io::Error::other("destination has no directory"))?;
+    fs::create_dir_all(dir)?;
+    let name = item.dest.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.new-{}", std::process::id()));
+    let result = (|| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(item.mode)
+            .open(&tmp)?;
+        // The creation mode is filtered by the umask; set it exactly.
+        file.set_permissions(fs::Permissions::from_mode(item.mode))?;
+        file.write_all(&item.content)?;
+        file.sync_all()?;
+        fs::rename(&tmp, &item.dest)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result.map(|()| Status::Installed)
+}
+
+fn install_files(layout: &Layout) -> io::Result<Vec<Step>> {
+    let items = collect_items(layout)?;
+    items
+        .iter()
+        .map(|item| write_item(item).map(|status| Step { path: item.dest.clone(), status }))
+        .collect()
+}
+
+fn build(root: &Path) -> io::Result<()> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = Command::new(cargo)
+        .current_dir(root)
+        .args(["build", "--release", "--locked", "-p", "rustam", "-p", "rustam-ctl"])
+        .args(["-p", "rustam-session", "--target-dir"])
+        .arg(root.join("target/install"))
+        .status()?;
+    if status.success() { Ok(()) } else { Err(io::Error::other(format!("build failed: {status}"))) }
+}
+
+fn install(args: &[String]) -> Result<(), String> {
+    let mut prefix: Option<PathBuf> = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--prefix" => {
+                prefix = Some(it.next().ok_or("--prefix needs a directory")?.into());
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    let fail = |e: io::Error| e.to_string();
+    let prefix = match prefix {
+        Some(p) if p.is_relative() => Some(std::env::current_dir().map_err(fail)?.join(p)),
+        p => p,
+    };
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().map_err(fail)?;
+    let (bin, data) = resolve_dirs(prefix.as_deref(), &lookup_env).map_err(fail)?;
+    build(&root).map_err(fail)?;
+    let layout =
+        Layout { built: root.join("target/install/release"), dist: root.join("dist"), bin, data };
+    for step in install_files(&layout).map_err(fail)? {
+        let word = if step.status == Status::Installed { "installed" } else { "unchanged" };
+        println!("{word} {}", step.path.display());
+    }
+    let out = Command::new(layout.bin.join("rustam")).arg("--version").output().map_err(fail)?;
+    print!("{}", String::from_utf8_lossy(&out.stdout));
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("--help" | "-h") => {
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Some("install") => match install(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("xtask: {msg}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => {
+            eprint!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("xtask-test-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Tmp(dir)
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture(tmp: &Tmp) -> Layout {
+        let built = tmp.0.join("built");
+        let dist = tmp.0.join("dist");
+        fs::create_dir_all(&built).unwrap();
+        fs::create_dir_all(dist.join("icons")).unwrap();
+        for name in BINARIES {
+            fs::write(built.join(name), format!("binary {name} v1")).unwrap();
+        }
+        for size in ICON_SIZES {
+            fs::write(dist.join(format!("icons/rustam-{size}.png")), format!("png {size}")).unwrap();
+        }
+        fs::write(dist.join("rustam.desktop"), "Exec=@BIN@/rustam\n").unwrap();
+        Layout { built, dist, bin: tmp.0.join("prefix/bin"), data: tmp.0.join("prefix/share") }
+    }
+
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn fresh_install() {
+        let tmp = Tmp::new("fresh");
+        let l = fixture(&tmp);
+        let steps = install_files(&l).unwrap();
+        assert_eq!(steps.len(), 12);
+        assert!(steps.iter().all(|s| s.status == Status::Installed));
+        for name in BINARIES {
+            assert_eq!(mode(&l.bin.join(name)), 0o755);
+        }
+        for size in ICON_SIZES {
+            let p = l.data.join(format!("icons/hicolor/{size}x{size}/apps/rustam.png"));
+            assert_eq!(fs::read_to_string(&p).unwrap(), format!("png {size}"));
+            assert_eq!(mode(&p), 0o644);
+        }
+        let desktop = fs::read_to_string(l.data.join("applications/rustam.desktop")).unwrap();
+        assert_eq!(desktop, format!("Exec={}/rustam\n", l.bin.display()));
+    }
+
+    #[test]
+    fn second_run_changes_nothing() {
+        let tmp = Tmp::new("again");
+        let l = fixture(&tmp);
+        let first = install_files(&l).unwrap();
+        let inodes: Vec<u64> = first.iter().map(|s| fs::metadata(&s.path).unwrap().ino()).collect();
+        let second = install_files(&l).unwrap();
+        assert!(second.iter().all(|s| s.status == Status::Unchanged));
+        let after: Vec<u64> = second.iter().map(|s| fs::metadata(&s.path).unwrap().ino()).collect();
+        assert_eq!(inodes, after);
+    }
+
+    #[test]
+    fn changed_source_is_replaced_by_rename() {
+        let tmp = Tmp::new("rename");
+        let l = fixture(&tmp);
+        install_files(&l).unwrap();
+        let installed = l.bin.join("rustam");
+        let mut old = fs::File::open(&installed).unwrap();
+        fs::write(l.built.join("rustam"), "binary rustam v2").unwrap();
+        let steps = install_files(&l).unwrap();
+        assert_eq!(steps.iter().filter(|s| s.status == Status::Installed).count(), 1);
+        let mut buf = String::new();
+        old.read_to_string(&mut buf).unwrap();
+        assert_eq!(buf, "binary rustam v1");
+        assert_eq!(fs::read_to_string(&installed).unwrap(), "binary rustam v2");
+        let leftovers = fs::read_dir(&l.bin)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".new-"))
+            .count();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn missing_source_writes_nothing() {
+        let tmp = Tmp::new("missing");
+        let l = fixture(&tmp);
+        fs::remove_file(l.built.join("rustam-ctl")).unwrap();
+        let err = install_files(&l).unwrap_err();
+        assert!(err.to_string().contains("rustam-ctl"));
+        assert!(!l.bin.exists());
+        assert!(!l.data.exists());
+    }
+
+    #[test]
+    fn dirs_from_environment_and_prefix() {
+        let env = |xdg: Option<&'static str>| {
+            move |k: &str| match k {
+                "HOME" => Some(OsString::from("/home/u")),
+                "XDG_DATA_HOME" => xdg.map(OsString::from),
+                _ => None,
+            }
+        };
+        let (bin, data) = resolve_dirs(None, &env(None)).unwrap();
+        assert_eq!(bin, Path::new("/home/u/.local/bin"));
+        assert_eq!(data, Path::new("/home/u/.local/share"));
+        let (_, data) = resolve_dirs(None, &env(Some("/x/data"))).unwrap();
+        assert_eq!(data, Path::new("/x/data"));
+        let (_, data) = resolve_dirs(None, &env(Some("relative"))).unwrap();
+        assert_eq!(data, Path::new("/home/u/.local/share"));
+        let (bin, data) = resolve_dirs(Some(Path::new("/p")), &env(Some("/x/data"))).unwrap();
+        assert_eq!(bin, Path::new("/p/bin"));
+        assert_eq!(data, Path::new("/p/share"));
+    }
+}
