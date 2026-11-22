@@ -34,9 +34,8 @@ pub struct Registry {
     #[serde(default)] pub session_names: BTreeMap<String, String>,
     /// Projects the owner deleted from the hub: `discover` never lists them again (config.toml is owner-edited and untouched).
     #[serde(default)] pub deleted_projects: BTreeSet<PathBuf>,
-    /// Set when the file exists but could not be read (EIO, EMFILE, EACCES): saving is refused so the
-    /// defaults never overwrite the real registry.
-    #[serde(skip)] pub load_failed: bool,
+    /// Why a registry could not be read. Saving is refused so defaults never overwrite it.
+    #[serde(skip)] pub load_error: Option<String>,
 }
 
 pub fn load(path: &Path) -> Registry {
@@ -45,23 +44,19 @@ pub fn load(path: &Path) -> Registry {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Registry::default(),
         Err(e) => {
             eprintln!("Cannot read registry {} (keeping the file, registry is read-only now): {e}", path.display());
-            return Registry { load_failed: true, ..Registry::default() };
+            return Registry { load_error: Some(e.to_string()), ..Registry::default() };
         }
     };
     if let Ok(value) = serde_json::from_slice::<Registry>(&bytes) { return value; }
     if let Ok(projects) = serde_json::from_slice::<BTreeMap<PathBuf, Record>>(&bytes) {
-        return Registry { projects, session_names: BTreeMap::new(), deleted_projects: BTreeSet::new(), load_failed: false };
+        return Registry { projects, session_names: BTreeMap::new(), deleted_projects: BTreeSet::new(), load_error: None };
     }
-    eprintln!("Cannot parse registry {}", path.display());
-    // set aside, the hub starts with an empty registry; if the file could not even be renamed it is still there and
-    // must not be written over: read-only, like a file that could not be read
-    match super::quarantine_corrupt(path) {
-        Ok(()) => Registry::default(),
-        Err(_) => Registry { load_failed: true, ..Registry::default() },
-    }
+    let error = serde_json::from_slice::<Registry>(&bytes).unwrap_err().to_string();
+    eprintln!("Cannot parse registry {}: {error}", path.display());
+    Registry { load_error: Some(error), ..Registry::default() }
 }
 pub fn save(path: &Path, registry: &Registry) -> io::Result<()> {
-    if registry.load_failed { return Err(io::Error::other("projects.json could not be read at startup; not overwriting it")); }
+    if let Some(reason) = &registry.load_error { return Err(io::Error::other(format!("projects.json cannot be read ({reason}); nothing is written until the file is fixed or removed"))); }
     WRITES.fetch_add(1, Ordering::Relaxed);
     super::atomic_write(path, &serde_json::to_vec_pretty(registry)?)
 }
@@ -138,10 +133,10 @@ mod tests {
     }
     #[test]
     fn catalog_work_instructions_and_resume_point() {
-        let path = std::env::temp_dir().join(format!("hub-catalog-{}.md", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("registry", "catalog-instructions");
+        let path = dir.join("PROJECTS.md");
         export_catalog(&path, &[project()]).unwrap();
         let content = fs::read_to_string(&path).unwrap();
-        let _ = fs::remove_file(path);
         assert!(content.contains("/tmp/example/work/new/RESUME.md (resume point)"));
         assert!(content.contains("## How to work with these projects\n"));
         assert!(content.contains("claude --resume <id>"));
@@ -166,7 +161,8 @@ mod tests {
     }
     #[test]
     fn plain_map_registry_loads_and_saves_with_names() {
-        let path = std::env::temp_dir().join(format!("hub-registry-{}.json", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("registry", "plain-map");
+        let path = dir.join("projects.json");
         fs::write(&path, r#"{"/tmp/example":{"title":"Old","summary":"Saved","tags":[],"pinned":false,"archived":false,"last_opened":null}}"#).unwrap();
         let mut registry = load(&path);
         assert_eq!(registry.projects.get(Path::new("/tmp/example")).unwrap().summary, "Saved");
@@ -176,23 +172,25 @@ mod tests {
         let reloaded = load(&path);
         assert_eq!(reloaded.session_names.get("id").map(String::as_str), Some("example-1"));
         assert_eq!(reloaded.projects.get(Path::new("/tmp/example")).unwrap().summary, "Saved");
-        fs::remove_file(path).unwrap();
     }
     #[test]
-    fn corrupt_registry_quarantined_and_defaults_loaded() {
-        let dir = std::env::temp_dir().join(format!("hub-corrupt-registry-{}", std::process::id()));
+    fn corrupt_registry_stays_in_place_and_refuses_writes_until_repaired() {
+        let dir = crate::test_dir::TestDir::new("registry", "corrupt-stays");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("projects.json");
         let bad_bytes = b"{\"projects\": {invalid json";
         fs::write(&path, bad_bytes).unwrap();
         let registry = load(&path);
         assert!(registry.projects.is_empty());
-        assert!(!path.exists());
+        assert_eq!(fs::read(&path).unwrap(), bad_bytes);
         let entries: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
-        assert_eq!(entries.len(), 1);
-        let corrupt_file = &entries[0];
-        assert!(corrupt_file.file_name().unwrap().to_string_lossy().starts_with("projects.json.corrupt-"));
-        assert_eq!(fs::read(corrupt_file).unwrap(), bad_bytes);
-        let _ = fs::remove_dir_all(dir);
+        assert_eq!(entries, vec![path.clone()]);
+        let error = save(&path, &registry).unwrap_err().to_string();
+        assert!(error.contains("projects.json cannot be read") && error.contains("nothing is written until the file is fixed or removed"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), bad_bytes);
+        fs::write(&path, br#"{"projects":{}}"#).unwrap();
+        let repaired = load(&path);
+        assert!(repaired.load_error.is_none());
+        save(&path, &repaired).unwrap();
     }
 }

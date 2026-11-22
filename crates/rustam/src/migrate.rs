@@ -87,7 +87,7 @@ pub fn run(dirs: &Dirs) -> io::Result<Outcome> {
     // `load_config` writes a default file when there is none; the old hub's folder is only read, so a missing file
     // means the defaults without asking it.
     let old_settings = dirs.old_config.join("config.toml");
-    let config = if old_settings.symlink_metadata().is_ok() { load_config(&old_settings) } else { Config::default() };
+    let config = if old_settings.symlink_metadata().is_ok() { load_config(&old_settings, dirs.home.as_deref()) } else { Config::default() };
     let program = crate::ui::Settings::from_config(&config).claude_bin;
     let state = dirs.old_config.join("state.json");
     let (tabs, skipped_tabs, state_error) = match fs::read(&state) {

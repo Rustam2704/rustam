@@ -17,6 +17,7 @@ pub use types::{BgSession, Hit, LiveSession, Project, SessionMeta, Source};
 
 use chrono::Utc;
 use std::{collections::BTreeMap, fs, io::{self, Write}, path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
+use crate::load::Places;
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     // a file the owner keeps elsewhere and links here (dotfiles) is written where it really is: renaming over the
@@ -68,32 +69,12 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     if result.is_err() { let _ = fs::remove_file(&tmp); }
     result
 }
-/// Set a file that cannot be parsed aside under a `.corrupt-<time>` name. `Err`: it is still where it was — the
-/// caller must then not write its own version over it.
-pub fn quarantine_corrupt(path: &Path) -> io::Result<()> {
-    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let mut corrupt_path = path.with_file_name(format!("{name}.corrupt-{stamp}"));
-    let mut n = 1;
-    while corrupt_path.exists() {
-        corrupt_path = path.with_file_name(format!("{name}.corrupt-{stamp}-{n}"));
-        n += 1;
-    }
-    eprintln!("Corrupt or unreadable file {}, renaming to {}", path.display(), corrupt_path.display());
-    fs::rename(path, &corrupt_path).inspect_err(|e| eprintln!("Could not rename {}: {e}", path.display()))
-}
-fn config_dir() -> PathBuf { dirs::config_dir().unwrap_or_else(|| PathBuf::from(".")).join("rustam") }
-fn data_dir() -> PathBuf { dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("rustam") }
-fn cache_dir() -> PathBuf { dirs::cache_dir().unwrap_or_else(|| PathBuf::from(".")).join("rustam") }
-pub fn claude_dir() -> PathBuf { std::env::var_os("RUSTAM_CLAUDE_DIR").map(PathBuf::from)
-    .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".claude")) }
+pub fn claude_dir(places: &Places) -> &Path { &places.paths.claude }
 
 /// Ready list data, handed from the worker thread to the main thread.
 pub struct Scanned {
     config: Config,
     registry: registry::Registry,
-    /// projects.json did not exist when it was read: `assemble` writes the first one.
-    registry_missing: bool,
     projects: Vec<Project>,
     /// `sessions_fs::changes()` when the scan began.
     began_at_change: u64,
@@ -101,26 +82,25 @@ pub struct Scanned {
     began_at_registry_write: u64,
 }
 impl Scanned {
-    fn build(sessions: impl FnOnce() -> Vec<SessionMeta>) -> Self {
+    fn build(places: &Places, sessions: impl FnOnce() -> Vec<SessionMeta>) -> Self {
         let began_at_change = sessions_fs::changes();
         let began_at_registry_write = registry::writes();
-        let config_dir = config_dir();
-        let config = projects::load_config(&config_dir.join("config.toml"));
+        let config_dir = &places.paths.config;
+        let config = projects::load_config(&config_dir.join("config.toml"), places.home.as_deref());
         let registry_path = config_dir.join("projects.json");
-        let registry_missing = !registry_path.exists();
         // Session names are not checked against the scan: a transcript folder that could not be read for one scan
         // says nothing about the names. A name goes when the hub deletes its session (`delete_session`).
         let registry = registry::load(&registry_path);
-        let projects = projects::discover(&config, sessions(), &registry);
+        let projects = projects::discover(&config, sessions(), &registry, places);
         if let Err(error) = registry::export_catalog(&config_dir.join("PROJECTS.md"), &projects) { eprintln!("export catalog: {error}"); }
-        Self { config, registry, registry_missing, projects, began_at_change, began_at_registry_write }
+        Self { config, registry, projects, began_at_change, began_at_registry_write }
     }
     /// A scan result made by hand (tests): these sessions, the config and the registry of the config folder, as of now.
-    pub fn of(sessions: Vec<SessionMeta>) -> Self { Self::build(|| sessions) }
+    pub fn of(places: &Places, sessions: Vec<SessionMeta>) -> Self { Self::build(places, || sessions) }
     /// A scan that read nothing, as of now: for a test of `overtaken` alone (`of` reads and writes the config folder).
     #[cfg(test)]
     pub(crate) fn empty() -> Self {
-        Self { config: Config::default(), registry: registry::Registry::default(), registry_missing: false, projects: Vec::new(),
+        Self { config: Config::default(), registry: registry::Registry::default(), projects: Vec::new(),
             began_at_change: sessions_fs::changes(), began_at_registry_write: registry::writes() }
     }
     /// The hub moved or deleted a transcript, or wrote the registry (pinned, renamed, registered a project…), after
@@ -129,6 +109,7 @@ impl Scanned {
 }
 
 pub struct Store {
+    pub places: Places,
     pub config: Config,
     pub registry: registry::Registry,
     projects: Vec<Project>,
@@ -138,13 +119,13 @@ pub struct Store {
     catalog_path: PathBuf,
 }
 impl Store {
-    pub fn load() -> Self { Self::assemble(Self::scan_transcripts()) }
+    pub fn load(places: &Places) -> Self { Self::assemble(places, Self::scan_transcripts(places)) }
     /// Heavy part (safe on a worker thread): scans transcripts, loads list data, and exports the catalog.
-    pub fn scan_transcripts() -> Scanned {
+    pub fn scan_transcripts(places: &Places) -> Scanned {
         let start = Instant::now();
-        Scanned::build(|| {
-            let projects_dir = claude_dir().join("projects");
-            let (mut sessions, stats) = index::scan(&projects_dir, &cache_dir().join("index.json"));
+        Scanned::build(places, || {
+            let projects_dir = claude_dir(places).join("projects");
+            let (mut sessions, stats) = index::scan(&projects_dir, &places.paths.cache.join("index.json"));
             // sessions of agents and scripts (`claude -p`) are no sessions of the owner's: not listed, and their folders
             // are no projects (owner 12.11: "if I need a session to be seen I make it by hand")
             sessions.retain(|s| !s.headless);
@@ -153,16 +134,14 @@ impl Store {
             sessions
         })
     }
-    /// Light part (main thread): takes the worker's ready data and creates a missing registry once.
-    pub fn assemble(scanned: Scanned) -> Self {
-        let config_dir = config_dir();
+    /// Light part (main thread): takes the worker's ready data.
+    pub fn assemble(places: &Places, scanned: Scanned) -> Self {
+        let config_dir = &places.paths.config;
         let registry_path = config_dir.join("projects.json");
-        let store = Self { config: scanned.config, registry: scanned.registry, projects: scanned.projects, live: Vec::new(), bg: Vec::new(), registry_path, catalog_path: config_dir.join("PROJECTS.md") };
-        if scanned.registry_missing { if let Err(error) = registry::save(&store.registry_path, &store.registry) { eprintln!("save registry: {error}"); } }
-        store
+        Self { places: places.clone(), config: scanned.config, registry: scanned.registry, projects: scanned.projects, live: Vec::new(), bg: Vec::new(), registry_path, catalog_path: config_dir.join("PROJECTS.md") }
     }
     pub fn refresh_live(&mut self) {
-        let mut fresh = read_live(&sessions_dir());
+        let mut fresh = read_live(&sessions_dir(&self.places));
         for s in &mut fresh {
             if let Some(old) = self.live.iter().find(|o| o.session_id == s.session_id) { s.agents = old.agents; s.title = old.title.clone(); }
         }
@@ -193,8 +172,8 @@ impl Store {
     /// The gate of every change to the registry (records, names, counters, the deleted list). A registry that could
     /// not be read at start is never written (`registry::save`), so nothing is changed in memory either: the hub would
     /// show a change that the next start does not have.
-    fn writable(&self) -> io::Result<()> {
-        if self.registry.load_failed { return Err(io::Error::other("projects.json could not be read at startup; registry is read-only")); }
+    pub(crate) fn writable(&self) -> io::Result<()> {
+        if let Some(reason) = &self.registry.load_error { return Err(io::Error::other(format!("projects.json cannot be read ({reason}); nothing is written until the file is fixed or removed"))); }
         Ok(())
     }
     fn mutate(&mut self, path: &Path, f: impl FnOnce(&mut registry::Record, &mut Project)) -> io::Result<()> {
@@ -229,6 +208,7 @@ impl Store {
     }
     /// A newly pinned project goes to the end of the Pinned list; unpinning drops its rank.
     pub fn set_pinned(&mut self, path: &Path, value: bool) -> io::Result<()> {
+        self.writable()?;
         self.writable()?;
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if !self.projects.iter().any(|p| p.path == canonical) { return Err(io::Error::new(io::ErrorKind::NotFound, "project not found")); }
@@ -314,6 +294,7 @@ impl Store {
         self.mutate(&path, |r,p| { r.last_opened=Some(now); p.last_opened=Some(now); })
     }
     pub fn touch_opened(&mut self, path: &Path) -> io::Result<()> {
+        self.writable()?;
         let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let now = Utc::now();
         if let Some(p) = self.projects.iter_mut().find(|p| p.path == path) {
@@ -343,7 +324,7 @@ impl Store {
     pub fn project_delete_blocker(&self, path: &Path) -> Option<String> {
         let norm = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         let path = norm(path);
-        let home = dirs::home_dir().map(|h| norm(&h));
+        let home = self.places.home.as_ref().map(|h| norm(h));
         if home.as_deref() == Some(path.as_path()) { return Some("The home directory project cannot be deleted".into()); }
         // Only an ordinary folder inside home can go to the Trash: never /tmp, system dirs, temp/cache roots, a dot-dir
         // right in home (~/.cache, ~/.config, ~/.local …) or a standard XDG folder (owner 03.11: /tmp showed a Delete button).
@@ -352,12 +333,10 @@ impl Store {
         if path.parent() == Some(home_dir.as_path()) && path.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
             return Some("This is a hidden settings folder in your home directory; it cannot be deleted".into());
         }
-        let standard = [dirs::cache_dir(), dirs::config_dir(), dirs::data_dir(), dirs::data_local_dir(), dirs::download_dir(),
-            dirs::desktop_dir(), dirs::document_dir(), dirs::picture_dir(), dirs::video_dir(), dirs::audio_dir(), dirs::public_dir(), dirs::template_dir()];
-        if standard.into_iter().flatten().map(|d| norm(&d)).any(|d| d.starts_with(&path)) {
+        if self.places.standard.iter().map(|d| norm(d)).any(|d| d.starts_with(&path)) {
             return Some("This is (or contains) a standard folder of your home directory; it cannot be deleted".into());
         }
-        if projects::temp_roots().iter().any(|t| path.starts_with(t)) { return Some("Temporary folders are not deleted as projects".into()); }
+        if self.places.temp_roots.iter().any(|t| path.starts_with(t)) { return Some("Temporary folders are not deleted as projects".into()); }
         let roots: Vec<PathBuf> = self.config.roots.iter().map(|r| norm(r)).collect();
         if roots.contains(&path) { return Some("This is a project root from config.toml; it cannot be deleted".into()); }
         // in the folder or anywhere under it: the whole folder goes to the Trash
@@ -387,15 +366,15 @@ impl Store {
         // The last look before the folder moves is at the session records themselves, not at the store's picture of
         // them: that picture is as old as the last event handled, and a claude started in the folder while the
         // question was on screen is in the records at once.
-        if read_live(&sessions_dir()).iter().any(|l| fs::canonicalize(&l.cwd).unwrap_or_else(|_| l.cwd.clone()).starts_with(&path))
-            || starting_in(&sessions_dir(), &path) {
+        if read_live(&sessions_dir(&self.places)).iter().any(|l| fs::canonicalize(&l.cwd).unwrap_or_else(|_| l.cwd.clone()).starts_with(&path))
+            || starting_in(&sessions_dir(&self.places), &path) {
             return Err(io::Error::other(RUNNING_IN_PROJECT));
         }
         let sessions = self.projects.iter().find(|p| p.path == path)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "project not found"))?.sessions.clone();
         let bg_ids = self.running_bg_ids();
         for s in &sessions {
-            sessions_fs::validate(s, &bg_ids).map_err(|e| io::Error::other(format!("Session \"{}\": {e}", s.title)))?;
+            sessions_fs::validate(&self.places, s, &bg_ids).map_err(|e| io::Error::other(format!("Session \"{}\": {e}", s.title)))?;
         }
         if path.exists() { trash_folder(&path)?; }
         for s in &sessions {
@@ -420,8 +399,9 @@ impl Store {
     /// name stale, so it is the one place a name is removed. `closed`: the hub itself just closed the session (see
     /// `sessions_fs::delete_closed_to_trash`).
     pub fn delete_session(&mut self, session: &SessionMeta, closed: bool) -> io::Result<PathBuf> {
+        self.writable()?;
         let bg_ids = self.running_bg_ids();
-        let trashed = if closed { sessions_fs::delete_closed_to_trash(session, &bg_ids) } else { sessions_fs::delete_to_trash_with_bg(session, &bg_ids) }?;
+        let trashed = if closed { sessions_fs::delete_closed_to_trash(&self.places, session, &bg_ids) } else { sessions_fs::delete_to_trash_with_bg(&self.places, session, &bg_ids) }?;
         // the list follows at once: a project delete that stops at a later session leaves the store saying exactly
         // what is still on disk, so the page shows it and a second Delete works on the real state
         for project in &mut self.projects { project.sessions.retain(|s| s.path != session.path); }
@@ -488,17 +468,17 @@ fn canonical_of_existing_part(path: &Path) -> PathBuf {
 
 const RUNNING_IN_PROJECT: &str = "A claude session is running in this project. Close its sessions first";
 
-pub fn sessions_dir() -> PathBuf { claude_dir().join("sessions") }
+pub fn sessions_dir(places: &Places) -> PathBuf { claude_dir(places).join("sessions") }
 
 /// The one read of "what the claude sessions are doing": `read_live` plus, from each session's transcript, the
 /// running-tasks flag and the generated title. Parses transcripts (tens of MB on the first call): worker thread only,
 /// never the GTK main thread.
-pub fn read_live_with_tasks(dir: &Path) -> Vec<LiveSession> {
+pub fn read_live_with_tasks(places: &Places, dir: &Path) -> Vec<LiveSession> {
     let mut live = read_live(dir);
     for s in &mut live {
         let since = s.started_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-        s.agents = subagents::has_running_tasks(&s.cwd, &s.session_id, Some(&since));
-        s.title = index::ai_title(&subagents::transcript_path(&s.cwd, &s.session_id));
+        s.agents = subagents::has_running_tasks(places, &s.cwd, &s.session_id, Some(&since));
+        s.title = index::ai_title(&subagents::transcript_path(&places.paths.claude, &s.cwd, &s.session_id));
     }
     live
 }
@@ -544,8 +524,8 @@ pub fn read_bg(bin: &str) -> Option<Vec<BgSession>> {
     if !done.status.success() { return None; }
     parse_agents_json(&done.stdout)
 }
-pub fn self_check() {
-    let mut store = Store::load();
+pub fn self_check(places: &Places) {
+    let mut store = Store::load(places);
     store.refresh_live();
     let roots = store.projects.iter().filter(|p| p.source == Source::Roots).count();
     let transcript_cwds: std::collections::HashSet<_> = store.projects.iter()
@@ -582,34 +562,33 @@ pub(crate) mod tests {
         assert!(!without[0].alive());
     }
     use chrono::TimeZone;
-    pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn places(dir: &Path) -> Places { let mut places = Places::under(dir); places.home = Some(dir.to_path_buf()); places }
 
     #[test]
     fn registry_write_overtakes_scan() {
         // the counters are the whole process's and the tests run side by side: only what this test does itself is
         // asserted — after its own write the scan IS overtaken
-        let dir = std::env::temp_dir().join(format!("hub-scan-registry-{}-{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap()));
+        let dir = crate::test_dir::TestDir::new("store", "registry-write-overtakes-scan");
         let scanned = Scanned::empty();
         registry::save(&dir.join("projects.json"), &registry::Registry::default()).unwrap();
         assert!(scanned.overtaken());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn project_icon_mutation_persists_and_read_only_fails() {
-        let dir = std::env::temp_dir().join(format!("hub-icons-{}-{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap()));
+        let dir = crate::test_dir::TestDir::new("store", "project-icon-mutation");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("project"); fs::create_dir_all(&path).unwrap();
         let registry_path = dir.join("projects.json");
         let catalog_path = dir.join("PROJECTS.md");
         let mut registry = registry::Registry::default();
         registry.projects.insert(path.clone(), registry::Record::default());
-        let projects = projects::discover(&Config { roots: vec![], ..Config::default() }, vec![], &registry);
-        let mut store = Store { config: Config::default(), registry, projects, live: vec![], bg: vec![], registry_path: registry_path.clone(), catalog_path };
+        let projects = projects::discover(&Config { roots: vec![], ..Config::default() }, vec![], &registry, &places(&dir));
+        let mut store = Store { places: places(&dir), config: Config::default(), registry, projects, live: vec![], bg: vec![], registry_path: registry_path.clone(), catalog_path };
         store.set_project_icon(&path, Some("icon:folder-symbolic".into())).unwrap();
         assert_eq!(store.projects()[0].icon.as_deref(), Some("icon:folder-symbolic"));
         assert_eq!(registry::load(&registry_path).projects.get(&path).unwrap().icon.as_deref(), Some("icon:folder-symbolic"));
-        store.registry.load_failed = true;
+        store.registry.load_error = Some("test failure".into());
         assert!(store.set_project_icon(&path, None).is_err());
         assert_eq!(store.projects()[0].icon.as_deref(), Some("icon:folder-symbolic"));
         // a registry that is not written is not changed in memory either, whatever the change
@@ -618,17 +597,16 @@ pub(crate) mod tests {
         assert!(store.set_session_name("some-id", "name".into()).is_err() && store.session_name("some-id").is_none());
         assert!(store.record_started_name(&path, "project-7").is_err() && store.next_session_name(&path) == "project-1");
         assert!(store.registration_blocker(&dir.join("not-yet")).is_some());
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn generated_summary_never_replaces_typed_text() {
-        let dir = std::env::temp_dir().join(format!("hub-summary-{}-{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap()));
+        let dir = crate::test_dir::TestDir::new("store", "generated-summary");
         let path = dir.join("project"); fs::create_dir_all(&path).unwrap();
         let mut registry = registry::Registry::default();
         registry.projects.insert(path.clone(), registry::Record::default());
-        let projects = projects::discover(&Config { roots: vec![], ..Config::default() }, vec![], &registry);
-        let mut store = Store { config: Config::default(), registry, projects, live: vec![], bg: vec![], registry_path: dir.join("projects.json"), catalog_path: dir.join("PROJECTS.md") };
+        let projects = projects::discover(&Config { roots: vec![], ..Config::default() }, vec![], &registry, &places(&dir));
+        let mut store = Store { places: places(&dir), config: Config::default(), registry, projects, live: vec![], bg: vec![], registry_path: dir.join("projects.json"), catalog_path: dir.join("PROJECTS.md") };
         let source = |s: &Store| s.registry.projects.get(&path).unwrap().summary_source.clone();
         // the field still shows the seed: the generated text takes its place
         let seed = store.projects()[0].summary.clone();
@@ -647,18 +625,11 @@ pub(crate) mod tests {
         // an emptied field has nothing to keep
         assert!(!store.apply_generated_summary(&path, "  ", "fifth").unwrap());
         assert_eq!((store.projects()[0].summary.as_str(), source(&store).as_str()), ("fifth", "claude"));
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn project_delete_that_stops_half_way_shows_what_is_left_and_finishes_on_the_second_try() {
         use std::os::unix::fs::PermissionsExt;
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // deletable folders must live inside home and outside temp dirs: a fake HOME under target/
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("target/hub-halfway-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let vars = ["HOME", "RUSTAM_CLAUDE_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"];
-        let old: Vec<_> = vars.iter().map(|k| (*k, std::env::var_os(k))).collect();
-        for (k, sub) in vars.iter().zip(["", "claude", "config", "data", "cache"]) { unsafe { std::env::set_var(k, dir.join(sub)); } }
+        let dir = crate::test_dir::TestDir::new("store", "project-delete-halfway");
         let project = fs::canonicalize({ fs::create_dir_all(dir.join("proj")).unwrap(); dir.join("proj") }).unwrap();
         let transcripts = dir.join("claude/projects").join(sessions_fs::encode(&project)); fs::create_dir_all(&transcripts).unwrap();
         // newest first is the order of the delete: s1, then s2 (which will fail), then s3
@@ -672,8 +643,8 @@ pub(crate) mod tests {
         let config = Config { roots: vec![], exclude: vec![], ..Config::default() };
         let registry = registry::Registry::default();
         let (sessions, _) = index::scan(&dir.join("claude/projects"), &dir.join("cache/index.json"));
-        let projects = projects::discover(&config, sessions, &registry);
-        let mut store = Store { config, registry, projects, live: vec![], bg: vec![], registry_path: dir.join("config/rustam/projects.json"), catalog_path: dir.join("config/rustam/PROJECTS.md") };
+        let projects = projects::discover(&config, sessions, &registry, &places(&dir));
+        let mut store = Store { places: places(&dir), config, registry, projects, live: vec![], bg: vec![], registry_path: dir.join("config/rustam/projects.json"), catalog_path: dir.join("config/rustam/PROJECTS.md") };
         fs::create_dir_all(dir.join("config/rustam")).unwrap();
         let listed = |s: &Store| s.projects().iter().find(|p| p.path == project).map(|p| p.sessions.iter().map(|x| x.id.clone()).collect::<Vec<_>>());
         assert_eq!(listed(&store), Some(vec!["s1".to_string(), "s2".into(), "s3".into()]));
@@ -686,8 +657,6 @@ pub(crate) mod tests {
         assert_eq!(store.delete_project(&project, |_| panic!("the folder is already gone")).unwrap(), 2);
         assert_eq!(listed(&store), None);
         assert!(!transcripts.join("s2.jsonl").exists() && !transcripts.join("s3.jsonl").exists());
-        for (k, v) in old { match v { Some(v) => unsafe { std::env::set_var(k, v) }, None => unsafe { std::env::remove_var(k) } } }
-        let _ = fs::remove_dir_all(dir);
     }
     #[test]
     fn search_finds_project_fields_and_session_prompt() {
@@ -698,7 +667,7 @@ pub(crate) mod tests {
             sessions: vec![SessionMeta { id: "abc".into(), path: PathBuf::from("/tmp/abc.jsonl"), cwd: PathBuf::from("/tmp/example"),
                 title: "Calendar".into(), first_prompt: "Add reminders".into(), last_text: "Done".into(),
                 last_activity: stamp, started: stamp, git_branch: None, msg_count: 2, bytes: 100, is_delegate: false, headless: false }] };
-        let store = Store { config: Config::default(), registry: registry::Registry::default(), projects: vec![project],
+        let store = Store { places: Places::under(Path::new("/tmp/example-store")), config: Config::default(), registry: registry::Registry::default(), projects: vec![project],
             live: vec![], bg: vec![], registry_path: PathBuf::new(), catalog_path: PathBuf::new() };
         assert_eq!(store.search("SCHEDULE").len(), 1);
         assert_eq!(store.search("reminders")[0].session_id.as_deref(), Some("abc"));
@@ -706,23 +675,21 @@ pub(crate) mod tests {
     }
     #[test]
     fn a_folder_that_cannot_be_a_project_is_refused_before_it_exists() {
-        let dir = std::env::temp_dir().join(format!("hub-blocker-{}-{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap()));
+        let dir = crate::test_dir::TestDir::new("store", "registration-blocker");
         fs::create_dir_all(dir.join("hidden-x")).unwrap();
         std::os::unix::fs::symlink(dir.join("hidden-x"), dir.join("link")).unwrap();
         let config = Config { roots: vec![], exclude: vec!["hidden-x".into()], ..Config::default() };
-        let store = Store { config, registry: registry::Registry::default(), projects: vec![], live: vec![], bg: vec![],
+        let store = Store { places: places(&dir), config, registry: registry::Registry::default(), projects: vec![], live: vec![], bg: vec![],
             registry_path: dir.join("projects.json"), catalog_path: dir.join("PROJECTS.md") };
         assert!(store.registration_blocker(&dir.join("hidden-x/new")).is_some(), "inside an excluded folder");
         assert!(store.registration_blocker(&dir.join("link/new/deeper")).is_some(), "the same folder through a link");
         assert!(store.registration_blocker(&dir.join("fine/new")).is_none());
         assert!(!dir.join("hidden-x/new").exists() && !dir.join("fine").exists(), "asking creates nothing");
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     #[cfg(unix)]
     fn a_linked_file_is_written_where_it_really_is() {
-        let dir = std::env::temp_dir().join(format!("hub-test-atomic-link-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_dir::TestDir::new("store", "atomic-link");
         fs::create_dir_all(dir.join("real")).unwrap();
         let (real, link) = (dir.join("real/state.json"), dir.join("state.json"));
         fs::write(&real, b"old").unwrap();
@@ -730,11 +697,10 @@ pub(crate) mod tests {
         atomic_write(&link, b"new").unwrap();
         assert!(link.is_symlink(), "the link is still a link");
         assert_eq!(fs::read(&real).unwrap(), b"new");
-        fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn atomic_write_preserves_mode_and_syncs() {
-        let dir = std::env::temp_dir().join(format!("hub-test-atomic-{}", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("store", "atomic-mode");
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("test.txt");
         atomic_write(&target, b"hello").unwrap();
@@ -750,14 +716,13 @@ pub(crate) mod tests {
             let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
-        let _ = fs::remove_dir_all(dir);
     }
 
     /// The rule of a new session's name: the record's counter + 1, a name a live session of the folder has is passed
     /// over, a folder without a record starts at 1, and a link to the folder is the folder (its canonical path).
     #[test]
     fn the_next_name_is_the_counter_plus_one_past_the_live_names_by_the_canonical_folder() {
-        let root = crate::test_dir::TestDir::new("next-name", &std::process::id().to_string());
+        let root = crate::test_dir::TestDir::new("store", "next-name");
         let x = root.join("x");
         fs::create_dir_all(&x).unwrap();
         let x = fs::canonicalize(&x).unwrap();
@@ -777,30 +742,29 @@ pub(crate) mod tests {
 
     #[test]
     fn saturating_counters() {
-        let dir = std::env::temp_dir().join(format!("hub-test-sat-{}", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("store", "saturating-counters");
         fs::create_dir_all(&dir).unwrap();
         let reg_path = dir.join("projects.json");
         let cwd = PathBuf::from("/tmp/saturate");
         let mut reg = registry::Registry::default();
         reg.projects.insert(cwd.clone(), registry::Record { session_counter: u64::MAX, ..Default::default() });
-        let mut store = Store { config: Config::default(), registry: reg, projects: vec![],
+        let mut store = Store { places: places(&dir), config: Config::default(), registry: reg, projects: vec![],
             live: vec![], bg: vec![], registry_path: reg_path, catalog_path: dir.join("PROJECTS.md") };
         let name = store.next_session_name(&cwd);
         assert_eq!(name, "saturate-18446744073709551615");
         store.record_started_name(&cwd, &format!("saturate-{}", u64::MAX)).unwrap();
         assert_eq!(store.registry.projects.get(&cwd).unwrap().session_counter, u64::MAX);
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn touch_opened_debounces_disk_writes_under_60s() {
-        let dir = std::env::temp_dir().join(format!("hub-touch-{}", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("store", "touch-opened");
         fs::create_dir_all(&dir).unwrap();
         let reg_path = dir.join("projects.json");
         let cat_path = dir.join("PROJECTS.md");
         let proj_path = dir.join("p1");
         fs::create_dir_all(&proj_path).unwrap();
-        let mut store = Store { config: Config::default(), registry: registry::Registry::default(), projects: vec![],
+        let mut store = Store { places: places(&dir), config: Config::default(), registry: registry::Registry::default(), projects: vec![],
             live: vec![], bg: vec![], registry_path: reg_path.clone(), catalog_path: cat_path };
         store.touch_opened(&proj_path).unwrap();
         assert!(reg_path.exists());
@@ -811,19 +775,18 @@ pub(crate) mod tests {
         let meta2 = fs::metadata(&reg_path).unwrap().modified().unwrap();
         assert_eq!(meta1, meta2);
 
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn register_project_adds_and_persists() {
-        let dir = std::env::temp_dir().join(format!("hub-register-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = crate::test_dir::TestDir::new("store", "register-project");
         let project_path = dir.join("new-project");
         fs::create_dir_all(&project_path).unwrap();
         let registry_path = dir.join("projects.json");
         let mut config = Config::default();
         config.roots.clear();
         let mut store = Store {
+            places: places(&dir),
             config: config.clone(), registry: registry::Registry::default(), projects: vec![],
             live: vec![], bg: vec![], registry_path: registry_path.clone(),
             catalog_path: dir.join("PROJECTS.md"),
@@ -833,25 +796,17 @@ pub(crate) mod tests {
         assert!(fs::read_to_string(&registry_path).unwrap().contains(&project_path.to_string_lossy().to_string()));
         let registry = registry::load(&registry_path);
         assert!(registry.projects.contains_key(&project_path));
-        let rediscovered = projects::discover(&config, vec![], &registry);
+        let rediscovered = projects::discover(&config, vec![], &registry, &places(&dir));
         assert!(rediscovered.iter().any(|p| p.path == project_path && p.source == Source::Registry));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn deleted_project_stays_gone_after_reload_and_comes_back_when_registered() {
-        // deletable folders must live inside home and outside temp dirs: a fake HOME under target/
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("target/hub-forget-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let old_home = std::env::var_os("HOME");
-        unsafe { std::env::set_var("HOME", &dir); }
+        let dir = crate::test_dir::TestDir::new("store", "deleted-project-stays-gone");
         let project_path = fs::canonicalize({ fs::create_dir_all(dir.join("doomed")).unwrap(); dir.join("doomed") }).unwrap();
         let registry_path = dir.join("projects.json");
-        // no `exclude`: the default one hides everything under this crate's target/, where the fake HOME lives
         let config = Config { roots: vec![], exclude: vec![], ..Config::default() };
-        let mut store = Store { config: config.clone(), registry: registry::Registry::default(), projects: vec![],
+        let mut store = Store { places: places(&dir), config: config.clone(), registry: registry::Registry::default(), projects: vec![],
             live: vec![], bg: vec![], registry_path: registry_path.clone(), catalog_path: dir.join("PROJECTS.md") };
         store.register_project(&project_path).unwrap();
         assert!(store.project_delete_blocker(&project_path).is_none());
@@ -863,67 +818,48 @@ pub(crate) mod tests {
         assert!(store.projects().is_empty());
         let reloaded = registry::load(&registry_path);
         assert!(reloaded.projects.is_empty() && reloaded.deleted_projects.contains(&project_path));
-        assert!(projects::discover(&config, vec![], &reloaded).is_empty());
+        assert!(projects::discover(&config, vec![], &reloaded, &places(&dir)).is_empty());
         store.register_project(&project_path).unwrap();
         assert!(!store.registry.deleted_projects.contains(&project_path));
-        assert_eq!(projects::discover(&config, vec![], &registry::load(&registry_path)).len(), 1);
+        assert_eq!(projects::discover(&config, vec![], &registry::load(&registry_path), &places(&dir)).len(), 1);
         // a config root is never deletable
-        let rooted = Store { config: Config { roots: vec![project_path.clone()], ..Config::default() }, registry: registry::Registry::default(),
+        let rooted = Store { places: places(&dir), config: Config { roots: vec![project_path.clone()], ..Config::default() }, registry: registry::Registry::default(),
             projects: vec![], live: vec![], bg: vec![], registry_path: PathBuf::new(), catalog_path: PathBuf::new() };
         assert!(rooted.project_delete_blocker(&project_path).is_some());
         // system and temp folders are never deletable (owner 03.11: /tmp offered Delete)
         for p in ["/tmp", "/var/tmp", "/usr"] { assert!(store.project_delete_blocker(Path::new(p)).is_some(), "{p}"); }
         fs::create_dir_all(dir.join(".config")).unwrap();
         assert!(store.project_delete_blocker(&fs::canonicalize(dir.join(".config")).unwrap()).is_some());
-        match old_home { Some(h) => unsafe { std::env::set_var("HOME", h) }, None => unsafe { std::env::remove_var("HOME") } }
-        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
     fn session_names_survive_reloads_and_go_with_a_deleted_session() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("hub-names-{}-{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap()));
+        let dir = crate::test_dir::TestDir::new("store", "session-names-survive-reloads");
         let claude = dir.join("claude");
         let cwd = dir.join("work"); fs::create_dir_all(&cwd).unwrap();
         let transcripts = claude.join("projects").join(sessions_fs::encode(&cwd)); fs::create_dir_all(&transcripts).unwrap();
         fs::write(transcripts.join("kept-id.jsonl"), format!("{{\"cwd\":\"{}\",\"type\":\"user\",\"timestamp\":\"2026-10-30T00:00:00Z\",\"message\":{{\"content\":\"hello\"}}}}\n", cwd.display())).unwrap();
         let config = dir.join("rustam"); fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("config.toml"), "roots = []\nexclude = []\n").unwrap();
         let reg_path = config.join("projects.json");
         let mut reg = registry::Registry::default();
         reg.session_names.insert("kept-id".into(), "Mine".into());
         reg.session_names.insert("gone-id".into(), "Its transcript is not on disk".into());
         registry::save(&reg_path, &reg).unwrap();
-        let old: Vec<_> = ["RUSTAM_CLAUDE_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"].iter().map(|k| (*k, std::env::var_os(k))).collect();
-        std::env::set_var("RUSTAM_CLAUDE_DIR", &claude);
-        std::env::set_var("XDG_CONFIG_HOME", &dir); std::env::set_var("XDG_DATA_HOME", dir.join("data")); std::env::set_var("XDG_CACHE_HOME", dir.join("cache"));
+        let mut places = places(&dir);
+        places.paths.config = config;
         // a scan that finds nothing (the transcript folders unreadable, here: not scanned at all) takes no name away
-        let empty = Store::assemble(Scanned::of(vec![]));
+        let empty = Store::assemble(&places, Scanned::of(&places, vec![]));
         assert_eq!(empty.registry.session_names.len(), 2);
-        for _ in 0..3 { assert_eq!(Store::load().registry.session_names.len(), 2); }
+        for _ in 0..3 { assert_eq!(Store::load(&places).registry.session_names.len(), 2); }
         assert_eq!(registry::load(&reg_path).session_names.len(), 2);
         // the hub deletes a named session: its name goes in the same call, the other stays
-        let mut store = Store::load();
+        let mut store = Store::load(&places);
         let session = index::scan(&claude.join("projects"), &dir.join("cache/index.json")).0.into_iter().find(|s| s.id == "kept-id").expect("the transcript is scanned");
         let trashed = store.delete_session(&session, true).unwrap();
         assert!(trashed.join("kept-id.jsonl").exists());
         assert_eq!(store.session_name("kept-id"), None);
         assert_eq!(registry::load(&reg_path).session_names.keys().collect::<Vec<_>>(), ["gone-id"]);
-        for (k, v) in old { match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) } }
-        let _ = fs::remove_dir_all(dir);
     }
 }
 
-#[cfg(test)]
-mod live {
-    /// Not a check: how long the two halves of a store reload take on this machine's real data.
-    #[test]
-    #[ignore]
-    fn live_reload_timing() {
-        for _ in 0..3 {
-            let t = std::time::Instant::now(); let scanned = super::Store::scan_transcripts(); let scan = t.elapsed();
-            let n: usize = scanned.projects.iter().map(|p| p.sessions.len()).sum();
-            let t = std::time::Instant::now(); let store = super::Store::assemble(scanned); let assemble = t.elapsed();
-            println!("scan {scan:?} ({n} sessions) | assemble {assemble:?} ({} projects)", store.projects().len());
-        }
-    }
-}

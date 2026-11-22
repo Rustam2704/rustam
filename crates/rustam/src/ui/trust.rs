@@ -15,7 +15,7 @@ impl Default for Trusts {
     fn default() -> Self { Self { inbox: Rc::default(), tx: None, work: default_work() } }
 }
 #[cfg(not(test))]
-fn default_work() -> Work { Arc::new(rustam_data::store::trust::ensure_trusted) }
+fn default_work() -> Work { Arc::new(|path| rustam_data::store::trust::ensure_trusted(&rustam_data::load::Places::from_env().claude_json, path)) }
 /// Tests never write the owner's `~/.claude.json`: a test that starts Claude gives its own `work`.
 #[cfg(test)]
 fn default_work() -> Work { Arc::new(|_| Err(io::Error::other("this test gives no trust work"))) }
