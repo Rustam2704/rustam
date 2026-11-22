@@ -9,7 +9,8 @@ pub struct Block { pub role: Role, pub time: Option<DateTime<Utc>>, pub text: St
 #[derive(Debug)]
 pub struct Transcript { pub blocks: Vec<Block>, pub previous: Option<PathBuf>, pub truncated: bool, pub total_lines: usize }
 
-fn strip_reminders(input: &str) -> String {
+/// `input` without its `<system-reminder>…</system-reminder>` blocks (an unclosed one takes the rest).
+pub(super) fn strip_reminders(input: &str) -> String {
     let mut out = String::new();
     let mut rest = input;
     while let Some(start) = rest.find("<system-reminder>") {

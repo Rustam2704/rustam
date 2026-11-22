@@ -9,7 +9,7 @@ const LAST: u64 = 512 * 1024;
 const COUNT_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// Raised when `parse_session` records something new: entries written by an older version do not have it.
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 #[derive(Default, Serialize, Deserialize)]
 struct Cache { #[serde(default)] version: u32, entries: HashMap<PathBuf, Entry> }
 #[derive(Serialize, Deserialize)]
@@ -108,8 +108,21 @@ fn absorb(state: &mut ParseState, item: &Value, first_window: bool, count: bool)
     let text = text_of(item, kind);
     if text.trim().is_empty() { return; }
     if count { state.count += 1; }
-    if first_window && kind == "user" && state.first.is_empty() { state.first = compact(&text, 4096); }
-    state.last = compact(&text, 200);
+    let Some(said) = said(item, &text) else { return };
+    if first_window && kind == "user" && state.first.is_empty() { state.first = compact(&said, 4096); }
+    state.last = compact(&said, 200);
+}
+/// How the turns begin that Claude Code writes into a conversation in the user's place: the end of a background task,
+/// a reminder, a slash command with its output, a shell line with its output.
+const SERVICE: [&str; 6] = ["<task-notification", "<system-reminder", "<command-name", "<command-message", "<local-command-", "<bash-"];
+/// What a turn says to a reader of the list: its text without the `<system-reminder>` blocks. None for a turn that is
+/// only Claude Code's own record (`SERVICE`, the summary a compaction leaves): such a turn is counted as a message, but
+/// it is neither the first prompt nor the last text of the conversation.
+fn said(item: &Value, text: &str) -> Option<String> {
+    if item.get("isCompactSummary").and_then(Value::as_bool) == Some(true) { return None; }
+    let text = super::transcript::strip_reminders(text);
+    let begins = text.trim_start();
+    (!begins.is_empty() && !SERVICE.iter().any(|tag| begins.starts_with(tag))).then_some(text)
 }
 fn read_first(path: &Path, state: &mut ParseState) -> io::Result<()> {
     let file = File::open(path)?;
@@ -195,6 +208,30 @@ pub fn ai_title(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_and_last_text_are_what_was_said_not_the_records_of_claude_code() {
+        let dir = std::env::temp_dir().join(format!("hub-said-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.jsonl");
+        let turn = |kind: &str, extra: &str, text: &str| format!("{{\"cwd\":\"/tmp\",\"type\":\"{kind}\",{extra}\"timestamp\":\"2026-11-22T00:00:00Z\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}\n");
+        let lines = [
+            turn("user", "", "<command-name>/clear</command-name>"),
+            turn("user", "\"isCompactSummary\":true,", "This session is being continued from a previous conversation"),
+            turn("user", "", "<system-reminder>be brief</system-reminder>build the list"),
+            turn("assistant", "", "The list is built"),
+            turn("user", "", "<task-notification><status>completed</status></task-notification>"),
+            turn("user", "", "  <system-reminder>the date changed</system-reminder>"),
+            turn("user", "", "<local-command-stdout>ok</local-command-stdout>"),
+        ];
+        fs::write(&path, lines.concat()).unwrap();
+        let meta = parse_session(&path).unwrap();
+        assert_eq!(meta.first_prompt, "build the list", "the first prompt is the first thing the owner said");
+        assert_eq!(meta.title, "build the list");
+        assert_eq!(meta.last_text, "The list is built", "a notification and a reminder after the answer do not replace it");
+        assert_eq!(meta.msg_count, 7, "every turn is still counted");
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn summary_prompt_prefix_marked_as_delegate() {
