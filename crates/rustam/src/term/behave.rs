@@ -161,6 +161,9 @@ pub(super) fn chord(ctrl: bool, shift: bool, alt: bool, key: u32) -> Option<Chor
         (true, true, false, KEY_DOWN | KEY_J) => Chord::Lines(-1),
         (true, true, false, KEY_PAGE_UP) => Chord::Pages(1),
         (true, true, false, KEY_PAGE_DOWN) => Chord::Pages(-1),
+        // VTE's own keys, which the old hub's terminal had without naming them: Shift+Page Up / Page Down scroll a page.
+        (false, true, false, KEY_PAGE_UP) => Chord::Pages(1),
+        (false, true, false, KEY_PAGE_DOWN) => Chord::Pages(-1),
         (true, true, false, KEY_HOME) => Chord::Top,
         (true, true, false, KEY_END) => Chord::Bottom,
         (true, true, false, KEY_EQUAL | KEY_PLUS | KEY_KP_ADD) => Chord::FontBigger,

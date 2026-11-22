@@ -212,17 +212,32 @@ pub struct ItemConfig {
     pub bus_name: Option<String>,
 }
 
-/// The item on the bus. Dropping it closes the connection and ends the watch.
+/// The item on the bus. Dropping it ends the watch and closes the connection, so the item's names leave the bus (and
+/// the panel's host removes the icon) before `drop` returns.
 pub struct Item {
     connection: Connection,
     state: Arc<Mutex<State>>,
-    _watch: Box<dyn Any>,
+    /// The watch task; dropping it cancels the task. `None` once `drop` has ended it.
+    watch: Option<Box<dyn Any>>,
+}
+
+impl Drop for Item {
+    fn drop(&mut self) {
+        drop(self.watch.take());
+        // The socket is shut down here, not when the last clone of the connection goes: the bus sees the peer leave.
+        let _ = self.connection.clone().close();
+    }
 }
 
 impl Item {
     /// Put the item on the bus; `activations` gets a message on every click, with the activation token the panel
     /// sent before it (`None`: none came).
     pub fn new(config: &ItemConfig, activations: Sender<Option<String>>) -> Result<Self, String> {
+        Self::on(Builder::session(), config, activations)
+    }
+
+    /// `new` on the bus that `bus` connects to (the session bus; a private bus in tests).
+    fn on(bus: zbus::Result<Builder<'_>>, config: &ItemConfig, activations: Sender<Option<String>>) -> Result<Self, String> {
         let state = Arc::new(Mutex::new(State::new(&config.icon_name, &config.title)));
         let object = Interface {
             id: config.id.clone(),
@@ -231,7 +246,7 @@ impl Item {
             token: Mutex::default(),
             activations,
         };
-        let mut builder = Builder::session().map_err(|e| e.to_string())?;
+        let mut builder = bus.map_err(|e| e.to_string())?;
         if let Some(name) = &config.bus_name {
             builder = builder.name(name.as_str()).map_err(|e| e.to_string())?;
         }
@@ -247,7 +262,7 @@ impl Item {
         };
         let inner = connection.inner().clone();
         let watch = inner.executor().spawn(watch_watcher(inner.clone(), who), "tray: watcher");
-        Ok(Self { connection, state, _watch: Box::new(watch) })
+        Ok(Self { connection, state, watch: Some(Box::new(watch)) })
     }
 
     /// Show `picture` with `tooltip` as the item's description. One signal per picture: the host answers each signal
@@ -299,6 +314,57 @@ async fn register(connection: &zbus::Connection, who: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bus of the test's own (`dbus-daemon` on a socket in a folder of its own, activating nothing).
+    struct PrivateBus { daemon: std::process::Child, address: String, dir: std::path::PathBuf }
+    impl PrivateBus {
+        fn start(tag: &str) -> Self {
+            use std::io::BufRead;
+            let dir = std::env::temp_dir().join(format!("rustam-tray-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let config = dir.join("bus.conf");
+            std::fs::write(&config, format!(
+                "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \
+                 \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n<busconfig><type>session</type>\
+                 <listen>unix:path={}</listen><auth>EXTERNAL</auth><policy context=\"default\">\
+                 <allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/><allow own=\"*\"/></policy>\
+                 </busconfig>\n", dir.join("bus").display())).unwrap();
+            let mut daemon = std::process::Command::new("dbus-daemon")
+                .args(["--nofork", "--print-address"]).arg(format!("--config-file={}", config.display()))
+                .stdout(std::process::Stdio::piped()).spawn().expect("dbus-daemon");
+            let mut address = String::new();
+            std::io::BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address).unwrap();
+            Self { daemon, address: address.trim().to_owned(), dir }
+        }
+    }
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+            let _ = std::fs::remove_file(self.dir.join("bus"));
+            let _ = std::fs::remove_file(self.dir.join("bus.conf"));
+            let _ = std::fs::remove_dir(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_dropped_item_has_left_the_bus_when_drop_returns() {
+        let bus = PrivateBus::start("item");
+        let name = "dev.rustam.TrayItemTest";
+        let observer = Builder::address(bus.address.as_str()).unwrap().build().unwrap();
+        let mut owners = zbus::blocking::fdo::DBusProxy::new(&observer).unwrap()
+            .receive_name_owner_changed_with_args(&[(0, name)]).unwrap();
+        let config = ItemConfig { id: "t".into(), title: "T".into(), icon_name: "x".into(), bus_name: Some(name.into()) };
+        let (sender, _clicks) = calloop::channel::channel();
+        let item = Item::on(Builder::address(bus.address.as_str()), &config, sender).unwrap();
+        let first = owners.next().expect("the item took its name");
+        assert!(first.args().unwrap().new_owner().is_some());
+        drop(item);
+        let (told, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = told.send(owners.next().map(|c| c.args().map(|a| a.new_owner().is_none()))); });
+        let left = seen.recv_timeout(std::time::Duration::from_secs(10)).expect("the name never left the bus");
+        assert!(matches!(left, Some(Ok(true))));
+    }
 
     #[test]
     fn a_token_is_taken_once_and_the_next_click_has_none() {

@@ -155,6 +155,7 @@ impl Ui {
                 let mut moved = PathBuf::new();
                 if self.registry_call("Could not delete", cx, |sink| sink.delete_session(&conversation, false, &bg).map(|path| moved = path)) {
                     self.close_nonlive(Some(&conversation), None, cx);
+                    if let Some(data) = self.data.as_mut() { data.transcripts_changed(); }
                     self.toast(format!("Moved to {}", moved.display()), cx);
                 }
             }
@@ -189,6 +190,8 @@ impl Ui {
             Ok(path) => { self.close_nonlive(Some(conversation), Some(session), cx); self.toast(format!("Moved to {}", path.display()), cx); }
             Err(why) => { self.close_nonlive(None, Some(session), cx); self.toast_error(format!("Session closed, not deleted: {why}"), cx); }
         }
+        // Deleted or not, the lists say what is on disk now (the old hub reloads in both cases).
+        if let Some(data) = self.data.as_mut() { data.transcripts_changed(); }
         self.rebuild(cx);
     }
 

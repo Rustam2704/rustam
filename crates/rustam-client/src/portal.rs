@@ -13,7 +13,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use zbus::blocking::{Connection, Proxy};
+use zbus::blocking::{fdo::DBusProxy, Connection, Proxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 const DESKTOP: &str = "org.freedesktop.portal.Desktop";
@@ -189,7 +189,9 @@ fn run(portal: &mut impl Portal, request: &Request, handle: &Handle) -> Result<A
 
 /// The desktop portal on the session bus: a connection of the request's own, so closing the request ends it.
 struct Bus { connection: Connection, signals: Option<zbus::blocking::proxy::SignalIterator<'static>> }
-fn e(e: zbus::Error) -> String { e.to_string() }
+fn e(e: impl std::fmt::Display) -> String { e.to_string() }
+/// The request is over (answered, closed or failed): its connection goes, and the reader of the portal's name with it.
+impl Drop for Bus { fn drop(&mut self) { let _ = self.connection.clone().close(); } }
 impl Bus {
     fn listen(&self, path: &str) -> Result<zbus::blocking::proxy::SignalIterator<'static>, String> {
         let proxy = Proxy::new(&self.connection, DESKTOP, path.to_owned(), REQUEST).map_err(e)?;
@@ -201,8 +203,17 @@ impl Portal for Bus {
         let token = token();
         let unique = self.connection.unique_name().ok_or("no name on the session bus")?.as_str().to_owned();
         let expected = request_path(&unique, &token);
-        // Subscribed before the call: the answer cannot come before we listen.
+        // Subscribed before the call: the answer cannot come before we listen, nor the portal's death before we hear it.
+        let owners = DBusProxy::new(&self.connection).and_then(|bus| bus.receive_name_owner_changed_with_args(&[(0, DESKTOP)])).map_err(e)?;
         let mut signals = self.listen(&expected)?;
+        // The portal dies without an answer: its name loses its owner and this request's connection closes, which ends
+        // the wait. The reader ends with the connection (`Bus::drop` closes it when the request is over).
+        let watched = self.connection.clone();
+        std::thread::spawn(move || {
+            for change in owners {
+                if change.args().is_ok_and(|args| args.new_owner().is_none()) { let _ = watched.close(); return; }
+            }
+        });
         let chooser = Proxy::new(&self.connection, DESKTOP, DESKTOP_PATH, CHOOSER).map_err(e)?;
         let handle: OwnedObjectPath = chooser.call("OpenFile", &(request.parent_window.as_str(), request.title.as_str(), options(request, &token))).map_err(e)?;
         // An older portal names the request itself: listen there instead.
@@ -341,6 +352,34 @@ mod tests {
         let (ran, seen) = mpsc::channel();
         assert!(!handle.opened(Box::new(move || { let _ = ran.send(()); })) && handle.is_closed());
         assert_eq!(seen.try_recv(), Ok(()));
+    }
+    /// A portal that takes the call and never answers it.
+    struct Silent;
+    #[zbus::interface(name = "org.freedesktop.portal.FileChooser")]
+    impl Silent {
+        fn open_file(&self, _parent: &str, _title: &str, _options: HashMap<String, OwnedValue>) -> OwnedObjectPath {
+            OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/x/y").unwrap()
+        }
+    }
+    #[test]
+    fn a_portal_that_dies_without_answering_ends_the_wait_with_an_error() {
+        let bus = crate::testbus::PrivateBus::start("portal-dies");
+        let on = || zbus::blocking::connection::Builder::address(bus.address.as_str()).unwrap();
+        let portal = on().serve_at(DESKTOP_PATH, Silent).unwrap().name(DESKTOP).unwrap().build().unwrap();
+        let (_owner, handle) = pair();
+        let (done, result) = mpsc::channel();
+        let connection = on().build().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut bus = Bus { connection, signals: None };
+            let answer = run(&mut bus, &Request::folder("t", None), &handle);
+            let _ = done.send(answer);
+        });
+        // The chooser is open and unanswered (the worker waits); then the portal dies.
+        assert!(result.recv_timeout(Duration::from_millis(500)).is_err(), "the worker waits for the portal");
+        drop(portal);
+        let answer = result.recv_timeout(WAIT).expect("the wait never ended");
+        assert_eq!(answer, Err("the portal went away before it answered".to_owned()));
+        worker.join().unwrap();
     }
     #[test]
     fn an_answer_that_comes_ends_the_request_and_the_owner_gone_afterwards_closes_nothing() {

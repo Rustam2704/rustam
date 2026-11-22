@@ -11,7 +11,7 @@ use super::text::TextMeasure;
 use super::view::{PROJECT_SCROLL, READER_SCROLL};
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave, Key(KeyStep) }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave, Key(KeyStep), Mods(Modifiers), ImportRetry, ImportQuit }
 /// A scripted left-button step in logical window coordinates; it goes through the same input route as the real pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PointerStep { Press, Move, Release }
@@ -134,6 +134,9 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["touch-up"] => Ok(ScriptAction::Touch(TouchPhase::Up, None)),
             // `leave`: the pointer leaves the window without the release (a compositor that breaks the grab).
             ["leave"] => Ok(ScriptAction::Leave),
+            // `import-retry` / `import-quit`: the two buttons of the import-error window (nothing in a window without it).
+            ["import-retry"] => Ok(ScriptAction::ImportRetry),
+            ["import-quit"] => Ok(ScriptAction::ImportQuit),
             ["new-session"] => Ok(ScriptAction::NewSession),
             ["new-dialog"] => Ok(ScriptAction::NewDialog),
             // `new-project`: the dialog of a new project; `new-project-here N`: the same from the menu of project N.
@@ -147,6 +150,8 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["close-session"] => Ok(ScriptAction::Bar(bar::Act::Close)),
             // `quit`: Ctrl+Q — the window leaves as by its close button.
             ["quit"] => Ok(ScriptAction::Quit),
+            // `close-tab ID`: what `rustam --close-tab ID` asks of the window (a session id or a conversation id).
+            ["close-tab", id] => Ok(ScriptAction::CloseTab((*id).to_string())),
             ["close-program"] => Ok(ScriptAction::Bar(bar::Act::CloseProgram)),
             ["end-all"] => Ok(ScriptAction::Bar(bar::Act::EndAll)),
             ["stop-unit"] => Ok(ScriptAction::Bar(bar::Act::StopUnit)),
@@ -192,6 +197,10 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             // `key COMBO`: one press and release of a key with its modifiers (`ctrl+a`, `shift+left`, `ctrl+shift+end`, `a`),
             // to whatever has the keyboard, as the compositor would bring it.
             ["key", combo] => parse_key(combo).map(ScriptAction::Key),
+            // `mods ctrl+shift` / `mods none`: the modifiers go down and stay held (a Ctrl+click is `mods ctrl;press X,Y;
+            // release X,Y;mods none`), as the compositor's `wl_keyboard.modifiers` says it.
+            ["mods", "none"] => Ok(ScriptAction::Mods(Modifiers::default())),
+            ["mods", combo] => parse_key(&format!("{combo}+a")).map(|step| ScriptAction::Mods(step.mods)),
             ["reader-next"] => Ok(ScriptAction::ReaderStep(1)),
             ["reader-prev"] => Ok(ScriptAction::ReaderStep(-1)),
             ["reader-tools"] => Ok(ScriptAction::ReaderTools),
@@ -241,7 +250,14 @@ pub(super) fn key_events(ch: char) -> [InputEvent; 2] {
 /// The script's `key COMBO`: the key's symbol as the layout gives it with the modifiers held, the symbol without them, the
 /// modifiers and the text the key types (none with Ctrl or Alt held).
 #[derive(Clone, Debug)]
-pub struct KeyStep { keysym: u32, unshifted: u32, mods: Modifiers, text: Option<String> }
+pub struct KeyStep { keysym: u32, unshifted: u32, base: u32, mods: Modifiers, text: Option<String> }
+/// The Latin letter of the same physical key for a letter of the Russian layout: what the keyboard adapter gives as
+/// `base` (`wl/keys.rs`), so `key ctrl+с` (the Cyrillic letter) is the chord the owner presses on that layout.
+fn latin_of_russian(c: char) -> Option<char> {
+    const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбю";
+    const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.";
+    RU.chars().zip(EN.chars()).find(|(r, _)| *r == c).map(|(_, e)| e)
+}
 /// `ctrl+shift+left`: the modifiers (`ctrl`, `shift`, `alt`, `super`) and one key — a named one (`enter`, `esc`, `tab`,
 /// `space`, `backspace`, `delete`, `left`, `right`, `up`, `down`, `home`, `end`, `pageup`, `pagedown`) or one character.
 fn parse_key(combo: &str) -> Result<KeyStep, String> {
@@ -277,13 +293,14 @@ fn parse_key(combo: &str) -> Result<KeyStep, String> {
         _ => return Err(format!("invalid key: {name}")),
     };
     let text = ch.filter(|_| !mods.ctrl && !mods.alt).map(String::from);
-    Ok(KeyStep { keysym, unshifted, mods, text })
+    let base = char::from_u32(unshifted).and_then(latin_of_russian).map_or(unshifted, u32::from);
+    Ok(KeyStep { keysym, unshifted, base, mods, text })
 }
 impl KeyStep {
     /// The modifiers going down, the key's press and release with them held, the modifiers going up (as a compositor sends
     /// them: `wl_keyboard.modifiers` around the key).
     fn events(&self) -> [InputEvent; 4] {
-        let key = |pressed| InputEvent::Key { raw: 0, keysym: self.keysym, unshifted: self.unshifted, base: self.unshifted, keypad: false, text: if pressed { self.text.clone() } else { None }, mods: self.mods, pressed, repeat: false };
+        let key = |pressed| InputEvent::Key { raw: 0, keysym: self.keysym, unshifted: self.unshifted, base: self.base, keypad: false, text: if pressed { self.text.clone() } else { None }, mods: self.mods, pressed, repeat: false };
         [InputEvent::Modifiers(self.mods), key(true), key(false), InputEvent::Modifiers(Modifiers::default())]
     }
 }
@@ -338,6 +355,7 @@ impl Ui {
             ScriptAction::DialogField(n, text) => if self.dialog_set_field(n, &text) || self.project_set_field(n, &text) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::NewProject => { self.open_new_project(None, cx); (0, 0) }
             ScriptAction::Quit => self.run_chord(Chord::Quit, cx),
+            ScriptAction::CloseTab(id) => if self.close_tab(&id, cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::NewProjectHere(n) => { if let Some(id) = self.model.projects.get(n).map(|p| p.id) { self.open_new_project_here(id, cx); } (0, 0) }
             ScriptAction::DialogProgram(program) => if self.dialog_set_program(program) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::DialogChoose(path) => if self.dialog_choose_answer(path) { self.rebuild(cx) } else { (0, 0) },
@@ -375,10 +393,13 @@ impl Ui {
             ScriptAction::TermMenu(x, y) => self.script_term_menu(x, y, cx),
             ScriptAction::ReaderMenu(x, y) => self.script_reader_menu(x, y, cx),
             ScriptAction::Leave => { self.event(InputEvent::PointerLeave, cx); (0, 0) }
+            ScriptAction::ImportRetry => { self.import_retry(cx); (0, 0) }
+            ScriptAction::ImportQuit => { self.import_quit(cx); (0, 0) }
             ScriptAction::Key(step) => {
                 for ev in step.events() { self.event(ev, cx); }
                 (0, 0)
             }
+            ScriptAction::Mods(mods) => { self.event(InputEvent::Modifiers(mods), cx); (0, 0) }
             ScriptAction::TermText(text) => { self.with_pane(cx, |pane, cx| pane.script_output(text.as_bytes(), cx)); (0, 0) }
             ScriptAction::ReaderSearch(text) => { let m = TextMeasure::new(cx, &self.measures); let done = self.reader.search(&text, &m, self.state.scale120); if done { self.rebuild(cx) } else { (0, 0) } }
             ScriptAction::ReaderStep(dir) => { let m = TextMeasure::new(cx, &self.measures); let done = self.reader.step(dir, &m, self.state.scale120); if done { self.rebuild(cx) } else { (0, 0) } }
@@ -474,6 +495,21 @@ mod tests {
         assert_eq!((s.done(), s.due()), (6, None), "the schedule ends by itself and asks for no more time");
         assert!(s.take_due(t0 + ms(60_000)).is_none());
         assert_eq!(Schedule::new(Vec::new()).start(t0), None);
+    }
+    #[test]
+    fn a_key_of_the_russian_layout_carries_the_latin_letter_of_its_physical_key() {
+        let step = |combo: &str| match parse_script(&format!("key {combo}")).unwrap().remove(0) { ScriptAction::Key(step) => step, other => panic!("{other:?}") };
+        let ru = step("ctrl+с");
+        assert_eq!((ru.keysym, ru.base, ru.mods.ctrl, ru.text.clone()), ('с' as u32, 'c' as u32, true, None), "Cyrillic es is the key of Latin c");
+        let en = step("ctrl+c");
+        assert_eq!((en.keysym, en.base), ('c' as u32, 'c' as u32));
+        assert_eq!(step("left").base, 0xff51, "a named key is its own base");
+        // `mods`: the held modifiers alone, for a click with Ctrl down.
+        let held = |text: &str| match parse_script(text).unwrap().remove(0) { ScriptAction::Mods(mods) => mods, other => panic!("{other:?}") };
+        assert!(held("mods ctrl").ctrl && !held("mods ctrl").shift && held("mods ctrl+shift").shift);
+        let none = held("mods none");
+        assert!(!none.ctrl && !none.shift && !none.alt && !none.logo);
+        assert!(parse_script("mods hyper").is_err());
     }
     #[test]
     fn script_parses_and_runs_one_action_per_due_tick() {
