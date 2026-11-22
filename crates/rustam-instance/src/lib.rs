@@ -19,19 +19,26 @@ pub enum Command {
     Select(PathBuf),
     OpenNew(PathBuf),
     OpenResume(PathBuf, String),
+    /// The window leaves, as by Ctrl+Q. A control command: it never opens a window (`send`).
+    Quit,
+    /// The tab with this id (a session id, or a Claude conversation id) is closed as its own close control closes it.
+    /// A control command: it never opens a window (`send`).
+    CloseTab(String),
 }
 
 impl Command {
+    /// A control command acts on a window that runs already; a launch that carries one never opens a window (`send`).
+    pub fn is_control(&self) -> bool { matches!(self, Self::Quit | Self::CloseTab(_)) }
+
     fn to_wire(&self) -> Result<WireCommand, String> {
-        let (kind, path, id) = match self {
-            Self::Select(path) => ("select", path, ""),
-            Self::OpenNew(path) => ("open-new", path, ""),
-            Self::OpenResume(path, id) => ("open-resume", path, id.as_str()),
-        };
-        let path = path
-            .to_str()
-            .ok_or_else(|| "D-Bus cannot carry a non-UTF-8 path".to_owned())?;
-        Ok((kind.to_owned(), path.to_owned(), id.to_owned()))
+        let text = |path: &PathBuf| path.to_str().map(str::to_owned).ok_or_else(|| "D-Bus cannot carry a non-UTF-8 path".to_owned());
+        Ok(match self {
+            Self::Select(path) => ("select".to_owned(), text(path)?, String::new()),
+            Self::OpenNew(path) => ("open-new".to_owned(), text(path)?, String::new()),
+            Self::OpenResume(path, id) => ("open-resume".to_owned(), text(path)?, id.clone()),
+            Self::Quit => ("quit".to_owned(), String::new(), String::new()),
+            Self::CloseTab(id) => ("close-tab".to_owned(), String::new(), id.clone()),
+        })
     }
 
     fn from_wire((kind, path, id): WireCommand) -> Result<Self, String> {
@@ -39,6 +46,8 @@ impl Command {
             "select" if id.is_empty() => Ok(Self::Select(path.into())),
             "open-new" if id.is_empty() => Ok(Self::OpenNew(path.into())),
             "open-resume" => Ok(Self::OpenResume(path.into(), id)),
+            "quit" if path.is_empty() && id.is_empty() => Ok(Self::Quit),
+            "close-tab" if path.is_empty() && !id.is_empty() => Ok(Self::CloseTab(id)),
             _ => Err(format!("invalid command kind or id: {kind}")),
         }
     }
@@ -68,6 +77,8 @@ pub fn parse_cli(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<C
                 let id = option_value(&mut args, &arg)?;
                 cli.commands.push(Command::OpenResume(path, id));
             }
+            "--quit" => cli.commands.push(Command::Quit),
+            "--close-tab" => cli.commands.push(Command::CloseTab(option_value(&mut args, &arg)?)),
             "--instance" => {
                 let suffix = option_value(&mut args, &arg)?;
                 bus_name(Some(&suffix))?;
@@ -195,6 +206,56 @@ fn claim_on<'l, D: 'l>(
             Err(e) => return Err(e.to_string()),
         }
     }
+}
+
+/// What a control launch found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    /// The window took the request (for a `Quit`: and has left the bus since).
+    Delivered,
+    /// Nobody owns the name: no window is running (or it is closing, for a request that is not a `Quit`).
+    NoWindow,
+}
+
+/// A control launch (`--quit`, `--close-tab`): hands `request` to the window that owns the name and never becomes one.
+/// It does not ask for the name. A request with `Quit` is answered only when the bus has announced that the name lost
+/// its owner (subscribed to before the call, so the announcement cannot be missed): `rustam --quit && rustam` then
+/// starts a fresh window. The owner that is already closing counts as having taken a `Quit`.
+pub fn send(instance: Option<&str>, request: &Request) -> Result<Sent, String> {
+    send_on(Builder::session(), instance, request)
+}
+
+/// `send` on the bus that `bus` connects to (the session bus; a private bus in tests).
+fn send_on(bus: zbus::Result<Builder<'_>>, instance: Option<&str>, request: &Request) -> Result<Sent, String> {
+    let name = bus_name(instance)?;
+    let connection = bus.map_err(|e| e.to_string())?.build().map_err(|e| e.to_string())?;
+    let quit = request.commands.iter().any(|c| matches!(c, Command::Quit));
+    let mut changes = if quit {
+        Some(DBusProxy::new(&connection)
+            .and_then(|bus| bus.receive_name_owner_changed_with_args(&[(0, name.as_str())]))
+            .map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    let commands = request.commands.iter().map(Command::to_wire).collect::<Result<Vec<_>, _>>()?;
+    let proxy = Proxy::new(&connection, name.as_str(), OBJECT_PATH, INTERFACE).map_err(|e| e.to_string())?;
+    match proxy.call::<_, _, ()>("Run", &(commands, request.activation_token.clone().unwrap_or_default())) {
+        Ok(()) => {}
+        Err(zbus::Error::MethodError(error, ..)) if matches!(error.as_str(),
+            "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner") => return Ok(Sent::NoWindow),
+        Err(zbus::Error::MethodError(error, ..)) if error.as_str() == "org.freedesktop.DBus.Error.InvalidArgs" => {
+            return Err("the running window does not know this command (older build)".to_owned());
+        }
+        Err(error) if owner_leaving(&error) && quit => {}
+        Err(error) if owner_leaving(&error) => return Ok(Sent::NoWindow),
+        Err(error) => return Err(error.to_string()),
+    }
+    if let Some(changes) = changes.as_mut() {
+        for change in changes {
+            if change.args().map_err(|e| e.to_string())?.new_owner().is_none() { break; }
+        }
+    }
+    Ok(Sent::Delivered)
 }
 
 /// The owner of the name is closing or already gone: its loop answered `CLOSING`, it left the bus without answering,
@@ -355,5 +416,70 @@ mod tests {
         assert_eq!(Command::OpenResume("/c".into(), "id".into()).to_wire().unwrap(),
             ("open-resume".into(), "/c".into(), "id".into()));
         assert!(Command::from_wire(("unknown".into(), "/a".into(), "".into())).is_err());
+    }
+
+    #[test]
+    fn control_commands_travel_as_kind_and_id_and_a_malformed_one_is_refused() {
+        for command in [Command::Quit, Command::CloseTab("s1".into())] {
+            assert!(command.is_control());
+            assert_eq!(Command::from_wire(command.to_wire().unwrap()).unwrap(), command);
+        }
+        assert!(!Command::Select("/a".into()).is_control());
+        assert_eq!(Command::Quit.to_wire().unwrap(), ("quit".into(), "".into(), "".into()));
+        assert_eq!(Command::CloseTab("tab7".into()).to_wire().unwrap(), ("close-tab".into(), "".into(), "tab7".into()));
+        assert!(Command::from_wire(("close-tab".into(), "".into(), "".into())).is_err(), "a tab without an id");
+        assert!(Command::from_wire(("quit".into(), "/a".into(), "".into())).is_err());
+    }
+
+    #[test]
+    fn quit_and_close_tab_keys_parse_and_close_tab_needs_its_value() {
+        let cwd = Path::new("/tmp");
+        let cli = parse_cli(["--close-tab", "s1", "--instance", "x", "--quit", "-y"].map(str::to_owned), cwd).unwrap();
+        assert_eq!(cli.commands, vec![Command::CloseTab("s1".into()), Command::Quit]);
+        assert_eq!((cli.instance.as_deref(), cli.rest.as_slice()), (Some("x"), ["-y".to_owned()].as_slice()));
+        for args in [vec!["--close-tab"], vec!["--close-tab", "--quit"]] {
+            assert!(parse_cli(args.into_iter().map(str::to_owned), cwd).is_err());
+        }
+    }
+
+    #[test]
+    fn a_control_launch_without_a_window_finds_none() {
+        let bus = PrivateBus::start("nowindow");
+        let request = Request { commands: vec![Command::Quit], activation_token: None };
+        assert_eq!(send_on(Builder::address(bus.address.as_str()), Some("nowindow"), &request), Ok(Sent::NoWindow));
+        let request = Request { commands: vec![Command::CloseTab("s1".into())], activation_token: None };
+        assert_eq!(send_on(Builder::address(bus.address.as_str()), Some("nowindow"), &request), Ok(Sent::NoWindow));
+    }
+
+    #[test]
+    fn quit_reaches_the_window_and_the_launch_returns_when_the_window_is_gone() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let bus = PrivateBus::start("quit");
+        let address = bus.address.clone();
+        let gone = std::sync::Arc::new(AtomicBool::new(false));
+        let (ready, up) = std::sync::mpsc::channel();
+        let flag = gone.clone();
+        let owner = std::thread::spawn(move || {
+            let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+            let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let log = std::rc::Rc::clone(&got);
+            let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: None };
+            let claim = claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some("quit"), own, move |request| log.borrow_mut().push(request));
+            let Ok(Claim::First(instance)) = claim else { panic!("the owner did not become the first") };
+            ready.send(()).unwrap();
+            while !got.borrow().iter().any(|r| r.commands.contains(&Command::Quit)) {
+                event_loop.dispatch(None, &mut ()).unwrap();
+            }
+            flag.store(true, Ordering::SeqCst);
+            drop(instance);
+            got.take()
+        });
+        up.recv_timeout(std::time::Duration::from_secs(20)).expect("the owner never came up");
+        let request = Request { commands: vec![Command::Quit], activation_token: None };
+        let sent = send_on(Builder::address(bus.address.as_str()), Some("quit"), &request);
+        assert_eq!(sent, Ok(Sent::Delivered));
+        assert!(gone.load(Ordering::SeqCst), "the launch returned before the window left the bus");
+        let got = owner.join().expect("the owner");
+        assert!(got.iter().any(|r| r.commands == [Command::Quit]), "the request arrived in the owner's callback");
     }
 }

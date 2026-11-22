@@ -1535,6 +1535,25 @@ mod ui_tests {
         assert!(parse_script("resume-tab;drop-tab").is_ok());
     }
     #[test]
+    fn close_tab_takes_away_a_tab_that_runs_nothing_as_discard_does() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, _, _, path) = ui_with_journal(&w, "close-tab-dead", Ok(None));
+        tab_up(&mut ui, &mut cx, &mut w);
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
+        assert_eq!(stored(&mut ui, &path).tabs.len(), 1);
+        ui.submit(Request { commands: vec![Command::CloseTab("n1".into())], activation_token: None });
+        ui.run_commands(&mut cx);
+        assert!(stored(&mut ui, &path).tabs.is_empty(), "the tab left the file");
+        assert!(ui.pane.is_none() && ui.link.dead_sessions().is_empty() && row_of(&ui, stable_id("n1")).is_none());
+        assert_eq!(ui.state.selected_session, None);
+        assert!(!ui.toasts.is_shown(), "a tab that existed is no error");
+        // The same id again: the tab is gone, so it is the unknown id's toast.
+        ui.submit(Request { commands: vec![Command::CloseTab("n1".into())], activation_token: None });
+        ui.run_commands(&mut cx);
+        assert_eq!(ui.toasts.current(), Some(("No tab with id n1", true)));
+        assert!(parse_script("close-tab n1").is_ok() && parse_script("close-tab").is_err());
+    }
+    #[test]
     fn a_session_started_from_outside_leaves_no_card_when_it_ends() {
         let mut w = world(vec![]);
         let (mut ui, mut cx, _, reads, _state) = ui_with_journal(&w, "outside-gone", Ok(None));
