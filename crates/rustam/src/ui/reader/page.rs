@@ -21,6 +21,8 @@ pub(super) fn full_of(block: &Block) -> String {
 }
 /// The tool output is smaller: the old hub's `tool_result` tag has the scale 0.9.
 const TOOL_SCALE: f32 = 0.9;
+/// One line of the reader's text as a multiple of its size (what the arrow keys scroll by, and what a page keeps of the one before).
+const LINE: f32 = 1.4;
 /// The size of the reader's text, logical px: the size of the config's `font` (pt, at 96 dpi, as GTK takes it) times the zoom.
 fn text_px(pt: f64, zoom: f32) -> f32 { (pt * 96.0 / 72.0) as f32 * zoom }
 /// The text of a paragraph at the size `size` (logical px): the label line (role and local time; none for a tool call) and the
@@ -149,6 +151,22 @@ impl Ready {
     /// The logical px of the text now.
     fn size(&self) -> f32 { text_px(self.pt, self.zoom) }
     pub(super) fn shown_block(&self, block: usize) -> bool { self.blocks.get(block).is_some_and(|b| self.tools || b.role != Role::ToolResult) }
+    /// A key that moves the view (the keyboard being in the text): Up and Down by a line, Page Up and Page Down by what is seen less
+    /// a line, Home and End (with or without Ctrl) to the ends, as the scrolled text view of the old hub moves on them. True when
+    /// the key is one of these (it is the reader's even when the view stands at its end).
+    pub(super) fn scroll_key(&mut self, keysym: u32, mods: Modifiers) -> bool {
+        if mods.alt || mods.logo || mods.shift { return false; }
+        let line = i64::from(px(self.size() * LINE, self.scale.max(1))).max(1);
+        let page = (i64::from(self.viewport) - line).max(line);
+        let dy = match keysym {
+            0xff52 if !mods.ctrl => -line, 0xff54 if !mods.ctrl => line,
+            0xff55 if !mods.ctrl => -page, 0xff56 if !mods.ctrl => page,
+            0xff50 => i64::MIN / 2, 0xff57 => i64::MAX / 2,
+            _ => return false,
+        };
+        self.pager.scroll_by(dy, self.viewport);
+        true
+    }
     /// The search text follows the field: when the first line of the field changed, the hits are found again and the first one shown.
     pub(super) fn sync_query(&mut self, m: &dyn Measure, scale: u32) {
         let line = query_of(&self.find);
@@ -316,9 +334,11 @@ fn header(head: &Head, ready: Option<&Ready>) -> Node {
         parts.push(format!("{} messages", r.blocks.iter().filter(|b| matches!(b.role, Role::User | Role::Assistant)).count()));
     }
     n.children.push(text_node(Key::from_text("reader-title"), head.title.clone(), TEXT, 15.0, true));
-    n.children.push(text_node(Key::from_text("reader-subtitle"), parts.join(" · "), MUTED, 11.0, true));
+    n.children.push(text_node(Key::from_text("reader-subtitle"), subtitle(&parts), MUTED, 11.0, true));
     n
 }
+/// The line under the title: the parts that have something in them, joined; a part without text (a project without a folder) leaves no stray separator.
+fn subtitle(parts: &[String]) -> String { parts.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" · ") }
 /// A button of the bar: a label on a filled box; dimmed when it has nothing to do now.
 fn button(key: Key, label: &'static str, width: f32, selected: bool, works: bool) -> Node {
     let mut button = Node::new(key, Kind::Row);
@@ -445,6 +465,13 @@ mod tests {
     use super::*;
     use super::super::testing::*;
 
+    #[test]
+    fn the_line_under_the_title_joins_only_the_parts_that_have_text() {
+        let parts = |p: &[&str]| subtitle(&p.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert_eq!(parts(&["", "2026-11-23", "200 messages"]), "2026-11-23 · 200 messages");
+        assert_eq!(parts(&["/tmp/p", "200 messages"]), "/tmp/p · 200 messages");
+        assert_eq!(parts(&["  "]), "");
+    }
     #[test]
     fn the_tree_holds_the_window_of_a_thousand_blocks_at_the_end() {
         let (mut ui, mut cx) = rig();
