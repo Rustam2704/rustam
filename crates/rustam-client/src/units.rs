@@ -98,8 +98,9 @@ where S: IntoIterator<Item = zbus::Message>, W: FnOnce() {
 }
 /// Open the window's connection to the session bus: subscribed to the manager, its signals and the owner of its name
 /// watched before the list is read (a change after the list is not missed). Blocking: the bus reader's thread runs it.
-fn open_bus(news: channel::Sender<BusNews>) -> Result<Opened<Connection, impl IntoIterator<Item = zbus::Message>, impl FnOnce()>, String> {
+fn open_bus(news: channel::Sender<BusNews>, stop: &Stop) -> Result<Opened<Connection, impl IntoIterator<Item = zbus::Message>, impl FnOnce()>, String> {
     let connection = connection()?;
+    stop.register(&connection)?;
     let proxy = proxy(&connection)?;
     subscribe(&proxy)?;
     let signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
@@ -159,10 +160,32 @@ pub fn dbus_properties(properties: Vec<(String, PropValue)>) -> Result<Vec<(Stri
 /// Owns the bus reader (`follow_bus`, on a thread of its own: the window's loop never waits for the bus) and its
 /// calloop channel. The window's one connection to the session bus comes from it as `BusNews::Opened`: the starts and
 /// stops of units go over it too (already subscribed).
-pub struct UnitSource<'l, D> { handle: LoopHandle<'l, D>, token: RegistrationToken, sender: channel::Sender<BusNews> }
+pub struct UnitSource<'l, D> { handle: LoopHandle<'l, D>, token: RegistrationToken, sender: channel::Sender<BusNews>, stop: Stop }
+/// What ends the bus readers: they block on their connections' signal streams, which end when the connection closes.
+/// The readers put each connection they open here; `stop` closes them all, and a connection opened after it is closed
+/// at once and refused, so no reader opens the bus again once its source is dropped.
+#[derive(Clone, Default)]
+struct Stop(std::sync::Arc<std::sync::Mutex<StopSlot>>);
+#[derive(Default)]
+struct StopSlot { stopped: bool, connections: Vec<Connection> }
+const STOPPED: &str = "the unit source was dropped";
+impl Stop {
+    fn slot(&self) -> std::sync::MutexGuard<'_, StopSlot> { self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+    fn register(&self, connection: &Connection) -> Result<(), String> {
+        let mut slot = self.slot();
+        if slot.stopped { let _ = connection.clone().close(); return Err(STOPPED.into()); }
+        slot.connections.retain(|known| !known.is_closed());
+        slot.connections.push(connection.clone());
+        Ok(())
+    }
+    fn stop(&self) {
+        let connections = { let mut slot = self.slot(); slot.stopped = true; std::mem::take(&mut slot.connections) };
+        for connection in connections { let _ = connection.close(); }
+    }
+}
 /// Start a bus reader on a thread of its own, its news into the window's channel.
-fn spawn_reader(initial: bool, sender: channel::Sender<BusNews>) {
-    thread::spawn(move || follow_bus(initial, || open_bus(sender.clone()), |news| sender.send(news).is_ok()));
+fn spawn_reader(initial: bool, sender: channel::Sender<BusNews>, stop: Stop) {
+    thread::spawn(move || follow_bus(initial, || open_bus(sender.clone(), &stop), |news| sender.send(news).is_ok()));
 }
 impl<'l, D: 'l> UnitSource<'l, D> {
     /// Start the bus reader; its news comes to `on_news` on the window's loop, the opening first. An error here: the
@@ -174,18 +197,21 @@ impl<'l, D: 'l> UnitSource<'l, D> {
             let mut on_news = on_news;
             move |event, _, _| { if let channel::Event::Msg(news) = event { on_news(news); } }
         }).map_err(|e| e.to_string())?;
-        spawn_reader(true, sender.clone());
-        Ok(Self { handle: handle.clone(), token, sender })
+        let stop = Stop::default();
+        spawn_reader(true, sender.clone(), stop.clone());
+        Ok(Self { handle: handle.clone(), token, sender, stop })
     }
     /// What starts a new bus reader once the last one has ended (its last news was `Closed` without `reopening`, or
     /// `Opened(Err)` after a close): its news comes to the same `on_news`, an `Opened` first. Its connection is a
     /// reconnection: it is opened again after a close only if the manager said something over it.
     pub fn restarter(&self) -> impl Fn() + 'static {
-        let sender = self.sender.clone();
-        move || spawn_reader(false, sender.clone())
+        let (sender, stop) = (self.sender.clone(), self.stop.clone());
+        move || spawn_reader(false, sender.clone(), stop.clone())
     }
 }
-impl<D> Drop for UnitSource<'_, D> { fn drop(&mut self) { self.handle.remove(self.token); } }
+/// Dropping the source takes its channel out of the loop and closes the readers' bus connections: their signal streams
+/// end and their threads return (a reader that is between two connections finds `Stop` refusing the next one).
+impl<D> Drop for UnitSource<'_, D> { fn drop(&mut self) { self.handle.remove(self.token); self.stop.stop(); } }
 
 #[cfg(test)]
 mod tests {
@@ -264,6 +290,32 @@ mod tests {
         follow_bus(false, || { opens += 1; Ok(Opened { connection: opens, units: Vec::new(), signals: Vec::new(), watch: || {} }) },
             |item| { news.push(told(item)); news.len() < 100 });
         assert_eq!((opens, news), (1, vec![Ok((1, 0)), closed(false)]));
+    }
+    #[test]
+    fn stopping_closes_the_readers_connections_and_ends_their_blocked_signal_streams() {
+        let bus = crate::testbus::PrivateBus::start("units-stop");
+        let open = || zbus::blocking::connection::Builder::address(bus.address.as_str()).unwrap().build().unwrap();
+        let stop = Stop::default();
+        let (ends, ended) = std::sync::mpsc::channel();
+        for _ in 0..2 {
+            let connection = open();
+            stop.register(&connection).unwrap();
+            let ends = ends.clone();
+            // A reader as `follow_bus` and `watch_owner` are: blocked on the signals of its connection.
+            std::thread::spawn(move || {
+                let bus = Proxy::new(&connection, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus").unwrap();
+                let signals = bus.receive_all_signals().unwrap();
+                for _ in signals {}
+                let _ = ends.send(());
+            });
+        }
+        assert!(ended.recv_timeout(std::time::Duration::from_millis(300)).is_err(), "the readers block while the source lives");
+        stop.stop();
+        for _ in 0..2 { ended.recv_timeout(std::time::Duration::from_secs(10)).expect("a reader did not end with its connection"); }
+        // A reader that opens its bus only now is refused, and what it opened is closed.
+        let late = open();
+        assert_eq!(stop.register(&late), Err(STOPPED.to_owned()));
+        assert!(late.is_closed());
     }
     #[test]
     fn the_manager_leaving_is_news_and_its_return_lists_once() {

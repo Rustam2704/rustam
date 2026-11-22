@@ -12,6 +12,7 @@ mod chrome_tests;
 mod stamp_tests;
 mod columns;
 mod icons;
+mod import_gate;
 mod theme_icons;
 mod trust;
 mod conversation;
@@ -109,9 +110,11 @@ fn chord(keysym: u32, unshifted: u32, mods: Modifiers) -> Option<Chord> {
         _ if mods.ctrl && mods.shift && unshifted == 0x66 => Some(Chord::FocusSearch),
         // As in the old hub: Ctrl+Shift+R the "Quick reference" popup.
         _ if mods.ctrl && mods.shift && unshifted == 0x72 => Some(Chord::QuickReference),
-        0xffc6 if !mods.ctrl => Some(Chord::TogglePanel),
+        // The old hub's accelerators are exact: "F9" is not Shift+F9 and "<Control>1" is not Ctrl+Shift+1 — those go to
+        // the program in the terminal.
+        0xffc6 if !mods.ctrl && !mods.shift => Some(Chord::TogglePanel),
         0xff09 | 0xfe20 if mods.ctrl => Some(Chord::Step(if mods.shift || keysym == 0xfe20 { -1 } else { 1 })),
-        _ if mods.ctrl && (0x31..=0x39).contains(&unshifted) => Some(Chord::Number((unshifted - 0x31) as usize)),
+        _ if mods.ctrl && !mods.shift && (0x31..=0x39).contains(&unshifted) => Some(Chord::Number((unshifted - 0x31) as usize)),
         _ => None,
     }
 }
@@ -266,6 +269,8 @@ pub struct Ui {
     reader: reader::Host,
     /// The dialog that is open, if any: the only copy of that fact (see `dialog.rs`).
     dialog: Option<Dialog>,
+    /// Set in the import-error window only: the failed one-time import its alert waits on (see `import_gate.rs`).
+    import: Option<crate::migrate::Gate>,
     /// The toasts: the queue, the one shown and its time (see `toast.rs`).
     toasts: toast::Toasts,
     /// The one owner of the project registry: the right to write and to delete, and the registry open for writing that
@@ -314,7 +319,7 @@ impl Ui {
         let now = Instant::now();
         let state = ViewState::default();
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -425,6 +430,7 @@ impl Ui {
     /// The tree of the window: the model's view, and over it the open menu, the toast and the dialog (in that order).
     /// `work` is the work area the toast is centred over.
     fn compose(&self, work: RectPx) -> Node {
+        if self.import.is_some() { return self.compose_import_gate(); }
         let (search_field, search_rows) = self.search_parts();
         let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes() };
         let mut tree = menu::wrap(view_with(&self.model, &self.state, self.reader.node(&self.state, self.reader_head().as_ref()).or_else(|| self.overview_node()), chrome), self.menu.as_ref(), &self.state.tree.scroll, self.state.viewport, self.state.scale120);
@@ -1249,6 +1255,9 @@ mod tests {
         assert_eq!(chord(0x78, 0x78, Modifiers { ctrl: true, ..Modifiers::default() }), None, "other keys go to the terminal");
         assert_eq!(chord(0x39, 0x39, Modifiers { ctrl: true, ..Modifiers::default() }), Some(Chord::Number(8)));
         assert_eq!(chord(0x33, 0x33, Modifiers::default()), None, "a digit without Ctrl is typing");
+        assert_eq!(chord(0x23, 0x33, Modifiers { ctrl: true, shift: true, ..Modifiers::default() }), None, "Ctrl+Shift+3 is the terminal's, as in the old hub");
+        assert_eq!(chord(0xffc6, 0xffc6, Modifiers::default()), Some(Chord::TogglePanel));
+        assert_eq!(chord(0xffc6, 0xffc6, Modifiers { shift: true, ..Modifiers::default() }), None, "Shift+F9 is the terminal's, as in the old hub");
     }
     #[test]
     fn a_file_with_a_folded_column_starts_as_a_rail() {

@@ -30,6 +30,7 @@ unicode-segmentation = "1.13"
 
 [patch.crates-io]
 alacritty_terminal = { path = "vendor/alacritty_terminal" }
+vte = { path = "vendor/vte" }
 
 [workspace.lints.clippy]
 all = "deny"

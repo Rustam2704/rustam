@@ -201,6 +201,9 @@ impl<'a> TextMeasure<'a> {
 }
 impl Measure for TextMeasure<'_> {
     fn text(&self, spec: &TextSpec, max_width_px: Option<i32>, scale120: u32) -> SizePx {
+        // Without a font engine every text measures empty; that must not be remembered, or the window keeps the empty
+        // sizes (labels of no width, a body of one line) after the engine is there.
+        if !self.cx.can_measure() { return layout(spec, max_width_px, scale120, |s, st| self.cx.measure_text(s, st)).size; }
         let key = format!("{spec:?}:{max_width_px:?}:{scale120}");
         if let Some(size) = self.cache.inner.borrow().0.get(&key) { return *size; }
         let measured = layout(spec, max_width_px, scale120, |s, st| self.cx.measure_text(s, st)).size;
@@ -300,8 +303,16 @@ mod tests {
         assert!(pixmap.data().chunks(4).any(|p| p[3] > 0));
     }
     #[test]
+    fn nothing_is_remembered_while_there_is_no_font_engine() {
+        let cache = MeasureCache::default();
+        TextMeasure::new(&Cx::default(), &cache).text(&spec("same", false, true), Some(100), 120);
+        assert_eq!(cache.len(), 0, "the empty size of an engine-less measure must not be kept");
+    }
+    #[test]
     fn measure_cache_remembers_and_stays_bounded() {
-        let cx = Cx::default();
+        use std::{cell::RefCell, path::Path, rc::Rc};
+        if !Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let cx = Cx::with_text(Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, std::time::Instant::now());
         let cache = MeasureCache::default();
         let m = TextMeasure::new(&cx, &cache);
         let one = spec("same", false, true);

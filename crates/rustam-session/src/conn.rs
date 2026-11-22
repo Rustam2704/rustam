@@ -111,16 +111,18 @@ impl Connection {
         }
         Ok(())
     }
-    pub fn read_messages(&mut self) -> io::Result<Option<Vec<Message>>> {
+    /// Everything the peer has sent so far, and whether it is still there (`false`: it closed its end). What a peer
+    /// sent before it closed is still its request: a client that asks and leaves at once is served.
+    pub fn read_messages(&mut self) -> io::Result<(Vec<Message>, bool)> {
         let mut messages = Vec::new();
         let mut buf = [0u8; 16384];
         loop {
             match (&self.stream).read(&mut buf) {
-                Ok(0) => return Ok(None),
+                Ok(0) => return Ok((messages, false)),
                 Ok(n) => messages.extend(self.parser.push(&buf[..n]).map_err(|e| {
                     io::Error::new(io::ErrorKind::InvalidData, format!("frame: {e:?}"))
                 })?),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(Some(messages)),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok((messages, true)),
                 Err(e) => return Err(e),
             }
         }
@@ -148,7 +150,7 @@ impl Drop for Connections {
 impl Connections {
     pub fn bind(runtime: RuntimeDir) -> io::Result<Self> {
         let path = runtime.path().join("sock");
-        let listener = UnixListener::bind(&path)?;
+        let listener = rustam_proto::sock::bind_socket(&path)?;
         let this = Self {
             listener,
             peers: BTreeMap::new(),
@@ -167,10 +169,18 @@ impl Connections {
                 Ok((stream, _)) => {
                     let id = self.next_id;
                     self.next_id += 1;
-                    self.peers.insert(id, Connection::new(stream)?);
-                    ids.push(id);
+                    // A connection that cannot be set up is that client's loss, not the session's.
+                    match Connection::new(stream) {
+                        Ok(conn) => {
+                            self.peers.insert(id, conn);
+                            ids.push(id);
+                        }
+                        Err(e) => eprintln!("rustam-session: a connection was dropped: {e}"),
+                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(ids),
+                // The client gave up between its connect and this accept: the next one is taken.
+                Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted) => (),
                 Err(e) => return Err(e),
             }
         }

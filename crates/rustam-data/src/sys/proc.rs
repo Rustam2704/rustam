@@ -199,20 +199,31 @@ pub fn run_bounded(mut command: Command, input: Option<&[u8]>, timeout: Duration
 /// else, so `stop_helpers` never signals a stranger.
 static RUNNING: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 fn running() -> std::sync::MutexGuard<'static, Vec<i32>> { RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+/// Notified by `reap` each time a group leaves `RUNNING`: the event `stop_helpers` waits for.
+static LEFT: std::sync::Condvar = std::sync::Condvar::new();
 /// Collect the helper of `group`; the group leaves the list first.
 fn reap(child: &mut std::process::Child, group: i32) -> io::Result<ExitStatus> {
     running().retain(|g| *g != group);
+    LEFT.notify_all();
     child.wait()
 }
-/// The process that started the helpers is leaving: every helper of `run_bounded` that is still running goes now, with
-/// its whole group (SIGKILL: nobody is left to read what it writes, and the leaving process waits for nothing). The
-/// worker that waits for it sees it gone and ends as it ends after any helper. Programs started with `spawn_detached`
-/// (what the owner opened, a session's launcher) are not touched. Returns how many groups were told.
+/// The process that started the helpers is leaving: every helper of `run_bounded` that is still running is asked to go
+/// with its whole group (SIGTERM, so it can remove its temporary files), and this waits until the workers have taken
+/// the groups out of the list (`reap`, signalled by `LEFT`) — at most `GRACE`; the groups still in the list after that
+/// are killed (SIGKILL, under the lock: a group in the list is not yet collected, so its number names nobody else).
+/// The worker that waits for a helper sees it gone and ends as it ends after any helper. Programs started with
+/// `spawn_detached` (what the owner opened, a session's launcher) are not touched. Returns how many groups were told.
+/// With no helper running it returns at once.
 pub fn stop_helpers() -> usize {
     let groups = running();
+    let told = groups.len();
     // SAFETY: plain syscall; each group is a helper's own and is not collected while it is in the list (the lock is held).
+    for group in groups.iter() { unsafe { libc::killpg(*group, libc::SIGTERM); } }
+    let (groups, _) = LEFT.wait_timeout_while(groups, GRACE, |groups| !groups.is_empty())
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: as above; the lock is held again.
     for group in groups.iter() { unsafe { libc::killpg(*group, libc::SIGKILL); } }
-    groups.len()
+    told
 }
 
 

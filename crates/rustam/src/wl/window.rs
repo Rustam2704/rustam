@@ -724,8 +724,14 @@ mod pointer_tests {
     }
 }
 
-/// What the window keeps alive for the whole run (for the single-instance claim: the bus name and its source).
-pub type Guard = Box<dyn std::any::Any>;
+/// What the window keeps alive for the whole run (for the single-instance claim: the bus name and its source). Dropping
+/// it gives the name back; `closing` is said before, when the window starts to leave.
+pub trait Leaving {
+    /// The window is leaving: stop taking requests of other launches, but keep what is held (the bus name).
+    fn closing(&mut self) {}
+}
+impl Leaving for () {}
+pub type Guard = Box<dyn Leaving>;
 /// Runs once after the event loop exists and before the window does. `None`: no window (the launch was handed to
 /// another instance); `Some(guard)`: go on, the guard is dropped when the window is gone.
 pub type BeforeWindow = Box<dyn FnOnce(&LoopHandle<'static, Win>) -> Result<Option<Guard>, Box<dyn Error>>>;
@@ -739,11 +745,12 @@ pub fn run(
 ) -> Result<Stats, Box<dyn Error>> {
     let mut event_loop: EventLoop<Win> = EventLoop::try_new()?;
     let handle = event_loop.handle();
-    // SIGTERM and SIGINT are one more door out (`kill`, Ctrl+C in the terminal that started the window): they come as
-    // events of the loop and end it as the close button does, so the window leaves through `leave`. The source blocks
+    // SIGTERM, SIGINT and SIGHUP are one more door out (`kill`, Ctrl+C in the terminal that started the window, the
+    // terminal that started it going away): they come as events of the loop and end it as the close button does, so the
+    // window leaves through `leave`. The source blocks
     // them for this thread before the bus and the workers start their threads (they inherit the mask); a program the
     // window starts does not keep it: the standard library clears the mask in the child.
-    handle.insert_source(Signals::new(&[Signal::SIGTERM, Signal::SIGINT])?, |_, _, win: &mut Win| win.exit = true)
+    handle.insert_source(Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP])?, |_, _, win: &mut Win| win.exit = true)
         .map_err(|e| e.error)?;
     let Some(guard) = before_window(&handle)? else {
         return Ok(Stats::default());
@@ -860,7 +867,9 @@ pub fn run(
         }
         Ok(())
     })();
-    let stats = leave(win, guard);
+    // `leave` sends the window's destroy requests itself (its flush): when the process goes on (the import-error window
+    // is followed by the main window) the old window is off the screen before the new one comes.
+    let stats = leave(win, guard, &conn);
     outcome?;
     Ok(stats)
 }
@@ -868,25 +877,33 @@ pub fn run(
 /// The one way out of the window, whichever door was taken: Ctrl+Q and «Quit» of the account menu ask for it through
 /// `Cx::quit`, the frame's close button through `request_close`, SIGTERM/SIGINT through the signal source of `run`
 /// (and `--exit-after` or an error of the loop end the loop too). The loop has ended; in this order:
+/// 0. the single-instance claim stops taking requests (`Leaving::closing`): a launch that comes from now on is told
+///    the window is closing and waits for the name, instead of being answered and forgotten;
 /// 1. the content writes what it has not written yet and lets go of what it holds (`Content::close`: the state file,
 ///    the sessions — let go, never ended —, the tray item);
-/// 2. the helpers the process still waits for go with their groups (`stop_helpers`): nobody is left to read them;
-/// 3. the window and its Wayland connection go;
-/// 4. the single-instance claim goes: the bus name is free for the next launch.
+/// 2. the window and its Wayland objects go (the screen is free first: the owner does not look at a frozen window);
+/// 3. the helpers the process still waits for are asked to go with their groups and given up to `GRACE` to remove
+///    what they made, then killed (`stop_helpers`);
+/// 4. the single-instance claim goes last: the bus name is free for the next launch only when the helpers are gone.
 ///
 /// The loop goes last, when `run` returns: with it the channels of the workers close, and a worker that is still
 /// reading finds nobody to give its answer to.
-fn leave(win: Win, guard: Guard) -> Stats {
+fn leave(win: Win, mut guard: Guard, conn: &Connection) -> Stats {
+    guard.closing();
     let stats = {
         let mut win = win;
         win.content.close();
-        rustam_data::sys::proc::stop_helpers();
         // the protocol wants the alpha object gone before its surface, which goes with the window below
         if let Some(alpha) = win.alpha.take() {
             alpha.destroy();
         }
         win.stats
+        // `win` goes here: the window and its surface
     };
+    // The requests that destroy the window are only queued so far: they are sent now, so the window is off the screen
+    // before the wait for the helpers (a flush that fails means the compositor is gone, and the window with it).
+    let _ = conn.flush();
+    rustam_data::sys::proc::stop_helpers();
     drop(guard);
     stats
 }

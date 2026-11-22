@@ -1351,7 +1351,8 @@ mod ui_tests {
             claude_session_id: claude.map(String::from),
             state: code.map(|c| ProgramState::Exited { code: Some(c), signal: None }),
             alive: (!alive.is_empty()).then(|| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(1500), Alive { time: "t".into(), processes: alive.iter().map(|n| Process { pid: 9, comm: (*n).into(), detached: false }).collect(), agents: Agents::default() })),
-            ended: ended.map(|r| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(2000), r.to_string())) }
+            ended: ended.map(|r| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(2000), r.to_string())),
+            last_screen: None }
     }
     type Reads = Rc<RefCell<Vec<String>>>;
     /// A window with a state file whose journal answers `answer` (and remembers which sessions it was asked about).
@@ -1535,6 +1536,25 @@ mod ui_tests {
         assert!(ui.laid.get(Key::from_text("dead-card")).is_none() && ui.laid.get(super::super::overview::title_key()).is_some());
         assert_eq!(ui.run_script(ScriptAction::DropTab, &mut cx), (0, 0), "nothing selected: nothing to drop");
         assert!(parse_script("resume-tab;drop-tab").is_ok());
+    }
+    #[test]
+    fn close_tab_takes_away_a_tab_that_runs_nothing_as_discard_does() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, _, _, path) = ui_with_journal(&w, "close-tab-dead", Ok(None));
+        tab_up(&mut ui, &mut cx, &mut w);
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
+        assert_eq!(stored(&mut ui, &path).tabs.len(), 1);
+        ui.submit(Request { commands: vec![Command::CloseTab("n1".into())], activation_token: None });
+        ui.run_commands(&mut cx);
+        assert!(stored(&mut ui, &path).tabs.is_empty(), "the tab left the file");
+        assert!(ui.pane.is_none() && ui.link.dead_sessions().is_empty() && row_of(&ui, stable_id("n1")).is_none());
+        assert_eq!(ui.state.selected_session, None);
+        assert!(!ui.toasts.is_shown(), "a tab that existed is no error");
+        // The same id again: the tab is gone, so it is the unknown id's toast.
+        ui.submit(Request { commands: vec![Command::CloseTab("n1".into())], activation_token: None });
+        ui.run_commands(&mut cx);
+        assert_eq!(ui.toasts.current(), Some(("No tab with id n1", true)));
+        assert!(parse_script("close-tab n1").is_ok() && parse_script("close-tab").is_err());
     }
     #[test]
     fn a_session_started_from_outside_leaves_no_card_when_it_ends() {
