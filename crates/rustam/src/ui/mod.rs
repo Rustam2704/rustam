@@ -426,6 +426,7 @@ impl Ui {
     /// The tree of the window: the model's view, and over it the open menu, the toast and the dialog (in that order).
     /// `work` is the work area the toast is centred over.
     fn compose(&self, work: RectPx) -> Node {
+        if self.import.is_some() { return self.compose_import_gate(); }
         let (search_field, search_rows) = self.search_parts();
         let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes() };
         let mut tree = menu::wrap(view_with(&self.model, &self.state, self.reader.node(&self.state, self.reader_head().as_ref()).or_else(|| self.overview_node()), chrome), self.menu.as_ref(), &self.state.tree.scroll, self.state.viewport, self.state.scale120);

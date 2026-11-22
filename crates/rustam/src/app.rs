@@ -273,6 +273,8 @@ impl Cx {
     /// The test moves its time.
     #[cfg(test)]
     pub fn set_now(&mut self, now: Instant) { self.now = now; }
+    /// Whether text can be measured here: a `Cx` made without the font engine (`Cx::new`) measures every text as empty.
+    pub fn can_measure(&self) -> bool { self.text.is_some() }
     pub fn measure_text(&self, value: &str, style: &text::TextStyle) -> Size {
         let Some(engine) = &self.text else { return Size::default() };
         measure_text(&mut engine.borrow_mut(), value, style, self.scale120)

@@ -861,6 +861,8 @@ pub fn run(
         }
         Ok(())
     })();
+    // `leave` sends the window's destroy requests itself (its flush): when the process goes on (the import-error window
+    // is followed by the main window) the old window is off the screen before the new one comes.
     let stats = leave(win, guard, &conn);
     outcome?;
     Ok(stats)
