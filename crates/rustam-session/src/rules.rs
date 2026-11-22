@@ -28,6 +28,9 @@ pub struct State {
     pub job_empty: bool,
     pub view: bool,
     pub owner_end: Option<EndReason>,
+    /// SIGTERM went out to the group on "end all": the grace period runs (or has run), a second "end all" or the
+    /// expiry kills what is left.
+    pub term_sent: bool,
 }
 
 impl Default for State {
@@ -38,6 +41,7 @@ impl Default for State {
             job_empty: false,
             view: false,
             owner_end: None,
+            term_sent: false,
         }
     }
 }
@@ -55,6 +59,8 @@ pub enum Event {
     End(EndMode),
     Remove,
     Sigterm,
+    /// The grace period after SIGTERM to the group is over.
+    GraceExpired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +68,8 @@ pub enum Action {
     StateChanged(ProgramState),
     Reply,
     Hangup,
+    /// SIGTERM to every process of the group; the grace period starts.
+    TermAll,
     KillAll,
     SnapshotAndClose(EndReason),
     Close(EndReason),
@@ -122,8 +130,20 @@ pub fn step(current: &State, event: Event) -> (State, Vec<Action>) {
         }
         Event::End(EndMode::All) => {
             next.owner_end = Some(EndReason::KilledAll);
-            actions.push(Action::KillAll);
+            let gone = next.exit.is_some() && next.job_empty;
+            if next.term_sent {
+                // The owner insists during the grace period: no more waiting.
+                actions.push(Action::KillAll);
+            } else if !gone {
+                next.term_sent = true;
+                actions.push(Action::TermAll);
+            }
             actions.push(Action::Reply);
+        }
+        Event::GraceExpired => {
+            if next.term_sent && !(next.exit.is_some() && next.job_empty) {
+                actions.push(Action::KillAll);
+            }
         }
         Event::Remove => {
             if matches!(next.program, ProgramState::Exited { .. }) && next.job_empty {
@@ -234,20 +254,21 @@ mod tests {
 
     #[test]
     fn kill_all_in_exited_and_leftover() {
-        for empty in [true, false] {
-            let (state, _) = exited(empty);
-            let (_, actions) = step(&state, Event::End(EndMode::All));
-            assert!(actions.contains(&Action::KillAll));
-            if empty {
-                assert!(actions.contains(&Action::Close(EndReason::KilledAll)));
-            }
-        }
+        let (state, _) = exited(true);
+        let (_, actions) = step(&state, Event::End(EndMode::All));
+        assert_eq!(actions, vec![Action::Reply, Action::Close(EndReason::KilledAll)]);
+        let (state, _) = exited(false);
+        let (next, actions) = step(&state, Event::End(EndMode::All));
+        assert_eq!(actions, vec![Action::TermAll, Action::Reply]);
+        assert!(next.term_sent);
+        let (_, actions) = step(&next, Event::JobPopulation(false));
+        assert!(actions.contains(&Action::Close(EndReason::KilledAll)));
     }
 
     #[test]
-    fn kill_all_running_waits_for_exit() {
+    fn kill_all_running_terms_first_and_waits_for_exit() {
         let (state, actions) = step(&State::default(), Event::End(EndMode::All));
-        assert_eq!(actions, vec![Action::KillAll, Action::Reply]);
+        assert_eq!(actions, vec![Action::TermAll, Action::Reply]);
         assert_eq!(state.program, ProgramState::Running);
         assert_eq!(
             exited_from(state).1,
@@ -258,6 +279,35 @@ mod tests {
                 }),
                 Action::Close(EndReason::KilledAll)
             ]
+        );
+    }
+
+    #[test]
+    fn grace_expiry_kills_what_is_left() {
+        let (state, _) = step(&State::default(), Event::End(EndMode::All));
+        assert_eq!(step(&state, Event::GraceExpired).1, vec![Action::KillAll]);
+        // a leftover process after the program's exit is still killed
+        let (state, _) = exited(false);
+        let (state, _) = step(&state, Event::End(EndMode::All));
+        assert_eq!(step(&state, Event::GraceExpired).1, vec![Action::KillAll]);
+    }
+
+    #[test]
+    fn grace_expiry_after_the_group_emptied_does_nothing() {
+        let (state, _) = step(&State::default(), Event::End(EndMode::All));
+        let (state, actions) = exited_from(state);
+        assert!(actions.contains(&Action::Close(EndReason::KilledAll)));
+        assert!(!step(&state, Event::GraceExpired).1.contains(&Action::KillAll));
+        // and without any "end all" the expiry is not a kill order
+        assert_eq!(step(&State::default(), Event::GraceExpired).1, vec![]);
+    }
+
+    #[test]
+    fn second_kill_all_during_grace_kills_at_once() {
+        let (state, _) = step(&State::default(), Event::End(EndMode::All));
+        assert_eq!(
+            step(&state, Event::End(EndMode::All)).1,
+            vec![Action::KillAll, Action::Reply]
         );
     }
 

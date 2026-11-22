@@ -147,7 +147,12 @@ enum Event {
     Sync,
     /// The settle time of a text waiting for Claude Code's input box (`paste::Pastes`).
     Paste,
+    /// The end of the grace period after SIGTERM to the group (`rules::Event::GraceExpired`).
+    Grace,
 }
+
+/// How long the group gets to leave on SIGTERM before SIGKILL (the old hub's `GRACE`).
+const GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 struct App {
     job: cgroup::Job,
@@ -166,6 +171,8 @@ struct App {
     pastes: paste::Pastes,
     paste_token: Option<RegistrationToken>,
     paste_deadline: Option<std::time::Instant>,
+    /// The end of a grace period `TermAll` has asked for and `grace_timer` has not yet armed.
+    grace_due: Option<std::time::Instant>,
     clipboard_loads: std::collections::VecDeque<core::ClipboardFormatter>,
     term: File,
     /// The end is decided (`finish`): nothing new is started, every connection writes out its queue and closes.
@@ -322,6 +329,16 @@ impl App {
         }
         Ok(())
     }
+    /// Arms the one-shot grace timer asked for by `TermAll`; run after every round of events.
+    fn grace_timer(&mut self, handle: &calloop::LoopHandle<'_, App>) -> io::Result<()> {
+        if let Some(deadline) = self.grace_due.take() {
+            handle.insert_source(Timer::from_deadline(deadline), |_, _, app| {
+                app.pending.push(Event::Grace);
+                TimeoutAction::Drop
+            }).map_err(|e| io::Error::other(format!("calloop: {}", e.error)))?;
+        }
+        Ok(())
+    }
     /// What the owner of the texts asked for: the bytes to the program, each answer to its asker while connected.
     fn paste_step(&mut self, step: paste::Step) -> io::Result<()> {
         self.pty.queue(step.bytes)?;
@@ -343,7 +360,27 @@ impl App {
                         return Err(e);
                     }
                 }
-                rules::Action::KillAll => self.job.kill_all()?,
+                rules::Action::TermAll => {
+                    if self.job.path.is_some() {
+                        self.job.term_all()?;
+                    } else if let Err(e) = self.program.terminate()
+                        && e.raw_os_error() != Some(libc::ESRCH)
+                    {
+                        return Err(e);
+                    }
+                    // The grace period is one event, armed by `grace_timer` after this round.
+                    self.grace_due = Some(std::time::Instant::now() + GRACE);
+                }
+                rules::Action::KillAll => {
+                    self.job.kill_all()?;
+                    // Without a cgroup the program is the whole job.
+                    if self.job.path.is_none()
+                        && let Err(e) = self.program.kill()
+                        && e.raw_os_error() != Some(libc::ESRCH)
+                    {
+                        return Err(e);
+                    }
+                }
                 rules::Action::StateChanged(state) => {
                     self.journal.record(
                         "state",
@@ -611,6 +648,10 @@ impl App {
                 self.core_actions(actions)?;
                 self.sync_timer(handle)?;
             }
+            Event::Grace => {
+                let actions = self.session.apply(rules::Event::GraceExpired);
+                self.execute(actions, None)?;
+            }
             Event::Paste => {
                 self.paste_token = None;
                 self.paste_deadline = None;
@@ -738,6 +779,7 @@ fn run(args: Args) -> io::Result<()> {
         pastes: paste::Pastes::default(),
         paste_token: None,
         paste_deadline: None,
+        grace_due: None,
         clipboard_loads: std::collections::VecDeque::new(),
         term,
         ended: false,
@@ -773,6 +815,7 @@ fn run(args: Args) -> io::Result<()> {
             app.process(event, &handle)?;
         }
         app.paste_timer(&handle)?;
+        app.grace_timer(&handle)?;
         for token in std::mem::take(&mut app.to_remove) {
             handle.remove(token);
         }

@@ -416,3 +416,60 @@ fn env_hex_reaches_the_program_as_bytes() {
     assert_eq!(session.wait().code(), Some(0));
     assert_eq!(fs::read_to_string(&out).unwrap().trim(), "61 ff 62 80");
 }
+
+fn observer_hello() -> Message {
+    let Message::Hello(hello) = view_hello() else { unreachable!() };
+    Message::Hello(Hello { role: Role::Observer, cols: None, rows: None, cell_w: None, cell_h: None, focused: false, ..hello })
+}
+
+fn wait_for_file(path: &Path) {
+    for _ in 0..500 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("{} did not appear", path.display());
+}
+
+/// "End all" sends the program SIGTERM first (RU-35): a program that cleans up on it does, and the session ends
+/// without waiting for the grace period.
+#[test]
+fn end_all_terms_first_and_the_program_cleans_up() {
+    let dir = TempDir::new("ru35-term");
+    let journal = journal_receiver(&dir.path().join("journal"));
+    let (ready, bye) = (dir.path().join("ready"), dir.path().join("bye"));
+    let script = format!(
+        "trap 'echo bye > {}; exit 0' TERM; : > {}; while :; do sleep 0.1; done",
+        bye.display(),
+        ready.display()
+    );
+    let mut session = spawn_session(&dir, "cdcdcdcdcdcd", "80", "100", &["sh", "-c", &script]);
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&observer_hello()).unwrap()).unwrap();
+    wait_for_file(&ready);
+    let started = std::time::Instant::now();
+    stream.write_all(&encode_frame(&Message::End(rustam_proto::End { mode: rustam_proto::EndMode::All })).unwrap()).unwrap();
+    wait_for_record(&journal, "end", "KilledAll");
+    assert!(started.elapsed() < Duration::from_secs(3), "the end waited for the grace period");
+    assert_eq!(fs::read_to_string(&bye).unwrap().trim(), "bye", "SIGTERM did not reach the program");
+    session.wait();
+}
+
+/// A program that ignores SIGTERM is killed when the grace period (3 s) is over, and not before.
+#[test]
+fn end_all_kills_a_program_that_ignores_term_after_the_grace_period() {
+    let dir = TempDir::new("ru35-kill");
+    let journal = journal_receiver(&dir.path().join("journal"));
+    let ready = dir.path().join("ready");
+    let script = format!("trap '' TERM; : > {}; while :; do sleep 0.1; done", ready.display());
+    let mut session = spawn_session(&dir, "dededededede", "80", "100", &["sh", "-c", &script]);
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&observer_hello()).unwrap()).unwrap();
+    wait_for_file(&ready);
+    let started = std::time::Instant::now();
+    stream.write_all(&encode_frame(&Message::End(rustam_proto::End { mode: rustam_proto::EndMode::All })).unwrap()).unwrap();
+    wait_for_record(&journal, "end", "KilledAll");
+    assert!(started.elapsed() >= Duration::from_millis(2900), "killed before the grace period was over: {:?}", started.elapsed());
+    session.wait();
+}

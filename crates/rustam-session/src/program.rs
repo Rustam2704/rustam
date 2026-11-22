@@ -80,6 +80,14 @@ impl Program {
     pub fn hangup(&self) -> io::Result<()> {
         pidfd_send_signal(&self.pidfd, Signal::HUP).map_err(io::Error::from)
     }
+    /// SIGTERM to the program alone (the job has no cgroup to name the rest), through the pidfd.
+    pub fn terminate(&self) -> io::Result<()> {
+        pidfd_send_signal(&self.pidfd, Signal::TERM).map_err(io::Error::from)
+    }
+    /// SIGKILL to the program alone, through the pidfd.
+    pub fn kill(&self) -> io::Result<()> {
+        pidfd_send_signal(&self.pidfd, Signal::KILL).map_err(io::Error::from)
+    }
     pub fn winch(&self) -> io::Result<()> {
         pidfd_send_signal(&self.pidfd, Signal::WINCH).map_err(io::Error::from)
     }
