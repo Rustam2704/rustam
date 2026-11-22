@@ -268,4 +268,159 @@ mod tests {
         assert_eq!(meta.cwd, PathBuf::from("/test/my/project"));
         let _ = fs::remove_dir_all(dir);
     }
+
+    fn line(kind: &str, id: &str, text: &str) -> String {
+        // an assistant's content is a list of blocks, as Claude Code writes it; a user's may be a plain string
+        let content = if kind == "user" { format!("\"{text}\"") } else { format!("[{{\"type\":\"text\",\"text\":\"{text}\"}}]") };
+        format!("{{\"type\":\"{kind}\",\"sessionId\":\"{id}\",\"cwd\":\"/w/alpha\",\"timestamp\":\"2026-11-19T10:00:00.000Z\",\"message\":{{\"role\":\"{kind}\",\"content\":{content}}}}}\n")
+    }
+    /// Writes `<root>/projects/<project>/<id>.jsonl` with one user line; returns the folder of the project and the file.
+    fn transcript(root: &Path, project: &str, id: &str) -> (PathBuf, PathBuf) {
+        let dir = root.join("projects").join(project);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{id}.jsonl"));
+        fs::write(&path, line("user", id, "hello")).unwrap();
+        (dir, path)
+    }
+    fn read_cache(path: &Path) -> Value { serde_json::from_slice(&fs::read(path).unwrap()).unwrap() }
+    fn set_version(path: &Path, version: u32) {
+        let mut cache = read_cache(path);
+        cache["version"] = Value::from(version);
+        fs::write(path, serde_json::to_vec(&cache).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_cache_that_is_not_json_is_rebuilt() {
+        let root = crate::test_dir::TestDir::new("index", "a_cache_that_is_not_json_is_rebuilt");
+        let (dir, path) = transcript(&root, "-w-alpha", "0b1c");
+        let cache = root.join("index.json");
+        fs::write(&cache, b"\x00 not json {{{").unwrap();
+        let (sessions, stats) = scan_project_dirs(&[dir], &cache, true);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(stats.misses, 1);
+        let written = read_cache(&cache);
+        assert_eq!(written["version"], Value::from(CACHE_VERSION));
+        assert!(written["entries"].get(path.to_string_lossy().as_ref()).is_some());
+    }
+
+    #[test]
+    fn a_cache_of_another_version_is_rebuilt() {
+        for other in [1u32, 99] {
+            let root = crate::test_dir::TestDir::new("index", &format!("a_cache_of_another_version_is_rebuilt-{other}"));
+            let (dir, _) = transcript(&root, "-w-alpha", "0b1c");
+            let cache = root.join("index.json");
+            let dirs = [dir];
+            assert_eq!(scan_project_dirs(&dirs, &cache, true).1.misses, 1);
+            set_version(&cache, other);
+            let (sessions, stats) = scan_project_dirs(&dirs, &cache, true);
+            assert_eq!(sessions.len(), 1, "version {other}");
+            assert_eq!((stats.hits, stats.misses), (0, 1), "version {other}");
+            assert_eq!(read_cache(&cache)["version"], Value::from(CACHE_VERSION), "version {other}");
+            assert_eq!(scan_project_dirs(&dirs, &cache, true).1.hits, 1, "the rebuilt cache is used");
+        }
+    }
+
+    #[test]
+    fn an_entry_that_does_not_read_costs_the_cache_not_the_list() {
+        let root = crate::test_dir::TestDir::new("index", "an_entry_that_does_not_read_costs_the_cache_not_the_list");
+        let (dir, _) = transcript(&root, "-w-alpha", "0b1c");
+        let cache = root.join("index.json");
+        let dirs = [dir];
+        scan_project_dirs(&dirs, &cache, true);
+        let mut value = read_cache(&cache);
+        let entries = value["entries"].as_object_mut().unwrap();
+        let entry = entries.values_mut().next().unwrap();
+        assert!(entry["session"].as_object_mut().unwrap().remove("title").is_some());
+        fs::write(&cache, serde_json::to_vec(&value).unwrap()).unwrap();
+        let (sessions, stats) = scan_project_dirs(&dirs, &cache, true);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].first_prompt, "hello");
+        assert_eq!(stats.misses, 1);
+        assert_eq!(read_cache(&cache)["entries"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn without_the_right_a_broken_or_old_cache_is_not_touched() {
+        let root = crate::test_dir::TestDir::new("index", "without_the_right_a_broken_or_old_cache_is_not_touched");
+        let (dir, _) = transcript(&root, "-w-alpha", "0b1c");
+        let cache = root.join("index.json");
+        let dirs = [dir];
+        fs::write(&cache, b"garbage").unwrap();
+        let (sessions, _) = scan_project_dirs(&dirs, &cache, false);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(fs::read(&cache).unwrap(), b"garbage");
+
+        scan_project_dirs(&dirs, &cache, true);
+        set_version(&cache, 1);
+        let before = fs::read(&cache).unwrap();
+        let (sessions, stats) = scan_project_dirs(&dirs, &cache, false);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(fs::read(&cache).unwrap(), before);
+    }
+
+    #[test]
+    fn two_scans_at_once_leave_a_cache_that_reads() {
+        let root = crate::test_dir::TestDir::new("index", "two_scans_at_once_leave_a_cache_that_reads");
+        let mut dirs = Vec::new();
+        for p in 0..4 {
+            for n in 0..10 {
+                dirs.push(transcript(&root, &format!("-w-p{p}"), &format!("{p:02}{n:02}")).0);
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        assert_eq!(dirs.len(), 4);
+        let cache_dir = root.join("cache");
+        let cache = cache_dir.join("index.json");
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| for _ in 0..5 {
+                    let (sessions, _) = scan_project_dirs(&dirs, &cache, true);
+                    assert_eq!(sessions.len(), 40);
+                });
+            }
+        });
+        let written = read_cache(&cache);
+        assert_eq!(written["version"], Value::from(CACHE_VERSION));
+        assert_eq!(written["entries"].as_object().unwrap().len(), 40);
+        let names: Vec<_> = fs::read_dir(&cache_dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("index.json")], "no leftover temporary file");
+    }
+
+    #[test]
+    fn a_cache_entry_is_reused_only_for_the_same_size_and_time() {
+        let root = crate::test_dir::TestDir::new("index", "a_cache_entry_is_reused_only_for_the_same_size_and_time");
+        let (dir, path) = transcript(&root, "-w-alpha", "0b1c");
+        let cache = root.join("index.json");
+        let dirs = [dir];
+        assert_eq!(scan_project_dirs(&dirs, &cache, true).1.misses, 1);
+        let (_, stats) = scan_project_dirs(&dirs, &cache, true);
+        assert_eq!((stats.hits, stats.misses), (1, 0));
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        io::Write::write_all(&mut file, line("assistant", "0b1c", "the new last text").as_bytes()).unwrap();
+        drop(file);
+        let (sessions, stats) = scan_project_dirs(&dirs, &cache, true);
+        assert_eq!((stats.hits, stats.misses), (0, 1));
+        assert_eq!(sessions[0].last_text, "the new last text");
+    }
+
+    #[test]
+    fn a_big_transcript_is_read_in_bounded_windows() {
+        let root = crate::test_dir::TestDir::new("index", "a_big_transcript_is_read_in_bounded_windows");
+        let (dir, path) = transcript(&root, "-w-alpha", "0b1c");
+        let filler = format!("{{\"type\":\"progress\",\"timestamp\":\"2026-11-19T10:00:01.000Z\",\"data\":\"{}\"}}\n", "x".repeat(1000));
+        let mut body = line("user", "0b1c", "the first prompt");
+        while body.len() < 30 * 1024 * 1024 { body.push_str(&filler); }
+        body.push_str(&line("assistant", "0b1c", "the last text"));
+        fs::write(&path, body).unwrap();
+        let started = std::time::Instant::now();
+        let (sessions, stats) = scan_project_dirs(&[dir], &root.join("index.json"), true);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
+        assert_eq!(stats.misses, 1);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].first_prompt, "the first prompt");
+        assert_eq!(sessions[0].last_text, "the last text");
+        assert_eq!(sessions[0].msg_count, -1);
+    }
 }
