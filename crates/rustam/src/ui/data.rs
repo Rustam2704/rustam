@@ -1590,6 +1590,27 @@ mod ui_tests {
         assert_eq!(log.len(), 1);
         assert_eq!((log[0].launch_name.as_str(), log[0].project_dir.as_path(), log[0].resume.as_deref()), ("pinned-1", Path::new("/w/pinned"), Some("c-9")));
     }
+    /// A resumed conversation keeps the name the hub knows it by (it took the folder's next name before, so every resume
+    /// showed a number no new session had); a branch of it is a new session and takes the next name.
+    #[test]
+    fn a_resumed_conversation_keeps_its_name_and_a_branch_takes_the_next_one() {
+        let w = world(vec![]);
+        let (mut ui, mut cx, requests, _, path) = ui_with_state(&w, "resume-name");
+        let root = path.parent().unwrap().join("data");
+        let mut data = Data::new(rustam_data::load::Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
+        let mut l = loaded(Vec::new(), None);
+        l.session_names.insert("c-9".into(), "pinned-4".into());
+        l.session_counters.insert(PathBuf::from("/w/pinned"), 7);
+        data.world.replace(l);
+        ui.data = Some(data);
+        ui.submit(request(vec![Command::OpenResume("/w/pinned".into(), "c-9".into())], None));
+        ui.run_commands(&mut cx);
+        assert_eq!((requests.borrow()[0].launch_name.as_str(), requests.borrow()[0].resume.as_deref()), ("pinned-4", Some("c-9")));
+        ui.session_event(SessionEvent::StartFailed(1), &mut cx);
+        let id = stable_id("/w/pinned");
+        assert!(ui.launch_program(vec!["claude".into()], "/w/pinned".into(), id, None, Some("c-9".into()), None, true, None, &mut cx));
+        assert_eq!(requests.borrow()[1].launch_name, "pinned-8", "a branch is a new session: the folder's next name");
+    }
     #[test]
     fn the_second_start_waits_for_the_first_session_and_is_not_lost() {
         let mut w = world(vec![]);

@@ -865,8 +865,11 @@ impl Ui {
         self.link.notes.launch = None;
         // Claude Code is the program of the settings (`claude_bin`), whatever its file is called.
         let is_claude = program.first().is_some_and(|p| *p == self.settings.claude_bin);
-        // Counted, not spent: the folder's counter goes on only when a new session is up (`record_started`).
-        let launch_name = launch_name.unwrap_or_else(|| self.next_launch_name(&dir));
+        // A resumed conversation keeps the name the hub knows it by (the old hub names only its new sessions); a new
+        // session, a branch and a conversation without a name take the folder's next one. Counted, not spent: the
+        // folder's counter goes on only when a new session is up (`record_started`).
+        let known = resume.as_deref().filter(|_| !fork).and_then(|id| self.data.as_ref()?.session_names().get(id).cloned());
+        let launch_name = launch_name.or(known).unwrap_or_else(|| self.next_launch_name(&dir));
         let kind = if fork { TabKind::Fork } else if resume.is_some() { TabKind::Resume } else if program.get(1).is_some_and(|a| a == "attach") { TabKind::Attach } else { TabKind::New };
         let (cols, rows, cell_w, cell_h) = self.link.size.unwrap_or(DEFAULT_SIZE);
         let plugin_dirs = if is_claude { (self.link.hooks.plugin)().into_iter().collect() } else { Vec::new() };
