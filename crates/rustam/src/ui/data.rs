@@ -118,7 +118,7 @@ pub const ENDED: &str = "ended";
 /// What the program of a rustam session is doing, in words.
 pub fn program_words(state: Option<&ProgramState>) -> String {
     match state {
-        Some(ProgramState::Running) => "working".into(),
+        Some(ProgramState::Running) => "running".into(),
         Some(ProgramState::CloseRequested) => "asked to close".into(),
         Some(ProgramState::Leftover) => "processes left".into(),
         Some(ProgramState::Exited { code: Some(code), .. }) => format!("exited with code {code}"),
@@ -319,7 +319,7 @@ fn own_row(id: &str, info: &SessionInfo, project_id: u64, time: String) -> Sessi
 }
 fn own_state(info: &SessionInfo) -> OwnState { OwnState { state: info.program_state.clone(), agents: info.agents.by_id.len(), tasks: info.agents.tasks.len() } }
 /// The second line of a rustam session's row: its state (the words of the program; with the transcript's text the state
-/// is named only when it is not "working"), then "agents: N" and "tasks: N" when there are any.
+/// is named only when it is not "running"), then "agents: N" and "tasks: N" when there are any.
 fn with_marks(text: Option<String>, info: &SessionInfo) -> String {
     let mut parts: Vec<String> = Vec::new();
     match text {
@@ -897,7 +897,7 @@ mod ui_tests {
         assert!(added(&mut w, "r1", welcome("/w/plain/sub", None, Some("Work"), Some(ProgramState::Running))));
         let rows = sessions_of(&w.model(now()), "plain");
         assert_eq!(rows.len(), base.len() + 1);
-        assert_eq!((rows[0].name.as_str(), rows[0].subtitle.as_str(), rows[0].terminal.as_deref(), rows[0].live), ("Work", "working", Some("r1"), true));
+        assert_eq!((rows[0].name.as_str(), rows[0].subtitle.as_str(), rows[0].terminal.as_deref(), rows[0].live), ("Work", "running", Some("r1"), true));
         assert_eq!(rows[0].id, stable_id("r1"));
         assert_eq!(&rows[1..], &base[..], "the store rows are as they were");
         let mut w2 = world(vec![]);
@@ -1052,19 +1052,19 @@ mod ui_tests {
         let mut w = world(vec![]);
         added(&mut w, "r1", welcome("/w/pinned", None, None, Some(ProgramState::Running)));
         let subtitle = |w: &World| w.model(now()).sessions.iter().find(|s| s.terminal.as_deref() == Some("r1")).unwrap().subtitle.clone();
-        assert_eq!(subtitle(&w), "working");
+        assert_eq!(subtitle(&w), "running");
         let mut info = SessionInfo::from(&welcome("/w/pinned", None, None, Some(ProgramState::Running)));
         info.agents.by_id.insert("a".into(), Agent { background: false });
         info.agents.by_id.insert("b".into(), Agent { background: true });
         info.agents.tasks.push(BackgroundTask { id: "t".into(), kind: "bash".into() });
         assert!(w.session_event(SessionEvent::Changed("r1".into(), info.clone())));
-        assert_eq!(subtitle(&w), "working · agents: 2 · tasks: 1");
+        assert_eq!(subtitle(&w), "running · agents: 2 · tasks: 1");
         info.agents.tasks.clear();
         assert!(w.session_event(SessionEvent::Changed("r1".into(), info.clone())));
-        assert_eq!(subtitle(&w), "working · agents: 2");
+        assert_eq!(subtitle(&w), "running · agents: 2");
         info.agents = Agents::default();
         assert!(w.session_event(SessionEvent::Changed("r1".into(), info)));
-        assert_eq!(subtitle(&w), "working");
+        assert_eq!(subtitle(&w), "running");
         let own = w.model(now()).sessions.iter().find(|s| s.terminal.as_deref() == Some("r1")).unwrap().own.clone().unwrap();
         assert_eq!((own.agents, own.tasks), (0, 0));
     }
