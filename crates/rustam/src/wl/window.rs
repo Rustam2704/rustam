@@ -805,10 +805,21 @@ mod pointer_tests {
         ] {
             let mode = PointerMode::choose(protocol, theme);
             assert_eq!(mode, expected);
-            for look in [Shown::Shape(Shape::Default), Shown::Hidden] {
-                let request = if expected == PointerMode::None { None } else { Some(look) };
-                assert_eq!(mode.request(look), request);
-            }
+            let shape = Shown::Shape(Shape::Text);
+            let (on_shape, on_hidden) = match expected {
+                PointerMode::Shape => (PointerRequest::Shape(Shape::Text), PointerRequest::Hide),
+                PointerMode::Theme => (PointerRequest::Theme(Shape::Text), PointerRequest::Hide),
+                PointerMode::None => (PointerRequest::None, PointerRequest::None),
+            };
+            assert_eq!(mode.request(shape), on_shape);
+            assert_eq!(mode.request(Shown::Hidden), on_hidden);
+        }
+    }
+
+    #[test]
+    fn the_theme_cursor_follows_the_window_scale_rounded_up() {
+        for (scale120, expected) in [(0, 1), (120, 1), (121, 2), (150, 2), (168, 2), (240, 2), (241, 3), (300, 3)] {
+            assert_eq!(cursor_scale(scale120), expected, "scale120 {scale120}");
         }
     }
 
