@@ -35,6 +35,8 @@ use crate::wl::Win;
 use crate::wl::input::{InputEvent, Modifiers};
 
 use super::widgets::TEXT;
+/// The room kept between the caret's line and the page's edge when the page scrolls to the caret, logical points.
+const CARET_MARGIN: f32 = 4.0;
 const WARN: Color = Color { r: 240, g: 138, b: 60, a: 255 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -425,8 +427,12 @@ impl Ui {
     /// A click on a control of the page. `None` when the key is not the page's.
     pub(super) fn overview_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         let id = self.state.selected_project;
-        if key == title_key() { return Some(self.begin_edit(Field::Title, cx)); }
-        if key == summary_key() { return Some(self.begin_edit(Field::Summary, cx)); }
+        if key == title_key() || key == summary_key() {
+            let begun = self.begin_edit(if key == title_key() { Field::Title } else { Field::Summary }, cx);
+            // The caret was put at the end of the text (the title: all selected): in view, as a text view shows it.
+            if begun { self.overview_changed(cx); }
+            return Some(begun);
+        }
         if key == pin_key() { self.toggle_pinned(id, cx); return Some(false); }
         if key == archive_key() { self.toggle_archived(id, cx); return Some(false); }
         if key == path_key() { self.copy_project_path(cx); return Some(false); }
@@ -586,27 +592,47 @@ impl Ui {
                         if !edit_key(&mut edit.editor, *keysym, *unshifted, *mods, text.as_deref(), multiline, cx) { return false; }
                     }
                 }
-                self.rebuild(cx);
+                self.overview_changed(cx);
                 true
             }
             InputEvent::Pasted { content: Pasted::Text(t), .. } => {
                 if let Some(edit) = self.overview.edit.as_mut() { edit.editor.insert(&if multiline_of(field) { t.replace("\r\n", "\n") } else { first_line(t).to_string() }); }
-                self.rebuild(cx);
+                self.overview_changed(cx);
                 true
             }
             InputEvent::Pasted { .. } => true,
             InputEvent::Preedit { text, cursor } => {
                 if let Some(edit) = self.overview.edit.as_mut() { if text.is_empty() { edit.editor.clear_preedit(); } else { edit.editor.set_preedit(text, cursor.map(|c| c.0)); } }
-                self.rebuild(cx);
+                self.overview_changed(cx);
                 true
             }
             InputEvent::Commit(t) => {
                 if let Some(edit) = self.overview.edit.as_mut() { edit.editor.commit_preedit(&if multiline_of(field) { t.clone() } else { first_line(t).to_string() }); }
-                self.rebuild(cx);
+                self.overview_changed(cx);
                 true
             }
             _ => false,
         }
+    }
+    /// The field's text or caret changed: the page is laid out again and then scrolled by the least distance that brings the
+    /// caret's line into the page's visible rect (a GTK text view's `scroll_mark_onscreen` of the insert mark). The caret's place is
+    /// known only from the layout of the changed text, so it is measured after the rebuild (`caret::ime_area`, the input
+    /// method's own box); the scroll offset stays the tree's (`Tree::wheel`, as the wheel and the pointer's edge scroll move it).
+    fn overview_changed(&mut self, cx: &mut Cx) {
+        self.rebuild(cx);
+        self.overview_caret_in_view(cx);
+    }
+    /// Scroll the page so that the caret of the field with the keyboard is fully in view, with a margin; nothing moves when it is.
+    pub(super) fn overview_caret_in_view(&mut self, cx: &mut Cx) {
+        let Some(field) = self.overview.edit.as_ref().map(|e| e.field) else { return };
+        let Some(area) = self.laid.get(scroll_key()).map(|i| i.rect) else { return };
+        let Some(caret) = super::caret::ime_area(&self.root, &self.laid, field_key(field).child_text("text"), self.state.scale120, cx) else { return };
+        let margin = rustam_tree::logical_px(CARET_MARGIN, self.state.scale120);
+        let (top, bottom) = (caret.rect.y0 - margin, caret.rect.y1 + margin);
+        let dy = if top < area.y { top - area.y } else if bottom > area.bottom() { bottom - area.bottom() } else { 0 };
+        if dy == 0 { return; }
+        let inside = rustam_tree::Point { x: area.x + 8, y: area.y + 8 };
+        if self.state.tree.wheel(&self.laid, inside, 0, dy).changed { self.rebuild(cx); }
     }
     /// The place under the device point `p` in the summary's text as it is laid out and drawn now, for the summary's editor
     /// (`reader::view_spot`): the byte of its joined text and the lines on screen. `None` while the summary is not edited.
@@ -798,6 +824,42 @@ mod tests {
         press(&mut r, 0xff53, None);
         let one = ime(&mut r);
         assert!(one.0 > start.0 && one.0 < end.0, "one character in: between them, {one:?}");
+    }
+    /// A long summary makes the page scroll; the page follows the caret of the keyboard (Ctrl+End, Ctrl+Home, typing at the end)
+    /// by the least distance and does not move while the caret is in view.
+    #[test]
+    fn the_page_scrolls_to_the_summarys_caret_after_every_change_of_it() {
+        use std::{cell::RefCell, path::Path, rc::Rc};
+        if !Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let mut r = rig(true);
+        r.cx = Cx::with_text(Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, std::time::Instant::now());
+        let long = (0..200).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        with_model(&mut r, project(false, &long));
+        r.ui.resize(Size { w: 1405, h: 500 }, 120, &mut r.cx);
+        let offset = |r: &Rig| r.ui.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default().y;
+        let caret_in_page = |r: &mut Rig| {
+            let area = r.ui.laid.get(scroll_key()).unwrap().rect;
+            let c = crate::ui::caret::ime_area(&r.ui.root, &r.ui.laid, summary_key().child_text("text"), 120, &r.cx).expect("the summary has a caret").rect;
+            (c.y0 >= area.y && c.y1 <= area.bottom(), c.y0, area.y, area.bottom())
+        };
+        // A click near the top of the summary: the caret is in view and the page stays where it is.
+        let (x, y) = centre(&r, summary_key());
+        let top = r.ui.laid.get(summary_key()).unwrap().rect.y;
+        click_at(&mut r, x, f64::from(top + 14));
+        assert_eq!(offset(&r), 0, "a press does not scroll the page");
+        assert!(caret_in_page(&mut r).0, "the caret near the top is in view: {:?} (centre {y})", caret_in_page(&mut r));
+        press(&mut r, 0xff53, None);
+        assert_eq!(offset(&r), 0, "a caret already in view moves nothing");
+        r.ui.event(InputEvent::Key { raw: 5, keysym: 0xff57, unshifted: 0xff57, base: 0xff57, keypad: false, text: None, mods: Modifiers { ctrl: true, ..Modifiers::default() }, pressed: true, repeat: false }, &mut r.cx);
+        let end = offset(&r);
+        assert!(end > 1000, "Ctrl+End scrolled the page to the end of the text: {end}");
+        assert!(caret_in_page(&mut r).0, "and the caret's line is in the page: {:?}", caret_in_page(&mut r));
+        typed(&mut r, "x");
+        assert!(offset(&r) >= end, "a character typed at the end keeps it in view");
+        assert!(caret_in_page(&mut r).0, "{:?}", caret_in_page(&mut r));
+        r.ui.event(InputEvent::Key { raw: 5, keysym: 0xff50, unshifted: 0xff50, base: 0xff50, keypad: false, text: None, mods: Modifiers { ctrl: true, ..Modifiers::default() }, pressed: true, repeat: false }, &mut r.cx);
+        assert!(caret_in_page(&mut r).0, "Ctrl+Home: back at the top, {:?}", caret_in_page(&mut r));
+        assert!(offset(&r) < end / 2,"the page came back by the least distance (the caret's line is the summary's first, not the page's top): {} of {end}", offset(&r));
     }
     fn disabled(r: &Rig, key: Key) -> bool { r.ui.laid.get(key).is_some_and(|i| i.behave.disabled) }
     fn with_model(r: &mut Rig, row: ProjectRow) { let mut next = r.ui.model.clone(); next.projects = vec![row]; r.ui.apply_model(next, &mut r.cx); }
