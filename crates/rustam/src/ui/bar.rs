@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use rustam_proto::frame::Message;
 use rustam_proto::{Alive, End, EndMode, ProgramState};
-use rustam_tree::{Align, Edges, Fills, Flex, Key, Kind, Node};
+use rustam_tree::{Align, AxisRule, Edges, SizeRule, Fills, Flex, Key, Kind, Node};
 use super::Ui;
 use super::data::program_words;
 use super::menu::{self, Target};
@@ -40,9 +40,6 @@ impl Act {
     fn from_key(key: Key) -> Option<Act> { Act::ALL.into_iter().find(|a| a.key() == key) }
     fn label(self) -> &'static str {
         match self { Act::Who => "Who's alive", Act::Close => "Close", Act::CloseProgram => "Close program", Act::EndAll => "Kill all", Act::Cancel => "Cancel", Act::StopUnit => "Stop unit", Act::Remove => "Remove" }
-    }
-    fn width(self) -> f32 {
-        match self { Act::Who | Act::Close | Act::Remove => 86.0, Act::Cancel => 80.0, Act::EndAll => 130.0, Act::CloseProgram => 150.0, Act::StopUnit => 160.0 }
     }
 }
 
@@ -225,7 +222,9 @@ fn available(own: &OwnState, entry: Option<&Entry>) -> Vec<Act> {
 
 fn button(act: Act, dim: bool) -> Node {
     let mut n = text_button(act.key(), act.label());
-    n.size.w = fixed(act.width()); n.size.h = fixed(22.0);
+    // Every text button is the text with the same padding each side (the chip fits its words), 6 px apart in the bar.
+    n.size.w = AxisRule::new(SizeRule::Content); n.size.h = fixed(22.0);
+    n.style.padding.left = 10.0; n.style.padding.right = 10.0;
     if dim { dimmed(n) } else { n }
 }
 const LINE: f32 = 18.0;
@@ -394,7 +393,8 @@ impl Ui {
             (None, None) => Err("sessions are unavailable".to_string()),
         };
         let ok = result.is_ok();
-        self.set_command_note(result.err().map(|e| format!("Could not send to session {id}: {e}")));
+        // A failure is a toast over the work area (the answer to "Who's alive" is shown under the bar, not in a column).
+        if let Err(e) = result { self.toast_error_queued(format!("Could not send to session {id}: {e}")); }
         ok
     }
     /// The answer of a session to `WhoIsAlive`. True when the picture changes.
@@ -543,6 +543,19 @@ mod tests {
         click(&mut ui, &mut cx, Act::Cancel.key());
         assert_eq!(what(&log), ["who"], "cancel sends nothing");
         assert!(!shown(&ui, Act::Cancel) && line_count(&ui) == 0);
+    }
+    #[test]
+    fn the_text_buttons_fit_their_words_with_one_padding_and_a_failed_send_is_a_toast_not_a_note() {
+        let (mut ui, mut cx, _, _) = live(ProgramState::Running);
+        let (who, close) = (button(Act::Who, false), button(Act::Close, false));
+        assert_eq!((who.size.w, who.style.padding), (close.size.w, close.style.padding), "one build: the width follows the words, the same padding");
+        assert_eq!(who.size.w, AxisRule::new(SizeRule::Content));
+        let (who, close) = (ui.laid.get(Act::Who.key()).unwrap().rect, ui.laid.get(Act::Close.key()).unwrap().rect);
+        assert_eq!(who.x + who.w + 6, close.x, "6 px between the buttons");
+        ui.link.hooks.send = Some(Box::new(|_, _| Err("the session is gone".into())));
+        click(&mut ui, &mut cx, Act::Who.key());
+        assert_eq!(ui.toasts.current(), Some(("Could not send to session s1: the session is gone", true)));
+        assert!(ui.state.note.is_none(), "nothing in the project column");
     }
     #[test]
     fn a_second_close_before_the_answer_sends_nothing() {
