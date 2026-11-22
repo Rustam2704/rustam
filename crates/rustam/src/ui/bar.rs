@@ -474,7 +474,7 @@ mod tests {
         assert_eq!(term.y, bar.bottom(), "the terminal takes the rest under the bar");
         assert!(shown(&ui, Act::Who) && shown(&ui, Act::Close) && !shown(&ui, Act::Remove));
         // A dead tab (card), and a stored row without a terminal: no bar.
-        let card = SessionRow { terminal: None, own: None, card: Some(Card { session: "s1".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: false, tip: String::new() }), ..own_row(ProgramState::Running) };
+        let card = SessionRow { terminal: None, own: None, card: Some(Card { session: "s1".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: false, tip: String::new(), screen: None }), ..own_row(ProgramState::Running) };
         let stored = SessionRow { id: 6, terminal: None, own: None, card: None, ..own_row(ProgramState::Running) };
         for row in [card, stored] {
             let id = row.id;
@@ -668,7 +668,7 @@ mod tests {
     fn a_dormant_card_has_the_three_buttons_read_opens_the_transcript_and_the_row_a_ring() {
         let file = std::env::temp_dir().join(format!("rustam-u-t3-{}.jsonl", std::process::id()));
         std::fs::write(&file, "{}\n").unwrap();
-        let card = Card { session: "s9".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: false, tip: "/p".into() };
+        let card = Card { session: "s9".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: false, tip: "/p".into(), screen: None };
         let row = |transcript: Option<std::path::PathBuf>| SessionRow { id: 9, terminal: None, own: None, card: Some(card.clone()), transcript, ..own_row(ProgramState::Running) };
         let (mut ui, mut cx, _, _) = window(vec![row(None)], 9);
         let labels: Vec<String> = ["resume-tab", "read-tab", "drop-tab"].iter().map(|k| {

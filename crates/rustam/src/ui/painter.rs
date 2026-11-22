@@ -40,13 +40,16 @@ pub struct CanvasPainter<'a, 'b> {
     icons: Option<&'a mut Icons>,
     /// The pictures of the reader's thumbnails, by the id their text piece names (`ImageSource::Raster`); see `reader.rs`.
     thumbs: Option<&'a Thumbs>,
+    /// The picture of the last screen of the shown card (`card_screen.rs`), drawn into the node that names `SCREEN_ASSET`.
+    card_screen: Option<&'a tiny_skia::Pixmap>,
     clips: Vec<Rect>,
     scale120: u32,
 }
 impl<'a, 'b> CanvasPainter<'a, 'b> {
-    pub fn new(canvas: &'a mut Canvas<'b>, players: &'a mut Players, pane: Option<(u64, &'a mut Pane)>, ring: Option<&'a mut Picture>) -> Self { let scale120 = canvas.scale120(); Self { canvas, players, pane, ring, icons: None, thumbs: None, clips: Vec::new(), scale120 } }
+    pub fn new(canvas: &'a mut Canvas<'b>, players: &'a mut Players, pane: Option<(u64, &'a mut Pane)>, ring: Option<&'a mut Picture>) -> Self { let scale120 = canvas.scale120(); Self { canvas, players, pane, ring, icons: None, thumbs: None, card_screen: None, clips: Vec::new(), scale120 } }
     pub fn with_icons(mut self, icons: &'a mut Icons) -> Self { self.icons = Some(icons); self }
     pub fn with_thumbs(mut self, thumbs: Option<&'a Thumbs>) -> Self { self.thumbs = thumbs; self }
+    pub fn with_card_screen(mut self, picture: Option<&'a tiny_skia::Pixmap>) -> Self { self.card_screen = picture; self }
     /// The badge of a project in `rect` (a square, centred in it): its picture, or the plate with the initials.
     fn badge(&mut self, rect: RectPx, clip: Rect, name: &str, icon: Option<&str>, opacity: f32) {
         let side = rect.w.min(rect.h).max(1);
@@ -142,6 +145,12 @@ impl Painter for CanvasPainter<'_, '_> {
             let Some(pixmap) = self.ring.as_mut().and_then(|ring| ring.pixmap(side as u32)) else { return };
             let (x0, y0) = (rect.x + (rect.w - side) / 2, rect.y + (rect.h - side) / 2);
             square(self.canvas, clip, (x0, y0), side, pixmap, opacity);
+            return;
+        }
+        if spec.source == ImageSource::Raster(super::card_screen::SCREEN_ASSET) {
+            // The last screen of the shown card: its pixels into the node's box (the view sized the box to the picture or
+            // to the room, keeping the aspect).
+            if let Some(pixmap) = self.card_screen { self.canvas.with_clip(clip, |canvas| canvas.blend_picture(app_rect(rect), pixmap, opacity)); }
             return;
         }
         if let ImageSource::Theme(text) = &spec.source && let Some((name, glyph)) = super::theme_icons::decode(text) {
