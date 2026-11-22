@@ -439,7 +439,8 @@ impl Store {
     }
     pub fn next_session_name(&self, cwd: &Path) -> String {
         let counters: BTreeMap<PathBuf, u64> = self.registry.projects.iter().map(|(k, r)| (k.clone(), r.session_counter)).collect();
-        next_session_name(cwd, &counters, |cwd, name| self.live.iter().any(|s| s.cwd == cwd && s.name.as_deref() == Some(name)))
+        let saved = saved_names(&self.projects, &self.registry.session_names);
+        next_session_name(cwd, &counters, |cwd, name| self.live.iter().any(|s| s.cwd == cwd && s.name.as_deref() == Some(name)) || saved.iter().any(|(d, n)| d == cwd && n == name))
     }
     pub fn record_started_name(&mut self, cwd: &Path, name: &str) -> io::Result<()> {
         self.writable()?;
@@ -452,6 +453,22 @@ impl Store {
         record.session_counter = record.session_counter.max(number);
         registry::save(&self.registry_path, &self.registry)
     }
+}
+
+/// The (canonical folder, name) pairs the saved conversations of `projects` carry: the name the hub keeps for a
+/// conversation (`session_names`) and the title Claude Code gave it (a Fork's copy is titled like `p1-2`). The names a
+/// new session must not take besides the live ones: `next_session_name` passes them over (its `running` predicate).
+pub fn saved_names(projects: &[Project], session_names: &BTreeMap<String, String>) -> Vec<(PathBuf, String)> {
+    let mut canonical: BTreeMap<&Path, PathBuf> = BTreeMap::new();
+    let mut taken = Vec::new();
+    for s in projects.iter().flat_map(|p| p.sessions.iter()) {
+        let names = [session_names.get(&s.id).map(String::as_str), Some(s.title.as_str())];
+        for name in names.into_iter().flatten().map(str::trim).filter(|n| !n.is_empty()) {
+            let dir = canonical.entry(s.cwd.as_path()).or_insert_with(|| fs::canonicalize(&s.cwd).unwrap_or_else(|_| s.cwd.clone())).clone();
+            taken.push((dir, name.to_owned()));
+        }
+    }
+    taken
 }
 
 /// The name of a new session started in `cwd`, by the old hub's rule (`Store::next_session_name`): `<folder>-<N>`, the
@@ -773,6 +790,28 @@ pub(crate) mod tests {
         let other = root.join("other");
         fs::create_dir_all(&other).unwrap();
         assert_eq!(next_session_name(&other, &counters, |_, n| n == "other-1"), "other-2");
+    }
+
+    /// A saved conversation of the folder that already carries a name (the hub's name or Claude Code's title: a Fork's
+    /// copy is `x-8`) is passed over like a live one; the same name in another folder does not matter.
+    #[test]
+    fn the_next_name_passes_over_the_names_of_saved_conversations_of_the_folder() {
+        let root = crate::test_dir::TestDir::new("next-name-saved", &std::process::id().to_string());
+        let (x, y) = (root.join("x"), root.join("y"));
+        fs::create_dir_all(&x).unwrap();
+        fs::create_dir_all(&y).unwrap();
+        let (x, y) = (fs::canonicalize(&x).unwrap(), fs::canonicalize(&y).unwrap());
+        let conversation = |id: &str, cwd: &Path, title: &str| SessionMeta { id: id.into(), path: PathBuf::new(), cwd: cwd.to_path_buf(), title: title.into(), first_prompt: String::new(), last_text: String::new(),
+            last_activity: chrono::Utc::now(), started: chrono::Utc::now(), git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false };
+        let project = |dir: &Path, sessions: Vec<SessionMeta>| Project { path: dir.to_path_buf(), name: String::new(), source: Source::Roots, summary: String::new(), title: None, icon: None,
+            tags: Vec::new(), pinned: false, pin_order: None, archived: false, last_activity: None, last_opened: None, key_files: Vec::new(), sessions };
+        let projects = [project(&x, vec![conversation("t", &x, "x-8"), conversation("h", &x, "something")]), project(&y, vec![conversation("o", &y, "x-9")])];
+        let names: BTreeMap<String, String> = [("h".to_string(), "x-9".to_string())].into();
+        let counters: BTreeMap<PathBuf, u64> = [(x.clone(), 7)].into();
+        let saved = saved_names(&projects, &names);
+        assert_eq!(next_session_name(&x, &counters, |cwd, n| saved.iter().any(|(d, s)| d == cwd && s == n)), "x-10", "x-8 is a title and x-9 a hub name of saved conversations of x");
+        assert_eq!(next_session_name(&y, &BTreeMap::new(), |cwd, n| saved.iter().any(|(d, s)| d == cwd && s == n)), "y-1", "x-9 saved in y is not a name of y's next session");
+        assert_eq!(next_session_name(&x, &counters, |_, _| false), "x-8", "without the saved names the counter's name is the saved x-8");
     }
 
     #[test]

@@ -310,6 +310,16 @@ mod tests {
         run(&mut r, "dialog-key esc;new-session");
         assert_eq!(r.started.borrow().len(), 1, "`new-session` is still the quick path without a dialog");
     }
+    /// The dialog's default name passes over the names it is given as taken, a saved conversation's among them.
+    #[test]
+    fn the_default_name_is_not_one_a_saved_conversation_carries() {
+        let dir = std::env::temp_dir().join("rustam-k8-form-names").join("p");
+        let counters: BTreeMap<PathBuf, u64> = [(dir.clone(), 1)].into();
+        let taken = vec![(dir.clone(), "p-2".to_string()), (dir.clone(), "p-3".to_string())];
+        let folder = dir.display().to_string();
+        assert_eq!(Form::new(folder.clone(), (counters.clone(), taken)).default_name(&folder), "p-4");
+        assert_eq!(Form::new(folder.clone(), (counters, Vec::new())).default_name(&folder), "p-2");
+    }
     #[test]
     fn the_plus_button_the_overview_button_and_the_chord_open_it_and_a_terminal_gets_nothing() {
         let mut r = rig("dlg-open2");

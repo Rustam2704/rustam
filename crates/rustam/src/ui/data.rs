@@ -61,6 +61,11 @@ pub fn session_status(live: Option<&LiveSession>) -> (Status, Option<String>) {
         },
     }
 }
+/// How loud a status is on a project's dot: waiting for the owner over working over resting over nothing (the old hub's
+/// order of `Dot`: blocked, busy, agents, live, background, quiet).
+fn loudness(s: Status) -> u8 {
+    match s { Status::Blocked => 4, Status::Working => 3, Status::Idle => 2, Status::Done => 1, Status::Gone => 0 }
+}
 fn bg_status(b: &BgSession) -> Status {
     if b.waiting_for.is_some() { Status::Blocked }
     else if b.status == "busy" || b.state == "running" || b.state == "busy" { Status::Working }
@@ -187,6 +192,8 @@ impl World {
     pub fn session_names(&self) -> &BTreeMap<String, String> { &self.session_names }
     /// The counters of the names of new sessions of the last load.
     pub fn session_counters(&self) -> &BTreeMap<PathBuf, u64> { &self.session_counters }
+    /// The (canonical folder, name) pairs of the saved conversations of the last load: names a new session passes over.
+    pub fn saved_names(&self) -> Vec<(PathBuf, String)> { rustam_data::store::saved_names(&self.projects, &self.session_names) }
     /// The config of a load the window has not seen yet.
     pub fn take_config(&mut self) -> Option<rustam_data::store::projects::Config> {
         self.config.as_mut().filter(|(_, fresh)| *fresh).map(|(config, fresh)| { *fresh = false; config.clone() })
@@ -226,11 +233,6 @@ impl World {
     pub fn model(&self, now: DateTime<Utc>) -> Model {
         if !self.loaded { return Model { background_total: 0, ..Model::loading() }; }
         let live_by_id: HashMap<&str, &LiveSession> = self.live.iter().map(|l| (l.session_id.as_str(), l)).collect();
-        let mut working: HashSet<usize> = HashSet::new();
-        for l in self.live.iter().filter(|l| l.status == "busy") {
-            let by_session = self.projects.iter().position(|p| p.sessions.iter().any(|s| s.id == l.session_id));
-            if let Some(i) = by_session.or_else(|| self.project_of_cwd(&l.cwd)) { working.insert(i); }
-        }
         // The row of a rustam session is keyed by the id of that session, always. When the store knows its Claude
         // session, that stored row is not shown on its own: it lends its name and second line to the live row.
         let known = self.known_ids();
@@ -245,6 +247,15 @@ impl World {
         let mut stream = self.stream_status.clone();
         for info in self.rustam.values() {
             if let (Some(claude), Some(s)) = (&info.claude_session_id, &info.stream_status) { stream.get_or_insert_with(HashMap::new).insert(claude.clone(), stream_to_status(s)); }
+        }
+        // The dot of a project is the loudest status among its live sessions (the old hub's `project_dot`; its background
+        // jobs are the background rows' own news and do not move it), each session counted with the status its own row shows (the stream's word over the live record's).
+        let mut loudest: HashMap<usize, Status> = HashMap::new();
+        let mut note_status = |i: usize, s: Status| { let top = loudest.entry(i).or_insert(Status::Gone); if loudness(s) > loudness(*top) { *top = s; } };
+        for l in &self.live {
+            let by_session = self.projects.iter().position(|p| p.sessions.iter().any(|s| s.id == l.session_id));
+            let Some(i) = by_session.or_else(|| self.project_of_cwd(&l.cwd)) else { continue };
+            note_status(i, stream.as_ref().and_then(|m| m.get(&l.session_id)).copied().unwrap_or_else(|| session_status(Some(l)).0));
         }
         let mut projects = Vec::with_capacity(self.projects.len());
         let mut sessions = Vec::new();
@@ -264,7 +275,7 @@ impl World {
                 key_files: p.key_files.clone(),
                 pinned: p.pinned,
                 archived: p.archived,
-                status: if working.contains(&i) { Status::Working } else { Status::Gone },
+                status: loudest.get(&i).copied().unwrap_or(Status::Gone),
                 time: p.last_activity.map(|t| ago(now, t)).unwrap_or_default(),
                 icon: p.icon.clone(),
             });
@@ -399,6 +410,7 @@ impl Data {
     /// The hub's names of conversations of the last load.
     pub fn session_names(&self) -> &BTreeMap<String, String> { self.world.session_names() }
     pub fn session_counters(&self) -> &BTreeMap<PathBuf, u64> { self.world.session_counters() }
+    pub fn saved_names(&self) -> Vec<(PathBuf, String)> { self.world.saved_names() }
     /// The live sessions of the last load.
     pub fn live(&self) -> &[LiveSession] { self.world.live() }
     /// The number of loads taken so far.
@@ -597,6 +609,31 @@ mod tests {
         assert!(name("running-name") && !name("Hub name of a2"), "the live session's own name comes first");
         assert!(name("title a3"), "no name of the hub: the title");
     }
+    /// The dot of a project is the loudest of its sessions: waiting over working over resting (the old hub's `project_dot`).
+    /// The names a new session passes over besides the live ones: the title and the hub's name of the saved
+    /// conversations, each with the folder of its conversation (what the New session dialog counts from).
+    #[test]
+    fn the_saved_conversations_hand_their_names_to_the_new_sessions_rule() {
+        let mut l = loaded(Vec::new(), None);
+        l.projects[0].sessions[0].title = "pinned-4".into();
+        l.session_names.insert("a2".into(), "pinned-5".into());
+        let mut w = World::default(); w.replace(l);
+        let saved = w.saved_names();
+        let taken = |cwd: &str, name: &str| saved.iter().any(|(d, n)| d == Path::new(cwd) && n == name);
+        assert!(taken("/w/pinned", "pinned-4") && taken("/w/pinned", "pinned-5"));
+        assert!(!taken("/w/plain", "pinned-4"), "another folder's conversation does not take the name");
+        let counters: BTreeMap<PathBuf, u64> = [(PathBuf::from("/w/pinned"), 3)].into();
+        assert_eq!(rustam_data::store::next_session_name(Path::new("/w/pinned"), &counters, |cwd, name| taken(&cwd.display().to_string(), name)), "pinned-6");
+    }
+    #[test]
+    fn a_projects_dot_is_the_loudest_status_of_its_sessions() {
+        let top = |live: Vec<LiveSession>| world(live).model(at(NOW)).projects[0].status;
+        assert_eq!(top(vec![live("a1", 1, "idle", "/w/pinned")]), Status::Idle);
+        assert_eq!(top(vec![live("a1", 1, "idle", "/w/pinned"), live("a2", 2, "busy", "/w/pinned")]), Status::Working);
+        assert_eq!(top(vec![live("a2", 2, "busy", "/w/pinned"), live("a3", 3, "waiting", "/w/pinned")]), Status::Blocked);
+        assert_eq!(top(vec![live("x", 4, "waiting", "/w/plain")]), Status::Gone, "another project's session does not count");
+        assert_eq!(top(Vec::new()), Status::Gone);
+    }
     #[test]
     fn loaded_data_becomes_rows_in_store_order_with_statuses() {
         let w = world(vec![live("a2", 1, "busy", "/w/pinned"), live("a3", 2, "idle", "/w/pinned"), live("b1", 3, "needs-input", "/w/plain")]);
@@ -605,7 +642,8 @@ mod tests {
         assert_eq!(m.projects.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["pinned", "plain", "old"]);
         assert!(m.projects[0].pinned && m.projects[2].archived);
         assert_eq!(m.projects[0].status, Status::Working);
-        assert_eq!(m.projects[1].status, Status::Gone);
+        assert_eq!(m.projects[1].status, Status::Blocked, "a session waiting for the owner marks its project");
+        assert_eq!(m.projects[2].status, Status::Gone, "no live session: the time, not a dot");
         assert_eq!(m.projects[0].time, "3h");
         let of = |p: usize| m.sessions.iter().filter(|s| s.project_id == m.projects[p].id).collect::<Vec<_>>();
         let first = of(0);
@@ -664,7 +702,7 @@ mod tests {
         let m = w.model(at(NOW));
         let a2 = m.sessions.iter().find(|s| s.name == "title a2").unwrap();
         assert!(!a2.live && a2.status == Status::Gone);
-        assert_eq!(m.projects[0].status, Status::Gone);
+        assert_eq!(m.projects[0].status, Status::Idle, "the busy one is gone, the resting one is left");
         assert!(m.sessions.iter().find(|s| s.name == "title a3").unwrap().live);
     }
     #[test]
