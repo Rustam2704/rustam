@@ -5,7 +5,9 @@
 //! steps, each safe to repeat: the window state file (made only when there is none), the cache index (made only when
 //! there is none; a failure is no error, the cache is rebuilt), and the settings, put together next to `<config>/rustam`
 //! and renamed into it at once, which is the point where the move is done. A failure before it is returned, and the
-//! next start repeats the move from the beginning.
+//! next start repeats the move from the beginning. (On a file system without a no-replace rename the settings go in
+//! place in two steps, and a complete copy left between them, `<config>/rustam.import-ready`, is the second sign that
+//! the move is due: the next start finishes it. See `import::import_settings_with`.)
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -27,6 +29,8 @@ pub struct Dirs {
     pub new_cache: PathBuf,
     /// rustam's window state file (`<state>/rustam/window.json`).
     pub window: PathBuf,
+    /// The home folder, for badges written as `file:~/…` (`None` when `HOME` is unset or empty).
+    pub home: Option<PathBuf>,
 }
 
 impl Dirs {
@@ -39,6 +43,7 @@ impl Dirs {
             new_config: paths.config,
             new_cache: paths.cache,
             window,
+            home: std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from),
         }
     }
 }
@@ -73,7 +78,8 @@ pub fn run(dirs: &Dirs) -> io::Result<Outcome> {
     }
     // One import at a time; held to the end of the move (see `import::lock`).
     let _lock = import::lock(&dirs.new_config)?;
-    if dirs.new_config.symlink_metadata().is_ok() {
+    // An empty `new_config` with a complete `….import-ready` beside it is an import to finish, not one that is done.
+    if dirs.new_config.symlink_metadata().is_ok() && !import::is_unfinished(&dirs.new_config) {
         return Ok(Outcome::AlreadyThere);
     }
     let program = crate::ui::Settings::from_config(&load_config(&dirs.old_config.join("config.toml"))).claude_bin;
@@ -91,7 +97,7 @@ pub fn run(dirs: &Dirs) -> io::Result<Outcome> {
     };
     // The cache is rebuilt from the transcripts when its index is missing: a failed copy only costs that rebuild.
     let _ = import::import_cache_index(&dirs.old_cache, &dirs.new_cache);
-    Ok(match import::import_settings(&dirs.old_config, &dirs.new_config)? {
+    Ok(match import::import_settings(&dirs.old_config, &dirs.new_config, dirs.home.as_deref())? {
         Settings::Imported { projects } => Outcome::Imported { projects, tabs, skipped_tabs, state_error },
         Settings::AlreadyThere => Outcome::AlreadyThere,
     })
@@ -111,6 +117,7 @@ mod tests {
             old_cache: root.join("cache/claude-hub"),
             new_cache: root.join("cache/rustam"),
             window: root.join("state/rustam/window.json"),
+            home: None,
         }
     }
 
@@ -255,5 +262,69 @@ mod tests {
         fs::rename(&d.new_config, &again).unwrap();
         assert_eq!(run(&d).unwrap(), Outcome::Imported { projects: 3, tabs: 0, skipped_tabs: 1, state_error: None });
         assert_eq!(snapshot(&d.new_config).into_values().collect::<Vec<_>>(), snapshot(&again).into_values().collect::<Vec<_>>());
+    }
+
+    /// A run that broke at any step is followed by a run that ends with the very tree an unbroken run gives, and the
+    /// old hub's folders are not touched. The state a break leaves is made from the result of an unbroken run by taking
+    /// away what the steps after the break would have made (the three steps: window file, cache index, settings).
+    #[test]
+    fn a_run_after_a_break_at_any_step_ends_like_an_unbroken_one() {
+        type Break = fn(&Dirs, &Path);
+        let breaks: [(&str, Break); 7] = [
+            ("nothing", |d, _| {
+                fs::remove_dir_all(&d.new_config).unwrap();
+                fs::remove_dir_all(&d.new_cache).unwrap();
+                fs::remove_dir_all(d.window.parent().unwrap()).unwrap();
+            }),
+            ("window file only", |d, _| {
+                fs::remove_dir_all(&d.new_config).unwrap();
+                fs::remove_dir_all(&d.new_cache).unwrap();
+            }),
+            ("window and cache index", |d, _| fs::remove_dir_all(&d.new_config).unwrap()),
+            ("cache copy half made, no index", |d, _| {
+                fs::remove_dir_all(&d.new_config).unwrap();
+                fs::rename(d.new_cache.join("index.json"), d.new_cache.join("index.json.import")).unwrap();
+                fs::write(d.new_cache.join("index.json.import"), "{\"hal").unwrap();
+            }),
+            ("settings half filled", |d, root| {
+                fs::remove_dir_all(&d.new_config).unwrap();
+                let left = root.join("config/rustam.import");
+                fs::create_dir_all(left.join("icons")).unwrap();
+                fs::write(left.join("projects.json"), "{\"half").unwrap();
+            }),
+            ("settings ready, not in place", |d, root| {
+                fs::rename(&d.new_config, root.join("config/rustam.import-ready")).unwrap();
+            }),
+            ("settings ready, empty directory in place", |d, root| {
+                fs::rename(&d.new_config, root.join("config/rustam.import-ready")).unwrap();
+                fs::create_dir(&d.new_config).unwrap();
+            }),
+        ];
+        for (name, make_break) in breaks {
+            let root = TestDir::new("m2", &format!("break-{}", name.replace([' ', ','], "-")));
+            let d = old_hub(&root, STATE);
+            assert!(matches!(run(&d).unwrap(), Outcome::Imported { projects: 3, .. }), "{name}");
+            let (expected, config) = (snapshot(&root), listing(&root.join("config")));
+            let old_hub_before = (snapshot(&d.old_config), snapshot(&d.old_cache));
+            make_break(&d, &root);
+            assert_ne!(snapshot(&root), expected, "{name}: the break leaves something undone");
+            assert!(matches!(run(&d).unwrap(), Outcome::Imported { projects: 3, .. }), "{name}");
+            assert_eq!(snapshot(&root), expected, "{name}");
+            assert_eq!(listing(&root.join("config")), config, "{name}");
+            assert_eq!((snapshot(&d.old_config), snapshot(&d.old_cache)), old_hub_before, "{name}: the old hub is untouched");
+            assert_eq!(run(&d).unwrap(), Outcome::AlreadyThere, "{name}");
+        }
+    }
+
+    /// A tilde badge reaches the copy through `run`, with the home folder from `Dirs`.
+    #[test]
+    fn a_tilde_badge_is_pointed_at_the_copy() {
+        let root = TestDir::new("m2", "tilde");
+        let mut d = old_hub(&root, STATE);
+        fs::write(d.old_config.join("projects.json"), r#"{"projects":{"/p/a":{"icon":"file:~/config/claude-hub/icons/x.jpg"}}}"#).unwrap();
+        d.home = Some(root.to_path_buf());
+        run(&d).unwrap();
+        let new: serde_json::Value = serde_json::from_slice(&fs::read(d.new_config.join("projects.json")).unwrap()).unwrap();
+        assert_eq!(new["projects"]["/p/a"]["icon"], format!("file:{}/x.jpg", d.new_config.join("icons").display()));
     }
 }
