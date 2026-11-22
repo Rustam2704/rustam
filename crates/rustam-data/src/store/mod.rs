@@ -16,7 +16,7 @@ pub use projects::Config;
 pub use types::{BgSession, Hit, LiveSession, Project, SessionMeta, Source};
 
 use chrono::Utc;
-use std::{fs, io::{self, Write}, path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
+use std::{collections::BTreeMap, fs, io::{self, Write}, path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
     // a file the owner keeps elsewhere and links here (dotfiles) is written where it really is: renaming over the
@@ -438,15 +438,8 @@ impl Store {
         registry::save(&self.registry_path, &self.registry)
     }
     pub fn next_session_name(&self, cwd: &Path) -> String {
-        // the registry is keyed by canonical paths (`mutate`): the counter is looked up the same way
-        let cwd = &fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-        let stem = cwd.file_name().unwrap_or_default().to_string_lossy();
-        let mut number = self.registry.projects.get(cwd).map_or(1, |r| r.session_counter.saturating_add(1));
-        loop {
-            let candidate = format!("{stem}-{number}");
-            if !self.live.iter().any(|s| s.cwd == *cwd && s.name.as_deref() == Some(&candidate)) { return candidate; }
-            number = number.saturating_add(1);
-        }
+        let counters: BTreeMap<PathBuf, u64> = self.registry.projects.iter().map(|(k, r)| (k.clone(), r.session_counter)).collect();
+        next_session_name(cwd, &counters, |cwd, name| self.live.iter().any(|s| s.cwd == cwd && s.name.as_deref() == Some(name)))
     }
     pub fn record_started_name(&mut self, cwd: &Path, name: &str) -> io::Result<()> {
         self.writable()?;
@@ -458,6 +451,24 @@ impl Store {
             .unwrap_or_else(|| record.session_counter.saturating_add(1));
         record.session_counter = record.session_counter.max(number);
         registry::save(&self.registry_path, &self.registry)
+    }
+}
+
+/// The name of a new session started in `cwd`, by the old hub's rule (`Store::next_session_name`): `<folder>-<N>`, the
+/// folder's own name and N one more than the `session_counter` of its record (`counters`: the registry's records by
+/// their canonical paths); a folder without a record starts at 1. A name a live session of this folder already has
+/// (`running(canonical folder, name)`) is passed over for the next number. The one place of the rule: the store and
+/// the window (its dialog and its start without a dialog) both name sessions here; the counter is moved on by
+/// `Store::record_started_name` once a new session has started.
+pub fn next_session_name(cwd: &Path, counters: &BTreeMap<PathBuf, u64>, running: impl Fn(&Path, &str) -> bool) -> String {
+    // the registry is keyed by canonical paths (`mutate`): the counter is looked up the same way
+    let cwd = &fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let stem = cwd.file_name().unwrap_or_default().to_string_lossy();
+    let mut number = counters.get(cwd).map_or(1, |c| c.saturating_add(1));
+    loop {
+        let candidate = format!("{stem}-{number}");
+        if !running(cwd, &candidate) { return candidate; }
+        number = number.saturating_add(1);
     }
 }
 
@@ -740,6 +751,28 @@ pub(crate) mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The rule of a new session's name: the record's counter + 1, a name a live session of the folder has is passed
+    /// over, a folder without a record starts at 1, and a link to the folder is the folder (its canonical path).
+    #[test]
+    fn the_next_name_is_the_counter_plus_one_past_the_live_names_by_the_canonical_folder() {
+        let root = crate::test_dir::TestDir::new("next-name", &std::process::id().to_string());
+        let x = root.join("x");
+        fs::create_dir_all(&x).unwrap();
+        let x = fs::canonicalize(&x).unwrap();
+        let link = root.join("link-to-x");
+        std::os::unix::fs::symlink(&x, &link).unwrap();
+        let counters: BTreeMap<PathBuf, u64> = [(x.clone(), 7)].into();
+        let none = |_: &Path, _: &str| false;
+        assert_eq!(next_session_name(&x, &counters, none), "x-8");
+        let live = |cwd: &Path, name: &str| cwd == x && name == "x-8";
+        assert_eq!(next_session_name(&x, &counters, live), "x-9", "a live x-8 of this folder is passed over");
+        assert_eq!(next_session_name(&x, &BTreeMap::new(), none), "x-1", "no record: the first");
+        assert_eq!(next_session_name(&link, &counters, live), "x-9", "the link is looked up as the folder it points to");
+        let other = root.join("other");
+        fs::create_dir_all(&other).unwrap();
+        assert_eq!(next_session_name(&other, &counters, |_, n| n == "other-1"), "other-2");
     }
 
     #[test]

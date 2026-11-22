@@ -398,7 +398,7 @@ impl Ui {
             }
             (Act::Resume, Target::Session(id)) => {
                 let Some((project_id, conversation)) = self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.claude.clone().map(|c| (s.project_id, c))) else { return };
-                if let Some((dir, name)) = self.project_dir(project_id) { self.begin(dir, project_id, &name, None, Some(conversation), None, cx); }
+                if let Some(dir) = self.project_dir(project_id) { self.begin(dir, project_id, None, Some(conversation), None, cx); }
             }
             (Act::Read, Target::Session(id)) => {
                 // A running tab's conversation opens in its reader tab (`launch.rs`, the old hub's `open_transcript`); over
@@ -446,11 +446,12 @@ impl Ui {
     /// row's project. Nothing starts while an earlier launch is unresolved. True when something changed on screen.
     pub(super) fn attach_background(&mut self, id: u64, cx: &mut Cx) -> bool {
         let Some((project_id, job)) = self.model.background.iter().find(|b| b.id == id).map(|b| (b.project_id, b.job.clone())).filter(|(_, job)| !job.is_empty()) else { return false };
-        let Some((dir, name)) = self.project_dir(project_id) else { return false };
-        self.begin_program(vec![self.settings.claude_bin.clone(), "attach".into(), job], dir, project_id, &name, None, None, None, cx)
+        let Some(dir) = self.project_dir(project_id) else { return false };
+        self.begin_program(vec![self.settings.claude_bin.clone(), "attach".into(), job], dir, project_id, None, None, None, cx)
     }
-    pub(super) fn project_dir(&self, id: u64) -> Option<(std::path::PathBuf, String)> {
-        self.model.projects.iter().find(|p| p.id == id).filter(|p| !p.dir.as_os_str().is_empty()).map(|p| (p.dir.clone(), p.name.clone()))
+    /// The folder of the project `id`, when it has one.
+    pub(super) fn project_dir(&self, id: u64) -> Option<std::path::PathBuf> {
+        self.model.projects.iter().find(|p| p.id == id).filter(|p| !p.dir.as_os_str().is_empty()).map(|p| p.dir.clone())
     }
     /// The script's `menu project N` / `session N` / `background N`: the same step as the right button on that row.
     /// A saved or delegate row is counted by the script but laid out only while its folds are open ("Sessions", folded
@@ -827,7 +828,7 @@ mod tests {
         assert_eq!(started.len(), 1);
         assert_eq!(started[0].program, vec!["claude".to_string(), "attach".to_string(), "bg-9".to_string()]);
         assert_eq!(started[0].resume, None);
-        assert!(started[0].launch_name.starts_with("p-r"), "{}", started[0].launch_name);
+        assert!(started[0].launch_name.starts_with("p-"), "{}", started[0].launch_name);
     }
     #[test]
     fn a_dimmed_item_does_nothing_and_the_menu_stays() {
@@ -989,7 +990,7 @@ mod tests {
         assert_eq!(started[0].resume.as_deref(), Some("conv-2"));
         assert!(started[0].fork);
         assert_eq!(started[0].program, vec!["claude".to_string()]);
-        assert!(started[0].launch_name.starts_with("p-r"), "{}", started[0].launch_name);
+        assert!(started[0].launch_name.starts_with("p-"), "{}", started[0].launch_name);
         assert_eq!(started[0].project_dir, std::path::PathBuf::from("/tmp/p"));
     }
     #[test]
@@ -1102,7 +1103,7 @@ mod tests {
             assert_eq!(*asked.borrow(), [conversation], "{name}");
             let Some(Dialog::Form(form)) = r.ui.dialog.as_ref() else { panic!("{name}: the new-session dialog opens") };
             assert_eq!(form.text(0), folder.display().to_string(), "{name}: on the conversation's folder");
-            assert!(form.text(1).starts_with("p-r"), "{name}: with the folder's next name: {}", form.text(1));
+            assert_eq!(form.text(1), format!("{}-1", folder.file_name().unwrap().to_string_lossy()), "{name}: with the folder's next name");
             r.ui.run_script(ScriptAction::DialogKey(0xff0d), &mut r.cx);
             assert!(r.ui.dialog.is_none(), "{name}: Start");
             assert_eq!(*asked.borrow(), [conversation, conversation], "{name}: the text is made again at Start");

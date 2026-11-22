@@ -218,7 +218,7 @@ impl Ui {
     /// the registry. Done: the original's message, and the home folder's project is shown when the deleted one was.
     pub(super) fn delete_project_now(&mut self, id: u64, cx: &mut Cx) {
         if let Some(why) = self.registry.why_delete_off().map(str::to_owned) { self.toast_error(why, cx); return; }
-        let Some((dir, _)) = self.project_dir(id) else { return };
+        let Some(dir) = self.project_dir(id) else { return };
         // tabs may have opened while the question was on screen
         if self.project_has_tabs(id) { self.toast_error(CLOSE_FIRST, cx); return; }
         let bg = self.running_bg();

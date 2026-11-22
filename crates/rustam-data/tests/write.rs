@@ -270,4 +270,13 @@ fn readonly_chain_in_the_copy() {
     assert_eq!(raw["session_names"]["sess-1"], "первая");
     let counter = raw["projects"][alpha.to_str().unwrap()]["session_counter"].as_u64();
     assert_eq!(counter, Some(7));
+    // The load gives the counters to the window, and the next name is counted from them (the one rule).
+    let none = |_: &Path, _: &str| false;
+    assert_eq!(load(&paths, false).session_counters.get(&alpha), Some(&7));
+    assert_eq!(rustam_data::store::next_session_name(&alpha, &load(&paths, false).session_counters, none), "alpha-8");
+    // A name of the owner's own of the rule's form lifts the counter to its number; another name moves it by one.
+    registry.record_started_name(&alpha, "alpha-20").unwrap();
+    assert_eq!(load(&paths, false).session_counters.get(&alpha), Some(&20));
+    registry.record_started_name(&alpha, "mine").unwrap();
+    assert_eq!(rustam_data::store::next_session_name(&alpha, &load(&paths, false).session_counters, none), "alpha-22");
 }

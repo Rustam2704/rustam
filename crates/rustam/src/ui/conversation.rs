@@ -193,8 +193,8 @@ impl Ui {
     pub(super) fn fork_conversation(&mut self, id: u64, cx: &mut crate::app::Cx) {
         let Some((project_id, conversation)) = self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.claude.clone().map(|c| (s.project_id, c))) else { return };
         let Some(project) = self.model.projects.iter().find(|p| p.id == project_id).filter(|p| !p.dir.as_os_str().is_empty()) else { return };
-        let (dir, name) = (project.dir.clone(), project.name.clone());
-        self.launch_program(vec![self.settings.claude_bin.clone()], dir, project_id, &name, None, Some(conversation), None, true, None, cx);
+        let dir = project.dir.clone();
+        self.launch_program(vec![self.settings.claude_bin.clone()], dir, project_id, None, Some(conversation), None, true, None, cx);
     }
     /// "Continue in new session…" (original `window.rs:208`, `sessions.rs:695`): the dialog of a new session opens on
     /// the conversation's folder with the folder's next name; its Start starts the session there and, once the session is

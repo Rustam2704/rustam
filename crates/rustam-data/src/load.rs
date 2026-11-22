@@ -30,6 +30,9 @@ pub struct Loaded {
     /// The hub's names of conversations (the registry's `session_names`), by Claude Code's id; empty when the registry
     /// could not be read (it is not read twice: `registry::load` sets a broken file aside, which is a write).
     pub session_names: std::collections::BTreeMap<String, String>,
+    /// The counters of the names of new sessions (the registry's `session_counter` of each record), by the record's
+    /// canonical folder: what the next name is counted from (`store::next_session_name`). Empty with `session_names`.
+    pub session_counters: std::collections::BTreeMap<PathBuf, u64>,
 }
 
 /// The project list of `paths`. `write_cache`: the index cache `paths.cache/index.json` is brought up to date with
@@ -59,7 +62,8 @@ pub fn load(paths: &Paths, write_cache: bool) -> Loaded {
     sessions.retain(|s| !s.headless);
     let projects = projects::discover(&config, sessions, &registry);
     let live = store::read_live(&paths.claude.join("sessions"));
-    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names }
+    let session_counters = registry.projects.iter().map(|(path, record)| (path.clone(), record.session_counter)).collect();
+    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_counters }
 }
 
 /// The folder of the input-redo plugin when it is already in the hub's data folder (`store::mods::input_redo` writes

@@ -230,7 +230,7 @@ mod tests {
         assert_eq!(choosing(&session(&r).choosing), Some(id));
         let alpha = folder(&r, "alpha");
         r.ui.picked(id, Answer::Chosen(alpha.clone()), &mut r.cx);
-        assert_eq!((session(&r).text(0), session(&r).text(1)), (alpha.display().to_string(), "alpha-r1".to_string()), "the path is in the field and the name followed it");
+        assert_eq!((session(&r).text(0), session(&r).text(1)), (alpha.display().to_string(), "alpha-1".to_string()), "the path is in the field and the name followed it");
         assert_eq!(choosing(&session(&r).choosing), None);
         assert_eq!(session(&r).focus, FOCUS_CHOOSE, "the keyboard stays on the button that was pressed");
         click(&mut r, button_key(1));
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(choosing(&session(&r).choosing), None, "nothing waits for an answer that cannot come");
         let beta = folder(&r, "beta");
         run(&mut r, &format!("dialog-choose {}", beta.display()));
-        assert_eq!((session(&r).text(0), session(&r).text(1), session(&r).error.clone()), (beta.display().to_string(), "beta-r1".to_string(), None));
+        assert_eq!((session(&r).text(0), session(&r).text(1), session(&r).error.clone()), (beta.display().to_string(), "beta-1".to_string(), None));
         assert!(matches!(parse_script("dialog-choose /a b").unwrap().as_slice(), [ScriptAction::DialogChoose(p)] if p == Path::new("/a b")));
         assert!(parse_script("dialog-choose").is_err());
     }

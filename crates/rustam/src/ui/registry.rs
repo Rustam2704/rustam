@@ -71,6 +71,10 @@ pub trait Sink {
     fn set_icon(&mut self, project: &Path, icon: Option<String>) -> io::Result<()>;
     /// Register the folder, or mark it opened when it is listed (the store's `touch_opened`): the home folder at start.
     fn touch_opened(&mut self, project: &Path) -> io::Result<()>;
+    /// A new session named `name` has started in `cwd`: the folder's counter of names goes on (the store's
+    /// `record_started_name`: to the number of a name `<folder>-<N>`, else by one). A test's registry that does not
+    /// look at names takes it as done.
+    fn record_started_name(&mut self, _cwd: &Path, _name: &str) -> io::Result<()> { Ok(()) }
     /// The copy is older than the files or than `listed` (the window's load) and is to be read again before a call
     /// (`Registry::behind`). A test's registry never is.
     fn behind(&self, _listed: &[Project]) -> bool { false }
@@ -81,6 +85,7 @@ impl Sink for Registry {
     fn behind(&self, listed: &[Project]) -> bool { Registry::behind(self, listed) }
     fn reload(&mut self) { Registry::reload(self) }
     fn touch_opened(&mut self, project: &Path) -> io::Result<()> { Registry::touch_opened(self, project) }
+    fn record_started_name(&mut self, cwd: &Path, name: &str) -> io::Result<()> { Registry::record_started_name(self, cwd, name) }
     fn set_pinned(&mut self, project: &Path, value: bool) -> io::Result<()> { Registry::set_pinned(self, project, value) }
     fn set_archived(&mut self, project: &Path, value: bool) -> io::Result<()> { Registry::set_archived(self, project, value) }
     fn set_title(&mut self, project: &Path, value: Option<String>) -> io::Result<()> { Registry::set_title(self, project, value) }
@@ -118,6 +123,8 @@ pub enum Done {
     /// The home folder `dir` registered at start (`start_home`), or the store's text. `select`: the project selected
     /// when it was asked, when the home project is to be selected (no project of the last run).
     Homed { dir: PathBuf, select: Option<u64>, result: Result<(), String> },
+    /// The name of a new session written to its folder's counter (`Ui::record_started`), or the store's text.
+    Counted { result: Result<(), String> },
 }
 /// What a worker of the gate sends back to the window.
 pub enum Answer {
@@ -150,6 +157,8 @@ pub const READING: &str = "Reading the project registry…";
 const RENAME_OFF: &str = "Renaming is off: this window may not change the project list";
 /// The start of the message when the home folder could not be registered.
 const HOME_FAILED: &str = "Could not register the home folder";
+/// The start of the message when the start of a new session could not be counted.
+const COUNT_FAILED: &str = "Could not save the session counter";
 
 /// The right to write to the registry and the registry once it is open.
 /// `icons`: the folder the chosen badge pictures are copied to (`icons` of the settings folder, rustam's
@@ -168,13 +177,16 @@ pub struct Gate {
     pub(super) seen: u64,
     /// The home folder to register at start (`start_home`), kept while the registry was on a worker.
     home: Option<(PathBuf, bool)>,
+    /// The new sessions (folder, name) whose start is to be counted, kept while the registry was on a worker
+    /// (`record_started`); written when it is back (`take_registry`).
+    started: Vec<(PathBuf, String)>,
 }
 impl Default for Gate {
     fn default() -> Self { Self::off("sample data") }
 }
 impl Gate {
     fn made(off: Option<String>, delete_off: Option<String>, opener: Opening) -> Self {
-        Self { off, delete_off, opener, held: Held::Shut, icons: None, post: None, inbox: Rc::default(), done: VecDeque::new(), seen: 0, home: None }
+        Self { off, delete_off, opener, held: Held::Shut, icons: None, post: None, inbox: Rc::default(), done: VecDeque::new(), seen: 0, home: None, started: Vec::new() }
     }
     /// No right to write (and none to delete): `phrase` says why.
     pub fn off(phrase: &str) -> Self {
@@ -380,6 +392,21 @@ impl Ui {
             (Ok(()), None) => {}
         }
     }
+    /// A new session named `name` came up in `cwd` (not a resume, a branch or an attach): its folder's counter of
+    /// names in the registry goes on, as the old hub's `record_started_name` after a start. The write is a call on the
+    /// registry's worker like every other; the changed file brings the new counter back with the window's next load.
+    /// While the registry is away the start waits in the gate and is written when it is back (`take_registry`). A
+    /// window without the right to write names its sessions by the same rule and writes nothing.
+    pub(super) fn record_started(&mut self, cwd: PathBuf, name: String, cx: &mut Cx) {
+        if !self.registry.may_write() { return; }
+        let (dir, named) = (cwd.clone(), name.clone());
+        let call = move |sink: &mut dyn Sink| Done::Counted { result: sink.record_started_name(&dir, &named).map_err(|e| e.to_string()) };
+        match self.registry.run_call(call) {
+            Ok(()) => {}
+            Err(_) if self.registry.reading() => self.registry.started.push((cwd, name)),
+            Err(why) => self.toast_error(format!("{COUNT_FAILED}: {why}"), cx),
+        }
+    }
     /// Why renaming a conversation is refused now, or `None` when the name may be written. While the registry is on a
     /// worker it is the reason every writer gives (`READING`, said as `registry_write` says it); otherwise this window
     /// does not own the registry.
@@ -402,10 +429,12 @@ impl Ui {
                 Done::Moved { conversation, result } => self.move_done(&conversation, result, cx),
                 Done::Copied { dir, result } => self.icon_copied(&dir, result, cx),
                 Done::Homed { dir, select, result } => self.home_registered(dir, select, result, cx),
+                Done::Counted { result } => if let Err(why) = result { self.toast_error(format!("{COUNT_FAILED}: {why}"), cx); },
             }
             changed = true;
         }
         if back && let Some((home, restored)) = self.registry.home.take() { self.start_home(&home, restored, cx); }
+        if back { for (cwd, name) in std::mem::take(&mut self.registry.started) { self.record_started(cwd, name, cx); } }
         if changed || back { self.rebuild(cx); }
     }
 }
@@ -444,6 +473,7 @@ pub(in crate::ui) mod tests {
         fn register_project(&mut self, _: &Path) -> io::Result<()> { Ok(()) }
         fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
         fn touch_opened(&mut self, p: &Path) -> io::Result<()> { self.note(format!("home {}", p.display())); Ok(()) }
+        fn record_started_name(&mut self, cwd: &Path, name: &str) -> io::Result<()> { self.note(format!("count {} {name}", cwd.display())); Ok(()) }
         fn behind(&self, _: &[Project]) -> bool { self.behind.load(Ordering::SeqCst) }
         fn reload(&mut self) { self.note("reload".into()); self.behind.store(false, Ordering::SeqCst); }
     }

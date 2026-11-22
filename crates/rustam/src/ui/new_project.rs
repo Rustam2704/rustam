@@ -149,7 +149,7 @@ impl Ui {
     }
     /// "New project here…" of the project `id` (the script's `new-project-here N` too).
     pub(super) fn open_new_project_here(&mut self, id: u64, cx: &mut Cx) -> bool {
-        let Some((dir, _)) = self.project_dir(id) else { return false };
+        let Some(dir) = self.project_dir(id) else { return false };
         self.open_new_project(Some(dir), cx)
     }
     /// The script's `dialog-field N TEXT` on this dialog.
@@ -184,10 +184,9 @@ impl Ui {
                 self.new_project.want = Some(Want { dir: dir.clone(), from: self.state.selected_project });
                 self.resolve_new_project(cx);
                 if start {
-                    let name = dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned());
                     // The id the project gets in the model (`data::path_id` of the registry's canonical path).
                     let id = self.model.projects.iter().find(|p| p.dir == dir).map_or_else(|| super::data::stable_id(&dir.display().to_string()), |p| p.id);
-                    self.begin(dir, id, &name, None, None, None, cx);
+                    self.begin(dir, id, None, None, None, cx);
                 }
             }
         }
@@ -348,7 +347,7 @@ mod tests {
         {
             let started = r.started.borrow();
             assert_eq!(started.len(), 1, "\"Start a session\" is on by default");
-            assert_eq!((started[0].project_dir.clone(), started[0].launch_name.as_str()), (made.clone(), "made-r1"));
+            assert_eq!((started[0].project_dir.clone(), started[0].launch_name.as_str()), (made.clone(), "made-1"));
         }
         // The watch brings the model with the project: it is chosen.
         let mut model = r.ui.model.clone();

@@ -8,8 +8,9 @@
 //!
 //! Who owns what:
 //! - the form (the texts, the focus, the program, the error under the fields): `Form`, held by `Dialog::Form` in `Ui.dialog`;
-//! - the default names: `Form::default_name`, counted from a snapshot of the projects and of the launch counters taken when
-//!   the dialog opened (the dialog has no way to ask the window);
+//! - the default names: `Form::default_name`, by the one rule of the names of new sessions (`store::next_session_name`:
+//!   `<folder>-<N>`), counted from a snapshot of the registry's counters and of the names running now, taken when the
+//!   dialog opened (`Ui::naming`; the dialog has no way to ask the window);
 //! - what the file system says of the folder (there or not, its canonical path — and with it the caption of Start):
 //!   `Form::folder`, asked by `Form::sync` only when the folder's text changed (never for a letter of the name, never by
 //!   a rebuild) and asked again at Start;
@@ -60,8 +61,9 @@ pub struct Form {
     last_auto: String,
     /// The texts at the last `sync`: what an edit is told from.
     seen: [String; 2],
-    projects: Vec<(PathBuf, String)>,
-    counters: BTreeMap<String, u32>,
+    /// The registry's counters of names by canonical folder, and the (canonical folder, name) pairs running now.
+    counters: BTreeMap<PathBuf, u64>,
+    running: Vec<(PathBuf, String)>,
     /// The folder is not there: Start reads "Create folder and start" and makes this folder (the old hub's `armed`).
     armed: Option<PathBuf>,
     /// What the file system said of the folder's text (`Folder::look`).
@@ -101,8 +103,8 @@ impl Folder {
 }
 
 impl Form {
-    pub fn new(folder: String, projects: Vec<(PathBuf, String)>, counters: BTreeMap<String, u32>) -> Self {
-        let mut form = Form { fields: [Field::new("Folder", "/path/to/project", &folder), Field::new("Name", "session name (for @mentions)", "")], program: Program::Claude, error: None, focus: 1, choosing: None, last_auto: String::new(), seen: [folder.clone(), String::new()], projects, counters, armed: None, folder: Folder::default(), refused: None, continues: None };
+    pub fn new(folder: String, (counters, running): (BTreeMap<PathBuf, u64>, Vec<(PathBuf, String)>)) -> Self {
+        let mut form = Form { fields: [Field::new("Folder", "/path/to/project", &folder), Field::new("Name", "session name (for @mentions)", "")], program: Program::Claude, error: None, focus: 1, choosing: None, last_auto: String::new(), seen: [folder.clone(), String::new()], counters, running, armed: None, folder: Folder::default(), refused: None, continues: None };
         let name = form.default_name(&folder);
         form.fields[1].editor.set_text(&name);
         form.fields[1].editor.select_all();
@@ -137,17 +139,13 @@ impl Form {
     /// what the checks say now.
     fn show_line(&mut self, line: Option<String>) { self.error = self.refused.clone().or(line); }
     pub fn text(&self, k: usize) -> String { self.fields[k].editor.text() }
-    /// The project (or the folder's own name) the launch names of this folder are counted under.
-    pub fn base_name(&self, dir: &Path) -> String {
-        self.projects.iter().filter(|(p, _)| dir.starts_with(p)).max_by_key(|(p, _)| p.as_os_str().len()).map(|(_, name)| name.clone())
-            .or_else(|| dir.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "session".to_owned())
-    }
-    /// The next name of this folder: `<project>-r<N>`, N one more than the counter of the state file.
+    /// The next name of this folder: `<folder>-<N>`, N one more than the registry's counter of the folder, past the names
+    /// running in it (`store::next_session_name`).
     pub fn default_name(&self, folder: &str) -> String {
-        let base = self.base_name(&expand(folder));
-        format!("{base}-r{}", self.counters.get(&base).copied().unwrap_or(0) + 1)
+        rustam_data::store::next_session_name(&expand(folder), &self.counters, |cwd, name| self.running.iter().any(|(d, n)| d == cwd && n == name))
     }
-    /// The name field still holds what the form wrote: the launch takes the next number of the counter.
+    /// The name field still holds what the form wrote: the launch counts it as a name of the rule (the window names it
+    /// again at the start).
     pub fn name_is_default(&self) -> bool { self.text(1).trim() == self.last_auto }
     /// After every edit: an edited folder brings its default name (unless the name was touched) and is asked about (the
     /// file system is not asked for a letter of the name), Start's outcome goes; the line follows at the rebuild.
@@ -178,7 +176,7 @@ impl Form {
 }
 
 /// What a start needs once the checks passed.
-struct Checked { dir: PathBuf, project_id: u64, base: String, launch_name: Option<String> }
+struct Checked { dir: PathBuf, project_id: u64, launch_name: Option<String> }
 /// What the checks found: the start can go, the folder is not there (Start makes it), or the line to show.
 enum Found { Ready(Checked), Missing(PathBuf), Bad(String) }
 
@@ -191,8 +189,7 @@ impl Ui {
     /// Open the dialog on `folder`; `continues`: the conversation whose text the started session's input box gets
     /// ("Continue in new session…").
     pub(super) fn open_new_dialog_at(&mut self, folder: String, continues: Option<String>, cx: &mut Cx) -> bool {
-        let projects = self.model.projects.iter().filter(|p| !p.dir.as_os_str().is_empty()).map(|p| (p.dir.clone(), p.name.clone())).collect();
-        let mut form = Form::new(folder, projects, self.link.name_counters());
+        let mut form = Form::new(folder, self.naming());
         form.continues = continues;
         self.open_dialog(Dialog::Form(Box::new(form)), cx);
         true
@@ -233,7 +230,7 @@ impl Ui {
         dirs.extend(project.map(|p| p.dir.as_path()));
         let live_row = project.is_some_and(|p| self.model.sessions.iter().any(|s| s.project_id == p.id && s.live && s.card.is_none() && s.name == name));
         if live_row || self.link.name_in_use(&dirs, &name) { return Found::Bad(NAME_RUNNING.into()); }
-        Found::Ready(Checked { project_id: project.map_or(self.state.selected_project, |p| p.id), base: form.base_name(&typed), launch_name: (!form.name_is_default()).then_some(name), dir })
+        Found::Ready(Checked { project_id: project.map_or(self.state.selected_project, |p| p.id), launch_name: (!form.name_is_default()).then_some(name), dir })
     }
     /// The folder of Start is not there. As in the old hub: the folder the caption "Create folder and start" was shown
     /// for is made; another one (it went away after the last edit) is only shown and armed — the next Start makes it.
@@ -269,10 +266,10 @@ impl Ui {
         match found {
             Found::Missing(_) => { if let Some(Dialog::Form(form)) = self.dialog.as_mut() { form.refused = Some(NOT_THERE.into()); } }
             Found::Bad(message) => { if let Some(Dialog::Form(form)) = self.dialog.as_mut() { form.refused = Some(message); } }
-            Found::Ready(Checked { dir, project_id, base, launch_name }) => {
+            Found::Ready(Checked { dir, project_id, launch_name }) => {
                 self.close_dialog(cx);
                 let program = match program { Program::Claude => vec![self.settings.claude_bin.clone()], Program::Codex => vec!["codex".to_owned()] };
-                if self.begin_program(program, dir, project_id, &base, launch_name, None, None, cx) && let Some(conversation) = continues { self.continue_at_start(&conversation, cx); }
+                if self.begin_program(program, dir, project_id, launch_name, None, None, cx) && let Some(conversation) = continues { self.continue_at_start(&conversation, cx); }
             }
         }
         self.rebuild(cx);
@@ -303,7 +300,7 @@ mod tests {
     fn the_dialog_opens_on_the_folder_of_the_project_with_the_next_name_and_the_script_adds_its_actions() {
         let mut r = rig("dlg-open");
         run(&mut r, "new-dialog");
-        assert_eq!((form(&r).text(0), form(&r).text(1), form(&r).program), (r.dir.display().to_string(), "p-r1".to_string(), Program::Claude));
+        assert_eq!((form(&r).text(0), form(&r).text(1), form(&r).program), (r.dir.display().to_string(), "p-1".to_string(), Program::Claude));
         assert!(r.started.borrow().is_empty());
         assert!(matches!(parse_script("new-dialog;dialog-field 1 a b;dialog-program codex;dialog-program claude;new-session").unwrap().as_slice(),
             [ScriptAction::NewDialog, ScriptAction::DialogField(1, t), ScriptAction::DialogProgram(Program::Codex), ScriptAction::DialogProgram(Program::Claude), ScriptAction::NewSession] if t == "a b"));
@@ -333,15 +330,15 @@ mod tests {
         run(&mut r, "new-dialog");
         let (a, b) = (other_folder(&r, "alpha"), other_folder(&r, "beta"));
         run(&mut r, &format!("dialog-field 0 {a}"));
-        assert_eq!(form(&r).text(1), "alpha-r1", "a folder that is no project is named after itself");
+        assert_eq!(form(&r).text(1), "alpha-1", "a folder that is no project is named after itself");
         run(&mut r, &format!("dialog-field 0 {b}"));
-        assert_eq!(form(&r).text(1), "beta-r1", "untouched: it followed the folder again");
+        assert_eq!(form(&r).text(1), "beta-1", "untouched: it followed the folder again");
         run(&mut r, "dialog-key tab;dialog-key tab");
         assert_eq!(form(&r).focus, 1, "Tab walked from the folder over \"Choose…\" to the name");
         r.ui.event(InputEvent::Key { raw: 12, keysym: 0x7a, unshifted: 0x7a, base: 0x7a, keypad: false, text: Some("z".into()), mods: Modifiers::default(), pressed: true, repeat: false }, &mut r.cx);
-        assert_eq!(form(&r).text(1), "beta-r1z", "the typed letter went into the focused name");
+        assert_eq!(form(&r).text(1), "beta-1z", "the typed letter went into the focused name");
         run(&mut r, &format!("dialog-field 0 {a}"));
-        assert_eq!(form(&r).text(1), "beta-r1z", "touched: it stays");
+        assert_eq!(form(&r).text(1), "beta-1z", "touched: it stays");
     }
     fn line(r: &Rig) -> Option<String> { form(r).error.clone() }
     /// The caption of Start as it is drawn.
@@ -436,7 +433,7 @@ mod tests {
         assert!(made.is_dir(), "the folder was made");
         assert!(r.ui.dialog.is_none());
         let started = r.started.borrow();
-        assert_eq!((started.len(), started[0].project_dir.clone(), started[0].launch_name.as_str()), (1, made.canonicalize().unwrap(), "deep-r1"));
+        assert_eq!((started.len(), started[0].project_dir.clone(), started[0].launch_name.as_str()), (1, made.canonicalize().unwrap(), "deep-1"));
     }
     #[test]
     fn cancel_makes_nothing_and_a_folder_gone_after_the_edit_is_armed_first() {
@@ -480,7 +477,7 @@ mod tests {
             let started = r.started.borrow();
             assert_eq!(started.len(), 1);
             assert_eq!(started[0].program, vec!["claude".to_string()]);
-            assert_eq!((started[0].launch_name.as_str(), started[0].project_dir.clone()), ("p-r1", r.dir.clone().canonicalize().unwrap()));
+            assert_eq!((started[0].launch_name.as_str(), started[0].project_dir.clone()), ("p-1", r.dir.clone().canonicalize().unwrap()));
         }
         assert_eq!(r.trusted.load(std::sync::atomic::Ordering::Relaxed), 1, "Claude Code: the folder is trusted as before");
         let mut r = rig("dlg-codex");
@@ -490,7 +487,7 @@ mod tests {
         assert_eq!(started.len(), 1);
         assert_eq!(started[0].program, vec!["codex".to_string()]);
         assert!(started[0].plugin_dirs.is_empty() && !started[0].fullscreen && started[0].resume.is_none());
-        assert_eq!(started[0].launch_name, "p-r1");
+        assert_eq!(started[0].launch_name, "p-1");
         assert_eq!(r.trusted.load(std::sync::atomic::Ordering::Relaxed), 0, "Codex: no trust of Claude Code is written");
     }
     #[test]

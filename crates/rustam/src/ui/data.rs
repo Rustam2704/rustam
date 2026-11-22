@@ -2,7 +2,7 @@
 //! `Data` owns the sources in the window's event loop: one load on a worker thread, `Watch` for the rest.
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -104,6 +104,9 @@ pub struct World {
     sessions_error: Option<String>,
     /// The hub's names of conversations of the last load (the registry's `session_names`).
     session_names: BTreeMap<String, String>,
+    /// The counters of the names of new sessions of the last load (the registry's `session_counter`, by canonical
+    /// folder): a start written to the registry comes back with the next load (`store::next_session_name`).
+    session_counters: BTreeMap<PathBuf, u64>,
     /// The number of loads taken (`replace`): the registry's owner compares its copy with a new load once per load.
     generation: u64,
 }
@@ -170,6 +173,7 @@ impl World {
         }
         self.live = live;
         self.session_names = l.session_names;
+        self.session_counters = l.session_counters;
         self.generation += 1;
         self.loaded = true;
     }
@@ -177,6 +181,8 @@ impl World {
     pub fn projects(&self) -> &[Project] { &self.projects }
     /// The hub's names of conversations of the last load.
     pub fn session_names(&self) -> &BTreeMap<String, String> { &self.session_names }
+    /// The counters of the names of new sessions of the last load.
+    pub fn session_counters(&self) -> &BTreeMap<PathBuf, u64> { &self.session_counters }
     /// The config of a load the window has not seen yet.
     pub fn take_config(&mut self) -> Option<rustam_data::store::projects::Config> {
         self.config.as_mut().filter(|(_, fresh)| *fresh).map(|(config, fresh)| { *fresh = false; config.clone() })
@@ -387,6 +393,9 @@ impl Data {
     pub fn projects(&self) -> &[Project] { self.world.projects() }
     /// The hub's names of conversations of the last load.
     pub fn session_names(&self) -> &BTreeMap<String, String> { self.world.session_names() }
+    pub fn session_counters(&self) -> &BTreeMap<PathBuf, u64> { self.world.session_counters() }
+    /// The live sessions of the last load.
+    pub fn live(&self) -> &[LiveSession] { self.world.live() }
     /// The number of loads taken so far.
     pub fn generation(&self) -> u64 { self.world.generation }
     /// Send a message to a session through the window's observer connection.
@@ -549,7 +558,7 @@ mod tests {
                 project("/w/plain", false, false, vec![meta("b1", "/w/plain", 6)]),
                 project("/w/old", false, true, vec![]),
             ],
-            live, registry_unreadable: note.map(String::from), session_names: Default::default(),
+            live, registry_unreadable: note.map(String::from), session_names: Default::default(), session_counters: Default::default(),
         }
     }
     pub(super) fn world(live: Vec<LiveSession>) -> World { let mut w = World::default(); w.replace(loaded(live, None)); w }
@@ -699,7 +708,7 @@ mod registry_tests {
         data.sender = Some(sender);
         (data, receiver, root)
     }
-    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default() })))); }
+    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default(), session_counters: Default::default() })))); }
     fn loads(data: &Data) -> u64 { data.stats.loads.load(Ordering::Relaxed) }
 
     #[test]
@@ -740,7 +749,7 @@ mod registry_tests {
         assert!(data.world.live().iter().any(|l| l.session_id == "a1" && l.agents), "the read's tasks are the world's");
         assert_eq!((data.live_read.running, data.live_read.pending), (true, false), "the waiting read started");
         // A load reads the records only: the tasks stay the last read's until the next one.
-        data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: vec![super::tests::live("a1", 7, "idle", "/w")], registry_unreadable: None, session_names: Default::default() }))));
+        data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: vec![super::tests::live("a1", 7, "idle", "/w")], registry_unreadable: None, session_names: Default::default(), session_counters: Default::default() }))));
         data.pump();
         assert!(data.world.live().iter().any(|l| l.session_id == "a1" && l.agents));
     }
@@ -1137,7 +1146,8 @@ mod ui_tests {
     #[test]
     fn the_plus_button_starts_a_session_named_by_the_counter_and_waits_for_its_own() {
         let mut w = world(vec![]);
-        let (mut ui, mut cx, requests, trusted, path) = ui_with_state(&w, "plus");
+        let (mut ui, mut cx, requests, trusted, _path) = ui_with_state(&w, "plus");
+        let counted = counting(&mut ui);
         // The "+" button now opens the dialog (see `new_session.rs`); the start without it is the script's `new-session`.
         ui.run_script(crate::ui::ScriptAction::NewSession, &mut cx);
         // The start goes with the answer of its folder's trust, in the loop's pass.
@@ -1146,7 +1156,7 @@ mod ui_tests {
             let log = requests.borrow();
             assert_eq!(log.len(), 1);
             let r = &log[0];
-            assert_eq!((r.launch_name.as_str(), r.project_dir.as_path(), r.program.as_slice()), ("pinned-r1", Path::new("/w/pinned"), ["claude".to_string()].as_slice()));
+            assert_eq!((r.launch_name.as_str(), r.project_dir.as_path(), r.program.as_slice()), ("pinned-1", Path::new("/w/pinned"), ["claude".to_string()].as_slice()), "a folder without a counter: the first");
             assert_eq!((r.cols, r.rows, r.cell_w, r.cell_h), (138, 53, 10, 20), "no terminal was shown yet");
             assert!(r.plugin_dirs.is_empty() && r.colors["foreground"].starts_with('#') && r.colors.contains_key("color15") && r.colors.contains_key("cursor") && r.colors.contains_key("background"));
         }
@@ -1157,14 +1167,59 @@ mod ui_tests {
         click(&mut ui, &mut cx, Key::from_text("new-session"));
         ui.run_script(ScriptAction::NewSession, &mut cx);
         assert_eq!(requests.borrow().len(), 1, "a second press before the first session is up starts nothing");
-        assert_eq!(stored(&mut ui, &path).name_counters["pinned"], 1);
+        assert!(counted.lock().unwrap().is_empty(), "nothing is counted before the session is up");
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
         assert!(!ui.link.is_waiting() && !ui.state.launching);
+        assert_eq!(*counted.lock().unwrap(), ["count /w/pinned pinned-1"], "the new session's start is written to the registry");
         assert!(!find(&ui.root, Key::from_text("new-session")).unwrap().behave.disabled);
         ui.run_script(ScriptAction::NewSession, &mut cx);
         assert_eq!(requests.borrow().len(), 2);
-        assert_eq!(requests.borrow()[1].launch_name, "pinned-r2");
-        assert_eq!(stored(&mut ui, &path).name_counters["pinned"], 2);
+        assert_eq!(requests.borrow()[1].launch_name, "pinned-2", "before the next load the running tab's name is passed over");
+    }
+    /// The registry's records of the names (a test's registry that writes nothing: its calls are a log).
+    fn counting(ui: &mut Ui) -> crate::ui::registry::tests::Log {
+        use crate::ui::registry::{Gate, tests::SendRec};
+        let log = crate::ui::registry::tests::Log::default();
+        let calls = log.clone();
+        ui.registry = Gate::granted(Box::new(move || Ok(Box::new(SendRec { log: calls.clone(), behind: Arc::default() }))));
+        log
+    }
+    /// The name is counted from the load's counters (the registry's `session_counter`); a start that failed and a name
+    /// of the owner's own are as the old hub's: nothing is spent by a failure, the own name is handed on as it is.
+    #[test]
+    fn the_name_is_the_counter_of_the_load_and_only_a_start_that_came_up_is_counted() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, requests, _, path) = ui_with_state(&w, "counted");
+        // The window's data as a load left it: the registry's counter of the folder is 7.
+        let root = path.parent().unwrap().join("data");
+        let mut data = Data::new(rustam_data::load::Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
+        let mut l = loaded(Vec::new(), None);
+        l.session_counters.insert(PathBuf::from("/w/pinned"), 7);
+        data.world.replace(l);
+        ui.data = Some(data);
+        let counted = counting(&mut ui);
+        ui.run_script(ScriptAction::NewSession, &mut cx);
+        ui.take_trusts(&mut cx);
+        assert_eq!(requests.borrow()[0].launch_name, "pinned-8", "the counter 7 of the registry");
+        ui.session_event(SessionEvent::StartFailed(1), &mut cx);
+        assert!(counted.lock().unwrap().is_empty(), "a failed start counts nothing");
+        let id = ui.model.projects.iter().find(|p| p.dir == Path::new("/w/pinned")).unwrap().id;
+        assert!(ui.begin(PathBuf::from("/w/pinned"), id, Some("pinned-20".into()), None, None, &mut cx));
+        ui.take_trusts(&mut cx);
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n2".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
+        assert_eq!(*counted.lock().unwrap(), ["count /w/pinned pinned-20"], "the owner's own name goes to the registry's rule as it is");
+    }
+    /// A window without the right to write names its new sessions by the same rule and writes nothing.
+    #[test]
+    fn a_window_without_the_right_names_by_the_rule_and_counts_nothing() {
+        let mut w = world(vec![]);
+        let (mut ui, mut cx, requests, _, _path) = ui_with_state(&w, "no-right");
+        assert!(!ui.registry.may_write());
+        ui.run_script(ScriptAction::NewSession, &mut cx);
+        ui.take_trusts(&mut cx);
+        news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
+        assert_eq!(requests.borrow()[0].launch_name, "pinned-1");
+        assert!(ui.toasts.current().is_none_or(|(t, _)| !t.contains("session counter")), "nothing was tried");
     }
     #[test]
     fn a_launched_session_that_comes_up_is_a_tab_and_the_selected_row() {
@@ -1178,7 +1233,7 @@ mod ui_tests {
         let file = stored(&mut ui, &path);
         assert_eq!(file.tabs.len(), 1);
         let tab = &file.tabs[0];
-        assert_eq!((tab.session.as_str(), tab.project.as_path(), tab.launch_name.as_str(), tab.program.as_str(), tab.claude_session_id.as_deref()), ("n1", Path::new("/w/pinned"), "pinned-r1", "claude", Some("c-1")));
+        assert_eq!((tab.session.as_str(), tab.project.as_path(), tab.launch_name.as_str(), tab.program.as_str(), tab.claude_session_id.as_deref()), ("n1", Path::new("/w/pinned"), "pinned-1", "claude", Some("c-1")));
         assert_eq!(file.selected_tab.get(Path::new("/w/pinned")).map(String::as_str), Some("n1"));
         assert_eq!(file.selected_project, Some(PathBuf::from("/w/pinned")));
         // The Claude id learned later goes into the tab.
@@ -1432,21 +1487,21 @@ mod ui_tests {
         tab_up(&mut ui, &mut cx, &mut w);
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
         assert!(row_of(&ui, stable_id("n1")).is_some_and(|r| r.card.as_ref().is_some_and(|c| c.can_resume)));
-        let counter = stored(&mut ui, &path).name_counters["pinned"];
+        let counted = counting(&mut ui);
         ui.run_script(ScriptAction::ResumeTab, &mut cx);
         {
             let log = requests.borrow();
             assert_eq!(log.len(), 2);
             let r = &log[1];
-            assert_eq!((r.launch_name.as_str(), r.resume.as_deref(), r.project_dir.as_path(), r.program.as_slice()), ("pinned-r1", Some("c-7"), Path::new("/w/pinned"), ["claude".to_string()].as_slice()), "the last conversation of the journal, the old name");
+            assert_eq!((r.launch_name.as_str(), r.resume.as_deref(), r.project_dir.as_path(), r.program.as_slice()), ("pinned-1", Some("c-7"), Path::new("/w/pinned"), ["claude".to_string()].as_slice()), "the last conversation of the journal, the old name");
             assert_eq!(log[0].resume, None, "the plain launch continues nothing");
         }
-        assert_eq!(stored(&mut ui, &path).name_counters["pinned"], counter, "the name counter is not spent");
         assert!(ui.link.is_waiting() && ui.state.launching);
         assert_eq!(stored(&mut ui, &path).tabs.iter().map(|t| t.session.as_str()).collect::<Vec<_>>(), ["n1"], "the dead tab stays until the new one is up");
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n2".into(), welcome("/w/pinned", None, None, Some(ProgramState::Running))));
+        assert!(counted.lock().unwrap().is_empty(), "a resume that came up spends no counter");
         let file = stored(&mut ui, &path);
-        assert_eq!(file.tabs.iter().map(|t| (t.session.as_str(), t.launch_name.as_str(), t.claude_session_id.as_deref())).collect::<Vec<_>>(), [("n2", "pinned-r1", Some("c-7"))]);
+        assert_eq!(file.tabs.iter().map(|t| (t.session.as_str(), t.launch_name.as_str(), t.claude_session_id.as_deref())).collect::<Vec<_>>(), [("n2", "pinned-1", Some("c-7"))]);
         assert_eq!(file.selected_tab.get(Path::new("/w/pinned")).map(String::as_str), Some("n2"));
         assert_eq!(ui.state.selected_session, Some(stable_id("n2")));
         assert!(ui.pane.is_some() && row_of(&ui, stable_id("n1")).is_none() && ui.link.dead_sessions().is_empty());
@@ -1521,7 +1576,7 @@ mod ui_tests {
         assert_eq!(ui.state.selected_project, project_id(&ui, "/w/plain"));
         let log = requests.borrow();
         assert_eq!(log.len(), 1);
-        assert_eq!((log[0].launch_name.as_str(), log[0].project_dir.as_path(), log[0].resume.as_deref()), ("plain-r1", Path::new("/w/plain"), None));
+        assert_eq!((log[0].launch_name.as_str(), log[0].project_dir.as_path(), log[0].resume.as_deref()), ("plain-1", Path::new("/w/plain"), None));
         assert_eq!(*trusted.lock().unwrap(), [PathBuf::from("/w/plain")]);
         assert!(ui.state.launching && ui.link.is_waiting());
     }
@@ -1533,7 +1588,7 @@ mod ui_tests {
         ui.run_commands(&mut cx);
         let log = requests.borrow();
         assert_eq!(log.len(), 1);
-        assert_eq!((log[0].launch_name.as_str(), log[0].project_dir.as_path(), log[0].resume.as_deref()), ("pinned-r1", Path::new("/w/pinned"), Some("c-9")));
+        assert_eq!((log[0].launch_name.as_str(), log[0].project_dir.as_path(), log[0].resume.as_deref()), ("pinned-1", Path::new("/w/pinned"), Some("c-9")));
     }
     #[test]
     fn the_second_start_waits_for_the_first_session_and_is_not_lost() {
@@ -1550,7 +1605,7 @@ mod ui_tests {
         {
             let log = requests.borrow();
             assert_eq!(log.len(), 2);
-            assert_eq!((log[1].project_dir.as_path(), log[1].resume.as_deref(), log[1].launch_name.as_str()), (Path::new("/w/plain"), Some("c-2"), "plain-r1"));
+            assert_eq!((log[1].project_dir.as_path(), log[1].resume.as_deref(), log[1].launch_name.as_str()), (Path::new("/w/plain"), Some("c-2"), "plain-1"));
         }
         assert!(ui.commands.is_empty(), "the select behind it ran at once: choosing does not wait for a start");
         assert_eq!(ui.state.selected_project, project_id(&ui, "/w/pinned"));
@@ -1645,7 +1700,7 @@ mod ui_tests {
         ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "claude", true));
         ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
         let id = ui.model.projects[0].id;
-        ui.begin_program(vec!["sh".into()], PathBuf::from("/w/pinned"), id, "pinned", None, None, None, &mut cx);
+        ui.begin_program(vec!["sh".into()], PathBuf::from("/w/pinned"), id, None, None, None, &mut cx);
         let log = requests.borrow();
         assert_eq!((log[0].fullscreen, log[0].plugin_dirs.is_empty()), (false, true));
     }

@@ -58,16 +58,16 @@ impl Ui {
         };
         let before = self.state.note.clone();
         let path: PathBuf = path.canonicalize().unwrap_or(path);
-        let known = self.model.projects.iter().find(|p| p.dir == path).map(|p| (p.id, p.name.clone()));
-        let (id, name, registered) = match known {
-            Some((id, name)) => {
+        let known = self.model.projects.iter().find(|p| p.dir == path).map(|p| p.id);
+        let (id, registered) = match known {
+            Some(id) => {
                 // A project of the registry whose folder is gone: as the old hub, the folder is made and the start goes on
                 // whatever came of it (its failure is the start's to tell) — but only under the right to write.
                 if new && !path.is_dir() && self.registry_writable() && let Err(error) = std::fs::create_dir_all(&path) { eprintln!("rustam: --open-new {}: {error}", path.display()); }
-                (id, name, false)
+                (id, false)
             }
             None if new => match self.register_folder(&path) {
-                Ok(id) => (id, path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned()), true),
+                Ok(id) => (id, true),
                 // Without the right (or a folder the store refuses) the reason is told and no session starts.
                 Err(why) => { self.toast_error(why, cx); return true; }
             },
@@ -89,7 +89,7 @@ impl Ui {
             changed |= self.select_project(id, cx);
             if changed { self.persist_project(); }
         }
-        if let Some(resume) = start { changed |= self.begin(path, id, &name, None, resume, None, cx); }
+        if let Some(resume) = start { changed |= self.begin(path, id, None, resume, None, cx); }
         changed || self.state.note != before
     }
     /// Register the folder of `--open-new` with the window's one registry owner, as the dialog of a new project does (its

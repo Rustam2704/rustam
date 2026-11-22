@@ -155,7 +155,8 @@ fn reason_words(reason: &str, state: Option<&ProgramState>) -> String {
 /// What the state file and the window's state take from one piece of session news (before the model is shown).
 /// `reader`: the reader row of the start that came up or failed (`Waiting::reader`); `toast`: an error to tell.
 #[derive(Default)]
-pub struct Absorbed { changed: bool, came_up: bool, failed: bool, reader: Option<u64>, toast: Option<String> }
+/// `started`: a new session (not a resume, a branch or an attach) came up: its folder and name, to be counted.
+pub struct Absorbed { changed: bool, came_up: bool, failed: bool, reader: Option<u64>, toast: Option<String>, started: Option<(PathBuf, String)> }
 
 /// A tab to select as soon as its row exists. `by_owner`: the owner asked for it (the "+" button), so the
 /// terminal takes the focus; otherwise it is the tab of the last run, returned without taking anything.
@@ -212,8 +213,6 @@ impl Link {
     pub(super) fn cannot_start(&self) -> Option<&'static str> {
         if self.waiting.is_some() { Some("An earlier session is still starting") } else if self.store.is_none() { Some("This window has no state file: sessions cannot be started here") } else { None }
     }
-    /// The counters of launch names by project name (what the next default name is counted from).
-    pub(super) fn name_counters(&self) -> std::collections::BTreeMap<String, u32> { self.store.as_ref().map(|s| s.state().name_counters.clone()).unwrap_or_default() }
     /// A launch name that a tab of the state file still has in one of these folders and whose session is not dead.
     pub(super) fn name_in_use(&self, dirs: &[&Path], name: &str) -> bool {
         self.store.as_ref().is_some_and(|s| s.state().tabs.iter().any(|t| t.launch_name == name && dirs.iter().any(|d| t.project == *d) && self.dead.iter().all(|d| d.tab.session != t.session)))
@@ -577,8 +576,8 @@ impl Ui {
     pub fn launch(&mut self, cx: &mut Cx) -> bool {
         let Some(project) = self.model.projects.iter().find(|p| p.id == self.state.selected_project) else { return false };
         if project.dir.as_os_str().is_empty() { return false; }
-        let (dir, name, project_id) = (project.dir.clone(), project.name.clone(), project.id);
-        self.begin(dir, project_id, &name, None, None, None, cx)
+        let (dir, project_id) = (project.dir.clone(), project.id);
+        self.begin(dir, project_id, None, None, None, cx)
     }
     /// "Resume" on the card of the selected dead tab: the same launch as "+", with the tab's name and its conversation.
     pub fn resume_tab(&mut self, cx: &mut Cx) -> bool {
@@ -590,7 +589,7 @@ impl Ui {
         let Some(dead) = self.link.dead.iter().find(|d| d.tab.session == session).filter(|d| d.can_resume(&self.settings.claude_bin)) else { return false };
         let (dir, name, id, session) = (dead.tab.project.clone(), dead.tab.launch_name.clone(), dead.resume_id(), dead.tab.session.clone());
         let Some(project_id) = self.model.projects.iter().find(|p| p.dir == dir).map(|p| p.id) else { return false };
-        self.begin(dir, project_id, "", Some(name), id, Some(session), cx)
+        self.begin(dir, project_id, Some(name), id, Some(session), cx)
     }
     /// "Discard" on the card of the selected dead tab: the tab leaves the file, the row and the card go, the project summary shows.
     pub fn drop_tab(&mut self, cx: &mut Cx) -> bool {
@@ -648,9 +647,9 @@ impl Ui {
         let (session, project_id, conversation) = (row.terminal.clone().unwrap_or_default(), row.project_id, row.claude.clone());
         let Some(conversation) = conversation else { return false };
         let name = self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == session).map(|t| t.launch_name.clone()));
-        let Some((dir, project)) = self.project_dir(project_id) else { return false };
+        let Some(dir) = self.project_dir(project_id) else { return false };
         let waiting = self.link.waiting.is_some();
-        let changed = self.begin(dir, project_id, &project, name, Some(conversation), Some(session.clone()), cx);
+        let changed = self.begin(dir, project_id, name, Some(conversation), Some(session.clone()), cx);
         // The new tab is on its way: the session that keeps the old screen is told to go (its tab stays in the file until
         // the new one is up and replaces it).
         if !waiting && self.link.waiting.is_some() { self.bar_send(&session, Message::Remove); }
@@ -796,15 +795,31 @@ impl Ui {
         if row.terminal.is_some() || !super::view::holds(&self.state, row) { return None; }
         self.state.held.as_ref().map(|h| h.session.clone())
     }
-    /// Start a session: from "+" (`launch_name` is counted from the project's name) or to resume a dead tab.
+    /// What the name of a new session is counted from (`store::next_session_name`): the counters of the window's last
+    /// load, and the names that run now by canonical folder: this window's tabs that are not dead (a session just up is
+    /// among them before the next load brings its counter) and the live sessions of the last load.
+    pub(super) fn naming(&self) -> (std::collections::BTreeMap<PathBuf, u64>, Vec<(PathBuf, String)>) {
+        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let mut running: Vec<(PathBuf, String)> = self.link.store.as_ref().map(|s| s.state().tabs.iter()
+            .filter(|t| self.link.dead.iter().all(|d| d.tab.session != t.session))
+            .map(|t| (canonical(&t.project), t.launch_name.clone())).collect()).unwrap_or_default();
+        if let Some(data) = &self.data { running.extend(data.live().iter().filter_map(|s| Some((canonical(&s.cwd), s.name.clone()?)))); }
+        (self.data.as_ref().map(|d| d.session_counters().clone()).unwrap_or_default(), running)
+    }
+    /// The name of a new session in `dir` when none is given: `<folder>-<N>` (`store::next_session_name`).
+    pub(super) fn next_launch_name(&self, dir: &Path) -> String {
+        let (counters, running) = self.naming();
+        rustam_data::store::next_session_name(dir, &counters, |cwd, name| running.iter().any(|(d, n)| d == cwd && n == name))
+    }
+    /// Start a session: from "+" (`launch_name`, when none is given, is counted from the folder) or to resume a dead tab.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn begin(&mut self, dir: PathBuf, project_id: u64, project_name: &str, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>, cx: &mut Cx) -> bool {
-        self.begin_program(vec![self.settings.claude_bin.clone()], dir, project_id, project_name, launch_name, resume, replaces, cx)
+    pub(super) fn begin(&mut self, dir: PathBuf, project_id: u64, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>, cx: &mut Cx) -> bool {
+        self.begin_program(vec![self.settings.claude_bin.clone()], dir, project_id, launch_name, resume, replaces, cx)
     }
     /// The same start with another program in the terminal (the "Attach" of a background row runs `claude attach <job>`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn begin_program(&mut self, program: Vec<String>, dir: PathBuf, project_id: u64, project_name: &str, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>, cx: &mut Cx) -> bool {
-        self.launch_program(program, dir, project_id, project_name, launch_name, resume, replaces, false, None, cx)
+    pub(super) fn begin_program(&mut self, program: Vec<String>, dir: PathBuf, project_id: u64, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>, cx: &mut Cx) -> bool {
+        self.launch_program(program, dir, project_id, launch_name, resume, replaces, false, None, cx)
     }
     /// The start just asked for (`link.waiting`) gets `text` for its input box, pasted once the session is up
     /// ("Continue in new session…"). Nothing without a start on its way.
@@ -821,7 +836,7 @@ impl Ui {
     /// A conversation that runs outside this window (in another terminal, as a background session) is not resumed a second
     /// time: a toast says where it runs (`refuse_running`).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn launch_program(&mut self, program: Vec<String>, dir: PathBuf, project_id: u64, project_name: &str, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>, fork: bool, prompt: Option<String>, cx: &mut Cx) -> bool {
+    pub(super) fn launch_program(&mut self, program: Vec<String>, dir: PathBuf, project_id: u64, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>, fork: bool, prompt: Option<String>, cx: &mut Cx) -> bool {
         let mut replaces: Vec<String> = replaces.into_iter().collect();
         if let Some(conversation) = resume.as_deref().filter(|_| !fork) {
             if let Some(session) = self.live_tab_of(conversation) {
@@ -850,14 +865,8 @@ impl Ui {
         self.link.notes.launch = None;
         // Claude Code is the program of the settings (`claude_bin`), whatever its file is called.
         let is_claude = program.first().is_some_and(|p| *p == self.settings.claude_bin);
-        let launch_name = match launch_name {
-            Some(name) => name,
-            None => {
-                let mut name = String::new();
-                self.write(|w| name = w.next_launch_name(project_name));
-                name
-            }
-        };
+        // Counted, not spent: the folder's counter goes on only when a new session is up (`record_started`).
+        let launch_name = launch_name.unwrap_or_else(|| self.next_launch_name(&dir));
         let kind = if fork { TabKind::Fork } else if resume.is_some() { TabKind::Resume } else if program.get(1).is_some_and(|a| a == "attach") { TabKind::Attach } else { TabKind::New };
         let (cols, rows, cell_w, cell_h) = self.link.size.unwrap_or(DEFAULT_SIZE);
         let plugin_dirs = if is_claude { (self.link.hooks.plugin)().into_iter().collect() } else { Vec::new() };
@@ -974,6 +983,7 @@ impl Ui {
                 if let Some(waiting) = self.link.waiting.take_if(|w| w.is_session(id)) {
                     self.state.launching = false;
                     out.reader = waiting.reader;
+                    if waiting.kind == TabKind::New { out.started = Some((waiting.dir.clone(), waiting.launch_name.clone())); }
                     let tab = Tab { session: id.clone(), project: waiting.dir, launch_name: waiting.launch_name, program: waiting.program.join(" "), claude_session_id: welcome.claude_session_id.clone().or(waiting.resume), kind: waiting.kind, position: 0 };
                     for old in &waiting.replaces {
                         self.write(|w| w.remove_tab(old));
@@ -1089,6 +1099,7 @@ impl Ui {
     fn settle(&mut self, absorbed: Absorbed, cx: &mut Cx, note_before: &Option<String>) {
         if absorbed.failed { self.reader_start_failed(absorbed.reader, cx); }
         if let Some(why) = absorbed.toast { self.toast_error(why, cx); }
+        if let Some((cwd, name)) = absorbed.started { self.record_started(cwd, name, cx); }
         if absorbed.came_up {
             // The message of the composer is on its way into the new session: the field is empty now (only the field
             // whose message this start carries; another start coming up leaves a draft alone).
@@ -1252,7 +1263,7 @@ mod tests {
         });
         assert_eq!(attached_job("claude attach bg-9"), Some("bg-9"));
         assert_eq!(attached_job("claude --resume bg-9"), None);
-        assert!(ui.launch_program(attach("bg-9"), P.into(), stable_id(P), "p", None, None, None, false, None, &mut cx));
+        assert!(ui.launch_program(attach("bg-9"), P.into(), stable_id(P), None, None, None, false, None, &mut cx));
         assert_eq!(starts.borrow().len(), 1);
         assert_eq!(ui.link.waiting.as_ref().map(|w| w.replaces.clone()), Some(vec!["t-a9".to_string()]), "the dead tab of the job is replaced");
         ui.session_news(None, vec![SessionEvent::Added("n1".into(), welcome())], &mut cx);
@@ -1265,22 +1276,22 @@ mod tests {
         model.sessions.push(live_row("n1", "c-n1"));
         ui.apply_model(model, &mut cx);
         ui.state.selected_session = Some(stable_id("c-z"));
-        assert!(ui.launch_program(attach("bg-9"), P.into(), stable_id(P), "p", None, None, None, false, None, &mut cx));
+        assert!(ui.launch_program(attach("bg-9"), P.into(), stable_id(P), None, None, None, false, None, &mut cx));
         assert_eq!(starts.borrow().len(), 1, "nothing more starts");
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
         // Another job still starts.
-        assert!(ui.launch_program(attach("bg-8"), P.into(), stable_id(P), "p", None, None, None, false, None, &mut cx));
+        assert!(ui.launch_program(attach("bg-8"), P.into(), stable_id(P), None, None, None, false, None, &mut cx));
         assert_eq!(starts.borrow().len(), 2);
     }
     #[test]
     fn resume_of_an_open_conversation_selects_its_tab_a_dead_one_is_replaced_and_fork_always_starts() {
         let (mut ui, mut cx, starts, path) = window("dedupe", |_| {});
         ui.state.selected_session = Some(stable_id("c-z"));
-        assert!(ui.begin(P.into(), stable_id(P), "p", None, Some("c-live".into()), None, &mut cx));
+        assert!(ui.begin(P.into(), stable_id(P), None, Some("c-live".into()), None, &mut cx));
         assert!(starts.borrow().is_empty() && !ui.link.is_waiting(), "the running conversation starts nothing");
         assert_eq!(ui.state.selected_session, Some(stable_id("t-live")));
         // the reader's Send of the conversation of the dead tab `t-read`: the new tab takes its file entry's place in the list
-        assert!(ui.launch_program(vec!["claude".into()], P.into(), stable_id(P), "p", None, Some("c-a".into()), None, false, Some("go on".into()), &mut cx));
+        assert!(ui.launch_program(vec!["claude".into()], P.into(), stable_id(P), None, Some("c-a".into()), None, false, Some("go on".into()), &mut cx));
         assert_eq!(starts.borrow().len(), 1);
         assert_eq!(ui.link.waiting.as_ref().map(|w| w.replaces.clone()), Some(vec!["t-read".to_string()]));
         ui.session_news(None, vec![SessionEvent::Added("n1".into(), welcome())], &mut cx);
@@ -1537,10 +1548,10 @@ mod tests {
         let written = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = written.clone();
         ui.link.trusts.work = Arc::new(move |dir| { seen.lock().unwrap().push(dir.to_path_buf()); Err(io::Error::other("read-only file")) });
-        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
         assert!(ui.link.is_waiting() && ui.state.launching, "\"+\" is dimmed while the trust is written");
         assert!(starts.borrow().is_empty(), "the start waits for the trust: Claude Code reads it when it starts");
-        assert!(!ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx), "no second start meanwhile");
+        assert!(!ui.begin(P.into(), stable_id(P), None, None, None, &mut cx), "no second start meanwhile");
         loop_.dispatch(Some(Duration::from_secs(10)), &mut ()).unwrap();
         ui.take_trusts(&mut cx);
         assert_eq!(*written.lock().unwrap(), [PathBuf::from(P)]);
@@ -1556,7 +1567,7 @@ mod tests {
         let (mut ui, mut cx, starts, _path) = window("w85-trust-number", |_| {});
         let mut loop_ = calloop::EventLoop::<()>::try_new().unwrap();
         ui.link.trusts.attach(&loop_.handle());
-        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
         loop_.dispatch(Some(Duration::from_secs(10)), &mut ()).unwrap();
         let own = ui.link.trusts.take().expect("the trust was answered");
         ui.take_trusts(&mut cx);
@@ -1570,7 +1581,7 @@ mod tests {
         assert!(ui.state.note.is_none(), "{:?}", ui.state.note);
         ui.session_event(SessionEvent::Added("n1".into(), welcome()), &mut cx);
         ui.link.trusts.work = Arc::new(|_| panic!("Codex needs no trust of Claude Code"));
-        assert!(ui.begin_program(vec!["codex".into()], P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert!(ui.begin_program(vec!["codex".into()], P.into(), stable_id(P), None, None, None, &mut cx));
         assert_eq!(starts.borrow().len(), 2, "not Claude Code: no trust to wait for");
     }
     /// A4-01: a start whose session ends before this window is attached to it, or whose socket does not take the window,
@@ -1578,19 +1589,19 @@ mod tests {
     #[test]
     fn a_start_that_ends_or_cannot_be_attached_before_it_comes_up_is_over_and_the_next_one_starts() {
         let (mut ui, mut cx, starts, path) = window("w61a-gone-early", |_| {});
-        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
         assert!(ui.link.is_waiting() && ui.state.launching);
         ui.session_event(SessionEvent::Removed("other".into(), None), &mut cx);
         assert!(ui.link.is_waiting(), "another session's end is not this start's");
         ui.session_event(SessionEvent::Removed("n1".into(), None), &mut cx);
         assert!(!ui.link.is_waiting() && !ui.state.launching && ui.link.cannot_start().is_none(), "the start is over");
         assert!(error_toast(&ui, "ended before it came up"), "{:?}", ui.toasts.current());
-        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
         assert_eq!(starts.borrow().len(), 2, "the next start goes");
         ui.session_event(SessionEvent::ConnectFailed("n2".into(), "connection refused".into()), &mut cx);
         assert!(!ui.link.is_waiting() && !ui.state.launching);
         assert!(ui.state.note.as_deref().is_some_and(|n| n.contains("connection refused")), "{:?}", ui.state.note);
-        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
         assert_eq!(starts.borrow().len(), 3);
         // The session manager lost and back: nothing here changes (the start goes on waiting for its own session).
         ui.session_event(SessionEvent::UnitsLost("bus closed".into()), &mut cx);
@@ -1610,7 +1621,7 @@ mod tests {
         let log = stops.clone();
         ui.link.hooks.stop = Box::new(move |id| { log.borrow_mut().push(id.to_string()); Ok(()) });
         ui.link.deferred = Some(Vec::new());
-        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
         assert_eq!(starts.borrow().len(), 1);
         assert!(ui.link.is_waiting() && ui.state.launching && ui.link.cannot_start().is_some(), "\"+\" waits for the answer");
         // The window goes on: the running tab ends meanwhile and becomes a dead one whose journal is on its way.
@@ -1635,7 +1646,7 @@ mod tests {
         assert!(matches!(&answers[..], [SessionEvent::Stopped(id, Ok(()))] if id == "n1"), "{answers:?}");
         ui.session_news(None, answers, &mut cx);
         // A start systemd refuses: its answer ends the wait and says why.
-        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
         ui.link.deferred.replace(Vec::new());
         ui.session_event(SessionEvent::Started(2, Err(StartError::from("no bus"))), &mut cx);
         assert!(!ui.link.is_waiting() && !ui.state.launching && ui.state.note.as_deref().is_some_and(|n| n.contains("Could not start the session: no bus")), "{:?}", ui.state.note);
@@ -1711,10 +1722,10 @@ mod tests {
         let (mut ui, mut cx, _, _, _, _) = reading_window("w61a-other-start");
         ui.run_script(super::super::ScriptAction::BarTool(Tool::Read), &mut cx);
         assert!(ui.reader.compose_type("go on") && ui.reader_send(&mut cx));
-        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
         ui.session_event(SessionEvent::StartFailed(1), &mut cx);
         assert_eq!(ui.reader.compose_sending(), Some(true), "another start's failure is not the reader's answer");
-        assert!(ui.begin(P.into(), stable_id(P), "p", None, None, None, &mut cx));
+        assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
         ui.session_event(SessionEvent::Added("n2".into(), welcome()), &mut cx);
         assert_eq!((ui.reader.compose_value().as_deref(), ui.reader.compose_sending()), (Some("go on"), Some(true)), "another start came up: the draft stays");
     }

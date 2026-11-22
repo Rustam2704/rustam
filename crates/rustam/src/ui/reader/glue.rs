@@ -178,8 +178,8 @@ impl Ui {
             self.toast_error("This conversation has no id to resume", cx);
             return true;
         };
-        let Some((dir, name)) = self.project_dir(project_id) else { self.toast_error("The project has no folder", cx); return true };
-        self.launch_program(vec![self.settings.claude_bin.clone()], dir, project_id, &name, None, Some(conversation), None, false, Some(text), cx);
+        let Some(dir) = self.project_dir(project_id) else { self.toast_error("The project has no folder", cx); return true };
+        self.launch_program(vec![self.settings.claude_bin.clone()], dir, project_id, None, Some(conversation), None, false, Some(text), cx);
         if !self.reader_start_sent(row) {
             let why = self.state.note.clone().unwrap_or_else(|| "the session was not started".to_owned());
             self.toast_error(why, cx);

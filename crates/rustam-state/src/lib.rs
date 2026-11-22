@@ -59,8 +59,6 @@ pub struct WindowState {
     pub tabs: Vec<Tab>,
     /// Project → the identifier of the selected rustam session.
     pub selected_tab: BTreeMap<PathBuf, String>,
-    /// Project name → the last N handed out for the launch name `project-rN`.
-    pub name_counters: BTreeMap<String, u32>,
     /// The window size in logical points `[width, height]`, as the owner left it; none means the default size.
     pub window_size: Option<[u32; 2]>,
     /// The work area showed the project overview page rather than a tab (`selected_tab` is kept meanwhile).
@@ -83,12 +81,6 @@ impl WindowState {
     pub fn remove_tab(&mut self, session: &str) {
         self.tabs.retain(|t| t.session != session);
         self.selected_tab.retain(|_, s| s != session);
-    }
-    /// The next launch name `"<project>-r<N>"`: the project counter +1.
-    pub fn next_launch_name(&mut self, project_name: &str) -> String {
-        let counter = self.name_counters.entry(project_name.to_string()).or_insert(0);
-        *counter += 1;
-        format!("{project_name}-r{counter}")
     }
     /// Tabs by position (tabs from an old file have no position: all are 0, and the file order stays).
     pub fn tabs_in_order(&self) -> Vec<&Tab> {
@@ -116,7 +108,6 @@ impl Default for WindowState {
             selected_project: None,
             tabs: Vec::new(),
             selected_tab: BTreeMap::new(),
-            name_counters: BTreeMap::new(),
             window_size: None,
             overview_active: false,
         }
@@ -356,13 +347,6 @@ impl Store {
         result
     }
 
-    /// The next launch name `"<project>-r<N>"`: the project counter +1 and a write to the file.
-    pub fn next_launch_name(&mut self, project_name: &str) -> io::Result<String> {
-        let mut name = String::new();
-        self.update(|s| name = s.next_launch_name(project_name))?;
-        Ok(name)
-    }
-
     /// [`WindowState::put_tab`] and an immediate write.
     pub fn put_tab(&mut self, tab: Tab) -> io::Result<bool> {
         self.update(|s| s.put_tab(tab))
@@ -556,16 +540,17 @@ mod tests {
     }
 
     #[test]
-    fn launch_names_count_and_survive_reopen() {
+    /// The launch names are counted by the project list now (`session_counter`); a window file of before, with its own
+    /// `name_counters`, is read as it was: the field is passed over and nothing else of the file is lost.
+    fn a_file_with_the_old_name_counters_is_read_as_before() {
         let d = dir("names");
         let path = d.join("window.json");
-        let (mut store, _) = Store::open(path.clone());
-        assert_eq!(store.next_launch_name("p").unwrap(), "p-r1");
-        assert_eq!(store.next_launch_name("p").unwrap(), "p-r2");
-        assert_eq!(store.next_launch_name("q").unwrap(), "q-r1");
-        let (mut again, _) = Store::open(path);
-        assert_eq!(again.next_launch_name("p").unwrap(), "p-r3");
-        assert_eq!(again.next_launch_name("q").unwrap(), "q-r2");
+        fs::write(&path, r#"{"version":1,"project_width":250.0,"selected_project":"/w/p","name_counters":{"p":3},"overview_active":true}"#).unwrap();
+        let (store, problem) = Store::open(path.clone());
+        assert_eq!(problem, None, "the file is not taken for broken");
+        let state = store.state();
+        assert_eq!((state.project_width, state.selected_project.as_deref(), state.overview_active), (250.0, Some(Path::new("/w/p")), true));
+        assert!(!fs::read_to_string(&path).unwrap().is_empty());
     }
 
     #[test]
