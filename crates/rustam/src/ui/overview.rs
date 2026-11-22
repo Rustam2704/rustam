@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Instant;
 use calloop::{LoopHandle, channel};
 use rustam_data::store::{SUMMARY_GAP, summary};
 use rustam_edit::{Editor, Move, Pos};
@@ -25,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::Ui;
 use super::menu::Target;
 use super::model::ProjectRow;
-use super::reader::{ViewPointer, view_spot};
+use super::reader::{EDGE_STEP, ViewPointer, view_spot};
 use super::text::rgba;
 use super::view::dimmed;
 use super::widgets::{ACCENT, MUTED, fill, fixed, panel, text, text_button};
@@ -40,8 +41,10 @@ const WARN: Color = Color { r: 240, g: 138, b: 60, a: 255 };
 enum Field { Title, Summary }
 /// The field that has the keyboard: whose project, the editor and the text the field started with; `pointer`: the left button
 /// in the summary (a text view's, `reader::ViewPointer`; the title's is the window's one-line fields', `field_mouse.rs`). It
-/// goes with the field: a field left while the button is held leaves no press behind.
-pub struct Edit { field: Field, project: PathBuf, editor: Editor, base: String, pointer: ViewPointer }
+/// goes with the field: a field left while the button is held leaves no press behind. `edge`: while the pointer held in the
+/// summary is out of the page and the page did scroll, the pointer's last point and the moment of the next step
+/// (`Ui::overview_edge`); it goes with the field and with the press.
+pub struct Edit { field: Field, project: PathBuf, editor: Editor, base: String, pointer: ViewPointer, edge: Option<(rustam_tree::Point, Instant)> }
 
 #[derive(Default)]
 pub struct Overview { edit: Option<Edit>, pub summaries: Summaries }
@@ -315,7 +318,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
         col.children.push(files);
     }
 
-    let mut scroll = Node::new(Key::from_text("overview-scroll"), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
+    let mut scroll = Node::new(scroll_key(),Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
     scroll.size.w = fill(); scroll.size.h = fill();
     scroll.children.push(col);
     let mut work = panel(Key::from_text("work-panel"), None, vec![scroll]);
@@ -380,7 +383,7 @@ impl Ui {
         let mut editor = Editor::new();
         editor.set_text(&shown);
         if field == Field::Title { editor.select_all(); } else { editor.move_caret(Move::TextEnd, false); }
-        self.overview.edit = Some(Edit { field, project: dir, editor, base: shown, pointer: ViewPointer::default() });
+        self.overview.edit = Some(Edit { field, project: dir, editor, base: shown, pointer: ViewPointer::default(), edge: None });
         true
     }
     /// Leave the field. With `save` its text goes to the registry, when it is a change worth writing: a title that is
@@ -635,25 +638,57 @@ impl Ui {
                 false
             }
             InputEvent::PointerMove { x, y } if held => {
-                let Some((byte, rows)) = self.summary_spot(self.point(*x, *y), cx) else { return true };
-                let moved = self.overview.edit.as_mut().is_some_and(|e| e.pointer.drag(&mut e.editor, (byte, &rows)));
-                if moved { self.rebuild(cx); }
+                let p = self.point(*x, *y);
+                self.summary_drag(p, cx.now(), cx);
                 true
             }
             InputEvent::PointerButton { button: 0x110, pressed: false, .. } if held => { self.summary_let_go(cx); false }
             _ => false,
         }
     }
+    /// The pointer moved with the button held in the summary, to the device point `p` (or it stays there and the moment of the
+    /// next step came, `overview_edge`). Above or below the page the page scrolls by the distance the pointer is out (as the
+    /// wheel does, in device pixels) and the selection runs to the edge of the page there. While the pointer stays out and the
+    /// page did scroll, the press keeps the moment of the next step (`EDGE_STEP` on), as the reader's drag does; back inside,
+    /// at the end of the page, or with the button up there is no moment.
+    fn summary_drag(&mut self, p: rustam_tree::Point, now: Instant, cx: &mut Cx) {
+        let Some(area) = self.laid.get(scroll_key()).map(|i| i.rect) else { return };
+        let out = if p.y < area.y { p.y - area.y } else if p.y >= area.bottom() { p.y - area.bottom() + 1 } else { 0 };
+        let scrolled = out != 0 && {
+            let inside = rustam_tree::Point { x: area.x + 8, y: area.y + 8 };
+            let moved = self.state.tree.wheel(&self.laid, inside, 0, out).changed;
+            if moved { self.rebuild(cx); }
+            moved
+        };
+        if let Some(edit) = self.overview.edit.as_mut() { edit.edge = scrolled.then(|| (p, now + EDGE_STEP)); }
+        let inside = rustam_tree::Point { x: p.x, y: p.y.clamp(area.y, (area.bottom() - 1).max(area.y)) };
+        let Some((byte, rows)) = self.summary_spot(inside, cx) else { return };
+        let moved = self.overview.edit.as_mut().is_some_and(|e| e.pointer.drag(&mut e.editor, (byte, &rows)));
+        if moved { self.rebuild(cx); }
+    }
+    /// The loop's slot came: when the moment of the press's next step is here, the page scrolls on to the held pointer
+    /// (`summary_drag` at its last point). True when it was the press's moment.
+    pub(in crate::ui) fn overview_edge(&mut self, now: Instant, cx: &mut Cx) -> bool {
+        let Some((p, due)) = self.overview.edit.as_ref().and_then(|e| e.edge) else { return false };
+        if due > now { return false; }
+        self.summary_drag(p, now, cx);
+        true
+    }
+    /// The moment of the summary press's next step (`overview_edge`), the window's one deadline reads it.
+    pub(in crate::ui) fn overview_edge_due(&self) -> Option<Instant> { self.overview.edit.as_ref()?.edge.map(|(_, due)| due) }
     /// The button went up, or the window let the gesture go (the pointer left it, it lost the keyboard): the press in the
-    /// summary is over and what it selected goes to the primary selection, as a GTK text view's does. False: nothing on
-    /// screen changes.
+    /// summary is over and what it selected goes to the primary selection, as a GTK text view's does; with it goes the
+    /// moment of its scroll past the edge. False: nothing on screen changes.
     pub(super) fn summary_let_go(&mut self, cx: &mut Cx) -> bool {
         let Some(edit) = self.overview.edit.as_mut() else { return false };
+        edit.edge = None;
         if !edit.pointer.release() { return false; }
         if let Some(text) = edit.editor.selected_text() { cx.copy(Board::Primary, text); }
         false
     }
 }
+/// The page's vertical scroll node.
+fn scroll_key() -> Key { Key::from_text("overview-scroll") }
 fn multiline_of(field: Field) -> bool { field == Field::Summary }
 
 #[cfg(test)]
@@ -1136,6 +1171,80 @@ mod tests {
         assert_eq!(r.cx.take_copies(), vec![(Board::Primary, "first".to_string())]);
         r.ui.event(InputEvent::PointerMove { x: from.0, y: from.1 + 40.0 }, &mut r.cx);
         assert_eq!(summary_editor(&mut r).selected_text().as_deref(), Some("first"), "the gesture is over");
+    }
+    /// A summary of 200 lines in a window too low for it, with the press at its first line: the rig, the page's rectangle and the
+    /// point of the press (`None` without the fonts).
+    fn long_rig() -> Option<(Rig, rustam_tree::RectPx, (f64, f64))> {
+        use std::path::Path;
+        if !Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return None; }
+        let mut r = rig(true);
+        r.cx = Cx::with_text(Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, std::time::Instant::now());
+        let text = (0..200).map(|i| format!("line number {i}")).collect::<Vec<_>>().join("\n");
+        with_model(&mut r, project(false, &text));
+        r.ui.resize(Size { w: 1405, h: 600 }, 120, &mut r.cx);
+        let from = summary_place(&mut r, 0, 3);
+        let area = r.ui.laid.get(scroll_key()).unwrap().rect;
+        r.cx.take_copies();
+        r.ui.event(InputEvent::PointerMove { x: from.0, y: from.1 }, &mut r.cx);
+        button_at(&mut r, from, true);
+        Some((r, area, from))
+    }
+    fn page_offset(r: &Rig) -> i32 { r.ui.state.tree.scroll.get(&scroll_key()).map_or(0, |o| o.y) }
+    fn selection_end(r: &mut Rig) -> usize { summary_editor(r).caret().line }
+    /// The pointer below the page with the button held: the page scrolls by the distance the pointer is out and the selection
+    /// runs on to the edge of the page; held still there, every moment of the press (the loop's slot) scrolls on without a pointer
+    /// event, until the end of the page, where the moment is gone.
+    #[test]
+    fn a_pointer_held_below_the_page_scrolls_it_and_runs_the_summary_selection_on() {
+        let Some((mut r, area, from)) = long_rig() else { return };
+        assert!(r.ui.overview_edge_due().is_none(), "inside: no moment");
+        assert_eq!(page_offset(&r), 0);
+        // Far out, so that a step is long and the end of the page is a few moments away.
+        let below = f64::from(area.bottom()) + 1500.0;
+        r.ui.event(InputEvent::PointerMove { x: from.0, y: below }, &mut r.cx);
+        let (o1, e1) = (page_offset(&r), selection_end(&mut r));
+        assert!(o1 > 0, "the page scrolled after the pointer ({o1})");
+        assert!(e1 > 0, "the selection ran on ({e1})");
+        let due = r.ui.overview_edge_due().expect("out and scrolled: the moment of the next step");
+        assert!(r.ui.due().is_some_and(|t| t <= due), "the moment goes to the loop's slot");
+        r.ui.timer(due, &mut r.cx);
+        let (o2, e2) = (page_offset(&r), selection_end(&mut r));
+        assert!(o2 > o1 && e2 > e1, "the moment scrolls on without a pointer event ({o1} {o2} {e1} {e2})");
+        let next = r.ui.overview_edge_due().expect("still out: the next moment");
+        assert!(next > due);
+        let mut at = next;
+        for _ in 0..5000 {
+            let Some(t) = r.ui.overview_edge_due() else { break };
+            at = t;
+            r.ui.timer(t, &mut r.cx);
+        }
+        assert!(r.ui.overview_edge_due().is_none(), "the end of the page: no moment");
+        let end = page_offset(&r);
+        assert!(end >= o2 && selection_end(&mut r) >= e2, "the page's end is the farthest it goes");
+        r.ui.timer(at + std::time::Duration::from_millis(100), &mut r.cx);
+        assert_eq!(page_offset(&r), end, "a slot that comes later does nothing");
+    }
+    /// The button up, back inside the page, and the pointer leaving the window each take the moment away.
+    #[test]
+    fn the_summary_presss_moment_goes_with_the_release_the_return_and_the_leave() {
+        let Some((mut r, area, from)) = long_rig() else { return };
+        let below = f64::from(area.bottom()) + 60.0;
+        r.ui.event(InputEvent::PointerMove { x: from.0, y: below }, &mut r.cx);
+        assert!(r.ui.overview_edge_due().is_some());
+        r.ui.event(InputEvent::PointerMove { x: from.0, y: from.1 }, &mut r.cx);
+        assert!(r.ui.overview_edge_due().is_none(), "back inside: no moment");
+        r.ui.event(InputEvent::PointerMove { x: from.0, y: below }, &mut r.cx);
+        let due = r.ui.overview_edge_due().expect("out again");
+        button_at(&mut r, (from.0, below), false);
+        assert!(r.ui.overview_edge_due().is_none(), "the button up: no moment");
+        let o = page_offset(&r);
+        r.ui.timer(due, &mut r.cx);
+        assert_eq!(page_offset(&r), o, "the moment is not kept");
+        button_at(&mut r, from, true);
+        r.ui.event(InputEvent::PointerMove { x: from.0, y: below }, &mut r.cx);
+        assert!(r.ui.overview_edge_due().is_some());
+        r.ui.event(InputEvent::PointerLeave, &mut r.cx);
+        assert!(r.ui.overview_edge_due().is_none(), "the leave: no moment");
     }
     /// The right button opens a menu elsewhere in the window: the field does not stay open under it, and its text is saved.
     #[test]

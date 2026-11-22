@@ -194,11 +194,11 @@ impl super::Ui {
         true
     }
     /// The earliest exact time of all the owners of the loop's one slot — the script, the terminal node, the toasts, the
-    /// finger's long touch, the tooltip, the usage ring, the reader's scroll past the edge, the state file's save. Each owner
+    /// finger's long touch, the tooltip, the usage ring, the reader's and the summary's scroll past the edge, the state file's save. Each owner
     /// holds its own time; the window reads them all after every call (`Content::dues`), so a time an owner dropped (a
     /// toast clicked away, a released trough) wakes nothing, and nobody's time wipes another's out.
     pub(super) fn due(&self) -> Option<Instant> {
-        self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).chain(self.touch.due()).chain(self.tip.due()).chain(self.usage.due()).chain(self.reader.edge_due()).chain(self.save_due()).min()
+        self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).chain(self.touch.due()).chain(self.tip.due()).chain(self.usage.due()).chain(self.reader.edge_due()).chain(self.overview_edge_due()).chain(self.save_due()).min()
     }
 }
 

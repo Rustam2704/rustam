@@ -820,6 +820,7 @@ impl Content for Ui {
         if self.tip.expire(now, &self.laid) { self.rebuild(cx); }
         if self.usage.ring_timer(now) { self.rebuild(cx); }
         self.reader_edge(now, cx);
+        self.overview_edge(now, cx);
         if self.save_timer(now) { self.rebuild(cx); }
         self.sync_pane_focus(cx);
         self.ask_save_time(cx);
