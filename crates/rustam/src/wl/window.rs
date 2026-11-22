@@ -856,6 +856,10 @@ pub fn run(
         Ok(())
     })();
     let stats = leave(win, guard);
+    // The window's destroy requests are only queued until here. When the process goes on (the import-error window is
+    // followed by the main window) the connection may outlive this function, and without the flush the compositor
+    // keeps showing the old window beside the new one.
+    let _ = conn.flush();
     outcome?;
     Ok(stats)
 }

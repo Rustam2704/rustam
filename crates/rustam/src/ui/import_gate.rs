@@ -9,6 +9,7 @@ use super::Ui;
 use super::dialog::{Button, Dialog, DialogAct, Reaction};
 use crate::app::Cx;
 use crate::migrate::Gate;
+use rustam_tree::{Fills, Key, Kind, Node};
 
 impl Ui {
     /// Make this window the import-error window: show the alert of `gate`.
@@ -26,6 +27,17 @@ impl Ui {
         ];
         let dialog = Dialog::alert(gate.title(), gate.body(), buttons);
         self.open_dialog(dialog, cx);
+    }
+    /// The tree of the import-error window: the window's background and the alert, nothing of the hub (the window has
+    /// no data, and the sample rows of an empty model must not show behind the alert).
+    pub(super) fn compose_import_gate(&self) -> Node {
+        use super::widgets::{BG, fill};
+        let mut root = Node::new(Key::from_text("root"), Kind::Row);
+        root.size.w = fill(); root.size.h = fill();
+        root.style.fill = Some(Fills { normal: BG, hover: None, pressed: None, disabled: None, selected: None });
+        let mut tree = super::menu::wrap(root, None, &self.state.tree.scroll, self.state.viewport, self.state.scale120);
+        tree.children.extend(self.dialog.as_ref().map(|d| super::dialog::branch(d, self.state.viewport, self.state.scale120)));
+        tree
     }
     /// What a key or a click did to the alert of the import-error window. True when it was taken here.
     pub(super) fn import_reacted(&mut self, reaction: &Reaction, cx: &mut Cx) -> bool {
@@ -141,6 +153,43 @@ mod tests {
         assert!(!root.join("config/rustam").exists() && !root.join("state").exists());
     }
 
+    /// The start as `main` does it: the alert is opened with a `Cx` that has no font engine, the engine comes with the
+    /// window's own `Cx` and the window gets its size afterwards. Labels, body and title must have their real size.
+    #[test]
+    fn the_alert_is_laid_out_with_real_text_sizes_and_nothing_of_the_hub_behind_it() {
+        use crate::ui::dialog::{button_key, dialog_key};
+        if !Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let Some((_root, d, _mode)) = failing("laid") else { return };
+        let err = run(&d).unwrap_err();
+        let end: End = Rc::new(RefCell::new(None));
+        let mut ui = Ui::new(Model::default(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        ui.import_gate(Gate::new(d, &err, end), &mut Cx::default());
+        let mut cx = Cx::with_text(Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, std::time::Instant::now());
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        let card = ui.laid.get(dialog_key()).expect("the alert").rect;
+        let inside = |r: rustam_tree::RectPx| r.x >= card.x && r.y >= card.y && r.x + r.w <= card.x + card.w && r.y + r.h <= card.y + card.h;
+        for (what, key, min_h) in [("title", dialog_key().child_text("title"), 16), ("body", dialog_key().child_text("body"), 3 * 13),
+            ("Quit", button_key(0).child_text("label"), 10), ("Retry", button_key(1).child_text("label"), 10)] {
+            let r = ui.laid.get(key).unwrap_or_else(|| panic!("no {what}")).rect;
+            assert!(r.w > 0 && r.h >= min_h && inside(r), "{what}: {r:?} in {card:?}");
+        }
+        let (quit, retry) = (ui.laid.get(button_key(0).child_text("label")).unwrap().rect, ui.laid.get(button_key(1).child_text("label")).unwrap().rect);
+        assert!(quit.w > 20 && retry.w > 20, "the labels have the width of their words: {quit:?} {retry:?}");
+        for hub in ["project-top", "work-panel"] {
+            assert!(ui.laid.get(Key::from_text(hub)).is_none(), "{hub} is of the hub");
+        }
+        assert!(ui.laid.get(Key::from_text("root")).is_some(), "the background stays");
+    }
+    #[test]
+    fn an_import_over_an_old_folder_without_config_toml_leaves_that_folder_as_it_was() {
+        let root = TestDir::new("imperr", "noconfig");
+        let d = dirs(&root);
+        fs::create_dir_all(&d.old_config).unwrap();
+        fs::write(d.old_config.join("projects.json"), "{\"projects\":{\"/p/a\":{\"title\":\"A\"}}}").unwrap();
+        let before = tree(&d.old_config);
+        assert!(matches!(run(&d), Ok(Outcome::Imported { .. })));
+        assert_eq!(tree(&d.old_config), before, "the old hub's folder was only read");
+    }
     #[test]
     fn retry_keeps_the_alert_while_it_fails_and_leaves_when_it_works() {
         let Some((root, d, mode)) = failing("retry") else { return };
