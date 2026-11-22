@@ -128,6 +128,43 @@ fn single_instance(instance: Option<String>, own: Request, inbox: ui::Inbox) -> 
         })
     })
 }
+/// How the import phase of the start ended.
+enum Import {
+    /// The old hub's data is in rustam (or there was none to move): go on. The commands that other launches handed to
+    /// the import-error window meanwhile come along, to be served by the main window.
+    Done(Vec<Command>),
+    /// The import-error window was left without a move (Quit, the close button, a signal, or the launch was handed to a
+    /// window that was already there): start nothing.
+    Quit,
+}
+/// Phase one of the start of the main window: the one-time import (`migrate.rs`). When it fails, a window of its own
+/// (`ui/import_gate.rs`) shows the error with Retry and Quit, on an empty model, with no state file, no live data and
+/// no tray, and holds the bus name like the main window, so a second launch raises it. Phase two (the main window)
+/// starts only after a move that worked.
+fn import_phase(state: &Path, token: &Option<String>, render_stats: &Arc<RenderStats>, ui_font: &fonts::UiFont) -> Result<Import, Box<dyn Error>> {
+    let dirs = migrate::Dirs::from_env(state.to_path_buf());
+    let (outcome, carried) = match migrate::run(&dirs) {
+        Ok(outcome) => (outcome, Vec::new()),
+        Err(e) => {
+            eprintln!("rustam: the import from Demon Watcher failed: {e}");
+            let end: migrate::End = Rc::new(RefCell::new(None));
+            let inbox: ui::Inbox = Rc::new(RefCell::new(Vec::new()));
+            let mut cx = Cx::new(std::time::Instant::now());
+            let mut ui = Ui::new(Model::default(), Arc::new(UiStats::default()), render_stats.clone(), Vec::new());
+            ui.import_gate(migrate::Gate::new(dirs, &e, end.clone()), &mut cx);
+            ui.initial(&mut cx);
+            let before = single_instance(None, Request { commands: Vec::new(), activation_token: token.clone() }, inbox.clone());
+            wl::run(Box::new(ui), cx, None, before, ui_font)?;
+            let Some(outcome) = end.borrow_mut().take() else { return Ok(Import::Quit) };
+            let carried = inbox.borrow_mut().drain(..).flat_map(|request| request.commands).collect();
+            (outcome, carried)
+        }
+    };
+    if let Some(line) = outcome.line() {
+        eprintln!("{line}");
+    }
+    Ok(Import::Done(carried))
+}
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if wants_version(&args) {
@@ -136,7 +173,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let token = take_activation_token();
     let cwd = std::env::current_dir()?;
-    let Some(options) = parse(args, &cwd).map_err(|e| format!("{e}; try --help"))? else {
+    let Some(mut options) = parse(args, &cwd).map_err(|e| format!("{e}; try --help"))? else {
         return Ok(());
     };
     let render_stats = Arc::new(RenderStats::default());
@@ -159,13 +196,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         ui.freeze_anim = options.freeze_anim;
         if !options.sample {
             let state = rustam_state::state_path(options.instance.as_deref(), &|name| std::env::var_os(name))?;
-            // The first start of the owner's own window takes the old hub's data; an error stops the start (nothing is
-            // left half done, the next start repeats the move).
-            if options.instance.is_none()
-                && let Some(line) = migrate::run(&migrate::Dirs::from_env(state.clone()))
-                    .map_err(|e| format!("the import from Demon Watcher failed: {e}"))?.line()
-            {
-                eprintln!("{line}");
+            // The first start of the owner's own window takes the old hub's data. An error opens a window of its own that
+            // shows it (Retry / Quit) before this window is made; nothing is left half done, the next start repeats the move.
+            if options.instance.is_none() {
+                match import_phase(&state, &token, &render_stats, &options.ui_font)? {
+                    Import::Done(carried) => options.commands.extend(carried),
+                    Import::Quit => return Ok(()),
+                }
             }
             ui.open_state(state);
             ui.live_data(rustam_data::load::Paths::from_env(), options.instance.is_none());
