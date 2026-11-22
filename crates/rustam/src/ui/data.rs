@@ -303,6 +303,10 @@ impl World {
                 else if let Some((_, _, info)) = own.iter().find(|(pi, oid, _)| *pi == i && *oid == rid) { sessions.push(own_row(rid, info, id, self.changed_ago(rid, now))); }
             }
             sessions.extend(open.into_iter().chain(closed).map(|s| row(s, None)));
+            // A row that works or waits speaks for its project too, whoever told it (a tab of rustam that Claude Code's
+            // list does not hold yet, a session that is not Claude Code's): the dot of the project never says less than a row under it.
+            let busiest = sessions[first_row..].iter().filter(|r| r.live && matches!(r.status, Status::Working | Status::Blocked)).map(|r| r.status).max_by_key(|s| loudness(*s));
+            if let (Some(row), Some(project)) = (busiest, projects.last_mut()) { if loudness(row) > loudness(project.status) { project.status = row; } }
             // The search looks through the conversations of the store, the delegates' runs too (they are shown apart, under
             // "Delegate runs (N)"); a row that stands for one is found by the conversation's own title and first message.
             for row in &sessions[first_row..] {
@@ -1038,9 +1042,11 @@ mod ui_tests {
         let changed: Vec<_> = ui.model.sessions.iter().zip(&before.sessions).filter(|(a, b)| a != b).map(|(a, _)| a.id).collect();
         assert_eq!(changed, [stable_id("r1")]);
         assert_eq!(ui.model.sessions.iter().find(|s| s.id == stable_id("r1")).unwrap().status, Status::Working);
+        assert_eq!(ui.model.projects[0].status, Status::Working, "the working tab speaks for its project, though Claude Code's list does not hold it");
         let row = app_rect(ui.laid.get(session_key(stable_id("r1"))).unwrap().rect);
+        let project = app_rect(ui.laid.get(project_key(ui.model.projects[0].id)).unwrap().rect);
         let marks = cx.take_marks(FULL);
-        assert!(!marks.is_empty() && marks.iter().all(|m| inside(*m, row)), "{marks:?} vs {row:?}");
+        assert!(marks.iter().any(|m| inside(*m, row)) && marks.iter().all(|m| inside(*m, row) || inside(*m, project)), "only the row and the dot of its project: {marks:?} vs {row:?}, {project:?}");
     }
     #[test]
     fn removed_takes_the_row_and_the_terminal_away() {
