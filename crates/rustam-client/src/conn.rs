@@ -49,7 +49,7 @@ impl<'l, D: 'l> Conn<'l, D> {
     fn connect(handle: &LoopHandle<'l, D>, id: &str, hello: Hello, on_event: impl FnMut(ConnEvent) + 'l) -> Result<Self, String> {
         let runtime = env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
         let path = names::socket_path(Path::new(&runtime), id).ok_or("invalid session id")?;
-        let stream = UnixStream::connect(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let stream = rustam_proto::sock::connect_socket(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut conn = Self::from_stream(handle, stream, on_event)?;
         conn.send(Message::Hello(hello))?;
         Ok(conn)

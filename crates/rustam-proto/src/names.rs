@@ -30,9 +30,53 @@ pub fn socket_path(runtime_dir: &Path, id: &str) -> Option<PathBuf> {
     Some(runtime_dir.join(runtime_directory(id)?).join("sock"))
 }
 
+/// The session's `--env-hex` value for one environment variable: `hex(name)=hex(value)`, lowercase. Carries a variable
+/// whose name or value is not UTF-8 through a unit's command line, which D-Bus allows to hold only UTF-8 strings.
+pub fn env_hex_arg(name: &std::ffi::OsStr, value: &std::ffi::OsStr) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+    format!("{}={}", hex(name.as_bytes()), hex(value.as_bytes()))
+}
+
+/// The variable an `--env-hex` value stands for (the inverse of [`env_hex_arg`]). The name must not be empty and, as
+/// in any environment, must not contain `=` or NUL; the value must not contain NUL.
+pub fn parse_env_hex(arg: &str) -> Result<(std::ffi::OsString, std::ffi::OsString), String> {
+    use std::os::unix::ffi::OsStringExt;
+    fn unhex(text: &str, what: &str) -> Result<Vec<u8>, String> {
+        if !text.len().is_multiple_of(2) || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("invalid hex in the {what} of --env-hex: {text:?}"));
+        }
+        Ok((0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap_or(0)).collect())
+    }
+    let (name, value) = arg.split_once('=').ok_or_else(|| format!("--env-hex {arg:?} is not hex(name)=hex(value)"))?;
+    let name = unhex(name, "name")?;
+    let value = unhex(value, "value")?;
+    if name.is_empty() {
+        return Err(format!("--env-hex {arg:?} has an empty name"));
+    }
+    if name.iter().any(|&b| b == b'=' || b == 0) || value.contains(&0) {
+        return Err(format!("--env-hex {arg:?} has a name with '=' or a NUL byte"));
+    }
+    Ok((std::ffi::OsString::from_vec(name), std::ffi::OsString::from_vec(value)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn env_hex_round_trips_bytes_that_are_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let (name, value) = (std::ffi::OsStr::from_bytes(b"A\xffB"), std::ffi::OsStr::from_bytes(b"\x80v=1\n"));
+        let arg = env_hex_arg(name, value);
+        assert_eq!(arg, "41ff42=80763d310a");
+        assert_eq!(parse_env_hex(&arg).unwrap(), (name.to_owned(), value.to_owned()));
+        assert_eq!(parse_env_hex("41=").unwrap(), ("A".into(), "".into()));
+        for bad in ["", "41", "=41", "4g=41", "41=4", "41=0g", "3d=41", "00=41", "41=00"] {
+            assert!(parse_env_hex(bad).is_err(), "{bad:?} was accepted");
+        }
+    }
     #[test]
     fn unit_and_socket() {
         let id = "abc123def456";

@@ -33,7 +33,7 @@ pub fn connect(id: &str) -> Result<UnixStream, RequestError> {
 /// The session's socket under the runtime directory `runtime`.
 pub fn connect_in(runtime: &Path, id: &str) -> Result<UnixStream, RequestError> {
     let path = names::socket_path(runtime, id).ok_or("invalid session id")?;
-    UnixStream::connect(&path).map_err(|e| match e.kind() {
+    rustam_proto::sock::connect_socket(&path).map_err(|e| match e.kind() {
         ErrorKind::NotFound | ErrorKind::ConnectionRefused => RequestError::NoSession,
         _ => RequestError::Failed(format!("{}: {e}", path.display())),
     })

@@ -148,7 +148,7 @@ impl Drop for Connections {
 impl Connections {
     pub fn bind(runtime: RuntimeDir) -> io::Result<Self> {
         let path = runtime.path().join("sock");
-        let listener = UnixListener::bind(&path)?;
+        let listener = rustam_proto::sock::bind_socket(&path)?;
         let this = Self {
             listener,
             peers: BTreeMap::new(),

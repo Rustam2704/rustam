@@ -4,7 +4,7 @@
 
 use crate::session::{read_message, send};
 use rustam_proto::{Hello, HookEvent, Role, frame::{FrameError, FrameParser, Message, encode_frame}, names};
-use std::{collections::VecDeque, env, io::{ErrorKind, Read}, os::unix::net::UnixStream, time::{Duration, Instant}};
+use std::{collections::VecDeque, env, io::{ErrorKind, Read}, time::{Duration, Instant}};
 
 const REPLY_WITHIN: Duration = Duration::from_secs(1);
 /// Longer strings are what an event carries as text (a tool's output, an agent's answer, a prompt); the session
@@ -62,7 +62,7 @@ fn deliver(name: &str) -> Result<(), String> {
         return Err("RUSTAM_SESSION is not a session id".into());
     };
     let event = hook_event(name, read_payload(std::io::stdin().lock())?)?;
-    let mut stream = match UnixStream::connect(&path) {
+    let mut stream = match rustam_proto::sock::connect_socket(&path) {
         Ok(stream) => stream,
         Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => return Ok(()),
         Err(e) => return Err(format!("{}: {e}", path.display())),

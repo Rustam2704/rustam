@@ -1,5 +1,5 @@
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -15,12 +15,15 @@ pub struct Program {
 impl Program {
     pub fn start(
         command: &[String],
+        env: &[(OsString, OsString)],
         slave: &File,
         master: &File,
         job: Option<&Path>,
     ) -> io::Result<Self> {
         let mut cmd = Command::new(&command[0]);
         cmd.args(&command[1..]);
+        // Only the program's environment: the session's own stays as it is.
+        cmd.envs(env.iter().map(|(name, value)| (name, value)));
         cmd.stdin(Stdio::from(slave.try_clone()?));
         cmd.stdout(Stdio::from(slave.try_clone()?));
         cmd.stderr(Stdio::from(slave.try_clone()?));
