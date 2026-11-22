@@ -452,7 +452,10 @@ mod tests {
     }
     #[test]
     fn the_actions_menu_has_the_six_items_of_the_rows_menu_and_show_location_is_the_same_act() {
+        let transcript = crate::ui::test_dir::TestDir::new("k3", "reader-location").file("a.jsonl");
+        std::fs::write(&*transcript, "{}\n").unwrap();
         let (mut ui, mut cx, spawned) = file_rig(&Rc::default(), None);
+        ui.model.sessions[0].transcript = Some(transcript.to_path_buf());
         let at = centre(&ui, actions_key());
         click(&mut ui, &mut cx, at);
         let open = ui.menu.clone().expect("the menu is open");
@@ -464,7 +467,7 @@ mod tests {
         for item in &open.items { assert_eq!(row_menu.iter().find(|r| r.label == item.label), Some(item), "{}", item.label); }
         assert_eq!(open.items[5].act, Some(menu::Act::ShowLocation));
         ui.run_script(ScriptAction::MenuItem(5), &mut cx);
-        assert_eq!(*spawned.borrow(), vec![("xdg-open".to_string(), vec!["/nowhere".to_string()])], "the act of the row menu's item");
+        assert_eq!(*spawned.borrow(), vec![("xdg-open".to_string(), vec![transcript.parent().unwrap().display().to_string()])], "the act of the row menu's item");
         assert!(ui.menu.is_none());
         // The dimming rules are the row menu's: a row without a conversation id cannot be forked.
         ui.model.sessions[0].claude = None;

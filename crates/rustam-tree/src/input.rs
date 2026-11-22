@@ -106,7 +106,7 @@ pub fn hit(laid: &Laid, point: Point) -> Vec<Key> {
         };
         let item = &laid.items[index];
         if item.culled
-            || matches!(item.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb)
+            || item.kind_tag == KindTag::ScrollTrack
             || !contains(item.rect.intersect(item.clip), point)
         {
             continue;

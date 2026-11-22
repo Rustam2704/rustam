@@ -960,6 +960,8 @@ mod tests {
     /// away, before any later event, wake or rebuild; its input method goes with it.
     #[test]
     fn every_change_of_the_selection_saves_the_field_at_the_change() {
+        let transcript = crate::ui::test_dir::TestDir::new("k3", "overview-read").file("c-9.jsonl");
+        std::fs::write(&*transcript, "{}\n").unwrap();
         let saved = |r: &mut Rig, path: &str| {
             assert!(r.ui.overview.edit.is_none(), "{path}: the field is left with its page");
             assert!(calls(r).contains(&"title /tmp/p Some(\"New\")".to_string()), "{path}: saved at the change, {:?}", calls(r));
@@ -967,6 +969,7 @@ mod tests {
             r.calls.borrow_mut().clear();
         };
         let mut r = two_projects();
+        r.ui.model.sessions.iter_mut().find(|s| s.id == 9).unwrap().transcript = Some(transcript.to_path_buf());
         editing(&mut r);
         r.ui.run_script(ScriptAction::SelectProject(1), &mut r.cx);
         saved(&mut r, "script select-project");

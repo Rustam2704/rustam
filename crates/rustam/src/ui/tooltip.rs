@@ -189,8 +189,9 @@ mod tests {
     fn ui() -> (Ui, Cx) {
         let project = ProjectRow { id: 0, name: "p".into(), path: "/p".into(), dir: "/tmp/p".into(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: None };
         let model = Model { projects: vec![project], ..Model::default() };
-        let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
-        let mut cx = Cx::default();
+        let now = Instant::now();
+        let mut ui = Ui::new_at(model, Arc::new(UiStats::default()), Arc::default(), Vec::new(), now);
+        let mut cx = Cx::new(now);
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         cx.take_marks(Rect::new(0, 0, 1405, 942));
         (ui, cx)
@@ -228,6 +229,7 @@ mod tests {
     #[test]
     fn it_shows_after_its_time_and_not_before_and_marks_only_its_plate() {
         let (mut ui, mut cx) = ui();
+        assert_eq!(ui.started, cx.now(), "the window and its context share one clock");
         let (_, text, x, y) = tipped(&ui);
         ui.event(InputEvent::PointerMove { x, y }, &mut cx);
         cx.take_marks(Rect::new(0, 0, 1405, 942));

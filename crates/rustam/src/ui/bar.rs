@@ -626,8 +626,10 @@ mod tests {
         click(&mut ui, &mut cx, Tool::Rename.key());
         assert!(ui.dialog.is_some(), "the menu's Rename… opened its dialog");
         // With a transcript Show location opens its folder; without a conversation Copy reference is dimmed.
+        let transcript = crate::ui::test_dir::TestDir::new("k3", "bar-location").file("c1.jsonl");
+        std::fs::write(&*transcript, "{}\n").unwrap();
         let mut row = own_row(ProgramState::Running);
-        row.transcript = Some("/t/dir/c1.jsonl".into());
+        row.transcript = Some(transcript.to_path_buf());
         let (mut ui, mut cx, _, _) = window(vec![row], 5);
         let spawned: Rc<RefCell<Vec<String>>> = Rc::default();
         let s = spawned.clone();
@@ -635,7 +637,7 @@ mod tests {
         assert!(disabled(&ui, Tool::CopyReference.key()) && !disabled(&ui, Tool::ShowLocation.key()) && !disabled(&ui, Tool::Read.key()));
         assert_eq!(find(&ui.root, Tool::CopyReference.key()).and_then(|n| n.behave.tooltip.clone()).as_deref(), Some("Copy reference\nthe session has no conversation yet"));
         click(&mut ui, &mut cx, Tool::ShowLocation.key());
-        assert_eq!(*spawned.borrow(), ["xdg-open /t/dir"]);
+        assert_eq!(*spawned.borrow(), [format!("xdg-open {}", transcript.parent().unwrap().display())]);
         // No bar, no buttons: a stored row.
         let stored = SessionRow { id: 6, terminal: None, own: None, ..own_row(ProgramState::Running) };
         let (ui, _, _, _) = window(vec![stored], 6);

@@ -311,7 +311,9 @@ pub struct Ui {
 }
 impl Ui {
     pub fn new(model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>) -> Self {
-        let now = Instant::now();
+        Self::new_at(model, stats, render_stats, script, Instant::now())
+    }
+    pub fn new_at(model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>, now: Instant) -> Self {
         let state = ViewState::default();
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
         Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
@@ -1076,6 +1078,32 @@ mod tests {
         ui.timer(Instant::now(), &mut cx);
         let marks = cx.take_marks(full);
         assert!(!marks.is_empty() && marks.iter().all(|m| m.y0 >= first.y && m.y1 <= second.bottom()), "{marks:?}");
+    }
+    #[test]
+    fn script_and_pointer_hover_mark_and_lighten_the_scroll_thumb() {
+        let now = Instant::now();
+        let mut ui = Ui::new_at(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new(), now);
+        let mut cx = Cx::new(now);
+        ui.resize(Size { w: 1405, h: 400 }, 120, &mut cx);
+        let full = Rect::new(0, 0, 1405, 400);
+        cx.take_marks(full);
+        let scroll = ui.laid.index.get(&PROJECT_SCROLL).copied();
+        let key = ui.laid.items.iter().find(|i| i.parent == scroll && i.kind_tag == rustam_tree::KindTag::ScrollThumb).expect("the project list scrolls").key;
+        let thumb = ui.laid.get(key).expect("the project list scrolls").rect;
+        let (x, y) = (thumb.x + thumb.w / 2, thumb.y + thumb.h / 2);
+        let normal = ui.laid.get(key).unwrap().fill;
+        let marked = ui.run_step(ScriptAction::Hover(x, y), &mut cx);
+        assert!(marked.0 > 0 && marked.1 > 0, "the script reports the thumb's repaint: {marked:?}");
+        assert_eq!(ui.state.tree.hover, Some(key));
+        assert_eq!(cx.take_marks(full), vec![app_rect(thumb)]);
+        let hovered = ui.laid.get(key).unwrap().fill;
+        assert_ne!(hovered, normal, "the hovered thumb is lighter");
+        ui.event(InputEvent::PointerMove { x: 100.0, y: 100.0 }, &mut cx);
+        cx.take_marks(full);
+        ui.event(InputEvent::PointerMove { x: f64::from(x), y: f64::from(y) }, &mut cx);
+        assert_eq!(ui.state.tree.hover, Some(key));
+        assert_eq!(ui.laid.get(key).unwrap().fill, hovered);
+        assert!(cx.take_marks(full).contains(&app_rect(thumb)), "the real pointer repaints the thumb too");
     }
     /// `open-session ID` on the sample (no data behind the window): the tab of the live session ID comes in the selected
     /// project and is selected, so the work area holds its terminal node; a second `open-session` of it selects the same row.
