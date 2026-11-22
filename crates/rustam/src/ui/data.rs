@@ -66,8 +66,12 @@ fn bg_status(b: &BgSession) -> Status {
     else if b.status == "busy" || b.state == "running" || b.state == "busy" { Status::Working }
     else { Status::Idle }
 }
-fn session_name(meta: &SessionMeta, live: Option<&LiveSession>) -> String {
-    let named = live.and_then(|l| l.name.as_deref()).map(str::trim).filter(|n| !n.is_empty());
+/// The name of a conversation's row: the live session's own name, else the name the hub keeps for the conversation
+/// (the registry's `session_names`: "Rename…", the names taken from the old hub — its `history_spec` put that name
+/// first too), else Claude Code's title, else the first request.
+fn session_name(meta: &SessionMeta, live: Option<&LiveSession>, hub: Option<&str>) -> String {
+    let named = live.and_then(|l| l.name.as_deref()).map(str::trim).filter(|n| !n.is_empty())
+        .or_else(|| hub.map(str::trim).filter(|n| !n.is_empty()));
     if let Some(n) = named { return clip(n, 80); }
     if !meta.title.trim().is_empty() { return clip(&meta.title, 80); }
     let prompt = clip(&meta.first_prompt, 80);
@@ -266,6 +270,7 @@ impl World {
             });
             let row = |s: &SessionMeta, owner: Option<&str>| {
                 let live = live_by_id.get(s.id.as_str()).copied();
+                let hub = self.session_names.get(&s.id).map(String::as_str);
                 let (mut status, wait_text) = session_status(live);
                 if let Some(over) = stream.as_ref().and_then(|m| m.get(&s.id)) { status = *over; }
                 let subtitle = wait_text.unwrap_or_else(|| clip(&s.last_text, 120));
@@ -274,9 +279,9 @@ impl World {
                         let info = self.rustam.get(rid);
                         let subtitle = match info { Some(i) => with_marks(Some(subtitle), i), None => subtitle };
                         // The tab runs a conversation of the store: its transcript is the store's (read and shown by "Read transcript").
-                        SessionRow { id: stable_id(rid), project_id: id, name: session_name(s, live), subtitle, live: true, status, time: self.changed_ago(rid, now), terminal: Some(rid.to_string()), card: None, own: info.map(own_state), transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: None }
+                        SessionRow { id: stable_id(rid), project_id: id, name: session_name(s, live, hub), subtitle, live: true, status, time: self.changed_ago(rid, now), terminal: Some(rid.to_string()), card: None, own: info.map(own_state), transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: None }
                     }
-                    None => SessionRow { id: stable_id(&s.id), project_id: id, name: session_name(s, live), subtitle, live: live.is_some(), status,
+                    None => SessionRow { id: stable_id(&s.id), project_id: id, name: session_name(s, live, hub), subtitle, live: live.is_some(), status,
                         time: ago(now, s.last_activity), terminal: None, card: None, own: None, transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: live.map(|l| l.pid) },
                 }
             };
@@ -573,6 +578,20 @@ mod tests {
         assert_eq!(w.conversation_cwd("a1"), Some(PathBuf::from("/w/pinned")));
         assert_eq!(w.conversation_cwd("a2"), Some(PathBuf::from("/w/pinned/sub")), "a subfolder stays as the store has it");
         assert_eq!(w.conversation_cwd("zz"), None);
+    }
+    /// A conversation the hub has a name for ("Rename…", the old hub's names) shows that name on its row; a live
+    /// session's own name still comes first, and a conversation without one keeps Claude Code's title.
+    #[test]
+    fn the_hubs_name_of_a_conversation_is_the_name_of_its_row() {
+        let mut l = loaded(vec![{ let mut s = live("a2", 1, "idle", "/w/pinned"); s.name = Some("running-name".into()); s }], None);
+        l.session_names.insert("a1".into(), "Mine".into());
+        l.session_names.insert("a2".into(), "Hub name of a2".into());
+        let mut w = World::default(); w.replace(l);
+        let m = w.model(at(NOW));
+        let name = |title: &str| m.sessions.iter().map(|s| s.name.as_str()).any(|n| n == title);
+        assert!(name("Mine") && !name("title a1"), "the hub's name replaces the title: {:?}", m.sessions.iter().map(|s| &s.name).collect::<Vec<_>>());
+        assert!(name("running-name") && !name("Hub name of a2"), "the live session's own name comes first");
+        assert!(name("title a3"), "no name of the hub: the title");
     }
     #[test]
     fn loaded_data_becomes_rows_in_store_order_with_statuses() {
