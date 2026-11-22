@@ -351,6 +351,10 @@ pub struct Config {
 
     /// OSC52 support mode.
     pub osc52: Osc52,
+
+    /// rustam addition: name and version the terminal gives to XTVERSION (`CSI > q`); `None` does not
+    /// answer, as the published crate.
+    pub xtversion: Option<String>,
 }
 
 impl Default for Config {
@@ -362,6 +366,7 @@ impl Default for Config {
             vi_mode_cursor_style: Default::default(),
             kitty_keyboard: Default::default(),
             osc52: Default::default(),
+            xtversion: None,
         }
     }
 }
@@ -1305,6 +1310,16 @@ impl<T: EventListener> Handler for Term<T> {
                 self.event_proxy.send_event(Event::PtyWrite(text));
             },
             _ => debug!("Unsupported device attributes intermediate"),
+        }
+    }
+
+    #[inline]
+    fn report_version(&mut self) {
+        // rustam addition: XTVERSION is answered only when the creator named the terminal.
+        if let Some(version) = &self.config.xtversion {
+            trace!("Reporting XTVERSION");
+            let text = format!("\x1bP>|{version}\x1b\\");
+            self.event_proxy.send_event(Event::PtyWrite(text));
         }
     }
 

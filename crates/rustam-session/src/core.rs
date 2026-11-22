@@ -85,7 +85,8 @@ impl Core {
     fn terminal(size: &Resize, scrollback: usize) -> (Term<Listener>, Processor, Receiver<Event>) {
         let (tx, rx) = mpsc::channel();
         let config = Config { kitty_keyboard: true, scrolling_history: scrollback,
-            osc52: alacritty_terminal::term::Osc52::CopyPaste, ..Config::default() };
+            osc52: alacritty_terminal::term::Osc52::CopyPaste,
+            xtversion: Some(format!("rustam {}", env!("CARGO_PKG_VERSION"))), ..Config::default() };
         (Term::new(config, &Size(size.clone()), Listener(tx)), Processor::new(), rx)
     }
     pub fn new(size: Resize, scrollback: usize, fg: String, bg: String) -> Self {
@@ -231,7 +232,6 @@ impl Core {
                     }
                     _ => (),
                 },
-                Hit::Version => actions.push(Action::Pty(format!("\x1bP>|rustam {}\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes())),
             }
         }
         self.advance(&bytes[start..], &mut actions);
@@ -341,6 +341,33 @@ mod tests {
         assert!(c.sync_deadline().is_some());
         c.feed(b"\x1b[?2026l");
         assert!(c.sync_deadline().is_none());
+    }
+    fn is_da(reply: &[u8]) -> bool { reply.starts_with(b"\x1b[?") && reply.ends_with(b"c") }
+    fn version_reply() -> Vec<u8> { format!("\x1bP>|rustam {}\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes() }
+    #[test]
+    fn replies_come_in_the_order_of_the_requests() {
+        let mut c = core();
+        let out = replies(c.feed(b"\x1b[c\x1b[>q\x1b[c"));
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(is_da(&out[0]) && is_da(&out[2]), "{out:?}");
+        assert_eq!(out[1], version_reply());
+    }
+    #[test]
+    fn replies_inside_a_synchronized_block_come_after_it_in_the_order_of_the_requests() {
+        let mut c = core();
+        let held = replies(c.feed(b"\x1b[?2026h\x1b[c\x1b[>q\x1b[c"));
+        assert!(held.is_empty(), "the block holds every reply: {held:?}");
+        let out = replies(c.feed(b"\x1b[?2026l"));
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(is_da(&out[0]) && is_da(&out[2]), "{out:?}");
+        assert_eq!(out[1], version_reply());
+    }
+    #[test]
+    fn only_xtversion_without_a_parameter_or_with_zero_is_answered() {
+        let mut c = core();
+        assert_eq!(replies(c.feed(b"\x1b[>0q")), [version_reply()]);
+        assert!(replies(c.feed(b"\x1b[>1q")).is_empty());
+        assert!(replies(c.feed(b"\x1b[>0;1q")).is_empty());
     }
     #[test]
     fn foreground_view_colors_size_and_focus_mode() {
