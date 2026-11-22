@@ -861,7 +861,7 @@ pub fn run(
         }
         Ok(())
     })();
-    let stats = leave(win, guard);
+    let stats = leave(win, guard, &conn);
     outcome?;
     Ok(stats)
 }
@@ -880,7 +880,7 @@ pub fn run(
 ///
 /// The loop goes last, when `run` returns: with it the channels of the workers close, and a worker that is still
 /// reading finds nobody to give its answer to.
-fn leave(win: Win, mut guard: Guard) -> Stats {
+fn leave(win: Win, mut guard: Guard, conn: &Connection) -> Stats {
     guard.closing();
     let stats = {
         let mut win = win;
@@ -890,8 +890,11 @@ fn leave(win: Win, mut guard: Guard) -> Stats {
             alpha.destroy();
         }
         win.stats
-        // `win` goes here: the window, its surface and its connection
+        // `win` goes here: the window and its surface
     };
+    // The requests that destroy the window are only queued so far: they are sent now, so the window is off the screen
+    // before the wait for the helpers (a flush that fails means the compositor is gone, and the window with it).
+    let _ = conn.flush();
     rustam_data::sys::proc::stop_helpers();
     drop(guard);
     stats
