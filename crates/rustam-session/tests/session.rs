@@ -417,6 +417,41 @@ fn env_hex_reaches_the_program_as_bytes() {
     assert_eq!(fs::read_to_string(&out).unwrap().trim(), "61 ff 62 80");
 }
 
+/// What a client sent before it closed its sending end is still done: the hello and the input come in one write, the
+/// end of its stream right after it, and the program gets the input. (A client that is gone altogether is dropped at
+/// the first answer that cannot be written to it.)
+#[test]
+fn a_request_followed_by_the_end_of_the_stream_is_served() {
+    let dir = TempDir::new("eof-req");
+    let out = dir.path().join("out");
+    let mut session = spawn_session(&dir, "abababababab", "80", "100", &["sh"]);
+    let mut bytes = encode_frame(&view_hello()).unwrap();
+    bytes.extend(encode_frame(&Message::Input(format!("echo served > {}\n", out.display()).into_bytes())).unwrap());
+    let mut stream = connect(&dir);
+    stream.write_all(&bytes).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    wait_for_file(&out);
+    assert!(out.exists(), "the input sent before the end of the stream was dropped");
+    drop(stream);
+    assert!(!session.exited(), "the session went with its client");
+}
+
+/// The program has the terminal as its standard descriptors only: no end of the pty under another number.
+#[test]
+fn the_program_gets_no_spare_descriptor_of_the_terminal() {
+    let dir = TempDir::new("pty-fds");
+    let out = dir.path().join("fds");
+    // Output to the file and errors to nowhere: descriptor 0 is then the only one that may name the terminal.
+    let script = format!("ls -l /proc/self/fd 2>/dev/null > {0}.part; mv {0}.part {0}", out.display());
+    let mut session = spawn_session(&dir, "bababababab0", "80", "100", &["sh", "-c", &script]);
+    wait_for_file(&out);
+    let listing = fs::read_to_string(&out).unwrap();
+    let terminals = listing.lines().filter(|line| line.contains("/dev/pts/") || line.contains("ptmx")).count();
+    assert_eq!(terminals, 1, "{listing}");
+    drop(session.0.kill());
+    session.wait();
+}
+
 fn observer_hello() -> Message {
     let Message::Hello(hello) = view_hello() else { unreachable!() };
     Message::Hello(Hello { role: Role::Observer, cols: None, rows: None, cell_w: None, cell_h: None, focused: false, ..hello })

@@ -579,9 +579,20 @@ impl App {
                         self.conns.peers.remove(&id);
                         continue;
                     }
-                    let stream = self.conns.peers.get(&id).unwrap().stream.try_clone()?;
-                    let token = register(handle, stream, Interest::BOTH, Event::Peer(id))?;
-                    self.conns.peers.get_mut(&id).unwrap().token = Some(token);
+                    // A client whose connection cannot be watched is dropped; the session and the others go on.
+                    let token = match self.conns.peers.get(&id).map(|conn| conn.stream.try_clone()) {
+                        Some(Ok(stream)) => register(handle, stream, Interest::BOTH, Event::Peer(id)),
+                        Some(Err(e)) => Err(e),
+                        None => continue,
+                    };
+                    match (token, self.conns.peers.get_mut(&id)) {
+                        (Ok(token), Some(conn)) => conn.token = Some(token),
+                        (Ok(token), None) => handle.remove(token),
+                        (Err(e), _) => {
+                            eprintln!("rustam-session: a connection was dropped: {e}");
+                            self.conns.peers.remove(&id);
+                        }
+                    }
                 }
             }
             Event::Pty => {
@@ -661,7 +672,7 @@ impl App {
                 self.paste_step(step)?;
             }
             Event::Peer(id) => {
-                let messages = match self.conns.peers.get_mut(&id) {
+                let (messages, open) = match self.conns.peers.get_mut(&id) {
                     Some(conn) => {
                         if conn.flush().is_err() {
                             self.disconnect(id);
@@ -674,8 +685,8 @@ impl App {
                             return Ok(());
                         }
                         match conn.read_messages() {
-                            Ok(Some(messages)) => messages,
-                            _ => {
+                            Ok(read) => read,
+                            Err(_) => {
                                 self.disconnect(id);
                                 return Ok(());
                             }
@@ -687,6 +698,10 @@ impl App {
                     if self.conns.peers.contains_key(&id) {
                         self.handle_message(id, message)?;
                     }
+                }
+                // The peer closed its end: what it asked before that has been done above.
+                if !open && self.conns.peers.contains_key(&id) {
+                    self.disconnect(id);
                 }
             }
         }
