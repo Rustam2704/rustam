@@ -66,6 +66,22 @@ pub struct Card {
     pub ended: bool,
     /// The row's tooltip: the folder and the conversation (the old hub's page tooltip "cwd\nid").
     pub tip: String,
+    /// What the program had on its screen when the session ended (the journal's last screen), when the journal has it: the
+    /// card shows it under its buttons (`card_screen.rs` makes the picture).
+    pub screen: Option<ScreenRef>,
+}
+
+/// The last screen of an ended session as the card carries it: its size in cells, its stream, and an identity that
+/// changes with the session or the stream (the key of the picture that is made from it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScreenRef { pub id: u64, pub screen: std::sync::Arc<rustam_client::journal::LastScreen> }
+impl ScreenRef {
+    pub fn new(session: &str, screen: &rustam_client::journal::LastScreen) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (session, screen.cols, screen.rows, &screen.bytes).hash(&mut hasher);
+        Self { id: hasher.finish(), screen: std::sync::Arc::new(screen.clone()) }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -159,7 +175,8 @@ impl Model {
         let own = |state| Some(OwnState { state: Some(state), agents: 0, tasks: 0 });
         sessions.push(SessionRow { id: 13, project_id: 0, name: "Sample tab".into(), subtitle: super::data::program_words(Some(&rustam_proto::ProgramState::Running)), live: true, status: Status::Idle, time: String::new(), terminal: Some("sample-tab".into()), card: None, own: own(rustam_proto::ProgramState::Running), claude: Some("sample-conversation-13".into()), transcript: Some(super::reader::sample_path()), foreign_pid: None });
         sessions.push(SessionRow { id: 14, project_id: 0, name: "Ended tab".into(), subtitle: super::data::ENDED.into(), live: true, status: Status::Gone, time: String::new(), terminal: Some("sample-ended".into()), card: None, own: own(rustam_proto::ProgramState::Exited { code: Some(0), signal: None }), claude: Some("sample-conversation-14".into()), transcript: None, foreign_pid: None });
-        let card = Card { session: "sample-dormant".into(), title: "Dormant tab".into(), lines: vec!["program: claude".into(), "folder: ~/work/project-1".into(), "no records in the journal".into()], can_resume: false, no_id: true, ended: false, tip: "~/work/project-1".into() };
+        let card = Card { session: "sample-dormant".into(), title: "Dormant tab".into(), lines: vec!["program: claude".into(), "folder: ~/work/project-1".into(), "no records in the journal".into()], can_resume: false, no_id: true, ended: false, tip: "~/work/project-1".into(),
+            screen: Some(ScreenRef::new("sample-dormant", &rustam_client::journal::LastScreen { cols: 80, rows: 24, bytes: b"\x1b[2J\x1b[H$ claude --resume sample\r\n\x1b[31mNo conversation found with that id\x1b[0m\r\nPress any key to close\r\n".to_vec() })) };
         sessions.push(SessionRow { id: 15, project_id: 0, name: "Dormant tab".into(), subtitle: super::data::ENDED.into(), live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(card), own: None, claude: None, transcript: None, foreign_pid: None });
         let background = (0..2).map(|i| BgRow {
             id: i,

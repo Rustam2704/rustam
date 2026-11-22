@@ -206,7 +206,7 @@ pub struct Pane {
     shape_said: Option<rustam_tree::Cursor>,
 }
 
-fn glyphs_at(look: &Look, scale120: u32, font_scale: f64) -> Result<Glyphs, String> {
+pub(crate) fn glyphs_at(look: &Look, scale120: u32, font_scale: f64) -> Result<Glyphs, String> {
     Glyphs::new(FontSpec { family: look.family.clone(), px: palette::font_px(look.pt, scale120) * font_scale })
 }
 

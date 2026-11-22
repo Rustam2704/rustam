@@ -1,0 +1,133 @@
+//! The picture of the last screen of the shown card (a dead tab's card, `view::dead_card`): made from the journal's
+//! record once per (session and stream, terminal font, scale) while that card is the shown one, and dropped when it is
+//! not. The painter blends it into the node that names `SCREEN_ASSET` (`painter.rs`).
+
+use super::model::Card;
+use crate::term::Look;
+
+/// The image of the last screen in the tree.
+pub const SCREEN_ASSET: u64 = 0x4c53_4352;
+
+/// What the picture was made for: the card's screen and the terminal's look at the window's scale.
+#[derive(Clone, PartialEq)]
+struct Made { id: u64, family: String, pt_bits: u64, scale120: u32 }
+
+#[derive(Default)]
+pub struct CardScreen {
+    made: Option<(Made, tiny_skia::Pixmap)>,
+    /// How many pictures were rendered (the tests count them).
+    pub renders: u32,
+}
+impl CardScreen {
+    /// The picture for `card` (the shown card, if any): kept while the key is the same, made when it changes, dropped when
+    /// there is no card or the card has no screen.
+    pub fn prepare(&mut self, card: Option<&Card>, look: &Look, scale120: u32) {
+        let Some(screen) = card.and_then(|c| c.screen.as_ref()) else { self.made = None; return };
+        let key = Made { id: screen.id, family: look.family.clone(), pt_bits: look.pt.to_bits(), scale120 };
+        if self.made.as_ref().is_some_and(|(made, _)| *made == key) { return; }
+        self.made = crate::term::glyphs_at(look, scale120, 1.0).ok().and_then(|mut glyphs| {
+            let picture = crate::term::last_screen::render(&screen.screen, &mut glyphs);
+            let size = tiny_skia::IntSize::from_wh(picture.width, picture.height)?;
+            // The picture is opaque, so its bytes are the same premultiplied or not.
+            Some((key, tiny_skia::Pixmap::from_vec(picture.rgba, size)?))
+        });
+        self.renders += 1;
+    }
+    /// The picture's size in device pixels.
+    pub fn size(&self) -> Option<(u32, u32)> { self.made.as_ref().map(|(_, p)| (p.width(), p.height())) }
+    pub fn pixmap(&self) -> Option<&tiny_skia::Pixmap> { self.made.as_ref().map(|(_, p)| p) }
+}
+
+/// The size a picture of `w` x `h` is drawn at in a room `room` wide: as it is, or scaled down to the room keeping its
+/// aspect (never up).
+pub fn fit(w: u32, h: u32, room: u32) -> (u32, u32) {
+    if w <= room || w == 0 { return (w, h); }
+    let room = room.max(1);
+    (room, ((u64::from(h) * u64::from(room) + u64::from(w) / 2) / u64::from(w)).max(1) as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::model::ScreenRef;
+    use rustam_client::journal::LastScreen;
+
+    fn card(bytes: &[u8]) -> Card {
+        let screen = Some(ScreenRef::new("s", &LastScreen { cols: 20, rows: 3, bytes: bytes.to_vec() }));
+        Card { session: "s".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: true, tip: String::new(), screen }
+    }
+
+    fn find<'a>(node: &'a rustam_tree::Node, name: &str) -> Option<&'a rustam_tree::Node> {
+        if node.key == rustam_tree::Key::from_text(name) { return Some(node); }
+        node.children.iter().find_map(|c| find(c, name))
+    }
+    fn row_with(card: Card) -> super::super::model::SessionRow {
+        let mut model = super::super::model::Model::sample();
+        let mut row = model.sessions.remove(model.sessions.len() - 1);
+        row.card = Some(card);
+        row
+    }
+    fn state(width: i32) -> super::super::view::ViewState {
+        super::super::view::ViewState { viewport: rustam_tree::SizePx { w: width, h: 900 }, scale120: 120, ..Default::default() }
+    }
+
+    #[test]
+    fn dead_screen_card_has_caption_and_picture_of_its_size_and_without_a_screen_neither() {
+        use super::super::{view::dead_card, widgets::fixed};
+        let with = card(b"hi");
+        let row = row_with(with.clone());
+        let node = dead_card(&with, &row, Some((640, 384)), &state(1400));
+        assert!(find(&node, "dead-screen-caption").is_some());
+        let picture = find(&node, "dead-screen").expect("the picture node");
+        assert!(picture.size.w == fixed(640.0) && picture.size.h == fixed(384.0), "natural size");
+        assert!(find(&node, "dead-scroll").is_some(), "the card scrolls");
+        // Narrow room: scaled down to the width the card has, aspect kept.
+        let narrow = dead_card(&with, &row, Some((640, 384)), &state(700));
+        let picture = find(&narrow, "dead-screen").unwrap();
+        let room = state(700).work_width_px() as f32 - 52.0 - 18.0;
+        assert!(picture.size.w == fixed(room) && picture.size.h == fixed((384.0 * room / 640.0).round()), "scaled to the room");
+        // No screen on the card, or no picture made: as before.
+        let bare = Card { screen: None, ..with.clone() };
+        for node in [dead_card(&bare, &row, Some((640, 384)), &state(1400)), dead_card(&with, &row, None, &state(1400))] {
+            assert!(find(&node, "dead-screen-caption").is_none() && find(&node, "dead-screen").is_none() && find(&node, "dead-scroll").is_none());
+            assert!(find(&node, "resume-tab").is_some());
+        }
+    }
+
+    #[test]
+    fn dead_card_names_the_last_screen_of_its_record_and_none_without_one() {
+        let sample = super::super::model::Model::sample();
+        let sample_card = sample.sessions.iter().find_map(|s| s.card.as_ref()).unwrap();
+        let screen = sample_card.screen.as_ref().expect("the sample card has a screen");
+        assert_eq!((screen.screen.cols, screen.screen.rows), (80, 24));
+        assert_ne!(ScreenRef::new("a", &screen.screen).id, ScreenRef::new("b", &screen.screen).id, "the session is part of the identity");
+    }
+
+    #[test]
+    fn a_wide_picture_is_scaled_to_the_room_keeping_its_aspect_and_a_narrow_one_is_not_scaled() {
+        assert_eq!(fit(800, 400, 400), (400, 200));
+        assert_eq!(fit(800, 401, 400), (400, 201));
+        assert_eq!(fit(300, 100, 400), (300, 100));
+        assert_eq!(fit(400, 100, 400), (400, 100));
+    }
+
+    #[test]
+    fn the_holder_renders_once_per_key_and_drops_the_picture_with_the_card() {
+        let (look, mut held) = (Look::default(), CardScreen::default());
+        let shown = card(b"\x1b[31mhi\x1b[0m");
+        held.prepare(Some(&shown), &look, 120);
+        assert_eq!(held.renders, 1);
+        let (w, h) = held.size().expect("the picture");
+        assert!(w > 0 && h > 0);
+        held.prepare(Some(&shown.clone()), &look, 120);
+        assert_eq!(held.renders, 1, "the same key renders nothing new");
+        held.prepare(Some(&shown), &look, 180);
+        assert_eq!(held.renders, 2, "another scale renders again");
+        held.prepare(Some(&card(b"other")), &look, 180);
+        assert_eq!(held.renders, 3, "another stream renders again");
+        held.prepare(Some(&Card { screen: None, ..shown }), &look, 180);
+        assert!(held.pixmap().is_none(), "a card with no screen drops it");
+        held.prepare(None, &look, 180);
+        assert_eq!(held.renders, 3);
+    }
+}
