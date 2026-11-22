@@ -168,7 +168,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 eprintln!("{line}");
             }
             ui.open_state(state);
-            ui.live_data(rustam_data::load::Paths::from_env());
+            ui.live_data(rustam_data::load::Paths::from_env(), options.instance.is_none());
             let inbox: ui::Inbox = Rc::new(RefCell::new(Vec::new()));
             ui.set_inbox(inbox.clone());
             if options.tray { ui.want_tray(ui::tray::config(options.instance.as_deref())?); }

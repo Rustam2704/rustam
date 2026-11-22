@@ -1,8 +1,11 @@
-//! Writing to the project registry: the right to write and thin calls to the old hub's store.
+//! Writing to the project registry: the right to write and thin calls to the store.
 //!
-//! The registry (pinned, archived, title, icon, summary, session names, pin order) belongs to the old hub's `store`
-//! module. Until the old hub is replaced, rustam may write only to a copy of the settings folder, or when this process
-//! owns the old hub's bus name. Every write goes through the store's own functions; no file format is made here.
+//! The registry (pinned, archived, title, icon, summary, session names, pin order) is kept by the `store` module. The
+//! real folders of rustam (settings, `~/.claude`, the trash, the home folder) belong to the main window: the process
+//! started without `--instance`, which holds `dev.rustam.Hub` on the bus (a second one hands its commands over and
+//! exits before its window). A window with `--instance NAME` is a test window and writes nothing of the real folders.
+//! Any window may write a set of folders that are all copies. A set that mixes real folders and copies is refused to
+//! everyone. Every write goes through the store's own functions; no file format is made here.
 use std::{
     ffi::CStr,
     fs, io,
@@ -14,9 +17,9 @@ use crate::{load::Paths, store};
 /// Why the right to write was given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
-    /// The settings folder is not the real one but a copy.
+    /// Every folder of the action is a copy, not a real one.
     Copy,
-    /// This process owns the old hub's name on the bus.
+    /// Every folder of the action is a real one, and this process is the main window.
     Owner,
 }
 
@@ -28,8 +31,9 @@ pub enum Access {
     Denied(&'static str),
 }
 
-const DENIED_REAL: &str = "The old hub owns the project registry: changes from this window are off until it replaces the hub.";
-const DENIED_NO_HOME: &str = "Could not find the old hub's real settings folder: registry changes are off.";
+/// The refusal of every right to a test window on the real folders.
+pub const TEST_WINDOW: &str = "This is a test window (--instance): the main rustam window owns the project list.";
+const DENIED_NO_HOME: &str = "Could not find the home folder: changes to the project list are off.";
 const DENIED_ENV: &str = "This process's settings folder is not the one the right was granted for: registry changes are off.";
 
 /// The real home folder: the one the password database names. The environment is not used: a run on a copy
@@ -52,9 +56,21 @@ pub fn real_home() -> Option<PathBuf> {
     Some(PathBuf::from(home))
 }
 
-/// The real settings folder of the old hub: `<home from passwd>/.config/rustam`.
+/// The real folders of rustam, from the home folder the password database names (`real_home`).
+struct Real { config: PathBuf, claude: PathBuf, trash: PathBuf, home: PathBuf }
+fn real_folders() -> Option<Real> {
+    let home = real_home()?;
+    Some(Real {
+        config: home.join(".config").join("rustam"),
+        claude: home.join(".claude"),
+        trash: home.join(".local").join("share").join("rustam").join("trash"),
+        home,
+    })
+}
+
+/// The real settings folder of rustam: `<home from passwd>/.config/rustam`.
 pub fn real_config_dir() -> Option<PathBuf> {
-    real_home().map(|home| home.join(".config").join("rustam"))
+    real_folders().map(|real| real.config)
 }
 
 fn same_folder(a: &Path, b: &Path) -> bool {
@@ -62,102 +78,109 @@ fn same_folder(a: &Path, b: &Path) -> bool {
     norm(a) == norm(b)
 }
 
-/// The right to write to the registry in `paths.config`. The real folder needs `owns_hub_name`; any other folder is a
-/// copy. Nothing is opened for writing here.
-pub fn access(paths: &Paths, owns_hub_name: bool) -> Access {
-    let Some(real) = real_config_dir() else { return Access::Denied(DENIED_NO_HOME) };
-    if !same_folder(&paths.config, &real) {
-        Access::Granted(Why::Copy)
-    } else if owns_hub_name {
-        Access::Granted(Why::Owner)
+/// The one rule of every right: `folders` are the folders an action touches, each beside the real one it stands for
+/// (compared after `canonicalize`, so a link or a `..` to a real folder is the real folder). All real: the main window's
+/// (`Why::Owner`), a test window is refused with `TEST_WINDOW`. All copies: any window's (`Why::Copy`). A mix of real
+/// folders and copies: refused with `mixed`, whoever asks. Nothing is opened here.
+fn rule(main_window: bool, folders: &[(&Path, &Path)], mixed: &'static str) -> Result<Why, &'static str> {
+    let real = folders.iter().filter(|(given, real)| same_folder(given, real)).count();
+    if real == folders.len() {
+        if main_window { Ok(Why::Owner) } else { Err(TEST_WINDOW) }
+    } else if real == 0 {
+        Ok(Why::Copy)
     } else {
-        Access::Denied(DENIED_REAL)
+        Err(mixed)
     }
 }
 
-const DELETE_DENIED: &str = "Deleting is available after the old hub is replaced";
+/// A refusal of the rule as the error of a call.
+fn refused(phrase: &'static str) -> io::Error { io::Error::new(io::ErrorKind::PermissionDenied, phrase) }
 
-/// May this process move a conversation's transcript from Claude Code's folder to the hub's trash? Only when BOTH
-/// folders are not the real ones: the settings folder is a copy (`Why::Copy`) AND `paths.claude`, after
-/// `canonicalize`, is not the real `<home from passwd>/.claude`. A copy of the settings beside the real
-/// `~/.claude` is denied, and so is the real settings folder, whoever owns the hub's name (`owns_hub_name`).
-/// Nothing is opened for writing here.
-pub fn delete_access(paths: &Paths, owns_hub_name: bool) -> Access {
-    let Some(home) = real_home() else { return Access::Denied(DENIED_NO_HOME) };
-    match access(paths, owns_hub_name) {
-        Access::Granted(Why::Copy) if !same_folder(&paths.claude, &home.join(".claude")) => Access::Granted(Why::Copy),
-        Access::Granted(_) | Access::Denied(_) => Access::Denied(DELETE_DENIED),
+/// The right to write to the registry in `paths.config`: the real folder is the main window's (`main_window`), a test
+/// window is refused; any other folder is a copy. Nothing is opened for writing here.
+pub fn access(paths: &Paths, main_window: bool) -> Access {
+    let Some(real) = real_folders() else { return Access::Denied(DENIED_NO_HOME) };
+    match rule(main_window, &[(&*paths.config, &*real.config)], TEST_WINDOW) {
+        Ok(why) => Access::Granted(why),
+        Err(phrase) => Access::Denied(phrase),
     }
 }
 
-/// A registry open for writing. Made only with a granted `Access`.
-/// The whole rule of deleting a conversation, with every folder given: the settings and Claude's folder must be
-/// copies (`delete_access`) and the hub's trash `trash` must not be the real one. Takes nothing from the process
-/// environment, so it is checked without changing it.
-fn delete_guard_for(paths: &Paths, owns_hub_name: bool, trash: &Path) -> io::Result<()> {
-    if !matches!(delete_access(paths, owns_hub_name), Access::Granted(_)) {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, DELETE_DENIED));
-    }
-    let real_trash = real_home().map(|home| home.join(".local").join("share").join("rustam").join("trash"));
-    if real_trash.is_none_or(|real| same_folder(trash, &real)) {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, DELETE_DENIED));
-    }
-    Ok(())
-}
+const DELETE_MIXED: &str = "Deleting is off: this window's folders mix the real ones and copies";
 
-/// The whole rule of deleting a project, with every folder given: the right to delete a conversation
-/// (`delete_guard_for`), and the home folder of the process (`home`, where the store lets a project folder lie) must not
-/// be the real home: the project's folder goes to the system Trash, and a copy of the settings may still list the
-/// owner's real folders. Takes nothing from the process environment.
-fn project_delete_guard_for(paths: &Paths, owns_hub_name: bool, trash: &Path, home: Option<&Path>) -> io::Result<()> {
-    delete_guard_for(paths, owns_hub_name, trash)?;
-    match (home, real_home()) {
-        (Some(home), Some(real)) if !same_folder(home, &real) => Ok(()),
-        _ => Err(io::Error::new(io::ErrorKind::PermissionDenied, DELETE_DENIED)),
+/// May this process move a conversation's transcript from Claude Code's folder to the hub's trash? By `rule` over the
+/// settings folder and `paths.claude` (the real `<home from passwd>/.claude`): both real in the main window, or both
+/// copies. The trash is checked at the call (`delete_guard_for`). Nothing is opened for writing here.
+pub fn delete_access(paths: &Paths, main_window: bool) -> Access {
+    let Some(real) = real_folders() else { return Access::Denied(DENIED_NO_HOME) };
+    match rule(main_window, &[(&*paths.config, &*real.config), (&*paths.claude, &*real.claude)], DELETE_MIXED) {
+        Ok(why) => Access::Granted(why),
+        Err(phrase) => Access::Denied(phrase),
     }
 }
 
-const MOVE_DENIED: &str = "Moving is available after the old hub is replaced";
-
-/// The whole rule of moving a conversation to another project: the right to delete (`delete_guard_for`), because the
-/// move leaves a copy in the hub's trash and changes Claude Code's folder; refused with its own phrase.
-fn move_guard_for(paths: &Paths, owns_hub_name: bool, trash: &Path) -> io::Result<()> {
-    delete_guard_for(paths, owns_hub_name, trash).map_err(|_| io::Error::new(io::ErrorKind::PermissionDenied, MOVE_DENIED))
+/// `rule` over the folders a deletion, a move or an emptying touches: the settings, Claude's folder and the hub's
+/// trash `trash`.
+fn trash_rule(paths: &Paths, main_window: bool, trash: &Path, mixed: &'static str) -> Result<Why, &'static str> {
+    let Some(real) = real_folders() else { return Err(DENIED_NO_HOME) };
+    rule(main_window, &[(&*paths.config, &*real.config), (&*paths.claude, &*real.claude), (trash, &*real.trash)], mixed)
 }
 
-const EMPTY_DENIED: &str = "Emptying is available after the old hub is replaced";
+/// The whole rule of deleting a conversation, with every folder given: the settings, Claude's folder and the hub's
+/// trash `trash` all real in the main window, or all copies. Takes nothing from the process environment, so it is
+/// checked without changing it.
+fn delete_guard_for(paths: &Paths, main_window: bool, trash: &Path) -> io::Result<()> {
+    trash_rule(paths, main_window, trash, DELETE_MIXED).map(|_| ()).map_err(refused)
+}
 
-/// The whole rule of emptying the hub's trash, with the folder given: it must not be the real one,
-/// `<home from passwd>/.local/share/rustam/trash` after `canonicalize` (so a run on a copy of the data folder is
-/// allowed, a run on the real data folder is not, whoever owns the hub's name). Takes nothing from the process
-/// environment, so it is checked without changing it. Nothing is opened for writing here.
-fn empty_guard_for(trash: &Path) -> io::Result<()> {
-    let real_trash = real_home().map(|home| home.join(".local").join("share").join("rustam").join("trash"));
-    if real_trash.is_none_or(|real| same_folder(trash, &real)) {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, EMPTY_DENIED));
+/// The whole rule of deleting a project, with every folder given: the folders of deleting a conversation and the home
+/// folder of the process (`home`, where the store lets a project folder lie; the project's folder goes to the system
+/// Trash), all real in the main window, or all copies (a copy of the settings may still list the owner's real folders,
+/// so a copy of the settings with the real home is refused). Takes nothing from the process environment.
+fn project_delete_guard_for(paths: &Paths, main_window: bool, trash: &Path, home: Option<&Path>) -> io::Result<()> {
+    let (Some(real), Some(home)) = (real_folders(), home) else { return Err(refused(DENIED_NO_HOME)) };
+    let folders = [(&*paths.config, &*real.config), (&*paths.claude, &*real.claude), (trash, &*real.trash), (home, &*real.home)];
+    rule(main_window, &folders, DELETE_MIXED).map(|_| ()).map_err(refused)
+}
+
+const MOVE_MIXED: &str = "Moving is off: this window's folders mix the real ones and copies";
+
+/// The whole rule of moving a conversation to another project: the folders of deleting one (`delete_guard_for`),
+/// because the move leaves a copy in the hub's trash and changes Claude Code's folder; a mix is refused with its own
+/// phrase.
+fn move_guard_for(paths: &Paths, main_window: bool, trash: &Path) -> io::Result<()> {
+    trash_rule(paths, main_window, trash, MOVE_MIXED).map(|_| ()).map_err(refused)
+}
+
+const EMPTY_MIXED: &str = "Emptying is off: this window's folders mix the real ones and copies";
+
+/// The whole rule of emptying the hub's trash, with every folder given: the settings, Claude's folder and the trash
+/// all real in the main window, or all copies. Takes nothing from the process environment, so it is checked without
+/// changing it. Nothing is opened for writing here.
+fn empty_guard_for(paths: &Paths, main_window: bool, trash: &Path) -> io::Result<()> {
+    trash_rule(paths, main_window, trash, EMPTY_MIXED).map(|_| ()).map_err(refused)
+}
+
+/// May this process empty the trash that lies in `trash_root`, beside the folders of `paths`? The rule of
+/// `empty_guard_for`. Nothing is opened for writing here.
+pub fn empty_trash_access(paths: &Paths, main_window: bool, trash_root: &Path) -> Access {
+    match trash_rule(paths, main_window, trash_root, EMPTY_MIXED) {
+        Ok(why) => Access::Granted(why),
+        Err(phrase) => Access::Denied(phrase),
     }
-    Ok(())
 }
 
-/// May this process empty the trash that lies in `trash_root`? Only when it is not the real hub trash.
-/// Nothing is opened for writing here.
-pub fn empty_trash_access(trash_root: &Path) -> Access {
-    match empty_guard_for(trash_root) {
-        Ok(()) => Access::Granted(Why::Copy),
-        Err(_) => Access::Denied(EMPTY_DENIED),
-    }
-}
-
-/// Run `empty` only when `empty_guard_for(trash)` allows it; a refusal touches nothing.
-fn empty_trash_guarded(trash: &Path, empty: impl FnOnce() -> io::Result<store::sessions_fs::TrashUsage>) -> io::Result<store::sessions_fs::TrashUsage> {
-    empty_guard_for(trash)?;
+/// Run `empty` only when `empty_guard_for` allows it; a refusal touches nothing.
+fn empty_trash_guarded(paths: &Paths, main_window: bool, trash: &Path, empty: impl FnOnce() -> io::Result<store::sessions_fs::TrashUsage>) -> io::Result<store::sessions_fs::TrashUsage> {
+    empty_guard_for(paths, main_window, trash)?;
     empty()
 }
 
 /// Empty the hub's trash for good. The right is checked again here, at the call, for the very folder the store
-/// empties (`trash_root`, from the environment by the store), before anything is touched.
-pub fn empty_trash() -> io::Result<store::sessions_fs::TrashUsage> {
-    empty_trash_guarded(&store::sessions_fs::trash_root(), store::sessions_fs::empty_trash)
+/// empties (`trash_root`, from the environment by the store) beside the window's folders `paths`, before anything is
+/// touched.
+pub fn empty_trash(paths: &Paths, main_window: bool) -> io::Result<store::sessions_fs::TrashUsage> {
+    empty_trash_guarded(paths, main_window, &store::sessions_fs::trash_root(), store::sessions_fs::empty_trash)
 }
 
 /// One settings file as the store last saw it: which file (device and inode: an atomic save is a new inode), its
@@ -189,10 +212,11 @@ pub struct Registry {
     store: store::Store,
     /// The folders the registry was opened for, kept for the deletion's own check.
     paths: Paths,
-    owns_hub_name: bool,
+    /// The registry was opened as the main window's (`Why::Owner`): the rule of deleting is asked with it.
+    main_window: bool,
     /// The settings files as the store read them or as its own last write left them. The store writes the WHOLE
     /// registry from its copy in memory, so a copy older than the file would erase what another writer (a second
-    /// window, the old hub on a copy) put there: every call first compares the files with this and reads the store
+    /// window on a copy) put there: every call first compares the files with this and reads the store
     /// again when they differ.
     read: [Option<Stamp>; 2],
 }
@@ -248,7 +272,7 @@ impl Registry {
     /// `RUSTAM_CLAUDE_DIR`), not from an argument; they must be the folders of `paths`. The environment is not
     /// changed here. Loading writes in the config folder (`config.toml` when missing, `projects.json` when missing,
     /// `PROJECTS.md`, a renamed corrupt file) and in the cache folder (`index.json`): harmless on a copy, and on the
-    /// real folder done by the owner of the hub.
+    /// real folder done only by the main window, which owns it (`access`).
     pub fn open(paths: &Paths, access: &Access) -> Result<Registry, String> {
         match access {
             Access::Denied(phrase) => return Err((*phrase).to_owned()),
@@ -261,13 +285,13 @@ impl Registry {
         let store = store::Store::load();
         // Taken after the load: a missing `projects.json` or `config.toml` is written by it.
         let read = settings_stamps(&paths.config);
-        Ok(Registry { store, paths: paths.clone(), owns_hub_name: matches!(access, Access::Granted(Why::Owner)), read })
+        Ok(Registry { store, paths: paths.clone(), main_window: matches!(access, Access::Granted(Why::Owner)), read })
     }
 
-    /// The right to delete is checked again at the call, before anything is looked up or touched. The trash folder
-    /// (taken from the environment by the store) must not be the real one either.
+    /// The right to delete is checked again at the call, before anything is looked up or touched, with the trash folder
+    /// the store takes from the environment.
     fn delete_guard(&self) -> io::Result<()> {
-        delete_guard_for(&self.paths, self.owns_hub_name, &store::sessions_fs::trash_root())
+        delete_guard_for(&self.paths, self.main_window, &store::sessions_fs::trash_root())
     }
     /// Move the transcript of the conversation `session` (Claude Code's id) to the hub's trash and drop its name.
     /// `closed`: the hub itself just closed the session. `bg`: the background jobs alive now, as the window knows them
@@ -298,9 +322,9 @@ impl Registry {
     /// folder goes to the system Trash (`trash::trash`, recoverable), the conversations to the hub's trash, and the
     /// project leaves the registry. A delete that stops at a conversation leaves the project with what is left; the same
     /// call again finishes it. The number of conversations moved. The right is checked again here, before anything is
-    /// looked up or touched: the right to delete, and a home folder that is not the real one.
+    /// looked up or touched: the rule of deleting, with the home folder of the process among the folders.
     pub fn delete_project(&mut self, project: &Path, bg: &[store::BgSession]) -> io::Result<usize> {
-        project_delete_guard_for(&self.paths, self.owns_hub_name, &store::sessions_fs::trash_root(), dirs::home_dir().as_deref())?;
+        project_delete_guard_for(&self.paths, self.main_window,&store::sessions_fs::trash_root(), dirs::home_dir().as_deref())?;
         self.current();
         if !self.knows(project) { self.reload(); }
         self.write(|store| {
@@ -316,7 +340,7 @@ impl Registry {
     /// ("Choose another project"), a conversation that runs or that a background agent holds ("Close the session
     /// first"). The right is the right to delete, checked again here before anything is looked up or touched.
     pub fn move_session(&mut self, session: &str, target: &Path, bg_ids: &[String]) -> io::Result<PathBuf> {
-        move_guard_for(&self.paths, self.owns_hub_name, &store::sessions_fs::trash_root())?;
+        move_guard_for(&self.paths, self.main_window,&store::sessions_fs::trash_root())?;
         self.current();
         if !self.store.projects().iter().any(|p| p.sessions.iter().any(|s| s.id == session)) { self.reload(); }
         let found = self.store.projects().iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == session).cloned();
@@ -398,116 +422,136 @@ mod tests {
         Paths { config: home.join(".config").join("rustam"), cache: home.join(".cache").join("rustam"), claude: home.join(".claude") }
     }
 
+    fn real_trash() -> PathBuf { real_home().expect("a home folder").join(".local").join("share").join("rustam").join("trash") }
+    fn copies_in(root: &Path) -> Paths { Paths { config: root.join("config/rustam"), cache: root.join("cache/rustam"), claude: root.join("claude") } }
+    /// The error of a refused call: denied, with `phrase`.
+    fn said(result: io::Result<()>, phrase: &str) {
+        let error = result.expect_err("refused");
+        assert_eq!((error.kind(), error.to_string().as_str()), (io::ErrorKind::PermissionDenied, phrase));
+    }
+
     #[test]
-    fn delete_access_needs_both_folders_to_be_copies() {
+    fn delete_access_needs_both_folders_real_in_the_main_window_or_both_copies() {
         let real = real_paths();
         let copy = temp("access");
         let copies = Paths { config: copy.join("config"), cache: copy.join("cache"), claude: copy.join("claude") };
-        // Both real: no, whoever owns the hub's name.
-        assert!(matches!(delete_access(&real, false), Access::Denied(_)));
-        assert!(matches!(delete_access(&real, true), Access::Denied(_)));
-        // A copy of the settings beside the real `~/.claude`: no.
-        let mixed = Paths { claude: real.claude.clone(), ..copies.clone() };
-        assert_eq!(delete_access(&mixed, false), Access::Denied(DELETE_DENIED));
-        // The real settings beside a copy of the Claude folder: no.
-        let other = Paths { config: real.config.clone(), ..copies.clone() };
-        assert!(matches!(delete_access(&other, false), Access::Denied(_)));
-        // The real `~/.claude` under another spelling (a link to it) is still the real one.
+        // Both real: the main window's; a test window is refused with its phrase.
+        assert_eq!(delete_access(&real, true), Access::Granted(Why::Owner));
+        assert_eq!(delete_access(&real, false), Access::Denied(TEST_WINDOW));
+        for main_window in [false, true] {
+            // A copy of the settings beside the real `~/.claude`: no, in any window.
+            let mixed = Paths { claude: real.claude.clone(), ..copies.clone() };
+            assert_eq!(delete_access(&mixed, main_window), Access::Denied(DELETE_MIXED));
+            // The real settings beside a copy of the Claude folder: no.
+            let other = Paths { config: real.config.clone(), ..copies.clone() };
+            assert_eq!(delete_access(&other, main_window), Access::Denied(DELETE_MIXED));
+            // Both copies: yes, in any window.
+            assert_eq!(delete_access(&copies, main_window), Access::Granted(Why::Copy));
+        }
+        // The real `~/.claude` under another spelling (a link to it) is still the real one: beside a copy of the
+        // settings it is a mix.
         let link = copy.join("claude-link");
         let _ = std::os::unix::fs::symlink(&real.claude, &link);
         let linked = Paths { claude: link.clone(), ..copies.clone() };
-        if link.exists() { assert!(matches!(delete_access(&linked, false), Access::Denied(_))); }
-        // Both copies: yes.
-        assert_eq!(delete_access(&copies, false), Access::Granted(Why::Copy));
+        if link.exists() { assert_eq!(delete_access(&linked, true), Access::Denied(DELETE_MIXED)); }
     }
 
     /// The guard is the first line of `Registry::delete_session`. It is checked here with every folder given, and the
-    /// process environment is left alone: the old hub's own store tests run in this same test binary and read it
-    /// (a version of this test that set the environment made them fail now and then, 18.11).
+    /// process environment is left alone: the store's own tests run in this same test binary and read it (a version of
+    /// this test that set the environment made them fail now and then, 18.11). Nothing of the real folders is opened.
     #[test]
-    fn the_delete_guard_refuses_real_folders_and_the_real_trash() {
+    fn the_delete_guard_allows_all_real_in_the_main_window_or_all_copies_and_refuses_a_mix() {
         let root = temp("delete");
-        let real = real_paths();
-        let home = real_home().expect("a home folder");
-        let real_trash = home.join(".local").join("share").join("rustam").join("trash");
+        let (real, real_trash) = (real_paths(), real_trash());
         let copy_trash = root.join("data/rustam/trash");
-        let copies = Paths { config: root.join("config/rustam"), cache: root.join("cache/rustam"), claude: root.join("claude") };
-        let refused = [
-            delete_guard_for(&real, false, &copy_trash),
-            delete_guard_for(&real, true, &copy_trash),
-            delete_guard_for(&Paths { claude: real.claude.clone(), ..copies.clone() }, false, &copy_trash),
-            delete_guard_for(&Paths { config: real.config.clone(), ..copies.clone() }, false, &copy_trash),
-            delete_guard_for(&copies, false, &real_trash),
-        ];
-        for result in refused {
-            let error = result.expect_err("a refused delete is an error");
-            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-            assert_eq!(error.to_string(), DELETE_DENIED);
+        let copies = copies_in(&root);
+        for main_window in [false, true] {
+            for (paths, trash) in [
+                (real.clone(), &copy_trash),
+                (Paths { claude: real.claude.clone(), ..copies.clone() }, &copy_trash),
+                (Paths { config: real.config.clone(), ..copies.clone() }, &copy_trash),
+                (copies.clone(), &real_trash),
+                (Paths { claude: copies.claude.clone(), ..real.clone() }, &real_trash),
+            ] {
+                said(delete_guard_for(&paths, main_window, trash), DELETE_MIXED);
+            }
+            assert!(delete_guard_for(&copies, main_window, &copy_trash).is_ok(), "copies of all three: allowed in any window");
         }
-        assert!(delete_guard_for(&copies, false, &copy_trash).is_ok(), "copies of all three: allowed");
+        assert!(delete_guard_for(&real, true, &real_trash).is_ok(), "all three real: the main window's");
+        said(delete_guard_for(&real, false, &real_trash), TEST_WINDOW);
         assert!(!copy_trash.exists(), "the guard makes no trash");
     }
 
-    /// The first line of `Registry::delete_project`: the right to delete, and a home folder that is a copy.
+    /// The first line of `Registry::delete_project`: the rule of deleting, with the home folder among the folders.
     #[test]
-    fn the_project_delete_guard_also_needs_a_home_that_is_not_the_real_one() {
+    fn the_project_delete_guard_also_counts_the_home_folder() {
         let root = temp("project");
-        let real = real_paths();
+        let (real, real_trash) = (real_paths(), real_trash());
         let home = real_home().expect("a home folder");
         let copy_trash = root.join("data/rustam/trash");
-        let copies = Paths { config: root.join("config/rustam"), cache: root.join("cache/rustam"), claude: root.join("claude") };
-        for result in [
-            project_delete_guard_for(&copies, false, &copy_trash, Some(&home)),
-            project_delete_guard_for(&copies, false, &copy_trash, Some(&home.join("."))),
-            project_delete_guard_for(&copies, false, &copy_trash, None),
-            project_delete_guard_for(&real, true, &copy_trash, Some(root.as_path())),
-        ] {
-            let error = result.expect_err("refused");
-            assert_eq!((error.kind(), error.to_string().as_str()), (io::ErrorKind::PermissionDenied, DELETE_DENIED));
+        let copies = copies_in(&root);
+        for main_window in [false, true] {
+            for (paths, trash, home) in [
+                (&copies, &copy_trash, home.clone()),
+                (&copies, &copy_trash, home.join(".")),
+                (&real, &copy_trash, root.to_path_buf()),
+                (&real, &real_trash, root.to_path_buf()),
+            ] {
+                said(project_delete_guard_for(paths, main_window, trash, Some(&home)), DELETE_MIXED);
+            }
+            said(project_delete_guard_for(&copies, main_window, &copy_trash, None), DENIED_NO_HOME);
+            assert!(project_delete_guard_for(&copies, main_window, &copy_trash, Some(root.as_path())).is_ok(), "copies and a copied home: allowed");
         }
-        assert!(project_delete_guard_for(&copies, false, &copy_trash, Some(root.as_path())).is_ok(), "copies and a copied home: allowed");
+        assert!(project_delete_guard_for(&real, true, &real_trash, Some(&home)).is_ok(), "all real: the main window's");
+        said(project_delete_guard_for(&real, false, &real_trash, Some(&home)), TEST_WINDOW);
     }
 
-    /// The first line of `Registry::move_session`: the right to delete, with the move's own phrase.
+    /// The first line of `Registry::move_session`: the rule of deleting, with the move's own phrase for a mix.
     #[test]
-    fn the_move_guard_is_the_delete_right_with_its_own_phrase() {
+    fn the_move_guard_is_the_delete_rule_with_its_own_phrase() {
         let root = temp("move");
-        let real = real_paths();
-        let home = real_home().expect("a home folder");
-        let real_trash = home.join(".local").join("share").join("rustam").join("trash");
+        let (real, real_trash) = (real_paths(), real_trash());
         let copy_trash = root.join("data/rustam/trash");
-        let copies = Paths { config: root.join("config/rustam"), cache: root.join("cache/rustam"), claude: root.join("claude") };
-        for result in [
-            move_guard_for(&real, true, &copy_trash),
-            move_guard_for(&Paths { claude: real.claude.clone(), ..copies.clone() }, false, &copy_trash),
-            move_guard_for(&copies, false, &real_trash),
-        ] {
-            let error = result.expect_err("refused");
-            assert_eq!((error.kind(), error.to_string().as_str()), (io::ErrorKind::PermissionDenied, MOVE_DENIED));
+        let copies = copies_in(&root);
+        for main_window in [false, true] {
+            said(move_guard_for(&real, main_window, &copy_trash), MOVE_MIXED);
+            said(move_guard_for(&Paths { claude: real.claude.clone(), ..copies.clone() }, main_window, &copy_trash), MOVE_MIXED);
+            said(move_guard_for(&copies, main_window, &real_trash), MOVE_MIXED);
+            assert!(move_guard_for(&copies, main_window, &copy_trash).is_ok());
         }
-        assert!(move_guard_for(&copies, false, &copy_trash).is_ok());
+        assert!(move_guard_for(&real, true, &real_trash).is_ok(), "all real: the main window's");
+        said(move_guard_for(&real, false, &real_trash), TEST_WINDOW);
     }
 
     #[test]
-    fn emptying_the_trash_is_refused_for_the_real_one_and_allowed_for_a_copy() {
+    fn emptying_the_trash_is_the_main_windows_on_the_real_folders_and_anyones_on_copies() {
         let root = temp("empty");
-        let home = real_home().expect("a home folder");
-        let real_trash = home.join(".local").join("share").join("rustam").join("trash");
+        let (real, real_trash) = (real_paths(), real_trash());
         let copy_trash = root.join("data/rustam/trash");
-        assert_eq!(empty_trash_access(&real_trash), Access::Denied(EMPTY_DENIED));
-        assert!(matches!(empty_trash_access(&copy_trash), Access::Granted(_)));
+        let copies = copies_in(&root);
+        assert_eq!(empty_trash_access(&real, true, &real_trash), Access::Granted(Why::Owner));
+        assert_eq!(empty_trash_access(&real, false, &real_trash), Access::Denied(TEST_WINDOW));
+        for main_window in [false, true] {
+            assert_eq!(empty_trash_access(&copies, main_window, &real_trash), Access::Denied(EMPTY_MIXED), "copies beside the real trash");
+            assert_eq!(empty_trash_access(&real, main_window, &copy_trash), Access::Denied(EMPTY_MIXED), "the real folders beside a copied trash");
+            assert_eq!(empty_trash_access(&copies, main_window, &copy_trash), Access::Granted(Why::Copy));
+        }
         // The real trash under another spelling (with `..`) is still the real one.
         let spelled = real_trash.join("..").join("trash");
-        if real_trash.exists() { assert_eq!(empty_trash_access(&spelled), Access::Denied(EMPTY_DENIED)); }
+        if real_trash.exists() { assert_eq!(empty_trash_access(&copies, true, &spelled), Access::Denied(EMPTY_MIXED)); }
         // A refused call returns the error and does not run the emptying; a file of the copy stays.
         let kept = root.join("kept.txt");
         fs::write(&kept, "x").unwrap();
         let ran = std::cell::Cell::new(false);
-        let error = empty_trash_guarded(&real_trash, || { ran.set(true); let _ = fs::remove_file(&kept); Ok(store::sessions_fs::TrashUsage::default()) }).expect_err("refused");
-        assert_eq!((error.kind(), error.to_string().as_str()), (io::ErrorKind::PermissionDenied, EMPTY_DENIED));
+        for (paths, main_window, phrase) in [(&copies, true, EMPTY_MIXED), (&real, false, TEST_WINDOW)] {
+            let error = empty_trash_guarded(paths, main_window, &real_trash, || { ran.set(true); let _ = fs::remove_file(&kept); Ok(store::sessions_fs::TrashUsage::default()) }).expect_err("refused");
+            assert_eq!((error.kind(), error.to_string().as_str()), (io::ErrorKind::PermissionDenied, phrase));
+        }
         assert!(!ran.get() && kept.exists(), "a refusal touches nothing");
-        // Allowed: the emptying runs and its answer comes back.
-        let done = empty_trash_guarded(&copy_trash, || { ran.set(true); Ok(store::sessions_fs::TrashUsage { entries: 2, bytes: 5 }) }).unwrap();
+        // Allowed: the emptying runs and its answer comes back (a stand-in emptying: nothing real is touched).
+        let done = empty_trash_guarded(&copies, false, &copy_trash, || { ran.set(true); Ok(store::sessions_fs::TrashUsage { entries: 2, bytes: 5 }) }).unwrap();
         assert!(ran.get() && done.entries == 2 && done.bytes == 5);
+        ran.set(false);
+        assert!(empty_trash_guarded(&real, true, &real_trash, || { ran.set(true); Ok(store::sessions_fs::TrashUsage::default()) }).is_ok() && ran.get(), "the main window on the real folders");
     }
 }

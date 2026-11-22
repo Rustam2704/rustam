@@ -356,8 +356,8 @@ mod tests {
     fn ten_equal_toasts_in_a_row_are_one_and_the_shown_one_starts_its_time_again() {
         let (mut ui, mut cx) = ui();
         let t0 = cx.now();
-        for _ in 0..10 { ui.toast("Deleting is available after the old hub is replaced", &mut cx); }
-        assert_eq!((ui.toasts.current(), ui.toasts.waiting()), (Some(("Deleting is available after the old hub is replaced", false)), 0), "ten clicks, one toast");
+        for _ in 0..10 { ui.toast("Deleting is off: this window may not change the project list", &mut cx); }
+        assert_eq!((ui.toasts.current(), ui.toasts.waiting()), (Some(("Deleting is off: this window may not change the project list", false)), 0), "ten clicks, one toast");
         let mut t = Toasts::default();
         t.push("same", false, t0);
         assert!(t.push("same", false, t0 + secs(2)), "the shown one's time changed");

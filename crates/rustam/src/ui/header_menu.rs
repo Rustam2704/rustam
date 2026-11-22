@@ -24,7 +24,7 @@ pub const CANCEL: &str = "Cancel summary generation";
 pub const COMPLETE: &str = "Summary generation complete";
 pub const CANCELLED: &str = "Summary generation cancelled";
 /// Why "Generate missing summaries" is off without the right to write the registry (the batch writes every summary there).
-pub const NO_SUMMARIES: &str = "Generating summaries is available after the old hub is replaced";
+pub const NO_SUMMARIES: &str = "Generating summaries is off: this window may not change the project list";
 
 /// The batch: the projects in the order the store lists them, the position of the one waited for, "Cancel" chosen.
 #[derive(Debug)]

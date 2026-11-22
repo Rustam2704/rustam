@@ -2,8 +2,9 @@
 //!
 //! Who owns what:
 //! - the right to write and the right to delete: `Gate`, made once at start from `rustam_data::write::access` and
-//!   `write::delete_access` (`Ui::live_data`); the sample data has no right. Without the right every writer is dimmed
-//!   and says the one reason this gate holds;
+//!   `write::delete_access` (`Ui::live_data`): the real folders are the main window's, a test window (`--instance`)
+//!   has no right to them, copies are any window's; the sample data has no right. Without the right every writer is
+//!   dimmed and says the one reason this gate holds;
 //! - where the registry is: `Gate.held`, the one instance held in `Ui.registry`. The real one is opened on a worker
 //!   when the window joins its loop, read again on a worker when it is older than the files or than a new load of the
 //!   window's data (`refresh`), and a move of a transcript is done on a worker too; each answer comes back as an
@@ -14,7 +15,7 @@
 //!   projects and the dialog of a new project. Two open instances would be two copies of one file, each written whole
 //!   from memory: the second writer would erase what the first one added;
 //! - whether that instance is as current as the file: `rustam_data::write::Registry`, which reads the store again
-//!   before a call when another writer (a second window, the old hub on a copy) changed the file since.
+//!   before a call when another writer (a second window on a copy) changed the file since.
 //!
 //! What the window shows is not taken from here: a write changes the file, the window's watch brings the new model.
 use std::cell::RefCell;
@@ -31,7 +32,7 @@ use crate::app::Cx;
 use crate::wl::Win;
 
 /// Why deleting is off when only writing is on.
-const NO_DELETE: &str = "Deleting is available after the old hub is replaced";
+const NO_DELETE: &str = "Deleting is off: this window may not change the project list";
 
 /// The calls of the registry the window makes.
 pub trait Sink {
@@ -146,12 +147,12 @@ enum Held {
 /// Why the writers are dimmed while the registry is on a worker.
 pub const READING: &str = "Reading the project registry…";
 /// The refusal of a rename while this window may not write the registry at all.
-const RENAME_OFF: &str = "Renaming is not available yet: the old hub owns the registry";
+const RENAME_OFF: &str = "Renaming is off: this window may not change the project list";
 /// The start of the message when the home folder could not be registered.
 const HOME_FAILED: &str = "Could not register the home folder";
 
 /// The right to write to the registry and the registry once it is open.
-/// `icons`: the folder the chosen badge pictures are copied to (`icons` of the settings folder, the old hub's
+/// `icons`: the folder the chosen badge pictures are copied to (`icons` of the settings folder, rustam's
 /// `~/.config/rustam/icons`); known only with the right to write, so a picture is never copied into the real
 /// settings folder without it.
 /// The heavy work of the real registry (`Store::load` when it is opened or read again, a move of a transcript, a copy
@@ -185,7 +186,8 @@ impl Gate {
     /// right (`write::delete_access`): it stays off here until `with_delete` or `real` gives it.
     #[cfg(test)]
     pub fn granted(opener: Opener) -> Self { Self::made(None, Some(NO_DELETE.to_owned()), Opening::Here(opener)) }
-    /// The right to write is given; the registry is opened on a worker (`attach` starts it).
+    /// The right to write is given; the registry is opened on a worker (`attach` starts it). Deleting stays off until
+    /// `real` gives it.
     pub fn worker(opener: WorkerOpener) -> Self { Self::made(None, Some(NO_DELETE.to_owned()), Opening::Worker(opener)) }
     /// Join the window's loop: the workers' answers land in the inbox and wake the loop; the opening starts now, so the
     /// registry is ready by the first write (the old hub, too, loads its store at start).
@@ -293,10 +295,12 @@ impl Gate {
     pub fn with_icons(mut self, dir: PathBuf) -> Self { if self.off.is_none() { self.icons = Some(dir); } self }
     /// Where a chosen badge picture is copied; `None` without the right to write.
     pub fn icons_dir(&self) -> Option<&Path> { self.icons.as_deref().filter(|_| self.off.is_none()) }
-    /// The right for the settings folder of `paths`, asked once (this window does not own the old hub's name yet).
-    pub fn real(paths: Paths) -> Self {
-        let delete = write::delete_access(&paths, false);
-        match write::access(&paths, false) {
+    /// The right for the folders of `paths`, asked once: the real folders are the main window's (`main_window`: started
+    /// without `--instance`), a test window gets no right to them; copies are any window's (`write::access`,
+    /// `write::delete_access`).
+    pub fn real(paths: Paths, main_window: bool) -> Self {
+        let delete = write::delete_access(&paths, main_window);
+        match write::access(&paths, main_window) {
             Access::Denied(phrase) => Self::off(phrase),
             access @ Access::Granted(_) => {
                 let icons = paths.config.join("icons");
@@ -312,6 +316,8 @@ impl Gate {
     }
     /// Why deleting a conversation is off, or `None` when it is allowed (while the registry is away: `READING`).
     pub fn why_delete_off(&self) -> Option<&str> { self.delete_off.as_deref().or_else(|| self.reading().then_some(READING)) }
+    /// The right to write was given (whether or not the registry is away now): the window's loads and plugin follow it.
+    pub fn may_write(&self) -> bool { self.off.is_none() }
     /// Why writing is off, or `None` when it is allowed (while the registry is away: `READING`).
     pub fn why_off(&self) -> Option<&str> { self.off.as_deref().or_else(|| self.reading().then_some(READING)) }
     /// The open registry, opened now when it is not yet (`ready`).
@@ -527,7 +533,7 @@ pub(in crate::ui) mod tests {
         assert_eq!(*slow.log.lock().unwrap(), [format!("home {}", home.display())], "registered by the worker");
         assert_eq!(r.ui.new_project.want.as_ref().map(|w| (w.dir.clone(), w.from)), Some((home, selected)), "selected when its model comes");
     }
-    /// w65e: a rename while the registry is read says that, as every other write does, not that the old hub owns it.
+    /// w65e: a rename while the registry is read says that, as every other write does, not that the window has no right.
     #[test]
     fn a_rename_while_the_registry_is_read_says_it_is_being_read() {
         let mut r = rig("w65e-rename");
@@ -541,7 +547,7 @@ pub(in crate::ui) mod tests {
         slow.back(&mut r);
         assert_eq!(r.ui.rename_off(), None, "the registry is back: the name may be written");
         r.ui.registry = Gate::off("sample data");
-        assert_eq!(r.ui.rename_off().as_deref(), Some(RENAME_OFF), "without the right it is still the old hub's registry");
+        assert_eq!(r.ui.rename_off().as_deref(), Some(RENAME_OFF), "without the right the name may not be written");
     }
     use super::super::dialog::Dialog;
     use super::super::foreign::tests::{Rig, rig};
@@ -575,7 +581,7 @@ pub(in crate::ui) mod tests {
         assert_eq!(denied(&r), None);
     }
 
-    // ---- the real registry of the old hub's store, on a copy of the folders ----
+    // ---- the real registry of the store, on a copy of the folders ----
     /// Set (to the copy's root) only in the child process `in_copy` starts.
     const COPY: &str = "RUSTAM_TEST_REGISTRY_COPY";
 
@@ -614,7 +620,8 @@ pub(in crate::ui) mod tests {
         model.sessions.clear();
         model.background.clear();
         r.ui.apply_model(model, &mut r.cx);
-        r.ui.registry = Gate::real(paths.clone());
+        // A test window (not the main one) on copies: copies are any window's.
+        r.ui.registry = Gate::real(paths.clone(), false);
         assert!(r.ui.registry_writable());
         r.ui.state.selected_project = 1;
         r.ui.state.selected_session = None;
@@ -623,6 +630,36 @@ pub(in crate::ui) mod tests {
     }
     fn record(paths: &Paths, project: &Path) -> Option<registry::Record> { registry::load(&paths.config.join("projects.json")).projects.get(project).cloned() }
     fn no_error(r: &Rig) { assert!(r.ui.toasts.current().is_none_or(|(_, error)| !error), "{:?}", r.ui.toasts.current()); }
+
+    /// The gate of the real folders: the main window gets the right to write and to delete, a test window (`--instance`)
+    /// neither, with its phrase. Nothing is opened: the registry opens on a worker only when the gate joins a loop.
+    #[test]
+    fn the_real_folders_are_the_main_windows_and_not_a_test_windows() {
+        let home = write::real_home().expect("a home folder");
+        let real = Paths { config: home.join(".config/rustam"), cache: home.join(".cache/rustam"), claude: home.join(".claude") };
+        let test = Gate::real(real.clone(), false);
+        assert!(!test.may_write());
+        assert_eq!((test.why_off(), test.why_delete_off()), (Some(write::TEST_WINDOW), Some(write::TEST_WINDOW)));
+        let main = Gate::real(real, true);
+        assert!(main.may_write() && main.why_off().is_none() && main.why_delete_off().is_none());
+    }
+
+    /// The input-redo plugin follows the right to write (`launch::plugin_hook`): without it the window only looks for
+    /// the folder, with it the files are written into the data folder. Run in a child whose data folder is a copy.
+    #[test]
+    fn the_plugin_is_written_only_with_the_right_to_write() { in_copy("plugin_in_the_copy"); }
+    #[test]
+    #[ignore = "run by the_plugin_is_written_only_with_the_right_to_write in a child process with copied folders"]
+    fn plugin_in_the_copy() {
+        use super::super::launch::plugin_hook;
+        let Some(root) = std::env::var_os(COPY).map(PathBuf::from) else { return };
+        let dir = root.join("data/rustam/mods/input-redo");
+        assert_eq!(plugin_hook(false)(), None, "without the right nothing is there and nothing is written");
+        assert!(!dir.exists());
+        assert_eq!(plugin_hook(true)(), Some(dir.clone()), "with the right the files are written");
+        assert!(dir.join(".claude-plugin/plugin.json").is_file());
+        assert_eq!(plugin_hook(false)(), Some(dir), "and then found by a window without the right");
+    }
 
     #[test]
     fn a_made_project_a_title_and_a_pin_all_stay_in_the_file() { in_copy("made_title_pin_in_the_copy"); }
@@ -655,8 +692,8 @@ pub(in crate::ui) mod tests {
         r.ui.run_script(ScriptAction::OverviewTitle("B one".into()), &mut r.cx);
         // A copy of its own, to see what `behind` (the gate's question before every call) says.
         let mut mine = Registry::open(&paths, &write::access(&paths, false)).unwrap();
-        assert!(!mine.behind(&rustam_data::load::load_readonly(&paths).projects), "fresh: as the files and the list are");
-        // Another writer of the same file (a second window, the old hub on a copy) pins `c` and registers `e`.
+        assert!(!mine.behind(&rustam_data::load::load(&paths, false).projects), "fresh: as the files and the list are");
+        // Another writer of the same file (a second window on the copy) pins `c` and registers `e`.
         fs::create_dir_all(work.join("e")).unwrap();
         let mut other = Registry::open(&paths, &write::access(&paths, false)).unwrap();
         other.set_pinned(&work.join("c"), true).unwrap();
@@ -670,7 +707,7 @@ pub(in crate::ui) mod tests {
         let folder = paths.claude.join("projects").join(rustam_data::store::sessions_fs::encode(&b));
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("conv-f.jsonl"), format!("{{\"cwd\":\"{}\",\"type\":\"user\",\"timestamp\":\"2026-11-18T00:00:00Z\",\"message\":{{\"content\":\"hello\"}}}}\n", b.display())).unwrap();
-        let listed = rustam_data::load::load_readonly(&paths).projects;
+        let listed = rustam_data::load::load(&paths, false).projects;
         assert!(listed.iter().any(|p| p.sessions.iter().any(|s| s.id == "conv-f")), "the load lists the new conversation");
         assert!(mine.behind(&listed), "a conversation of the load the copy lacks");
         mine.reload();

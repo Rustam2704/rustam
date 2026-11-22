@@ -709,7 +709,7 @@ mod tests {
         let calls: Calls = Rc::default();
         let spawned: Spawned = Rc::default();
         if granted { let c = calls.clone(); ui.registry = Gate::granted(Box::new(move || Ok(Box::new(Rec(c.clone()))))); }
-        else { ui.registry = Gate::off("The old hub owns the project registry: changes from this window are off until it replaces the hub."); }
+        else { ui.registry = Gate::off("This is a test window (--instance): the main rustam window owns the project list."); }
         let log = spawned.clone();
         ui.link.hooks.spawn = Box::new(move |_, command| {
             log.borrow_mut().push((command.get_program().to_string_lossy().into_owned(), command.get_args().map(|a| a.to_string_lossy().into_owned()).collect()));
@@ -793,7 +793,7 @@ mod tests {
         for key in [regenerate_key(), reference_key(), send_key()] { assert!(!disabled(&r, key), "{key:?} is live"); }
         // Writing is given here, deleting is not: the button looks dimmed, says why and still takes the click.
         let delete = r.ui.laid.get(delete_key()).unwrap();
-        assert!(!delete.behave.disabled && delete.behave.click && delete.behave.tooltip.as_deref() == Some("Deleting is available after the old hub is replaced"));
+        assert!(!delete.behave.disabled && delete.behave.click && delete.behave.tooltip.as_deref() == Some("Deleting is off: this window may not change the project list"));
         assert!(!disabled(&r, pin_key()) && !disabled(&r, archive_key()));
         let mut next = r.ui.model.clone();
         next.sessions.push(crate::ui::model::SessionRow { id: 1, project_id: 0, name: "s".into(), subtitle: String::new(), live: false, status: Status::Gone, time: String::new(), terminal: None, card: None, own: None, claude: None, transcript: None, foreign_pid: None });

@@ -60,7 +60,7 @@ pub struct Item {
 /// What the owner may do to the registry and the files, as the items are made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rights { pub write: bool, pub delete: bool }
-const NO_DELETE: &str = "Deleting is available after the old hub is replaced";
+const NO_DELETE: &str = "Deleting is off: this window may not change the project list";
 #[derive(Clone, Debug, PartialEq)]
 pub struct Menu {
     pub anchor: Point, pub target: Target, pub items: Vec<Item>,
@@ -115,7 +115,7 @@ fn delete_conversation(s: &SessionRow, rights: Rights) -> Item { delete_item(s.c
 pub const CLOSE_FIRST: &str = "Close the session first";
 /// Why "Move to project…" is off without the right to delete (the move leaves a copy in the trash and changes Claude
 /// Code's folder: the same right).
-pub const NO_MOVE: &str = "Moving is available after the old hub is replaced";
+pub const NO_MOVE: &str = "Moving is off: this window may not change the project list";
 /// "Move to project…": the conversation must be known and not run (an open session whose program runs, a conversation
 /// running in another terminal), and the right to delete must be given; each refusal says why.
 fn move_to(s: &SessionRow, rights: Rights) -> Item {
@@ -1052,7 +1052,7 @@ mod tests {
             let (x, y) = centre(&r, item_key(9));
             left_click(&mut r, x, y);
             assert!(r.ui.dialog.is_none() && calls.borrow().is_empty());
-            assert_eq!(toast_of(&r), Some(("Deleting is available after the old hub is replaced".to_string(), false)));
+            assert_eq!(toast_of(&r), Some(("Deleting is off: this window may not change the project list".to_string(), false)));
             assert!(r.ui.menu.is_some(), "the menu stays, as for any dimmed item");
         }
     }

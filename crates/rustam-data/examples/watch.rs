@@ -1,7 +1,7 @@
 use std::{cell::{Cell, RefCell}, collections::HashMap, env, error::Error, rc::Rc, time::Duration};
 
 use calloop::{timer::{TimeoutAction, Timer}, EventLoop};
-use rustam_data::{load::{load_readonly, Paths}, store::{self, LiveSession}, watch::{Event, Watch}};
+use rustam_data::{load::{load, Paths}, store::{self, LiveSession}, watch::{Event, Watch}};
 
 fn stamp() -> String { chrono::Local::now().format("%H:%M:%S").to_string() }
 
@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else { return Err(format!("unknown argument: {arg}").into()); }
     }
     let paths = Paths::from_env();
-    let loaded = load_readonly(&paths);
+    let loaded = load(&paths, false);
     if let Some(error) = &loaded.registry_unreadable { eprintln!("registry unreadable: {error}"); }
     println!("{} projects={} live={}", stamp(), loaded.projects.len(), loaded.live.len());
     let mut event_loop = EventLoop::<()>::try_new()?;

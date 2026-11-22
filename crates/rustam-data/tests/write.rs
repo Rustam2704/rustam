@@ -6,8 +6,8 @@ use std::{
 };
 
 use rustam_data::{
-    load::{load_readonly, Paths},
-    write::{access, real_config_dir, Access, Registry, Why},
+    load::{load, Paths},
+    write::{access, real_config_dir, Access, Registry, Why, TEST_WINDOW},
 };
 
 #[path = "../src/test_dir.rs"]
@@ -55,13 +55,22 @@ fn access_rule() {
     let real = real_config_dir().expect("home from passwd");
     let (root, copy) = sandbox("access");
     let real_paths = Paths { config: real.clone(), cache: copy.cache.clone(), claude: copy.claude.clone() };
-    assert!(matches!(access(&real_paths, false), Access::Denied(phrase) if !phrase.is_empty()));
+    // The real settings folder: the main window's; a test window (`--instance`) is refused with its phrase.
+    assert_eq!(access(&real_paths, false), Access::Denied(TEST_WINDOW));
+    assert!(TEST_WINDOW.contains("test window") && !TEST_WINDOW.contains("old hub"));
     assert_eq!(access(&real_paths, true), Access::Granted(Why::Owner));
+    // A copy: any window's.
     assert_eq!(access(&copy, false), Access::Granted(Why::Copy));
     assert_eq!(access(&copy, true), Access::Granted(Why::Copy));
-    // a path that reaches the real folder through `..` is still the real folder
+    // a copy spelled through `..` is still a copy
     let around = Paths { config: root.join("..").join(root.file_name().unwrap()).join("cfg").join("rustam"), ..copy.clone() };
     assert_eq!(access(&around, false), Access::Granted(Why::Copy));
+    // the real folder spelled through `..` is still the real one (only a folder that is there is resolved)
+    let real_around = Paths { config: real.join("..").join("rustam"), ..copy.clone() };
+    if real.exists() {
+        assert_eq!(access(&real_around, false), Access::Denied(TEST_WINDOW));
+        assert_eq!(access(&real_around, true), Access::Granted(Why::Owner));
+    }
 }
 
 /// Set (to the copy's root) only in the child process of `a_project_newer_than_the_open_copy_is_found`.
@@ -102,7 +111,7 @@ fn newer_project_in_the_copy() {
     assert_eq!(settings(), before);
     registry.set_pinned(&beta, true).expect("the new project is found");
     registry.set_title(&beta, Some("Бета".into())).unwrap();
-    let loaded = load_readonly(&paths);
+    let loaded = load(&paths, false);
     assert!(find(&loaded, &alpha).pinned && find(&loaded, &beta).pinned);
     assert_eq!(find(&loaded, &beta).title.as_deref(), Some("Бета"));
     // A folder that is no project stays not found (after its one new reading).
@@ -205,55 +214,55 @@ fn readonly_chain_in_the_copy() {
 
     registry.register_project(&alpha).unwrap();
     registry.register_project(&beta).unwrap();
-    let loaded = load_readonly(&paths);
+    let loaded = load(&paths, false);
     assert!(loaded.registry_unreadable.is_none());
     assert!(!find(&loaded, &alpha).pinned);
 
     registry.set_pinned(&alpha, true).unwrap();
     registry.set_pinned(&beta, true).unwrap();
-    let loaded = load_readonly(&paths);
+    let loaded = load(&paths, false);
     assert!(find(&loaded, &alpha).pinned && find(&loaded, &beta).pinned);
     assert!(find(&loaded, &alpha).pin_order < find(&loaded, &beta).pin_order);
 
     registry.move_pinned(&beta, 0).unwrap();
-    let loaded = load_readonly(&paths);
+    let loaded = load(&paths, false);
     assert!(find(&loaded, &beta).pin_order < find(&loaded, &alpha).pin_order);
 
     registry.set_pinned(&alpha, false).unwrap();
-    let loaded = load_readonly(&paths);
+    let loaded = load(&paths, false);
     assert!(!find(&loaded, &alpha).pinned);
     assert!(find(&loaded, &beta).pinned);
 
     registry.set_archived(&alpha, true).unwrap();
-    assert!(find(&load_readonly(&paths), &alpha).archived);
+    assert!(find(&load(&paths, false), &alpha).archived);
     registry.set_archived(&alpha, false).unwrap();
-    assert!(!find(&load_readonly(&paths), &alpha).archived);
+    assert!(!find(&load(&paths, false), &alpha).archived);
 
     registry.set_title(&alpha, Some("Альфа".into())).unwrap();
-    assert_eq!(find(&load_readonly(&paths), &alpha).title.as_deref(), Some("Альфа"));
+    assert_eq!(find(&load(&paths, false), &alpha).title.as_deref(), Some("Альфа"));
     registry.set_title(&alpha, None).unwrap();
-    assert_eq!(find(&load_readonly(&paths), &alpha).title, None);
+    assert_eq!(find(&load(&paths, false), &alpha).title, None);
 
     registry.set_icon(&alpha, Some("star".into())).unwrap();
-    assert_eq!(find(&load_readonly(&paths), &alpha).icon.as_deref(), Some("star"));
+    assert_eq!(find(&load(&paths, false), &alpha).icon.as_deref(), Some("star"));
     registry.set_icon(&alpha, None).unwrap();
-    assert_eq!(find(&load_readonly(&paths), &alpha).icon, None);
+    assert_eq!(find(&load(&paths, false), &alpha).icon, None);
 
     registry.set_summary(&alpha, "Сводка про альфу".into()).unwrap();
-    assert_eq!(find(&load_readonly(&paths), &alpha).summary, "Сводка про альфу");
+    assert_eq!(find(&load(&paths, false), &alpha).summary, "Сводка про альфу");
     // A generated summary (`apply_generated_summary`): the owner's text is never replaced, the generated one goes in front.
     assert!(registry.apply_generated_summary(&alpha, "Сводка про альфу", "Сгенерировано").unwrap());
-    assert_eq!(find(&load_readonly(&paths), &alpha).summary, "Сгенерировано\n\nСводка про альфу");
+    assert_eq!(find(&load(&paths, false), &alpha).summary, "Сгенерировано\n\nСводка про альфу");
     // An empty field gives way, and then a generated text still shown as stored gives way to the next one ...
     assert!(!registry.apply_generated_summary(&alpha, "", "Второе").unwrap());
     assert!(!registry.apply_generated_summary(&alpha, "Второе", "Третье").unwrap());
-    assert_eq!(find(&load_readonly(&paths), &alpha).summary, "Третье");
+    assert_eq!(find(&load(&paths, false), &alpha).summary, "Третье");
     // ... but not a field the owner typed in while Claude was writing.
     assert!(registry.apply_generated_summary(&alpha, "Третье и моё", "Четвёртое").unwrap());
-    assert_eq!(find(&load_readonly(&paths), &alpha).summary, "Четвёртое\n\nТретье и моё");
+    assert_eq!(find(&load(&paths, false), &alpha).summary, "Четвёртое\n\nТретье и моё");
 
     registry.touch_opened(&alpha).unwrap();
-    assert!(find(&load_readonly(&paths), &alpha).last_opened.is_some());
+    assert!(find(&load(&paths, false), &alpha).last_opened.is_some());
 
     registry.set_session_name("sess-1", "первая".into()).unwrap();
     registry.record_started_name(&alpha, "alpha-7").unwrap();
