@@ -47,11 +47,28 @@ In `src/term/mod.rs`, right after `Term::mode()`:
         self.title.as_deref()
     }
 
+    /// Titles saved by `CSI 22 t`, oldest first (`None` is the unset title).
+    pub fn title_stack(&self) -> &[Option<String>] {
+        &self.title_stack
+    }
+
     /// Character set (G0..G3) that ASCII is currently mapped through.
     pub fn active_charset(&self) -> CharsetIndex {
         self.active_charset
     }
 ```
+
+## 1a. XTVERSION (rustam's own addition; needs the patched `vendor/vte`, see `../vte/PATCH.md`)
+
+Why: the answer to `CSI > q` / `CSI > 0 q` must come from the parser's own dispatch, so it keeps the order of the
+requests (also inside a synchronized block). The creator of the `Term` names the terminal; `None` does not answer.
+
+In `src/term/mod.rs`:
+- `Config` gets `pub xtversion: Option<String>` (default `None`);
+- `impl Handler for Term`: `fn report_version` sends `Event::PtyWrite("ESC P > | <xtversion> ESC \")` when the field is
+  set, next to `identify_terminal`.
+
+The expected `diff -r` list above is unchanged (`src/term/mod.rs` was already in it).
 
 ## 2. Fixes taken from upstream alacritty (released after 0.26.0), text as upstream
 
