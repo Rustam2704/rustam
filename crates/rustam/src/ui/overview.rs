@@ -570,7 +570,7 @@ impl Ui {
         let Some(field) = self.overview.edit.as_ref().map(|e| e.field) else { return false };
         match ev {
             // Any button: the right one opens a menu elsewhere, and the field must not stay open under it.
-            InputEvent::PointerButton { x, y, button: 0x110 | 0x111 | 0x112, pressed: true } => {
+            InputEvent::PointerButton { x, y, button: 0x110..=0x112, pressed: true } => {
                 let inside = rustam_tree::hit(&self.laid, self.point(*x, *y)).contains(&field_key(field));
                 if !inside { self.end_edit(true, cx); self.rebuild(cx); }
                 false

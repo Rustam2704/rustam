@@ -173,7 +173,7 @@ pub fn field_node(search: &Search) -> Node {
     // The hint stays while the field is empty, with the keyboard or without it (GTK 4's entry hides it only for text or
     // an input method's preview); with the keyboard the caret stands before it.
     let (spans, caret) = if search.editor.text().is_empty() && search.editor.preedit().is_none() {
-        let caret = search.focused.then(|| rustam_tree::Caret { span: 0, at: 0, color: ACCENT, size: 11.0, scroll: None, selection: None });
+        let caret = search.focused.then_some(rustam_tree::Caret { span: 0, at: 0, color: ACCENT, size: 11.0, scroll: None, selection: None });
         (vec![Span { text: PLACEHOLDER.into(), color: MUTED, size: 11.0, weight: 400, italic: false, image: None, family: None }], caret)
     } else {
         let (spans, caret) = edit_spans_with(&search.editor, 11.0, if search.focused { ACCENT } else { Color { r: 0, g: 0, b: 0, a: 0 } });
