@@ -189,6 +189,11 @@ impl Handover {
     }
     /// The commands of every call taken, in arrival order. Called once the window is gone (`Instance` dropped).
     pub fn requests(&self) -> Vec<Request> { std::mem::take(&mut locked(&self.0).kept) }
+    /// Whether a call that comes now is held: neither the move has worked nor the window has begun to leave.
+    fn unsettled(&self) -> bool {
+        let state = locked(&self.0);
+        !state.imported && !state.closed
+    }
     /// The window is closing: the calls still held get their answer; calls that come later are told it is closing.
     fn close(&self) {
         let mut state = locked(&self.0);
@@ -230,6 +235,9 @@ impl Hub {
         };
         if handover.accept(request, &self.sender).map_err(|()| closing())?.await { Ok(()) } else { Err(zbus::fdo::Error::Failed(NOT_TAKEN.to_owned())) }
     }
+
+    /// Whether a call to `Run` may be held for long on purpose (a `Handover` that is not settled yet); see `run_on_owner`.
+    async fn holds_calls(&self) -> bool { self.handover.as_ref().is_some_and(Handover::unsettled) }
 }
 
 /// Claims the bus name, or forwards `own` to its current owner.
@@ -244,19 +252,32 @@ pub fn claim<'l, D: 'l>(
     own: Request,
     on_request: impl FnMut(Request) + 'l,
 ) -> Result<Claim<'l, D>, String> {
-    claim_on(Builder::session(), handle, instance, own, on_request, None)
+    claim_on(&Builder::session, handle, instance, own, on_request, None)
 }
 
 /// `claim` for the main window's name, for a window that only stands in for it for a while (see `Handover`): the calls it
 /// takes are kept in `handover` and answered by it. The window's `Instance` closes the handover (`closing`), and its drop
 /// lets the answers out before the connection goes.
 pub fn claim_import<'l, D: 'l>(handle: &LoopHandle<'l, D>, own: Request, handover: Handover, on_request: impl FnMut(Request) + 'l) -> Result<Claim<'l, D>, String> {
-    claim_on(Builder::session(), handle, None, own, on_request, Some(handover))
+    claim_on(&Builder::session, handle, None, own, on_request, Some(handover))
 }
+
+/// How long a call of a launch waits for its answer. A window answers in milliseconds, and the cold start of a busy
+/// one in up to some seconds, so five seconds is far past any answer a live window gives; a call unanswered after it
+/// is a window that holds the name and does not answer. Set where the launch's connection is built (`quick`), so the
+/// launch of the product and the launch of a test go the same way.
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A way to the bus: the session bus, or a private bus in tests. It is called once for the launch's own connection (which
+/// gives up after `CALL_TIMEOUT`) and once more for a call that has to wait (`run_on_owner`).
+type Bus<'a> = &'a dyn Fn() -> zbus::Result<Builder<'static>>;
+
+/// The launch's own connection: every call over it gives up after `CALL_TIMEOUT`.
+fn quick(bus: Bus<'_>) -> zbus::Result<Builder<'static>> { bus().map(|builder| builder.method_timeout(CALL_TIMEOUT)) }
 
 /// `claim` on the bus that `bus` connects to (the session bus; a private bus in tests).
 fn claim_on<'l, D: 'l>(
-    bus: zbus::Result<Builder<'_>>,
+    bus: Bus<'_>,
     handle: &LoopHandle<'l, D>,
     instance: Option<&str>,
     own: Request,
@@ -265,7 +286,7 @@ fn claim_on<'l, D: 'l>(
 ) -> Result<Claim<'l, D>, String> {
     let name = bus_name(instance)?;
     let (sender, receiver) = channel::channel();
-    let connection = bus
+    let connection = quick(bus)
         .map_err(|e| e.to_string())?
         .serve_at(OBJECT_PATH, Hub { sender: sender.clone(), handover: handover.clone() })
         .map_err(|e| e.to_string())?
@@ -290,10 +311,8 @@ fn claim_on<'l, D: 'l>(
             // With `DoNotQueue`, zbus reports an already-owned name as `NameTaken`.
             Err(zbus::Error::NameTaken) | Ok(RequestNameReply::Exists) => {
                 let commands = own.commands.iter().map(Command::to_wire).collect::<Result<Vec<_>, _>>()?;
-                let proxy = Proxy::new(&connection, name.as_str(), OBJECT_PATH, INTERFACE)
-                    .map_err(|e| e.to_string())?;
                 let before = owner_of(&connection, name.as_str())?;
-                match proxy.call::<_, _, ()>("Run", &(commands, own.activation_token.clone().unwrap_or_default())) {
+                match run_on_owner(&connection, bus, name.as_str(), &commands, own.activation_token.clone().unwrap_or_default()) {
                     Ok(()) => return Ok(Claim::Forwarded),
                     // No reply: the owner left without answering (the name is free or taken by another: ask again),
                     // or it holds the name and does not answer (frozen): that is the launch's error, not a wait.
@@ -331,27 +350,27 @@ pub enum Sent {
 /// A control launch (`--quit`, `--close-tab`): hands `request` to the window that owns the name and never becomes one.
 /// It does not ask for the name. A request with `Quit` is answered only when the bus has announced that the name lost
 /// its owner (subscribed to before the call, so the announcement cannot be missed): `rustam --quit && rustam` then
-/// starts a fresh window. The owner that is already closing counts as having taken a `Quit`.
+/// starts a fresh window. The owner that is already closing counts as having taken a `Quit`; to any other request it
+/// answers that no window is there, but only once it has let the name go.
 pub fn send(instance: Option<&str>, request: &Request) -> Result<Sent, String> {
-    send_on(Builder::session(), instance, request)
+    send_on(&Builder::session, instance, request)
 }
 
 /// `send` on the bus that `bus` connects to (the session bus; a private bus in tests).
-fn send_on(bus: zbus::Result<Builder<'_>>, instance: Option<&str>, request: &Request) -> Result<Sent, String> {
+///
+/// The bus is asked to tell when the name changes hands before the call is made, so the leaving of the owner cannot be
+/// missed: a `Quit` waits for it (it is the answer), and so does any launch whose owner answers that it is closing (see
+/// below), because the window that goes writes its state before it lets the name go.
+fn send_on(bus: Bus<'_>, instance: Option<&str>, request: &Request) -> Result<Sent, String> {
     let name = bus_name(instance)?;
-    let connection = bus.map_err(|e| e.to_string())?.build().map_err(|e| e.to_string())?;
+    let connection = quick(bus).map_err(|e| e.to_string())?.build().map_err(|e| e.to_string())?;
     let quit = request.commands.iter().any(|c| matches!(c, Command::Quit));
-    let mut changes = if quit {
-        Some(DBusProxy::new(&connection)
-            .and_then(|bus| bus.receive_name_owner_changed_with_args(&[(0, name.as_str())]))
-            .map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
+    let mut changes = DBusProxy::new(&connection)
+        .and_then(|bus| bus.receive_name_owner_changed_with_args(&[(0, name.as_str())]))
+        .map_err(|e| e.to_string())?;
     let commands = request.commands.iter().map(Command::to_wire).collect::<Result<Vec<_>, _>>()?;
-    let proxy = Proxy::new(&connection, name.as_str(), OBJECT_PATH, INTERFACE).map_err(|e| e.to_string())?;
     let before = owner_of(&connection, name.as_str())?;
-    match proxy.call::<_, _, ()>("Run", &(commands, request.activation_token.clone().unwrap_or_default())) {
+    match run_on_owner(&connection, bus, name.as_str(), &commands, request.activation_token.clone().unwrap_or_default()) {
         Ok(()) => {}
         // No reply: the window that held the name is gone (for a `Quit`, it has taken it), or it still holds it and
         // does not answer.
@@ -372,16 +391,53 @@ fn send_on(bus: zbus::Result<Builder<'_>>, instance: Option<&str>, request: &Req
             return Err("the running window does not know this command (older build)".to_owned());
         }
         Err(error) if owner_leaving(&error) && quit => {}
-        // The owner said it is closing, or was gone when the call came: it did not take the command, sending it again is safe.
+        // The owner said it is closing: it did not take the command, sending it again is safe. But the launch goes on to
+        // read the state the window leaves, and the window writes it before it lets the name go: the launch waits for the
+        // name, so it reads what the window wrote and not what was there before.
+        Err(error) if owner_closing(&error) => {
+            wait_until_left(&mut changes, before.as_deref())?;
+            return Ok(Sent::NoWindow);
+        }
+        // The owner was gone when the call came: nothing to wait for.
         Err(error) if owner_leaving(&error) => return Ok(Sent::NoWindow),
         Err(error) => return Err(error.to_string()),
     }
-    if let Some(changes) = changes.as_mut() {
-        for change in changes {
-            if change.args().map_err(|e| e.to_string())?.new_owner().is_none() { break; }
-        }
-    }
+    if quit { wait_until_left(&mut changes, before.as_deref())?; }
     Ok(Sent::Delivered)
+}
+
+/// Blocks until the bus announces that `owner` (the unique name of the owner seen before the call) has let the name go.
+fn wait_until_left(changes: &mut zbus::blocking::fdo::NameOwnerChangedIterator, owner: Option<&str>) -> Result<(), String> {
+    for change in changes {
+        let args = change.args().map_err(|e| e.to_string())?;
+        if args.new_owner().is_none() && owner.is_none_or(|owner| args.old_owner().as_ref().is_some_and(|old| old.as_str() == owner)) { break; }
+    }
+    Ok(())
+}
+
+/// The owner of the name answered that it is closing: alive, and about to let the name go.
+fn owner_closing(error: &zbus::Error) -> bool {
+    matches!(error, zbus::Error::MethodError(name, text, _)
+        if name.as_str() == "org.freedesktop.DBus.Error.Failed" && text.as_deref() == Some(CLOSING))
+}
+
+/// The one `Run` call of a launch, on the launch's own connection (`quick`, which gives up after `CALL_TIMEOUT`).
+///
+/// A window that is only a stop on the way to the main window (`Handover`) answers late on purpose: it holds the call
+/// until the owner has decided, which may take minutes. So the launch first asks the owner (`HoldsCalls`, answered at
+/// once by every window) whether it does, and then waits for the answer on a connection with no limit. A window of an
+/// older build has no such method; it is called with the limit, as any other.
+fn run_on_owner(connection: &Connection, bus: Bus<'_>, name: &str, commands: &[WireCommand], token: String) -> zbus::Result<()> {
+    let proxy = Proxy::new(connection, name, OBJECT_PATH, INTERFACE)?;
+    match proxy.call::<_, _, bool>("HoldsCalls", &()) {
+        Ok(true) => {
+            let patient = bus()?.build()?;
+            Proxy::new(&patient, name, OBJECT_PATH, INTERFACE)?.call::<_, _, ()>("Run", &(commands, token))
+        }
+        // The owner holds the name and answers nothing, not even this: no need to wait for a second limit.
+        Err(error) if no_reply(&error) => Err(error),
+        Ok(false) | Err(_) => proxy.call::<_, _, ()>("Run", &(commands, token)),
+    }
 }
 
 /// The owner of the name is closing or already gone: its loop answered `CLOSING`, it left the bus without answering,
@@ -513,6 +569,12 @@ mod tests {
             Self { daemon, address: address.trim().to_owned(), _dir: dir }
         }
     }
+    /// The way to a private bus, as `claim_on` and `send_on` take it. No timeout is set here: the launch sets its own.
+    fn at(address: &str) -> impl Fn() -> zbus::Result<Builder<'static>> + use<> {
+        let address = address.to_owned();
+        move || Builder::address(address.as_str())
+    }
+
     impl Drop for PrivateBus {
         fn drop(&mut self) {
             let _ = self.daemon.kill();
@@ -548,7 +610,7 @@ mod tests {
             let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
             let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let log = std::rc::Rc::clone(&got);
-            let claim = claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some("closing"), sent,
+            let claim = claim_on(&at(&address), &event_loop.handle(), Some("closing"), sent,
                 move |request| log.borrow_mut().push(request), None);
             let instance = match claim {
                 Ok(Claim::First(instance)) => instance,
@@ -572,7 +634,7 @@ mod tests {
         let taken = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let log = std::rc::Rc::clone(&taken);
         let own = Request { commands: vec![Command::Select("/first".into())], activation_token: None };
-        let Ok(Claim::First(mut first)) = claim_on(Builder::address(bus.address.as_str()), &event_loop.handle(), Some("leaving"), own,
+        let Ok(Claim::First(mut first)) = claim_on(&at(&bus.address), &event_loop.handle(), Some("leaving"), own,
             move |request| log.borrow_mut().push(request), None) else { panic!("the first launch did not become the first") };
         first.closing();
         first.closing(); // once only: the drop below removes nothing twice
@@ -581,7 +643,7 @@ mod tests {
         let second = std::thread::spawn(move || {
             let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
             let own = Request { commands: vec![Command::Select("/second".into())], activation_token: None };
-            let claim = claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some("leaving"), own, |_| {}, None);
+            let claim = claim_on(&at(&address), &event_loop.handle(), Some("leaving"), own, |_| {}, None);
             let first = matches!(claim, Ok(Claim::First(_)));
             outcome.send(if first { "first" } else { "not the first" }).unwrap();
             event_loop.dispatch(Some(std::time::Duration::ZERO), &mut ()).unwrap();
@@ -611,16 +673,31 @@ mod tests {
         let name = bus_name(Some("frozen")).unwrap();
         let _owner = Builder::address(bus.address.as_str()).unwrap()
             .serve_at(OBJECT_PATH, Frozen).unwrap().name(name.as_str()).unwrap().build().unwrap();
-        // The caller's connection gives up on a call after 500 ms: the owner still holds the name afterwards.
-        let short = || Builder::address(bus.address.as_str()).map(|b| b.method_timeout(std::time::Duration::from_millis(500)));
+        // The launches go the way the product's go: nothing here sets a timeout, the launch has its own (`quick`).
         let started = std::time::Instant::now();
-        let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
-        let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: None };
-        let claimed = claim_on(short(), &event_loop.handle(), Some("frozen"), own, |_| {}, None);
-        assert_eq!(claimed.err().as_deref(), Some(NOT_ANSWERING), "claim_on");
-        let quit = Request { commands: vec![Command::Quit], activation_token: None };
-        assert_eq!(send_on(short(), Some("frozen"), &quit), Err(NOT_ANSWERING.to_owned()), "send_on with Quit");
-        assert!(started.elapsed() < std::time::Duration::from_secs(8), "took {:?}", started.elapsed());
+        let (done, seen) = std::sync::mpsc::channel();
+        let claim = {
+            let (address, done) = (bus.address.clone(), done.clone());
+            std::thread::spawn(move || {
+                let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+                let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: None };
+                let claimed = claim_on(&at(&address), &event_loop.handle(), Some("frozen"), own, |_| {}, None);
+                let _ = done.send(claimed.err());
+            })
+        };
+        for commands in [vec![Command::Quit], vec![Command::Select("/tmp".into())]] {
+            let (address, done) = (bus.address.clone(), done.clone());
+            std::thread::spawn(move || {
+                let sent = send_on(&at(&address), Some("frozen"), &Request { commands, activation_token: None });
+                let _ = done.send(sent.err());
+            });
+        }
+        for _ in 0..3 {
+            let answer = seen.recv_timeout(CALL_TIMEOUT * 3).expect("a launch to a frozen window is still waiting: a frozen window is a wait, not an error");
+            assert_eq!(answer.as_deref(), Some(NOT_ANSWERING));
+        }
+        claim.join().unwrap();
+        assert!(started.elapsed() < CALL_TIMEOUT * 3, "took {:?}", started.elapsed());
     }
 
     /// A window that takes the call and leaves the bus without answering it.
@@ -652,7 +729,7 @@ mod tests {
     fn a_command_that_got_no_answer_is_not_sent_again_unless_it_can_be() {
         let bus = PrivateBus::start("unanswered");
         let launch = |commands: Vec<Command>, tag: &'static str| {
-            against_vanishing(&bus, tag, move |address| send_on(Builder::address(address.as_str()), Some(tag), &Request { commands, activation_token: None }))
+            against_vanishing(&bus, tag, move |address| send_on(&at(&address), Some(tag), &Request { commands, activation_token: None }))
         };
         let new = Command::OpenNew("/a".into());
         assert_eq!(launch(vec![new.clone()], "unans1"), Err(UNANSWERED_COMMAND.to_owned()), "--open-new");
@@ -664,7 +741,7 @@ mod tests {
         let start = |commands: Vec<Command>, tag: &'static str| against_vanishing(&bus, tag, move |address| {
             let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
             let own = Request { commands, activation_token: None };
-            claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some(tag), own, |_| {}, None).map(|claim| matches!(claim, Claim::First(_)))
+            claim_on(&at(&address), &event_loop.handle(), Some(tag), own, |_| {}, None).map(|claim| matches!(claim, Claim::First(_)))
         });
         assert_eq!(start(vec![new], "unans6"), Err(UNANSWERED_COMMAND.to_owned()), "claim --open-new");
         assert_eq!(start(vec![Command::Select("/a".into())], "unans7"), Ok(true), "claim --select takes the name the owner left");
@@ -673,14 +750,15 @@ mod tests {
     /// A window with a `Handover` on the private bus, under the name of `tag`. `arrived` is told of each request the window
     /// loop took (its own first) once the handover keeps it too. After `expect` of them the window settles (`imported`, or
     /// not) and is dropped; what the handover kept comes back.
-    fn handover_window(address: String, tag: &'static str, imported: bool, expect: usize, ready: std::sync::mpsc::Sender<()>, arrived: std::sync::mpsc::Sender<()>) -> std::thread::JoinHandle<Vec<Request>> {
+    /// `pause`: how long the window leaves the calls it holds unanswered before it settles.
+    fn handover_window(address: String, tag: &'static str, imported: bool, expect: usize, pause: std::time::Duration, ready: std::sync::mpsc::Sender<()>, arrived: std::sync::mpsc::Sender<()>) -> std::thread::JoinHandle<Vec<Request>> {
         std::thread::spawn(move || {
             let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
             let handover = Handover::new();
             let (kept, count) = (handover.clone(), std::rc::Rc::new(std::cell::Cell::new(0)));
             let counted = count.clone();
             let own = Request { commands: Vec::new(), activation_token: None };
-            let claim = claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some(tag), own, move |_| {
+            let claim = claim_on(&at(&address), &event_loop.handle(), Some(tag), own, move |_| {
                 let _kept = locked(&kept.0); // the call that sent this request holds the lock until the handover keeps it
                 counted.set(counted.get() + 1);
                 arrived.send(()).unwrap();
@@ -688,6 +766,7 @@ mod tests {
             let Ok(Claim::First(instance)) = claim else { panic!("the window did not become the first") };
             ready.send(()).unwrap();
             while count.get() < expect { event_loop.dispatch(None, &mut ()).unwrap(); }
+            std::thread::sleep(pause);
             if imported { handover.imported(); }
             drop(instance);
             handover.requests()
@@ -702,12 +781,12 @@ mod tests {
             let bus = PrivateBus::start(tag);
             let (ready, up) = std::sync::mpsc::channel();
             let (arrived, came) = std::sync::mpsc::channel();
-            let window = handover_window(bus.address.clone(), tag, imported, if imported { 3 } else { 4 }, ready, arrived);
+            let window = handover_window(bus.address.clone(), tag, imported, if imported { 3 } else { 4 }, std::time::Duration::ZERO, ready, arrived);
             up.recv_timeout(wait).expect("the window never came up");
             came.recv_timeout(wait).expect("the window's own request");
             let launch = |commands: Vec<Command>| {
                 let address = bus.address.clone();
-                let handle = std::thread::spawn(move || send_on(Builder::address(address.as_str()), Some(tag), &Request { commands, activation_token: None }));
+                let handle = std::thread::spawn(move || send_on(&at(&address), Some(tag), &Request { commands, activation_token: None }));
                 came.recv_timeout(wait).expect("a launch never reached the window");
                 handle
             };
@@ -727,6 +806,47 @@ mod tests {
                 assert_eq!(quit.unwrap().join().unwrap(), Ok(Sent::Delivered), "a --quit is served by the window's leaving");
             }
         }
+    }
+
+    #[test]
+    fn a_call_a_handover_holds_for_longer_than_the_limit_is_waited_for_not_given_up() {
+        let wait = std::time::Duration::from_secs(20);
+        let bus = PrivateBus::start("handover_long");
+        let (ready, up) = std::sync::mpsc::channel();
+        let (arrived, came) = std::sync::mpsc::channel();
+        let window = handover_window(bus.address.clone(), "handover_long", true, 2, CALL_TIMEOUT + std::time::Duration::from_secs(1), ready, arrived);
+        up.recv_timeout(wait).expect("the window never came up");
+        came.recv_timeout(wait).expect("the window's own request");
+        let address = bus.address.clone();
+        let started = std::time::Instant::now();
+        let launch = std::thread::spawn(move || send_on(&at(&address), Some("handover_long"), &Request { commands: vec![Command::Select("/a".into())], activation_token: None }));
+        came.recv_timeout(wait).expect("the launch never reached the window");
+        assert_eq!(launch.join().unwrap(), Ok(Sent::Delivered));
+        assert!(started.elapsed() >= CALL_TIMEOUT, "the call was answered after {:?}: the test did not hold it past the limit", started.elapsed());
+        window.join().expect("the window");
+    }
+
+    #[test]
+    fn a_launch_to_a_window_that_is_closing_returns_when_the_name_is_free() {
+        let bus = PrivateBus::start("closing_wait");
+        let name = bus_name(Some("closing_wait")).unwrap();
+        let (sender, receiver) = channel::channel();
+        drop(receiver);
+        let (told, came) = std::sync::mpsc::channel();
+        let owner = Builder::address(bus.address.as_str()).unwrap()
+            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, handover: None }, told }).unwrap()
+            .name(name.as_str()).unwrap().build().unwrap();
+        let (done, seen) = std::sync::mpsc::channel();
+        let address = bus.address.clone();
+        std::thread::spawn(move || {
+            let request = Request { commands: vec![Command::Select("/a".into())], activation_token: None };
+            let _ = done.send(send_on(&at(&address), Some("closing_wait"), &request));
+        });
+        came.recv_timeout(std::time::Duration::from_secs(20)).expect("the launch never called the owner");
+        // The owner has answered that it is closing, and still holds the name: the launch has not come back.
+        assert!(seen.recv_timeout(std::time::Duration::from_millis(700)).is_err(), "the launch came back while the closing window held the name");
+        drop(owner);
+        assert_eq!(seen.recv_timeout(std::time::Duration::from_secs(20)), Ok(Ok(Sent::NoWindow)));
     }
 
     #[test]
@@ -787,9 +907,9 @@ mod tests {
     fn a_control_launch_without_a_window_finds_none() {
         let bus = PrivateBus::start("nowindow");
         let request = Request { commands: vec![Command::Quit], activation_token: None };
-        assert_eq!(send_on(Builder::address(bus.address.as_str()), Some("nowindow"), &request), Ok(Sent::NoWindow));
+        assert_eq!(send_on(&at(&bus.address), Some("nowindow"), &request), Ok(Sent::NoWindow));
         let request = Request { commands: vec![Command::CloseTab("s1".into())], activation_token: None };
-        assert_eq!(send_on(Builder::address(bus.address.as_str()), Some("nowindow"), &request), Ok(Sent::NoWindow));
+        assert_eq!(send_on(&at(&bus.address), Some("nowindow"), &request), Ok(Sent::NoWindow));
     }
 
     #[test]
@@ -805,7 +925,7 @@ mod tests {
             let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let log = std::rc::Rc::clone(&got);
             let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: None };
-            let claim = claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some("quit"), own, move |request| log.borrow_mut().push(request), None);
+            let claim = claim_on(&at(&address), &event_loop.handle(), Some("quit"), own, move |request| log.borrow_mut().push(request), None);
             let Ok(Claim::First(instance)) = claim else { panic!("the owner did not become the first") };
             ready.send(()).unwrap();
             while !got.borrow().iter().any(|r| r.commands.contains(&Command::Quit)) {
@@ -817,7 +937,7 @@ mod tests {
         });
         up.recv_timeout(std::time::Duration::from_secs(20)).expect("the owner never came up");
         let request = Request { commands: vec![Command::Quit], activation_token: None };
-        let sent = send_on(Builder::address(bus.address.as_str()), Some("quit"), &request);
+        let sent = send_on(&at(&bus.address), Some("quit"), &request);
         assert_eq!(sent, Ok(Sent::Delivered));
         assert!(gone.load(Ordering::SeqCst), "the launch returned before the window left the bus");
         let got = owner.join().expect("the owner");

@@ -284,8 +284,9 @@ fn start() -> Result<(), Box<dyn Error>> {
         if let Some(state) = &state {
             // A window that runs already takes this launch's commands and its token now, before anything of a window is
             // made here: a launch that only hands them over (`rustam --select DIR` from a script) reads no state, starts
-            // no data load and no import. No window (or one that is closing): the start goes on, and the claim of the
-            // name in `single_instance` settles who is first.
+            // no data load and no import. No window: the start goes on, and the claim of the name in `single_instance`
+            // settles who is first. A window that is closing answers only once it has let the name go, which it does after
+            // it has written its state (`wl::window::leave`): so the state that `open_state` reads below is the one it left.
             let request = Request { commands: options.commands.clone(), activation_token: token.clone() };
             if rustam_instance::send(options.instance.as_deref(), &request)? == Sent::Delivered { return Ok(()); }
             // The first start of the owner's own window takes the old hub's data. An error opens a window of its own that

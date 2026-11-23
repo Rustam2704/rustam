@@ -154,6 +154,17 @@ enum Held {
 }
 /// Why the writers are dimmed while the registry is on a worker.
 pub const READING: &str = "Reading the project registry…";
+/// Why a call of the registry did not go.
+pub(super) enum Refused {
+    /// The registry is away on a worker, or went to one with this very call: not a failure, the call waits for it.
+    Reading,
+    /// The registry could not be opened or a call of it failed: the text for the owner.
+    Failed(String),
+}
+impl Refused {
+    /// The sentence for the owner.
+    pub(super) fn text(self) -> String { match self { Self::Reading => READING.to_owned(), Self::Failed(why) => why } }
+}
 /// The refusal of a rename while this window may not write the registry at all.
 const RENAME_OFF: &str = "Renaming is off: this window may not change the project list";
 /// The start of the message when the home folder could not be registered.
@@ -269,33 +280,34 @@ impl Gate {
     }
     /// The registry made ready for a call in the window's thread: opened (in the thread for a test's registry, on a
     /// worker for the real one), and read again on a worker when another writer changed the files. `Err` while it is
-    /// away: the call is refused with `READING` (the writers are dimmed meanwhile, `why_off`).
-    fn ready(&mut self) -> Result<(), String> {
+    /// away (or has just been sent): the call is refused as `Refused::Reading` (the writers are dimmed meanwhile,
+    /// `why_off`), which is no failure: the caller keeps what it wanted and does it when the registry is back.
+    fn ready(&mut self) -> Result<(), Refused> {
         match std::mem::replace(&mut self.held, Held::Shut) {
-            Held::Reading => { self.held = Held::Reading; return Err(READING.to_owned()); }
-            Held::Failed(why) => { self.open_on_worker(); return Err(why); }
+            Held::Reading => { self.held = Held::Reading; return Err(Refused::Reading); }
+            Held::Failed(why) => { self.open_on_worker(); return Err(Refused::Failed(why)); }
             Held::Here(sink) => { self.held = Held::Here(sink); return Ok(()); }
             Held::Mine(sink) => self.held = Held::Mine(sink),
             Held::Shut => match &mut self.opener {
-                Opening::Here(open) => { self.held = Held::Here(open()?); return Ok(()); }
+                Opening::Here(open) => { self.held = Held::Here(open().map_err(Refused::Failed)?); return Ok(()); }
                 Opening::Worker(_) => self.open_on_worker(),
             },
         }
         if matches!(&self.held, Held::Mine(sink) if sink.behind(&[])) { self.reload_on_worker(); }
         match &self.held {
             Held::Here(_) | Held::Mine(_) => Ok(()),
-            Held::Failed(why) => Err(why.clone()),
-            Held::Reading | Held::Shut => Err(READING.to_owned()),
+            Held::Failed(why) => Err(Refused::Failed(why.clone())),
+            Held::Reading | Held::Shut => Err(Refused::Reading),
         }
     }
     /// A call of the registry on a worker (a move of a transcript): its rest comes back as `Done` (`take`). A test's
     /// registry, or a window without a loop, does it at once; its `Done` waits in the same place.
-    pub(super) fn run_call(&mut self, call: impl FnOnce(&mut dyn Sink) -> Done + Send + 'static) -> Result<(), String> {
+    pub(super) fn run_call(&mut self, call: impl FnOnce(&mut dyn Sink) -> Done + Send + 'static) -> Result<(), Refused> {
         self.ready()?;
         match std::mem::replace(&mut self.held, Held::Reading) {
             Held::Here(mut sink) => { let done = call(sink.as_mut()); self.held = Held::Here(sink); self.done.push_back(done); }
             Held::Mine(mut sink) => self.spawn(move || { let done = call(sink.as_mut()); Answer::Registry(Ok(sink), Some(done)) }),
-            other => { self.held = other; return Err(READING.to_owned()); }
+            other => { self.held = other; return Err(Refused::Reading); }
         }
         Ok(())
     }
@@ -335,7 +347,7 @@ impl Gate {
     pub fn why_off(&self) -> Option<&str> { self.off.as_deref().or_else(|| self.reading().then_some(READING)) }
     /// The open registry, opened now when it is not yet (`ready`).
     pub(super) fn sink(&mut self) -> Result<&mut dyn Sink, String> {
-        self.ready()?;
+        self.ready().map_err(Refused::text)?;
         match &mut self.held {
             Held::Here(sink) => Ok(sink.as_mut()),
             Held::Mine(sink) => Ok(sink.as_mut()),
@@ -379,7 +391,9 @@ impl Ui {
                 let call = move |sink: &mut dyn Sink| { let result = sink.touch_opened(&dir).map_err(|e| e.to_string()); Done::Homed { dir, select, result } };
                 match self.registry.run_call(call) {
                     Ok(()) => self.take_registry(cx),
-                    Err(why) => self.toast_error(format!("{HOME_FAILED}: {why}"), cx),
+                    // The registry went to its worker with this very call: no failure, the folder waits for it as above.
+                    Err(Refused::Reading) => self.registry.home = Some((home.to_path_buf(), restored)),
+                    Err(Refused::Failed(why)) => self.toast_error(format!("{HOME_FAILED}: {why}"), cx),
                 }
             }
         }
@@ -404,8 +418,8 @@ impl Ui {
         let call = move |sink: &mut dyn Sink| Done::Counted { result: sink.record_started_name(&dir, &named).map_err(|e| e.to_string()) };
         match self.registry.run_call(call) {
             Ok(()) => {}
-            Err(_) if self.registry.reading() => self.registry.started.push((cwd, name)),
-            Err(why) => self.toast_error(format!("{COUNT_FAILED}: {why}"), cx),
+            Err(Refused::Reading) => self.registry.started.push((cwd, name)),
+            Err(Refused::Failed(why)) => self.toast_error(format!("{COUNT_FAILED}: {why}"), cx),
         }
     }
     /// Why renaming a conversation is refused now, or `None` when the name may be written. While the registry is on a
@@ -563,6 +577,29 @@ pub(in crate::ui) mod tests {
         assert!(!r.ui.registry.reading());
         assert_eq!(*slow.log.lock().unwrap(), [format!("home {}", home.display())], "registered by the worker");
         assert_eq!(r.ui.new_project.want.as_ref().map(|w| (w.dir.clone(), w.from)), Some((home, selected)), "selected when its model comes");
+    }
+    /// The first start: the registry is not opened yet when the home folder is asked for (nothing has started it), and the
+    /// call itself sends it to its worker. That is no failure: no message, and the folder is registered when it is back.
+    #[test]
+    fn the_home_folder_asked_before_the_registry_is_opened_is_no_failure() {
+        let mut r = rig("w66-home-shut");
+        let (gate, slow) = slow_gate();
+        r.ui.registry = gate;
+        assert!(!r.ui.registry.reading(), "not opened, not away");
+        let home = r.dir.join("home-shut");
+        r.ui.start_home(&home, false, &mut r.cx);
+        assert!(!r.ui.toasts.is_shown(), "no message while the registry opens");
+        assert!(r.ui.registry.home.is_some() && r.ui.registry.reading(), "the folder waits for the registry");
+        slow.release.send(()).unwrap();
+        slow.back(&mut r);
+        slow.back(&mut r);
+        assert!(!r.ui.toasts.is_shown(), "no message when it came back");
+        assert_eq!(*slow.log.lock().unwrap(), [format!("home {}", home.display())], "registered by the worker");
+        // A registry that cannot be opened is a failure and is told.
+        let mut r = rig("w66-home-failed");
+        r.ui.registry = Gate::granted(Box::new(|| Err("the store is broken".to_owned())));
+        r.ui.start_home(&r.dir.join("home-failed"), false, &mut r.cx);
+        assert_eq!(r.ui.toasts.current(), Some(("Could not register the home folder: the store is broken", true)));
     }
     /// w65e: a rename while the registry is read says that, as every other write does, not that the window has no right.
     #[test]

@@ -211,7 +211,7 @@ impl Ui {
         let call = move |sink: &mut dyn super::registry::Sink| { let result = sink.move_session(&conversation, &dir, &bg).map_err(|e| e.to_string()); super::registry::Done::Moved { conversation, result } };
         match self.registry.run_call(call) {
             Ok(()) => self.take_registry(cx),
-            Err(why) => self.toast_error(why, cx),
+            Err(why) => self.toast_error(why.text(), cx),
         }
         true
     }

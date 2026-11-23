@@ -338,6 +338,22 @@ impl Ui {
     }
     /// The same for the rustam session `id` (the selected one for the bar's buttons, a row's own for its menu).
     pub(super) fn bar_do_on(&mut self, id: &str, act: Act, cx: &mut Cx) -> bool { self.bar_do_on_reporting(id, act, true, cx) }
+    /// Why "Close" of the session `id` is not offered now (the check `bar_do_on_reporting` makes, said in words); `None`
+    /// when it is offered.
+    pub(super) fn close_refusal(&self, id: &str) -> Option<String> {
+        let Some(own) = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)).and_then(|s| s.own.as_ref()) else {
+            return Some("the state of its program is not known yet".to_string());
+        };
+        let entry = self.state.bars.get(id);
+        if available(own, entry).contains(&Act::Close) { return None; }
+        Some(match (&own.state, entry) {
+            (_, Some(Entry { lost: Some(reason), .. })) => format!("this window is cut off from the session ({reason})"),
+            (Some(ProgramState::Exited { .. }), _) => "its program has exited".to_string(),
+            (Some(ProgramState::Leftover), _) => "its program has left processes behind".to_string(),
+            (Some(ProgramState::CloseRequested), _) => "a close of its program is already requested".to_string(),
+            _ => "the question who is alive is already on its way".to_string(),
+        })
+    }
     /// A caller with its own failure message can leave the generic send toast out.
     pub(super) fn bar_do_on_reporting(&mut self, id: &str, act: Act, report: bool, cx: &mut Cx) -> bool {
         let Some(own) = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)).and_then(|s| s.own.clone()) else { return false };
