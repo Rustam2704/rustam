@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::error::Error;
 use std::time::Duration;
 use term::Pane;
-use rustam_instance::{Claim, Command, Request, Sent};
+use rustam_instance::{Claim, Command, Handover, Instance, Request, Sent};
 
 struct Options {
     blink: f64,
@@ -135,6 +135,27 @@ fn single_instance(instance: Option<String>, own: Request, inbox: ui::Inbox) -> 
         })
     })
 }
+/// What the import-error window keeps alive: its claim of the bus name, and the `Handover` that holds the calls of the
+/// launches that reach it meanwhile. The window knows whether the move worked (`end`) before it leaves, so the guard
+/// settles the held calls when the window starts to leave (`closing`): taken when it worked, an error when it did not.
+struct ImportGuard { instance: Instance<'static, wl::Win>, handover: Handover, end: migrate::End }
+impl wl::Leaving for ImportGuard {
+    fn closing(&mut self) {
+        if self.end.borrow().is_some() { self.handover.imported(); }
+        self.instance.closing();
+    }
+}
+/// `single_instance` for the import-error window: the same name, but the calls that come are kept in `handover` and
+/// not answered until it is settled whether the main window takes them.
+fn import_instance(own: Request, inbox: ui::Inbox, handover: Handover, end: migrate::End) -> wl::BeforeWindow {
+    Box::new(move |handle| {
+        let claim = rustam_instance::claim_import(handle, own, handover.clone(), move |request| inbox.borrow_mut().push(request))?;
+        Ok(match claim {
+            Claim::First(instance) => Some(Box::new(ImportGuard { instance, handover, end }) as wl::Guard),
+            Claim::Forwarded => None,
+        })
+    })
+}
 /// A control launch (`--quit`, `--close-tab ID`) only talks to the window that runs; it is not a window and does not
 /// touch the state, the data or the display. The modes that show something else (`--attach`, `--demo`, `--sample`) are not it.
 fn is_control_launch(options: &Options) -> bool {
@@ -177,17 +198,22 @@ fn import_phase(state: &Path, token: &Option<String>, render_stats: &Arc<RenderS
         Err(e) => {
             eprintln!("rustam: the import from Demon Watcher failed: {e}");
             let end: migrate::End = Rc::new(RefCell::new(None));
+            // What the launches that come while this window is open ask for is kept in `handover`, in arrival order, by
+            // the instance's claim itself (not by what the window's loop has dispatched by the time it leaves); the
+            // window's own inbox only shows it a `--quit`. The calls are answered when the window leaves: taken when the
+            // move worked (the main window serves the commands), an error when it did not (see `ImportGuard`).
             let inbox: ui::Inbox = Rc::new(RefCell::new(Vec::new()));
+            let handover = Handover::new();
             let mut cx = Cx::new(std::time::Instant::now());
             let mut ui = Ui::new(Model::default(), Arc::new(UiStats::default()), render_stats.clone(), std::mem::take(script));
+            ui.set_inbox(inbox.clone());
             ui.import_gate(migrate::Gate::new(dirs, &e, end.clone()), &mut cx);
             ui.initial(&mut cx);
-            let before = single_instance(None, Request { commands: Vec::new(), activation_token: token.clone() }, inbox.clone());
+            let before = import_instance(Request { commands: Vec::new(), activation_token: token.clone() }, inbox, handover.clone(), end.clone());
             // `--exit-after` ends this window too (a test's window must not wait for an answer for ever).
             wl::run(Box::new(ui), cx, exit_after, before, ui_font, no_cursor_shape)?;
             let Some(outcome) = end.borrow_mut().take() else { return Ok(Import::Quit) };
-            let carried = inbox.borrow_mut().drain(..).flat_map(|request| request.commands).collect();
-            (outcome, carried)
+            (outcome, handover.requests().into_iter().flat_map(|request| request.commands).collect())
         }
     };
     if let Some(line) = outcome.line() {
