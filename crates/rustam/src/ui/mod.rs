@@ -714,7 +714,14 @@ impl Ui {
         // gestures held were let go in `event`, the tree forgets its hover and capture).
         if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started)) {
             self.set_cursor(out.cursor, cx);
+            let scrolled = out.changed && matches!(ev, InputEvent::Wheel { .. });
             self.apply(out, cx);
+            // A drag of a selection goes on when the wheel moved the text under the still pointer: the pointer's place is sent
+            // again (as GTK's window does after a layout, `gdk_surface_request_motion`), and the drag's own step takes it (the
+            // wheel's event carries the pointer's place).
+            if let InputEvent::Wheel { x, y, .. } = ev && scrolled && (self.reader.dragging() || self.summary_held()) {
+                self.event_inner(InputEvent::PointerMove { x, y }, cx);
+            }
             return;
         }
         let out = match ev {

@@ -132,6 +132,7 @@ const FIELD_PAD_X: f32 = 10.0;
 const FIELD_PAD_Y: f32 = 6.0;
 const COMPOSE_PAD: f32 = 8.0;
 const SEND_W: f32 = 72.0;
+const SEND_H: f32 = 32.0;
 const COMPOSE_GAP: f32 = 8.0;
 const HINT: &str = "Message — sending resumes this session";
 const TEXT_SIZE: f32 = 13.0;

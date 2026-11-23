@@ -163,11 +163,12 @@ impl Composer {
     /// Returns the height of the whole composer, device pixels.
     pub(super) fn fit(&mut self, state: &mut ViewState, m: &dyn Measure) -> i32 {
         let scale = state.scale120.max(1);
-        let width = (state.work_width_px() - px(2.0 * PAD + SEND_W + COMPOSE_GAP + 2.0 * FIELD_PAD_X, scale)).max(1);
+        let k = |v: f32| v * self.zoom;
+        let width = (state.work_width_px() - px(2.0 * PAD + k(SEND_W) + k(COMPOSE_GAP) + k(2.0 * FIELD_PAD_X), scale)).max(1);
         let size = TEXT_SIZE * self.zoom;
         let total = m.text(&Self::wrapped(self.spans(size, CLEAR)), Some(width), scale).h;
-        self.box_h = (logical(total, scale) + 2.0 * FIELD_PAD_Y).clamp(FIELD_MIN, FIELD_MAX);
-        let visible = (px(self.box_h, scale) - px(2.0 * FIELD_PAD_Y, scale)).max(1);
+        self.box_h = (logical(total, scale) + k(2.0 * FIELD_PAD_Y)).clamp(k(FIELD_MIN), k(FIELD_MAX));
+        let visible = (px(self.box_h, scale) - px(k(2.0 * FIELD_PAD_Y), scale)).max(1);
         let lines = self.editor.lines();
         let full = lines.join("\n");
         let at = text_offset(lines, self.editor.caret()).min(full.len());
@@ -186,7 +187,7 @@ impl Composer {
         self.top = self.top.clamp(0, (total - visible).max(0));
         self.caret_y = caret_bottom - self.line_h - self.top;
         state.tree.scroll.insert(compose_scroll_key(), Offset { x: 0, y: self.top });
-        px(self.box_h + 2.0 * COMPOSE_PAD, scale)
+        px(self.box_h + k(2.0 * COMPOSE_PAD), scale)
     }
     /// The text of the field when it may be sent: not blank.
     pub(super) fn sendable(&self) -> Option<String> { Some(self.text().trim().to_owned()).filter(|t| !t.is_empty()) }
@@ -229,14 +230,16 @@ impl Composer {
 /// The composer: the box of the message (its placeholder, or its text with the caret and the selection in a scroll of its
 /// own) and the "Send" button, which stands at the bottom right and is dimmed while a session of ours is awaited.
 pub(super) fn composer(c: &Composer, focused: bool, waiting: bool) -> Node {
+    // One rule for the whole composer: every size in it is its constant times the window's font zoom, the text's own factor.
+    let k = |v: f32| v * c.zoom;
     let mut row = Node::new(Key::from_text("reader-composer"), Kind::Row);
-    row.size.w = fill(); row.size.h = fixed(c.box_h + 2.0 * COMPOSE_PAD);
-    row.flex = Flex { gap: COMPOSE_GAP, align: Align::End, ..Flex::default() };
-    row.style.padding = Edges { left: PAD, top: COMPOSE_PAD, right: PAD, bottom: COMPOSE_PAD };
+    row.size.w = fill(); row.size.h = fixed(c.box_h + k(2.0 * COMPOSE_PAD));
+    row.flex = Flex { gap: k(COMPOSE_GAP), align: Align::End, ..Flex::default() };
+    row.style.padding = Edges { left: PAD, top: k(COMPOSE_PAD), right: PAD, bottom: k(COMPOSE_PAD) };
     let mut field = Node::new(compose_field_key(), Kind::Stack);
     field.size.w = fill(); field.size.h = fixed(c.box_h);
     field.style.radius = 6.0;
-    field.style.padding = Edges { left: FIELD_PAD_X, top: FIELD_PAD_Y, right: FIELD_PAD_X, bottom: FIELD_PAD_Y };
+    field.style.padding = Edges { left: k(FIELD_PAD_X), top: k(FIELD_PAD_Y), right: k(FIELD_PAD_X), bottom: k(FIELD_PAD_Y) };
     field.style.fill = Some(Fills { normal: super::super::widgets::PANEL_BG, hover: None, pressed: None, disabled: None, selected: None });
     field.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
     field.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
@@ -253,7 +256,9 @@ pub(super) fn composer(c: &Composer, focused: bool, waiting: bool) -> Node {
     field.children.push(scroll);
     row.children.push(field);
     let mut send = text_button(compose_send_key(), "Send");
-    send.size.w = fixed(SEND_W); send.size.h = fixed(32.0);
+    send.size.w = fixed(k(SEND_W)); send.size.h = fixed(k(SEND_H));
+    send.style.padding.left = k(send.style.padding.left);
+    for label in &mut send.children { if let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.size *= c.zoom; } } }
     row.children.push(if waiting { dimmed(send) } else { send });
     row
 }
@@ -407,6 +412,26 @@ mod tests {
         assert_eq!(outer.bottom(), ui.laid.get(Key::from_text("reader")).unwrap().rect.bottom(), "and the composer is at the bottom");
         let send = ui.laid.get(compose_send_key()).unwrap().rect;
         assert!(send.x > ui.laid.get(compose_field_key()).unwrap().rect.right() - 1 && send.right() <= outer.right(), "Send is on the right");
+    }
+    /// The whole composer follows the font zoom by the text's own factor: the field's rectangle and the Send button's are the
+    /// zoom times what they are at 1.0 (within a pixel of rounding), and the button's label stays inside the button.
+    #[test]
+    fn the_field_and_the_send_button_grow_with_the_font_zoom_like_the_text() {
+        let (mut ui, mut cx, _, _dir) = compose_rig("zoom-rule");
+        let rects = |ui: &Ui| {
+            let r = |key| ui.laid.get(key).unwrap().rect;
+            (r(compose_field_key()), r(compose_send_key()), r(compose_send_key().child_text("label")))
+        };
+        let (field1, send1, _) = rects(&ui);
+        ui.run_script(ScriptAction::ReaderZoom(1), &mut cx);
+        ui.run_script(ScriptAction::ReaderZoom(1), &mut cx);
+        let zoom = ui.reader.open.as_ref().unwrap().compose.zoom;
+        assert!(zoom > 1.4, "{zoom}");
+        let (field, send, label) = rects(&ui);
+        let near = |a: i32, b: i32, k: f32| (a as f32 - b as f32 * k).abs() <= 1.5;
+        assert!(near(field.h, field1.h, zoom), "the field's height {} -> {} at {zoom}", field1.h, field.h);
+        assert!(near(send.w, send1.w, zoom) && near(send.h, send1.h, zoom), "the button {send1:?} -> {send:?} at {zoom}");
+        assert!(label.x >= send.x && label.right() <= send.right() && label.y >= send.y && label.bottom() <= send.bottom(), "the label {label:?} fits in {send:?}");
     }
     #[test]
     fn a_toast_stands_above_the_composer() {

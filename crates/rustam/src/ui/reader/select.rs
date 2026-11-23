@@ -392,6 +392,29 @@ mod tests {
         assert!(ui.reader.edge_due().is_none(), "back inside: no moment");
         ui.event(InputEvent::PointerButton { x: from.0, y: from.1, button: 0x110, pressed: false }, &mut cx);
     }
+    /// The button held and the pointer still, the wheel scrolls the text: the selection's moving end goes to the paragraph now
+    /// under the pointer, the anchor stays; without the button the wheel selects nothing.
+    #[test]
+    fn the_wheel_under_a_still_pointer_carries_the_selection_on() {
+        let (mut ui, mut cx) = rig();
+        let mut t = transcript();
+        more_blocks(&mut t, 1060);
+        open(&mut ui, &mut cx, t);
+        let area = ui.laid.get(READER_SCROLL).unwrap().rect;
+        let at = (f64::from(area.x + 60), f64::from(area.y + 60));
+        ui.event(InputEvent::Wheel { x: at.0, y: at.1, horizontal_steps: 0.0, vertical_steps: -400.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, &mut cx);
+        ui.event(InputEvent::PointerMove { x: at.0, y: at.1 }, &mut cx);
+        wheel(&mut ui, &mut cx, 3.0);
+        assert!(chosen_text(&ui).is_none(), "no button: the wheel selects nothing");
+        ui.event(InputEvent::PointerButton { x: at.0, y: at.1, button: 0x110, pressed: true }, &mut cx);
+        let offset = ready_of(&ui).pager.offset();
+        for _ in 0..4 { wheel(&mut ui, &mut cx, 3.0); }
+        assert!(ready_of(&ui).pager.offset() != offset, "the wheel scrolled the text");
+        let (anchor, end) = ready_of(&ui).chosen.expect("the drag has a selection now");
+        assert!(end.block != anchor.block, "the moving end is in another paragraph: {anchor:?} {end:?}");
+        assert!(ui.laid.get(para_key(end.block as u64)).is_some_and(|i| i.rect.y <= area.y + 60 && i.rect.bottom() > area.y + 60), "and it is the one under the pointer");
+        ui.event(InputEvent::PointerButton { x: at.0, y: at.1, button: 0x110, pressed: false }, &mut cx);
+    }
     /// The compositor broke the grab (the overview, Alt+Tab): the leave comes without the release. The drag on the text ends
     /// there as its release would (the selection kept, given to the primary selection), the scroll past the edge has no moment
     /// any more, and the moves after it select nothing; a press held in the search field ends the same way.

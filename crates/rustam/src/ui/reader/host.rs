@@ -366,7 +366,7 @@ impl Host {
         ready.chosen != before || ready.chosen.is_some_and(|(a, b)| a != b)
     }
     /// The button is held on the text: a drag is going on.
-    pub(super) fn dragging(&self) -> bool { self.ready().is_some_and(|r| r.drag.is_some()) }
+    pub(in crate::ui) fn dragging(&self) -> bool { self.ready().is_some_and(|r| r.drag.is_some()) }
     /// The moment of the next step of the scroll while the held pointer stays above or below the reader; none otherwise.
     pub fn edge_due(&self) -> Option<Instant> { self.ready()?.drag.as_ref()?.edge.map(|(_, due)| due) }
     /// The wheel turned the composer's text: the field keeps the place.
