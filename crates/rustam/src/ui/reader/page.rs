@@ -635,6 +635,29 @@ mod tests {
         assert_eq!(ui.reader.counter(), counter);
         assert!(!ready_of(&ui).pager.at_end(ready_of(&ui).viewport), "not sent to the end");
     }
+    /// D2 of the live check, at the window's end of it: a zoom step (the pager forgets the heights) leaves the first visible paragraph
+    /// at the top, in the middle of the conversation and with a search going, and the end at the end. The test window has no fonts
+    /// (every paragraph is 13 high), so the place inside a tall paragraph is the pager's own tests: `rustam-pager`
+    /// `a_place_deep_inside_a_tall_paragraph_survives_forgotten_heights`.
+    #[test]
+    fn a_zoom_step_keeps_the_first_visible_paragraph() {
+        for search in [false, true] {
+            let (mut ui, mut cx) = rig();
+            open(&mut ui, &mut cx, transcript());
+            if search { ui.run_script(ScriptAction::ReaderSearch("needle".into()), &mut cx); }
+            ui.run_script(ScriptAction::ReaderScroll(-3000), &mut cx);
+            let id = top(&ui).0;
+            assert!(id > 100 && id < 990 && !ready_of(&ui).pager.at_end(ready_of(&ui).viewport), "in the middle: {id}");
+            for step in [1, 1, 1, -1, -1, -1, -1, 1] {
+                ui.run_script(ScriptAction::ReaderZoom(step), &mut cx);
+                assert_eq!(top(&ui).0, id, "zoom step {step} (search {search}) kept the first visible paragraph");
+            }
+        }
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        ui.run_script(ScriptAction::ReaderZoom(1), &mut cx);
+        assert!(ready_of(&ui).pager.at_end(ready_of(&ui).viewport), "the end stays the end");
+    }
     #[test]
     fn the_font_size_of_the_config_reaches_the_paragraphs_and_the_tool_output_is_smaller() {
         let (mut ui, mut cx) = rig();
