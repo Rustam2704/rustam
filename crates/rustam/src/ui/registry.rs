@@ -452,7 +452,8 @@ impl Ui {
         let call = |sink: &mut dyn Sink| Done::Aside { result: sink.set_aside_unreadable().map_err(|e| e.to_string()) };
         match self.registry.run_call(call) {
             Ok(()) => self.take_registry(cx),
-            Err(why) => self.toast_error(format!("{ASIDE_FAILED}: {why}"), cx),
+            // The owner pressed the button of a question: a registry that is still being read is told as it is.
+            Err(why) => self.toast_error(format!("{ASIDE_FAILED}: {}", why.text()), cx),
         }
     }
     /// The answer of the work: the data are read again (the registry file is new or gone), and the owner is told where
