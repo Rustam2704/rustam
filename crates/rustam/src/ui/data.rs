@@ -96,6 +96,8 @@ pub struct World {
     live: Vec<LiveSession>,
     bg: Vec<BgSession>,
     note: Option<String>,
+    /// Why the registry file of the last load could not be read (the parser's text), or `None`: the owner may set it aside.
+    registry_unreadable: Option<String>,
     /// The hub's config of the last load, and whether the window has not yet taken it (`take_config`).
     config: Option<(rustam_data::store::projects::Config, bool)>,
     /// A problem of `config.toml` the window has not said yet: the first load's, and a later load's that differs from
@@ -174,7 +176,8 @@ impl World {
     pub fn sessions_failed(&mut self, error: &str) { self.sessions_error = Some(format!("rustam sessions are unavailable: {error}")); }
     pub fn replace(&mut self, l: Loaded) {
         self.seen = l.live.iter().map(|s| (s.session_id.clone(), s.status.clone())).collect();
-        self.note = l.registry_unreadable.map(|e| format!("Could not read the registry: {e}"));
+        self.note = l.registry_unreadable.as_ref().map(|e| format!("Could not read the registry: {e}"));
+        self.registry_unreadable = l.registry_unreadable;
         let before = self.config.as_ref().and_then(|(c, _)| c.load_error.as_ref());
         if let Some(problem) = l.config.load_error.as_ref().filter(|p| before != Some(*p)) { self.config_problem = Some(problem.clone()); }
         self.config = Some((l.config, true));
@@ -329,7 +332,7 @@ impl World {
             background.push(BgRow { id: stable_id(&b.id), project_id: path_id(&self.projects[i].path), name, subtitle, status: bg_status(b), time: ago(now, b.started_at), job: b.id.clone() });
         }
         let note = [self.note.as_deref(), self.sessions_error.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
-        Model { projects, sessions, background, background_total: self.bg.len(), loading: false, note: (!note.is_empty()).then_some(note), stream_status: stream, index, delegates, readers: Default::default() }
+        Model { projects, sessions, background, background_total: self.bg.len(), loading: false, note: (!note.is_empty()).then_some(note), registry_unreadable: self.registry_unreadable.clone(), stream_status: stream, index, delegates, readers: Default::default() }
     }
 }
 
@@ -759,6 +762,7 @@ mod tests {
         w.replace(loaded(vec![], Some("bad json")));
         let m = w.model(at(NOW));
         assert_eq!(m.note.as_deref(), Some("Could not read the registry: bad json"));
+        assert_eq!(m.registry_unreadable.as_deref(), Some("bad json"), "the model carries the parser's text for the Set aside… question");
         assert_eq!(m.projects.len(), 3);
     }
     #[test]

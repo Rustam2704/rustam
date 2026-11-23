@@ -110,6 +110,8 @@ pub struct Model {
     pub loading: bool,
     /// The registry file could not be read; projects are shown without it.
     pub note: Option<String>,
+    /// Why the registry file could not be read (the parser's text): the note offers to set the file aside.
+    pub registry_unreadable: Option<String>,
     /// Status of sessions run inside rustam itself, by session id. Filled from the session process in step 3.
     pub stream_status: Option<HashMap<String, Status>>,
     /// The texts the search of the project column looks through (see `search.rs`): what the rows do not carry in full.
