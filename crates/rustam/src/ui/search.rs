@@ -42,6 +42,11 @@ pub struct Hits { pub projects: Vec<u64>, pub sessions: Vec<(u64, u64)> }
 impl Index {
     /// The old hub's rule: the query is trimmed and lowercased; empty finds nothing. A project matches when the query is
     /// in its name, path, title, summary or one of its tags; a conversation when it is in its title or first message.
+    /// Every project and conversation the index has, in the order of the lists: what a field with no query stands for in
+    /// a list that shows its whole contents (the quick reference; the sidebar's search shows nothing for an empty query).
+    pub fn all(&self) -> Hits {
+        Hits { projects: self.projects.iter().map(|p| p.id).collect(), sessions: self.sessions.iter().map(|s| (s.id, s.project_id)).collect() }
+    }
     pub fn find(&self, query: &str) -> Hits {
         let q = query.trim().to_lowercase();
         if q.is_empty() { return Hits::default(); }

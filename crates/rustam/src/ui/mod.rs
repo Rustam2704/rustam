@@ -537,7 +537,7 @@ impl Ui {
         self.card_screen.prepare(view::selected_card(&self.model, &self.state), &self.settings.look, self.state.scale120);
         {
             let measure = TextMeasure::new(cx, &self.measures);
-            self.toasts.fit(&measure, self.state.scale120);
+            self.toasts.fit(&measure, self.state.scale120, self.toast_work_rect(&self.laid).w);
             self.tip.fit(&measure, self.state.scale120);
             if let Some(menu) = self.menu.as_mut() { menu.fit(&measure, self.state.scale120); }
         }

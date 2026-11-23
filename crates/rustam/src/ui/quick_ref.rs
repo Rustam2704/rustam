@@ -41,10 +41,11 @@ const HEADER: f32 = super::widgets::TOP_H;
 pub struct Hit { pub label: String, pub target: Target }
 
 fn folder(p: &ProjectRow) -> String { if p.dir.as_os_str().is_empty() { p.path.clone() } else { p.dir.display().to_string() } }
-/// The results for `query`: the search's rule (an empty query finds nothing), the projects then the conversations
-/// the model has rows for, "{title} — {project path}", the first 30.
+/// The results for `query`: the search's rule, the projects then the conversations the model has rows for,
+/// "{title} — {project path}", the first 30. An empty query is every project and conversation (the old hub's popover
+/// opened with an empty list, which says nothing; the first 30 of the lists are shown at once).
 pub fn hits(model: &Model, query: &str) -> Vec<Hit> {
-    let found = model.index.find(query);
+    let found = if query.trim().is_empty() { model.index.all() } else { model.index.find(query) };
     let projects: HashMap<u64, &ProjectRow> = model.projects.iter().map(|p| (p.id, p)).collect();
     let sessions: HashMap<(u64, u64), &str> = model.sessions.iter().map(|s| ((s.id, s.project_id), s.name.as_str())).collect();
     let project_hits = found.projects.iter().filter_map(|id| projects.get(id)).map(|p| Hit { label: format!("{} — {}", p.name, folder(p)), target: Target::Project(p.id) });
@@ -308,13 +309,30 @@ mod tests {
         let all = hits(&r.ui.model, "proj");
         assert_eq!(all.len(), LIMIT, "41 projects match, 30 are shown");
         assert_eq!(all[0], Hit { label: "proj 1 — /proj1".into(), target: Target::Project(101) }, "the title and the project's folder");
-        assert!(hits(&r.ui.model, "").is_empty() && hits(&r.ui.model, "   ").is_empty(), "an empty query finds nothing");
+        assert_eq!((hits(&r.ui.model, "").len(), hits(&r.ui.model, "   ").len()), (LIMIT, LIMIT), "an empty query is the whole list, the first 30");
         let dir = r.dir.display().to_string();
         assert_eq!(hits(&r.ui.model, "TRAY"), [Hit { label: format!("s3 — {dir}"), target: Target::Session(3) }]);
         run(&mut r, "quick-open;quick-search proj");
         assert_eq!(shown(&r), LIMIT);
         run(&mut r, "quick-search zz");
         assert_eq!(shown(&r), 0);
+    }
+    /// Opened with no query the popup shows the list at once (the first one chosen, Enter takes it); a typed letter
+    /// narrows it and erasing the letter brings the whole list back.
+    #[test]
+    fn opened_with_no_query_it_shows_the_list_and_erasing_the_text_brings_it_back() {
+        let (mut r, sent) = window("k2-open");
+        run(&mut r, "select-session 0;quick-open");
+        assert_eq!(shown(&r), LIMIT, "rows with no letter typed");
+        let chosen = |r: &Rig| r.ui.quick_branch().unwrap().children[1].children[0].children.iter().enumerate().filter(|(_, n)| n.behave.selected).map(|(k, _)| k).collect::<Vec<_>>();
+        assert_eq!(chosen(&r), [0]);
+        typed(&mut r, "7");
+        assert_eq!(shown(&r), 4, "proj 7, 17, 27, 37");
+        key(&mut r, 0xff08, None, Modifiers::default());
+        assert_eq!((r.ui.quick.open.as_ref().unwrap().search.text(), shown(&r)), (String::new(), LIMIT), "the letter erased: the whole list again");
+        key(&mut r, 0xff0d, None, Modifiers::default());
+        assert_eq!(sent.borrow().len(), 1, "Enter takes the first row of the opened list");
+        assert!(!open(&r));
     }
     #[test]
     fn a_conversation_sends_its_reference_a_project_its_own_and_the_answer_is_told() {

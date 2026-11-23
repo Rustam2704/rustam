@@ -16,9 +16,9 @@
 //!   the Settings dialog itself, so there the toast is drawn over the page (`Ui::compose`).
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Key, Kind, Measure, Node, Overlay, Point, RectPx, Side, Span, Stroke, TextSpec, logical_px};
+use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Key, Kind, Leaf, Measure, Node, Overlay, Point, RectPx, Side, Span, Stroke, TextSpec, logical_px};
 use super::text::rgba;
-use super::widgets::{TEXT, text};
+use super::widgets::{TEXT, fixed, text};
 
 /// How long a plain toast stays: the old hub's inventory gives no number (libadwaita's default), so 3 s.
 pub const PLAIN: Duration = Duration::from_secs(3);
@@ -31,7 +31,12 @@ const BUTTON_PAD: f32 = 10.0;
 const BUTTON_GAP: f32 = 12.0;
 /// The gap between the toast and the bottom edge of the work area.
 const MARGIN: f32 = 24.0;
-const MAX_CHARS: usize = 160;
+/// A bound on what is ever measured; the real limit of a long text is `MAX_LINES`.
+const MAX_CHARS: usize = 480;
+/// The widest a toast grows (logical px, the plate with its padding and button); a text that does not fit one line of it
+/// wraps by words (a path without spaces: after each "/", or between letters) into at most `MAX_LINES` lines, then "…".
+const MAX_WIDTH: f32 = 560.0;
+const MAX_LINES: i32 = 6;
 
 pub fn toast_key() -> Key { Key::from_text("toast") }
 /// The button of the shown toast.
@@ -50,7 +55,14 @@ impl Entry {
     /// The same message: the same text and kind, and no button (a button's action is its own, never merged).
     fn same(&self, other: &Entry) -> bool { self.button.is_none() && other.button.is_none() && self.error == other.error && self.text == other.text }
 }
-struct Shown { entry: Entry, until: Instant, width_px: i32 }
+/// `width_px`, `wrap_px` and `cut` are the measure of `Toasts::fit`: the plate's width; the width of the text when it
+/// wraps (`None`: one line); the text shortened to `MAX_LINES` lines (`None`: the whole text).
+struct Shown { entry: Entry, until: Instant, width_px: i32, wrap_px: Option<i32>, cut: Option<String> }
+impl Shown {
+    fn new(entry: Entry, now: Instant) -> Self { Self { until: now + entry.life(), entry, width_px: 0, wrap_px: None, cut: None } }
+    /// The text as drawn.
+    fn text(&self) -> &str { self.cut.as_deref().unwrap_or(&self.entry.text) }
+}
 
 /// How many toasts may wait behind the shown one; past it the oldest waiting one goes (the newest tell what is now).
 pub const WAITING: usize = 5;
@@ -78,7 +90,7 @@ impl Toasts {
         if entry.text.chars().count() > MAX_CHARS { entry.text = entry.text.chars().take(MAX_CHARS - 1).collect::<String>() + "…"; }
         if entry.progress {
             if self.queue.is_empty() && self.shown.as_ref().is_some_and(|s| s.entry.progress) {
-                self.shown = Some(Shown { until: now + entry.life(), entry, width_px: 0 });
+                self.shown = Some(Shown::new(entry, now));
                 return true;
             }
             self.queue.retain(|e| !e.progress);
@@ -95,7 +107,7 @@ impl Toasts {
         self.show_next(now); true
     }
     fn show_next(&mut self, now: Instant) {
-        self.shown = self.queue.pop_front().map(|entry| Shown { until: now + entry.life(), entry, width_px: 0 });
+        self.shown = self.queue.pop_front().map(|entry| Shown::new(entry, now));
     }
     /// A click on the button of the shown toast: the toast goes (the next one starts) and its action is handed back to
     /// be run. `None`: no toast with a button is shown.
@@ -123,14 +135,36 @@ impl Toasts {
         if self.shown.is_none() { return false; }
         self.show_next(now); true
     }
-    /// Measure the shown toast (device pixels): the layout needs its width to put it in the middle.
-    pub fn fit(&mut self, measure: &impl Measure, scale120: u32) {
+    /// Measure the shown toast (device pixels): the layout needs its width to put it in the middle. `avail_px` is the
+    /// width of the work area it stands over. A text that is one line of up to `MAX_WIDTH` (and of the work area less
+    /// its margins) stays one line, as wide as it is; a longer one is as wide as the most allowed and wraps, its height
+    /// is then the layout's (the text node has a fixed width), cut with "…" past `MAX_LINES` lines.
+    pub fn fit(&mut self, measure: &impl Measure, scale120: u32, avail_px: i32) {
         let Some(shown) = self.shown.as_mut() else { return };
-        let mut inner = measure.text(&spec(&shown.entry.text), None, scale120).w;
+        let mut extra = 2 * logical_px(PAD_X, scale120);
         if let Some(button) = &shown.entry.button {
-            inner += measure.text(&spec(&button.label), None, scale120).w + logical_px(2.0 * BUTTON_PAD + BUTTON_GAP, scale120);
+            extra += measure.text(&spec(&button.label), None, scale120).w + logical_px(2.0 * BUTTON_PAD + BUTTON_GAP, scale120);
         }
-        shown.width_px = inner + 2 * logical_px(PAD_X, scale120);
+        let natural = measure.text(&spec(&shown.entry.text), None, scale120).w;
+        let room = (logical_px(MAX_WIDTH, scale120).min(avail_px - 2 * logical_px(MARGIN, scale120)) - extra).max(logical_px(40.0, scale120));
+        if natural <= room {
+            (shown.width_px, shown.wrap_px, shown.cut) = (natural + extra, None, None);
+            return;
+        }
+        let limit = MAX_LINES * measure.text(&spec("Mg"), None, scale120).h;
+        let fits = |text: &str| measure.text(&wrapped_spec(text), Some(room), scale120).h <= limit;
+        shown.cut = if fits(&shown.entry.text) { None } else {
+            // The longest start of the text that, with "…", is still `MAX_LINES` lines.
+            let chars: Vec<char> = shown.entry.text.chars().collect();
+            let with = |n: usize| chars[..n].iter().collect::<String>().trim_end().to_owned() + "…";
+            let (mut low, mut high) = (0, chars.len());
+            while low < high {
+                let mid = (low + high).div_ceil(2);
+                if fits(&with(mid)) { low = mid } else { high = mid - 1 }
+            }
+            Some(with(low))
+        };
+        (shown.width_px, shown.wrap_px) = (room + extra, Some(room));
     }
     /// The toast as a branch over the root, centred over `work` at its bottom edge; `None` when nothing is shown.
     pub fn branch(&self, work: RectPx, scale120: u32) -> Option<Node> {
@@ -145,7 +179,12 @@ impl Toasts {
         n.style.fill = Some(Fills { normal: fill, hover: None, pressed: None, disabled: None, selected: None });
         n.style.stroke = Some(Stroke { color: edge, width: 1.0 });
         n.behave = Behave { click: true, cursor: Cursor::Arrow, ..Behave::default() };
-        n.children.push(text(toast_key().child_text("label"), shown.entry.text.as_str(), TEXT, 13.0, false));
+        let mut label = text(toast_key().child_text("label"), shown.text(), TEXT, 13.0, false);
+        if let Some(px) = shown.wrap_px {
+            label.kind = Kind::Leaf(Leaf::Text(wrapped_spec(shown.text())));
+            label.size.w = fixed(px as f32 * 120.0 / scale120.max(1) as f32);
+        }
+        n.children.push(label);
         if let Some(button) = &shown.entry.button {
             n.flex.gap = BUTTON_GAP;
             let mut b = Node::new(toast_button_key(), Kind::Row);
@@ -165,6 +204,11 @@ impl Toasts {
 }
 fn spec(value: &str) -> TextSpec {
     TextSpec { spans: vec![Span { text: value.to_string(), color: TEXT, size: 13.0, weight: 400, italic: false, image: None, family: None }], ..TextSpec::default() }
+}
+/// The wrapped look of a long text: the same spans, one after each "/", so that a path breaks there (the layout breaks
+/// at spaces and, in a word wider than the line, between letters).
+fn wrapped_spec(value: &str) -> TextSpec {
+    TextSpec { spans: value.split_inclusive('/').map(|part| Span { text: part.to_string(), color: TEXT, size: 13.0, weight: 400, italic: false, image: None, family: None }).collect(), wrap: true, ..TextSpec::default() }
 }
 
 impl super::Ui {
@@ -378,6 +422,62 @@ mod tests {
         let mut seen = Vec::new();
         while t.dismiss(t0) { if let Some((text, _)) = t.current() { seen.push(text.to_owned()); } }
         assert_eq!(seen, ["m15", "m16", "m17", "m18", "m19"], "the oldest waiting went");
+    }
+    /// Every letter 8 px wide, a line 16 high; a wrapped text is laid by the window's own rule (`text::layout`).
+    struct Letters;
+    impl Measure for Letters {
+        fn text(&self, spec: &TextSpec, max: Option<i32>, scale120: u32) -> rustam_tree::SizePx {
+            super::super::text::layout(spec, max, scale120, |s, _| Size { w: s.chars().count() as u32 * 8, h: 16 }).size
+        }
+        fn image(&self, _: &rustam_tree::ImageSpec, _: u32) -> rustam_tree::SizePx { rustam_tree::SizePx::default() }
+    }
+    /// The toast of `text` fitted over `avail` px and laid out in a window of 1405 x 900: the plate's rectangle, the
+    /// toast's node and the text as drawn.
+    fn plate(text: &str, avail: i32) -> (RectPx, Node, String) {
+        let mut t = Toasts::default();
+        t.push(text, true, Instant::now());
+        t.fit(&Letters, 120, avail);
+        let drawn = t.shown.as_ref().unwrap().text().to_owned();
+        let mut root = Node::new(Key::from_text("root"), Kind::Stack);
+        root.children.extend(t.branch(RectPx { x: 0, y: 0, w: 1405, h: 900 }, 120));
+        let laid = rustam_tree::layout(&root, rustam_tree::SizePx { w: 1405, h: 900 }, 120, &Letters, &rustam_tree::ScrollOffsets::new());
+        let node = root.children.remove(0);
+        (laid.get(toast_key()).unwrap().rect, node, drawn)
+    }
+    #[test]
+    fn a_short_toast_is_one_line_as_wide_as_its_text_and_a_long_one_wraps_in_a_plate_of_the_widest_width() {
+        let (short, node, drawn) = plate("Path copied!", 1405);
+        assert_eq!((short.w, short.h, drawn.as_str()), (12 * 8 + 32, 16 + 18, "Path copied!"), "one line, as before");
+        assert!(matches!(&node.children[0].kind, Kind::Leaf(Leaf::Text(s)) if !s.wrap && s.spans.len() == 1));
+        let long = "Could not restore: The original place is occupied: /home/user/.claude/projects/-home-user-ai-claude-rustam/cad5ff0e-1234-5678-9abc-def012345678.jsonl";
+        let (wide, _, drawn) = plate(long, 1405);
+        assert_eq!(drawn, long, "nothing of it is cut: it fits the lines");
+        assert_eq!(wide.w, 560, "the widest plate");
+        assert!(wide.h > short.h && wide.h <= 6 * 16 + 18, "grown by the lines: {wide:?}");
+        // A narrow work area: the plate keeps its margins.
+        assert!(plate(long, 400).0.w <= 400 - 48);
+    }
+    #[test]
+    fn a_text_past_six_lines_ends_with_an_ellipsis_and_a_path_without_spaces_stays_in_the_plate() {
+        let words = "word ".repeat(100);
+        let (rect, _, drawn) = plate(&words, 1405);
+        assert!(drawn.ends_with('…') && drawn.chars().count() < words.chars().count(), "{drawn:?}");
+        assert_eq!(rect.h, 6 * 16 + 18, "six lines and no more");
+        // One word of 400 letters and a path of 30 folders: every line is inside the text's width (the plate's less its padding).
+        let path = format!("/{}", "folder/".repeat(30));
+        for text in ["x".repeat(400), path.clone()] {
+            let (rect, node, drawn) = plate(&text, 1405);
+            let Kind::Leaf(Leaf::Text(spec)) = &node.children[0].kind else { panic!("the label is a text") };
+            let size = Letters.text(spec, Some(560 - 32), 120);
+            assert!(size.w <= 560 - 32 && rect.w == 560 && rect.h <= 6 * 16 + 18, "{rect:?} {size:?}");
+            assert!(!drawn.is_empty());
+        }
+        // A path breaks after a "/": the second line starts with a folder, not in the middle of a name.
+        let (_, node, _) = plate(&path, 1405);
+        let Kind::Leaf(Leaf::Text(spec)) = &node.children[0].kind else { panic!() };
+        let lines = super::super::text::layout(spec, Some(560 - 32), 120, |s, _| Size { w: s.chars().count() as u32 * 8, h: 16 });
+        let first: Vec<_> = lines.pieces.iter().filter(|p| p.y > 0 && p.x == 0).map(|p| p.text.as_str()).collect();
+        assert!(!first.is_empty() && first.iter().all(|t| t.starts_with("folder/")), "{first:?}");
     }
     #[test]
     fn a_step_of_the_batch_replaces_the_step_before_it() {
