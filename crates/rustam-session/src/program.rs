@@ -57,10 +57,16 @@ impl Program {
                     result?;
                 }
                 libc::close(master_fd);
+                // The program gets the signals as a fresh process does, not as its launcher left them (an ignored
+                // SIGHUP under nohup survives fork and exec and would make the hangup of "End" do nothing).
+                for signal in 1..=libc::SIGRTMAX() {
+                    if signal != libc::SIGKILL && signal != libc::SIGSTOP {
+                        libc::signal(signal, libc::SIG_DFL);
+                    }
+                }
                 let mut set = std::mem::zeroed::<libc::sigset_t>();
                 libc::sigemptyset(&mut set);
-                libc::sigaddset(&mut set, libc::SIGTERM);
-                let rc = libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                let rc = libc::pthread_sigmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
                 if rc != 0 {
                     return Err(io::Error::from_raw_os_error(rc));
                 }

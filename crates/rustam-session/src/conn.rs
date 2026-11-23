@@ -5,6 +5,7 @@ use rustam_proto::{
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use crate::rundir::RuntimeDir;
@@ -135,6 +136,8 @@ impl Connection {
 pub struct Connections {
     pub listener: UnixListener,
     pub peers: BTreeMap<u64, Connection>,
+    /// Given up and opened again by `accept` when the process is out of descriptors.
+    spare: Option<OwnedFd>,
     next_id: u64,
     path: PathBuf,
     /// Last: fields drop after `Drop::drop` has removed the socket file.
@@ -154,6 +157,7 @@ impl Connections {
         let this = Self {
             listener,
             peers: BTreeMap::new(),
+            spare: open_spare(),
             next_id: 1,
             path,
             _dir: runtime,
@@ -162,10 +166,23 @@ impl Connections {
         this.listener.set_nonblocking(true)?;
         Ok(this)
     }
-    pub fn accept(&mut self) -> io::Result<Vec<u64>> {
+    /// Takes every client waiting on the listening socket (it is edge-triggered: all of them, or no new event comes).
+    /// A client that cannot be taken is dropped and the session goes on: out of descriptors (EMFILE/ENFILE) the spare
+    /// one is given up to accept the client and close it at once, so it sees the socket close, and is opened again.
+    pub fn accept(&mut self) -> Vec<u64> {
         let mut ids = Vec::new();
         loop {
             match self.listener.accept() {
+                Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                    // Without the spare there is nothing to free: it is opened again below, at the next try.
+                    self.spare = None;
+                    drop(self.listener.accept());
+                    self.spare = open_spare();
+                    if self.spare.is_none() {
+                        eprintln!("rustam-session: accept: no spare descriptor");
+                        return ids;
+                    }
+                }
                 Ok((stream, _)) => {
                     let id = self.next_id;
                     self.next_id += 1;
@@ -178,13 +195,21 @@ impl Connections {
                         Err(e) => eprintln!("rustam-session: a connection was dropped: {e}"),
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(ids),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return ids,
                 // The client gave up between its connect and this accept: the next one is taken.
                 Err(e) if matches!(e.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted) => (),
-                Err(e) => return Err(e),
+                Err(e) => {
+                    eprintln!("rustam-session: accept: {e}");
+                    return ids;
+                }
             }
         }
     }
+}
+
+/// An open `/dev/null` that is held only to be given up when accept runs out of descriptors.
+fn open_spare() -> Option<OwnedFd> {
+    std::fs::OpenOptions::new().read(true).open("/dev/null").ok().map(OwnedFd::from)
 }
 
 #[cfg(test)]
