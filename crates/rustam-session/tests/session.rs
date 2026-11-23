@@ -746,3 +746,99 @@ fn an_oversized_last_screen_is_left_out_of_the_end_record() {
     read_until_closing(&mut stream);
     session.wait();
 }
+
+/// What a view that reads `chunk` bytes per `pause_ms` got from a program that writes `total` bytes, a marker line and
+/// ends.
+struct Slow { output: usize, tail: bool, closing: bool, too_slow: bool, program_state: bool }
+
+fn slow_reader(total: usize, chunk: usize, pause_ms: u64, tag: &str) -> Slow {
+    let dir = TempDir::new(tag);
+    let _journal = journal_receiver(&dir.path().join("journal"));
+    let script = format!("yes abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ | head -c {total}; echo; echo TAILMARK; exit 3");
+    let mut session = spawn_session(&dir, "f1f1f1f1f1f1", "80", "100", &["sh", "-c", &script]);
+    let mut stream = connect(&dir);
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    let mut parser = FrameParser::default();
+    let mut buf = vec![0u8; chunk];
+    let mut got = Slow { output: 0, tail: false, closing: false, too_slow: false, program_state: false };
+    let mut last = Vec::new();
+    loop {
+        let size = stream.read(&mut buf).expect("the session neither sent nor closed in time");
+        if size == 0 {
+            break;
+        }
+        for message in parser.push(&buf[..size]).unwrap() {
+            match message {
+                Message::Output(bytes) => {
+                    got.output += bytes.len();
+                    last.extend_from_slice(&bytes);
+                    let keep = last.len().saturating_sub(64);
+                    last.drain(..keep);
+                    got.tail |= last.windows(8).any(|w| w == b"TAILMARK");
+                }
+                Message::Closing => got.closing = true,
+                Message::TooSlow => got.too_slow = true,
+                Message::ProgramState(ProgramState::Exited { .. }) => got.program_state = true,
+                _ => (),
+            }
+        }
+        std::thread::sleep(Duration::from_millis(pause_ms));
+    }
+    session.wait();
+    got
+}
+
+/// A client that reads slowly but steadily is waited for as long as it progresses: the term after the end of the
+/// program counts from its last byte taken, not from the end. 3 MB at 320 KiB/s is ~10 s, twice the term.
+#[test]
+fn a_slow_but_steady_reader_gets_the_tail_and_the_end() {
+    let got = slow_reader(3_000_000, 64 * 1024, 200, "qf7-slow3");
+    assert!(got.tail && got.closing && got.program_state && !got.too_slow,
+        "output {} tail {} closing {} state {} too_slow {}", got.output, got.tail, got.closing, got.program_state, got.too_slow);
+}
+
+/// The quick case of the same table: well inside the term, as before.
+#[test]
+fn a_moderately_slow_reader_gets_the_tail_and_the_end() {
+    let got = slow_reader(3_000_000, 64 * 1024, 25, "qf7-slow3fast");
+    assert!(got.tail && got.closing && got.program_state, "output {} tail {} closing {}", got.output, got.tail, got.closing);
+}
+
+/// A client that falls behind the live stream by more than the limit is told `TooSlow`, and gets nothing after it: the
+/// end does not turn that into a bare close. 30 MB, 640 KiB/s: the 4 MiB queue takes ~7 s to read.
+#[test]
+fn a_reader_over_the_limit_is_still_told_too_slow() {
+    let got = slow_reader(30_000_000, 128 * 1024, 200, "qf7-slow30");
+    assert!(got.too_slow && !got.tail, "output {} tail {} too_slow {}", got.output, got.tail, got.too_slow);
+}
+
+/// A view that takes nothing is left once the term after the end has run out, and only it: an observer that reads has
+/// the program's state and `Closing` by then, and the session ends when the view is gone.
+#[test]
+fn a_client_that_takes_nothing_is_left_and_the_reader_beside_it_is_not() {
+    let dir = TempDir::new("qf7-drain");
+    let journal = journal_receiver(&dir.path().join("journal"));
+    let mut session = spawn_session(&dir, "f2f2f2f2f2f2", "20", "100000", &["sh", "-c", "seq 1 100000; exit 3"]);
+    let mut observer = connect(&dir);
+    observer.write_all(&encode_frame(&observer_hello()).unwrap()).unwrap();
+    let reader = std::thread::spawn(move || read_until_eof(&mut observer));
+    let mut stuck = connect(&dir);
+    wait_for_record(&journal, "state", "Exited");
+    stuck.write_all(&encode_frame(&view_hello_cols(20)).unwrap()).unwrap();
+    wait_for_record(&journal, "end", "ViewedAfterExit");
+    let ended = std::time::Instant::now();
+    let seen = reader.join().unwrap();
+    assert!(seen.iter().any(|m| matches!(m, Message::ProgramState(ProgramState::Exited { .. }))), "the reader lost the state");
+    assert!(seen.iter().any(|m| matches!(m, Message::Closing)), "the reader lost Closing");
+    assert!(ended.elapsed() < Duration::from_secs(4), "the reader waited for the stuck client");
+    assert!(!session.exited(), "the session went away with the stuck client's queue unwritten");
+    while ended.elapsed() < Duration::from_secs(12) {
+        if session.exited() {
+            assert!(ended.elapsed() >= Duration::from_secs(4), "the client was left before its term: {:?}", ended.elapsed());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the session still waits for a client that takes nothing");
+}

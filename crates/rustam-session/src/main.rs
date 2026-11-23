@@ -177,15 +177,12 @@ enum Event {
     Paste,
     /// The end of the grace period after SIGTERM to the group (`rules::Event::GraceExpired`).
     Grace,
-    /// The end of the time the queues of the connections get to be written out after the end of the session.
+    /// The nearest time a closing connection runs out of the time it gets to take its queue (`conn::drain_round`).
     Drain,
 }
 
 /// How long the group gets to leave on SIGTERM before SIGKILL (the old hub's `GRACE`).
 const GRACE: std::time::Duration = std::time::Duration::from_secs(3);
-/// How long, after the end, a client that does not read gets to take what is queued for it. The session (the owner of
-/// the end) does not wait for it longer: the process and its unit must not hang on a suspended or stuck client.
-const DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct App {
     job: cgroup::Job,
@@ -206,8 +203,10 @@ struct App {
     paste_deadline: Option<std::time::Instant>,
     /// The end of a grace period `TermAll` has asked for and `grace_timer` has not yet armed.
     grace_due: Option<std::time::Instant>,
-    /// The end of the drain period `finish` has set and `drain_timer` has not yet armed.
-    drain_due: Option<std::time::Instant>,
+    /// The one-shot timer of the nearest term of a closing connection that does not progress, and the time it is armed
+    /// for (`drain_timer`).
+    drain_token: Option<RegistrationToken>,
+    drain_deadline: Option<std::time::Instant>,
     clipboard_loads: std::collections::VecDeque<core::ClipboardFormatter>,
     term: File,
     /// The end is decided (`finish`): nothing new is started, every connection writes out its queue and closes.
@@ -376,13 +375,23 @@ impl App {
         }
         Ok(())
     }
-    /// Arms the one-shot drain timer set by `finish`; run after every round of events.
+    /// The timer follows the nearest term among the closing connections that have bytes queued; run after every round
+    /// of events. A term only moves later (progress), so a timer that is armed for an earlier time stays: its event
+    /// runs the rule and this arms the next one.
     fn drain_timer(&mut self, handle: &calloop::LoopHandle<'_, App>) -> io::Result<()> {
-        if let Some(deadline) = self.drain_due.take() {
-            handle.insert_source(Timer::from_deadline(deadline), |_, _, app| {
+        let nearest = conn::nearest_term(conn::DRAIN, &self.conns.waiting());
+        match (self.drain_deadline, nearest) {
+            (Some(armed), Some(near)) if armed <= near => return Ok(()),
+            (None, None) => return Ok(()),
+            _ => (),
+        }
+        if let Some(token) = self.drain_token.take() { handle.remove(token); }
+        self.drain_deadline = nearest;
+        if let Some(deadline) = nearest {
+            self.drain_token = Some(handle.insert_source(Timer::from_deadline(deadline), |_, _, app| {
                 app.pending.push(Event::Drain);
                 TimeoutAction::Drop
-            }).map_err(|e| io::Error::other(format!("calloop: {}", e.error)))?;
+            }).map_err(|e| io::Error::other(format!("calloop: {}", e.error)))?);
         }
         Ok(())
     }
@@ -480,12 +489,12 @@ impl App {
         self.journal.record("end", "Session ended", &fields);
         self.broadcast_closing();
         self.ended = true;
-        // The queues get `DRAIN` to be written out; the event of the timer ends the process (`Event::Drain`).
-        self.drain_due = Some(std::time::Instant::now() + DRAIN);
+        // Each queue is written out while its client takes bytes: one that takes none for `DRAIN` is left, and only it
+        // (`Event::Drain`); the process exits when no connection is left.
         let ids: Vec<u64> = self.conns.peers.keys().copied().collect();
         for id in ids {
             if let Some(conn) = self.conns.peers.get_mut(&id) {
-                conn.closing = true;
+                conn.begin_closing();
                 if conn.flush().is_err() || conn.queued_empty() {
                     self.disconnect(id);
                 }
@@ -534,7 +543,7 @@ impl App {
             if let Some(old) = result.evict
                 && let Some(conn) = self.conns.peers.get_mut(&old)
             {
-                conn.closing = true;
+                conn.begin_closing();
                 if conn.flush().is_err() || conn.queued_empty() {
                     self.disconnect(old);
                 }
@@ -724,8 +733,14 @@ impl App {
                 self.execute(actions, None)?;
             }
             Event::Drain => {
-                // The end is recorded in `finish`; a client that has not taken its queue by now is left.
-                self.done = true;
+                // The end is recorded in `finish`. A closing client that took no byte for `DRAIN` is left; the others
+                // go on, and `drain_timer` arms the next term after this round.
+                self.drain_token = None;
+                self.drain_deadline = None;
+                let round = conn::drain_round(std::time::Instant::now(), conn::DRAIN, &self.conns.waiting());
+                for id in round.dropped {
+                    self.disconnect(id);
+                }
             }
             Event::Paste => {
                 self.paste_token = None;
@@ -863,7 +878,8 @@ fn run(mut args: Args) -> io::Result<()> {
         paste_token: None,
         paste_deadline: None,
         grace_due: None,
-        drain_due: None,
+        drain_token: None,
+        drain_deadline: None,
         clipboard_loads: std::collections::VecDeque::new(),
         term,
         ended: false,
