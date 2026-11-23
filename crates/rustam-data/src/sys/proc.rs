@@ -149,7 +149,7 @@ pub fn run_bounded(mut command: Command, input: Option<&[u8]>, timeout: Duration
     command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0);
     let mut child = command.spawn()?;
     let group = child.id() as i32;
-    running().push(group);
+    running().push((group, None));
     if let (Some(mut stdin), Some(bytes)) = (child.stdin.take(), input) { let _ = stdin.write_all(bytes); }
     let mut pipes = [Pipe::new(child.stdout.take()), Pipe::new(child.stderr.take())];
     let stop = |signal: i32| unsafe { libc::killpg(group, signal); }; // SAFETY: plain syscall; the group is the helper's own
@@ -197,13 +197,63 @@ pub fn run_bounded(mut command: Command, input: Option<&[u8]>, timeout: Duration
 /// The process groups of the helpers `run_bounded` is waiting for now. A group is put here when its helper has started
 /// and taken out (under the same lock) just before the helper is collected: until then the number cannot name anything
 /// else, so `stop_helpers` never signals a stranger.
-static RUNNING: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
-fn running() -> std::sync::MutexGuard<'static, Vec<i32>> { RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+/// Each entry is `(group, told)`: `told` is the instant until which `stop_helpers` gave the group to leave (it has been
+/// sent SIGTERM), `None` while nobody has asked. The worker that waits for the helper is the one owner of its entry: only
+/// `reap` takes it out, and it does so under the lock, just before the leader is collected.
+static RUNNING: std::sync::Mutex<Vec<(i32, Option<Instant>)>> = std::sync::Mutex::new(Vec::new());
+fn running() -> std::sync::MutexGuard<'static, Vec<(i32, Option<Instant>)>> { RUNNING.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
 /// Notified by `reap` each time a group leaves `RUNNING`: the event `stop_helpers` waits for.
 static LEFT: std::sync::Condvar = std::sync::Condvar::new();
-/// Collect the helper of `group`; the group leaves the list first.
+
+/// Pidfds of the live (not zombie) processes of `group`, other than its leader: the members that may have outlived it.
+/// A pidfd names the process it was opened on, so waiting on it can never be fooled by a number that is reused.
+fn members(group: i32) -> Vec<OwnedFd> {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+    dir.flatten().filter_map(|entry| {
+        let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+        let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+        // after the command name (it may hold ')'): state, ppid, pgrp
+        let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+        let (state, _, pgrp) = (fields.next()?, fields.next()?, fields.next()?);
+        (pid != group && pgrp.parse() == Ok(group) && !matches!(state, "Z" | "X" | "x")).then(|| pidfd(pid)).flatten()
+    }).collect()
+}
+
+/// Wait, on the members' own exit events, until every member of `group` has gone or `until` has come.
+fn follow_group(group: i32, until: Instant) {
+    let mut pending = members(group);
+    while !pending.is_empty() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return; }
+        let mut fds: Vec<libc::pollfd> = pending.iter().map(|fd| libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }).collect();
+        // SAFETY: `fds` is a valid array of `fds.len()` pollfd for the duration of the call.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, left.as_millis().min(i32::MAX as u128 - 1) as i32 + 1) };
+        if ready < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted { continue; }
+            return;
+        }
+        if ready == 0 { return; }
+        let mut at = 0;
+        pending.retain(|_| { let gone = fds[at].revents != 0; at += 1; !gone });
+    }
+}
+
+/// Collect the helper of `group`; the group leaves the list first. A group nobody has told to stop leaves at once
+/// (what a helper left behind on a normal exit is by design not waited for). A group `stop_helpers` has told is first
+/// followed by its members to the end of its grace and then killed whole — the leader is not collected yet, so its
+/// number still names this group and nothing else — and only then does it leave the list.
 fn reap(child: &mut std::process::Child, group: i32) -> io::Result<ExitStatus> {
-    running().retain(|g| *g != group);
+    let mut list = running();
+    let told = list.iter().find(|(g, _)| *g == group).and_then(|(_, told)| *told);
+    if let Some(until) = told {
+        drop(list);
+        follow_group(group, until);
+        list = running();
+        // SAFETY: plain syscall; the leader is not collected, so the number names no other group.
+        unsafe { libc::killpg(group, libc::SIGKILL); }
+    }
+    list.retain(|(g, _)| *g != group);
+    drop(list);
     LEFT.notify_all();
     child.wait()
 }
@@ -215,16 +265,23 @@ fn reap(child: &mut std::process::Child, group: i32) -> io::Result<ExitStatus> {
 /// `spawn_detached` (what the owner opened, a session's launcher) are not touched. Returns how many groups were told.
 /// With no helper running it returns at once.
 pub fn stop_helpers() -> usize {
-    let groups = running();
+    let mut groups = running();
     let told = groups.len();
+    let until = Instant::now() + GRACE;
     // SAFETY: plain syscall; each group is a helper's own and is not collected while it is in the list (the lock is held).
-    for group in groups.iter() { unsafe { libc::killpg(*group, libc::SIGTERM); } }
+    for (group, at) in groups.iter_mut() { unsafe { libc::killpg(*group, libc::SIGTERM); } at.get_or_insert(until); }
     let (groups, _) = LEFT.wait_timeout_while(groups, GRACE, |groups| !groups.is_empty())
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     // SAFETY: as above; the lock is held again.
-    for group in groups.iter() { unsafe { libc::killpg(*group, libc::SIGKILL); } }
+    for (group, _) in groups.iter() { unsafe { libc::killpg(*group, libc::SIGKILL); } }
     told
 }
+
+/// Ends the helpers when it is dropped, a panic's unwinding included: the owner of the helpers keeps one for as long as
+/// it may start them, and what a broken pass leaves behind is stopped by the unwinding itself. `stop_helpers` is
+/// idempotent, so the ordered way out may call it too.
+pub struct StopHelpersOnDrop;
+impl Drop for StopHelpersOnDrop { fn drop(&mut self) { stop_helpers(); } }
 
 
 #[cfg(test)]
