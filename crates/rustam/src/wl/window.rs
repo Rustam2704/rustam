@@ -755,6 +755,9 @@ pub fn run(
     let Some(guard) = before_window(&handle)? else {
         return Ok(Stats::default());
     };
+    // Declared after `guard`, so on a panic's unwinding it drops first: the helpers of `run_bounded` end before the
+    // single-instance claim gives the bus name back, and `leave` (the state written, the content closed) is not run.
+    let helpers = rustam_data::sys::proc::StopHelpersOnDrop;
     let conn = Connection::connect_to_env()?;
     let (globals, queue) = registry_queue_init(&conn)?;
     let qh = queue.handle();
@@ -869,7 +872,7 @@ pub fn run(
     })();
     // `leave` sends the window's destroy requests itself (its flush): when the process goes on (the import-error window
     // is followed by the main window) the old window is off the screen before the new one comes.
-    let stats = leave(win, guard, &conn);
+    let stats = leave(win, helpers, guard, &conn);
     outcome?;
     Ok(stats)
 }
@@ -888,7 +891,10 @@ pub fn run(
 ///
 /// The loop goes last, when `run` returns: with it the channels of the workers close, and a worker that is still
 /// reading finds nobody to give its answer to.
-fn leave(win: Win, mut guard: Guard, conn: &Connection) -> Stats {
+///
+/// A panic of the loop never reaches `leave`: the unwinding drops `helpers` (step 3 alone) and then `guard` (step 4),
+/// and writes no state from a broken pass.
+fn leave(win: Win, helpers: rustam_data::sys::proc::StopHelpersOnDrop, mut guard: Guard, conn: &Connection) -> Stats {
     guard.closing();
     let stats = {
         let mut win = win;
@@ -903,7 +909,7 @@ fn leave(win: Win, mut guard: Guard, conn: &Connection) -> Stats {
     // The requests that destroy the window are only queued so far: they are sent now, so the window is off the screen
     // before the wait for the helpers (a flush that fails means the compositor is gone, and the window with it).
     let _ = conn.flush();
-    rustam_data::sys::proc::stop_helpers();
+    drop(helpers);
     drop(guard);
     stats
 }
