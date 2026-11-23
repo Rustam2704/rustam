@@ -183,7 +183,13 @@ fn empty_trash_guarded(paths: &Paths, main_window: bool, trash: &Path, empty: im
 /// after each removal (a test makes its entry there).
 fn empty_trash_listed(config: &Path, trash: &Path, mut released: impl FnMut()) -> io::Result<store::sessions_fs::TrashUsage> {
     let listed = {
-        let _lock = settings_lock(config)?;
+        // No settings folder yet: no window has written anything of rustam here, so there is no trash to empty (every
+        // writer takes this very lock and would be refused the same way).
+        let _lock = match settings_lock(config) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(store::sessions_fs::TrashUsage::default()),
+            Err(error) => return Err(error),
+        };
         store::sessions_fs::trash_snapshot(trash)?
     };
     released();
@@ -274,7 +280,7 @@ fn set_aside_in(config: &Path, access: Access, secs: u64) -> io::Result<Aside> {
         }
     }
     fs::remove_file(&file)?;
-    fs::File::open(config)?.sync_all()?;
+    crate::trash::sync_dir(config)?;
     Ok(Aside::Moved(bad))
 }
 
@@ -667,12 +673,54 @@ mod tests {
         said(move_guard_for(&real, false, &real_trash), TEST_WINDOW);
     }
 
-    /// Is the writers' lock of `config` free right now? A try, not a wait: a held lock fails the test, not hangs it.
+    /// Is the writers' lock of `config` free? Asked as a writer asks: another thread takes it WITH waiting (and lets it
+    /// go at once), and the test says it is free when that thread got it. A try without waiting would see a lock that a
+    /// neighbouring test's `fork` still holds for the moments before its `exec` (a child holds a copy of every
+    /// descriptor until then) and fail for a reason that is none of this test's. A lock that stays held fails the test
+    /// after a long wait, as a hang.
     fn lock_is_free(config: &Path) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let config = config.to_path_buf();
+        std::thread::spawn(move || { let _ = tx.send(settings_lock(&config).is_ok()); });
+        rx.recv_timeout(std::time::Duration::from_secs(120)).expect("the test hangs: the writers' lock was not given in 120 s")
+    }
+
+    /// The writers' lock must not follow a child process into its `exec` (a helper of the window, such as a summary's
+    /// `claude -p`, would hold it for its whole life): its descriptor is close-on-exec.
+    #[test]
+    fn the_writers_lock_is_close_on_exec() {
         use std::os::fd::AsRawFd;
-        let folder = fs::File::open(config).unwrap();
-        // SAFETY: `folder` is an open descriptor owned here; the lock goes with it.
-        unsafe { libc::flock(folder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+        let root = temp("lock-cloexec");
+        let lock = settings_lock(&root).unwrap();
+        // SAFETY: `lock` is an open descriptor owned here.
+        let flags = unsafe { libc::fcntl(lock.as_raw_fd(), libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0, "the descriptor of the lock is not close-on-exec ({flags})");
+    }
+
+    /// No settings folder yet: there is no trash of this window to empty, and asking is no error (and makes nothing).
+    #[test]
+    fn emptying_the_trash_before_the_settings_folder_exists_is_an_empty_result() {
+        let root = temp("empty-no-config");
+        let (config, trash) = (root.join("config"), root.join("trash"));
+        let removed = empty_trash_listed(&config, &trash, || panic!("nothing was listed")).unwrap();
+        assert_eq!((removed.entries, removed.bytes), (0, 0));
+        assert!(!config.exists() && !trash.exists(), "nothing is made");
+        // A settings folder that is there but cannot be locked is still an error.
+        fs::write(&config, "a file").unwrap();
+        assert!(empty_trash_listed(&config, &trash, || {}).is_err());
+    }
+
+    /// The folder is synced by the crate's one rule (`trash::sync_dir`), after the file has gone from its old name.
+    #[test]
+    fn setting_the_registry_aside_syncs_the_folder_by_the_crates_rule() {
+        let root = temp("aside-sync");
+        let config = root.join("config");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("projects.json"), b"{ garbage").unwrap();
+        crate::trash::SYNCED.with(|s| s.borrow_mut().clear());
+        assert!(matches!(set_aside_in(&config, Access::Granted(Why::Copy), 9).unwrap(), Aside::Moved(_)));
+        let synced = crate::trash::SYNCED.with(|s| s.borrow().clone());
+        assert_eq!(synced, vec![config.clone()]);
     }
 
     /// "Empty…" removes the entries the trash held when it began: a copy a deletion puts there while it runs is the

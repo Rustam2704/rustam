@@ -180,7 +180,7 @@ pub fn fit_base(base: OsString) -> OsString {
 #[cfg(test)]
 thread_local! {
     /// What `sync` and `sync_dir` were asked to put on disk in this thread, in order.
-    static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// `fsync` of the open file `f` that lies at `path`.
