@@ -91,7 +91,9 @@ fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv) -> Result
         "--cols".into(), request.cols.to_string(), "--rows".into(), request.rows.to_string(),
         "--cell-w".into(), request.cell_w.to_string(), "--cell-h".into(), request.cell_h.to_string()];
     if request.claude { command.push("--claude".into()); }
-    for (name, value) in &inherited.raw { command.push("--env-hex".into()); command.push(names::env_hex_arg(name, value)); }
+    // The values go in a private file of the session's directory (`write_env_file`), never in the command line, which
+    // every user of the machine can read in /proc.
+    if !inherited.raw.is_empty() { command.push("--env-file".into()); }
     command.push("--".into());
     command.extend(program);
     let mut properties = session_properties(SessionUnit { id, project_dir: project, launch_name: &request.launch_name,
@@ -99,20 +101,67 @@ fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv) -> Result
     add_environment(&mut properties, &extra_env)?;
     Ok(properties)
 }
+/// The session's runtime directory: the `RuntimeDirectory=` of its unit, `<runtime root>/rustam/s/<id>`.
+fn session_dir(runtime_root: &Path, id: &str) -> Result<PathBuf, String> {
+    Ok(runtime_root.join(names::runtime_directory(id).ok_or("invalid session id")?))
+}
+/// Writes the variables of `raw` to the file `env` of the session's runtime directory `dir`, which it creates (0700):
+/// the file is new (`O_EXCL`, no symlink followed) and for its owner only (0600). The window made both, so it owns them
+/// until the unit runs; on a failure here nothing it made stays. A directory or file that was there already is an
+/// error and is left alone.
+fn write_env_file(dir: &Path, raw: &[(OsString, OsString)]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if let Some(parent) = dir.parent() { std::fs::create_dir_all(parent)?; }
+    std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+    let file = dir.join(names::ENV_FILE);
+    let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&file)
+        .and_then(|mut f| {
+            let text: String = raw.iter().map(|(name, value)| names::env_hex_arg(name, value) + "\n").collect();
+            f.write_all(text.as_bytes()).inspect_err(|_| { let _ = std::fs::remove_file(&file); })
+        });
+    if written.is_err() { let _ = std::fs::remove_dir(dir); }
+    written
+}
+/// Takes back what `write_env_file` made, when the unit did not start.
+fn remove_env_file(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(names::ENV_FILE));
+    let _ = std::fs::remove_dir(dir);
+}
+/// One try of a start: makes the properties of the unit and, when there are variables for the session's file, the file
+/// (in the directory under `runtime_root`); `send` starts the unit. A unit that did not start leaves no file: the
+/// window made it and takes it back. `Err` is a failure before anything was sent, `Ok(Err)` the answer of `send`.
+fn attempt<T, E>(request: &SessionRequest, id: &str, inherited: &LaunchEnv, runtime_root: Option<&Path>,
+    send: impl FnOnce(Vec<(String, PropValue)>) -> Result<T, E>) -> Result<Result<T, E>, String> {
+    let properties = prepared(request, id, inherited)?;
+    let dir = if inherited.raw.is_empty() { None } else {
+        let dir = session_dir(runtime_root.ok_or("XDG_RUNTIME_DIR is not set")?, id)?;
+        write_env_file(&dir, &inherited.raw).map_err(|e| format!("{}: {e}", dir.display()))?;
+        Some(dir)
+    };
+    let sent = send(properties);
+    if let (Err(_), Some(dir)) = (&sent, &dir) { remove_env_file(dir); }
+    Ok(sent)
+}
 /// `next_id`: the id of each try (a taken unit name is tried again, three times in all, with the next one).
 fn start_with_proxy(proxy: &zbus::blocking::Proxy<'_>, request: &SessionRequest, mut next_id: impl FnMut() -> Result<String, String>) -> Result<(PendingSession, OwnedObjectPath), StartError> {
     let inherited_env = unit_env(env::vars_os());
-    for attempt in 0..3 {
+    let runtime_root = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    for attempt_no in 0..3 {
         let id = next_id()?;
         let unit = names::session_unit(&id).ok_or("invalid session id")?;
-        let properties = units::dbus_properties(prepared(request, &id, &inherited_env)?)?;
-        let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
-        let path: OwnedObjectPath = match proxy.call("StartTransientUnit", &(unit.as_str(), "fail", properties, aux)) {
+        let sent = attempt(request, &id, &inherited_env, runtime_root.as_deref(), |properties| {
+            let properties = units::dbus_properties(properties)?;
+            let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
+            proxy.call::<_, _, OwnedObjectPath>("StartTransientUnit", &(unit.as_str(), "fail", properties, aux))
+                .map_err(|error| if unit_exists(&error) { StartError::NameTaken } else { StartError::Message(error.to_string()) })
+        })?;
+        let path = match sent {
             Ok(path) => path,
-            Err(error) if unit_exists(&error) => {
-                if attempt < 2 { continue; } return Err(StartError::NameTaken);
+            Err(StartError::NameTaken) => {
+                if attempt_no < 2 { continue; } return Err(StartError::NameTaken);
             }
-            Err(error) => return Err(StartError::Message(error.to_string())),
+            Err(error) => return Err(error),
         };
         let job = path.as_str().rsplit('/').next().and_then(|n| n.parse().ok()).ok_or("invalid systemd job path")?;
         return Ok((PendingSession { id, job }, path));
@@ -226,9 +275,47 @@ mod tests {
         assert!(!env.iter().any(|entry| entry.starts_with("BAD_VALUE")), "{env:?}");
         let Some((_, PropValue::Strings(exec))) = properties.iter().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
         let split = exec.iter().position(|a| a == "--").expect("no -- in the session command");
-        let hex: Vec<&str> = exec[..split].windows(2).filter(|w| w[0] == "--env-hex").map(|w| w[1].as_str()).collect();
-        assert_eq!(hex, vec!["4241445f56414c5545=61ff62", "61ff62=78"], "{exec:?}");
+        assert!(exec[..split].iter().any(|a| a == "--env-file"), "{exec:?}");
+        assert!(!exec.iter().any(|a| a == "--env-hex" || a.contains("4241445f56414c5545") || a.contains("61ff62")), "{exec:?}");
         assert!(exec[..split].iter().all(|a| a.is_ascii()), "{exec:?}");
+        // Nothing for the file: no key either.
+        let plain = prepared(&request(false), "abc123def456", &unit_env(vec![("PATH".into(), "/bin".into())])).unwrap();
+        let Some((_, PropValue::Strings(exec))) = plain.iter().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
+        assert!(!exec.iter().any(|a| a == "--env-file" || a == "--env-hex"), "{exec:?}");
+    }
+    #[test]
+    fn the_variables_go_to_a_private_file_and_a_failed_try_takes_it_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let root_dir = rustam_testdir::TestDir::new("launch", "env-file");
+        let root: &Path = &root_dir;
+        let inherited = unit_env(vec![("PATH".into(), "/bin".into()), ("BAD_VALUE".into(), bad())]);
+        let dir = root.join("rustam/s/abc123def456");
+        let sent = attempt(&request(false), "abc123def456", &inherited, Some(root), |properties| {
+            // At the moment the unit is sent the file is there, for its owner only, and the command line has no value.
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!((mode(&dir), mode(&dir.join("env"))), (0o700, 0o600));
+            assert_eq!(std::fs::read_to_string(dir.join("env")).unwrap(), "4241445f56414c5545=61ff62\n");
+            let Some((_, PropValue::Strings(exec))) = properties.iter().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
+            assert!(exec.iter().any(|a| a == "--env-file") && !exec.iter().any(|a| a == "--env-hex" || a.contains("61ff62")), "{exec:?}");
+            Err::<(), _>("refused")
+        }).unwrap();
+        assert_eq!(sent, Err("refused"));
+        assert!(!dir.exists(), "the failed try left its directory");
+        // A started unit owns the directory from then on: the window leaves it.
+        attempt(&request(false), "abc123def456", &inherited, Some(root), |_| Ok::<_, ()>(())).unwrap().unwrap();
+        assert!(dir.join("env").is_file());
+        // A file that is there already is not overwritten, and not taken away by the failure.
+        let again = attempt(&request(false), "abc123def456", &inherited, Some(root), |_| Ok::<_, ()>(()));
+        assert!(again.is_err());
+        assert!(dir.join("env").is_file());
+    }
+    #[test]
+    fn no_variables_for_the_file_no_file() {
+        let root_dir = rustam_testdir::TestDir::new("launch", "no-env-file");
+        let root: &Path = &root_dir;
+        let inherited = unit_env(vec![("PATH".into(), "/bin".into())]);
+        attempt(&request(false), "abc123def456", &inherited, Some(root), |_| Ok::<_, ()>(())).unwrap().unwrap();
+        assert!(!root.join("rustam").exists());
     }
     #[test]
     fn a_taken_unit_name_is_told_by_the_error_name_in_any_language() {

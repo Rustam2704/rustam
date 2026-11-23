@@ -26,6 +26,10 @@ pub fn runtime_directory(id: &str) -> Option<String> {
     valid_id(id).then(|| format!("rustam/s/{id}"))
 }
 
+/// The file in the session's runtime directory that carries the program's environment variables a unit cannot hold
+/// (`--env-file`): one [`env_hex_arg`] line per variable.
+pub const ENV_FILE: &str = "env";
+
 pub fn socket_path(runtime_dir: &Path, id: &str) -> Option<PathBuf> {
     Some(runtime_dir.join(runtime_directory(id)?).join("sock"))
 }

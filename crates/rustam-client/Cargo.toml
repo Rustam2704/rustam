@@ -7,6 +7,7 @@ edition.workspace = true
 rustam-proto = { path = "../rustam-proto" }
 zbus.workspace = true
 calloop.workspace = true
+libc.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

@@ -1275,6 +1275,7 @@ name = "rustam-client"
 version = "0.1.0"
 dependencies = [
  "calloop",
+ "libc",
  "rustam-proto",
  "rustam-testdir",
  "serde_json",
