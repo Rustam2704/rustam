@@ -171,16 +171,26 @@ fn validate_with(places: &crate::load::Places, session: &SessionMeta, bg_ids: &[
     Ok(Validated { source: jsonl, sibling, seen })
 }
 /// Copies a file or a folder with everything in it. Every copied file and folder is on disk when this returns: the
-/// callers delete the original next, and a copy that a power cut can still take away is no copy.
+/// callers delete the original next, and a copy that a power cut can still take away is no copy. Only folders and
+/// plain files are copied, judged by what the entry itself is (`symlink_metadata`, a link is not followed): a link, a
+/// pipe, a socket or a device makes the whole copy refuse, with the entry's path, before it is opened (opening a pipe
+/// waits for a writer for ever) — skipping it would let the caller delete the original and with it the entry. The
+/// callers remove what they had copied so far; the original is untouched.
 fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
-    if source.is_dir() {
+    let kind = fs::symlink_metadata(source)?.file_type();
+    if kind.is_dir() {
         fs::create_dir_all(target)?;
         for item in fs::read_dir(source)? {
             let item = item?;
-            if item.file_type()?.is_symlink() { return Err(io::Error::other("Symlinks in session data are unsupported")); }
             copy_tree(&item.path(), &target.join(item.file_name()))?;
         }
-    } else { fs::copy(source, target)?; }
+    } else if kind.is_file() {
+        fs::copy(source, target)?;
+    } else if kind.is_symlink() {
+        return Err(io::Error::other(format!("Symlinks in session data are unsupported: {}", source.display())));
+    } else {
+        return Err(io::Error::other(format!("Pipes, sockets and devices in session data are unsupported: {}", source.display())));
+    }
     fs::File::open(target)?.sync_all()
 }
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
@@ -304,6 +314,23 @@ pub fn move_to_with_bg(places: &crate::load::Places, session: &SessionMeta, targ
     let target = fs::canonicalize(target_project_path)?;
     move_validated(session, &target, &checked, &claude_dir(places).join("projects"), &trash_root(places))
 }
+/// `line` (one transcript line, its line end included) with the value of its top-level `cwd` replaced by `new_cwd`, when
+/// that value is the string `old_cwd`; `None` when the line is to be copied as it is (not JSON, not an object, no
+/// top-level `cwd`, another value). The transcript is Claude Code's file and the owner resumes the conversation from
+/// it: the parse only finds where the value lies (`RawValue` is the value's own text), and every other byte of the line
+/// — key order, spaces, escapes, number spelling, the line end — stays as it was.
+fn with_cwd(line: &[u8], old_cwd: &str, new_cwd: &str) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(line).ok()?;
+    let top: std::collections::BTreeMap<String, &serde_json::value::RawValue> = serde_json::from_str(text).ok()?;
+    let value = top.get("cwd")?.get();
+    if serde_json::from_str::<String>(value).ok()? != old_cwd { return None; }
+    let start = value.as_ptr() as usize - text.as_ptr() as usize;
+    let mut out = Vec::with_capacity(line.len() + new_cwd.len());
+    out.extend_from_slice(&line[..start]);
+    out.extend_from_slice(serde_json::to_string(new_cwd).ok()?.as_bytes());
+    out.extend_from_slice(&line[start + value.len()..]);
+    Some(out)
+}
 fn move_validated(session: &SessionMeta, target: &Path, checked: &Validated,
     projects_root: &Path, trash_root: &Path) -> io::Result<PathBuf> {
     let Validated { source, sibling, seen } = checked;
@@ -316,20 +343,6 @@ fn move_validated(session: &SessionMeta, target: &Path, checked: &Validated,
     if dest.exists() || dest_sibling.exists() { return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Session already exists in target")); }
     let old_cwd = session.cwd.to_string_lossy();
     let new_cwd = target.to_string_lossy();
-    let mut data = Vec::new();
-    for line in BufReader::new(fs::File::open(source)?).split(b'\n') {
-        let line = line?;
-        if line.is_empty() { continue; }
-        // Only a line whose top-level cwd is the old project is re-serialised; every other byte is copied as is.
-        let rewritten = serde_json::from_slice::<serde_json::Value>(&line).ok().and_then(|mut val| {
-            let obj = val.as_object_mut()?;
-            if obj.get("cwd").and_then(|v| v.as_str()) != Some(old_cwd.as_ref()) { return None; }
-            obj.insert("cwd".into(), serde_json::Value::String(new_cwd.to_string()));
-            serde_json::to_string(&val).ok()
-        });
-        match rewritten { Some(text) => data.extend_from_slice(text.as_bytes()), None => data.extend_from_slice(&line) }
-        data.push(b'\n');
-    }
     let trash = trash_copy(session, source, sibling, trash_root, Some(target))?;
     fs::create_dir_all(&dir)?;
     let tmp = dir.join(format!(".{}.{}.tmp", session.id, std::process::id()));
@@ -339,11 +352,19 @@ fn move_validated(session: &SessionMeta, target: &Path, checked: &Validated,
         // original (Claude Code writes them 0600)
         let _ = fs::remove_file(&tmp);
         let mode = fs::metadata(source)?.permissions().mode() & 0o777;
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
+        let file = fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&tmp)?;
         file.set_permissions(fs::Permissions::from_mode(mode))?; // exactly the original's, whatever the umask
-        file.write_all(&data)?;
-        file.sync_all()?;
-        Ok(())
+        // line by line, never the whole transcript in memory; the new file is complete on disk before it is named
+        let mut out = io::BufWriter::new(file);
+        let mut input = BufReader::new(fs::File::open(source)?);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if input.read_until(b'\n', &mut line)? == 0 { break; }
+            match with_cwd(&line, &old_cwd, &new_cwd) { Some(text) => out.write_all(&text)?, None => out.write_all(&line)? }
+        }
+        out.flush()?;
+        out.get_ref().sync_all()
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
@@ -463,6 +484,42 @@ mod tests {
         assert_eq!(val["nested"]["cwd"], old);
         assert_eq!(val["message"]["content"], format!("my cwd is {old}"));
     }
+    /// The moved transcript is the original byte for byte except the value of the top-level `cwd` that named the old
+    /// project: odd key order, spaces, escapes, number spelling, garbage, a line with no `cwd`, empty lines, a CRLF
+    /// line end and a last line without a line end all stay as they were.
+    #[test]
+    fn a_move_changes_only_the_cwd_value_and_every_other_byte_stays() {
+        let root = crate::test_dir::TestDir::new("sessions-fs", "move-byte-exact");
+        let source_cwd = root.join("source"); let target_cwd = root.join("target");
+        fs::create_dir_all(&source_cwd).unwrap(); fs::create_dir_all(&target_cwd).unwrap();
+        let projects = root.join("claude/projects"); let trash = root.join("data/trash");
+        let source_dir = projects.join(encode(&source_cwd)); fs::create_dir_all(&source_dir).unwrap();
+        let transcript = source_dir.join("exact-id.jsonl");
+        let (old, new) = (source_cwd.display().to_string(), target_cwd.display().to_string());
+        let lines = |cwd: &str| [
+            format!("{{\"type\" : \"user\",   \"cwd\" :  \"{cwd}\" , \"message\":{{\"content\":\"é \\\"q\\\" \\u00e9 \\\\ {old}\"}}, \"n\": 1.50, \"x\":[1, 2 ]}}\n"),
+            format!("not json {{\"cwd\":\"{old}\"}}\n"),
+            "{\"type\":\"assistant\", \"z\":1e3}\n".to_string(),
+            "\n".to_string(),
+            format!("{{\"cwd\":\"{old}/nested\",\"nested\":{{\"cwd\":\"{old}\"}}}}\n"),
+            format!("{{\"b\":2,\"cwd\":\"{cwd}\",\"a\":1}}\r\n"),
+            format!("{{\"a\":\"\\u0000\",\"cwd\":\"{cwd}\"}}"),
+        ].concat();
+        fs::write(&transcript, lines(&old)).unwrap();
+        let meta = super::super::index::parse_session(&transcript).unwrap();
+        let dest = move_validated(&meta, &target_cwd, &checked(&transcript, &source_dir.join("exact-id")), &projects, &trash).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), lines(&new).into_bytes());
+    }
+    #[test]
+    fn with_cwd_replaces_only_a_top_level_cwd_string_equal_to_the_old_one() {
+        let line = |cwd: &str| format!("{{ \"cwd\":{cwd} ,\"k\":\"v\"}}\n").into_bytes();
+        // the old value is spelled with escapes in the line; the new one needs escaping too
+        assert_eq!(with_cwd(&line(r#""/a \"q\" ü""#), "/a \"q\" ü", "/b \"x\"").unwrap(), line(r#""/b \"x\"""#));
+        assert_eq!(with_cwd(&line(r#""/other""#), "/a", "/b"), None);
+        assert_eq!(with_cwd(&line("7"), "7", "/b"), None);
+        assert_eq!(with_cwd(b"[\"cwd\"]\n", "/a", "/b"), None);
+        assert_eq!(with_cwd(b"\xff{\"cwd\":\"/a\"}", "/a", "/b"), None);
+    }
     #[test]
     #[cfg(unix)]
     fn a_move_that_cannot_remove_the_source_keeps_both_copies() {
@@ -508,6 +565,42 @@ mod tests {
         fs::remove_file(sibling.join("link")).unwrap();
         let kept = delete_validated(&meta, &checked(&transcript, &sibling), &trash).unwrap();
         assert!(kept.join("half-id.jsonl").is_file() && kept.join("manifest.json").is_file() && !transcript.exists());
+    }
+    /// A pipe or a socket in the session folder is refused at once: opening a pipe waits for a writer for ever, and
+    /// the copy runs under the writers' lock of the settings folder. Nothing of the session is removed or kept half-copied.
+    #[test]
+    #[cfg(unix)]
+    fn a_pipe_or_a_socket_in_the_session_folder_refuses_the_delete_and_the_move_without_opening_it() {
+        use std::os::unix::{ffi::OsStrExt, fs::{FileTypeExt, OpenOptionsExt}};
+        let root = crate::test_dir::TestDir::new("sessions-fs", "special-files");
+        let (meta, transcript, sibling, projects, trash, target) = one_session(&root, "pipe-id");
+        let fifo = sibling.join("pipe");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        // the test folder's path is longer than a socket address may be: bind through the open folder's short name
+        let folder = fs::File::open(&sibling).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(format!("/proc/self/fd/{}/sock", std::os::fd::AsRawFd::as_raw_fd(&folder))).unwrap();
+        assert!(fs::symlink_metadata(sibling.join("sock")).unwrap().file_type().is_socket());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let work = {
+            let (meta, seen_at_check, trash, projects, target) = (meta.clone(), checked(&transcript, &sibling), trash.clone(), projects.clone(), target.clone());
+            std::thread::spawn(move || {
+                let deleted = delete_validated(&meta, &seen_at_check, &trash).map(|_| ());
+                let moved = move_validated(&meta, &target, &seen_at_check, &projects, &trash).map(|_| ());
+                sender.send((deleted, moved)).unwrap();
+            })
+        };
+        let answer = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        if answer.is_err() { let _ = fs::OpenOptions::new().write(true).custom_flags(libc::O_NONBLOCK).open(&fifo); } // let the stuck copy go
+        let (deleted, moved) = answer.expect("the copy opened a pipe and waits for a writer");
+        work.join().unwrap();
+        for error in [deleted.unwrap_err(), moved.unwrap_err()] {
+            assert!(error.to_string().starts_with("Pipes, sockets and devices in session data are unsupported"), "{error}");
+        }
+        assert!(transcript.is_file() && sibling.join("tool.txt").is_file(), "nothing of the session was removed");
+        assert!(!projects.join(encode(&target)).join("pipe-id.jsonl").exists() && !projects.join(encode(&target)).join("pipe-id").exists(), "nothing is left at the destination");
+        assert_eq!(fs::read_dir(&trash).unwrap().count(), 0, "no half-made copy is left in the trash");
     }
     #[test]
     #[cfg(unix)]

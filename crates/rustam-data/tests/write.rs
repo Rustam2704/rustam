@@ -129,6 +129,41 @@ fn a_write_waits_for_another_writer_of_the_folder() {
     assert_eq!(raw["session_names"]["sess-1"], "first");
 }
 
+/// Moving a conversation is a write of the same kind as deleting one: it waits for another writer of the settings
+/// folder, and nothing of it (lookup, copy, removal of the source) happens while that writer holds the lock.
+#[test]
+fn a_move_waits_for_another_writer_of_the_folder() {
+    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+    let (root, paths) = sandbox("move-locked");
+    let (from, to) = (project_dir(&root, "from"), project_dir(&root, "to"));
+    let source_dir = paths.claude.join("projects").join(from.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect::<String>());
+    fs::create_dir_all(&source_dir).unwrap();
+    let transcript = source_dir.join("move-id.jsonl");
+    fs::write(&transcript, format!("{{\"cwd\":\"{}\",\"type\":\"user\",\"message\":{{\"content\":\"hi\"}}}}\n", from.display())).unwrap();
+    // the move refuses a transcript written in the last minute
+    let past = libc::timespec { tv_sec: 1_000_000, tv_nsec: 0 };
+    let c_path = std::ffi::CString::new(transcript.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a NUL-terminated path and `[past, past]` two valid timespecs.
+    assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), [past, past].as_ptr(), 0) }, 0);
+    let mut registry = Registry::open(&places(&root, &paths), &access(&paths, false)).expect("open on a copy");
+    let other = fs::File::open(&paths.config).unwrap();
+    // SAFETY: `other` is an open descriptor of the settings folder.
+    assert_eq!(unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_EX) }, 0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let released = std::time::Instant::now();
+        drop(other);
+        sender.send(released).unwrap();
+    });
+    let dest = registry.move_session("move-id", &to, &[]).expect("the move");
+    let moved = std::time::Instant::now();
+    let released = receiver.recv().unwrap();
+    holder.join().unwrap();
+    assert!(moved >= released, "the move went on while another writer held the folder");
+    assert!(dest.is_file() && !transcript.exists());
+}
+
 #[test]
 fn denied_open_changes_nothing() {
     let (root, paths) = sandbox("denied");
