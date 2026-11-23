@@ -23,17 +23,31 @@ pub fn list_in(root: &Path) -> TrashList {
     let Ok(folders) = fs::read_dir(root) else { return list };
     for folder in folders {
         let Ok(folder) = folder else { list.unreadable += 1; continue };
+        // a deletion that is being written now (`sessions_fs::trash_copy` names its entry only when it is complete) is
+        // no entry yet and no broken copy either
+        if folder.file_name().to_string_lossy().starts_with('.') { continue; }
         if !folder.file_type().is_ok_and(|kind| kind.is_dir()) { list.unreadable += 1; continue; }
         let path = folder.path();
         let Ok(bytes) = fs::read(path.join("manifest.json")) else { list.unreadable += 1; continue };
         let Ok(manifest) = serde_json::from_slice::<TrashManifest>(&bytes) else { list.unreadable += 1; continue };
         let mut paths = vec![manifest.path.clone()];
         if path.join(&manifest.id).is_dir() { paths.push(manifest.path.parent().unwrap_or(Path::new("")).join(&manifest.id)); }
-        let name = manifest.id.clone();
+        let name = kept_name(&path.join(format!("{}.jsonl", manifest.id))).unwrap_or_else(|| manifest.id.clone());
         list.entries.push(TrashEntry { folder: path, id: manifest.id, name, project: manifest.cwd, time: manifest.time, paths, moved_to: manifest.moved_to });
     }
     list.entries.sort_by_key(|entry| std::cmp::Reverse(entry.time));
     list
+}
+
+/// How long a name of the list may be (characters): a row is one line of the dialog, with the project and the age after it.
+const NAME_CHARS: usize = 48;
+/// What the owner knows the kept conversation by: its title as the lists show it (the index's reading of the transcript),
+/// else its first prompt; one line, cut to `NAME_CHARS`. `None` (the caller shows the id): the copy does not parse or
+/// says nothing.
+fn kept_name(transcript: &Path) -> Option<String> {
+    let session = crate::store::index::parse_session(transcript).ok()?;
+    let words = [session.title, session.first_prompt].into_iter().map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).find(|t| !t.is_empty())?;
+    Some(if words.chars().count() > NAME_CHARS { words.chars().take(NAME_CHARS - 1).chain(['…']).collect() } else { words })
 }
 
 fn refuse(text: impl Into<String>) -> io::Error { io::Error::other(text.into()) }
@@ -126,6 +140,18 @@ mod tests {
         let manifest = TrashManifest { id: "session".into(), cwd: PathBuf::from("/original/project"), path: original.to_path_buf(), moved_to, time: chrono::Utc::now() };
         fs::write(folder.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         folder
+    }
+    #[test]
+    fn a_kept_conversation_is_listed_by_its_words_and_one_that_says_nothing_by_its_id() {
+        let (_temp, _root, project, trash) = setup("names");
+        let folder = kept(&trash, &project.join("session.jsonl"), None);
+        assert_eq!(list_in(&trash).entries[0].name, "session", "a copy that says nothing: the id");
+        fs::write(folder.join("session.jsonl"), "{\"cwd\":\"/tmp\",\"type\":\"user\",\"timestamp\":\"2026-10-30T00:00:00Z\",\"message\":{\"content\":\"Fix   the\\nbuild\"}}\n").unwrap();
+        assert_eq!(list_in(&trash).entries[0].name, "Fix the build");
+        let long = "word ".repeat(40);
+        fs::write(folder.join("session.jsonl"), format!("{{\"cwd\":\"/tmp\",\"type\":\"user\",\"timestamp\":\"2026-10-30T00:00:00Z\",\"message\":{{\"content\":\"{long}\"}}}}\n")).unwrap();
+        let name = list_in(&trash).entries[0].name.clone();
+        assert!(name.chars().count() == NAME_CHARS && name.ends_with('…'), "{name:?}");
     }
     #[test]
     fn deleted_copy_lists_and_restores_transcript_and_sibling_byte_for_byte() {
