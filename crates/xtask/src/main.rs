@@ -109,6 +109,10 @@ fn collect_items(layout: &Layout) -> io::Result<Vec<Item>> {
 fn write_item(item: &Item) -> io::Result<Option<PathBuf>> {
     if fs::symlink_metadata(&item.dest).is_ok_and(|meta| meta.file_type().is_file() && meta.permissions().mode() & 0o777 == item.mode)
         && fs::read(&item.dest).is_ok_and(|old| old == item.content) { return Ok(None); }
+    // A directory cannot be replaced by a file: say so now, in the first phase, while nothing has been changed.
+    if fs::symlink_metadata(&item.dest).is_ok_and(|meta| meta.file_type().is_dir()) {
+        return Err(io::Error::other(format!("{} is a directory", item.dest.display())));
+    }
     let dir = item.dest.parent().ok_or_else(|| io::Error::other("destination has no directory"))?;
     fs::create_dir_all(dir)?;
     let name = item.dest.file_name().unwrap_or_default().to_string_lossy();
@@ -131,23 +135,33 @@ fn write_item(item: &Item) -> io::Result<Option<PathBuf>> {
     result.map(|()| Some(tmp))
 }
 
+/// Removes temporary files that will not be renamed.
+fn remove_staged<'a>(paths: impl Iterator<Item = &'a PathBuf>) {
+    for path in paths { let _ = fs::remove_file(path); }
+}
+
 fn install_files(layout: &Layout) -> io::Result<Vec<Step>> {
     let items = collect_items(layout)?;
-    let mut staged = Vec::new();
+    // Phase one: every changed item is written beside its destination. An error here changes no destination.
+    let mut staged: Vec<Option<PathBuf>> = Vec::new();
     for item in &items {
         match write_item(item) {
             Ok(tmp) => staged.push(tmp),
             Err(error) => {
-                for path in staged.into_iter().flatten() { let _ = fs::remove_file(path); }
+                remove_staged(staged.iter().flatten());
                 return Err(error);
             }
         }
     }
+    // Phase two: the renames, in the order of `items` (the window's binary after the others).
     let mut dirs = std::collections::BTreeSet::new();
     let mut steps = Vec::new();
-    for (item, tmp) in items.iter().zip(staged) {
-        let status = if let Some(tmp) = tmp {
-            fs::rename(&tmp, &item.dest)?;
+    for (index, item) in items.iter().enumerate() {
+        let status = if let Some(tmp) = &staged[index] {
+            if let Err(error) = fs::rename(tmp, &item.dest) {
+                remove_staged(staged[index..].iter().flatten());
+                return Err(error);
+            }
             dirs.insert(item.dest.parent().unwrap().to_path_buf());
             Status::Installed
         } else { Status::Unchanged };
@@ -266,6 +280,10 @@ mod tests {
         let steps = install_files(&l).unwrap();
         assert_eq!(steps.len(), 12);
         assert!(steps.iter().all(|s| s.status == Status::Installed));
+        // The window's binary is renamed after the other two, the icons and the launcher entry after the binaries.
+        let order: Vec<PathBuf> = steps.iter().map(|s| s.path.clone()).collect();
+        assert_eq!(order[..3], [l.bin.join("rustam-session"), l.bin.join("rustam-ctl"), l.bin.join("rustam")]);
+        assert!(order[3..].iter().all(|path| path.starts_with(&l.data)));
         for name in BINARIES {
             assert_eq!(mode(&l.bin.join(name)), 0o755);
         }
@@ -327,14 +345,57 @@ mod tests {
         let tmp = Tmp::new("stage-fail");
         let l = fixture(&tmp);
         install_files(&l).unwrap();
-        let before: Vec<_> = BINARIES.iter().map(|name| fs::read(l.bin.join(name)).unwrap()).collect();
+        let before = snapshot(&l);
         for name in BINARIES { fs::write(l.built.join(name), format!("changed {name}")).unwrap(); }
+        // The destination of an item behind the binaries is a directory: found in phase one, nothing is renamed.
         let icon = l.data.join("icons/hicolor/16x16/apps/rustam.png");
         fs::remove_file(&icon).unwrap();
         fs::create_dir(&icon).unwrap();
-        assert!(install_files(&l).is_err());
-        for (name, old) in BINARIES.iter().zip(before) { assert_eq!(fs::read(l.bin.join(name)).unwrap(), old); }
-        assert!(fs::read_dir(&l.bin).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().contains(".new-")));
+        let error = install_files(&l).unwrap_err();
+        assert!(error.to_string().contains("is a directory"), "{error}");
+        fs::remove_dir(&icon).unwrap();
+        fs::write(&icon, "png 16").unwrap();
+        fs::set_permissions(&icon, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(snapshot(&l), before, "no destination changed");
+        assert_eq!(leftovers(&tmp), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn a_write_that_fails_on_the_last_item_changes_no_destination_and_leaves_no_temporary_file() {
+        if fs::metadata("/proc/self").unwrap().uid() == 0 { return; } // root writes into a read-only directory
+        let tmp = Tmp::new("stage-late");
+        let l = fixture(&tmp);
+        install_files(&l).unwrap();
+        let before = snapshot(&l);
+        for name in BINARIES { fs::write(l.built.join(name), format!("changed {name}")).unwrap(); }
+        for size in ICON_SIZES { fs::write(l.dist.join(format!("icons/rustam-{size}.png")), format!("new png {size}")).unwrap(); }
+        fs::write(l.dist.join("rustam.desktop"), "Exec=@BIN@/new\n").unwrap();
+        // The launcher entry comes last: its directory refuses the temporary file after eleven items were written.
+        let applications = l.data.join("applications");
+        fs::set_permissions(&applications, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = install_files(&l);
+        fs::set_permissions(&applications, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(snapshot(&l), before, "every destination keeps its bytes");
+        assert_eq!(leftovers(&tmp), Vec::<PathBuf>::new());
+    }
+
+    /// Every destination of the layout with its bytes and mode.
+    fn snapshot(l: &Layout) -> Vec<(PathBuf, Vec<u8>, u32)> {
+        collect_items(l).unwrap().into_iter().map(|item| (item.dest.clone(), fs::read(&item.dest).unwrap(), mode(&item.dest))).collect()
+    }
+
+    /// Temporary files of the installer anywhere under the test directory.
+    fn leftovers(tmp: &Tmp) -> Vec<PathBuf> {
+        fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() { walk(&path, found); } else if path.to_string_lossy().contains(".new-") { found.push(path); }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&tmp.0, &mut found);
+        found
     }
 
     #[test]

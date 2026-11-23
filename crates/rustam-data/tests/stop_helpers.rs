@@ -3,7 +3,7 @@
 use std::os::unix::process::ExitStatusExt;
 use std::process::Command;
 use std::time::{Duration, Instant};
-use rustam_data::sys::proc::{run_bounded, stop_helpers};
+use rustam_data::sys::proc::{run_bounded, stop_helpers, GRACE};
 
 /// Starts `script` as a helper on a worker thread. The script writes a marker file when its trap is set up (`wait_for`).
 fn start(script: String) -> std::thread::JoinHandle<std::io::Result<rustam_data::sys::proc::Finished>> {
@@ -43,7 +43,10 @@ fn a_leaving_process_asks_its_helpers_first_and_kills_those_that_do_not_go() {
     // a helper that ignores SIGTERM is killed when the grace is over
     let worker = start(format!("trap '' TERM; echo up > \"{}\"; while :; do sleep 0.2; done", ready2.display()));
     wait_for(&ready2);
+    let begin = Instant::now();
     assert_eq!(stop_helpers(), 1);
+    // Only a lower bound: the kill cannot come before the grace, however loaded the machine is; no upper bound is proof.
+    assert!(begin.elapsed() >= GRACE, "killed before the grace was over: {:?}", begin.elapsed());
     let done = worker.join().unwrap().expect("the worker ends as after any helper");
     assert_eq!(done.status.signal(), Some(9));
     assert_eq!(stop_helpers(), 0);
