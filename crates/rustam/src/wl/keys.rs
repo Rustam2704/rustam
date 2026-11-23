@@ -72,6 +72,28 @@ pub fn keypad_keysym(keysym: u32) -> bool {
     (0xff80..=0xffbd).contains(&keysym)
 }
 
+/// The plain key a keypad navigation keysym moves like in the window's own widgets (GTK's widgets do the same: `GDK_KEY_KP_Home`
+/// moves like Home): with Num Lock off the keypad sends KP_Home, KP_End, KP_Prior, KP_Next, the arrows, KP_Insert and KP_Delete, and
+/// KP_Enter always. Any other keysym (the keypad's digits and operators, which are text with Num Lock on) is returned as it is.
+/// Only the window's widgets read the twin; the terminal gets the keysym as the compositor gave it (`Ui::event_inner`).
+pub fn plain_twin(keysym: u32) -> u32 {
+    match keysym {
+        0xff8d => 0xff0d, // KP_Enter: Return
+        0xff95 => 0xff50, // KP_Home: Home
+        0xff96 => 0xff51, // KP_Left: Left
+        0xff97 => 0xff52, // KP_Up: Up
+        0xff98 => 0xff53, // KP_Right: Right
+        0xff99 => 0xff54, // KP_Down: Down
+        0xff9a => 0xff55, // KP_Prior: Page_Up
+        0xff9b => 0xff56, // KP_Next: Page_Down
+        0xff9c => 0xff57, // KP_End: End
+        0xff9d => 0xff58, // KP_Begin: Begin
+        0xff9e => 0xff63, // KP_Insert: Insert
+        0xff9f => 0xffff, // KP_Delete: Delete
+        other => other,
+    }
+}
+
 pub fn key_event(ev: &InputEvent) -> Option<rustam_keys::KeyEvent> {
     let InputEvent::Key {
         keysym,
@@ -172,6 +194,19 @@ mod tests {
         assert_eq!(layouts.levels(46), (0, 0));
         layouts.set_layout(1);
         assert_eq!(layouts.levels(46), (0, 0));
+    }
+
+    #[test]
+    fn keypad_navigation_keys_have_their_plain_twins_and_the_rest_stays() {
+        let table = [(0xff8d, 0xff0d), (0xff95, 0xff50), (0xff96, 0xff51), (0xff97, 0xff52), (0xff98, 0xff53), (0xff99, 0xff54),
+            (0xff9a, 0xff55), (0xff9b, 0xff56), (0xff9c, 0xff57), (0xff9d, 0xff58), (0xff9e, 0xff63), (0xff9f, 0xffff)];
+        for (pad, plain) in table { assert_eq!(plain_twin(pad), plain, "{pad:#x}"); }
+        // Digits and operators of the keypad (text with Num Lock on) and every plain key stay as they are.
+        for same in [0xffb1, 0xffab, 0xffae, 0xff50, 0xff0d, 0x61] { assert_eq!(plain_twin(same), same); }
+        // Why the terminal must not get the twin: in application keypad mode its encoder tells them apart.
+        let modes = rustam_keys::Modes { app_keypad: true, ..rustam_keys::Modes::default() };
+        let enter = |keysym: u32, keypad: bool| rustam_keys::encode_key(&rustam_keys::KeyEvent { keysym, unshifted: keysym, base: keysym, text: None, mods: rustam_keys::Mods::default(), kind: rustam_keys::KeyKind::Press, keypad }, &modes);
+        assert_ne!(enter(0xff8d, true), enter(plain_twin(0xff8d), false));
     }
 
     #[test]

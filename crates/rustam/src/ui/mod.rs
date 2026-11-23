@@ -634,13 +634,16 @@ impl Ui {
     fn point(&self, x: f64, y: f64) -> Point { node_host::device_point(x, y, self.state.scale120) }
 }
 /// The key as the window's combinations read it: a key whose letter on the active layout is not ASCII is read by the
-/// ASCII letter of the same key on the first layout (`base`), so Ctrl+Shift+F is the same key on a Cyrillic layout.
+/// ASCII letter of the same key on the first layout (`base`), so Ctrl+Shift+F is the same key on a Cyrillic layout. A keypad
+/// navigation key (KP_Home, KP_Next, KP_Enter...) is read as its plain twin (`keys::plain_twin`), as GTK's widgets do: this is
+/// the one place where an event goes over to the window's own widgets (the terminal gets the original, `for_pane`).
 fn latin_for_window(ev: InputEvent) -> InputEvent {
     match ev {
         InputEvent::Key { raw, keysym, unshifted, base, keypad, text, mods, pressed, repeat } => {
             let ascii = |sym: u32| (0x20..0x7f).contains(&sym);
             let latin = if !ascii(unshifted) && ascii(base) { base } else { unshifted };
-            InputEvent::Key { raw, keysym, unshifted: latin, base, keypad, text, mods, pressed, repeat }
+            let twin = crate::wl::keys::plain_twin;
+            InputEvent::Key { raw, keysym: twin(keysym), unshifted: twin(latin), base, keypad, text, mods, pressed, repeat }
         }
         other => other,
     }
@@ -1329,6 +1332,15 @@ mod tests {
         assert_eq!(read(key(0xff0d, 0xff0d)), 0xff0d, "a key with no letter stays as it is");
         assert_eq!(read(key(cyrillic_a, cyrillic_a)), cyrillic_a, "no Latin layout at all: nothing to read");
         assert!(matches!(chord(cyrillic_a, read(key(cyrillic_a, 0x66)), crate::wl::input::Modifiers { ctrl: true, shift: true, ..Default::default() }), Some(Chord::FocusSearch)));
+    }
+
+    /// The window's widgets read a keypad key as its plain twin, the terminal still gets the keysym as the compositor gave it.
+    #[test]
+    fn the_terminal_still_gets_the_keypad_keysym_while_the_window_reads_the_twin() {
+        let pad = InputEvent::Key { raw: 80, keysym: 0xff95, unshifted: 0xff95, base: 0xff95, keypad: true, text: None, mods: Modifiers::default(), pressed: true, repeat: false };
+        assert!(matches!(latin_for_window(pad.clone()), InputEvent::Key { keysym: 0xff50, unshifted: 0xff50, keypad: true, .. }), "the window's view");
+        // The terminal's copy is taken before this view (`for_pane` in `event_inner`), so the original keysym stays in `pad`.
+        assert!(matches!(pad, InputEvent::Key { keysym: 0xff95, keypad: true, .. }));
     }
 
     // ---- Ctrl+W, Ctrl+Q, Esc and leaving the window ----
