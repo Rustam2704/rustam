@@ -3343,8 +3343,10 @@ mod tests {
         assert_eq!(term.title, None);
     }
 
+    // A guard of the behaviour as it is (no code was changed with it): it fails if a push on a full keyboard mode stack
+    // panics, drops another entry than the bottom one, or touches the title stack.
     #[test]
-    fn full_keyboard_mode_stack_drops_its_own_bottom_not_a_title() {
+    fn a_push_on_a_full_keyboard_mode_stack_drops_its_bottom_entry_and_leaves_the_title_stack_alone() {
         let size = TermSize::new(7, 17);
         let config = Config { kitty_keyboard: true, ..Config::default() };
         let mut term = Term::new(config, &size, VoidListener);

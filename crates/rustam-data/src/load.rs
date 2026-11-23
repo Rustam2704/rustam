@@ -80,6 +80,9 @@ pub struct Loaded {
     /// The counters of the names of new sessions (the registry's `session_counter` of each record), by the record's
     /// canonical folder: what the next name is counted from (`store::next_session_name`). Empty with `session_names`.
     pub session_counters: std::collections::BTreeMap<PathBuf, u64>,
+    /// The (canonical folder, name) pairs of the saved conversations (`store::saved_names`), made here, in the load's
+    /// own thread, so that the window never asks the file system for the canonical folders of its conversations.
+    pub saved_names: Vec<(PathBuf, String)>,
 }
 
 /// The project list of `paths`. `write_cache`: the index cache `paths.cache/index.json` is brought up to date with
@@ -110,7 +113,8 @@ pub fn load(paths: &Paths, write_cache: bool) -> Loaded {
     let projects = projects::discover(&config, sessions, &registry, &places);
     let live = store::read_live(&paths.claude.join("sessions"));
     let session_counters = registry.projects.iter().map(|(path, record)| (path.clone(), record.session_counter)).collect();
-    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_counters }
+    let saved_names = store::saved_names(&projects, &registry.session_names);
+    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_counters, saved_names }
 }
 
 /// The folder of the input-redo plugin when it is already in the hub's data folder (`store::mods::input_redo` writes
@@ -199,6 +203,29 @@ mod tests {
         assert_eq!(snapshot(&paths.config), settings, "the settings folder is not written");
         let cache = fs::read_to_string(paths.cache.join("index.json")).expect("the index cache is written");
         assert!(cache.contains("0b1c"), "the cache holds the transcript read: {cache}");
+    }
+
+    /// The names the saved conversations hold come with the load, each under the canonical folder of its conversation
+    /// (a conversation whose `cwd` is a link to the folder is listed under the folder).
+    #[test]
+    fn a_load_brings_the_names_of_the_saved_conversations_by_their_canonical_folders() {
+        let (paths, dir) = sandbox();
+        let real = dir.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        fs::create_dir_all(&paths.cache).unwrap();
+        let project = paths.claude.join("projects").join("-w-alpha");
+        fs::create_dir_all(&project).unwrap();
+        let line = format!(r#"{{"type":"user","sessionId":"0b1c","cwd":{:?},"timestamp":"2026-11-19T10:00:00.000Z","message":{{"role":"user","content":"hello"}}}}"#, link.display().to_string());
+        fs::write(project.join("0b1c.jsonl"), format!("{line}\n")).unwrap();
+        // Registered, so that the folder is a project whatever the temp roots of this machine are.
+        let registry = format!(r#"{{"projects":{{{:?}:{{}}}},"session_names":{{"0b1c":"real-3"}}}}"#, link.display().to_string());
+        fs::write(paths.config.join("projects.json"), registry).unwrap();
+        let loaded = load(&paths, false);
+        let canonical = fs::canonicalize(&real).unwrap();
+        assert!(loaded.saved_names.iter().any(|(d, n)| *d == canonical && n == "real-3"), "{:?}", loaded.saved_names);
+        assert!(loaded.saved_names.iter().all(|(d, _)| *d != link), "not under the link: {:?}", loaded.saved_names);
     }
 
     /// The registry in the older form (a map of projects, no `projects` key) is read from the bytes read once.

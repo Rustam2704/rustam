@@ -152,9 +152,6 @@ enum Event {
 }
 
 /// How long the group gets to leave on SIGTERM before SIGKILL (the old hub's `GRACE`).
-/// The biggest last-screen stream the record of the end carries; a bigger one is left out (a journal datagram
-/// must stay far below the socket's send limit, and the reader's field threshold is 64 KiB).
-const MAX_SCREEN_FIELD: usize = 48 * 1024;
 const GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 struct App {
@@ -426,7 +423,7 @@ impl App {
         let mut moot = self.core.end_sync();
         let screen = self.core.screen(&mut moot);
         if !screen.is_empty()
-            && screen.len() <= MAX_SCREEN_FIELD
+            && screen.len() <= rustam_proto::MAX_SCREEN_FIELD
             && let Ok(text) = String::from_utf8(screen)
         {
             let size = self.core.size();

@@ -12,31 +12,45 @@ pub const SCREEN_ASSET: u64 = 0x4c53_4352;
 #[derive(Clone, PartialEq)]
 struct Made { id: u64, family: String, pt_bits: u64, scale120: u32, font_scale_bits: u64 }
 
+/// What the attempt to make the picture for a key came to.
+enum Outcome {
+    Picture(tiny_skia::Pixmap),
+    /// The font or the picture could not be made; the same key is not tried again (the card shows no picture).
+    Failed,
+}
+
 #[derive(Default)]
 pub struct CardScreen {
-    made: Option<(Made, tiny_skia::Pixmap)>,
-    /// How many pictures were rendered (the tests count them).
+    made: Option<(Made, Outcome)>,
+    /// How many times a picture was tried to be made, failed tries included (the tests count them).
     pub renders: u32,
 }
 impl CardScreen {
-    /// The picture for `card` (the shown card, if any): kept while the key is the same, made when it changes, dropped when
-    /// there is no card or the card has no screen.
+    /// The picture for `card` (the shown card, if any): the outcome is kept while the key is the same, a picture is made
+    /// when the key changes (a failure is kept too: it is not tried again until the key changes), dropped when there is
+    /// no card or the card has no screen.
     pub fn prepare(&mut self, card: Option<&Card>, look: &Look, scale120: u32) {
         let Some(screen) = card.and_then(|c| c.screen.as_ref()) else { self.made = None; return };
         let key = Made { id: screen.id, family: look.family.clone(), pt_bits: look.pt.to_bits(), scale120, font_scale_bits: screen.font_scale.to_bits() };
         if self.made.as_ref().is_some_and(|(made, _)| *made == key) { return; }
         // The tab's own font scale (Ctrl+wheel): the card shows the screen as it was.
-        self.made = crate::term::glyphs_at(look, scale120, screen.font_scale).ok().and_then(|mut glyphs| {
+        let outcome = crate::term::glyphs_at(look, scale120, screen.font_scale).ok().and_then(|mut glyphs| {
             let picture = crate::term::last_screen::render(&screen.screen, &mut glyphs);
             let size = tiny_skia::IntSize::from_wh(picture.width, picture.height)?;
             // The picture is opaque, so its bytes are the same premultiplied or not.
-            Some((key, tiny_skia::Pixmap::from_vec(picture.rgba, size)?))
-        });
+            tiny_skia::Pixmap::from_vec(picture.rgba, size)
+        }).map_or(Outcome::Failed, Outcome::Picture);
+        self.made = Some((key, outcome));
         self.renders += 1;
     }
     /// The picture's size in device pixels.
-    pub fn size(&self) -> Option<(u32, u32)> { self.made.as_ref().map(|(_, p)| (p.width(), p.height())) }
-    pub fn pixmap(&self) -> Option<&tiny_skia::Pixmap> { self.made.as_ref().map(|(_, p)| p) }
+    pub fn size(&self) -> Option<(u32, u32)> { self.pixmap().map(|p| (p.width(), p.height())) }
+    pub fn pixmap(&self) -> Option<&tiny_skia::Pixmap> {
+        match &self.made {
+            Some((_, Outcome::Picture(p))) => Some(p),
+            Some((_, Outcome::Failed)) | None => None,
+        }
+    }
 }
 
 /// The size a picture of `w` x `h` is drawn at in a room `room` wide: as it is, or scaled down to the room keeping its
@@ -128,6 +142,22 @@ mod tests {
         let (cell1, cell2) = (w1 / cols, w2 / cols);
         assert!(cell2 > cell1 && cell2.abs_diff(cell1 * 3 / 2) <= 1, "cell {cell1} at 1.0, {cell2} at 1.5");
         assert!(h2 > h1, "{h1} -> {h2}");
+    }
+
+    /// A font that cannot be made (size zero here) gives no picture, and the same key is not tried again at every rebuild of
+    /// the window; a changed key is tried once.
+    #[test]
+    fn a_failed_picture_is_remembered_under_its_key_and_tried_again_only_when_the_key_changes() {
+        let (look, mut held) = (Look { pt: 0.0, ..Look::default() }, CardScreen::default());
+        let shown = card(b"hi");
+        for _ in 0..3 { held.prepare(Some(&shown), &look, 120); }
+        assert_eq!(held.renders, 1, "a failure is kept under the key");
+        assert!(held.pixmap().is_none() && held.size().is_none());
+        held.prepare(Some(&shown), &look, 180);
+        assert_eq!(held.renders, 2, "another scale is another key");
+        held.prepare(Some(&shown), &Look::default(), 180);
+        assert_eq!(held.renders, 3, "a font that works is tried and gives the picture");
+        assert!(held.pixmap().is_some());
     }
 
     #[test]

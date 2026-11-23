@@ -452,9 +452,10 @@ mod tests {
         assert_eq!(ui.reader.focus(), Focus::Text, "a click on the text");
         assert_eq!(value(&ui), "abc");
     }
-    /// Esc in Find empties the field and gives the keyboard back to the text; the reader stays where it is.
+    /// Esc in Find empties the field and gives the keyboard back to the text; the reader stays where it is. A guard of the
+    /// behaviour as it is (no change to Esc came with it): it fails if Esc moved the page or left the field's text.
     #[test]
-    fn escape_in_find_keeps_the_place_of_the_reader() {
+    fn escape_in_find_empties_the_field_and_hands_back_the_keyboard_without_moving_the_reader() {
         let (mut ui, mut cx, _, _dir) = compose_rig("esc-place");
         chord(&mut ui, &mut cx, 'f', false);
         type_in(&mut ui, &mut cx, "needle");

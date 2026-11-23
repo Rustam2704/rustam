@@ -45,8 +45,9 @@ const MAX_HEIGHT: f32 = 600.0;
 const PAD: f32 = 4.0;
 const BAR: f32 = 100.0;
 /// The column of a pool's short name: wide enough for the longest ("Claude+GPT Week", 12 px) to stand whole, else it reads
-/// as "Claude+GPT …" and is not told from the 5-hour one.
-const SHORT: f32 = 112.0;
+/// as "Claude+GPT …" and is not told from the 5-hour one. In DejaVu Sans, the window's default interface font, the name is
+/// 112.2 px (measured by the test), so 112 cut it by a fraction of a pixel.
+const SHORT: f32 = 116.0;
 /// The footer under the list ("Updated HH:MM" and "Refresh") and the space over it.
 const FOOTER: f32 = 30.0;
 const FOOTER_GAP: f32 = 6.0;
@@ -492,12 +493,19 @@ mod tests {
     }
     #[test]
     fn the_short_name_column_holds_the_longest_pool_name_whole() {
-        // The tests' layout has no fonts to measure with, so the rule is what is checked: 7 px a letter of 12 px text at the most.
+        // The column is a fixed width (the layout of a test has no fonts), and the names are measured with the font: the
+        // widest short name, shaped at the row's 12 px, is not wider than the column. DejaVu Sans is wider than the usual
+        // interface fonts, so a name that fits it fits them.
         let pool = Pool { name: "Claude+GPT week".into(), short: "Claude+GPT Week".into(), used_percent: Some(10.0), detail: String::new(), resets_at: None, week_share: None };
         let (_, row) = Usage::row(Key::from_text("pool"), &pool);
         let short = row.children.iter().find(|c| c.key == Key::from_text("pool").child_text("short")).unwrap();
-        let widest = ["Claude+GPT Week", "Gemini Week", "Argon Week"].iter().map(|s| s.chars().count()).max().unwrap() as f32;
         assert_eq!(short.size.w.rule, rustam_tree::SizeRule::Fixed(SHORT));
-        assert!(SHORT >= widest * 7.0, "{SHORT} px for {widest} letters");
+        if !std::path::Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let mut fonts = crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap();
+        let style = crate::panel_render::text::TextStyle { family: crate::fonts::UI.into(), size_px: 12.0, colour: [255; 4], tabular_figures: false, bold: false, dpr: 1.0, opacity: 1.0 };
+        for name in ["Claude+GPT Week", "Gemini Week", "Argon Week"] {
+            let width = fonts.shape(name, &style).width;
+            assert!(width <= f64::from(SHORT), "{name} is {width} px wide in a column of {SHORT} px");
+        }
     }
 }

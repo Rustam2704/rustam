@@ -118,6 +118,9 @@ pub struct World {
     /// The counters of the names of new sessions of the last load (the registry's `session_counter`, by canonical
     /// folder): a start written to the registry comes back with the next load (`store::next_session_name`).
     session_counters: BTreeMap<PathBuf, u64>,
+    /// The (canonical folder, name) pairs of the saved conversations of the last load, made by the load itself
+    /// (`Loaded::saved_names`): the window reads them, it never asks the file system for the folders.
+    saved_names: Vec<(PathBuf, String)>,
     /// The number of loads taken (`replace`): the registry's owner compares its copy with a new load once per load.
     generation: u64,
 }
@@ -185,6 +188,7 @@ impl World {
         self.live = live;
         self.session_names = l.session_names;
         self.session_counters = l.session_counters;
+        self.saved_names = l.saved_names;
         self.generation += 1;
         self.loaded = true;
     }
@@ -195,7 +199,7 @@ impl World {
     /// The counters of the names of new sessions of the last load.
     pub fn session_counters(&self) -> &BTreeMap<PathBuf, u64> { &self.session_counters }
     /// The (canonical folder, name) pairs of the saved conversations of the last load: names a new session passes over.
-    pub fn saved_names(&self) -> Vec<(PathBuf, String)> { rustam_data::store::saved_names(&self.projects, &self.session_names) }
+    pub fn saved_names(&self) -> &[(PathBuf, String)] { &self.saved_names }
     /// The config of a load the window has not seen yet.
     pub fn take_config(&mut self) -> Option<rustam_data::store::projects::Config> {
         self.config.as_mut().filter(|(_, fresh)| *fresh).map(|(config, fresh)| { *fresh = false; config.clone() })
@@ -422,7 +426,7 @@ impl Data {
     /// The hub's names of conversations of the last load.
     pub fn session_names(&self) -> &BTreeMap<String, String> { self.world.session_names() }
     pub fn session_counters(&self) -> &BTreeMap<PathBuf, u64> { self.world.session_counters() }
-    pub fn saved_names(&self) -> Vec<(PathBuf, String)> { self.world.saved_names() }
+    pub fn saved_names(&self) -> &[(PathBuf, String)] { self.world.saved_names() }
     /// The live sessions of the last load.
     pub fn live(&self) -> &[LiveSession] { self.world.live() }
     /// The number of loads taken so far.
@@ -592,7 +596,7 @@ mod tests {
                 project("/w/plain", false, false, vec![meta("b1", "/w/plain", 6)]),
                 project("/w/old", false, true, vec![]),
             ],
-            live, registry_unreadable: note.map(String::from), session_names: Default::default(), session_counters: Default::default(),
+            live, registry_unreadable: note.map(String::from), session_names: Default::default(), session_counters: Default::default(), saved_names: Default::default(),
         }
     }
     pub(super) fn world(live: Vec<LiveSession>) -> World { let mut w = World::default(); w.replace(loaded(live, None)); w }
@@ -630,6 +634,8 @@ mod tests {
         let mut l = loaded(Vec::new(), None);
         l.projects[0].sessions[0].title = "pinned-4".into();
         l.session_names.insert("a2".into(), "pinned-5".into());
+        // What the load makes (`rustam_data::load`), the folders of this test not being there: each stays as it is.
+        l.saved_names = rustam_data::store::saved_names(&l.projects, &l.session_names);
         let mut w = World::default(); w.replace(l);
         let saved = w.saved_names();
         let taken = |cwd: &str, name: &str| saved.iter().any(|(d, n)| d == Path::new(cwd) && n == name);
@@ -637,6 +643,21 @@ mod tests {
         assert!(!taken("/w/plain", "pinned-4"), "another folder's conversation does not take the name");
         let counters: BTreeMap<PathBuf, u64> = [(PathBuf::from("/w/pinned"), 3)].into();
         assert_eq!(rustam_data::store::next_session_name(Path::new("/w/pinned"), &counters, |cwd, name| taken(&cwd.display().to_string(), name)), "pinned-6");
+    }
+    /// The window only reads the names of the saved conversations the load made: a link as the folder of a conversation is
+    /// not looked at again (its canonical folder came with the load), whatever the conversations and names now say.
+    #[test]
+    fn the_window_reads_the_saved_names_of_the_load_and_does_not_make_them_again() {
+        let dir = crate::ui::test_dir::TestDir::new("data", "saved-names-of-the-load");
+        let (real, link) = (dir.join("real"), dir.join("link"));
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut l = loaded(Vec::new(), None);
+        l.projects[0].sessions[0].cwd = link.clone();
+        l.session_names.insert("a1".into(), "real-2".into());
+        l.saved_names = vec![(PathBuf::from("/made/by/the/load"), "real-2".into())];
+        let mut w = World::default(); w.replace(l);
+        assert_eq!(w.saved_names(), [(PathBuf::from("/made/by/the/load"), "real-2".to_string())], "the load's pairs as they are");
     }
     #[test]
     fn a_projects_dot_is_the_loudest_status_of_its_sessions() {
@@ -782,7 +803,7 @@ mod registry_tests {
         data.sender = Some(sender);
         (data, receiver, root)
     }
-    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default(), session_counters: Default::default() })))); }
+    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default(), session_counters: Default::default(), saved_names: Default::default() })))); }
     fn loads(data: &Data) -> u64 { data.stats.loads.load(Ordering::Relaxed) }
 
     #[test]
@@ -831,7 +852,7 @@ mod registry_tests {
         assert!(data.world.live().iter().any(|l| l.session_id == "a1" && l.agents), "the read's tasks are the world's");
         assert_eq!((data.live_read.running, data.live_read.pending), (true, false), "the waiting read started");
         // A load reads the records only: the tasks stay the last read's until the next one.
-        data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: vec![super::tests::live("a1", 7, "idle", "/w")], registry_unreadable: None, session_names: Default::default(), session_counters: Default::default() }))));
+        data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: vec![super::tests::live("a1", 7, "idle", "/w")], registry_unreadable: None, session_names: Default::default(), session_counters: Default::default(), saved_names: Default::default() }))));
         data.pump();
         assert!(data.world.live().iter().any(|l| l.session_id == "a1" && l.agents));
     }

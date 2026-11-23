@@ -36,6 +36,11 @@ pub struct SessionRecord {
     pub last_screen: Option<LastScreen>,
 }
 
+/// The widest and tallest last screen a record may name: far above any real terminal, far below a size that would
+/// make the window allocate gigabytes for a forged or broken record.
+const MAX_COLS: u16 = 1000;
+const MAX_ROWS: u16 = 500;
+
 /// The visible screen of a program at the end of its session: a stream of control sequences that an empty terminal
 /// core of `cols` x `rows` turns into the screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,13 +51,16 @@ pub struct LastScreen {
 }
 
 impl LastScreen {
-    /// From the `RUSTAM_SCREEN_SIZE` (`<cols>x<rows>`) and `RUSTAM_SCREEN` fields; `None` when either is missing
-    /// or the size does not parse or is zero.
+    /// From the `RUSTAM_SCREEN_SIZE` (`<cols>x<rows>`) and `RUSTAM_SCREEN` fields; `None` when either is missing,
+    /// the size does not parse, is zero or is bigger than `MAX_COLS` x `MAX_ROWS`, or the stream is longer than the
+    /// session ever writes (`rustam_proto::MAX_SCREEN_FIELD`). The window builds a terminal core and a picture of
+    /// `cols x rows` cells from this record, so the bound is set where the values come in.
     fn from_fields(fields: &BTreeMap<String, String>) -> Option<Self> {
         let (cols, rows) = fields.get("RUSTAM_SCREEN_SIZE")?.split_once('x')?;
         let (cols, rows) = (cols.parse::<u16>().ok()?, rows.parse::<u16>().ok()?);
-        let bytes = fields.get("RUSTAM_SCREEN")?.as_bytes().to_vec();
-        (cols > 0 && rows > 0).then_some(Self { cols, rows, bytes })
+        let bytes = fields.get("RUSTAM_SCREEN")?.as_bytes();
+        let sane = (1..=MAX_COLS).contains(&cols) && (1..=MAX_ROWS).contains(&rows) && bytes.len() <= rustam_proto::MAX_SCREEN_FIELD;
+        sane.then(|| Self { cols, rows, bytes: bytes.to_vec() })
     }
 }
 
@@ -395,6 +403,26 @@ mod tests {
         assert_eq!(fold(old.into_iter()).unwrap().last_screen, None);
         let bad = vec![start(1, "s"), rec(2, "s", "end", &[("RUSTAM_SCREEN_SIZE", "0x24"), ("RUSTAM_SCREEN", screen)])];
         assert_eq!(fold(bad.into_iter()).unwrap().last_screen, None);
+    }
+
+    #[test]
+    fn a_screen_past_the_size_or_stream_limit_is_no_screen_and_the_rest_of_the_record_reads_as_before() {
+        let end = |size: &str, screen: &str| {
+            let rec = rec(2, "s", "end", &[("RUSTAM_REASON", "ProgramExited"), ("RUSTAM_SCREEN_SIZE", size), ("RUSTAM_SCREEN", screen)]);
+            fold(vec![start(1, "s"), rec].into_iter()).unwrap()
+        };
+        let widest = format!("{MAX_COLS}x{MAX_ROWS}");
+        assert!(end(&widest, "x").last_screen.is_some(), "the limit itself is a screen");
+        for size in [format!("{}x24", MAX_COLS + 1), format!("80x{}", MAX_ROWS + 1), "65535x65535".to_string()] {
+            let r = end(&size, "x");
+            assert_eq!(r.last_screen, None, "{size}");
+            assert_eq!(r.ended, Some((at(2), "ProgramExited".to_string())), "the rest of the record is kept");
+        }
+        let full = "a".repeat(rustam_proto::MAX_SCREEN_FIELD);
+        assert!(end("80x24", &full).last_screen.is_some(), "the longest stream the session writes is a screen");
+        let r = end("80x24", &format!("{full}a"));
+        assert_eq!(r.last_screen, None);
+        assert_eq!(r.ended, Some((at(2), "ProgramExited".to_string())));
     }
 
     #[test]

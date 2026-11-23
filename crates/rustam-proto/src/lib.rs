@@ -12,6 +12,11 @@ use std::collections::BTreeMap;
 
 pub const PROTO: u32 = 1;
 
+/// The biggest last-screen stream the `end` journal record carries. The session writes no bigger one and the
+/// journal reader accepts no bigger one: a journal datagram must stay far below the socket's send limit, and the
+/// reader's field threshold is 64 KiB.
+pub const MAX_SCREEN_FIELD: usize = 48 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NegotiatedVersion {
     Compatible(u32),

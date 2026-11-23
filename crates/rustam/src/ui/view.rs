@@ -590,9 +590,10 @@ pub(super) mod delegate_tests {
     }
 
     #[test]
-    fn a_long_time_is_not_cut_the_name_gives_way() {
-        // The column of the time asks for the time's own width (at least the dot's), not a fixed 27 px (the tests' layout has no
-        // fonts to measure with, so the rule is what is checked; the live window shows "Nov 17" whole).
+    fn the_time_column_is_sized_by_its_content_and_the_name_column_takes_the_rest() {
+        // The column of the time asks for the time's own width (at least the dot's), not a fixed 27 px; the name takes what
+        // is left. This checks the sizing RULES of the row only (the layout of this test has no fonts, so no text is
+        // measured: that the time is seen whole is seen in the live window, "Nov 17").
         let row = row_item(project_key(1), "name", "sub", "Nov 17", Status::Gone, false, false);
         let right = row.children.iter().find(|c| c.key == project_key(1).child_text("right")).unwrap();
         assert_eq!(right.size.w.rule, rustam_tree::SizeRule::Content);

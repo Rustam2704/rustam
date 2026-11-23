@@ -1391,6 +1391,25 @@ mod tests {
         r.ui.event(InputEvent::PointerLeave, &mut r.cx);
         assert!(r.ui.overview_edge_due().is_none(), "the leave: no moment");
     }
+    /// A dialog opens (from the keyboard) while the button is held below the page: the press is the field's, and the field is
+    /// left with the dialog's opening (`open_dialog`), so the press and its moment go with it; the release the dialog takes
+    /// cannot leave the page scrolling on under it.
+    #[test]
+    fn a_dialog_opened_during_the_drag_takes_the_press_and_its_moment_with_the_field() {
+        use super::super::dialog::{Button, Dialog, DialogAct};
+        let Some((mut r, area, from)) = long_rig() else { return };
+        let below = f64::from(area.bottom()) + 1500.0;
+        r.ui.event(InputEvent::PointerMove { x: from.0, y: below }, &mut r.cx);
+        let due = r.ui.overview_edge_due().expect("out and scrolled: the moment of the next step");
+        assert!(r.ui.summary_held());
+        r.ui.open_dialog(Dialog::alert("t", "b", vec![Button { label: "OK".into(), act: DialogAct::Close, danger: false }]), &mut r.cx);
+        assert!(!r.ui.summary_held() && r.ui.overview_edge_due().is_none(), "the press and its moment are gone");
+        let offset = page_offset(&r);
+        r.ui.timer(due, &mut r.cx);
+        button_at(&mut r, (from.0, below), false);
+        r.ui.timer(due + std::time::Duration::from_secs(1), &mut r.cx);
+        assert_eq!(page_offset(&r), offset, "the page does not scroll on under the dialog");
+    }
     /// The right button opens a menu elsewhere in the window: the field does not stay open under it, and its text is saved.
     #[test]
     fn a_right_button_press_outside_the_field_leaves_and_saves_it_as_the_left_one_does() {
