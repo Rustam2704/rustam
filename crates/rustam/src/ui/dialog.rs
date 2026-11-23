@@ -41,6 +41,8 @@ pub enum DialogAct {
     DeleteSession(Target),
     /// Delete the project of this id (`delete.rs`).
     DeleteProject(u64),
+    /// Keep the unreadable project registry beside itself and start with an empty one (`registry.rs`).
+    SetAsideRegistry,
     /// Start the session the form describes (the checks and the start are `Ui::submit_new_session`; the dialog stays open on an error).
     NewSession,
     /// Empty the hub's trash (the page of settings stays open: see `settings_dialog.rs`).
@@ -527,6 +529,7 @@ impl Ui {
             DialogAct::Rename(target) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.rename_conversation(target, name.trim().to_owned(), cx); },
             DialogAct::DeleteSession(target) => self.delete_conversation(target, cx),
             DialogAct::DeleteProject(id) => self.delete_project_now(id, cx),
+            DialogAct::SetAsideRegistry => self.set_aside_now(cx),
         }
     }
     /// A click on the button `k` of the dialog.

@@ -27,8 +27,9 @@ use calloop::LoopHandle;
 #[cfg(test)]
 use rustam_data::load::Paths;
 use rustam_data::store::{BgSession, Project};
-use rustam_data::write::{self, Access, Registry};
+use rustam_data::write::{self, Access, Aside, Registry};
 use super::Ui;
+use super::dialog::{Button, Dialog, DialogAct};
 use crate::app::Cx;
 use crate::wl::Win;
 
@@ -76,6 +77,9 @@ pub trait Sink {
     /// `record_started_name`: to the number of a name `<folder>-<N>`, else by one). A test's registry that does not
     /// look at names takes it as done.
     fn record_started_name(&mut self, _cwd: &Path, _name: &str) -> io::Result<()> { Ok(()) }
+    /// The owner's way out of a registry file that cannot be read (`Registry::set_aside_unreadable`). A test's registry
+    /// that has no such file has nothing to set aside.
+    fn set_aside_unreadable(&mut self) -> io::Result<Aside> { Ok(Aside::NothingToDo) }
     /// The copy is older than the files or than `listed` (the window's load) and is to be read again before a call
     /// (`Registry::behind`). A test's registry never is.
     fn behind(&self, _listed: &[Project]) -> bool { false }
@@ -85,6 +89,7 @@ pub trait Sink {
 impl Sink for Registry {
     fn behind(&self, listed: &[Project]) -> bool { Registry::behind(self, listed) }
     fn reload(&mut self) { Registry::reload(self) }
+    fn set_aside_unreadable(&mut self) -> io::Result<Aside> { Registry::set_aside_unreadable(self) }
     fn touch_opened(&mut self, project: &Path) -> io::Result<()> { Registry::touch_opened(self, project) }
     fn record_started_name(&mut self, cwd: &Path, name: &str) -> io::Result<()> { Registry::record_started_name(self, cwd, name) }
     fn set_pinned(&mut self, project: &Path, value: bool) -> io::Result<()> { Registry::set_pinned(self, project, value) }
@@ -126,6 +131,8 @@ pub enum Done {
     Homed { dir: PathBuf, select: Option<u64>, result: Result<(), String> },
     /// The name of a new session written to its folder's counter (`Ui::record_started`), or the store's text.
     Counted { result: Result<(), String> },
+    /// The unreadable registry file set aside on the owner's word (`Ui::set_aside_now`): what was done, or why not.
+    Aside { result: Result<Aside, String> },
 }
 /// What a worker of the gate sends back to the window.
 pub enum Answer {
@@ -160,6 +167,8 @@ const RENAME_OFF: &str = "Renaming is off: this window may not change the projec
 const HOME_FAILED: &str = "Could not register the home folder";
 /// The start of the message when the start of a new session could not be counted.
 const COUNT_FAILED: &str = "Could not save the session counter";
+/// The start of the message when the unreadable registry could not be set aside.
+const ASIDE_FAILED: &str = "Could not set the registry aside";
 
 /// The right to write to the registry and the registry once it is open.
 /// `icons`: the folder the chosen badge pictures are copied to (`icons` of the settings folder, rustam's
@@ -408,6 +417,40 @@ impl Ui {
             Err(why) => self.toast_error(format!("{COUNT_FAILED}: {why}"), cx),
         }
     }
+    /// "Set aside…" under the note of an unreadable registry: the question first. Without the right to write, why; a
+    /// registry that is not unreadable (the note is gone) has nothing to ask about. True when something changed on screen.
+    pub(super) fn ask_set_aside(&mut self, cx: &mut Cx) -> bool {
+        if let Some(why) = self.registry.why_off().map(str::to_owned) { self.toast(why, cx); return true; }
+        let Some(error) = self.model.registry_unreadable.clone() else { return false };
+        let file = self.places.paths.config.join("projects.json");
+        let body = format!("The project registry {} cannot be read: {error}. It is kept next to itself as projects.json.bad-<time>, and the registry starts empty: pins, titles, badges and session names begin again. Your conversations are not touched.", file.display());
+        let buttons = vec![
+            Button { label: "Cancel".into(), act: DialogAct::Close, danger: false },
+            Button { label: "Set aside and start empty".into(), act: DialogAct::SetAsideRegistry, danger: true },
+        ];
+        self.open_dialog(Dialog::alert("Set the project registry aside?", body, buttons), cx);
+        true
+    }
+    /// The «Set aside and start empty» of that question: the right again, then the work on the registry's worker like
+    /// every other write. Its answer is `aside_done`.
+    pub(super) fn set_aside_now(&mut self, cx: &mut Cx) {
+        if let Some(why) = self.registry.why_off().map(str::to_owned) { self.toast_error(format!("{ASIDE_FAILED}: {why}"), cx); return; }
+        let call = |sink: &mut dyn Sink| Done::Aside { result: sink.set_aside_unreadable().map_err(|e| e.to_string()) };
+        match self.registry.run_call(call) {
+            Ok(()) => self.take_registry(cx),
+            Err(why) => self.toast_error(format!("{ASIDE_FAILED}: {why}"), cx),
+        }
+    }
+    /// The answer of the work: the data are read again (the registry file is new or gone), and the owner is told where
+    /// the old file is kept, or why it was not set aside.
+    fn aside_done(&mut self, result: Result<Aside, String>, cx: &mut Cx) {
+        match result {
+            Ok(Aside::Moved(kept)) => self.toast(format!("The old registry is kept as {}; starting empty", kept.display()), cx),
+            Ok(Aside::NothingToDo) => self.toast("The registry file reads fine now; nothing was set aside", cx),
+            Err(why) => { self.toast_error(format!("{ASIDE_FAILED}: {why}"), cx); return; }
+        }
+        if let Some(data) = self.data.as_mut() { data.transcripts_changed(); }
+    }
     /// Why renaming a conversation is refused now, or `None` when the name may be written. While the registry is on a
     /// worker it is the reason every writer gives (`READING`, said as `registry_write` says it); otherwise this window
     /// does not own the registry.
@@ -431,6 +474,7 @@ impl Ui {
                 Done::Copied { dir, result } => self.icon_copied(&dir, result, cx),
                 Done::Homed { dir, select, result } => self.home_registered(dir, select, result, cx),
                 Done::Counted { result } => if let Err(why) = result { self.toast_error(format!("{COUNT_FAILED}: {why}"), cx); },
+                Done::Aside { result } => self.aside_done(result, cx),
             }
             changed = true;
         }
@@ -475,6 +519,7 @@ pub(in crate::ui) mod tests {
         fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
         fn touch_opened(&mut self, p: &Path) -> io::Result<()> { self.note(format!("home {}", p.display())); Ok(()) }
         fn record_started_name(&mut self, cwd: &Path, name: &str) -> io::Result<()> { self.note(format!("count {} {name}", cwd.display())); Ok(()) }
+        fn set_aside_unreadable(&mut self) -> io::Result<Aside> { self.note("aside".into()); Ok(Aside::Moved(PathBuf::from("/kept/projects.json.bad-1"))) }
         fn behind(&self, _: &[Project]) -> bool { self.behind.load(Ordering::SeqCst) }
         fn reload(&mut self) { self.note("reload".into()); self.behind.store(false, Ordering::SeqCst); }
     }
@@ -610,6 +655,52 @@ pub(in crate::ui) mod tests {
         assert!(r.ui.laid.get(off_key()).is_none() && r.ui.reorder_lane().draggable);
         run(&mut r, "new-project");
         assert_eq!(denied(&r), None);
+    }
+
+    /// The note of an unreadable registry carries "Set aside…": it asks first (Cancel does nothing), the work runs on the
+    /// registry's worker, the data are read again and the owner is told where the old file is kept. Without the right
+    /// to write it says why, and a readable registry has no button.
+    #[test]
+    fn an_unreadable_registry_is_set_aside_after_a_question_on_the_registry_worker() {
+        let aside_key = || rustam_tree::Key::from_text(super::super::view::REGISTRY_ASIDE);
+        let mut r = rig("qf4-aside");
+        let (mut gate, slow) = slow_gate();
+        gate.start();
+        r.ui.registry = gate;
+        slow.release.send(()).unwrap();
+        slow.back(&mut r);
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(aside_key()).is_none(), "a readable registry has no button");
+        r.ui.model.registry_unreadable = Some("key must be a string at line 1 column 3".into());
+        r.ui.model.note = Some("Could not read the registry: key must be a string at line 1 column 3".into());
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(aside_key()).is_some(), "the note offers the way out");
+        // The question names the file's fault and what happens; Cancel changes nothing.
+        run(&mut r, "registry-aside");
+        match r.ui.dialog.as_ref() {
+            Some(Dialog::Alert { title, body, buttons, .. }) => {
+                assert_eq!(title, "Set the project registry aside?");
+                for part in ["key must be a string at line 1 column 3", "projects.json.bad-", "start", "not touched"] { assert!(body.contains(part), "{part}: {body}"); }
+                assert_eq!(buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Cancel", "Set aside and start empty"]);
+            }
+            other => panic!("no question: {other:?}"),
+        }
+        run(&mut r, "dialog-key esc");
+        assert!(r.ui.dialog.is_none() && slow.log.lock().unwrap().is_empty(), "Cancel does nothing");
+        // Set aside: the registry goes to its worker; the answer is an event with the toast.
+        run(&mut r, "registry-aside");
+        assert!(r.ui.dialog_button(1, &mut r.cx));
+        assert!(r.ui.dialog.is_none() && r.ui.registry.reading(), "the work is on the worker");
+        slow.back(&mut r);
+        assert_eq!(*slow.log.lock().unwrap(), ["aside".to_owned()]);
+        assert_eq!(r.ui.toasts.current(), Some(("The old registry is kept as /kept/projects.json.bad-1; starting empty", false)));
+        assert!(!r.ui.registry.reading());
+        // Without the right to write: the reason, no question.
+        r.ui.registry = Gate::off("the one reason");
+        r.ui.toasts.dismiss(std::time::Instant::now());
+        run(&mut r, "registry-aside");
+        assert!(r.ui.dialog.is_none());
+        assert_eq!(r.ui.toasts.current(), Some(("the one reason", false)));
     }
 
     // ---- the real registry of the store, on a copy of the folders ----

@@ -151,14 +151,15 @@ const CLICK_OWNERS: [ClickOwner; 17] = [
 ];
 /// The window's own buttons with a fixed key (as `bar::Act::from_key`); what each does is `Ui::click_fixed`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Fixed { ReaderTools, Overview, FoldProjects, FoldSessions, NewSession, NewProject, ForeignShow, ForeignMonitor, ForeignRead, ResumeTab, DropTab, ReadTab }
+enum Fixed { ReaderTools, Overview, FoldProjects, FoldSessions, NewSession, NewProject, ForeignShow, ForeignMonitor, ForeignRead, ResumeTab, DropTab, ReadTab, RegistryAside }
 impl Fixed {
-    const ALL: [Fixed; 12] = [Fixed::ReaderTools, Fixed::Overview, Fixed::FoldProjects, Fixed::FoldSessions, Fixed::NewSession, Fixed::NewProject, Fixed::ForeignShow, Fixed::ForeignMonitor, Fixed::ForeignRead, Fixed::ResumeTab, Fixed::DropTab, Fixed::ReadTab];
+    const ALL: [Fixed; 13] = [Fixed::ReaderTools, Fixed::Overview, Fixed::FoldProjects, Fixed::FoldSessions, Fixed::NewSession, Fixed::NewProject, Fixed::ForeignShow, Fixed::ForeignMonitor, Fixed::ForeignRead, Fixed::ResumeTab, Fixed::DropTab, Fixed::ReadTab, Fixed::RegistryAside];
     fn name(self) -> &'static str {
         match self {
             Fixed::ReaderTools => READER_TOOLS, Fixed::Overview => "overview", Fixed::FoldProjects => "fold-projects", Fixed::FoldSessions => "fold-sessions",
             Fixed::NewSession => "new-session", Fixed::NewProject => "new-project", Fixed::ForeignShow => FOREIGN_SHOW, Fixed::ForeignMonitor => FOREIGN_MONITOR,
             Fixed::ForeignRead => FOREIGN_READ, Fixed::ResumeTab => RESUME_TAB, Fixed::DropTab => DROP_TAB, Fixed::ReadTab => view::READ_TAB,
+            Fixed::RegistryAside => view::REGISTRY_ASIDE,
         }
     }
     fn from_key(key: Key) -> Option<Fixed> { Fixed::ALL.into_iter().find(|f| Key::from_text(f.name()) == key) }
@@ -207,6 +208,7 @@ impl Ui {
             Fixed::ResumeTab => self.resume_tab(cx),
             Fixed::DropTab => self.drop_tab(cx),
             Fixed::ReadTab => self.read_tab(cx),
+            Fixed::RegistryAside => self.ask_set_aside(cx),
         }
     }
     /// The headers that fold: the four sections of the project column, the delegates, the sessions.
