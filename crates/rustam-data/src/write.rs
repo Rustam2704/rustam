@@ -183,11 +183,11 @@ pub fn empty_trash(places: &Places, main_window: bool) -> io::Result<store::sess
 }
 
 /// Restore a kept transcript under this window's Claude projects folder, with the same access rule as emptying.
-pub fn restore_from_trash(paths: &Paths, main_window: bool, entry: &crate::restore::TrashEntry) -> io::Result<crate::restore::Restored> {
-    let trash = store::sessions_fs::trash_root();
-    empty_guard_for(paths, main_window, &trash)?;
+pub fn restore_from_trash(places: &Places, main_window: bool, entry: &crate::restore::TrashEntry) -> io::Result<crate::restore::Restored> {
+    let trash = store::sessions_fs::trash_root(places);
+    empty_guard_for(&places.paths, main_window, &trash)?;
     if entry.folder.parent() != Some(trash.as_path()) { return Err(io::Error::other("The trash entry is outside this window's trash folder")); }
-    crate::restore::restore_in(entry, &paths.claude.join("projects"))
+    crate::restore::restore_in(entry, &places.paths.claude.join("projects"))
 }
 
 /// One settings file as the store last saw it: which file (device and inode: an atomic save is a new inode), its

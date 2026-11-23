@@ -319,8 +319,10 @@ pub fn page_in(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Opt
     // The old hub shows its spinner before the label while Claude writes, 6 px apart (its spinner stands beside the button
     // and the line it is in is not moved by it, `project_page.rs:487-500`). The button keeps the room of the spinner and the
     // gap in both states, so it is the same width with the generation running or not and its neighbours stay where they are.
-    // Done: the spinner goes, and with it the film and the window's clock; the room stays.
+    // Done: the spinner goes, and with it the film and the window's clock; the room stays. The idle button shares the kept
+    // room between its two sides (half of it before the label), so it is not lopsided with all the room on the right.
     regenerate.flex.gap = 6.0;
+    if !running { regenerate.style.padding.left += (super::widgets::SPINNER + 6.0) / 2.0; }
     if let rustam_tree::SizeRule::Fixed(w) = regenerate.size.w.rule { regenerate.size.w = fixed(w + super::widgets::SPINNER + 6.0); }
     if running { regenerate.children.insert(0, super::widgets::spinner(regenerate_key().child_text("spinner"))); }
     tools.children.push(regenerate);
@@ -947,6 +949,10 @@ mod tests {
         let keys = [regenerate_key(), reference_key(), send_key()];
         let rects = |r: &Rig| keys.map(|k| r.ui.laid.get(k).expect("laid out").rect);
         let idle = rects(&r);
+        // the room kept for the spinner is shared by both sides: half of it stands before the idle label
+        let label_x = |r: &Rig| r.ui.laid.get(regenerate_key().child_text("label")).expect("the label").rect.x;
+        let (plain, idle_x) = (r.ui.laid.get(reference_key().child_text("label")).expect("a label").rect.x - idle[1].x, label_x(&r) - idle[0].x);
+        assert!((idle_x - plain - 11).abs() <= 1, "the idle label stands {idle_x} px in, a plain button's {plain} px");
         click(&mut r, regenerate_key());
         assert_eq!(started.borrow().len(), 1);
         assert!(running(&r) && r.ui.laid.get(regenerate_key().child_text("spinner")).is_some(), "the spinner turns");

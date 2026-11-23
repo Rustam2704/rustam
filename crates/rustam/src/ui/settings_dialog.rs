@@ -66,10 +66,10 @@ fn empty_now(folders: &Folders) -> Done {
     })
 }
 fn list_now() -> Done {
-    Done::Listed(std::panic::catch_unwind(|| restore::list_in(&sessions_fs::trash_root())).map_err(|_| WORKER_STOPPED.to_owned()))
+    Done::Listed(std::panic::catch_unwind(|| restore::list_in(&sessions_fs::trash_root(&rustam_data::load::Places::from_env()))).map_err(|_| WORKER_STOPPED.to_owned()))
 }
 fn restore_now(folders: &Folders, entry: &TrashEntry) -> Done {
-    Done::Restored(match std::panic::catch_unwind(|| write::restore_from_trash(&folders.0, folders.1, entry)) {
+    Done::Restored(match std::panic::catch_unwind(|| write::restore_from_trash(&rustam_data::load::Places { paths: folders.0.clone(), ..rustam_data::load::Places::from_env() }, folders.1, entry)) {
         Ok(Ok(restored)) => Ok(restored), Ok(Err(error)) => Err(error.to_string()), Err(_) => Err(WORKER_STOPPED.to_owned()),
     })
 }
