@@ -201,13 +201,16 @@ pub struct Gate {
     /// The new sessions (folder, name) whose start is to be counted, kept while the registry was on a worker
     /// (`record_started`); written when it is back (`take_registry`).
     started: Vec<(PathBuf, String)>,
+    /// The owner pressed "Set aside and start empty" while the registry was on a worker (`set_aside_now`); made when it
+    /// is back (`take_registry`). One flag: pressing again while it waits is the same wish.
+    aside: bool,
 }
 impl Default for Gate {
     fn default() -> Self { Self::off("sample data") }
 }
 impl Gate {
     fn made(off: Option<String>, delete_off: Option<String>, opener: Opening) -> Self {
-        Self { off, delete_off, opener, held: Held::Shut, icons: None, post: None, inbox: Rc::default(), done: VecDeque::new(), seen: 0, home: None, started: Vec::new() }
+        Self { off, delete_off, opener, held: Held::Shut, icons: None, post: None, inbox: Rc::default(), done: VecDeque::new(), seen: 0, home: None, started: Vec::new(), aside: false }
     }
     /// No right to write (and none to delete): `phrase` says why.
     pub fn off(phrase: &str) -> Self {
@@ -448,12 +451,14 @@ impl Ui {
     /// The «Set aside and start empty» of that question: the right again, then the work on the registry's worker like
     /// every other write. Its answer is `aside_done`.
     pub(super) fn set_aside_now(&mut self, cx: &mut Cx) {
-        if let Some(why) = self.registry.why_off().map(str::to_owned) { self.toast_error(format!("{ASIDE_FAILED}: {why}"), cx); return; }
+        // Only the standing reason: a registry that is away on a worker is no refusal (`Refused::Reading`).
+        if let Some(why) = self.registry.off.clone() { self.toast_error(format!("{ASIDE_FAILED}: {why}"), cx); return; }
         let call = |sink: &mut dyn Sink| Done::Aside { result: sink.set_aside_unreadable().map_err(|e| e.to_string()) };
         match self.registry.run_call(call) {
             Ok(()) => self.take_registry(cx),
-            // The owner pressed the button of a question: a registry that is still being read is told as it is.
-            Err(why) => self.toast_error(format!("{ASIDE_FAILED}: {}", why.text()), cx),
+            // The owner pressed the button of a question: the press waits for the registry and is made when it is back.
+            Err(Refused::Reading) => self.registry.aside = true,
+            Err(Refused::Failed(why)) => self.toast_error(format!("{ASIDE_FAILED}: {why}"), cx),
         }
     }
     /// The answer of the work: the data are read again (the registry file is new or gone), and the owner is told where
@@ -495,6 +500,7 @@ impl Ui {
         }
         if back && let Some((home, restored)) = self.registry.home.take() { self.start_home(&home, restored, cx); }
         if back { for (cwd, name) in std::mem::take(&mut self.registry.started) { self.record_started(cwd, name, cx); } }
+        if back && std::mem::take(&mut self.registry.aside) { self.set_aside_now(cx); }
         if changed || back { self.rebuild(cx); }
     }
 }
@@ -739,6 +745,33 @@ pub(in crate::ui) mod tests {
         run(&mut r, "registry-aside");
         assert!(r.ui.dialog.is_none());
         assert_eq!(r.ui.toasts.current(), Some(("the one reason", false)));
+    }
+
+    /// "Set aside and start empty" pressed while the registry is on a worker is not lost and not a failure: no message,
+    /// and the work goes to the registry once it is back, exactly once. A registry that cannot be opened is a failure.
+    #[test]
+    fn a_set_aside_pressed_while_the_registry_is_read_waits_for_it() {
+        let mut r = rig("qf8-aside-wait");
+        let (mut gate, slow) = slow_gate();
+        gate.start();
+        r.ui.registry = gate;
+        assert!(r.ui.registry.reading());
+        r.ui.set_aside_now(&mut r.cx);
+        r.ui.set_aside_now(&mut r.cx);
+        assert!(!r.ui.toasts.is_shown(), "no message while the registry is read: {:?}", r.ui.toasts.current());
+        assert!(slow.log.lock().unwrap().is_empty());
+        slow.release.send(()).unwrap();
+        slow.back(&mut r);
+        assert!(r.ui.registry.reading(), "the wish went to the worker with the registry");
+        slow.back(&mut r);
+        assert_eq!(*slow.log.lock().unwrap(), ["aside".to_owned()], "made once, on the registry that came back");
+        assert_eq!(r.ui.toasts.current(), Some(("The old registry is kept as /kept/projects.json.bad-1; starting empty", false)));
+        r.ui.take_registry(&mut r.cx);
+        assert_eq!(slow.log.lock().unwrap().len(), 1, "the wish is gone once it is made");
+        let mut r = rig("qf8-aside-failed");
+        r.ui.registry = Gate::granted(Box::new(|| Err("the store is broken".to_owned())));
+        r.ui.set_aside_now(&mut r.cx);
+        assert_eq!(r.ui.toasts.current(), Some(("Could not set the registry aside: the store is broken", true)));
     }
 
     // ---- the real registry of the store, on a copy of the folders ----
