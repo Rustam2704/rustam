@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use calloop::{LoopHandle, channel};
 use rustam_data::load::Paths;
+use rustam_data::restore::{self, TrashEntry, TrashList, Restored};
 use rustam_data::store::sessions_fs;
 use rustam_data::write::{self, Access};
 use rustam_tree::{Key, Kind, Leaf, Node};
@@ -35,14 +36,14 @@ const WORKER_STOPPED: &str = "the worker stopped";
 const NO_FOLDERS: &str = "the window's folders are not known";
 
 /// What a worker does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Job { Count, Empty }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Job { Count, Empty, List, Restore(TrashEntry) }
 /// How many copies and bytes the trash holds (or held, for an emptying) and where it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sizes { pub entries: usize, pub bytes: u64, pub root: PathBuf }
 /// What a worker found.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Done { Counted(Result<Sizes, String>), Emptied(Result<Sizes, String>) }
+pub enum Done { Counted(Result<Sizes, String>), Emptied(Result<Sizes, String>), Listed(Result<TrashList, String>), Restored(Result<Restored, String>) }
 
 /// Bytes as the old hub shows them: B / KB / MB / GB / TB, one decimal above bytes.
 pub fn human_size(bytes: u64) -> String {
@@ -62,6 +63,14 @@ fn empty_now(folders: &Folders) -> Done {
         Ok(Ok(removed)) => Ok(sizes(removed)),
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err(WORKER_STOPPED.to_owned()),
+    })
+}
+fn list_now() -> Done {
+    Done::Listed(std::panic::catch_unwind(|| restore::list_in(&sessions_fs::trash_root())).map_err(|_| WORKER_STOPPED.to_owned()))
+}
+fn restore_now(folders: &Folders, entry: &TrashEntry) -> Done {
+    Done::Restored(match std::panic::catch_unwind(|| write::restore_from_trash(&folders.0, folders.1, entry)) {
+        Ok(Ok(restored)) => Ok(restored), Ok(Err(error)) => Err(error.to_string()), Err(_) => Err(WORKER_STOPPED.to_owned()),
     })
 }
 
@@ -110,12 +119,12 @@ impl Trash {
     /// `Ui::take_trash`).
     fn start(&mut self, job: Job) {
         #[cfg(test)]
-        self.asked.push(job);
+        self.asked.push(job.clone());
         let Some(tx) = self.tx.clone() else {
             #[cfg(test)]
             if !self.no_loop { self.busy = true; return; }
             let failed = super::usage::NO_LOOP.to_owned();
-            self.inbox.borrow_mut().push_back(match job { Job::Count => Done::Counted(Err(failed)), Job::Empty => Done::Emptied(Err(failed)) });
+            self.inbox.borrow_mut().push_back(match job { Job::Count => Done::Counted(Err(failed)), Job::Empty => Done::Emptied(Err(failed)), Job::List => Done::Listed(Err(failed)), Job::Restore(_) => Done::Restored(Err(failed)) });
             return;
         };
         self.busy = true;
@@ -125,6 +134,9 @@ impl Trash {
             (Job::Empty, Some(folders)) => empty_now(&folders),
             // Not live on real folders (`go_live_as` alone): the emptying has no folders to be checked against.
             (Job::Empty, None) => Done::Emptied(Err(NO_FOLDERS.to_owned())),
+            (Job::List, _) => list_now(),
+            (Job::Restore(entry), Some(folders)) => restore_now(&folders, &entry),
+            (Job::Restore(_), None) => Done::Restored(Err(NO_FOLDERS.to_owned())),
         }); });
     }
     /// Ask for a job; one worker at a time. A count asked for while a worker runs is made right after it (the running
@@ -161,25 +173,44 @@ pub struct Page {
     denied: Option<&'static str>,
     /// "Empty the hub trash?" is asked, about the count it shows.
     pub asking: Option<Sizes>,
+    pub listing: Option<TrashList>,
+    pub list_busy: bool,
+    pub selected: Option<usize>,
+    pub offset: usize,
 }
 impl Page {
     pub fn open(trash: &Trash) -> Self {
-        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied, asking: None }
+        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0 }
     }
     /// "Empty…" works: emptying is allowed and the trash holds something that was counted.
     pub fn can_empty(&self) -> bool { self.denied.is_none() && matches!(&self.state, State::Count(s) if s.entries > 0) }
+    pub fn can_restore(&self) -> bool { self.can_empty() }
     /// Enter, or a click on the focused button. "Empty…" and the question's Empty are the window's (`Ui::empty_trash_now`).
     pub fn activate(&mut self) -> Reaction {
+        if self.list_busy { return if self.focus == 0 { self.list_busy = false; self.focus = 2; Reaction::Stay(true) } else { Reaction::Stay(false) }; }
+        if let Some(list) = &self.listing {
+            return match self.focus {
+                0 => { self.listing = None; self.selected = None; self.focus = 2; Reaction::Stay(true) },
+                1 => if self.selected.is_some() { Reaction::Run(DialogAct::RestoreTrash, None) } else { Reaction::Stay(false) },
+                2..=5 => { let index = self.offset + self.focus - 2; if index < list.entries.len() { self.selected = Some(index); Reaction::Stay(true) } else { Reaction::Stay(false) } },
+                6 => { self.offset = self.offset.saturating_sub(4); Reaction::Stay(true) },
+                7 => { if self.offset + 4 < list.entries.len() { self.offset += 4; } Reaction::Stay(true) },
+                _ => Reaction::Stay(false),
+            };
+        }
         match (self.asking.is_some(), self.focus) {
             (true, 0) => Reaction::Stay(self.cancel_question()),
             (true, _) => Reaction::Run(DialogAct::EmptyTrash, None),
             (false, 0) if self.can_empty() => Reaction::Run(DialogAct::EmptyTrash, None),
             (false, 0) => Reaction::Stay(false),
+            (false, 2) if self.can_restore() => Reaction::Run(DialogAct::ListTrash, None),
+            (false, 2) => Reaction::Stay(false),
             (false, _) => Reaction::Close,
         }
     }
     /// Cancel of the question (its button, Esc): back to the page, "Empty…" focused. True when a question was asked.
     pub fn cancel_question(&mut self) -> bool {
+        if self.listing.take().is_some() || self.list_busy { self.list_busy = false; self.selected = None; self.focus = 2; return true; }
         if self.asking.take().is_none() { return false; }
         self.focus = 0;
         true
@@ -211,6 +242,27 @@ pub fn content(page: &Page) -> Vec<Node> {
         wrapped(key.child_text("caption"), &page.caption(), 12.0),
     ];
     if let (Some(phrase), false) = (page.denied, page.state == State::Sample) { out.push(wrapped(key.child_text("denied"), phrase, 12.0)); }
+    out
+}
+/// The existing dialog's button rows form the restore chooser, four copies at a time.
+pub fn restore_content(page: &Page) -> Vec<Node> {
+    let key = dialog_key();
+    let mut out = vec![text(key.child_text("restore-title"), "Restore a conversation", TEXT, 16.0, false)];
+    if page.list_busy { out.push(text(key.child_text("restore-wait"), "Reading the trash…", MUTED, 12.0, false)); return out; }
+    let Some(list) = &page.listing else { return out };
+    if list.entries.is_empty() { out.push(text(key.child_text("restore-empty"), "No readable copies", MUTED, 12.0, false)); }
+    for (index, entry) in list.entries.iter().enumerate().skip(page.offset).take(4) {
+        let project = entry.project.file_name().unwrap_or_default().to_string_lossy();
+        let when = super::data::ago(chrono::Utc::now(), entry.time);
+        let moved = if entry.moved_to.is_some() { " · moved" } else { "" };
+        let label = format!("{} · {} · {}{}", entry.name, project, when, moved);
+        out.push(super::dialog::button_with(super::dialog::button_key(index - page.offset + 2), &label, false, page.selected == Some(index)));
+    }
+    if list.unreadable > 0 { out.push(text(key.child_text("unreadable"), format!("{} unreadable copies", list.unreadable), MUTED, 12.0, false)); }
+    if list.entries.len() > 4 {
+        out.push(super::dialog::button_with(super::dialog::button_key(6), "Previous", false, page.focus == 6));
+        out.push(super::dialog::button_with(super::dialog::button_key(7), "Next", false, page.focus == 7));
+    }
     out
 }
 /// The question asked by "Empty…" over the page (the old hub's `AlertDialog` over its Settings dialog).
@@ -265,6 +317,32 @@ impl super::Ui {
         self.rebuild(cx);
         self.take_trash(cx);
     }
+    pub(super) fn list_trash_now(&mut self, cx: &mut crate::app::Cx) {
+        let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
+        if !page.can_restore() || !self.trash.ask(Job::List) { return; }
+        page.list_busy = true;
+        page.focus = 0;
+        self.rebuild(cx);
+        self.take_trash(cx);
+    }
+    pub(super) fn restore_trash_now(&mut self, cx: &mut crate::app::Cx) {
+        let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
+        let Some(entry) = page.listing.as_ref().and_then(|list| page.selected.and_then(|k| list.entries.get(k))).cloned() else { return };
+        if !self.trash.ask(Job::Restore(entry)) { return; }
+        page.listing = None;
+        page.selected = None;
+        page.state = State::Counting;
+        self.rebuild(cx);
+        self.take_trash(cx);
+    }
+    pub(super) fn restore_pick(&mut self, index: usize, cx: &mut crate::app::Cx) {
+        let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
+        if page.listing.as_ref().is_none_or(|list| index >= list.entries.len()) { return; }
+        page.offset = index / 4 * 4;
+        page.selected = Some(index);
+        page.focus = 1;
+        self.rebuild(cx);
+    }
     /// The script's `settings-count N BYTES`: as if the count of the open page came back with `N` copies of `BYTES`
     /// (the way to see the question on the sample window, which counts nothing). It only fills the page: an emptying is
     /// still asked of `Trash`, which the sample window refuses.
@@ -291,6 +369,23 @@ impl super::Ui {
                 // Whatever came of it, what is left is counted again.
                 let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
                 page.state = State::Counting;
+                self.trash.ask(Job::Count);
+                self.rebuild(cx);
+                self.take_trash(cx);
+            }
+            Done::Listed(result) => {
+                let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
+                if !page.list_busy { return; }
+                page.list_busy = false;
+                match result { Ok(list) => page.listing = Some(list), Err(error) => { self.toast_error(format!("Could not read the trash: {error}"), cx); return; } }
+                self.rebuild(cx);
+            }
+            Done::Restored(result) => {
+                match result {
+                    Ok(restored) => { self.toast(format!("Restored: {}", restored.name), cx); if let Some(data) = self.data.as_mut() { data.transcripts_changed(); } },
+                    Err(error) => self.toast_error(format!("Could not restore: {error}"), cx),
+                }
+                if let Some(Dialog::Settings(page)) = self.dialog.as_mut() { page.state = State::Counting; }
                 self.trash.ask(Job::Count);
                 self.rebuild(cx);
                 self.take_trash(cx);
@@ -334,6 +429,7 @@ mod tests {
         click(ui, cx, account::item_key(0));
     }
     fn found(entries: usize, bytes: u64) -> Sizes { Sizes { entries, bytes, root: PathBuf::from("/x/trash") } }
+    fn entry() -> TrashEntry { TrashEntry { folder: PathBuf::from("/x/trash/copy"), id: "s1".into(), name: "Example".into(), project: PathBuf::from("/work/project"), time: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(), paths: vec![PathBuf::from("/x/projects/p/s1.jsonl")], moved_to: None } }
     fn feed(ui: &mut Ui, cx: &mut Cx, done: Done) { ui.trash.inbox.borrow_mut().push_back(done); ui.take_trash(cx); }
     fn granted() -> Option<Access> { Some(Access::Granted(write::Why::Copy)) }
     /// A test window on the real folders (nothing of them is opened: the rule only compares the folders).
@@ -509,5 +605,41 @@ mod tests {
         click(&mut ui, &mut cx, question_button_key(0));
         click(&mut ui, &mut cx, button_key(1));
         assert!(ui.dialog.is_none());
+    }
+    #[test]
+    fn restore_button_opens_worker_list_and_confirmation_sends_selected_entry() {
+        let (mut ui, mut cx) = rig(granted());
+        ui.open_settings(&mut cx);
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(1, 20))));
+        click(&mut ui, &mut cx, button_key(2));
+        assert_eq!(ui.trash.asked.last(), Some(&Job::List));
+        assert!(has(&ui, "Reading the trash…"));
+        feed(&mut ui, &mut cx, Done::Listed(Ok(TrashList { entries: vec![entry()], unreadable: 1 })));
+        let when = super::super::data::ago(chrono::Utc::now(), entry().time);
+        assert!(has(&ui, &format!("Example · project · {when}")) && has(&ui, "1 unreadable copies"));
+        click(&mut ui, &mut cx, button_key(2));
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(page)) if page.selected == Some(0)));
+        click(&mut ui, &mut cx, button_key(1));
+        assert_eq!(ui.trash.asked.last(), Some(&Job::Restore(entry())));
+    }
+    #[test]
+    fn restore_answer_says_error_or_success_and_recounts() {
+        let (mut ui, mut cx) = rig(granted());
+        ui.open_settings(&mut cx);
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(1, 20))));
+        feed(&mut ui, &mut cx, Done::Restored(Err("occupied".into())));
+        assert_eq!(ui.toasts.current(), Some(("Could not restore: occupied", true)));
+        assert_eq!(ui.trash.asked.last(), Some(&Job::Count));
+    }
+    #[test]
+    fn restore_success_says_so_and_recounts() {
+        let (mut ui, mut cx) = rig(granted());
+        ui.open_settings(&mut cx);
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(1, 20))));
+        feed(&mut ui, &mut cx, Done::Restored(Ok(Restored { name: "Example".into(), paths: vec![] })));
+        assert_eq!(ui.toasts.current(), Some(("Restored: Example", false)));
+        assert_eq!(ui.trash.asked.last(), Some(&Job::Count));
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(page)) if page.state == State::Counting));
+        assert!(matches!(parse_script("settings-restore;settings-restore-pick 0;settings-restore-confirm"), Ok(steps) if steps.len() == 3));
     }
 }

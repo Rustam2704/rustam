@@ -45,6 +45,8 @@ pub enum DialogAct {
     NewSession,
     /// Empty the hub's trash (the page of settings stays open: see `settings_dialog.rs`).
     EmptyTrash,
+    ListTrash,
+    RestoreTrash,
     /// Make and register the project the form describes (`Ui::submit_new_project`; the dialog stays open on an error).
     NewProject,
     /// "Choose…" of a form's folder: the system's folder chooser (`Ui::dialog_choose`); the dialog stays.
@@ -117,7 +119,7 @@ impl Dialog {
     pub fn focus(&self) -> usize { match self { Dialog::Alert { focus, .. } | Dialog::Prompt { focus, .. } => *focus, Dialog::Form(form) => form.focus, Dialog::Settings(page) => page.focus, Dialog::NewProject(form) => form.focus } }
     /// The dialog has a text field (the input method goes with it).
     pub fn has_field(&self) -> bool { matches!(self, Dialog::Prompt { .. } | Dialog::Form(_) | Dialog::NewProject(_)) }
-    fn slots(&self) -> usize { match self { Dialog::Alert { buttons, .. } => buttons.len().max(1), Dialog::Prompt { .. } => 3, Dialog::Form(_) | Dialog::NewProject(_) => FORM_ORDER.len(), Dialog::Settings(_) => 2 } }
+    fn slots(&self) -> usize { match self { Dialog::Alert { buttons, .. } => buttons.len().max(1), Dialog::Prompt { .. } => 3, Dialog::Form(_) | Dialog::NewProject(_) => FORM_ORDER.len(), Dialog::Settings(page) => if page.listing.is_some() { 8 } else if page.asking.is_some() { 2 } else { 3 } } }
     /// The field the keys edit (the focused one); `any_focus`: the input method's text goes to a `Prompt`'s field whoever has the focus.
     fn editor_mut(&mut self, any_focus: bool) -> Option<&mut Editor> {
         match self {
@@ -170,7 +172,7 @@ impl Dialog {
         match self {
             Dialog::Alert { buttons, focus, .. } => { if k >= buttons.len() { return Reaction::Stay(false); } *focus = k; }
             Dialog::Prompt { focus, .. } => { if k > 1 { return Reaction::Stay(false); } *focus = k + 1; }
-            Dialog::Settings(page) => { if k > 1 { return Reaction::Stay(false); } page.focus = k; }
+            Dialog::Settings(page) => { if k > if page.listing.is_some() { 7 } else { 2 } { return Reaction::Stay(false); } page.focus = k; }
             Dialog::Form(form) => match k {
                 0 | 1 => form.focus = k + 3,
                 2 | 3 => { form.focus = 2; form.program = if k == 2 { Program::Claude } else { Program::Codex }; return Reaction::Stay(true); }
@@ -391,10 +393,19 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
         // asked, the focus is the question's.
         Dialog::Settings(page) => {
             let asking = page.asking.is_some();
-            col.children.extend(super::settings_dialog::content(page));
-            let empty = button(0, "Empty…", true, !asking && page.focus == 0);
-            buttons.push(if page.can_empty() { empty } else { super::view::dimmed(empty) });
-            buttons.push(button(1, "Close", false, !asking && page.focus == 1));
+            if page.list_busy || page.listing.is_some() {
+                col.children.extend(super::settings_dialog::restore_content(page));
+                buttons.push(button(0, "Cancel", false, page.focus == 0));
+                let restore = button(1, "Restore", false, page.focus == 1);
+                buttons.push(if page.selected.is_some() { restore } else { super::view::dimmed(restore) });
+            } else {
+                col.children.extend(super::settings_dialog::content(page));
+                let empty = button(0, "Empty…", true, !asking && page.focus == 0);
+                buttons.push(if page.can_empty() { empty } else { super::view::dimmed(empty) });
+                let restore = button(2, "Restore…", false, !asking && page.focus == 2);
+                buttons.push(if page.can_restore() { restore } else { super::view::dimmed(restore) });
+                buttons.push(button(1, "Close", false, !asking && page.focus == 1));
+            }
         },
         Dialog::Form(form) => {
             col.children.push(text(dialog_key().child_text("title"), "New session", TEXT, 16.0, false));
@@ -504,12 +515,14 @@ impl Ui {
             Reaction::Run(DialogAct::Choose, _) => self.dialog_choose(cx),
             // The settings page stays open: it shows the emptying and the new count.
             Reaction::Run(DialogAct::EmptyTrash, _) => self.empty_trash_now(cx),
+            Reaction::Run(DialogAct::ListTrash, _) => self.list_trash_now(cx),
+            Reaction::Run(DialogAct::RestoreTrash, _) => self.restore_trash_now(cx),
             Reaction::Run(act, answer) => { self.close_dialog(cx); self.run_dialog(act, answer, cx); self.rebuild(cx); }
         }
     }
     fn run_dialog(&mut self, act: DialogAct, answer: Option<String>, cx: &mut Cx) {
         match act {
-            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::NewProject | DialogAct::Choose | DialogAct::ImportRetry => {}
+            DialogAct::Close | DialogAct::NewSession | DialogAct::EmptyTrash | DialogAct::ListTrash | DialogAct::RestoreTrash | DialogAct::NewProject | DialogAct::Choose | DialogAct::ImportRetry => {}
             DialogAct::Rename(target) => if let Some(name) = answer.filter(|name| !name.trim().is_empty()) { self.rename_conversation(target, name.trim().to_owned(), cx); },
             DialogAct::DeleteSession(target) => self.delete_conversation(target, cx),
             DialogAct::DeleteProject(id) => self.delete_project_now(id, cx),
