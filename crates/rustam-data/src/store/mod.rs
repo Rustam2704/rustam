@@ -20,6 +20,13 @@ use std::{collections::BTreeMap, fs, io::{self, Write}, path::{Path, PathBuf}, p
 use crate::load::Places;
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_checked(path, data, || Ok(()))
+}
+
+/// `atomic_write` with a last word before the rename: `before_rename` runs after the new text is written and synced,
+/// right before it takes the place of the old file. Its error stops the write (the temporary file is removed and the
+/// old file is untouched). For a file another program also writes: the check there is the closest to the rename.
+pub fn atomic_write_checked(path: &Path, data: &[u8], before_rename: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     // a file the owner keeps elsewhere and links here (dotfiles) is written where it really is: renaming over the
     // link would leave a plain file here and the old text there
     let real;
@@ -60,6 +67,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
+        before_rename()?;
         fs::rename(&tmp, path)?;
         if let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
