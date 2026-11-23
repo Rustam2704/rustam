@@ -586,7 +586,8 @@ impl App {
     fn process(&mut self, event: Event, handle: &calloop::LoopHandle<'_, App>) -> io::Result<()> {
         match event {
             Event::Listener => {
-                for id in self.conns.accept()? {
+                let ids = self.conns.accept();
+                for id in ids {
                     if self.ended {
                         // An ended session serves no one new: the client sees the socket close.
                         self.conns.peers.remove(&id);

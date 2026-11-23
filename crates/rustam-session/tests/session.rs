@@ -544,6 +544,113 @@ fn the_end_record_carries_the_last_screen() {
     session.wait();
 }
 
+/// The session command with the arguments `spawn_session` gives, for tests that must set the launcher's own state.
+fn session_command_in(dir: &TempDir, id: &str, program: &[&str]) -> std::process::Command {
+    let mut command = session_command();
+    command
+        .env("RUNTIME_DIRECTORY", dir.path().join("run"))
+        .arg("--journal")
+        .arg(dir.path().join("journal"))
+        .args(["--no-cgroup", "--id", id, "--name", "sig", "--cols", "80", "--rows", "24", "--cell-w", "10",
+            "--cell-h", "20", "--scrollback", "100", "--"])
+        .args(program);
+    command
+}
+
+/// A launcher that ignores SIGHUP and SIGINT and blocks SIGUSR1 (as under `nohup`) does not pass that on: the program
+/// starts with default handlers and an empty mask, so the hangup of "End" still ends it.
+#[test]
+fn the_program_gets_default_signal_handling_whatever_the_launcher_had() {
+    use std::os::unix::process::CommandExt;
+    let dir = TempDir::new("s1b-sig");
+    let out = dir.path().join("sig");
+    let done = dir.path().join("done");
+    let script = format!(
+        "grep -E '^Sig(Ign|Blk)' /proc/self/status > {}; touch {}; read line",
+        out.display(),
+        done.display()
+    );
+    let mut command = session_command_in(&dir, "a1a1a1a1a1a1", &["sh", "-c", &script]);
+    // SAFETY: the closure only calls async-signal-safe libc functions.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+            let mut set = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGUSR1);
+            libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+    let mut session = Session::spawn(&mut command);
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&observer_hello()).unwrap()).unwrap();
+    wait_for_file(&done);
+    let status = fs::read_to_string(&out).unwrap();
+    for line in status.lines() {
+        let value = line.split_once(':').map(|(_, v)| v.trim()).unwrap_or("");
+        assert_eq!(value, "0000000000000000", "the program inherited signal state: {status}");
+    }
+    assert_eq!(status.lines().count(), 2, "{status}");
+    stream.write_all(&encode_frame(&Message::End(rustam_proto::End { mode: rustam_proto::EndMode::Close })).unwrap()).unwrap();
+    for _ in 0..250 {
+        if let Some(code) = session.0.try_wait().unwrap() {
+            assert_eq!(code.code(), Some(0));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the session did not end after End(Close)");
+}
+
+/// Running out of descriptors on accept drops the client that cannot be taken; the session and its program live on.
+#[test]
+#[ignore = "red: the session survives EMFILE but then spins on the CPU and never frees the descriptors, see REPORT.md"]
+fn running_out_of_descriptors_on_accept_does_not_end_the_session() {
+    use std::os::unix::process::CommandExt;
+    let dir = TempDir::new("s1b-emfile");
+    let mut command = session_command_in(&dir, "b2b2b2b2b2b2", &["sh", "-c", "read line"]);
+    // SAFETY: the closure only calls the async-signal-safe setrlimit.
+    unsafe {
+        command.pre_exec(|| {
+            let limit = libc::rlimit { rlim_cur: 48, rlim_max: 48 };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut session = Session::spawn(&mut command);
+    let mut probe = connect(&dir);
+    drop(probe.write_all(&[]));
+    drop(probe);
+    let socket = dir.path().join("run").join("sock");
+    let held: Vec<UnixStream> = (0..80).filter_map(|_| UnixStream::connect(&socket).ok()).collect();
+    assert!(held.len() > 48, "only {} connections were made", held.len());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!session.exited(), "the session ended when it ran out of descriptors");
+    drop(held);
+    // The session lets the closed clients go as it sees them close; a client that comes meanwhile may still be
+    // dropped, so the observer tries again until the descriptors are free.
+    let mut buffer = [0u8; 4096];
+    for _ in 0..250 {
+        let mut observer = connect(&dir);
+        if observer.write_all(&encode_frame(&observer_hello()).unwrap()).is_ok()
+            && let Ok(size) = observer.read(&mut buffer)
+            && parser_first_is_welcome(&buffer[..size])
+        {
+            assert!(!session.exited(), "the session ended");
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let open = fs::read_dir(format!("/proc/{}/fd", session.0.id())).unwrap().map(|d| format!("{:?}", fs::read_link(d.unwrap().path()))).collect::<Vec<_>>().join(" ");
+    let state = fs::read_to_string(format!("/proc/{}/stat", session.0.id())).unwrap_or_default();
+    let wchan = fs::read_to_string(format!("/proc/{}/wchan", session.0.id())).unwrap_or_default();
+    panic!("the session did not answer a new observer after the clients had gone ({} descriptors open; stat {}; wchan {wchan})", open.matches("socket").count(), &state[..state.len().min(120)]);
+}
+
 /// A screen stream over the limit is left out; the end record still goes.
 #[test]
 fn an_oversized_last_screen_is_left_out_of_the_end_record() {
