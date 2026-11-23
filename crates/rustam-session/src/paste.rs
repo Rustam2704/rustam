@@ -141,6 +141,12 @@ impl Pastes {
         step
     }
 
+    /// Connection `id` is gone: its waiting texts are dropped, nothing is put in and nobody is answered (the old hub's
+    /// waiting send lived in the window and went with it). A text already put in is not taken back.
+    pub fn asker_gone(&mut self, id: u64) {
+        self.waiting.retain(|w| w.from != id);
+    }
+
     /// The program is gone: every waiting text is dropped, its asker told why.
     pub fn program_exited(&mut self) -> Step {
         let answers = std::mem::take(&mut self.waiting).into_iter().map(|w| (w.from, refused(w.id, EXITED))).collect();
@@ -309,6 +315,26 @@ mod tests {
         p.screen_changed(&mut c, &mut a,now);
         assert_eq!(p.deadline(), None, "nothing is left to wait");
         assert_eq!(p.ask(OBSERVER, ask("c", false), &mut c, &mut a, true, now).answers, vec![(OBSERVER, refused(5, EXITED))]);
+    }
+
+    #[test]
+    fn a_waiting_text_goes_with_its_asker_and_the_others_stay() {
+        let (mut c, mut p, now, mut a) = (core(), Pastes::default(), Instant::now(), Vec::new());
+        shell(&mut c);
+        p.ask(VIEW, Paste { id: 1, text: "gone".into(), wait: true }, &mut c, &mut a, false, now);
+        p.ask(OBSERVER, Paste { id: 2, text: "stays".into(), wait: true }, &mut c, &mut a, false, now);
+        p.asker_gone(VIEW);
+        box_screen(&mut c);
+        p.screen_changed(&mut c, &mut a, now);
+        let step = p.serve(&mut c, &mut a, now + inputbox::INPUT_SETTLE);
+        assert_eq!(step.bytes, walk(11, b"stays"), "only the other asker's text goes in");
+        assert_eq!(step.answers, vec![(OBSERVER, done(2))]);
+        // The last asker leaves while its text waits for the settle time: no text, no term.
+        p.ask(VIEW, Paste { id: 3, text: "late".into(), wait: true }, &mut c, &mut a, false, now);
+        assert!(p.deadline().is_some());
+        p.asker_gone(VIEW);
+        assert_eq!(p.deadline(), None);
+        assert_eq!(p.serve(&mut c, &mut a, now + Duration::from_secs(60)), Step::default());
     }
 
     #[test]

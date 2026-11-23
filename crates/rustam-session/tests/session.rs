@@ -329,6 +329,30 @@ fn sigterm_ends_an_ended_session_that_waits_for_a_reader() {
     panic!("SIGTERM did not end the session that waits for its reader");
 }
 
+/// The same state without SIGTERM: the session gives the queue of a client that does not read a term (`DRAIN`, 5 s)
+/// and then ends itself, neither at once nor never.
+#[test]
+fn an_ended_session_does_not_wait_for_a_reader_for_ever() {
+    let dir = TempDir::new("s1b-drain");
+    let journal = journal_receiver(&dir.path().join("journal"));
+    let mut session = spawn_session(&dir, "bcbcbcbcbcbc", "20", "100000", &["sh", "-c", "seq 1 100000; exit 3"]);
+    let mut stream = connect(&dir);
+    wait_for_record(&journal, "state", "Exited");
+    stream.write_all(&encode_frame(&view_hello_cols(20)).unwrap()).unwrap();
+    wait_for_record(&journal, "end", "ViewedAfterExit");
+    let ended = std::time::Instant::now();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!session.exited(), "the session went away with the view's queue unwritten");
+    while ended.elapsed() < Duration::from_secs(9) {
+        if session.exited() {
+            assert!(ended.elapsed() >= Duration::from_secs(3), "the client was dropped without its term: {:?}", ended.elapsed());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the session still waits for a client that does not read");
+}
+
 /// A zero size from a view is that connection's error: it is closed, the session and its program live on.
 #[test]
 fn a_zero_resize_closes_the_connection_not_the_session() {
