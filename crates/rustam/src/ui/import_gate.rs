@@ -18,11 +18,15 @@ impl Ui {
         self.show_import_alert(cx);
     }
     /// The alert with the gate's present text. "Retry" is the last button, so Enter presses it; Esc closes the dialog,
-    /// which `import_reacted` turns into Quit.
+    /// which `import_reacted` turns into Quit. While an import runs the last button says so ("Importing…"): it is still
+    /// there, so Enter does not fall onto Quit, and pressing it starts nothing.
     fn show_import_alert(&mut self, cx: &mut Cx) {
         let Some(gate) = &self.import else { return };
-        let mut buttons = vec![Button { label: "Quit".into(), act: DialogAct::Close, danger: false }];
-        if !gate.running() { buttons.push(Button { label: "Retry".into(), act: DialogAct::ImportRetry, danger: false }); }
+        let retry = if gate.running() { "Importing…" } else { "Retry" };
+        let buttons = vec![
+            Button { label: "Quit".into(), act: DialogAct::Close, danger: false },
+            Button { label: retry.into(), act: DialogAct::ImportRetry, danger: false },
+        ];
         let dialog = Dialog::alert(gate.title(), gate.body(), buttons);
         self.open_dialog(dialog, cx);
     }
@@ -45,11 +49,16 @@ impl Ui {
             _ => false,
         }
     }
-    /// Start one worker; its result returns through the window loop.
+    /// Start the move again on a worker (the alert shows that it runs); a press while one runs does nothing. The result
+    /// comes back through the window's loop to `import_wake`.
     pub(super) fn import_retry(&mut self, cx: &mut Cx) {
         let Some(gate) = &mut self.import else { return };
-        if gate.retry() { self.show_import_alert(cx); }
+        if gate.running() { return; }
+        gate.retry();
+        self.show_import_alert(cx);
     }
+    /// The loop woke the window: the worker's result, when it is there. Done: the window leaves (the outcome is in the
+    /// gate's cell); failed: the alert shows the new error.
     pub(super) fn import_finished(&mut self, cx: &mut Cx) {
         let Some(gate) = &mut self.import else { return };
         match gate.finish() {
@@ -57,6 +66,15 @@ impl Ui {
             Some(false) => self.show_import_alert(cx),
             None => {}
         }
+    }
+    /// The loop woke the import-error window. The worker's result first; then the launches that reached it meanwhile: a
+    /// `--quit` among them is served here, the other commands are not (they wait in the instance's handover for the main
+    /// window, see `main.rs`).
+    pub(super) fn import_wake(&mut self, cx: &mut Cx) {
+        self.import_finished(cx);
+        let Some(inbox) = &self.inbox else { return };
+        let requests = std::mem::take(&mut *inbox.borrow_mut());
+        if requests.iter().any(|request| request.commands.contains(&rustam_instance::Command::Quit)) { self.import_quit(cx); }
     }
     /// Leave without the move; the window's end is "Quit".
     pub(super) fn import_quit(&mut self, cx: &mut Cx) {
@@ -118,14 +136,31 @@ mod tests {
         }
         Some((root, d, restore))
     }
-    fn window(d: Dirs) -> (Ui, Cx, End) {
+    type Loop = calloop::EventLoop<'static, ()>;
+    /// The window over a failed import, with an event loop of its own that the gate's worker answers into.
+    fn window(d: Dirs) -> (Ui, Cx, End, Loop) {
         let err = run(&d).unwrap_err();
+        window_over(d, err)
+    }
+    fn window_over(d: Dirs, err: std::io::Error) -> (Ui, Cx, End, Loop) {
         let end: End = Rc::new(RefCell::new(None));
+        let event_loop = Loop::try_new().unwrap();
         let mut ui = Ui::new(Model::default(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
         let mut cx = Cx::default();
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
-        ui.import_gate(Gate::new(d, &err, end.clone()), &mut cx);
-        (ui, cx, end)
+        let mut gate = Gate::new(d, &err, end.clone());
+        gate.attach(&event_loop.handle()).unwrap();
+        ui.import_gate(gate, &mut cx);
+        (ui, cx, end, event_loop)
+    }
+    /// The loop runs until the worker's result is in and the window has taken it (a bound only to find a stuck test).
+    fn settle(ui: &mut Ui, cx: &mut Cx, event_loop: &mut Loop) {
+        let stuck = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while ui.import.as_ref().is_some_and(Gate::running) {
+            assert!(std::time::Instant::now() < stuck, "the import never came back");
+            event_loop.dispatch(Some(std::time::Duration::from_secs(1)), &mut ()).unwrap();
+            ui.import_finished(cx);
+        }
     }
     fn shown(ui: &Ui) -> (String, String) {
         let Some(Dialog::Alert { title, body, .. }) = &ui.dialog else { panic!("no alert: {:?}", ui.dialog) };
@@ -145,7 +180,7 @@ mod tests {
     fn a_failed_import_shows_the_error_and_the_folder_and_makes_nothing() {
         let Some((root, d, _mode)) = failing("show") else { return };
         let before = tree(&root);
-        let (ui, _cx, end) = window(d);
+        let (ui, _cx, end, _loop) = window(d);
         let (title, body) = shown(&ui);
         assert_eq!(title, "Could not import the data of Demon Watcher");
         assert!(body.contains("ermission denied"), "{body}");
@@ -199,9 +234,10 @@ mod tests {
     #[test]
     fn retry_keeps_the_alert_while_it_fails_and_leaves_when_it_works() {
         let Some((root, d, mode)) = failing("retry") else { return };
-        let (mut ui, mut cx, end) = window(d);
+        let (mut ui, mut cx, end, mut event_loop) = window(d);
         // Still failing: the alert stays and the window does not leave.
         ui.run_script(ScriptAction::ImportRetry, &mut cx);
+        settle(&mut ui, &mut cx, &mut event_loop);
         assert!(ui.dialog.is_some() && !cx.take_quit() && end.borrow().is_none());
         assert!(shown(&ui).1.contains("ermission denied"));
         // A different failure: the body shows the new error text, not the first one.
@@ -210,6 +246,7 @@ mod tests {
         fs::remove_file(&projects).unwrap();
         fs::create_dir(&projects).unwrap();
         ui.run_script(ScriptAction::ImportRetry, &mut cx);
+        settle(&mut ui, &mut cx, &mut event_loop);
         assert!(!cx.take_quit() && end.borrow().is_none());
         let body = shown(&ui).1;
         assert!(body.contains("Is a directory") && !body.contains("ermission denied"), "{body}");
@@ -217,16 +254,73 @@ mod tests {
         fs::remove_dir(&projects).unwrap();
         fs::write(&projects, "{\"projects\":{\"/p/a\":{\"title\":\"A\"}}}").unwrap();
         ui.run_script(ScriptAction::ImportRetry, &mut cx);
+        settle(&mut ui, &mut cx, &mut event_loop);
         assert!(cx.take_quit() && matches!(&*end.borrow(), Some(Outcome::Imported { .. })));
         drop(mode);
+    }
+
+    /// The move waits for another process's lock for as long as that process holds it. Run on the window's thread, the
+    /// window would not draw, answer a key or leave meanwhile (and this test would never end).
+    #[test]
+    fn a_retry_that_waits_for_the_lock_leaves_the_window_answering() {
+        let (done, finished) = std::sync::mpsc::channel();
+        let test = std::thread::spawn(move || {
+            let root = TestDir::new("imperr", "locked");
+            let d = dirs(&root);
+            fs::create_dir_all(&d.old_config).unwrap();
+            fs::write(d.old_config.join("projects.json"), "{\"projects\":{\"/p/a\":{\"title\":\"A\"}}}").unwrap();
+            fs::write(d.old_config.join("config.toml"), "").unwrap();
+            let (mut ui, mut cx, end, mut event_loop) = window_over(d.clone(), std::io::Error::other("the first try failed"));
+            // Another process is importing: it holds the lock that the move waits for.
+            let other = rustam_data::import::lock(&d.new_config).unwrap();
+            ui.run_script(ScriptAction::ImportRetry, &mut cx);
+            assert!(ui.import.as_ref().is_some_and(Gate::running), "the move runs, on a worker");
+            assert!(shown(&ui).1.contains("Importing"), "{:?}", shown(&ui));
+            assert!(matches!(&ui.dialog, Some(Dialog::Alert { buttons, focus: 1, .. }) if buttons.len() == 2 && buttons[0].label == "Quit" && buttons[1].label == "Importing…"), "the buttons say it runs");
+            // A second Retry (Enter is on that button) does nothing: no second move, no leaving.
+            ui.run_script(ScriptAction::DialogKey(0xff0d), &mut cx);
+            event_loop.dispatch(Some(std::time::Duration::ZERO), &mut ()).unwrap();
+            ui.import_finished(&mut cx);
+            assert!(ui.import.as_ref().is_some_and(Gate::running) && !cx.take_quit() && end.borrow().is_none());
+            // Quit while it runs leaves at once.
+            ui.run_script(ScriptAction::ImportQuit, &mut cx);
+            assert!(cx.take_quit() && end.borrow().is_none());
+            // The other process is done: the worker's result comes through the loop and the window takes it.
+            drop(other);
+            settle(&mut ui, &mut cx, &mut event_loop);
+            assert!(cx.take_quit() && matches!(&*end.borrow(), Some(Outcome::Imported { projects: 1, .. })));
+            done.send(()).unwrap();
+        });
+        match finished.recv_timeout(std::time::Duration::from_secs(120)) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => test.join().unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("the window blocked on the import"),
+        }
+    }
+
+    /// Launches that reach the window while it shows the error: their commands wait in the instance's handover for the
+    /// main window (see `main.rs`), and this window must not serve them against its empty model; a `--quit` is served.
+    #[test]
+    fn the_window_over_a_failed_import_serves_only_a_quit_of_the_launches_that_reach_it() {
+        use rustam_instance::{Command, Request};
+        let root = TestDir::new("imperr", "launches");
+        let (mut ui, mut cx, _end, _loop) = window_over(dirs(&root), std::io::Error::other("failed"));
+        let inbox: crate::ui::Inbox = Default::default();
+        ui.set_inbox(inbox.clone());
+        inbox.borrow_mut().push(Request { commands: vec![Command::Select("/a".into()), Command::OpenNew("/b".into())], activation_token: None });
+        ui.wake(&mut cx);
+        assert!(!cx.take_quit() && ui.commands.is_empty(), "the commands are not served here: {:?}", ui.commands);
+        inbox.borrow_mut().push(Request { commands: vec![Command::Quit], activation_token: None });
+        ui.wake(&mut cx);
+        assert!(cx.take_quit(), "--quit leaves");
     }
 
     #[test]
     fn retry_after_the_permissions_are_back_imports_and_leaves() {
         let Some((root, d, _mode)) = failing("fixed") else { return };
-        let (mut ui, mut cx, end) = window(d);
+        let (mut ui, mut cx, end, mut event_loop) = window(d);
         set_mode(&root.join("config"), 0o755);
         ui.run_script(ScriptAction::DialogKey(0xff0d), &mut cx);
+        settle(&mut ui, &mut cx, &mut event_loop);
         assert!(cx.take_quit(), "Enter is Retry");
         assert!(matches!(&*end.borrow(), Some(Outcome::Imported { projects: 1, .. })), "{:?}", end.borrow());
         assert!(root.join("config/rustam").exists());
@@ -235,7 +329,7 @@ mod tests {
     #[test]
     fn quit_esc_and_the_button_leave_without_the_move() {
         let Some((root, d, _mode)) = failing("quit") else { return };
-        let (mut ui, mut cx, end) = window(d);
+        let (mut ui, mut cx, end, _loop) = window(d);
         ui.run_script(ScriptAction::ImportQuit, &mut cx);
         assert!(cx.take_quit());
         ui.run_script(ScriptAction::DialogKey(0xff1b), &mut cx);

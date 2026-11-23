@@ -1,10 +1,10 @@
 //! Single-instance transport for the rustam window.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 
 use calloop::{LoopHandle, RegistrationToken, channel};
 use zbus::{
@@ -34,7 +34,8 @@ impl Command {
     /// A control command acts on a window that runs already; a launch that carries one never opens a window (`send`).
     pub fn is_control(&self) -> bool { matches!(self, Self::Quit | Self::CloseTab(_)) }
 
-    /// Only these commands can safely be sent again after a call goes unanswered.
+    /// Whether the command can be sent again after a call that went unanswered: the window may have carried it out and
+    /// gone before its reply came, so only a command that does the same the second time may be replayed.
     pub fn is_idempotent(&self) -> bool {
         match self {
             Self::Select(_) => true,
@@ -136,52 +137,84 @@ pub enum Claim<'l, D> {
     Forwarded,
 }
 
-struct Hub { sender: channel::Sender<Request>, import: Option<ImportMailbox> }
+struct Hub { sender: channel::Sender<Request>, handover: Option<Handover> }
 
-#[derive(Default)]
-struct ReplyState { answer: Option<bool>, waker: Option<Waker> }
-#[derive(Clone)]
-struct Reply(Arc<Mutex<ReplyState>>);
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> { mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+
+/// The answer of one held call, given once by the window's thread and awaited by the call's task.
+#[derive(Clone, Default)]
+struct Reply(Arc<Mutex<(Option<bool>, Option<Waker>)>>);
+impl Reply {
+    fn answer(&self, yes: bool) {
+        let mut state = locked(&self.0);
+        state.0 = Some(yes);
+        if let Some(waker) = state.1.take() { waker.wake(); }
+    }
+}
 impl Future for Reply {
     type Output = bool;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
-        let mut state = self.0.lock().unwrap();
-        if let Some(answer) = state.answer { Poll::Ready(answer) } else { state.waker = Some(cx.waker().clone()); Poll::Pending }
+        let mut state = locked(&self.0);
+        match state.0 { Some(yes) => Poll::Ready(yes), None => { state.1 = Some(cx.waker().clone()); Poll::Pending } }
     }
 }
 
 #[derive(Default)]
-struct ImportState { requests: Vec<Request>, replies: Vec<(Reply, bool)>, outcome: Option<bool> }
-/// Requests accepted during import and the replies held until the phase has a result.
+struct HandoverState {
+    /// Every request taken since the claim, in the order it arrived (the order of the lock, which `accept` holds while it
+    /// passes the request on, so a request the window has seen is always in here too).
+    kept: Vec<Request>,
+    /// The calls that wait for an answer, each with whether it carries a `Quit`.
+    held: Vec<(Reply, bool)>,
+    imported: bool,
+    closed: bool,
+}
+
+/// The promise of a window that is only a stop on the way to the main window (the import-error window; it holds the bus
+/// name like the main one). A launch that reaches it carries commands the main window has to serve, and the stop cannot
+/// serve them: so it keeps them, in arrival order, and does not answer the call until it is settled what becomes of them.
+/// `imported` (the move worked: the main window follows and gets them from `requests`) answers every call with success.
+/// When the window goes without it, every call is answered with an error (a `Quit` is served by that very going, so it
+/// is answered with success): no launch is told "taken" for a command that is lost. A launch with no command (a bare
+/// raise) has nothing to lose and is answered at once.
 #[derive(Clone, Default)]
-pub struct ImportMailbox(Arc<Mutex<ImportState>>);
-impl ImportMailbox {
+pub struct Handover(Arc<Mutex<HandoverState>>);
+impl Handover {
     pub fn new() -> Self { Self::default() }
-    fn accept(&self, request: Request) -> Reply {
-        let mut state = self.0.lock().unwrap();
-        let reply = Reply(Arc::new(Mutex::new(ReplyState::default())));
-        let quit = request.commands.contains(&Command::Quit);
-        state.requests.push(request);
-        if let Some(success) = state.outcome {
-            reply.0.lock().unwrap().answer = Some(success || quit);
-        } else { state.replies.push((reply.clone(), quit)); }
-        reply
+    /// The move worked and the main window follows: the calls held so far, and every later one, are taken.
+    pub fn imported(&self) {
+        let mut state = locked(&self.0);
+        state.imported = true;
+        for (reply, _) in state.held.drain(..) { reply.answer(true); }
     }
-    /// End the phase after the window has released the bus name; return every request in arrival order.
-    pub fn finish(&self, success: bool) -> Vec<Request> {
-        let mut state = self.0.lock().unwrap();
-        state.outcome = Some(success);
-        for (reply, quit) in state.replies.drain(..) {
-            let mut answer = reply.0.lock().unwrap();
-            answer.answer = Some(success || quit);
-            if let Some(waker) = answer.waker.take() { waker.wake(); }
+    /// The commands of every call taken, in arrival order. Called once the window is gone (`Instance` dropped).
+    pub fn requests(&self) -> Vec<Request> { std::mem::take(&mut locked(&self.0).kept) }
+    /// The window is closing: the calls still held get their answer; calls that come later are told it is closing.
+    fn close(&self) {
+        let mut state = locked(&self.0);
+        state.closed = true;
+        for (reply, quit) in state.held.drain(..) { reply.answer(quit); }
+    }
+    /// Keeps `request` and passes it to the window's loop, under one lock. `Err`: the window is closing, nothing was kept.
+    fn accept(&self, request: Request, sender: &channel::Sender<Request>) -> Result<Reply, ()> {
+        let mut state = locked(&self.0);
+        if state.closed { return Err(()); }
+        sender.send(request.clone()).map_err(|_| ())?;
+        let reply = Reply::default();
+        if state.imported || request.commands.is_empty() {
+            reply.answer(true);
+        } else {
+            state.held.push((reply.clone(), request.commands.contains(&Command::Quit)));
         }
-        std::mem::take(&mut state.requests)
+        state.kept.push(request);
+        Ok(reply)
     }
 }
 
 /// The answer of a first instance whose window loop is gone: it is closing, its name is about to be free.
 const CLOSING: &str = "window event loop is unavailable";
+/// The answer of a `Handover` to a call whose command was not taken.
+const NOT_TAKEN: &str = "the import window was left before it took the command";
 
 #[zbus::interface(name = "dev.rustam.Hub1")]
 impl Hub {
@@ -191,12 +224,11 @@ impl Hub {
             .map_err(zbus::fdo::Error::InvalidArgs)?;
         let activation_token = if activation_token.is_empty() { None } else { Some(activation_token) };
         let request = Request { commands, activation_token };
-        let reply = self.import.as_ref().map(|mailbox| mailbox.accept(request.clone()));
-        self.sender.send(request).map_err(|_| zbus::fdo::Error::Failed(CLOSING.to_owned()))?;
-        if let Some(reply) = reply && !reply.await {
-            return Err(zbus::fdo::Error::Failed("the import window quit before taking the command".to_owned()));
-        }
-        Ok(())
+        let closing = || zbus::fdo::Error::Failed(CLOSING.to_owned());
+        let Some(handover) = &self.handover else {
+            return self.sender.send(request).map_err(|_| closing());
+        };
+        if handover.accept(request, &self.sender).map_err(|()| closing())?.await { Ok(()) } else { Err(zbus::fdo::Error::Failed(NOT_TAKEN.to_owned())) }
     }
 }
 
@@ -215,9 +247,11 @@ pub fn claim<'l, D: 'l>(
     claim_on(Builder::session(), handle, instance, own, on_request, None)
 }
 
-/// Claim the import window's name while holding replies until its outcome is known.
-pub fn claim_import<'l, D: 'l>(handle: &LoopHandle<'l, D>, own: Request, mailbox: ImportMailbox, on_request: impl FnMut(Request) + 'l) -> Result<Claim<'l, D>, String> {
-    claim_on(Builder::session(), handle, None, own, on_request, Some(mailbox))
+/// `claim` for the main window's name, for a window that only stands in for it for a while (see `Handover`): the calls it
+/// takes are kept in `handover` and answered by it. The window's `Instance` closes the handover (`closing`), and its drop
+/// lets the answers out before the connection goes.
+pub fn claim_import<'l, D: 'l>(handle: &LoopHandle<'l, D>, own: Request, handover: Handover, on_request: impl FnMut(Request) + 'l) -> Result<Claim<'l, D>, String> {
+    claim_on(Builder::session(), handle, None, own, on_request, Some(handover))
 }
 
 /// `claim` on the bus that `bus` connects to (the session bus; a private bus in tests).
@@ -227,13 +261,13 @@ fn claim_on<'l, D: 'l>(
     instance: Option<&str>,
     own: Request,
     on_request: impl FnMut(Request) + 'l,
-    import: Option<ImportMailbox>,
+    handover: Option<Handover>,
 ) -> Result<Claim<'l, D>, String> {
     let name = bus_name(instance)?;
     let (sender, receiver) = channel::channel();
     let connection = bus
         .map_err(|e| e.to_string())?
-        .serve_at(OBJECT_PATH, Hub { sender: sender.clone(), import })
+        .serve_at(OBJECT_PATH, Hub { sender: sender.clone(), handover: handover.clone() })
         .map_err(|e| e.to_string())?
         .build()
         .map_err(|e| e.to_string())?;
@@ -251,7 +285,7 @@ fn claim_on<'l, D: 'l>(
                     handle.remove(token);
                     return Err(CLOSING.to_owned());
                 }
-                return Ok(Claim::First(Instance { _connection: connection, handle: handle.clone(), token: Some(token) }));
+                return Ok(Claim::First(Instance { connection: Some(connection), handle: handle.clone(), token: Some(token), handover }));
             }
             // With `DoNotQueue`, zbus reports an already-owned name as `NameTaken`.
             Err(zbus::Error::NameTaken) | Ok(RequestNameReply::Exists) => {
@@ -267,6 +301,7 @@ fn claim_on<'l, D: 'l>(
                         if is_frozen(before.as_deref(), owner_of(&connection, name.as_str())?.as_deref()) {
                             return Err(NOT_ANSWERING.to_owned());
                         }
+                        // The owner had the call and left without an answer: it may have carried the command out.
                         if before.is_some() && own.commands.iter().any(|command| !command.is_idempotent()) {
                             return Err(UNANSWERED_COMMAND.to_owned());
                         }
@@ -324,7 +359,9 @@ fn send_on(bus: zbus::Result<Builder<'_>>, instance: Option<&str>, request: &Req
             if is_frozen(before.as_deref(), owner_of(&connection, name.as_str())?.as_deref()) {
                 return Err(NOT_ANSWERING.to_owned());
             }
-            if before.is_some() && request.commands.iter().any(|command| !command.is_idempotent()) && !quit {
+            // For a `Quit` the owner's leaving is the answer. Any other command it may have carried out before it left,
+            // and the launch must not start it a second time.
+            if before.is_some() && !quit && request.commands.iter().any(|command| !command.is_idempotent()) {
                 return Err(UNANSWERED_COMMAND.to_owned());
             }
             return Ok(if quit { Sent::Delivered } else { Sent::NoWindow });
@@ -335,12 +372,8 @@ fn send_on(bus: zbus::Result<Builder<'_>>, instance: Option<&str>, request: &Req
             return Err("the running window does not know this command (older build)".to_owned());
         }
         Err(error) if owner_leaving(&error) && quit => {}
-        Err(error) if owner_leaving(&error) => {
-            if before.is_some() && request.commands.iter().any(|command| !command.is_idempotent()) && no_reply(&error) {
-                return Err(UNANSWERED_COMMAND.to_owned());
-            }
-            return Ok(Sent::NoWindow);
-        }
+        // The owner said it is closing, or was gone when the call came: it did not take the command, sending it again is safe.
+        Err(error) if owner_leaving(&error) => return Ok(Sent::NoWindow),
         Err(error) => return Err(error.to_string()),
     }
     if let Some(changes) = changes.as_mut() {
@@ -392,24 +425,32 @@ fn is_frozen(before: Option<&str>, after: Option<&str>) -> bool { before.is_some
 /// Keeps the bus connection and calloop source alive for the first instance.
 pub struct Instance<'l, D> {
     /// Held, not used: the name is the instance's while the connection lives; dropping it gives the name back.
-    _connection: Connection,
+    /// `None` only inside `drop`.
+    connection: Option<Connection>,
     handle: LoopHandle<'l, D>,
     /// The source that takes requests; `None` once `closing` has removed it.
     token: Option<RegistrationToken>,
+    /// The calls this instance holds for a window that stands in for the main one (`claim_import`).
+    handover: Option<Handover>,
 }
 
 impl<D> Instance<'_, D> {
     /// The window is leaving: no more requests are taken. The source (and with it the receiver) goes, so `Hub::run`
     /// answers `CLOSING` from now on and a launch that comes waits for the name; the connection — and the name —
-    /// stay until the instance is dropped. Once only: a second call does nothing.
+    /// stay until the instance is dropped. The calls a `Handover` still holds are answered now. Once only: a second
+    /// call does nothing.
     pub fn closing(&mut self) {
         if let Some(token) = self.token.take() { self.handle.remove(token); }
+        if let Some(handover) = &self.handover { handover.close(); }
     }
 }
 
 impl<D> Drop for Instance<'_, D> {
     fn drop(&mut self) {
         self.closing();
+        // The answers of the held calls leave through this connection from tasks of its own; closing it at once could cut
+        // them off. `graceful_shutdown` returns when the last of those tasks has let go of it.
+        if self.handover.is_some() && let Some(connection) = self.connection.take() { connection.graceful_shutdown(); }
     }
 }
 
@@ -502,7 +543,7 @@ mod tests {
         drop(receiver);
         let (told, came) = std::sync::mpsc::channel();
         let first = Builder::address(bus.address.as_str()).unwrap()
-            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, import: None }, told }).unwrap()
+            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, handover: None }, told }).unwrap()
             .name(name.as_str()).unwrap().build().unwrap();
         let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: Some("t".into()) };
         let address = bus.address.clone();
@@ -584,6 +625,112 @@ mod tests {
         let quit = Request { commands: vec![Command::Quit], activation_token: None };
         assert_eq!(send_on(short(), Some("frozen"), &quit), Err(NOT_ANSWERING.to_owned()), "send_on with Quit");
         assert!(started.elapsed() < std::time::Duration::from_secs(8), "took {:?}", started.elapsed());
+    }
+
+    /// A window that takes the call and leaves the bus without answering it.
+    struct Vanishing { told: std::sync::mpsc::Sender<()> }
+    #[zbus::interface(name = "dev.rustam.Hub1")]
+    impl Vanishing {
+        async fn run(&self, _commands: Vec<WireCommand>, _activation_token: String) -> zbus::fdo::Result<()> {
+            let _ = self.told.send(());
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+    }
+
+    /// Starts `call` (a launch, on a thread of its own) against a `Vanishing` owner of the name of `tag`; when the owner
+    /// has the call it leaves the bus. What `call` came back with.
+    fn against_vanishing<T: Send + 'static>(bus: &PrivateBus, tag: &str, call: impl FnOnce(String) -> T + Send + 'static) -> T {
+        let name = bus_name(Some(tag)).unwrap();
+        let (told, came) = std::sync::mpsc::channel();
+        let owner = Builder::address(bus.address.as_str()).unwrap()
+            .serve_at(OBJECT_PATH, Vanishing { told }).unwrap().name(name.as_str()).unwrap().build().unwrap();
+        let address = bus.address.clone();
+        let launch = std::thread::spawn(move || call(address));
+        came.recv_timeout(std::time::Duration::from_secs(20)).expect("the launch never called the owner");
+        owner.close().unwrap();
+        launch.join().expect("the launch")
+    }
+
+    #[test]
+    fn a_command_that_got_no_answer_is_not_sent_again_unless_it_can_be() {
+        let bus = PrivateBus::start("unanswered");
+        let launch = |commands: Vec<Command>, tag: &'static str| {
+            against_vanishing(&bus, tag, move |address| send_on(Builder::address(address.as_str()), Some(tag), &Request { commands, activation_token: None }))
+        };
+        let new = Command::OpenNew("/a".into());
+        assert_eq!(launch(vec![new.clone()], "unans1"), Err(UNANSWERED_COMMAND.to_owned()), "--open-new");
+        assert_eq!(launch(vec![Command::OpenResume("/a".into(), "id".into())], "unans2"), Err(UNANSWERED_COMMAND.to_owned()), "--open-resume");
+        assert_eq!(launch(vec![Command::Select("/a".into()), new.clone()], "unans3"), Err(UNANSWERED_COMMAND.to_owned()), "one command that cannot be sent again is enough");
+        assert_eq!(launch(vec![Command::Select("/a".into())], "unans4"), Ok(Sent::NoWindow), "--select may be sent again");
+        assert_eq!(launch(vec![Command::Quit], "unans5"), Ok(Sent::Delivered), "the leaving of the owner is the answer to --quit");
+        // A launch that starts as the first window does the same: a command of its own that may have been carried out is not replayed.
+        let start = |commands: Vec<Command>, tag: &'static str| against_vanishing(&bus, tag, move |address| {
+            let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+            let own = Request { commands, activation_token: None };
+            claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some(tag), own, |_| {}, None).map(|claim| matches!(claim, Claim::First(_)))
+        });
+        assert_eq!(start(vec![new], "unans6"), Err(UNANSWERED_COMMAND.to_owned()), "claim --open-new");
+        assert_eq!(start(vec![Command::Select("/a".into())], "unans7"), Ok(true), "claim --select takes the name the owner left");
+    }
+
+    /// A window with a `Handover` on the private bus, under the name of `tag`. `arrived` is told of each request the window
+    /// loop took (its own first) once the handover keeps it too. After `expect` of them the window settles (`imported`, or
+    /// not) and is dropped; what the handover kept comes back.
+    fn handover_window(address: String, tag: &'static str, imported: bool, expect: usize, ready: std::sync::mpsc::Sender<()>, arrived: std::sync::mpsc::Sender<()>) -> std::thread::JoinHandle<Vec<Request>> {
+        std::thread::spawn(move || {
+            let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+            let handover = Handover::new();
+            let (kept, count) = (handover.clone(), std::rc::Rc::new(std::cell::Cell::new(0)));
+            let counted = count.clone();
+            let own = Request { commands: Vec::new(), activation_token: None };
+            let claim = claim_on(Builder::address(address.as_str()), &event_loop.handle(), Some(tag), own, move |_| {
+                let _kept = locked(&kept.0); // the call that sent this request holds the lock until the handover keeps it
+                counted.set(counted.get() + 1);
+                arrived.send(()).unwrap();
+            }, Some(handover.clone()));
+            let Ok(Claim::First(instance)) = claim else { panic!("the window did not become the first") };
+            ready.send(()).unwrap();
+            while count.get() < expect { event_loop.dispatch(None, &mut ()).unwrap(); }
+            if imported { handover.imported(); }
+            drop(instance);
+            handover.requests()
+        })
+    }
+
+    #[test]
+    fn a_handover_keeps_the_commands_in_order_and_answers_when_the_move_is_settled() {
+        let wait = std::time::Duration::from_secs(20);
+        for imported in [true, false] {
+            let tag: &'static str = if imported { "handover_ok" } else { "handover_quit" };
+            let bus = PrivateBus::start(tag);
+            let (ready, up) = std::sync::mpsc::channel();
+            let (arrived, came) = std::sync::mpsc::channel();
+            let window = handover_window(bus.address.clone(), tag, imported, if imported { 3 } else { 4 }, ready, arrived);
+            up.recv_timeout(wait).expect("the window never came up");
+            came.recv_timeout(wait).expect("the window's own request");
+            let launch = |commands: Vec<Command>| {
+                let address = bus.address.clone();
+                let handle = std::thread::spawn(move || send_on(Builder::address(address.as_str()), Some(tag), &Request { commands, activation_token: None }));
+                came.recv_timeout(wait).expect("a launch never reached the window");
+                handle
+            };
+            let first = launch(vec![Command::Select("/a".into())]);
+            let second = launch(vec![Command::OpenNew("/b".into())]);
+            let quit = (!imported).then(|| launch(vec![Command::Quit]));
+            let kept = window.join().expect("the window");
+            let (first, second) = (first.join().unwrap(), second.join().unwrap());
+            if imported {
+                assert_eq!((first, second), (Ok(Sent::Delivered), Ok(Sent::Delivered)));
+                let commands: Vec<_> = kept.into_iter().flat_map(|request| request.commands).collect();
+                assert_eq!(commands, [Command::Select("/a".into()), Command::OpenNew("/b".into())], "in the order they came");
+            } else {
+                for answer in [first, second] {
+                    assert!(answer.as_ref().is_err_and(|error| error.contains(NOT_TAKEN)), "a command that is lost is not answered as taken: {answer:?}");
+                }
+                assert_eq!(quit.unwrap().join().unwrap(), Ok(Sent::Delivered), "a --quit is served by the window's leaving");
+            }
+        }
     }
 
     #[test]
