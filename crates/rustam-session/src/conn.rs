@@ -174,12 +174,16 @@ impl Connections {
         loop {
             match self.listener.accept() {
                 Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
-                    // Without the spare there is nothing to free: it is opened again below, at the next try.
+                    // The kernel looks for a free descriptor before it looks at the queue, so a process at its limit
+                    // gets this error with nobody waiting too: what the try with the spare given up says decides.
                     self.spare = None;
-                    drop(self.listener.accept());
+                    let taken = self.listener.accept();
+                    let nobody_waits = matches!(&taken, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+                    drop(taken);
                     self.spare = open_spare();
-                    if self.spare.is_none() {
-                        eprintln!("rustam-session: accept: no spare descriptor");
+                    // Nobody waits: the round is over. No spare (nothing could be freed): the round ends too, the next
+                    // client's arrival starts the next one — never a loop on the same error.
+                    if nobody_waits || self.spare.is_none() {
                         return ids;
                     }
                 }

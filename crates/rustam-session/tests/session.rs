@@ -687,7 +687,6 @@ fn the_program_gets_default_signal_handling_whatever_the_launcher_had() {
 
 /// Running out of descriptors on accept drops the client that cannot be taken; the session and its program live on.
 #[test]
-#[ignore = "red: the session survives EMFILE but then spins on the CPU and never frees the descriptors, see REPORT.md"]
 fn running_out_of_descriptors_on_accept_does_not_end_the_session() {
     use std::os::unix::process::CommandExt;
     let dir = TempDir::new("s1b-emfile");
