@@ -12,7 +12,6 @@ pub fn trash_root(places: &crate::load::Places) -> PathBuf { places.data.join("t
 pub struct TrashUsage { pub entries: usize, pub bytes: u64 }
 
 pub fn trash_usage(places: &crate::load::Places) -> TrashUsage { trash_usage_in(&trash_root(places)) }
-pub fn empty_trash(places: &crate::load::Places) -> io::Result<TrashUsage> { empty_trash_in(&trash_root(places)) }
 
 fn entry_bytes(path: &Path) -> u64 {
     let Ok(metadata) = fs::symlink_metadata(path) else { return 0 };
@@ -32,29 +31,56 @@ fn trash_usage_in(root: &Path) -> TrashUsage {
     usage
 }
 
-fn empty_trash_in(root: &Path) -> io::Result<TrashUsage> {
+/// What "empty the trash" removes: the entries the trash holds NOW, listed whole (not a lazy walk of the folder, which
+/// would also yield entries made while it runs). The caller holds the settings folder's writers' lock while this runs,
+/// so no deletion is filling an `.incoming-*` folder: one of another process is a leftover, one of ours is skipped.
+/// A missing trash folder is an empty list.
+pub fn trash_snapshot(root: &Path) -> io::Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut listed = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if is_live_incoming(&entry.file_name()) { continue; }
+        listed.push(entry.path());
+    }
+    Ok(listed)
+}
+
+/// Remove one entry of the trash for good; what it held. An entry that is already gone (restored meanwhile) is nothing
+/// to remove, not an error.
+pub fn remove_entry(path: &Path) -> io::Result<TrashUsage> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(TrashUsage::default()),
         Err(error) => return Err(error),
     };
-    let mut removed = TrashUsage::default();
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
-        let bytes = entry_bytes(&path);
-        if metadata.file_type().is_dir() { fs::remove_dir_all(&path)?; }
-        else { fs::remove_file(&path)?; }
-        removed.entries += 1;
-        removed.bytes += bytes;
+    let bytes = entry_bytes(path);
+    let gone = if metadata.file_type().is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
+    match gone {
+        Ok(()) => Ok(TrashUsage { entries: 1, bytes }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(TrashUsage::default()),
+        Err(error) => Err(error),
     }
-    Ok(removed)
 }
 
 #[cfg(test)]
 mod trash_usage_tests {
     use super::*;
+
+    /// What `write::empty_trash` does without the lock: list, then remove each listed entry.
+    fn empty_trash_in(root: &Path) -> io::Result<TrashUsage> {
+        let mut removed = TrashUsage::default();
+        for path in trash_snapshot(root)? {
+            let one = remove_entry(&path)?;
+            removed.entries += one.entries;
+            removed.bytes += one.bytes;
+        }
+        Ok(removed)
+    }
 
     #[test]
     fn counts_and_empties_nested_entries() {
@@ -191,7 +217,7 @@ fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
     } else {
         return Err(io::Error::other(format!("Pipes, sockets and devices in session data are unsupported: {}", source.display())));
     }
-    fs::File::open(target)?.sync_all()
+    crate::trash::sync_path(target)
 }
 #[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct TrashManifest {
@@ -207,15 +233,23 @@ pub struct TrashManifest {
 const INCOMING: &str = ".incoming-";
 static INCOMING_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// An `.incoming-<pid>-<n>` folder of this very process (a deletion of ours may be filling it).
+fn is_live_incoming(name: &std::ffi::OsStr) -> bool {
+    let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(INCOMING)) else { return false };
+    rest.split('-').next().and_then(|p| p.parse::<u32>().ok()) == Some(std::process::id())
+}
+
 /// An `.incoming-<pid>-<n>` folder of another process is what a deletion cut short by an exit left behind. Every
-/// caller of `trash_copy` runs under the settings folder's writers' lock (or is the only writer), so no live
-/// process fills one. Best effort: a leftover that stays is only space, and does not fail the deletion.
+/// caller of `trash_copy` (a deletion or a move) runs inside `Registry::write`, that is under the settings folder's
+/// writers' lock, and a deletion that fails removes its own folder; emptying the trash (`write::empty_trash`) takes
+/// the same lock for each entry it removes and does not touch an `.incoming-*` folder of this process. So no live
+/// deletion of another process fills one: it is a leftover. Best effort: a leftover that stays is only space, and does
+/// not fail the deletion.
 fn remove_dead_incoming(base: &Path) {
     let Ok(entries) = fs::read_dir(base) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(INCOMING)) else { continue };
-        if rest.split('-').next().and_then(|p| p.parse::<u32>().ok()) == Some(std::process::id()) { continue; }
+        if !name.to_str().is_some_and(|n| n.starts_with(INCOMING)) || is_live_incoming(&name) { continue; }
         let _ = fs::remove_dir_all(entry.path());
     }
 }
@@ -244,12 +278,12 @@ fn trash_copy(session: &SessionMeta, source: &Path, sibling: &Path, base: &Path,
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
         super::atomic_write(&incoming.join("manifest.json"), &manifest_bytes)?; // written, synced, then named
-        fs::File::open(&incoming)?.sync_all()?;
+        crate::trash::sync_dir(&incoming)?;
         // the entry gets its name only now that it is complete: an exit before this leaves an `.incoming-*` folder
         // (removed by the next deletion), never an entry without a manifest
         fs::rename(&incoming, &destination)?;
         // the copy's own name in the trash: without it a power cut keeps the files and loses the way to them
-        fs::File::open(base)?.sync_all()
+        crate::trash::sync_dir(base)
     })();
     // A copy that could not be finished (a full disk is the usual reason — and the usual moment to delete) is not
     // left behind: it is no backup, and it would hold the very space the owner is trying to free.
