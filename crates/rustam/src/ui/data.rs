@@ -629,6 +629,20 @@ mod tests {
         assert!(name("running-name") && !name("Hub name of a2"), "the live session's own name comes first");
         assert!(name("title a3"), "no name of the hub: the title");
     }
+    /// The name a conversation's row has — the one the column shows and the reader's tab takes (`Ui::reader_head`): the
+    /// title; without one the first request; without text the short id.
+    #[test]
+    fn a_conversation_without_a_title_is_named_by_its_text_and_by_its_short_id_only_without_text() {
+        let mut meta = loaded(Vec::new(), None).projects[0].sessions[0].clone();
+        meta.id = "37e73434-aaaa-bbbb-cccc-111122223333".into();
+        meta.title = "A title".into();
+        meta.first_prompt = "first words".into();
+        assert_eq!(session_name(&meta, None, None), "A title");
+        meta.title = String::new();
+        assert_eq!(session_name(&meta, None, None), "first words");
+        meta.first_prompt = String::new();
+        assert_eq!(session_name(&meta, None, None), "37e73434");
+    }
     /// The dot of a project is the loudest of its sessions: waiting over working over resting (the old hub's `project_dot`).
     /// The names a new session passes over besides the live ones: the title and the hub's name of the saved
     /// conversations, each with the folder of its conversation (what the New session dialog counts from).

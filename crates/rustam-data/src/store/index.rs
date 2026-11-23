@@ -152,19 +152,15 @@ fn absorb(state: &mut ParseState, item: &Value, first_window: bool, count: bool)
     if first_window && kind == "user" && state.first.is_empty() { state.first = compact(&said, 4096); }
     state.last = compact(&said, 200);
 }
-/// How the turns begin that Claude Code writes into a conversation in the user's place: the end of a background task,
-/// a reminder, a slash command with its output, a shell line with its output.
-const SERVICE: [&str; 6] = ["<task-notification", "<system-reminder", "<command-name", "<command-message", "<local-command-", "<bash-"];
 /// What a turn says to a reader of the list: its text without the `<system-reminder>` blocks. None for a turn that is
 /// only Claude Code's own record (`SERVICE`, the summary a compaction leaves): such a turn is counted as a message, but
 /// it is neither the first prompt nor the last text of the conversation.
 fn said(item: &Value, kind: &str, text: &str) -> Option<String> {
     if item.get("isCompactSummary").and_then(Value::as_bool) == Some(true) { return None; }
     let text = super::transcript::strip_reminders(text);
-    let begins = text.trim_start();
     // The records stand in the user's place only: an answer that begins with such a tag is the answer's own text.
-    let record = kind == "user" && SERVICE.iter().any(|tag| begins.starts_with(tag));
-    (!begins.is_empty() && !record).then_some(text)
+    let record = kind == "user" && super::transcript::is_service_record(&text);
+    (!text.trim().is_empty() && !record).then_some(text)
 }
 fn read_first(path: &Path, state: &mut ParseState) -> io::Result<()> {
     let file = File::open(path)?;
@@ -283,7 +279,7 @@ mod tests {
         fs::write(&path, [turn("user", "", "show the tag"), turn("assistant", "", "<bash-input> is the tag")].concat()).unwrap();
         assert_eq!(parse_session(&path).unwrap().last_text, "<bash-input> is the tag", "an answer that begins with a tag is an answer");
         // Each kind of record alone, after a real exchange: none of them becomes the last text.
-        for tag in SERVICE {
+        for tag in crate::store::transcript::SERVICE {
             let record = format!("{tag}>x");
             fs::write(&path, [turn("user", "", "hello"), turn("user", "", &record)].concat()).unwrap();
             let meta = parse_session(&path).unwrap();

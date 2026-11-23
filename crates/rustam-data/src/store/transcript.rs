@@ -22,6 +22,39 @@ pub(super) fn strip_reminders(input: &str) -> String {
     out.push_str(rest);
     out
 }
+/// How the turns begin that Claude Code writes into a conversation in the user's place: the end of a background task,
+/// a reminder, a slash command with its output, a shell line with its output.
+pub(super) const SERVICE: [&str; 6] = ["<task-notification", "<system-reminder", "<command-name", "<command-message", "<local-command-", "<bash-"];
+/// Whether a user turn is Claude Code's own record (`SERVICE`): the one rule of the list's titles and of the reader.
+pub(super) fn is_service_record(text: &str) -> bool {
+    let begins = text.trim_start();
+    SERVICE.iter().any(|tag| begins.starts_with(tag))
+}
+/// The inside of the first `<name>…</name>` of `text`.
+fn tag_inside<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}>");
+    let from = text.find(&open)? + open.len();
+    let len = text[from..].find(&format!("</{name}>"))?;
+    Some(&text[from..from + len])
+}
+/// What the reader shows of a user turn (its `<system-reminder>` blocks already taken away): the text itself; a slash command
+/// as the command with its arguments; the output of a local command as its text; nothing for the notes that are only
+/// Claude Code's (a finished background task, the caveat before a command, an empty output).
+fn user_text(text: &str) -> Option<String> {
+    if !is_service_record(text) { return Some(text.to_owned()); }
+    let begins = text.trim_start();
+    if begins.starts_with("<task-notification") || begins.starts_with("<local-command-caveat") { return None; }
+    if let Some(name) = tag_inside(begins, "command-name") {
+        let args = tag_inside(begins, "command-args").unwrap_or("").trim();
+        return Some(if args.is_empty() { name.trim().to_owned() } else { format!("{} {args}", name.trim()) });
+    }
+    if begins.starts_with("<local-command-") {
+        let out = tag_inside(begins, "local-command-stdout").or_else(|| tag_inside(begins, "local-command-stderr"))?.trim();
+        return (!out.is_empty()).then(|| out.to_owned());
+    }
+    if let Some(message) = tag_inside(begins, "command-message") { return Some(format!("/{}", message.trim())); }
+    Some(text.to_owned())
+}
 fn previous_path(text: &str) -> Option<PathBuf> {
     if !text.contains("This session is being continued from a previous conversation") { return None; }
     for (i, c) in text.char_indices() {
@@ -64,7 +97,7 @@ pub fn read(path: &Path, max_blocks: usize) -> io::Result<Transcript> {
                 if let Some(s) = content.and_then(Value::as_str) {
                     let text = strip_reminders(s);
                     if result.previous.is_none() { result.previous = previous_path(&text); }
-                    push(Role::User, text);
+                    if let Some(text) = user_text(&text) { push(Role::User, text); }
                 } else if let Some(items) = content.and_then(Value::as_array) {
                     let mut user = String::new();
                     let mut results = Vec::new();
@@ -78,7 +111,7 @@ pub fn read(path: &Path, max_blocks: usize) -> io::Result<Transcript> {
                     }
                     let text = strip_reminders(&user);
                     if result.previous.is_none() { result.previous = previous_path(&text); }
-                    push(Role::User, text);
+                    if let Some(text) = user_text(&text) { push(Role::User, text); }
                     for text in results { push(Role::ToolResult, text); }
                 }
             }
@@ -120,6 +153,30 @@ mod tests {
     #[test] fn array_and_result() { let t=sample(&[r#"{"type":"user","message":{"content":[{"type":"text","text":"hi"},{"type":"tool_result","content":[{"type":"text","text":"done"}]}]}}"#],10); assert!(t.blocks.iter().any(|b| b.role==Role::ToolResult && b.text=="done")); }
     #[test] fn assistant_tool() { let t=sample(&[r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"},{"type":"tool_use","name":"Bash","input":{"command":"ls -la"}}]}}"#],10); assert_eq!(t.blocks[1].text,"⚙ Bash — ls -la"); }
     #[test] fn reminder() { let t=sample(&[r#"{"type":"user","message":{"content":"before <system-reminder>\nsecret\n</system-reminder> after"}}"#],10); assert!(!t.blocks[0].text.contains("secret")); }
+    fn user_blocks(text: &str) -> Vec<String> {
+        let line = serde_json::json!({"type": "user", "message": {"content": text}}).to_string();
+        sample(&[line.as_str()], 10).blocks.iter().filter(|b| b.role == Role::User).map(|b| b.text.clone()).collect()
+    }
+    #[test] fn a_command_record_is_the_command_with_its_arguments() {
+        assert_eq!(user_blocks("<command-message>model</command-message>\n<command-name>/model</command-name>\n<command-args>opus</command-args>"), ["/model opus"]);
+    }
+    #[test] fn a_command_record_without_arguments_is_the_command() {
+        assert_eq!(user_blocks("<command-name>/exit</command-name>\n            <command-message>exit</command-message>\n            <command-args></command-args>"), ["/exit"]);
+    }
+    #[test] fn the_output_of_a_local_command_is_its_text_without_tags() {
+        assert_eq!(user_blocks("<local-command-stdout>See ya!</local-command-stdout>"), ["See ya!"]);
+        assert_eq!(user_blocks("<local-command-stderr>no such file</local-command-stderr>"), ["no such file"]);
+    }
+    #[test] fn an_empty_output_and_the_notes_of_claude_code_are_not_shown() {
+        assert!(user_blocks("<local-command-stdout></local-command-stdout>").is_empty());
+        assert!(user_blocks("<local-command-caveat>Caveat: the messages below were generated by the user</local-command-caveat>").is_empty());
+        assert!(user_blocks("<system-reminder>be brief</system-reminder>").is_empty());
+        assert!(user_blocks("<task-notification><status>completed</status></task-notification>").is_empty());
+    }
+    #[test] fn a_reminder_before_a_request_leaves_the_request() { assert_eq!(user_blocks("<system-reminder>be brief</system-reminder>build the list"), ["build the list"]); }
+    #[test] fn text_with_angle_brackets_stays_as_it_was() {
+        assert_eq!(user_blocks("use Vec<String> and <b>bold</b>"), ["use Vec<String> and <b>bold</b>"]);
+    }
     #[test] fn continuation() { let t=sample(&[r#"{"type":"user","message":{"content":"This session is being continued from a previous conversation /tmp/old.jsonl"}}"#],10); assert_eq!(t.previous,Some(PathBuf::from("/tmp/old.jsonl"))); }
     #[test] fn summary() { let t=sample(&[r#"{"type":"summary","summary":"brief"}"#],10); assert_eq!(t.blocks[0].role,Role::Summary); }
     #[test] fn nul_bytes_replaced() { let t=sample(&["{\"type\":\"user\",\"message\":{\"content\":\"a\\u0000b\"}}"],10); assert!(!t.blocks[0].text.contains('\0')); assert_eq!(t.blocks[0].text,"a\u{2400}b"); }
