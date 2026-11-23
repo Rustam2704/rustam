@@ -229,7 +229,7 @@ impl Composer {
 }
 /// The composer: the box of the message (its placeholder, or its text with the caret and the selection in a scroll of its
 /// own) and the "Send" button, which stands at the bottom right and is dimmed while a session of ours is awaited.
-pub(super) fn composer(c: &Composer, focused: bool, waiting: bool) -> Node {
+pub(super) fn composer(c: &Composer, focused: bool, waiting: bool, running: bool) -> Node {
     // One rule for the whole composer: every size in it is its constant times the window's font zoom, the text's own factor.
     let k = |v: f32| v * c.zoom;
     let mut row = Node::new(Key::from_text("reader-composer"), Kind::Row);
@@ -244,7 +244,7 @@ pub(super) fn composer(c: &Composer, focused: bool, waiting: bool) -> Node {
     field.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
     field.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
     let size = TEXT_SIZE * c.zoom;
-    if c.editor.is_empty() && c.editor.preedit().is_none() { field.children.push(text_node(Key::from_text("reader-compose-hint"), HINT, MUTED, size, true)); }
+    if c.editor.is_empty() && c.editor.preedit().is_none() { field.children.push(text_node(Key::from_text("reader-compose-hint"), if running { HINT_RUNNING } else { HINT }, MUTED, size, true)); }
     let mut body = Node::new(compose_text_key(), Kind::Leaf(Leaf::Text(Composer::wrapped(c.spans(size, if focused { ACCENT } else { CLEAR })))));
     body.size.w = fill();
     let mut content = Node::new(Key::from_text("reader-compose-content"), Kind::Col);

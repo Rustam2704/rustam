@@ -68,7 +68,8 @@ pub enum Refresh {
 }
 
 /// What the header of the reader says of its row (made by `Ui::reader_head` from the model).
-pub struct Head { pub(super) title: String, pub(super) cwd: String, pub(super) resumable: bool }
+/// `running`: a tab of this window runs the conversation now (the message goes into that session's input box).
+pub struct Head { pub(super) title: String, pub(super) cwd: String, pub(super) resumable: bool, pub(super) running: bool }
 
 /// The reader of the window: at most one conversation open, the reader tabs not shown, and the way its reading comes to the loop.
 #[derive(Default)]

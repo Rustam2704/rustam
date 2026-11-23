@@ -117,7 +117,7 @@ impl Ui {
     }
     /// The label of a session in the "Send to session" list and the toast "Sent to …": "name — folder", the name alone when
 /// there is no folder to show.
-fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() { name.to_string() } else { format!("{name} — {dir}") } }
+pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() { name.to_string() } else { format!("{name} — {dir}") } }
 /// The live sessions of rustam a text can go to, as the original's `live_targets` (`sessions.rs:451`): every running
     /// session with a terminal, each with its row and the label "name — folder".
     pub(super) fn live_targets(&self) -> Vec<(u64, String, String)> {

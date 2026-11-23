@@ -303,7 +303,7 @@ impl Host {
             room.size.w = fill(); room.size.h = fill();
             work.children.push(room);
         }
-        work.children.push(composer(&reader.compose, reader.focus == Focus::Compose, state.launching));
+        work.children.push(composer(&reader.compose, reader.focus == Focus::Compose, state.launching, head.is_some_and(|h| h.running)));
         Some(work)
     }
 }
@@ -592,7 +592,7 @@ mod tests {
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         ui.run_script(ScriptAction::SelectSession(12), &mut cx);
         assert!(ui.reader.is_ready(), "the sample conversation is made in memory");
-        assert_eq!(ui.reader.ready().unwrap().blocks.len(), 300);
+        assert_eq!(ui.reader.ready().unwrap().blocks.len(), 302);
     }
     #[test]
     fn the_header_the_resume_button_and_the_beginning_button() {

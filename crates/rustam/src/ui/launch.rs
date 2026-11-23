@@ -423,7 +423,7 @@ impl Ui {
         self.link.dead.iter().filter(|d| d.resume_id().as_deref() == Some(conversation)).min_by_key(|d| place(&d.tab.session)).map(|d| d.tab.session.clone())
     }
     /// The tab where this conversation runs now: a row with a terminal that continues it (not one whose program ended).
-    fn live_tab_of(&self, conversation: &str) -> Option<String> {
+    pub(super) fn live_tab_of(&self, conversation: &str) -> Option<String> {
         let in_file = |session: &str| self.link.store.as_ref().is_some_and(|s| s.state().tabs.iter().any(|t| t.session == session && t.claude_session_id.as_deref() == Some(conversation)));
         self.model.sessions.iter().filter(|r| !super::view::ended(r)).filter_map(|r| r.terminal.as_deref().map(|t| (r, t)))
             .find(|(r, t)| r.claude.as_deref() == Some(conversation) || in_file(t)).map(|(_, t)| t.to_string())
@@ -743,8 +743,9 @@ impl Ui {
     pub(super) fn reader_send_live(&mut self, reader: u64, conversation: &str, text: String, cx: &mut Cx) -> Option<bool> {
         let session = self.live_tab_of(conversation)?;
         if self.link.reader_sent.is_some() { return Some(false); }
-        let name = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(session.as_str())).map(|s| s.name.clone()).unwrap_or_default();
-        match self.paste_to(&session, &name, text, false) {
+        // Its acceptance is told like the overview's "Send to session": "Sent to {name — folder}", by `paste_answered`.
+        let label = self.live_targets().into_iter().find(|(_, t, _)| *t == session).map(|(.., label)| label).unwrap_or_else(|| session.clone());
+        match self.paste_to(&session, &label, text, true) {
             Ok(ask) => { self.reader.compose_sent(); self.link.reader_sent = Some((session, ask, reader)); }
             Err(why) => self.toast_error(why, cx),
         }
@@ -1510,13 +1511,26 @@ mod tests {
         ui.session_news(None, vec![SessionEvent::Pasted("t-live".into(), rustam_proto::Pasted { id: ask, refused: Some("not at the input box".into()) })], &mut cx);
         assert_eq!((ui.state.selected_session, ui.reader.compose_value().as_deref()), (Some(reader), Some("go on")));
         // Taken: the reader tab closes and the running tab is chosen.
+        assert!(ui.toasts.dismiss(std::time::Instant::now()), "the refusal was told");
         assert!(ui.reader_send(&mut cx));
         let ask = match sent.borrow().last() { Some((_, Message::Paste(p))) => p.id, other => panic!("{other:?}") };
         ui.session_news(None, vec![SessionEvent::Pasted("t-live".into(), rustam_proto::Pasted { id: ask, refused: None })], &mut cx);
         assert_eq!(ui.state.selected_session, Some(stable_id("t-live")));
         assert!(ui.model.sessions.iter().all(|s| s.id != reader) && starts.borrow().is_empty());
+        // One message tells it, as the overview's "Send to session" does: "Sent to {name — folder}".
+        let label = ui.live_targets().into_iter().find(|(_, t, _)| t == "t-live").map(|(.., label)| label).unwrap();
+        assert!(label.contains(" — "), "{label}");
+        assert_eq!(ui.toasts.current(), Some((format!("Sent to {label}").as_str(), false)));
         ui.flush_state();
         assert!(readers(&saved(&path)).is_empty());
+    }
+    #[test]
+    fn the_hint_of_the_composer_says_where_the_message_goes() {
+        use super::super::bar::Tool;
+        let (mut ui, mut cx, _, _, _, _) = reading_window("qf9-hint");
+        ui.run_script(super::super::ScriptAction::BarTool(Tool::Read), &mut cx);
+        assert!(has_text(&ui.root, "Message — goes to the running session's input"), "a tab runs the conversation");
+        assert!(!has_text(&ui.root, "Message — sending resumes this session"));
     }
     /// A session this window did not start (`rustam-ctl run`: no tab in the file) that ends while its terminal is shown
     /// here stays as a tab: the last screen under the strip "Session ended", its card, its tab in the file. One that is

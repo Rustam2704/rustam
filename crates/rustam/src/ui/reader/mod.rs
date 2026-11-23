@@ -134,7 +134,10 @@ const COMPOSE_PAD: f32 = 8.0;
 const SEND_W: f32 = 72.0;
 const SEND_H: f32 = 32.0;
 const COMPOSE_GAP: f32 = 8.0;
+/// The hint of the composer of a stored conversation: Send starts a session that resumes it.
 const HINT: &str = "Message — sending resumes this session";
+/// The hint when a tab of this window runs the conversation: Send puts the text into that session's input box.
+const HINT_RUNNING: &str = "Message — goes to the running session's input";
 const TEXT_SIZE: f32 = 13.0;
 const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 };
 
@@ -159,8 +162,12 @@ pub fn sample_transcript() -> Transcript {
             _ => format!("Sample answer {i}. {}", "This is a longer paragraph of the sample conversation, made to wrap over several lines of the work area. ".repeat(1 + (i % 4) as usize)),
         };
         Block { role, time: Some(now - Duration::minutes(300 - i64::from(i))), text }
-    }).collect();
-    Transcript { blocks, previous: None, truncated: false, total_lines: 300 }
+    }).collect::<Vec<_>>();
+    // The end of a conversation the owner closed with `/exit`: the records Claude Code writes for it, as the reader shows
+    // them (`<command-name>/exit</command-name>…` is the command, `<local-command-stdout>See ya!…` its output).
+    let mut blocks = blocks;
+    for text in ["/exit", "See ya!"] { blocks.push(Block { role: Role::User, time: Some(now), text: text.into() }); }
+    Transcript { blocks, previous: None, truncated: false, total_lines: 302 }
 }
 
 fn px(logical: f32, scale: u32) -> i32 { logical_px(logical, scale) }
