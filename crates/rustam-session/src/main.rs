@@ -42,7 +42,28 @@ struct Args {
     /// `--env-hex` (repeatable): variables for the program whose name or value is not UTF-8, which the unit's own
     /// environment cannot carry. The session's own environment is not changed.
     env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// `--env-file` (no value): more such variables are in the file `env` of the runtime directory, which the window
+    /// wrote for this session alone (private, unlike a command line); `run` reads it and removes it.
+    env_file: bool,
     command: Vec<String>,
+}
+/// The variables of the file `--env-file` names: one `hex(name)=hex(value)` line each. The error text never holds a
+/// value.
+fn parse_env_file(text: &str) -> Result<Vec<(std::ffi::OsString, std::ffi::OsString)>, String> {
+    text.lines()
+        .enumerate()
+        .map(|(n, line)| {
+            rustam_proto::names::parse_env_hex(line).map_err(|_| format!("line {} of the env file is not a valid hex(name)=hex(value)", n + 1))
+        })
+        .collect()
+}
+/// Reads the file `env` of the runtime directory and removes it: its values are the program's alone.
+fn take_env_file(runtime: &Path) -> io::Result<Vec<(std::ffi::OsString, std::ffi::OsString)>> {
+    let file = runtime.join(rustam_proto::names::ENV_FILE);
+    let text = std::fs::read_to_string(&file)
+        .map_err(|e| io::Error::new(e.kind(), format!("--env-file: cannot read {}: {e}", file.display())))?;
+    std::fs::remove_file(&file)?;
+    parse_env_file(&text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("--env-file: {e}")))
 }
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let split = args
@@ -66,6 +87,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut journal = None;
     let mut claude = false;
     let mut env = Vec::new();
+    let mut env_file = false;
     let mut i = 0;
     while i < split {
         let key = args[i].as_str();
@@ -76,6 +98,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         }
         if key == "--claude" {
             claude = true;
+            i += 1;
+            continue;
+        }
+        if key == "--env-file" {
+            env_file = true;
             i += 1;
             continue;
         }
@@ -132,6 +159,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         journal,
         claude,
         env,
+        env_file,
         command,
     })
 }
@@ -757,14 +785,18 @@ fn notify_ready() -> io::Result<()> {
     }
     Ok(())
 }
-fn run(args: Args) -> io::Result<()> {
+fn run(mut args: Args) -> io::Result<()> {
+    let runtime = std::env::var_os("RUNTIME_DIRECTORY")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "RUNTIME_DIRECTORY missing"))?;
+    if args.env_file {
+        let taken = take_env_file(Path::new(&runtime))?;
+        args.env.extend(taken);
+    }
     let term = term_fd()?;
     let job = cgroup::Job::create(args.no_cgroup)?;
     let pty = pty::Pty::open(args.size.clone())?;
     let program =
         program::Program::start(&args.command, &args.env, &pty.slave, &pty.master, job.path.as_deref())?;
-    let runtime = std::env::var_os("RUNTIME_DIRECTORY")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "RUNTIME_DIRECTORY missing"))?;
     let runtime = if args.no_cgroup {
         rundir::RuntimeDir::make(Path::new(&runtime))?
     } else {
@@ -866,6 +898,25 @@ mod tests {
     use super::*;
 
     // The live tests of the session process are integration tests (`tests/`): cargo builds this binary before them.
+
+    #[test]
+    fn env_file_key_and_lines() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = ["--id", "aaaaaaaaaaaa", "--name", "t", "--cols", "80", "--rows", "24", "--cell-w", "10", "--cell-h", "20"];
+        let with = |extra: &[&str]| -> Vec<String> {
+            base.iter().chain(extra).chain(&["--", "sh"]).map(|s| s.to_string()).collect()
+        };
+        assert!(!parse_args(&with(&[])).unwrap().env_file);
+        // The key takes no value: the next key still counts.
+        let parsed = parse_args(&with(&["--env-file", "--claude"])).unwrap();
+        assert!(parsed.env_file && parsed.claude && parsed.env.is_empty());
+        let lines = parse_env_file("41ff=80\n42=\n").unwrap();
+        assert_eq!((lines[0].0.as_bytes(), lines[0].1.as_bytes()), (&b"A\xff"[..], &b"\x80"[..]));
+        assert_eq!(lines.len(), 2);
+        assert!(parse_env_file("").unwrap().is_empty());
+        let error = parse_env_file("41=01\n41=zz7788\n").unwrap_err();
+        assert!(error.contains("line 2") && !error.contains("7788"), "{error}");
+    }
 
     #[test]
     fn env_hex_arguments() {

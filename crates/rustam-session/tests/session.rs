@@ -417,6 +417,63 @@ fn env_hex_reaches_the_program_as_bytes() {
     assert_eq!(fs::read_to_string(&out).unwrap().trim(), "61 ff 62 80");
 }
 
+/// `--env-file`: the values come from the file `env` of the runtime directory, as bytes; the file is gone once the
+/// program runs, and the session's command line (readable by every user) has no value (RU-54).
+#[test]
+fn env_file_reaches_the_program_as_bytes_and_is_taken() {
+    let dir = TempDir::new("ru54-envfile");
+    let out = dir.path().join("env.txt");
+    let run = dir.path().join("run");
+    fs::create_dir(&run).unwrap();
+    fs::write(run.join("env"), "525535345f4e414d45=61ff6280\n52553534ff=31\n").unwrap();
+    // The program waits for the file `go`, so the session is alive while its command line is read.
+    let script = format!("printf %s \"$RU54_NAME\" | od -An -tx1 > {out}; test ! -e {env}; while test ! -e {go}; do :; done",
+        out = out.display(), env = run.join("env").display(), go = dir.path().join("go").display());
+    let session = Session::spawn(
+        session_command()
+            .env("RUNTIME_DIRECTORY", &run)
+            .arg("--journal")
+            .arg(dir.path().join("journal"))
+            .args(["--no-cgroup", "--id", "eeeeeeeeeeee", "--name", "ru54", "--cols", "80", "--rows", "24",
+                "--cell-w", "10", "--cell-h", "20", "--env-file", "--", "sh", "-c", &script]),
+    );
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    wait_for_file(&out);
+    let cmdline = fs::read(format!("/proc/{}/cmdline", session.0.id())).unwrap();
+    let cmdline = String::from_utf8_lossy(&cmdline);
+    assert!(cmdline.contains("--env-file") && !cmdline.contains("61ff62") && !cmdline.contains("--env-hex"), "{cmdline:?}");
+    assert!(!run.join("env").exists(), "the env file was left behind");
+    fs::write(dir.path().join("go"), "").unwrap();
+    let mut session = session;
+    read_until_closing(&mut stream);
+    assert_eq!(session.wait().code(), Some(0));
+    assert_eq!(fs::read_to_string(&out).unwrap().trim(), "61 ff 62 80");
+}
+
+/// `--env-file` with no file (or a line that is no variable) is a failed start with a text, not a program without
+/// its variables.
+#[test]
+fn env_file_missing_or_broken_fails_the_start() {
+    for (id, content) in [("cccccccccccc", None), ("dddddddddddd", Some("zz=41\n"))] {
+        let dir = TempDir::new("ru54-envfile-bad");
+        let run = dir.path().join("run");
+        fs::create_dir(&run).unwrap();
+        if let Some(content) = content { fs::write(run.join("env"), content).unwrap(); }
+        let mut session = Session::spawn(
+            session_command()
+                .env("RUNTIME_DIRECTORY", &run)
+                .arg("--journal")
+                .arg(dir.path().join("journal"))
+                .args(["--no-cgroup", "--id", id, "--name", "ru54", "--cols", "80", "--rows", "24",
+                    "--cell-w", "10", "--cell-h", "20", "--env-file", "--", "sh", "-c", "exit 0"]),
+        );
+        let status = session.wait();
+        assert_ne!(status.code(), Some(0), "the session started without its env file");
+        assert!(!run.join("sock").exists());
+    }
+}
+
 /// What a client sent before it closed its sending end is still done: the hello and the input come in one write, the
 /// end of its stream right after it, and the program gets the input. (A client that is gone altogether is dropped at
 /// the first answer that cannot be written to it.)
