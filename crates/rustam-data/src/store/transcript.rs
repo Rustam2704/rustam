@@ -52,7 +52,7 @@ pub fn read(path: &Path, max_blocks: usize) -> io::Result<Transcript> {
         let time = v.get("timestamp").and_then(Value::as_str).and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|t| t.with_timezone(&Utc));
         let mut push = |role, text: String| {
             if text.trim().is_empty() { return; }
-            // GTK text buffers reject interior NUL bytes (tool output sometimes carries them)
+            // interior NUL bytes (tool output sometimes carries them) are shown as the visible symbol U+2400, since text widgets cannot take them
             let text = if text.contains('\0') { text.replace('\0', "\u{2400}") } else { text };
             if result.blocks.len() < max_blocks { result.blocks.push(Block { role, time, text }); }
             else { result.truncated = true; }
@@ -113,8 +113,7 @@ mod tests {
         let dir = crate::test_dir::TestDir::new("transcript", std::thread::current().name().unwrap_or("sample"));
         let path = dir.join("sample.jsonl");
         std::fs::write(&path, lines.join("\n")).unwrap();
-        let result = read(&path, max).unwrap();
-        result
+        read(&path, max).unwrap()
     }
     #[test] fn string_user() { let t=sample(&[r#"{"type":"user","message":{"content":"hello"}}"#], 10); assert_eq!(t.blocks[0].text,"hello"); }
     #[test] fn array_and_result() { let t=sample(&[r#"{"type":"user","message":{"content":[{"type":"text","text":"hi"},{"type":"tool_result","content":[{"type":"text","text":"done"}]}]}}"#],10); assert!(t.blocks.iter().any(|b| b.role==Role::ToolResult && b.text=="done")); }

@@ -103,10 +103,3 @@ impl BgSession {
     pub fn alive(&self) -> bool { self.pid.is_some_and(|p| crate::sys::proc::alive(p, None)) }
 }
 
-#[derive(Clone, Debug)]
-pub struct Hit {
-    pub project_path: PathBuf,
-    pub session_id: Option<String>,
-    pub title: String,
-    pub preview: String,
-}

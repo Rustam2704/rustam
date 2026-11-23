@@ -13,7 +13,7 @@ pub mod trust;
 pub mod usage;
 
 pub use projects::Config;
-pub use types::{BgSession, Hit, LiveSession, Project, SessionMeta, Source};
+pub use types::{BgSession, LiveSession, Project, SessionMeta, Source};
 
 use chrono::Utc;
 use std::{collections::BTreeMap, fs, io::{self, Write}, path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
@@ -147,28 +147,7 @@ impl Store {
         }
         self.live = fresh;
     }
-    /// Takes the result of `read_live_with_tasks` computed on a worker thread.
-    pub fn merge_live(&mut self, fresh: Vec<LiveSession>) {
-        self.live = fresh;
-    }
     pub fn projects(&self) -> &[Project] { &self.projects }
-    pub fn search(&self, q: &str) -> Vec<Hit> {
-        let q = q.trim().to_lowercase();
-        if q.is_empty() { return Vec::new(); }
-        let mut hits = Vec::new();
-        for p in &self.projects {
-            if [p.name.as_str(), p.path.to_str().unwrap_or(""), p.title.as_deref().unwrap_or(""), p.summary.as_str()]
-                .into_iter().any(|s| s.to_lowercase().contains(&q)) || p.tags.iter().any(|s| s.to_lowercase().contains(&q)) {
-                hits.push(Hit { project_path: p.path.clone(), session_id: None, title: p.title.clone().unwrap_or_else(|| p.name.clone()), preview: p.summary.clone() });
-            }
-            for s in &p.sessions {
-                if s.title.to_lowercase().contains(&q) || s.first_prompt.to_lowercase().contains(&q) {
-                    hits.push(Hit { project_path: p.path.clone(), session_id: Some(s.id.clone()), title: s.title.clone(), preview: s.last_text.clone() });
-                }
-            }
-        }
-        hits
-    }
     /// The gate of every change to the registry (records, names, counters, the deleted list). A registry that could
     /// not be read at start is never written (`registry::save`), so nothing is changed in memory either: the hub would
     /// show a change that the next start does not have.
@@ -472,7 +451,7 @@ pub fn sessions_dir(places: &Places) -> PathBuf { claude_dir(places).join("sessi
 
 /// The one read of "what the claude sessions are doing": `read_live` plus, from each session's transcript, the
 /// running-tasks flag and the generated title. Parses transcripts (tens of MB on the first call): worker thread only,
-/// never the GTK main thread.
+/// never a thread that draws the window.
 pub fn read_live_with_tasks(places: &Places, dir: &Path) -> Vec<LiveSession> {
     let mut live = read_live(dir);
     for s in &mut live {
@@ -524,19 +503,6 @@ pub fn read_bg(bin: &str) -> Option<Vec<BgSession>> {
     if !done.status.success() { return None; }
     parse_agents_json(&done.stdout)
 }
-pub fn self_check(places: &Places) {
-    let mut store = Store::load(places);
-    store.refresh_live();
-    let roots = store.projects.iter().filter(|p| p.source == Source::Roots).count();
-    let transcript_cwds: std::collections::HashSet<_> = store.projects.iter()
-        .filter(|p| !p.sessions.is_empty()).map(|p| &p.path).collect();
-    let registry_paths = store.registry.projects.len();
-    let mut sessions: Vec<_> = store.projects.iter().flat_map(|p| p.sessions.iter()).collect();
-    sessions.sort_by_key(|a| std::cmp::Reverse(a.last_activity));
-    println!("projects {} (roots {}, transcript {}, registry {})", store.projects.len(), roots, transcript_cwds.len(), registry_paths);
-    println!("sessions {}, live {}, bg {}", sessions.len(), store.live.len(), store.bg.len());
-    for s in sessions.into_iter().take(10) { println!("{} | {} | {} | {}", s.last_activity.format("%Y-%m-%d %H:%M"), s.cwd.display(), s.id, s.title); }
-}
 
 /// What `apply_generated_summary` puts between the generated text and the owner's.
 pub const SUMMARY_GAP: &str = "\n\n";
@@ -561,7 +527,6 @@ pub(crate) mod tests {
         assert_eq!(without[0].pid, None);
         assert!(!without[0].alive());
     }
-    use chrono::TimeZone;
     fn places(dir: &Path) -> Places { let mut places = Places::under(dir); places.home = Some(dir.to_path_buf()); places }
 
     #[test]
@@ -657,21 +622,6 @@ pub(crate) mod tests {
         assert_eq!(store.delete_project(&project, |_| panic!("the folder is already gone")).unwrap(), 2);
         assert_eq!(listed(&store), None);
         assert!(!transcripts.join("s2.jsonl").exists() && !transcripts.join("s3.jsonl").exists());
-    }
-    #[test]
-    fn search_finds_project_fields_and_session_prompt() {
-        let stamp = Utc.timestamp_opt(0, 0).single().unwrap();
-        let project = Project { path: PathBuf::from("/tmp/example"), name: "example".into(), source: Source::Roots,
-            summary: "A small planner".into(), title: Some("My Project".into()), icon: None, tags: vec!["schedule".into()],
-            pinned: false, pin_order: None, archived: false, last_activity: None, last_opened: None, key_files: vec![],
-            sessions: vec![SessionMeta { id: "abc".into(), path: PathBuf::from("/tmp/abc.jsonl"), cwd: PathBuf::from("/tmp/example"),
-                title: "Calendar".into(), first_prompt: "Add reminders".into(), last_text: "Done".into(),
-                last_activity: stamp, started: stamp, git_branch: None, msg_count: 2, bytes: 100, is_delegate: false, headless: false }] };
-        let store = Store { places: Places::under(Path::new("/tmp/example-store")), config: Config::default(), registry: registry::Registry::default(), projects: vec![project],
-            live: vec![], bg: vec![], registry_path: PathBuf::new(), catalog_path: PathBuf::new() };
-        assert_eq!(store.search("SCHEDULE").len(), 1);
-        assert_eq!(store.search("reminders")[0].session_id.as_deref(), Some("abc"));
-        assert_eq!(store.search("not found").len(), 0);
     }
     #[test]
     fn a_folder_that_cannot_be_a_project_is_refused_before_it_exists() {

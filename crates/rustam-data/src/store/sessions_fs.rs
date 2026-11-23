@@ -271,9 +271,6 @@ fn migrate_old_trash(places: &crate::load::Places) {
     }
     let _ = fs::remove_dir(&old); // only succeeds once everything moved
 }
-pub fn delete_to_trash(places: &crate::load::Places, session: &SessionMeta) -> io::Result<PathBuf> {
-    delete_to_trash_with_bg(places, session, &[])
-}
 pub fn delete_to_trash_with_bg(places: &crate::load::Places, session: &SessionMeta, bg_ids: &[String]) -> io::Result<PathBuf> {
     migrate_old_trash(places);
     let checked = validate(places, session, bg_ids)?;
@@ -300,11 +297,6 @@ fn delete_validated(session: &SessionMeta, checked: &Validated, trash_root: &Pat
     if sibling.exists() { fs::remove_dir_all(sibling)?; }
     fs::remove_file(source)?;
     Ok(trash)
-}
-pub fn delete(places: &crate::load::Places, session: &SessionMeta) -> io::Result<()> { delete_to_trash(places, session).map(|_| ()) }
-
-pub fn move_to(places: &crate::load::Places, session: &SessionMeta, target_project_path: &Path) -> io::Result<PathBuf> {
-    move_to_with_bg(places, session, target_project_path, &[])
 }
 pub fn move_to_with_bg(places: &crate::load::Places, session: &SessionMeta, target_project_path: &Path, bg_ids: &[String]) -> io::Result<PathBuf> {
     migrate_old_trash(places);
