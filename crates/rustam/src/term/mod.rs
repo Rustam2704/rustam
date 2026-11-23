@@ -282,9 +282,15 @@ impl Pane {
         })
     }
 
-    #[cfg(test)]
     pub fn state(&self) -> &PaneState {
         &self.state
+    }
+
+    /// A message as if the session had sent it on this node's connection, sorted out at once.
+    #[cfg(test)]
+    pub(crate) fn test_receive(&mut self, message: Message, cx: &mut Cx) {
+        self.inbox.borrow_mut().push_back((self.generation, ConnEvent::Message(message)));
+        self.wake(cx);
     }
 
     /// The node's rectangle in device pixels of the window canvas. Recomputes the grid from it.

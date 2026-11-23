@@ -167,7 +167,8 @@ mod tests {
         let (client, peer) = UnixStream::pair().unwrap();
         let received = events.clone();
         let _conn = Conn::from_stream(&loop_.handle(), client, move |e| received.borrow_mut().push(e)).unwrap();
-        drop(peer);
+        // Not a drop: a process forked by a test beside this one holds a copy of the descriptor until its exec.
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
         loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
         assert!(events.borrow().iter().filter(|e| matches!(e, ConnEvent::Closed(_))).count() == 1);
     }

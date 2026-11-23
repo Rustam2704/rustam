@@ -482,6 +482,11 @@ mod tests {
         UnitInfo { id: id.into(), unit: format!("rustam-session-{id}.service"), description: String::new(), active_state: active_state.into() }
     }
     fn sorted(mut ids: Vec<String>) -> Vec<String> { ids.sort(); ids }
+    /// The session's end of a pair closes for good, now. Dropping the descriptor is not that: a test beside this one
+    /// that starts a process forks, and the forked copy of this descriptor keeps the socket open until that child
+    /// calls exec — the window's end then sees no end of stream and its writes still succeed. `shutdown` ends the
+    /// socket itself, whoever else holds a descriptor of it.
+    fn hang_up(peer: UnixStream) { peer.shutdown(std::net::Shutdown::Both).unwrap(); }
     #[test]
     fn a_unit_that_is_up_and_cannot_be_connected_to_is_news() {
         let loop_ = EventLoop::<()>::try_new().unwrap();
@@ -501,7 +506,7 @@ mod tests {
         assert_eq!(hub.live_ids(), vec!["a"]);
         // The session drops a slow observer and lives on.
         peer.write_all(&encode_frame(&Message::TooSlow).unwrap()).unwrap();
-        drop(peer);
+        hang_up(peer);
         loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
         assert!(matches!(&events.borrow()[..], [SessionEvent::Disconnected { id, ending: false, .. }] if id == "a"), "{:?}", events.borrow());
         assert!(hub.live_ids().is_empty(), "the dead record is gone");
@@ -510,7 +515,7 @@ mod tests {
         // The session ends: it says so before it closes.
         events.borrow_mut().clear();
         peer2.write_all(&encode_frame(&Message::Closing).unwrap()).unwrap();
-        drop(peer2);
+        hang_up(peer2);
         loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
         assert!(matches!(&events.borrow()[..], [SessionEvent::Disconnected { id, ending: true, .. }] if id == "a"), "{:?}", events.borrow());
     }
@@ -520,7 +525,7 @@ mod tests {
         let (client, peer) = UnixStream::pair().unwrap();
         let (hub, events, _) = rig(&loop_.handle(), vec![client]);
         hub.unit_event(up("a"));
-        drop(peer);
+        hang_up(peer);
         assert!(hub.send("a", Message::WhoIsAlive).is_err());
         assert!(hub.live_ids().is_empty(), "a session whose connection broke can be attached again");
         assert!(events.borrow().is_empty(), "not told from inside the call (the caller may be the event handler)");

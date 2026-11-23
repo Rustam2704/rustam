@@ -976,6 +976,16 @@ impl Ui {
             }
         }
     }
+    /// The tab of a session that is not in the file and whose terminal this window shows now: built from its row (its
+    /// project and name) and from what the session last said of itself. `None`: not shown here, or no row, or no store.
+    fn viewed_tab(&self, id: &str, last: Option<&rustam_client::sessions::SessionInfo>) -> Option<Tab> {
+        self.link.store.as_ref()?;
+        self.pane.as_ref().filter(|open| open.session == id)?;
+        let row = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id))?;
+        let project = self.model.projects.iter().find(|p| p.id == row.project_id)?.dir.clone();
+        Some(Tab { session: id.to_owned(), project, launch_name: row.name.clone(), program: last.and_then(|l| l.program.clone()).unwrap_or_default(),
+            claude_session_id: last.and_then(|l| l.claude_session_id.clone()).or_else(|| row.claude.clone()), kind: TabKind::New, position: 0 })
+    }
     /// One piece of news on its own (the model is the one already shown).
     #[cfg(test)]
     pub fn session_event(&mut self, event: SessionEvent, cx: &mut Cx) { self.session_news(None, vec![event], cx); }
@@ -1060,14 +1070,22 @@ impl Ui {
             }
             // The row goes away with the model; a tab of the file becomes a dead one, with what the journal knows of it.
             SessionEvent::Alive(id, alive) => { out.changed = true; if let Some(why) = self.bar_alive(id, alive.clone()) { out.toast = Some(why); } }
-            SessionEvent::Removed(id, _) => {
+            SessionEvent::Removed(id, last) => {
                 // A start whose session ended before this window was attached to it (A4-01): the launch is over.
                 if let Some(waiting) = self.link.waiting.take_if(|w| w.is_session(id)) {
                     self.launch_failed(&waiting, "Could not start the session: it ended before it came up".to_owned(), &mut out);
                 }
                 self.answers_lost(id, "the session ended", &mut out);
                 self.state.bars.forget(id);
-                let tab = self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == *id)).cloned();
+                let stored = self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == *id)).cloned();
+                // A session this window did not start (`rustam-ctl run`) has no tab in the file. Ended while this window
+                // showed it, it becomes a tab of this window now, so its last screen stays with the strip "Session ended"
+                // as the screen of the window's own tab does (and comes back as a card until the owner closes it).
+                let tab = stored.or_else(|| {
+                    let tab = self.viewed_tab(id, last.as_ref())?;
+                    self.write(|w| w.put_tab(tab.clone()));
+                    Some(tab)
+                });
                 if let Some(tab) = tab.filter(|t| self.link.dead.iter().all(|d| d.tab.session != t.session)) {
                     // What the journal says of it comes by `SessionEvent::Journal` (read off the window's loop).
                     // The font scale of the tab is the terminal node's state: it is read here, the one place where the node
@@ -1499,6 +1517,33 @@ mod tests {
         assert!(ui.model.sessions.iter().all(|s| s.id != reader) && starts.borrow().is_empty());
         ui.flush_state();
         assert!(readers(&saved(&path)).is_empty());
+    }
+    /// A session this window did not start (`rustam-ctl run`: no tab in the file) that ends while its terminal is shown
+    /// here stays as a tab: the last screen under the strip "Session ended", its card, its tab in the file. One that is
+    /// not shown goes as before.
+    #[test]
+    fn a_session_without_a_tab_that_ends_while_shown_stays_as_a_tab_with_its_last_screen() {
+        use super::super::model::OwnState;
+        let (mut ui, mut cx, _, path) = window("ctl-run-ended", |_| {});
+        let mut model = ui.model.clone();
+        model.sessions.retain(|s| s.card.is_none());
+        model.sessions.push(SessionRow { own: Some(OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 }), claude: None, ..live_row("x-run", "") });
+        ui.apply_model(model.clone(), &mut cx);
+        ui.state.selected_session = Some(stable_id("x-run"));
+        ui.sync_pane(true);
+        ui.rebuild(&mut cx);
+        assert!(ui.pane.as_ref().is_some_and(|open| open.session == "x-run"), "the terminal shows it");
+        ui.session_event(SessionEvent::Removed("x-other".into(), None), &mut cx);
+        assert!(ui.state.held.is_none() && ui.link.dead_sessions().iter().all(|s| *s != "x-other"), "a session not shown here leaves nothing");
+        let last = rustam_client::sessions::SessionInfo { program_state: None, stream_status: None, agents: Agents::default(), title: None,
+            program: Some("sh".into()), cwd: Some(P.into()), pid: Some(7), claude_session_id: None };
+        model.sessions.retain(|s| s.terminal.as_deref() != Some("x-run"));
+        ui.session_news(Some(model), vec![SessionEvent::Removed("x-run".into(), Some(last))], &mut cx);
+        assert!(ui.state.held.as_ref().is_some_and(|h| h.session == "x-run" && !h.can_resume), "{:?}", ui.state.held.as_ref().map(|h| &h.session));
+        assert!(ui.laid.get(super::super::bar::ended_key()).is_some() && ui.laid.get(super::super::view::TERM_VIEW).is_some(), "the last screen stays under the strip");
+        assert!(ui.model.sessions.iter().find(|s| s.id == stable_id("x-run")).and_then(|s| s.card.clone()).is_some_and(|c| c.ended));
+        ui.flush_state();
+        assert!(saved(&path).tabs.iter().any(|t| t.session == "x-run" && t.program == "sh" && t.project == Path::new(P)), "it is a tab of the file now");
     }
     /// The last screen held after its session ended keeps the bar with the name and the four icon buttons (rules of the row
     /// that stands for the tab now); its "Read transcript" shows the reader in the screen's place.

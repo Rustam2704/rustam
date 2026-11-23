@@ -411,6 +411,27 @@ impl Ui {
         self.rebuild(cx);
         true
     }
+    /// A window without data (the sample) has no session list behind the row `open_session` made for a session started
+    /// beside it, so nobody told that row what its program does: it stayed "running" after the program had ended. The
+    /// node's connection is the one thing in such a window that hears the session, so that row takes the program's end
+    /// from the node. A window with data never comes here: its rows are the session list's.
+    fn dataless_row_follows_pane(&mut self, cx: &mut Cx) {
+        if self.data.is_some() { return; }
+        let Some((session, program)) = self.pane.as_ref().and_then(|open| match open.pane.state() {
+            crate::term::PaneState::Ended(program) => Some((open.session.clone(), program.clone())),
+            _ => None,
+        }) else { return };
+        let Some(row) = self.model.sessions.iter_mut().find(|s| s.terminal.as_deref() == Some(session.as_str())) else { return };
+        let Some(own) = row.own.as_mut().filter(|own| own.state.as_ref() != Some(&program)) else { return };
+        if matches!(program, rustam_proto::ProgramState::Exited { .. }) {
+            row.subtitle = data::ENDED.into();
+            row.status = model::Status::Gone;
+        } else {
+            row.subtitle = data::program_words(Some(&program));
+        }
+        own.state = Some(program);
+        self.rebuild(cx);
+    }
     /// Run a call on the terminal node. The loop has one exact-time slot: the node's own request is kept apart
     /// and given back together with whatever was asked before it. The slot follows the node's terms after every call
     /// (`Pane::due`): a term the node dropped (a released trough) is not asked for again.
@@ -870,6 +891,7 @@ impl Content for Ui {
         self.run_commands(cx);
         self.sync_pane_focus(cx);
         self.with_pane(cx, |pane, cx| pane.wake(cx));
+        self.dataless_row_follows_pane(cx);
         self.ask_save_time(cx);
     }
     fn take_activation(&mut self) -> Option<String> { self.activation.take() }
@@ -1223,6 +1245,28 @@ mod tests {
         ui.run_script(ScriptAction::OpenSession("abc123def456".into()), &mut cx);
         assert_eq!(ui.model.sessions.len(), rows + 1, "one row for the session");
         assert_eq!(view::selected_screen(&ui.model, &ui.state), Some("abc123def456"));
+    }
+
+    /// A window without data: the row made for a session started beside it follows the node, so the end of the program
+    /// brings the strip "Session ended" and takes "running" off the row.
+    #[test]
+    fn the_row_of_a_session_opened_on_the_sample_ends_with_its_program() {
+        use rustam_proto::{ProgramState, frame::Message};
+        let (mut ui, _, mut cx) = fresh();
+        ui.initial(&mut cx);
+        ui.run_script(ScriptAction::OpenSession("abc123def456".into()), &mut cx);
+        let row = |ui: &Ui| ui.model.sessions.iter().find(|s| s.terminal.as_deref() == Some("abc123def456")).unwrap().clone();
+        assert_eq!(row(&ui).subtitle, "running");
+        let welcome: rustam_proto::Welcome = serde_json::from_str(&format!("{{\"proto\":{}}}", rustam_proto::PROTO)).unwrap();
+        let exited = ProgramState::Exited { code: Some(0), signal: None };
+        for message in [Message::Welcome(welcome), Message::SnapshotEnd, Message::ProgramState(exited.clone()), Message::Closing] {
+            ui.pane.as_mut().unwrap().pane.test_receive(message, &mut cx);
+        }
+        assert!(ui.laid.get(bar::ended_key()).is_none());
+        crate::app::Content::wake(&mut ui, &mut cx);
+        assert_eq!(row(&ui).own.unwrap().state, Some(exited));
+        assert_eq!(row(&ui).subtitle, data::ENDED);
+        assert!(ui.laid.get(bar::ended_key()).is_some(), "the strip stands over the last screen");
     }
 
     // ---- the columns: fold, rail, divider, F9, window keys ----
