@@ -1263,6 +1263,7 @@ dependencies = [
  "tlottie",
  "unicode-segmentation",
  "wayland-client",
+ "wayland-cursor",
  "wayland-protocols",
  "xkbcommon",
  "zune-jpeg",

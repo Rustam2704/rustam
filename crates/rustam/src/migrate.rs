@@ -12,12 +12,15 @@ use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use calloop::{LoopHandle, channel};
+
 use rustam_data::import::{self, Settings};
 use rustam_data::load::Paths;
 use rustam_data::store::projects::{Config, load_config};
 use rustam_state::old_hub;
 
 /// Every directory the move reads or writes.
+#[derive(Clone)]
 pub struct Dirs {
     /// `<config>/claude-hub`.
     pub old_config: PathBuf,
@@ -114,13 +117,38 @@ pub struct Gate {
     dirs: Dirs,
     error: String,
     end: End,
+    /// An import runs on a worker and its result has not come back yet. At most one runs.
+    running: bool,
+    /// Where the worker puts its result: the window's loop takes it from the channel (`attach`) into `result`, and the
+    /// window's `wake` takes it from there (`finish`).
+    sender: channel::Sender<io::Result<Outcome>>,
+    receiver: Option<channel::Channel<io::Result<Outcome>>>,
+    result: Rc<RefCell<Option<io::Result<Outcome>>>>,
 }
 
 impl Gate {
-    pub fn new(dirs: Dirs, error: &io::Error, end: End) -> Self { Self { dirs, error: error.to_string(), end } }
+    pub fn new(dirs: Dirs, error: &io::Error, end: End) -> Self {
+        let (sender, receiver) = channel::channel();
+        Self { dirs, error: error.to_string(), end, running: false, sender, receiver: Some(receiver), result: Rc::default() }
+    }
     pub fn title(&self) -> &'static str { "Could not import the data of Demon Watcher" }
-    /// The error text, then what to do.
+    /// An import runs now; the window shows it and takes no second Retry.
+    pub fn running(&self) -> bool { self.running }
+    /// Joins the window's loop: what a worker sends wakes it. Before a window's loop has it, no import can start.
+    pub fn attach<D>(&mut self, handle: &LoopHandle<'_, D>) -> io::Result<()> {
+        let Some(receiver) = self.receiver.take() else { return Ok(()) };
+        let result = self.result.clone();
+        let source = handle.insert_source(receiver, move |event, _, _| {
+            if let channel::Event::Msg(done) = event { *result.borrow_mut() = Some(done); }
+        });
+        // A refused source comes back: the gate stays "not joined" and `retry` says so instead of waiting for a result.
+        source.map(|_| ()).map_err(|refused| { self.receiver = Some(refused.inserted); io::Error::other(refused.error) })
+    }
+    /// The error text, then what to do; while an import runs, that it runs.
     pub fn body(&self) -> String {
+        if self.running {
+            return "Importing the data of Demon Watcher…\n\nAnother rustam may be importing it at this moment: the import waits for it. Quit leaves without the move.".to_owned();
+        }
         let parent = self.dirs.new_config.parent().unwrap_or(&self.dirs.new_config);
         format!(
             "{}\n\nrustam moves the projects and tabs of Demon Watcher into its own folders once, at its first start. Nothing was changed. Free some disk space or fix the permissions of {}, then press Retry.",
@@ -128,12 +156,27 @@ impl Gate {
             parent.display()
         )
     }
-    /// Run the move again. True when it is done (the outcome is in the cell); on an error the body shows the new text.
-    pub fn retry(&mut self) -> bool {
-        match run(&self.dirs) {
-            Ok(outcome) => { *self.end.borrow_mut() = Some(outcome); true }
-            Err(e) => { self.error = e.to_string(); false }
+    /// Start the move again on a worker thread: it can wait for another process's lock for long, and the window must
+    /// answer meanwhile. The result comes back through the window's loop (`finish`). While one runs, nothing is started.
+    pub fn retry(&mut self) {
+        if self.running { return; }
+        if self.receiver.is_some() {
+            self.error = "the window cannot take the result of the import (its event loop did not accept the channel)".to_owned();
+            return;
         }
+        self.running = true;
+        let (sender, dirs) = (self.sender.clone(), self.dirs.clone());
+        std::thread::spawn(move || { let _ = sender.send(run(&dirs)); });
+    }
+    /// The result of the worker, when it has come back: true when the move is done (the outcome is in the cell), false
+    /// when it failed (the body shows the new text). `None`: no result yet.
+    pub fn finish(&mut self) -> Option<bool> {
+        let done = self.result.borrow_mut().take()?;
+        self.running = false;
+        Some(match done {
+            Ok(outcome) => { *self.end.borrow_mut() = Some(outcome); true }
+            Err(error) => { self.error = error.to_string(); false }
+        })
     }
 }
 
