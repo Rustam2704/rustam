@@ -125,7 +125,7 @@ fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         if state.collapsed[section] { continue; }
         for &i in rows {
             let p = &model.projects[i];
-            let mut row = with_badge(centre_lone_title(row_item(project_key(p.id), &p.name, &p.subtitle, &p.time, p.status, state.selected_project == p.id, false), &p.subtitle), &p.name, p.icon.as_deref());
+            let mut row = with_badge(row_item(project_key(p.id), &p.name, &p.subtitle, &p.time, p.status, state.selected_project == p.id, false), &p.name, p.icon.as_deref());
             // Only the pinned rows are dragged (to reorder them); the line shows where a drop would put the row.
             if section == 0 && lane.drags(p.id) { row.behave.drag = true; row = lane.look(p.id, row); }
             let line = lane.line.filter(|slot| section == 0 && slot.row == p.id);
@@ -196,23 +196,12 @@ fn note_row(key: Key, label: &str) -> Node {
     n.size.h = fixed(ROW_H); n.style.padding = Edges { left: 12.0, top: 12.0, right: 8.0, bottom: 0.0 };
     n
 }
-/// A row with no second line ("Overview", a project without a summary): its title stands in the middle of the row's height.
-/// `row_item` stacks the title over the subtitle in a column 34 px high; an empty subtitle is still a line of its own height,
-/// so the title stood in the upper half of the row. The empty line is left out and the column centres what is left.
-fn centre_lone_title(mut row: Node, subtitle: &str) -> Node {
-    let (labels_key, subtitle_key) = (row.key.child_text("labels"), row.key.child_text("subtitle"));
-    if subtitle.is_empty() && let Some(labels) = row.children.iter_mut().find(|c| c.key == labels_key) {
-        labels.children.retain(|c| c.key != subtitle_key);
-        labels.flex.justify = Justify::Center;
-    }
-    row
-}
 fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     let mut out = Vec::new();
-    out.push((ROW_H,centre_lone_title(row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false), "")));
+    out.push((ROW_H,row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false)));
     let (open, saved, delegates) = column_groups(model, state);
     let row = |s: &SessionRow| {
-        let item = centre_lone_title(row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true), &s.subtitle);
+        let item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
         (ROW_H,match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item })
     };
     if !open.is_empty() {

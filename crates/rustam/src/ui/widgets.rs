@@ -197,7 +197,11 @@ pub fn row_item(key: Key, title: &str, subtitle: &str, trailing: &str, status: S
     let mut labels = Node::new(key.child_text("labels"), Kind::Col);
     labels.size.w = fill(); labels.size.h = fixed(34.0);
     labels.children.push(text(key.child_text("title"), title, TEXT, 13.0, true));
-    labels.children.push(text(key.child_text("subtitle"), subtitle, MUTED, 11.0, true));
+    // A row with no second line ("Overview", a project without a summary): an empty subtitle would still be a line of
+    // its own height and keep the title in the upper half of the row, so it is left out and the title stands in the
+    // middle of the row's height.
+    if subtitle.is_empty() { labels.flex.justify = rustam_tree::Justify::Center; }
+    else { labels.children.push(text(key.child_text("subtitle"), subtitle, MUTED, 11.0, true)); }
     n.children.push(labels);
     let mut right = Node::new(key.child_text("right"), Kind::Col);
     right.size.w = fixed(27.0); right.size.h = fixed(34.0);
