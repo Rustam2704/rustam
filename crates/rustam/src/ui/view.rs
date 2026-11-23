@@ -125,7 +125,7 @@ fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         if state.collapsed[section] { continue; }
         for &i in rows {
             let p = &model.projects[i];
-            let mut row = with_badge(row_item(project_key(p.id), &p.name, &p.subtitle, &p.time, p.status, state.selected_project == p.id, false), &p.name, p.icon.as_deref());
+            let mut row = with_badge(centre_lone_title(row_item(project_key(p.id), &p.name, &p.subtitle, &p.time, p.status, state.selected_project == p.id, false), &p.subtitle), &p.name, p.icon.as_deref());
             // Only the pinned rows are dragged (to reorder them); the line shows where a drop would put the row.
             if section == 0 && lane.drags(p.id) { row.behave.drag = true; row = lane.look(p.id, row); }
             let line = lane.line.filter(|slot| section == 0 && slot.row == p.id);
@@ -196,12 +196,23 @@ fn note_row(key: Key, label: &str) -> Node {
     n.size.h = fixed(ROW_H); n.style.padding = Edges { left: 12.0, top: 12.0, right: 8.0, bottom: 0.0 };
     n
 }
+/// A row with no second line ("Overview", a project without a summary): its title stands in the middle of the row's height.
+/// `row_item` stacks the title over the subtitle in a column 34 px high; an empty subtitle is still a line of its own height,
+/// so the title stood in the upper half of the row. The empty line is left out and the column centres what is left.
+fn centre_lone_title(mut row: Node, subtitle: &str) -> Node {
+    let (labels_key, subtitle_key) = (row.key.child_text("labels"), row.key.child_text("subtitle"));
+    if subtitle.is_empty() && let Some(labels) = row.children.iter_mut().find(|c| c.key == labels_key) {
+        labels.children.retain(|c| c.key != subtitle_key);
+        labels.flex.justify = Justify::Center;
+    }
+    row
+}
 fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     let mut out = Vec::new();
-    out.push((ROW_H,row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false)));
+    out.push((ROW_H,centre_lone_title(row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false), "")));
     let (open, saved, delegates) = column_groups(model, state);
     let row = |s: &SessionRow| {
-        let item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
+        let item = centre_lone_title(row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true), &s.subtitle);
         (ROW_H,match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item })
     };
     if !open.is_empty() {
@@ -459,8 +470,10 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let mut head = TOP_H;
     let note = [model.note.as_deref(), state.note.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
     if !note.is_empty() && !state.project_folded {
-        let mut line = text(Key::from_text("registry-note"), note, rgba(240, 138, 60), 11.0, true);
-        line.size.h = fixed(20.0); line.style.padding.left = 12.0;
+        let mut line = text(Key::from_text("registry-note"), note.clone(), rgba(240, 138, 60), 11.0, true);
+        line.size.h = fixed(20.0); line.style.padding.left = 12.0; line.style.padding.right = 8.0;
+        // The line is one row high (the lists under it are sized by it), so a long text ends with "…" and the tooltip has all of it.
+        line.behave.tooltip = Some(note.clone());
         project_children.push(line); head += 20.0;
     }
     let strip_height = if chrome.strip.is_some() { super::account::BAR } else { 0.0 };
@@ -766,6 +779,52 @@ pub(super) mod delegate_tests {
         assert_eq!(gap(Key::from_text("new-project"), crate::ui::search::field_key()), 6, "the + to the search field");
         assert_eq!(gap(Key::from_text("new-session"), Key::from_text("sessions-label")), 0, "the + to the label");
         assert_eq!(rect(Key::from_text("sessions-label")).w, 53, "the label keeps its width");
+    }
+}
+
+#[cfg(test)]
+mod row_detail_tests {
+    use super::*;
+    use std::sync::Arc;
+    use crate::app::{Content, Cx, Size};
+    use crate::ui::{Ui, UiStats};
+
+    fn laid_ui(model: Model, state: impl FnOnce(&mut ViewState)) -> Ui {
+        let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        state(&mut ui.state);
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        ui
+    }
+    /// The title of a row with no subtitle ("Overview") stands in the middle of the row, as the titles of the other rows
+    /// with their second line do, instead of at the top of the 34 px column of `row_item`.
+    #[test]
+    fn the_overview_label_is_centred_in_its_row() {
+        let ui = laid_ui(Model::sample(), |_| {});
+        let rect = |k: Key| ui.laid.get(k).unwrap_or_else(|| panic!("{k:?} is not laid out")).rect;
+        let row = rect(Key::from_text("overview"));
+        let title = rect(Key::from_text("overview").child_text("title"));
+        let (above, below) = (title.y - row.y, row.y + row.h - (title.y + title.h));
+        assert!((above - below).abs() <= 1, "title {title:?} in row {row:?}: {above} above, {below} below");
+        // A row with a subtitle keeps the two lines filling the column.
+        let other = Key::from_text("session-row").child_number(0);
+        let name = rect(other.child_text("title"));
+        assert!(name.y - rect(other).y < title.y - row.y, "the first line of a two-line row is above the lone title");
+    }
+    /// A note longer than the column ends with "…" within the column (the head is one line high and the lists below are sized
+    /// by it) and its tooltip carries all of it.
+    #[test]
+    fn a_long_note_stays_in_a_narrow_column_and_has_its_whole_text_as_tooltip() {
+        let note = "rustam sessions are unavailable: the session bus did not answer";
+        let ui = laid_ui(Model::sample(), |s| { s.note = Some(note.into()); s.project_width = super::FULL_MIN; });
+        let panel = ui.laid.get(Key::from_text("projects-panel")).unwrap().rect;
+        let line = ui.laid.get(Key::from_text("registry-note")).unwrap().rect;
+        assert!(line.x + line.w <= panel.x + panel.w, "{line:?} is past the column {panel:?}");
+        let root = view(&ui.model, &ui.state);
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        let node = find(&root, Key::from_text("registry-note")).unwrap();
+        assert_eq!(node.behave.tooltip.as_deref(), Some(note));
+        assert!(matches!(&node.kind, Kind::Leaf(Leaf::Text(spec)) if spec.ellipsis));
     }
 }
 
