@@ -57,6 +57,35 @@ pub struct TreeState {
     pub overlay_dim: BTreeMap<OverlayId, Color>,
     down: Option<(Key, Point)>,
     last_click: Option<(Key, Duration)>,
+    /// The scroll thumb held by the pointer: the pointer takes the events until the button goes up.
+    bar_drag: Option<BarDrag>,
+}
+/// A held scroll thumb: the scroll node it belongs to and where on the thumb (along the bar) the pointer took it.
+#[derive(Clone, Copy, Debug)]
+struct BarDrag {
+    scroll: Key,
+    grab: i32,
+}
+/// The geometry of a scroll node's bar as the layout built it, along the scrolling axis.
+struct Bar {
+    vertical: bool,
+    track: RectPx,
+    thumb: RectPx,
+}
+impl Bar {
+    fn along(&self, rect: RectPx) -> (i32, i32) {
+        if self.vertical { (rect.y, rect.h) } else { (rect.x, rect.w) }
+    }
+    fn pointer(&self, point: Point) -> i32 {
+        if self.vertical { point.y } else { point.x }
+    }
+}
+fn bar_of(laid: &Laid, scroll: Key) -> Option<Bar> {
+    let item = laid.get(scroll)?;
+    let spec = item.scroll_spec.filter(|s| !s.external)?;
+    let track = laid.get(scroll.service(1))?;
+    let thumb = laid.get(scroll.service(2))?;
+    Some(Bar { vertical: !matches!(spec.axis, ScrollAxis::Horizontal), track: track.rect, thumb: thumb.rect })
 }
 fn contains(rect: RectPx, p: Point) -> bool {
     p.x >= rect.x && p.y >= rect.y && p.x < rect.right() && p.y < rect.bottom()
@@ -106,7 +135,7 @@ pub fn hit(laid: &Laid, point: Point) -> Vec<Key> {
         };
         let item = &laid.items[index];
         if item.culled
-            || matches!(item.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb)
+            || item.kind_tag == KindTag::ScrollTrack
             || !contains(item.rect.intersect(item.clip), point)
         {
             continue;
@@ -168,9 +197,80 @@ impl TreeState {
         out.tooltip = tooltip_of(laid, chain);
         out
     }
+    /// Moves the scroll node to `target` (kept inside its limits like the wheel's) and tells the window, if that moved it.
+    fn scroll_to(&mut self, laid: &Laid, key: Key, target: Offset, out: &mut Outcome) {
+        let Some(item) = laid.get(key) else { return };
+        let (Some(spec), Some(content)) = (item.scroll_spec, item.content_size) else { return };
+        let previous = self.scroll.get(&key).copied().unwrap_or_default();
+        let next = clamp_scroll(target, content, item.scroll_viewport.unwrap_or(item.rect.size()), spec.axis);
+        if next != previous {
+            self.scroll.insert(key, next);
+            out.actions.push(Action::Scrolled(key, Offset { x: next.x - previous.x, y: next.y - previous.y }));
+            out.changed = true;
+        }
+    }
+    /// The offset (along the bar's axis) at which the thumb starts at `start`.
+    fn offset_at_thumb(laid: &Laid, scroll: Key, bar: &Bar, start: i32) -> Option<i32> {
+        let content = laid.get(scroll)?.content_size?;
+        let (track_start, viewport) = bar.along(bar.track);
+        let (_, thumb_len) = bar.along(bar.thumb);
+        let total = if bar.vertical { content.h } else { content.w };
+        let travel = viewport - thumb_len;
+        if travel <= 0 || total <= viewport {
+            return None;
+        }
+        let shift = i64::from((start - track_start).clamp(0, travel));
+        let range = i64::from(total - viewport);
+        Some(((shift * range + i64::from(travel) / 2) / i64::from(travel)) as i32)
+    }
+    fn with_axis(bar: &Bar, previous: Offset, along: i32) -> Offset {
+        if bar.vertical { Offset { x: previous.x, y: along } } else { Offset { x: along, y: previous.y } }
+    }
+    /// A primary press on a scroll bar: on the thumb the pointer takes it, on the track the node scrolls a page towards the
+    /// press. The row under the track gets nothing. Whether the press was one is the answer.
+    fn bar_press(&mut self, laid: &Laid, chain: &[Key], point: Point, out: &mut Outcome) -> bool {
+        let thumb = chain.first().and_then(|k| laid.get(*k)).filter(|i| i.kind_tag == KindTag::ScrollThumb);
+        let scroll = match thumb {
+            Some(item) => item.parent.map(|p| laid.items[p].key),
+            None => laid
+                .items
+                .iter()
+                .find(|i| {
+                    i.kind_tag == KindTag::ScrollTrack
+                        && !i.culled
+                        && contains(i.rect.intersect(i.clip), point)
+                        && i.parent.is_some_and(|p| chain.contains(&laid.items[p].key))
+                })
+                .and_then(|i| i.parent)
+                .map(|p| laid.items[p].key),
+        };
+        let Some(scroll) = scroll else { return false };
+        let Some(bar) = bar_of(laid, scroll) else { return false };
+        let pointer = bar.pointer(point);
+        let (thumb_start, _) = bar.along(bar.thumb);
+        if thumb.is_some() {
+            self.bar_drag = Some(BarDrag { scroll, grab: pointer - thumb_start });
+            return true;
+        }
+        let (_, page) = bar.along(bar.track);
+        let previous = self.scroll.get(&scroll).copied().unwrap_or_default();
+        let along = if bar.vertical { previous.y } else { previous.x };
+        let page = if pointer < thumb_start { -page } else { page };
+        self.scroll_to(laid, scroll, Self::with_axis(&bar, previous, along.saturating_add(page)), out);
+        true
+    }
     pub fn pointer_move(&mut self, laid: &Laid, point: Point) -> Outcome {
         let chain = hit(laid, point);
         let mut out = self.outcome_at(laid, &chain);
+        if let Some(BarDrag { scroll, grab }) = self.bar_drag {
+            if let Some(bar) = bar_of(laid, scroll) {
+                if let Some(along) = Self::offset_at_thumb(laid, scroll, &bar, bar.pointer(point) - grab) {
+                    let previous = self.scroll.get(&scroll).copied().unwrap_or_default();
+                    self.scroll_to(laid, scroll, Self::with_axis(&bar, previous, along), &mut out);
+                }
+            }
+            return out;
+        }
         if let Some(key) = self.capture {
             out.actions.push(Action::DragMove(point));
             out.cursor = laid.get(key).map_or(Cursor::Arrow, |i| i.behave.cursor);
@@ -219,6 +319,7 @@ impl TreeState {
         self.pressed = None;
         self.capture = None;
         self.down = None;
+        self.bar_drag = None;
         out
     }
     pub fn button(
@@ -249,6 +350,9 @@ impl TreeState {
                 }
                 return out;
             }
+            if self.bar_press(laid, &chain, point, &mut out) {
+                return out;
+            }
             if let Some(item) = active(laid, &chain, |i| i.behave.click || i.behave.drag) {
                 self.down = Some((item.key, point));
                 if item.behave.click {
@@ -260,6 +364,9 @@ impl TreeState {
                 }
             }
         } else if which == Button::Primary {
+            if self.bar_drag.take().is_some() {
+                return out;
+            }
             if let Some(captured) = self.capture.take() {
                 out.actions.push(Action::DragEnd(chain.first().copied()));
                 self.down = None;
@@ -428,6 +535,9 @@ pub fn reconcile(state: &mut TreeState, laid: &Laid) {
     {
         state.pressed = None;
         state.down = None;
+    }
+    if state.bar_drag.is_some_and(|d| bar_of(laid, d.scroll).is_none()) {
+        state.bar_drag = None;
     }
     if state
         .capture

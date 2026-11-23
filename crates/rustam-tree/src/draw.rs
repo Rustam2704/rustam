@@ -51,12 +51,8 @@ pub fn resolve(laid: &mut Laid, root: &Node, state: &TreeState) {
                     a: 80,
                 }
             } else {
-                Color {
-                    r: 90,
-                    g: 90,
-                    b: 90,
-                    a: 200,
-                }
+                let shade = if state.hover == Some(item.key) { 135 } else { 90 };
+                Color { r: shade, g: shade, b: shade, a: 200 }
             };
             item.fill = Some(color);
             let mut hasher = DefaultHasher::new();
@@ -140,7 +136,7 @@ pub fn resolve(laid: &mut Laid, root: &Node, state: &TreeState) {
         laid.modal_top = Some(index);
     }
     for (index, item) in laid.items.iter().enumerate() {
-        if item.culled || matches!(item.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb) {
+        if item.culled || item.kind_tag == KindTag::ScrollTrack {
             continue;
         }
         let rect = visible(item);

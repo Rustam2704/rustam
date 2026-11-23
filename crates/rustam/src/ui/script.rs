@@ -15,8 +15,21 @@ pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(Stri
 /// A scripted left-button step in logical window coordinates; it goes through the same input route as the real pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PointerStep { Press, Move, Release }
+/// The steps of a script line: the parts between `;`. `\;` is a semicolon inside a step (`type echo a\; echo b\n`).
+fn split_steps(raw: &str) -> Vec<String> {
+    let (mut parts, mut part, mut chars) = (Vec::new(), String::new(), raw.chars().peekable());
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&';') => { chars.next(); part.push(';'); }
+            ';' => parts.push(std::mem::take(&mut part)),
+            c => part.push(c),
+        }
+    }
+    parts.push(part);
+    parts
+}
 pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
-    raw.split(';').filter(|part| !part.trim().is_empty()).map(|part| {
+    split_steps(raw).iter().filter(|part| !part.trim().is_empty()).map(|part| {
         // `type TEXT`: the rest of the part is typed as it is; `\n` is the Enter key.
         if let Some(text) = part.trim().strip_prefix("type ") { return Ok(ScriptAction::Type(text.replace("\\n", "\n"))); }
         // `term-text TEXT`: the terminal node shows TEXT as if its session had printed it (`\n` is a new line): the stand
@@ -455,6 +468,14 @@ mod tests {
     use crate::app::{Content, Cx, Size};
     use super::super::{Ui, UiStats, model::Model};
     use super::{Schedule, ScriptAction, parse_script};
+    #[test]
+    fn an_escaped_semicolon_stays_inside_its_step() {
+        let steps = parse_script(r"wait 5;type echo a\; echo b\n;wait 7").unwrap();
+        assert_eq!(steps.len(), 3, "{steps:?}");
+        assert!(matches!(&steps[1], ScriptAction::Type(text) if text == "echo a; echo b\n"), "{steps:?}");
+        assert!(matches!(steps[2], ScriptAction::Wait(7)));
+        assert!(matches!(parse_script(r"toast a\\;wait 1").unwrap().as_slice(), [ScriptAction::Toast(text)] if text == r"a\;wait 1"), "a backslash before the semicolon is the only escape");
+    }
     #[test]
     fn schedule_times_are_independent_of_the_exit_time() {
         let ms = Duration::from_millis;

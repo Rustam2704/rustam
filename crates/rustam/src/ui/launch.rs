@@ -804,7 +804,11 @@ impl Ui {
         let mut running: Vec<(PathBuf, String)> = self.link.store.as_ref().map(|s| s.state().tabs.iter()
             .filter(|t| self.link.dead.iter().all(|d| d.tab.session != t.session))
             .map(|t| (canonical(&t.project), t.launch_name.clone())).collect()).unwrap_or_default();
-        if let Some(data) = &self.data { running.extend(data.live().iter().filter_map(|s| Some((canonical(&s.cwd), s.name.clone()?)))); }
+        if let Some(data) = &self.data {
+            running.extend(data.live().iter().filter_map(|s| Some((canonical(&s.cwd), s.name.clone()?))));
+            // A saved conversation of the folder keeps its name too (a Fork's copy is `<folder>-<N>`): not offered again.
+            running.extend(data.saved_names());
+        }
         (self.data.as_ref().map(|d| d.session_counters().clone()).unwrap_or_default(), running)
     }
     /// The name of a new session in `dir` when none is given: `<folder>-<N>` (`store::next_session_name`).
