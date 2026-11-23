@@ -38,12 +38,36 @@ fn locked() -> io::Error {
     io::Error::new(io::ErrorKind::WouldBlock, "~/.claude.json is locked by another Claude Code process")
 }
 
+/// How long a write waits for a lock Claude Code holds, and how often it asks. This is the one place the hub waits by
+/// asking again, and it is lawful here: the lock is a folder of another program's protocol (`proper-lockfile`), which
+/// gives no notice when it is let go, so `mkdir` again is the only way to learn it. Claude Code holds it for
+/// milliseconds but writes `~/.claude.json` often, so a single refusal would show the owner Claude's own trust
+/// question in the new tab. The wait is bounded: past it the refusal (`WouldBlock`) stands.
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+/// The time between two attempts at the lock (`LOCK_WAIT`).
+const LOCK_STEP: Duration = Duration::from_millis(50);
+
 /// The lock folder while we hold it; removed (`rmdir`, as Claude Code does) when this drops.
 struct Lock { path: PathBuf, since: Instant }
 impl Lock {
+    /// `try_take`, asked again after each `pause(LOCK_STEP)` while Claude Code holds the lock, for `LOCK_WAIT` in all
+    /// (`pause` sleeps; a test gives its own so that it does not). Only a held lock is waited for: any other error
+    /// is the answer at once.
+    fn take(path: &Path, mut pause: impl FnMut(Duration)) -> io::Result<Self> {
+        let mut waited = Duration::ZERO;
+        loop {
+            match Lock::try_take(path) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && waited < LOCK_WAIT => {
+                    pause(LOCK_STEP);
+                    waited += LOCK_STEP;
+                }
+                other => return other,
+            }
+        }
+    }
     /// One attempt, as Claude Code's first: `mkdir`; when the folder exists and is not abandoned, a refusal; an
     /// abandoned one is removed and `mkdir` is tried once more.
-    fn take(path: &Path) -> io::Result<Self> {
+    fn try_take(path: &Path) -> io::Result<Self> {
         let made = |path: &Path| Lock { path: path.to_path_buf(), since: Instant::now() };
         match fs::create_dir(path) {
             Ok(()) => return Ok(made(path)),
@@ -126,20 +150,22 @@ fn plan(path: &Path, cwd: &Path) -> io::Result<Option<(Vec<u8>, Seen)>> {
 
 /// Marks `cwd` as trusted. Returns `Ok(true)` when the file was changed, `Ok(false)` when the
 /// folder was already trusted or `~/.claude.json` does not exist yet (claude never ran: let it
-/// create the file itself). One attempt: when Claude Code holds the lock (`WouldBlock`) or the
-/// file changed while it was being updated, the answer is an error and the file is left as it is.
+/// create the file itself). The lock Claude Code holds is waited for up to `LOCK_WAIT` (`Lock::take`); when it is
+/// still held then (`WouldBlock`), or the file changed while it was being updated, the answer is an error and the
+/// file is left as it is. It sleeps, so the caller is a worker thread (`ui/trust.rs`), never the window's.
 pub fn ensure_trusted(claude_json: &Path, cwd: &Path) -> io::Result<bool> {
-    ensure_trusted_with(claude_json, cwd, || {})
+    ensure_trusted_with(claude_json, cwd, std::thread::sleep, || {})
 }
 
-/// `ensure_trusted`; `after_read` runs between the read under the lock and the write (a test changes the file there).
-fn ensure_trusted_with(claude_json: &Path, cwd: &Path, after_read: impl FnOnce()) -> io::Result<bool> {
+/// `ensure_trusted`; `pause` is how the wait for the lock passes (a test counts it, and does not sleep); `after_read`
+/// runs between the read under the lock and the write (a test changes the file there).
+fn ensure_trusted_with(claude_json: &Path, cwd: &Path, pause: impl FnMut(Duration), after_read: impl FnOnce()) -> io::Result<bool> {
     let path = fs::canonicalize(claude_json).unwrap_or_else(|_| claude_json.to_path_buf());
     // a folder already trusted takes no lock: only a write needs it
     if plan(&path, cwd)?.is_none() {
         return Ok(false);
     }
-    let lock = Lock::take(&lock_path(claude_json))?;
+    let lock = Lock::take(&lock_path(claude_json), pause)?;
     let Some((out, was)) = plan(&path, cwd)? else {
         return Ok(false);
     };
@@ -202,10 +228,33 @@ mod tests {
         let file = dir.join("claude.json");
         fs::write(&file, SAMPLE).unwrap();
         fs::create_dir(lock_of(&file)).unwrap();
-        let error = ensure_trusted(&file, Path::new("/b")).unwrap_err();
+        let mut waited = Duration::ZERO;
+        let error = ensure_trusted_with(&file, Path::new("/b"), |d| waited += d, || {}).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(waited, LOCK_WAIT, "it asked again for the whole wait and no longer");
         assert_eq!(fs::read(&file).unwrap(), SAMPLE);
         assert!(lock_of(&file).is_dir(), "a lock that is not ours stays");
+    }
+    #[test]
+    fn a_lock_let_go_while_waiting_is_taken_and_the_trust_written() {
+        let dir = crate::test_dir::TestDir::new("trust", "released-lock");
+        let file = dir.join("claude.json");
+        fs::write(&file, SAMPLE).unwrap();
+        let lock = lock_of(&file);
+        fs::create_dir(&lock).unwrap();
+        let mut pauses = 0;
+        // Claude Code lets go of its lock during the second pause: the third attempt takes it
+        let written = ensure_trusted_with(&file, Path::new("/b"), |d| {
+            assert_eq!(d, LOCK_STEP);
+            pauses += 1;
+            if pauses == 2 { fs::remove_dir(&lock).unwrap(); }
+        }, || {})
+        .unwrap();
+        assert!(written);
+        assert_eq!(pauses, 2);
+        let v: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(v["projects"]["/b"]["hasTrustDialogAccepted"], true);
+        assert!(!lock.exists(), "the lock is taken off after the write");
     }
     #[test]
     fn a_trusted_folder_needs_no_lock() {
@@ -238,7 +287,7 @@ mod tests {
         fs::create_dir(&lock).unwrap();
         let young = SystemTime::now() - LOCK_STALE + Duration::from_secs(5);
         fs::File::open(&lock).unwrap().set_modified(young).unwrap();
-        assert_eq!(ensure_trusted(&file, Path::new("/b")).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(ensure_trusted_with(&file, Path::new("/b"), |_| {}, || {}).unwrap_err().kind(), io::ErrorKind::WouldBlock);
         assert_eq!(fs::read(&file).unwrap(), SAMPLE);
     }
     #[test]
@@ -248,7 +297,7 @@ mod tests {
         // another process writes in place: the size and the time change
         fs::write(&file, SAMPLE).unwrap();
         let theirs: &[u8] = br#"{"numStartups": 4, "projects": {}, "theirs": "a fresh setting of a running claude"}"#;
-        let error = ensure_trusted_with(&file, Path::new("/b"), || fs::write(&file, theirs).unwrap()).unwrap_err();
+        let error = ensure_trusted_with(&file, Path::new("/b"), |_| {}, || fs::write(&file, theirs).unwrap()).unwrap_err();
         assert!(error.to_string().contains("changed while it was being updated"), "{error}");
         assert_eq!(fs::read(&file).unwrap(), theirs);
         assert!(!lock_of(&file).exists());
@@ -256,7 +305,7 @@ mod tests {
         fs::write(&file, SAMPLE).unwrap();
         let same_size = SAMPLE.iter().map(|b| if *b == b'3' { b'4' } else { *b }).collect::<Vec<u8>>();
         let replacement = dir.join("claude.json.theirs");
-        let error = ensure_trusted_with(&file, Path::new("/b"), || {
+        let error = ensure_trusted_with(&file, Path::new("/b"), |_| {}, || {
             fs::write(&replacement, &same_size).unwrap();
             fs::rename(&replacement, &file).unwrap();
         })

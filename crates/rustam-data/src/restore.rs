@@ -15,7 +15,13 @@ pub struct TrashEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrashList { pub entries: Vec<TrashEntry>, pub unreadable: usize }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Restored { pub name: String, pub paths: Vec<PathBuf> }
+pub struct Restored {
+    pub name: String,
+    pub paths: Vec<PathBuf>,
+    /// The conversation is back, but its copy in the trash could not be removed: what to tell the owner. `None`: the
+    /// copy is gone, as it should be.
+    pub entry_left: Option<String>,
+}
 pub type RestoreError = io::Error;
 
 pub fn list_in(root: &Path) -> TrashList {
@@ -30,6 +36,8 @@ pub fn list_in(root: &Path) -> TrashList {
         let path = folder.path();
         let Ok(bytes) = fs::read(path.join("manifest.json")) else { list.unreadable += 1; continue };
         let Ok(manifest) = serde_json::from_slice::<TrashManifest>(&bytes) else { list.unreadable += 1; continue };
+        // a copy whose conversation is back already (its removal after a restore failed) is nothing to restore
+        if manifest.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && already_restored(&manifest, &path) { continue; }
         let mut paths = vec![manifest.path.clone()];
         if path.join(&manifest.id).is_dir() { paths.push(manifest.path.parent().unwrap_or(Path::new("")).join(&manifest.id)); }
         let name = kept_name(&path.join(format!("{}.jsonl", manifest.id))).unwrap_or_else(|| manifest.id.clone());
@@ -63,7 +71,7 @@ fn copy_tree(source: &Path, target: &Path) -> io::Result<()> {
             copy_tree(&child.path(), &target.join(child.file_name()))?;
         }
     } else { fs::copy(source, target)?; }
-    fs::File::open(target)?.sync_all()
+    crate::trash::sync_path(target)
 }
 fn remove(path: &Path) -> io::Result<()> { if path.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) } }
 
@@ -74,6 +82,9 @@ pub fn restore_in(entry: &TrashEntry, projects_root: &Path) -> Result<Restored, 
     let bytes = fs::read(entry.folder.join("manifest.json"))?;
     let manifest: TrashManifest = serde_json::from_slice(&bytes).map_err(|_| refuse("The trash manifest is unreadable"))?;
     if manifest.id.is_empty() || !manifest.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return Err(refuse("The trash manifest has an invalid conversation ID")); }
+    if already_restored(&manifest, &entry.folder) {
+        return Err(refuse(format!("This conversation is already restored at {}; only its copy in the trash is left (\"Empty…\" removes it)", manifest.path.display())));
+    }
     let source = entry.folder.join(format!("{}.jsonl", manifest.id));
     let sibling = entry.folder.join(&manifest.id);
     let mut files = vec![(source, manifest.path.clone())];
@@ -103,13 +114,13 @@ pub fn restore_in(entry: &TrashEntry, projects_root: &Path) -> Result<Restored, 
             copy_tree(source, &stage)?;
             staged.push(stage);
         }
-        fs::File::open(project)?.sync_all()?;
+        crate::trash::sync_dir(project)?;
         for ((_, target), stage) in files.iter().zip(&staged) {
             if fs::symlink_metadata(target).is_ok() { return Err(refuse(format!("The original place is occupied: {}", target.display()))); }
             fs::rename(stage, target)?;
             installed.push(target.clone());
         }
-        fs::File::open(project)?.sync_all()
+        crate::trash::sync_dir(project)
     })();
     if let Err(error) = result {
         for target in installed.into_iter().rev() { let _ = remove(&target); }
@@ -117,8 +128,42 @@ pub fn restore_in(entry: &TrashEntry, projects_root: &Path) -> Result<Restored, 
         if let Some(project) = made_project { let _ = fs::remove_dir(project); }
         return Err(error);
     }
-    fs::remove_dir_all(&entry.folder)?;
-    Ok(Restored { name: entry.name.clone(), paths: files.into_iter().map(|(_, target)| target).collect() })
+    // The conversation is back; a copy in the trash that will not go is no failure of the restore (a repeat would only
+    // say "occupied"): it is told in the result.
+    let entry_left = fs::remove_dir_all(&entry.folder).err()
+        .map(|error| format!("its copy in the trash could not be removed ({error}); \"Empty…\" removes it"));
+    Ok(Restored { name: entry.name.clone(), paths: files.into_iter().map(|(_, target)| target).collect(), entry_left })
+}
+
+/// Are the two files the same bytes? Equal lengths first, then the content in blocks; any error reading is "no".
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut a), Ok(mut b)) = (fs::File::open(a), fs::File::open(b)) else { return false };
+    let (Ok(la), Ok(lb)) = (a.metadata().map(|m| (m.is_file(), m.len())), b.metadata().map(|m| (m.is_file(), m.len()))) else { return false };
+    if la != lb || !la.0 { return false; }
+    let (mut x, mut y) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    // A block read to its end or to the end of the file: a short read of one side is not a difference.
+    let fill = |file: &mut fs::File, buf: &mut [u8]| -> io::Result<usize> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            let got = file.read(&mut buf[filled..])?;
+            if got == 0 { break; }
+            filled += got;
+        }
+        Ok(filled)
+    };
+    loop {
+        let (Ok(n), Ok(m)) = (fill(&mut a, &mut x), fill(&mut b, &mut y)) else { return false };
+        if n != m || x[..n] != y[..m] { return false; }
+        if n == 0 { return true; }
+    }
+}
+
+/// Was this entry restored already, its copy left in the trash by a removal that failed? The place it would be
+/// restored to holds the very bytes the entry keeps. Only the conversation's file is compared (the entry is
+/// recognised by it); a place that holds something else is occupied, as before.
+fn already_restored(manifest: &TrashManifest, folder: &Path) -> bool {
+    same_bytes(&manifest.path, &folder.join(format!("{}.jsonl", manifest.id)))
 }
 
 #[cfg(test)]
@@ -176,6 +221,42 @@ mod tests {
         assert!(restore_in(&entry, &root).unwrap_err().to_string().contains("occupied"));
         assert_eq!(fs::read(project.join("session.jsonl")).unwrap(), b"new");
         assert_eq!(fs::read(folder.join("session.jsonl")).unwrap(), b"exact transcript\n");
+    }
+    /// The conversation is back but its copy in the trash will not go (here the trash folder is read-only): the call
+    /// says restored, with the note, and the conversation is in place.
+    #[test]
+    fn a_copy_that_will_not_leave_the_trash_is_no_failure_of_the_restore() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temp, root, project, trash) = setup("stays");
+        kept(&trash, &project.join("session.jsonl"), None);
+        let entry = list_in(&trash).entries.remove(0);
+        fs::set_permissions(&trash, fs::Permissions::from_mode(0o555)).unwrap();
+        let may_write_anywhere = fs::File::create(trash.join("probe")).is_ok(); // root: the folder cannot be made read-only
+        let result = restore_in(&entry, &root);
+        fs::set_permissions(&trash, fs::Permissions::from_mode(0o755)).unwrap();
+        if may_write_anywhere { return; }
+        let restored = result.expect("restored, though the copy stays");
+        assert!(restored.entry_left.as_deref().is_some_and(|note| note.contains("could not be removed")), "{:?}", restored.entry_left);
+        assert_eq!(fs::read(project.join("session.jsonl")).unwrap(), b"exact transcript\n");
+    }
+    /// The copy left behind by a failed removal is not offered again, and asking for it says what is the matter.
+    #[test]
+    fn a_copy_of_a_conversation_that_is_back_is_not_listed_and_says_already_restored() {
+        let (_temp, root, project, trash) = setup("again");
+        let folder = kept(&trash, &project.join("session.jsonl"), None);
+        let entry = list_in(&trash).entries.remove(0);
+        restore_in(&entry, &root).unwrap();
+        assert!(!folder.exists());
+        // the removal had failed: the copy is still there, whole
+        kept(&trash, &project.join("session.jsonl"), None);
+        let list = list_in(&trash);
+        assert_eq!((list.entries.len(), list.unreadable), (0, 0), "not offered again");
+        let error = restore_in(&entry, &root).unwrap_err().to_string();
+        assert!(error.contains("already restored"), "{error}");
+        // another file in the place: still the old rule, and the copy is offered
+        fs::write(project.join("session.jsonl"), b"exact transcript, then more\n").unwrap();
+        assert_eq!(list_in(&trash).entries.len(), 1);
+        assert!(restore_in(&entry, &root).unwrap_err().to_string().contains("occupied"));
     }
     #[test]
     fn manifest_outside_root_refuses() {

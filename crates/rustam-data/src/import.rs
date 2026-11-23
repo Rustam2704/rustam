@@ -32,7 +32,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn sync(path: &Path) -> io::Result<()> {
-    fs::File::open(path)?.sync_all()
+    crate::trash::sync_path(path)
 }
 
 /// Copies `from` to `to`, then makes the copy durable.

@@ -385,7 +385,13 @@ impl super::Ui {
             }
             Done::Restored(result) => {
                 match result {
-                    Ok(restored) => { self.toast(format!("Restored: {}", restored.name), cx); if let Some(data) = self.data.as_mut() { data.transcripts_changed(); } },
+                    Ok(restored) => {
+                        // back, but the trash entry stayed: said in the same toast, it is not an error of the restore
+                        match &restored.entry_left {
+                            Some(note) => self.toast(format!("Restored: {}, but {note}", restored.name), cx),
+                            None => self.toast(format!("Restored: {}", restored.name), cx),
+                        }
+                        if let Some(data) = self.data.as_mut() { data.transcripts_changed(); } },
                     Err(error) => self.toast_error(format!("Could not restore: {error}"), cx),
                 }
                 if let Some(Dialog::Settings(page)) = self.dialog.as_mut() { page.state = State::Counting; }
@@ -640,8 +646,11 @@ mod tests {
         let (mut ui, mut cx) = rig(granted());
         ui.open_settings(&mut cx);
         feed(&mut ui, &mut cx, Done::Counted(Ok(found(1, 20))));
-        feed(&mut ui, &mut cx, Done::Restored(Ok(Restored { name: "Example".into(), paths: vec![] })));
+        feed(&mut ui, &mut cx, Done::Restored(Ok(Restored { name: "Example".into(), paths: vec![], entry_left: None })));
         assert_eq!(ui.toasts.current(), Some(("Restored: Example", false)));
+        ui.toasts.dismiss(std::time::Instant::now()); // the first toast is shown; the next one queues behind it
+        feed(&mut ui, &mut cx, Done::Restored(Ok(Restored { name: "Example".into(), paths: vec![], entry_left: Some("its copy stays".into()) })));
+        assert_eq!(ui.toasts.current(), Some(("Restored: Example, but its copy stays", false)), "restored, not an error, with the note");
         assert_eq!(ui.trash.asked.last(), Some(&Job::Count));
         assert!(matches!(&ui.dialog, Some(Dialog::Settings(page)) if page.state == State::Counting));
         assert!(matches!(parse_script("settings-restore;settings-restore-pick 0;settings-restore-confirm"), Ok(steps) if steps.len() == 3));

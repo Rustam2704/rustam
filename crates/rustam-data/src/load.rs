@@ -35,6 +35,15 @@ pub struct Places {
     pub temp_roots: Vec<PathBuf>,
 }
 
+/// Where Claude Code's account file is: `RUSTAM_CLAUDE_JSON` when it is set; else the file beside Claude's folder
+/// (`RUSTAM_CLAUDE_DIR`'s parent: a rig that moves only the folder gets its own file, not the owner's); else
+/// `~/.claude.json`. The three values are given, so the rule is checked without touching the process environment.
+fn claude_json_path(json: Option<PathBuf>, claude_dir: Option<&Path>, home: Option<&Path>) -> PathBuf {
+    if let Some(json) = json { return json; }
+    if let Some(dir) = claude_dir { return dir.with_file_name(".claude.json"); }
+    home.unwrap_or(Path::new(".")).join(".claude.json")
+}
+
 impl Places {
     pub fn from_env() -> Self {
         let paths = Paths::from_env();
@@ -51,8 +60,8 @@ impl Places {
         Self {
             paths,
             data: user_data.clone().unwrap_or_else(|| PathBuf::from(".")).join("rustam"),
-            claude_json: std::env::var_os("RUSTAM_CLAUDE_JSON").map(PathBuf::from)
-                .unwrap_or_else(|| home.clone().unwrap_or_else(|| PathBuf::from(".")).join(".claude.json")),
+            claude_json: claude_json_path(std::env::var_os("RUSTAM_CLAUDE_JSON").map(PathBuf::from),
+                std::env::var_os("RUSTAM_CLAUDE_DIR").map(PathBuf::from).as_deref(), home.as_deref()),
             home, user_cache, user_data, standard,
             temp_roots: temp_roots.into_iter().map(norm).collect(),
         }
@@ -210,6 +219,16 @@ mod tests {
         let loaded = load(&paths, true);
         assert!(loaded.registry_unreadable.is_none(), "the older form is not unreadable");
         assert_eq!(snapshot(&paths.config), before, "not set aside as corrupt");
+    }
+
+    #[test]
+    fn the_account_file_is_the_one_named_else_beside_claudes_folder_else_in_home() {
+        let (json, dir, home) = (Some(PathBuf::from("/rig/account.json")), Some(Path::new("/rig/claude")), Some(Path::new("/home/o")));
+        assert_eq!(claude_json_path(json.clone(), dir, home), Path::new("/rig/account.json"), "the file named wins");
+        assert_eq!(claude_json_path(None, dir, home), Path::new("/rig/.claude.json"), "only the folder moved: the file beside it");
+        assert_eq!(claude_json_path(None, Some(Path::new("/rig/claude/")), None), Path::new("/rig/.claude.json"), "a trailing slash");
+        assert_eq!(claude_json_path(None, None, home), Path::new("/home/o/.claude.json"));
+        assert_eq!(claude_json_path(None, None, None), Path::new("./.claude.json"));
     }
 
     #[test]

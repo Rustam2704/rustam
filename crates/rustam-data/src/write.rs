@@ -175,11 +175,36 @@ fn empty_trash_guarded(paths: &Paths, main_window: bool, trash: &Path, empty: im
     empty()
 }
 
-/// Empty the hub's trash for good. The right is checked again here, at the call, for the very folder the store
-/// empties (`trash_root`, from `places`) beside the window's folders, before anything is
-/// touched.
+/// Empty the hub's trash for good: remove the entries it held when the call began. The list is taken whole under the
+/// settings folder's writers' lock (a deletion or a move cannot be half-way into the trash then); each listed entry is
+/// removed under that lock again, one at a time, so a deletion in the window waits for one entry, not for the whole
+/// emptying. An entry made after the list (a deletion of the owner's right after "Empty…") is not in it and stays: its
+/// original is deleted on the strength of that copy. `released` runs each time the lock is free: after the list and
+/// after each removal (a test makes its entry there).
+fn empty_trash_listed(config: &Path, trash: &Path, mut released: impl FnMut()) -> io::Result<store::sessions_fs::TrashUsage> {
+    let listed = {
+        let _lock = settings_lock(config)?;
+        store::sessions_fs::trash_snapshot(trash)?
+    };
+    released();
+    let mut removed = store::sessions_fs::TrashUsage::default();
+    for entry in listed {
+        {
+            let _lock = settings_lock(config)?;
+            let one = store::sessions_fs::remove_entry(&entry)?;
+            removed.entries += one.entries;
+            removed.bytes += one.bytes;
+        }
+        released();
+    }
+    Ok(removed)
+}
+
+/// Empty the hub's trash for good (`empty_trash_listed`). The right is checked again here, at the call, for the very
+/// folder the store empties (`trash_root`, from `places`) beside the window's folders, before anything is touched.
 pub fn empty_trash(places: &Places, main_window: bool) -> io::Result<store::sessions_fs::TrashUsage> {
-    empty_trash_guarded(&places.paths, main_window, &store::sessions_fs::trash_root(places), || store::sessions_fs::empty_trash(places))
+    let trash = store::sessions_fs::trash_root(places);
+    empty_trash_guarded(&places.paths, main_window, &trash, || empty_trash_listed(&places.paths.config, &trash, || {}))
 }
 
 /// Restore a kept transcript under this window's Claude projects folder, with the same access rule as emptying.
@@ -561,6 +586,46 @@ mod tests {
         }
         assert!(move_guard_for(&real, true, &real_trash).is_ok(), "all real: the main window's");
         said(move_guard_for(&real, false, &real_trash), TEST_WINDOW);
+    }
+
+    /// Is the writers' lock of `config` free right now? A try, not a wait: a held lock fails the test, not hangs it.
+    fn lock_is_free(config: &Path) -> bool {
+        use std::os::fd::AsRawFd;
+        let folder = fs::File::open(config).unwrap();
+        // SAFETY: `folder` is an open descriptor owned here; the lock goes with it.
+        unsafe { libc::flock(folder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+
+    /// "Empty…" removes the entries the trash held when it began: a copy a deletion puts there while it runs is the
+    /// only one of a conversation whose original is then deleted, and stays. The lock is free between the entries, so
+    /// the window's deletion waits for one entry only.
+    #[test]
+    fn emptying_the_trash_keeps_an_entry_made_after_the_list_and_frees_the_lock_between_entries() {
+        let root = temp("empty-listed");
+        let (config, trash) = (root.join("config"), root.join("trash"));
+        fs::create_dir_all(&config).unwrap();
+        for name in ["old-1", "old-2", ".incoming-1-0"] {
+            fs::create_dir_all(trash.join(name)).unwrap();
+            fs::write(trash.join(name).join("t.jsonl"), "12345").unwrap();
+        }
+        let ours = format!(".incoming-{}-0", std::process::id());
+        fs::create_dir_all(trash.join(&ours)).unwrap();
+        let mut calls = 0;
+        let removed = empty_trash_listed(&config, &trash, || {
+            assert!(lock_is_free(&config), "the lock is free between the entries (call {calls})");
+            if calls == 0 {
+                fs::create_dir_all(trash.join("new")).unwrap();
+                fs::write(trash.join("new").join("t.jsonl"), "x").unwrap();
+            }
+            calls += 1;
+        })
+        .unwrap();
+        assert!(trash.join("new").join("t.jsonl").exists(), "the entry made after the list stays");
+        let mut left: Vec<String> = fs::read_dir(&trash).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, [ours, "new".to_owned()], "the old entries and a dead leftover are gone; a folder of ours is not touched");
+        assert_eq!((removed.entries, removed.bytes, calls), (3, 15, 4));
+        assert!(lock_is_free(&config), "and free at the end");
     }
 
     #[test]
