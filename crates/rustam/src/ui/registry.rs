@@ -24,6 +24,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use calloop::LoopHandle;
+#[cfg(test)]
 use rustam_data::load::Paths;
 use rustam_data::store::{BgSession, Project};
 use rustam_data::write::{self, Access, Registry};
@@ -310,15 +311,15 @@ impl Gate {
     /// The right for the folders of `paths`, asked once: the real folders are the main window's (`main_window`: started
     /// without `--instance`), a test window gets no right to them; copies are any window's (`write::access`,
     /// `write::delete_access`).
-    pub fn real(paths: Paths, main_window: bool) -> Self {
-        let delete = write::delete_access(&paths, main_window);
-        match write::access(&paths, main_window) {
+    pub fn real(places: std::sync::Arc<rustam_data::load::Places>, main_window: bool) -> Self {
+        let delete = write::delete_access(&places.paths, main_window);
+        match write::access(&places.paths, main_window) {
             Access::Denied(phrase) => Self::off(phrase),
             access @ Access::Granted(_) => {
-                let icons = paths.config.join("icons");
+                let icons = places.paths.config.join("icons");
                 let opener: WorkerOpener = Box::new(move || {
-                    let paths = paths.clone();
-                    Box::new(move || Registry::open(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &access).map(|r| Box::new(r) as Box<dyn Sink + Send>))
+                    let places = places.clone();
+                    Box::new(move || Registry::open(&places, &access).map(|r| Box::new(r) as Box<dyn Sink + Send>))
                 });
                 let mut gate = Self::worker(opener).with_icons(icons);
                 gate.delete_off = match delete { Access::Granted(_) => None, Access::Denied(phrase) => Some(phrase.to_owned()) };
@@ -635,15 +636,17 @@ pub(in crate::ui) mod tests {
     /// their own; a window that shows them with `b` selected and the one owner made as at start (`Gate::real`).
     fn copy_window(name: &str) -> Option<(Rig, Paths, PathBuf)> {
         let root = PathBuf::from(std::env::var_os(COPY)?);
-        let paths = Paths::from_env();
+        let places = std::sync::Arc::new(super::super::Ui::copy_places(&root));
+        let paths = places.paths.clone();
         assert!(paths.config.starts_with(&root) && paths.cache.starts_with(&root) && paths.claude.starts_with(&root), "only the copy is written");
         let work = root.join("work").canonicalize().unwrap();
         for p in ["b", "c"] { fs::create_dir_all(work.join(p)).unwrap(); }
         let access = write::access(&paths, false);
-        let mut seed = Registry::open(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &access).expect("the copy may be written");
+        let mut seed = Registry::open(&places, &access).expect("the copy may be written");
         for p in ["b", "c"] { seed.register_project(&work.join(p)).unwrap(); }
         drop(seed);
         let mut r = rig(name);
+        r.ui.set_places(places.clone());
         let row = |id: u64, name: &str| ProjectRow { id, name: name.into(), path: name.into(), dir: work.join(name), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: None };
         let mut model = r.ui.model.clone();
         model.projects = vec![row(1, "b"), row(2, "c")];
@@ -651,7 +654,7 @@ pub(in crate::ui) mod tests {
         model.background.clear();
         r.ui.apply_model(model, &mut r.cx);
         // A test window (not the main one) on copies: copies are any window's.
-        r.ui.registry = Gate::real(paths.clone(), false);
+        r.ui.registry = Gate::real(places, false);
         assert!(r.ui.registry_writable());
         r.ui.state.selected_project = 1;
         r.ui.state.selected_session = None;
@@ -667,6 +670,7 @@ pub(in crate::ui) mod tests {
     fn the_real_folders_are_the_main_windows_and_not_a_test_windows() {
         let home = write::real_home().expect("a home folder");
         let real = Paths { config: home.join(".config/rustam"), cache: home.join(".cache/rustam"), claude: home.join(".claude") };
+        let real = std::sync::Arc::new(rustam_data::load::Places { paths: real, ..rustam_data::load::Places::under(Path::new("/nonexistent/rustam-test")) });
         let test = Gate::real(real.clone(), false);
         assert!(!test.may_write());
         assert_eq!((test.why_off(), test.why_delete_off()), (Some(write::TEST_WINDOW), Some(write::TEST_WINDOW)));
@@ -684,11 +688,12 @@ pub(in crate::ui) mod tests {
         use super::super::launch::plugin_hook;
         let Some(root) = std::env::var_os(COPY).map(PathBuf::from) else { return };
         let dir = root.join("data/rustam/mods/input-redo");
-        assert_eq!(plugin_hook(false)(), None, "without the right nothing is there and nothing is written");
+        let places = std::sync::Arc::new(super::super::Ui::copy_places(&root));
+        assert_eq!(plugin_hook(&places, false)(), None, "without the right nothing is there and nothing is written");
         assert!(!dir.exists());
-        assert_eq!(plugin_hook(true)(), Some(dir.clone()), "with the right the files are written");
+        assert_eq!(plugin_hook(&places, true)(), Some(dir.clone()), "with the right the files are written");
         assert!(dir.join(".claude-plugin/plugin.json").is_file());
-        assert_eq!(plugin_hook(false)(), Some(dir), "and then found by a window without the right");
+        assert_eq!(plugin_hook(&places, false)(), Some(dir), "and then found by a window without the right");
     }
 
     #[test]
@@ -721,11 +726,11 @@ pub(in crate::ui) mod tests {
         let Some((mut r, paths, work)) = copy_window("g1-outside") else { return };
         r.ui.run_script(ScriptAction::OverviewTitle("B one".into()), &mut r.cx);
         // A copy of its own, to see what `behind` (the gate's question before every call) says.
-        let mut mine = Registry::open(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &write::access(&paths, false)).unwrap();
+        let mut mine = Registry::open(r.ui.places(), &write::access(&paths, false)).unwrap();
         assert!(!mine.behind(&rustam_data::load::load(&paths, false).projects), "fresh: as the files and the list are");
         // Another writer of the same file (a second window on the copy) pins `c` and registers `e`.
         fs::create_dir_all(work.join("e")).unwrap();
-        let mut other = Registry::open(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &write::access(&paths, false)).unwrap();
+        let mut other = Registry::open(r.ui.places(), &write::access(&paths, false)).unwrap();
         other.set_pinned(&work.join("c"), true).unwrap();
         other.register_project(&work.join("e")).unwrap();
         drop(other);

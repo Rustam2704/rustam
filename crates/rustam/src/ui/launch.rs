@@ -56,9 +56,10 @@ pub type PluginFn = Box<dyn FnMut() -> Option<PathBuf>>;
 /// The input-redo plugin of a window. With the right to write (`may_write`): the store's folder with the files as this
 /// build has them (`store::mods::input_redo` writes those that differ or are missing, at each ask). Without it: only
 /// the folder that is already there (`load::existing_input_redo`); a test window writes nothing.
-pub fn plugin_hook(may_write: bool) -> PluginFn {
-    if !may_write { return Box::new(|| rustam_data::load::existing_input_redo(&rustam_data::load::Places::from_env().data)); }
-    Box::new(|| rustam_data::store::mods::input_redo(&rustam_data::load::Places::from_env().data).map_err(|error| eprintln!("rustam: input-redo plugin: {error}")).ok())
+pub fn plugin_hook(places: &std::sync::Arc<rustam_data::load::Places>, may_write: bool) -> PluginFn {
+    let places = places.clone();
+    if !may_write { return Box::new(move || rustam_data::load::existing_input_redo(&places.data)); }
+    Box::new(move || rustam_data::store::mods::input_redo(&places.data).map_err(|error| eprintln!("rustam: input-redo plugin: {error}")).ok())
 }
 /// Start a helper program apart from the window (the loop handle is `None` until the window is attached to its loop).
 pub type SpawnFn = Box<dyn FnMut(Option<&LoopHandle<'static, Win>>, std::process::Command) -> io::Result<u32>>;
@@ -69,7 +70,8 @@ pub type StartFn = Box<dyn FnMut(SessionRequest) -> Result<PendingSession, Start
 pub type JournalFn = Box<dyn FnMut(&str) -> Result<Option<SessionRecord>, String>>;
 impl Default for Hooks {
     fn default() -> Self {
-        Self { plugin: plugin_hook(false), start: Box::new(rustam_client::launch::start_session_nowait), journal: Box::new(rustam_client::journal::read_session), send: None, stop: Box::new(rustam_client::units::stop_session),
+        // The window gives the plugin hook its folders (`Ui::with_places`, `live_data`); a bare `Hooks` has none.
+        Self { plugin: Box::new(|| None), start: Box::new(rustam_client::launch::start_session_nowait), journal: Box::new(rustam_client::journal::read_session), send: None, stop: Box::new(rustam_client::units::stop_session),
             reference: Box::new(|_| Err("the window has no data source".to_owned())),
             continued: Box::new(|_| Err("the window has no data source".to_owned())),
             focus: Box::new(rustam_client::focus::activate_window_for),

@@ -86,7 +86,7 @@ impl Strip {
     pub fn attach(&mut self, handle: &LoopHandle<'static, Win>) { self.tx = pipe(handle, self.inbox.clone(), "account"); }
     /// Read the account, once, on a worker; it counts as asked only once the worker is on its way. Without the channel
     /// no answer could ever come: the reason is given back at once for the window to say (`Ui::attach`).
-    pub fn ask(&mut self) -> Option<&'static str> {
+    pub fn ask(&mut self, places: &std::sync::Arc<rustam_data::load::Places>) -> Option<&'static str> {
         if self.asked { return None; }
         let Some(tx) = self.tx.clone() else {
             // A test without a loop answers by hand (`finish`), unless it plays a window whose channel did not come up.
@@ -95,8 +95,9 @@ impl Strip {
             return Some(super::usage::NO_LOOP);
         };
         self.asked = true;
+        let places = places.clone();
         std::thread::spawn(move || {
-            let info = std::panic::catch_unwind(|| account::read(&rustam_data::load::Places::from_env().claude_json).map(|a| Info { name: a.name, email: a.email, plan: a.plan })).unwrap_or(None);
+            let info = std::panic::catch_unwind(|| account::read(&places.claude_json).map(|a| Info { name: a.name, email: a.email, plan: a.plan })).unwrap_or(None);
             let _ = tx.send(info);
         });
         None

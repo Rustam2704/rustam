@@ -39,9 +39,9 @@ pub struct Dirs {
 }
 
 impl Dirs {
-    /// The directories of this user: rustam's ones as the data loader takes them, the old hub's ones next to them.
-    pub fn from_env(window: PathBuf) -> Self {
-        let paths = Paths::from_env();
+    /// The directories of this user: rustam's ones as the data loader takes them (`paths`), the old hub's ones next to them.
+    pub fn from_paths(paths: &Paths, window: PathBuf) -> Self {
+        let paths = paths.clone();
         Self {
             old_config: paths.config.with_file_name("claude-hub"),
             old_cache: paths.cache.with_file_name("claude-hub"),

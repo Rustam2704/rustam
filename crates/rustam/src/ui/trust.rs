@@ -12,13 +12,14 @@ pub struct Answer { pub number: u64, pub dir: PathBuf, pub result: io::Result<bo
 /// The owner of the trust writes on their way: the channel their answers come back by, and those not taken yet.
 pub struct Trusts { inbox: Rc<RefCell<VecDeque<Answer>>>, tx: Option<channel::Sender<Answer>>, pub work: Work }
 impl Default for Trusts {
-    fn default() -> Self { Self { inbox: Rc::default(), tx: None, work: default_work() } }
+    fn default() -> Self { Self { inbox: Rc::default(), tx: None, work: Arc::new(|_| Err(io::Error::other("the window has no folders for the trust"))) } }
 }
+/// The window's work: the trust is written in the `claude_json` of its folders.
 #[cfg(not(test))]
-fn default_work() -> Work { Arc::new(|path| rustam_data::store::trust::ensure_trusted(&rustam_data::load::Places::from_env().claude_json, path)) }
+pub fn work_for(places: Arc<rustam_data::load::Places>) -> Work { Arc::new(move |path| rustam_data::store::trust::ensure_trusted(&places.claude_json, path)) }
 /// Tests never write the owner's `~/.claude.json`: a test that starts Claude gives its own `work`.
 #[cfg(test)]
-fn default_work() -> Work { Arc::new(|_| Err(io::Error::other("this test gives no trust work"))) }
+pub fn work_for(_: Arc<rustam_data::load::Places>) -> Work { Arc::new(|_| Err(io::Error::other("this test gives no trust work"))) }
 impl Trusts {
     /// Join the window's loop: an answer lands in the inbox and wakes the loop.
     pub fn attach<D: 'static>(&mut self, handle: &LoopHandle<'static, D>) {

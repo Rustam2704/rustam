@@ -11,7 +11,9 @@ use rustam_client::sessions::{SessionEvent, SessionInfo, Sessions};
 use rustam_proto::ProgramState;
 use rustam_proto::osc7501::{StreamState, StreamStatus};
 use chrono::{DateTime, Utc};
-use rustam_data::load::{Loaded, Paths, load};
+#[cfg(test)]
+use rustam_data::load::Paths;
+use rustam_data::load::{Loaded, load};
 use rustam_data::store::{BgSession, LiveSession, Project, SessionMeta, read_live_with_tasks};
 use rustam_data::watch::{Event, Watch};
 use crate::wl::Win;
@@ -382,7 +384,7 @@ enum Inbound { Loaded(Box<Result<Loaded, String>>), Watch(Event), Session(Box<Se
 struct LiveRead { sender: Option<channel::Sender<Option<Vec<LiveSession>>>>, running: bool, pending: bool }
 
 pub struct Data {
-    paths: Paths,
+    places: Arc<rustam_data::load::Places>,
     /// The window has the right to write (`write::access`): each load brings the index cache up to date (`load`).
     write_cache: bool,
     stats: Arc<UiStats>,
@@ -398,8 +400,14 @@ pub struct Data {
     events: Vec<SessionEvent>,
 }
 impl Data {
-    pub fn new(paths: Paths, write_cache: bool, stats: Arc<UiStats>) -> Self {
-        Self { paths, write_cache, stats, inbox: Rc::default(), world: World::default(), watch: None, sender: None, sessions: None, running: false, pending: false, live_read: LiveRead::default(), events: Vec::new() }
+    pub fn new(places: Arc<rustam_data::load::Places>, write_cache: bool, stats: Arc<UiStats>) -> Self {
+        Self { places, write_cache, stats, inbox: Rc::default(), world: World::default(), watch: None, sender: None, sessions: None, running: false, pending: false, live_read: LiveRead::default(), events: Vec::new() }
+    }
+    /// A test's data over the folders `paths` of a test directory (the rest of the places is under a root that does not exist).
+    #[cfg(test)]
+    pub fn for_paths(paths: Paths, write_cache: bool, stats: Arc<UiStats>) -> Self {
+        let places = rustam_data::load::Places { paths, ..rustam_data::load::Places::under(std::path::Path::new("/nonexistent/rustam-test")) };
+        Self::new(Arc::new(places), write_cache, stats)
     }
     /// The conversations a running background agent holds (the original's `running_bg_ids`: the list keeps only the jobs
     /// that are alive, `set_bg`).
@@ -454,7 +462,7 @@ impl Data {
         });
         match source { Ok(_) => self.live_read.sender = Some(sender), Err(error) => eprintln!("rustam: live channel: {error}") }
         let inbox = self.inbox.clone();
-        match Watch::new(handle, &self.paths, move |event| inbox.borrow_mut().push_back(Inbound::Watch(event))) {
+        match Watch::new(handle, &self.places.paths, move |event| inbox.borrow_mut().push_back(Inbound::Watch(event))) {
             Ok(watch) => self.watch = Some(watch),
             Err(error) => eprintln!("rustam: watch: {error}"),
         }
@@ -475,7 +483,7 @@ impl Data {
         let Some(sender) = self.sender.clone() else { return };
         self.running = true;
         self.stats.loads.fetch_add(1, Ordering::Relaxed);
-        let (paths, write_cache) = (self.paths.clone(), self.write_cache);
+        let (paths, write_cache) = (self.places.paths.clone(), self.write_cache);
         std::thread::spawn(move || {
             let result = std::panic::catch_unwind(|| load(&paths, write_cache)).map_err(|_| "worker panicked".to_string());
             let _ = sender.send(result);
@@ -486,10 +494,11 @@ impl Data {
         if self.live_read.running { self.live_read.pending = true; return; }
         let Some(sender) = self.live_read.sender.clone() else { return };
         self.live_read.running = true;
-        let dir = self.paths.claude.join("sessions");
+        let dir = self.places.paths.claude.join("sessions");
+        let places = self.places.clone();
         std::thread::spawn(move || {
             // `None`: the read panicked; the sessions stay as last read and the next change reads again.
-            let _ = sender.send(std::panic::catch_unwind(|| read_live_with_tasks(&rustam_data::load::Places::from_env(), &dir)).ok());
+            let _ = sender.send(std::panic::catch_unwind(|| read_live_with_tasks(&places, &dir)).ok());
         });
     }
     fn sync_watch(&mut self) {
@@ -769,7 +778,7 @@ mod registry_tests {
         let root = super::super::foreign::tests::TestDir::new("t34-data", "registry");
         let paths = Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") };
         let (sender, receiver) = channel::channel();
-        let mut data = Data::new(paths, false, Arc::new(UiStats::default()));
+        let mut data = Data::for_paths(paths, false, Arc::new(UiStats::default()));
         data.sender = Some(sender);
         (data, receiver, root)
     }
@@ -1267,7 +1276,7 @@ mod ui_tests {
         let (mut ui, mut cx, requests, _, path) = ui_with_state(&w, "counted");
         // The window's data as a load left it: the registry's counter of the folder is 7.
         let root = path.parent().unwrap().join("data");
-        let mut data = Data::new(rustam_data::load::Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
+        let mut data = Data::for_paths(rustam_data::load::Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
         let mut l = loaded(Vec::new(), None);
         l.session_counters.insert(PathBuf::from("/w/pinned"), 7);
         data.world.replace(l);
@@ -1703,7 +1712,7 @@ mod ui_tests {
         let w = world(vec![]);
         let (mut ui, mut cx, requests, _, path) = ui_with_state(&w, "resume-name");
         let root = path.parent().unwrap().join("data");
-        let mut data = Data::new(rustam_data::load::Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
+        let mut data = Data::for_paths(rustam_data::load::Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
         let mut l = loaded(Vec::new(), None);
         l.session_names.insert("c-9".into(), "pinned-4".into());
         l.session_counters.insert(PathBuf::from("/w/pinned"), 7);
@@ -1891,7 +1900,7 @@ mod ui_tests {
     #[test]
     fn the_events_of_connections_reach_the_window_and_leave_the_copy_alone() {
         let root = crate::ui::test_dir::TestDir::new("data", "pump");
-        let mut data = Data::new(Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
+        let mut data = Data::for_paths(Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
         let events = [SessionEvent::ConnectFailed("a".into(), "refused".into()), SessionEvent::Disconnected { id: "a".into(), reason: "eof".into(), ending: false },
             SessionEvent::UnitsLost("bus".into()), SessionEvent::UnitsBack];
         for event in &events { data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(event.clone()))); }
@@ -1904,7 +1913,7 @@ mod ui_tests {
     #[test]
     fn a_sessions_bus_that_cannot_be_reached_is_the_note_and_reaches_the_window() {
         let root = crate::ui::test_dir::TestDir::new("data", "ready");
-        let mut data = Data::new(Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
+        let mut data = Data::for_paths(Paths { config: root.join("config"), cache: root.join("cache"), claude: root.join("claude") }, false, Arc::new(UiStats::default()));
         data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(SessionEvent::UnitsReady(Ok(vec!["a".into()])))));
         assert!(data.pump().is_none(), "nothing in the copy changed");
         data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(SessionEvent::UnitsReady(Err("no bus".into())))));

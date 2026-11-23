@@ -191,8 +191,9 @@ enum Import {
 ///
 /// `script`: the launch's `--script` goes to the import-error window when it opens (its steps `import-retry` and
 /// `import-quit` act there); the main window that follows a retry then starts without one.
-fn import_phase(state: &Path, token: &Option<String>, render_stats: &Arc<RenderStats>, ui_font: &fonts::UiFont, script: &mut Vec<ui::ScriptAction>, exit_after: Option<Duration>, no_cursor_shape: bool) -> Result<Import, Box<dyn Error>> {
-    let dirs = migrate::Dirs::from_env(state.to_path_buf());
+#[allow(clippy::too_many_arguments)]
+fn import_phase(places: &Arc<rustam_data::load::Places>, state: &Path, token: &Option<String>, render_stats: &Arc<RenderStats>, ui_font: &fonts::UiFont, script: &mut Vec<ui::ScriptAction>, exit_after: Option<Duration>, no_cursor_shape: bool) -> Result<Import, Box<dyn Error>> {
+    let dirs = migrate::Dirs::from_paths(&places.paths, state.to_path_buf());
     let (outcome, carried) = match migrate::run(&dirs) {
         Ok(outcome) => (outcome, Vec::new()),
         Err(e) => {
@@ -205,7 +206,7 @@ fn import_phase(state: &Path, token: &Option<String>, render_stats: &Arc<RenderS
             let inbox: ui::Inbox = Rc::new(RefCell::new(Vec::new()));
             let handover = Handover::new();
             let mut cx = Cx::new(std::time::Instant::now());
-            let mut ui = Ui::new(Model::default(), Arc::new(UiStats::default()), render_stats.clone(), std::mem::take(script));
+            let mut ui = Ui::with_places(places.clone(), Model::default(),Arc::new(UiStats::default()), render_stats.clone(), std::mem::take(script));
             ui.set_inbox(inbox.clone());
             ui.import_gate(migrate::Gate::new(dirs, &e, end.clone()), &mut cx);
             ui.initial(&mut cx);
@@ -260,6 +261,8 @@ fn start() -> Result<(), Box<dyn Error>> {
     };
     if is_control_launch(&options) { return serve_control(&options); }
     hold_exit_signals();
+    // The folders of the program, built once: the window owns them and hands them to every part that needs them.
+    let places = Arc::new(rustam_data::load::Places::from_env());
     let render_stats = Arc::new(RenderStats::default());
     // The start's own pass: `initial` and `attach` of the content share this "now" (the window applies what they asked).
     let mut cx = Cx::new(std::time::Instant::now());
@@ -288,17 +291,17 @@ fn start() -> Result<(), Box<dyn Error>> {
             // The first start of the owner's own window takes the old hub's data. An error opens a window of its own that
             // shows it (Retry / Quit) before this window is made; nothing is left half done, the next start repeats the move.
             if options.instance.is_none() {
-                match import_phase(state, &token, &render_stats, &options.ui_font, &mut script, options.exit_after, options.no_cursor_shape)? {
+                match import_phase(&places, state,&token, &render_stats, &options.ui_font, &mut script, options.exit_after, options.no_cursor_shape)? {
                     Import::Done(carried) => options.commands.extend(carried),
                     Import::Quit => return Ok(()),
                 }
             }
         }
-        let mut ui = Ui::new(Model::sample(), ui_stats.clone(), render_stats.clone(), script);
+        let mut ui = Ui::with_places(places.clone(), Model::sample(), ui_stats.clone(), render_stats.clone(), script);
         ui.freeze_anim = options.freeze_anim;
         if let Some(state) = state {
             ui.open_state(state);
-            ui.live_data(rustam_data::load::Paths::from_env(), options.instance.is_none());
+            ui.live_data(options.instance.is_none());
             let inbox: ui::Inbox = Rc::new(RefCell::new(Vec::new()));
             ui.set_inbox(inbox.clone());
             // The main window always has its tray icon; a test window (`--instance`) only when asked (`--tray`).
