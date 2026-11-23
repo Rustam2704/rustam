@@ -177,6 +177,8 @@ enum Event {
     Paste,
     /// The end of the grace period after SIGTERM to the group (`rules::Event::GraceExpired`).
     Grace,
+    /// The end of the time the queues of the connections get to be written out after the end of the session.
+    Drain,
 }
 
 /// How long the group gets to leave on SIGTERM before SIGKILL (the old hub's `GRACE`).
@@ -184,6 +186,9 @@ enum Event {
 /// must stay far below the socket's send limit, and the reader's field threshold is 64 KiB).
 const MAX_SCREEN_FIELD: usize = 48 * 1024;
 const GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long, after the end, a client that does not read gets to take what is queued for it. The session (the owner of
+/// the end) does not wait for it longer: the process and its unit must not hang on a suspended or stuck client.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct App {
     job: cgroup::Job,
@@ -204,6 +209,8 @@ struct App {
     paste_deadline: Option<std::time::Instant>,
     /// The end of a grace period `TermAll` has asked for and `grace_timer` has not yet armed.
     grace_due: Option<std::time::Instant>,
+    /// The end of the drain period `finish` has set and `drain_timer` has not yet armed.
+    drain_due: Option<std::time::Instant>,
     clipboard_loads: std::collections::VecDeque<core::ClipboardFormatter>,
     term: File,
     /// The end is decided (`finish`): nothing new is started, every connection writes out its queue and closes.
@@ -247,6 +254,8 @@ impl App {
         {
             self.handle_remove(token);
         }
+        // A text that waited for the box on this connection's behalf goes with it; `paste_timer` re-arms after the round.
+        self.pastes.asker_gone(id);
         if self.session.view == Some(id) {
             self.session.disconnected(id);
             self.focus_changed(false);
@@ -370,6 +379,16 @@ impl App {
         }
         Ok(())
     }
+    /// Arms the one-shot drain timer set by `finish`; run after every round of events.
+    fn drain_timer(&mut self, handle: &calloop::LoopHandle<'_, App>) -> io::Result<()> {
+        if let Some(deadline) = self.drain_due.take() {
+            handle.insert_source(Timer::from_deadline(deadline), |_, _, app| {
+                app.pending.push(Event::Drain);
+                TimeoutAction::Drop
+            }).map_err(|e| io::Error::other(format!("calloop: {}", e.error)))?;
+        }
+        Ok(())
+    }
     /// What the owner of the texts asked for: the bytes to the program, each answer to its asker while connected.
     fn paste_step(&mut self, step: paste::Step) -> io::Result<()> {
         self.pty.queue(step.bytes)?;
@@ -464,6 +483,8 @@ impl App {
         self.journal.record("end", "Session ended", &fields);
         self.broadcast_closing();
         self.ended = true;
+        // The queues get `DRAIN` to be written out; the event of the timer ends the process (`Event::Drain`).
+        self.drain_due = Some(std::time::Instant::now() + DRAIN);
         let ids: Vec<u64> = self.conns.peers.keys().copied().collect();
         for id in ids {
             if let Some(conn) = self.conns.peers.get_mut(&id) {
@@ -704,6 +725,10 @@ impl App {
                 let actions = self.session.apply(rules::Event::GraceExpired);
                 self.execute(actions, None)?;
             }
+            Event::Drain => {
+                // The end is recorded in `finish`; a client that has not taken its queue by now is left.
+                self.done = true;
+            }
             Event::Paste => {
                 self.paste_token = None;
                 self.paste_deadline = None;
@@ -840,6 +865,7 @@ fn run(mut args: Args) -> io::Result<()> {
         paste_token: None,
         paste_deadline: None,
         grace_due: None,
+        drain_due: None,
         clipboard_loads: std::collections::VecDeque::new(),
         term,
         ended: false,
@@ -876,6 +902,7 @@ fn run(mut args: Args) -> io::Result<()> {
         }
         app.paste_timer(&handle)?;
         app.grace_timer(&handle)?;
+        app.drain_timer(&handle)?;
         for token in std::mem::take(&mut app.to_remove) {
             handle.remove(token);
         }
