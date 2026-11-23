@@ -513,12 +513,13 @@ mod tests {
     #[ignore = "run by a_move_in_a_copy_carries_the_transcript_and_the_refusals_touch_nothing in a child process with copied folders"]
     fn move_in_the_copy() {
         let Some(root) = std::env::var_os(COPY).map(PathBuf::from) else { return };
-        let paths = Paths::from_env();
+        let places = crate::ui::Ui::copy_places(&root);
+        let paths = places.paths.clone();
         assert!(paths.config.starts_with(&root) && paths.cache.starts_with(&root) && paths.claude.starts_with(&root), "only the copy is written");
         let work = root.join("work").canonicalize().unwrap();
         let (b, c) = (work.join("b"), work.join("c"));
         for p in [&b, &c] { fs::create_dir_all(p).unwrap(); }
-        let mut seed = Registry::open(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &write::access(&paths, false)).expect("the copy may be written");
+        let mut seed = Registry::open(&places, &write::access(&paths, false)).expect("the copy may be written");
         for p in [&b, &c] { seed.register_project(p).unwrap(); }
         drop(seed);
         // The conversation `conv-m` of project b, last written two minutes ago (a newer one is refused as active).
@@ -535,7 +536,9 @@ mod tests {
         model.sessions = vec![SessionRow { id: 7, project_id: 1, name: "m".into(), subtitle: String::new(), live: false, status: Status::Idle, time: String::new(), terminal: None, card: None, own: None, claude: Some("conv-m".into()), transcript: Some(file.clone()), foreign_pid: None }];
         model.background.clear();
         r.ui.apply_model(model, &mut r.cx);
-        r.ui.registry = Gate::real(paths.clone(), false);
+        let places = std::sync::Arc::new(places);
+        r.ui.set_places(places.clone());
+        r.ui.registry = Gate::real(places, false);
         assert_eq!(r.ui.registry.why_delete_off(), None, "copies of every folder: moving is allowed");
         r.ui.state.selected_project = 1;
         r.ui.state.selected_session = None;
