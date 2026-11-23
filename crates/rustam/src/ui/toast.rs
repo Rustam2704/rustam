@@ -172,9 +172,6 @@ impl super::Ui {
     pub fn toast(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) { self.toast_with(text, false, cx); }
     /// The same, for the error of an action (the same look, stays longer).
     pub fn toast_error(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) { self.toast_with(text, true, cx); }
-    /// The error toast for a place that has no `Cx` (the bar's sends): queued with the time it is asked at; the caller's
-    /// rebuild after the action shows it.
-    pub(super) fn toast_error_queued(&mut self, text: impl Into<String>) { self.toasts.push_with(text, true, None, std::time::Instant::now()); }
     fn toast_with(&mut self, text: impl Into<String>, error: bool, cx: &mut crate::app::Cx) { self.toast_button_with(text, error, None, cx); }
     /// A toast with a button (`label`, `action`): it stays 8 s, a click on the button runs the action and closes it.
     pub fn toast_button_with(&mut self, text: impl Into<String>, error: bool, button: Option<ToastButton>, cx: &mut crate::app::Cx) {

@@ -409,6 +409,15 @@ mod tests {
         assert!(send.x > ui.laid.get(compose_field_key()).unwrap().rect.right() - 1 && send.right() <= outer.right(), "Send is on the right");
     }
     #[test]
+    fn a_toast_stands_above_the_composer() {
+        let (mut ui, mut cx, _, _dir) = compose_rig("toast-place");
+        into_composer(&mut ui, &mut cx);
+        ui.toast("Conversation ready", &mut cx);
+        let composer = ui.laid.get(Key::from_text("reader-composer")).unwrap().rect;
+        let toast = ui.laid.get(super::super::super::toast::toast_key()).unwrap().rect;
+        assert!(toast.bottom() <= composer.y, "{toast:?} covers {composer:?}");
+    }
+    #[test]
     fn a_paste_of_files_gives_mentions_and_quoted_paths_an_image_asks_for_the_picture_and_the_editing_keys_work() {
         let (mut ui, mut cx, _, _dir) = compose_rig("paste");
         into_composer(&mut ui, &mut cx);

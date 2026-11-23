@@ -620,7 +620,7 @@ impl Ui {
         let gone = |s: &String| ended.contains(s) || dead.contains(s);
         let shown_goes = self.selected_tab_session().is_some_and(|s| gone(&s));
         for s in ended.iter().chain(&dead) { self.write(|w| w.remove_tab(s)); }
-        for s in &ended { self.bar_send(s, Message::Remove); }
+        for s in &ended { self.bar_send(s, Message::Remove, cx); }
         self.link.dead.retain(|d| !dead.contains(&d.tab.session));
         if self.state.held.as_ref().is_some_and(|h| gone(&h.session)) { self.state.held = None; }
         if shown_goes { self.reselect(cx, |s| s.session = None); }
@@ -653,7 +653,7 @@ impl Ui {
         let changed = self.begin(dir, project_id, name, Some(conversation), Some(session.clone()), cx);
         // The new tab is on its way: the session that keeps the old screen is told to go (its tab stays in the file until
         // the new one is up and replaces it).
-        if !waiting && self.link.waiting.is_some() { self.bar_send(&session, Message::Remove); }
+        if !waiting && self.link.waiting.is_some() { self.bar_send(&session, Message::Remove, cx); }
         changed
     }
     /// "Close" of the strip "Session ended": the tab leaves the file (so the session going away leaves no card) and the
@@ -662,7 +662,7 @@ impl Ui {
         if let Some(session) = self.held_selected() { return self.drop_dead(&session, cx); }
         let Some(session) = self.ended_row().and_then(|r| r.terminal.clone()) else { return false };
         self.write(|w| w.remove_tab(&session));
-        self.bar_send(&session, Message::Remove);
+        self.bar_send(&session, Message::Remove, cx);
         self.reselect(cx, |s| s.session = None);
         self.persist_tab();
         self.sync_pane(false);
@@ -977,7 +977,9 @@ impl Ui {
         let mut out = Absorbed::default();
         match event {
             SessionEvent::Added(id, welcome) => {
-                out.changed |= self.bar_state(id, welcome.state.as_ref());
+                let (changed, failure) = self.bar_state(id, welcome.state.as_ref());
+                out.changed |= changed;
+                if failure.is_some() { out.toast = failure; }
                 let before = self.link.dead.len();
                 self.link.dead.retain(|d| d.tab.session != *id);
                 if self.state.held.as_ref().is_some_and(|h| h.session == *id) { self.state.held = None; }
@@ -1002,7 +1004,9 @@ impl Ui {
                 }
             }
             SessionEvent::Changed(id, info) => {
-                out.changed |= self.bar_state(id, info.program_state.as_ref());
+                let (changed, failure) = self.bar_state(id, info.program_state.as_ref());
+                out.changed |= changed;
+                if failure.is_some() { out.toast = failure; }
                 let known = self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == *id)).cloned();
                 if let (Some(tab), Some(claude)) = (known, info.claude_session_id.clone())
                     && tab.claude_session_id.as_deref() != Some(claude.as_str()) {
@@ -1048,7 +1052,7 @@ impl Ui {
                 out.changed |= self.link.dead.len() != before;
             }
             // The row goes away with the model; a tab of the file becomes a dead one, with what the journal knows of it.
-            SessionEvent::Alive(id, alive) => out.changed |= self.bar_alive(id, alive.clone()),
+            SessionEvent::Alive(id, alive) => { out.changed = true; if let Some(why) = self.bar_alive(id, alive.clone()) { out.toast = Some(why); } }
             SessionEvent::Removed(id, _) => {
                 // A start whose session ended before this window was attached to it (A4-01): the launch is over.
                 if let Some(waiting) = self.link.waiting.take_if(|w| w.is_session(id)) {
@@ -1686,13 +1690,13 @@ mod tests {
         let answer: Rc<RefCell<Result<(), String>>> = Rc::new(RefCell::new(Err("no socket".into())));
         let given = answer.clone();
         ui.link.hooks.reconnect = Some(Box::new(move |id| { log.borrow_mut().push(id.to_string()); given.borrow().clone() }));
-        assert!(ui.bar_do(super::super::bar::Act::Close));
+        assert!(ui.bar_do(super::super::bar::Act::Close, &mut cx));
         assert!(matches!(sent.borrow().last(), Some((_, Message::WhoIsAlive))) && ui.state.bars.get("t-live").is_some_and(|e| e.inflight));
         ui.session_event(SessionEvent::Disconnected { id: "t-live".into(), reason: "eof".into(), ending: false }, &mut cx);
         assert!(ui.state.bars.get("t-live").is_some_and(|e| !e.inflight), "the close waits no more");
         assert!(has_text(&ui.root, "Disconnected: eof. Press Enter to reconnect"));
         assert!(node(&ui.root, super::super::bar::Act::Close.key()).is_some_and(|b| b.behave.disabled), "nothing can be sent now");
-        assert!(!ui.bar_do(super::super::bar::Act::Who));
+        assert!(!ui.bar_do(super::super::bar::Act::Who, &mut cx));
         // Enter: one try; it failed, so the mark stays with the reason and a toast says why.
         enter(&mut ui, &mut cx, false);
         assert_eq!(tries.borrow().as_slice(), ["t-live"]);

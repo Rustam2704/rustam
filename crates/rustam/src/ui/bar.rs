@@ -310,7 +310,7 @@ impl Ui {
         Some((id, own))
     }
     /// A click on a key: `None` when it is not a button of the bar.
-    pub(super) fn bar_click(&mut self, key: Key) -> Option<bool> { Act::from_key(key).map(|act| self.bar_do(act)) }
+    pub(super) fn bar_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> { Act::from_key(key).map(|act| self.bar_do(act, cx)) }
     /// A click on an icon button of the bar or a button of the strip "Session ended": `None` when it is neither.
     pub(super) fn bar_tool_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> { Tool::from_key(key).map(|tool| self.bar_tool(tool, cx)) }
     /// Run one tool on the selected row, when it is offered now (the same check as the button's dimming). True when
@@ -332,25 +332,27 @@ impl Ui {
         }
     }
     /// Run one act on the selected session, when it is offered now. True when something changed on screen.
-    pub(super) fn bar_do(&mut self, act: Act) -> bool {
+    pub(super) fn bar_do(&mut self, act: Act, cx: &mut Cx) -> bool {
         let Some((id, _)) = self.bar_target() else { return false };
-        self.bar_do_on(&id, act)
+        self.bar_do_on(&id, act, cx)
     }
     /// The same for the rustam session `id` (the selected one for the bar's buttons, a row's own for its menu).
-    pub(super) fn bar_do_on(&mut self, id: &str, act: Act) -> bool {
+    pub(super) fn bar_do_on(&mut self, id: &str, act: Act, cx: &mut Cx) -> bool { self.bar_do_on_reporting(id, act, true, cx) }
+    /// A caller with its own failure message can leave the generic send toast out.
+    pub(super) fn bar_do_on_reporting(&mut self, id: &str, act: Act, report: bool, cx: &mut Cx) -> bool {
         let Some(own) = self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)).and_then(|s| s.own.clone()) else { return false };
         let id = id.to_string();
         if !available(&own, self.state.bars.get(&id)).contains(&act) { return false; }
         match act {
             Act::Who if self.state.bars.get(&id).is_some_and(|e| e.open) => self.state.bars.hide(&id),
-            Act::Who => self.bar_ask(&id, Then::Show),
-            Act::Close => self.bar_ask(&id, Then::Close),
-            Act::CloseProgram => { self.state.bars.hide(&id); self.bar_send(&id, Message::End(End { mode: EndMode::Close })); true }
-            Act::EndAll => { self.state.bars.hide(&id); self.bar_send(&id, Message::End(End { mode: EndMode::All })); true }
+            Act::Who => self.bar_ask(&id, Then::Show, report, cx),
+            Act::Close => self.bar_ask(&id, Then::Close, report, cx),
+            Act::CloseProgram => { self.state.bars.hide(&id); self.bar_send(&id, Message::End(End { mode: EndMode::Close }), cx); true }
+            Act::EndAll => { self.state.bars.hide(&id); self.bar_send(&id, Message::End(End { mode: EndMode::All }), cx); true }
             // The close is refused: a deletion waiting for this session's end waits no more.
             Act::Cancel => { self.after_close_dropped(&id); self.state.bars.hide(&id) }
             Act::StopUnit => { self.set_command_note(None); self.stop_unit(&id); true }
-            Act::Remove => { self.bar_send(&id, Message::Remove); true }
+            Act::Remove => { self.bar_send(&id, Message::Remove, cx); true }
         }
     }
     /// Enter while the bar of the selected tab says "Disconnected": one try to attach this window to the session again
@@ -381,31 +383,49 @@ impl Ui {
         self.state.bars.hide(&id)
     }
     /// Send `WhoIsAlive`; the request stays in flight until the answer, or is dropped when it could not be sent.
-    fn bar_ask(&mut self, id: &str, then: Then) -> bool {
-        if !self.state.bars.ask(id, then) { return false; }
-        if !self.bar_send(id, Message::WhoIsAlive) { self.state.bars.unasked(id); }
-        true
+    fn bar_ask(&mut self, id: &str, then: Then, report: bool, cx: &mut Cx) -> bool {
+        let (changed, failure) = self.bar_ask_quiet(id, then);
+        if let Some(why) = failure && report { self.toast_error(why, cx); }
+        changed
     }
-    pub(super) fn bar_send(&mut self, id: &str, message: Message) -> bool {
+    /// The same without a word to the owner: the failure's sentence goes to the caller, which says it or has a better one.
+    fn bar_ask_quiet(&mut self, id: &str, then: Then) -> (bool, Option<String>) {
+        if !self.state.bars.ask(id, then) { return (false, None); }
+        let failure = self.bar_try_send(id, Message::WhoIsAlive).err();
+        if failure.is_some() { self.state.bars.unasked(id); }
+        (true, failure)
+    }
+    /// Send, and say a failure as a toast over the work area (the answer to "Who's alive" is shown under the bar, not in
+    /// a column), stamped with the time of the pass.
+    pub(super) fn bar_send(&mut self, id: &str, message: Message, cx: &mut Cx) -> bool {
+        match self.bar_try_send(id, message) {
+            Ok(()) => true,
+            Err(why) => { self.toast_error(why, cx); false }
+        }
+    }
+    /// The one place a message leaves for a session. The error is the sentence for the owner; who shows it is the caller's.
+    fn bar_try_send(&mut self, id: &str, message: Message) -> Result<(), String> {
         let result = match (&mut self.link.hooks.send, &self.data) {
             (Some(send), _) => send(id, message),
             (None, Some(data)) => data.send(id, message),
             (None, None) => Err("sessions are unavailable".to_string()),
         };
-        let ok = result.is_ok();
-        // A failure is a toast over the work area (the answer to "Who's alive" is shown under the bar, not in a column).
-        if let Err(e) = result { self.toast_error_queued(format!("Could not send to session {id}: {e}")); }
-        ok
+        result.map_err(|e| format!("Could not send to session {id}: {e}"))
     }
-    /// The answer of a session to `WhoIsAlive`. True when the picture changes.
-    pub(super) fn bar_alive(&mut self, id: &str, alive: Alive) -> bool {
+    /// The answer of a session to `WhoIsAlive` (the picture changes). A close that could not be sent comes back as the
+    /// sentence to show (`Absorbed::toast`): the deletion's own when a deletion waited for that close, else the send's.
+    pub(super) fn bar_alive(&mut self, id: &str, alive: Alive) -> Option<String> {
+        let close = self.state.bars.answered(id, alive)?;
+        let why = self.bar_try_send(id, close).err()?;
         // A close that could not be sent is a close that will not come: a deletion waiting for it waits no more.
-        if let Some(close) = self.state.bars.answered(id, alive) && !self.bar_send(id, close) { self.after_close_dropped(id); }
-        true
+        let deleting = self.after_close_pending(id);
+        self.after_close_dropped(id);
+        Some(if deleting { super::delete::NOT_NOW.to_string() } else { why })
     }
-    /// The program's state came in the news: entering "processes left" asks for the list.
-    pub(super) fn bar_state(&mut self, id: &str, state: Option<&ProgramState>) -> bool {
-        if self.state.bars.entered_leftover(id, state) { self.bar_ask(id, Then::Show) } else { false }
+    /// The program's state came in the news: entering "processes left" asks for the list. The second value is the
+    /// sentence of a question that could not be sent.
+    pub(super) fn bar_state(&mut self, id: &str, state: Option<&ProgramState>) -> (bool, Option<String>) {
+        if self.state.bars.entered_leftover(id, state) { self.bar_ask_quiet(id, Then::Show) } else { (false, None) }
     }
 }
 
@@ -498,6 +518,16 @@ mod tests {
         assert_eq!(what(&log), ["who"]);
     }
     #[test]
+    fn a_plain_failed_send_uses_the_pass_time_for_its_generic_toast() {
+        let (mut ui, mut cx, _, _) = live(ProgramState::Running);
+        let now = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        cx.set_now(now);
+        ui.link.hooks.send = Some(Box::new(|_, _| Err("gone".into())));
+        assert!(ui.bar_do(Act::Who, &mut cx));
+        assert_eq!(ui.toasts.current(), Some(("Could not send to session s1: gone", true)));
+        assert_eq!(ui.toasts.due(), Some(now + super::super::toast::ERROR));
+    }
+    #[test]
     fn escape_folds_an_open_list_instead_of_quitting() {
         let (mut ui, mut cx, _, _) = live(ProgramState::Running);
         click(&mut ui, &mut cx, Act::Who.key());
@@ -562,7 +592,7 @@ mod tests {
         let (mut ui, mut cx, log, _) = live(ProgramState::Running);
         click(&mut ui, &mut cx, Act::Close.key());
         click(&mut ui, &mut cx, Act::Close.key());
-        assert!(!ui.bar_do(Act::Close), "the button is dimmed: the act is not offered while the request is out");
+        assert!(!ui.bar_do(Act::Close, &mut cx), "the button is dimmed: the act is not offered while the request is out");
         assert_eq!(what(&log), ["who"]);
         answer(&mut ui, &mut cx, two());
         assert_eq!(what(&log), ["who"]);

@@ -101,7 +101,7 @@ fn a_refused_close_deletes_nothing_and_nothing_waits() {
     r.ui.dialog_button(1, &mut r.cx);
     r.ui.session_event(SessionEvent::Alive("s1".into(), alive(2)), &mut r.cx);
     assert_eq!(messages(&sent), ["s1 who"], "other processes: the choice is shown, nothing is sent");
-    assert!(r.ui.bar_do_on("s1", bar::Act::Cancel));
+    assert!(r.ui.bar_do_on("s1", bar::Act::Cancel, &mut r.cx));
     assert_eq!(r.ui.deleting.waits_for("s1"), None);
     r.ui.session_event(SessionEvent::Removed("s1".into(), None), &mut r.cx);
     assert!(calls.borrow().is_empty(), "a later end of the session deletes nothing");
@@ -110,9 +110,21 @@ fn a_refused_close_deletes_nothing_and_nothing_waits() {
     r.ui.link.hooks.send = Some(Box::new(|_, _| Err("gone".into())));
     r.ui.run_act(Act::Delete, Target::Session(1), &mut r.cx);
     r.ui.dialog_button(1, &mut r.cx);
-    assert_eq!(toast(&r).as_deref(), Some("Could not send to session s1: gone"), "the bar's own message of the failed send comes first");
-    r.ui.toasts.dismiss(std::time::Instant::now());
     assert_eq!(toast(&r).as_deref(), Some(NOT_NOW));
+    assert_eq!(r.ui.toasts.waiting(), 0, "deletion has one clear failure toast");
+    assert_eq!(r.ui.deleting.waits_for("s1"), None);
+    assert!(calls.borrow().is_empty());
+}
+#[test]
+fn a_failed_close_after_the_alive_answer_has_one_deletion_toast() {
+    let (mut r, calls, _) = granted("m5-end-fails", None);
+    r.ui.link.hooks.send = Some(Box::new(|_, message| if matches!(message, Message::WhoIsAlive) { Ok(()) } else { Err("gone".into()) }));
+    r.ui.run_act(Act::Delete, Target::Session(1), &mut r.cx);
+    r.ui.dialog_button(1, &mut r.cx);
+    assert_eq!(r.ui.deleting.waits_for("s1"), Some("c1"));
+    r.ui.session_event(SessionEvent::Alive("s1".into(), alive(1)), &mut r.cx);
+    assert_eq!(toast(&r).as_deref(), Some(NOT_NOW));
+    assert_eq!(r.ui.toasts.waiting(), 0);
     assert_eq!(r.ui.deleting.waits_for("s1"), None);
     assert!(calls.borrow().is_empty());
 }

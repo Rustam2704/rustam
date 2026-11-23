@@ -546,10 +546,13 @@ fn copy_chords_put_the_selection_on_the_clipboard() {
 #[test]
 fn ctrl_v_asks_for_the_clipboard_and_the_answer_is_pasted() {
     let (mut p, mut cx) = pane_sized(20, 5);
+    history(&mut p, &mut cx);
+    p.core.scroll(4);
     p.event(letter('v', true, false, false), &mut cx);
     assert_eq!(cx.take_pastes(), vec![Board::Clipboard]);
     assert!(inputs(&mut p).is_empty());
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("a\nb".into()) }, &mut cx);
+    assert_eq!(p.core.display_offset(), 0, "direct text paste shows where it went");
     assert_eq!(inputs(&mut p), vec![b"a\rb".to_vec()]);
     out(&mut p, &mut cx, b"\x1b[?2004h");
     sent(&mut p).clear();
@@ -574,19 +577,23 @@ fn pasted_files_become_quoted_paths_asked_of_the_session() {
     let text = "'/tmp/a b.png' /tmp/c.txt ".to_string();
     assert_eq!(paste_asks(&mut p), vec![rustam_proto::Paste { id: 1, text: text.clone(), wait: false }, rustam_proto::Paste { id: 2, text, wait: false }]);
     assert!(inputs(&mut p).is_empty(), "the view writes no paste to the program itself");
-    // the view's own display goes to the bottom, where the box is
+    // the view waits for the session's answer before moving to the box
     history(&mut p, &mut cx);
     box_screen(&mut p, &mut cx);
     p.core.scroll(4);
     sent(&mut p).clear();
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: files() }, &mut cx);
     assert_eq!(paste_asks(&mut p).len(), 1);
-    assert_eq!(p.core.display_offset(), 0);
+    assert_eq!(p.core.display_offset(), 4);
     // the session's answer is taken in without a change of the node's state
     let before = p.state().clone();
     push(&p, Message::Pasted(rustam_proto::Pasted { id: 3, refused: Some(rustam_inputbox::NOT_AT_INPUT.into()) }));
     p.wake(&mut cx);
     assert_eq!(*p.state(), before);
+    assert_eq!(p.core.display_offset(), 4, "a refused paste stays at the history being read");
+    push(&p, Message::Pasted(rustam_proto::Pasted { id: 3, refused: None }));
+    p.wake(&mut cx);
+    assert_eq!(p.core.display_offset(), 0, "an accepted paste shows the input box");
 }
 
 #[test]

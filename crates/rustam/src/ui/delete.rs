@@ -140,7 +140,7 @@ impl Ui {
         let Some(conversation) = self.conversation_of(id) else { self.toast_error("The session has no conversation to delete", cx); return };
         if self.held_by_background(&conversation) { self.toast_error(BACKGROUND, cx); return; }
         match terminal {
-            Some(session) if running => { if !self.close_then_delete(&session, &conversation) { self.toast_error(NOT_NOW, cx); } }
+            Some(session) if running => { if !self.close_then_delete(&session, &conversation, cx) { self.toast_error(NOT_NOW, cx); } }
             Some(session) => self.trash_closed(&session, &conversation, cx),
             None => {
                 let bg = self.running_bg();
@@ -155,8 +155,8 @@ impl Ui {
     }
     /// Ask the session to close, as "Close" does; true when the question went out, and then (only then) the conversation
     /// waits for the session's end. False when the session cannot be asked now (starting, closing, a question in flight).
-    fn close_then_delete(&mut self, session: &str, conversation: &str) -> bool {
-        if !self.bar_do_on(session, super::bar::Act::Close) { return false; }
+    fn close_then_delete(&mut self, session: &str, conversation: &str, cx: &mut Cx) -> bool {
+        if !self.bar_do_on_reporting(session, super::bar::Act::Close, false, cx) { return false; }
         // A question that could not be sent is dropped by the bar at once: nothing waits then.
         if !self.state.bars.get(session).is_some_and(|e| e.inflight) { return false; }
         self.deleting.after_close.retain(|a| a.session != session);
@@ -165,6 +165,7 @@ impl Ui {
     }
     /// The close of `session` was refused or could not be asked: nothing is deleted, nothing waits.
     pub(super) fn after_close_dropped(&mut self, session: &str) { self.deleting.after_close.retain(|a| a.session != session); }
+    pub(super) fn after_close_pending(&self, session: &str) -> bool { self.deleting.after_close.iter().any(|a| a.session == session) }
     /// The session news: the end of a session whose conversation waits for it moves the conversation to the trash.
     pub(super) fn after_close_news(&mut self, events: &[SessionEvent], cx: &mut Cx) {
         for session in events.iter().filter_map(ended_by) {

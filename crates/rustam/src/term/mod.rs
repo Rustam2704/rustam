@@ -555,6 +555,7 @@ impl Pane {
             // The session's answer to a text this node asked it to paste: a refusal is told as the original told it.
             Message::Pasted(answer) => {
                 if let Some(why) = answer.refused { eprintln!("rustam: {why}"); }
+                else { self.scroll_to_bottom(); }
             }
             Message::Busy => self.apply(Ev::Busy, cx),
             Message::Refused(r) => self.apply(Ev::Refused(r.reason), cx),

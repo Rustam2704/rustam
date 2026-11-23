@@ -517,7 +517,7 @@ impl Pane {
     /// Text of the node's own (dropped files' paths) into Claude Code's input box, now or never: the node asks its
     /// session, which alone owns the screen and the program and decides by the rules of `rustam-inputbox`
     /// (`rustam-session/src/paste.rs`). The session's refusal comes back as `Pasted` and is told the way the original
-    /// told it. The view's own display goes to the bottom, where the box is. (original `paste_into_input`, :621)
+    /// told it. The view's own display goes to the bottom after acceptance. (original `paste_into_input`, :621)
     fn paste_into_input(&mut self, text: String, cx: &mut Cx) {
         if self.state != PaneState::Live {
             eprintln!("rustam: {}", inputbox::NOT_AT_INPUT);
@@ -525,7 +525,6 @@ impl Pane {
         }
         self.local.pastes += 1;
         let id = self.local.pastes;
-        self.scroll_to_bottom();
         self.send(rustam_proto::frame::Message::Paste(rustam_proto::Paste { id, text, wait: false }), cx);
     }
 

@@ -120,7 +120,7 @@ impl Ui {
             (Some(terminal), _) if running => {
                 if self.state.selected_project != project_id && self.select_project(project_id, cx) { self.persist_project(); }
                 self.select_session(row_id, cx);
-                self.bar_do_on(&terminal, super::bar::Act::Close);
+                self.bar_do_on(&terminal, super::bar::Act::Close, cx);
                 true
             }
             (Some(session), _) | (None, Some(session)) => self.close_nonlive(None, Some(&session), cx) || self.no_such_tab(id, cx),

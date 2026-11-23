@@ -394,7 +394,7 @@ impl Ui {
             (Act::Close, Target::Session(id)) => {
                 let terminal = self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.terminal.clone());
                 // A running tab is asked to close; a reader tab closes (`launch.rs`).
-                if let Some(terminal) = terminal { self.bar_do_on(&terminal, bar::Act::Close); } else { self.close_reader(id, cx); }
+                if let Some(terminal) = terminal { self.bar_do_on(&terminal, bar::Act::Close, cx); } else { self.close_reader(id, cx); }
             }
             (Act::Resume, Target::Session(id)) => {
                 let Some((project_id, conversation)) = self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.claude.clone().map(|c| (s.project_id, c))) else { return };

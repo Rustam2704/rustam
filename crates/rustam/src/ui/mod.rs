@@ -146,7 +146,7 @@ const CLICK_OWNERS: [ClickOwner; 17] = [
     |ui, key, cx| ui.click_background(key, cx),
     |ui, key, cx| ui.reader_click(key, cx).map(Clicked::changed),
     |ui, key, cx| Fixed::from_key(key).map(|fixed| Clicked::changed(ui.click_fixed(fixed, cx))),
-    |ui, key, cx| ui.bar_tool_click(key, cx).or_else(|| ui.bar_click(key)).map(Clicked::changed),
+    |ui, key, cx| ui.bar_tool_click(key, cx).or_else(|| ui.bar_click(key, cx)).map(Clicked::changed),
     |ui, key, _| ui.click_toggle(key).map(Clicked::changed),
 ];
 /// The window's own buttons with a fixed key (as `bar::Act::from_key`); what each does is `Ui::click_fixed`.
@@ -431,7 +431,7 @@ impl Ui {
         inside(r) && !self.laid.get(bar::ended_key()).is_some_and(|strip| inside(strip.rect))
     }
     /// The tree of the window: the model's view, and over it the open menu, the toast and the dialog (in that order).
-    /// `work` is the work area the toast is centred over.
+    /// `work` is the area the toast is centred over, ending above a reader composer when shown.
     fn compose(&self, work: RectPx) -> Node {
         if self.import.is_some() { return self.compose_import_gate(); }
         let (search_field, search_rows) = self.search_parts();
@@ -459,6 +459,12 @@ impl Ui {
     }
     /// The work area of the last layout (the whole window before there is one).
     fn work_rect(&self, laid: &Laid) -> RectPx { laid.get(Key::from_text("work-panel")).map_or(RectPx { x: 0, y: 0, w: self.state.viewport.w, h: self.state.viewport.h }, |i| i.rect) }
+    /// The composer is part of the work panel; its laid top edge is the toast's lower boundary on reader pages.
+    fn toast_work_rect(&self, laid: &Laid) -> RectPx {
+        let mut work = self.work_rect(laid);
+        if let Some(composer) = laid.get(Key::from_text("reader-composer")) { work.h = (composer.rect.y - work.y).max(0); }
+        work
+    }
     fn rebuild(&mut self, cx: &mut Cx) -> (usize, u64) {
         self.refresh_menu();
         // The one path of the checks of the new session's form: the line follows its texts and what the window knows now.
@@ -471,20 +477,20 @@ impl Ui {
             self.tip.fit(&measure, self.state.scale120);
             if let Some(menu) = self.menu.as_mut() { menu.fit(&measure, self.state.scale120); }
         }
-        let work = self.work_rect(&self.laid);
+        let work = self.toast_work_rect(&self.laid);
         self.root = self.compose(work);
         self.stats.rebuilds.fetch_add(1, Ordering::Relaxed);
         let mut next = layout_with_state(&self.root, self.state.viewport, self.state.scale120, &TextMeasure::new(cx, &self.measures), &self.state.tree);
         self.stats.layouts.fetch_add(1, Ordering::Relaxed);
         // The toast is centred over the work area, and this layout has just moved it: put the toast over the new place.
-        if self.toasts.is_shown() && self.work_rect(&next) != work {
-            self.root = self.compose(self.work_rect(&next));
+        if self.toasts.is_shown() && self.toast_work_rect(&next) != work {
+            self.root = self.compose(self.toast_work_rect(&next));
             next = layout_with_state(&self.root, self.state.viewport, self.state.scale120, &TextMeasure::new(cx, &self.measures), &self.state.tree);
             self.stats.layouts.fetch_add(1, Ordering::Relaxed);
         }
         // A shown tooltip whose node this layout no longer has goes with it (not at the next move of the pointer).
         if self.tip.lost(&next) {
-            self.root = self.compose(self.work_rect(&next));
+            self.root = self.compose(self.toast_work_rect(&next));
             next = layout_with_state(&self.root, self.state.viewport, self.state.scale120, &TextMeasure::new(cx, &self.measures), &self.state.tree);
             self.stats.layouts.fetch_add(1, Ordering::Relaxed);
         }
@@ -616,7 +622,7 @@ impl Ui {
             Chord::NewProject => { self.open_new_project(None, cx); (0, 0) }
             // The old hub's `close-tab`: the selected open session is closed as by the bar's close button (with its
             // question "who is alive" when it asks one); a reader tab closes; a saved conversation or an overview: nothing.
-            Chord::CloseSession => if self.bar_do(bar::Act::Close) || self.close_selected_reader(cx) { self.rebuild(cx) } else { (0, 0) },
+            Chord::CloseSession => if self.bar_do(bar::Act::Close, cx) || self.close_selected_reader(cx) { self.rebuild(cx) } else { (0, 0) },
             Chord::Quit => { cx.quit(); (0, 0) }
             Chord::Number(n) => match view::session_ring(&self.model, &self.state).get(n) { Some(&id) => self.choose_session(id, cx), None => (0, 0) },
         }

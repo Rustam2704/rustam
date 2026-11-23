@@ -353,7 +353,7 @@ impl Ui {
             ScriptAction::AccountItem(k) => if self.chrome_click(account::item_key(k), cx) == Some(true) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ResumeTab => if self.resume_tab(cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::DropTab => if self.drop_tab(cx) { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
-            ScriptAction::Bar(act) => if self.bar_do(act) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::Bar(act) => if self.bar_do(act, cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::BarTool(tool) => if self.bar_tool(tool, cx) { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ReadTab => if self.read_tab(cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ScrollProjects(dy) => {
