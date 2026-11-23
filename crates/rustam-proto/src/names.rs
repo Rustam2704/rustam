@@ -6,6 +6,20 @@ pub const SESSION_ENV: &str = "RUSTAM_SESSION";
 pub const PROJECT_ENV: &str = "RUSTAM_PROJECT";
 pub const PROTO_ENV: &str = "RUSTAM_PROTO";
 
+/// The variables systemd gives one unit about itself (its runtime directory, its notify socket, its invocation, the
+/// stream of its stdout …). They are true only for that unit's own process. Two owners keep them from travelling:
+/// a launch does not put them into a new session's `Environment=` (an inherited `RUNTIME_DIRECTORY` took the place of
+/// the new unit's own, and the new session tried to bind the socket of the session it was started from), and the
+/// session process takes them out of its program's environment (the program is not the unit's main process).
+pub const UNIT_ONLY_ENV: [&str; 18] = [
+    "RUNTIME_DIRECTORY", "STATE_DIRECTORY", "CACHE_DIRECTORY", "LOGS_DIRECTORY", "CONFIGURATION_DIRECTORY",
+    "CREDENTIALS_DIRECTORY", "NOTIFY_SOCKET", "INVOCATION_ID", "SYSTEMD_EXEC_PID", "MAINPID", "JOURNAL_STREAM",
+    "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "WATCHDOG_PID", "WATCHDOG_USEC", "MEMORY_PRESSURE_WATCH",
+    "MEMORY_PRESSURE_WRITE",
+];
+/// Whether a variable is one of [`UNIT_ONLY_ENV`].
+pub fn unit_only_env(name: &std::ffi::OsStr) -> bool { UNIT_ONLY_ENV.iter().any(|own| name == std::ffi::OsStr::new(own)) }
+
 pub fn valid_id(id: &str) -> bool {
     id.len() == 12
         && id

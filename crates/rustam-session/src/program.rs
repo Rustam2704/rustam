@@ -22,6 +22,9 @@ impl Program {
     ) -> io::Result<Self> {
         let mut cmd = Command::new(&command[0]);
         cmd.args(&command[1..]);
+        // What systemd told this unit about itself is not the program's (`names::UNIT_ONLY_ENV`): taken out first, so
+        // a variable of that name the launch asked for by its own means (`env`) still reaches the program.
+        for own in rustam_proto::names::UNIT_ONLY_ENV { cmd.env_remove(own); }
         // Only the program's environment: the session's own stays as it is.
         cmd.envs(env.iter().map(|(name, value)| (name, value)));
         cmd.stdin(Stdio::from(slave.try_clone()?));

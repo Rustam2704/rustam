@@ -54,6 +54,8 @@ struct LaunchEnv { utf8: Vec<(String, String)>, raw: Vec<(OsString, OsString)> }
 fn unit_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> LaunchEnv {
     let mut env = LaunchEnv::default();
     for (key, value) in vars {
+        // What systemd told the launching unit about itself is not the new unit's (`names::UNIT_ONLY_ENV`).
+        if names::unit_only_env(&key) { continue; }
         match (key.into_string(), value.into_string()) {
             (Ok(key), Ok(value)) => env.utf8.push((key, value)),
             (key, value) => env.raw.push((key.map_or_else(|k| k, OsString::from), value.map_or_else(|v| v, OsString::from))),
@@ -270,6 +272,19 @@ mod tests {
         zbus::Error::from(Message::error(&call.header(), name).unwrap().build(&(text,)).unwrap())
     }
 
+    #[test]
+    fn what_systemd_told_the_launching_unit_about_itself_does_not_go_to_the_new_session() {
+        // A launch from inside a session (`rustam-ctl run --nested`): the caller's environment holds the caller
+        // session's own runtime directory. Passed on, it replaced the new unit's and the new session failed to start.
+        let vars = vec![("PATH".into(), "/bin".into()), ("RUNTIME_DIRECTORY".into(), "/run/user/1000/rustam/s/aaaaaaaaaaaa".into()),
+            ("NOTIFY_SOCKET".into(), "/run/user/1000/systemd/notify".into()), ("INVOCATION_ID".into(), "cf9e".into()),
+            ("SYSTEMD_EXEC_PID".into(), "1".into()), ("JOURNAL_STREAM".into(), "8:1".into()), ("RUSTAM_PROJECT".into(), "/w".into())];
+        let inherited = unit_env(vars);
+        assert_eq!(inherited.utf8, vec![("PATH".to_owned(), "/bin".to_owned()), ("RUSTAM_PROJECT".to_owned(), "/w".to_owned())]);
+        assert!(inherited.raw.is_empty());
+        let env = environment(&prepared(&request(false), "abc123def456", &inherited).unwrap());
+        assert!(!env.iter().any(|entry| names::UNIT_ONLY_ENV.iter().any(|own| entry.starts_with(&format!("{own}=")))), "{env:?}");
+    }
     #[test]
     fn a_variable_that_is_not_utf8_goes_to_the_session_as_bytes() {
         let vars = vec![("PATH".into(), "/bin".into()), ("BAD_VALUE".into(), bad()), (bad(), "x".into()), ("HOME".into(), "/home/u".into())];

@@ -441,6 +441,32 @@ fn env_hex_reaches_the_program_as_bytes() {
     assert_eq!(fs::read_to_string(&out).unwrap().trim(), "61 ff 62 80");
 }
 
+/// What systemd tells the session's unit about itself (its runtime directory, its notify socket …) is not handed on to
+/// the program: a `rustam-ctl run` from inside a session carried the caller session's `RUNTIME_DIRECTORY` into the new
+/// unit, and the new session tried to bind the caller's socket ("Address already in use").
+#[test]
+fn the_program_does_not_see_what_systemd_told_the_unit_about_itself() {
+    let dir = TempDir::new("unit-only-env");
+    let out = dir.path().join("env.txt");
+    let script = format!("printf '%s|%s|%s|%s' \"${{RUNTIME_DIRECTORY-none}}\" \"${{JOURNAL_STREAM-none}}\" \"${{INVOCATION_ID-none}}\" \"$KEPT\" > {}", out.display());
+    let mut session = Session::spawn(
+        session_command()
+            .env("RUNTIME_DIRECTORY", dir.path().join("run"))
+            .env("JOURNAL_STREAM", "8:12345")
+            .env("INVOCATION_ID", "0123456789abcdef")
+            .env("KEPT", "kept")
+            .arg("--journal")
+            .arg(dir.path().join("journal"))
+            .args(["--no-cgroup", "--id", "eeeeeeeeeeee", "--name", "unit-only", "--cols", "80", "--rows", "24",
+                "--cell-w", "10", "--cell-h", "20", "--", "sh", "-c", &script]),
+    );
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    read_until_closing(&mut stream);
+    assert_eq!(session.wait().code(), Some(0));
+    assert_eq!(fs::read_to_string(&out).unwrap(), "none|none|none|kept");
+}
+
 /// `--env-file`: the values come from the file `env` of the runtime directory, as bytes; the file is gone once the
 /// program runs, and the session's command line (readable by every user) has no value (RU-54).
 #[test]
