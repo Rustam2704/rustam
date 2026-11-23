@@ -700,6 +700,8 @@ impl Ui {
         self.summary_drag(p, now, cx);
         true
     }
+    /// The left button is held since a press in the summary: a drag is going on.
+    pub(in crate::ui) fn summary_held(&self) -> bool { self.overview.edit.as_ref().is_some_and(|e| e.pointer.held()) }
     /// The moment of the summary press's next step (`overview_edge`), the window's one deadline reads it.
     pub(in crate::ui) fn overview_edge_due(&self) -> Option<Instant> { self.overview.edit.as_ref()?.edge.map(|(_, due)| due) }
     /// The button went up, or the window let the gesture go (the pointer left it, it lost the keyboard): the press in the
@@ -1285,6 +1287,18 @@ mod tests {
         assert!(end >= o2 && selection_end(&mut r) >= e2, "the page's end is the farthest it goes");
         r.ui.timer(at + std::time::Duration::from_millis(100), &mut r.cx);
         assert_eq!(page_offset(&r), end, "a slot that comes later does nothing");
+    }
+    /// The wheel scrolls the page under a still pointer with the button held: the selection's moving end goes to the text now
+    /// under the pointer, the anchor stays (the press's line).
+    #[test]
+    fn the_wheel_under_a_still_pointer_carries_the_summary_selection_on() {
+        let Some((mut r, _, from)) = long_rig() else { return };
+        let before = selection_end(&mut r);
+        r.ui.event(InputEvent::Wheel { x: from.0, y: from.1, horizontal_steps: 0.0, vertical_steps: 10.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, &mut r.cx);
+        assert!(page_offset(&r) > 0, "the wheel scrolled the page");
+        let (end, anchor) = (selection_end(&mut r), summary_editor(&mut r).selection().map(|(a, b)| a.line.min(b.line)));
+        assert!(end > before + 3, "the end followed the text under the pointer ({before} -> {end})");
+        assert_eq!(anchor, Some(0), "the anchor stayed at the press (the first line)");
     }
     /// The button up, back inside the page, and the pointer leaving the window each take the moment away.
     #[test]
