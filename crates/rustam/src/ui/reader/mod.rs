@@ -154,6 +154,8 @@ pub fn sample_transcript() -> Transcript {
             Role::User => format!("Sample question {i}: why does the reader keep the sample word in every message?"),
             Role::Tool => format!("Read(file_{i}.rs)"),
             Role::ToolResult => format!("line one of the output {i}\nline two of the output {i}\nthe sample output ends here"),
+            // One tall answer (a long list, as real ones have): the view can stand deep inside a paragraph.
+            Role::Assistant if i % 60 == 1 => (0..90).fold(format!("Sample answer {i}, a long list:"), |text, k| format!("{text}\n- item {k} of the list in the sample answer {i}")),
             _ => format!("Sample answer {i}. {}", "This is a longer paragraph of the sample conversation, made to wrap over several lines of the work area. ".repeat(1 + (i % 4) as usize)),
         };
         Block { role, time: Some(now - Duration::minutes(300 - i64::from(i))), text }

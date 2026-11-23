@@ -47,8 +47,20 @@ pub struct Hit {
     pub end: usize,
 }
 
+/// The place of reading that outlives forgotten heights: the paragraph at the top and how far into it the top of the view was,
+/// as `inner` of the `height` the paragraph had. The next `window` measures that paragraph first and puts the view at the same
+/// fraction of its new height (a place inside a tall paragraph cannot be kept in px: the paragraph has the estimate until measured).
+#[derive(Debug, Clone, Copy)]
+struct Keep {
+    index: usize,
+    inner: i64,
+    height: i64,
+}
+
 pub struct Pager {
     items: Vec<Item>,
+    /// Set by `forget_heights`, settled by the next `window`; any other placing of the view takes it away.
+    keep: Option<Keep>,
     /// The remembered heights at the current width; `None` means not measured.
     heights: Vec<Option<i32>>,
     /// The slots `height (or estimate) + gap` per paragraph.
@@ -71,6 +83,7 @@ impl Pager {
     pub fn new(estimate: i32, gap: i32) -> Self {
         Self {
             items: Vec::new(),
+            keep: None,
             heights: Vec::new(),
             fen: Fenwick::new(),
             width: 0,
@@ -179,6 +192,13 @@ impl Pager {
             }
         }
 
+        // A place waiting for its paragraph to be measured goes to that paragraph's new index (the next survivor, from its top).
+        let keep = self.keep.and_then(|k| {
+            (k.index..self.items.len()).find_map(|old| {
+                let now = *new_index.get(&self.items[old].id)?;
+                Some(if old == k.index { Keep { index: now, ..k } } else { Keep { index: now, inner: 0, height: 1 } })
+            })
+        });
         let heights: Vec<Option<i32>> = items
             .iter()
             .map(|it| {
@@ -190,6 +210,7 @@ impl Pager {
             .collect();
         self.items = items;
         self.heights = heights;
+        self.keep = keep;
         self.rebuild_fen();
 
         self.offset = match placement {
@@ -227,14 +248,26 @@ impl Pager {
         self.forget_heights();
     }
 
-    /// The measurements are stale at the same width (another font size): the heights are forgotten,
-    /// the first visible paragraph stays in place.
+    /// The measurements are stale at the same width (another font size): the heights are forgotten. The place of reading stays:
+    /// at the end, the end; else the first visible paragraph with the same fraction of it above the view (kept until the next
+    /// `window` has measured that paragraph, so a view deep inside a tall paragraph does not run on through the estimates).
     pub fn forget_heights(&mut self) {
-        let anchor = self.anchor();
+        // (A place still kept is not the end, however short the estimated text is.)
+        let at_end = self.keep.is_none() && self.viewport > 0 && self.at_end(self.viewport);
+        // Forgotten twice before a `window` (a width and a font size): the place of the first one is the one to keep.
+        let keep = self.keep.or_else(|| {
+            let index = self.index_at(self.offset)?;
+            Some(Keep { index, inner: self.offset - self.y_of(index), height: i64::from(self.height_of(index)).max(1) })
+        });
         self.heights.fill(None);
         self.rebuild_fen();
-        if let Some((index, screen)) = anchor {
-            self.offset = (self.y_of(index) - screen).max(0);
+        if at_end {
+            self.keep = None;
+            self.offset = self.max_offset(self.viewport);
+        } else if let Some(keep) = keep {
+            // Until measured the paragraph has the estimate: the view is put in it at the same fraction of that.
+            self.offset = self.y_of(keep.index) + keep.inner * i64::from(self.estimate) / keep.height;
+            self.keep = Some(keep);
         }
     }
 
@@ -279,12 +312,14 @@ impl Pager {
     /// The offset is clamped to `[0, total - viewport]`.
     pub fn scroll_by(&mut self, dy: i64, viewport: i32) {
         self.viewport = viewport;
+        self.keep = None;
         self.offset = self.offset.saturating_add(dy);
         self.clamp_offset(viewport);
     }
 
     pub fn scroll_to_end(&mut self, viewport: i32) {
         self.viewport = viewport;
+        self.keep = None;
         self.offset = self.max_offset(viewport);
     }
 
@@ -305,13 +340,28 @@ impl Pager {
         self.viewport = viewport;
         let view = i64::from(viewport.max(0));
         let margin = i64::from(margin.max(0));
+        // A kept place: its paragraph is measured first, the view goes to the same fraction of it. The estimates of the paragraphs
+        // below it say nothing yet about where the end is: the first pass neither clamps nor counts the view as standing at the end.
+        let mut settling = false;
+        if let Some(keep) = self.keep.take().filter(|k| k.index < self.items.len()) {
+            if self.heights[keep.index].is_none() {
+                let height = measure(&self.items[keep.index], self.width);
+                self.set_height(keep.index, height);
+            }
+            let height = i64::from(self.height_of(keep.index));
+            self.offset = self.y_of(keep.index) + (keep.inner * height / keep.height).min(height);
+            settling = true;
+        }
         loop {
-            self.clamp_offset(viewport);
+            if !settling {
+                self.clamp_offset(viewport);
+            }
             let Some(anchor) = self.index_at(self.offset) else {
                 self.offset = 0;
                 break;
             };
-            let pinned = self.offset > 0 && self.offset >= self.total() - view;
+            let pinned = !settling && self.offset > 0 && self.offset >= self.total() - view;
+            settling = false;
             let (lo, hi) = (self.offset - margin, self.offset + view + margin);
             let todo: Vec<usize> = self
                 .placed_range(lo, hi)
@@ -333,6 +383,7 @@ impl Pager {
                 self.offset = self.max_offset(viewport);
             }
         }
+        self.clamp_offset(viewport);
         let lo = self.offset - margin;
         let hi = self.offset + view + margin;
         Window {
@@ -440,6 +491,7 @@ impl Pager {
             return;
         };
         self.viewport = viewport;
+        self.keep = None;
         self.current = Some(hit);
         let item = found.item;
         if self.heights[item].is_none() {

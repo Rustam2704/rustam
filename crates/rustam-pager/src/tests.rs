@@ -125,10 +125,12 @@ fn set_width_remeasures_and_keeps_anchor() {
     p.set_width(25);
     let (narrow, calls) = win(&mut p, 400, 100);
     assert!(calls > 0);
-    assert_eq!(p.y_of(anchor) - p.offset(), screen);
     let new_height = narrow.items.iter().find(|it| it.index == anchor).unwrap().height;
     assert_eq!(new_height, lines(p.item(anchor), 25));
     assert!(new_height >= old_height);
+    // The same fraction of the paragraph is above the view (its text is wrapped otherwise: px are not kept, the place in it is).
+    assert_eq!(p.index_at(p.offset()), Some(anchor));
+    assert!((p.offset() - p.y_of(anchor) - (-screen) * i64::from(new_height) / i64::from(old_height)).abs() <= 1);
 
     p.set_width(25);
     let (_, again) = win(&mut p, 400, 100);
@@ -158,11 +160,11 @@ fn new_metrics_keep_the_first_visible_paragraph_and_the_current_hit() {
     p.search("x", false);
     p.scroll_by(20_000, 400);
     win(&mut p, 400, 100);
-    let (anchor, screen) = p.first_visible().unwrap();
+    let (anchor, _) = p.first_visible().unwrap();
     assert!(anchor > 0 && p.set_current_hit(7) && !p.set_current_hit(p.hits().len()));
 
     p.set_metrics(140, 6);
-    assert_eq!(p.first_visible(), Some((anchor, screen)), "the same paragraph at the same place");
+    assert_eq!(p.first_visible().map(|f| f.0), Some(anchor), "the same paragraph at the top");
     let (_, calls) = win(&mut p, 400, 100);
     assert!(calls > 0, "the heights are measured again");
     assert_eq!(p.first_visible().map(|f| f.0), Some(anchor));
@@ -431,4 +433,63 @@ fn measure_100k() {
         "pager 100k: set_items {set_items:?}; 1000 window {windows:?} ({measured} measurements); \
          search {search:?} ({found} hits)"
     );
+}
+
+/// Forty tall paragraphs (200 lines each): their estimates (100) are far below their heights, so a place deep inside one of them
+/// is past the estimated end of the whole text until it is measured.
+fn tall(n: usize) -> Pager {
+    let mut p = Pager::new(100, 4);
+    p.set_width(50);
+    p.set_items((0..n).map(|i| text_item(i as u64, &"x".repeat(10_000 + i))).collect());
+    p
+}
+
+#[test]
+fn a_place_deep_inside_a_tall_paragraph_survives_forgotten_heights() {
+    let mut p = tall(40);
+    p.scroll_to_end(400);
+    win(&mut p, 400, 100);
+    p.scroll_by(-15_000, 400);
+    win(&mut p, 400, 100);
+    let (anchor, screen) = p.first_visible().unwrap();
+    let before = p.y_of(anchor) - p.offset();
+    assert!(anchor < 39 && screen < -500, "deep inside a paragraph: {anchor} {screen}");
+
+    for width in [30, 80, 50] {
+        p.set_width(width);
+        win(&mut p, 400, 100);
+        assert_eq!(p.first_visible().map(|f| f.0), Some(anchor), "width {width}: the same paragraph at the top");
+        assert!(!p.at_end(400), "width {width}: not sent to the end");
+    }
+    // Back at the first width the same place, to a line.
+    assert!((p.y_of(anchor) - p.offset() - before).abs() <= 20, "{} {before}", p.y_of(anchor) - p.offset());
+    p.forget_heights();
+    p.forget_heights();
+    win(&mut p, 400, 100);
+    assert_eq!(p.first_visible().map(|f| f.0), Some(anchor), "forgotten twice before the window");
+}
+
+#[test]
+fn forgotten_heights_at_the_end_stay_at_the_end() {
+    let mut p = tall(40);
+    p.scroll_to_end(400);
+    win(&mut p, 400, 100);
+    p.set_width(30);
+    win(&mut p, 400, 100);
+    assert!(p.at_end(400));
+    assert_eq!(p.offset(), p.total() - 400, "the last line is at the bottom of the view");
+}
+
+#[test]
+fn another_placing_of_the_view_takes_the_kept_place_away() {
+    let mut p = tall(40);
+    p.scroll_to_end(400);
+    win(&mut p, 400, 100);
+    p.scroll_by(-15_000, 400);
+    win(&mut p, 400, 100);
+    p.forget_heights();
+    p.scroll_by(i64::MIN / 2, 400);
+    assert_eq!(p.offset(), 0);
+    win(&mut p, 400, 100);
+    assert_eq!(p.offset(), 0, "the scroll to the top was not undone by the old place");
 }
