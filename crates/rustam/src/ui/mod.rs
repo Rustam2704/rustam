@@ -316,15 +316,49 @@ pub struct Ui {
     icons: icons::Cache,
     /// The tooltip that waits or is shown: the only copy of that fact (see `tooltip.rs`).
     tip: tooltip::Tip,
+    /// The folders of the program: built once in `main`, handed from here to every part that reads or writes them.
+    places: Arc<rustam_data::load::Places>,
 }
 impl Ui {
+    /// A window that has the folders of the program in `places` (built once, in `main`): the one value every part of the
+    /// window takes its folders from.
+    pub fn with_places(places: Arc<rustam_data::load::Places>, model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>) -> Self {
+        Self::with_places_at(places, model, stats, render_stats, script, Instant::now())
+    }
+    /// A test window: its folders are under a root that does not exist, so no test reads or writes the owner's folders.
+    #[cfg(test)]
     pub fn new(model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>) -> Self {
         Self::new_at(model, stats, render_stats, script, Instant::now())
     }
+    #[cfg(test)]
     pub fn new_at(model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>, now: Instant) -> Self {
+        let places = Arc::new(rustam_data::load::Places::under(std::path::Path::new("/nonexistent/rustam-test")));
+        Self::with_places_at(places, model, stats, render_stats, script, now)
+    }
+    /// The folders this window reads and writes.
+    #[cfg(test)]
+    pub fn places(&self) -> &Arc<rustam_data::load::Places> { &self.places }
+    /// A test that has real folders of a test directory gives them here, before it uses the window.
+    #[cfg(test)]
+    pub(crate) fn set_places(&mut self, places: Arc<rustam_data::load::Places>) {
+        self.link.hooks.plugin = launch::plugin_hook(&places, false);
+        self.link.trusts.work = trust::work_for(places.clone());
+        self.places = places;
+    }
+    /// The folders of a test's copy `root`, as the child process of a "copy" test is started with them (`XDG_*` and
+    /// `RUSTAM_CLAUDE_DIR` under `root`).
+    #[cfg(test)]
+    pub(crate) fn copy_places(root: &std::path::Path) -> rustam_data::load::Places {
+        let paths = rustam_data::load::Paths { config: root.join("cfg/rustam"), cache: root.join("cache/rustam"), claude: root.join("claude") };
+        rustam_data::load::Places { paths, data: root.join("data/rustam"), home: Some(root.to_path_buf()), claude_json: root.join(".claude.json"), user_cache: Some(root.join("cache")), user_data: Some(root.join("data")), ..rustam_data::load::Places::under(root) }
+    }
+    fn with_places_at(places: Arc<rustam_data::load::Places>, model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>, now: Instant) -> Self {
         let state = ViewState::default();
+        let mut link = launch::Link::default();
+        link.hooks.plugin = launch::plugin_hook(&places, false);
+        link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, link, places, inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -335,13 +369,14 @@ impl Ui {
     /// process was started without `--instance` (it holds the hub's name on the bus), so the real folders are its own.
     /// The right to write is the registry gate's (`Gate::real`); the loads write the index cache and the input-redo
     /// plugin is written with it, a window without it only reads.
-    pub fn live_data(&mut self, paths: rustam_data::load::Paths, main_window: bool) {
-        self.registry = registry::Gate::real(paths.clone(), main_window);
+    pub fn live_data(&mut self, main_window: bool) {
+        let places = self.places.clone();
+        self.registry = registry::Gate::real(places.clone(), main_window);
         let may_write = self.registry.may_write();
-        self.link.hooks.plugin = launch::plugin_hook(may_write);
-        self.data = Some(Data::new(paths.clone(), may_write, self.stats.clone()));
-        self.model = Model::loading(); self.account = account::Strip::default(); self.usage.go_live();
-        self.trash.go_live(paths, main_window);
+        self.link.hooks.plugin = launch::plugin_hook(&places, may_write);
+        self.data = Some(Data::new(places.clone(), may_write, self.stats.clone()));
+        self.model = Model::loading(); self.account = account::Strip::default(); self.usage.go_live(places.clone());
+        self.trash.go_live(places, main_window);
         self.root = self.compose(self.work_rect(&self.laid));
     }
     /// Show a new model: rebuild only when it differs from the shown one.
@@ -806,7 +841,7 @@ impl Content for Ui {
         self.deleting.stops.attach(handle);
         self.registry.attach(handle);
         if self.data.is_some() {
-            if let Some(why) = self.account.ask() { self.toast_error(format!("Could not read the account: {why}"), cx); }
+            if let Some(why) = self.account.ask(&self.places) { self.toast_error(format!("Could not read the account: {why}"), cx); }
             self.usage.startup(cx.now());
         }
         if let Some(data) = &mut self.data { data.attach(handle); }
@@ -1467,6 +1502,15 @@ mod tests {
         assert!(cx.take_quit());
     }
     #[test]
+    fn a_test_window_has_places_under_a_root_that_does_not_exist() {
+        let ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let root = std::path::Path::new("/nonexistent/rustam-test");
+        let places = ui.places();
+        assert!(places.paths.config.starts_with(root) && places.paths.cache.starts_with(root) && places.paths.claude.starts_with(root));
+        assert!(places.data.starts_with(root) && places.claude_json.starts_with(root));
+        assert!(places.home.as_deref().is_some_and(|home| home.starts_with(root)));
+    }
+    #[test]
     fn leaving_writes_the_state_and_lets_the_sessions_go_without_a_word() {
         let (mut ui, mut cx, sent) = with_session();
         let path = state_path("leave");
@@ -1475,7 +1519,7 @@ mod tests {
         ui.floating_size(Size { w: 1000, h: 700 }, &mut cx);
         assert!(!path.exists(), "the change waits for its time");
         let dir = super::test_dir::TestDir::new("u-k1", "leave");
-        ui.data = Some(Data::new(rustam_data::load::Paths { config: dir.join("config"), cache: dir.join("cache"), claude: dir.join("claude") }, false, Arc::new(UiStats::default())));
+        ui.data = Some(Data::for_paths(rustam_data::load::Paths { config: dir.join("config"), cache: dir.join("cache"), claude: dir.join("claude") }, false, Arc::new(UiStats::default())));
         ui.close();
         let file = rustam_state::Store::open(path.to_path_buf()).0.state().clone();
         assert_eq!(file.window_size, Some([1000, 700]), "written at once, not at its time");

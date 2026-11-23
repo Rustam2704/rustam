@@ -360,6 +360,9 @@ mod tests {
         let p = parent(&r);
         run(&mut r, &format!("new-project;dialog-field 0 {};dialog-field 1 quiet;dialog-key tab;dialog-key space", p.display()));
         assert!(!form(&r).start_session, "Space on the flag turned it off");
+        // Enter on the flag neither turns it over nor creates the project: the dialog stays as it is (the old hub's rule).
+        run(&mut r, "dialog-key enter");
+        assert!(!form(&r).start_session && !p.join("quiet").exists(), "Enter on the flag does nothing");
         click(&mut r, button_key(2));
         assert!(form(&r).start_session, "a click turns it back on");
         click(&mut r, button_key(2));

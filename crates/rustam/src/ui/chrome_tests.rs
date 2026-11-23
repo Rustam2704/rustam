@@ -17,7 +17,7 @@ fn pool(name: &str, short: &str, percent: f64, share: Option<f64>) -> Pool {
 /// A window that reads the real sources (so it asks for them), with nothing started: the requests are recorded.
 fn rig() -> (Ui, Cx) {
     let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
-    ui.usage.go_live();
+    ui.usage.go_live(ui.places().clone());
     ui.account = account::Strip::default();
     let mut cx = Cx::default();
     ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
@@ -66,7 +66,8 @@ fn the_bar_says_account_until_the_read_comes_and_then_the_name_the_letter_and_th
 fn the_account_is_asked_for_once() {
     let mut strip = account::Strip::default();
     assert!(!strip.asked);
-    strip.ask(); strip.ask();
+    let places = std::sync::Arc::new(rustam_data::load::Places::under(std::path::Path::new("/nonexistent/rustam-test")));
+    strip.ask(&places); strip.ask(&places);
     assert!(strip.asked);
     assert!(account::Strip::sample().asked, "the sample reads nothing");
 }
@@ -204,7 +205,8 @@ fn the_sample_window_asks_for_nothing_and_shows_a_made_up_account_and_two_limits
     ui.run_script(ScriptAction::UsageOpen, &mut cx);
     assert!(ui.usage.asked.is_empty());
     assert!(has(&ui, "5h") && has(&ui, "Week") && has(&ui, "23%") && has(&ui, "41%"));
-    ui.account.ask();
+    let places = ui.places().clone();
+    ui.account.ask(&places);
     assert!(ui.account.asked);
 }
 #[test]

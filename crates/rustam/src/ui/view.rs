@@ -212,15 +212,15 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         item.behave.tooltip = Some(s.name.clone());
         (ROW_H,match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item })
     };
-    if !open.is_empty() {
-        out.push((HEAD_H,super::widgets::section_title(Key::from_text("open-header"), "Open")));
-        // The open rows are dragged to a new place (the order of the tabs); the line shows where a drop would put the row.
-        out.extend(open.into_iter().map(|s| {
-            let (h, mut item) = row(s);
-            if lane.drags(s.id) { item.behave.drag = true; item = lane.look(s.id, item); }
-            (h, match lane.line.filter(|slot| slot.row == s.id) { Some(slot) => super::reorder::mark(item, slot.after), None => item })
-        }));
-    }
+    // "Open" is there always, with nothing under it too, as "Sessions" below (the old hub's `workspace.rs:402` puts its
+    // band before it looks at the tabs).
+    out.push((HEAD_H,super::widgets::section_title(Key::from_text("open-header"), "Open")));
+    // The open rows are dragged to a new place (the order of the tabs); the line shows where a drop would put the row.
+    out.extend(open.into_iter().map(|s| {
+        let (h, mut item) = row(s);
+        if lane.drags(s.id) { item.behave.drag = true; item = lane.look(s.id, item); }
+        (h, match lane.line.filter(|slot| slot.row == s.id) { Some(slot) => super::reorder::mark(item, slot.after), None => item })
+    }));
     // "Sessions" folds the saved conversations and the delegates' runs with their own fold (the old hub's rule: the fold
     // of the runs is there only while "Sessions" is open); both are folded until clicked. The header is there always, with
     // nothing under it too (the old hub's `workspace.rs:448`).
@@ -468,19 +468,19 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     project_head.size.w = fill(); project_head.size.h = fixed(TOP_H);
     project_head.children.push(project_top);
     let mut project_children = vec![project_head];
-    let mut head = TOP_H;
+    let head = TOP_H;
     let note = [model.note.as_deref(), state.note.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
     if !note.is_empty() && !state.project_folded {
-        // Wrapped to the panel's width, up to three lines (11 px text: about 6 px a letter, 14 px a line); the whole text is the tooltip.
-        let chars_per_line = (((state.shown_columns().0.shown() - 20.0) / 6.0).floor() as usize).max(1);
-        let lines = (note.chars().count().div_ceil(chars_per_line)).clamp(1, 3) as f32;
-        let height = lines * 13.0 + 2.0;
-        let mut line = text(Key::from_text("registry-note"), note.clone(), rgba(240, 138, 60), 11.0, true);
+        // Wrapped to the panel's width and as high as its lines: the layout measures the text in the width of the column
+        // (a wrapped text of a column is as high as its content). The whole text is the tooltip too.
+        let mut line = text(Key::from_text("registry-note"), note.clone(), rgba(240, 138, 60), 11.0, false);
         if let Kind::Leaf(Leaf::Text(spec)) = &mut line.kind { spec.wrap = true; }
-        line.size.h = fixed(height); line.style.padding.left = 12.0; line.style.padding.right = 8.0; line.behave.tooltip = Some(note);
-        project_children.push(line); head += height;
+        line.size.w = fill(); line.style.padding = Edges { left: 12.0, top: 0.0, right: 8.0, bottom: 2.0 }; line.behave.tooltip = Some(note);
+        project_children.push(line);
     }
     let strip_height = if chrome.strip.is_some() { super::account::BAR } else { 0.0 };
+    // The list below fills what the note leaves (its node's height is `fill`); this height only bounds the rows made for
+    // it, so without the note's height it is never too small.
     let project_height = (state.viewport.h - rustam_tree::logical_px(head + strip_height, scale)).max(0);
     // With a query the results take the place of the sections; the rail ignores the query.
     let project_entries = if state.project_folded { project_rail_entries(model, state) } else { chrome.search_rows.take().unwrap_or_else(|| section_entries(model, state, &chrome.reorder.pinned)) };
@@ -614,8 +614,14 @@ pub(super) mod delegate_tests {
         model.note = Some(text.into());
         let r = rig(model);
         let line = r.ui.laid.get(Key::from_text("registry-note")).unwrap();
-        assert!(line.rect.h > 20, "more than one line: {}", line.rect.h);
         assert_eq!(line.behave.tooltip.as_deref(), Some(text));
+        // The height is the layout's: the node is a wrapped text as high as its content (a test has no font, so its
+        // text measures one line; the lines themselves are seen on the rig), never a number counted from its letters.
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        let tree = view(&r.ui.model, &r.ui.state);
+        let node = find(&tree, Key::from_text("registry-note")).unwrap();
+        assert!(matches!(&node.kind, Kind::Leaf(Leaf::Text(spec)) if spec.wrap && !spec.ellipsis));
+        assert_eq!((node.size.h.rule, node.size.w.rule), (rustam_tree::SizeRule::Content, rustam_tree::SizeRule::Fill(1)));
     }
     #[test]
     fn a_row_has_the_name_as_its_tooltip_and_a_row_without_a_second_line_has_no_node_for_it() {
@@ -654,6 +660,26 @@ pub(super) mod delegate_tests {
         assert!(!head.behave.hover && !head.behave.click && head.style.fill.as_ref().is_some_and(|f| f.hover.is_none()), "no action, no highlight");
         // The folding headings keep theirs.
         assert!(label(&entries, Key::from_text("sessions-header")).is_some_and(|l| l.starts_with('▸')));
+    }
+    #[test]
+    fn a_project_without_sessions_still_has_the_open_and_sessions_headings() {
+        let mut model = Model::sample();
+        model.sessions.clear();
+        let entries = session_entries(&model, &ViewState::default(), &crate::ui::reorder::Lane::default());
+        let keys: Vec<_> = entries.iter().map(|(_, n)| n.key).collect();
+        assert_eq!(keys[..3], [Key::from_text("overview"), Key::from_text("open-header"), sessions_header_key()]);
+    }
+    #[test]
+    fn the_list_of_projects_starts_where_the_note_ends_and_ends_above_the_account_bar() {
+        let mut model = Model::sample();
+        model.note = Some("Could not read the registry: the file /home/someone/.config/rustam/projects.json holds a line that is no JSON at all, at line 1 column 1; nothing is written until it is repaired".into());
+        let r = rig(model);
+        let note = r.ui.laid.get(Key::from_text("registry-note")).unwrap().rect;
+        let list = r.ui.laid.get(PROJECT_SCROLL).unwrap().rect;
+        let strip = r.ui.laid.get(crate::ui::account::bar_key()).map(|s| s.rect.y).unwrap_or(r.ui.state.viewport.h);
+        assert!(note.h > 0, "the note has the height the layout measured");
+        assert_eq!(list.y, note.y + note.h, "the list starts where the note ends");
+        assert!(list.y + list.h <= strip, "and ends above the account bar: {} + {} > {strip}", list.y, list.h);
     }
     #[test]
     fn delegates_stand_under_their_fold_folded_and_an_open_one_stands_with_the_open_rows() {

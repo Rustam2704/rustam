@@ -216,12 +216,13 @@ impl Dialog {
                 *focus = if back { (*focus + n - 1) % n } else { (*focus + 1) % n };
                 return Reaction::Stay(true);
             }
-            // Enter on the flag of a new project turns it over, as Space does.
+            // Enter on the flag of a new project does nothing, as in the old hub: only Space turns a GTK check button
+            // over, and its dialog has no default button for Enter to press (`new_project.rs`: Enter is the fields').
             0xff0d | 0xff8d if !matches!(self, Dialog::NewProject(form) if form.focus == super::new_project::FOCUS_CHECK) => return self.activate(),
             _ => {}
         }
         if let Dialog::NewProject(form) = self && form.focus >= super::new_project::FOCUS_CHECK {
-            if form.focus == super::new_project::FOCUS_CHECK && matches!(keysym, 0x20 | 0xff0d | 0xff8d) { form.start_session = !form.start_session; return Reaction::Stay(true); }
+            if form.focus == super::new_project::FOCUS_CHECK && keysym == 0x20 { form.start_session = !form.start_session; return Reaction::Stay(true); }
             if form.focus == FOCUS_CHOOSE && keysym == 0x20 { return Reaction::Run(DialogAct::Choose, None); }
             return Reaction::Stay(false);
         }

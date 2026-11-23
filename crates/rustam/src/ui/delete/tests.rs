@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use rustam_client::sessions::SessionEvent;
-use rustam_data::load::Paths;
 use rustam_data::store::BgSession;
 use rustam_data::write::{self, Registry};
 use rustam_proto::frame::Message;
@@ -206,7 +205,7 @@ fn deleting_a_project_asks_with_the_originals_words_and_shows_the_home_project_a
     run(&mut r, "overview-delete");
     let (title, body) = alert(&r);
     assert_eq!(title, "Delete project p?");
-    assert_eq!(body, format!("The folder {} is moved to the Trash and its Claude session history to {}.", r.dir.display(), rustam_data::store::sessions_fs::trash_root(&rustam_data::load::Places::from_env()).display()));
+    assert_eq!(body, format!("The folder {} is moved to the Trash and its Claude session history to {}.", r.dir.display(), rustam_data::store::sessions_fs::trash_root(r.ui.places()).display()));
     let Some(Dialog::Alert { buttons, focus, .. }) = r.ui.dialog.clone() else { unreachable!() };
     assert!(buttons[1].danger && buttons[1].label == "Delete" && focus == 0, "Cancel is the default");
     r.ui.dialog_button(1, &mut r.cx);
@@ -271,13 +270,14 @@ fn a_project_deleted_in_a_copy_goes_to_the_trash_with_its_conversations() { in_c
 #[ignore = "run by a_project_deleted_in_a_copy_goes_to_the_trash_with_its_conversations in a child process with copied folders"]
 fn project_in_the_copy() {
     let Some(home) = std::env::var_os(COPY).map(PathBuf::from) else { return };
-    let paths = Paths::from_env();
+    let places = crate::ui::Ui::copy_places(&home);
+    let paths = places.paths.clone();
     assert!(paths.config.starts_with(&home) && paths.cache.starts_with(&home) && paths.claude.starts_with(&home), "only the copy is written");
     let work = home.join("work").canonicalize().unwrap();
     let (b, c) = (work.join("b"), work.join("c"));
     for p in [&b, &c] { fs::create_dir_all(p).unwrap(); }
     fs::write(b.join("notes.txt"), "kept in the Trash").unwrap();
-    let mut seed = Registry::open(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &write::access(&paths, false)).expect("the copy may be written");
+    let mut seed = Registry::open(&places, &write::access(&paths, false)).expect("the copy may be written");
     for p in [&b, &c] { seed.register_project(p).unwrap(); }
     drop(seed);
     // The conversation `conv-d` of project b, last written two minutes ago.
@@ -293,7 +293,9 @@ fn project_in_the_copy() {
     model.sessions = vec![SessionRow { id: 7, project_id: 1, name: "d".into(), subtitle: String::new(), live: false, status: Status::Idle, time: String::new(), terminal: None, card: None, own: None, claude: Some("conv-d".into()), transcript: Some(file.clone()), foreign_pid: None }];
     model.background.clear();
     r.ui.apply_model(model, &mut r.cx);
-    r.ui.registry = Gate::real(paths.clone(), false);
+    let places = std::sync::Arc::new(places);
+    r.ui.set_places(places.clone());
+    r.ui.registry = Gate::real(places, false);
     assert_eq!(r.ui.registry.why_delete_off(), None, "copies of every folder: deleting is allowed");
     r.ui.state.selected_project = 1;
     r.ui.state.selected_session = None;

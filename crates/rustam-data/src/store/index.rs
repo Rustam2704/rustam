@@ -210,8 +210,11 @@ pub fn parse_session(path: &Path) -> io::Result<SessionMeta> {
     read_window(path, size.saturating_sub(LAST), LAST.min(size), size > LAST, &mut state, false, false)?;
     if size < COUNT_LIMIT {
         let mut counter = ParseState::default();
-        read_window(path, 0, size, false, &mut counter, false, true)?;
+        // The pass that counts reads the whole file: the first prompt it meets is the conversation's when the first
+        // window held none (its records were Claude Code's own, or one record filled it) — else the title is the file's id.
+        read_window(path, 0, size, false, &mut counter, true, true)?;
         state.count = counter.count;
+        if state.first.is_empty() { state.first = counter.first; }
     } else { state.count = -1; }
     let id = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let activity = state.activity.or(state.started).unwrap_or_else(|| Utc.timestamp_opt(0,0).single().unwrap());
@@ -422,6 +425,50 @@ mod tests {
         assert!(written["entries"].get(path.to_string_lossy().as_ref()).is_some());
     }
 
+    /// A conversation whose first 256 KiB are Claude Code's own records is still called by what the user first said.
+    #[test]
+    fn the_first_prompt_beyond_the_first_window_is_the_title() {
+        let root = crate::test_dir::TestDir::new("index", "the_first_prompt_beyond_the_first_window");
+        let (_, path) = transcript(&root, "-w-alpha", "late");
+        let filler = "x".repeat(4000);
+        let mut text = String::new();
+        for _ in 0..80 { text.push_str(&line("user", "late", &format!("<task-notification>{filler}</task-notification>"))); }
+        assert!(text.len() as u64 > FIRST);
+        text.push_str(&line("user", "late", "what the user asked"));
+        text.push_str(&line("assistant", "late", "the answer"));
+        fs::write(&path, text).unwrap();
+        let session = parse_session(&path).unwrap();
+        assert_eq!((session.title.as_str(), session.first_prompt.as_str(), session.last_text.as_str()), ("what the user asked", "what the user asked", "the answer"));
+        assert_eq!(session.msg_count, 82);
+    }
+    /// Many transcripts read at once (the scan after the cache's version changed): every one has its own answer, a path
+    /// that is no file costs only itself, and the list is the one a scan from the cache gives.
+    #[test]
+    fn many_transcripts_read_at_once_give_each_its_own_session() {
+        let root = crate::test_dir::TestDir::new("index", "many_transcripts_read_at_once");
+        let mut dir = PathBuf::new();
+        for n in 0..60 {
+            let (project, path) = transcript(&root, "-w-alpha", &format!("id-{n:02}"));
+            fs::write(&path, line("user", &format!("id-{n:02}"), &format!("text {n:02}"))).unwrap();
+            dir = project;
+        }
+        let cache = root.join("index.json");
+        let dirs = [dir];
+        let mut paths: Vec<PathBuf> = (0..60).map(|n| dirs[0].join(format!("id-{n:02}.jsonl"))).collect();
+        paths.insert(30, dirs[0].join("gone.jsonl"));
+        let read = parse_side_by_side(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+        let ids: Vec<_> = read.iter().map(|s| s.as_ref().map(|s| s.id.clone())).collect();
+        let mut expected: Vec<_> = (0..60).map(|n| Some(format!("id-{n:02}"))).collect();
+        expected.insert(30, None);
+        assert_eq!(ids, expected, "each answer at its path's place");
+        let key = |list: &[SessionMeta]| { let mut k: Vec<_> = list.iter().map(|s| (s.id.clone(), s.first_prompt.clone())).collect(); k.sort(); k };
+        let (first, stats) = scan_project_dirs(&dirs, &cache, true);
+        assert_eq!((first.len(), stats.hits), (60, 0));
+        assert!(first.iter().all(|s| s.first_prompt == format!("text {}", &s.id[3..])), "no session has another's text");
+        let (again, stats) = scan_project_dirs(&dirs, &cache, true);
+        assert_eq!(stats.hits, 60, "all of them are in the cache now");
+        assert_eq!(key(&again), key(&first));
+    }
     #[test]
     fn a_cache_of_another_version_is_rebuilt() {
         for other in [1u32, 99] {

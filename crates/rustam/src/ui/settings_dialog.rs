@@ -21,7 +21,6 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use calloop::{LoopHandle, channel};
-use rustam_data::load::Paths;
 use rustam_data::restore::{self, TrashEntry, TrashList, Restored};
 use rustam_data::store::sessions_fs;
 use rustam_data::write::{self, Access};
@@ -54,28 +53,28 @@ pub fn human_size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-fn sizes(usage: sessions_fs::TrashUsage) -> Sizes { Sizes { entries: usage.entries, bytes: usage.bytes, root: sessions_fs::trash_root(&rustam_data::load::Places::from_env()) } }
-fn count_now() -> Done {
-    Done::Counted(std::panic::catch_unwind(|| sizes(sessions_fs::trash_usage(&rustam_data::load::Places::from_env()))).map_err(|_| COUNT_FAILED.to_owned()))
+fn sizes(places: &rustam_data::load::Places, usage: sessions_fs::TrashUsage) -> Sizes { Sizes { entries: usage.entries, bytes: usage.bytes, root: sessions_fs::trash_root(places) } }
+fn count_now(places: &rustam_data::load::Places) -> Done {
+    Done::Counted(std::panic::catch_unwind(|| sizes(places, sessions_fs::trash_usage(places))).map_err(|_| COUNT_FAILED.to_owned()))
 }
 fn empty_now(folders: &Folders) -> Done {
-    Done::Emptied(match std::panic::catch_unwind(|| write::empty_trash(&rustam_data::load::Places { paths: folders.0.clone(), ..rustam_data::load::Places::from_env() }, folders.1)) {
-        Ok(Ok(removed)) => Ok(sizes(removed)),
+    Done::Emptied(match std::panic::catch_unwind(|| write::empty_trash(&folders.0, folders.1)) {
+        Ok(Ok(removed)) => Ok(sizes(&folders.0, removed)),
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err(WORKER_STOPPED.to_owned()),
     })
 }
-fn list_now() -> Done {
-    Done::Listed(std::panic::catch_unwind(|| restore::list_in(&sessions_fs::trash_root(&rustam_data::load::Places::from_env()))).map_err(|_| WORKER_STOPPED.to_owned()))
+fn list_now(places: &rustam_data::load::Places) -> Done {
+    Done::Listed(std::panic::catch_unwind(|| restore::list_in(&sessions_fs::trash_root(places))).map_err(|_| WORKER_STOPPED.to_owned()))
 }
 fn restore_now(folders: &Folders, entry: &TrashEntry) -> Done {
-    Done::Restored(match std::panic::catch_unwind(|| write::restore_from_trash(&rustam_data::load::Places { paths: folders.0.clone(), ..rustam_data::load::Places::from_env() }, folders.1, entry)) {
+    Done::Restored(match std::panic::catch_unwind(|| write::restore_from_trash(&folders.0, folders.1, entry)) {
         Ok(Ok(restored)) => Ok(restored), Ok(Err(error)) => Err(error.to_string()), Err(_) => Err(WORKER_STOPPED.to_owned()),
     })
 }
 
 /// The folders of the window the emptying is checked against again, and whether it is the main window.
-type Folders = (Paths, bool);
+type Folders = (std::sync::Arc<rustam_data::load::Places>, bool);
 
 /// The right to empty and the one worker of the trash.
 #[derive(Default)]
@@ -103,10 +102,10 @@ pub struct Trash {
 impl Trash {
     /// The window reads real data from `paths`: counting is on, and the rule of emptying (`write::empty_trash_access`,
     /// with the store's trash) says whether emptying is allowed to this window (`main_window`).
-    pub fn go_live(&mut self, paths: Paths, main_window: bool) {
-        let access = write::empty_trash_access(&paths, main_window, &sessions_fs::trash_root(&rustam_data::load::Places::from_env()));
+    pub fn go_live(&mut self, places: std::sync::Arc<rustam_data::load::Places>, main_window: bool) {
+        let access = write::empty_trash_access(&places.paths, main_window, &sessions_fs::trash_root(&places));
         self.go_live_as(&access);
-        self.folders = Some((paths, main_window));
+        self.folders = Some((places, main_window));
     }
     /// Counting is on, and `access` says whether emptying is allowed (a test gives it directly).
     fn go_live_as(&mut self, access: &Access) {
@@ -130,11 +129,15 @@ impl Trash {
         self.busy = true;
         let folders = self.folders.clone();
         std::thread::spawn(move || { let _ = tx.send(match (job, folders) {
-            (Job::Count, _) => count_now(),
+            (Job::Count, Some(folders)) => count_now(&folders.0),
             (Job::Empty, Some(folders)) => empty_now(&folders),
+            // Not live on real folders (`go_live_as` alone): there are no folders to count in.
+            (Job::Count, None) => Done::Counted(Err(NO_FOLDERS.to_owned())),
             // Not live on real folders (`go_live_as` alone): the emptying has no folders to be checked against.
             (Job::Empty, None) => Done::Emptied(Err(NO_FOLDERS.to_owned())),
-            (Job::List, _) => list_now(),
+            (Job::List, Some(folders)) => list_now(&folders.0),
+            // Not live on real folders (`go_live_as` alone): there is no trash to list.
+            (Job::List, None) => Done::Listed(Err(NO_FOLDERS.to_owned())),
             (Job::Restore(entry), Some(folders)) => restore_now(&folders, &entry),
             (Job::Restore(_), None) => Done::Restored(Err(NO_FOLDERS.to_owned())),
         }); });
@@ -348,7 +351,7 @@ impl super::Ui {
     /// still asked of `Trash`, which the sample window refuses.
     pub(super) fn script_trash_count(&mut self, entries: usize, bytes: u64, cx: &mut crate::app::Cx) {
         if !matches!(self.dialog, Some(Dialog::Settings(_))) { return; }
-        self.trash_done(Done::Counted(Ok(Sizes { entries, bytes, root: sessions_fs::trash_root(&rustam_data::load::Places::from_env()) })), cx);
+        self.trash_done(Done::Counted(Ok(Sizes { entries, bytes, root: sessions_fs::trash_root(&self.places) })), cx);
     }
     /// What the workers finished, taken in `wake`.
     pub(super) fn take_trash(&mut self, cx: &mut crate::app::Cx) {
@@ -435,7 +438,7 @@ mod tests {
     /// A test window on the real folders (nothing of them is opened: the rule only compares the folders).
     fn denied() -> Option<Access> {
         let home = write::real_home().expect("a home folder");
-        let real = Paths { config: home.join(".config/rustam"), cache: home.join(".cache/rustam"), claude: home.join(".claude") };
+        let real = rustam_data::load::Paths { config: home.join(".config/rustam"), cache: home.join(".cache/rustam"), claude: home.join(".claude") };
         Some(write::empty_trash_access(&real, false, &home.join(".local/share/rustam/trash")))
     }
 
@@ -469,14 +472,15 @@ mod tests {
         assert_eq!(ui.toasts.current(), Some((format!("Could not empty the trash: {no_loop}").as_str(), true)));
         assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.state == State::Failed(no_loop.into())), "counted again: failed again, not \"Counting…\"");
         assert_eq!(ui.trash.asked, vec![Job::Count, Job::Empty, Job::Count]);
-        ui.usage.go_live();
+        ui.usage.go_live(ui.places().clone());
         ui.usage.no_loop = true;
         ui.run_script(crate::ui::ScriptAction::UsageOpen, &mut cx);
         assert!(!has(&ui, "Refreshing…"), "the readings failed at once");
         assert!(ui.usage.refresh() && ui.usage.refresh(), "\"Refresh\" is never closed by a reading that cannot answer");
         ui.account.asked = false;
         ui.account.no_loop = true;
-        assert_eq!(ui.account.ask(), Some(no_loop));
+        let places = ui.places().clone();
+        assert_eq!(ui.account.ask(&places), Some(no_loop));
         assert!(!ui.account.asked, "not asked: the window says why instead");
     }
     #[test]

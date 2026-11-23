@@ -89,11 +89,11 @@ impl Source {
         }
     }
     /// The real reading (a file, the network, a program): only a worker thread calls it.
-    fn fetch(self) -> Result<Vec<Pool>, String> {
+    fn fetch(self, places: &rustam_data::load::Places) -> Result<Vec<Pool>, String> {
         match self {
-            Source::Claude => store::fetch_claude(&rustam_data::load::Places::from_env()), Source::Codex => store::fetch_codex(rustam_data::load::Places::from_env().home.as_deref()),
+            Source::Claude => store::fetch_claude(places), Source::Codex => store::fetch_codex(places.home.as_deref()),
             Source::AgySecond => store::fetch_agy("second"), Source::AgyMain => store::fetch_agy("main"),
-            Source::FlowSecond => store::fetch_flow(rustam_data::load::Places::from_env().home.as_deref(), "second"), Source::FlowMain => store::fetch_flow(rustam_data::load::Places::from_env().home.as_deref(), "main"),
+            Source::FlowSecond => store::fetch_flow(places.home.as_deref(), "second"), Source::FlowMain => store::fetch_flow(places.home.as_deref(), "main"),
         }
     }
 }
@@ -184,6 +184,8 @@ pub struct Usage {
     slots: [Slot; 6],
     /// The window reads the real sources (not the `--sample` one).
     live: bool,
+    /// The folders the readings take their places from, given with `go_live`; `None` on the sample window.
+    places: Option<std::sync::Arc<rustam_data::load::Places>>,
     pub open: bool,
     pub picture: Picture,
     inbox: Rc<RefCell<VecDeque<Done>>>,
@@ -221,7 +223,8 @@ impl Usage {
         usage
     }
     /// The window now reads the real sources: what the sample showed goes away.
-    pub fn go_live(&mut self) {
+    pub fn go_live(&mut self, places: std::sync::Arc<rustam_data::load::Places>) {
+        self.places = Some(places);
         self.slots = Default::default(); self.live = true; self.open = false; self.updated = None; self.ring_due = None;
         self.picture.set(Vec::new());
     }
@@ -263,8 +266,12 @@ impl Usage {
             return;
         };
         self.slots[source.index()].reading = true;
+        let places = self.places.clone();
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(|| source.fetch()).unwrap_or_else(|_| Err("worker panicked".into()));
+            let result = match places {
+                Some(places) => std::panic::catch_unwind(|| source.fetch(&places)).unwrap_or_else(|_| Err("worker panicked".into())),
+                None => Err("the window has no folders to read from".into()),
+            };
             let _ = tx.send((source, result));
         });
     }
