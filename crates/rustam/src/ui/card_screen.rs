@@ -10,7 +10,7 @@ pub const SCREEN_ASSET: u64 = 0x4c53_4352;
 
 /// What the picture was made for: the card's screen and the terminal's look at the window's scale.
 #[derive(Clone, PartialEq)]
-struct Made { id: u64, family: String, pt_bits: u64, scale120: u32 }
+struct Made { id: u64, family: String, pt_bits: u64, scale120: u32, font_scale_bits: u64 }
 
 #[derive(Default)]
 pub struct CardScreen {
@@ -23,9 +23,10 @@ impl CardScreen {
     /// there is no card or the card has no screen.
     pub fn prepare(&mut self, card: Option<&Card>, look: &Look, scale120: u32) {
         let Some(screen) = card.and_then(|c| c.screen.as_ref()) else { self.made = None; return };
-        let key = Made { id: screen.id, family: look.family.clone(), pt_bits: look.pt.to_bits(), scale120 };
+        let key = Made { id: screen.id, family: look.family.clone(), pt_bits: look.pt.to_bits(), scale120, font_scale_bits: screen.font_scale.to_bits() };
         if self.made.as_ref().is_some_and(|(made, _)| *made == key) { return; }
-        self.made = crate::term::glyphs_at(look, scale120, 1.0).ok().and_then(|mut glyphs| {
+        // The tab's own font scale (Ctrl+wheel): the card shows the screen as it was.
+        self.made = crate::term::glyphs_at(look, scale120, screen.font_scale).ok().and_then(|mut glyphs| {
             let picture = crate::term::last_screen::render(&screen.screen, &mut glyphs);
             let size = tiny_skia::IntSize::from_wh(picture.width, picture.height)?;
             // The picture is opaque, so its bytes are the same premultiplied or not.
@@ -109,6 +110,24 @@ mod tests {
         assert_eq!(fit(800, 401, 400), (400, 201));
         assert_eq!(fit(300, 100, 400), (300, 100));
         assert_eq!(fit(400, 100, 400), (400, 100));
+    }
+
+    /// A tab that ended with the font scale 1.5 (Ctrl+wheel) has its picture drawn with cells 1.5 times those of a tab at 1.0
+    /// (to the pixel the font rounds to), and a changed scale makes the picture again.
+    #[test]
+    fn the_picture_is_drawn_with_the_font_scale_the_tab_ended_with() {
+        let (look, mut held) = (Look::default(), CardScreen::default());
+        let plain = card(b"hi");
+        let cols = u32::from(plain.screen.as_ref().unwrap().screen.cols);
+        held.prepare(Some(&plain), &look, 120);
+        let (w1, h1) = held.size().expect("the picture");
+        let zoomed = Card { screen: plain.screen.clone().map(|s| s.with_font_scale(1.5)), ..plain.clone() };
+        held.prepare(Some(&zoomed), &look, 120);
+        assert_eq!(held.renders, 2, "the scale is part of the picture's key");
+        let (w2, h2) = held.size().expect("the picture");
+        let (cell1, cell2) = (w1 / cols, w2 / cols);
+        assert!(cell2 > cell1 && cell2.abs_diff(cell1 * 3 / 2) <= 1, "cell {cell1} at 1.0, {cell2} at 1.5");
+        assert!(h2 > h1, "{h1} -> {h2}");
     }
 
     #[test]

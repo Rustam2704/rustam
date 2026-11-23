@@ -636,7 +636,7 @@ impl Context<'_> {
                         .collect();
                     // A flow among the children is as tall as its lines in the width the row gives it (as it is
                     // placed), not as one line: the row's height is taken at those widths.
-                    let flows = node.children.iter().any(|c| c.flex.wrap.is_some_and(|w| w.own_widths));
+                    let flows = node.children.iter().any(|c| c.flex.wrap.is_some_and(|w| w.own_widths) || matches!(&c.kind, Kind::Leaf(Leaf::Text(spec)) if spec.wrap));
                     let h = match child_w {
                         Some(w) if flows => {
                             let lengths = self.linear_lengths(node, w, 0, true);

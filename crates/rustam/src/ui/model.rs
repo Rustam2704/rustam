@@ -74,14 +74,17 @@ pub struct Card {
 /// The last screen of an ended session as the card carries it: its size in cells, its stream, and an identity that
 /// changes with the session or the stream (the key of the picture that is made from it).
 #[derive(Clone, Debug, PartialEq)]
-pub struct ScreenRef { pub id: u64, pub screen: std::sync::Arc<rustam_client::journal::LastScreen> }
+pub struct ScreenRef { pub id: u64, pub screen: std::sync::Arc<rustam_client::journal::LastScreen>, /// The font scale the tab had when it ended (1 when it is not known): the picture is drawn with it.
+    pub font_scale: f64 }
 impl ScreenRef {
     pub fn new(session: &str, screen: &rustam_client::journal::LastScreen) -> Self {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         (session, screen.cols, screen.rows, &screen.bytes).hash(&mut hasher);
-        Self { id: hasher.finish(), screen: std::sync::Arc::new(screen.clone()) }
+        Self { id: hasher.finish(), screen: std::sync::Arc::new(screen.clone()), font_scale: 1.0 }
     }
+    /// The same screen with the font scale its tab had.
+    pub fn with_font_scale(self, font_scale: f64) -> Self { Self { font_scale, ..self } }
 }
 
 #[derive(Clone, Debug, PartialEq)]

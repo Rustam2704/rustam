@@ -184,16 +184,32 @@ fn label(key: &str, value: &str) -> Node { text(Key::from_text(key), value, MUTE
 /// so the pointer on it tells what the line under the title (or the menu's item, when clicked) tells.
 fn button(key: Key, value: &str, on: bool, off: Option<&str>) -> Node {
     let mut n = text_button(key, value);
-    n.size.w = fixed(28.0 + value.chars().count() as f32 * 7.5); n.size.h = fixed(34.0);
-    // The old hub's label of a button ends in "…" when the button is narrower than it (`project_page.rs:105-108`): a
-    // flow narrows a button wider than its line (`flow`).
-    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { spec.ellipsis = true; label.size.w = fill(); }
+    n.size.w = fixed(button_width(value));
+    // At least 34 px; taller when the label goes on to a second line in a work area narrower than the button.
+    n.size.h = AxisRule { rule: SizeRule::Content, min: Some(34.0), max: None };
+    n.style.padding.top = 6.0; n.style.padding.bottom = 6.0;
+    // A button never elides its label: a flow narrows a button wider than its line (`flow`) and the label wraps to the
+    // button's width, so its words are all there (the button's minimum is its label).
+    if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { spec.ellipsis = false; spec.wrap = true; label.size.w = fill(); }
     n.style.fill = Some(Fills { normal: if on { rgba(13, 52, 73) } else { rgba(18, 28, 34) }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
     n.behave.selected = on;
     match off {
         None => n,
         Some(why) => { let mut n = dimmed(n); n.behave.tooltip = Some(why.to_owned()); n }
     }
+}
+/// The width of a button of the page by its label, logical points.
+fn button_width(value: &str) -> f32 { 28.0 + value.chars().count() as f32 * 7.5 }
+/// The room the title keeps beside the badge and the buttons before the buttons go under it: about 8 characters of the title.
+const TITLE_MIN: f32 = 104.0;
+/// The work area's padding on both sides of the page (`page`'s column).
+const PAGE_SIDES: f32 = 32.0 + 24.0;
+/// Whether the buttons beside the title leave it less than `TITLE_MIN` in a work area `work_w` wide (logical points): then
+/// the head is the badge, the title under it in the page's width and the buttons under the title; otherwise the badge,
+/// the title and the buttons are one row.
+fn narrow_head(p: &ProjectRow, work_w: f32) -> bool {
+    let controls = button_width(if p.pinned { "Unpin" } else { "Pin" }) + button_width(if p.archived { "Unarchive" } else { "Archive" }) + 34.0 + 2.0 * 12.0;
+    work_w - PAGE_SIDES < 48.0 + 12.0 + TITLE_MIN + 12.0 + controls
 }
 /// Why a project with no folder cannot do what needs one (the reference's own words, `conversation.rs`).
 const NO_FOLDER: &str = "the project has no folder";
@@ -229,7 +245,10 @@ fn framed(key: Key, (spans, caret): (Vec<Span>, Option<Caret>), wrap: bool, focu
 }
 
 /// The page of `project`; `off`: why the registry may not be written (the registry's owner says it).
-pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option<&str>) -> Node {
+#[cfg(test)]
+pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option<&str>) -> Node { page_in(p, ov, off, delete_off, f32::MAX) }
+/// The same in a work area `work_w` logical points wide (the head's layout depends on it, `narrow_head`).
+pub fn page_in(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option<&str>, work_w: f32) -> Node {
     let writable = off.is_none();
     let editing = |field: Field| ov.edit.as_ref().filter(|e| e.field == field && e.project == p.dir);
     let mut col = Node::new(Key::from_text("overview-content"), Kind::Col);
@@ -237,9 +256,12 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     col.style.padding = Edges { left: 32.0, top: 24.0, right: 24.0, bottom: 20.0 };
     col.flex = Flex { gap: 12.0, align: Align::Stretch, ..Flex::default() };
 
+    let narrow = narrow_head(p, work_w);
     let mut head = row("ov-head", 12.0);
     // At least the badge's height; taller when the buttons beside the title go on to more lines (a narrow work area).
     head.size.h = AxisRule { rule: SizeRule::Content, min: Some(48.0), max: None };
+    // A narrow work area: the head is a column (badge, title, buttons), each in the page's whole width.
+    if narrow { head.kind = Kind::Col; head.flex.align = Align::Stretch; }
     let mut icon = Node::new(Key::from_text("ov-icon"), Kind::Leaf(Leaf::Image(ImageSpec { source: super::icons::source(&p.name, p.icon.as_deref()), tint: None, round: true })));
     icon.size.w = fixed(48.0); icon.size.h = fixed(48.0);
     head.children.push(icon);
@@ -247,6 +269,8 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
         Some(e) => framed(title_key(), edit_spans(&e.editor, 18.0), false, true, true),
         None => {
             let mut title = text(title_key(), p.name.as_str(), TEXT, 22.0, true);
+            // Under the badge the title has the page's width and goes on to more lines rather than end in "…".
+            if narrow && let Kind::Leaf(Leaf::Text(spec)) = &mut title.kind { spec.wrap = true; spec.ellipsis = false; }
             if writable { title.behave.click = true; title.behave.hover = true; title.behave.cursor = rustam_tree::Cursor::Arrow; }
             title
         }
@@ -266,7 +290,7 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     // The buttons take one line of theirs and the title the rest (its name ends in "…"). Narrower than that, the title
     // gives up its room first (as before) and then the buttons, which go on to more lines (their labels end in "…",
     // so the tree may narrow them).
-    controls.size.w = AxisRule::new(SizeRule::Content);
+    controls.size.w = if narrow { fill() } else { AxisRule::new(SizeRule::Content) };
     head.children.push(controls);
     col.children.push(head);
     if let Some(phrase) = off { col.children.push(wrapped(off_key(), phrase, WARN, 12.0)); }
@@ -292,13 +316,13 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     // Held down while Claude writes, the button says what it is (the old hub's tooltip of every button: its label).
     let regenerate_off = off.or(no_folder).or(running.then_some("Regenerate with Claude"));
     let mut regenerate = button(regenerate_key(), "Regenerate with Claude", running, regenerate_off);
-    // The old hub shows its spinner before the label while Claude writes; the box of the two is 6 px apart, so the
-    // button grows by the spinner and the gap. Done: the spinner goes, and with it the film and the window's clock.
-    if running {
-        regenerate.children.insert(0, super::widgets::spinner(regenerate_key().child_text("spinner")));
-        regenerate.flex.gap = 6.0;
-        if let rustam_tree::SizeRule::Fixed(w) = regenerate.size.w.rule { regenerate.size.w = fixed(w + super::widgets::SPINNER + 6.0); }
-    }
+    // The old hub shows its spinner before the label while Claude writes, 6 px apart (its spinner stands beside the button
+    // and the line it is in is not moved by it, `project_page.rs:487-500`). The button keeps the room of the spinner and the
+    // gap in both states, so it is the same width with the generation running or not and its neighbours stay where they are.
+    // Done: the spinner goes, and with it the film and the window's clock; the room stays.
+    regenerate.flex.gap = 6.0;
+    if let rustam_tree::SizeRule::Fixed(w) = regenerate.size.w.rule { regenerate.size.w = fixed(w + super::widgets::SPINNER + 6.0); }
+    if running { regenerate.children.insert(0, super::widgets::spinner(regenerate_key().child_text("spinner"))); }
     tools.children.push(regenerate);
     tools.children.push(button(reference_key(), "Copy reference", false, None));
     tools.children.push(button(send_key(), "Send to session", false, None));
@@ -360,7 +384,7 @@ impl Ui {
     /// The page for the work area: the selected project, when the Overview row is the selected one.
     pub(super) fn overview_node(&self) -> Option<Node> {
         if self.state.selected_session.is_some() { return None; }
-        self.model.projects.iter().find(|p| p.id == self.state.selected_project).map(|p| page(p, &self.overview, self.registry.why_off(), self.registry.why_delete_off()))
+        self.model.projects.iter().find(|p| p.id == self.state.selected_project).map(|p| page_in(p, &self.overview, self.registry.why_off(), self.registry.why_delete_off(), self.state.work_width_px() as f32 * 120.0 / self.state.scale120.max(1) as f32))
     }
     fn selected_row(&self) -> Option<&ProjectRow> { self.model.projects.iter().find(|p| p.id == self.state.selected_project) }
     /// Pin or unpin project `id` (the menu's item and the page's button).
@@ -889,6 +913,42 @@ mod tests {
         let head = rect(&r, Key::from_text("ov-head"));
         assert!(regenerate.y == send.y && pin.y == delete.y && head.h == 48, "{regenerate:?} {send:?} {pin:?} {delete:?} {head:?} {:?}", rect(&r, Key::from_text("ov-controls")));
         assert_eq!(delete.right(), rect(&r, Key::from_text("ov-head")).right(), "the head's buttons end at the page's right edge");
+    }
+
+    /// Item 4: in a work area of about 200 pt the buttons keep their whole labels (they wrap to a second line instead of ending
+    /// in "…") and the title keeps room for its words: the head is the badge, the title and the buttons one under another.
+    #[test]
+    fn at_200_points_every_button_label_is_whole_and_the_title_shows_its_words() {
+        let mut r = rig(true);
+        with_model(&mut r, ProjectRow { name: "Longer project name".into(), ..project(false, "old summary") });
+        r.ui.resize(Size { w: 300, h: 942 }, 120, &mut r.cx);
+        let rect = |r: &Rig, key: Key| r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect;
+        let work = rect(&r, Key::from_text("work-panel"));
+        assert!(work.w <= 260, "a narrow work area: {work:?}");
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        let ellides = |r: &Rig, key: Key| matches!(find(&r.ui.root, key).map(|n| &n.kind), Some(Kind::Leaf(Leaf::Text(spec))) if spec.ellipsis);
+        for key in [pin_key(), archive_key(), delete_key(), folder_key(), regenerate_key(), reference_key(), send_key(), new_key(), file_key(0)] {
+            let (b, label) = (rect(&r, key), rect(&r, key.child_text("label")));
+            assert!(b.x >= work.x && b.right() <= work.right() && label.right() <= b.right() && label.bottom() <= b.bottom(), "{key:?} {b:?} {label:?} in {work:?}");
+            assert!(!ellides(&r, key.child_text("label")), "the label of {key:?} does not end in an ellipsis");
+        }
+        let title = r.ui.laid.get(title_key()).unwrap();
+        assert!(title.rect.w >= 104 && !ellides(&r, title_key()), "the title keeps room for 8 characters: {:?}", title.rect);
+        assert!(rect(&r, pin_key()).y >= title.rect.bottom(), "the buttons are under the title");
+    }
+    /// Item 1: the spinner does not move the buttons: every button of the row has the same rectangle while Claude writes the
+    /// summary and when it does not.
+    #[test]
+    fn the_spinner_does_not_move_the_buttons_of_its_row() {
+        let mut r = rig(true);
+        let started = fake_generator(&mut r);
+        let keys = [regenerate_key(), reference_key(), send_key()];
+        let rects = |r: &Rig| keys.map(|k| r.ui.laid.get(k).expect("laid out").rect);
+        let idle = rects(&r);
+        click(&mut r, regenerate_key());
+        assert_eq!(started.borrow().len(), 1);
+        assert!(running(&r) && r.ui.laid.get(regenerate_key().child_text("spinner")).is_some(), "the spinner turns");
+        assert_eq!(rects(&r), idle, "the buttons stand where they stood");
     }
 
     #[test]
