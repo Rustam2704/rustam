@@ -98,8 +98,7 @@ mod tests {
     /// No socket file, and a socket file nobody listens on, are both "no such session"; a bad id is a failure.
     #[test]
     fn a_session_that_is_not_there_is_its_own_error() {
-        let runtime = env::temp_dir().join(format!("rustam-w80-blocking-{}", std::process::id()));
-        std::fs::create_dir_all(&runtime).unwrap();
+        let runtime = rustam_testdir::TestDir::new("blocking", "no-session");
         let ask = || Message::End(rustam_proto::End { mode: rustam_proto::EndMode::Close });
         let short = Duration::from_millis(200);
         assert_eq!(request_until_in(&runtime, "abc123def456", ask(), short, |_| true).unwrap_err(), RequestError::NoSession);
@@ -108,7 +107,6 @@ mod tests {
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         assert_eq!(request_until_in(&runtime, "abc123def456", ask(), short, |_| true).unwrap_err(), RequestError::NoSession);
         assert!(matches!(request_until_in(&runtime, "../x", ask(), short, |_| true).unwrap_err(), RequestError::Failed(_)));
-        std::fs::remove_dir_all(&runtime).unwrap();
     }
 
     /// A session that welcomed the caller and then stopped reading: a request bigger than the socket's buffer fails

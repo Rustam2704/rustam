@@ -149,15 +149,9 @@ mod tests {
         p.fill(tiny_skia::Color::from_rgba8(200, 30, 30, 255));
         p.encode_png().unwrap()
     }
-    /// A folder of the test's own, emptied.
-    fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rustam-u-r1-{}-{name}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        for entry in std::fs::read_dir(&dir).unwrap().flatten() { let _ = std::fs::remove_file(entry.path()); }
-        dir
-    }
+    /// A folder of the test's own, emptied; removed when the test ends.
+    fn folder(name: &str) -> crate::ui::test_dir::TestDir { crate::ui::test_dir::TestDir::new("r1", name) }
     fn files_in(dir: &Path) -> Vec<PathBuf> { let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect(); v.sort(); v }
-    fn tidy(dir: &Path) { for f in files_in(dir) { let _ = std::fs::remove_file(f); } let _ = std::fs::remove_dir(dir); }
     fn composer_spans(ui: &Ui) -> Vec<Span> {
         match &find(&ui.root, Key::from_text("reader-compose-text")).expect("the composer's text").kind { Kind::Leaf(Leaf::Text(spec)) => spec.spans.clone(), _ => panic!("the composer's text is a text") }
     }
@@ -167,7 +161,7 @@ mod tests {
     fn a_picture_on_the_board_is_saved_in_the_paste_folder_and_attached_with_its_thumbnail() {
         let (mut ui, mut cx, started, _dir) = compose_rig("picture");
         let dir = folder("picture");
-        ui.reader.paste_dir = Some(dir.clone());
+        ui.reader.paste_dir = Some(dir.to_path_buf());
         into_composer(&mut ui, &mut cx);
         type_in(&mut ui, &mut cx, "see");
         chord(&mut ui, &mut cx, 'v', false);
@@ -195,7 +189,6 @@ mod tests {
         assert_eq!(ui.reader.compose_text(), Some(format!("see {mention}")));
         type_in(&mut ui, &mut cx, "\n");
         assert_eq!(started.borrow()[0].prompt, Some(format!("see {mention}")), "the message sent is the text with the path");
-        tidy(&dir);
     }
     #[test]
     fn editing_the_path_hides_its_thumbnail_and_the_text_carries_it() {
@@ -281,7 +274,6 @@ mod tests {
         assert!(matches!(&list[0], ScriptAction::ComposeDrop(p) if p == Path::new("/tmp/x y.png")));
         ui.run_script(ScriptAction::ComposeDrop(file.clone()), &mut cx);
         assert!(value(&ui).ends_with(&format!("'/tmp/c d.txt' @{} ", file.display())) && thumbs_of(&ui).len() == 2, "{}", value(&ui));
-        tidy(&dir);
     }
     #[test]
     fn thumbnails_keep_the_aspect_within_the_old_hubs_limits() {
@@ -319,7 +311,7 @@ mod tests {
         let blocked = small.join("paste");
         assert!(save_picture(&blocked, now, "image/png", &png(4, 4)).err().is_some_and(|e| e.starts_with("Could not save the pasted image: ")), "a folder under a file cannot be made");
         let (mut ui, mut cx, _, _dir) = compose_rig("errors");
-        ui.reader.paste_dir = Some(dir.clone());
+        ui.reader.paste_dir = Some(dir.to_path_buf());
         into_composer(&mut ui, &mut cx);
         ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Picture { mime: "image/webp".into(), bytes: b"RIFF0000WEBP".to_vec() } }, &mut cx);
         ui.reader_wake(&mut cx);
@@ -330,7 +322,6 @@ mod tests {
         assert_eq!(value(&ui), format!("@{} ", big.display()), "a big picture file is attached all the same");
         assert!(thumbs_of(&ui).is_empty());
         assert_eq!(files_in(&dir).len(), 3, "nothing was saved");
-        tidy(&dir);
     }
     #[test]
     fn the_paste_folder_loses_its_pictures_older_than_fourteen_days() {
@@ -345,7 +336,6 @@ mod tests {
         let (old, fresh, edge, text) = (made("old.png", 15), made("fresh.png", 1), made("edge.png", 13), made("old.txt", 30));
         prune_pastes(&dir, now);
         assert!(!old.exists() && fresh.exists() && edge.exists() && text.exists());
-        tidy(&dir);
     }
     #[test]
     fn the_script_attaches_a_picture_file_with_its_thumbnail() {
@@ -359,6 +349,5 @@ mod tests {
         assert_eq!((ui.reader.focus(), value(&ui)), (Focus::Compose, format!("@{} ", file.display())));
         assert_eq!(thumbs_of(&ui)[0].size, Some((18, 36)), "a box of 24×36, the picture inside it");
         assert!(composer_spans(&ui).iter().any(|s| s.image.is_some()), "the thumbnail is in the text");
-        tidy(&dir);
     }
 }

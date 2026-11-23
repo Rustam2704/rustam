@@ -2,6 +2,7 @@ use std::error::Error;
 use std::time::{Duration, Instant};
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::collections::HashMap;
 
 use calloop::EventLoop;
 use calloop::signals::{Signal, Signals};
@@ -18,7 +19,7 @@ use smithay_client_toolkit::reexports::protocols::wp::cursor_shape::v1::client::
     Shape, WpCursorShapeDeviceV1,
 };
 use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
-use smithay_client_toolkit::seat::pointer::{PointerEvent, PointerEventKind, PointerHandler};
+use smithay_client_toolkit::seat::pointer::{CursorIcon, PointerEvent, PointerEventKind, PointerHandler};
 use smithay_client_toolkit::seat::touch::TouchHandler;
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
@@ -30,8 +31,9 @@ use smithay_client_toolkit::shm::slot::SlotPool;
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_registry, registry_handlers};
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
+use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch};
 use wayland_client::{Connection, Proxy, QueueHandle};
+use wayland_cursor::CursorTheme;
 use rustam_tree::Cursor;
 use wayland_protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_surface_v1::WpAlphaModifierSurfaceV1;
 use wayland_protocols::wp::alpha_modifier::v1::client::wp_alpha_modifier_v1::WpAlphaModifierV1;
@@ -88,8 +90,7 @@ impl Dispatch2<WpFractionalScaleV1, Win> for Fractional {
             && scale > 0
             && win.scale120 != scale
         {
-            win.scale120 = scale;
-            win.rebuild = true;
+            win.set_scale120(scale);
         }
     }
 }
@@ -129,6 +130,7 @@ pub struct Win {
     registry_state: RegistryState,
     output_state: OutputState,
     seat_state: SeatState,
+    compositor: CompositorState,
     shm: Shm,
     window: Window,
     viewport: Option<WpViewport>,
@@ -142,10 +144,10 @@ pub struct Win {
     loop_handle: LoopHandle<'static, Win>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
-    /// `wp_cursor_shape_v1`: the pointer's image by name. Without it the window never hides the pointer (it could not
-    /// show it again).
+    /// The shape global is only used to choose the pointer image owner when the seat gains a pointer.
     cursor_shape: Option<CursorShapeManager>,
-    shape_device: Option<WpCursorShapeDeviceV1>,
+    pointer_image: PointerImage,
+    theme_warning_logged: bool,
     /// The serial of the pointer's enter: `set_cursor` and `set_shape` name it. `None` while the pointer is elsewhere.
     pointer_serial: Option<u32>,
     pointer_look: PointerLook,
@@ -178,6 +180,16 @@ pub struct Win {
 }
 
 impl Win {
+    fn set_scale120(&mut self, scale: u32) {
+        if self.scale120 == scale { return; }
+        self.scale120 = scale;
+        self.rebuild = true;
+        if matches!(self.pointer_image, PointerImage::Theme(_))
+            && let Some(look @ Shown::Shape(_)) = self.pointer_look.shown
+        {
+            self.show_pointer(look);
+        }
+    }
     /// Ask the compositor to raise the window with a token from another launch. Without the global there is
     /// nothing to ask: the compositor decides who may take the focus.
     fn raise(&self, token: String) {
@@ -236,8 +248,7 @@ impl Win {
         if let Some(area) = cx.take_hide_pointer() {
             self.pointer_look.hide_over(area, self.scale120);
         }
-        // Without `wp_cursor_shape_v1` the compositor's arrow stays and the pointer is never hidden (it could not be shown again).
-        if self.shape_device.is_some()
+        if self.pointer_image.mode() != PointerMode::None
             && let Some(look) = self.pointer_look.settle()
         {
             self.show_pointer(look);
@@ -256,13 +267,17 @@ impl Win {
     /// Give the compositor the pointer's image: a shape by name, or none (hidden).
     fn show_pointer(&self, look: Shown) {
         let (Some(pointer), Some(serial)) = (&self.pointer, self.pointer_serial) else { return };
-        match look {
-            Shown::Shape(shape) => {
-                if let Some(device) = &self.shape_device {
-                    device.set_shape(serial, shape);
+        match self.pointer_image.mode().request(look) {
+            PointerRequest::Shape(shape) => {
+                if let PointerImage::Shape(device) = &self.pointer_image { device.set_shape(serial, shape); }
+            }
+            PointerRequest::Theme(shape) => {
+                if let PointerImage::Theme(theme) = &self.pointer_image {
+                    theme.borrow_mut().show(pointer, serial, shape, cursor_scale(self.scale120));
                 }
             }
-            Shown::Hidden => pointer.set_cursor(serial, None, 0, 0),
+            PointerRequest::Hide => pointer.set_cursor(serial, None, 0, 0),
+            PointerRequest::None => {}
         }
     }
     /// The answer to a paste: an event for the content, delivered in this or the next pass of `process`.
@@ -389,7 +404,7 @@ impl Win {
     }
 }
 
-/// The image the window gives the pointer: a shape by name (`wp_cursor_shape_v1`) or none.
+/// The image the window gives the pointer: a shape by name or none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shown {
     Shape(Shape),
@@ -406,6 +421,114 @@ fn shown_for(cursor: Cursor) -> Shown {
         Cursor::ResizeHorizontal => Shown::Shape(Shape::ColResize),
         Cursor::ResizeVertical => Shown::Shape(Shape::RowResize),
         Cursor::Hidden => Shown::Hidden,
+    }
+}
+
+fn cursor_icon(shape: Shape) -> CursorIcon {
+    match shape {
+        Shape::Default => CursorIcon::Default,
+        Shape::Pointer => CursorIcon::Pointer,
+        Shape::Text => CursorIcon::Text,
+        Shape::ColResize => CursorIcon::ColResize,
+        Shape::RowResize => CursorIcon::RowResize,
+        _ => unreachable!("the tree only asks for five visible cursor shapes"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerMode { Shape, Theme, None }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointerRequest { Shape(Shape), Theme(Shape), Hide, None }
+impl PointerMode {
+    fn choose(shape_protocol: bool, theme_loaded: bool) -> Self {
+        if shape_protocol { Self::Shape } else if theme_loaded { Self::Theme } else { Self::None }
+    }
+    fn request(self, look: Shown) -> PointerRequest {
+        match (self, look) {
+            (Self::Shape, Shown::Shape(shape)) => PointerRequest::Shape(shape),
+            (Self::Theme, Shown::Shape(shape)) => PointerRequest::Theme(shape),
+            (Self::Shape | Self::Theme, Shown::Hidden) => PointerRequest::Hide,
+            (Self::None, _) => PointerRequest::None,
+        }
+    }
+}
+
+fn cursor_scale(scale120: u32) -> i32 {
+    scale120.div_ceil(120).max(1) as i32
+}
+
+enum PointerImage {
+    Shape(WpCursorShapeDeviceV1),
+    Theme(RefCell<ThemeCursor>),
+    None,
+}
+impl PointerImage {
+    fn mode(&self) -> PointerMode {
+        match self {
+            Self::Shape(_) => PointerMode::Shape,
+            Self::Theme(_) => PointerMode::Theme,
+            Self::None => PointerMode::None,
+        }
+    }
+    fn destroy(self) {
+        match self {
+            Self::Shape(device) => device.destroy(),
+            Self::Theme(_) => {},
+            Self::None => {}
+        }
+    }
+}
+
+struct ThemeCursor {
+    conn: Connection,
+    shm: wl_shm::WlShm,
+    surface: wl_surface::WlSurface,
+    name: String,
+    size: u32,
+    themes: HashMap<i32, CursorTheme>,
+}
+impl ThemeCursor {
+    fn new(conn: &Connection, shm: &Shm, compositor: &CompositorState, qh: &QueueHandle<Win>) -> Result<Self, String> {
+        // Match SCTK's ThemeSpec::System defaults, then multiply the base size for each output scale.
+        let name = std::env::var("XCURSOR_THEME").ok().unwrap_or_else(|| "default".into());
+        let size = std::env::var("XCURSOR_SIZE").ok().and_then(|s| s.parse().ok()).unwrap_or(24);
+        let mut theme = CursorTheme::load_from_name(conn, shm.wl_shm().clone(), &name, size)
+            .map_err(|e| format!("cannot load cursor theme: {e}"))?;
+        for shape in [Shape::Default, Shape::Pointer, Shape::Text, Shape::ColResize, Shape::RowResize] {
+            let icon = cursor_icon(shape);
+            if std::iter::once(icon.name()).chain(icon.alt_names().iter().copied()).all(|name| theme.get_cursor(name).is_none()) {
+                return Err(format!("cursor theme lacks {}", icon.name()));
+            }
+        }
+        let surface = compositor.create_surface(qh);
+        Ok(Self { conn: conn.clone(), shm: shm.wl_shm().clone(), surface, name, size, themes: HashMap::from([(1, theme)]) })
+    }
+    fn show(&mut self, pointer: &wl_pointer::WlPointer, serial: u32, shape: Shape, scale: i32) {
+        if !self.themes.contains_key(&scale) {
+            let Ok(theme) = CursorTheme::load_from_name(&self.conn, self.shm.clone(), &self.name, self.size.saturating_mul(scale as u32)) else { return };
+            self.themes.insert(scale, theme);
+        }
+        let icon = cursor_icon(shape);
+        let theme = self.themes.get_mut(&scale).expect("cursor theme at the current scale");
+        let image = std::iter::once(icon.name()).chain(icon.alt_names().iter().copied())
+            .find_map(|name| theme.get_cursor(name).map(|cursor| cursor[0].clone()));
+        let Some(image) = image else { return };
+        let (width, height) = image.dimensions();
+        let (hot_x, hot_y) = image.hotspot();
+        self.surface.set_buffer_scale(scale);
+        self.surface.attach(Some(&image), 0, 0);
+        if self.surface.version() >= 4 {
+            self.surface.damage_buffer(0, 0, width as i32, height as i32);
+        } else {
+            self.surface.damage(0, 0, width as i32 / scale, height as i32 / scale);
+        }
+        self.surface.commit();
+        pointer.set_cursor(serial, Some(&self.surface), hot_x as i32 / scale, hot_y as i32 / scale);
+    }
+}
+impl Drop for ThemeCursor {
+    fn drop(&mut self) {
+        self.surface.destroy();
     }
 }
 
@@ -656,6 +779,51 @@ mod pointer_tests {
     const ARROW: Option<Shown> = Some(Shown::Shape(Shape::Default));
 
     #[test]
+    fn tree_cursors_use_xcursor_names_and_library_fallbacks() {
+        for (cursor, name, fallback) in [
+            (Cursor::Arrow, "default", "left_ptr"),
+            (Cursor::Hand, "pointer", "hand2"),
+            (Cursor::Text, "text", "xterm"),
+            (Cursor::ResizeHorizontal, "col-resize", "sb_h_double_arrow"),
+            (Cursor::ResizeVertical, "row-resize", "sb_v_double_arrow"),
+        ] {
+            let Shown::Shape(shape) = shown_for(cursor) else { panic!("visible cursor became hidden") };
+            let icon = cursor_icon(shape);
+            assert_eq!(icon.name(), name);
+            assert!(icon.alt_names().contains(&fallback));
+        }
+        assert_eq!(shown_for(Cursor::Hidden), Shown::Hidden);
+    }
+
+    #[test]
+    fn pointer_owner_decides_shape_and_hiding_together() {
+        for (protocol, theme, expected) in [
+            (true, true, PointerMode::Shape),
+            (true, false, PointerMode::Shape),
+            (false, true, PointerMode::Theme),
+            (false, false, PointerMode::None),
+        ] {
+            let mode = PointerMode::choose(protocol, theme);
+            assert_eq!(mode, expected);
+            let shape = Shown::Shape(Shape::Text);
+            let (on_shape, on_hidden) = match expected {
+                PointerMode::Shape => (PointerRequest::Shape(Shape::Text), PointerRequest::Hide),
+                PointerMode::Theme => (PointerRequest::Theme(Shape::Text), PointerRequest::Hide),
+                PointerMode::None => (PointerRequest::None, PointerRequest::None),
+            };
+            assert_eq!(mode.request(shape), on_shape);
+            assert_eq!(mode.request(Shown::Hidden), on_hidden);
+        }
+    }
+
+    #[test]
+    fn the_theme_cursor_follows_the_window_scale_rounded_up() {
+        for (scale120, expected) in [(0, 1), (120, 1), (121, 2), (150, 2), (168, 2), (240, 2), (241, 3), (300, 3)] {
+            assert_eq!(cursor_scale(scale120), expected, "scale120 {scale120}");
+        }
+    }
+
+    #[test]
     fn typing_hides_the_pointer_over_the_area_and_a_move_shows_it() {
         let area = Rect::new(0, 0, 200, 100);
         let mut look = PointerLook::default();
@@ -742,6 +910,7 @@ pub fn run(
     exit_after: Option<Duration>,
     before_window: BeforeWindow,
     ui_font: &crate::fonts::UiFont,
+    no_cursor_shape: bool,
 ) -> Result<Stats, Box<dyn Error>> {
     let mut event_loop: EventLoop<Win> = EventLoop::try_new()?;
     let handle = event_loop.handle();
@@ -766,7 +935,7 @@ pub fn run(
     let xdg = XdgShell::bind(&globals, &qh)?;
     let shm = Shm::bind(&globals, &qh)?;
     let activation = ActivationState::bind(&globals, &qh).ok();
-    let cursor_shape = CursorShapeManager::bind(&globals, &qh).ok();
+    let cursor_shape = if no_cursor_shape { None } else { CursorShapeManager::bind(&globals, &qh).ok() };
     let clipboard = Clipboard::bind(&globals, &qh);
     let fractional_manager = globals
         .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, Plain)
@@ -804,6 +973,7 @@ pub fn run(
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
         seat_state: SeatState::new(&globals, &qh),
+        compositor,
         shm,
         window,
         viewport,
@@ -816,7 +986,8 @@ pub fn run(
         keyboard: None,
         pointer: None,
         cursor_shape,
-        shape_device: None,
+        pointer_image: PointerImage::None,
+        theme_warning_logged: false,
         pointer_serial: None,
         pointer_look: PointerLook::default(),
         touch: None,
@@ -924,10 +1095,7 @@ impl CompositorHandler for Win {
     ) {
         if self._fractional.is_none() && surface == self.window.wl_surface() && factor > 0 {
             let scale = factor as u32 * 120;
-            if scale != self.scale120 {
-                self.scale120 = scale;
-                self.rebuild = true;
-            }
+            self.set_scale120(scale);
         }
     }
     fn transform_changed(
@@ -1016,7 +1184,7 @@ impl SeatHandler for Win {
     }
     fn new_capability(
         &mut self,
-        _: &Connection,
+        conn: &Connection,
         qh: &QueueHandle<Self>,
         seat: wl_seat::WlSeat,
         c: Capability,
@@ -1045,7 +1213,23 @@ impl SeatHandler for Win {
             Capability::Pointer if self.pointer.is_none() => {
                 match self.seat_state.get_pointer(qh, &seat) {
                     Ok(p) => {
-                        self.shape_device = self.cursor_shape.as_ref().map(|m| m.get_shape_device(&p, qh));
+                        let theme = if self.cursor_shape.is_none() {
+                            match ThemeCursor::new(conn, &self.shm, &self.compositor, qh) {
+                                Ok(theme) => Some(theme),
+                                Err(reason) => {
+                                    if !self.theme_warning_logged {
+                                        eprintln!("rustam: {reason}; leaving the compositor's pointer unchanged");
+                                        self.theme_warning_logged = true;
+                                    }
+                                    None
+                                }
+                            }
+                        } else { None };
+                        self.pointer_image = match PointerMode::choose(self.cursor_shape.is_some(), theme.is_some()) {
+                            PointerMode::Shape => PointerImage::Shape(self.cursor_shape.as_ref().unwrap().get_shape_device(&p, qh)),
+                            PointerMode::Theme => PointerImage::Theme(RefCell::new(theme.unwrap())),
+                            PointerMode::None => PointerImage::None,
+                        };
                         self.pointer = Some(p);
                     }
                     Err(e) => self.error = Some(format!("pointer: {e}")),
@@ -1078,9 +1262,7 @@ impl SeatHandler for Win {
                 self.events.push(InputEvent::KeyboardFocus(false));
             }
             Capability::Pointer => {
-                if let Some(d) = self.shape_device.take() {
-                    d.destroy();
-                }
+                std::mem::replace(&mut self.pointer_image, PointerImage::None).destroy();
                 if let Some(p) = self.pointer.take() {
                     p.release();
                 }

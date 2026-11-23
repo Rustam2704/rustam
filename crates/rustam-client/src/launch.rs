@@ -252,15 +252,12 @@ mod tests {
     }
     #[test]
     fn a_bare_program_name_is_found_in_the_path() {
-        let dir = env::temp_dir().join(format!("rustam-w54b-path-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = rustam_testdir::TestDir::new("launch", "path");
         let file = dir.join("cc-wrapper");
         std::fs::write(&file, "").unwrap();
         let path_var = Some(env::join_paths(["/nonexistent-w54b", dir.to_str().unwrap()]).unwrap());
         let found = daemon_executable("cc-wrapper", path_var.clone());
         let missing = daemon_executable("claude-w54b-missing", path_var);
-        std::fs::remove_file(&file).unwrap();
-        std::fs::remove_dir(&dir).unwrap();
         assert_eq!(found, Ok(file));
         assert_eq!(missing, Err("claude-w54b-missing executable not found in PATH".into()));
     }

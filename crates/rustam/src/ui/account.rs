@@ -96,7 +96,7 @@ impl Strip {
         };
         self.asked = true;
         std::thread::spawn(move || {
-            let info = std::panic::catch_unwind(|| account::read().map(|a| Info { name: a.name, email: a.email, plan: a.plan })).unwrap_or(None);
+            let info = std::panic::catch_unwind(|| account::read(&rustam_data::load::Places::from_env().claude_json).map(|a| Info { name: a.name, email: a.email, plan: a.plan })).unwrap_or(None);
             let _ = tx.send(info);
         });
         None

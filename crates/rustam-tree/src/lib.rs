@@ -1314,12 +1314,12 @@ impl Context<'_> {
                     paint_hash: 0,
                     fill: None,
                     opacity: 1.0,
-                    behave: Behave::default(),
+                    behave: Behave { hover: tag == KindTag::ScrollThumb, ..Behave::default() },
                     scroll_spec: None,
                     overlay: None,
                     anim: None,
                     dim: None,
-                    hover_paints: false,
+                    hover_paints: tag == KindTag::ScrollThumb,
                     pressed_paints: false,
                 });
             }

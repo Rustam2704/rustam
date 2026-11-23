@@ -318,7 +318,7 @@ impl Gate {
                 let icons = paths.config.join("icons");
                 let opener: WorkerOpener = Box::new(move || {
                     let paths = paths.clone();
-                    Box::new(move || Registry::open(&paths, &access).map(|r| Box::new(r) as Box<dyn Sink + Send>))
+                    Box::new(move || Registry::open(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &access).map(|r| Box::new(r) as Box<dyn Sink + Send>))
                 });
                 let mut gate = Self::worker(opener).with_icons(icons);
                 gate.delete_off = match delete { Access::Granted(_) => None, Access::Denied(phrase) => Some(phrase.to_owned()) };
@@ -640,7 +640,7 @@ pub(in crate::ui) mod tests {
         let work = root.join("work").canonicalize().unwrap();
         for p in ["b", "c"] { fs::create_dir_all(work.join(p)).unwrap(); }
         let access = write::access(&paths, false);
-        let mut seed = Registry::open(&paths, &access).expect("the copy may be written");
+        let mut seed = Registry::open(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &access).expect("the copy may be written");
         for p in ["b", "c"] { seed.register_project(&work.join(p)).unwrap(); }
         drop(seed);
         let mut r = rig(name);
@@ -721,11 +721,11 @@ pub(in crate::ui) mod tests {
         let Some((mut r, paths, work)) = copy_window("g1-outside") else { return };
         r.ui.run_script(ScriptAction::OverviewTitle("B one".into()), &mut r.cx);
         // A copy of its own, to see what `behind` (the gate's question before every call) says.
-        let mut mine = Registry::open(&paths, &write::access(&paths, false)).unwrap();
+        let mut mine = Registry::open(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &write::access(&paths, false)).unwrap();
         assert!(!mine.behind(&rustam_data::load::load(&paths, false).projects), "fresh: as the files and the list are");
         // Another writer of the same file (a second window on the copy) pins `c` and registers `e`.
         fs::create_dir_all(work.join("e")).unwrap();
-        let mut other = Registry::open(&paths, &write::access(&paths, false)).unwrap();
+        let mut other = Registry::open(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &write::access(&paths, false)).unwrap();
         other.set_pinned(&work.join("c"), true).unwrap();
         other.register_project(&work.join("e")).unwrap();
         drop(other);

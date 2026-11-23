@@ -30,8 +30,8 @@ const STICKY: u32 = 0o1000;
 ///
 /// # Errors
 /// The path does not exist, there is no suitable trash, or the move failed.
-pub fn trash(path: &Path) -> io::Result<Trashed> {
-    let home = dirs::data_dir()
+pub fn trash(path: &Path, user_data: Option<&Path>) -> io::Result<Trashed> {
+    let home = user_data
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no user data folder"))?
         .join("Trash");
     // SAFETY: getuid has no preconditions and cannot fail.
@@ -66,10 +66,12 @@ pub fn trash_in(path: &Path, home_trash: &Path, uid: u32) -> io::Result<Trashed>
 
     let (files, info) = ensure_trash_dirs(&trash_root)?;
     let text = info_text(&encode_path(&recorded_path), &chrono::Local::now().naive_local());
-    let base = abs
+    // The entry's name is the original's name only while the name and its `.trashinfo` fit a file name; the whole
+    // original path is in the info file, so the name is only a handle (the counter keeps it unique).
+    let base = fit_base(abs
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the path has no name"))?
-        .to_os_string();
+        .to_os_string());
 
     let mut n = 1_u32;
     loop {
@@ -85,12 +87,20 @@ pub fn trash_in(path: &Path, home_trash: &Path, uid: u32) -> io::Result<Trashed>
                     fs::remove_file(&info_path)?;
                     continue;
                 }
-                let moved = f.write_all(text.as_bytes()).and_then(|()| fs::rename(&abs, &target));
+                // The info file is complete on disk, and its name in `info` too, before the file moves: a power cut
+                // never leaves an entry in `files` that has no word about where it came from.
+                let moved = f.write_all(text.as_bytes())
+                    .and_then(|()| sync(&f, &info_path))
+                    .and_then(|()| sync_dir(&info))
+                    .and_then(|()| fs::rename(&abs, &target));
                 if let Err(e) = moved {
                     drop(f);
                     let _ = fs::remove_file(&info_path);
                     return Err(e);
                 }
+                // The move is done and recorded; its name in `files` is made durable as far as the disk lets it —
+                // an error here must not undo the info of a file that is already in the trash.
+                let _ = sync_dir(&files);
                 return Ok(Trashed { original: abs, in_trash: target, info: info_path });
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -144,6 +154,47 @@ pub fn candidate_name(base: &OsString, n: u32) -> OsString {
     } else {
         with_suffix(base, &format!(".{n}"))
     }
+}
+
+/// The longest name of a file, in bytes (`NAME_MAX` of the usual file systems).
+const NAME_MAX: usize = 255;
+/// The longest base of an entry's name: the name, `.<counter>` of a `u32` at its longest and `.trashinfo` still fit
+/// `NAME_MAX`.
+const MAX_BASE: usize = NAME_MAX - ".trashinfo".len() - ".4294967295".len();
+
+/// `base` cut to `MAX_BASE` bytes (at a character boundary when the name is text), or as it is when it fits.
+#[must_use]
+pub fn fit_base(base: OsString) -> OsString {
+    if base.len() <= MAX_BASE {
+        return base;
+    }
+    let mut end = MAX_BASE;
+    if let Some(text) = base.to_str() {
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+    }
+    OsString::from_vec(base.as_bytes()[..end].to_vec())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What `sync` and `sync_dir` were asked to put on disk in this thread, in order.
+    static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `fsync` of the open file `f` that lies at `path`.
+fn sync(f: &fs::File, path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    SYNCED.with(|s| s.borrow_mut().push(path.to_path_buf()));
+    let _ = path;
+    f.sync_all()
+}
+
+/// `fsync` of the folder `dir`: the names made in it are on disk.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    let folder = fs::File::open(dir)?;
+    sync(&folder, dir)
 }
 
 fn with_suffix(name: &OsString, suffix: &str) -> OsString {
@@ -248,4 +299,23 @@ fn volume_trash_root(topdir: &Path, uid: u32) -> io::Result<PathBuf> {
         }
     }
     Err(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The info file is on disk, and its name in `info`, before the file moves; the file's name in `files` after.
+    #[test]
+    fn the_info_file_and_the_folders_are_synced() {
+        let root = crate::test_dir::TestDir::new("trash", "synced");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "x").unwrap();
+        let home = root.join("home").join("Trash");
+        SYNCED.with(|s| s.borrow_mut().clear());
+        let moved = trash_in(&src.join("a.txt"), &home, 1000).unwrap();
+        let synced = SYNCED.with(|s| s.borrow().clone());
+        assert_eq!(synced, vec![moved.info.clone(), home.join("info"), home.join("files")]);
+    }
 }

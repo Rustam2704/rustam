@@ -95,7 +95,9 @@ fn header(key: &str, label: &str) -> (f32, Node) {
 /// as the tooltip (a flat button in the old hub).
 pub fn rows(model: &Model, picks: &[Pick], cursor: Option<usize>, delegates: &[(u64, u64)], open: bool) -> Vec<(f32, Node)> {
     if picks.is_empty() && delegates.is_empty() {
-        let mut n = text(Key::from_text("search-none"), "Nothing found", MUTED, 11.0, true);
+        // The data is still coming: nothing is known to be missing yet. The model arriving rebuilds these rows from the query held.
+        let (key, label) = if model.loading { ("search-loading", "Loading…") } else { ("search-none", "Nothing found") };
+        let mut n = text(Key::from_text(key), label, MUTED, 11.0, true);
         n.size.h = fixed(ROW); n.style.padding = Edges { left: 12.0, top: 12.0, right: 8.0, bottom: 0.0 };
         return vec![(ROW, n)];
     }
@@ -477,6 +479,24 @@ mod tests {
         assert!(has(&r, Key::from_text("search-sessions-header")) && has(&r, session_hit_key(12)) && !has(&r, Key::from_text("search-projects-header")));
         typed(&mut r, "zzz");
         assert!(has(&r, Key::from_text("search-none")) && !has(&r, session_hit_key(12)));
+    }
+    #[test]
+    fn a_query_typed_while_loading_says_loading_and_the_results_come_with_the_model() {
+        let mut r = rig(Model::loading());
+        open(&mut r);
+        typed(&mut r, "task 13");
+        assert!(has(&r, Key::from_text("search-loading")) && !has(&r, Key::from_text("search-none")), "nothing is known to be missing yet");
+        assert!(r.ui.apply_model(Model::sample(), &mut r.cx));
+        assert!(has(&r, session_hit_key(12)) && !has(&r, Key::from_text("search-loading")), "the query held is searched in the new model");
+    }
+    #[test]
+    fn a_found_project_wears_the_badge_of_its_row_in_the_list() {
+        let model = Model::sample();
+        let p = &model.projects[0];
+        assert!(p.icon.is_some());
+        let list = rows(&model, &[Pick::Project(p.id)], None, &[], false);
+        let Some(Kind::Leaf(Leaf::Image(spec))) = list[1].1.children.first().map(|c| &c.kind) else { panic!("no icon") };
+        assert_eq!(spec.source, super::super::icons::source(&p.name, p.icon.as_deref()));
     }
     #[test]
     fn enter_on_a_found_conversation_chooses_its_project_and_row() {

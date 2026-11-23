@@ -13,7 +13,7 @@ fn main() {
             _ => usage(),
         }
     }
-    let mut store = Store::load();
+    let mut store = Store::load(&rustam_data::load::Places::from_env());
     store.refresh_live();
     if let Some(path) = agents_json {
         let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));

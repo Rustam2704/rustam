@@ -206,7 +206,7 @@ fn deleting_a_project_asks_with_the_originals_words_and_shows_the_home_project_a
     run(&mut r, "overview-delete");
     let (title, body) = alert(&r);
     assert_eq!(title, "Delete project p?");
-    assert_eq!(body, format!("The folder {} is moved to the Trash and its Claude session history to {}.", r.dir.display(), rustam_data::store::sessions_fs::trash_root().display()));
+    assert_eq!(body, format!("The folder {} is moved to the Trash and its Claude session history to {}.", r.dir.display(), rustam_data::store::sessions_fs::trash_root(&rustam_data::load::Places::from_env()).display()));
     let Some(Dialog::Alert { buttons, focus, .. }) = r.ui.dialog.clone() else { unreachable!() };
     assert!(buttons[1].danger && buttons[1].label == "Delete" && focus == 0, "Cancel is the default");
     r.ui.dialog_button(1, &mut r.cx);
@@ -277,7 +277,7 @@ fn project_in_the_copy() {
     let (b, c) = (work.join("b"), work.join("c"));
     for p in [&b, &c] { fs::create_dir_all(p).unwrap(); }
     fs::write(b.join("notes.txt"), "kept in the Trash").unwrap();
-    let mut seed = Registry::open(&paths, &write::access(&paths, false)).expect("the copy may be written");
+    let mut seed = Registry::open(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &write::access(&paths, false)).expect("the copy may be written");
     for p in [&b, &c] { seed.register_project(p).unwrap(); }
     drop(seed);
     // The conversation `conv-d` of project b, last written two minutes ago.
@@ -316,4 +316,17 @@ fn project_in_the_copy() {
     let registry = rustam_data::store::registry::load(&paths.config.join("projects.json"));
     assert!(!registry.projects.contains_key(&b) && registry.deleted_projects.contains(&b), "the record goes, the path is remembered as deleted");
     assert_eq!(r.ui.state.selected_project, 2, "another project is shown");
+}
+#[test]
+fn a_long_name_in_a_title_ends_in_an_ellipsis_and_the_title_text_ellipsizes() {
+    assert_eq!(shorten_name("short"), "short");
+    let long = "Continue from session \"rustam-s-bjftvt5rjeqh\" and go on with the work";
+    let cut = shorten_name(long);
+    assert_eq!(cut.chars().count(), 22);
+    assert!(cut.ends_with('…') && long.starts_with(&cut[..cut.len() - '…'.len_utf8()]));
+    let dialog = Dialog::alert(format!("Delete session \u{201c}{cut}\u{201d}?"), "body", Vec::new());
+    let node = super::super::dialog::branch(&dialog, rustam_tree::SizePx { w: 1405, h: 942 }, 120);
+    fn title(n: &rustam_tree::Node) -> Option<&rustam_tree::Node> { if n.key == super::super::dialog::dialog_key().child_text("title") { Some(n) } else { n.children.iter().find_map(title) } }
+    let Some(rustam_tree::Node { kind: rustam_tree::Kind::Leaf(rustam_tree::Leaf::Text(spec)), .. }) = title(&node) else { panic!("no title") };
+    assert!(spec.ellipsis, "a title longer than the card is cut with an ellipsis, not by the edge");
 }

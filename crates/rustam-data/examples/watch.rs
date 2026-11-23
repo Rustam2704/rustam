@@ -37,7 +37,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let pending = Rc::new(RefCell::new(Vec::new()));
     let queue = pending.clone();
     let mut watch = Watch::new(&handle, &paths, move |event| queue.borrow_mut().push(event))?;
-    watch.sync(&store::read_live_with_tasks(&paths.claude.join("sessions")));
+    watch.sync(&store::read_live_with_tasks(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &paths.claude.join("sessions")));
     let mut live = loaded.live;
     let done = Rc::new(Cell::new(false));
     if let Some(seconds) = exit_after {
@@ -57,7 +57,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     if let Event::Gone(pid) = event { println!("{} Gone pid={pid}", stamp()); }
                     else { println!("{} Records", stamp()); }
                     describe_changes(&live, &fresh);
-                    watch.sync(&store::read_live_with_tasks(&paths.claude.join("sessions")));
+                    watch.sync(&store::read_live_with_tasks(&rustam_data::load::Places { paths: paths.clone(), ..rustam_data::load::Places::from_env() }, &paths.claude.join("sessions")));
                     live = fresh;
                 }
                 Event::Registry => println!("{} Registry", stamp()),

@@ -361,21 +361,33 @@ mod tests {
             OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/x/y").unwrap()
         }
     }
+    /// The real portal client that says on `opened` when `OpenFile` was answered: the worker then waits for the signal.
+    struct Watched { bus: Bus, opened: mpsc::Sender<()> }
+    impl Portal for Watched {
+        fn open(&mut self, request: &Request) -> Result<Closer, String> {
+            let closer = self.bus.open(request)?;
+            let _ = self.opened.send(());
+            Ok(closer)
+        }
+        fn response(&mut self) -> Option<Result<Response, String>> { self.bus.response() }
+    }
     #[test]
     fn a_portal_that_dies_without_answering_ends_the_wait_with_an_error() {
         let bus = crate::testbus::PrivateBus::start("portal-dies");
         let on = || zbus::blocking::connection::Builder::address(bus.address.as_str()).unwrap();
+        let (opened, seen_open) = mpsc::channel();
         let portal = on().serve_at(DESKTOP_PATH, Silent).unwrap().name(DESKTOP).unwrap().build().unwrap();
         let (_owner, handle) = pair();
         let (done, result) = mpsc::channel();
         let connection = on().build().unwrap();
         let worker = std::thread::spawn(move || {
-            let mut bus = Bus { connection, signals: None };
+            let mut bus = Watched { bus: Bus { connection, signals: None }, opened };
             let answer = run(&mut bus, &Request::folder("t", None), &handle);
             let _ = done.send(answer);
         });
-        // The chooser is open and unanswered (the worker waits); then the portal dies.
-        assert!(result.recv_timeout(Duration::from_millis(500)).is_err(), "the worker waits for the portal");
+        // The chooser is open and unanswered (the portal's reply to `OpenFile` is in; the worker waits); then the portal
+        // dies. `WAIT` only tells a stuck test.
+        seen_open.recv_timeout(WAIT).expect("the worker never opened the chooser");
         drop(portal);
         let answer = result.recv_timeout(WAIT).expect("the wait never ended");
         assert_eq!(answer, Err("the portal went away before it answered".to_owned()));

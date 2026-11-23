@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::os::unix::net::UnixDatagram;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus};
 
 /// The session binary of this package, built by cargo for this test run.
@@ -14,24 +14,16 @@ pub fn session_command() -> Command {
 
 /// A test's own directory in the system temporary directory, removed with everything in it when the guard is dropped.
 /// Declare it before the [`Session`] guard: locals drop in reverse order, so the process ends before its files go.
-pub struct TempDir(PathBuf);
+/// The folder itself is the workspace's one test folder type (`rustam_testdir::TestDir`); this is its name here.
+pub struct TempDir(rustam_testdir::TestDir);
 
 impl TempDir {
-    /// `rustam-<tag>-<pid>`; a leftover of an earlier run with the same pid is cleared first.
+    /// `rustam-<tag>-<pid>-d`; a leftover of an earlier run with the same pid is cleared first.
     pub fn new(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("rustam-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        TempDir(path)
+        TempDir(rustam_testdir::TestDir::new(tag, "d"))
     }
     pub fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.root()
     }
 }
 

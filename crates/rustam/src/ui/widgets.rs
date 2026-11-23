@@ -1,4 +1,4 @@
-use rustam_tree::{Align, AnimSpec, AxisRule, Behave, Color, Cursor, Edges, Fills, Flex, ImageSource, ImageSpec, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Span, Stroke, TextSpec, visible_range};
+use rustam_tree::{Align, AnimSpec, AxisRule, Behave, Color, Cursor, Edges, Fills, Flex, ImageSource, Justify, ImageSpec, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Span, Stroke, TextSpec, visible_range};
 use super::model::Status;
 use super::text::rgba;
 
@@ -197,14 +197,14 @@ pub fn row_item(key: Key, title: &str, subtitle: &str, trailing: &str, status: S
     let mut labels = Node::new(key.child_text("labels"), Kind::Col);
     labels.size.w = fill(); labels.size.h = fixed(34.0);
     labels.children.push(text(key.child_text("title"), title, TEXT, 13.0, true));
-    // A row with no second line ("Overview", a project without a summary): an empty subtitle would still be a line of
-    // its own height and keep the title in the upper half of the row, so it is left out and the title stands in the
-    // middle of the row's height.
-    if subtitle.is_empty() { labels.flex.justify = rustam_tree::Justify::Center; }
-    else { labels.children.push(text(key.child_text("subtitle"), subtitle, MUTED, 11.0, true)); }
+    // A row without a second line has no node for it, and its title stands in the middle (the old hub hides the empty label).
+    if !subtitle.is_empty() { labels.children.push(text(key.child_text("subtitle"), subtitle, MUTED, 11.0, true)); }
+    else { labels.flex.justify = Justify::Center; }
     n.children.push(labels);
     let mut right = Node::new(key.child_text("right"), Kind::Col);
-    right.size.w = fixed(27.0); right.size.h = fixed(34.0);
+    // At least the dot's width, else as wide as the time ("Nov 17"): the time is never cut, the name gives way (the old hub's
+    // time label did not shrink).
+    right.size.w = AxisRule { rule: SizeRule::Content, min: Some(27.0), max: None }; right.size.h = fixed(34.0);
     if status == Status::Gone {
         right.children.push(text(key.child_text("time"), trailing, MUTED, 11.0, false));
         n.children.push(right); return n;

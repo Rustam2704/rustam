@@ -70,7 +70,7 @@ mod tests {
 
     #[test]
     fn plugin_is_created_once_and_has_absolute_handlers() {
-        let runtime = std::env::temp_dir().join(format!("rustam-s7-plugin-{}", std::process::id()));
+        let runtime = rustam_testdir::TestDir::new("plugin", "created");
         let root = plugin_root(&runtime);
         let ctl = Path::new("/opt/rustam/bin/rustam-ctl");
         ensure(&root, ctl).unwrap();
@@ -102,40 +102,27 @@ mod tests {
         // Another binary path rewrites the handlers.
         ensure(&root, Path::new("/other/rustam-ctl")).unwrap();
         assert!(fs::read_to_string(&hooks_path).unwrap().contains("/other/rustam-ctl"));
-        fs::remove_file(&hooks_path).unwrap();
-        fs::remove_file(&manifest_path).unwrap();
-        fs::remove_dir(root.join("hooks")).unwrap();
-        fs::remove_dir(root.join(".claude-plugin")).unwrap();
-        fs::remove_dir(&root).unwrap();
-        fs::remove_dir(root.parent().unwrap()).unwrap();
-        fs::remove_dir(root.parent().unwrap().parent().unwrap()).unwrap();
-        fs::remove_dir(&runtime).unwrap();
     }
 
     #[test]
     fn a_failed_write_leaves_no_temporary_file() {
-        let dir = std::env::temp_dir().join(format!("rustam-w54b-plugin-{}", std::process::id()));
+        let dir = rustam_testdir::TestDir::new("plugin", "failed");
         // A directory in place of the file: the rename fails.
         let target = dir.join("hooks.json");
         fs::create_dir_all(&target).unwrap();
         let result = write_if_different(&target, "{}");
         let temporary = dir.join(format!("hooks.json.tmp{}", std::process::id()));
         let left = temporary.exists();
-        if left { fs::remove_file(&temporary).unwrap(); }
-        fs::remove_dir(&target).unwrap();
-        fs::remove_dir(&dir).unwrap();
         assert!(result.is_err());
         assert!(!left, "the temporary file stayed behind");
     }
     #[test]
     fn a_written_file_is_in_place_and_alone() {
-        let dir = std::env::temp_dir().join(format!("rustam-w54b-plugin-ok-{}", std::process::id()));
+        let dir = rustam_testdir::TestDir::new("plugin", "ok");
         let target = dir.join("plugin.json");
         write_if_different(&target, "{\"a\":1}").unwrap();
         let content = fs::read_to_string(&target).unwrap();
         let entries = fs::read_dir(&dir).unwrap().count();
-        fs::remove_file(&target).unwrap();
-        fs::remove_dir(&dir).unwrap();
         assert_eq!((content.as_str(), entries), ("{\"a\":1}", 1));
     }
 }

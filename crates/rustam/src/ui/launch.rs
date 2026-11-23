@@ -57,8 +57,8 @@ pub type PluginFn = Box<dyn FnMut() -> Option<PathBuf>>;
 /// build has them (`store::mods::input_redo` writes those that differ or are missing, at each ask). Without it: only
 /// the folder that is already there (`load::existing_input_redo`); a test window writes nothing.
 pub fn plugin_hook(may_write: bool) -> PluginFn {
-    if !may_write { return Box::new(rustam_data::load::existing_input_redo); }
-    Box::new(|| rustam_data::store::mods::input_redo().map_err(|error| eprintln!("rustam: input-redo plugin: {error}")).ok())
+    if !may_write { return Box::new(|| rustam_data::load::existing_input_redo(&rustam_data::load::Places::from_env().data)); }
+    Box::new(|| rustam_data::store::mods::input_redo(&rustam_data::load::Places::from_env().data).map_err(|error| eprintln!("rustam: input-redo plugin: {error}")).ok())
 }
 /// Start a helper program apart from the window (the loop handle is `None` until the window is attached to its loop).
 pub type SpawnFn = Box<dyn FnMut(Option<&LoopHandle<'static, Win>>, std::process::Command) -> io::Result<u32>>;
@@ -805,7 +805,11 @@ impl Ui {
         let mut running: Vec<(PathBuf, String)> = self.link.store.as_ref().map(|s| s.state().tabs.iter()
             .filter(|t| self.link.dead.iter().all(|d| d.tab.session != t.session))
             .map(|t| (canonical(&t.project), t.launch_name.clone())).collect()).unwrap_or_default();
-        if let Some(data) = &self.data { running.extend(data.live().iter().filter_map(|s| Some((canonical(&s.cwd), s.name.clone()?)))); }
+        if let Some(data) = &self.data {
+            running.extend(data.live().iter().filter_map(|s| Some((canonical(&s.cwd), s.name.clone()?))));
+            // A saved conversation of the folder keeps its name too (a Fork's copy is `<folder>-<N>`): not offered again.
+            running.extend(data.saved_names());
+        }
         (self.data.as_ref().map(|d| d.session_counters().clone()).unwrap_or_default(), running)
     }
     /// The name of a new session in `dir` when none is given: `<folder>-<N>` (`store::next_session_name`).
@@ -1432,7 +1436,10 @@ mod tests {
         assert_eq!(ui.model.sessions.iter().filter(|s| s.id == reader).count(), 1);
         ui.flush_state();
         assert_eq!(readers(&saved(&path)).len(), 1);
-        // The next start: the reader tab comes back as the reader, chosen.
+        // The next start: the reader tab comes back as the reader, chosen. The earlier window has ended first: one owner of the file.
+        drop(ui);
+        let kept = path.with_file_name("window.kept");
+        std::fs::copy(&path, &kept).unwrap();
         let mut next = Ui::new(Model::loading(), Arc::default(), Arc::default(), Vec::new());
         next.link.hooks.journal = Box::new(|_| Ok(None));
         next.open_state(path.clone());
@@ -1447,7 +1454,16 @@ mod tests {
         assert!(next.model.sessions.iter().all(|s| s.id != reader) && next.state.selected_session.is_none());
         next.flush_state();
         assert!(readers(&saved(&path)).is_empty());
-        // The menu's Close the same.
+        drop(next);
+        // The menu's Close the same, in a start from the file as it was before.
+        std::fs::copy(&kept, &path).unwrap();
+        let mut ui = Ui::new(Model::loading(), Arc::default(), Arc::default(), Vec::new());
+        ui.link.hooks.journal = Box::new(|_| Ok(None));
+        ui.open_state(path.clone());
+        ui.sessions_up(Some(vec!["t-live".into()]));
+        let live = SessionRow { transcript: Some(file.clone()), ..live_row("t-live", "c-live") };
+        ui.apply_model(Model { projects: vec![project()], sessions: vec![live, stored_row("c-z", &d), stored_row("c-b", &d), stored_row("c-a", &d)], ..Model::default() }, &mut cx);
+        assert!(ui.model.sessions.iter().any(|s| s.id == reader));
         ui.run_act(menu::Act::Close, Target::Session(reader), &mut cx);
         assert!(ui.model.sessions.iter().all(|s| s.id != reader) && ui.link.dead_sessions().iter().all(|s| *s != reader_session("c-live")));
         ui.flush_state();
@@ -1517,11 +1533,15 @@ mod tests {
         ui.floating_size(Size { w: 1000, h: 600 }, &mut cx);
         ui.close();
         assert_eq!(saved(&path).window_size, Some([1000, 600]), "the close does not wait for the time");
+        drop(ui);
         let mut next = Ui::new(Model::loading(), Arc::default(), Arc::default(), Vec::new());
         next.open_state(path.clone());
         assert_eq!(Content::initial_size(&next), Some(Size { w: 1000, h: 600 }));
+        drop(next);
         let (mut store, _) = Store::open(path.clone());
         store.update(|w| w.window_size = Some([10, 10])).unwrap();
+        drop(store);
+        let mut next = Ui::new(Model::loading(), Arc::default(), Arc::default(), Vec::new());
         next.open_state(path.to_path_buf());
         assert_eq!(next.saved_window_size(), Some((640, 400)), "not below the window's minimum");
     }

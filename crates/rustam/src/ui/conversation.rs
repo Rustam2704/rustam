@@ -219,8 +219,15 @@ fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() { name.to_s
             Err(why) => self.toast_error(format!("Could not continue: {why}"), cx),
         }
     }
+    /// The model can still name a transcript after its file went away; check it at the action.
+    pub(super) fn transcript_available(&mut self, id: u64, cx: &mut Cx) -> bool {
+        if self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.transcript.as_deref()).is_some_and(Path::is_file) { return true; }
+        self.toast_error("Transcript is not available yet", cx);
+        false
+    }
     /// "Show location": the folder of the transcript opens in the file manager.
-    pub(super) fn show_location(&mut self, id: u64) {
+    pub(super) fn show_location(&mut self, id: u64, cx: &mut Cx) {
+        if !self.transcript_available(id, cx) { return; }
         let Some(folder) = self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.transcript.as_deref().and_then(Path::parent).map(Path::to_path_buf)) else { return };
         let mut command = std::process::Command::new("xdg-open");
         command.arg(folder);

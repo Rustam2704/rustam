@@ -383,7 +383,7 @@ impl Ui {
             (Act::Fork, Target::Session(id)) => self.fork_conversation(id, cx),
             (Act::ContinueNew, Target::Session(id)) => self.continue_new(id, cx),
             (Act::MoveTo, Target::Session(id)) => { self.move_open(id, false, cx); }
-            (Act::ShowLocation, Target::Session(id)) => self.show_location(id),
+            (Act::ShowLocation, Target::Session(id)) => self.show_location(id, cx),
             (Act::Delete, Target::Session(_)) => self.ask_delete(target, cx),
             (Act::Delete, Target::Project(id)) => { self.ask_delete_project(id, false, cx); }
             (Act::StopJob, Target::Background(id)) => self.stop_background(id, cx),
@@ -404,6 +404,7 @@ impl Ui {
                 // A running tab's conversation opens in its reader tab (`launch.rs`, the old hub's `open_transcript`); over
                 // a held last screen the reader takes its place; otherwise the same steps as a click on the row: the reader
                 // opens in the work area.
+                if self.model.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.terminal.is_none()) && !self.transcript_available(id, cx) { return; }
                 self.link.cancel_restore();
                 if self.read_live(id, cx) || self.read_held(id) { return; }
                 if self.select_session(id, cx) { self.persist_tab(); self.sync_pane(true); }
@@ -1001,9 +1002,37 @@ mod tests {
     }
     #[test]
     fn show_location_opens_the_folder_of_the_transcript() {
+        let file = TestDir::new("k3", "location").file("conv-2.jsonl");
+        std::fs::write(&*file, "{}\n").unwrap();
         let (mut r, _) = conversations("location", false, false);
+        r.ui.model.sessions[1].transcript = Some(file.to_path_buf());
         choose(&mut r, session_key(2), 7);
-        assert_eq!(*r.spawned.borrow(), vec![("xdg-open".to_string(), vec!["/tmp/c/dir".to_string()])]);
+        assert_eq!(*r.spawned.borrow(), vec![("xdg-open".to_string(), vec![file.parent().unwrap().display().to_string()])]);
+    }
+    #[test]
+    fn missing_transcript_keeps_the_selection_and_reports_read_and_location() {
+        let file = TestDir::new("k3", "missing-transcript").file("conv-2.jsonl");
+        let (mut r, _) = conversations("missing-transcript", false, false);
+        r.ui.model.sessions[1].transcript = Some(file.to_path_buf());
+        r.ui.state.selected_session = Some(1);
+        r.ui.run_act(Act::Read, Target::Session(2), &mut r.cx);
+        assert_eq!(toast_of(&r), Some(("Transcript is not available yet".into(), true)));
+        assert_eq!(r.ui.state.selected_session, Some(1), "Read did not select the absent transcript");
+        assert_eq!(r.ui.state.reading, None, "the reader did not open");
+        r.ui.run_act(Act::ShowLocation, Target::Session(2), &mut r.cx);
+        assert_eq!(toast_of(&r), Some(("Transcript is not available yet".into(), true)));
+        assert_eq!(r.ui.state.selected_session, Some(1));
+        assert!(r.spawned.borrow().is_empty(), "the file manager was not opened");
+    }
+    #[test]
+    fn read_of_an_existing_transcript_selects_its_conversation() {
+        let file = TestDir::new("k3", "read-transcript").file("conv-2.jsonl");
+        std::fs::write(&*file, "{}\n").unwrap();
+        let (mut r, _) = conversations("read-transcript", false, false);
+        r.ui.model.sessions[1].transcript = Some(file.to_path_buf());
+        r.ui.run_act(Act::Read, Target::Session(2), &mut r.cx);
+        assert_eq!(r.ui.state.selected_session, Some(2));
+        assert!(!r.ui.toasts.is_shown());
     }
     #[test]
     fn rename_goes_to_the_registry_only_with_the_right() {

@@ -483,12 +483,12 @@ fn end_all_terms_first_and_the_program_cleans_up() {
     let mut stream = connect(&dir);
     stream.write_all(&encode_frame(&observer_hello()).unwrap()).unwrap();
     wait_for_file(&ready);
-    let started = std::time::Instant::now();
     stream.write_all(&encode_frame(&Message::End(rustam_proto::End { mode: rustam_proto::EndMode::All })).unwrap()).unwrap();
+    let received = read_until_closing(&mut stream);
     wait_for_record(&journal, "end", "KilledAll");
-    assert!(started.elapsed() < Duration::from_secs(3), "the end waited for the grace period");
+    assert!(received.iter().any(|message| matches!(message, Message::ProgramState(ProgramState::Exited { code: Some(0), signal: None }))), "the program must exit from its TERM handler without KILL: {received:?}");
     assert_eq!(fs::read_to_string(&bye).unwrap().trim(), "bye", "SIGTERM did not reach the program");
-    session.wait();
+    assert_eq!(session.wait().code(), Some(0));
 }
 
 /// A program that ignores SIGTERM is killed when the grace period (3 s) is over, and not before.

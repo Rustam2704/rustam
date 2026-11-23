@@ -9,5 +9,8 @@ rustam-client = { path = "../rustam-client" }
 libc = { workspace = true }
 serde_json = { workspace = true }
 rustix = { workspace = true, features = ["event", "termios"] }
+[dev-dependencies]
+rustam-testdir = { path = "../rustam-testdir" }
+
 [lints]
 workspace = true

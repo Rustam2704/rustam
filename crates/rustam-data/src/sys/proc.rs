@@ -41,9 +41,9 @@ fn signal(process: &OwnedFd, signal: i32) -> bool {
 /// Request that a non-session helper exits, then kill that same process after `grace`.
 /// The owner must not use this for a rustam session. The live Claude records are checked as a
 /// second guard; a newly starting session without a readable record still needs caller ownership.
-pub fn terminate_after<Data>(handle: &LoopHandle<'_, Data>, pid: i32, grace: Duration) {
+pub fn terminate_after<Data>(handle: &LoopHandle<'_, Data>, places: &crate::load::Places, pid: i32, grace: Duration) {
     if pid <= 0 { return; }
-    if crate::store::read_live(&crate::store::sessions_dir()).iter().any(|s| s.pid == pid as u32) { return; }
+    if crate::store::read_live(&crate::store::sessions_dir(places)).iter().any(|s| s.pid == pid as u32) { return; }
     let Some(process) = pidfd(pid) else { return };
     if !signal(&process, libc::SIGTERM) { return; }
     if let Err(error) = handle.insert_source(Timer::from_duration(grace), move |_, _, _| {
@@ -53,7 +53,7 @@ pub fn terminate_after<Data>(handle: &LoopHandle<'_, Data>, pid: i32, grace: Dur
 }
 
 /// `terminate_after` with the owner's grace period, for non-session helpers only.
-pub fn terminate<Data>(handle: &LoopHandle<'_, Data>, pid: i32) { terminate_after(handle, pid, GRACE); }
+pub fn terminate<Data>(handle: &LoopHandle<'_, Data>, places: &crate::load::Places, pid: i32) { terminate_after(handle, places, pid, GRACE); }
 
 /// Run `then` on `handle` when the current process for `pid` has ended.
 /// The pidfd is owned by the source, and the source removes itself after the event.
@@ -345,13 +345,13 @@ mod tests {
 
     #[test]
     fn what_a_stopped_helper_started_goes_with_it_even_if_it_ignores_sigterm() {
-        let note = std::env::temp_dir().join(format!("dw-proc-test-{}", std::process::id()));
+        let dir = crate::test_dir::TestDir::new("proc", "stopped-helper-children");
+        let note = dir.join("child.pid");
         // the background sleep inherits "ignore SIGTERM"; the helper itself obeys it
         let mut helper = Command::new("sh");
         helper.arg("-c").arg(format!("trap '' TERM; sleep 30 & echo $! > '{}'; trap - TERM; sleep 30", note.display()));
         assert_eq!(run_bounded(helper, None, Duration::from_millis(300), 10).unwrap_err().kind(), io::ErrorKind::TimedOut);
         let left: u32 = std::fs::read_to_string(&note).unwrap().trim().parse().unwrap();
-        let _ = std::fs::remove_file(&note);
         let deadline = Instant::now() + Duration::from_secs(2);
         while alive(left, None) {
             assert!(Instant::now() < deadline, "the process the helper started outlived it");

@@ -5,12 +5,16 @@
 //! steps, each safe to repeat: the window state file (made only when there is none), the cache index (made only when
 //! there is none; a failure is no error, the cache is rebuilt), and the settings, put together next to `<config>/rustam`
 //! and renamed into it at once, which is the point where the move is done. A failure before it is returned, and the
-//! next start repeats the move from the beginning.
+//! next start repeats the move from the beginning. (On a file system without a no-replace rename the settings go in
+//! place in two steps, and a complete copy left between them, `<config>/rustam.import-ready`, is the second sign that
+//! the move is due: the next start finishes it. See `import::import_settings_with`.)
 use std::cell::RefCell;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
+
+use calloop::{LoopHandle, channel};
 
 use rustam_data::import::{self, Settings};
 use rustam_data::load::Paths;
@@ -18,6 +22,7 @@ use rustam_data::store::projects::{Config, load_config};
 use rustam_state::old_hub;
 
 /// Every directory the move reads or writes.
+#[derive(Clone)]
 pub struct Dirs {
     /// `<config>/claude-hub`.
     pub old_config: PathBuf,
@@ -29,6 +34,8 @@ pub struct Dirs {
     pub new_cache: PathBuf,
     /// rustam's window state file (`<state>/rustam/window.json`).
     pub window: PathBuf,
+    /// The home folder, for badges written as `file:~/…` (`None` when `HOME` is unset or empty).
+    pub home: Option<PathBuf>,
 }
 
 impl Dirs {
@@ -41,6 +48,7 @@ impl Dirs {
             new_config: paths.config,
             new_cache: paths.cache,
             window,
+            home: std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from),
         }
     }
 }
@@ -75,13 +83,14 @@ pub fn run(dirs: &Dirs) -> io::Result<Outcome> {
     }
     // One import at a time; held to the end of the move (see `import::lock`).
     let _lock = import::lock(&dirs.new_config)?;
-    if dirs.new_config.symlink_metadata().is_ok() {
+    // An empty `new_config` with a complete `….import-ready` beside it is an import to finish, not one that is done.
+    if dirs.new_config.symlink_metadata().is_ok() && !import::is_unfinished(&dirs.new_config) {
         return Ok(Outcome::AlreadyThere);
     }
     // `load_config` writes a default file when there is none; the old hub's folder is only read, so a missing file
     // means the defaults without asking it.
     let old_settings = dirs.old_config.join("config.toml");
-    let config = if old_settings.symlink_metadata().is_ok() { load_config(&old_settings) } else { Config::default() };
+    let config = if old_settings.symlink_metadata().is_ok() { load_config(&old_settings, dirs.home.as_deref()) } else { Config::default() };
     let program = crate::ui::Settings::from_config(&config).claude_bin;
     let state = dirs.old_config.join("state.json");
     let (tabs, skipped_tabs, state_error) = match fs::read(&state) {
@@ -97,7 +106,7 @@ pub fn run(dirs: &Dirs) -> io::Result<Outcome> {
     };
     // The cache is rebuilt from the transcripts when its index is missing: a failed copy only costs that rebuild.
     let _ = import::import_cache_index(&dirs.old_cache, &dirs.new_cache);
-    Ok(match import::import_settings(&dirs.old_config, &dirs.new_config)? {
+    Ok(match import::import_settings(&dirs.old_config, &dirs.new_config, dirs.home.as_deref())? {
         Settings::Imported { projects } => Outcome::Imported { projects, tabs, skipped_tabs, state_error },
         Settings::AlreadyThere => Outcome::AlreadyThere,
     })
@@ -114,13 +123,38 @@ pub struct Gate {
     dirs: Dirs,
     error: String,
     end: End,
+    /// An import runs on a worker and its result has not come back yet. At most one runs.
+    running: bool,
+    /// Where the worker puts its result: the window's loop takes it from the channel (`attach`) into `result`, and the
+    /// window's `wake` takes it from there (`finish`).
+    sender: channel::Sender<io::Result<Outcome>>,
+    receiver: Option<channel::Channel<io::Result<Outcome>>>,
+    result: Rc<RefCell<Option<io::Result<Outcome>>>>,
 }
 
 impl Gate {
-    pub fn new(dirs: Dirs, error: &io::Error, end: End) -> Self { Self { dirs, error: error.to_string(), end } }
+    pub fn new(dirs: Dirs, error: &io::Error, end: End) -> Self {
+        let (sender, receiver) = channel::channel();
+        Self { dirs, error: error.to_string(), end, running: false, sender, receiver: Some(receiver), result: Rc::default() }
+    }
     pub fn title(&self) -> &'static str { "Could not import the data of Demon Watcher" }
-    /// The error text, then what to do.
+    /// An import runs now; the window shows it and takes no second Retry.
+    pub fn running(&self) -> bool { self.running }
+    /// Joins the window's loop: what a worker sends wakes it. Before a window's loop has it, no import can start.
+    pub fn attach<D>(&mut self, handle: &LoopHandle<'_, D>) -> io::Result<()> {
+        let Some(receiver) = self.receiver.take() else { return Ok(()) };
+        let result = self.result.clone();
+        let source = handle.insert_source(receiver, move |event, _, _| {
+            if let channel::Event::Msg(done) = event { *result.borrow_mut() = Some(done); }
+        });
+        // A refused source comes back: the gate stays "not joined" and `retry` says so instead of waiting for a result.
+        source.map(|_| ()).map_err(|refused| { self.receiver = Some(refused.inserted); io::Error::other(refused.error) })
+    }
+    /// The error text, then what to do; while an import runs, that it runs.
     pub fn body(&self) -> String {
+        if self.running {
+            return "Importing the data of Demon Watcher…\n\nAnother rustam may be importing it at this moment: the import waits for it. Quit leaves without the move.".to_owned();
+        }
         let parent = self.dirs.new_config.parent().unwrap_or(&self.dirs.new_config);
         format!(
             "{}\n\nrustam moves the projects and tabs of Demon Watcher into its own folders once, at its first start. Nothing was changed. Free some disk space or fix the permissions of {}, then press Retry.",
@@ -128,12 +162,27 @@ impl Gate {
             parent.display()
         )
     }
-    /// Run the move again. True when it is done (the outcome is in the cell); on an error the body shows the new text.
-    pub fn retry(&mut self) -> bool {
-        match run(&self.dirs) {
-            Ok(outcome) => { *self.end.borrow_mut() = Some(outcome); true }
-            Err(e) => { self.error = e.to_string(); false }
+    /// Start the move again on a worker thread: it can wait for another process's lock for long, and the window must
+    /// answer meanwhile. The result comes back through the window's loop (`finish`). While one runs, nothing is started.
+    pub fn retry(&mut self) {
+        if self.running { return; }
+        if self.receiver.is_some() {
+            self.error = "the window cannot take the result of the import (its event loop did not accept the channel)".to_owned();
+            return;
         }
+        self.running = true;
+        let (sender, dirs) = (self.sender.clone(), self.dirs.clone());
+        std::thread::spawn(move || { let _ = sender.send(run(&dirs)); });
+    }
+    /// The result of the worker, when it has come back: true when the move is done (the outcome is in the cell), false
+    /// when it failed (the body shows the new text). `None`: no result yet.
+    pub fn finish(&mut self) -> Option<bool> {
+        let done = self.result.borrow_mut().take()?;
+        self.running = false;
+        Some(match done {
+            Ok(outcome) => { *self.end.borrow_mut() = Some(outcome); true }
+            Err(error) => { self.error = error.to_string(); false }
+        })
     }
 }
 
@@ -151,6 +200,7 @@ mod tests {
             old_cache: root.join("cache/claude-hub"),
             new_cache: root.join("cache/rustam"),
             window: root.join("state/rustam/window.json"),
+            home: None,
         }
     }
 
@@ -295,5 +345,69 @@ mod tests {
         fs::rename(&d.new_config, &again).unwrap();
         assert_eq!(run(&d).unwrap(), Outcome::Imported { projects: 3, tabs: 0, skipped_tabs: 1, state_error: None });
         assert_eq!(snapshot(&d.new_config).into_values().collect::<Vec<_>>(), snapshot(&again).into_values().collect::<Vec<_>>());
+    }
+
+    /// A run that broke at any step is followed by a run that ends with the very tree an unbroken run gives, and the
+    /// old hub's folders are not touched. The state a break leaves is made from the result of an unbroken run by taking
+    /// away what the steps after the break would have made (the three steps: window file, cache index, settings).
+    #[test]
+    fn a_run_after_a_break_at_any_step_ends_like_an_unbroken_one() {
+        type Break = fn(&Dirs, &Path);
+        let breaks: [(&str, Break); 7] = [
+            ("nothing", |d, _| {
+                fs::remove_dir_all(&d.new_config).unwrap();
+                fs::remove_dir_all(&d.new_cache).unwrap();
+                fs::remove_dir_all(d.window.parent().unwrap()).unwrap();
+            }),
+            ("window file only", |d, _| {
+                fs::remove_dir_all(&d.new_config).unwrap();
+                fs::remove_dir_all(&d.new_cache).unwrap();
+            }),
+            ("window and cache index", |d, _| fs::remove_dir_all(&d.new_config).unwrap()),
+            ("cache copy half made, no index", |d, _| {
+                fs::remove_dir_all(&d.new_config).unwrap();
+                fs::rename(d.new_cache.join("index.json"), d.new_cache.join("index.json.import")).unwrap();
+                fs::write(d.new_cache.join("index.json.import"), "{\"hal").unwrap();
+            }),
+            ("settings half filled", |d, root| {
+                fs::remove_dir_all(&d.new_config).unwrap();
+                let left = root.join("config/rustam.import");
+                fs::create_dir_all(left.join("icons")).unwrap();
+                fs::write(left.join("projects.json"), "{\"half").unwrap();
+            }),
+            ("settings ready, not in place", |d, root| {
+                fs::rename(&d.new_config, root.join("config/rustam.import-ready")).unwrap();
+            }),
+            ("settings ready, empty directory in place", |d, root| {
+                fs::rename(&d.new_config, root.join("config/rustam.import-ready")).unwrap();
+                fs::create_dir(&d.new_config).unwrap();
+            }),
+        ];
+        for (name, make_break) in breaks {
+            let root = TestDir::new("m2", &format!("break-{}", name.replace([' ', ','], "-")));
+            let d = old_hub(&root, STATE);
+            assert!(matches!(run(&d).unwrap(), Outcome::Imported { projects: 3, .. }), "{name}");
+            let (expected, config) = (snapshot(&root), listing(&root.join("config")));
+            let old_hub_before = (snapshot(&d.old_config), snapshot(&d.old_cache));
+            make_break(&d, &root);
+            assert_ne!(snapshot(&root), expected, "{name}: the break leaves something undone");
+            assert!(matches!(run(&d).unwrap(), Outcome::Imported { projects: 3, .. }), "{name}");
+            assert_eq!(snapshot(&root), expected, "{name}");
+            assert_eq!(listing(&root.join("config")), config, "{name}");
+            assert_eq!((snapshot(&d.old_config), snapshot(&d.old_cache)), old_hub_before, "{name}: the old hub is untouched");
+            assert_eq!(run(&d).unwrap(), Outcome::AlreadyThere, "{name}");
+        }
+    }
+
+    /// A tilde badge reaches the copy through `run`, with the home folder from `Dirs`.
+    #[test]
+    fn a_tilde_badge_is_pointed_at_the_copy() {
+        let root = TestDir::new("m2", "tilde");
+        let mut d = old_hub(&root, STATE);
+        fs::write(d.old_config.join("projects.json"), r#"{"projects":{"/p/a":{"icon":"file:~/config/claude-hub/icons/x.jpg"}}}"#).unwrap();
+        d.home = Some(root.to_path_buf());
+        run(&d).unwrap();
+        let new: serde_json::Value = serde_json::from_slice(&fs::read(d.new_config.join("projects.json")).unwrap()).unwrap();
+        assert_eq!(new["projects"]["/p/a"]["icon"], format!("file:{}/x.jpg", d.new_config.join("icons").display()));
     }
 }

@@ -375,7 +375,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
     let mut buttons: Vec<Node> = Vec::new();
     match dialog {
         Dialog::Alert { title, body, buttons: list, focus } => {
-            col.children.push(text(dialog_key().child_text("title"), title.as_str(), TEXT, 16.0, false));
+            col.children.push(text(dialog_key().child_text("title"), title.as_str(), TEXT, 16.0, true));
             let mut b = text(dialog_key().child_text("body"), body.as_str(), TEXT, 13.0, false);
             if let Kind::Leaf(Leaf::Text(spec)) = &mut b.kind { spec.wrap = true; }
             b.size.w = fill();
@@ -383,7 +383,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             buttons.extend(list.iter().enumerate().map(|(k, b)| button(k, &b.label, b.danger, *focus == k)));
         }
         Dialog::Prompt { title, label, ok_label, editor, focus, .. } => {
-            col.children.push(text(dialog_key().child_text("title"), title.as_str(), TEXT, 16.0, false));
+            col.children.push(text(dialog_key().child_text("title"), title.as_str(), TEXT, 16.0, true));
             col.children.push(text(dialog_key().child_text("label"), label.as_str(), MUTED, 12.0, false));
             col.children.push(field(field_key(), *focus == 0, editor, ""));
             buttons.push(button(0, "Cancel", false, *focus == 1));

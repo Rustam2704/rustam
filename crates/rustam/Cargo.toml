@@ -23,6 +23,7 @@ rustam-tray = { path = "../rustam-tray" }
 chrono.workspace = true
 libc.workspace = true
 smithay-client-toolkit.workspace = true
+wayland-cursor.workspace = true
 calloop.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
@@ -45,6 +46,7 @@ serde_json.workspace = true
 serde_json.workspace = true
 # The window's tests plant panics in the terminal core (`TermCore::inject`).
 rustam-term = { path = "../rustam-term", features = ["inject"] }
+rustam-testdir = { path = "../rustam-testdir" }
 
 [lints]
 workspace = true

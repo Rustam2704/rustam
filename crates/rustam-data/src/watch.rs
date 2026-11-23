@@ -111,6 +111,7 @@ fn queue_task<'l, D: 'l>(path: PathBuf, handle: &LoopHandle<'l, D>, timers: &Rc<
 }
 
 pub struct Watch<'l, D> {
+    paths: Paths,
     handle: LoopHandle<'l, D>,
     inotify: RegistrationToken,
     channel: RegistrationToken,
@@ -255,7 +256,7 @@ impl<'l, D: 'l> Watch<'l, D> {
             Ok(PostAction::Continue)
         }).map_err(|error| io::Error::other(error.to_string()))?;
         start_bg(&bg);
-        Ok(Self { handle: handle.clone(), inotify, channel, fd: raw, watches, processes, tasks: HashMap::new(), timers, callback, bg })
+        Ok(Self { paths: paths.clone(), handle: handle.clone(), inotify, channel, fd: raw, watches, processes, tasks: HashMap::new(), timers, callback, bg })
     }
 
     pub fn sync(&mut self, live: &[LiveSession]) {
@@ -290,11 +291,11 @@ impl<'l, D: 'l> Watch<'l, D> {
         for session in live.iter().filter(|s| s.status == "idle" && s.agents) {
             if self.tasks.contains_key(&session.session_id) { continue; }
             let mut wds = Vec::new();
-            let transcript = subagents::transcript_path(&session.cwd, &session.session_id);
+            let transcript = subagents::transcript_path(&self.paths.claude, &session.cwd, &session.session_id);
             if transcript.exists() {
                 if let Ok(Some(wd)) = add_watch(self.fd, &transcript, Kind::Transcript(transcript.clone()), &self.watches) { wds.push(wd); }
             }
-            if let Some(dir) = subagents::tasks_dir(&session.cwd, &session.session_id) {
+            if let Some(dir) = subagents::tasks_dir(self.paths.cache.parent(), &session.cwd, &session.session_id) {
                 if let Ok(Some(wd)) = add_dir(self.fd, &dir, Kind::TaskDir(dir.clone()), &self.watches) { wds.push(wd); }
             }
             self.tasks.insert(session.session_id.clone(), wds);

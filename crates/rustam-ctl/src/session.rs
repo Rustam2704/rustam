@@ -387,8 +387,7 @@ mod tests {
     }
     #[test]
     fn attach_to_a_session_that_is_not_there_exits_with_its_own_code() {
-        let runtime = env::temp_dir().join(format!("rustam-w65c-missing-{}", std::process::id()));
-        std::fs::create_dir_all(&runtime).unwrap();
+        let runtime = rustam_testdir::TestDir::new("ctl", "attach-missing");
         // No socket at all, then a socket file nobody listens on: both are "no such session", not an error.
         assert!(open_in(&runtime, "abc123def456").unwrap().is_none());
         let path = names::socket_path(&runtime, "abc123def456").unwrap();
@@ -396,7 +395,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
         assert!(open_in(&runtime, "abc123def456").unwrap().is_none());
-        std::fs::remove_dir_all(&runtime).unwrap();
         let (code, text) = missing("abc123def456");
         assert_eq!(code, exit::NO_SESSION);
         assert_ne!(code, exit::ERROR);
@@ -405,8 +403,7 @@ mod tests {
     /// `end` and `paste` to a session that is not there exit with the same code as `attach`, not the general error.
     #[test]
     fn end_and_paste_to_a_session_that_is_not_there_exit_with_no_session() {
-        let runtime = env::temp_dir().join(format!("rustam-w80-missing-{}", std::process::id()));
-        std::fs::create_dir_all(&runtime).unwrap();
+        let runtime = rustam_testdir::TestDir::new("ctl", "end-missing");
         assert_eq!(end_in(&runtime, "abc123def456", false), Ok(exit::NO_SESSION));
         assert_eq!(paste_in(&runtime, "abc123def456", "hi"), Ok(exit::NO_SESSION));
         // A socket file left behind with nobody on it is no session too.
@@ -417,6 +414,5 @@ mod tests {
         assert_eq!(paste_in(&runtime, "abc123def456", "hi"), Ok(exit::NO_SESSION));
         // Any other failure stays the general error.
         assert!(end_in(&runtime, "not-an-id", false).is_err());
-        std::fs::remove_dir_all(&runtime).unwrap();
     }
 }

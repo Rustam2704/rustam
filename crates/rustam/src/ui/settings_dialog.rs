@@ -54,12 +54,12 @@ pub fn human_size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-fn sizes(usage: sessions_fs::TrashUsage) -> Sizes { Sizes { entries: usage.entries, bytes: usage.bytes, root: sessions_fs::trash_root() } }
+fn sizes(usage: sessions_fs::TrashUsage) -> Sizes { Sizes { entries: usage.entries, bytes: usage.bytes, root: sessions_fs::trash_root(&rustam_data::load::Places::from_env()) } }
 fn count_now() -> Done {
-    Done::Counted(std::panic::catch_unwind(|| sizes(sessions_fs::trash_usage())).map_err(|_| COUNT_FAILED.to_owned()))
+    Done::Counted(std::panic::catch_unwind(|| sizes(sessions_fs::trash_usage(&rustam_data::load::Places::from_env()))).map_err(|_| COUNT_FAILED.to_owned()))
 }
 fn empty_now(folders: &Folders) -> Done {
-    Done::Emptied(match std::panic::catch_unwind(|| write::empty_trash(&folders.0, folders.1)) {
+    Done::Emptied(match std::panic::catch_unwind(|| write::empty_trash(&rustam_data::load::Places { paths: folders.0.clone(), ..rustam_data::load::Places::from_env() }, folders.1)) {
         Ok(Ok(removed)) => Ok(sizes(removed)),
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err(WORKER_STOPPED.to_owned()),
@@ -104,7 +104,7 @@ impl Trash {
     /// The window reads real data from `paths`: counting is on, and the rule of emptying (`write::empty_trash_access`,
     /// with the store's trash) says whether emptying is allowed to this window (`main_window`).
     pub fn go_live(&mut self, paths: Paths, main_window: bool) {
-        let access = write::empty_trash_access(&paths, main_window, &sessions_fs::trash_root());
+        let access = write::empty_trash_access(&paths, main_window, &sessions_fs::trash_root(&rustam_data::load::Places::from_env()));
         self.go_live_as(&access);
         self.folders = Some((paths, main_window));
     }
@@ -348,7 +348,7 @@ impl super::Ui {
     /// still asked of `Trash`, which the sample window refuses.
     pub(super) fn script_trash_count(&mut self, entries: usize, bytes: u64, cx: &mut crate::app::Cx) {
         if !matches!(self.dialog, Some(Dialog::Settings(_))) { return; }
-        self.trash_done(Done::Counted(Ok(Sizes { entries, bytes, root: sessions_fs::trash_root() })), cx);
+        self.trash_done(Done::Counted(Ok(Sizes { entries, bytes, root: sessions_fs::trash_root(&rustam_data::load::Places::from_env()) })), cx);
     }
     /// What the workers finished, taken in `wake`.
     pub(super) fn take_trash(&mut self, cx: &mut crate::app::Cx) {

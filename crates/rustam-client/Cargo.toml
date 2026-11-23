@@ -9,5 +9,8 @@ zbus.workspace = true
 calloop.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+rustam-testdir = { path = "../rustam-testdir" }
+
 [lints]
 workspace = true

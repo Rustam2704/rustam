@@ -13,6 +13,9 @@ rustam-inputbox = { path = "../rustam-inputbox" }
 rustam-keys = { path = "../rustam-keys" }
 serde_json = { workspace = true }
 
+[dev-dependencies]
+rustam-testdir = { path = "../rustam-testdir" }
+
 [lints]
 workspace = true
 

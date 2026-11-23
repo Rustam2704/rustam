@@ -1255,6 +1255,7 @@ dependencies = [
  "rustam-proto",
  "rustam-state",
  "rustam-term",
+ "rustam-testdir",
  "rustam-tray",
  "rustam-tree",
  "serde_json",
@@ -1263,6 +1264,7 @@ dependencies = [
  "tlottie",
  "unicode-segmentation",
  "wayland-client",
+ "wayland-cursor",
  "wayland-protocols",
  "xkbcommon",
  "zune-jpeg",
@@ -1274,6 +1276,7 @@ version = "0.1.0"
 dependencies = [
  "calloop",
  "rustam-proto",
+ "rustam-testdir",
  "serde_json",
  "zbus",
 ]
@@ -1285,6 +1288,7 @@ dependencies = [
  "libc",
  "rustam-client",
  "rustam-proto",
+ "rustam-testdir",
  "rustix",
  "serde_json",
 ]
@@ -1297,6 +1301,7 @@ dependencies = [
  "chrono",
  "dirs",
  "libc",
+ "rustam-testdir",
  "serde",
  "serde_json",
  "toml",
@@ -1326,6 +1331,7 @@ name = "rustam-instance"
 version = "0.1.0"
 dependencies = [
  "calloop",
+ "rustam-testdir",
  "zbus",
 ]
 
@@ -1365,6 +1371,7 @@ dependencies = [
  "rustam-inputbox",
  "rustam-keys",
  "rustam-proto",
+ "rustam-testdir",
  "rustix",
  "serde_json",
 ]
@@ -1373,6 +1380,8 @@ dependencies = [
 name = "rustam-state"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "rustam-testdir",
  "serde",
  "serde_json",
 ]
@@ -1386,6 +1395,10 @@ dependencies = [
  "rustc-hash",
  "unicode-width",
 ]
+
+[[package]]
+name = "rustam-testdir"
+version = "0.1.0"
 
 [[package]]
 name = "rustam-tray"
