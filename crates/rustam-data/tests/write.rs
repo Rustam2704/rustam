@@ -198,8 +198,7 @@ fn a_corrupt_registry_blocks_writes_until_repaired() {
     let mut registry = Registry::open(&places(&root, &paths), &access(&paths, false)).unwrap();
     let error = registry.set_session_name("id", "First".into()).unwrap_err().to_string();
     assert!(error.contains("projects.json cannot be read (") && error.contains("nothing is written until the file is fixed or removed"), "{error}");
-    assert!(registry.delete_session("id", false, &[]).unwrap_err().to_string().contains("projects.json cannot be read"));
-    assert!(registry.move_session("id", &root.join("target"), &[]).unwrap_err().to_string().contains("projects.json cannot be read"));
+    // deleting and moving a conversation change no registry record: see `a_corrupt_registry_does_not_stop_...`
     assert!(registry.delete_project(&root.join("home/project"), &[]).unwrap_err().to_string().contains("projects.json cannot be read"));
     assert_eq!(fs::read(&file).unwrap(), broken);
     assert!(!fs::read_dir(&paths.config).unwrap().flatten().any(|entry| entry.file_name().to_string_lossy().contains("corrupt")));
@@ -207,6 +206,66 @@ fn a_corrupt_registry_blocks_writes_until_repaired() {
     let mut repaired = Registry::open(&places(&root, &paths), &access(&paths, false)).unwrap();
     repaired.set_session_name("id", "First".into()).unwrap();
     assert_eq!(load(&paths, false).session_names.get("id").map(String::as_str), Some("First"));
+}
+
+/// A transcript of `project` that is an hour old (the store refuses to move or delete a newer one).
+fn old_transcript(paths: &Paths, project: &Path, id: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let folder = paths.claude.join("projects").join(project.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' }).collect::<String>());
+    fs::create_dir_all(&folder).unwrap();
+    let transcript = folder.join(format!("{id}.jsonl"));
+    fs::write(&transcript, format!("{{\"cwd\":\"{}\",\"type\":\"user\",\"message\":{{\"content\":\"hi\"}}}}\n", project.display())).unwrap();
+    let past = libc::timespec { tv_sec: 1_000_000, tv_nsec: 0 };
+    let c_path = std::ffi::CString::new(transcript.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a NUL-terminated path and `[past, past]` two valid timespecs.
+    assert_eq!(unsafe { libc::utimensat(libc::AT_FDCWD, c_path.as_ptr(), [past, past].as_ptr(), 0) }, 0);
+    transcript
+}
+
+/// Deleting and moving a conversation only move its transcript; the registry that cannot be read does not stop them,
+/// and is not touched by them.
+#[test]
+fn a_corrupt_registry_does_not_stop_deleting_or_moving_a_conversation() {
+    let (root, paths) = sandbox("corrupt-delete-move");
+    let (from, to) = (project_dir(&root, "from"), project_dir(&root, "to"));
+    let (moving, deleting) = (old_transcript(&paths, &from, "move-id"), old_transcript(&paths, &from, "delete-id"));
+    let file = paths.config.join("projects.json");
+    let broken = b"{bad json";
+    fs::write(&file, broken).unwrap();
+    let mut registry = Registry::open(&places(&root, &paths), &access(&paths, false)).unwrap();
+    let dest = registry.move_session("move-id", &to, &[]).expect("the move goes with a registry that cannot be read");
+    assert!(dest.is_file() && !moving.exists());
+    let trashed = registry.delete_session("delete-id", false, &[]).expect("the deletion goes with a registry that cannot be read");
+    assert!(trashed.exists() && !deleting.exists());
+    assert_eq!(fs::read(&file).unwrap(), broken, "the registry file is not touched");
+}
+
+/// The owner's way out: the unreadable file is kept beside, the registry starts empty and is writable at once.
+#[test]
+fn an_unreadable_registry_is_set_aside_on_the_owners_word_and_only_then() {
+    use rustam_data::write::Aside;
+    let (root, paths) = sandbox("set-aside");
+    let file = paths.config.join("projects.json");
+    let broken = b"{ garbage";
+    fs::write(&file, broken).unwrap();
+    let mut registry = Registry::open(&places(&root, &paths), &access(&paths, false)).unwrap();
+    assert!(registry.set_session_name("id", "First".into()).is_err(), "blocked before");
+    assert_eq!(fs::read(&file).unwrap(), broken, "opening and a refused write leave the file");
+    let Aside::Moved(kept) = registry.set_aside_unreadable().unwrap() else { panic!("the file was set aside") };
+    assert_eq!(kept.parent(), Some(paths.config.as_path()));
+    assert!(kept.file_name().unwrap().to_string_lossy().starts_with("projects.json.bad-"), "{kept:?}");
+    assert_eq!(fs::read(&kept).unwrap(), broken, "the bytes are kept as they were");
+    assert!(!file.exists(), "no registry file now: the registry starts empty");
+    // Writable at once, on the same open registry, and the new file is a real registry.
+    registry.set_session_name("id", "First".into()).unwrap();
+    assert_eq!(load(&paths, false).session_names.get("id").map(String::as_str), Some("First"));
+    // A readable registry is left alone, and so is a missing one.
+    let before = fs::read(&file).unwrap();
+    assert_eq!(registry.set_aside_unreadable().unwrap(), Aside::NothingToDo);
+    assert_eq!(fs::read(&file).unwrap(), before);
+    fs::remove_file(&file).unwrap();
+    assert_eq!(registry.set_aside_unreadable().unwrap(), Aside::NothingToDo);
+    assert_eq!(fs::read_dir(&paths.config).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".bad-")).count(), 1, "one kept file, no more");
 }
 
 /// Writes on explicit copy folders are visible to the reader.

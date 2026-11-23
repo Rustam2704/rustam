@@ -215,6 +215,44 @@ fn settings_lock(config: &Path) -> io::Result<std::os::fd::OwnedFd> {
     }
 }
 
+/// What `Registry::set_aside_unreadable` did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Aside {
+    /// The registry file did not parse; it now lies at this path (`projects.json.bad-<unix-seconds>`, beside it) and
+    /// there is no registry file: the next reading starts with an empty registry, as on a first start.
+    Moved(PathBuf),
+    /// The registry file parses, or is not there: nothing was done.
+    NothingToDo,
+}
+
+/// The name of the set-aside file: the way `rustam-state` names a state file it keeps (`<name>.bad-<unix-seconds>`).
+fn bad_name(file: &Path, tail: &str) -> PathBuf {
+    let mut name = file.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".bad-{tail}"));
+    file.with_file_name(name)
+}
+
+/// `Registry::set_aside_unreadable` for the settings folder `config`, with the right to write given as `access`. The
+/// file is linked to its new name (which fails when the name is taken, so an older set-aside file is never replaced; a
+/// taken name makes the next one `.bad-<seconds>-<n>`) and then unlinked from the old one; the folder is synced.
+fn set_aside_in(config: &Path, access: Access, secs: u64) -> io::Result<Aside> {
+    if let Access::Denied(phrase) = access { return Err(refused(phrase)); }
+    let _lock = settings_lock(config)?;
+    let file = config.join("projects.json");
+    if store::registry::load(&file).load_error.is_none() { return Ok(Aside::NothingToDo); }
+    let mut bad = bad_name(&file, &secs.to_string());
+    for n in 1.. {
+        match fs::hard_link(&file, &bad) {
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => bad = bad_name(&file, &format!("{secs}-{n}")),
+            Err(e) => return Err(e),
+        }
+    }
+    fs::remove_file(&file)?;
+    fs::File::open(config)?.sync_all()?;
+    Ok(Aside::Moved(bad))
+}
+
 pub struct Registry {
     store: store::Store,
     /// The folders the registry was opened for, kept for the deletion's own check.
@@ -262,9 +300,19 @@ impl Registry {
     /// and the new stamps are one step for every writer of this folder (`settings_lock`): a write of another window
     /// cannot fall between them, so neither is lost and the stamps are those of this call's own write.
     fn write<T>(&mut self, call: impl FnOnce(&mut store::Store) -> io::Result<T>) -> io::Result<T> {
+        self.locked(true, call)
+    }
+    /// `write` for a call that changes no registry record: the transcripts of conversations (`delete_session`,
+    /// `move_session`). It takes the same lock and reads the same fresh copy, but a registry that cannot be read does
+    /// not stop it: the transcript does not depend on the registry, and the registry is written by such a call only
+    /// where the store itself checks that it may be (the name dropped by `Store::delete_session`).
+    fn write_files<T>(&mut self, call: impl FnOnce(&mut store::Store) -> io::Result<T>) -> io::Result<T> {
+        self.locked(false, call)
+    }
+    fn locked<T>(&mut self, registry_needed: bool, call: impl FnOnce(&mut store::Store) -> io::Result<T>) -> io::Result<T> {
         let _lock = settings_lock(&self.places.paths.config)?;
         self.current();
-        self.store.writable()?;
+        if registry_needed { self.store.writable()?; }
         let result = call(&mut self.store);
         self.read = settings_stamps(&self.places.paths.config);
         result
@@ -309,7 +357,7 @@ impl Registry {
         // A conversation the copy does not list may be newer than the copy (see `write_project`).
         self.current();
         if !self.store.projects().iter().any(|p| p.sessions.iter().any(|s| s.id == session)) { self.reload(); }
-        self.write(|store| {
+        self.write_files(|store| {
             store.bg = bg.to_vec();
             let found = store.projects().iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == session).cloned();
             let Some(found) = found else { return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation is not in the list")) };
@@ -355,7 +403,7 @@ impl Registry {
         self.current();
         if !self.store.projects().iter().any(|p| p.sessions.iter().any(|s| s.id == session)) { self.reload(); }
         let places = self.places.clone();
-        self.write(|store| {
+        self.write_files(|store| {
             let found = store.projects().iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == session).cloned();
             let Some(found) = found else { return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation is not in the list")) };
             let moved = store::sessions_fs::move_to_with_bg(&places, &found, target, bg_ids);
@@ -417,6 +465,18 @@ impl Registry {
     pub fn record_started_name(&mut self, cwd: &Path, name: &str) -> io::Result<()> {
         self.write(|store| store.record_started_name(cwd, name))
     }
+    /// The owner's way out of a registry that cannot be read: its file is kept beside, as `projects.json.bad-<unix
+    /// seconds>`, and the registry starts empty (pins, titles, badges and conversation names begin again; the
+    /// conversations themselves are not touched). Done only with the right to write (`access`, the same as every
+    /// other change) and under the writers' lock, and only when the file still does not parse: a file that was
+    /// repaired meanwhile, or is gone, is left alone (`Aside::NothingToDo`). Afterwards the store is read again, so
+    /// the registry is writable at once.
+    pub fn set_aside_unreadable(&mut self) -> io::Result<Aside> {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let aside = set_aside_in(&self.places.paths.config, access(&self.places.paths, self.main_window), secs)?;
+        if matches!(aside, Aside::Moved(_)) || self.store.writable().is_err() { self.reload(); }
+        Ok(aside)
+    }
 }
 
 #[cfg(test)]
@@ -456,6 +516,25 @@ mod tests {
         let on_disk = store::registry::load(&places.paths.config.join("projects.json"));
         assert_eq!(on_disk.projects[&a].title.as_deref(), Some("mine"));
         assert_eq!(on_disk.projects[&b].title.as_deref(), Some("theirs"), "the other window's change is still there");
+    }
+    /// Setting the file aside needs the right to write, and never replaces a file that an earlier set-aside kept.
+    #[test]
+    fn setting_the_registry_aside_needs_the_right_and_does_not_replace_a_kept_file() {
+        let root = temp("aside");
+        let config = root.join("config/rustam");
+        fs::create_dir_all(&config).unwrap();
+        let file = config.join("projects.json");
+        fs::write(&file, b"{ garbage").unwrap();
+        let error = set_aside_in(&config, Access::Denied(TEST_WINDOW), 7).expect_err("refused");
+        assert_eq!((error.kind(), error.to_string().as_str()), (io::ErrorKind::PermissionDenied, TEST_WINDOW));
+        assert_eq!(fs::read(&file).unwrap(), b"{ garbage", "a refusal touches nothing");
+        // The name of this second is taken by an earlier file: it stays as it is, the new one gets the next name.
+        fs::write(config.join("projects.json.bad-7"), b"older").unwrap();
+        let Aside::Moved(kept) = set_aside_in(&config, Access::Granted(Why::Copy), 7).unwrap() else { panic!("set aside") };
+        assert_eq!(kept, config.join("projects.json.bad-7-1"));
+        assert_eq!(fs::read(config.join("projects.json.bad-7")).unwrap(), b"older");
+        assert_eq!(fs::read(&kept).unwrap(), b"{ garbage");
+        assert!(!file.exists());
     }
     fn real_paths() -> Paths {
         let home = real_home().expect("a home folder");
