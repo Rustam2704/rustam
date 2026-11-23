@@ -508,6 +508,49 @@ mod tests {
         press(&mut ui, &mut cx, 0xff57, false);
         assert_eq!((offset(&ui), ui.reader.focus()), (0, Focus::Search), "in Find neither");
     }
+    /// A key of the keypad with Num Lock off, pressed through the window's own entry (`Ui::event`).
+    fn keypad(ui: &mut Ui, cx: &mut Cx, keysym: u32, shift: bool) {
+        let mods = Modifiers { shift, ..Modifiers::default() };
+        ui.event(InputEvent::Key { raw: 80, keysym, unshifted: keysym, base: keysym, keypad: true, text: None, mods, pressed: true, repeat: false }, cx);
+    }
+    /// KP_Next, KP_End and KP_Home (Num Lock off) scroll the text as Page Down, End and Home do; KP_Prior pages up.
+    #[test]
+    fn keypad_navigation_keys_scroll_the_text_as_the_plain_ones_do() {
+        let (mut ui, mut cx, _, _dir) = compose_rig("keypad-scroll");
+        let offset = |ui: &Ui| ready_of(ui).pager.offset();
+        keypad(&mut ui, &mut cx, 0xff9c, false);
+        let end = offset(&ui);
+        assert!(end > 1000, "KP_End went to the end: {end}");
+        keypad(&mut ui, &mut cx, 0xff9a, false);
+        assert!(offset(&ui) < end, "KP_Prior paged up");
+        keypad(&mut ui, &mut cx, 0xff9b, false);
+        assert!(offset(&ui) > 0, "KP_Next paged down");
+        keypad(&mut ui, &mut cx, 0xff95, false);
+        assert_eq!(offset(&ui), 0, "KP_Home went to the start");
+        keypad(&mut ui, &mut cx, 0xff99, false);
+        assert!(offset(&ui) > 0, "KP_Down moved a line");
+    }
+    /// Enter in the Find field goes to the next hit, Shift+Enter to the previous one, the keypad's Enter the same, through
+    /// the window's own entry with the keyboard in the field.
+    #[test]
+    fn enter_and_keypad_enter_in_the_find_field_step_through_the_hits() {
+        let (mut ui, mut cx, _, _dir) = compose_rig("find-enter");
+        chord(&mut ui, &mut cx, 'f', false);
+        type_in(&mut ui, &mut cx, "needle");
+        assert_eq!((ui.reader.focus(), ui.reader.query()), (Focus::Search, Some("needle")));
+        let first = ui.reader.current_block();
+        assert!(first.is_some());
+        press(&mut ui, &mut cx, 0xff0d, false);
+        let second = ui.reader.current_block();
+        assert_ne!(second, first, "Enter went to the next hit");
+        press(&mut ui, &mut cx, 0xff0d, true);
+        assert_eq!(ui.reader.current_block(), first, "Shift+Enter went back");
+        keypad(&mut ui, &mut cx, 0xff8d, false);
+        assert_eq!(ui.reader.current_block(), second, "KP_Enter is Enter");
+        keypad(&mut ui, &mut cx, 0xff8d, true);
+        assert_eq!(ui.reader.current_block(), first, "Shift+KP_Enter is Shift+Enter");
+        assert_eq!(ui.reader.focus(), Focus::Search, "the keyboard stays in the field");
+    }
     #[test]
     fn escape_after_the_scripts_search_keeps_the_place_too() {
         let (mut ui, mut cx, _, _dir) = compose_rig("esc-script");

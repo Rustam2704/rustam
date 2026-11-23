@@ -701,6 +701,21 @@ mod tests {
         assert_eq!(field_text(&r), "Xad", "Ctrl+Shift+Z brought it back");
         assert!(r.0.laid.get(dialog_key()).is_some());
     }
+    /// KP_Home, KP_Right and KP_End (Num Lock off) move the caret of the dialog's field as Home, Right and End do.
+    #[test]
+    fn keypad_keys_move_the_caret_of_the_prompt() {
+        let mut r = rig();
+        rename_prompt(&mut r);
+        let pad = |r: &mut (Ui, Cx), keysym: u32| r.0.event(InputEvent::Key { raw: 80, keysym, unshifted: keysym, base: keysym, keypad: true, text: None, mods: Modifiers::default(), pressed: true, repeat: false }, &mut r.1);
+        pad(&mut r, 0xff95);
+        pad(&mut r, 0xff98);
+        typed(&mut r, "y");
+        assert_eq!(field_text(&r), "sy1", "KP_Home then KP_Right put the caret after the first letter");
+        pad(&mut r, 0xff9c);
+        pad(&mut r, 0xff96);
+        typed(&mut r, "z");
+        assert_eq!(field_text(&r), "syz1", "KP_End then KP_Left");
+    }
     #[test]
     fn a_paste_takes_the_first_line_and_the_input_method_goes_into_the_field() {
         let mut r = rig();
