@@ -1505,7 +1505,11 @@ mod ui_tests {
         let row = row_of(&ui, stable_id("r1")).unwrap();
         assert_eq!((row.name.as_str(), row.subtitle.as_str(), row.terminal.as_deref(), row.live), ("title a2", "last a2", Some("r1"), true), "the stored row lends its name and second line");
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("r1".into(), None));
-        assert_eq!(ui.state.selected_session, None);
+        // It ended while its terminal was shown here: it stays as a tab of this window (it had none in the file), its
+        // last screen held under the strip "Session ended", and the stored row of its conversation stands for it.
+        assert!(ui.state.held.as_ref().is_some_and(|h| h.session == "r1" && h.conversation.as_deref() == Some("a2")));
+        assert_eq!(ui.state.selected_session, Some(stable_id("a2")));
+        assert!(ui.laid.get(super::super::bar::ended_key()).is_some(), "the strip over the held screen");
         assert!(row_of(&ui, stable_id("a2")).is_some_and(|r| r.terminal.is_none()), "the stored row shows itself again");
         assert!(row_of(&ui, stable_id("r1")).is_none());
     }
