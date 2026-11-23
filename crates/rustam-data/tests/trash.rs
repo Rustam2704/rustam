@@ -221,3 +221,37 @@ fn sticky_real_dir_check_on_disk() {
     // The file and the trash in the sandbox share one device (a check that the tests do not reach another volume).
     assert_eq!(fs::metadata(&sticky).unwrap().dev(), fs::metadata(&plain).unwrap().dev());
 }
+
+/// A name that fits a file name by itself but not with `.trashinfo` after it: the entry still gets a name, the info
+/// file holds the whole original path, and a second one of the same name (and one that differs only past the cut) is
+/// a different entry.
+#[test]
+fn a_name_too_long_for_its_info_file_is_cut_and_stays_unique() {
+    let (_r, src, home) = sandbox("long");
+    for text in ["a".repeat(250), "ё".repeat(125)] {
+        let f = src.join(&text);
+        fs::write(&f, "one").unwrap();
+        let t1 = trash_in(&f, &home, 1000).expect("a 250-byte name");
+        fs::write(&f, "two").unwrap();
+        let t2 = trash_in(&f, &home, 1000).expect("the same name again");
+        assert_ne!(t1.in_trash, t2.in_trash);
+        for (t, content) in [(&t1, "one"), (&t2, "two")] {
+            let name = t.in_trash.file_name().unwrap();
+            assert!(name.len() + ".trashinfo".len() <= 255 && t.info.file_name().unwrap().len() <= 255);
+            assert!(name.to_str().is_some_and(|n| text.starts_with(n.split(".2").next().unwrap())), "the name stays text and a prefix of the original");
+            assert_eq!(fs::read_to_string(&t.in_trash).unwrap(), content);
+            assert_eq!(decode_path(&read_info(&t.info).0), fs::canonicalize(&src).unwrap().join(&text));
+        }
+        assert!(!f.exists());
+    }
+    // two names equal up to the cut are two entries, each with its own info
+    let (one, other) = (format!("{}x", "b".repeat(250)), format!("{}y", "b".repeat(250)));
+    for name in [&one, &other] { fs::write(src.join(name), name).unwrap(); }
+    let (t1, t2) = (trash_in(&src.join(&one), &home, 1000).unwrap(), trash_in(&src.join(&other), &home, 1000).unwrap());
+    assert_ne!(t1.in_trash, t2.in_trash);
+    assert_eq!(fs::read_to_string(&t1.in_trash).unwrap(), one);
+    assert_eq!(fs::read_to_string(&t2.in_trash).unwrap(), other);
+    assert!(decode_path(&read_info(&t2.info).0).ends_with(&other));
+    // a name that fits is the entry's name as before
+    assert_eq!(rustam_data::trash::fit_base(OsString::from("a".repeat(234))), OsString::from("a".repeat(234)));
+}

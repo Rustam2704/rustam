@@ -338,19 +338,24 @@ impl Registry {
     /// the conversation's folder goes along). `bg_ids`: the conversations background agents hold now, as the window
     /// knows them (the store loaded here has no list of its own). Refused by the store with its texts: the same project
     /// ("Choose another project"), a conversation that runs or that a background agent holds ("Close the session
-    /// first"). The right is the right to delete, checked again here before anything is looked up or touched.
+    /// first"). The right is the right to delete, checked again here before anything is looked up or touched. The
+    /// lookup, the move and the new reading of the store are one step for every writer of the settings folder
+    /// (`write`, as in `delete_session`): a deletion or a registry write of another window cannot fall between them.
     pub fn move_session(&mut self, session: &str, target: &Path, bg_ids: &[String]) -> io::Result<PathBuf> {
         move_guard_for(&self.places.paths, self.main_window,&store::sessions_fs::trash_root(&self.places))?;
+        // A conversation the copy does not list may be newer than the copy (see `write_project`).
         self.current();
-        self.store.writable()?;
         if !self.store.projects().iter().any(|p| p.sessions.iter().any(|s| s.id == session)) { self.reload(); }
-        let found = self.store.projects().iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == session).cloned();
-        let Some(found) = found else { return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation is not in the list")) };
-        let moved = store::sessions_fs::move_to_with_bg(&self.places, &found, target, bg_ids);
-        // The copy lists the conversations by their folders: after a move (a half-done one too) it is read again, so
-        // the next call finds the conversation where it is now.
-        self.reload();
-        moved
+        let places = self.places.clone();
+        self.write(|store| {
+            let found = store.projects().iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == session).cloned();
+            let Some(found) = found else { return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation is not in the list")) };
+            let moved = store::sessions_fs::move_to_with_bg(&places, &found, target, bg_ids);
+            // The copy lists the conversations by their folders: after a move (a half-done one too) it is read again,
+            // so the next call finds the conversation where it is now. `write` takes the stamps after this.
+            *store = store::Store::load(&places);
+            moved
+        })
     }
 
     pub fn set_pinned(&mut self, project: &Path, value: bool) -> io::Result<()> {
