@@ -441,6 +441,10 @@ mod tests {
         let composer = ui.laid.get(Key::from_text("reader-composer")).unwrap().rect;
         let toast = ui.laid.get(super::super::super::toast::toast_key()).unwrap().rect;
         assert!(toast.bottom() <= composer.y, "{toast:?} covers {composer:?}");
+        // and in the middle of the conversation's own area, not of the whole window
+        let page = ui.laid.get(Key::from_text("reader")).unwrap().rect;
+        assert!(page.x > 0, "the columns stand to the left of the page");
+        assert!(((toast.x + toast.w / 2) - (page.x + page.w / 2)).abs() <= 1, "{toast:?} is not centred over {page:?}");
     }
     #[test]
     fn a_paste_of_files_gives_mentions_and_quoted_paths_an_image_asks_for_the_picture_and_the_editing_keys_work() {
