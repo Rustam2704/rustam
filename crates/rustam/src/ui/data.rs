@@ -306,7 +306,7 @@ impl World {
             // A row that works or waits speaks for its project too, whoever told it (a tab of rustam that Claude Code's
             // list does not hold yet, a session that is not Claude Code's): the dot of the project never says less than a row under it.
             let busiest = sessions[first_row..].iter().filter(|r| r.live && matches!(r.status, Status::Working | Status::Blocked)).map(|r| r.status).max_by_key(|s| loudness(*s));
-            if let (Some(row), Some(project)) = (busiest, projects.last_mut()) { if loudness(row) > loudness(project.status) { project.status = row; } }
+            if let (Some(row), Some(project)) = (busiest, projects.last_mut()) && loudness(row) > loudness(project.status) { project.status = row; }
             // The search looks through the conversations of the store, the delegates' runs too (they are shown apart, under
             // "Delegate runs (N)"); a row that stands for one is found by the conversation's own title and first message.
             for row in &sessions[first_row..] {
