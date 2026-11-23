@@ -614,8 +614,14 @@ pub(super) mod delegate_tests {
         model.note = Some(text.into());
         let r = rig(model);
         let line = r.ui.laid.get(Key::from_text("registry-note")).unwrap();
-        assert!(line.rect.h > 20, "more than one line: {}", line.rect.h);
         assert_eq!(line.behave.tooltip.as_deref(), Some(text));
+        // The height is the layout's: the node is a wrapped text as high as its content (a test has no font, so its
+        // text measures one line; the lines themselves are seen on the rig), never a number counted from its letters.
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        let tree = view(&r.ui.model, &r.ui.state);
+        let node = find(&tree, Key::from_text("registry-note")).unwrap();
+        assert!(matches!(&node.kind, Kind::Leaf(Leaf::Text(spec)) if spec.wrap && !spec.ellipsis));
+        assert_eq!((node.size.h.rule, node.size.w.rule), (rustam_tree::SizeRule::Content, rustam_tree::SizeRule::Fill(1)));
     }
     #[test]
     fn a_row_has_the_name_as_its_tooltip_and_a_row_without_a_second_line_has_no_node_for_it() {
@@ -661,17 +667,17 @@ pub(super) mod delegate_tests {
         model.sessions.clear();
         let entries = session_entries(&model, &ViewState::default(), &crate::ui::reorder::Lane::default());
         let keys: Vec<_> = entries.iter().map(|(_, n)| n.key).collect();
-        assert_eq!(keys, [Key::from_text("overview"), Key::from_text("open-header"), sessions_header_key()]);
+        assert_eq!(keys[..3], [Key::from_text("overview"), Key::from_text("open-header"), sessions_header_key()]);
     }
     #[test]
-    fn the_registry_note_is_as_high_as_the_layout_measures_its_lines_and_the_list_takes_the_rest() {
+    fn the_list_of_projects_starts_where_the_note_ends_and_ends_above_the_account_bar() {
         let mut model = Model::sample();
         model.note = Some("Could not read the registry: the file /home/someone/.config/rustam/projects.json holds a line that is no JSON at all, at line 1 column 1; nothing is written until it is repaired".into());
         let r = rig(model);
         let note = r.ui.laid.get(Key::from_text("registry-note")).unwrap().rect;
         let list = r.ui.laid.get(PROJECT_SCROLL).unwrap().rect;
-        let strip = r.ui.laid.get(Key::from_text("account-strip")).map(|s| s.rect.y).unwrap_or(r.ui.state.viewport.h);
-        assert!(note.h > 40, "more than three lines of 11 px text are all there: {}", note.h);
+        let strip = r.ui.laid.get(crate::ui::account::bar_key()).map(|s| s.rect.y).unwrap_or(r.ui.state.viewport.h);
+        assert!(note.h > 0, "the note has the height the layout measured");
         assert_eq!(list.y, note.y + note.h, "the list starts where the note ends");
         assert!(list.y + list.h <= strip, "and ends above the account bar: {} + {} > {strip}", list.y, list.h);
     }

@@ -205,8 +205,11 @@ pub fn parse_session(path: &Path) -> io::Result<SessionMeta> {
     read_window(path, size.saturating_sub(LAST), LAST.min(size), size > LAST, &mut state, false, false)?;
     if size < COUNT_LIMIT {
         let mut counter = ParseState::default();
-        read_window(path, 0, size, false, &mut counter, false, true)?;
+        // The pass that counts reads the whole file: the first prompt it meets is the conversation's when the first
+        // window held none (its records were Claude Code's own, or one record filled it) — else the title is the file's id.
+        read_window(path, 0, size, false, &mut counter, true, true)?;
         state.count = counter.count;
+        if state.first.is_empty() { state.first = counter.first; }
     } else { state.count = -1; }
     let id = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let activity = state.activity.or(state.started).unwrap_or_else(|| Utc.timestamp_opt(0,0).single().unwrap());
@@ -387,6 +390,22 @@ mod tests {
         assert!(written["entries"].get(path.to_string_lossy().as_ref()).is_some());
     }
 
+    /// A conversation whose first 256 KiB are Claude Code's own records is still called by what the user first said.
+    #[test]
+    fn the_first_prompt_beyond_the_first_window_is_the_title() {
+        let root = crate::test_dir::TestDir::new("index", "the_first_prompt_beyond_the_first_window");
+        let (_, path) = transcript(&root, "-w-alpha", "late");
+        let filler = "x".repeat(4000);
+        let mut text = String::new();
+        for _ in 0..80 { text.push_str(&line("user", "late", &format!("<task-notification>{filler}</task-notification>"))); }
+        assert!(text.len() as u64 > FIRST);
+        text.push_str(&line("user", "late", "what the user asked"));
+        text.push_str(&line("assistant", "late", "the answer"));
+        fs::write(&path, text).unwrap();
+        let session = parse_session(&path).unwrap();
+        assert_eq!((session.title.as_str(), session.first_prompt.as_str(), session.last_text.as_str()), ("what the user asked", "what the user asked", "the answer"));
+        assert_eq!(session.msg_count, 82);
+    }
     /// Many transcripts read at once (the scan after the cache's version changed): every one has its own answer, a path
     /// that is no file costs only itself, and the list is the one a scan from the cache gives.
     #[test]
