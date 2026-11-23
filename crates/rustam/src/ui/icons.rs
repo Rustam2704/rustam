@@ -110,15 +110,17 @@ impl Cache {
     /// (the side is already in device pixels), done once per (name, side).
     pub fn named_file(&mut self, name: &str, side: u32) -> Option<PathBuf> { self.symbols.file_of(name, side.max(1), 1) }
     fn make(&mut self, name: &str, icon: Option<&str>, size: u32) -> Picture {
+        // A project's emoji or named badge lies on the tile's plate; a choice of the chooser's grid is the bare picture.
+        let tile = |picture: Pixmap| if name == GRID { Some(picture) } else { on_plate(&picture, size) };
         let pixels = match parse(icon) {
-            Icon::Emoji(value) => emoji(&value, size),
+            Icon::Emoji(value) => emoji(&value, size).and_then(tile),
             Icon::File(path) => { self.reads += 1; file(&path, size) }
             Icon::Named(theme_name) => {
                 let side = if name == GRID { size } else { (size * 5 / 8).max(1) };
                 self.named_file(&theme_name, side.min(size)).and_then(|path| {
                     self.reads += 1;
                     named(&path, theme_name.ends_with("-symbolic"), side, size)
-                })
+                }).and_then(tile)
             }
             Icon::Initials => None,
         };
@@ -153,6 +155,22 @@ fn named(path: &Path, symbolic: bool, glyph: u32, size: u32) -> Option<Pixmap> {
     let mut out = Pixmap::new(size, size)?;
     let at = ((size - drawn.width()) / 2) as i32;
     out.draw_pixmap(at, at, drawn.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    Some(out)
+}
+
+/// The colour of the plate under a project's emoji or named badge: the old hub's `.project-icon` (`data/style.css:32`,
+/// `background-color: #141414; border-radius: 999px`).
+const PLATE: [u8; 3] = [0x14, 0x14, 0x14];
+/// `picture` over the middle of a round plate `size` pixels wide (the old hub's tile is as wide as the badge).
+fn on_plate(picture: &Pixmap, size: u32) -> Option<Pixmap> {
+    let mut out = Pixmap::new(size, size)?;
+    let half = size as f32 / 2.0;
+    let mut paint = tiny_skia::Paint::default();
+    paint.set_color_rgba8(PLATE[0], PLATE[1], PLATE[2], 255);
+    paint.anti_alias = true;
+    out.fill_path(&tiny_skia::PathBuilder::from_circle(half, half, half)?, &paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+    let at = |side: u32| (i64::from(size) - i64::from(side)).div_euclid(2) as i32;
+    out.draw_pixmap(at(picture.width()), at(picture.height()), picture.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     Some(out)
 }
 
@@ -431,12 +449,16 @@ mod tests {
         let mut cache = Cache::with_themes(Themes::new(&roots, Some("T")));
         let Picture::Pixels(p) = cache.picture("x", Some("icon:folder-symbolic"), 32) else { panic!("the file is drawn") };
         assert_eq!((p.width(), p.height()), (32, 32));
-        // 20 px of a 16-unit square with 12 units drawn: the symbol spans about 15 px in the middle, the edges are clear.
-        assert_eq!((alpha(p, 1, 16), alpha(p, 16, 1)), (0, 0));
+        // 20 px of a 16-unit square with 12 units drawn: the symbol spans about 15 px in the middle; around it is the
+        // round plate of the old hub's tile (#141414), and the corners of the square are clear.
+        let plate = p.pixel(2, 16).map(|c| c.demultiply()).map(|c| (c.red(), c.green(), c.blue(), c.alpha()));
+        assert_eq!(plate, Some((0x14, 0x14, 0x14, 255)), "the plate under the symbol");
+        assert_eq!((alpha(p, 0, 0), alpha(p, 31, 31), alpha(p, 1, 1)), (0, 0, 0));
         let middle = p.pixel(16, 16).map(|c| c.demultiply()).map(|c| (c.red(), c.green(), c.blue(), c.alpha()));
         assert_eq!(middle, Some((0xd8, 0xd8, 0xd8, 255)), "symbolic: drawn in the light text colour, not the file's dark grey");
         let Picture::Pixels(g) = cache.picture(GRID, Some("icon:folder-symbolic"), 32) else { panic!("the grid draws it") };
         assert!(alpha(g, 4, 16) > 200, "the grid's picture fills the side");
+        assert_eq!(alpha(g, 16, 1), 0, "and has no plate under it");
         assert_eq!(cache.reads(), 2);
         let Picture::Plate { letters, .. } = cache.picture("dr-manhattan", Some("icon:unknown-name-symbolic"), 32) else { panic!("an unknown name is the plate") };
         assert_eq!(letters, "DM");

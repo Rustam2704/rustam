@@ -35,7 +35,8 @@ pub fn scan_project_dirs(dirs: &[PathBuf], cache_path: &Path, write_cache: bool)
     let mut stats = ScanStats::default();
     let mut changed = false; // an entry was added or replaced (a transcript that fails to parse changes nothing)
     if cache.version != CACHE_VERSION { cache = Cache { version: CACHE_VERSION, entries: HashMap::new() }; changed = true; }
-    let mut newest: HashMap<String, SessionMeta> = HashMap::new();
+    // The transcripts as they are now, in the order the folders give them.
+    let mut found: Vec<(PathBuf, u64, u128)> = Vec::new();
     for dir in dirs {
         if !dir.is_dir() { continue; }
         if let Ok(files) = fs::read_dir(dir) {
@@ -45,23 +46,32 @@ pub fn scan_project_dirs(dirs: &[PathBuf], cache_path: &Path, write_cache: bool)
                 // `<id>.orphaned-<n>.jsonl`: what Claude Code sets aside from a transcript; not a session of its own
                 if path.file_name().is_some_and(|n| n.to_string_lossy().contains(".orphaned-")) { continue; }
                 let Ok(meta) = file.metadata() else { continue };
-                let size = meta.len();
                 let mtime_ns = meta.modified().ok().and_then(|v| v.duration_since(UNIX_EPOCH).ok()).map(|v| v.as_nanos()).unwrap_or(0);
-                let session = if let Some(entry) = cache.entries.get(&path).filter(|e| e.size == size && e.mtime_ns == mtime_ns) {
-                    stats.hits += 1;
-                    entry.session.clone()
-                } else {
-                    stats.misses += 1;
-                    let Ok(session) = parse_session(&path) else { continue };
-                    cache.entries.insert(path.clone(), Entry { mtime_ns, size, session: session.clone() });
-                    changed = true;
-                    session
-                };
-                match newest.get(&session.id) {
-                    Some(old) if old.last_activity >= session.last_activity => {},
-                    _ => { newest.insert(session.id.clone(), session); }
-                }
+                found.push((path, meta.len(), mtime_ns));
             }
+        }
+    }
+    // The ones the cache does not hold as they are now are read, all of them at once (`parse_many`); the answers come
+    // back in the same order, so the list below is made exactly as one reader would make it.
+    let held = |cache: &Cache, (path, size, mtime_ns): &(PathBuf, u64, u128)| cache.entries.get(path).is_some_and(|e| e.size == *size && e.mtime_ns == *mtime_ns);
+    let missing: Vec<&Path> = found.iter().filter(|f| !held(&cache, f)).map(|f| f.0.as_path()).collect();
+    let mut fresh = parse_many(&missing).into_iter();
+    let mut newest: HashMap<String, SessionMeta> = HashMap::new();
+    for file in &found {
+        let (path, size, mtime_ns) = file;
+        let session = if let Some(entry) = cache.entries.get(path).filter(|_| held(&cache, file)) {
+            stats.hits += 1;
+            entry.session.clone()
+        } else {
+            stats.misses += 1;
+            let Some(session) = fresh.next().flatten() else { continue };
+            cache.entries.insert(path.clone(), Entry { mtime_ns: *mtime_ns, size: *size, session: session.clone() });
+            changed = true;
+            session
+        };
+        match newest.get(&session.id) {
+            Some(old) if old.last_activity >= session.last_activity => {},
+            _ => { newest.insert(session.id.clone(), session); }
         }
     }
     let initial_len = cache.entries.len();
@@ -74,6 +84,31 @@ pub fn scan_project_dirs(dirs: &[PathBuf], cache_path: &Path, write_cache: bool)
     let mut sessions: Vec<_> = newest.into_values().collect();
     sessions.sort_by_key(|a| std::cmp::Reverse(a.last_activity));
     (sessions, stats)
+}
+
+/// How many readers share the transcripts of one scan at most.
+const READERS: usize = 8;
+/// `parse_session` of every path, each answer at its path's place (`None`: it did not parse). One changed transcript
+/// (the usual scan) is read where the scan runs. Many — the first scan after the cache's version changed reads every
+/// transcript — are shared among up to `READERS` threads that end with this call: each takes the next path not taken.
+fn parse_many(paths: &[&Path]) -> Vec<Option<SessionMeta>> {
+    let readers = std::thread::available_parallelism().map_or(1, std::num::NonZero::get).min(READERS).min(paths.len());
+    if readers < 2 { return paths.iter().map(|path| parse_session(path).ok()).collect(); }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let read = || {
+        let mut mine = Vec::new();
+        while let Some((at, path)) = Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).and_then(|at| Some((at, paths.get(at)?))) {
+            mine.push((at, parse_session(path).ok()));
+        }
+        mine
+    };
+    let parts: Vec<Vec<(usize, Option<SessionMeta>)>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..readers).map(|_| scope.spawn(read)).collect();
+        threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
+    let mut out: Vec<Option<SessionMeta>> = paths.iter().map(|_| None).collect();
+    for (at, session) in parts.into_iter().flatten() { out[at] = session; }
+    out
 }
 
 #[derive(Default)]
@@ -352,6 +387,34 @@ mod tests {
         assert!(written["entries"].get(path.to_string_lossy().as_ref()).is_some());
     }
 
+    /// Many transcripts read at once (the scan after the cache's version changed): every one has its own answer, a path
+    /// that is no file costs only itself, and the list is the one a scan from the cache gives.
+    #[test]
+    fn many_transcripts_read_at_once_give_each_its_own_session() {
+        let root = crate::test_dir::TestDir::new("index", "many_transcripts_read_at_once");
+        let mut dir = PathBuf::new();
+        for n in 0..60 {
+            let (project, path) = transcript(&root, "-w-alpha", &format!("id-{n:02}"));
+            fs::write(&path, line("user", &format!("id-{n:02}"), &format!("text {n:02}"))).unwrap();
+            dir = project;
+        }
+        let cache = root.join("index.json");
+        let dirs = [dir];
+        let mut paths: Vec<PathBuf> = (0..60).map(|n| dirs[0].join(format!("id-{n:02}.jsonl"))).collect();
+        paths.insert(30, dirs[0].join("gone.jsonl"));
+        let read = parse_many(&paths.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+        let ids: Vec<_> = read.iter().map(|s| s.as_ref().map(|s| s.id.clone())).collect();
+        let mut expected: Vec<_> = (0..60).map(|n| Some(format!("id-{n:02}"))).collect();
+        expected.insert(30, None);
+        assert_eq!(ids, expected, "each answer at its path's place");
+        let key = |list: &[SessionMeta]| { let mut k: Vec<_> = list.iter().map(|s| (s.id.clone(), s.first_prompt.clone())).collect(); k.sort(); k };
+        let (first, stats) = scan_project_dirs(&dirs, &cache, true);
+        assert_eq!((first.len(), stats.hits), (60, 0));
+        assert!(first.iter().all(|s| s.first_prompt == format!("text {}", &s.id[3..])), "no session has another's text");
+        let (again, stats) = scan_project_dirs(&dirs, &cache, true);
+        assert_eq!(stats.hits, 60, "all of them are in the cache now");
+        assert_eq!(key(&again), key(&first));
+    }
     #[test]
     fn a_cache_of_another_version_is_rebuilt() {
         for other in [1u32, 99] {
