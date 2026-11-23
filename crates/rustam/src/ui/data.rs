@@ -1456,6 +1456,11 @@ mod ui_tests {
         assert_eq!(ui.state.selected_session, Some(stable_id("d1")));
         assert!(ui.pane.is_none());
         for key in ["dead-card", "dead-title", "resume-tab", "drop-tab"] { assert!(ui.laid.get(Key::from_text(key)).is_some(), "{key}"); }
+        // The dimmed "Read transcript" says why it is dimmed.
+        assert!(row_of(&ui, stable_id("d1")).is_some_and(|row| row.transcript.is_none()));
+        let card = super::super::view::view(&ui.model, &ui.state);
+        fn find(n: &rustam_tree::Node, key: Key) -> Option<&rustam_tree::Node> { if n.key == key { Some(n) } else { n.children.iter().find_map(|c| find(c, key)) } }
+        assert_eq!(find(&card, Key::from_text("read-tab")).and_then(|n| n.behave.tooltip.as_deref()), Some("No transcript was found for this tab"));
         assert!(ui.laid.get(TERM_VIEW).is_none() && ui.laid.get(super::super::overview::title_key()).is_none());
         let lines = card_lines(&ui, "d1");
         assert!(lines.contains(&"program: claude".to_string()) && lines.contains(&"folder: /w/pinned".to_string()) && lines.iter().any(|l| l.starts_with("no records in the journal")), "{lines:?}");

@@ -53,6 +53,7 @@ pub(crate) mod test_dir;
 mod touch;
 pub mod tray;
 mod usage;
+mod card_screen;
 mod view;
 mod widgets;
 
@@ -301,6 +302,8 @@ pub struct Ui {
     account: account::Strip,
     /// What was read of the usage limits and the window of them (see `usage.rs`).
     usage: usage::Usage,
+    /// The picture of the last screen of the shown dead tab's card (`card_screen.rs`).
+    card_screen: card_screen::CardScreen,
     /// The hub's trash as the settings page shows it: who may empty it, the one count or emptying at work.
     trash: settings_dialog::Trash,
     /// The search field of the project column: the query and who has the keyboard (see `search.rs`).
@@ -319,7 +322,7 @@ impl Ui {
         let now = Instant::now();
         let state = ViewState::default();
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, link: launch::Link::default(), inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -432,7 +435,7 @@ impl Ui {
     fn compose(&self, work: RectPx) -> Node {
         if self.import.is_some() { return self.compose_import_gate(); }
         let (search_field, search_rows) = self.search_parts();
-        let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes() };
+        let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.size() };
         let mut tree = menu::wrap(view_with(&self.model, &self.state, self.reader.node(&self.state, self.reader_head().as_ref()).or_else(|| self.overview_node()), chrome), self.menu.as_ref(), &self.state.tree.scroll, self.state.viewport, self.state.scale120);
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
@@ -461,6 +464,7 @@ impl Ui {
         // The one path of the checks of the new session's form: the line follows its texts and what the window knows now.
         self.recheck_new_session();
         self.reader.prepare(&mut self.state, cx, &self.measures, &self.settings.look);
+        self.card_screen.prepare(view::selected_card(&self.model, &self.state), &self.settings.look, self.state.scale120);
         {
             let measure = TextMeasure::new(cx, &self.measures);
             self.toasts.fit(&measure, self.state.scale120);
@@ -772,6 +776,7 @@ impl Content for Ui {
     }
     fn attach(&mut self, handle: &LoopHandle<'static, Win>, cx: &mut Cx) {
         self.handle = Some(handle.clone());
+        if let Some(gate) = &mut self.import && let Err(error) = gate.attach(handle) { eprintln!("rustam: import channel: {error}"); }
         self.reader.attach(handle);
         self.overview.summaries.attach(handle);
         self.account.attach(handle); self.usage.attach(handle); self.trash.attach(handle);
@@ -790,6 +795,7 @@ impl Content for Ui {
         if self.data.as_ref().and_then(Data::sessions).is_none() { self.sessions_up(None); }
     }
     fn wake(&mut self, cx: &mut Cx) {
+        if self.import.is_some() { self.import_wake(cx); return; }
         let model = self.data.as_mut().and_then(Data::pump);
         let events = self.data.as_mut().map(Data::take_events).unwrap_or_default();
         if let Some(config) = self.data.as_mut().and_then(Data::take_config) { self.settings = settings::Settings::from_config(&config); }
@@ -830,6 +836,7 @@ impl Content for Ui {
         if self.tip.expire(now, &self.laid) { self.rebuild(cx); }
         if self.usage.ring_timer(now) { self.rebuild(cx); }
         self.reader_edge(now, cx);
+        self.overview_edge(now, cx);
         if self.save_timer(now) { self.rebuild(cx); }
         self.sync_pane_focus(cx);
         self.ask_save_time(cx);
@@ -842,7 +849,7 @@ impl Content for Ui {
     fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]) {
         let rects: Vec<RectPx> = damage.iter().copied().map(tree_rect).collect();
         let pane = self.pane.as_mut().map(|open| (open.tree_id, &mut open.pane));
-        let mut painter = CanvasPainter::new(canvas, &mut self.players, pane, Some(&mut self.usage.picture)).with_icons(&mut self.icons).with_thumbs(self.reader.thumbs());
+        let mut painter = CanvasPainter::new(canvas, &mut self.players, pane, Some(&mut self.usage.picture)).with_icons(&mut self.icons).with_thumbs(self.reader.thumbs()).with_card_screen(self.card_screen.pixmap());
         paint(&self.laid, &self.root, &rects, &mut painter);
     }
 }

@@ -120,7 +120,8 @@ impl Dead {
             Some(Err(error)) => lines.push(format!("no records in the journal (could not read the journal: {error})")),
         }
         let id = self.resume_id();
-        Card { session: tab.session.clone(), title: tab.launch_name.clone(), lines, can_resume: self.can_resume(claude_bin), no_id: id.is_none(), ended: self.ended,
+        let screen = match &self.record { Some(Ok(Some(r))) => r.last_screen.as_ref().map(|s| super::model::ScreenRef::new(&tab.session, s)), _ => None };
+        Card { screen, session: tab.session.clone(), title: tab.launch_name.clone(), lines, can_resume: self.can_resume(claude_bin), no_id: id.is_none(), ended: self.ended,
             tip: format!("{}{}", tab.project.display(), id.map(|id| format!("\n{id}")).unwrap_or_default()) }
     }
     /// A Claude Code tab (`tab_runs_claude`) with a known conversation can be resumed.
@@ -1657,6 +1658,15 @@ mod tests {
         ui.session_event(SessionEvent::Removed("t-live".into(), None), &mut cx);
         let dead = ui.link.dead.iter().find(|d| d.tab.session == "t-live").expect("the ended tab is dead");
         assert!(dead.record.is_none() && dead.card("claude").lines.iter().any(|l| l == "reading the journal…"));
+        // The card carries the last screen of the journal's record, and none when the record has none.
+        let mut with = Dead { tab: dead.tab.clone(), record: None, ended: true };
+        assert!(with.card("claude").screen.is_none(), "no record yet");
+        let record = SessionRecord { id: "t-live".into(), started: None, program: None, cwd: None, launch_name: None, pid: None, claude_session_id: None, state: None, alive: None, ended: None, last_screen: Some(rustam_client::journal::LastScreen { cols: 80, rows: 24, bytes: b"boom".to_vec() }) };
+        with.record = Some(Ok(Some(record.clone())));
+        let named = with.card("claude").screen.expect("the card names the screen");
+        assert_eq!((named.screen.cols, named.screen.rows, &named.screen.bytes[..]), (80, 24, &b"boom"[..]));
+        with.record = Some(Ok(Some(SessionRecord { last_screen: None, ..record })));
+        assert!(with.card("claude").screen.is_none(), "a record without a screen gives none");
         // Before its answer the start's job number is nobody's: a failed job of that number is not this start's.
         ui.session_event(SessionEvent::StartFailed(1), &mut cx);
         assert!(ui.link.is_waiting());
