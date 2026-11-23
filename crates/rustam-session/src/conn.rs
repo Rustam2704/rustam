@@ -10,9 +10,58 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use crate::rundir::RuntimeDir;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// How far a view may fall behind the live stream before it is told `TooSlow` and closed.
 const MAX_PENDING: usize = 4 * 1024 * 1024;
+
+/// How long a closing client, whose queue is not empty, gets to take at least a byte of it. A client that takes
+/// nothing for this long is left (the session, the owner of the end, must not hang on a suspended or stuck client); one
+/// that keeps taking — however slowly — is waited for.
+pub const DRAIN: Duration = Duration::from_secs(5);
+
+/// A closing connection with bytes still queued, as the drain rule sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waiting {
+    pub id: u64,
+    /// The last time the socket took a byte of its queue (or the time it began to close, if later).
+    pub progressed: Instant,
+}
+
+/// What a round of the drain rule decides.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Drained {
+    /// Took nothing for `drain`: left, and only these.
+    pub dropped: Vec<u64>,
+    /// The nearest time another of them runs out (`None`: none is left waiting).
+    pub next: Option<Instant>,
+}
+
+/// Where a waiting connection stands at `now`.
+enum Standing {
+    Stalled,
+    Moving { due: Instant },
+}
+
+/// The nearest time any of `waiting` runs out (it may be past: the one that has not been dropped yet).
+pub fn nearest_term(drain: Duration, waiting: &[Waiting]) -> Option<Instant> {
+    waiting.iter().map(|w| w.progressed + drain).min()
+}
+
+/// The drain rule: who is dropped at `now` and when the next of the others runs out. The clock is the caller's, so the
+/// rule is checked without waiting.
+pub fn drain_round(now: Instant, drain: Duration, waiting: &[Waiting]) -> Drained {
+    let mut round = Drained::default();
+    for w in waiting {
+        let due = w.progressed + drain;
+        let standing = if now >= due { Standing::Stalled } else { Standing::Moving { due } };
+        match standing {
+            Standing::Stalled => round.dropped.push(w.id),
+            Standing::Moving { due } => round.next = Some(round.next.map_or(due, |next| next.min(due))),
+        }
+    }
+    round
+}
 
 /// One encoded frame waiting for the socket; `live` frames are bounded by `MAX_PENDING`.
 struct Pending {
@@ -33,6 +82,9 @@ pub struct Connection {
     queued_live: usize,
     /// Decided to close: nothing more is queued, the connection goes once its queue has been written.
     pub closing: bool,
+    /// The last time the socket took a byte of the queue; set again when the connection begins to close, so the time a
+    /// closing client gets (`DRAIN`) counts from the decision or from its last progress, whichever is later.
+    progressed: Instant,
 }
 impl Connection {
     pub fn new(stream: UnixStream) -> io::Result<Self> {
@@ -47,7 +99,20 @@ impl Connection {
             queued: 0,
             queued_live: 0,
             closing: false,
+            progressed: Instant::now(),
         })
+    }
+    /// Decided to close: nothing more is queued, the connection goes once its queue has been written. A connection that
+    /// is closing already keeps the time of its progress.
+    pub fn begin_closing(&mut self) {
+        if !self.closing {
+            self.closing = true;
+            self.progressed = Instant::now();
+        }
+    }
+    /// `Some` while the connection is closing and has bytes queued: what the drain rule looks at.
+    fn waiting(&self, id: u64) -> Option<Waiting> {
+        (self.closing && self.queued != 0).then_some(Waiting { id, progressed: self.progressed })
     }
     fn push(&mut self, bytes: Vec<u8>, live: bool) {
         self.queued += bytes.len();
@@ -73,7 +138,7 @@ impl Connection {
                 .map_err(|e| io::Error::other(format!("frame: {e:?}")))?;
             if self.queued_live + too_slow.len() <= MAX_PENDING {
                 self.push(too_slow, true);
-                self.closing = true;
+                self.begin_closing();
             } else {
                 return Ok(false);
             }
@@ -92,10 +157,19 @@ impl Connection {
         self.queued == 0
     }
     pub fn flush(&mut self) -> io::Result<()> {
+        let mut wrote = false;
+        let result = self.write_queue(&mut wrote);
+        if wrote {
+            self.progressed = Instant::now();
+        }
+        result
+    }
+    fn write_queue(&mut self, wrote: &mut bool) -> io::Result<()> {
         while let Some(front) = self.queue.front() {
             match (&self.stream).write(&front.bytes[self.offset..]) {
                 Ok(0) => break,
                 Ok(n) => {
+                    *wrote = true;
                     self.offset += n;
                     self.queued -= n;
                     if front.live {
@@ -166,6 +240,10 @@ impl Connections {
         this.listener.set_nonblocking(true)?;
         Ok(this)
     }
+    /// The closing connections that still have bytes queued, for the drain rule.
+    pub fn waiting(&self) -> Vec<Waiting> {
+        self.peers.iter().filter_map(|(&id, conn)| conn.waiting(id)).collect()
+    }
     /// Takes every client waiting on the listening socket (it is edge-triggered: all of them, or no new event comes).
     /// A client that cannot be taken is dropped and the session goes on: out of descriptors (EMFILE/ENFILE) the spare
     /// one is given up to accept the client and close it at once, so it sees the socket close, and is opened again.
@@ -220,6 +298,55 @@ fn open_spare() -> Option<OwnedFd> {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+    /// The drain rule with the clock passed in: who is dropped and when the next one runs out, no waiting.
+    #[test]
+    fn the_drain_rule_drops_the_stalled_only_and_names_the_next_term() {
+        let base = Instant::now();
+        let drain = Duration::from_secs(5);
+        let at = |s: u64| base + Duration::from_secs(s);
+        let w = |id: u64, progressed: Instant| Waiting { id, progressed };
+        let cases = vec![
+            // Nobody waits: nothing to drop, no timer.
+            (at(100), vec![], vec![], None),
+            // Progress a moment ago: kept, and its term runs from its progress, not from the end.
+            (at(10), vec![w(1, at(9))], vec![], Some(at(14))),
+            // Exactly `drain` without progress: dropped.
+            (at(10), vec![w(1, at(5))], vec![1], None),
+            // One stalled, two moving: only the stalled one goes; the nearer of the others sets the timer.
+            (at(10), vec![w(1, at(2)), w(2, at(8)), w(3, at(6))], vec![1], Some(at(11))),
+            // All stalled: all go, the session can end.
+            (at(20), vec![w(1, at(0)), w(2, at(3))], vec![1, 2], None),
+            // A client with a later progress than the clock (set by the very event being served) is kept.
+            (at(10), vec![w(1, at(10))], vec![], Some(at(15))),
+        ];
+        for (now, waiting, dropped, next) in cases {
+            let round = drain_round(now, drain, &waiting);
+            assert_eq!((round.dropped, round.next), (dropped, next), "{waiting:?}");
+        }
+    }
+    /// The time of progress moves only when the socket takes a byte, and a connection that was closing keeps it.
+    #[test]
+    fn progress_is_a_byte_taken_not_a_flush() {
+        let (writer, mut reader) = UnixStream::pair().unwrap();
+        let mut conn = Connection::new(writer).unwrap();
+        while conn.queued == 0 || conn.queue.len() < 3 {
+            conn.enqueue(Message::Output(vec![b'x'; 64 * 1024])).unwrap();
+        }
+        assert!(conn.waiting(7).is_none(), "not closing: not waiting");
+        std::thread::sleep(Duration::from_millis(5));
+        conn.begin_closing();
+        let begun = conn.waiting(7).expect("closing with a queue waits").progressed;
+        std::thread::sleep(Duration::from_millis(5));
+        conn.flush().unwrap();
+        assert_eq!(conn.progressed, begun, "a flush that wrote nothing is no progress");
+        conn.begin_closing();
+        assert_eq!(conn.progressed, begun, "closing again must not give the client more time");
+        let mut sink = vec![0u8; 256 * 1024];
+        assert!(reader.read(&mut sink).unwrap() > 0);
+        std::thread::sleep(Duration::from_millis(5));
+        conn.flush().unwrap();
+        assert!(conn.progressed > begun, "a byte taken is progress");
+    }
     #[test]
     fn overflow_disconnects() {
         let (writer, _reader) = UnixStream::pair().unwrap();

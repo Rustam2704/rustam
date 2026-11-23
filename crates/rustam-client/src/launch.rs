@@ -130,13 +130,20 @@ fn remove_env_file(dir: &Path) {
 }
 /// One try of a start: makes the properties of the unit and, when there are variables for the session's file, the file
 /// (in the directory under `runtime_root`); `send` starts the unit. A unit that did not start leaves no file: the
-/// window made it and takes it back. `Err` is a failure before anything was sent, `Ok(Err)` the answer of `send`.
+/// window made it and takes it back. `Err` is a failure before anything was sent, `Ok(Err)` the answer of `send`. A
+/// directory or file of this id that is there already belongs to someone else (a unit of that name is running, or its
+/// leftover is): the id is taken, which is `taken` — the same answer as a taken unit name, so the next id is tried —
+/// and what is there stays.
 fn attempt<T, E>(request: &SessionRequest, id: &str, inherited: &LaunchEnv, runtime_root: Option<&Path>,
-    send: impl FnOnce(Vec<(String, PropValue)>) -> Result<T, E>) -> Result<Result<T, E>, String> {
+    taken: impl FnOnce() -> E, send: impl FnOnce(Vec<(String, PropValue)>) -> Result<T, E>) -> Result<Result<T, E>, String> {
     let properties = prepared(request, id, inherited)?;
     let dir = if inherited.raw.is_empty() { None } else {
         let dir = session_dir(runtime_root.ok_or("XDG_RUNTIME_DIR is not set")?, id)?;
-        write_env_file(&dir, &inherited.raw).map_err(|e| format!("{}: {e}", dir.display()))?;
+        match write_env_file(&dir, &inherited.raw) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(Err(taken())),
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
+        }
         Some(dir)
     };
     let sent = send(properties);
@@ -150,7 +157,7 @@ fn start_with_proxy(proxy: &zbus::blocking::Proxy<'_>, request: &SessionRequest,
     for attempt_no in 0..3 {
         let id = next_id()?;
         let unit = names::session_unit(&id).ok_or("invalid session id")?;
-        let sent = attempt(request, &id, &inherited_env, runtime_root.as_deref(), |properties| {
+        let sent = attempt(request, &id, &inherited_env, runtime_root.as_deref(), || StartError::NameTaken, |properties| {
             let properties = units::dbus_properties(properties)?;
             let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
             proxy.call::<_, _, OwnedObjectPath>("StartTransientUnit", &(unit.as_str(), "fail", properties, aux))
@@ -290,7 +297,7 @@ mod tests {
         let root: &Path = &root_dir;
         let inherited = unit_env(vec![("PATH".into(), "/bin".into()), ("BAD_VALUE".into(), bad())]);
         let dir = root.join("rustam/s/abc123def456");
-        let sent = attempt(&request(false), "abc123def456", &inherited, Some(root), |properties| {
+        let sent = attempt(&request(false), "abc123def456", &inherited, Some(root), || "taken", |properties| {
             // At the moment the unit is sent the file is there, for its owner only, and the command line has no value.
             let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
             assert_eq!((mode(&dir), mode(&dir.join("env"))), (0o700, 0o600));
@@ -302,19 +309,76 @@ mod tests {
         assert_eq!(sent, Err("refused"));
         assert!(!dir.exists(), "the failed try left its directory");
         // A started unit owns the directory from then on: the window leaves it.
-        attempt(&request(false), "abc123def456", &inherited, Some(root), |_| Ok::<_, ()>(())).unwrap().unwrap();
+        attempt(&request(false), "abc123def456", &inherited, Some(root), || "taken", |_| Ok::<_, &str>(())).unwrap().unwrap();
         assert!(dir.join("env").is_file());
-        // A file that is there already is not overwritten, and not taken away by the failure.
-        let again = attempt(&request(false), "abc123def456", &inherited, Some(root), |_| Ok::<_, ()>(()));
-        assert!(again.is_err());
-        assert!(dir.join("env").is_file());
+        // A directory that is there already (a running unit of that id has it) is not touched and is no failure of the
+        // start: the id is taken, so the next one is tried; nothing is sent, and the file there stays.
+        let mut sent_to_systemd = false;
+        let again = attempt(&request(false), "abc123def456", &inherited, Some(root), || "taken", |_| { sent_to_systemd = true; Ok::<_, &str>(()) });
+        assert_eq!(again, Ok(Err("taken")));
+        assert!(!sent_to_systemd);
+        assert_eq!(std::fs::read_to_string(dir.join("env")).unwrap(), "4241445f56414c5545=61ff62\n");
+        // The next id starts, beside the directory that is there.
+        attempt(&request(false), "abc123def457", &inherited, Some(root), || "taken", |_| Ok::<_, &str>(())).unwrap().unwrap();
+        assert!(root.join("rustam/s/abc123def457/env").is_file() && dir.join("env").is_file());
+    }
+    /// Stops the transient unit of a live test by its exact name when the test ends, also by a panic.
+    struct StopUnit(String);
+    impl Drop for StopUnit {
+        fn drop(&mut self) { let _ = std::process::Command::new("systemctl").args(["--user", "stop", &self.0]).status(); }
+    }
+    /// Live, on the user's systemd: a unit started by the window's own path (`attempt`: the file in the session's
+    /// directory, then the unit that declares that directory as its `RuntimeDirectory=`) hands the program a variable
+    /// that is not UTF-8 as the bytes it was, and the file is gone once the session has read it. systemd keeps what is in
+    /// a runtime directory that was there before the unit started; the whole scheme stands on it. The unit has a name of
+    /// its own (a window lists `rustam-s-*` only) and the session writes its journal records to the test's socket.
+    #[test]
+    fn a_live_unit_gets_the_bytes_from_the_file_in_its_runtime_directory() {
+        let work = rustam_testdir::TestDir::new("launch", "live-env");
+        let work: &Path = &work;
+        // The test executable may sit deep in the build directory: the built session is in the nearest folder above it.
+        let session_bin = env::current_exe().unwrap().ancestors().skip(1).map(|dir| dir.join("rustam-session")).find(|p| p.is_file())
+            .expect("rustam-session is not built: run `cargo build --workspace` first");
+        let runtime_root = PathBuf::from(env::var_os("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR"));
+        let id = random_id().unwrap();
+        let unit = format!("qf7-live-{id}.service");
+        let (out, listing) = (work.join("out.txt"), work.join("listing.txt"));
+        let script = format!("printf %s \"$QF7_RAW\" | od -An -tx1 > {out}; ls \"$RUNTIME_DIRECTORY\" > {listing}",
+            out = out.display(), listing = listing.display());
+        let mut request = request(false);
+        request.program = vec!["sh".into(), "-c".into(), script];
+        let inherited = unit_env(vec![("PATH".into(), env::var_os("PATH").unwrap_or_default()), ("QF7_RAW".into(), OsString::from_vec(vec![0xff, 0xfe]))]);
+        assert_eq!(inherited.raw.len(), 1);
+        let journal = work.join("journal");
+        let _journal = std::os::unix::net::UnixDatagram::bind(&journal).unwrap();
+        let dir = session_dir(&runtime_root, &id).unwrap();
+        let _stop = StopUnit(unit.clone());
+        let connection = units::connection().unwrap();
+        let proxy = units::proxy(&connection).unwrap();
+        let sent = attempt(&request, &id, &inherited, Some(&runtime_root), || "taken".to_owned(), |mut properties| {
+            assert!(dir.join("env").is_file(), "the file is there before the unit starts");            let Some((_, PropValue::Strings(exec))) = properties.iter_mut().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
+            // The session built beside the test, and its journal records to the test's socket.
+            exec[0] = session_bin.to_str().unwrap().to_owned();
+            exec.splice(1..1, ["--journal".to_owned(), journal.to_str().unwrap().to_owned()]);
+            let properties = units::dbus_properties(properties)?;
+            let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
+            proxy.call::<_, _, OwnedObjectPath>("StartTransientUnit", &(unit.as_str(), "fail", properties, aux)).map_err(|e| e.to_string())
+        }).unwrap();
+        sent.expect("systemd did not start the unit");
+        let mut waited = 0;
+        while !listing.exists() && waited < 300 { std::thread::sleep(std::time::Duration::from_millis(50)); waited += 1; }
+        let printed = std::fs::read_to_string(&out).expect("the program did not run");
+        assert_eq!(printed.trim(), "ff fe", "the program got other bytes than the window had");
+        let listed = std::fs::read_to_string(&listing).unwrap();
+        assert!(!listed.lines().any(|l| l == "env"), "the program started with the file still in the directory: {listed:?}");
+        assert!(!dir.join("env").exists(), "the file stayed after the session read it");
     }
     #[test]
     fn no_variables_for_the_file_no_file() {
         let root_dir = rustam_testdir::TestDir::new("launch", "no-env-file");
         let root: &Path = &root_dir;
         let inherited = unit_env(vec![("PATH".into(), "/bin".into())]);
-        attempt(&request(false), "abc123def456", &inherited, Some(root), |_| Ok::<_, ()>(())).unwrap().unwrap();
+        attempt(&request(false), "abc123def456", &inherited, Some(root), || (), |_| Ok::<_, ()>(())).unwrap().unwrap();
         assert!(!root.join("rustam").exists());
     }
     #[test]
