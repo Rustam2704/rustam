@@ -94,7 +94,8 @@ impl Waiting {
 /// A tab of the file without a live session, with what the journal said about it (read once, when it died; `None`
 /// while that read is on its way: `SessionEvent::Journal` fills it).
 /// `ended`: the session was `Removed` while this window ran (otherwise the tab came back dormant at the start).
-struct Dead { tab: Tab, record: Option<Result<Option<SessionRecord>, String>>, ended: bool }
+/// `font_scale`: the font scale the tab's terminal had when it ended (1 for a tab that came back dormant: nothing kept it).
+struct Dead { tab: Tab, record: Option<Result<Option<SessionRecord>, String>>, ended: bool, font_scale: f64 }
 impl Dead {
     /// The Claude Code conversation to continue: the last one the journal saw, else the tab's.
     fn resume_id(&self) -> Option<String> {
@@ -120,7 +121,7 @@ impl Dead {
             Some(Err(error)) => lines.push(format!("no records in the journal (could not read the journal: {error})")),
         }
         let id = self.resume_id();
-        let screen = match &self.record { Some(Ok(Some(r))) => r.last_screen.as_ref().map(|s| super::model::ScreenRef::new(&tab.session, s)), _ => None };
+        let screen = match &self.record { Some(Ok(Some(r))) => r.last_screen.as_ref().map(|s| super::model::ScreenRef::new(&tab.session, s).with_font_scale(self.font_scale)), _ => None };
         Card { screen, session: tab.session.clone(), title: tab.launch_name.clone(), lines, can_resume: self.can_resume(claude_bin), no_id: id.is_none(), ended: self.ended,
             tip: format!("{}{}", tab.project.display(), id.map(|id| format!("\n{id}")).unwrap_or_default()) }
     }
@@ -281,7 +282,7 @@ impl Ui {
         self.link.dead_checked = true;
         for tab in dead {
             let id = tab.session.clone();
-            self.link.dead.push(Dead { tab, record: None, ended: false });
+            self.link.dead.push(Dead { tab, record: None, ended: false, font_scale: 1.0 });
             self.read_journal(&id);
         }
     }
@@ -690,7 +691,7 @@ impl Ui {
                     claude_session_id: Some(conversation.clone()), kind: TabKind::Reader, position: 0 };
                 self.write(|w| w.put_tab(tab.clone()));
                 self.link.dead.retain(|d| d.tab.session != tab.session);
-                self.link.dead.push(Dead { tab, record: Some(Ok(None)), ended: false });
+                self.link.dead.push(Dead { tab, record: Some(Ok(None)), ended: false, font_scale: 1.0 });
                 self.reinject_dead();
                 let Some(reader) = live_reader_row(&self.model, &conversation).map(|r| r.id) else { return false };
                 reader
@@ -1063,7 +1064,10 @@ impl Ui {
                 let tab = self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == *id)).cloned();
                 if let Some(tab) = tab.filter(|t| self.link.dead.iter().all(|d| d.tab.session != t.session)) {
                     // What the journal says of it comes by `SessionEvent::Journal` (read off the window's loop).
-                    let dead = Dead { tab, record: None, ended: true };
+                    // The font scale of the tab is the terminal node's state: it is read here, the one place where the node
+                    // that showed the tab and the tab's end meet (a tab that was not open has no node, so its scale is 1).
+                    let font_scale = self.pane.as_ref().filter(|open| open.session == *id).map_or(1.0, |open| open.pane.font_scale());
+                    let dead = Dead { tab, record: None, ended: true, font_scale };
                     // The terminal node of this session keeps its last screen: the tab shows it with the strip "Session
                     // ended" until another row is chosen, and the row that stands for the tab now is chosen in its place.
                     if self.pane.as_ref().is_some_and(|open| open.session == *id) {
@@ -1647,12 +1651,13 @@ mod tests {
         let dead = ui.link.dead.iter().find(|d| d.tab.session == "t-live").expect("the ended tab is dead");
         assert!(dead.record.is_none() && dead.card("claude").lines.iter().any(|l| l == "reading the journal…"));
         // The card carries the last screen of the journal's record, and none when the record has none.
-        let mut with = Dead { tab: dead.tab.clone(), record: None, ended: true };
+        let mut with = Dead { tab: dead.tab.clone(), record: None, ended: true, font_scale: 1.5 };
         assert!(with.card("claude").screen.is_none(), "no record yet");
         let record = SessionRecord { id: "t-live".into(), started: None, program: None, cwd: None, launch_name: None, pid: None, claude_session_id: None, state: None, alive: None, ended: None, last_screen: Some(rustam_client::journal::LastScreen { cols: 80, rows: 24, bytes: b"boom".to_vec() }) };
         with.record = Some(Ok(Some(record.clone())));
         let named = with.card("claude").screen.expect("the card names the screen");
         assert_eq!((named.screen.cols, named.screen.rows, &named.screen.bytes[..]), (80, 24, &b"boom"[..]));
+        assert_eq!(named.font_scale, 1.5, "the card carries the font scale the tab ended with");
         with.record = Some(Ok(Some(SessionRecord { last_screen: None, ..record })));
         assert!(with.card("claude").screen.is_none(), "a record without a screen gives none");
         // Before its answer the start's job number is nobody's: a failed job of that number is not this start's.

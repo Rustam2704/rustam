@@ -220,6 +220,9 @@ fn keys_mods(m: &Modifiers) -> Mods {
 }
 
 impl Pane {
+    /// The font scale the tab has now (the chords' factor of the base size, 1 at start): what an ended tab's card draws its
+    /// last screen with.
+    pub fn font_scale(&self) -> f64 { self.font_scale }
     /// `take`: connect with the "take the view" flag. The connection itself starts when the window gives
     /// the node its loop (`attach`) and its first size.
     pub fn new(id: String, take: bool, stats: Stats) -> Result<Self, String> {
