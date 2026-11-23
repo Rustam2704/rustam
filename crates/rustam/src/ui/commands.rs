@@ -118,6 +118,11 @@ impl Ui {
         let running = !super::view::ended(row);
         match (terminal, card) {
             (Some(terminal), _) if running => {
+                // A close that cannot start is told (as an unknown tab is), and nothing else changes.
+                if let Some(why) = self.close_refusal(&terminal) {
+                    self.toast_error(format!("The tab {id} cannot be closed now: {why}"), cx);
+                    return true;
+                }
                 if self.state.selected_project != project_id && self.select_project(project_id, cx) { self.persist_project(); }
                 self.select_session(row_id, cx);
                 self.bar_do_on(&terminal, super::bar::Act::Close, cx);
@@ -228,6 +233,45 @@ mod tests {
         assert_eq!(r.ui.toasts.current(), Some(("No tab with id nope", true)));
         assert!(sent.borrow().is_empty());
         assert_eq!(r.ui.model.sessions.iter().map(|s| (s.id, s.terminal.clone())).collect::<Vec<_>>(), tabs, "the tabs stay as they were");
+    }
+    #[test]
+    fn close_tab_of_a_running_session_that_cannot_be_asked_says_why_in_every_case() {
+        use rustam_proto::ProgramState;
+        use super::super::model::OwnState;
+        /// The state of the program of the row of `s1`; `None`: the window knows nothing of it.
+        fn own(ui: &mut Ui, state: Option<ProgramState>) {
+            for row in ui.model.sessions.iter_mut().filter(|s| s.terminal.as_deref() == Some("s1")) {
+                row.own = state.clone().map(|state| OwnState { state: Some(state), agents: 0, tasks: 0 });
+            }
+        }
+        type Setup = fn(&mut Ui);
+        let cases: [(&str, &str, Setup); 4] = [
+            ("cut", "this window is cut off from the session (socket closed)", |ui| ui.state.bars.lost("s1", "socket closed")),
+            ("requested", "a close of its program is already requested", |ui| own(ui, Some(ProgramState::CloseRequested))),
+            ("leftover", "its program has left processes behind", |ui| own(ui, Some(ProgramState::Leftover))),
+            ("unknown", "the state of its program is not known yet", |ui| own(ui, None)),
+        ];
+        for (name, why, setup) in cases {
+            let mut r = rig(&format!("life-close-refused-{name}"));
+            let sent: Rc<RefCell<Vec<String>>> = Rc::default();
+            let log = sent.clone();
+            r.ui.link.hooks.send = Some(Box::new(move |id, _| { log.borrow_mut().push(id.to_string()); Ok(()) }));
+            setup(&mut r.ui);
+            run(&mut r.ui, &mut r.cx, Command::CloseTab("s1".into()));
+            let shown = r.ui.toasts.current().map(|(text, error)| (text.to_string(), error));
+            assert_eq!(shown, Some((format!("The tab s1 cannot be closed now: {why}"), true)), "{name}");
+            assert!(sent.borrow().is_empty(), "{name}: nothing is sent");
+        }
+        // The question that is already on its way: the second close is refused, the first asked.
+        let mut r = rig("life-close-refused-inflight");
+        let sent: Rc<RefCell<Vec<String>>> = Rc::default();
+        let log = sent.clone();
+        r.ui.link.hooks.send = Some(Box::new(move |id, _| { log.borrow_mut().push(id.to_string()); Ok(()) }));
+        run(&mut r.ui, &mut r.cx, Command::CloseTab("s1".into()));
+        assert!(!r.ui.toasts.is_shown());
+        run(&mut r.ui, &mut r.cx, Command::CloseTab("s1".into()));
+        assert_eq!(r.ui.toasts.current(), Some(("The tab s1 cannot be closed now: the question who is alive is already on its way", true)));
+        assert_eq!(sent.borrow().len(), 1, "the second close sends nothing");
     }
     #[test]
     fn open_new_makes_its_folder_when_there_is_none() {

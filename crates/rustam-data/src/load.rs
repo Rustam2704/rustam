@@ -35,6 +35,15 @@ pub struct Places {
     pub temp_roots: Vec<PathBuf>,
 }
 
+/// Where Claude Code's account file is: `RUSTAM_CLAUDE_JSON` when it is set; else the file beside Claude's folder
+/// (`RUSTAM_CLAUDE_DIR`'s parent: a rig that moves only the folder gets its own file, not the owner's); else
+/// `~/.claude.json`. The three values are given, so the rule is checked without touching the process environment.
+fn claude_json_path(json: Option<PathBuf>, claude_dir: Option<&Path>, home: Option<&Path>) -> PathBuf {
+    if let Some(json) = json { return json; }
+    if let Some(dir) = claude_dir { return dir.with_file_name(".claude.json"); }
+    home.unwrap_or(Path::new(".")).join(".claude.json")
+}
+
 impl Places {
     pub fn from_env() -> Self {
         let paths = Paths::from_env();
@@ -51,8 +60,8 @@ impl Places {
         Self {
             paths,
             data: user_data.clone().unwrap_or_else(|| PathBuf::from(".")).join("rustam"),
-            claude_json: std::env::var_os("RUSTAM_CLAUDE_JSON").map(PathBuf::from)
-                .unwrap_or_else(|| home.clone().unwrap_or_else(|| PathBuf::from(".")).join(".claude.json")),
+            claude_json: claude_json_path(std::env::var_os("RUSTAM_CLAUDE_JSON").map(PathBuf::from),
+                std::env::var_os("RUSTAM_CLAUDE_DIR").map(PathBuf::from).as_deref(), home.as_deref()),
             home, user_cache, user_data, standard,
             temp_roots: temp_roots.into_iter().map(norm).collect(),
         }
@@ -80,6 +89,9 @@ pub struct Loaded {
     /// The counters of the names of new sessions (the registry's `session_counter` of each record), by the record's
     /// canonical folder: what the next name is counted from (`store::next_session_name`). Empty with `session_names`.
     pub session_counters: std::collections::BTreeMap<PathBuf, u64>,
+    /// The (canonical folder, name) pairs of the saved conversations (`store::saved_names`), made here, in the load's
+    /// own thread, so that the window never asks the file system for the canonical folders of its conversations.
+    pub saved_names: Vec<(PathBuf, String)>,
 }
 
 /// The project list of `paths`. `write_cache`: the index cache `paths.cache/index.json` is brought up to date with
@@ -110,7 +122,8 @@ pub fn load(paths: &Paths, write_cache: bool) -> Loaded {
     let projects = projects::discover(&config, sessions, &registry, &places);
     let live = store::read_live(&paths.claude.join("sessions"));
     let session_counters = registry.projects.iter().map(|(path, record)| (path.clone(), record.session_counter)).collect();
-    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_counters }
+    let saved_names = store::saved_names(&projects, &registry.session_names);
+    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_counters, saved_names }
 }
 
 /// The folder of the input-redo plugin when it is already in the hub's data folder (`store::mods::input_redo` writes
@@ -201,6 +214,29 @@ mod tests {
         assert!(cache.contains("0b1c"), "the cache holds the transcript read: {cache}");
     }
 
+    /// The names the saved conversations hold come with the load, each under the canonical folder of its conversation
+    /// (a conversation whose `cwd` is a link to the folder is listed under the folder).
+    #[test]
+    fn a_load_brings_the_names_of_the_saved_conversations_by_their_canonical_folders() {
+        let (paths, dir) = sandbox();
+        let real = dir.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        fs::create_dir_all(&paths.cache).unwrap();
+        let project = paths.claude.join("projects").join("-w-alpha");
+        fs::create_dir_all(&project).unwrap();
+        let line = format!(r#"{{"type":"user","sessionId":"0b1c","cwd":{:?},"timestamp":"2026-11-19T10:00:00.000Z","message":{{"role":"user","content":"hello"}}}}"#, link.display().to_string());
+        fs::write(project.join("0b1c.jsonl"), format!("{line}\n")).unwrap();
+        // Registered, so that the folder is a project whatever the temp roots of this machine are.
+        let registry = format!(r#"{{"projects":{{{:?}:{{}}}},"session_names":{{"0b1c":"real-3"}}}}"#, link.display().to_string());
+        fs::write(paths.config.join("projects.json"), registry).unwrap();
+        let loaded = load(&paths, false);
+        let canonical = fs::canonicalize(&real).unwrap();
+        assert!(loaded.saved_names.iter().any(|(d, n)| *d == canonical && n == "real-3"), "{:?}", loaded.saved_names);
+        assert!(loaded.saved_names.iter().all(|(d, _)| *d != link), "not under the link: {:?}", loaded.saved_names);
+    }
+
     /// The registry in the older form (a map of projects, no `projects` key) is read from the bytes read once.
     #[test]
     fn an_older_registry_is_read_from_the_bytes_read_once() {
@@ -210,6 +246,16 @@ mod tests {
         let loaded = load(&paths, true);
         assert!(loaded.registry_unreadable.is_none(), "the older form is not unreadable");
         assert_eq!(snapshot(&paths.config), before, "not set aside as corrupt");
+    }
+
+    #[test]
+    fn the_account_file_is_the_one_named_else_beside_claudes_folder_else_in_home() {
+        let (json, dir, home) = (Some(PathBuf::from("/rig/account.json")), Some(Path::new("/rig/claude")), Some(Path::new("/home/o")));
+        assert_eq!(claude_json_path(json.clone(), dir, home), Path::new("/rig/account.json"), "the file named wins");
+        assert_eq!(claude_json_path(None, dir, home), Path::new("/rig/.claude.json"), "only the folder moved: the file beside it");
+        assert_eq!(claude_json_path(None, Some(Path::new("/rig/claude/")), None), Path::new("/rig/.claude.json"), "a trailing slash");
+        assert_eq!(claude_json_path(None, None, home), Path::new("/home/o/.claude.json"));
+        assert_eq!(claude_json_path(None, None, None), Path::new("./.claude.json"));
     }
 
     #[test]

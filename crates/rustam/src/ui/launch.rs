@@ -810,7 +810,7 @@ impl Ui {
         if let Some(data) = &self.data {
             running.extend(data.live().iter().filter_map(|s| Some((canonical(&s.cwd), s.name.clone()?))));
             // A saved conversation of the folder keeps its name too (a Fork's copy is `<folder>-<N>`): not offered again.
-            running.extend(data.saved_names());
+            running.extend(data.saved_names().iter().cloned());
         }
         (self.data.as_ref().map(|d| d.session_counters().clone()).unwrap_or_default(), running)
     }

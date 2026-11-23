@@ -191,10 +191,32 @@ fn sync(f: &fs::File, path: &Path) -> io::Result<()> {
     f.sync_all()
 }
 
-/// `fsync` of the folder `dir`: the names made in it are on disk.
-fn sync_dir(dir: &Path) -> io::Result<()> {
+/// Is this the answer of a file system that has no `fsync` of a folder (a FUSE or network mount, some older ones)? It
+/// is no failure of the write: there is nothing the caller could make durable there. Only these: `EINVAL` and
+/// `ENOTSUP` (the same code as `EOPNOTSUPP` on Linux) are "not supported", `EROFS` is a read-only mount the folder's
+/// names cannot change on. A real I/O error (`EIO`, `ENOSPC`, `EDQUOT`...) is not here and stays an error.
+fn dir_sync_unsupported(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP | libc::EROFS))
+}
+
+/// `fsync` of the folder `dir`: the names made in it are on disk. A file system without `fsync` of a folder
+/// (`dir_sync_unsupported`) is not a refusal; a real I/O error is. The one rule of every folder sync of this crate.
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    sync_dir_with(dir, sync)
+}
+
+/// `sync_dir` with the `fsync` as a parameter (a test gives the errors of a file system).
+fn sync_dir_with(dir: &Path, fsync: impl FnOnce(&fs::File, &Path) -> io::Result<()>) -> io::Result<()> {
     let folder = fs::File::open(dir)?;
-    sync(&folder, dir)
+    match fsync(&folder, dir) {
+        Err(error) if dir_sync_unsupported(&error) => Ok(()),
+        other => other,
+    }
+}
+
+/// Make `path` durable: a folder by `sync_dir`'s rule, a file by `fsync` of the file, whose error is always an error.
+pub(crate) fn sync_path(path: &Path) -> io::Result<()> {
+    if fs::metadata(path)?.is_dir() { sync_dir(path) } else { fs::File::open(path)?.sync_all() }
 }
 
 fn with_suffix(name: &OsString, suffix: &str) -> OsString {
@@ -317,5 +339,24 @@ mod tests {
         let moved = trash_in(&src.join("a.txt"), &home, 1000).unwrap();
         let synced = SYNCED.with(|s| s.borrow().clone());
         assert_eq!(synced, vec![moved.info.clone(), home.join("info"), home.join("files")]);
+    }
+
+    /// A file system with no `fsync` of a folder does not stop the move; a real I/O error does, and so does one of the
+    /// file itself.
+    #[test]
+    fn a_folder_without_fsync_is_no_refusal_but_an_io_error_is() {
+        let root = crate::test_dir::TestDir::new("trash", "dir-fsync");
+        fs::create_dir_all(&root).unwrap();
+        let failing = |code: i32| move |_: &fs::File, _: &Path| Err(io::Error::from_raw_os_error(code));
+        for code in [libc::EINVAL, libc::ENOTSUP, libc::EROFS] {
+            sync_dir_with(&root, failing(code)).unwrap_or_else(|e| panic!("errno {code} is not a refusal: {e}"));
+        }
+        for code in [libc::EIO, libc::ENOSPC] {
+            assert_eq!(sync_dir_with(&root, failing(code)).unwrap_err().raw_os_error(), Some(code));
+        }
+        assert!(sync_dir(&root).is_ok(), "an ordinary folder is synced");
+        fs::write(root.join("f"), "x").unwrap();
+        assert!(sync_path(&root.join("f")).is_ok() && sync_path(&root).is_ok());
+        assert!(!dir_sync_unsupported(&io::Error::other("no code")));
     }
 }

@@ -175,11 +175,36 @@ fn empty_trash_guarded(paths: &Paths, main_window: bool, trash: &Path, empty: im
     empty()
 }
 
-/// Empty the hub's trash for good. The right is checked again here, at the call, for the very folder the store
-/// empties (`trash_root`, from `places`) beside the window's folders, before anything is
-/// touched.
+/// Empty the hub's trash for good: remove the entries it held when the call began. The list is taken whole under the
+/// settings folder's writers' lock (a deletion or a move cannot be half-way into the trash then); each listed entry is
+/// removed under that lock again, one at a time, so a deletion in the window waits for one entry, not for the whole
+/// emptying. An entry made after the list (a deletion of the owner's right after "Empty…") is not in it and stays: its
+/// original is deleted on the strength of that copy. `released` runs each time the lock is free: after the list and
+/// after each removal (a test makes its entry there).
+fn empty_trash_listed(config: &Path, trash: &Path, mut released: impl FnMut()) -> io::Result<store::sessions_fs::TrashUsage> {
+    let listed = {
+        let _lock = settings_lock(config)?;
+        store::sessions_fs::trash_snapshot(trash)?
+    };
+    released();
+    let mut removed = store::sessions_fs::TrashUsage::default();
+    for entry in listed {
+        {
+            let _lock = settings_lock(config)?;
+            let one = store::sessions_fs::remove_entry(&entry)?;
+            removed.entries += one.entries;
+            removed.bytes += one.bytes;
+        }
+        released();
+    }
+    Ok(removed)
+}
+
+/// Empty the hub's trash for good (`empty_trash_listed`). The right is checked again here, at the call, for the very
+/// folder the store empties (`trash_root`, from `places`) beside the window's folders, before anything is touched.
 pub fn empty_trash(places: &Places, main_window: bool) -> io::Result<store::sessions_fs::TrashUsage> {
-    empty_trash_guarded(&places.paths, main_window, &store::sessions_fs::trash_root(places), || store::sessions_fs::empty_trash(places))
+    let trash = store::sessions_fs::trash_root(places);
+    empty_trash_guarded(&places.paths, main_window, &trash, || empty_trash_listed(&places.paths.config, &trash, || {}))
 }
 
 /// Restore a kept transcript under this window's Claude projects folder, with the same access rule as emptying.
@@ -213,6 +238,44 @@ fn settings_lock(config: &Path) -> io::Result<std::os::fd::OwnedFd> {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted { return Err(error); }
     }
+}
+
+/// What `Registry::set_aside_unreadable` did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Aside {
+    /// The registry file did not parse; it now lies at this path (`projects.json.bad-<unix-seconds>`, beside it) and
+    /// there is no registry file: the next reading starts with an empty registry, as on a first start.
+    Moved(PathBuf),
+    /// The registry file parses, or is not there: nothing was done.
+    NothingToDo,
+}
+
+/// The name of the set-aside file: the way `rustam-state` names a state file it keeps (`<name>.bad-<unix-seconds>`).
+fn bad_name(file: &Path, tail: &str) -> PathBuf {
+    let mut name = file.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".bad-{tail}"));
+    file.with_file_name(name)
+}
+
+/// `Registry::set_aside_unreadable` for the settings folder `config`, with the right to write given as `access`. The
+/// file is linked to its new name (which fails when the name is taken, so an older set-aside file is never replaced; a
+/// taken name makes the next one `.bad-<seconds>-<n>`) and then unlinked from the old one; the folder is synced.
+fn set_aside_in(config: &Path, access: Access, secs: u64) -> io::Result<Aside> {
+    if let Access::Denied(phrase) = access { return Err(refused(phrase)); }
+    let _lock = settings_lock(config)?;
+    let file = config.join("projects.json");
+    if store::registry::load(&file).load_error.is_none() { return Ok(Aside::NothingToDo); }
+    let mut bad = bad_name(&file, &secs.to_string());
+    for n in 1.. {
+        match fs::hard_link(&file, &bad) {
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => bad = bad_name(&file, &format!("{secs}-{n}")),
+            Err(e) => return Err(e),
+        }
+    }
+    fs::remove_file(&file)?;
+    fs::File::open(config)?.sync_all()?;
+    Ok(Aside::Moved(bad))
 }
 
 pub struct Registry {
@@ -262,9 +325,19 @@ impl Registry {
     /// and the new stamps are one step for every writer of this folder (`settings_lock`): a write of another window
     /// cannot fall between them, so neither is lost and the stamps are those of this call's own write.
     fn write<T>(&mut self, call: impl FnOnce(&mut store::Store) -> io::Result<T>) -> io::Result<T> {
+        self.locked(true, call)
+    }
+    /// `write` for a call that changes no registry record: the transcripts of conversations (`delete_session`,
+    /// `move_session`). It takes the same lock and reads the same fresh copy, but a registry that cannot be read does
+    /// not stop it: the transcript does not depend on the registry, and the registry is written by such a call only
+    /// where the store itself checks that it may be (the name dropped by `Store::delete_session`).
+    fn write_files<T>(&mut self, call: impl FnOnce(&mut store::Store) -> io::Result<T>) -> io::Result<T> {
+        self.locked(false, call)
+    }
+    fn locked<T>(&mut self, registry_needed: bool, call: impl FnOnce(&mut store::Store) -> io::Result<T>) -> io::Result<T> {
         let _lock = settings_lock(&self.places.paths.config)?;
         self.current();
-        self.store.writable()?;
+        if registry_needed { self.store.writable()?; }
         let result = call(&mut self.store);
         self.read = settings_stamps(&self.places.paths.config);
         result
@@ -309,7 +382,7 @@ impl Registry {
         // A conversation the copy does not list may be newer than the copy (see `write_project`).
         self.current();
         if !self.store.projects().iter().any(|p| p.sessions.iter().any(|s| s.id == session)) { self.reload(); }
-        self.write(|store| {
+        self.write_files(|store| {
             store.bg = bg.to_vec();
             let found = store.projects().iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == session).cloned();
             let Some(found) = found else { return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation is not in the list")) };
@@ -355,7 +428,7 @@ impl Registry {
         self.current();
         if !self.store.projects().iter().any(|p| p.sessions.iter().any(|s| s.id == session)) { self.reload(); }
         let places = self.places.clone();
-        self.write(|store| {
+        self.write_files(|store| {
             let found = store.projects().iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == session).cloned();
             let Some(found) = found else { return Err(io::Error::new(io::ErrorKind::NotFound, "the conversation is not in the list")) };
             let moved = store::sessions_fs::move_to_with_bg(&places, &found, target, bg_ids);
@@ -417,6 +490,18 @@ impl Registry {
     pub fn record_started_name(&mut self, cwd: &Path, name: &str) -> io::Result<()> {
         self.write(|store| store.record_started_name(cwd, name))
     }
+    /// The owner's way out of a registry that cannot be read: its file is kept beside, as `projects.json.bad-<unix
+    /// seconds>`, and the registry starts empty (pins, titles, badges and conversation names begin again; the
+    /// conversations themselves are not touched). Done only with the right to write (`access`, the same as every
+    /// other change) and under the writers' lock, and only when the file still does not parse: a file that was
+    /// repaired meanwhile, or is gone, is left alone (`Aside::NothingToDo`). Afterwards the store is read again, so
+    /// the registry is writable at once.
+    pub fn set_aside_unreadable(&mut self) -> io::Result<Aside> {
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let aside = set_aside_in(&self.places.paths.config, access(&self.places.paths, self.main_window), secs)?;
+        if matches!(aside, Aside::Moved(_)) || self.store.writable().is_err() { self.reload(); }
+        Ok(aside)
+    }
 }
 
 #[cfg(test)]
@@ -456,6 +541,25 @@ mod tests {
         let on_disk = store::registry::load(&places.paths.config.join("projects.json"));
         assert_eq!(on_disk.projects[&a].title.as_deref(), Some("mine"));
         assert_eq!(on_disk.projects[&b].title.as_deref(), Some("theirs"), "the other window's change is still there");
+    }
+    /// Setting the file aside needs the right to write, and never replaces a file that an earlier set-aside kept.
+    #[test]
+    fn setting_the_registry_aside_needs_the_right_and_does_not_replace_a_kept_file() {
+        let root = temp("aside");
+        let config = root.join("config/rustam");
+        fs::create_dir_all(&config).unwrap();
+        let file = config.join("projects.json");
+        fs::write(&file, b"{ garbage").unwrap();
+        let error = set_aside_in(&config, Access::Denied(TEST_WINDOW), 7).expect_err("refused");
+        assert_eq!((error.kind(), error.to_string().as_str()), (io::ErrorKind::PermissionDenied, TEST_WINDOW));
+        assert_eq!(fs::read(&file).unwrap(), b"{ garbage", "a refusal touches nothing");
+        // The name of this second is taken by an earlier file: it stays as it is, the new one gets the next name.
+        fs::write(config.join("projects.json.bad-7"), b"older").unwrap();
+        let Aside::Moved(kept) = set_aside_in(&config, Access::Granted(Why::Copy), 7).unwrap() else { panic!("set aside") };
+        assert_eq!(kept, config.join("projects.json.bad-7-1"));
+        assert_eq!(fs::read(config.join("projects.json.bad-7")).unwrap(), b"older");
+        assert_eq!(fs::read(&kept).unwrap(), b"{ garbage");
+        assert!(!file.exists());
     }
     fn real_paths() -> Paths {
         let home = real_home().expect("a home folder");
@@ -561,6 +665,46 @@ mod tests {
         }
         assert!(move_guard_for(&real, true, &real_trash).is_ok(), "all real: the main window's");
         said(move_guard_for(&real, false, &real_trash), TEST_WINDOW);
+    }
+
+    /// Is the writers' lock of `config` free right now? A try, not a wait: a held lock fails the test, not hangs it.
+    fn lock_is_free(config: &Path) -> bool {
+        use std::os::fd::AsRawFd;
+        let folder = fs::File::open(config).unwrap();
+        // SAFETY: `folder` is an open descriptor owned here; the lock goes with it.
+        unsafe { libc::flock(folder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+    }
+
+    /// "Empty…" removes the entries the trash held when it began: a copy a deletion puts there while it runs is the
+    /// only one of a conversation whose original is then deleted, and stays. The lock is free between the entries, so
+    /// the window's deletion waits for one entry only.
+    #[test]
+    fn emptying_the_trash_keeps_an_entry_made_after_the_list_and_frees_the_lock_between_entries() {
+        let root = temp("empty-listed");
+        let (config, trash) = (root.join("config"), root.join("trash"));
+        fs::create_dir_all(&config).unwrap();
+        for name in ["old-1", "old-2", ".incoming-1-0"] {
+            fs::create_dir_all(trash.join(name)).unwrap();
+            fs::write(trash.join(name).join("t.jsonl"), "12345").unwrap();
+        }
+        let ours = format!(".incoming-{}-0", std::process::id());
+        fs::create_dir_all(trash.join(&ours)).unwrap();
+        let mut calls = 0;
+        let removed = empty_trash_listed(&config, &trash, || {
+            assert!(lock_is_free(&config), "the lock is free between the entries (call {calls})");
+            if calls == 0 {
+                fs::create_dir_all(trash.join("new")).unwrap();
+                fs::write(trash.join("new").join("t.jsonl"), "x").unwrap();
+            }
+            calls += 1;
+        })
+        .unwrap();
+        assert!(trash.join("new").join("t.jsonl").exists(), "the entry made after the list stays");
+        let mut left: Vec<String> = fs::read_dir(&trash).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, [ours, "new".to_owned()], "the old entries and a dead leftover are gone; a folder of ours is not touched");
+        assert_eq!((removed.entries, removed.bytes, calls), (3, 15, 4));
+        assert!(lock_is_free(&config), "and free at the end");
     }
 
     #[test]

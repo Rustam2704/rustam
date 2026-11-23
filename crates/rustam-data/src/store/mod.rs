@@ -386,7 +386,8 @@ impl Store {
     /// name stale, so it is the one place a name is removed. `closed`: the hub itself just closed the session (see
     /// `sessions_fs::delete_closed_to_trash`).
     pub fn delete_session(&mut self, session: &SessionMeta, closed: bool) -> io::Result<PathBuf> {
-        self.writable()?;
+        // No `writable()` here: the transcript moves to the trash whatever the registry is. The registry is touched only
+        // to drop the conversation's name, and that is done below when (and only when) the registry may be written.
         let bg_ids = self.running_bg_ids();
         let trashed = if closed { sessions_fs::delete_closed_to_trash(&self.places, session, &bg_ids) } else { sessions_fs::delete_to_trash_with_bg(&self.places, session, &bg_ids) }?;
         // the list follows at once: a project delete that stops at a later session leaves the store saying exactly

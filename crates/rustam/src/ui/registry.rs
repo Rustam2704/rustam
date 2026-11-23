@@ -27,8 +27,9 @@ use calloop::LoopHandle;
 #[cfg(test)]
 use rustam_data::load::Paths;
 use rustam_data::store::{BgSession, Project};
-use rustam_data::write::{self, Access, Registry};
+use rustam_data::write::{self, Access, Aside, Registry};
 use super::Ui;
+use super::dialog::{Button, Dialog, DialogAct};
 use crate::app::Cx;
 use crate::wl::Win;
 
@@ -76,6 +77,9 @@ pub trait Sink {
     /// `record_started_name`: to the number of a name `<folder>-<N>`, else by one). A test's registry that does not
     /// look at names takes it as done.
     fn record_started_name(&mut self, _cwd: &Path, _name: &str) -> io::Result<()> { Ok(()) }
+    /// The owner's way out of a registry file that cannot be read (`Registry::set_aside_unreadable`). A test's registry
+    /// that has no such file has nothing to set aside.
+    fn set_aside_unreadable(&mut self) -> io::Result<Aside> { Ok(Aside::NothingToDo) }
     /// The copy is older than the files or than `listed` (the window's load) and is to be read again before a call
     /// (`Registry::behind`). A test's registry never is.
     fn behind(&self, _listed: &[Project]) -> bool { false }
@@ -85,6 +89,7 @@ pub trait Sink {
 impl Sink for Registry {
     fn behind(&self, listed: &[Project]) -> bool { Registry::behind(self, listed) }
     fn reload(&mut self) { Registry::reload(self) }
+    fn set_aside_unreadable(&mut self) -> io::Result<Aside> { Registry::set_aside_unreadable(self) }
     fn touch_opened(&mut self, project: &Path) -> io::Result<()> { Registry::touch_opened(self, project) }
     fn record_started_name(&mut self, cwd: &Path, name: &str) -> io::Result<()> { Registry::record_started_name(self, cwd, name) }
     fn set_pinned(&mut self, project: &Path, value: bool) -> io::Result<()> { Registry::set_pinned(self, project, value) }
@@ -126,6 +131,8 @@ pub enum Done {
     Homed { dir: PathBuf, select: Option<u64>, result: Result<(), String> },
     /// The name of a new session written to its folder's counter (`Ui::record_started`), or the store's text.
     Counted { result: Result<(), String> },
+    /// The unreadable registry file set aside on the owner's word (`Ui::set_aside_now`): what was done, or why not.
+    Aside { result: Result<Aside, String> },
 }
 /// What a worker of the gate sends back to the window.
 pub enum Answer {
@@ -154,12 +161,25 @@ enum Held {
 }
 /// Why the writers are dimmed while the registry is on a worker.
 pub const READING: &str = "Reading the project registry…";
+/// Why a call of the registry did not go.
+pub(super) enum Refused {
+    /// The registry is away on a worker, or went to one with this very call: not a failure, the call waits for it.
+    Reading,
+    /// The registry could not be opened or a call of it failed: the text for the owner.
+    Failed(String),
+}
+impl Refused {
+    /// The sentence for the owner.
+    pub(super) fn text(self) -> String { match self { Self::Reading => READING.to_owned(), Self::Failed(why) => why } }
+}
 /// The refusal of a rename while this window may not write the registry at all.
 const RENAME_OFF: &str = "Renaming is off: this window may not change the project list";
 /// The start of the message when the home folder could not be registered.
 const HOME_FAILED: &str = "Could not register the home folder";
 /// The start of the message when the start of a new session could not be counted.
 const COUNT_FAILED: &str = "Could not save the session counter";
+/// The start of the message when the unreadable registry could not be set aside.
+const ASIDE_FAILED: &str = "Could not set the registry aside";
 
 /// The right to write to the registry and the registry once it is open.
 /// `icons`: the folder the chosen badge pictures are copied to (`icons` of the settings folder, rustam's
@@ -269,33 +289,34 @@ impl Gate {
     }
     /// The registry made ready for a call in the window's thread: opened (in the thread for a test's registry, on a
     /// worker for the real one), and read again on a worker when another writer changed the files. `Err` while it is
-    /// away: the call is refused with `READING` (the writers are dimmed meanwhile, `why_off`).
-    fn ready(&mut self) -> Result<(), String> {
+    /// away (or has just been sent): the call is refused as `Refused::Reading` (the writers are dimmed meanwhile,
+    /// `why_off`), which is no failure: the caller keeps what it wanted and does it when the registry is back.
+    fn ready(&mut self) -> Result<(), Refused> {
         match std::mem::replace(&mut self.held, Held::Shut) {
-            Held::Reading => { self.held = Held::Reading; return Err(READING.to_owned()); }
-            Held::Failed(why) => { self.open_on_worker(); return Err(why); }
+            Held::Reading => { self.held = Held::Reading; return Err(Refused::Reading); }
+            Held::Failed(why) => { self.open_on_worker(); return Err(Refused::Failed(why)); }
             Held::Here(sink) => { self.held = Held::Here(sink); return Ok(()); }
             Held::Mine(sink) => self.held = Held::Mine(sink),
             Held::Shut => match &mut self.opener {
-                Opening::Here(open) => { self.held = Held::Here(open()?); return Ok(()); }
+                Opening::Here(open) => { self.held = Held::Here(open().map_err(Refused::Failed)?); return Ok(()); }
                 Opening::Worker(_) => self.open_on_worker(),
             },
         }
         if matches!(&self.held, Held::Mine(sink) if sink.behind(&[])) { self.reload_on_worker(); }
         match &self.held {
             Held::Here(_) | Held::Mine(_) => Ok(()),
-            Held::Failed(why) => Err(why.clone()),
-            Held::Reading | Held::Shut => Err(READING.to_owned()),
+            Held::Failed(why) => Err(Refused::Failed(why.clone())),
+            Held::Reading | Held::Shut => Err(Refused::Reading),
         }
     }
     /// A call of the registry on a worker (a move of a transcript): its rest comes back as `Done` (`take`). A test's
     /// registry, or a window without a loop, does it at once; its `Done` waits in the same place.
-    pub(super) fn run_call(&mut self, call: impl FnOnce(&mut dyn Sink) -> Done + Send + 'static) -> Result<(), String> {
+    pub(super) fn run_call(&mut self, call: impl FnOnce(&mut dyn Sink) -> Done + Send + 'static) -> Result<(), Refused> {
         self.ready()?;
         match std::mem::replace(&mut self.held, Held::Reading) {
             Held::Here(mut sink) => { let done = call(sink.as_mut()); self.held = Held::Here(sink); self.done.push_back(done); }
             Held::Mine(mut sink) => self.spawn(move || { let done = call(sink.as_mut()); Answer::Registry(Ok(sink), Some(done)) }),
-            other => { self.held = other; return Err(READING.to_owned()); }
+            other => { self.held = other; return Err(Refused::Reading); }
         }
         Ok(())
     }
@@ -335,7 +356,7 @@ impl Gate {
     pub fn why_off(&self) -> Option<&str> { self.off.as_deref().or_else(|| self.reading().then_some(READING)) }
     /// The open registry, opened now when it is not yet (`ready`).
     pub(super) fn sink(&mut self) -> Result<&mut dyn Sink, String> {
-        self.ready()?;
+        self.ready().map_err(Refused::text)?;
         match &mut self.held {
             Held::Here(sink) => Ok(sink.as_mut()),
             Held::Mine(sink) => Ok(sink.as_mut()),
@@ -379,7 +400,9 @@ impl Ui {
                 let call = move |sink: &mut dyn Sink| { let result = sink.touch_opened(&dir).map_err(|e| e.to_string()); Done::Homed { dir, select, result } };
                 match self.registry.run_call(call) {
                     Ok(()) => self.take_registry(cx),
-                    Err(why) => self.toast_error(format!("{HOME_FAILED}: {why}"), cx),
+                    // The registry went to its worker with this very call: no failure, the folder waits for it as above.
+                    Err(Refused::Reading) => self.registry.home = Some((home.to_path_buf(), restored)),
+                    Err(Refused::Failed(why)) => self.toast_error(format!("{HOME_FAILED}: {why}"), cx),
                 }
             }
         }
@@ -404,9 +427,43 @@ impl Ui {
         let call = move |sink: &mut dyn Sink| Done::Counted { result: sink.record_started_name(&dir, &named).map_err(|e| e.to_string()) };
         match self.registry.run_call(call) {
             Ok(()) => {}
-            Err(_) if self.registry.reading() => self.registry.started.push((cwd, name)),
-            Err(why) => self.toast_error(format!("{COUNT_FAILED}: {why}"), cx),
+            Err(Refused::Reading) => self.registry.started.push((cwd, name)),
+            Err(Refused::Failed(why)) => self.toast_error(format!("{COUNT_FAILED}: {why}"), cx),
         }
+    }
+    /// "Set aside…" under the note of an unreadable registry: the question first. Without the right to write, why; a
+    /// registry that is not unreadable (the note is gone) has nothing to ask about. True when something changed on screen.
+    pub(super) fn ask_set_aside(&mut self, cx: &mut Cx) -> bool {
+        if let Some(why) = self.registry.why_off().map(str::to_owned) { self.toast(why, cx); return true; }
+        let Some(error) = self.model.registry_unreadable.clone() else { return false };
+        let file = self.places.paths.config.join("projects.json");
+        let body = format!("The project registry {} cannot be read: {error}. It is kept next to itself as projects.json.bad-<time>, and the registry starts empty: pins, titles, badges and session names begin again. Your conversations are not touched.", file.display());
+        let buttons = vec![
+            Button { label: "Cancel".into(), act: DialogAct::Close, danger: false },
+            Button { label: "Set aside and start empty".into(), act: DialogAct::SetAsideRegistry, danger: true },
+        ];
+        self.open_dialog(Dialog::alert("Set the project registry aside?", body, buttons), cx);
+        true
+    }
+    /// The «Set aside and start empty» of that question: the right again, then the work on the registry's worker like
+    /// every other write. Its answer is `aside_done`.
+    pub(super) fn set_aside_now(&mut self, cx: &mut Cx) {
+        if let Some(why) = self.registry.why_off().map(str::to_owned) { self.toast_error(format!("{ASIDE_FAILED}: {why}"), cx); return; }
+        let call = |sink: &mut dyn Sink| Done::Aside { result: sink.set_aside_unreadable().map_err(|e| e.to_string()) };
+        match self.registry.run_call(call) {
+            Ok(()) => self.take_registry(cx),
+            Err(why) => self.toast_error(format!("{ASIDE_FAILED}: {why}"), cx),
+        }
+    }
+    /// The answer of the work: the data are read again (the registry file is new or gone), and the owner is told where
+    /// the old file is kept, or why it was not set aside.
+    fn aside_done(&mut self, result: Result<Aside, String>, cx: &mut Cx) {
+        match result {
+            Ok(Aside::Moved(kept)) => self.toast(format!("The old registry is kept as {}; starting empty", kept.display()), cx),
+            Ok(Aside::NothingToDo) => self.toast("The registry file reads fine now; nothing was set aside", cx),
+            Err(why) => { self.toast_error(format!("{ASIDE_FAILED}: {why}"), cx); return; }
+        }
+        if let Some(data) = self.data.as_mut() { data.transcripts_changed(); }
     }
     /// Why renaming a conversation is refused now, or `None` when the name may be written. While the registry is on a
     /// worker it is the reason every writer gives (`READING`, said as `registry_write` says it); otherwise this window
@@ -431,6 +488,7 @@ impl Ui {
                 Done::Copied { dir, result } => self.icon_copied(&dir, result, cx),
                 Done::Homed { dir, select, result } => self.home_registered(dir, select, result, cx),
                 Done::Counted { result } => if let Err(why) = result { self.toast_error(format!("{COUNT_FAILED}: {why}"), cx); },
+                Done::Aside { result } => self.aside_done(result, cx),
             }
             changed = true;
         }
@@ -475,6 +533,7 @@ pub(in crate::ui) mod tests {
         fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
         fn touch_opened(&mut self, p: &Path) -> io::Result<()> { self.note(format!("home {}", p.display())); Ok(()) }
         fn record_started_name(&mut self, cwd: &Path, name: &str) -> io::Result<()> { self.note(format!("count {} {name}", cwd.display())); Ok(()) }
+        fn set_aside_unreadable(&mut self) -> io::Result<Aside> { self.note("aside".into()); Ok(Aside::Moved(PathBuf::from("/kept/projects.json.bad-1"))) }
         fn behind(&self, _: &[Project]) -> bool { self.behind.load(Ordering::SeqCst) }
         fn reload(&mut self) { self.note("reload".into()); self.behind.store(false, Ordering::SeqCst); }
     }
@@ -564,6 +623,29 @@ pub(in crate::ui) mod tests {
         assert_eq!(*slow.log.lock().unwrap(), [format!("home {}", home.display())], "registered by the worker");
         assert_eq!(r.ui.new_project.want.as_ref().map(|w| (w.dir.clone(), w.from)), Some((home, selected)), "selected when its model comes");
     }
+    /// The first start: the registry is not opened yet when the home folder is asked for (nothing has started it), and the
+    /// call itself sends it to its worker. That is no failure: no message, and the folder is registered when it is back.
+    #[test]
+    fn the_home_folder_asked_before_the_registry_is_opened_is_no_failure() {
+        let mut r = rig("w66-home-shut");
+        let (gate, slow) = slow_gate();
+        r.ui.registry = gate;
+        assert!(!r.ui.registry.reading(), "not opened, not away");
+        let home = r.dir.join("home-shut");
+        r.ui.start_home(&home, false, &mut r.cx);
+        assert!(!r.ui.toasts.is_shown(), "no message while the registry opens");
+        assert!(r.ui.registry.home.is_some() && r.ui.registry.reading(), "the folder waits for the registry");
+        slow.release.send(()).unwrap();
+        slow.back(&mut r);
+        slow.back(&mut r);
+        assert!(!r.ui.toasts.is_shown(), "no message when it came back");
+        assert_eq!(*slow.log.lock().unwrap(), [format!("home {}", home.display())], "registered by the worker");
+        // A registry that cannot be opened is a failure and is told.
+        let mut r = rig("w66-home-failed");
+        r.ui.registry = Gate::granted(Box::new(|| Err("the store is broken".to_owned())));
+        r.ui.start_home(&r.dir.join("home-failed"), false, &mut r.cx);
+        assert_eq!(r.ui.toasts.current(), Some(("Could not register the home folder: the store is broken", true)));
+    }
     /// w65e: a rename while the registry is read says that, as every other write does, not that the window has no right.
     #[test]
     fn a_rename_while_the_registry_is_read_says_it_is_being_read() {
@@ -610,6 +692,52 @@ pub(in crate::ui) mod tests {
         assert!(r.ui.laid.get(off_key()).is_none() && r.ui.reorder_lane().draggable);
         run(&mut r, "new-project");
         assert_eq!(denied(&r), None);
+    }
+
+    /// The note of an unreadable registry carries "Set aside…": it asks first (Cancel does nothing), the work runs on the
+    /// registry's worker, the data are read again and the owner is told where the old file is kept. Without the right
+    /// to write it says why, and a readable registry has no button.
+    #[test]
+    fn an_unreadable_registry_is_set_aside_after_a_question_on_the_registry_worker() {
+        let aside_key = || rustam_tree::Key::from_text(super::super::view::REGISTRY_ASIDE);
+        let mut r = rig("qf4-aside");
+        let (mut gate, slow) = slow_gate();
+        gate.start();
+        r.ui.registry = gate;
+        slow.release.send(()).unwrap();
+        slow.back(&mut r);
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(aside_key()).is_none(), "a readable registry has no button");
+        r.ui.model.registry_unreadable = Some("key must be a string at line 1 column 3".into());
+        r.ui.model.note = Some("Could not read the registry: key must be a string at line 1 column 3".into());
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(aside_key()).is_some(), "the note offers the way out");
+        // The question names the file's fault and what happens; Cancel changes nothing.
+        run(&mut r, "registry-aside");
+        match r.ui.dialog.as_ref() {
+            Some(Dialog::Alert { title, body, buttons, .. }) => {
+                assert_eq!(title, "Set the project registry aside?");
+                for part in ["key must be a string at line 1 column 3", "projects.json.bad-", "start", "not touched"] { assert!(body.contains(part), "{part}: {body}"); }
+                assert_eq!(buttons.iter().map(|b| b.label.as_str()).collect::<Vec<_>>(), ["Cancel", "Set aside and start empty"]);
+            }
+            other => panic!("no question: {other:?}"),
+        }
+        run(&mut r, "dialog-key esc");
+        assert!(r.ui.dialog.is_none() && slow.log.lock().unwrap().is_empty(), "Cancel does nothing");
+        // Set aside: the registry goes to its worker; the answer is an event with the toast.
+        run(&mut r, "registry-aside");
+        assert!(r.ui.dialog_button(1, &mut r.cx));
+        assert!(r.ui.dialog.is_none() && r.ui.registry.reading(), "the work is on the worker");
+        slow.back(&mut r);
+        assert_eq!(*slow.log.lock().unwrap(), ["aside".to_owned()]);
+        assert_eq!(r.ui.toasts.current(), Some(("The old registry is kept as /kept/projects.json.bad-1; starting empty", false)));
+        assert!(!r.ui.registry.reading());
+        // Without the right to write: the reason, no question.
+        r.ui.registry = Gate::off("the one reason");
+        r.ui.toasts.dismiss(std::time::Instant::now());
+        run(&mut r, "registry-aside");
+        assert!(r.ui.dialog.is_none());
+        assert_eq!(r.ui.toasts.current(), Some(("the one reason", false)));
     }
 
     // ---- the real registry of the store, on a copy of the folders ----

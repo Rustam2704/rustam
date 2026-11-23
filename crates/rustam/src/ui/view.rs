@@ -320,6 +320,8 @@ pub fn selected_foreign<'a>(model: &'a Model, state: &ViewState) -> Option<&'a S
 }
 pub const FOREIGN_SHOW: &str = "foreign-show";
 pub const FOREIGN_MONITOR: &str = "foreign-monitor";
+/// "Set aside…" under the note of an unreadable registry.
+pub const REGISTRY_ASIDE: &str = "registry-aside";
 pub const FOREIGN_READ: &str = "foreign-read";
 fn foreign_card(row: &SessionRow, pid: u32) -> Node {
     let mut work = panel(Key::from_text("foreign-card"), None, Vec::new());
@@ -477,6 +479,13 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
         if let Kind::Leaf(Leaf::Text(spec)) = &mut line.kind { spec.wrap = true; }
         line.size.w = fill(); line.style.padding = Edges { left: 12.0, top: 0.0, right: 8.0, bottom: 2.0 }; line.behave.tooltip = Some(note);
         project_children.push(line);
+        // The way out of an unreadable registry file (the file is kept beside, the registry starts empty): asked first.
+        if model.registry_unreadable.is_some() {
+            let mut aside = text_button(Key::from_text(REGISTRY_ASIDE), "Set aside…");
+            aside.size.w = fixed(112.0); aside.size.h = fixed(28.0);
+            aside.behave.tooltip = Some("Keep the unreadable projects.json beside it and start with an empty registry".into());
+            project_children.push(aside);
+        }
     }
     let strip_height = if chrome.strip.is_some() { super::account::BAR } else { 0.0 };
     // The list below fills what the note leaves (its node's height is `fill`); this height only bounds the rows made for
@@ -590,9 +599,10 @@ pub(super) mod delegate_tests {
     }
 
     #[test]
-    fn a_long_time_is_not_cut_the_name_gives_way() {
-        // The column of the time asks for the time's own width (at least the dot's), not a fixed 27 px (the tests' layout has no
-        // fonts to measure with, so the rule is what is checked; the live window shows "Nov 17" whole).
+    fn the_time_column_is_sized_by_its_content_and_the_name_column_takes_the_rest() {
+        // The column of the time asks for the time's own width (at least the dot's), not a fixed 27 px; the name takes what
+        // is left. This checks the sizing RULES of the row only (the layout of this test has no fonts, so no text is
+        // measured: that the time is seen whole is seen in the live window, "Nov 17").
         let row = row_item(project_key(1), "name", "sub", "Nov 17", Status::Gone, false, false);
         let right = row.children.iter().find(|c| c.key == project_key(1).child_text("right")).unwrap();
         assert_eq!(right.size.w.rule, rustam_tree::SizeRule::Content);
