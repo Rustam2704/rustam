@@ -1120,6 +1120,32 @@ mod tests {
         assert_eq!(ui.laid.get(key).unwrap().fill, hovered);
         assert!(cx.take_marks(full).contains(&app_rect(thumb)), "the real pointer repaints the thumb too");
     }
+    #[test]
+    fn pressing_moving_and_releasing_on_the_scroll_thumb_scrolls_the_project_list_and_a_track_press_pages_it() {
+        let now = Instant::now();
+        let mut ui = Ui::new_at(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new(), now);
+        let mut cx = Cx::new(now);
+        ui.resize(Size { w: 1405, h: 400 }, 120, &mut cx);
+        let scroll = ui.laid.index.get(&PROJECT_SCROLL).copied();
+        let thumb = ui.laid.items.iter().find(|i| i.parent == scroll && i.kind_tag == rustam_tree::KindTag::ScrollThumb).expect("the project list scrolls").rect;
+        let (x, y) = (f64::from(thumb.x + thumb.w / 2), f64::from(thumb.y + thumb.h / 2));
+        let selected = ui.state.selected_project;
+        assert_eq!(ui.state.tree.scroll.get(&PROJECT_SCROLL).map_or(0, |o| o.y), 0);
+        ui.event(InputEvent::PointerMove { x, y }, &mut cx);
+        ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut cx);
+        ui.event(InputEvent::PointerMove { x, y: y + 60.0 }, &mut cx);
+        let dragged = ui.state.tree.scroll[&PROJECT_SCROLL].y;
+        assert!(dragged > 0, "the list followed the thumb: {dragged}");
+        ui.event(InputEvent::PointerButton { x, y: y + 60.0, button: 0x110, pressed: false }, &mut cx);
+        assert_eq!(ui.state.selected_project, selected, "the rows under the bar took no press");
+        ui.event(InputEvent::PointerMove { x, y: y + 120.0 }, &mut cx);
+        assert_eq!(ui.state.tree.scroll[&PROJECT_SCROLL].y, dragged, "released: the thumb is let go");
+        let thumb = ui.laid.items.iter().find(|i| i.parent == scroll && i.kind_tag == rustam_tree::KindTag::ScrollThumb).unwrap().rect;
+        let below = f64::from(thumb.bottom() + 2);
+        ui.event(InputEvent::PointerButton { x, y: below, button: 0x110, pressed: true }, &mut cx);
+        ui.event(InputEvent::PointerButton { x, y: below, button: 0x110, pressed: false }, &mut cx);
+        assert!(ui.state.tree.scroll[&PROJECT_SCROLL].y > dragged, "a press on the track below pages down");
+    }
     /// `open-session ID` on the sample (no data behind the window): the tab of the live session ID comes in the selected
     /// project and is selected, so the work area holds its terminal node; a second `open-session` of it selects the same row.
     /// A session id the session would refuse is refused by the parser.

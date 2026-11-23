@@ -740,3 +740,73 @@ fn pointer_move_1000_rows_20000_times() {
     println!("pointer_move_20k_ms={:.3}", elapsed.as_secs_f64() * 1000.0);
     assert!(elapsed < Duration::from_millis(20));
 }
+/// A scroll of `rows` ten-high rows with a bar, filling a 100x50 root; its bar is the 4-wide strip at x 96..100.
+fn barred(rows: u64, offset: i32) -> (Node, Laid) {
+    let mut root = Node::new(Key(100), Kind::Stack);
+    let mut scroll = Node::new(Key(2), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
+    fixed(&mut scroll, 100.0, 50.0);
+    scroll.children.push(list(rows));
+    root.children.push(scroll);
+    let mut offsets = ScrollOffsets::default();
+    offsets.insert(Key(2), Offset { x: 0, y: offset });
+    let laid = layout(&root, SizePx { w: 100, h: 50 }, 120, &MeasureStub, &offsets);
+    (root, laid)
+}
+fn scrolled(out: &Outcome) -> Vec<(Key, Offset)> {
+    out.actions.iter().filter_map(|a| if let Action::Scrolled(k, o) = a { Some((*k, *o)) } else { None }).collect()
+}
+#[test]
+fn dragging_the_scroll_thumb_moves_the_content_in_proportion_and_stays_inside_the_limits() {
+    // 20 rows: content 200, viewport 50, thumb 12, travel 38, range 150.
+    let (_, a) = barred(20, 0);
+    let thumb = a.items.iter().find(|i| i.kind_tag == KindTag::ScrollThumb).unwrap().rect;
+    assert_eq!((thumb.x, thumb.y, thumb.h), (96, 0, 12));
+    let mut state = TreeState::default();
+    let down = state.button(&a, true, Point { x: 97, y: 5 }, Button::Primary, Duration::ZERO);
+    assert!(down.actions.is_empty() && state.pressed.is_none(), "the press is the thumb's, not the row's");
+    // The pointer took the thumb at 5 from its top: at 24 the thumb starts at 19 of the 38 travel, half of the 150 range.
+    let moved = state.pointer_move(&a, Point { x: 3, y: 24 });
+    assert_eq!(scrolled(&moved), vec![(Key(2), Offset { x: 0, y: 75 })], "the pointer may leave the bar sideways");
+    assert!(moved.changed);
+    assert_eq!(state.scroll[&Key(2)], Offset { x: 0, y: 75 });
+    let moved = state.pointer_move(&a, Point { x: 97, y: 900 });
+    assert_eq!(state.scroll[&Key(2)], Offset { x: 0, y: 150 }, "the bottom limit");
+    assert_eq!(scrolled(&moved), vec![(Key(2), Offset { x: 0, y: 75 })]);
+    state.pointer_move(&a, Point { x: 97, y: -900 });
+    assert_eq!(state.scroll[&Key(2)], Offset { x: 0, y: 0 }, "the top limit");
+    state.pointer_move(&a, Point { x: 97, y: 24 });
+    let up = state.button(&a, false, Point { x: 97, y: 24 }, Button::Primary, Duration::ZERO);
+    assert!(up.actions.is_empty(), "no click on the row or the thumb");
+    let before = state.scroll[&Key(2)];
+    let after = state.pointer_move(&a, Point { x: 97, y: 40 });
+    assert!(scrolled(&after).is_empty() && state.scroll[&Key(2)] == before, "released: moving scrolls nothing");
+}
+#[test]
+fn leaving_the_window_lets_go_of_the_scroll_thumb() {
+    let (_, a) = barred(20, 0);
+    let mut state = TreeState::default();
+    state.button(&a, true, Point { x: 97, y: 5 }, Button::Primary, Duration::ZERO);
+    state.pointer_leave(&a);
+    assert!(scrolled(&state.pointer_move(&a, Point { x: 97, y: 30 })).is_empty());
+}
+#[test]
+fn a_press_on_the_scroll_track_scrolls_a_page_towards_it_and_the_row_under_it_gets_nothing() {
+    let (_, a) = barred(20, 0);
+    let mut state = TreeState::default();
+    let below = state.button(&a, true, Point { x: 97, y: 40 }, Button::Primary, Duration::ZERO);
+    assert_eq!(scrolled(&below), vec![(Key(2), Offset { x: 0, y: 50 })], "a viewport down");
+    assert!(state.pressed.is_none());
+    assert!(scrolled(&state.pointer_move(&a, Point { x: 97, y: 20 })).is_empty(), "a track press holds nothing");
+    state.button(&a, false, Point { x: 97, y: 40 }, Button::Primary, Duration::ZERO);
+    let (_, b) = barred(20, 100);
+    let mut state = TreeState::default();
+    state.scroll.insert(Key(2), Offset { x: 0, y: 100 });
+    let above = state.button(&b, true, Point { x: 97, y: 2 }, Button::Primary, Duration::ZERO);
+    assert_eq!(scrolled(&above), vec![(Key(2), Offset { x: 0, y: -50 })], "a viewport up");
+    assert_eq!(state.scroll[&Key(2)], Offset { x: 0, y: 50 });
+    state.scroll.insert(Key(2), Offset { x: 0, y: 140 });
+    state.button(&b, false, Point { x: 97, y: 2 }, Button::Primary, Duration::ZERO);
+    let (_, c) = barred(20, 140);
+    let end = state.button(&c, true, Point { x: 97, y: 49 }, Button::Primary, Duration::ZERO);
+    assert_eq!(scrolled(&end), vec![(Key(2), Offset { x: 0, y: 10 })], "stops at the end");
+}
