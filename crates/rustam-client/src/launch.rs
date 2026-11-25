@@ -107,23 +107,59 @@ fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv) -> Result
 fn session_dir(runtime_root: &Path, id: &str) -> Result<PathBuf, String> {
     Ok(runtime_root.join(names::runtime_directory(id).ok_or("invalid session id")?))
 }
+/// The folder of the sessions' runtime directories: the parent of every `session_dir`.
+fn sessions_root(runtime_root: &Path) -> PathBuf { runtime_root.join("rustam/s") }
+/// An exclusive `flock` of the session's directory `dir`, held while the lock lives. `wait`: wait for it; otherwise
+/// `None` when someone holds it. The launcher holds it from before the file is in the directory until systemd answered
+/// the start, so its holder is alive for as long as the file has no unit; the kernel lets it go however the holder ends.
+fn lock_dir(dir: &Path, wait: bool) -> std::io::Result<Option<File>> {
+    use std::os::fd::AsRawFd;
+    let folder = File::open(dir)?;
+    let how = if wait { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
+    // SAFETY: `folder` is an open descriptor for the whole call.
+    if unsafe { libc::flock(folder.as_raw_fd(), how) } == 0 { return Ok(Some(folder)); }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock { Ok(None) } else { Err(error) }
+}
 /// Writes the variables of `raw` to the file `env` of the session's runtime directory `dir`, which it creates (0700):
 /// the file is new (`O_EXCL`, no symlink followed) and for its owner only (0600). The window made both, so it owns them
-/// until the unit runs; on a failure here nothing it made stays. A directory or file that was there already is an
-/// error and is left alone.
-fn write_env_file(dir: &Path, raw: &[(OsString, OsString)]) -> std::io::Result<()> {
+/// until the unit runs: it holds the directory's lock (`lock_dir`, returned) from before the file is made. On a failure
+/// here nothing it made stays. A directory or file that was there already is an error and is left alone.
+fn write_env_file(dir: &Path, raw: &[(OsString, OsString)]) -> std::io::Result<File> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     if let Some(parent) = dir.parent() { std::fs::create_dir_all(parent)?; }
     std::fs::DirBuilder::new().mode(0o700).create(dir)?;
     let file = dir.join(names::ENV_FILE);
-    let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&file)
-        .and_then(|mut f| {
-            let text: String = raw.iter().map(|(name, value)| names::env_hex_arg(name, value) + "\n").collect();
-            f.write_all(text.as_bytes()).inspect_err(|_| { let _ = std::fs::remove_file(&file); })
-        });
+    let written = lock_dir(dir, true).and_then(|lock| lock.ok_or_else(|| std::io::Error::other("the session directory's lock")))
+        .and_then(|lock| std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&file)
+            .and_then(|mut f| {
+                let text: String = raw.iter().map(|(name, value)| names::env_hex_arg(name, value) + "\n").collect();
+                f.write_all(text.as_bytes()).inspect_err(|_| { let _ = std::fs::remove_file(&file); })
+            }).map(|()| lock));
     if written.is_err() { let _ = std::fs::remove_dir(dir); }
     written
+}
+/// The explicit reset, when the window's link to systemd opens (`units::open_bus`), of what a launch killed between
+/// writing the file `env` and sending its unit left in `<runtime root>/rustam/s/<id>`: nobody else would take it, and it
+/// would stay until the machine stops. A directory is such a leftover when it has the file, its lock is free (no
+/// launcher is between the file and systemd's answer: `write_env_file`) and, asked while that lock is held, systemd has
+/// no unit of its id (`loaded`; a unit that has it reads and removes the file itself, and systemd removes the directory
+/// when the unit stops). The others are not touched. Returns the directories removed.
+pub fn reset_left_env_files(runtime_root: &Path, loaded: impl Fn(&str) -> Result<bool, String>) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(sessions_root(runtime_root)) else { return Vec::new() };
+    let mut removed = Vec::new();
+    for entry in entries.flatten() {
+        let Some(id) = entry.file_name().to_str().filter(|id| names::valid_id(id)).map(str::to_owned) else { continue };
+        let dir = entry.path();
+        let file = dir.join(names::ENV_FILE);
+        if file.symlink_metadata().is_err() { continue; }
+        let Ok(Some(_lock)) = lock_dir(&dir, false) else { continue };
+        // Under the lock: the file is still there and no unit of this id is loaded.
+        if file.symlink_metadata().is_err() || loaded(&id) != Ok(false) { continue; }
+        if std::fs::remove_file(&file).is_ok() && std::fs::remove_dir(&dir).is_ok() { removed.push(dir); }
+    }
+    removed
 }
 /// Takes back what `write_env_file` made, when the unit did not start.
 fn remove_env_file(dir: &Path) {
@@ -142,14 +178,15 @@ fn attempt<T, E>(request: &SessionRequest, id: &str, inherited: &LaunchEnv, runt
     let dir = if inherited.raw.is_empty() { None } else {
         let dir = session_dir(runtime_root.ok_or("XDG_RUNTIME_DIR is not set")?, id)?;
         match write_env_file(&dir, &inherited.raw) {
-            Ok(()) => (),
+            Ok(lock) => Some((dir, lock)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(Err(taken())),
             Err(e) => return Err(format!("{}: {e}", dir.display())),
         }
-        Some(dir)
     };
     let sent = send(properties);
-    if let (Err(_), Some(dir)) = (&sent, &dir) { remove_env_file(dir); }
+    // The directory's lock is let go only after systemd answered (and a refused unit's file is taken back under it).
+    if let (Err(_), Some((dir, _lock))) = (&sent, &dir) { remove_env_file(dir); }
+    drop(dir);
     Ok(sent)
 }
 /// `next_id`: the id of each try (a taken unit name is tried again, three times in all, with the next one).
@@ -319,6 +356,8 @@ mod tests {
             assert_eq!(std::fs::read_to_string(dir.join("env")).unwrap(), "4241445f56414c5545=61ff62\n");
             let Some((_, PropValue::Strings(exec))) = properties.iter().find(|(name, _)| name == "ExecStart") else { panic!("no ExecStart") };
             assert!(exec.iter().any(|a| a == "--env-file") && !exec.iter().any(|a| a == "--env-hex" || a.contains("61ff62")), "{exec:?}");
+            // The launcher holds the directory's lock while systemd is asked: a reset meanwhile leaves the file.
+            assert!(lock_dir(&dir, false).unwrap().is_none(), "the lock is free while the unit is sent");
             Err::<(), _>("refused")
         }).unwrap();
         assert_eq!(sent, Err("refused"));
@@ -337,6 +376,40 @@ mod tests {
         attempt(&request(false), "abc123def457", &inherited, Some(root), || "taken", |_| Ok::<_, &str>(())).unwrap().unwrap();
         assert!(root.join("rustam/s/abc123def457/env").is_file() && dir.join("env").is_file());
     }
+    /// A launch killed between its file and its unit leaves the directory with the file and a free lock: the reset at
+    /// the next opening of the link to systemd removes it. A launch between its file and systemd's answer (the lock
+    /// held), a unit systemd has (it takes the file itself), a running unit's directory without the file, an unknown
+    /// answer of systemd and a name that is no session id are left.
+    #[test]
+    fn the_file_of_a_launch_cut_short_is_reset_and_nothing_else() {
+        let root_dir = rustam_testdir::TestDir::new("launch", "env-reset");
+        let root: &Path = &root_dir;
+        let raw = [(OsString::from("BAD"), bad())];
+        let (left, starting, loaded, asked_error) = ("aaaaaaaaaaa1", "aaaaaaaaaaa2", "aaaaaaaaaaa3", "aaaaaaaaaaa4");
+        for id in [left, loaded, asked_error] { drop(write_env_file(&session_dir(root, id).unwrap(), &raw).unwrap()); }
+        let _launcher = write_env_file(&session_dir(root, starting).unwrap(), &raw).unwrap();
+        let running = session_dir(root, "aaaaaaaaaaa5").unwrap();
+        std::fs::create_dir_all(&running).unwrap();
+        let other = sessions_root(root).join("not-an-id");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(names::ENV_FILE), "x").unwrap();
+        assert_eq!(session_dir(root, left).unwrap().parent(), Some(sessions_root(root).as_path()));
+        let asked = std::cell::RefCell::new(Vec::new());
+        let removed = reset_left_env_files(root, |id| {
+            asked.borrow_mut().push(id.to_owned());
+            match id { id if id == loaded => Ok(true), id if id == asked_error => Err("no bus".into()), _ => Ok(false) }
+        });
+        assert_eq!(removed, vec![session_dir(root, left).unwrap()]);
+        assert!(!session_dir(root, left).unwrap().exists());
+        for id in [starting, loaded, asked_error] { assert!(session_dir(root, id).unwrap().join("env").is_file(), "{id}"); }
+        assert!(running.is_dir() && other.join(names::ENV_FILE).is_file());
+        let mut asked = asked.into_inner();
+        asked.sort();
+        assert_eq!(asked, [left, loaded, asked_error], "systemd is asked only about a file whose launcher is gone");
+        // The launcher is done: its file is the next reset's.
+        drop(_launcher);
+        assert_eq!(reset_left_env_files(root, |_| Ok(false)).len(), 3);
+    }
     /// Stops the transient unit of a live test by its exact name when the test ends, also by a panic.
     struct StopUnit(String);
     impl Drop for StopUnit {
@@ -347,7 +420,11 @@ mod tests {
     /// that is not UTF-8 as the bytes it was, and the file is gone once the session has read it. systemd keeps what is in
     /// a runtime directory that was there before the unit started; the whole scheme stands on it. The unit has a name of
     /// its own (a window lists `rustam-s-*` only) and the session writes its journal records to the test's socket.
+    /// The logic without systemd is covered by `the_variables_go_to_a_private_file_and_a_failed_try_takes_it_back`
+    /// (the window's side) and `rustam-session`'s `env_file_reaches_the_program_as_bytes_and_is_taken` (the session's).
     #[test]
+    #[ignore = "starts a real transient unit in the user's systemd session; run on purpose after `cargo build --workspace`: \
+        cargo test -p rustam-client a_live_unit_gets_the_bytes -- --ignored"]
     fn a_live_unit_gets_the_bytes_from_the_file_in_its_runtime_directory() {
         let work = rustam_testdir::TestDir::new("launch", "live-env");
         let work: &Path = &work;
