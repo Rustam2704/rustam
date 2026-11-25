@@ -28,8 +28,10 @@ fn replace_from_list(agents: &mut Agents, list: &[Value], keep_foreground: bool)
             Some("subagent") => {
                 by_id.insert(id.to_owned(), Agent { background: true });
             }
-            Some("shell") => tasks.push(BackgroundTask { id: id.to_owned(), kind: "shell".to_owned() }),
-            _ => {}
+            // Every other kind of work in flight is a task of its kind: Claude Code names `shell`, `monitor`,
+            // `workflow`, and the raw kind of one it has no label for.
+            Some(kind) => tasks.push(BackgroundTask { id: id.to_owned(), kind: kind.to_owned() }),
+            None => {}
         }
     }
     if keep_foreground {
@@ -177,6 +179,18 @@ mod tests {
         assert_eq!(a.tasks, [BackgroundTask { id: "b3".into(), kind: "shell".into() }]);
         // The same list again changes nothing.
         assert!(!apply(&mut a, &stop));
+    }
+
+    #[test]
+    fn a_monitor_and_a_workflow_are_background_tasks_too() {
+        let mut a = Agents::default();
+        let stop = event("Stop", json!({"background_tasks": [
+            {"id": "m1", "type": "monitor", "status": "running", "description": "watch the log"},
+            {"id": "w1", "type": "workflow", "status": "running", "description": "d", "name": "build"},
+            {"id": "x", "status": "running", "description": "no type"}]}));
+        assert!(apply(&mut a, &stop));
+        let kinds: Vec<_> = a.tasks.iter().map(|t| (t.id.as_str(), t.kind.as_str())).collect();
+        assert_eq!(kinds, [("m1", "monitor"), ("w1", "workflow")]);
     }
 
     #[test]

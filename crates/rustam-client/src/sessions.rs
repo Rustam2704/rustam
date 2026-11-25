@@ -10,8 +10,12 @@ pub struct SessionInfo {
     pub title: Option<String>, pub program: Option<String>, pub cwd: Option<String>, pub pid: Option<u32>,
     pub claude_session_id: Option<String>,
 }
+/// The session's own status, the one of its main turn. Claude Code writes a status line per agent: the main turn's
+/// without an `id`, each subagent's with `id=<agent id>`. A session started before 26.11 still hands every line on
+/// (the last of them in its welcome too), so the window takes only the main turn's; the subagents are the agent set's.
+fn main_turn(status: &StreamStatus) -> bool { status.id.is_none() }
 impl From<&Welcome> for SessionInfo {
-    fn from(w: &Welcome) -> Self { Self { program_state: w.state.clone(), stream_status: w.stream_status.clone(), agents: w.agents.clone(),
+    fn from(w: &Welcome) -> Self { Self { program_state: w.state.clone(), stream_status: w.stream_status.clone().filter(main_turn), agents: w.agents.clone(),
         title: w.title.clone(), program: w.program_name.clone(), cwd: w.cwd.clone(), pid: w.program_pid,
         claude_session_id: w.claude_session_id.clone() } }
 }
@@ -19,7 +23,7 @@ impl SessionInfo {
     pub fn apply(&mut self, message: &Message) -> bool {
         match message {
             Message::ProgramState(s) => self.program_state = Some(s.clone()),
-            Message::StreamStatus(s) => self.stream_status = Some(s.clone()),
+            Message::StreamStatus(s) if main_turn(s) => self.stream_status = Some(s.clone()),
             Message::Agents(a) => self.agents = a.clone(),
             Message::Title(t) => self.title = Some(t.title.clone()),
             Message::Alive(a) => self.agents = a.agents.clone(),
@@ -459,6 +463,22 @@ mod tests {
         assert_eq!(info.program_state, Some(ProgramState::Exited { code: Some(0), signal: None }));
         assert!(info.apply(&Message::CoreReset));
         assert!(!info.apply(&Message::Bell));
+    }
+    #[test]
+    fn a_subagent_status_line_is_not_the_sessions_status() {
+        use rustam_proto::osc7501::{StreamState, StreamStatus};
+        let line = |state: StreamState, id: Option<&str>| StreamStatus { state, kind: None, app: Some("claude-code".into()),
+            id: id.map(String::from), progress: None, title: None, msg: None, extra: Default::default() };
+        // A session of before 26.11 hands on every line, the last in its welcome too (rustam-11: Clear of a subagent).
+        let welcome = Welcome { proto: 1, id: None, program_pid: Some(12), program_name: Some("claude".into()), cwd: None, title: None,
+            state: Some(ProgramState::Running), claude_session_id: None, agents: Agents::default(),
+            stream_status: Some(line(StreamState::Clear, Some("a7468a4da2444390c"))), cols: None, rows: None };
+        let mut info = SessionInfo::from(&welcome);
+        assert_eq!(info.stream_status, None);
+        assert!(info.apply(&Message::StreamStatus(line(StreamState::Working, None))));
+        assert!(!info.apply(&Message::StreamStatus(line(StreamState::Working, Some("a1")))));
+        assert!(!info.apply(&Message::StreamStatus(line(StreamState::Clear, Some("a1")))));
+        assert_eq!(info.stream_status, Some(line(StreamState::Working, None)));
     }
 
     use calloop::EventLoop;
