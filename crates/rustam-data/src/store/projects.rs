@@ -16,6 +16,11 @@ pub struct Config {
     /// `true` keeps Claude Code's alt-screen ("fullscreen") renderer; `false` (default) runs the classic renderer
     /// so the terminal scrollbar and VTE scrollback work.
     pub claude_fullscreen: bool,
+    /// What "Generate summary" asks `claude -p` in the project's folder (the window's settings, "Prompts").
+    pub prompt_summary: String,
+    /// What "Continue in new session…" puts into the new session's input box; `{name}`, `{id}` and `{transcript}`
+    /// stand for the conversation's hub name, its id and its transcript (the window's settings, "Prompts").
+    pub prompt_continue: String,
     /// Why config.toml was not used (it does not parse or cannot be read): everything above is then the built-in
     /// default, and the window says so once instead of quietly running with other roots.
     #[serde(skip)]
@@ -31,9 +36,26 @@ impl Default for Config {
             font: "monospace 11".into(),
             scrollback_lines: 10_000,
             claude_fullscreen: false,
+            prompt_summary: super::summary::PROMPT.into(),
+            prompt_continue: CONTINUE_PROMPT.into(),
             load_error: None,
         }
     }
+}
+/// The original's text of "Continue in new session…" (`sessions.rs:697`), the default of `prompt_continue`.
+pub const CONTINUE_PROMPT: &str = "Continue from session \"{name}\" (id {id}, transcript {transcript}). Read its last messages before acting. Task: ";
+/// The prompts of the window's settings into `config.toml` at `path`: only their two keys change, the rest of the file
+/// (the owner's keys, comments, order) stays as written. A file that does not parse is not touched.
+pub fn save_prompts(path: &Path, summary: &str, continue_new: &str) -> Result<(), String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
+    };
+    let mut doc = raw.parse::<toml_edit::DocumentMut>().map_err(|e| format!("{} does not parse: {}", path.display(), e.message()))?;
+    doc["prompt_summary"] = toml_edit::value(summary);
+    doc["prompt_continue"] = toml_edit::value(continue_new);
+    super::atomic_write(path, doc.to_string().as_bytes()).map_err(|e| format!("{} cannot be written: {e}", path.display()))
 }
 pub fn load_config(path: &Path, home: Option<&Path>) -> Config {
     match fs::read_to_string(path) {
@@ -321,6 +343,27 @@ mod tests {
         fs::write(&path, "depth = 1\nroots = 5\n").unwrap();
         let problem = load_config(&path, Some(&home)).load_error.unwrap();
         assert!(problem.contains("line 2, column 9: "), "{problem}");
+    }
+    /// A config written before the prompts existed loads with the built-in prompts; saving them changes only their keys
+    /// and keeps the owner's lines and comments; a config that does not parse is left as it is.
+    #[test]
+    fn prompts_default_without_their_keys_and_saving_keeps_the_rest_of_the_file() {
+        let dir = crate::test_dir::TestDir::new("projects", "config-prompts");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let old = "# mine\nroots = [\"/srv/x\"]\nfont = \"Iosevka 12\"\n";
+        fs::write(&path, old).unwrap();
+        let config = load_config(&path, None);
+        assert!(config.load_error.is_none());
+        assert_eq!((config.prompt_summary.as_str(), config.prompt_continue.as_str()), (super::super::summary::PROMPT, CONTINUE_PROMPT));
+        save_prompts(&path, "Say \"what\".\nTwo lines", "Go on from {name}").unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.starts_with(old), "the owner's lines stay first and unchanged: {raw}");
+        let config = load_config(&path, None);
+        assert_eq!((config.prompt_summary.as_str(), config.prompt_continue.as_str(), config.font.as_str()), ("Say \"what\".\nTwo lines", "Go on from {name}", "Iosevka 12"));
+        fs::write(&path, "roots = [").unwrap();
+        assert!(save_prompts(&path, "a", "b").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "roots = [");
     }
     #[test]
     fn corrupt_config_toml_untouched() {

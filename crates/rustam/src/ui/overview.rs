@@ -55,7 +55,8 @@ pub struct Overview { edit: Option<Edit>, pub summaries: Summaries }
 pub type Generated = (PathBuf, Result<String, String>);
 /// Starts the generator of the summary of a folder with the given `claude`; the result goes back on the sender (none
 /// before the window joins its loop). An error is a start that did not happen. A test puts its own.
-pub type Starter = Box<dyn FnMut(&str, &Path, Option<&channel::Sender<Generated>>) -> Result<(), String>>;
+/// The start of a generator: the claude to run, the prompt it is asked (the settings' `prompts.summary`), the folder.
+pub type Starter = Box<dyn FnMut(&str, &str, &Path, Option<&channel::Sender<Generated>>) -> Result<(), String>>;
 
 /// Who asked for the summary that is being written: the owner with the page's "Regenerate with Claude", or the batch
 /// "Generate missing summaries". The result is written by the asker's rule (the owner's text is kept under what he asked
@@ -74,11 +75,11 @@ impl Default for Summaries {
     fn default() -> Self { Self { running: Vec::new(), inbox: Rc::default(), tx: None, start: Box::new(spawn_generator) } }
 }
 /// The old hub's generator (`claude -p` in the folder, at most 120 s) on a worker thread that ends with it.
-fn spawn_generator(binary: &str, dir: &Path, tx: Option<&channel::Sender<Generated>>) -> Result<(), String> {
+fn spawn_generator(binary: &str, prompt: &str, dir: &Path, tx: Option<&channel::Sender<Generated>>) -> Result<(), String> {
     let tx = tx.ok_or("Summary worker stopped")?.clone();
-    let (binary, dir) = (binary.to_owned(), dir.to_path_buf());
+    let (binary, prompt, dir) = (binary.to_owned(), prompt.to_owned(), dir.to_path_buf());
     std::thread::Builder::new().name("rustam-summary".into()).spawn(move || {
-        let result = std::panic::catch_unwind(|| summary::generate(&binary, &dir)).unwrap_or_else(|_| Err("Summary worker stopped".into()));
+        let result = std::panic::catch_unwind(|| summary::generate(&binary, &prompt, &dir)).unwrap_or_else(|_| Err("Summary worker stopped".into()));
         let _ = tx.send((dir, result));
     }).map(drop).map_err(|e| format!("Summary worker stopped: {e}"))
 }
@@ -97,9 +98,9 @@ impl Summaries {
     pub fn is_running(&self, dir: &Path) -> bool { self.running.iter().any(|(d, _)| d == dir) }
     /// Start the generator for `dir`, asked by `by`. False when it runs for that folder already (nothing more is started,
     /// and the one who asked first stays its asker).
-    fn begin(&mut self, binary: &str, dir: &Path, by: Asked) -> Result<bool, String> {
+    fn begin(&mut self, binary: &str, prompt: &str, dir: &Path, by: Asked) -> Result<bool, String> {
         if self.is_running(dir) { return Ok(false); }
-        (self.start)(binary, dir, self.tx.as_ref())?;
+        (self.start)(binary, prompt, dir, self.tx.as_ref())?;
         self.running.push((dir.to_path_buf(), by));
         Ok(true)
     }
@@ -493,8 +494,8 @@ impl Ui {
     /// folder already — its result will come all the same), `Err` the start that failed.
     pub(super) fn start_summary(&mut self, dir: &Path, by: Asked) -> Result<bool, String> {
         if !self.registry_writable() || dir.as_os_str().is_empty() { return Ok(false); }
-        let binary = self.settings.claude_bin.clone();
-        self.overview.summaries.begin(&binary, dir, by)
+        let (binary, prompt) = (self.settings.claude_bin.clone(), self.settings.prompts.summary.clone());
+        self.overview.summaries.begin(&binary, &prompt, dir, by)
     }
     /// Take the generated summaries from the loop.
     pub(super) fn take_summaries(&mut self, cx: &mut Cx) {
@@ -770,8 +771,20 @@ mod tests {
     fn fake_generator(r: &mut Rig) -> Started {
         let started: Started = Rc::default();
         let log = started.clone();
-        r.ui.overview.summaries.start = Box::new(move |binary, dir, _| { log.borrow_mut().push((binary.to_owned(), dir.to_path_buf())); Ok(()) });
+        r.ui.overview.summaries.start = Box::new(move |binary, _, dir, _| { log.borrow_mut().push((binary.to_owned(), dir.to_path_buf())); Ok(()) });
         started
+    }
+    /// The generator is asked the prompt of the settings ("Prompts"), not a constant.
+    #[test]
+    fn the_generator_is_asked_the_settings_prompt() {
+        let mut r = rig(true);
+        let asked: Rc<RefCell<Vec<String>>> = Rc::default();
+        let log = asked.clone();
+        r.ui.overview.summaries.start = Box::new(move |_, prompt, _, _| { log.borrow_mut().push(prompt.to_owned()); Ok(()) });
+        assert!(r.ui.generate_summary(PathBuf::from("/tmp/p"), &mut r.cx));
+        r.ui.settings.prompts.summary = "Mine: one line.".into();
+        assert!(r.ui.generate_summary(PathBuf::from("/tmp/q"), &mut r.cx));
+        assert_eq!(*asked.borrow(), [rustam_data::store::summary::PROMPT.to_owned(), "Mine: one line.".to_owned()]);
     }
     fn running(r: &Rig) -> bool { r.ui.laid.get(regenerate_key()).is_some_and(|i| i.behave.disabled && i.behave.selected) }
     fn toast_of(r: &Rig) -> Option<(String, bool)> { r.ui.toasts.current().map(|(t, e)| (t.to_owned(), e)) }
