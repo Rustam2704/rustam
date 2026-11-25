@@ -86,7 +86,8 @@ fn bg_status(b: &BgSession) -> Status {
 fn session_name(meta: &SessionMeta, live: Option<&LiveSession>, hub: Option<&str>) -> String {
     let named = live.and_then(|l| l.name.as_deref()).map(str::trim).filter(|n| !n.is_empty())
         .unwrap_or_else(|| meta.shown_name(hub));
-    if !named.is_empty() { return clip(named, 80); }
+    // the index gives a conversation with no title and no request its id for a title: that is no name to show whole
+    if !named.is_empty() && named != meta.id { return clip(named, 80); }
     let prompt = clip(&meta.first_prompt, 80);
     if prompt.is_empty() { meta.id.chars().take(8).collect() } else { prompt }
 }
@@ -728,6 +729,9 @@ mod tests {
         assert_eq!(session_name(&meta, None, None), "first words");
         meta.first_prompt = String::new();
         assert_eq!(session_name(&meta, None, None), "37e73434");
+        // as the index writes such a conversation: its id stands for the title
+        meta.title = meta.id.clone();
+        assert_eq!(session_name(&meta, None, None), "37e73434", "the id is not shown whole as a name");
     }
     /// The dot of a project is the loudest of its sessions: waiting over working over resting (the old hub's `project_dot`).
     /// The names a new session passes over besides the live ones: the title and the hub's name of the saved
