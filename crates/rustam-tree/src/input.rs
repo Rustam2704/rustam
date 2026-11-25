@@ -416,6 +416,11 @@ impl TreeState {
         out
     }
     pub fn wheel(&mut self, laid: &Laid, point: Point, dx: i32, dy: i32) -> Outcome {
+        self.wheel_with(laid, point, |_, _| (dx, dy))
+    }
+    /// The wheel at `point`, its move in each scroll it reaches made by `delta` from that scroll's key and its viewport (device
+    /// px): a step of the wheel goes as far as the scroll's own page makes it (GTK's step is `page_size^(2/3)`).
+    pub fn wheel_with(&mut self, laid: &Laid, point: Point, delta: impl Fn(Key, SizePx) -> (i32, i32)) -> Outcome {
         let chain = hit(laid, point);
         let mut out = self.outcome_at(laid, &chain);
         for key in chain {
@@ -423,6 +428,7 @@ impl TreeState {
             let (Some(spec), Some(content)) = (item.scroll_spec, item.content_size) else {
                 continue;
             };
+            let (dx, dy) = delta(key, item.scroll_viewport.unwrap_or(item.rect.size()));
             let delta = Offset { x: dx, y: dy };
             if spec.external {
                 out.actions.push(Action::Scrolled(key, delta));

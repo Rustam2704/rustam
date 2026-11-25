@@ -140,6 +140,16 @@ impl Ui {
         }
     }
 
+    /// A touchpad's scroll ended at `at` with `velocity` (surface px per second, the wheel's sign): the scroll under it glides
+    /// on as after a finger's lift, from GTK's speed of it (the touchpad's times `TOUCHPAD_FACTOR`, gtkscrolledwindow.c's
+    /// `scroll_controller_decelerate`). The glide is the one of the fingers: one owner, one tick at a time, none at rest.
+    pub(super) fn wheel_glide(&mut self, at: (f64, f64), velocity: f64, now: Instant, cx: &mut Cx) {
+        let Some(fling) = Fling::start(velocity * super::node_host::TOUCHPAD_FACTOR, now) else { return };
+        let glide = Glide { fling, at, applied: 0.0 };
+        self.touch.glide = Some(glide);
+        self.touch.rest = 0.0;
+        cx.request_tick_at(self.next_glide_tick(&glide));
+    }
     /// One frame of the glide: the distance by `now`, less what was applied. Asks for the next tick while the glide
     /// runs and the list has not ended.
     pub(super) fn touch_tick(&mut self, now: Instant, cx: &mut Cx) {

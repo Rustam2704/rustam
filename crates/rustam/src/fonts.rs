@@ -14,7 +14,8 @@
 //! of many weights such as Inter.ttc: Black, not Bold) is refused — the new engine is dropped, and the family's pieces are
 //! drawn in the interface font, or the interface in `FALLBACK_UI`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -73,7 +74,21 @@ pub struct Fonts {
     /// every text it wraps on every layout and every paint, and the paint shapes every piece it draws: a width the window
     /// changes (a divider dragged, the window resized) breaks the same words into other lines, and each word is shaped once,
     /// not once per frame. Emptied when the engine is made again (other files may give a glyph another face) and when full.
+    /// It is the one cache of sizes too (`extent`: the run's width and height).
     runs: HashMap<RunKey, Rc<Run>>,
+    /// The pieces of text drawn lately, each on its picture (`drawn`), by `piece_key`; the oldest leave first. A frame of the
+    /// reader draws a thousand words: shaped and drawn again on every frame they were most of its time (26.11).
+    pictures: HashMap<u64, tiny_skia::Pixmap>,
+    order: VecDeque<u64>,
+}
+/// How many drawn pieces `Fonts` keeps: more than the words of a screen.
+const PIECES_KEPT: usize = 4096;
+/// The key of a drawn piece of text in a style (its family as the style names it; the colour and opacity draw it too).
+fn piece_key(value: &str, style: &TextStyle) -> u64 {
+    let mut h = DefaultHasher::new();
+    value.hash(&mut h);
+    (&style.family, style.size_px.to_bits(), style.colour, style.tabular_figures, style.bold, style.dpr.to_bits(), style.opacity.to_bits()).hash(&mut h);
+    h.finish()
 }
 
 /// What shapes a run: the text, the resolved family, the size, bold, the tabular digits and the device pixel ratio (the
@@ -103,7 +118,7 @@ impl Fonts {
     /// The engine with the interface font `ui_family` (a family name; `None`: `FALLBACK_UI`) loaded.
     pub fn new(ui_family: Option<&str>) -> Result<Self, String> {
         let engine = TextEngine::new(&[]).map_err(|e| format!("text engine: {e}"))?;
-        let mut fonts = Self { engine, files: Vec::new(), ui: String::new(), found: HashMap::new(), runs: HashMap::new() };
+        let mut fonts = Self { engine, files: Vec::new(), ui: String::new(), found: HashMap::new(), runs: HashMap::new(), pictures: HashMap::new(), order: VecDeque::new() };
         let ui = ui_family.and_then(|family| fonts.find(family)).or_else(|| fonts.find(FALLBACK_UI)).ok_or("fontconfig found no interface font")?;
         fonts.ui = ui;
         Ok(fonts)
@@ -142,9 +157,10 @@ impl Fonts {
             return None;
         }
         if let Some(engine) = candidate {
+            // Another engine may draw a style with another face: what the old one drew and measured goes.
+            self.pictures.clear(); self.order.clear(); self.runs.clear();
             self.engine = engine;
             self.files = files;
-            self.runs.clear();
         }
         Some(name)
     }
@@ -169,6 +185,22 @@ impl Fonts {
     pub fn extent(&mut self, value: &str, style: &TextStyle) -> (f64, f64) {
         let run = self.shape(value, style);
         (run.width, run.height)
+    }
+    /// `value` in `style` (`dpr` set by the caller) drawn on a picture of its own, its run's size (device px, ceiled) and 2 px
+    /// more each way, with the run's top-left at the picture's corner; kept for the next frames. `None`: no picture can be made.
+    pub fn drawn(&mut self, value: &str, style: &TextStyle) -> Option<&tiny_skia::Pixmap> {
+        let key = piece_key(value, style);
+        if !self.pictures.contains_key(&key) {
+            let run = self.shape(value, style);
+            let w = (run.width * style.dpr).ceil() as u32 + 2;
+            let h = (run.height * style.dpr).ceil() as u32 + 2;
+            let mut pixmap = tiny_skia::Pixmap::new(w.max(1), h.max(1))?;
+            self.draw(&mut pixmap, &run, style);
+            if self.order.len() >= PIECES_KEPT && let Some(old) = self.order.pop_front() { self.pictures.remove(&old); }
+            self.order.push_back(key);
+            self.pictures.insert(key, pixmap);
+        }
+        self.pictures.get(&key)
     }
     /// Draw a run shaped by `shape` with its top-left at the corner of `pixmap`.
     pub fn draw(&mut self, pixmap: &mut Pixmap, run: &Run, style: &TextStyle) {

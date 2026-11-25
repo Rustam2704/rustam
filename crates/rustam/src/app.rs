@@ -478,13 +478,11 @@ impl<'a> Canvas<'a> {
     pub fn draw_text(&mut self, x: i32, y: i32, value: &str, style: &text::TextStyle) {
         let mut style = style.clone();
         style.dpr = self.scale120 as f64 / 120.0;
-        let run = self.text.shape(value, &style);
-        let w = (run.width * style.dpr).ceil() as u32 + 2;
-        let h = (run.height * style.dpr).ceil() as u32 + 2;
-        let Some(mut pixmap) = Pixmap::new(w.max(1), h.max(1)) else {
+        // The picture of the piece is the engine's, kept from the frames before (`Fonts::drawn`).
+        let Some(pixmap) = self.text.drawn(value, &style) else {
             return;
         };
-        self.text.draw(&mut pixmap, &run, &style);
+        let (w, h) = (pixmap.width(), pixmap.height());
         let r = Rect::new(x, y, x + w as i32, y + h as i32).intersect(self.clip);
         if r.empty() {
             return;
