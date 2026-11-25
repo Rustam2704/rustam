@@ -361,11 +361,12 @@ impl Store {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "project not found"))?.sessions.clone();
         let bg_ids = self.running_bg_ids();
         for s in &sessions {
-            sessions_fs::validate(&self.places, s, &bg_ids).map_err(|e| io::Error::other(format!("Session \"{}\": {e}", s.title)))?;
+            sessions_fs::validate(&self.places, s, &bg_ids).map_err(|e| io::Error::other(format!("Session \"{}\": {e}", s.shown_name(self.session_name(&s.id)))))?;
         }
         if path.exists() { trash_folder(&path)?; }
         for s in &sessions {
-            self.delete_session(s, false).map_err(|e| io::Error::other(format!("Session \"{}\": {e}", s.title)))?;
+            let name = s.shown_name(self.session_name(&s.id)).to_owned();
+            self.delete_session(s, false).map_err(|e| io::Error::other(format!("Session \"{name}\": {e}")))?;
         }
         self.forget_project(&path)?;
         Ok(sessions.len())
@@ -424,13 +425,13 @@ impl Store {
 }
 
 /// The (canonical folder, name) pairs the saved conversations of `projects` carry: the name the hub keeps for a
-/// conversation (`session_names`) and the title Claude Code gave it (a Fork's copy is titled like `p1-2`). The names a
+/// conversation (`session_names`), the name Claude Code has for it (`claude --name p1-2`) and the title it gave it. The names a
 /// new session must not take besides the live ones: `next_session_name` passes them over (its `running` predicate).
 pub fn saved_names(projects: &[Project], session_names: &BTreeMap<String, String>) -> Vec<(PathBuf, String)> {
     let mut canonical: BTreeMap<&Path, PathBuf> = BTreeMap::new();
     let mut taken = Vec::new();
     for s in projects.iter().flat_map(|p| p.sessions.iter()) {
-        let names = [session_names.get(&s.id).map(String::as_str), Some(s.title.as_str())];
+        let names = [session_names.get(&s.id).map(String::as_str), Some(s.name.as_str()), Some(s.title.as_str())];
         for name in names.into_iter().flatten().map(str::trim).filter(|n| !n.is_empty()) {
             let dir = canonical.entry(s.cwd.as_path()).or_insert_with(|| fs::canonicalize(&s.cwd).unwrap_or_else(|_| s.cwd.clone())).clone();
             taken.push((dir, name.to_owned()));
@@ -725,7 +726,7 @@ pub(crate) mod tests {
         fs::create_dir_all(&x).unwrap();
         fs::create_dir_all(&y).unwrap();
         let (x, y) = (fs::canonicalize(&x).unwrap(), fs::canonicalize(&y).unwrap());
-        let conversation = |id: &str, cwd: &Path, title: &str| SessionMeta { id: id.into(), path: PathBuf::new(), cwd: cwd.to_path_buf(), title: title.into(), first_prompt: String::new(), last_text: String::new(),
+        let conversation = |id: &str, cwd: &Path, title: &str| SessionMeta { id: id.into(), path: PathBuf::new(), cwd: cwd.to_path_buf(), title: title.into(), name: String::new(), first_prompt: String::new(), last_text: String::new(),
             last_activity: chrono::Utc::now(), started: chrono::Utc::now(), git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false };
         let project = |dir: &Path, sessions: Vec<SessionMeta>| Project { path: dir.to_path_buf(), name: String::new(), source: Source::Roots, summary: String::new(), title: None, icon: None,
             tags: Vec::new(), pinned: false, pin_order: None, archived: false, last_activity: None, last_opened: None, key_files: Vec::new(), sessions };

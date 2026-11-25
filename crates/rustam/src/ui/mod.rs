@@ -78,7 +78,7 @@ use self::columns::Column;
 use self::painter::{CanvasPainter, app_rect, tree_rect};
 use self::text::{MeasureCache, TextMeasure};
 use self::reader::READER_TOOLS;
-use self::view::{DROP_TAB, FOREIGN_MONITOR, FOREIGN_READ, FOREIGN_SHOW, READER_SCROLL, RESUME_TAB, ViewState, background_key, TERM_VIEW, project_key, selected_reader, session_key, view_with};
+use self::view::{DROP_TAB, FOREIGN_MONITOR, FOREIGN_READ, FOREIGN_SHOW, READER_SCROLL, RESUME_TAB, ViewState, background_key, TERM_VIEW, selected_reader, session_key, view_with};
 
 #[derive(Default)]
 pub struct UiStats {
@@ -169,11 +169,13 @@ impl Fixed {
 }
 impl Ui {
     fn click_project(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
-        let id = self.model.projects.iter().find(|p| project_key(p.id) == key).map(|p| p.id)?;
+        let (id, in_all) = view::project_of_key(&self.model, key)?;
         self.owner_chose();
         let moved = self.select_project(id, cx);
         if moved { self.persist_project(); }
-        Some(Clicked::changed(moved))
+        // The owner's pick between the project's two rows is the one marked (a new project starts unpicked: first row).
+        let picked = std::mem::replace(&mut self.state.project_in_all, in_all) != in_all;
+        Some(Clicked::changed(moved || picked))
     }
     fn click_session(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
         let (id, has_terminal) = self.model.sessions.iter().find(|s| session_key(s.id) == key).map(|s| (s.id, s.terminal.is_some()))?;
@@ -979,7 +981,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use super::menu::RowKind;
-    use super::view::{PROJECT_SCROLL, view};
+    use super::view::{PROJECT_SCROLL, project_key, view};
     use rustam_tree::{Color, ImageSpec, Measure, Painter, Stroke, TermSpec, TextSpec, diff};
     struct MockMeasure;
     impl Measure for MockMeasure {
@@ -1069,7 +1071,7 @@ mod tests {
             let state = ViewState { viewport: SizePx { w: (1405 * scale / 120) as i32, h: (942 * scale / 120) as i32 }, scale120: scale, ..ViewState::default() };
             let (_, laid) = lay(&model, &state);
             let list = laid.get(PROJECT_SCROLL).unwrap().rect;
-            let mut keys: Vec<Key> = model.projects.iter().map(|p| project_key(p.id)).collect();
+            let mut keys: Vec<Key> = model.projects.iter().flat_map(|p| [project_key(p.id), view::project_all_key(p.id)]).collect();
             keys.extend((0..3).map(|i| Key::from_text("section").child_number(i)));
             let mut rects: Vec<RectPx> = keys.iter().filter_map(|k| laid.get(*k)).map(|i| i.rect).collect();
             rects.sort_by_key(|r| r.y);
@@ -1414,11 +1416,43 @@ mod tests {
         click_key(&mut ui, &mut cx, Key::from_text("fold-projects"));
         let entries = view::project_rail_entries(&ui.model, &ui.state);
         assert_eq!(ui.model.projects.iter().filter(|p| entries.iter().any(|(_, n)| n.key == project_key(p.id))).count(), ui.model.projects.len());
-        assert!(entries.iter().filter(|(h, _)| *h == 40.0).count() == ui.model.projects.len());
+        // and a second one under "All projects" for each pinned or recent project, as in the list
+        let [pinned, recent, ..] = model::split_sections(&ui.model.projects);
+        assert_eq!(entries.iter().filter(|(h, _)| *h == 40.0).count(), ui.model.projects.len() + pinned.len() + recent.len());
+        assert_eq!(ui.model.projects.iter().filter(|p| entries.iter().any(|(_, n)| n.key == view::project_all_key(p.id))).count(), pinned.len() + recent.len());
         let row = ui.laid.get(project_key(1)).unwrap().rect;
         assert!(row.h == 40 && row.w == 52, "{row:?}");
         click_key(&mut ui, &mut cx, project_key(1));
         assert_eq!(ui.state.selected_project, 1);
+    }
+    /// "All projects" lists the pinned and recent projects too (the old hub's `sections`): such a project has two rows,
+    /// both the project for a click and a menu; the row the owner clicked is the one marked, in the list and in the rail,
+    /// and a project chosen another way is marked in its first row (`select_current`).
+    #[test]
+    fn a_pinned_project_stands_under_all_projects_too_and_the_clicked_row_is_marked() {
+        let (mut ui, mut cx, _state) = with_state("all-projects");
+        ui.model.projects.truncate(3);
+        for (i, p) in ui.model.projects.iter_mut().enumerate() { p.pinned = i == 0; }
+        ui.rebuild(&mut cx);
+        let marked = |ui: &Ui| -> Vec<Key> {
+            let entries = if ui.state.project_folded { view::project_rail_entries(&ui.model, &ui.state) } else { view::section_entries(&ui.model, &ui.state, &reorder::Lane::default()) };
+            entries.into_iter().filter(|(_, n)| n.behave.selected).map(|(_, n)| n.key).collect()
+        };
+        let (first, second) = (project_key(0), view::project_all_key(0));
+        assert!(ui.laid.get(first).is_some() && ui.laid.get(second).is_some(), "Pinned and All projects");
+        assert!(ui.laid.get(view::project_all_key(1)).is_some() && ui.laid.get(view::project_all_key(2)).is_some(), "the recent ones too");
+        assert_eq!(view::project_of_key(&ui.model, second), Some((0, true)));
+        click_key(&mut ui, &mut cx, project_key(1));
+        click_key(&mut ui, &mut cx, second);
+        assert_eq!((ui.state.selected_project, marked(&ui)), (0, vec![second]), "the row under All projects is the chosen one");
+        click_key(&mut ui, &mut cx, Key::from_text("fold-projects"));
+        assert_eq!(marked(&ui), vec![second], "the rail marks the same row");
+        click_key(&mut ui, &mut cx, Key::from_text("fold-projects"));
+        click_key(&mut ui, &mut cx, first);
+        assert_eq!((ui.state.selected_project, marked(&ui)), (0, vec![first]), "the mark goes to the pinned row");
+        click_key(&mut ui, &mut cx, second);
+        assert!(ui.select_project(1, &mut cx) && ui.select_project(0, &mut cx));
+        assert_eq!(marked(&ui), vec![first], "chosen another way: its first row");
     }
     /// Folding the project column moves nothing up or down (the old hub's `pair_rail`): every band and row of the list
     /// stands in the rail at the same height and as tall, with sections folded too, and back again.

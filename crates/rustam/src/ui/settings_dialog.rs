@@ -342,7 +342,7 @@ pub fn question_branch(dialog: &Dialog, viewport: rustam_tree::SizePx, scale120:
         super::dialog::button_with(question_button_key(0), "Cancel", false, page.focus == 0),
         super::dialog::button_with(question_button_key(1), "Empty", true, page.focus == 1),
     ];
-    Some(super::dialog::finish(col, key, buttons, super::dialog::WIDTH, viewport, scale120))
+    Some(super::dialog::finish(col, key, buttons, super::dialog::upper_third(super::dialog::WIDTH, viewport, scale120)))
 }
 
 impl super::Ui {
@@ -491,6 +491,28 @@ mod tests {
         let mut cx = Cx::default();
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         (ui, cx)
+    }
+    /// The page is a dialog window of the old hub's: it stands in the middle of the window (it stood on the window's bottom
+    /// edge: placed below a point at 3/10 of the height, it did not fit there and was pushed up to the edge); in a low
+    /// window it is as tall as the window less `MARGIN` above and below, and its lines scroll.
+    #[test]
+    fn the_page_stands_in_the_middle_of_the_window_and_its_lines_scroll_in_a_low_one() {
+        use crate::ui::dialog::{MARGIN, scroll_key};
+        let (mut ui, mut cx) = rig(None);
+        ui.resize(Size { w: 1405, h: 1400 }, 120, &mut cx);
+        ui.open_settings(&mut cx);
+        let card = ui.laid.get(dialog_key()).expect("the page").rect;
+        assert!((card.y - (1400 - card.y - card.h)).abs() <= 1 && (card.x - (1405 - card.x - card.w)).abs() <= 1, "centred: {card:?}");
+        let (scroll, lines) = (ui.laid.get(scroll_key()).expect("scroll").rect, ui.laid.get(scroll_key().child_text("lines")).expect("lines").rect);
+        assert_eq!(scroll.h, lines.h, "a tall window: the lines are whole, nothing to scroll");
+        ui.resize(Size { w: 900, h: 500 }, 120, &mut cx);
+        let card = ui.laid.get(dialog_key()).expect("the page").rect;
+        let margin = MARGIN as i32;
+        assert!(card.y >= margin && card.y + card.h <= 500 - margin && (card.y - (500 - card.y - card.h)).abs() <= 1, "limited and centred: {card:?}");
+        let (scroll, lines) = (ui.laid.get(scroll_key()).expect("scroll").rect, ui.laid.get(scroll_key().child_text("lines")).expect("lines").rect);
+        assert!(lines.h > scroll.h && scroll.y + scroll.h <= card.y + card.h, "the lines ({lines:?}) scroll in the room left ({scroll:?})");
+        let buttons = ui.laid.get(dialog_key().child_text("buttons")).expect("buttons").rect;
+        assert!(buttons.y >= scroll.y + scroll.h && buttons.y + buttons.h <= card.y + card.h, "the buttons stay in the frame under the lines");
     }
     fn click(ui: &mut Ui, cx: &mut Cx, key: Key) {
         let b = ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is not laid out")).rect;

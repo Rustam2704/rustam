@@ -9,6 +9,20 @@ use super::widgets::{BG, ACCENT, MUTED, TEXT, ROW_H, HEAD_H, TOP_H, Mark, divide
 pub const PROJECT_SCROLL: Key = Key(101);
 pub const SESSION_SCROLL: Key = Key(102);
 pub fn project_key(id: u64) -> Key { Key::from_text("project-row").child_number(id) }
+/// The second row of a pinned or recent project: its row under "All projects" (`split_sections`). `project_key` is the
+/// project's first row, in the first section that lists it.
+pub fn project_all_key(id: u64) -> Key { project_key(id).child_text("in-all") }
+/// The project a row of the project list stands for, and whether the row is its second one (under "All projects"):
+/// every click, menu and lookup of a project row goes through this, so both rows are the same project.
+pub fn project_of_key(model: &Model, key: Key) -> Option<(u64, bool)> {
+    model.projects.iter().find_map(|p| if project_key(p.id) == key { Some((p.id, false)) } else if project_all_key(p.id) == key { Some((p.id, true)) } else { None })
+}
+/// The key of the row of project `id` the window marks as chosen: the owner's pick between its two rows
+/// (`ViewState::project_in_all`) when it has two, else its one row.
+pub fn chosen_project_key(model: &Model, state: &ViewState, id: u64) -> Key {
+    let two = model.projects.iter().find(|p| p.id == id).is_some_and(|p| !p.archived && split_sections(&model.projects)[..2].iter().flatten().any(|&i| model.projects[i].id == id));
+    if two && state.project_in_all { project_all_key(id) } else { project_key(id) }
+}
 pub fn session_key(id: u64) -> Key { Key::from_text("session-row").child_number(id) }
 pub const TERM_VIEW: Key = Key(103);
 /// The scrolling text of the reader (see `reader.rs`).
@@ -47,6 +61,11 @@ pub struct ViewState {
     /// are listed. Folded at start, kept when another project is chosen (the old hub's `sessions_expanded`, a field in
     /// memory: not kept in the state file).
     pub sessions_open: bool,
+    /// The chosen project has two rows (pinned or recent, and under "All projects") and the owner clicked the second one:
+    /// that row is the one marked. Cleared whenever another project is chosen (`Ui::reselect`), so a project reached
+    /// another way — a tab, a new project, a command line — is marked in its first row, as the old hub's
+    /// `select_current` (`sidebar.rs:595-613`). In memory only.
+    pub project_in_all: bool,
     /// The last screen of a session that ended while its terminal was shown: the node keeps it (see `launch.rs`).
     pub held: Option<Held>,
     /// The questions panel (`ask.rs`): the number of questions each session waits answers to (by its id), the panel's full
@@ -61,7 +80,7 @@ pub struct ViewState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false } }
 }
 impl ViewState {
     pub fn projects_column(&self) -> Column { Column { width: self.project_width, folded: self.project_folded } }
@@ -167,7 +186,9 @@ pub const ARCHIVED_H: f32 = 28.0;
 fn project_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane, rail: bool) -> Vec<(f32, Node)> {
     use super::icons::Section;
     let mut out = Vec::new();
-    for (section, rows) in split_sections(&model.projects).iter().enumerate() {
+    let sections = split_sections(&model.projects);
+    let chosen = chosen_project_key(model, state, state.selected_project);
+    for (section, rows) in sections.iter().enumerate() {
         if rows.is_empty() || (rail && section == 3) { continue; }
         let key = Key::from_text("section").child_number(section as u64);
         let head = match section {
@@ -180,9 +201,13 @@ fn project_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         if state.collapsed[section] { continue; }
         for &i in rows {
             let p = &model.projects[i];
-            let selected = state.selected_project == p.id;
+            // A pinned or recent project stands under "All projects" a second time, under its own key; the chosen
+            // project is marked in the one row the owner picked (`chosen_project_key`), in the list and in the rail alike.
+            let copy = section == 2 && sections[..2].iter().any(|rows| rows.contains(&i));
+            let key = if copy { project_all_key(p.id) } else { project_key(p.id) };
+            let selected = state.selected_project == p.id && key == chosen;
             if rail {
-                let mut badge = with_badge(rail_badge(project_key(p.id), &p.name, p.status, selected), &p.name, p.icon.as_deref());
+                let mut badge = with_badge(rail_badge(key, &p.name, p.status, selected), &p.name, p.icon.as_deref());
                 // The old hub's rail row: `#282828` under the pointer, `#14384a` chosen.
                 if let Some(fills) = &mut badge.style.fill { fills.hover = Some(PROJECT_HOVER); fills.selected = Some(RAIL_SELECTED); }
                 // Its tooltip: the name and the summary, or the folder when there is none (`sidebar.rs:407-411`).
@@ -191,7 +216,7 @@ fn project_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
                 out.push((ROW_H, badge));
                 continue;
             }
-            let mut row = project_row(project_key(p.id), p, selected);
+            let mut row = project_row(key, p, selected);
             // The old hub's tooltip of a project row is its name (`sidebar.rs:669`): the row cuts a long name.
             row.behave.tooltip = Some(p.name.clone());
             // Only the pinned rows are dragged (to reorder them); the line shows where a drop would put the row.
@@ -350,7 +375,8 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     let row = |s: &SessionRow| {
         let mut item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
         // The old hub's tooltip of a session row is its first line (`workspace.rs:498`); a mark's tip takes its place below.
-        item.behave.tooltip = Some(s.name.clone());
+        // A row shown by a name keeps Claude Code's title on the tooltip's second line (`Model::titles`).
+        item.behave.tooltip = Some(match model.titles.get(&s.id) { Some(title) => format!("{}\n{title}", s.name), None => s.name.clone() });
         let (h, shaped) = with_time(session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H), &s.time);
         (h, super::ask::with_row_badge(shaped, asks_of(state, s)))
     };
@@ -680,7 +706,11 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let mut session_head = Node::new(Key::from_text("session-top-clip"), Kind::Clip);
     session_head.size.w = fill(); session_head.size.h = fixed(TOP_H);
     session_head.children.push(session_top);
-    let mut sessions_panel = panel(Key::from_text("sessions-panel"), Some(state.shown_columns().1.shown()), vec![session_head, vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale)]);
+    let mut session_list = vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale);
+    // The old hub's session rail scrolls without a bar too (`workspace.rs:130`, `PolicyType::External`): a bar would lie
+    // over its section pictures and its status dots.
+    if state.session_folded && let Kind::Scroll(spec) = &mut session_list.kind { spec.bar = false; }
+    let mut sessions_panel = panel(Key::from_text("sessions-panel"), Some(state.shown_columns().1.shown()), vec![session_head, session_list]);
     if let Some(fills) = &mut sessions_panel.style.fill { fills.normal = SESSION_GROUND; }
     root.children.push(sessions_panel);
     root.children.push(divider(Key::from_text("session-divider")));
@@ -739,7 +769,7 @@ pub(super) mod delegate_tests {
         model.sessions.extend([run(100, "Delegate one", false), run(101, "Delegate two", false), run(102, "Delegate live", true)]);
         model.delegates = [100, 101, 102].into_iter().collect();
         for (id, title) in [(100, "Delegate one"), (101, "Delegate two"), (102, "Delegate live")] {
-            model.index.sessions.push(crate::ui::search::SessionText { id, project_id: 0, title: title.into(), first_prompt: "run the delegate task".into() });
+            model.index.sessions.push(crate::ui::search::SessionText { id, project_id: 0, name: String::new(), title: title.into(), first_prompt: "run the delegate task".into() });
         }
         model
     }
@@ -886,6 +916,31 @@ pub(super) mod delegate_tests {
             assert!(matches!(&find(&tree, PROJECT_SCROLL).unwrap().kind, Kind::Scroll(spec) if spec.bar == bar), "folded {folded}");
         }
     }
+    /// The rail of the sessions scrolls without a bar as well (`workspace.rs:130`, `External`), and its section pictures
+    /// (44 px, `sidebar.rs:162`) lie whole inside the 52 px rail at every scale, as in the old hub; the full list keeps
+    /// its bar.
+    #[test]
+    fn the_session_rail_has_no_scroll_bar_and_its_pictures_fit_it() {
+        use std::sync::Arc;
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        let model = Model::sample();
+        for (folded, bar) in [(false, true), (true, false)] {
+            let tree = view(&model, &ViewState { session_folded: folded, ..ViewState::default() });
+            assert!(matches!(&find(&tree, SESSION_SCROLL).unwrap().kind, Kind::Scroll(spec) if spec.bar == bar), "folded {folded}");
+        }
+        let mut ui = super::super::Ui::new(Model::sample(), Arc::new(super::super::UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = crate::app::Cx::default();
+        for scale in [120, 150, 180, 240] {
+            ui.resize(crate::app::Size { w: 1405, h: 942 }, scale, &mut cx);
+            ui.state.project_folded = true; ui.state.session_folded = true;
+            ui.rebuild(&mut cx);
+            let panel = ui.laid.get(Key::from_text("sessions-panel")).expect("the session rail").rect;
+            for band in [Key::from_text("open-header"), sessions_header_key()] {
+                let (b, p) = (ui.laid.get(band).expect("the band").rect, ui.laid.get(band.child_text("picture")).expect("its picture").rect);
+                assert!(p.x >= b.x && p.right() <= b.right() && p.x >= panel.x && p.right() <= panel.right(), "scale {scale}: {p:?} in {b:?} in {panel:?}");
+            }
+        }
+    }
     /// The old hub's project rows (`style.css`): the name 15 px bold; `#282828` under the pointer; the chosen row in the
     /// list is the accent with black words, in the rail `#14384a`.
     #[test]
@@ -1017,6 +1072,18 @@ pub(super) mod delegate_tests {
         let sessions = entries.iter().map(|(_, n)| n).find(|n| n.key == sessions_header_key()).unwrap();
         assert!(sessions.behave.click && sessions.behave.hover);
         assert_eq!(sessions.behave.tooltip.as_deref(), Some("Closed sessions"));
+    }
+    /// The tooltip of a session row is its first line (`workspace.rs:498`); a row shown by a name has Claude Code's title
+    /// under it (`Model::titles`), so the title of a named conversation stays in sight.
+    #[test]
+    fn a_named_rows_tooltip_has_its_title_under_the_name() {
+        let mut model = Model::sample();
+        let (named, plain) = (model.sessions[0].clone(), model.sessions[1].clone());
+        model.titles.insert(named.id, "Fix clipboard paste".into());
+        let entries = session_entries(&model, &ViewState::default(), &crate::ui::reorder::Lane::default());
+        let tip = |id: u64| entries.iter().map(|(_, n)| n).find(|n| n.key == session_key(id)).and_then(|n| n.behave.tooltip.clone());
+        assert_eq!(tip(named.id), Some(format!("{}\nFix clipboard paste", named.name)));
+        assert_eq!(tip(plain.id), Some(plain.name.clone()));
     }
     /// A session row is the old hub's (`workspace.rs:33`, `:526-545`): 58 px (the overview 44), no picture, the status
     /// mark first, the title bold (the overview's 16 px); a saved row keeps its time last.

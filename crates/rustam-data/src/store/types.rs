@@ -29,7 +29,12 @@ pub struct SessionMeta {
     pub id: String,
     pub path: PathBuf,
     pub cwd: PathBuf,
+    /// Claude Code's title: the generated one (`ai-title`), else the first request, else the id.
     pub title: String,
+    /// The name Claude Code has for the conversation (its last `custom-title`: `claude --name`, `/rename`), or empty.
+    /// Apart from `title`; which one is shown is `shown_name`'s rule.
+    #[serde(default)]
+    pub name: String,
     pub first_prompt: String,
     pub last_text: String,
     pub last_activity: DateTime<Utc>,
@@ -54,6 +59,19 @@ impl LiveSession {
 impl SessionMeta {
     pub fn message_count_label(&self) -> String {
         if self.msg_count < 0 { "many".into() } else { self.msg_count.to_string() }
+    }
+    /// The first line the conversation is shown by — its row, tab, reader, search result, menus and toasts — the one
+    /// place of the rule: the name the hub keeps for it (`hub`: the registry's `session_names`, "Rename…" and the old
+    /// hub's names; on a resume the hub gives Claude Code that name too), else the name Claude Code has for it (`name`:
+    /// `claude --name`, `/rename`), else its title (`title`: generated, else the first request, else the id). A named
+    /// conversation keeps its title: it is shown beside the name (`titled`) and found by the search.
+    pub fn shown_name<'a>(&'a self, hub: Option<&'a str>) -> &'a str {
+        [hub, Some(self.name.as_str()), Some(self.title.as_str())].into_iter().flatten().map(str::trim).find(|n| !n.is_empty()).unwrap_or("")
+    }
+    /// The title, when the conversation is shown by a name that is not it (`shown_name`): the second line of the
+    /// reader's head and of the row's tooltip.
+    pub fn titled(&self, shown: &str) -> Option<&str> {
+        Some(self.title.trim()).filter(|t| !t.is_empty() && *t != shown.trim())
     }
 }
 

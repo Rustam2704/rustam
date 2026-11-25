@@ -29,7 +29,7 @@ impl Ui {
             self.state.selected_project = to.project;
             self.state.selected_session = to.session;
             self.state.reading = to.reading;
-            if to.project != from.project { self.state.delegates_open = false; self.state.tree.scroll.remove(&SESSION_SCROLL); }
+            if to.project != from.project { self.state.delegates_open = false; self.state.project_in_all = false; self.state.tree.scroll.remove(&SESSION_SCROLL); }
         }
         self.overview_leave(cx);
         to != from

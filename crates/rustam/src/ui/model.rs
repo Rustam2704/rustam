@@ -122,16 +122,23 @@ pub struct Model {
     /// The rows that are a reader tab: the open row of a tab's saved conversation, which says "Read-only" (made by
     /// `Ui::inject_dead` and `order_tabs`). Its menu begins with "Close" (`menu.rs`), whatever the row says.
     pub readers: std::collections::HashSet<u64>,
+    /// Claude Code's title of each row that is shown by a name (`SessionMeta::titled`), by the row's id: the row's
+    /// tooltip and the reader's head show it under the name.
+    pub titles: HashMap<u64, String>,
 }
 
 pub const RECENT: usize = 8;
-/// Section of each project row: 0 pinned, 1 recent, 2 all, 3 archived. Rows keep the order the store gave them.
+/// The project rows of each section: 0 pinned, 1 recent, 2 all, 3 archived. Pinned, recent and archived keep the order
+/// the store gave them; "All projects" lists every project that is not archived — the pinned and recent ones too — by
+/// name, as the old hub's `sections` (`sidebar.rs:105-112`). A project in Pinned or Recent therefore has two rows.
 pub fn split_sections(projects: &[ProjectRow]) -> [Vec<usize>; 4] {
     let mut out: [Vec<usize>; 4] = Default::default();
     for (i, p) in projects.iter().enumerate() {
-        let section = if p.archived { 3 } else if p.pinned { 0 } else if out[1].len() < RECENT { 1 } else { 2 };
-        out[section].push(i);
+        if p.archived { out[3].push(i); continue; }
+        if p.pinned { out[0].push(i); } else if out[1].len() < RECENT { out[1].push(i); }
+        out[2].push(i);
     }
+    out[2].sort_by_cached_key(|&i| projects[i].name.to_lowercase());
     out
 }
 
@@ -194,9 +201,11 @@ impl Model {
         }).collect();
         let index = super::search::Index {
             projects: projects.iter().map(|p: &ProjectRow| super::search::ProjectText { id: p.id, name: p.name.clone(), path: p.path.clone(), title: String::new(), summary: p.summary.clone(), tags: if p.id.is_multiple_of(5) { vec!["demo".into()] } else { Vec::new() } }).collect(),
-            sessions: sessions.iter().map(|s: &SessionRow| super::search::SessionText { id: s.id, project_id: s.project_id, title: s.name.clone(), first_prompt: format!("Please look at sample task {}", s.id + 1) }).collect(),
+            sessions: sessions.iter().map(|s: &SessionRow| super::search::SessionText { id: s.id, project_id: s.project_id, name: s.name.clone(), title: s.name.clone(), first_prompt: format!("Please look at sample task {}", s.id + 1) }).collect(),
         };
-        Self { projects, sessions, background, background_total: 2, index, ..Self::default() }
+        // The saved conversation is shown by a name and has Claude Code's title too (the reader's head shows both).
+        let titles = [(12, "Explain the reader of the sample".to_owned())].into();
+        Self { projects, sessions, background, background_total: 2, index, titles, ..Self::default() }
     }
 }
 
@@ -231,7 +240,16 @@ mod tests {
         let [pinned, recent, all, archived] = split_sections(&rows);
         assert_eq!(pinned, vec![0]);
         assert_eq!(recent, (2..10).collect::<Vec<_>>());
-        assert_eq!(all, (10..14).collect::<Vec<_>>());
+        // every project that is not archived, by name ("10" < "11" < … < "2" < "3": the names are the ids as text)
+        let mut by_name: Vec<usize> = [0].into_iter().chain(2..14).collect();
+        by_name.sort_by_key(|i| i.to_string());
+        assert_eq!(all, by_name);
         assert_eq!(archived, vec![1, 14]);
+    }
+    #[test]
+    fn all_projects_sorts_by_name_without_case() {
+        let mut rows = vec![row(0, true, false), row(1, false, false), row(2, false, false)];
+        for (r, name) in rows.iter_mut().zip(["beta", "Gamma", "alpha"]) { r.name = name.into(); }
+        assert_eq!(split_sections(&rows)[2], vec![2, 0, 1], "alpha, beta, Gamma: the pinned and recent ones too");
     }
 }

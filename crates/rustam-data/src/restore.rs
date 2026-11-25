@@ -49,12 +49,12 @@ pub fn list_in(root: &Path) -> TrashList {
 
 /// How long a name of the list may be (characters): a row is one line of the dialog, with the project and the age after it.
 const NAME_CHARS: usize = 48;
-/// What the owner knows the kept conversation by: its title as the lists show it (the index's reading of the transcript),
-/// else its first prompt; one line, cut to `NAME_CHARS`. `None` (the caller shows the id): the copy does not parse or
-/// says nothing.
+/// What the owner knows the kept conversation by: its name or title as the lists show it (the index's reading of the
+/// transcript, `SessionMeta::shown_name`; the hub's name of a deleted conversation is gone with it), else its first
+/// prompt; one line, cut to `NAME_CHARS`. `None` (the caller shows the id): the copy does not parse or says nothing.
 fn kept_name(transcript: &Path) -> Option<String> {
     let session = crate::store::index::parse_session(transcript).ok()?;
-    let words = [session.title, session.first_prompt].into_iter().map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).find(|t| !t.is_empty())?;
+    let words = [session.shown_name(None).to_owned(), session.first_prompt].into_iter().map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).find(|t| !t.is_empty())?;
     Some(if words.chars().count() > NAME_CHARS { words.chars().take(NAME_CHARS - 1).chain(['…']).collect() } else { words })
 }
 

@@ -29,9 +29,10 @@ const HEADER: f32 = 28.0;
 /// What the search reads of one project.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProjectText { pub id: u64, pub name: String, pub path: String, pub title: String, pub summary: String, pub tags: Vec<String> }
-/// What the search reads of one saved conversation (`id` is the id of its row in the session column).
+/// What the search reads of one saved conversation (`id` is the id of its row in the session column): the name it is
+/// shown by (`SessionMeta::shown_name`), Claude Code's title and the first request — a named one is found by both.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct SessionText { pub id: u64, pub project_id: u64, pub title: String, pub first_prompt: String }
+pub struct SessionText { pub id: u64, pub project_id: u64, pub name: String, pub title: String, pub first_prompt: String }
 /// All the texts the search looks through, in the order of the lists.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Index { pub projects: Vec<ProjectText>, pub sessions: Vec<SessionText> }
@@ -53,7 +54,7 @@ impl Index {
         let has = |s: &str| s.to_lowercase().contains(&q);
         Hits {
             projects: self.projects.iter().filter(|p| [&p.name, &p.path, &p.title, &p.summary].into_iter().any(|s| has(s)) || p.tags.iter().any(|t| has(t))).map(|p| p.id).collect(),
-            sessions: self.sessions.iter().filter(|s| has(&s.title) || has(&s.first_prompt)).map(|s| (s.id, s.project_id)).collect(),
+            sessions: self.sessions.iter().filter(|s| has(&s.name) || has(&s.title) || has(&s.first_prompt)).map(|s| (s.id, s.project_id)).collect(),
         }
     }
 }
@@ -403,7 +404,7 @@ mod tests {
     fn project(id: u64, name: &str, path: &str, title: &str, summary: &str, tags: &[&str]) -> ProjectText {
         ProjectText { id, name: name.into(), path: path.into(), title: title.into(), summary: summary.into(), tags: tags.iter().map(|t| t.to_string()).collect() }
     }
-    fn session(id: u64, project_id: u64, title: &str, first_prompt: &str) -> SessionText { SessionText { id, project_id, title: title.into(), first_prompt: first_prompt.into() } }
+    fn session(id: u64, project_id: u64, title: &str, first_prompt: &str) -> SessionText { SessionText { id, project_id, name: String::new(), title: title.into(), first_prompt: first_prompt.into() } }
     fn index() -> Index {
         Index {
             projects: vec![

@@ -9,7 +9,8 @@ const LAST: u64 = 512 * 1024;
 const COUNT_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// Raised when `parse_session` records something new: entries written by an older version do not have it.
-const CACHE_VERSION: u32 = 4;
+/// 5: `SessionMeta::name` (the `custom-title` name) apart from `title`; version 4 wrote that name into `title`.
+const CACHE_VERSION: u32 = 5;
 #[derive(Default, Serialize, Deserialize)]
 struct Cache { #[serde(default)] version: u32, entries: HashMap<PathBuf, Entry> }
 #[derive(Serialize, Deserialize)]
@@ -120,7 +121,8 @@ pub fn scan_project_dirs(dirs: &[PathBuf], cache_path: &Path, write_cache: bool)
 struct ParseState {
     cwd: Option<PathBuf>, first: String, last: String, title: String,
     /// The name the conversation was given (`claude --name`, which the window passes to every session it starts, or
-    /// Claude Code's `/rename`): Claude Code keeps it in `custom-title` records, and it wins over the generated title.
+    /// Claude Code's `/rename`): Claude Code keeps it in `custom-title` records. Kept apart from the generated title
+    /// (`SessionMeta::name`), as the old hub kept its name apart from `meta.title`.
     custom: String,
     started: Option<DateTime<Utc>>, activity: Option<DateTime<Utc>>,
     branch: Option<String>, count: i32,
@@ -229,8 +231,8 @@ pub fn parse_session(path: &Path) -> io::Result<SessionMeta> {
     let delegate = first.starts_with("You are a delegate")
         || first.starts_with("You are an analyst delegate")
         || first.starts_with(&summary_prefix);
-    let title = if !state.custom.is_empty() { state.custom } else if !state.title.is_empty() { state.title } else if !first.is_empty() { compact(&first, 80) } else { id.clone() };
-    Ok(SessionMeta { id, path: path.to_path_buf(), cwd: state.cwd.unwrap_or_default(), title, first_prompt: first, last_text: state.last, last_activity: activity, started, git_branch: state.branch, msg_count: state.count, bytes: size, is_delegate: delegate, headless: state.sdk && !state.cli })
+    let title = if !state.title.is_empty() { state.title } else if !first.is_empty() { compact(&first, 80) } else { id.clone() };
+    Ok(SessionMeta { id, path: path.to_path_buf(), cwd: state.cwd.unwrap_or_default(), title, name: state.custom, first_prompt: first, last_text: state.last, last_activity: activity, started, git_branch: state.branch, msg_count: state.count, bytes: size, is_delegate: delegate, headless: state.sdk && !state.cli })
 }
 
 /// Read the generated title from the tail of a transcript without loading the whole file.
@@ -242,20 +244,17 @@ pub fn ai_title(path: &Path) -> Option<String> {
     let mut reader = BufReader::new(file.take(LAST));
     let mut line = Vec::new();
     if start > 0 { reader.read_until(b'\n', &mut line).ok()?; }
-    let (mut title, mut custom) = (None, None);
+    let mut title = None;
     loop {
         line.clear();
         if reader.read_until(b'\n', &mut line).ok()? == 0 { break; }
         if line.last() != Some(&b'\n') { break; }
         let Ok(item) = serde_json::from_slice::<Value>(&line) else { continue; };
-        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-        if kind == "ai-title" {
+        if item.get("type").and_then(Value::as_str) == Some("ai-title") {
             if let Some(value) = item.get("aiTitle").and_then(Value::as_str) { title = Some(compact(value, 200)); }
         }
-        if let Some(name) = custom_title(&item, kind) { custom = Some(name); }
     }
-    // the given name wins over the generated title, as in `parse_session`
-    custom.or(title)
+    title
 }
 
 #[cfg(test)]
@@ -274,15 +273,19 @@ mod tests {
         let ai = "{\"type\":\"ai-title\",\"aiTitle\":\"Single word reply\"}\n".to_string();
         fs::write(&path, [name("p1-2"), turn("user", "Reply with the single word: two"), turn("assistant", "two"), ai.clone(), name("p1-2")].concat()).unwrap();
         let meta = parse_session(&path).unwrap();
-        assert_eq!(meta.title, "p1-2");
+        assert_eq!((meta.name.as_str(), meta.shown_name(None)), ("p1-2", "p1-2"), "the name is the first line");
+        assert_eq!(meta.title, "Single word reply", "the generated title is kept apart, not replaced by the name");
         assert_eq!(meta.first_prompt, "Reply with the single word: two", "the first request stays what it was");
-        assert_eq!(ai_title(&path).as_deref(), Some("p1-2"), "the live session's title poll says the same");
+        assert_eq!(ai_title(&path).as_deref(), Some("Single word reply"), "the live session's title poll is the title, not the name");
+        assert_eq!(meta.shown_name(Some("Mine")), "Mine", "the hub's own name of the conversation goes first");
         // `/rename` later in the conversation: the last name wins; a blank name is no name
         fs::write(&path, [name("p1-2"), turn("user", "hello"), name("renamed"), name("  ")].concat()).unwrap();
-        assert_eq!(parse_session(&path).unwrap().title, "renamed");
+        let meta = parse_session(&path).unwrap();
+        assert_eq!((meta.name.as_str(), meta.title.as_str()), ("renamed", "hello"));
         // without a name the generated title and then the first request are the title, as before
         fs::write(&path, [turn("user", "hello"), ai].concat()).unwrap();
-        assert_eq!(parse_session(&path).unwrap().title, "Single word reply");
+        let meta = parse_session(&path).unwrap();
+        assert_eq!((meta.name.as_str(), meta.title.as_str(), meta.shown_name(None)), ("", "Single word reply", "Single word reply"));
         fs::write(&path, turn("user", "hello")).unwrap();
         assert_eq!(parse_session(&path).unwrap().title, "hello");
     }
