@@ -294,35 +294,50 @@ fn trash_copy(session: &SessionMeta, source: &Path, sibling: &Path, base: &Path,
     }
     Ok(destination)
 }
-/// The trash moved from ~/.cache to ~/.local/share on 2026-10-31: carry an old trash over once.
-fn migrate_old_trash(places: &crate::load::Places) {
-    let new = trash_root(places);
-    let old = places.paths.cache.join("trash");
-    if !old.is_dir() { return; }
-    if let Some(parent) = new.parent() { let _ = fs::create_dir_all(parent); }
-    if !new.exists() && fs::rename(&old, &new).is_ok() { return; }
-    // The new trash already exists or the rename failed (e.g. EXDEV): move entry by entry, copying across filesystems.
-    let _ = fs::create_dir_all(&new);
-    let Ok(entries) = fs::read_dir(&old) else { return };
-    for entry in entries.flatten() {
-        let target = new.join(entry.file_name());
-        if target.exists() { continue; }
-        if fs::rename(entry.path(), &target).is_ok() { continue; }
-        match copy_tree(&entry.path(), &target) {
-            Ok(()) => { let _ = fs::remove_dir_all(entry.path()); },
-            Err(e) => { eprintln!("trash migration {} -> {}: {e}", entry.path().display(), target.display()); let _ = fs::remove_dir_all(&target); }
+/// The old hub's trash entries copied into rustam's trash `base`, once (`import::carry_trash_and_usage`, which holds the
+/// settings folder's writers' lock around this call, as every caller of `trash_copy` does). The old hub kept the very
+/// same entries (`<stamp>-<folder>` with the transcript, the session's folder and `manifest.json`), so an entry is
+/// copied as it is, under its own name: through an `.incoming-*` folder renamed when complete, like `trash_copy`. An
+/// entry whose name rustam's trash already holds is that entry (copied before) and is not copied again; one without
+/// `manifest.json` is one the old hub did not finish and is no entry; anything that is not a folder is skipped. The old
+/// hub's trash is only read. Returns the number of entries copied; on an error the entry being copied is taken back
+/// and the error returned (the entries copied before it stay: a repeated call skips them by name).
+pub(crate) fn carry_old_trash(old: &Path, base: &Path) -> io::Result<usize> {
+    let entries = match fs::read_dir(old) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    remove_dead_incoming(base);
+    let mut copied = 0;
+    for entry in entries {
+        let entry = entry?.path();
+        let Some(name) = entry.file_name() else { continue };
+        let complete = fs::symlink_metadata(&entry).is_ok_and(|m| m.is_dir())
+            && fs::symlink_metadata(entry.join("manifest.json")).is_ok_and(|m| m.is_file());
+        let destination = base.join(name);
+        if !complete || name.to_str().is_some_and(|n| n.starts_with(INCOMING)) || destination.symlink_metadata().is_ok() { continue; }
+        fs::create_dir_all(base)?;
+        let incoming = base.join(format!("{INCOMING}{}-{}", std::process::id(), INCOMING_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+        let filled = copy_tree(&entry, &incoming).and_then(|()| {
+            crate::trash::sync_dir(&incoming)?;
+            fs::rename(&incoming, &destination)?;
+            crate::trash::sync_dir(base)
+        });
+        if let Err(error) = filled {
+            let _ = fs::remove_dir_all(if incoming.exists() { &incoming } else { &destination });
+            return Err(io::Error::new(error.kind(), format!("{}: {error}", entry.display())));
         }
+        copied += 1;
     }
-    let _ = fs::remove_dir(&old); // only succeeds once everything moved
+    Ok(copied)
 }
 pub fn delete_to_trash_with_bg(places: &crate::load::Places, session: &SessionMeta, bg_ids: &[String]) -> io::Result<PathBuf> {
-    migrate_old_trash(places);
     let checked = validate(places, session, bg_ids)?;
     delete_validated(session, &checked, &trash_root(places))
 }
 /// Like `delete_to_trash_with_bg` for a session the hub just closed itself (its claude process has exited).
 pub fn delete_closed_to_trash(places: &crate::load::Places, session: &SessionMeta, bg_ids: &[String]) -> io::Result<PathBuf> {
-    migrate_old_trash(places);
     let checked = validate_with(places, session, bg_ids, false)?;
     delete_validated(session, &checked, &trash_root(places))
 }
@@ -343,7 +358,6 @@ fn delete_validated(session: &SessionMeta, checked: &Validated, trash_root: &Pat
     Ok(trash)
 }
 pub fn move_to_with_bg(places: &crate::load::Places, session: &SessionMeta, target_project_path: &Path, bg_ids: &[String]) -> io::Result<PathBuf> {
-    migrate_old_trash(places);
     let checked = validate(places, session, bg_ids)?;
     let target = fs::canonicalize(target_project_path)?;
     move_validated(session, &target, &checked, &claude_dir(places).join("projects"), &trash_root(places))

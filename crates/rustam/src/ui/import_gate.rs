@@ -117,6 +117,8 @@ mod tests {
             new_cache: root.join("cache/rustam"),
             window: root.join("state/rustam/window.json"),
             home: None,
+            old_trash: root.join("data/claude-hub/trash"),
+            new_trash: root.join("data/rustam/trash"),
         }
     }
     /// The old hub's one file and a `config` folder nobody may write into. `None`: this process may write there anyway

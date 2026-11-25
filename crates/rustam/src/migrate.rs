@@ -17,7 +17,7 @@ use std::rc::Rc;
 use calloop::{LoopHandle, channel};
 
 use rustam_data::import::{self, Settings};
-use rustam_data::load::Paths;
+use rustam_data::load::Places;
 use rustam_data::store::projects::{Config, load_config};
 use rustam_state::old_hub;
 
@@ -36,12 +36,17 @@ pub struct Dirs {
     pub window: PathBuf,
     /// The home folder, for badges written as `file:~/…` (`None` when `HOME` is unset or empty).
     pub home: Option<PathBuf>,
+    /// The old hub's trash (`<data>/claude-hub/trash`).
+    pub old_trash: PathBuf,
+    /// rustam's trash (`<data>/rustam/trash`, `sessions_fs::trash_root`).
+    pub new_trash: PathBuf,
 }
 
 impl Dirs {
-    /// The directories of this user: rustam's ones as the data loader takes them (`paths`), the old hub's ones next to them.
-    pub fn from_paths(paths: &Paths, window: PathBuf) -> Self {
-        let paths = paths.clone();
+    /// The directories of this user: rustam's ones as the data loader takes them (`places`), the old hub's ones next to
+    /// them.
+    pub fn from_places(places: &Places, window: PathBuf) -> Self {
+        let paths = places.paths.clone();
         Self {
             old_config: paths.config.with_file_name("claude-hub"),
             old_cache: paths.cache.with_file_name("claude-hub"),
@@ -49,6 +54,8 @@ impl Dirs {
             new_cache: paths.cache,
             window,
             home: std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from),
+            old_trash: places.data.with_file_name("claude-hub").join("trash"),
+            new_trash: rustam_data::store::sessions_fs::trash_root(places),
         }
     }
 }
@@ -118,6 +125,14 @@ pub fn run(dirs: &Dirs) -> io::Result<Outcome> {
 pub fn carry_roots(dirs: &Dirs) -> io::Result<bool> {
     let _lock = import::lock(&dirs.new_config)?;
     import::carry_roots(&dirs.old_config, &dirs.new_config)
+}
+
+/// The step after the move, at every start of the main window until it is done once: the old hub's trash entries and
+/// its saved Claude usage answer, which the move of 2026-11-23 did not copy (`import::carry_trash_and_usage`, under
+/// the import's lock). `None`: not due (no move from the old hub, or done before).
+pub fn carry_trash_and_usage(dirs: &Dirs) -> io::Result<Option<import::Carried>> {
+    let _lock = import::lock(&dirs.new_config)?;
+    import::carry_trash_and_usage(&dirs.old_config, &dirs.new_config, &dirs.old_trash, &dirs.new_trash, &dirs.old_cache, &dirs.new_cache)
 }
 
 /// The shared cell the import window gives its end through: `Some` when a retry moved the data, `None` when the window
@@ -209,6 +224,8 @@ mod tests {
             new_cache: root.join("cache/rustam"),
             window: root.join("state/rustam/window.json"),
             home: None,
+            old_trash: root.join("data/claude-hub/trash"),
+            new_trash: root.join("data/rustam/trash"),
         }
     }
 
@@ -314,6 +331,32 @@ mod tests {
         fs::write(d.new_config.join("config.toml"), "").unwrap();
         assert!(!carry_roots(&d).unwrap());
         assert_eq!(fs::read_to_string(d.new_config.join("config.toml")).unwrap(), "");
+    }
+
+    /// The step after a move: the old hub's trash entry and usage answer reach rustam's places (the ones
+    /// `Dirs::from_places` names beside rustam's own), once, and the old hub's folders are not touched.
+    #[test]
+    fn the_moved_installation_gets_the_old_trash_and_usage_once() {
+        let root = TestDir::new("m2", "trash");
+        let places = Places::under(&root);
+        let mut d = Dirs::from_places(&places, root.join("state/rustam/window.json"));
+        d.home = None;
+        assert_eq!((d.old_trash.clone(), d.new_trash.clone()), (root.join("data/claude-hub/trash"), root.join("data/rustam/trash")));
+        assert_eq!(d.old_cache, dirs(&root).old_cache);
+        old_hub(&root, STATE);
+        let entry = d.old_trash.join("20261101-100000--p-a");
+        fs::create_dir_all(&entry).unwrap();
+        fs::write(entry.join("c1.jsonl"), "{}\n").unwrap();
+        fs::write(entry.join("manifest.json"), "{}").unwrap();
+        fs::write(d.old_cache.join("claude-usage.json"), "{}").unwrap();
+        assert_eq!(carry_trash_and_usage(&d).unwrap(), None, "before the move it is not due");
+        run(&d).unwrap();
+        let old_before = (snapshot(&d.old_config), snapshot(&d.old_cache), snapshot(&d.old_trash));
+        assert_eq!(carry_trash_and_usage(&d).unwrap(), Some(import::Carried { trash_entries: 1, usage: true }));
+        assert_eq!(carry_trash_and_usage(&d).unwrap(), None);
+        assert_eq!(listing(&d.new_trash), ["20261101-100000--p-a"]);
+        assert!(d.new_cache.join("claude-usage.json").is_file());
+        assert_eq!((snapshot(&d.old_config), snapshot(&d.old_cache), snapshot(&d.old_trash)), old_before);
     }
 
     #[test]

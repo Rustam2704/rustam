@@ -295,13 +295,66 @@ pub fn carry_roots(old: &Path, new: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+/// The mark of [`carry_trash_and_usage`] being done, in `<config>/rustam`: the folder whose making marks the move.
+pub const CARRIED_MARK: &str = ".imported-trash-and-usage";
+
+/// What [`carry_trash_and_usage`] brought over.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Carried {
+    /// Entries of the old hub's trash now in rustam's trash.
+    pub trash_entries: usize,
+    /// The old hub's saved Claude usage answer became rustam's (rustam had none).
+    pub usage: bool,
+}
+
+/// The step that follows a move made before rustam carried these (the move of 2026-11-23 did not): the entries of the
+/// old hub's trash (`old_trash`, `~/.local/share/claude-hub/trash`) that rustam's trash (`new_trash`) does not hold
+/// yet, and the old hub's last good Claude usage answer (`old_cache/claude-usage.json`) when rustam has none of its
+/// own (`new_cache`), so that what was deleted in the old hub can be restored in rustam and the usage ring shows the
+/// stored numbers before its first good read. Copies: the old hub's files are only read. Due only when the move was
+/// made from the old hub (its `projects.json` and rustam's are there, the rule of [`carry_roots`]) and the mark
+/// [`CARRIED_MARK`] is not in `new_config` yet; the mark is written when everything is in, so the step is done once
+/// and an entry emptied from rustam's trash later is not brought back. A failure leaves no mark: the next start does
+/// the step again and skips what is in already (entries by name, the usage file by being there). The caller holds
+/// [`lock`] of `new_config`; the trash is filled under the settings folder's writers' lock, as every deletion is.
+/// `None`: the step was not due.
+pub fn carry_trash_and_usage(
+    old_config: &Path,
+    new_config: &Path,
+    old_trash: &Path,
+    new_trash: &Path,
+    old_cache: &Path,
+    new_cache: &Path,
+) -> io::Result<Option<Carried>> {
+    let mark = new_config.join(CARRIED_MARK);
+    if old_config.join("projects.json").symlink_metadata().is_err()
+        || new_config.join("projects.json").symlink_metadata().is_err()
+        || mark.symlink_metadata().is_ok()
+    {
+        return Ok(None);
+    }
+    let trash_entries = {
+        let _writers = crate::write::settings_lock(new_config)?;
+        crate::store::sessions_fs::carry_old_trash(old_trash, new_trash)?
+    };
+    let usage = copy_when_missing(old_cache, new_cache, "claude-usage.json")?;
+    crate::store::atomic_write(&mark, b"The trash and the saved Claude usage of Demon Watcher were copied here once.\n")?;
+    Ok(Some(Carried { trash_entries, usage }))
+}
+
 /// Copies the old hub's cache index `old_cache/index.json` to `new_cache/index.json` when rustam has none yet: a
 /// temporary copy hard-linked to the name, which never replaces a file. Returns whether it was copied. The temporary
 /// copy has one fixed name (`index.json.import`) and the caller holds [`lock`], so a copy found at the start is the
 /// leftover of an import that died (between the copy and its removal): it is removed first, so that a repeated run
 /// leaves the same files as one that was not interrupted.
 pub fn import_cache_index(old_cache: &Path, new_cache: &Path) -> io::Result<bool> {
-    let target = new_cache.join("index.json");
+    copy_when_missing(old_cache, new_cache, "index.json")
+}
+
+/// `old_dir/name` copied to `new_dir/name` when rustam has no such file yet, the way [`import_cache_index`] copies the
+/// index (that function's comment holds for any `name`).
+fn copy_when_missing(old_dir: &Path, new_dir: &Path, name: &str) -> io::Result<bool> {
+    let target = new_dir.join(name);
     let tmp = with_suffix(&target, ".import");
     match fs::remove_file(&tmp) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -310,13 +363,13 @@ pub fn import_cache_index(old_cache: &Path, new_cache: &Path) -> io::Result<bool
     if target.symlink_metadata().is_ok() {
         return Ok(false);
     }
-    // The cache folder is made only for an index to put in it: without the old hub's index nothing is made.
-    let source = old_cache.join("index.json");
+    // The folder is made only for a file to put in it: without the old hub's file nothing is made.
+    let source = old_dir.join(name);
     if !source.is_file() {
         return Ok(false);
     }
-    let made = !new_cache.exists();
-    fs::create_dir_all(new_cache)?;
+    let made = !new_dir.exists();
+    fs::create_dir_all(new_dir)?;
     let linked = copy_synced(&source, &tmp).and_then(|()| fs::hard_link(&tmp, &target));
     let removed = fs::remove_file(&tmp);
     match linked {
@@ -324,7 +377,7 @@ pub fn import_cache_index(old_cache: &Path, new_cache: &Path) -> io::Result<bool
         Err(e) => {
             // A folder this call made and could not fill does not stay (`remove_dir` takes only an empty one).
             if made {
-                let _ = fs::remove_dir(new_cache);
+                let _ = fs::remove_dir(new_dir);
             }
             if e.kind() == io::ErrorKind::AlreadyExists { Ok(false) } else { Err(e) }
         }
@@ -400,6 +453,82 @@ mod tests {
         fs::remove_file(&config).unwrap();
         assert!(carry_roots(&old, &new).unwrap());
         assert_eq!(load_config(&config, None).roots, FORMER_DEFAULT_ROOTS.map(PathBuf::from));
+    }
+
+    /// After a move made without them, the old hub's trash entries rustam's trash does not hold and its saved usage
+    /// answer are copied once; the old hub's files stay as they were, an entry of the same name in rustam's trash and
+    /// rustam's own usage file are kept, an unfinished old entry is no entry, and once marked nothing comes back.
+    #[test]
+    fn the_old_trash_and_usage_are_carried_once_into_a_moved_installation() {
+        let d = TestDir::new("import", "carry-trash");
+        let (old, new) = (d.join("config/claude-hub"), d.join("config/rustam"));
+        let (old_trash, new_trash) = (d.join("data/claude-hub/trash"), d.join("data/rustam/trash"));
+        let (old_cache, new_cache) = (d.join("cache/claude-hub"), d.join("cache/rustam"));
+        let carry = || carry_trash_and_usage(&old, &new, &old_trash, &new_trash, &old_cache, &new_cache);
+        let entry = |base: &Path, name: &str, text: &str| {
+            fs::create_dir_all(base.join(name).join("s1/subagents")).unwrap();
+            fs::write(base.join(name).join("s1.jsonl"), text).unwrap();
+            fs::write(base.join(name).join("s1/subagents/a.jsonl"), "sub").unwrap();
+            fs::write(base.join(name).join("manifest.json"), "{}").unwrap();
+        };
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("projects.json"), "{}").unwrap();
+        entry(&old_trash, "20261101-100000--p-a", "a");
+        entry(&old_trash, "20261102-100000--p-b", "old b");
+        fs::create_dir_all(old_trash.join("20261103-100000--p-half")).unwrap();
+        fs::write(old_trash.join("20261103-100000--p-half/s1.jsonl"), "half").unwrap();
+        fs::write(old_trash.join("stray-file"), "x").unwrap();
+        fs::create_dir_all(&old_cache).unwrap();
+        fs::write(old_cache.join("claude-usage.json"), "{\"old\":1}").unwrap();
+        let old_before = (tree(&old_trash), tree(&old_cache));
+        // No move from the old hub (rustam has no registry): not due, nothing made.
+        assert_eq!(carry().unwrap(), None);
+        assert!(!new_trash.exists() && !new_cache.exists());
+        fs::create_dir_all(&new).unwrap();
+        fs::write(new.join("projects.json"), "{}").unwrap();
+        entry(&new_trash, "20261102-100000--p-b", "own b");
+        // What a carry cut short by an exit leaves (another process's half copy).
+        fs::create_dir_all(new_trash.join(".incoming-1-0")).unwrap();
+        assert_eq!(carry().unwrap(), Some(Carried { trash_entries: 1, usage: true }));
+        assert_eq!((tree(&old_trash), tree(&old_cache)), old_before, "the old hub's files are only read");
+        assert_eq!(listing_of(&new_trash), ["20261101-100000--p-a", "20261102-100000--p-b"]);
+        let a = new_trash.join("20261101-100000--p-a");
+        assert_eq!(tree(&a), tree(&old_trash.join("20261101-100000--p-a")), "the entry as it was, its session folder too");
+        assert_eq!(fs::read_to_string(new_trash.join("20261102-100000--p-b/s1.jsonl")).unwrap(), "own b", "rustam's entry kept");
+        assert_eq!(fs::read_to_string(new_cache.join("claude-usage.json")).unwrap(), "{\"old\":1}");
+        assert!(new.join(CARRIED_MARK).is_file());
+        // Once: an entry emptied from rustam's trash afterwards is not brought back, a newer usage answer stays.
+        fs::remove_dir_all(&a).unwrap();
+        fs::write(new_cache.join("claude-usage.json"), "{\"own\":1}").unwrap();
+        assert_eq!(carry().unwrap(), None);
+        assert_eq!(listing_of(&new_trash), ["20261102-100000--p-b"]);
+        assert_eq!(fs::read_to_string(new_cache.join("claude-usage.json")).unwrap(), "{\"own\":1}");
+        // Without the mark (a carry that failed): what is in already is skipped, rustam's own usage file is kept.
+        fs::remove_file(new.join(CARRIED_MARK)).unwrap();
+        assert_eq!(carry().unwrap(), Some(Carried { trash_entries: 1, usage: false }));
+        assert_eq!(fs::read_to_string(new_cache.join("claude-usage.json")).unwrap(), "{\"own\":1}");
+        assert_eq!(listing_of(&new_trash), ["20261101-100000--p-a", "20261102-100000--p-b"]);
+    }
+
+    /// An entry that cannot be copied whole (a link inside it) is taken back and the step fails without its mark, so
+    /// the next start tries again; the entries copied before it stay.
+    #[test]
+    fn a_trash_entry_that_cannot_be_copied_leaves_no_mark_and_no_half_entry() {
+        let d = TestDir::new("import", "carry-bad");
+        let (old, new) = (d.join("config/claude-hub"), d.join("config/rustam"));
+        let (old_trash, new_trash) = (d.join("data/claude-hub/trash"), d.join("data/rustam/trash"));
+        for dir in [&old, &new] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("projects.json"), "{}").unwrap();
+        }
+        let bad = old_trash.join("20261101-100000--p-bad");
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join("manifest.json"), "{}").unwrap();
+        std::os::unix::fs::symlink("/nowhere", bad.join("link")).unwrap();
+        let error = carry_trash_and_usage(&old, &new, &old_trash, &new_trash, &d.join("c-old"), &d.join("c-new")).unwrap_err();
+        assert!(error.to_string().contains("20261101-100000--p-bad"), "{error}");
+        assert!(listing_of(&new_trash).is_empty(), "no half entry, no incoming folder");
+        assert!(!new.join(CARRIED_MARK).exists());
     }
 
     /// The config has no built-in roots: a file without the key, or no file, walks no folder of anyone's.
