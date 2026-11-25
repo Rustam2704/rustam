@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use rustam_edit::Editor;
 use rustam_tree::{Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, Overlay, Point, ScrollAxis, ScrollSpec, Side, Span, Stroke, TextSpec};
 use super::Ui;
-use super::icon_picker::text_field;
+use super::icon_picker::{clear_key, search_field};
 use super::menu::NO_MOVE;
 use super::model::Model;
 use super::overview::edit_key;
@@ -125,7 +125,7 @@ pub(super) fn field_input(editor: &mut Editor, ev: &InputEvent, cx: &mut Cx) -> 
 /// The popup over the window, beside the conversation's row (the old hub's popover to the right of the row).
 fn branch(p: &Popup, model: &Model) -> Node {
     let mut col = popup_frame(popup_key(), WIDTH, HEIGHT, p.at);
-    col.children.push(text_field(search_key(), INNER, &p.search, true, SEARCH_PLACEHOLDER));
+    col.children.push(search_field(search_key(), INNER, &p.search, true, SEARCH_PLACEHOLDER));
     let mut content = Node::new(list_key().child_text("content"), Kind::Col);
     content.size.w = fixed(INNER);
     content.flex.gap = 2.0;
@@ -233,6 +233,11 @@ impl Ui {
     pub(super) fn move_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         let p = self.move_picker.open.as_ref()?;
         if key == search_key() { return Some(false); }
+        if key == clear_key(search_key()) {
+            if let Some(p) = self.move_picker.open.as_mut() { p.search.set_text(""); }
+            self.state.tree.scroll.remove(&list_key());
+            return Some(true);
+        }
         let project = choices(&self.model, &p.own, &p.search.text()).into_iter().find(|c| row_key(c.project) == key)?.project;
         Some(self.move_choose(project, cx))
     }
@@ -397,6 +402,31 @@ mod tests {
         run(&mut r, "move-open 2");
         let (row, popup) = (r.ui.laid.get(session_key(3)).expect("unfolded").rect, r.ui.laid.get(popup_key()).expect("laid out").rect);
         assert!(popup.x >= row.x + row.w - 1, "beside its row: {popup:?} {row:?}");
+    }
+    /// The search field is the old hub's `gtk::SearchEntry`: the magnifier before the text, the clear icon at its right end
+    /// only while it holds text, the field's width the same; a click on the icon empties it and the whole list is back.
+    #[test]
+    fn the_search_field_has_a_search_entrys_magnifier_and_clear_icon() {
+        let (mut r, _, _) = window("m4-clear", true);
+        run(&mut r, "menu session 2;menu-item 8");
+        assert!(open(&r));
+        let clear = clear_key(search_key());
+        assert!(r.ui.laid.get(search_key().child_text("icon")).is_some(), "the magnifier");
+        assert!(r.ui.laid.get(clear).is_none(), "no clear icon on an empty field");
+        let width = r.ui.laid.get(search_key()).unwrap().rect.w;
+        run(&mut r, "move-search zz");
+        assert!(shown(&r).is_empty());
+        let (icon, field) = (r.ui.laid.get(clear).expect("the clear icon").rect, r.ui.laid.get(search_key()).unwrap().rect);
+        assert_eq!(field.w, width, "the field keeps its width");
+        assert!(icon.x > field.x + field.w / 2 && icon.x + icon.w <= field.x + field.w, "{icon:?} at the right end of {field:?}");
+        let k = f64::from(r.ui.state.scale120) / 120.0;
+        let (x, y) = (f64::from(icon.x + icon.w / 2) / k, f64::from(icon.y + icon.h / 2) / k);
+        for ev in [InputEvent::PointerMove { x, y }, InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, InputEvent::PointerButton { x, y, button: 0x110, pressed: false }] {
+            crate::app::Content::event(&mut r.ui, ev, &mut r.cx);
+        }
+        assert!(open(&r), "the chooser stays open");
+        assert_eq!((r.ui.move_picker.open.as_ref().unwrap().search.text(), shown(&r)), (String::new(), vec![5]), "emptied, the list whole again");
+        assert!(r.ui.laid.get(clear).is_none(), "the icon goes with the text");
     }
     #[test]
     fn the_saved_conversations_item_opens_the_chooser_beside_its_row_and_a_choice_moves_it() {

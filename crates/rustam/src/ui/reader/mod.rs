@@ -78,7 +78,7 @@ use super::{PointerStep, caret, icons, theme_icons};
 
 mod attach;
 mod compose;
-mod field;
+pub(in crate::ui) mod field;
 mod glue;
 mod host;
 mod page;
@@ -89,7 +89,7 @@ use self::{attach::*, compose::*, field::*, host::*, page::*, select::*};
 pub(super) use self::{attach::Thumbs, host::Host};
 pub(super) use self::attach::{paste_dir, save_picture_file};
 pub(super) use self::field::{FieldPointer, ViewPointer, field_pos, view_spot};
-pub(super) use self::select::EDGE_STEP;
+pub(super) use self::select::{EDGE_STEP, display_rows, spot_in};
 
 /// The key of the "Tool output" switch in the reader's bar.
 pub const READER_TOOLS: &str = "reader-tools";
@@ -101,6 +101,8 @@ pub fn compose_scroll_key() -> Key { Key::from_text("reader-compose-scroll") }
 pub fn compose_send_key() -> Key { Key::from_text("reader-compose-send") }
 pub fn find_key() -> Key { Key::from_text("reader-find") }
 fn find_text_key() -> Key { Key::from_text("reader-find-text") }
+/// The clear icon at the right end of the search field, shown while it holds text (a GTK search entry's).
+pub fn find_clear_key() -> Key { Key::from_text("reader-find-clear") }
 /// The key of a paragraph of the conversation in the tree (its id is its block's index) and of its text.
 fn para_key(id: u64) -> Key { Key::from_text("para").child_number(id) }
 /// The size of the search field's text, and its padding on the left.
@@ -140,7 +142,7 @@ const HINT: &str = "Message — sending resumes this session";
 /// The hint when a tab of this window runs the conversation: Send puts the text into that session's input box.
 const HINT_RUNNING: &str = "Message — goes to the running session's input";
 const TEXT_SIZE: f32 = 13.0;
-const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 };
+pub(in crate::ui) const CLEAR: Color = Color { r: 0, g: 0, b: 0, a: 0 };
 
 /// The result of one reading: the number of its request (`Reading::ask`), and the conversation or the error text.
 pub type Done = (u64, Result<Transcript, String>);

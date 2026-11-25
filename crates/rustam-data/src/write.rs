@@ -235,7 +235,7 @@ fn settings_stamps(config: &Path) -> [Option<Stamp>; 2] { [stamp_of(&config.join
 /// The writers' lock of the settings folder: `flock` on the folder itself (no file is made for it), held until the
 /// descriptor is dropped. Every rustam process that writes the registry takes it around its write; a process that dies
 /// lets it go with its descriptors.
-fn settings_lock(config: &Path) -> io::Result<std::os::fd::OwnedFd> {
+pub(crate) fn settings_lock(config: &Path) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
     let folder: std::os::fd::OwnedFd = fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC).open(config)?.into();
     loop {

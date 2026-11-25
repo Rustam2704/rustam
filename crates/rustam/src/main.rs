@@ -195,7 +195,7 @@ enum Import {
 /// `import-quit` act there); the main window that follows a retry then starts without one.
 #[allow(clippy::too_many_arguments)]
 fn import_phase(places: &Arc<rustam_data::load::Places>, state: &Path, token: &Option<String>, render_stats: &Arc<RenderStats>, ui_font: &fonts::UiFont, script: &mut Vec<ui::ScriptAction>, exit_after: Option<Duration>, no_cursor_shape: bool) -> Result<Import, Box<dyn Error>> {
-    let dirs = migrate::Dirs::from_paths(&places.paths, state.to_path_buf());
+    let dirs = migrate::Dirs::from_places(places, state.to_path_buf());
     let (outcome, carried) = match migrate::run(&dirs) {
         Ok(outcome) => (outcome, Vec::new()),
         Err(e) => {
@@ -224,10 +224,22 @@ fn import_phase(places: &Arc<rustam_data::load::Places>, state: &Path, token: &O
     }
     // Before anything reads the config: the roots of a config that came from the old hub (`migrate::carry_roots`). A
     // failure is said and the start goes on; the next start tries again.
-    match migrate::carry_roots(&migrate::Dirs::from_paths(&places.paths, state.to_path_buf())) {
+    let dirs = migrate::Dirs::from_places(places, state.to_path_buf());
+    match migrate::carry_roots(&dirs) {
         Ok(true) => eprintln!("rustam: the former project roots were written to {}", places.paths.config.join("config.toml").display()),
         Ok(false) => {}
         Err(e) => eprintln!("rustam: the former project roots could not be written to the config: {e}"),
+    }
+    // Before the store reads the trash and the usage ring its saved answer (`migrate::carry_trash_and_usage`). A
+    // failure is said and the start goes on; the next start tries again.
+    match migrate::carry_trash_and_usage(&dirs) {
+        Ok(Some(carried)) => eprintln!(
+            "rustam: copied {} trash entries{} from Demon Watcher",
+            carried.trash_entries,
+            if carried.usage { " and the saved Claude usage" } else { "" }
+        ),
+        Ok(None) => {}
+        Err(e) => eprintln!("rustam: the trash or the saved usage of Demon Watcher could not be copied: {e}"),
     }
     Ok(Import::Done(carried))
 }
@@ -310,6 +322,9 @@ fn start() -> Result<(), Box<dyn Error>> {
         }
         let mut ui = Ui::with_places(places.clone(), Model::sample(), ui_stats.clone(), render_stats.clone(), script);
         ui.freeze_anim = options.freeze_anim;
+        // The sessions' questions (`rustam-ctl ask`) are in the state folder beside the window's file; the sample reads them
+        // too, so a rig with its own state folder shows them beside its live session.
+        ui.set_ask_root(rustam_data::ask::ask_root(&|name| std::env::var_os(name)).ok());
         if let Some(state) = state {
             ui.open_state(state);
             ui.live_data(options.instance.is_none());
