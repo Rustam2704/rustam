@@ -47,22 +47,11 @@ pub fn resolve(laid: &mut Laid, root: &Node, state: &TreeState) {
     laid.hit_bins.clear();
     laid.hit_global.clear();
     for (index, item) in laid.items.iter_mut().enumerate() {
+        // A bar's items take the pointer; what it draws changes with time and is `bars_frame`'s (`Laid::bars`).
         if matches!(item.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb) {
-            let color = if item.kind_tag == KindTag::ScrollTrack {
-                Color {
-                    r: 0,
-                    g: 0,
-                    b: 0,
-                    a: 80,
-                }
-            } else {
-                let shade = if state.hover == Some(item.key) { 135 } else { 90 };
-                Color { r: shade, g: shade, b: shade, a: 200 }
-            };
-            item.fill = Some(color);
+            item.fill = None;
             let mut hasher = DefaultHasher::new();
             (item.kind_tag as u8).hash(&mut hasher);
-            [color.r, color.g, color.b, color.a].hash(&mut hasher);
             item.paint_hash = hasher.finish();
             continue;
         }
@@ -288,7 +277,15 @@ pub fn paint(laid: &Laid, root: &Node, damage: &[RectPx], painter: &mut dyn Pain
             if let Some(color) = item.dim {
                 painter.fill(dirty, color, 0.0, 1.0);
             }
-            let seen = visible(item).intersect(dirty);
+            // A bar draws what `bars_frame` gave its node, which may reach past its items (a slider still thin-ing out).
+            let bar = matches!(item.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb)
+                .then(|| item.parent.and_then(|p| laid.bars.get(&laid.items[p].key)))
+                .map(|b| b.copied());
+            let seen = match bar {
+                Some(Some(b)) => b.area().intersect(item.clip).intersect(dirty),
+                Some(None) => continue,
+                None => visible(item).intersect(dirty),
+            };
             if area(seen) == 0 {
                 continue;
             }
@@ -318,7 +315,17 @@ pub fn paint(laid: &Laid, root: &Node, damage: &[RectPx], painter: &mut dyn Pain
                     opacity,
                 );
             }
-            if !matches!(item.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb) {
+            if let Some(Some(b)) = bar {
+                if item.kind_tag == KindTag::ScrollTrack {
+                    if b.trough_color.a > 0 {
+                        painter.fill(b.trough, b.trough_color, b.radius, opacity * b.opacity);
+                    }
+                } else {
+                    let ring = RectPx { x: b.slider.x - 1, y: b.slider.y - 1, w: b.slider.w + 2, h: b.slider.h + 2 };
+                    painter.stroke(ring, &Stroke { color: b.outline, width: 1.0 }, b.radius + 1.0, opacity * b.opacity);
+                    painter.fill(b.slider, b.slider_color, b.radius, opacity * b.opacity);
+                }
+            } else if !matches!(item.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb) {
                 if let Some(node) = node_at(root, &item.node) {
                     if let Some(stroke) = &node.style.stroke {
                         painter.stroke(item.rect, stroke, node.style.radius, opacity);

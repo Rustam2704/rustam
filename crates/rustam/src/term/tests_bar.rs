@@ -125,10 +125,10 @@ fn the_bar_follows_the_history_and_the_view_of_the_core() {
     p.scroll_view(3);
     settle(&mut p, &mut cx);
     assert_eq!(p.bar.offset, 3);
-    // the alternate screen has no history: an empty trough
+    // the alternate screen has no history: the slider fills the lane, as VTE's (the strip is never an empty trough)
     out(&mut p, &mut cx, b"\x1b[?1049h");
     assert!(p.bar.alt);
-    assert_eq!(scrollbar::thumb(strip, p.bar, 120), None);
+    assert_eq!(scrollbar::thumb(strip, p.bar, 120).map(|t| (t.y0, t.y1)), Some(lane));
 }
 
 #[test]

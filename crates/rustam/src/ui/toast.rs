@@ -242,7 +242,9 @@ impl super::Ui {
     /// holds its own time; the window reads them all after every call (`Content::dues`), so a time an owner dropped (a
     /// toast clicked away, a released trough) wakes nothing, and nobody's time wipes another's out.
     pub(super) fn due(&self) -> Option<Instant> {
-        self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).chain(self.touch.due()).chain(self.tip.due()).chain(self.usage.due()).chain(self.reader.edge_due()).chain(self.overview_edge_due()).chain(self.save_due()).min()
+        self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).chain(self.touch.due()).chain(self.tip.due()).chain(self.usage.due()).chain(self.reader.edge_due()).chain(self.overview_edge_due()).chain(self.save_due())
+            // a scroll bar's fade out
+            .chain(self.state.tree.bars.due(self.state.tree.held_bar())).min()
     }
 }
 
