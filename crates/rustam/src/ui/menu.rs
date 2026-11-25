@@ -252,11 +252,23 @@ fn item_node(k: usize, it: &Item, width: f32) -> Node {
     // Ends in "…" only when the window is narrower than the menu's own width.
     n.children.push(text(key.child_text("label"), it.shown.as_deref().unwrap_or(it.label), color, 13.0, true));
     if it.act.is_some() { return n; }
-    // Dimmed to the eye. An item that knows why it is off still takes the click, to say so (`choose_item`).
+    // Dimmed to the eye as the old hub's insensitive popover button is (libadwaita's `filter: opacity(50%)`; a red Delete
+    // goes grey first, `style.css` `destructive-action:disabled`). An item that knows why it is off still takes the click,
+    // to say so (`choose_item`); the menu stays open, as the popover did.
     let mut n = dimmed(n);
+    for child in &mut n.children {
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut child.kind { for span in &mut spec.spans { span.color = DISABLED; } }
+    }
     if it.why.is_some() { n.behave.disabled = false; n.behave.click = true; }
     n
 }
+/// The label of an item that is off: the text colour at half opacity over the menu's background.
+const DISABLED: Color = Color {
+    r: ((super::widgets::TEXT.r as u16 + super::widgets::POPUP_BG.r as u16) / 2) as u8,
+    g: ((super::widgets::TEXT.g as u16 + super::widgets::POPUP_BG.g as u16) / 2) as u8,
+    b: ((super::widgets::TEXT.b as u16 + super::widgets::POPUP_BG.b as u16) / 2) as u8,
+    a: 255,
+};
 /// `offset_px`: how far the items are scrolled (the tree's own offset of `scroll_key`).
 fn branch(menu: &Menu, offset_px: i32, viewport: SizePx, scale120: u32) -> Node {
     let (w, h) = (width(menu, viewport, scale120), height(menu, viewport, scale120));
@@ -1136,6 +1148,21 @@ mod tests {
             assert_eq!(toast_of(&r), Some(("Deleting is off: this window may not change the project list".to_string(), false)));
             assert!(r.ui.menu.is_some(), "the menu stays, as for any dimmed item");
         }
+    }
+    /// An item that is off reads as off: its label is the text at half opacity over the menu (the old hub's insensitive
+    /// button), far from an item that works, and a red Delete that is off is grey like the rest.
+    #[test]
+    fn an_item_that_is_off_is_drawn_at_half_the_text_colour() {
+        let (mut r, _) = conversations("off-colour", false, false);
+        open_at(&mut r, session_key(2), 300, 200);
+        let items = r.ui.menu.as_ref().unwrap().items.clone();
+        let colour = |k: usize| match &item_node(k, &items[k], 300.0).children[0].kind { Kind::Leaf(Leaf::Text(t)) => t.spans[0].color, _ => unreachable!() };
+        let on = items.iter().position(|i| i.act.is_some()).expect("an item that works");
+        let off = items.iter().position(|i| i.act.is_none() && !i.danger).expect("an item that is off");
+        assert_eq!(colour(on), super::super::widgets::TEXT);
+        assert_eq!(colour(off), Color { r: 120, g: 122, b: 124, a: 255 });
+        assert!(items[9].danger && items[9].act.is_none());
+        assert_eq!(colour(9), colour(off), "a Delete that is off is not red");
     }
     #[test]
     fn the_other_deletes_work_with_the_right_and_say_why_without_it() {
