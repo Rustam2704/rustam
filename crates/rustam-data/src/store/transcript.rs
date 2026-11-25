@@ -87,9 +87,10 @@ fn tool_summary(input: &Value) -> String {
         .map(str::to_owned).unwrap_or_else(|| input.to_string());
     value.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()
 }
-pub fn read(path: &Path, max_blocks: usize) -> io::Result<Transcript> {
+pub fn read(path: &Path, max_blocks: usize) -> io::Result<Transcript> { read_from(BufReader::new(File::open(path)?), max_blocks) }
+/// `read` of records that are not in a file (the sample conversation of `--sample` is made of them).
+pub fn read_from(mut reader: impl BufRead, max_blocks: usize) -> io::Result<Transcript> {
     let mut result = Transcript { blocks: Vec::new(), previous: None, truncated: false, total_lines: 0 };
-    let mut reader = BufReader::new(File::open(path)?);
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line)? != 0 {
         result.total_lines += 1;
