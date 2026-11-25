@@ -86,7 +86,8 @@ fn bg_status(b: &BgSession) -> Status {
 fn session_name(meta: &SessionMeta, live: Option<&LiveSession>, hub: Option<&str>) -> String {
     let named = live.and_then(|l| l.name.as_deref()).map(str::trim).filter(|n| !n.is_empty())
         .unwrap_or_else(|| meta.shown_name(hub));
-    if !named.is_empty() { return clip(named, 80); }
+    // the index gives a conversation with no title and no request its id for a title: that is no name to show whole
+    if !named.is_empty() && named != meta.id { return clip(named, 80); }
     let prompt = clip(&meta.first_prompt, 80);
     if prompt.is_empty() { meta.id.chars().take(8).collect() } else { prompt }
 }
@@ -702,6 +703,19 @@ mod tests {
         assert_eq!(found("title a1"), [a1.id], "and by its title");
         assert_eq!(found("Renamed in"), [a2.id]);
     }
+    /// A named conversation that has neither a generated title nor a request (only `/rename`): its title is its id, and
+    /// the id is not shown beside the name — the reader's head and the tooltip say nothing of it.
+    #[test]
+    fn a_named_conversation_whose_title_is_its_id_has_no_title_beside_the_name() {
+        let mut l = loaded(Vec::new(), None);
+        let id = l.projects[0].sessions[0].id.clone();
+        l.projects[0].sessions[0].name = "e3-renamed".into();
+        l.projects[0].sessions[0].title = id;
+        let mut w = World::default(); w.replace(l);
+        let m = w.model(at(NOW));
+        let row = m.sessions.iter().find(|s| s.name == "e3-renamed").expect("the named row");
+        assert_eq!(m.titles.get(&row.id), None, "the id is no title");
+    }
     /// The name a conversation's row has — the one the column shows and the reader's tab takes (`Ui::reader_head`): the
     /// title; without one the first request; without text the short id.
     #[test]
@@ -715,6 +729,9 @@ mod tests {
         assert_eq!(session_name(&meta, None, None), "first words");
         meta.first_prompt = String::new();
         assert_eq!(session_name(&meta, None, None), "37e73434");
+        // as the index writes such a conversation: its id stands for the title
+        meta.title = meta.id.clone();
+        assert_eq!(session_name(&meta, None, None), "37e73434", "the id is not shown whole as a name");
     }
     /// The dot of a project is the loudest of its sessions: waiting over working over resting (the old hub's `project_dot`).
     /// The names a new session passes over besides the live ones: the title and the hub's name of the saved

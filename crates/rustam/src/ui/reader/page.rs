@@ -625,7 +625,12 @@ mod tests {
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         ui.run_script(ScriptAction::SelectSession(12), &mut cx);
         assert!(ui.reader.is_ready(), "the sample conversation is made in memory");
-        assert_eq!(ui.reader.ready().unwrap().blocks.len(), 302);
+        let blocks = &ui.reader.ready().unwrap().blocks;
+        assert_eq!(blocks.len(), 306);
+        // Its end is Claude Code's records of `/rename`, a shell line and `/exit`, read by the reader's rule: no tags, no caveat.
+        let tail = blocks[300..].iter().map(|b| (b.role, b.text.as_str())).collect::<Vec<_>>();
+        assert_eq!(tail, [(Role::User, "/rename sample-renamed"), (Role::Output, "Session renamed to: sample-renamed"), (Role::User, "! echo sample"),
+            (Role::Output, "sample"), (Role::User, "/exit"), (Role::Output, "See ya!")]);
     }
     #[test]
     fn the_header_the_resume_button_and_the_beginning_button() {
