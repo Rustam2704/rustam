@@ -115,6 +115,15 @@ impl Attached {
     fn overlays(&mut self) -> Overlays<'_> { Overlays { menu: &mut self.menu, toasts: &mut self.toasts, tree: &mut self.tree, route: &mut self.route } }
     /// What the node asked: a toast, or its menu at the point (`node_host::Overlays::asked`, as in `Ui`).
     fn pane_asked(&mut self, ask: Ask, cx: &mut Cx) {
+        // A pasted picture: saved by the same code as in `Ui` (`reader::save_picture_file`), here at once (this window has no
+        // worker), and its path goes into the program; a failure is a toast.
+        if let Ask::Picture { mime, bytes } = ask {
+            match super::reader::save_picture_file(&super::reader::paste_dir(), chrono::Local::now(), &mime, &bytes) {
+                Ok(path) => self.with_pane(cx, |pane, cx| pane.paste_picture_file(&path, cx)),
+                Err(why) => self.toast(why, cx),
+            }
+            return;
+        }
         if self.overlays().asked(ask, cx.now()) { self.rebuild(cx); }
     }
     fn toast(&mut self, text: impl Into<String>, cx: &mut Cx) {
@@ -181,6 +190,10 @@ impl Attached {
         match action {
             ScriptAction::Wait(_) => (0, 0),
             ScriptAction::TermText(text) => { self.with_pane(cx, |pane, cx| pane.script_output(text.as_bytes(), cx)); (0, 0) }
+            ScriptAction::TermPicture(path) => {
+                if let Some(content) = super::script::picture_paste(&path) { self.with_pane(cx, |pane, cx| pane.event(InputEvent::Pasted { board: crate::app::Board::Clipboard, content }, cx)); }
+                (0, 0)
+            }
             ScriptAction::Hover(x, y) => { self.event(InputEvent::PointerMove { x: f64::from(x), y: f64::from(y) }, cx); (0, 0) }
             ScriptAction::Pointer(step, x, y) => {
                 let ev = match step {

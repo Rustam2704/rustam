@@ -103,6 +103,19 @@ pub(super) fn file_thumb(path: &Path) -> Option<Thumbnail> {
 /// A picture from the board saved as a PNG in the paste folder (old files pruned first, as the old hub does), with its
 /// thumbnail; or the old hub's toast text.
 pub(super) fn save_picture(dir: &Path, now: chrono::DateTime<Local>, mime: &str, bytes: &[u8]) -> Result<(PathBuf, Option<Thumbnail>), String> {
+    let (path, (w, h, rgba)) = save_png(dir, now, mime, bytes)?;
+    Ok((path, thumbnail(w, h, &rgba)))
+}
+/// A picture from the board saved as a PNG in the paste folder for a terminal, which takes its path (no thumbnail made);
+/// or the toast text. The same saving as the composer's (`save_picture`).
+pub(in crate::ui) fn save_picture_file(dir: &Path, now: chrono::DateTime<Local>, mime: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    save_png(dir, now, mime, bytes).map(|(path, _)| path)
+}
+/// A decoded picture: its width, height and RGBA pixels.
+type Decoded = (usize, usize, Vec<u8>);
+/// The saving itself: the picture decoded (a picture that cannot be, or no bytes at all, is refused), kept as it came when it
+/// is a PNG and made one otherwise, the folder's old files pruned, the file written. The path and the decoded picture.
+fn save_png(dir: &Path, now: chrono::DateTime<Local>, mime: &str, bytes: &[u8]) -> Result<(PathBuf, Decoded), String> {
     let unreadable = || format!("Could not read the image: {mime} could not be decoded");
     let (w, h, rgba) = super::icons::decode_picture(bytes).ok_or_else(unreadable)?;
     let png = if bytes.starts_with(&PNG_MAGIC) { bytes.to_vec() } else {
@@ -113,7 +126,7 @@ pub(super) fn save_picture(dir: &Path, now: chrono::DateTime<Local>, mime: &str,
     prune_pastes(dir, SystemTime::now());
     let path = pasted_png_path(dir, now);
     std::fs::write(&path, png).map_err(|e| format!("Could not save the pasted image: {}: {e}", path.display()))?;
-    Ok((path, thumbnail(w, h, &rgba)))
+    Ok((path, (w, h, rgba)))
 }
 
 /// Where a piece's thumbnail comes from: made already (a pasted picture), or to be made from a file on a worker.
@@ -129,8 +142,8 @@ pub(super) struct Thumb { pub(super) id: u64, pub(super) anchor: char, pub(super
 /// one per thumbnail the field has had: `ANCHOR0`, `ANCHOR0 + 1`, … (`ANCHORS` of them).
 pub(super) const ANCHOR0: u32 = 0x10_0000;
 pub(super) const ANCHORS: u32 = 0xfffe;
-/// What a worker did for the composer.
-pub(super) enum Work { Saved(Result<(PathBuf, Option<Thumbnail>), String>), Thumb(u64, Option<Thumbnail>) }
+/// What a worker did for the composer, or for a terminal (`ForTerminal`: its session and the picture's file).
+pub(super) enum Work { Saved(Result<(PathBuf, Option<Thumbnail>), String>), Thumb(u64, Option<Thumbnail>), ForTerminal(String, Result<PathBuf, String>) }
 
 /// A picture as a piece of text: no characters, the size of the picture.
 pub(super) fn image_span(like: &Span, image: ImageRef) -> Span { Span { text: String::new(), color: CLEAR, size: like.size, weight: 400, italic: false, image: Some(image), family: like.family.clone() } }
@@ -189,6 +202,39 @@ mod tests {
         assert_eq!(ui.reader.compose_text(), Some(format!("see {mention}")));
         type_in(&mut ui, &mut cx, "\n");
         assert_eq!(started.borrow()[0].prompt, Some(format!("see {mention}")), "the message sent is the text with the path");
+    }
+    #[test]
+    fn a_picture_pasted_into_the_terminal_is_saved_and_its_path_goes_to_the_program() {
+        let dir = folder("terminal");
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        ui.run_script(ScriptAction::SelectSession(13), &mut cx);
+        ui.reader.paste_dir = Some(dir.to_path_buf());
+        ui.pane.as_mut().expect("the sample's session 13 has a terminal").pane.record_live();
+        ui.focus_term = true;
+        let inputs = |ui: &Ui| ui.pane.as_ref().unwrap().pane.recorded_inputs();
+        let bytes = png(80, 40);
+        ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Picture { mime: "image/png".into(), bytes: bytes.clone() } }, &mut cx);
+        let files = files_in(&dir);
+        assert_eq!(files.len(), 1, "saved in the paste folder, as the composer saves it");
+        assert_eq!(std::fs::read(&files[0]).unwrap(), bytes, "the same bytes");
+        assert_eq!(inputs(&ui), vec![shell_quote(&files[0]).into_bytes()], "the program gets the file's path as a paste");
+        // No picture read (an empty one): nothing saved, nothing for the program, the reason in a toast.
+        ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Picture { mime: "image/png".into(), bytes: Vec::new() } }, &mut cx);
+        assert_eq!((files_in(&dir).len(), inputs(&ui).len()), (1, 1));
+        assert_eq!(ui.toasts.current(), Some(("Could not read the image: image/png could not be decoded", true)));
+        // The script's step: a picture file as the board's answer to the terminal's paste.
+        let list = crate::ui::parse_script("term-picture /tmp/x y.png").unwrap();
+        assert!(matches!(&list[0], ScriptAction::TermPicture(p) if p == Path::new("/tmp/x y.png")));
+        let shot = dir.join("shot.png");
+        std::fs::write(&shot, png(10, 10)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        ui.run_script(ScriptAction::TermPicture(shot.clone()), &mut cx);
+        let saved: Vec<_> = files_in(&dir).into_iter().filter(|f| *f != shot && *f != files[0]).collect();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(std::fs::read(&saved[0]).unwrap(), std::fs::read(&shot).unwrap());
+        assert_eq!(inputs(&ui).len(), 2);
     }
     #[test]
     fn editing_the_path_hides_its_thumbnail_and_the_text_carries_it() {

@@ -549,7 +549,7 @@ fn ctrl_v_asks_for_the_clipboard_and_the_answer_is_pasted() {
     history(&mut p, &mut cx);
     p.core.scroll(4);
     p.event(letter('v', true, false, false), &mut cx);
-    assert_eq!(cx.take_pastes(), vec![Board::Clipboard]);
+    assert_eq!(cx.take_picture_pastes(), vec![Board::Clipboard], "a bare picture is read too");
     assert!(inputs(&mut p).is_empty());
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("a\nb".into()) }, &mut cx);
     assert_eq!(p.core.display_offset(), 0, "direct text paste shows where it went");
@@ -605,11 +605,22 @@ fn a_node_that_is_not_live_asks_nothing() {
 }
 
 #[test]
-fn a_pasted_picture_is_ctrl_v_for_the_program() {
-    let (mut p, mut cx) = pane_sized(20, 5);
+fn a_pasted_picture_is_the_windows_to_save_and_its_file_goes_in_as_a_paste_of_its_path() {
+    let (mut p, mut cx) = pane_sized(40, 5);
+    // The picture itself goes to the window (it saves it); the program gets nothing yet, not Ctrl+V.
+    let picture = Pasted::Picture { mime: "image/png".into(), bytes: b"\x89PNG".to_vec() };
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: picture }, &mut cx);
+    assert_eq!(p.take_asks(), [Ask::Picture { mime: "image/png".into(), bytes: b"\x89PNG".to_vec() }]);
+    // A picture of a type the window cannot read: a toast, nothing for the program; an empty board: nothing at all.
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Image }, &mut cx);
+    assert_eq!(p.take_asks(), [Ask::Toast("Could not read the image: its type is not supported")]);
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Empty }, &mut cx);
-    assert_eq!(inputs(&mut p), vec![vec![0x16u8]]);
+    assert!(p.take_asks().is_empty() && inputs(&mut p).is_empty());
+    // The saved file: its path as a normal paste, quoted for a shell when it has to be, in brackets when the program asked.
+    p.paste_picture_file(std::path::Path::new("/c/paste/1.png"), &mut cx);
+    out(&mut p, &mut cx, b"\x1b[?2004h");
+    p.paste_picture_file(std::path::Path::new("/c/my paste/2.png"), &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"/c/paste/1.png".to_vec(), b"\x1b[200~'/c/my paste/2.png'\x1b[201~".to_vec()]);
 }
 
 #[test]
