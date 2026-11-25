@@ -24,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use rustam_client::journal::SessionRecord;
 use rustam_client::launch::{PendingSession, SessionRequest, StartError};
 use rustam_client::sessions::SessionEvent;
-use rustam_proto::{ProgramState, Resize, frame::Message};
+use rustam_proto::{End, EndMode, ProgramState, Resize, frame::Message};
 use rustam_state::{Store, Tab, TabKind, WindowState, split_tabs};
 use super::Ui;
 use super::columns::Column;
@@ -658,7 +658,7 @@ impl Ui {
         let gone = |s: &String| ended.contains(s) || dead.contains(s);
         let shown_goes = self.selected_tab_session().is_some_and(|s| gone(&s));
         for s in ended.iter().chain(&dead) { self.write(|w| w.remove_tab(s)); }
-        for s in &ended { self.bar_send(s, Message::Remove, cx); }
+        for s in &ended { self.let_go(s, cx); }
         self.link.dead.retain(|d| !dead.contains(&d.tab.session));
         if self.state.held.as_ref().is_some_and(|h| gone(&h.session)) { self.state.held = None; }
         if shown_goes { self.reselect(cx, |s| s.session = None); }
@@ -691,7 +691,7 @@ impl Ui {
         let changed = self.begin(dir, project_id, name, Some(conversation), Some(session.clone()), cx);
         // The new tab is on its way: the session that keeps the old screen is told to go (its tab stays in the file until
         // the new one is up and replaces it).
-        if !waiting && self.link.waiting.is_some() { self.bar_send(&session, Message::Remove, cx); }
+        if !waiting && self.link.waiting.is_some() { self.let_go(&session, cx); }
         changed
     }
     /// "Close" of the strip "Session ended": the tab leaves the file (so the session going away leaves no card) and the
@@ -700,11 +700,20 @@ impl Ui {
         if let Some(session) = self.held_selected() { return self.drop_dead(&session, cx); }
         let Some(session) = self.ended_row().and_then(|r| r.terminal.clone()) else { return false };
         self.write(|w| w.remove_tab(&session));
-        self.bar_send(&session, Message::Remove, cx);
+        self.let_go(&session, cx);
         self.reselect(cx, |s| s.session = None);
         self.persist_tab();
         self.sync_pane(false);
         true
+    }
+    /// The window is done with `session`, whose program ended. An exited one is told to go (`Remove`); one whose program
+    /// left processes behind ends them and goes (`End` all: the session closes itself when the last one is gone). Those
+    /// processes are the ended program's (its background commands): nothing reads them any more, and `Remove` alone is
+    /// refused while they run, so the session stayed with its tab gone.
+    fn let_go(&mut self, session: &str, cx: &mut Cx) {
+        let leftover = self.model.sessions.iter().any(|r| r.terminal.as_deref() == Some(session) && matches!(r.own.as_ref().and_then(|o| o.state.as_ref()), Some(ProgramState::Leftover)));
+        let message = if leftover { Message::End(End { mode: EndMode::All }) } else { Message::Remove };
+        self.bar_send(session, message, cx);
     }
     /// The selected row when it is a rustam session whose program ended and whose session keeps the screen.
     fn ended_row(&self) -> Option<&SessionRow> {
@@ -920,18 +929,21 @@ impl Ui {
         self.link.notes.launch = None;
         // Claude Code is the program of the settings (`claude_bin`), whatever its file is called.
         let is_claude = program.first().is_some_and(|p| *p == self.settings.claude_bin);
-        // A resumed conversation keeps the name the hub knows it by (the old hub names only its new sessions); a new
-        // session, a branch and a conversation without a name take the folder's next one. Counted, not spent: the
-        // folder's counter goes on only when a new session is up (`record_started`).
+        // A resumed conversation is started by the name the hub knows it by, over the name its dead tab was started by
+        // ("Rename…" over the transcript of a dead tab, then "Resume"), and Claude Code is given that name (`rename`),
+        // else its own older name comes back with it. A new session, a branch and a conversation without a hub name take
+        // the given name or the folder's next one. Counted, not spent: the folder's counter goes on only when a new
+        // session is up (`record_started`).
         let known = resume.as_deref().filter(|_| !fork).and_then(|id| self.data.as_ref()?.session_names().get(id).cloned());
-        let launch_name = launch_name.or(known).unwrap_or_else(|| self.next_launch_name(&dir));
+        let rename = known.is_some();
+        let launch_name = known.or(launch_name).unwrap_or_else(|| self.next_launch_name(&dir));
         let kind = if fork { TabKind::Fork } else if resume.is_some() { TabKind::Resume } else if program.get(1).is_some_and(|a| a == "attach") { TabKind::Attach } else { TabKind::New };
         let (cols, rows, cell_w, cell_h) = self.link.size.unwrap_or(DEFAULT_SIZE);
         // The plugin's folder of a Claude start comes with its trust's answer (`take_trusts`): checked off the loop.
         let plugin_dirs = Vec::new();
         let fullscreen = is_claude && self.settings.fullscreen;
         let request = SessionRequest { program: program.clone(), project_dir: dir.clone(), launch_name: launch_name.clone(), cols, rows, cell_w, cell_h,
-            colors: crate::term::palette::hello_colors(), plugin_dirs, fullscreen, resume: resume.clone(), fork, prompt, claude: is_claude };
+            colors: crate::term::palette::hello_colors(), plugin_dirs, fullscreen, resume: resume.clone(), fork, rename, prompt, claude: is_claude };
         // The ticket comes with the start (`send_start`); until then it is 0, which no answer has.
         let from = (self.state.selected_project, self.state.selected_session);
         self.link.waiting = Some(Waiting { ticket: 0, ids, from, session: None, dir: dir.clone(), launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind, paste: None, reader: None });

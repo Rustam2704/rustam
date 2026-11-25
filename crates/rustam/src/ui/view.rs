@@ -360,7 +360,9 @@ pub fn selected_terminal<'a>(model: &'a Model, state: &ViewState) -> Option<&'a 
     model.sessions.iter().find(|s| s.id == id && s.project_id == state.selected_project)?.terminal.as_deref()
 }
 /// The program of this rustam session's row has ended while its session keeps the screen.
-pub fn ended(row: &SessionRow) -> bool { matches!(row.own.as_ref().and_then(|o| o.state.as_ref()), Some(rustam_proto::ProgramState::Exited { .. })) }
+/// The program of the row's rustam session ended: it exited, or it exited and left processes behind (`Leftover`: the
+/// screen is its last one and takes no input all the same).
+pub fn ended(row: &SessionRow) -> bool { matches!(row.own.as_ref().and_then(|o| o.state.as_ref()), Some(rustam_proto::ProgramState::Exited { .. } | rustam_proto::ProgramState::Leftover)) }
 /// The row stands for the session whose last screen the terminal node holds: its card, or the stored row of its conversation.
 pub fn holds(state: &ViewState, row: &SessionRow) -> bool {
     let Some(held) = &state.held else { return false };

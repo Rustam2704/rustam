@@ -320,10 +320,9 @@ mod tests {
             }
         }
         type Setup = fn(&mut Ui);
-        let cases: [(&str, &str, Setup); 4] = [
+        let cases: [(&str, &str, Setup); 3] = [
             ("cut", "this window is cut off from the session (socket closed)", |ui| ui.state.bars.lost("s1", "socket closed")),
             ("requested", "a close of its program is already requested", |ui| own(ui, Some(ProgramState::CloseRequested))),
-            ("leftover", "its program has left processes behind", |ui| own(ui, Some(ProgramState::Leftover))),
             ("unknown", "the state of its program is not known yet", |ui| own(ui, None)),
         ];
         for (name, why, setup) in cases {
@@ -337,6 +336,18 @@ mod tests {
             assert_eq!(shown, Some((format!("The tab s1 cannot be closed now: {why}"), true)), "{name}");
             assert!(sent.borrow().is_empty(), "{name}: nothing is sent");
         }
+        // A program that ended and left processes behind runs nothing: its tab closes, and the session is told to end
+        // them (`Remove` alone is refused while they run).
+        let mut r = rig("life-close-leftover");
+        let ends: Rc<RefCell<Vec<(String, String)>>> = Rc::default();
+        let log = ends.clone();
+        r.ui.link.hooks.send = Some(Box::new(move |id, message| { log.borrow_mut().push((id.to_string(), format!("{message:?}"))); Ok(()) }));
+        own(&mut r.ui, Some(ProgramState::Leftover));
+        run(&mut r.ui, &mut r.cx, Command::CloseTab("s1".into()));
+        assert!(!r.ui.toasts.current().is_some_and(|(_, error)| error), "no refusal");
+        assert_eq!(ends.borrow().len(), 1);
+        assert_eq!(ends.borrow()[0].0, "s1");
+        assert!(ends.borrow()[0].1.contains("All"), "end all: {:?}", ends.borrow());
         // The question that is already on its way: the second close is refused, the first asked.
         let mut r = rig("life-close-refused-inflight");
         let sent: Rc<RefCell<Vec<String>>> = Rc::default();

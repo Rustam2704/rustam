@@ -12,6 +12,8 @@ pub struct SessionRequest {
     pub resume: Option<String>,
     /// With `resume`: `--fork-session`, a new conversation that continues the old one.
     pub fork: bool,
+    /// With `resume`: `launch_name` is the hub's own name of the conversation and Claude Code takes it (`--name`).
+    pub rename: bool,
     /// With `resume`: the first message of the resumed conversation (after `--` in claude's command line).
     pub prompt: Option<String>,
     /// `claude_fullscreen` of the hub's config: Claude Code's own full-screen renderer; only for a `claude` program.
@@ -82,7 +84,7 @@ fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv) -> Result
         if request.prompt.is_some() && request.resume.is_some() && request.program.len() > 1 { return Err("a first message cannot go with extra program arguments".into()); }
         let mut plugin_dirs = vec![plugin::plugin_dir()?];
         plugin_dirs.extend(request.plugin_dirs.iter().cloned());
-        let (mut argv, env) = claude_command(ClaudeLaunch { name: &request.launch_name, plugin_dirs: &plugin_dirs, fullscreen: request.fullscreen, resume: request.resume.as_deref(), fork: request.fork, prompt: request.prompt.as_deref() });
+        let (mut argv, env) = claude_command(ClaudeLaunch { name: &request.launch_name, plugin_dirs: &plugin_dirs, fullscreen: request.fullscreen, resume: request.resume.as_deref(), fork: request.fork, rename: request.rename, prompt: request.prompt.as_deref() });
         argv[0] = request.program[0].clone();
         argv.extend(request.program.iter().skip(1).cloned());
         (argv, env)
@@ -297,7 +299,7 @@ mod tests {
     fn bad() -> OsString { OsString::from_vec(b"a\xffb".to_vec()) }
     fn request(claude: bool) -> SessionRequest {
         SessionRequest { program: vec!["bash".into()], project_dir: "/tmp".into(), launch_name: "test".into(), cols: 80, rows: 24, cell_w: 8, cell_h: 16,
-            colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, prompt: None, fullscreen: false, claude }
+            colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, rename: false, prompt: None, fullscreen: false, claude }
     }
     fn environment(properties: &[(String, PropValue)]) -> Vec<String> {
         match properties.iter().find(|(name, _)| name == "Environment") { Some((_, PropValue::Strings(env))) => env.clone(), other => panic!("Environment: {other:?}") }

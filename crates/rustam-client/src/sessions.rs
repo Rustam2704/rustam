@@ -546,7 +546,7 @@ mod tests {
     }
     fn request() -> SessionRequest {
         SessionRequest { program: vec!["bash".into()], project_dir: "/tmp".into(), launch_name: "t".into(), cols: 80, rows: 24, cell_w: 8, cell_h: 16,
-            colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, prompt: None, fullscreen: false, claude: false }
+            colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, rename: false, prompt: None, fullscreen: false, claude: false }
     }
     fn first_id(calls: &Calls) -> String {
         match calls.borrow().first() { Some(Call::Start(_, ids, _)) => ids[0].clone(), other => panic!("{other:?}") }

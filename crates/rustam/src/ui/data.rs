@@ -1812,11 +1812,20 @@ mod ui_tests {
         ui.data = Some(data);
         ui.submit(request(vec![Command::OpenResume("/w/pinned".into(), "c-9".into())], None));
         ui.run_commands(&mut cx);
-        assert_eq!((requests.borrow()[0].launch_name.as_str(), requests.borrow()[0].resume.as_deref()), ("pinned-4", Some("c-9")));
+        assert_eq!((requests.borrow()[0].launch_name.as_str(), requests.borrow()[0].resume.as_deref(), requests.borrow()[0].rename), ("pinned-4", Some("c-9"), true));
         ui.session_event(SessionEvent::StartFailed(1), &mut cx);
         let id = stable_id("/w/pinned");
         assert!(ui.launch_program(vec!["claude".into()], "/w/pinned".into(), id, None, Some("c-9".into()), None, true, None, &mut cx));
-        assert_eq!(requests.borrow()[1].launch_name, "pinned-8", "a branch is a new session: the folder's next name");
+        assert_eq!((requests.borrow()[1].launch_name.as_str(), requests.borrow()[1].rename), ("pinned-8", false), "a branch is a new session: the folder's next name");
+        ui.session_event(SessionEvent::StartFailed(2), &mut cx);
+        // "Rename…" over the transcript of a dead tab, then its "Resume": the tab was started as "pinned-1", the hub now
+        // knows the conversation as "pinned-4"; the hub's name goes, and to Claude Code too.
+        assert!(ui.begin("/w/pinned".into(), id, Some("pinned-1".into()), Some("c-9".into()), None, &mut cx));
+        assert_eq!((requests.borrow()[2].launch_name.as_str(), requests.borrow()[2].rename), ("pinned-4", true));
+        ui.session_event(SessionEvent::StartFailed(3), &mut cx);
+        // A conversation the hub has no name for keeps its own: the tab's name, and Claude Code is not renamed.
+        assert!(ui.begin("/w/pinned".into(), id, Some("pinned-1".into()), Some("c-other".into()), None, &mut cx));
+        assert_eq!((requests.borrow()[3].launch_name.as_str(), requests.borrow()[3].rename), ("pinned-1", false));
     }
     #[test]
     fn the_second_start_waits_for_the_first_session_and_is_not_lost() {
