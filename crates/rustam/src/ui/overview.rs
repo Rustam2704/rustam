@@ -50,6 +50,10 @@ pub struct Edit { field: Field, project: PathBuf, editor: Editor, base: String, 
 
 #[derive(Default)]
 pub struct Overview { edit: Option<Edit>, pub summaries: Summaries }
+impl Overview {
+    /// A field of the overview is being edited (it has the keyboard).
+    pub(super) fn editing(&self) -> bool { self.edit.is_some() }
+}
 
 /// A generated summary as it comes back: the project's folder and Claude's text, or why there is none.
 pub type Generated = (PathBuf, Result<String, String>);

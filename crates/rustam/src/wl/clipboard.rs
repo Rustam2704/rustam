@@ -24,7 +24,7 @@ use wayland_client::QueueHandle;
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1;
 
 use super::window::Win;
-use crate::app::{Board, Pasted};
+use crate::app::{Board, PasteAsk, Pasted};
 
 /// Reading more than this from a pipe is cut off: the paste becomes `Pasted::Empty`.
 pub const READ_LIMIT: usize = 64 * 1024 * 1024;
@@ -122,10 +122,11 @@ pub(crate) fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// Where what a pipe delivers goes: the answer to a paste, or the files of a drop at a point of the window.
+/// Where what a pipe delivers goes: the answer to a paste (with its asker's ticket), or the files of a drop at a point
+/// of the window.
 #[derive(Clone, Copy, Debug)]
 pub enum Target {
-    Board(Board),
+    Board(PasteAsk),
     Drop { x: f64, y: f64 },
 }
 
@@ -302,14 +303,15 @@ impl Clipboard {
     }
     /// Ask for what lies in the board. `Some(answer)` is ready now; `None`: a pipe was started and the answer
     /// comes through `Win::deliver` when it is read.
-    pub fn paste(&self, board: Board, handle: &LoopHandle<'static, Win>) -> Option<Pasted> {
-        self.read(board, handle, false)
+    pub fn paste(&self, ask: PasteAsk, handle: &LoopHandle<'static, Win>) -> Option<Pasted> {
+        self.read(ask, handle, false)
     }
     /// The same, and a bare picture is read too (the answer is `Pasted::Picture`).
-    pub fn paste_picture(&self, board: Board, handle: &LoopHandle<'static, Win>) -> Option<Pasted> {
-        self.read(board, handle, true)
+    pub fn paste_picture(&self, ask: PasteAsk, handle: &LoopHandle<'static, Win>) -> Option<Pasted> {
+        self.read(ask, handle, true)
     }
-    fn read(&self, board: Board, handle: &LoopHandle<'static, Win>, pictures: bool) -> Option<Pasted> {
+    fn read(&self, ask: PasteAsk, handle: &LoopHandle<'static, Win>, pictures: bool) -> Option<Pasted> {
+        let board = ask.board;
         if let Some(text) = self.own_text(board) {
             return Some(Pasted::Text(text.to_string()));
         }
@@ -326,7 +328,7 @@ impl Clipboard {
             Pick::Text(m) => (m, Kind::Text),
         };
         match self.receive(board, mime) {
-            Ok(pipe) => match start_read(handle, pipe, Target::Board(board), kind, None) {
+            Ok(pipe) => match start_read(handle, pipe, Target::Board(ask), kind, None) {
                 Ok(()) => None,
                 Err(e) => {
                     eprintln!("rustam: paste: cannot watch the pipe: {e}");

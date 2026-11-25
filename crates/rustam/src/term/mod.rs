@@ -41,7 +41,7 @@ use crate::wl::keys::key_event;
 use image::{Image, Preedit};
 use input::{WheelPlan, button_index, cell_at, wheel_plan};
 pub use state::{Ev, PaneState, enter_action, next, status_text};
-pub use behave::{Ask, MenuAct, picture_path_text};
+pub use behave::{Ask, MenuAct, PICTURE_UNREADABLE, files_path_text, picture_path_text};
 pub use touch::LONG_PRESS;
 pub(crate) use behave::OPEN_PATH;
 
@@ -1093,6 +1093,8 @@ impl Content for Pane {
             // A list of files dropped on the node goes in as a pasted list of files.
             InputEvent::Dropped { content: content @ crate::app::Pasted::Files(_), .. } => self.pasted(content.clone(), cx),
             InputEvent::Dropped { .. } => {}
+            // A node standing alone is the only asker of its window: an answer with a ticket is its own paste too.
+            InputEvent::PasteAnswer { content, .. } => self.pasted(content.clone(), cx),
             InputEvent::Touch { id, phase, x, y, time_ms } => self.touch_event(*id, *phase, *x, *y, *time_ms, cx),
         }
         self.settle(cx);

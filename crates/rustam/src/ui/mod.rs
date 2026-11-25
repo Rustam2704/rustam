@@ -30,6 +30,7 @@ mod menu;
 mod overview;
 mod painter;
 mod picker;
+mod paste;
 mod icon_picker;
 mod move_picker;
 mod header_menu;
@@ -300,6 +301,8 @@ pub struct Ui {
     move_picker: move_picker::MovePicker,
     /// The deletion that waits for a session's end, and the stops of background jobs in flight (`delete.rs`).
     deleting: delete::Deleting,
+    /// Who asked each paste not answered yet: its answer goes there, not to whoever has the keyboard (`paste.rs`).
+    pastes: paste::Askers,
     /// The "Quick reference" popup (see `quick_ref.rs`).
     quick: quick_ref::QuickRef,
     /// The sessions' questions to the owner and the panel that answers them (see `ask.rs`).
@@ -371,7 +374,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, focus_term: false, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, focus_term: false, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -454,7 +457,10 @@ impl Ui {
         // The node's times are read from it (`Pane::due`), not from what it asked: a term it dropped leaves `pane_due`,
         // and with it the window's slot (`Ui::due`). What the node asked of the window meanwhile (its toast, its context
         // menu: `term::Ask`) is shown.
-        for ask in node_host::after_call(&mut open.pane, &mut self.pane_due) { self.pane_asked(ask, cx); }
+        let asks = node_host::after_call(&mut open.pane, &mut self.pane_due);
+        // A paste the node asked is its session's, whichever tab is shown when the board is read (`paste.rs`).
+        self.claim_pane_pastes(cx);
+        for ask in asks { self.pane_asked(ask, cx); }
         Some(out)
     }
     /// The node follows the selected row: a row with a terminal has exactly one node, any other row has none.
@@ -870,7 +876,11 @@ impl Content for Ui {
         if let InputEvent::KeyboardFocus(focused) = ev {
             self.win_focus = focused;
             if !focused && (self.close_menu() | self.close_chrome() | self.icon_close(cx) | self.move_close(cx) | self.quick_close(cx) | self.end_edit(true, cx) | self.search_blur(cx)) { self.rebuild(cx); }
+        } else if let InputEvent::PasteAnswer { ticket, board, content } = ev {
+            self.paste_answer(ticket, board, content, cx);
         } else { self.event_inner(ev, cx); }
+        // What was asked to be pasted during the event and not by the node is the field's that has the keyboard.
+        self.claim_field_pastes(cx);
         self.sync_pane_focus(cx);
         self.ask_save_time(cx);
     }

@@ -448,6 +448,33 @@ mod tests {
         assert!(page.x > 0, "the columns stand to the left of the page");
         assert!(((toast.x + toast.w / 2) - (page.x + page.w / 2)).abs() <= 1, "{toast:?} is not centred over {page:?}");
     }
+    /// Ctrl+V in the composer, and the owner goes to a terminal tab before the board is read: the answer is the
+    /// composer's, which no longer has the keyboard, so it is dropped; it does not go into the terminal.
+    #[test]
+    fn a_paste_into_the_composer_read_after_a_terminal_tab_was_shown_does_not_go_into_the_terminal() {
+        let (mut ui, mut cx, _, _dir) = compose_rig("paste-left");
+        let sent: Rc<RefCell<Vec<(String, rustam_proto::frame::Message)>>> = Rc::default();
+        let log = sent.clone();
+        ui.link.hooks.send = Some(Box::new(move |session, message| { log.borrow_mut().push((session.to_owned(), message)); Ok(()) }));
+        let mut next = ui.model.clone();
+        let mut tab = crate::ui::model::Model::sample().sessions.into_iter().find(|s| s.id == 13).unwrap();
+        (tab.id, tab.project_id) = (2, next.projects[0].id);
+        next.sessions.push(tab);
+        ui.apply_model(next, &mut cx);
+        into_composer(&mut ui, &mut cx);
+        chord(&mut ui, &mut cx, 'v', false);
+        let (plain, pictures) = cx.take_paste_asks();
+        assert!(plain.is_empty() && pictures.len() == 1 && pictures[0].ticket != 0, "the composer asked, and is named: {pictures:?}");
+        ui.run_script(crate::ui::script::ScriptAction::SelectSession(1), &mut cx);
+        assert!(ui.pane.is_some() && ui.focus_term, "the terminal tab is shown with the keyboard");
+        let seen = |ui: &mut Ui, cx: &mut Cx| ui.with_pane(cx, |pane, _| pane.input_seen()).unwrap() + sent.borrow().len();
+        let before = seen(&mut ui, &mut cx);
+        ui.event(InputEvent::PasteAnswer { ticket: pictures[0].ticket, board: Board::Clipboard, content: Pasted::Text("into-the-composer".into()) }, &mut cx);
+        assert_eq!(seen(&mut ui, &mut cx), before, "nothing went to the terminal or its session");
+        // the check sees a paste that does reach the node: one with no asker goes to whoever has the keyboard
+        ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("typed".into()) }, &mut cx);
+        assert!(seen(&mut ui, &mut cx) > before);
+    }
     #[test]
     fn a_paste_of_files_gives_mentions_and_quoted_paths_an_image_asks_for_the_picture_and_the_editing_keys_work() {
         let (mut ui, mut cx, _, _dir) = compose_rig("paste");

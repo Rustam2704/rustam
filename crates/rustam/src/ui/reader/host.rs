@@ -101,7 +101,7 @@ pub struct Host {
     /// The id of the next thumbnail, one count for the window.
     next_thumb: u64,
     /// Where pasted pictures are saved; `None`: `paste_dir()` (a test gives its own folder).
-    pub(super) paste_dir: Option<PathBuf>,
+    pub(in crate::ui) paste_dir: Option<PathBuf>,
     /// The saving of the pictures pasted into a terminal of this window (in the paste folder, as the composer's); what it
     /// saved `Ui::reader_wake` gives to the session it was pasted into.
     terminal_pictures: TermPictures,

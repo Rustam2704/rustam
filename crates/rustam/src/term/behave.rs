@@ -52,7 +52,7 @@ pub(super) const BTN_MIDDLE: u32 = 0x112;
 /// Ctrl+Shift+A found the input box with nothing typed in it. (original `select_input_box`, :311)
 pub const INPUT_BOX_EMPTY: &str = "The input box is empty";
 /// A paste found a picture on the board of a type the window cannot read.
-const PICTURE_UNREADABLE: &str = "Could not read the image: its type is not supported";
+pub const PICTURE_UNREADABLE: &str = "Could not read the image: its type is not supported";
 
 /// The items of the terminal's context menu. (original `show_context_menu`, :451-487)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +228,12 @@ fn chord_name(keysym: u32, base: u32) -> u32 {
 /// shell quotes when it needs them, with a blank after it, as pasted files' paths (`pasted`), so the next typed letter
 /// does not stick to the path.
 pub fn picture_path_text(path: &Path) -> String { format!("{} ", shell_quote(path)) }
+/// Pasted files as the program gets them, the node's paste or the session's (`Ui::paste_answer`): their quoted paths
+/// with a blank between and after them; none for no files.
+pub fn files_path_text(files: &[std::path::PathBuf]) -> Option<String> {
+    let paths: Vec<String> = files.iter().map(|p| shell_quote(p)).collect();
+    (!paths.is_empty()).then(|| format!("{} ", paths.join(" ")))
+}
 /// Paths in single quotes unless they are plainly safe. (original :423)
 pub(super) fn shell_quote(path: &Path) -> String {
     let s = path.to_string_lossy();
@@ -551,10 +557,7 @@ impl Pane {
                 }
             }
             Pasted::Files(files) => {
-                let paths: Vec<String> = files.iter().map(|p| shell_quote(p)).collect();
-                if !paths.is_empty() {
-                    self.paste_into_input(format!("{} ", paths.join(" ")), cx);
-                }
+                if let Some(text) = files_path_text(&files) { self.paste_into_input(text, cx); }
             }
             // The picture is not left for the program to find on the board by a side way (Claude Code reads the X
             // clipboard first, which another program may hold): the window saves it and the program gets its path.
@@ -823,6 +826,13 @@ impl Pane {
         } else if let Some(text) = self.core.selection_text() {
             cx.copy(Board::Primary, text);
         }
+    }
+
+    /// What was typed or pasted into the node and not sent yet (it waits for the connection), and what was sent: for a
+    /// test that asks whether something reached the node.
+    #[cfg(test)]
+    pub fn input_seen(&self) -> usize {
+        self.queue.len() + self.local.pastes as usize
     }
 
     /// What the node asked of the window since the last call.

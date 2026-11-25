@@ -51,6 +51,13 @@ pub enum InputEvent {
         board: crate::app::Board,
         content: crate::app::Pasted,
     },
+    /// The answer to a paste the content named its asker for (`Cx::claim_pastes`): `ticket` is the one it gave, so
+    /// the answer goes to whoever asked, not to whoever has the keyboard when it comes.
+    PasteAnswer {
+        ticket: u64,
+        board: crate::app::Board,
+        content: crate::app::Pasted,
+    },
     /// Text being composed by the input method, drawn at the cursor and not yet sent to the program; `cursor` is the
     /// input method's own caret or marked range, in bytes of `text`. An empty text: there is no preview.
     Preedit { text: String, cursor: Option<(usize, usize)> },

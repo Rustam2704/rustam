@@ -157,7 +157,7 @@ pub struct Questions {
     opened: BTreeSet<String>,
     /// The owner's own cards of each session read so far (from its file when first shown).
     own: BTreeMap<String, Own>,
-    focus: Option<Spot>,
+    pub(super) focus: Option<Spot>,
     /// The session whose sets the panel showed at the last rebuild: its drafts are written when another one is shown.
     shown: Option<String>,
     inbox: Rc<RefCell<Vec<AskChange>>>,
