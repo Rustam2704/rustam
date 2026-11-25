@@ -1,6 +1,6 @@
 //! Equality checks for the snapshot: a source core is filled from a stream, its snapshot is parsed by an
 //! empty core of the same size, and `assert_same` compares the two.
-use crate::snapshot::snapshot;
+use crate::snapshot::{lost_wraps, snapshot};
 use alacritty_terminal::event::VoidListener;
 use alacritty_terminal::grid::{Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line};
@@ -74,6 +74,11 @@ fn roundtrip(name: &str, src: &Rig) -> Rig {
     for piece in &pieces {
         assert!(piece.len() <= 256 * 1024, "{name}: piece of {} bytes", piece.len());
         dst.feed(piece);
+    }
+    // What the window does with `Message::SnapshotWraps` (`rustam_term::TermCore::set_wrapped`).
+    let last = Column(dst.term.columns() - 1);
+    for line in lost_wraps(&src.term) {
+        dst.term.grid_mut()[Line(i32::from(line))][last].flags.insert(Flags::WRAPLINE);
     }
     assert_same(name, &src.term, &dst.term);
     dst
@@ -203,6 +208,31 @@ fn modes_origin_insert_linefeed_nowrap_and_pending_wrap() {
     src.feed(b"\x1b[4;10r\x1b[?6h\x1b[3;1Hxyz\x1b[?7h\x1b[3;29H\xe6\xbc\xa2\xe5\xad\x97");
     let mut dst = roundtrip("origin", &src);
     tail_check("origin", &mut src, &mut dst, &tail());
+}
+
+#[test]
+fn a_cursor_waiting_to_wrap_at_the_end_of_a_wrapped_row_keeps_the_wrap_flag() {
+    // The cursor is saved while it waits to wrap at the end of row 1, the text goes on into row 2 (row 1 now wraps),
+    // and the cursor comes back: it waits to wrap at the end of a row that wraps. Also the saved cursor, the same way.
+    for (name, bytes) in [
+        ("cursor", "\x1b[2;1Habcdefghij\x1b7klm\x1b8".as_bytes()),
+        ("saved cursor", "\x1b[2;1Habcdefghij\x1b7klm\x1b[5;3H".as_bytes()),
+    ] {
+        let mut src = rig(10, 6, 20);
+        src.feed(bytes);
+        assert!(src.term.grid()[Line(1)][Column(9)].flags.contains(Flags::WRAPLINE), "{name}: the setup wraps row 1");
+        assert_eq!(lost_wraps(&src.term), vec![1], "{name}");
+        // Without the message the flag is lost: the receiver's row 1 ends there.
+        let mut bare = src.empty_twin();
+        for piece in snapshot(&src.term) { bare.feed(&piece); }
+        assert!(!bare.term.grid()[Line(1)][Column(9)].flags.contains(Flags::WRAPLINE), "{name}: the stream alone loses it");
+        let mut dst = roundtrip(name, &src);
+        tail_check(name, &mut src, &mut dst, b"xyz\r\n");
+    }
+    // Nothing to tell for an ordinary screen.
+    let mut src = rig(10, 6, 20);
+    src.feed(b"abcdefghijklm");
+    assert!(lost_wraps(&src.term).is_empty());
 }
 
 #[test]

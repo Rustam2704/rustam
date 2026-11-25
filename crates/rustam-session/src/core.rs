@@ -119,6 +119,10 @@ impl Core {
     pub fn snapshot(&mut self, actions: &mut Vec<Action>) -> Vec<Vec<u8>> {
         self.read(actions, Vec::new(), crate::snapshot::snapshot)
     }
+    /// Rows whose wrap flag the snapshot's stream loses (`snapshot::lost_wraps`); empty after a panic of the term.
+    pub fn snapshot_wraps(&mut self, actions: &mut Vec<Action>) -> Vec<u16> {
+        self.read(actions, Vec::new(), crate::snapshot::lost_wraps)
+    }
     /// The visible screen alone as a stream (`snapshot::screen_snapshot`); empty after a panic of the term.
     pub fn screen(&mut self, actions: &mut Vec<Action>) -> Vec<u8> {
         self.read(actions, Vec::new(), crate::snapshot::screen_snapshot)

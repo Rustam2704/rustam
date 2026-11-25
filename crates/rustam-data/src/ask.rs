@@ -2,7 +2,8 @@
 //! keeps the owner's draft next to each and removes a set once it is answered.
 //!
 //! Layout under the root (`$XDG_STATE_HOME/rustam/ask`): `<session>/<id>.json` is a set (pretty JSON of [`Input`]),
-//! `<session>/<id>.answers.json` its draft. Files are written to a dotfile in the same folder and renamed into place, so
+//! `<session>/<id>.answers.json` its draft, `<session>/own.cards.json` the owner's own cards for the session (his points
+//! to send in one message; never a set). Files are written to a dotfile in the same folder and renamed into place, so
 //! a reader sees a whole file or none, and dotfiles are never sets.
 use std::{collections::HashMap, ffi::{CString, OsString}, fs, io::{self, Write}, os::{fd::{FromRawFd, OwnedFd}, unix::ffi::OsStrExt}, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
 
@@ -49,8 +50,18 @@ pub struct Answer {
     pub text: String,
 }
 
+/// The owner's own cards of a session, in their order: each the text of one point or question of his, sent together
+/// as one message. Written by the window alone; no file when there are none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnCards {
+    #[serde(default)]
+    pub cards: Vec<String>,
+}
+
 const NO_QUESTIONS: &str = "no questions: \"questions\" must list at least one";
 const ANSWERS: &str = ".answers.json";
+/// The file of the owner's own cards in a session folder: not `<id>.json` of a set (a set id has no dot).
+const CARDS: &str = "own.cards.json";
 
 /// The JSON of a set, checked. Each error names its place: the field, or the question (1-based) and its option.
 pub fn parse_input(bytes: &[u8]) -> Result<Input, String> {
@@ -108,9 +119,9 @@ fn checked_id(id: &str) -> io::Result<&str> {
     if valid_session(id) { Ok(id) } else { Err(invalid("set id", id)) }
 }
 
-/// The id of a set file's name: `<id>.json`, not a draft, not a dotfile.
+/// The id of a set file's name: `<id>.json`, not a draft, not the owner's cards, not a dotfile.
 fn set_id(name: &str) -> Option<&str> {
-    if name.starts_with('.') || name.ends_with(ANSWERS) { return None; }
+    if name.starts_with('.') || name.ends_with(ANSWERS) || name == CARDS { return None; }
     name.strip_suffix(".json").filter(|id| valid_session(id))
 }
 
@@ -215,6 +226,40 @@ pub fn write_draft(root: &Path, session: &str, id: &str, draft: &Draft) -> io::R
         return Err(e);
     }
     Ok(())
+}
+
+/// The owner's own cards of a session; a missing or broken file is none.
+pub fn read_cards(root: &Path, session: &str) -> Vec<String> {
+    let Ok(dir) = session_dir(root, session) else { return Vec::new() };
+    fs::read(dir.join(CARDS)).ok().and_then(|bytes| serde_json::from_slice::<OwnCards>(&bytes).ok()).unwrap_or_default().cards
+}
+
+/// Replaces the owner's own cards of a session; none removes the file. The folder is made when it is not there yet.
+pub fn write_cards(root: &Path, session: &str, cards: &[String]) -> io::Result<()> {
+    let dir = session_dir(root, session)?;
+    if cards.is_empty() { return ignore_missing(fs::remove_file(dir.join(CARDS))); }
+    fs::create_dir_all(&dir)?;
+    let bytes = serde_json::to_vec_pretty(&OwnCards { cards: cards.to_vec() }).map_err(io::Error::other)?;
+    let temp = dir.join(".own.cards.tmp");
+    if let Err(e) = write_synced(&temp, &bytes, false).and_then(|()| fs::rename(&temp, dir.join(CARDS))) {
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// The message of the owner's own cards: the empty ones left out; one card is its text as it is, several are a
+/// numbered list with an empty line between the points and each point's further lines indented under its first.
+pub fn own_text(cards: &[String]) -> String {
+    let points: Vec<&str> = cards.iter().map(|c| c.trim_end()).filter(|c| !c.trim().is_empty()).collect();
+    if let [one] = points.as_slice() { return (*one).to_owned(); }
+    let items: Vec<String> = points.iter().enumerate().map(|(i, point)| {
+        let mut lines = point.lines();
+        let mut out = vec![format!("{}. {}", i + 1, lines.next().unwrap_or_default())];
+        out.extend(lines.map(indent));
+        out.join("\n")
+    }).collect();
+    items.join("\n\n")
 }
 
 /// Removes a set and its draft (the draft first: no draft is left without its set). Missing files are not an error.
@@ -493,6 +538,37 @@ mod tests {
     }
 
     #[test]
+    fn own_cards_round_trip_are_not_a_set_and_none_is_no_file() {
+        let root = TestDir::new("ask", "cards");
+        assert!(read_cards(&root, "s1").is_empty());
+        let cards = vec!["first\nsecond line".to_owned(), String::new(), "третий".to_owned()];
+        write_cards(&root, "s1", &cards).unwrap();
+        assert_eq!(read_cards(&root, "s1"), cards);
+        assert_eq!(names(&root.join("s1")), [CARDS], "no temp file left");
+        let id = write_set(&root, "s1", &input(), at(1)).unwrap();
+        let (sets, log) = read_sets(&root, "s1");
+        assert_eq!((sets.len(), log), (1, Vec::<String>::new()), "the cards' file is neither a set nor a broken one");
+        assert_eq!(sets[0].id, id);
+        write_cards(&root, "s1", &[]).unwrap();
+        assert_eq!(names(&root.join("s1")), [format!("{id}.json")], "no cards: no file");
+        write_cards(&root, "s1", &[]).unwrap();
+        fs::write(root.join("s1").join(CARDS), b"{broken").unwrap();
+        assert!(read_cards(&root, "s1").is_empty());
+        assert_eq!(write_cards(&root, "../x", &cards).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn own_text_is_one_card_as_it_is_or_a_numbered_list() {
+        let s = |v: &[&str]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        assert_eq!(own_text(&s(&["  just this\nand that\n\n"])), "  just this\nand that");
+        assert_eq!(own_text(&s(&["", "only\n  two", "   "])), "only\n  two", "the empty ones do not count");
+        assert_eq!(own_text(&s(&["первый пункт\nего вторая строка", "", "второй пункт\n\nпосле пустой"])),
+            "1. первый пункт\n   его вторая строка\n\n2. второй пункт\n\n   после пустой");
+        assert_eq!(own_text(&s(&["", " \n "])), "");
+        assert_eq!(own_text(&[]), "");
+    }
+
+    #[test]
     fn removing_sets_and_sessions() {
         let root = TestDir::new("ask", "remove");
         let id = write_set(&root, "s1", &input(), at(1)).unwrap();
@@ -559,10 +635,12 @@ mod tests {
         seen.borrow_mut().clear();
         write_draft(&root, "s1", &id, &Draft { answers: vec![Answer::default()] }).unwrap();
         fs::write(root.join("s1/.note.json"), b"x").unwrap();
+        write_cards(&root, "s1", &["mine".to_owned()]).unwrap();
+        write_cards(&root, "s1", &[]).unwrap();
         // The marker: one queue keeps its order, so whatever the draft and the dotfile gave has been read once it comes.
         write_set(&root, "m", &input(), at(3)).unwrap();
         assert!(until(&mut loop_, || has(&seen, &session("m"))), "the marker came");
-        assert!(!has(&seen, &session("s1")), "a draft and a dotfile are not changes: {:?}", seen.borrow());
+        assert!(!has(&seen, &session("s1")), "a draft, the owner's cards and a dotfile are not changes: {:?}", seen.borrow());
         seen.borrow_mut().clear();
         remove_session(&root, "s1").unwrap();
         assert!(until(&mut loop_, || has(&seen, &session("s1"))), "a removed session is announced");

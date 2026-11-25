@@ -279,6 +279,14 @@ impl Screen {
         self.full = true;
     }
 
+    fn set_wrapped(&mut self, lines: &[u16]) {
+        let grid = self.term.grid_mut();
+        let (rows, last) = (grid.screen_lines(), Column(grid.columns().saturating_sub(1)));
+        for &line in lines.iter().filter(|&&l| usize::from(l) < rows) {
+            grid[Line(i32::from(line))][last].flags.insert(Flags::WRAPLINE);
+        }
+    }
+
     /// A term built after a panic takes the place of the one that panicked: nothing of the picture is known to match
     /// it, so the next frame is full. The palette, the size asked for and the caret stay: they are the window's.
     fn rebuilt(&mut self, cols: u16, rows: u16, (term, parser): (Term<NoEvents>, Processor)) {
@@ -1026,6 +1034,15 @@ impl TermCore {
     pub fn reset(&mut self) {
         self.run(Screen::reset);
     }
+    /// The visible row goes on in the next one (its last cell carries the wrap flag).
+    pub fn wraps_into_next(&self, row: u16) -> bool {
+        self.read(|s| row < s.rows && s.wraps(row))
+    }
+    /// The last cell of each of these rows of the shown screen wraps into the next row: what a session's snapshot
+    /// stream cannot say (`Message::SnapshotWraps`). A row outside the screen is ignored.
+    pub fn set_wrapped(&mut self, lines: &[u16]) {
+        self.run(|s| s.set_wrapped(lines));
+    }
     /// Not the term's: no guard.
     pub fn set_palette(&mut self, palette: Palette) {
         self.screen.get_mut().set_palette(palette);
@@ -1570,6 +1587,18 @@ mod tests {
         let link = term.link_at(2, 35).unwrap();
         assert_eq!(link.url, "mailto:me@a.example");
         assert_eq!(term.link_at(9, 0), None);
+    }
+
+    #[test]
+    fn a_row_marked_wrapped_by_the_session_continues_into_the_next() {
+        // Row 0 ends without the wrap flag (as a snapshot leaves it under a cursor waiting to wrap there); row 1 goes on.
+        let mut term = core(16, 4);
+        term.feed(b"go https://a.exa\x1b[2;1Hmple/x ok");
+        assert_eq!(term.link_at(0, 5).unwrap().url, "https://a.exa", "without the flag the rows are apart");
+        term.set_wrapped(&[0, 99]);
+        let link = term.link_at(0, 5).unwrap();
+        assert_eq!(link.url, "https://a.example/x");
+        assert_eq!(link.spans, [(0, 3, 16), (1, 0, 6)]);
     }
 
     #[test]

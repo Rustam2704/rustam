@@ -82,12 +82,32 @@ pub enum Ask {
 }
 
 /// The path of a `file://` link, whatever its host (`ls --hyperlink` writes the machine's name there), as the original
-/// took it from GIO (`gio::File::for_uri(..).path()`, :432).
+/// took it from GIO (`gio::File::for_uri(..).path()`, :432): GIO's local files (`g_local_vfs_get_file_for_uri`) drop a
+/// `#` fragment, and `g_filename_from_uri` takes `file:` in any case, `file:/path` and `file://host/path`, and gives no
+/// path for an escape that is not two hex digits or stands for `/` or NUL (`g_unescape_string(.., "/")`).
 fn file_uri_path(uri: &str) -> Option<String> {
     use std::os::unix::ffi::OsStringExt;
-    let rest = uri.strip_prefix("file://")?;
-    let path = &rest[rest.find('/')?..];
-    let bytes = crate::wl::clipboard::percent_decode(path);
+    let uri = uri.split('#').next().unwrap_or(uri);
+    let rest = uri.get(..5).filter(|s| s.eq_ignore_ascii_case("file:")).and(uri.get(5..))?;
+    let path = match rest.strip_prefix("//") {
+        Some(host_and_path) => &host_and_path[host_and_path.find('/')?..],
+        None => rest.starts_with('/').then_some(rest)?,
+    };
+    let b = path.as_bytes();
+    let mut bytes = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = |at: usize| b.get(at).and_then(|c| (*c as char).to_digit(16));
+            let byte = (hex(i + 1)? * 16 + hex(i + 2)?) as u8;
+            if byte == 0 || byte == b'/' { return None; }
+            bytes.push(byte);
+            i += 3;
+        } else {
+            bytes.push(b[i]);
+            i += 1;
+        }
+    }
     Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)).to_string_lossy().into_owned())
 }
 
@@ -102,6 +122,10 @@ const KEY_PAGE_UP: u32 = 0xff55;
 const KEY_PAGE_DOWN: u32 = 0xff56;
 const KEY_HOME: u32 = 0xff50;
 const KEY_END: u32 = 0xff57;
+const KEY_KP_HOME: u32 = 0xff95;
+const KEY_KP_END: u32 = 0xff9c;
+const KEY_INSERT: u32 = 0xff63;
+const KEY_KP_INSERT: u32 = 0xff9e;
 const KEY_EQUAL: u32 = b'=' as u32;
 const KEY_PLUS: u32 = b'+' as u32;
 const KEY_KP_ADD: u32 = 0xffab;
@@ -129,6 +153,8 @@ pub(super) enum Chord {
     CopyOrInterrupt,
     Copy,
     Paste,
+    /// Shift+Insert: the selection buffer (PRIMARY), as VTE.
+    PastePrimary,
     Undo,
     /// Ctrl+Shift+Z: redo for a claude that has the input-redo plugin, otherwise nothing is sent.
     Redo,
@@ -170,6 +196,13 @@ pub(super) fn chord(ctrl: bool, shift: bool, alt: bool, key: u32) -> Option<Chor
         (false, true, false, KEY_PAGE_DOWN) => Chord::Pages(-1),
         (true, true, false, KEY_HOME) => Chord::Top,
         (true, true, false, KEY_END) => Chord::Bottom,
+        // VTE's own: Shift+Home / Shift+End scroll to the top / bottom; Shift+Insert pastes the selection buffer,
+        // Ctrl+Shift+Insert the clipboard, Ctrl+Insert copies.
+        (false, true, false, KEY_HOME | KEY_KP_HOME) => Chord::Top,
+        (false, true, false, KEY_END | KEY_KP_END) => Chord::Bottom,
+        (false, true, false, KEY_INSERT | KEY_KP_INSERT) => Chord::PastePrimary,
+        (true, true, false, KEY_INSERT | KEY_KP_INSERT) => Chord::Paste,
+        (true, false, false, KEY_INSERT | KEY_KP_INSERT) => Chord::Copy,
         (true, true, false, KEY_EQUAL | KEY_PLUS | KEY_KP_ADD) => Chord::FontBigger,
         (true, true, false, KEY_MINUS | KEY_UNDERSCORE | KEY_KP_SUBTRACT) => Chord::FontSmaller,
         (true, true, false, KEY_BACKSPACE) => Chord::FontReset,
@@ -411,6 +444,11 @@ impl Pane {
             }
         }
         let Some(chord) = chord(mods.ctrl, mods.shift, mods.alt, key) else { return false };
+        // VTE scrolls by Shift+Page Up / Page Down / Home / End on the normal screen only: on the alternate one (a
+        // full-screen program) the keys are the program's.
+        if !mods.ctrl && matches!(chord, Chord::Pages(_) | Chord::Top | Chord::Bottom) && self.core.modes().alt_screen {
+            return false;
+        }
         self.run_chord(chord, cx) && self.consume(*keysym)
     }
 
@@ -431,6 +469,7 @@ impl Pane {
             }
             // A bare picture on the board is read too: the window saves it and the program gets its path.
             Chord::Paste => cx.paste_picture(Board::Clipboard),
+            Chord::PastePrimary => cx.paste(Board::Primary),
             Chord::Undo => self.send_input(CTRL_UNDERSCORE.to_vec(), cx),
             Chord::Redo => {
                 if self.redo {
@@ -533,13 +572,23 @@ impl Pane {
         self.send_pending(Pending::Paste(picture_path_text(path)), cx);
     }
 
+    /// The session's answer to a text this node asked it to paste: the box was not on screen — the window's toast
+    /// says so, as the original's (`terminal.rs:412`); a text that went in shows the bottom.
+    pub(super) fn paste_answered(&mut self, refused: Option<&str>) {
+        match refused {
+            Some(inputbox::NOT_AT_INPUT) => self.local.asks.push(Ask::Toast(inputbox::NOT_AT_INPUT)),
+            Some(why) => eprintln!("rustam: {why}"),
+            None => self.scroll_to_bottom(),
+        }
+    }
+
     /// Text of the node's own (dropped files' paths) into Claude Code's input box, now or never: the node asks its
     /// session, which alone owns the screen and the program and decides by the rules of `rustam-inputbox`
     /// (`rustam-session/src/paste.rs`). The session's refusal comes back as `Pasted` and is told the way the original
     /// told it. The view's own display goes to the bottom after acceptance. (original `paste_into_input`, :621)
     fn paste_into_input(&mut self, text: String, cx: &mut Cx) {
         if self.state != PaneState::Live {
-            eprintln!("rustam: {}", inputbox::NOT_AT_INPUT);
+            self.local.asks.push(Ask::Toast(inputbox::NOT_AT_INPUT));
             return;
         }
         self.local.pastes += 1;
@@ -881,8 +930,20 @@ impl Pane {
 
     // ---- Ctrl+click ----
 
+    /// The path word under a cell, on the whole wrapped line: VTE matched its regex on the line, not on one row, so a
+    /// long path that wraps opens whole.
     fn word_at(&self, row: u16, col: u16) -> Option<String> {
-        word_in_row(&self.core.row_cells(row), col)
+        let (cols, rows) = self.core.size();
+        let first = (0..row).rev().take_while(|&r| self.core.wraps_into_next(r)).last().unwrap_or(row);
+        let last = (row..rows).find(|&r| !self.core.wraps_into_next(r)).unwrap_or(rows.saturating_sub(1));
+        // the rows of the line as one row: the columns of each go on after the row above
+        let line: Vec<RowChar> = (first..=last)
+            .flat_map(|r| {
+                let shift = (r - first).saturating_mul(cols);
+                self.core.row_cells(r).into_iter().map(move |c| RowChar { col: c.col.saturating_add(shift), ..c })
+            })
+            .collect();
+        word_in_row(&line, col.saturating_add((row - first).saturating_mul(cols)))
     }
 
     /// An explicit link (OSC 8) of the cell: the core also finds addresses written in the text, and those are
@@ -917,6 +978,33 @@ mod unit {
         assert_eq!(chord(true, true, false, KEY_UP), Some(Chord::Lines(1)));
         assert_eq!(chord(true, true, true, KEY_O), Some(Chord::OpenSelection { menu: true }));
         assert_eq!(chord(false, false, false, KEY_C), None);
+    }
+
+    #[test]
+    fn file_links_read_as_gio_reads_them() {
+        let path = |uri: &str| file_uri_path(uri);
+        assert_eq!(path("file://host/tmp/a%20b.rs").as_deref(), Some("/tmp/a b.rs"));
+        assert_eq!(path("file:///tmp/x").as_deref(), Some("/tmp/x"));
+        assert_eq!(path("FILE:///tmp/x").as_deref(), Some("/tmp/x"), "the scheme in any case");
+        assert_eq!(path("file:/tmp/x").as_deref(), Some("/tmp/x"));
+        assert_eq!(path("file:///tmp/notes.md#part").as_deref(), Some("/tmp/notes.md"), "the fragment is dropped");
+        assert_eq!(path("file:///tmp/a%2Fb"), None, "an escaped slash is no path");
+        assert_eq!(path("file:///tmp/a%00b"), None);
+        assert_eq!(path("file:///tmp/100%"), None, "a broken escape is no path");
+        assert_eq!(path("file://host"), None);
+        assert_eq!(path("https://example.org/x"), None);
+    }
+
+    #[test]
+    fn vte_shift_keys_scroll_and_insert_pastes() {
+        assert_eq!(chord(false, true, false, KEY_HOME), Some(Chord::Top));
+        assert_eq!(chord(false, true, false, KEY_KP_END), Some(Chord::Bottom));
+        assert_eq!(chord(false, true, false, KEY_INSERT), Some(Chord::PastePrimary));
+        assert_eq!(chord(true, true, false, KEY_KP_INSERT), Some(Chord::Paste));
+        assert_eq!(chord(true, false, false, KEY_INSERT), Some(Chord::Copy));
+        // plain Home / End / Insert are the program's
+        assert_eq!(chord(false, false, false, KEY_HOME), None);
+        assert_eq!(chord(false, false, false, KEY_INSERT), None);
     }
 
     #[test]
