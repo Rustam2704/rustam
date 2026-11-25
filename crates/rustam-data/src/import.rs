@@ -272,10 +272,16 @@ pub const FORMER_DEFAULT_ROOTS: [&str; 2] = ["/home/user/ai/claude", "/home/user
 /// key (missing, or a file without it) these roots were the ones in force, and the file gets them, written in front of
 /// its own bytes, which stay as they were. Nothing is done when the old hub's data is not there (no import was made
 /// from it), when the key is there (whatever its value, an empty list too: that is the owner's word) or when the file
-/// does not parse (the window says why; the next start looks again). The caller holds [`lock`] of `new`. Returns
-/// whether the file was written; written once, the key is there and every later call does nothing.
+/// does not parse (the window says why; the next start looks again). Done once: the mark [`ROOTS_MARK`] in `new` says
+/// so, written after the roots (or at once when the key is there already, as in a config carried before the mark
+/// existed), and a marked folder is never written again — a `roots` key the owner deletes later stays deleted. The
+/// caller holds [`lock`] of `new`. Returns whether the file was written.
 pub fn carry_roots(old: &Path, new: &Path) -> io::Result<bool> {
-    if old.join("projects.json").symlink_metadata().is_err() || new.join("projects.json").symlink_metadata().is_err() {
+    let mark = new.join(ROOTS_MARK);
+    if old.join("projects.json").symlink_metadata().is_err()
+        || new.join("projects.json").symlink_metadata().is_err()
+        || mark.symlink_metadata().is_ok()
+    {
         return Ok(false);
     }
     let file = new.join("config.toml");
@@ -284,16 +290,22 @@ pub fn carry_roots(old: &Path, new: &Path) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
-    match text.parse::<toml::Table>() {
-        Ok(table) if !table.contains_key("roots") => {}
-        _ => return Ok(false),
+    let due = match text.parse::<toml::Table>() {
+        Ok(table) => !table.contains_key("roots"),
+        Err(_) => return Ok(false),
+    };
+    if due {
+        let roots = toml::Value::Array(FORMER_DEFAULT_ROOTS.iter().map(|root| toml::Value::String((*root).to_owned())).collect());
+        // In front: a top-level key after a `[table]` header would belong to that table.
+        let carried = format!("# The project roots that applied before rustam had no built-in ones (carried over once).\nroots = {roots}\n{text}");
+        crate::store::atomic_write(&file, carried.as_bytes())?;
     }
-    let roots = toml::Value::Array(FORMER_DEFAULT_ROOTS.iter().map(|root| toml::Value::String((*root).to_owned())).collect());
-    // In front: a top-level key after a `[table]` header would belong to that table.
-    let carried = format!("# The project roots that applied before rustam had no built-in ones (carried over once).\nroots = {roots}\n{text}");
-    crate::store::atomic_write(&file, carried.as_bytes())?;
-    Ok(true)
+    crate::store::atomic_write(&mark, b"The project roots of Demon Watcher's settings were carried here once.\n")?;
+    Ok(due)
 }
+
+/// The mark of [`carry_roots`] being done, in `<config>/rustam`, beside [`CARRIED_MARK`].
+pub const ROOTS_MARK: &str = ".imported-roots";
 
 /// The mark of [`carry_trash_and_usage`] being done, in `<config>/rustam`: the folder whose making marks the move.
 pub const CARRIED_MARK: &str = ".imported-trash-and-usage";
@@ -436,19 +448,29 @@ mod tests {
         assert_eq!(loaded.load_error, None);
         assert_eq!(loaded.roots, FORMER_DEFAULT_ROOTS.map(PathBuf::from));
         assert_eq!(loaded.claude_bin, "/opt/claude");
+        assert!(new.join(ROOTS_MARK).is_file(), "the carry is marked done");
         // Once: the key is there now.
         assert!(!carry_roots(&old, &new).unwrap());
         assert_eq!(fs::read_to_string(&config).unwrap(), text);
-        // The owner's own roots, an empty list among them, are his word.
+        // Once for good: the owner deletes the key afterwards (he wants no roots) and it does not come back.
+        fs::write(&config, own).unwrap();
+        assert!(!carry_roots(&old, &new).unwrap());
+        assert_eq!(fs::read_to_string(&config).unwrap(), own, "a deleted roots key stays deleted");
+        fs::remove_file(new.join(ROOTS_MARK)).unwrap();
+        // The owner's own roots, an empty list among them, are his word; a config carried before the mark existed has
+        // the key: it gets the mark, and its file is not written.
         for named in ["roots = []\n", "roots = [\"/w\"]\n"] {
             fs::write(&config, named).unwrap();
             assert!(!carry_roots(&old, &new).unwrap());
             assert_eq!(fs::read_to_string(&config).unwrap(), named);
+            assert!(new.join(ROOTS_MARK).is_file(), "a config with its roots is marked done");
+            fs::remove_file(new.join(ROOTS_MARK)).unwrap();
         }
-        // A file that does not parse is not written over.
+        // A file that does not parse is not written over, and not marked: the next start looks again.
         fs::write(&config, "roots = [\n").unwrap();
         assert!(!carry_roots(&old, &new).unwrap());
         assert_eq!(fs::read_to_string(&config).unwrap(), "roots = [\n");
+        assert!(!new.join(ROOTS_MARK).exists());
         // No config at all: the roots are its only key.
         fs::remove_file(&config).unwrap();
         assert!(carry_roots(&old, &new).unwrap());
