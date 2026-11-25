@@ -158,6 +158,10 @@ impl Session {
             for piece in core.snapshot(&mut result.core_actions) {
                 result.outgoing.push((id, Message::Snapshot(piece)));
             }
+            let lines = core.snapshot_wraps(&mut result.core_actions);
+            if !lines.is_empty() {
+                result.outgoing.push((id, Message::SnapshotWraps(rustam_proto::SnapshotWraps { lines })));
+            }
             result.outgoing.push((id, Message::SnapshotEnd));
         } else if hello.role == Role::Observer {
             result.outgoing.push((id, self.welcome(version, core)));
