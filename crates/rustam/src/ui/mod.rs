@@ -985,11 +985,11 @@ mod tests {
             assert_eq!(s.right() + laid.get(Key::from_text("session-divider")).unwrap().rect.w, w.x);
             assert!(laid.get(project_key(0)).is_some());
             assert!(laid.get(session_key(0)).is_some());
-            assert_eq!(anim_rects(&laid).len(), 3);
+            assert_eq!(anim_rects(&laid).len(), 6, "three working sessions and their three projects");
             assert!(anim_rects(&laid).iter().all(|(_, asset, _, fps)| *asset == 1 && *fps == widgets::FILM_FPS));
             let mut painter = CountPainter::default();
             paint(&laid, &root, &[RectPx { x: 0, y: 0, w: state.viewport.w, h: state.viewport.h }], &mut painter);
-            assert!(painter.fills > 0 && painter.texts > 0 && painter.anims == 3);
+            assert!(painter.fills > 0 && painter.texts > 0 && painter.anims == 6);
         }
     }
     #[test]
@@ -1132,14 +1132,14 @@ mod tests {
         cx.set_now(cx.now() + Duration::from_millis(70));
         ui.rebuild(&mut cx);
         let dots = cx.take_marks(full);
-        assert_eq!(dots.len(), 3, "at the next key the three status dots turn: {dots:?}");
+        assert_eq!(dots.len(), 6, "at the next key the six status dots turn (three sessions, their projects): {dots:?}");
         assert!(dots.iter().all(|d| d.area() <= 20 * 20), "only the dots: {dots:?}");
     }
     #[test]
     fn three_working_sessions_make_three_players_with_one_asset() {
         let (ui, _, _) = fresh();
         let rects = anim_rects(&ui.laid);
-        assert_eq!(rects.len(), 3);
+        assert_eq!(rects.len(), 6, "the three sessions' dots and their projects'");
         assert!(rects.iter().all(|(_, asset, _, fps)| *asset == 1 && *fps == widgets::FILM_FPS && widgets::FILM_FPS == 15));
     }
     #[test]

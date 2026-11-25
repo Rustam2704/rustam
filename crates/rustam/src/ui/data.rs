@@ -13,7 +13,7 @@ use rustam_proto::osc7501::{StreamState, StreamStatus};
 use chrono::{DateTime, Utc};
 #[cfg(test)]
 use rustam_data::load::Paths;
-use rustam_data::load::{Loaded, load};
+use rustam_data::load::{Loaded, load_with};
 use rustam_data::store::{BgSession, LiveSession, Project, SessionMeta, read_live_with_tasks};
 use rustam_data::watch::{Event, Watch};
 use crate::wl::Win;
@@ -234,6 +234,15 @@ impl World {
         let changed = list.iter().map(key).collect::<Vec<_>>() != self.bg.iter().map(key).collect::<Vec<_>>();
         self.bg = list;
         changed
+    }
+    /// The folders of the rustam sessions with the time each was first seen: the load makes a project of each, as of a
+    /// running Claude Code session (`load_with`), so a session started in a new folder brings its project.
+    pub fn running_folders(&self) -> Vec<rustam_data::store::projects::LiveFolder> {
+        self.rustam.iter().filter_map(|(id, info)| Some((PathBuf::from(info.cwd.as_deref()?), self.changed.get(id).copied()?))).collect()
+    }
+    /// The rustam session `id` runs in a folder no project of the last load holds: a load makes its project.
+    pub fn homeless(&self, id: &str) -> bool {
+        self.loaded && self.rustam.get(id).and_then(|info| info.cwd.as_deref()).is_some_and(|cwd| self.project_of_cwd(Path::new(cwd)).is_none())
     }
     /// Project whose folder holds `cwd` (the deepest one).
     fn project_of_cwd(&self, cwd: &Path) -> Option<usize> {
@@ -490,9 +499,9 @@ impl Data {
         let Some(sender) = self.sender.clone() else { return };
         self.running = true;
         self.stats.loads.fetch_add(1, Ordering::Relaxed);
-        let (paths, write_cache) = (self.places.paths.clone(), self.write_cache);
+        let (paths, write_cache, running) = (self.places.paths.clone(), self.write_cache, self.world.running_folders());
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(|| load(&paths, write_cache)).map_err(|_| "worker panicked".to_string());
+            let result = std::panic::catch_unwind(|| load_with(&paths, write_cache, &running)).map_err(|_| "worker panicked".to_string());
             let _ = sender.send(result);
         });
     }
@@ -558,6 +567,10 @@ impl Data {
                     // at all (the hooks answer then); what was asked meanwhile has had its answer before this.
                     if matches!(*event, SessionEvent::UnitsReady(Err(_))) { self.sessions = None; }
                     changed |= self.world.session_event((*event).clone());
+                    // A session announced in a folder that is no project yet (`rustam-ctl run --project NEW`, a start in a
+                    // folder made outside the window): the list is read again with it, so its project appears now. Once per
+                    // session (its announcement): a folder the load keeps out (a temp dir, a hidden one) is not asked again.
+                    if let SessionEvent::Added(id, _) = &*event && self.world.homeless(id) { self.start_load(); }
                     if matches!(*event, SessionEvent::Added(..) | SessionEvent::Changed(..) | SessionEvent::Removed(..) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..)
                         | SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack | SessionEvent::UnitsReady(_)
                         | SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_)) { self.events.push(*event); }
@@ -832,6 +845,24 @@ mod registry_tests {
         data.transcripts_changed();
         assert_eq!((loads(&data), data.pending), (1, true), "a load runs: one more waits");
     }
+    /// A rustam session announced in a folder no project holds (`rustam-ctl run --project NEW`) makes the window read
+    /// the list again, with that folder among the running ones, so its project appears at once; a session inside a
+    /// known project asks for nothing.
+    #[test]
+    fn a_session_announced_in_a_new_folder_starts_a_load_that_carries_its_folder() {
+        let (mut data, _receiver, _root) = data();
+        data.world.replace(super::tests::loaded(Vec::new(), None));
+        let welcome = |cwd: &str| rustam_proto::Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("sh".into()), cwd: Some(cwd.into()), title: None, state: None,
+            claude_session_id: None, agents: rustam_proto::Agents::default(), stream_status: None, cols: None, rows: None };
+        data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(SessionEvent::Added("inside".into(), welcome("/w/plain/sub")))));
+        data.pump();
+        assert_eq!(loads(&data), 0, "a session in a known project asks for no load");
+        data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(SessionEvent::Added("fresh".into(), welcome("/w/fresh")))));
+        data.pump();
+        assert_eq!(loads(&data), 1, "a session in a new folder starts a load");
+        let folders: Vec<PathBuf> = data.world.running_folders().into_iter().map(|(dir, _)| dir).collect();
+        assert!(folders.contains(&PathBuf::from("/w/fresh")), "the load is given the session's folder: {folders:?}");
+    }
     #[test]
     fn a_registry_event_starts_a_load_and_a_second_one_during_it_gives_exactly_one_more() {
         let (mut data, _receiver, _root) = data();
@@ -910,7 +941,7 @@ mod ui_tests {
         let before = stats.counts().0;
         assert!(ui.apply_model(w.model(now()), &mut cx));
         assert_eq!(stats.counts().0, before + 1);
-        assert_eq!(anim_rects(&ui.laid).len(), 1);
+        assert_eq!(anim_rects(&ui.laid).len(), 2, "the session's dot and its project's");
         assert!(cx.take_deadline().is_some(), "the animation clock is armed");
         let project_row = app_rect(ui.laid.get(project_key(ui.model.projects[0].id)).unwrap().rect);
         let session_row = app_rect(ui.laid.get(session_key(stable_id("a2"))).unwrap().rect);
@@ -923,7 +954,7 @@ mod ui_tests {
     fn busy_to_idle_leaves_no_animation_and_no_clock() {
         let mut w = world(vec![live("a2", 1, "busy", "/w/pinned")]);
         let (mut ui, _, mut cx) = ui_for(&w);
-        assert_eq!(anim_rects(&ui.laid).len(), 1);
+        assert_eq!(anim_rects(&ui.laid).len(), 2, "the session's dot and its project's");
         cx.take_deadline();
         w.records(vec![live("a2", 1, "idle", "/w/pinned")]);
         assert!(ui.apply_model(w.model(now()), &mut cx));
@@ -940,7 +971,7 @@ mod ui_tests {
         busy.stream_status = None;
         cx.take_deadline();
         ui.apply_model(busy.model(now()), &mut cx);
-        assert_eq!(anim_rects(&ui.laid).len(), 1, "the dot is there");
+        assert_eq!(anim_rects(&ui.laid).len(), 2, "the dots are there");
         assert!(cx.take_deadline().is_none(), "but nothing ticks");
     }
     #[test]
@@ -1476,7 +1507,7 @@ mod ui_tests {
         SessionRecord { id: "n1".into(), started: Some(SystemTime::UNIX_EPOCH + StdDuration::from_secs(1000)), program: Some("claude".into()), cwd: None, launch_name: None, pid: Some(5),
             claude_session_id: claude.map(String::from),
             state: code.map(|c| ProgramState::Exited { code: Some(c), signal: None }),
-            alive: (!alive.is_empty()).then(|| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(1500), Alive { time: "t".into(), processes: alive.iter().map(|n| Process { pid: 9, comm: (*n).into(), detached: false }).collect(), agents: Agents::default() })),
+            alive: (!alive.is_empty()).then(|| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(1500), Alive { time: "t".into(), processes: alive.iter().map(|n| Process { pid: 9, comm: (*n).into(), detached: false, ..Default::default() }).collect(), agents: Agents::default() })),
             ended: ended.map(|r| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(2000), r.to_string())),
             last_screen: None }
     }

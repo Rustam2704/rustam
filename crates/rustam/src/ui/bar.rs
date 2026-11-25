@@ -30,18 +30,22 @@ use crate::app::Cx;
 
 /// One thing the bar or the choice can do. The same ones are run by the buttons and by the script.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Act { Who, Close, CloseProgram, EndAll, Cancel, StopUnit, Remove }
+/// The list of who is alive has no button of its own (the owner's word 25.11): it shows itself where it is needed, when
+/// "Close" found more than the program alive and when the program left processes behind; each process of it has "Stop".
+pub enum Act { Close, CloseProgram, EndAll, Cancel, StopUnit, Remove }
 impl Act {
-    const ALL: [Act; 7] = [Act::Who, Act::Close, Act::CloseProgram, Act::EndAll, Act::Cancel, Act::StopUnit, Act::Remove];
+    const ALL: [Act; 6] = [Act::Close, Act::CloseProgram, Act::EndAll, Act::Cancel, Act::StopUnit, Act::Remove];
     fn name(self) -> &'static str {
-        match self { Act::Who => "bar-who", Act::Close => "bar-close", Act::CloseProgram => "bar-close-program", Act::EndAll => "bar-end-all", Act::Cancel => "bar-cancel", Act::StopUnit => "bar-stop-unit", Act::Remove => "bar-remove" }
+        match self { Act::Close => "bar-close", Act::CloseProgram => "bar-close-program", Act::EndAll => "bar-end-all", Act::Cancel => "bar-cancel", Act::StopUnit => "bar-stop-unit", Act::Remove => "bar-remove" }
     }
     pub fn key(self) -> Key { Key::from_text(self.name()) }
     fn from_key(key: Key) -> Option<Act> { Act::ALL.into_iter().find(|a| a.key() == key) }
     fn label(self) -> &'static str {
-        match self { Act::Who => "Who's alive", Act::Close => "Close", Act::CloseProgram => "Close program", Act::EndAll => "Kill all", Act::Cancel => "Cancel", Act::StopUnit => "Stop unit", Act::Remove => "Remove" }
+        match self { Act::Close => "Close", Act::CloseProgram => "Close program", Act::EndAll => "Kill all", Act::Cancel => "Cancel", Act::StopUnit => "Stop unit", Act::Remove => "Remove" }
     }
 }
+/// The "Stop" button of one process of the list.
+pub fn stop_key(pid: u32) -> Key { Key::from_text("bar-stop").child_number(u64::from(pid)) }
 
 /// The icon buttons of the bar (the old hub's `sessions.rs:840-853`) and the two buttons of the strip "Session ended"
 /// (`terminal.rs:244-259`). The icon buttons run the acts of the row's menu (`menu::Act`), not copies of them.
@@ -136,11 +140,19 @@ enum Then { #[default] Show, Close }
 /// What the window knows of one session's list: the last answer, whether a request is out, whether it is shown.
 #[derive(Clone, Debug, Default)]
 /// `stopping`: systemd's stop of the unit was asked and its answer is on its way ("Stop unit" is dimmed until then).
-pub struct Entry { pub last: Option<Alive>, pub inflight: bool, pub open: bool, pub choice: bool, then: Then, pub lost: Option<String>, pub stopping: bool }
+/// `stops`: the processes of the list whose "Stop" went out; the session's next list (sent when the process is gone)
+/// clears them.
+pub struct Entry { pub last: Option<Alive>, pub inflight: bool, pub open: bool, pub choice: bool, then: Then, pub lost: Option<String>, pub stopping: bool, pub stops: Vec<u32> }
 
 #[derive(Debug, Default)]
-pub struct Bars { by: HashMap<String, Entry>, leftover: HashSet<String> }
+/// `closed`: the sessions this window told to end (`End`, the owner's "Close", "Close program", "Kill all"); a session of
+/// it that goes takes its tab with it instead of leaving its last screen or a card (`Ui::absorb`, `Removed`).
+pub struct Bars { by: HashMap<String, Entry>, leftover: HashSet<String>, closed: HashSet<String> }
 impl Bars {
+    /// The owner's end of `id` went out.
+    fn closing(&mut self, id: &str) { self.closed.insert(id.to_string()); }
+    /// The session `id` went: true when it went because the owner ended it from this window (the mark is taken).
+    pub fn closed_by_owner(&mut self, id: &str) -> bool { self.closed.remove(id) }
     pub fn get(&self, id: &str) -> Option<&Entry> { self.by.get(id) }
     /// Take the right to send `WhoIsAlive`: false when a request is already out.
     fn ask(&mut self, id: &str, then: Then) -> bool {
@@ -157,6 +169,7 @@ impl Bars {
         let asked = std::mem::take(&mut entry.inflight);
         let single = alive.processes.len() <= 1 && alive.agents.by_id.is_empty() && alive.agents.tasks.is_empty();
         entry.last = Some(alive);
+        entry.stops.clear();
         if !asked { return None; }
         match (entry.then, single) {
             (Then::Show, _) => { entry.open = true; entry.choice = false; None }
@@ -204,9 +217,9 @@ fn bar_buttons(own: &OwnState, entry: Option<&Entry>) -> Vec<(Act, bool)> {
     let stopping = entry.is_some_and(|e| e.stopping);
     match &own.state {
         Some(ProgramState::Exited { .. }) => vec![(Act::Remove, cut)],
-        Some(ProgramState::Leftover) => vec![(Act::Who, cut), (Act::EndAll, cut), (Act::StopUnit, stopping)],
-        Some(ProgramState::CloseRequested) => vec![(Act::Who, cut), (Act::EndAll, cut)],
-        Some(ProgramState::Running) | None => vec![(Act::Who, cut), (Act::Close, inflight || cut)],
+        Some(ProgramState::Leftover) => vec![(Act::EndAll, cut), (Act::StopUnit, stopping)],
+        Some(ProgramState::CloseRequested) => vec![(Act::EndAll, cut)],
+        Some(ProgramState::Running) | None => vec![(Act::Close, inflight || cut)],
     }
 }
 fn choice_buttons(own: &OwnState, entry: Option<&Entry>) -> Vec<Act> {
@@ -228,28 +241,61 @@ fn button(act: Act, dim: bool) -> Node {
     if dim { dimmed(n) } else { n }
 }
 const LINE: f32 = 18.0;
+/// A line of a process: its words and its "Stop" button.
+const PROCESS_LINE: f32 = 24.0;
 const LIST_MAX: usize = 20;
-fn lines(alive: &Alive) -> Vec<String> {
-    let mut out = vec![format!("list at {}", alive.time)];
-    if alive.processes.is_empty() { out.push("no processes".into()); }
-    for p in &alive.processes { out.push(format!("pid {} · {}{}", p.pid, p.comm, if p.detached { " · detached" } else { "" })); }
-    for (id, agent) in &alive.agents.by_id { out.push(format!("agent {id}{}", if agent.background { " · background" } else { "" })); }
-    for task in &alive.agents.tasks { out.push(format!("task {} · {}", task.kind, task.id)); }
+/// The longest command line a line of the list shows; the rest is cut with "…".
+const COMMAND_MAX: usize = 90;
+/// How long a process has lived, in the two largest units.
+fn age_words(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
+        3600..86400 => format!("{}h {:02}m", secs / 3600, secs % 3600 / 60),
+        _ => format!("{}d {}h", secs / 86400, secs % 86400 / 3600),
+    }
+}
+/// What a process is in words: its command line (its name from an older session, which sends none), how long it has
+/// lived, its pid.
+fn process_words(p: &rustam_proto::Process) -> String {
+    let name = if p.command.is_empty() { p.comm.clone() } else if p.command.chars().count() > COMMAND_MAX { format!("{}…", p.command.chars().take(COMMAND_MAX).collect::<String>()) } else { p.command.clone() };
+    let age = p.age.map(|a| format!(" · running {}", age_words(a))).unwrap_or_default();
+    format!("{name}{age} · pid {}{}", p.pid, if p.detached { " · detached" } else { "" })
+}
+/// The lines of the list: the words of each, and the pid of the process it stands for (its "Stop").
+fn lines(alive: &Alive) -> Vec<(String, Option<u32>)> {
+    let mut out = vec![(format!("list at {}", alive.time), None)];
+    if alive.processes.is_empty() { out.push(("no processes".into(), None)); }
+    for p in &alive.processes { out.push((process_words(p), Some(p.pid))); }
+    for (id, agent) in &alive.agents.by_id { out.push((format!("agent {id}{}", if agent.background { " · background" } else { "" }), None)); }
+    for task in &alive.agents.tasks { out.push((format!("task {} · {}", task.kind, task.id), None)); }
     out
 }
 fn list(entry: &Entry, alive: &Alive, choice: &[Act]) -> Node {
     let mut all = lines(alive);
-    if all.len() > LIST_MAX { let more = all.len() - LIST_MAX; all.truncate(LIST_MAX); all.push(format!("…{more} more")); }
-    if entry.choice { all.insert(0, "Still running in the session:".into()); }
+    if all.len() > LIST_MAX { let more = all.len() - LIST_MAX; all.truncate(LIST_MAX); all.push((format!("…{more} more"), None)); }
+    if entry.choice { all.insert(0, ("Still running in the session:".into(), None)); }
     let mut panel = Node::new(Key::from_text("bar-list"), Kind::Col);
     panel.size.w = fill();
-    panel.size.h = fixed(12.0 + LINE * all.len() as f32 + if choice.is_empty() { 0.0 } else { 34.0 });
+    let height: f32 = all.iter().map(|(_, pid)| if pid.is_some() { PROCESS_LINE } else { LINE }).sum();
+    panel.size.h = fixed(12.0 + height + if choice.is_empty() { 0.0 } else { 34.0 });
     panel.style.fill = Some(Fills { normal: rgba(11, 15, 19), hover: None, pressed: None, disabled: None, selected: None });
     panel.style.padding = Edges { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 };
-    for (i, line) in all.into_iter().enumerate() {
+    for (i, (line, pid)) in all.into_iter().enumerate() {
         let mut t = text(Key::from_text("bar-line").child_number(i as u64), line, if entry.choice && i == 0 { TEXT } else { MUTED }, 12.0, true);
         t.size.h = fixed(LINE);
-        panel.children.push(t);
+        let Some(pid) = pid else { panel.children.push(t); continue };
+        // A process: its words, then "Stop" (dimmed while its stop is on its way or the window is cut off).
+        t.size.w = fill();
+        let mut stop = text_button(stop_key(pid), "Stop");
+        stop.size.w = AxisRule::new(SizeRule::Content); stop.size.h = fixed(20.0);
+        stop.style.padding.left = 10.0; stop.style.padding.right = 10.0;
+        let stop = if entry.stops.contains(&pid) || entry.lost.is_some() { dimmed(stop) } else { stop };
+        let mut row = Node::new(Key::from_text("bar-process").child_number(u64::from(pid)), Kind::Row);
+        row.size.w = fill(); row.size.h = fixed(PROCESS_LINE);
+        row.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
+        row.children = vec![t, stop];
+        panel.children.push(row);
     }
     if !choice.is_empty() {
         let mut row = Node::new(Key::from_text("bar-choice"), Kind::Row);
@@ -310,7 +356,29 @@ impl Ui {
         Some((id, own))
     }
     /// A click on a key: `None` when it is not a button of the bar.
-    pub(super) fn bar_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> { Act::from_key(key).map(|act| self.bar_do(act, cx)) }
+    pub(super) fn bar_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        if let Some(act) = Act::from_key(key) { return Some(self.bar_do(act, cx)); }
+        let (id, _) = self.bar_target()?;
+        let pid = self.state.bars.get(&id)?.last.as_ref()?.processes.iter().map(|p| p.pid).find(|pid| stop_key(*pid) == key)?;
+        Some(self.bar_stop(pid, cx))
+    }
+    /// "Stop" of one process of the selected session's list: the session ends it and sends a fresh list when it is gone.
+    /// False when the list shows no such process, its stop is already on its way, or nothing can be sent.
+    pub(super) fn bar_stop(&mut self, pid: u32, cx: &mut Cx) -> bool {
+        let Some((id, _)) = self.bar_target() else { return false };
+        let Some(entry) = self.state.bars.get(&id) else { return false };
+        let listed = entry.open && entry.last.as_ref().is_some_and(|a| a.processes.iter().any(|p| p.pid == pid));
+        if !listed || entry.lost.is_some() || entry.stops.contains(&pid) { return false; }
+        if !self.bar_send(&id, Message::StopProcess(rustam_proto::StopProcess { pid }), cx) { return false; }
+        if let Some(entry) = self.state.bars.by.get_mut(&id) { entry.stops.push(pid); }
+        true
+    }
+    /// The script's `stop-process N`: "Stop" of the N-th process (from 1) of the selected session's list.
+    pub(super) fn bar_stop_nth(&mut self, n: usize, cx: &mut Cx) -> bool {
+        let Some((id, _)) = self.bar_target() else { return false };
+        let Some(pid) = self.state.bars.get(&id).and_then(|e| e.last.as_ref()).and_then(|a| a.processes.get(n.checked_sub(1)?)).map(|p| p.pid) else { return false };
+        self.bar_stop(pid, cx)
+    }
     /// A click on an icon button of the bar or a button of the strip "Session ended": `None` when it is neither.
     pub(super) fn bar_tool_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> { Tool::from_key(key).map(|tool| self.bar_tool(tool, cx)) }
     /// Run one tool on the selected row, when it is offered now (the same check as the button's dimming). True when
@@ -360,9 +428,7 @@ impl Ui {
         let id = id.to_string();
         if !available(&own, self.state.bars.get(&id)).contains(&act) { return false; }
         match act {
-            Act::Who if self.state.bars.get(&id).is_some_and(|e| e.open) => self.state.bars.hide(&id),
-            Act::Who => self.bar_ask(&id, Then::Show, report, cx),
-            Act::Close => self.bar_ask(&id, Then::Close, report, cx),
+            Act::Close =>self.bar_ask(&id, Then::Close, report, cx),
             Act::CloseProgram => { self.state.bars.hide(&id); self.bar_send(&id, Message::End(End { mode: EndMode::Close }), cx); true }
             Act::EndAll => { self.state.bars.hide(&id); self.bar_send(&id, Message::End(End { mode: EndMode::All }), cx); true }
             // The close is refused: a deletion waiting for this session's end waits no more.
@@ -411,7 +477,7 @@ impl Ui {
         if failure.is_some() { self.state.bars.unasked(id); }
         (true, failure)
     }
-    /// Send, and say a failure as a toast over the work area (the answer to "Who's alive" is shown under the bar, not in
+    /// Send, and say a failure as a toast over the work area (the list of who is alive is shown under the bar, not in
     /// a column), stamped with the time of the pass.
     pub(super) fn bar_send(&mut self, id: &str, message: Message, cx: &mut Cx) -> bool {
         match self.bar_try_send(id, message) {
@@ -421,11 +487,13 @@ impl Ui {
     }
     /// The one place a message leaves for a session. The error is the sentence for the owner; who shows it is the caller's.
     fn bar_try_send(&mut self, id: &str, message: Message) -> Result<(), String> {
+        let ends = matches!(message, Message::End(_));
         let result = match (&mut self.link.hooks.send, &self.data) {
             (Some(send), _) => send(id, message),
             (None, Some(data)) => data.send(id, message),
             (None, None) => Err("sessions are unavailable".to_string()),
         };
+        if ends && result.is_ok() { self.state.bars.closing(id); }
         result.map_err(|e| format!("Could not send to session {id}: {e}"))
     }
     /// The answer of a session to `WhoIsAlive` (the picture changes). A close that could not be sent comes back as the
@@ -492,10 +560,11 @@ mod tests {
     }
     fn what(log: &Log) -> Vec<&'static str> {
         log.borrow().iter().map(|m| match m {
-            Message::WhoIsAlive => "who", Message::End(End { mode: EndMode::Close }) => "end-close", Message::End(End { mode: EndMode::All }) => "end-all", Message::Remove => "remove", _ => "other",
+            Message::WhoIsAlive => "who", Message::End(End { mode: EndMode::Close }) => "end-close", Message::End(End { mode: EndMode::All }) => "end-all", Message::Remove => "remove",
+            Message::StopProcess(_) => "stop", _ => "other",
         }).collect()
     }
-    fn process(pid: u32, comm: &str, detached: bool) -> Process { Process { pid, comm: comm.into(), detached } }
+    fn process(pid: u32, comm: &str, detached: bool) -> Process { Process { pid, comm: comm.into(), detached, ..Default::default() } }
     fn alive(processes: Vec<Process>, agents: Agents) -> Alive { Alive { time: "12:00:01".into(), processes, agents } }
     fn answer(ui: &mut Ui, cx: &mut Cx, a: Alive) { ui.session_event(SessionEvent::Alive("s1".into(), a), cx); }
     fn shown(ui: &Ui, act: Act) -> bool { ui.laid.get(act.key()).is_some() }
@@ -508,30 +577,50 @@ mod tests {
         let (bar, term) = (ui.laid.get(Key::from_text("bar")).unwrap().rect, ui.laid.get(crate::ui::view::TERM_VIEW).unwrap().rect);
         assert_eq!(bar.h, 28);
         assert_eq!(term.y, bar.bottom(), "the terminal takes the rest under the bar");
-        assert!(shown(&ui, Act::Who) && shown(&ui, Act::Close) && !shown(&ui, Act::Remove));
+        assert!(shown(&ui, Act::Close) && !shown(&ui, Act::Remove));
+        assert!(ui.laid.get(Key::from_text("bar-who")).is_none() && !has_words(&ui.root, "Who's alive"), "the list has no button of its own");
         // A dead tab (card), and a stored row without a terminal: no bar.
         let card = SessionRow { terminal: None, own: None, card: Some(Card { session: "s1".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: false, tip: String::new(), screen: None }), ..own_row(ProgramState::Running) };
         let stored = SessionRow { id: 6, terminal: None, own: None, card: None, ..own_row(ProgramState::Running) };
         for row in [card, stored] {
             let id = row.id;
             let (ui, _, _, _) = window(vec![row], id);
-            assert!(ui.laid.get(Key::from_text("bar")).is_none() && !shown(&ui, Act::Who) && ui.laid.get(session_key(id)).is_some());
+            assert!(ui.laid.get(Key::from_text("bar")).is_none() && !shown(&ui, Act::Close) && ui.laid.get(session_key(id)).is_some());
         }
     }
+    fn has_words(n: &Node, words: &str) -> bool {
+        use rustam_tree::Leaf;
+        matches!(&n.kind, Kind::Leaf(Leaf::Text(spec)) if spec.spans.iter().any(|s| s.text.contains(words))) || n.children.iter().any(|c| has_words(c, words))
+    }
+    /// The owner's word 25.11: the list "Close" shows is a working one. Each process says what it is (its command line,
+    /// how long it has lived) and has "Stop", which asks the session to end it; "Stop" is dimmed until the session's
+    /// fresh list, which no longer has the process.
     #[test]
-    fn who_alive_sends_the_request_and_the_answer_opens_the_list() {
+    fn each_process_of_the_list_says_what_it_is_and_has_a_stop_that_ends_it() {
         let (mut ui, mut cx, log, _) = live(ProgramState::Running);
-        click(&mut ui, &mut cx, Act::Who.key());
-        assert_eq!(what(&log), ["who"]);
-        assert_eq!(line_count(&ui), 0, "nothing is shown before the answer");
+        click(&mut ui, &mut cx, Act::Close.key());
         let mut agents = Agents::default();
         agents.by_id.insert("a1".into(), rustam_proto::Agent { background: true });
-        answer(&mut ui, &mut cx, alive(vec![process(10, "claude", false), process(11, "sleep", true)], agents));
-        assert_eq!(line_count(&ui), 1 + 2 + 1, "the time, two processes, one agent");
-        assert_eq!(what(&log), ["who"], "the answer to a plain request sends nothing");
-        click(&mut ui, &mut cx, Act::Who.key());
-        assert_eq!(line_count(&ui), 0, "pressing again folds the list");
-        assert_eq!(what(&log), ["who"]);
+        let task = Process { command: "codex-task brief.md -C /w -e high".into(), age: Some(135), ..process(11, "codex-task", true) };
+        answer(&mut ui, &mut cx, alive(vec![process(10, "claude", false), task.clone()], agents.clone()));
+        assert_eq!(line_count(&ui), 1 + 1 + 2 + 1, "the title, the time, two processes, one agent");
+        assert!(has_words(&ui.root, "codex-task brief.md -C /w -e high · running 2m 15s · pid 11 · detached"), "the command line and its age");
+        assert!(has_words(&ui.root, "claude · pid 10"), "an older session's process: its name");
+        assert!(ui.laid.get(stop_key(10)).is_some() && ui.laid.get(stop_key(11)).is_some(), "a Stop for each process");
+        click(&mut ui, &mut cx, stop_key(11));
+        assert_eq!(what(&log), ["who", "stop"]);
+        assert!(matches!(log.borrow().last(), Some(Message::StopProcess(s)) if s.pid == 11));
+        assert!(disabled(&ui, stop_key(11)) && !disabled(&ui, stop_key(10)), "dimmed while its stop is on its way");
+        click(&mut ui, &mut cx, stop_key(11));
+        assert_eq!(what(&log), ["who", "stop"], "a dimmed Stop sends nothing");
+        // The session's fresh list (the process is gone): the list stays open with the rest and the choice.
+        answer(&mut ui, &mut cx, alive(vec![process(10, "claude", false)], agents));
+        assert!(ui.laid.get(stop_key(11)).is_none() && ui.laid.get(stop_key(10)).is_some() && shown(&ui, Act::CloseProgram));
+        assert_eq!(what(&log), ["who", "stop"], "a list nobody asked for sends nothing");
+        // The script's step takes the same path.
+        assert!(ui.bar_stop_nth(1, &mut cx) && matches!(log.borrow().last(), Some(Message::StopProcess(s)) if s.pid == 10));
+        assert!(!ui.bar_stop_nth(5, &mut cx));
+        assert_eq!((age_words(59), age_words(61), age_words(7322), age_words(90000)), ("59s".into(), "1m 01s".into(), "2h 02m".into(), "1d 1h".into()));
     }
     #[test]
     fn a_plain_failed_send_uses_the_pass_time_for_its_generic_toast() {
@@ -539,14 +628,14 @@ mod tests {
         let now = std::time::Instant::now() - std::time::Duration::from_secs(60);
         cx.set_now(now);
         ui.link.hooks.send = Some(Box::new(|_, _| Err("gone".into())));
-        assert!(ui.bar_do(Act::Who, &mut cx));
+        assert!(ui.bar_do(Act::Close, &mut cx));
         assert_eq!(ui.toasts.current(), Some(("Could not send to session s1: gone", true)));
         assert_eq!(ui.toasts.due(), Some(now + super::super::toast::ERROR));
     }
     #[test]
     fn escape_folds_an_open_list_instead_of_quitting() {
         let (mut ui, mut cx, _, _) = live(ProgramState::Running);
-        click(&mut ui, &mut cx, Act::Who.key());
+        click(&mut ui, &mut cx, Act::Close.key());
         answer(&mut ui, &mut cx, two());
         assert!(line_count(&ui) > 0);
         ui.focus_term = false;
@@ -592,14 +681,14 @@ mod tests {
     }
     #[test]
     fn the_text_buttons_fit_their_words_with_one_padding_and_a_failed_send_is_a_toast_not_a_note() {
-        let (mut ui, mut cx, _, _) = live(ProgramState::Running);
-        let (who, close) = (button(Act::Who, false), button(Act::Close, false));
-        assert_eq!((who.size.w, who.style.padding), (close.size.w, close.style.padding), "one build: the width follows the words, the same padding");
-        assert_eq!(who.size.w, AxisRule::new(SizeRule::Content));
-        let (who, close) = (ui.laid.get(Act::Who.key()).unwrap().rect, ui.laid.get(Act::Close.key()).unwrap().rect);
-        assert_eq!(who.x + who.w + 6, close.x, "6 px between the buttons");
+        let (mut ui, mut cx, _, _) = live(ProgramState::Leftover);
+        let (end, close) = (button(Act::EndAll, false), button(Act::Close, false));
+        assert_eq!((end.size.w, end.style.padding), (close.size.w, close.style.padding), "one build: the width follows the words, the same padding");
+        assert_eq!(end.size.w, AxisRule::new(SizeRule::Content));
+        let (end, stop) = (ui.laid.get(Act::EndAll.key()).unwrap().rect, ui.laid.get(Act::StopUnit.key()).unwrap().rect);
+        assert_eq!(end.x + end.w + 6, stop.x, "6 px between the buttons");
         ui.link.hooks.send = Some(Box::new(|_, _| Err("the session is gone".into())));
-        click(&mut ui, &mut cx, Act::Who.key());
+        click(&mut ui, &mut cx, Act::EndAll.key());
         assert_eq!(ui.toasts.current(), Some(("Could not send to session s1: the session is gone", true)));
         assert!(ui.state.note.is_none(), "nothing in the project column");
     }
@@ -654,7 +743,7 @@ mod tests {
         click(&mut ui, &mut cx, Act::EndAll.key());
         assert_eq!(what(&log), ["end-all"]);
         let (mut ui, mut cx, log, _) = live(ProgramState::Exited { code: Some(3), signal: None });
-        assert!(shown(&ui, Act::Remove) && !shown(&ui, Act::Who) && !shown(&ui, Act::Close));
+        assert!(shown(&ui, Act::Remove) && !shown(&ui, Act::Close));
         click(&mut ui, &mut cx, Act::Remove.key());
         assert_eq!(what(&log), ["remove"]);
     }
@@ -757,8 +846,9 @@ mod tests {
     #[test]
     fn script_actions_take_the_same_paths_as_the_buttons() {
         use crate::ui::ScriptAction;
-        let parsed = parse_script("who-alive;close-session;close-program;end-all;stop-unit;remove-session").unwrap();
-        assert!(matches!(parsed.as_slice(), [ScriptAction::Bar(Act::Who), ScriptAction::Bar(Act::Close), ScriptAction::Bar(Act::CloseProgram), ScriptAction::Bar(Act::EndAll), ScriptAction::Bar(Act::StopUnit), ScriptAction::Bar(Act::Remove)]));
+        let parsed = parse_script("stop-process 2;close-session;close-program;end-all;stop-unit;remove-session").unwrap();
+        assert!(parse_script("who-alive").is_err(), "the list has no step of its own");
+        assert!(matches!(parsed.as_slice(), [ScriptAction::BarStop(2), ScriptAction::Bar(Act::Close), ScriptAction::Bar(Act::CloseProgram), ScriptAction::Bar(Act::EndAll), ScriptAction::Bar(Act::StopUnit), ScriptAction::Bar(Act::Remove)]));
         let (mut ui, mut cx, log, _) = live(ProgramState::Running);
         ui.run_script(ScriptAction::Bar(Act::Close), &mut cx);
         ui.run_script(ScriptAction::Bar(Act::CloseProgram), &mut cx);
@@ -782,7 +872,7 @@ mod tests {
         assert!(!bars.disconnected("b", "eof", false) && bars.get("b").is_none(), "an ending session gets no entry");
         let own = OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 };
         bars.lost("a", "refused");
-        assert_eq!(bar_buttons(&own, bars.get("a")), [(Act::Who, true), (Act::Close, true)], "nothing that sends acts while cut off");
+        assert_eq!(bar_buttons(&own, bars.get("a")), [(Act::Close, true)], "nothing that sends acts while cut off");
         let leftover = OwnState { state: Some(ProgramState::Leftover), ..own };
         assert!(bar_buttons(&leftover, bars.get("a")).contains(&(Act::StopUnit, false)), "systemd's stop still acts");
     }

@@ -122,16 +122,36 @@ fn rail_row(key: Key, title: &str, selected: bool) -> Node {
 }
 /// The badge of a project in place of the plain plate of a row's first child (the image of `row_item` and `rail_badge`).
 pub fn with_badge(mut row: Node, name: &str, icon: Option<&str>) -> Node {
-    if let Some(Kind::Leaf(Leaf::Image(spec))) = row.children.first_mut().map(|c| &mut c.kind) { spec.source = super::icons::source(name, icon); }
+    // The rail's badge stands in a stack with its dot over its corner (`rail_badge`): the picture is the first leaf down
+    // the first children.
+    let mut first = row.children.first_mut();
+    while let Some(c) = first.take_if(|c| !matches!(c.kind, Kind::Leaf(_))) { first = c.children.first_mut(); }
+    if let Some(Kind::Leaf(Leaf::Image(spec))) = first.map(|c| &mut c.kind) { spec.source = super::icons::source(name, icon); }
     row
 }
-/// A project in the rail: the badge and the status dot, no text.
+/// The status dot of a row: the film of the blinking dot for a working session or project, else the still disc.
+fn status_dot(key: Key, status: Status) -> Node { dot(key, if status == Status::Working { Dot::Blink } else { Dot::Disc(status_color(status)) }) }
+/// A project in the rail: the badge with the status dot over its bottom right corner, no text (the old hub's rail: the
+/// dot on the avatar's overlay, aligned to its end both ways, 2 px past its edges, `sidebar.rs:396-402`, `.rail-dot`). A
+/// working project's dot blinks, as in the list.
 pub fn rail_badge(key: Key, title: &str, status: Status, selected: bool) -> Node {
     let mut n = rail_row(key, title, selected);
     let mut icon = Node::new(key.child_text("icon"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Theme(title.into()), tint: None, round: true })));
     icon.size.w = fixed(32.0); icon.size.h = fixed(32.0);
-    n.children.push(icon);
-    if status != Status::Gone { n.children.push(dot(key.child_text("dot"), Dot::Disc(status_color(status)))); }
+    if status == Status::Gone { n.children.push(icon); return n; }
+    let mut corner = Node::new(key.child_text("corner"), Kind::Col);
+    corner.size.w = fixed(34.0); corner.size.h = fixed(34.0);
+    corner.flex = Flex { justify: Justify::End, align: Align::End, ..Flex::default() };
+    corner.children.push(status_dot(key.child_text("dot"), status));
+    // A stack gives its children its whole square: the picture keeps its 32 px in a holder that leaves the 2 px free.
+    let mut holder = Node::new(key.child_text("holder"), Kind::Col);
+    holder.size.w = fixed(34.0); holder.size.h = fixed(34.0);
+    holder.style.padding = Edges { left: 0.0, top: 0.0, right: 2.0, bottom: 2.0 };
+    holder.children.push(icon);
+    let mut badge = Node::new(key.child_text("badge"), Kind::Stack);
+    badge.size.w = fixed(34.0); badge.size.h = fixed(34.0);
+    badge.children = vec![holder, corner];
+    n.children.push(badge);
     n
 }
 /// The side of the status marks of a row (the still dot, the blinking one, the ring; the stop is a theme icon, `stop`).
@@ -176,6 +196,8 @@ pub fn rail_letters(key: Key, title: &str, status: Status, selected: bool) -> No
     n.style.padding.left = 8.0;
     let color = if status == Status::Gone { MUTED } else { status_color(status) };
     n.children.push(text(key.child_text("letters"), abbreviation(title), color, 13.0, false));
+    // The old hub's rail row: the letters, then the row's dot (`workspace.rs:500-502`); a working one blinks.
+    if status != Status::Gone { n.flex.gap = 3.0; n.children.push(status_dot(key.child_text("dot"), status)); }
     n
 }
 /// The first letters of up to three words; one word gives its first two.
@@ -280,6 +302,28 @@ mod tests {
             assert_eq!((mark.w, mark.h), (side, side), "{row:?} {name}");
             assert!(mark.x > right.x && mark.x + mark.w < right.x + right.w, "{row:?} {name} lies inside its column: {mark:?} in {right:?}");
         }
+    }
+    /// The owner's word 25.11: the folded columns blink too. A working project's dot in the rail is the same film of the
+    /// same size as in the list, over its badge's bottom right corner; a working session's rail row has it after its letters.
+    #[test]
+    fn the_folded_columns_have_the_same_blinking_dots() {
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        let working = ui.model.projects.iter().find(|p| p.status == Status::Working).map(|p| p.id).expect("the sample has a working project");
+        let film = |ui: &Ui, key: Key| matches!(find(&ui.root, key).map(|n| &n.kind), Some(Kind::Leaf(Leaf::Anim(_))));
+        assert!(film(&ui, project_key(working).child_text("dot")), "the list's dot of a working project blinks");
+        ui.state.project_folded = true; ui.state.session_folded = true;
+        ui.rebuild(&mut cx);
+        assert!(ui.laid.get(project_key(working).child_text("labels")).is_none(), "the project column is the rail");
+        assert!(film(&ui, project_key(working).child_text("dot")), "the rail's dot of a working project blinks");
+        let (dot, icon) = (ui.laid.get(project_key(working).child_text("dot")).unwrap().rect, ui.laid.get(project_key(working).child_text("icon")).unwrap().rect);
+        assert_eq!((dot.w, dot.h), (10, 10), "the same size as every dot");
+        assert_eq!((dot.x + dot.w, dot.y + dot.h), (icon.x + icon.w + 2, icon.y + icon.h + 2), "over the badge's bottom right corner: {dot:?} {icon:?}");
+        assert!(film(&ui, session_key(0).child_text("dot")), "the rail's dot of a working session blinks");
+        let (dot, letters) = (ui.laid.get(session_key(0).child_text("dot")).unwrap().rect, ui.laid.get(session_key(0).child_text("letters")).unwrap().rect);
+        assert_eq!((dot.w, dot.h), (10, 10));
+        assert!(dot.x >= letters.x + letters.w, "after the letters");
     }
     /// The stop of an ended tab is the old hub's theme icon `media-playback-stop-symbolic` in the muted colour, drawn by
     /// the theme icons' path; a square glyph stands in for it where no theme has it (not a filled box of the tree).

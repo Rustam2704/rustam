@@ -177,6 +177,8 @@ enum Event {
     Paste,
     /// The end of the grace period after SIGTERM to the group (`rules::Event::GraceExpired`).
     Grace,
+    /// A process an observer asked to stop is gone (its pidfd became readable).
+    Stopped(u32),
     /// The nearest time a closing connection runs out of the time it gets to take its queue (`conn::drain_round`).
     Drain,
 }
@@ -194,6 +196,10 @@ struct App {
     journal: journal::Journal,
     pending: Vec<Event>,
     pid_token: Option<RegistrationToken>,
+    /// The processes of the job an observer asked to stop (`StopProcess`): their pidfds wait to be watched (`watch_stops`),
+    /// then their watches until each is gone (`Event::Stopped`), when the observers get a fresh list.
+    stops: Vec<(u32, std::os::fd::OwnedFd)>,
+    stop_tokens: std::collections::HashMap<u32, RegistrationToken>,
     pty_token: Option<RegistrationToken>,
     sync_token: Option<RegistrationToken>,
     sync_deadline: Option<std::time::Instant>,
@@ -582,16 +588,8 @@ impl App {
                 self.session.on_colors(colors.colors);
             }
             Message::Bye => self.disconnect(id),
-            Message::WhoIsAlive => {
-                let alive = self.session.on_who_is_alive(&self.job)?;
-                if let Ok(json) = serde_json::to_string(&alive) {
-                    self.journal
-                        .record("alive", "Session process list", &[("RUSTAM_ALIVE", json)]);
-                }
-                for peer in self.observers() {
-                    self.send(peer, Message::Alive(alive.clone()));
-                }
-            }
+            Message::WhoIsAlive => self.send_alive()?,
+            Message::StopProcess(stop) => self.stop_process(stop.pid)?,
             Message::End(end) => {
                 let all = end.mode == rustam_proto::EndMode::All;
                 let actions = self.session.on_end(end);
@@ -628,6 +626,42 @@ impl App {
                 }
             }
             _ => (),
+        }
+        Ok(())
+    }
+    /// The list of the job's processes to every observer (the answer to `WhoIsAlive`, and the news after a stop).
+    fn send_alive(&mut self) -> io::Result<()> {
+        let alive = self.session.on_who_is_alive(&self.job)?;
+        if let Ok(json) = serde_json::to_string(&alive) {
+            self.journal
+                .record("alive", "Session process list", &[("RUSTAM_ALIVE", json)]);
+        }
+        for peer in self.observers() {
+            self.send(peer, Message::Alive(alive.clone()));
+        }
+        Ok(())
+    }
+    /// SIGTERM to one process of the job, through a pidfd opened now (a number reused by another process is never
+    /// signalled). Its pidfd is watched (`watch_stops`), and the observers get a fresh list when it is gone; a pid that is
+    /// not in the job, or already gone, gets the fresh list at once.
+    fn stop_process(&mut self, pid: u32) -> io::Result<()> {
+        let fd = self.job.procs()?.contains(&pid)
+            .then(|| rustix::process::Pid::from_raw(pid as i32)).flatten()
+            .and_then(|p| rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()).ok());
+        let Some(fd) = fd else { return self.send_alive() };
+        match rustix::process::pidfd_send_signal(&fd, rustix::process::Signal::TERM) {
+            Ok(()) if !self.stop_tokens.contains_key(&pid) => self.stops.push((pid, fd)),
+            Ok(()) => (),
+            Err(rustix::io::Errno::SRCH) => return self.send_alive(),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+    /// The pidfds of the processes asked to stop, watched from now on.
+    fn watch_stops(&mut self, handle: &calloop::LoopHandle<'_, App>) -> io::Result<()> {
+        for (pid, fd) in std::mem::take(&mut self.stops) {
+            let token = register(handle, fd, Interest::READ, Event::Stopped(pid))?;
+            self.stop_tokens.insert(pid, token);
         }
         Ok(())
     }
@@ -702,6 +736,10 @@ impl App {
                     let step = self.pastes.program_exited();
                     self.paste_step(step)?;
                 }
+            }
+            Event::Stopped(pid) => {
+                if let Some(token) = self.stop_tokens.remove(&pid) { self.to_remove.push(token); }
+                self.send_alive()?;
             }
             Event::Job => {
                 self.job.drain_events()?;
@@ -871,6 +909,8 @@ fn run(mut args: Args) -> io::Result<()> {
         journal,
         pending: Vec::new(),
         pid_token: None,
+        stops: Vec::new(),
+        stop_tokens: std::collections::HashMap::new(),
         pty_token: None,
         sync_token: None,
         sync_deadline: None,
@@ -915,6 +955,7 @@ fn run(mut args: Args) -> io::Result<()> {
             app.process(event, &handle)?;
         }
         app.paste_timer(&handle)?;
+        app.watch_stops(&handle)?;
         app.grace_timer(&handle)?;
         app.drain_timer(&handle)?;
         for token in std::mem::take(&mut app.to_remove) {

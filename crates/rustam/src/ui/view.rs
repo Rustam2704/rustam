@@ -125,7 +125,8 @@ fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         if state.collapsed[section] { continue; }
         for &i in rows {
             let p = &model.projects[i];
-            let mut row = with_badge(row_item(project_key(p.id), &p.name, &p.subtitle, &p.time, p.status, state.selected_project == p.id, false), &p.name, p.icon.as_deref());
+            // A working project's dot blinks, in the list as in the rail (the old hub's dots on both layers, `sidebar.rs:123`).
+            let mut row = with_badge(row_item(project_key(p.id), &p.name, &p.subtitle, &p.time, p.status, state.selected_project == p.id, true), &p.name, p.icon.as_deref());
             // The old hub's tooltip of a project row is its name (`sidebar.rs:669`): the row cuts a long name.
             row.behave.tooltip = Some(p.name.clone());
             // Only the pinned rows are dragged (to reorder them); the line shows where a drop would put the row.
