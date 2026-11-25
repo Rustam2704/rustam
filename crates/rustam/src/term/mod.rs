@@ -433,7 +433,9 @@ impl Pane {
         let grid_changed = (cols, rows) != self.core.size() || (m.cell_w, m.cell_h) != (self.image.cell_w, self.image.cell_h);
         self.rect = rect;
         if grid_changed {
+            let began = crate::timing::on().then(std::time::Instant::now);
             self.core.resize(cols, rows);
+            if let Some(began) = began { crate::timing::mark(format_args!("pane {}: grid {cols}x{rows} {:.2} ms", self.id, began.elapsed().as_secs_f64() * 1000.0)); }
             let preedit = self.image.preedit.take();
             self.image = Image::new(cols, rows, m);
             self.image.preedit = preedit;

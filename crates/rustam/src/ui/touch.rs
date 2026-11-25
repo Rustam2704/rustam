@@ -488,6 +488,8 @@ mod tests {
         assert!(ui.touch.due().is_none(), "a divider has no menu: no long touch waits");
         finger(&mut ui, &mut cx, TouchPhase::Move, (x + 60.0, y + 5.0), 20, t0);
         finger(&mut ui, &mut cx, TouchPhase::Move, (x + 60.0, y + 5.0), 40, t0);
+        // The frame's tick applies the moves (`Ui::drag_tick`).
+        crate::app::Content::tick(&mut ui, cx.now(), &mut cx);
         assert_eq!(ui.laid.get(key).unwrap().rect.x, d.x + 60, "the column follows the finger");
         assert!(ui.drag.is_some() && kept(&ui) == before, "nothing is written while the finger holds the divider");
         assert_eq!(offset(&ui), 0, "nothing scrolled");

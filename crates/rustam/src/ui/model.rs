@@ -172,7 +172,7 @@ impl Model {
         }).collect::<Vec<_>>();
         // One saved conversation whose transcript is made in memory (`reader::sample_transcript`), for the reader.
         let mut sessions = sessions;
-        sessions.push(SessionRow { id: 12, project_id: 0, name: "Sample conversation".into(), subtitle: "Reader sample".into(), live: false, status: Status::Gone, time: "1d".into(), terminal: None, card: None, own: None, claude: None, transcript: Some(super::reader::sample_path()), foreign_pid: None });
+        sessions.push(SessionRow { id: 12, project_id: 0, name: "Sample conversation".into(), subtitle: "Reader sample".into(), live: false, status: Status::Gone, time: "1d".into(), terminal: None, card: None, own: None, claude: None, transcript: Some(super::reader::sample_conversation_path()), foreign_pid: None });
         // Three tabs of rustam sessions without a process behind them: a running one (the bar over its terminal), one whose
         // program ended while its session keeps the screen (the "Session ended" strip, the stop mark) and a dormant one
         // that came back without a session (its card, the ring).

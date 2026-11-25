@@ -14,6 +14,24 @@ pub fn start() { clock(); }
 
 pub fn on() -> bool { clock().1 }
 
+/// The parts of one piece of work, each the milliseconds since the part before it; nothing is read while the journal is off.
+pub struct Laps { last: Option<Instant>, parts: Vec<(&'static str, f64)> }
+impl Laps {
+    pub fn new() -> Self { Self { last: on().then(Instant::now), parts: Vec::new() } }
+    pub fn lap(&mut self, name: &'static str) {
+        let Some(last) = self.last else { return };
+        let now = Instant::now();
+        self.parts.push((name, (now - last).as_secs_f64() * 1000.0));
+        self.last = Some(now);
+    }
+    /// One line of the journal: `what` and its parts.
+    pub fn mark(&self, what: &str) {
+        if self.last.is_none() { return; }
+        let parts: Vec<String> = self.parts.iter().map(|(name, ms)| format!("{name} {ms:.2}")).collect();
+        mark(format_args!("{what}: {}", parts.join(", ")));
+    }
+}
+
 /// One line of the journal, when it is on.
 pub fn mark(what: std::fmt::Arguments<'_>) {
     let (start, on) = clock();

@@ -583,8 +583,8 @@ fn copy_rows(data: &mut [u8], stride: usize, clip: Rect, dst: Rect, src: &[u8], 
 fn measure_text(engine: &mut Fonts, value: &str, style: &text::TextStyle, scale120: u32) -> Size {
     let mut style = style.clone();
     style.dpr = scale120 as f64 / 120.0;
-    let run = engine.shape(value, &style);
-    Size { w: (run.width * style.dpr).ceil() as u32, h: (run.height * style.dpr).ceil() as u32 }
+    let (width, height) = engine.extent(value, &style);
+    Size { w: (width * style.dpr).ceil() as u32, h: (height * style.dpr).ceil() as u32 }
 }
 /// How far the centre of pixel (`x`, `y`) lies outside the rectangle `r` with corners of `radius` (negative: inside),
 /// in pixels. Measured from the pixel's centre to the true edge (corner arcs centred `radius` in from the sides), so

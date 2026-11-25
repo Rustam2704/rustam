@@ -208,8 +208,10 @@ impl Win {
             return Ok(());
         }
         let size = self.size_px();
+        let began = crate::timing::on().then(Instant::now);
         self.chain =
             Some(Chain::new(size).ok_or("cannot allocate the window picture")?);
+        if let Some(began) = began { crate::timing::mark(format_args!("configure {}x{}: picture {:.2} ms", size.w, size.h, began.elapsed().as_secs_f64() * 1000.0)); }
         let mut cx = Cx::with_text(self.text.clone(), self.scale120, now);
         if !self.states.maximized && !self.states.fullscreen {
             self.content.floating_size(self.logical, &mut cx);
@@ -360,9 +362,13 @@ impl Win {
             }
         };
         let Frame { target, index: idx, damage: rects, present_bytes, stale_outside_bytes } = frame;
+        let began = crate::timing::on().then(Instant::now);
         let mut text = self.text.borrow_mut();
         self.content.draw(&mut Canvas::new(target, &mut text, self.scale120), &rects);
         drop(text);
+        if let Some(began) = began {
+            crate::timing::mark(format_args!("draw {:.2} ms, {} px", began.elapsed().as_secs_f64() * 1000.0, rects.iter().map(|r| r.area()).sum::<u64>()));
+        }
         self.stats.present_bytes += present_bytes;
         self.stats.stale_outside_bytes += stale_outside_bytes;
         let surface = self.window.wl_surface();

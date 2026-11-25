@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::panel_render::text::{Raster, Run, TextEngine, TextStyle, fc};
 use tiny_skia::Pixmap;
@@ -68,7 +69,19 @@ pub struct Fonts {
     /// What each family a style named became: the engine's family of the file fontconfig chose for it; `None`: no file, or
     /// one the engine would draw with another face (the piece is then drawn in the interface font).
     found: HashMap<String, Option<String>>,
+    /// The runs shaped so far (`shape`), by text and the part of the style that shapes it. A layout measures every word of
+    /// every text it wraps on every layout and every paint, and the paint shapes every piece it draws: a width the window
+    /// changes (a divider dragged, the window resized) breaks the same words into other lines, and each word is shaped once,
+    /// not once per frame. Emptied when the engine is made again (other files may give a glyph another face) and when full.
+    runs: HashMap<RunKey, Rc<Run>>,
 }
+
+/// What shapes a run: the text, the resolved family, the size, bold, the tabular digits and the device pixel ratio (the
+/// colour and the opacity do not).
+#[derive(PartialEq, Eq, Hash)]
+struct RunKey { text: Box<str>, family: Box<str>, size_bits: u32, bold: bool, tabular: bool, dpr_bits: u64 }
+/// The most runs `Fonts::shape` keeps.
+const RUNS_LIMIT: usize = 16_384;
 
 /// A face of a font file: its index in the file, its first family name (the engine's name of it) and whether it is bold
 /// (weight 700 or more, the engine's rule).
@@ -90,7 +103,7 @@ impl Fonts {
     /// The engine with the interface font `ui_family` (a family name; `None`: `FALLBACK_UI`) loaded.
     pub fn new(ui_family: Option<&str>) -> Result<Self, String> {
         let engine = TextEngine::new(&[]).map_err(|e| format!("text engine: {e}"))?;
-        let mut fonts = Self { engine, files: Vec::new(), ui: String::new(), found: HashMap::new() };
+        let mut fonts = Self { engine, files: Vec::new(), ui: String::new(), found: HashMap::new(), runs: HashMap::new() };
         let ui = ui_family.and_then(|family| fonts.find(family)).or_else(|| fonts.find(FALLBACK_UI)).ok_or("fontconfig found no interface font")?;
         fonts.ui = ui;
         Ok(fonts)
@@ -131,6 +144,7 @@ impl Fonts {
         if let Some(engine) = candidate {
             self.engine = engine;
             self.files = files;
+            self.runs.clear();
         }
         Some(name)
     }
@@ -139,11 +153,22 @@ impl Fonts {
         let family = if style.family == UI { None } else { self.find(&style.family) };
         style.family = family.unwrap_or_else(|| self.ui.clone());
     }
-    /// One line of `value` in `style` (its `dpr` set by the caller).
-    pub fn shape(&mut self, value: &str, style: &TextStyle) -> Run {
+    /// One line of `value` in `style` (its `dpr` set by the caller), shaped once per text and shaping style (`runs`).
+    pub fn shape(&mut self, value: &str, style: &TextStyle) -> Rc<Run> {
         let mut style = style.clone();
         self.resolve(&mut style);
-        self.engine.shape(value, &style)
+        let key = RunKey { text: value.into(), family: style.family.as_str().into(), size_bits: style.size_px.to_bits(), bold: style.bold,
+            tabular: style.tabular_figures, dpr_bits: style.dpr.to_bits() };
+        if let Some(run) = self.runs.get(&key) { return run.clone(); }
+        let run = Rc::new(self.engine.shape(value, &style));
+        if self.runs.len() >= RUNS_LIMIT { self.runs.clear(); }
+        self.runs.insert(key, run.clone());
+        run
+    }
+    /// The width and height of one line of `value` in `style` (its `dpr` set by the caller), in logical pixels.
+    pub fn extent(&mut self, value: &str, style: &TextStyle) -> (f64, f64) {
+        let run = self.shape(value, style);
+        (run.width, run.height)
     }
     /// Draw a run shaped by `shape` with its top-left at the corner of `pixmap`.
     pub fn draw(&mut self, pixmap: &mut Pixmap, run: &Run, style: &TextStyle) {
@@ -210,6 +235,20 @@ fn pango_family(description: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A width the window changes every frame (a divider dragged) wraps the same words again: each text and style is shaped
+    /// once, the colour does not make another run, the size does, and the extent is the shaped run's.
+    #[test]
+    fn a_run_is_shaped_once_per_text_and_style() {
+        let mut fonts = Fonts::new(None).unwrap();
+        let style = TextStyle { family: UI.into(), size_px: 13.0, colour: [255; 4], tabular_figures: false, bold: false, dpr: 1.0, opacity: 1.0 };
+        let shaped = fonts.shape("conversation", &style);
+        assert_eq!(fonts.extent("conversation", &style), (shaped.width, shaped.height));
+        assert_eq!(fonts.extent("conversation", &TextStyle { colour: [1, 2, 3, 255], ..style.clone() }), (shaped.width, shaped.height));
+        assert_eq!(fonts.runs.len(), 1, "one run for one text and one shaping style");
+        let bigger = fonts.extent("conversation", &TextStyle { size_px: 26.0, ..style.clone() });
+        assert!(bigger.0 > shaped.width && fonts.runs.len() == 2);
+    }
 
     #[test]
     fn the_desktop_names_the_interface_family() {

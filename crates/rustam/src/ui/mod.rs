@@ -93,9 +93,12 @@ impl UiStats {
 /// The two side columns.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Side { Projects, Sessions }
-/// A divider held by the pointer: the column as it stood and where the pointer went down (device pixels).
+/// A divider held by the pointer: the column as it stood and where the pointer went down (device pixels). `to` is where
+/// the pointer went since the width was last applied and the time it went there: the pointer reports far more often than
+/// the compositor shows frames, so the moves of one frame are kept here and the width is applied once, at the frame's tick
+/// (`Ui::drag_tick`), not once per report.
 #[derive(Clone, Copy, Debug)]
-struct Drag { side: Side, start: Column, down_x: i32 }
+struct Drag { side: Side, start: Column, down_x: i32, to: Option<(i32, Instant)> }
 /// A key combination the window keeps for itself, even when the terminal has the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Chord { TogglePanel, Step(i32), Number(usize), FocusSearch, NewSession, NewProject, CloseSession, Quit, QuickReference }
@@ -538,10 +541,18 @@ impl Ui {
         work
     }
     fn rebuild(&mut self, cx: &mut Cx) -> (usize, u64) {
+        let began = crate::timing::on().then(Instant::now);
+        let out = self.rebuild_now(cx);
+        if let Some(began) = began { crate::timing::mark(format_args!("rebuild {:.2} ms, marked {} px", began.elapsed().as_secs_f64() * 1000.0, out.1)); }
+        out
+    }
+    fn rebuild_now(&mut self, cx: &mut Cx) -> (usize, u64) {
         self.refresh_menu();
         // The one path of the checks of the new session's form: the line follows its texts and what the window knows now.
         self.recheck_new_session();
+        let mut laps = crate::timing::Laps::new();
         self.reader.prepare(&mut self.state, cx, &self.measures, &self.settings.look);
+        laps.lap("reader");
         self.card_screen.prepare(view::selected_card(&self.model, &self.state), &self.settings.look, self.state.scale120);
         {
             let measure = TextMeasure::new(cx, &self.measures);
@@ -550,9 +561,12 @@ impl Ui {
             if let Some(menu) = self.menu.as_mut() { menu.fit(&measure, self.state.scale120); }
         }
         let work = self.toast_work_rect(&self.laid);
+        laps.lap("fit");
         self.root = self.compose(work);
+        laps.lap("compose");
         self.stats.rebuilds.fetch_add(1, Ordering::Relaxed);
         let mut next = layout_with_state(&self.root, self.state.viewport, self.state.scale120, &TextMeasure::new(cx, &self.measures), &self.state.tree);
+        laps.lap("layout");
         self.stats.layouts.fetch_add(1, Ordering::Relaxed);
         // The toast is centred over the work area, and this layout has just moved it: put the toast over the new place.
         if self.toasts.is_shown() && self.toast_work_rect(&next) != work {
@@ -566,11 +580,14 @@ impl Ui {
             next = layout_with_state(&self.root, self.state.viewport, self.state.scale120, &TextMeasure::new(cx, &self.measures), &self.state.tree);
             self.stats.layouts.fetch_add(1, Ordering::Relaxed);
         }
+        laps.lap("again");
         let (count, area) = node_host::mark_moved(&self.laid, &next, cx);
         self.stats.marked_area.fetch_add(area, Ordering::Relaxed);
         self.laid = next;
         reconcile(&mut self.state.tree, &self.laid);
+        laps.lap("diff");
         self.place_pane(cx);
+        laps.lap("pane");
         self.reader_ime(cx);
         self.dialog_ime(cx);
         self.overview_ime(cx);
@@ -580,6 +597,8 @@ impl Ui {
         self.quick_ime(cx);
         let placements: Vec<_> = anim_rects(&self.laid).into_iter().filter_map(|(key, asset, rect, fps)| Some((key.0, crate::anim::numbered(asset)?, app_rect(rect), f64::from(fps), !self.freeze_anim))).collect();
         self.players.sync(&placements, cx.now(), cx);
+        laps.lap("rest");
+        laps.mark("rebuild parts");
         (count, area)
     }
     fn select_project(&mut self, id: u64, cx: &mut Cx) -> bool {
@@ -632,20 +651,20 @@ impl Ui {
                     let side = if key == Key::from_text("project-divider") { Some(Side::Projects) } else if key == Key::from_text("session-divider") { Some(Side::Sessions) } else { None };
                     // The drag starts from the column as shown (narrowed in a narrow window), where the divider stands.
                     let shown = self.state.shown_columns();
-                    self.drag = side.map(|side| Drag { side, start: if side == Side::Projects { shown.0 } else { shown.1 }, down_x: point.x });
+                    self.drag = side.map(|side| Drag { side, start: if side == Side::Projects { shown.0 } else { shown.1 }, down_x: point.x, to: None });
                 },
+                // The divider's move waits for the frame's tick (`Ui::ticks`); the first time it is asked for is kept, so the
+                // tick comes at once when no frame is on its way and at the frame signal when one is.
                 Action::DragMove(point) => {
                     changed |= self.reorder_move(point);
-                    if let Some(drag) = self.drag {
-                        let dx = (point.x - drag.down_x) as f32 * 120.0 / self.state.scale120 as f32;
-                        let column = drag.start.dragged(dx, self.state.widest(drag.side == Side::Projects));
-                        if column != self.column(drag.side) { self.set_column(drag.side, column); changed = true; }
-                    }
+                    if let Some(drag) = self.drag.as_mut() { drag.to = Some((point.x, drag.to.map_or(cx.now(), |(_, at)| at))); }
                 }
                 // The result is written once, here: the working copy in `ViewState` was the owner while the pointer held the divider.
+                // The last move not applied yet is applied first: the width ends where the pointer let go.
                 // A pinned row in the hand is dropped here too: the registry is asked, the line goes.
                 Action::DragEnd(_) => {
                     changed |= self.reorder_end(cx);
+                    changed |= self.drag_apply();
                     if self.drag.take().is_some() { self.persist_columns(); }
                 }
                 Action::Scrolled(key, _) => {
@@ -660,6 +679,21 @@ impl Ui {
         if refocus && self.pane.is_some() { self.focus_term = true; }
         if changed { self.rebuild(cx) } else { (0, 0) }
     }
+    /// The width the held divider's pointer asks for since the last application, applied now. True when the column changed.
+    fn drag_apply(&mut self) -> bool {
+        let Some(drag) = self.drag.as_mut() else { return false };
+        let Some((x, _)) = drag.to.take() else { return false };
+        let drag = *drag;
+        let dx = (x - drag.down_x) as f32 * 120.0 / self.state.scale120 as f32;
+        let column = drag.start.dragged(dx, self.state.widest(drag.side == Side::Projects));
+        if column == self.column(drag.side) { return false; }
+        self.set_column(drag.side, column);
+        true
+    }
+    /// The frame's tick of a held divider: the moves since the last frame become one width and one layout.
+    fn drag_tick(&mut self, cx: &mut Cx) { if self.drag_apply() { self.rebuild(cx); } }
+    /// When the held divider wants its frame's tick (`Ui::ticks`).
+    fn drag_due(&self) -> Option<Instant> { self.drag.and_then(|drag| drag.to).map(|(_, at)| at) }
     fn column(&self, side: Side) -> Column { match side { Side::Projects => self.state.projects_column(), Side::Sessions => self.state.sessions_column() } }
     fn set_column(&mut self, side: Side, column: Column) { match side { Side::Projects => self.state.set_projects_column(column), Side::Sessions => self.state.set_sessions_column(column) } }
     /// The «‹» / «›» button: the other state, the full width is kept.
@@ -910,6 +944,7 @@ impl Content for Ui {
     fn tick(&mut self, now: Instant, cx: &mut Cx) {
         self.players.tick(now, cx);
         self.touch_tick(now, cx);
+        self.drag_tick(cx);
         self.with_pane(cx, |pane, cx| pane.tick(now, cx));
     }
     /// The loop's one exact-time slot may be the script's, the node's or the toasts': whoever's time has come is served,
@@ -932,9 +967,10 @@ impl Content for Ui {
         self.ask_save_time(cx);
     }
     fn dues(&self) -> crate::app::Dues { crate::app::Dues::Full(self.due()) }
-    /// The window's frame ticks are the films', the list's glide and the node's (a taken frame, its glide).
+    /// The window's frame ticks are the films', the list's glide, a held divider's move and the node's (a taken frame, its glide).
     fn ticks(&self) -> crate::app::Dues {
-        node_host::ticks(&self.players, self.pane.as_ref().map(|open| &open.pane), self.glide_due())
+        let own = [self.glide_due(), self.drag_due()].into_iter().flatten().min();
+        node_host::ticks(&self.players, self.pane.as_ref().map(|open| &open.pane), own)
     }
     fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]) {
         let rects: Vec<RectPx> = damage.iter().copied().map(tree_rect).collect();
@@ -1308,7 +1344,39 @@ mod tests {
         ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, cx);
         ui.event(InputEvent::PointerMove { x: x + dx, y }, cx);
         ui.event(InputEvent::PointerMove { x: x + dx, y }, cx);
-        if !hold { ui.event(InputEvent::PointerButton { x: x + dx, y, button: 0x110, pressed: false }, cx); }
+        // Held: the frame's tick comes and applies the moves.
+        if hold { crate::app::Content::tick(ui, cx.now(), cx); } else { ui.event(InputEvent::PointerButton { x: x + dx, y, button: 0x110, pressed: false }, cx); }
+    }
+    /// The owner's "the resize lays the window down": every report of the pointer laid the whole window out again, and a
+    /// mouse reports many times per frame. The moves between two frames are one width and one layout, at the frame's tick.
+    #[test]
+    fn the_moves_of_a_divider_between_two_frames_are_applied_once_at_the_frame_tick() {
+        let (mut ui, mut cx, _path) = with_state("coalesce");
+        let r = ui.laid.get(Key::from_text("project-divider")).unwrap().rect;
+        let (x, y) = (f64::from(r.x + 2), 400.0);
+        ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, &mut cx);
+        // The first move starts the drag (the tree's capture).
+        ui.event(InputEvent::PointerMove { x: x + 10.0, y }, &mut cx);
+        crate::app::Content::tick(&mut ui, cx.now(), &mut cx);
+        let before = ui.stats.counts().0;
+        for step in 11..=40 { ui.event(InputEvent::PointerMove { x: x + f64::from(step), y }, &mut cx); }
+        assert_eq!(ui.stats.counts().0, before, "no layout per report of the pointer");
+        assert_eq!(ui.state.project_width, 234.0, "the width waits for the frame (the drag began at the first move)");
+        let due = ui.drag_due().expect("the held divider asks for the frame's tick");
+        assert!(due <= cx.now(), "asked at the first move: no frame waits, the tick comes at once");
+        assert!(matches!(crate::app::Content::ticks(&ui), crate::app::Dues::Full(Some(at)) if at <= due), "the window's frame ticks hold it");
+        crate::app::Content::tick(&mut ui, cx.now(), &mut cx);
+        assert_eq!(ui.stats.counts().0, before + 1, "one layout for the thirty moves");
+        assert_eq!(ui.state.project_width, 274.0, "the width of the last move");
+        assert_eq!(ui.drag_due(), None, "applied: the divider asks for no tick");
+        // A tick with no move since asks for nothing and lays nothing out.
+        crate::app::Content::tick(&mut ui, cx.now(), &mut cx);
+        assert_eq!(ui.stats.counts().0, before + 1);
+        // The release applies the move not applied yet: the width ends where the pointer let go.
+        ui.event(InputEvent::PointerMove { x: x + 50.0, y }, &mut cx);
+        ui.event(InputEvent::PointerButton { x: x + 50.0, y, button: 0x110, pressed: false }, &mut cx);
+        assert_eq!(ui.state.project_width, 284.0);
+        assert!(ui.drag.is_none());
     }
     fn key(raw: u32, keysym: u32, ctrl: bool, shift: bool, pressed: bool) -> InputEvent {
         InputEvent::Key { raw, keysym, unshifted: keysym, base: keysym, keypad: false, text: None, mods: Modifiers { ctrl, shift, ..Modifiers::default() }, pressed, repeat: false }
