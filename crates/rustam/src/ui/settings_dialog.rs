@@ -291,7 +291,12 @@ pub fn content(page: &Page) -> Vec<Node> {
         out.push(super::dialog::text_box(super::dialog::field_n_key(k), page.field_focus() == Some(k), &page.prompts.0[k]));
         out.push(wrapped(key.child_text("prompt-note").child_number(k as u64), prompt.note(), 12.0));
         let reset = super::dialog::button_with(super::dialog::button_key(FOCUS_RESET + k), "Reset to default", false, page.asking.is_none() && page.focus == FOCUS_RESET + k);
-        out.push(if page.prompts.0[k].text() == prompt.default_text() { super::view::dimmed(reset) } else { reset });
+        let reset = if page.prompts.0[k].text() == prompt.default_text() { super::view::dimmed(reset) } else { reset };
+        // In a row of its own, so the page's column does not stretch the button across: it fits its words.
+        let mut row = rustam_tree::Node::new(key.child_text("prompt-reset").child_number(k as u64), rustam_tree::Kind::Row);
+        row.size.w = super::widgets::fill(); row.size.h = super::widgets::fixed(32.0);
+        row.children.push(reset);
+        out.push(row);
     }
     out
 }

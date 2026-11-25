@@ -441,9 +441,15 @@ mod tests {
     /// The list says what a process is (its command line) and how long it has lived.
     #[test]
     fn a_process_of_the_list_has_its_command_line_and_its_age() {
-        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        use std::io::BufRead;
+        use std::process::Stdio;
+        // The child says "ready" once it runs its own program (before that, /proc shows the forked test's command line).
+        let child = std::process::Command::new("sh").args(["-c", "echo ready; read x"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         let mut child = Reaped(child);
-        assert_eq!(read_cmdline(child.0.id()), "sleep 30");
+        let mut line = String::new();
+        std::io::BufReader::new(child.0.stdout.as_mut().unwrap()).read_line(&mut line).unwrap();
+        assert_eq!(line, "ready\n");
+        assert_eq!(read_cmdline(child.0.id()), "sh -c echo ready; read x");
         assert!(read_age(child.0.id()).is_some_and(|age| age < 30), "{:?}", read_age(child.0.id()));
         assert!(read_age(std::process::id()).is_some());
         assert!(read_cmdline(u32::MAX).is_empty() && read_age(u32::MAX).is_none(), "a process that is gone");
