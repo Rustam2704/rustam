@@ -19,6 +19,7 @@ rustam-data = { path = "../rustam-data" }
 rustam-state = { path = "../rustam-state" }
 rustam-instance = { path = "../rustam-instance" }
 rustam-edit = { path = "../rustam-edit" }
+rustam-voice = { path = "../rustam-voice" }
 rustam-tray = { path = "../rustam-tray" }
 chrono.workspace = true
 libc.workspace = true
