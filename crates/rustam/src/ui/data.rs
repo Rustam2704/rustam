@@ -910,7 +910,7 @@ mod ui_tests {
         let before = stats.counts().0;
         assert!(ui.apply_model(w.model(now()), &mut cx));
         assert_eq!(stats.counts().0, before + 1);
-        assert_eq!(anim_rects(&ui.laid).len(), 1);
+        assert_eq!(anim_rects(&ui.laid).len(), 2, "the session's dot and its project's");
         assert!(cx.take_deadline().is_some(), "the animation clock is armed");
         let project_row = app_rect(ui.laid.get(project_key(ui.model.projects[0].id)).unwrap().rect);
         let session_row = app_rect(ui.laid.get(session_key(stable_id("a2"))).unwrap().rect);
@@ -923,7 +923,7 @@ mod ui_tests {
     fn busy_to_idle_leaves_no_animation_and_no_clock() {
         let mut w = world(vec![live("a2", 1, "busy", "/w/pinned")]);
         let (mut ui, _, mut cx) = ui_for(&w);
-        assert_eq!(anim_rects(&ui.laid).len(), 1);
+        assert_eq!(anim_rects(&ui.laid).len(), 2, "the session's dot and its project's");
         cx.take_deadline();
         w.records(vec![live("a2", 1, "idle", "/w/pinned")]);
         assert!(ui.apply_model(w.model(now()), &mut cx));
@@ -940,7 +940,7 @@ mod ui_tests {
         busy.stream_status = None;
         cx.take_deadline();
         ui.apply_model(busy.model(now()), &mut cx);
-        assert_eq!(anim_rects(&ui.laid).len(), 1, "the dot is there");
+        assert_eq!(anim_rects(&ui.laid).len(), 2, "the dots are there");
         assert!(cx.take_deadline().is_none(), "but nothing ticks");
     }
     #[test]
@@ -1476,7 +1476,7 @@ mod ui_tests {
         SessionRecord { id: "n1".into(), started: Some(SystemTime::UNIX_EPOCH + StdDuration::from_secs(1000)), program: Some("claude".into()), cwd: None, launch_name: None, pid: Some(5),
             claude_session_id: claude.map(String::from),
             state: code.map(|c| ProgramState::Exited { code: Some(c), signal: None }),
-            alive: (!alive.is_empty()).then(|| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(1500), Alive { time: "t".into(), processes: alive.iter().map(|n| Process { pid: 9, comm: (*n).into(), detached: false }).collect(), agents: Agents::default() })),
+            alive: (!alive.is_empty()).then(|| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(1500), Alive { time: "t".into(), processes: alive.iter().map(|n| Process { pid: 9, comm: (*n).into(), detached: false, ..Default::default() }).collect(), agents: Agents::default() })),
             ended: ended.map(|r| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(2000), r.to_string())),
             last_screen: None }
     }
