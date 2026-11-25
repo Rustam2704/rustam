@@ -67,6 +67,10 @@ pub struct WindowState {
     pub window_size: Option<[u32; 2]>,
     /// The work area showed the project overview page rather than a tab (`selected_tab` is kept meanwhile).
     pub overview_active: bool,
+    /// The full width of the questions panel right of the terminal, logical points, once the owner has dragged it; none
+    /// means the default. Written only when set, so a window that does not know the field reads the file as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ask_width: Option<f32>,
 }
 
 impl WindowState {
@@ -114,6 +118,7 @@ impl Default for WindowState {
             selected_tab: BTreeMap::new(),
             window_size: None,
             overview_active: false,
+            ask_width: None,
         }
     }
 }

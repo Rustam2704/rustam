@@ -23,7 +23,7 @@ fn field_pos_by(editor: &Editor, spec: &TextSpec, width: Option<i32>, scale: u32
 /// editor's without the characters `hidden` (the composer's thumbnail anchors: a picture or nothing in their place), with the
 /// input method's preview at the caret (the caret's mark adds no text). A place inside the preview is the caret's; a place at
 /// hidden characters is after them.
-pub(super) fn editor_byte(editor: &Editor, hidden: impl Fn(char) -> bool, at: usize) -> usize {
+pub(in crate::ui) fn editor_byte(editor: &Editor, hidden: impl Fn(char) -> bool, at: usize) -> usize {
     let full = editor.lines().join("\n");
     let caret = text_offset(editor.lines(), editor.caret()).min(full.len());
     let shown = |s: &str| s.chars().filter(|c| !hidden(*c)).map(char::len_utf8).sum::<usize>();

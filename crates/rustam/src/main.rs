@@ -310,6 +310,9 @@ fn start() -> Result<(), Box<dyn Error>> {
         }
         let mut ui = Ui::with_places(places.clone(), Model::sample(), ui_stats.clone(), render_stats.clone(), script);
         ui.freeze_anim = options.freeze_anim;
+        // The sessions' questions (`rustam-ctl ask`) are in the state folder beside the window's file; the sample reads them
+        // too, so a rig with its own state folder shows them beside its live session.
+        ui.set_ask_root(rustam_data::ask::ask_root(&|name| std::env::var_os(name)).ok());
         if let Some(state) = state {
             ui.open_state(state);
             ui.live_data(options.instance.is_none());
