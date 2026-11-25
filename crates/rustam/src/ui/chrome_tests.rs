@@ -235,7 +235,7 @@ fn the_arcs_run_clockwise_from_the_top_in_the_colour_of_their_level() {
     picture.set(arcs);
     let pixmap = picture.pixmap(28).unwrap();
     let at = |x, y| { let p = pixmap.pixel(x, y).unwrap(); (p.red(), p.green(), p.blue(), p.alpha()) };
-    assert_eq!(at(16, 2), (232, 197, 71, 255), "just right of the top: the model's share, yellow (70%)");
+    assert_eq!(at(16, 2), (242, 223, 153, 255), "just right of the top: the model's share, light yellow (70%: yellow lightened 45% towards white)");
     assert_eq!(at(2, 14), (42, 42, 42, 255), "left of the centre: the track");
     assert_eq!(at(14, 14).3, 0, "the middle is clear");
 }
@@ -286,7 +286,7 @@ fn the_sample_window_asks_for_nothing_and_shows_a_made_up_account_and_two_limits
     assert!(has(&ui, "Sample User") && has(&ui, "Max") && has(&ui, "S"));
     ui.run_script(ScriptAction::UsageOpen, &mut cx);
     assert!(ui.usage.asked.is_empty());
-    assert!(has(&ui, "Week") && has(&ui, "Fable") && has(&ui, "67%") && has(&ui, "82%") && !has(&ui, "5h"), "Claude's week and Fable, no 5-hour window");
+    assert!(has(&ui, "Week") && has(&ui, "Fable") && has(&ui, "77%") && has(&ui, "89%") && !has(&ui, "5h"), "Claude's week and Fable, no 5-hour window");
     assert!(has(&ui, "Antigravity · main") && has(&ui, "Claude+GPT Week") && has(&ui, "0%"));
     let places = ui.places().clone();
     ui.account.ask(&places);
