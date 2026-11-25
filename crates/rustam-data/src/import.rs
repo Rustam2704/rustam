@@ -43,7 +43,7 @@ fn copy_synced(from: &Path, to: &Path) -> io::Result<()> {
 
 /// `rename(2)` that fails with `AlreadyExists` instead of replacing `to` (`renameat2` with `RENAME_NOREPLACE`): a
 /// plain rename of a directory replaces an empty directory in its place.
-fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     let c = |p: &Path| CString::new(p.as_os_str().as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
     let (from, to) = (c(from)?, c(to)?);
     // SAFETY: both are valid NUL-terminated strings that live through the call.
