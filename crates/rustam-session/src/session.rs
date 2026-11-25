@@ -255,6 +255,8 @@ impl Session {
                             read_stat(parent).ok().map(|(_, ppid)| ppid)
                         }
                     }),
+                command: read_cmdline(pid),
+                age: read_age(pid),
             })
             .collect();
         Ok(Alive {
@@ -394,6 +396,24 @@ fn read_stat(pid: u32) -> io::Result<(String, u32)> {
     Ok((text[start + 1..end].to_owned(), ppid))
 }
 
+/// The command line of a live process, its arguments joined by spaces (empty when it has none or is gone).
+fn read_cmdline(pid: u32) -> String {
+    let Ok(raw) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return String::new() };
+    raw.split(|b| *b == 0).filter(|a| !a.is_empty()).map(String::from_utf8_lossy).collect::<Vec<_>>().join(" ")
+}
+
+/// How many seconds a live process has lived: the machine's uptime less its start (`/proc/<pid>/stat` field 22, in clock
+/// ticks since boot).
+fn read_age(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let start: u64 = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().nth(19)?.parse().ok()?;
+    let uptime: f64 = std::fs::read_to_string("/proc/uptime").ok()?.split_whitespace().next()?.parse().ok()?;
+    // SAFETY: sysconf reads a constant of the system and has no preconditions.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if ticks <= 0 { return None; }
+    Some((uptime - start as f64 / ticks as f64).max(0.0) as u64)
+}
+
 /// The parent of a live process, from `/proc`.
 pub fn parent_of_pid(pid: u32) -> Option<u32> {
     read_stat(pid).ok().map(|(_, ppid)| ppid)
@@ -418,6 +438,20 @@ fn detached(mut pid: u32, root: u32, mut parent: impl FnMut(u32) -> Option<u32>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The list says what a process is (its command line) and how long it has lived.
+    #[test]
+    fn a_process_of_the_list_has_its_command_line_and_its_age() {
+        let child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut child = Reaped(child);
+        assert_eq!(read_cmdline(child.0.id()), "sleep 30");
+        assert!(read_age(child.0.id()).is_some_and(|age| age < 30), "{:?}", read_age(child.0.id()));
+        assert!(read_age(std::process::id()).is_some());
+        assert!(read_cmdline(u32::MAX).is_empty() && read_age(u32::MAX).is_none(), "a process that is gone");
+        child.0.kill().unwrap();
+    }
+    /// A child killed and reaped when the test lets it go, also when an assertion fails.
+    struct Reaped(std::process::Child);
+    impl Drop for Reaped { fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); } }
     #[test]
     fn a_view_from_the_sessions_own_job_is_refused() {
         let procs = [4100, 4101, 4150];

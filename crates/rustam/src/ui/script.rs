@@ -11,7 +11,7 @@ use super::text::TextMeasure;
 use super::view::{PROJECT_SCROLL, READER_SCROLL};
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave, Key(KeyStep), Mods(Modifiers), ImportRetry, ImportQuit }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarStop(usize), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave, Key(KeyStep), Mods(Modifiers), ImportRetry, ImportQuit }
 /// A scripted left-button step in logical window coordinates; it goes through the same input route as the real pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PointerStep { Press, Move, Release }
@@ -151,7 +151,8 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["dialog-program", "claude"] => Ok(ScriptAction::DialogProgram(new_session::Program::Claude)),
             ["resume-tab"] => Ok(ScriptAction::ResumeTab),
             ["drop-tab"] => Ok(ScriptAction::DropTab),
-            ["who-alive"] => Ok(ScriptAction::Bar(bar::Act::Who)),
+            // `stop-process N`: "Stop" of the N-th process (from 1) of the list under the bar.
+            ["stop-process", n] => n.parse().map(ScriptAction::BarStop).map_err(|_| format!("invalid process number: {n}")),
             ["close-session"] => Ok(ScriptAction::Bar(bar::Act::Close)),
             // `quit`: Ctrl+Q — the window leaves as by its close button.
             ["quit"] => Ok(ScriptAction::Quit),
@@ -372,6 +373,7 @@ impl Ui {
             ScriptAction::ResumeTab => if self.resume_tab(cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::DropTab => if self.drop_tab(cx) { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
             ScriptAction::Bar(act) => if self.bar_do(act, cx) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::BarStop(n) => if self.bar_stop_nth(n, cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::BarTool(tool) => if self.bar_tool(tool, cx) { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ReadTab => if self.read_tab(cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ScrollProjects(dy) => {

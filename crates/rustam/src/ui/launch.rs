@@ -160,7 +160,8 @@ fn reason_words(reason: &str, state: Option<&ProgramState>) -> String {
 /// `reader`: the reader row of the start that came up or failed (`Waiting::reader`); `toast`: an error to tell.
 #[derive(Default)]
 /// `started`: a new session (not a resume, a branch or an attach) came up: its folder and name, to be counted.
-pub struct Absorbed { changed: bool, came_up: bool, failed: bool, reader: Option<u64>, toast: Option<String>, started: Option<(PathBuf, String)> }
+/// `closed`: the shown tab's session went because the owner closed it; the selection leaves it (`settle`).
+pub struct Absorbed { changed: bool, came_up: bool, failed: bool, reader: Option<u64>, toast: Option<String>, started: Option<(PathBuf, String)>, closed: bool }
 
 /// A tab to select as soon as its row exists. `by_owner`: the owner asked for it (the "+" button), so the
 /// terminal takes the focus; otherwise it is the tab of the last run, returned without taking anything.
@@ -1077,7 +1078,19 @@ impl Ui {
                     self.launch_failed(&waiting, "Could not start the session: it ended before it came up".to_owned(), &mut out);
                 }
                 self.answers_lost(id, "the session ended", &mut out);
+                let by_owner = self.state.bars.closed_by_owner(id);
                 self.state.bars.forget(id);
+                // The owner closed it from this window: its tab goes with it, as a closed reader tab goes. No last screen
+                // and no card stay; its conversation is in the column's saved ones, read only when the owner picks it.
+                if by_owner {
+                    let shown = self.selected_tab_session().as_deref() == Some(id.as_str());
+                    self.write(|w| w.remove_tab(id));
+                    self.link.dead.retain(|d| d.tab.session != *id);
+                    if self.state.held.as_ref().is_some_and(|h| h.session == *id) { self.state.held = None; }
+                    out.closed = shown;
+                    out.changed = true;
+                    return out;
+                }
                 let stored = self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == *id)).cloned();
                 // A session this window did not start (`rustam-ctl run`) has no tab in the file. Ended while this window
                 // showed it, it becomes a tab of this window now, so its last screen stays with the strip "Session ended"
@@ -1137,6 +1150,12 @@ impl Ui {
         if absorbed.failed { self.reader_start_failed(absorbed.reader, cx); }
         if let Some(why) = absorbed.toast { self.toast_error(why, cx); }
         if let Some((cwd, name)) = absorbed.started { self.record_started(cwd, name, cx); }
+        // The closed tab was the shown one: the project's overview is shown, as after "Close" of a reader tab.
+        if absorbed.closed {
+            self.reselect(cx, |s| s.session = None);
+            self.persist_tab();
+            self.sync_pane(false);
+        }
         if absorbed.came_up {
             // The message of the composer is on its way into the new session: the field is empty now (only the field
             // whose message this start carries; another start coming up leaves a draft alone).
@@ -1402,6 +1421,24 @@ mod tests {
         assert!(card.ended && card.tip == format!("{P}\nc-live"), "{card:?}");
         let dormant = ui.model.sessions.iter().find(|s| s.id == stable_id("t-card")).and_then(|s| s.card.clone()).unwrap();
         assert!(!dormant.ended);
+    }
+    /// The owner's word 25.11: a live session closed by the owner goes at once from the live ones; its tab leaves no card,
+    /// no last screen and no reader, and the project's overview is shown. A session that ended by itself keeps its card.
+    #[test]
+    fn a_session_the_owner_closed_takes_its_tab_with_it() {
+        let (mut ui, mut cx, _, path, sent, _) = reading_window("o-misc-owner-close");
+        assert!(ui.bar_do(super::super::bar::Act::Close, &mut cx));
+        let only = rustam_proto::Alive { time: "12:00:00".into(), processes: vec![rustam_proto::Process { pid: 10, comm: "claude".into(), detached: false, ..Default::default() }], agents: Agents::default() };
+        ui.session_event(SessionEvent::Alive("t-live".into(), only), &mut cx);
+        assert!(matches!(sent.borrow().last(), Some((to, Message::End(_))) if to == "t-live"), "only the program is alive: the close goes");
+        let mut model = ui.model.clone();
+        model.sessions.retain(|s| s.terminal.as_deref() != Some("t-live") && s.card.is_none());
+        ui.session_news(Some(model), vec![SessionEvent::Removed("t-live".into(), None)], &mut cx);
+        assert!(ui.link.dead_sessions().iter().all(|s| *s != "t-live") && ui.state.held.is_none(), "no card and no last screen");
+        assert!(ui.model.sessions.iter().all(|s| s.id != stable_id("t-live")), "the row is gone from the live ones");
+        assert_eq!(ui.state.selected_session, None, "the overview is shown");
+        ui.flush_state();
+        assert!(saved(&path).tabs.iter().all(|t| t.session != "t-live"), "the tab left the file");
     }
     /// The window of `window` whose live tab `t-live` (conversation `c-live`) has the transcript the store found, that tab
     /// chosen; sends to the sessions recorded. (u-t4)
@@ -1782,7 +1819,6 @@ mod tests {
         assert!(ui.state.bars.get("t-live").is_some_and(|e| !e.inflight), "the close waits no more");
         assert!(has_text(&ui.root, "Disconnected: eof. Press Enter to reconnect"));
         assert!(node(&ui.root, super::super::bar::Act::Close.key()).is_some_and(|b| b.behave.disabled), "nothing can be sent now");
-        assert!(!ui.bar_do(super::super::bar::Act::Who, &mut cx));
         // Enter: one try; it failed, so the mark stays with the reason and a toast says why.
         enter(&mut ui, &mut cx, false);
         assert_eq!(tries.borrow().as_slice(), ["t-live"]);
