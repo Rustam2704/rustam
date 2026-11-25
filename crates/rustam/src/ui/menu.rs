@@ -439,6 +439,14 @@ impl Ui {
     /// the point (a menu already open is replaced, as for the rows).
     /// Both are taken as in `--attach` (`node_host::Overlays::asked`).
     pub(super) fn pane_asked(&mut self, ask: crate::term::Ask, cx: &mut Cx) {
+        // A picture pasted into the terminal: the window saves it as the composer's (on the reader's worker) and gives the
+        // node its path when it is saved (`reader_wake`).
+        if let crate::term::Ask::Picture { mime, bytes } = ask {
+            let Some(session) = self.pane.as_ref().map(|open| open.session.clone()) else { return };
+            self.reader.save_for_terminal(session, mime, bytes);
+            self.reader_wake(cx);
+            return;
+        }
         if self.overlays().asked(ask, cx.now()) { self.rebuild(cx); }
     }
     /// The menu of the reader's text at the point `at` (device pixels), as the GTK view of the old hub's reader had it: Copy
@@ -1223,7 +1231,7 @@ mod tests {
         assert_eq!((m.x, m.y), ((t.x + 40 - m.w / 2).max(0), t.y + 40), "centred under the point");
         // the release lands on the menu's top edge, above its first item: it is no click on it
         press(&mut ui, &mut cx, at, 0x111, false);
-        assert!(ui.menu.is_some() && cx.take_pastes().is_empty() && cx.take_copies().is_empty());
+        assert!(ui.menu.is_some() && cx.take_picture_pastes().is_empty() && cx.take_copies().is_empty());
         // the pointer moves over the terminal under the open menu: it does not reach the node (no held button)
         ui.event(InputEvent::PointerMove { x: at.0 + 300.0, y: at.1 + 300.0 }, &mut cx);
         assert!(!ui.route.grab);
@@ -1231,7 +1239,7 @@ mod tests {
         let (x, y) = { let b = ui.laid.get(item_key(1)).unwrap().rect; (f64::from(b.x + b.w / 2), f64::from(b.y + b.h / 2)) };
         press(&mut ui, &mut cx, (x, y), 0x110, true);
         press(&mut ui, &mut cx, (x, y), 0x110, false);
-        assert_eq!(cx.take_pastes(), [Board::Clipboard]);
+        assert_eq!(cx.take_picture_pastes(), [Board::Clipboard]);
         assert!(ui.menu.is_none());
     }
     #[test]
