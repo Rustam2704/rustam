@@ -353,6 +353,9 @@ pub enum Anchor {
     NodeRect(Key),
     /// A rectangle the builder knows (a tooltip's: the pointer and the cursor under it); it flips as a node's does.
     Rect(RectPx),
+    /// The middle of the window: the box stands centred in both axes (a GTK dialog over its parent), moved inside the
+    /// window when it is larger. `prefer` does not apply.
+    Centre,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Side {
@@ -802,6 +805,14 @@ impl Context<'_> {
                     let overlay = child.overlay.expect("checked");
                     let desired = self.intrinsic(child, None);
                     let anchor = match overlay.anchor {
+                        // An anchor of no size at the place that centres the box: below it the box fits the window
+                        // whenever it is not larger, and when it is, `overlay_rect` moves it in as any other box.
+                        Anchor::Centre => RectPx {
+                            x: self.window.x.saturating_add((self.window.w.saturating_sub(desired.w)) / 2),
+                            y: self.window.y.saturating_add((self.window.h.saturating_sub(desired.h)) / 2),
+                            w: 0,
+                            h: 0,
+                        },
                         Anchor::Point(p) => RectPx {
                             x: p.x,
                             y: p.y,
