@@ -9,6 +9,7 @@ use std::{env, path::PathBuf};
 #[cfg(test)]
 use rustam_proto::unit::PropValue;
 use rustam_client::launch::is_claude;
+use rustam_data::ask;
 #[cfg(test)]
 use rustam_client::launch::add_environment;
 
@@ -19,6 +20,8 @@ enum Command {
     Ls { json: bool },
     End { id: String, all: bool },
     Paste { id: String, text: String },
+    /// `source` is a file path or `-` (stdin); without `session` the session is `RUSTAM_SESSION`.
+    Ask { source: String, session: Option<String> },
     PluginDir,
     Help,
 }
@@ -70,6 +73,25 @@ fn parse(args: &[String]) -> Result<Command, String> {
             Ok(Command::End { id: rest[0].clone(), all: rest.len() == 2 }),
         "paste" if rest.len() == 2 && names::valid_id(&rest[0]) && !rest[1].is_empty() =>
             Ok(Command::Paste { id: rest[0].clone(), text: rest[1].clone() }),
+        "ask" => {
+            let (mut source, mut session) = (None, None);
+            let mut pos = 0;
+            while pos < rest.len() {
+                match rest[pos].as_str() {
+                    "--session" => {
+                        let value = rest.get(pos + 1).filter(|s| ask::valid_session(s)).ok_or("ask: --session requires a session id")?;
+                        session = Some(value.clone());
+                        pos += 2;
+                    }
+                    other if source.is_none() && !other.is_empty() && (other == "-" || !other.starts_with('-')) => {
+                        source = Some(other.to_owned());
+                        pos += 1;
+                    }
+                    other => return Err(format!("invalid ask argument: {other}")),
+                }
+            }
+            Ok(Command::Ask { source: source.ok_or("ask requires a file (or - for stdin)")?, session })
+        }
         "plugin-dir" if rest.is_empty() => Ok(Command::PluginDir),
         _ => Err(format!("invalid {command} command or arguments")),
     }
@@ -101,7 +123,7 @@ pub(crate) mod exit {
 }
 
 fn help_text() -> String {
-    let mut text = format!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n               start a session and attach to it; prints the session id on stdout\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code {} if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  paste ID TEXT   put TEXT into Claude Code's input box of the session (refused when the box is not on screen)\n  plugin-dir   create the Claude Code plugin and print its directory\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n\nExit codes:\n  0      done (attach: also when the session ended or another terminal took the view)\n",
+    let mut text = format!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n               start a session and attach to it; prints the session id on stdout\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code {} if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  paste ID TEXT   put TEXT into Claude Code's input box of the session (refused when the box is not on screen)\n  ask FILE|- [--session ID]   give the owner a set of questions (JSON from FILE or stdin) in the window;\n                              the session is $RUSTAM_SESSION without --session; prints the set id on stdout\n  plugin-dir   create the Claude Code plugin and print its directory\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n\nExit codes:\n  0      done (attach: also when the session ended or another terminal took the view)\n",
         exit::BUSY);
     for (code, meaning) in exit::LIST { text.push_str(&format!("  {code:<6} {meaning}\n")) }
     text.push_str("  128+N  attach stopped by signal N (SIGHUP and SIGTERM leave the session running and give 0)\n");
@@ -157,6 +179,29 @@ fn run(name: Option<String>, project: Option<String>, detach: bool, nested: bool
     if detach { Ok(0) } else { session::attach(&id, &session::AttachOptions { resize: true, no_take: false, nested }) }
 }
 
+/// `ask`: the set read from `source` (`-` is `input`) is written under the root `env` gives, for the session given or
+/// `RUSTAM_SESSION`; its id goes to `out`. No session is a wrong command line; a set that is not valid is an error.
+fn ask_command(source: &str, session: Option<String>, env: &impl Fn(&str) -> Option<std::ffi::OsString>,
+    input: &mut impl std::io::Read, out: &mut impl std::io::Write, now: std::time::SystemTime) -> Result<i32, String> {
+    let session = session.or_else(|| env("RUSTAM_SESSION").and_then(|s| s.into_string().ok()).filter(|s| !s.is_empty()));
+    let Some(session) = session else {
+        return session::say(exit::USAGE, "ask: no session: run it inside a rustam session or give --session ID");
+    };
+    if !ask::valid_session(&session) { return session::say(exit::USAGE, &format!("ask: invalid session id {session:?}")) }
+    let bytes = if source == "-" {
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes).map_err(|e| format!("ask: stdin: {e}"))?;
+        bytes
+    } else {
+        std::fs::read(source).map_err(|e| format!("ask: {source}: {e}"))?
+    };
+    let set = ask::parse_input(&bytes).map_err(|e| format!("ask: {e}"))?;
+    let root = ask::ask_root(env).map_err(|e| format!("ask: {e}"))?;
+    let id = ask::write_set(&root, &session, &set, now).map_err(|e| format!("ask: {}: {e}", root.join(&session).display()))?;
+    print_id(&id, out)?;
+    Ok(0)
+}
+
 fn execute(command: Command) -> Result<i32, String> {
     match command {
         Command::Help => { print!("{}", help_text()); Ok(0) }
@@ -165,6 +210,8 @@ fn execute(command: Command) -> Result<i32, String> {
         Command::Ls { json } => systemd::list_sessions(json),
         Command::End { id, all } => session::end(&id, all),
         Command::Paste { id, text } => session::paste(&id, &text),
+        Command::Ask { source, session } =>
+            ask_command(&source, session, &|key| env::var_os(key), &mut std::io::stdin(), &mut std::io::stdout(), std::time::SystemTime::now()),
         Command::PluginDir => { println!("{}", plugin::plugin_dir()?.display()); Ok(0) }
     }
 }
@@ -267,6 +314,49 @@ mod tests {
         codes.dedup();
         assert_eq!(codes.len(), exit::LIST.len());
         assert!(!codes.contains(&0) && codes.iter().all(|code| *code < 128));
+    }
+    #[test]
+    fn parse_ask() {
+        assert_eq!(parse(&args(&["ask", "f.json"])), Ok(Command::Ask { source: "f.json".into(), session: None }));
+        assert_eq!(parse(&args(&["ask", "-", "--session", "abc"])), Ok(Command::Ask { source: "-".into(), session: Some("abc".into()) }));
+        assert_eq!(parse(&args(&["ask", "--session", "abc", "f.json"])), Ok(Command::Ask { source: "f.json".into(), session: Some("abc".into()) }));
+        let never = |_: Command| -> Result<i32, String> { panic!("a wrong command line must not run anything") };
+        for wrong in [&["ask"][..], &["ask", "--session", "abc"], &["ask", "f.json", "--session"], &["ask", "f", "--session", "../x"],
+            &["ask", "a", "b"], &["ask", "--bogus"]] {
+            assert!(matches!(outcome(&args(wrong), never), Err(Failure::Usage(_))), "{wrong:?}");
+        }
+    }
+    #[test]
+    fn ask_writes_one_set_under_the_state_root_and_prints_its_id() {
+        let dir = rustam_testdir::TestDir::new("ctl-ask", "run");
+        let state = dir.to_path_buf();
+        let env = |session: Option<&'static str>| {
+            let state = state.clone();
+            move |key: &str| match key {
+                "XDG_STATE_HOME" => Some(state.clone().into_os_string()),
+                "RUSTAM_SESSION" => session.map(Into::into),
+                _ => None,
+            }
+        };
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_000);
+        let json = br#"{"title": "T", "questions": [{"short": "Which?", "options": ["a", "b"]}]}"#;
+        let mut out = Vec::new();
+        assert_eq!(ask_command("-", None, &env(Some("sess1")), &mut &json[..], &mut out, now), Ok(0));
+        assert_eq!(out, b"1700000000000-000\n");
+        let root = state.join("rustam/ask");
+        let (sets, log) = ask::read_sets(&root, "sess1");
+        assert!(log.is_empty(), "{log:?}");
+        assert_eq!(sets.len(), 1);
+        assert_eq!((sets[0].id.as_str(), sets[0].title.as_deref(), sets[0].questions[0].options.len()), ("1700000000000-000", Some("T"), 2));
+        let file = dir.join("set.json");
+        std::fs::write(&file, json).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(ask_command(file.to_str().unwrap(), Some("other".into()), &env(Some("sess1")), &mut &b""[..], &mut out, now), Ok(0));
+        assert_eq!(ask::read_sets(&root, "other").0.len(), 1, "--session wins over RUSTAM_SESSION");
+        assert_eq!(ask_command("-", None, &env(None), &mut &json[..], &mut Vec::new(), now), Ok(exit::USAGE), "no session is a usage error");
+        assert_eq!(ask_command("-", None, &env(Some("sess1")), &mut &br#"{"questions": []}"#[..], &mut Vec::new(), now),
+            Err("ask: no questions: \"questions\" must list at least one".into()));
+        assert_eq!(ask::read_sets(&root, "sess1").0.len(), 1, "nothing written for a wrong set");
     }
     #[test]
     fn run_prints_the_session_id_on_stdout() {

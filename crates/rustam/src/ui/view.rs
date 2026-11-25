@@ -49,13 +49,19 @@ pub struct ViewState {
     pub sessions_open: bool,
     /// The last screen of a session that ended while its terminal was shown: the node keeps it (see `launch.rs`).
     pub held: Option<Held>,
+    /// The questions panel (`ask.rs`): the number of questions each session waits answers to (by its id), the panel's full
+    /// width (the owner's, kept in the state file) and whether it stands right of the shown terminal. Made from the
+    /// panel's owner before every layout (`Ui::ask_prepare`).
+    pub asks: std::collections::BTreeMap<String, usize>,
+    pub ask_width: f32,
+    pub ask_open: bool,
 }
 /// A session whose unit is gone while the window's terminal node still shows its last screen. Set when the session of
 /// the node is `Removed`, cleared when the node goes (another row is chosen): from then on the tab is its card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, held: None } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false } }
 }
 impl ViewState {
     pub fn projects_column(&self) -> Column { Column { width: self.project_width, folded: self.project_folded } }
@@ -69,14 +75,40 @@ impl ViewState {
         let px = |logical: f32| rustam_tree::logical_px(logical, self.scale120);
         let (projects, sessions) = self.shown_columns();
         let projects = if self.projects_hidden { 0 } else { px(projects.shown()) + px(DIVIDER) };
-        (self.viewport.w - projects - px(sessions.shown()) - px(DIVIDER)).max(0)
+        let ask = if self.ask_open { px(self.shown_ask()) + px(DIVIDER) } else { 0 };
+        (self.viewport.w - projects - px(sessions.shown()) - px(DIVIDER) - ask).max(0)
     }
     /// The widest `own` may be: what the other visible column (as shown) and the dividers leave, less the work area's share.
     pub fn widest(&self, projects: bool) -> f32 {
         let (shown_projects, shown_sessions) = self.shown_columns();
         let (other, dividers) = if projects { (shown_sessions.shown(), 2.0 * DIVIDER) }
             else if self.projects_hidden { (0.0, DIVIDER) } else { (shown_projects.shown(), 2.0 * DIVIDER) };
-        self.logical_width() - other - dividers - MIN_WORK
+        self.logical_width() - other - dividers - self.work_least() - self.ask_part()
+    }
+    /// The questions panel with its divider, as shown (0 without it).
+    fn ask_part(&self) -> f32 { if self.ask_open { self.shown_ask() + DIVIDER } else { 0.0 } }
+    /// The least the work area keeps: `MIN_WORK`, and beside the questions panel what the bar over the terminal needs
+    /// (`ask::WORK_LEAST`), so the panel never pushes the bar's buttons past the window's edge.
+    fn work_least(&self) -> f32 { if self.ask_open { super::ask::WORK_LEAST.max(MIN_WORK) } else { MIN_WORK } }
+    /// The questions panel's width on the screen: its full width while the two columns as the owner left them and the
+    /// work area's least leave room for it; else it gives first, down to `MIN_WIDTH`, and the columns give after it
+    /// (`shown_columns`); below that the panel is as wide as the columns at their least leave, so the work area keeps
+    /// `MIN_WORK` in any window.
+    pub fn shown_ask(&self) -> f32 {
+        if !self.ask_open { return 0.0; }
+        let (projects, sessions) = (self.projects_column(), self.sessions_column());
+        let least = |c: Column| if c.folded { c.shown() } else { FULL_MIN };
+        let (p_shown, p_least, dividers) = if self.projects_hidden { (0.0, 0.0, 2.0 * DIVIDER) } else { (projects.shown(), least(projects), 3.0 * DIVIDER) };
+        let room = |columns: f32| self.logical_width() - dividers - self.work_least() - columns;
+        let with_columns = room(p_shown + sessions.shown());
+        let width = if with_columns >= super::ask::MIN_WIDTH { self.ask_width.min(with_columns) } else { super::ask::MIN_WIDTH.min(room(p_least + least(sessions))) };
+        width.max(0.0)
+    }
+    /// The widest the panel may be dragged: what the columns as shown and the dividers leave, less the work area's least.
+    pub fn widest_ask(&self) -> f32 {
+        let (projects, sessions) = self.shown_columns();
+        let (p, dividers) = if self.projects_hidden { (0.0, 2.0 * DIVIDER) } else { (projects.shown(), 3.0 * DIVIDER) };
+        self.logical_width() - dividers - self.work_least() - p - sessions.shown()
     }
     /// The two columns (projects, sessions) as the window shows them — the one place this is derived. The saved widths
     /// (`project_width`, `session_width`: the owner's wish, written to the state file) are narrowed so the work area
@@ -86,7 +118,7 @@ impl ViewState {
     pub fn shown_columns(&self) -> (Column, Column) {
         let (mut projects, mut sessions) = (self.projects_column(), self.sessions_column());
         let (projects_shown, dividers) = if self.projects_hidden { (0.0, DIVIDER) } else { (projects.shown(), 2.0 * DIVIDER) };
-        let mut excess = projects_shown + sessions.shown() - (self.logical_width() - dividers - MIN_WORK);
+        let mut excess = projects_shown + sessions.shown() + self.ask_part() - (self.logical_width() - dividers - self.work_least());
         for (column, visible) in [(&mut sessions, true), (&mut projects, !self.projects_hidden)] {
             if excess <= 0.0 || column.folded || !visible { continue; }
             let give = (column.width - FULL_MIN).clamp(0.0, excess);
@@ -193,7 +225,7 @@ fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
     let place = |key: Key, h: f32| { let mut n = Node::new(key, Kind::Row); n.size.w = fill(); n.size.h = fixed(h); (h, n) };
     let tall = |mut n: Node| { n.size.h = fixed(SESSION_ROW_H); (SESSION_ROW_H, n) };
     let mut out = vec![place(Key::from_text("overview"), OVERVIEW_ROW_H)];
-    let letters = |s: &SessionRow| tall(rail_letters(session_key(s.id), &s.name, s.status, state.selected_session == Some(s.id)));
+    let letters = |s: &SessionRow| tall(super::ask::with_row_badge(rail_letters(session_key(s.id), &s.name, s.status, state.selected_session == Some(s.id)), asks_of(state, s)));
     let (open, saved, delegates) = column_groups(model, state);
     out.push((HEAD_H, open_band()));
     out.extend(open.into_iter().map(letters));
@@ -268,6 +300,8 @@ fn note_row(key: Key, label: &str) -> Node {
     n.size.h = fixed(ROW_H); n.style.padding = Edges { left: 12.0, top: 12.0, right: 8.0, bottom: 0.0 };
     n
 }
+/// The number of questions the row's session waits answers to (its mark, `ask::with_row_badge`).
+fn asks_of(state: &ViewState, row: &SessionRow) -> usize { row.terminal.as_deref().and_then(|t| state.asks.get(t)).copied().unwrap_or(0) }
 /// The height of a row of the session column (the old hub's `row_height`, `workspace.rs:33`: 58, the overview 44); the
 /// rail's rows are as high (`session_rail_entries`).
 pub(super) const SESSION_ROW_H: f32 = 58.0;
@@ -309,7 +343,8 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         let mut item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
         // The old hub's tooltip of a session row is its first line (`workspace.rs:498`); a mark's tip takes its place below.
         item.behave.tooltip = Some(s.name.clone());
-        session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H)
+        let (h, shaped) = session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H);
+        (h, super::ask::with_row_badge(shaped, asks_of(state, s)))
     };
     // "Open" is there always, with nothing under it too, as "Sessions" below (the old hub's `workspace.rs:402` puts its
     // band before it looks at the tabs).
@@ -511,6 +546,8 @@ pub struct Chrome {
     pub reorder: super::reorder::Lanes,
     /// The size in device pixels of the picture of the shown card's last screen (`card_screen.rs`), when there is one.
     pub card_screen: Option<(u32, u32)>,
+    /// The questions panel right of the shown terminal and its button over it (made by `ask.rs`), when there are questions.
+    pub ask: Option<Node>, pub ask_button: Option<Node>,
 }
 /// The tooltip of the session column's "+": the old hub's header button "New session" (`window.rs:117`), which this
 /// "+" stands in for (its own column "+" said only "New session", `workspace.rs:89`).
@@ -647,9 +684,14 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
         // A live rustam session has its bar over the terminal; a held last screen has the strip "Session ended" over it.
         root.children.push(match (selected_row(model, state), &state.held) {
             (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, held.can_resume),
-            (Some(row), _) => bar::work_column(row, state.bars.get(id), term),
+            (Some(row), _) => bar::work_column(row, state.bars.get(id), term, chrome.ask_button.take()),
             (None, _) => term,
         });
+        // The questions of the session, in a third column right of the work area.
+        if let Some(ask) = chrome.ask.take() {
+            root.children.push(divider(super::ask::divider_key()));
+            root.children.push(ask);
+        }
         return root;
     }
     if let Some(node) = reader { root.children.push(node); return root; }

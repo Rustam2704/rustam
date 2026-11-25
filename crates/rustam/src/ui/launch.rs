@@ -293,6 +293,7 @@ impl Ui {
         let defaults = super::view::ViewState::default();
         self.state.set_projects_column(Column::restored(saved.project_width, saved.project_folded, defaults.project_width));
         self.state.set_sessions_column(Column::restored(saved.session_width, saved.session_folded, defaults.session_width));
+        self.state.ask_width = saved.ask_width.filter(|w| w.is_finite() && *w >= super::ask::MIN_WIDTH).unwrap_or(super::ask::WIDTH);
         self.state.projects_hidden = saved.projects_hidden;
         self.link.store = Some(store);
         self.link.notes.open = error;
@@ -301,6 +302,8 @@ impl Ui {
     }
     /// The window began to watch the sessions: `live` are those it is connected to (`None`: it cannot watch, nothing is judged dead).
     pub fn sessions_up(&mut self, live: Option<Vec<String>>) {
+        // The questions of sessions that are not running any more go with their folders.
+        if let Some(live) = &live { self.ask_live(live); }
         self.link.live_at_start = live;
         self.check_dead_at_start();
     }
@@ -541,10 +544,13 @@ impl Ui {
     /// The widths, the folds and the hidden panel go to the file (once per finished change: a button, F9, the end of a drag).
     pub fn persist_columns(&mut self) -> bool {
         let (p, s, hidden) = (self.state.projects_column(), self.state.sessions_column(), self.state.projects_hidden);
+        let ask = self.state.ask_width;
         self.write(|w| {
             w.project_width = p.width; w.project_folded = p.folded;
             w.session_width = s.width; w.session_folded = s.folded;
             w.projects_hidden = hidden;
+            // The questions panel's width is written once the owner has set one.
+            if w.ask_width.is_some() || ask != super::ask::WIDTH { w.ask_width = Some(ask); }
         })
     }
     /// The chosen tab of the project and whether the project's overview is shown go to the file. The overview keeps the
@@ -1051,6 +1057,7 @@ impl Ui {
         for event in events {
             if let SessionEvent::Pasted(id, answer) = event {
                 let (ask, refused) = (answer.id, answer.refused.is_some());
+                self.ask_pasted(&id, &answer, cx);
                 self.paste_answered(&id, answer, cx);
                 self.reader_sent_answered(&id, ask, refused, cx);
             }
@@ -1159,6 +1166,7 @@ impl Ui {
                 self.answers_lost(id, "the session ended", &mut out);
                 let by_owner = self.state.bars.closed_by_owner(id);
                 self.state.bars.forget(id);
+                self.ask_session_gone(id);
                 // The owner closed it from this window: its tab goes with it, as a closed reader tab goes. No last screen
                 // and no card stay; its conversation is in the column's saved ones, read only when the owner picks it.
                 if by_owner {
