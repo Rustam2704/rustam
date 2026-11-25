@@ -176,6 +176,13 @@ impl Painter for CanvasPainter<'_, '_> {
             square(self.canvas, clip, (x0, y0), side, pixmap, opacity * f32::from(tint.a) / 255.0);
             return;
         }
+        if let Some(arrow) = super::icons::Arrow::of(&spec.source) {
+            // A menu's arrow: drawn at the leaf's own size, its edge as wide as the menu's (`stroke`).
+            let scale120 = self.scale120;
+            let Some(pixmap) = self.icons.as_deref_mut().and_then(|icons| icons.arrow(arrow, rect.w.max(1) as u32, rect.h.max(1) as u32, scale120)) else { return };
+            self.canvas.with_clip(clip, |canvas| canvas.blend_picture(app_rect(rect), pixmap, opacity));
+            return;
+        }
         if let ImageSource::Theme(text) = &spec.source && let Some((name, glyph)) = super::theme_icons::decode(text) {
             self.symbol(rect, clip, name, glyph, spec.tint.unwrap_or(super::widgets::TEXT), opacity);
             return;

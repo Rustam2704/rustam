@@ -706,7 +706,11 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let mut session_head = Node::new(Key::from_text("session-top-clip"), Kind::Clip);
     session_head.size.w = fill(); session_head.size.h = fixed(TOP_H);
     session_head.children.push(session_top);
-    let mut sessions_panel = panel(Key::from_text("sessions-panel"), Some(state.shown_columns().1.shown()), vec![session_head, vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale)]);
+    let mut session_list = vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale);
+    // The old hub's session rail scrolls without a bar too (`workspace.rs:130`, `PolicyType::External`): a bar would lie
+    // over its section pictures and its status dots.
+    if state.session_folded && let Kind::Scroll(spec) = &mut session_list.kind { spec.bar = false; }
+    let mut sessions_panel = panel(Key::from_text("sessions-panel"), Some(state.shown_columns().1.shown()), vec![session_head, session_list]);
     if let Some(fills) = &mut sessions_panel.style.fill { fills.normal = SESSION_GROUND; }
     root.children.push(sessions_panel);
     root.children.push(divider(Key::from_text("session-divider")));
@@ -910,6 +914,31 @@ pub(super) mod delegate_tests {
         for (folded, bar) in [(false, true), (true, false)] {
             let tree = view(&model, &ViewState { project_folded: folded, ..ViewState::default() });
             assert!(matches!(&find(&tree, PROJECT_SCROLL).unwrap().kind, Kind::Scroll(spec) if spec.bar == bar), "folded {folded}");
+        }
+    }
+    /// The rail of the sessions scrolls without a bar as well (`workspace.rs:130`, `External`), and its section pictures
+    /// (44 px, `sidebar.rs:162`) lie whole inside the 52 px rail at every scale, as in the old hub; the full list keeps
+    /// its bar.
+    #[test]
+    fn the_session_rail_has_no_scroll_bar_and_its_pictures_fit_it() {
+        use std::sync::Arc;
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        let model = Model::sample();
+        for (folded, bar) in [(false, true), (true, false)] {
+            let tree = view(&model, &ViewState { session_folded: folded, ..ViewState::default() });
+            assert!(matches!(&find(&tree, SESSION_SCROLL).unwrap().kind, Kind::Scroll(spec) if spec.bar == bar), "folded {folded}");
+        }
+        let mut ui = super::super::Ui::new(Model::sample(), Arc::new(super::super::UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = crate::app::Cx::default();
+        for scale in [120, 150, 180, 240] {
+            ui.resize(crate::app::Size { w: 1405, h: 942 }, scale, &mut cx);
+            ui.state.project_folded = true; ui.state.session_folded = true;
+            ui.rebuild(&mut cx);
+            let panel = ui.laid.get(Key::from_text("sessions-panel")).expect("the session rail").rect;
+            for band in [Key::from_text("open-header"), sessions_header_key()] {
+                let (b, p) = (ui.laid.get(band).expect("the band").rect, ui.laid.get(band.child_text("picture")).expect("its picture").rect);
+                assert!(p.x >= b.x && p.right() <= b.right() && p.x >= panel.x && p.right() <= panel.right(), "scale {scale}: {p:?} in {b:?} in {panel:?}");
+            }
         }
     }
     /// The old hub's project rows (`style.css`): the name 15 px bold; `#282828` under the pointer; the chosen row in the

@@ -138,10 +138,56 @@ impl Chevron {
 }
 const CHEVRON_ASSET: u64 = 0x4348_4556_0000;
 
+/// The arrow of a menu opened from a node (the tail of the old hub's GtkPopover, `menu::ARROW_W` × `menu::ARROW_H`): a
+/// triangle in the menu's background with its two sides in the menu's edge colour, pointing `Up` at the node above the
+/// menu or `Down` at the node under it. Its base lies one edge width over the menu's own edge, so the edge under the
+/// arrow is covered and the outline runs on along the arrow's sides, as GTK draws the popover and its tail as one shape.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Arrow { Up, Down }
+impl Arrow {
+    /// The image source of the arrow (the painter asks `Cache::arrow` for it).
+    pub fn source(self) -> ImageSource { ImageSource::Raster(ARROW_ASSET + self as u64) }
+    /// The arrow a source made by `source` names; `None` for any other source.
+    pub fn of(source: &ImageSource) -> Option<Self> {
+        let ImageSource::Raster(id) = source else { return None };
+        [Self::Up, Self::Down].into_iter().find(|a| ARROW_ASSET + *a as u64 == *id)
+    }
+    /// The arrow as an SVG of `w` × `h` device pixels, `edge` the device width of the menu's edge: the triangle from the
+    /// base (the full height, over the menu's edge) to the tip, and its two sides stroked down to the middle of the
+    /// menu's edge.
+    fn svg(self, w: u32, h: u32, edge: f32) -> String {
+        let (w, h) = (w as f32, h as f32);
+        let half = edge / 2.0;
+        let (base, tip, side_end) = (h, half, h - edge + half);
+        let y = |v: f32| match self { Self::Up => v, Self::Down => h - v };
+        let bg = super::widgets::POPUP_BG;
+        let line = super::widgets::EDGE;
+        format!(concat!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">"##,
+            r##"<path d="M0 {b}L{m} {t}L{w} {b}Z" fill="rgb({br},{bg},{bb})"/>"##,
+            r##"<path d="M0 {s}L{m} {t}L{w} {s}" fill="none" stroke="rgb({lr},{lg},{lb})" stroke-width="{edge}" stroke-linejoin="miter"/>"##,
+            "</svg>"),
+            w = w, h = h, m = w / 2.0, b = y(base), t = y(tip), s = y(side_end), edge = edge,
+            br = bg.r, bg = bg.g, bb = bg.b, lr = line.r, lg = line.g, lb = line.b)
+    }
+}
+const ARROW_ASSET: u64 = 0x4152_524f_0000;
+
 /// The pictures made so far, the files found for the names, and how many files were opened to make them.
 #[derive(Default)]
-pub struct Cache { entries: HashMap<Key, Picture>, reads: usize, symbols: super::theme_icons::Cache, sections: HashMap<(Section, u32), Option<Pixmap>>, chevrons: HashMap<(Chevron, u32, [u8; 3]), Option<Pixmap>> }
+pub struct Cache { entries: HashMap<Key, Picture>, reads: usize, symbols: super::theme_icons::Cache, sections: HashMap<(Section, u32), Option<Pixmap>>, chevrons: HashMap<(Chevron, u32, [u8; 3]), Option<Pixmap>>, arrows: HashMap<(Arrow, u32, u32, u32), Option<Pixmap>> }
 impl Cache {
+    /// A menu's arrow `w` × `h` device pixels at `scale120`, its edge as wide as the menu's 1 logical pixel (the painter
+    /// strokes the menu's edge at that width, 1.5 px at 150 %), made once per (arrow, size, scale).
+    pub fn arrow(&mut self, arrow: Arrow, w: u32, h: u32, scale120: u32) -> Option<&Pixmap> {
+        self.arrows.entry((arrow, w, h, scale120)).or_insert_with(|| {
+            let edge = (scale120 as f32 / 120.0).max(1.0);
+            let tree = resvg::usvg::Tree::from_data(arrow.svg(w, h, edge).as_bytes(), &resvg::usvg::Options::default()).ok()?;
+            let mut pixmap = Pixmap::new(w.max(1), h.max(1))?;
+            resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
+            Some(pixmap)
+        }).as_ref()
+    }
     /// The fold toggle's chevron `side` device pixels square in `colour`, made once per (chevron, side, colour).
     pub fn chevron(&mut self, chevron: Chevron, side: u32, colour: [u8; 3]) -> Option<&Pixmap> {
         self.chevrons.entry((chevron, side, colour)).or_insert_with(|| {

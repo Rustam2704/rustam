@@ -11,7 +11,7 @@
 //!   that scroll as laid out, and the input method stands at the caret of the same layout (`Ui::dialog_ime`);
 //! - the answer: the dialog only says what the owner chose (`Reaction`); `Ui` closes it and runs the act (`run_dialog`).
 use rustam_edit::{Editor, Move};
-use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, Overlay, Point, Side, SizePx, Span, Stroke, TextSpec, logical_px};
+use rustam_tree::{Align, Anchor, AxisRule, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, Overlay, Point, ScrollAxis, ScrollSpec, Side, SizePx, SizeRule, Span, Stroke, TextSpec, logical_px};
 use super::Ui;
 use super::overview::edit_spans_with;
 use super::menu::Target;
@@ -431,12 +431,12 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
         Dialog::Settings(page) => {
             let asking = page.asking.is_some();
             if page.list_busy || page.listing.is_some() {
-                col.children.extend(super::settings_dialog::restore_content(page));
+                col.children.push(scrolled(super::settings_dialog::restore_content(page), viewport, scale120));
                 buttons.push(button(0, "Cancel", false, page.focus == 0));
                 let restore = button(1, "Restore", false, page.focus == 1);
                 buttons.push(if page.selected.is_some() { restore } else { super::view::dimmed(restore) });
             } else {
-                col.children.extend(super::settings_dialog::content(page));
+                col.children.push(scrolled(super::settings_dialog::content(page), viewport, scale120));
                 let empty = button(0, "Empty…", true, !asking && page.focus == 0);
                 buttons.push(if page.can_empty() { empty } else { super::view::dimmed(empty) });
                 let restore = button(2, "Restore…", false, !asking && page.focus == 2);
@@ -495,7 +495,33 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
             buttons.push(if form.denied.is_some() { super::view::dimmed(create) } else { create });
         }
     }
-    finish(col, dialog_key(), buttons, width, viewport, scale120)
+    // The settings are a dialog window of the old hub's (`Adw.Dialog` over the hub): it stands in the middle of the window.
+    let anchor = if matches!(dialog, Dialog::Settings(_)) { Anchor::Centre } else { upper_third(width, viewport, scale120) };
+    finish(col, dialog_key(), buttons, anchor)
+}
+/// The room left between a centred dialog and the window's edges, above and below, logical px.
+pub const MARGIN: f32 = 24.0;
+/// The buttons' row of `finish`, logical px.
+const BUTTONS_H: f32 = 34.0;
+pub fn scroll_key() -> Key { dialog_key().child_text("scroll") }
+/// The lines of a tall dialog (the settings) in a column that scrolls: it is as tall as they are, at most as tall as the
+/// window leaves for it once the dialog's edges, its buttons and `MARGIN` above and below are taken.
+fn scrolled(lines: Vec<Node>, viewport: SizePx, scale120: u32) -> Node {
+    let mut inner = Node::new(scroll_key().child_text("lines"), Kind::Col);
+    inner.size.w = fill();
+    inner.flex = Flex { gap: 12.0, align: Align::Stretch, justify: Justify::Start, wrap: None };
+    inner.children = lines;
+    let window_h = viewport.h as f32 * 120.0 / scale120.max(1) as f32;
+    let room = (window_h - 2.0 * MARGIN - 2.0 * PAD - 12.0 - BUTTONS_H).max(0.0);
+    let mut scroll = Node::new(scroll_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
+    scroll.size.w = fill();
+    scroll.size.h = AxisRule { rule: SizeRule::Content, min: None, max: Some(room) };
+    scroll.children.push(inner);
+    scroll
+}
+/// The place of most dialogs: the upper third of the window, centred across.
+pub(super) fn upper_third(width: f32, viewport: SizePx, scale120: u32) -> Anchor {
+    Anchor::Point(Point { x: (viewport.w - logical_px(width, scale120)) / 2, y: viewport.h * 3 / 10 })
 }
 /// The frame of a dialog (`key`, `width` logical px): its fill, edge, corners and inner padding.
 pub(super) fn card(key: Key, width: f32) -> Node {
@@ -508,16 +534,15 @@ pub(super) fn card(key: Key, width: f32) -> Node {
     col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
     col
 }
-/// The row of `buttons` at the bottom of the frame `col`, and the frame made a modal branch in the upper third of the
-/// window, centred across.
-pub(super) fn finish(mut col: Node, key: Key, buttons: Vec<Node>, width: f32, viewport: SizePx, scale120: u32) -> Node {
+/// The row of `buttons` at the bottom of the frame `col`, and the frame made a modal branch at `anchor` (`upper_third`,
+/// or `Anchor::Centre`).
+pub(super) fn finish(mut col: Node, key: Key, buttons: Vec<Node>, anchor: Anchor) -> Node {
     let mut row = Node::new(key.child_text("buttons"), Kind::Row);
-    row.size.w = fill(); row.size.h = fixed(34.0);
+    row.size.w = fill(); row.size.h = fixed(BUTTONS_H);
     row.flex = Flex { gap: 8.0, align: Align::Center, justify: Justify::End, wrap: None };
     row.children = buttons;
     col.children.push(row);
-    let anchor = Point { x: (viewport.w - logical_px(width, scale120)) / 2, y: viewport.h * 3 / 10 };
-    col.overlay = Some(Overlay { anchor: Anchor::Point(anchor), min_width_of_anchor: false, prefer: Side::Below, modal: true });
+    col.overlay = Some(Overlay { anchor, min_width_of_anchor: false, prefer: Side::Below, modal: true });
     col
 }
 
