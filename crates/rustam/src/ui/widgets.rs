@@ -99,6 +99,22 @@ pub fn section_header(key: Key, label: &str, expanded: bool) -> Node {
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     n.children.push(text(key.child_text("label"), format!("{}  {}", if expanded { "▾" } else { "▸" }, label), MUTED, 11.0, false)); n
 }
+/// The side of a section band's picture (the old hub's `SECTION_PX`).
+pub const SECTION_PX: f32 = 44.0;
+/// The band of a project section (Pinned, Recent, All projects), the same node in the full list and in the rail: the
+/// old hub's `section-band` row (`sidebar.rs:658-681`, `375-387`): `HEAD_H` tall, the section's picture centred in it,
+/// no words (the name is the tooltip); the whole band folds the section.
+pub fn section_band(key: Key, section: super::icons::Section, name: &str) -> Node {
+    let mut n = Node::new(key, Kind::Row);
+    n.size.w = fill(); n.size.h = fixed(HEAD_H);
+    n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
+    n.style.fill = Some(Fills { normal: rgba(22, 22, 22), hover: Some(rgba(30, 37, 41)), pressed: None, disabled: None, selected: None });
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(name.into()), ..Behave::default() };
+    let mut picture = Node::new(key.child_text("picture"), Kind::Leaf(Leaf::Image(ImageSpec { source: section.source(), tint: None, round: false })));
+    picture.size.w = fixed(SECTION_PX); picture.size.h = fixed(SECTION_PX);
+    n.children.push(picture);
+    n
+}
 /// A heading of a section that does not fold (the old hub's "Open" of the session column has no action): the band of
 /// `section_header` without its arrow, its hover and its click.
 pub fn section_title(key: Key, label: &str) -> Node {
@@ -120,9 +136,17 @@ fn rail_row(key: Key, title: &str, selected: bool) -> Node {
     n.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Arrow, tab_stop: true, tooltip: Some(title.into()), ..Behave::default() };
     n
 }
-/// The badge of a project in place of the plain plate of a row's first child (the image of `row_item` and `rail_badge`).
+/// The badge of a project in place of the plain plate of a row's first child (the image of `row_item` and `rail_badge`),
+/// dimmed as the old hub's avatars of the project column (`icons::dimmed_source`).
 pub fn with_badge(mut row: Node, name: &str, icon: Option<&str>) -> Node {
-    if let Some(Kind::Leaf(Leaf::Image(spec))) = row.children.first_mut().map(|c| &mut c.kind) { spec.source = super::icons::source(name, icon); }
+    if let Some(Kind::Leaf(Leaf::Image(spec))) = row.children.first_mut().map(|c| &mut c.kind) { spec.source = super::icons::dimmed_source(name, icon); }
+    row
+}
+/// A project's row of the full list (the list, its search results, the dragged row's ghost): `row_item` with the
+/// project's badge, 12 px in from both edges as the old hub's row (`sidebar.rs:712`).
+pub fn project_row(key: Key, p: &super::model::ProjectRow, selected: bool) -> Node {
+    let mut row = with_badge(row_item(key, &p.name, &p.subtitle, &p.time, p.status, selected, false), &p.name, p.icon.as_deref());
+    row.style.padding.left = 12.0; row.style.padding.right = 12.0;
     row
 }
 /// A project in the rail: the badge and the status dot, no text.

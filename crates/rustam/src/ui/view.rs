@@ -1,10 +1,10 @@
-use rustam_tree::{Align, Edges, Fills, ImageSource, ImageSpec, Justify, Key, Kind, Leaf, Node, Offset, ScrollAxis, ScrollSpec, SizePx, TermSpec, TreeState};
+use rustam_tree::{Align, Behave, Edges, Fills, Flex, ImageSource, ImageSpec, Justify, Key, Kind, Leaf, Node, Offset, ScrollAxis, ScrollSpec, SizePx, TermSpec, TreeState};
 use super::bar::{self, Bars};
 use super::model::{Card, Model, SessionRow, Status, split_sections};
 use super::text::rgba;
 use super::data::stable_id;
 use super::columns::{Column, DIVIDER, FULL_MIN, MIN_WORK};
-use super::widgets::{BG, ACCENT, MUTED, TEXT, ROW_H, HEAD_H, TOP_H, Mark, divider, fill, fixed, icon_button, panel, rail_badge, rail_letters, row_item, section_header, text, text_button, vscroll, with_badge, with_mark};
+use super::widgets::{BG, ACCENT, MUTED, TEXT, ROW_H, HEAD_H, TOP_H, Mark, divider, fill, fixed, icon_button, panel, project_row, rail_badge, rail_letters, row_item, section_band, section_header, text, text_button, vscroll, with_badge, with_mark};
 
 pub const PROJECT_SCROLL: Key = Key(101);
 pub const SESSION_SCROLL: Key = Key(102);
@@ -107,25 +107,43 @@ pub(super) fn dimmed(mut button: Node) -> Node {
     button
 }
 
-fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
+pub(super) fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
+    if model.loading { return vec![(ROW_H, note_row(Key::from_text("loading"), "Loading…"))]; }
+    project_entries(model, state, lane, false)
+}
+/// The rail of the project list: the same rows in the same order and height, as badges (the section bands keep their place).
+pub(super) fn project_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
+    if model.loading { return Vec::new(); }
+    project_entries(model, state, &super::reorder::Lane::default(), true)
+}
+/// The height of the archived projects' head (the old hub's 28 px row, `sidebar.rs:633`).
+pub const ARCHIVED_H: f32 = 28.0;
+/// The project list, full or as the rail (`rail`): one walk over the sections, so every band and every row stands at the
+/// same height in both (the old hub pairs the rail's rows with the list's, `pair_rail`). A section band is the same node
+/// in both (`section_band`); a project row is `row_item` in the list and `rail_badge` in the rail, both `ROW_H` tall.
+/// The archived projects close the list and are not in the rail (`sidebar.rs:350`), so nothing above them moves.
+fn project_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane, rail: bool) -> Vec<(f32, Node)> {
+    use super::icons::Section;
     let mut out = Vec::new();
-    if model.loading { out.push((ROW_H,note_row(Key::from_text("loading"), "Loading…"))); return out; }
-    let sections = split_sections(&model.projects);
-    for (section, rows) in sections.iter().enumerate() {
-        if rows.is_empty() { continue; }
-        let label = match section { 0 => "Pinned".to_string(), 1 => "Recent".to_string(), 2 => "All".to_string(), _ => format!("Archived {}", rows.len()) };
-        let mut head = section_header(Key::from_text("section").child_number(section as u64), &label, !state.collapsed[section]);
-        // The archived projects' head bears the old hub's icon before its words (`sidebar.rs:641`: 16 px, 6 px to the text).
-        if section == 3 {
-            let key = Key::from_text("section").child_number(3).child_text("icon");
-            head.children.insert(0, super::theme_icons::symbol(key, "package-x-generic-symbolic", "", MUTED));
-            head.flex.gap = 6.0;
-        }
-        out.push((HEAD_H,head));
+    for (section, rows) in split_sections(&model.projects).iter().enumerate() {
+        if rows.is_empty() || (rail && section == 3) { continue; }
+        let key = Key::from_text("section").child_number(section as u64);
+        let head = match section {
+            0 => section_band(key, Section::Pinned, "Pinned"),
+            1 => section_band(key, Section::Recent, "Recent"),
+            2 => section_band(key, Section::All, "All projects"),
+            _ => archived_header(key, rows.len(), !state.collapsed[section]),
+        };
+        out.push((if section == 3 { ARCHIVED_H } else { HEAD_H }, head));
         if state.collapsed[section] { continue; }
         for &i in rows {
             let p = &model.projects[i];
-            let mut row = with_badge(row_item(project_key(p.id), &p.name, &p.subtitle, &p.time, p.status, state.selected_project == p.id, false), &p.name, p.icon.as_deref());
+            let selected = state.selected_project == p.id;
+            if rail {
+                out.push((ROW_H, with_badge(rail_badge(project_key(p.id), &p.name, p.status, selected), &p.name, p.icon.as_deref())));
+                continue;
+            }
+            let mut row = project_row(project_key(p.id), p, selected);
             // The old hub's tooltip of a project row is its name (`sidebar.rs:669`): the row cuts a long name.
             row.behave.tooltip = Some(p.name.clone());
             // Only the pinned rows are dragged (to reorder them); the line shows where a drop would put the row.
@@ -136,24 +154,20 @@ fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     }
     out
 }
-/// The rail of the project list: the same rows in the same order and height, as badges (the section bands keep their place).
-pub(super) fn project_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
-    let mut out = Vec::new();
-    if model.loading { return out; }
-    for (section, rows) in split_sections(&model.projects).iter().enumerate() {
-        if rows.is_empty() { continue; }
-        // The old hub's rail shows the band alone, with the section's name as its tooltip (`sidebar.rs:375-382`); a lone arrow says nothing.
-        let name = match section { 0 => "Pinned", 1 => "Recent", 2 => "All", _ => "Archived" };
-        let mut band = section_header(Key::from_text("section").child_number(section as u64), "", !state.collapsed[section]);
-        band.children.clear(); band.behave.tooltip = Some(name.to_string());
-        out.push((HEAD_H,band));
-        if state.collapsed[section] { continue; }
-        for &i in rows {
-            let p = &model.projects[i];
-            out.push((ROW_H,with_badge(rail_badge(project_key(p.id), &p.name, p.status, state.selected_project == p.id), &p.name, p.icon.as_deref())));
-        }
-    }
-    out
+/// The archived projects' head (`sidebar.rs:626-655`): a flat row `ARCHIVED_H` tall with the old hub's icon (16 px, 12 px
+/// in, 6 px to the words) and their count with the fold's arrow, in the bold grey of a section title; "Archived" is its tooltip.
+fn archived_header(key: Key, count: usize, open: bool) -> Node {
+    let mut n = Node::new(key, Kind::Row);
+    n.size.w = fill(); n.size.h = fixed(ARCHIVED_H);
+    n.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
+    n.style.padding.left = 12.0;
+    n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None });
+    n.behave = Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Arrow, tooltip: Some("Archived".into()), ..Behave::default() };
+    n.children.push(super::theme_icons::symbol(key.child_text("icon"), "package-x-generic-symbolic", "", MUTED));
+    let mut label = text(key.child_text("label"), format!("{count} {}", if open { "▾" } else { "▸" }), MUTED, 13.0, false);
+    if let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for span in &mut spec.spans { span.weight = 700; } }
+    n.children.push(label);
+    n
 }
 /// The rail of the session column: a row per session with letters (the headers are left out).
 fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
@@ -656,9 +670,47 @@ pub(super) mod delegate_tests {
         let model = Model::sample();
         let entries = project_rail_entries(&model, &ViewState::default());
         let band = entries.iter().map(|(_, n)| n).find(|n| n.key == Key::from_text("section").child_number(0)).unwrap();
-        assert!(band.children.is_empty(), "no text in the rail");
+        assert!(band.children.iter().all(|c| !matches!(c.kind, Kind::Leaf(Leaf::Text(_)))), "no text in the rail");
         assert_eq!(band.behave.tooltip.as_deref(), Some("Pinned"));
         assert!(band.behave.click, "the band still folds its section");
+    }
+    /// The old hub's section bands (`sidebar.rs:159-180`): its picture of the section, 44 px, centred in a band of 48, no
+    /// words, in the full list and in the rail alike — the same node, so folding the column moves and changes nothing.
+    #[test]
+    fn a_project_section_band_is_its_picture_and_the_same_in_the_list_and_the_rail() {
+        use crate::ui::icons::Section;
+        let mut model = Model::sample();
+        model.projects[0].pinned = true;
+        let state = ViewState::default();
+        let full = section_entries(&model, &state, &crate::ui::reorder::Lane::default());
+        let rail = project_rail_entries(&model, &state);
+        for (n, section, name) in [(0, Section::Pinned, "Pinned"), (1, Section::Recent, "Recent"), (2, Section::All, "All projects")] {
+            let key = Key::from_text("section").child_number(n);
+            let of = |entries: &[(f32, Node)]| entries.iter().find(|(_, node)| node.key == key).cloned().unwrap_or_else(|| panic!("{name}: no band"));
+            let (height, band) = of(&full);
+            assert_eq!(of(&rail), (height, band.clone()), "{name}: one band in both views");
+            assert_eq!((height, band.behave.tooltip.as_deref()), (HEAD_H, Some(name)));
+            let [picture] = band.children.as_slice() else { panic!("{name}: the picture alone, no words") };
+            assert!(matches!(&picture.kind, Kind::Leaf(Leaf::Image(spec)) if Section::of(&spec.source) == Some(section)), "{name}");
+            assert_eq!((picture.size.w.rule, picture.size.h.rule), (rustam_tree::SizeRule::Fixed(44.0), rustam_tree::SizeRule::Fixed(44.0)));
+            assert_eq!((band.flex.align, band.flex.justify), (Align::Center, Justify::Center), "{name}: centred");
+        }
+    }
+    /// The archived projects' head is the old hub's 28 px flat row with its icon and "N ▸", and the rail leaves the
+    /// archived projects out (`sidebar.rs:350`).
+    #[test]
+    fn the_archived_head_is_a_flat_row_with_its_count_and_the_rail_leaves_it_out() {
+        let mut model = Model::sample();
+        model.projects[3].archived = true; model.projects[4].archived = true;
+        let state = ViewState { collapsed: [false, false, false, false], ..ViewState::default() };
+        let full = section_entries(&model, &state, &crate::ui::reorder::Lane::default());
+        let key = Key::from_text("section").child_number(3);
+        let (height, head) = full.iter().find(|(_, n)| n.key == key).unwrap();
+        assert_eq!((*height, head.behave.tooltip.as_deref()), (ARCHIVED_H, Some("Archived")));
+        let words = head.children.iter().find_map(|c| match &c.kind { Kind::Leaf(Leaf::Text(spec)) => Some(spec.spans[0].text.clone()), _ => None });
+        assert_eq!(words.as_deref(), Some("2 ▾"));
+        let rail = project_rail_entries(&model, &state);
+        assert!(!rail.iter().any(|(_, n)| n.key == key || n.key == project_key(model.projects[3].id)), "no archived band or row in the rail");
     }
     #[test]
     fn the_open_heading_has_no_arrow_no_hover_and_no_click() {

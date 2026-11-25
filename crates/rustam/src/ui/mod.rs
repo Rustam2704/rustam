@@ -1381,6 +1381,31 @@ mod tests {
         click_key(&mut ui, &mut cx, project_key(1));
         assert_eq!(ui.state.selected_project, 1);
     }
+    /// Folding the project column moves nothing up or down (the old hub's `pair_rail`): every band and row of the list
+    /// stands in the rail at the same height and as tall, with sections folded too, and back again.
+    #[test]
+    fn folding_the_project_column_keeps_every_band_and_row_where_it_was() {
+        let (mut ui, mut cx, _state) = with_state("rail-heights");
+        ui.model.projects[0].pinned = true;
+        let laid = |ui: &Ui| -> Vec<(Key, i32, i32)> {
+            let list = ui.laid.get(view::PROJECT_SCROLL).unwrap();
+            let entries = if ui.state.project_folded { view::project_rail_entries(&ui.model, &ui.state) } else { view::section_entries(&ui.model, &ui.state, &reorder::Lane::default()) };
+            entries.iter().filter_map(|(_, n)| ui.laid.get(n.key).map(|item| (n.key, item.rect.y - list.rect.y, item.rect.h))).collect()
+        };
+        for collapsed in [[false; 4], [true, false, true, false]] {
+            ui.state.collapsed = collapsed;
+            ui.rebuild(&mut cx);
+            let full = laid(&ui);
+            assert!(full.len() > 5, "{collapsed:?}: the list is laid out");
+            click_key(&mut ui, &mut cx, Key::from_text("fold-projects"));
+            let rail = laid(&ui);
+            // The archived projects are not in the rail (the old hub's), and they close the list: what stays is the start.
+            assert_eq!(rail, full[..rail.len()].to_vec(), "{collapsed:?}: the rail is the list's bands and rows where they stood");
+            assert!(full[rail.len()..].iter().all(|(k, _, _)| *k == Key::from_text("section").child_number(3) || ui.model.projects.iter().any(|p| p.archived && view::project_key(p.id) == *k)));
+            click_key(&mut ui, &mut cx, Key::from_text("fold-projects"));
+            assert_eq!(laid(&ui), full, "{collapsed:?}: unfolded, all is back");
+        }
+    }
     #[test]
     fn f9_hides_and_shows_the_project_panel() {
         let (mut ui, mut cx, path) = with_state("f9");
