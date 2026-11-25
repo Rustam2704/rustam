@@ -143,6 +143,9 @@ fn project_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
                 let mut badge = with_badge(rail_badge(project_key(p.id), &p.name, p.status, selected), &p.name, p.icon.as_deref());
                 // The old hub's rail row: `#282828` under the pointer, `#14384a` chosen.
                 if let Some(fills) = &mut badge.style.fill { fills.hover = Some(PROJECT_HOVER); fills.selected = Some(RAIL_SELECTED); }
+                // Its tooltip: the name and the summary, or the folder when there is none (`sidebar.rs:407-411`).
+                let second = if p.summary.trim().is_empty() { p.dir.display().to_string() } else { p.summary.clone() };
+                badge.behave.tooltip = Some(format!("{}\n{second}", p.name));
                 out.push((ROW_H, badge));
                 continue;
             }
@@ -734,8 +737,14 @@ pub(super) mod delegate_tests {
         let other = find(section_entries(&model, &ViewState { selected_project: u64::MAX, ..ViewState::default() }, &crate::ui::reorder::Lane::default()));
         let mut words = Vec::new(); spans(&other, &mut words);
         assert!(words.iter().all(|(_, s)| s.color != BG), "a row not chosen keeps its colours");
-        let rail = find(project_rail_entries(&model, &state)).style.fill.unwrap();
+        let badge = find(project_rail_entries(&model, &state));
+        let rail = badge.style.fill.clone().unwrap();
         assert_eq!((rail.hover, rail.selected), (Some(PROJECT_HOVER), Some(RAIL_SELECTED)));
+        // The rail's tooltip is the name with the summary, or with the folder (`sidebar.rs:407`).
+        assert_eq!(badge.behave.tooltip, Some(format!("{}\n{}", p.name, if p.summary.trim().is_empty() { p.dir.display().to_string() } else { p.summary.clone() })));
+        let mut bare = model.clone();
+        bare.projects[0].summary.clear(); bare.projects[0].dir = "/work/p".into();
+        assert_eq!(find(project_rail_entries(&bare, &state)).behave.tooltip, Some(format!("{}\n/work/p", p.name)));
     }
     /// The archived projects' head is the old hub's 28 px flat row with its icon and "N ▸", and the rail leaves the
     /// archived projects out (`sidebar.rs:350`).

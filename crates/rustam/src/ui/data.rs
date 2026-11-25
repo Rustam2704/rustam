@@ -42,6 +42,13 @@ fn clip(text: &str, max: usize) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     line.chars().take(max).collect()
 }
+/// The second line of a project's row (the old hub's `add_project`, `sidebar.rs:721`): the home folder's project shows its
+/// path, a project without a summary says how to get one, any other its summary.
+fn project_subtitle(path: &Path, summary: &str, home: Option<&str>) -> String {
+    if home.is_some_and(|h| !h.is_empty() && path == Path::new(h)) { path.display().to_string() }
+    else if summary.trim().is_empty() { "No summary yet — Regenerate with Claude".to_string() }
+    else { clip(summary, 120) }
+}
 fn home_short(path: &Path) -> String {
     let shown = path.display().to_string();
     match std::env::var("HOME") {
@@ -279,7 +286,7 @@ impl World {
                 name: clip(p.title.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&p.name), 80),
                 path: home_short(&p.path),
                 dir: p.path.clone(),
-                subtitle: clip(&p.summary, 120),
+                subtitle: project_subtitle(&p.path, &p.summary, std::env::var("HOME").ok().as_deref()),
                 summary: p.summary.clone(),
                 key_files: p.key_files.clone(),
                 pinned: p.pinned,
@@ -577,6 +584,15 @@ mod tests {
     use chrono::TimeZone;
 
     pub(super) fn at(h: u32) -> DateTime<Utc> { Utc.with_ymd_and_hms(2026, 11, 18, h, 0, 0).unwrap() }
+    /// The old hub's second line of a project row: the home folder's path, the hint when there is no summary, the summary.
+    #[test]
+    fn a_project_rows_second_line_is_the_old_hubs() {
+        let home = Some("/home/someone");
+        assert_eq!(project_subtitle(Path::new("/home/someone"), "my home", home), "/home/someone");
+        assert_eq!(project_subtitle(Path::new("/home/someone/p"), "  ", home), "No summary yet — Regenerate with Claude");
+        assert_eq!(project_subtitle(Path::new("/home/someone/p"), "Window shell", home), "Window shell");
+        assert_eq!(project_subtitle(Path::new("/home/someone"), "my home", None), "my home");
+    }
     fn meta(id: &str, cwd: &str, hour: u32) -> SessionMeta {
         SessionMeta { id: id.into(), path: PathBuf::new(), cwd: cwd.into(), title: format!("title {id}"), first_prompt: String::new(), last_text: format!("last {id}"),
             last_activity: at(hour), started: at(hour), git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false }
