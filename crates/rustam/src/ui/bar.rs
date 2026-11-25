@@ -150,7 +150,7 @@ pub struct Entry { pub last: Option<Alive>, pub inflight: bool, pub open: bool, 
 pub struct Bars { by: HashMap<String, Entry>, leftover: HashSet<String>, closed: HashSet<String> }
 impl Bars {
     /// The owner's end of `id` went out.
-    fn closing(&mut self, id: &str) { self.closed.insert(id.to_string()); }
+    pub(super) fn closing(&mut self, id: &str) { self.closed.insert(id.to_string()); }
     /// The session `id` went: true when it went because the owner ended it from this window (the mark is taken).
     pub fn closed_by_owner(&mut self, id: &str) -> bool { self.closed.remove(id) }
     pub fn get(&self, id: &str) -> Option<&Entry> { self.by.get(id) }

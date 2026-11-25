@@ -41,8 +41,6 @@ const DEFAULT_SIZE: (u16, u16, u16, u16) = (138, 53, 10, 20);
 pub const SAVE_DELAY: Duration = Duration::from_millis(500);
 /// What the row of a dead tab's reader says under its name (the old hub's reader tab).
 pub const READ_ONLY: &str = "Read-only";
-/// What the row of a session that is still starting says under its name.
-pub const STARTING: &str = "Starting…";
 /// The smallest window the window itself allows (`set_min_size` of `wl/window.rs`).
 const MIN_WINDOW: [u32; 2] = [640, 400];
 
@@ -101,9 +99,11 @@ impl Waiting {
     /// The session id the tab of this start stands for now: systemd's answer, else the first try's.
     fn shown(&self) -> &str { self.session.as_ref().map_or(self.ids[0].as_str(), |s| s.id.as_str()) }
     /// The row of the tab of this start, shown from the click until its session is `Added` (the old hub showed its
-    /// page at once and started the process behind it): the launch name, working, in the start's project.
+    /// page at once and started the process behind it): the launch name, working, in the start's project. Its second
+    /// line is the one its session's row will have (`data::program_words` of a running program), so nothing changes
+    /// under the name when the session comes up.
     fn row(&self) -> SessionRow {
-        SessionRow { id: stable_id(self.shown()), project_id: self.project_id, name: self.launch_name.clone(), subtitle: STARTING.into(), live: true, status: Status::Working,
+        SessionRow { id: stable_id(self.shown()), project_id: self.project_id, name: self.launch_name.clone(), subtitle: super::data::program_words(Some(&ProgramState::Running)), live: true, status: Status::Working,
             time: String::new(), terminal: Some(self.shown().to_owned()), card: None, own: None, transcript: None, claude: None, foreign_pid: None }
     }
 }
@@ -174,10 +174,12 @@ fn reason_words(reason: &str, state: Option<&ProgramState>) -> String {
 /// `reader`: the reader row of the start that came up or failed (`Waiting::reader`); `toast`: an error to tell.
 #[derive(Default)]
 /// `started`: a new session (not a resume, a branch or an attach) came up: its folder and name, to be counted.
-/// `closed`: the shown tab's session went because the owner closed it; the selection leaves it (`settle`).
+/// `closed`: the shown tab's session went because the owner closed it; the selection leaves it for a tab beside it
+/// (`settle`): the project's other open rows as they stood around it, the ones to its right first (nearest first), then
+/// the ones to its left (nearest first). Empty: it was the project's last tab.
 /// `up`: the session of the start that came up (its node, made at the click, connects now).
 /// `back`: the start failed while its tab was chosen: the project and row chosen before its click.
-pub struct Absorbed { changed: bool, came_up: bool, up: Option<String>, back: Option<(u64, Option<u64>)>, failed: bool, reader: Option<u64>, toast: Option<String>, started: Option<(PathBuf, String)>, closed: bool }
+pub struct Absorbed { changed: bool, came_up: bool, up: Option<String>, back: Option<(u64, Option<u64>)>, failed: bool, reader: Option<u64>, toast: Option<String>, started: Option<(PathBuf, String)>, closed: Option<Vec<u64>> }
 
 /// A tab to select as soon as its row exists. `by_owner`: the owner asked for it (the "+" button), so the
 /// terminal takes the focus; otherwise it is the tab of the last run, returned without taking anything.
@@ -353,6 +355,15 @@ impl Ui {
         let ids: std::collections::HashSet<u64> = model.sessions.iter().map(|s| s.id).collect();
         model.readers.retain(|id| ids.contains(id));
         if model.loading { return; }
+        // A tab of this window whose session has no transcript yet (the data's row of a rustam session, named by its
+        // title or its program) is shown under the name it was started with (`--name`), the name its row has once the
+        // transcript comes: a new tab is not "claude" for its first seconds.
+        if let Some(store) = &self.link.store {
+            for row in model.sessions.iter_mut().filter(|s| s.own.is_some() && s.transcript.is_none()) {
+                let tab = row.terminal.as_deref().and_then(|t| store.state().tabs.iter().find(|tab| tab.session == t));
+                if let Some(tab) = tab.filter(|tab| !tab.launch_name.trim().is_empty()) { row.name = tab.launch_name.clone(); }
+            }
+        }
         // The tab of the start on its way, until its session is up (the model of the data then has its own row).
         if let Some(waiting) = &self.link.waiting && model.projects.iter().any(|p| p.id == waiting.project_id)
             && !model.sessions.iter().any(|s| s.terminal.as_deref() == Some(waiting.shown())) { model.sessions.push(waiting.row()); }
@@ -459,6 +470,13 @@ impl Ui {
         let conversation = row.claude.as_deref().filter(|_| row.transcript.is_some())?;
         let place = |session: &str| self.link.store.as_ref().and_then(|s| s.state().tabs.iter().position(|t| t.session == session).map(|i| (s.state().tabs[i].position, i)));
         self.link.dead.iter().filter(|d| d.resume_id().as_deref() == Some(conversation)).min_by_key(|d| place(&d.tab.session)).map(|d| d.tab.session.clone())
+    }
+    /// The open rows of the selected project around the selected one, as the column shows them: those to its right
+    /// (nearest first), then those to its left (nearest first). Empty when nothing is selected or it is no open row.
+    fn tabs_beside_selected(&self) -> Vec<u64> {
+        let open: Vec<u64> = super::view::column_groups(&self.model, &self.state).0.iter().map(|s| s.id).collect();
+        let Some(at) = self.state.selected_session.and_then(|id| open.iter().position(|s| *s == id)) else { return Vec::new() };
+        open[at + 1..].iter().chain(open[..at].iter().rev()).copied().collect()
     }
     /// The tab where this conversation runs now: a row with a terminal that continues it (not one whose program ended).
     pub(super) fn live_tab_of(&self, conversation: &str) -> Option<String> {
@@ -1187,7 +1205,8 @@ impl Ui {
                     self.write(|w| w.remove_tab(id));
                     self.link.dead.retain(|d| d.tab.session != *id);
                     if self.state.held.as_ref().is_some_and(|h| h.session == *id) { self.state.held = None; }
-                    out.closed = shown;
+                    // The tabs beside it are read now, while the model still has its row where the column showed it.
+                    if shown { out.closed = Some(self.tabs_beside_selected()); }
                     out.changed = true;
                     return out;
                 }
@@ -1267,11 +1286,15 @@ impl Ui {
         if absorbed.failed { self.reader_start_failed(absorbed.reader, cx); }
         if let Some(why) = absorbed.toast { self.toast_error(why, cx); }
         if let Some((cwd, name)) = absorbed.started { self.record_started(cwd, name, cx); }
-        // The closed tab was the shown one: the project's overview is shown, as after "Close" of a reader tab.
-        if absorbed.closed {
-            self.reselect(cx, |s| s.session = None);
+        // The closed tab was the shown one (e2-live, 25.11): the tab beside it is chosen as by the owner — its terminal
+        // takes the keyboard and the file names it, so the next start comes back to it; the project's overview only when
+        // no tab is left.
+        if let Some(beside) = absorbed.closed {
+            let open: Vec<u64> = super::view::column_groups(&self.model, &self.state).0.iter().map(|s| s.id).collect();
+            let next = beside.into_iter().find(|id| open.contains(id));
+            self.reselect(cx, |s| s.session = next);
             self.persist_tab();
-            self.sync_pane(false);
+            self.sync_pane(next.is_some());
         }
         if absorbed.came_up {
             // The message of the composer is on its way into the new session: the field is empty now (only the field
@@ -1545,10 +1568,15 @@ mod tests {
         assert!(!dormant.ended);
     }
     /// The owner's word 25.11: a live session closed by the owner goes at once from the live ones; its tab leaves no card,
-    /// no last screen and no reader, and the project's overview is shown. A session that ended by itself keeps its card.
+    /// no last screen and no reader. The tab beside it is chosen (the right one, else the left one: e2-live 25.11), its
+    /// terminal with the keyboard, and the file names it for the next start. A session that ended by itself keeps its card.
     #[test]
     fn a_session_the_owner_closed_takes_its_tab_with_it() {
         let (mut ui, mut cx, _, path, sent, _) = reading_window("o-misc-owner-close");
+        let open = |ui: &Ui| super::super::view::column_groups(&ui.model, &ui.state).0.iter().map(|s| s.id).collect::<Vec<_>>();
+        let before = open(&ui);
+        let at = before.iter().position(|id| *id == stable_id("t-live")).unwrap();
+        let beside = before.get(at + 1).or_else(|| before.get(at.wrapping_sub(1))).copied().expect("another tab");
         assert!(ui.bar_do(super::super::bar::Act::Close, &mut cx));
         let only = rustam_proto::Alive { time: "12:00:00".into(), processes: vec![rustam_proto::Process { pid: 10, comm: "claude".into(), detached: false, ..Default::default() }], agents: Agents::default() };
         ui.session_event(SessionEvent::Alive("t-live".into(), only), &mut cx);
@@ -1558,9 +1586,56 @@ mod tests {
         ui.session_news(Some(model), vec![SessionEvent::Removed("t-live".into(), None)], &mut cx);
         assert!(ui.link.dead_sessions().iter().all(|s| *s != "t-live") && ui.state.held.is_none(), "no card and no last screen");
         assert!(ui.model.sessions.iter().all(|s| s.id != stable_id("t-live")), "the row is gone from the live ones");
-        assert_eq!(ui.state.selected_session, None, "the overview is shown");
+        assert_eq!(ui.state.selected_session, Some(beside), "the tab beside it is chosen, not the overview: {before:?}");
         ui.flush_state();
-        assert!(saved(&path).tabs.iter().all(|t| t.session != "t-live"), "the tab left the file");
+        let file = saved(&path);
+        assert!(file.tabs.iter().all(|t| t.session != "t-live"), "the tab left the file");
+        assert!(!file.overview_active && file.selected_tab.get(Path::new(P)).is_some_and(|s| *s != "t-live"), "the next start comes back to the tab beside it");
+    }
+    /// The tab beside a closed one is the right one, else the left one, and its terminal takes the keyboard; the
+    /// project's overview comes only when its last tab is closed.
+    #[test]
+    fn closing_the_shown_tab_chooses_the_right_tab_then_the_left_one_then_the_overview() {
+        let (mut ui, mut cx, _, _path) = window("int3-close-beside", |w| w.tabs.clear());
+        let mut model = ui.model.clone();
+        model.sessions.retain(|s| s.project_id != stable_id(P) || !s.live);
+        model.sessions.extend([live_row("a1", "c-a1"), live_row("a2", "c-a2"), live_row("a3", "c-a3")]);
+        ui.apply_model(model, &mut cx);
+        let open = |ui: &Ui| super::super::view::column_groups(&ui.model, &ui.state).0.iter().map(|s| s.id).collect::<Vec<_>>();
+        assert_eq!(open(&ui), [stable_id("a1"), stable_id("a2"), stable_id("a3")]);
+        let close = |ui: &mut Ui, cx: &mut Cx, id: &str| {
+            ui.state.bars.closing(id);
+            let mut model = ui.model.clone();
+            model.sessions.retain(|s| s.terminal.as_deref() != Some(id));
+            ui.session_news(Some(model), vec![SessionEvent::Removed(id.into(), None)], cx);
+        };
+        ui.state.selected_session = Some(stable_id("a2"));
+        close(&mut ui, &mut cx, "a2");
+        assert_eq!(ui.state.selected_session, Some(stable_id("a3")), "the right one");
+        assert!(ui.pane.as_ref().is_some_and(|o| o.session == "a3") && ui.focus_term, "its terminal has the keyboard");
+        close(&mut ui, &mut cx, "a3");
+        assert_eq!(ui.state.selected_session, Some(stable_id("a1")), "no right one: the left one");
+        close(&mut ui, &mut cx, "a1");
+        assert_eq!(ui.state.selected_session, None, "no tab left: the overview");
+    }
+    /// e2-live (25.11): a new tab was "claude · running" for its first seconds — the data's row of its session (no
+    /// transcript yet) was named by its program. It has its launch name, and the second line of a live tab, from the
+    /// frame of the click on.
+    #[test]
+    fn a_new_tab_has_its_launch_name_before_its_transcript_comes() {
+        let (mut ui, mut cx, starts, _path) = window("int3-new-name", |_| {});
+        let row = |ui: &Ui, id: &str| ui.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)).map(|s| (s.name.clone(), s.subtitle.clone()));
+        assert!(ui.launch_program(vec!["claude".into()], P.into(), stable_id(P), Some("p1-5".into()), None, None, false, None, &mut cx));
+        assert_eq!(starts.borrow().len(), 1);
+        let shown = ui.link.starting().expect("the start's tab").to_owned();
+        assert_eq!(row(&ui, &shown), Some(("p1-5".into(), "running".into())), "the frame of the click");
+        ui.session_news(None, vec![SessionEvent::Added("n1".into(), welcome())], &mut cx);
+        let mut model = ui.model.clone();
+        model.sessions.retain(|s| s.terminal.as_deref() != Some("n1"));
+        model.sessions.push(SessionRow { name: "claude".into(), subtitle: "running".into(), claude: None,
+            own: Some(super::super::model::OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 }), ..live_row("n1", "") });
+        ui.apply_model(model, &mut cx);
+        assert_eq!(row(&ui, "n1"), Some(("p1-5".into(), "running".into())), "the session is up, its transcript not yet");
     }
     /// The window of `window` whose live tab `t-live` (conversation `c-live`) has the transcript the store found, that tab
     /// chosen; sends to the sessions recorded. (u-t4)
@@ -2004,7 +2079,7 @@ mod tests {
     }
     /// Owner's item 4 of 25.11 (the old hub showed the page at once and started the process behind it): after "New
     /// session" the frame of the click has the new tab, chosen, while nothing answered the start (here its folder trust
-    /// never comes, so systemd is not even asked): its row says "Starting…" after the last tab, and its node does not
+    /// never comes, so systemd is not even asked): its row says "running" under its launch name after the last tab, and its node does not
     /// connect and says nothing over its empty grid.
     #[test]
     fn a_new_sessions_tab_is_chosen_in_the_frame_of_the_click_before_anything_answers_its_start() {
@@ -2015,7 +2090,7 @@ mod tests {
         assert!(starts.borrow().is_empty() && ui.link.is_waiting(), "nothing answered: no start was sent yet");
         let id = ui.link.starting().expect("the id of the first try").to_owned();
         let row = ui.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id.as_str())).expect("the tab's row is in the model").clone();
-        assert_eq!((row.subtitle.as_str(), row.status, ui.state.selected_session), (STARTING, Status::Working, Some(row.id)));
+        assert_eq!((row.subtitle.as_str(), row.status, ui.state.selected_session), ("running", Status::Working, Some(row.id)));
         let at = ui.model.sessions.iter().position(|s| s.id == row.id).unwrap();
         // The last tab is the reader tab of place 3 (c-b); the rows that are no tabs come after it.
         assert_eq!((names(&ui)[at - 1].as_str(), names(&ui)[at + 1].as_str()), ("c-b", "c-z"), "after the last tab: {:?}", names(&ui));
