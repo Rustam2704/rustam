@@ -70,6 +70,17 @@ In `src/term/mod.rs`:
 
 The expected `diff -r` list above is unchanged (`src/term/mod.rs` was already in it).
 
+## 1b. ECH over half a wide character (rustam's own fix)
+
+Why: `CSI n X` (erase characters) whose range starts on the spacer of a wide character, or ends on its left half,
+cleared only that half: the other half stayed as a spacer without its character (or a character without its
+spacer). VTE (the old hub's terminal) and xterm erase the whole character; `write_at_cursor` here already removes the
+other half when a character is written over one half.
+
+In `src/term/mod.rs` `Handler::erase_chars`: the range grows by one cell at either edge that cuts a wide character,
+and a leading spacer at the end of the row above is removed when the wide character at column 0 goes (as in
+`write_at_cursor`). Test: `crates/rustam-term/tests/vendor_limits.rs` (`ech_*`).
+
 ## 2. Fixes taken from upstream alacritty (released after 0.26.0), text as upstream
 
 | Fix | Upstream | Files here |
