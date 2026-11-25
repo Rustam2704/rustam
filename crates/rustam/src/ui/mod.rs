@@ -1,5 +1,6 @@
 pub mod data;
 mod account;
+mod ask;
 mod attached;
 pub use self::attached::Attached;
 mod node_host;
@@ -131,7 +132,7 @@ type ClickOwner = fn(&mut Ui, Key, &mut Cx) -> Option<Clicked>;
 /// window's: the dialog over everything, then the toast's button, the toast and the open menu (their keys are parsed as
 /// in `--attach`, `node_host::Overlays::click`), the popups, the account and usage chrome above the overview, the
 /// search, the rows of the lists, the reader, the window's fixed buttons, the bar and the toggles.
-const CLICK_OWNERS: [ClickOwner; 17] = [
+const CLICK_OWNERS: [ClickOwner; 18] = [
     |ui, key, cx| dialog::button_index(key).or_else(|| settings_dialog::question_button(key)).map(|k| Clicked::changed(ui.dialog_button(k, cx))),
     |ui, key, _| dialog::field_index(key).map(|k| Clicked::changed(ui.dialog_field_clicked(k))),
     |ui, key, cx| (key == toast::toast_button_key()).then(|| Clicked::changed(ui.toast_button(cx))),
@@ -141,6 +142,7 @@ const CLICK_OWNERS: [ClickOwner; 17] = [
     |ui, key, cx| ui.quick_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.chrome_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.overview_click(key, cx).map(Clicked::changed),
+    |ui, key, cx| ui.ask_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.search_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.click_project(key, cx),
     Ui::click_session,
@@ -296,6 +298,8 @@ pub struct Ui {
     deleting: delete::Deleting,
     /// The "Quick reference" popup (see `quick_ref.rs`).
     quick: quick_ref::QuickRef,
+    /// The sessions' questions to the owner and the panel that answers them (see `ask.rs`).
+    questions: ask::Questions,
     /// The batch of "Generate missing summaries" while it runs (see `header_menu.rs`).
     batch: Option<header_menu::Batch>,
     /// What the window takes from the hub's config (see `settings.rs`): the last load's, until the next one.
@@ -363,7 +367,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -498,7 +502,8 @@ impl Ui {
     fn compose(&self, work: RectPx) -> Node {
         if self.import.is_some() { return self.compose_import_gate(); }
         let (search_field, search_rows) = self.search_parts();
-        let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.size() };
+        let (ask, ask_button) = self.ask_parts();
+        let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.size(), ask, ask_button };
         let mut tree = menu::wrap(view_with(&self.model, &self.state, self.reader.node(&self.state, self.reader_head().as_ref()).or_else(|| self.overview_node()), chrome), self.menu.as_ref(), &self.state.tree.scroll, self.state.viewport, self.state.scale120);
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
@@ -538,6 +543,7 @@ impl Ui {
         self.recheck_new_session();
         self.reader.prepare(&mut self.state, cx, &self.measures, &self.settings.look);
         self.card_screen.prepare(view::selected_card(&self.model, &self.state), &self.settings.look, self.state.scale120);
+        self.ask_prepare(cx);
         {
             let measure = TextMeasure::new(cx, &self.measures);
             self.toasts.fit(&measure, self.state.scale120, self.toast_work_rect(&self.laid).w);
@@ -569,6 +575,7 @@ impl Ui {
         self.reader_ime(cx);
         self.dialog_ime(cx);
         self.overview_ime(cx);
+        self.ask_ime(cx);
         self.search_ime(cx);
         self.icon_ime(cx);
         self.move_ime(cx);
@@ -622,7 +629,7 @@ impl Ui {
                     changed |= done.changed; by_owner |= done.by_owner; refocus |= done.refocus;
                 },
                 // A row taken in the hand is dimmed in its list at once (`reorder`, the old hub's `drag-source`).
-                Action::DragStart(key, point) => if self.reorder_start(key, point) { changed = true; } else {
+                Action::DragStart(key, point) => if self.reorder_start(key, point) { changed = true; } else if self.ask_drag_start(key, point.x) {} else {
                     let side = if key == Key::from_text("project-divider") { Some(Side::Projects) } else if key == Key::from_text("session-divider") { Some(Side::Sessions) } else { None };
                     // The drag starts from the column as shown (narrowed in a narrow window), where the divider stands.
                     let shown = self.state.shown_columns();
@@ -630,6 +637,7 @@ impl Ui {
                 },
                 Action::DragMove(point) => {
                     changed |= self.reorder_move(point);
+                    changed |= self.ask_drag_move(point.x);
                     if let Some(drag) = self.drag {
                         let dx = (point.x - drag.down_x) as f32 * 120.0 / self.state.scale120 as f32;
                         let column = drag.start.dragged(dx, self.state.widest(drag.side == Side::Projects));
@@ -640,7 +648,7 @@ impl Ui {
                 // A pinned row in the hand is dropped here too: the registry is asked, the line goes.
                 Action::DragEnd(_) => {
                     changed |= self.reorder_end(cx);
-                    if self.drag.take().is_some() { self.persist_columns(); }
+                    if self.drag.take().is_some() | self.ask_drag_end() { self.persist_columns(); }
                 }
                 Action::Scrolled(key, _) => {
                     if key == READER_SCROLL { self.reader.scrolled(&self.state); }
@@ -752,6 +760,7 @@ impl Ui {
             } else if let Some(at) = self.swallowed.iter().position(|r| r == raw) { self.swallowed.remove(at); return; }
         }
         if self.overview_event(&ev, cx) { return; }
+        if self.ask_event(&ev, cx) { return; }
         if self.search_event(&ev, cx) { return; }
         if self.reader_key(&ev, cx) { return; }
         if self.bar_enter(&ev, cx) { return; }
@@ -852,6 +861,7 @@ impl Content for Ui {
     ///    on in its own process and the next window finds it;
     /// 3. the tray item leaves the bus (`tray`).
     fn close(&mut self) {
+        self.ask_flush();
         self.flush_state();
         self.pane = None;
         self.data = None;
@@ -866,6 +876,7 @@ impl Content for Ui {
         self.picker.attach(handle);
         self.deleting.stops.attach(handle);
         self.registry.attach(handle);
+        self.ask_attach(handle);
         if self.data.is_some() {
             if let Some(why) = self.account.ask(&self.places) { self.toast_error(format!("Could not read the account: {why}"), cx); }
             self.usage.startup(cx.now());
@@ -893,6 +904,7 @@ impl Content for Ui {
         self.take_trusts(cx);
         self.session_news(model, events, cx);
         self.take_registry(cx);
+        self.take_questions(cx);
         self.run_commands(cx);
         self.sync_pane_focus(cx);
         self.with_pane(cx, |pane, cx| pane.wake(cx));

@@ -285,10 +285,12 @@ pub fn held_column(row: &SessionRow, term: Node, can_resume: bool) -> Node {
     column.children = vec![name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None), with_ended_strip(term, can_resume)];
     column
 }
-/// The work area of a live rustam session: the bar (28 high), the list when shown, the terminal for the rest.
-pub fn work_column(row: &SessionRow, entry: Option<&Entry>, term: Node) -> Node {
+/// The work area of a live rustam session: the bar (28 high), the list when shown, the terminal for the rest. `ask`: the
+/// button of the session's questions (`ask.rs`), right after the name, which gives way to it.
+pub fn work_column(row: &SessionRow, entry: Option<&Entry>, term: Node, ask: Option<Node>) -> Node {
     let Some(own) = &row.own else { return term };
     let mut bar = name_bar(row, own.state.as_ref(), entry.and_then(|e| e.lost.as_deref()));
+    if let Some(ask) = ask { bar.children.insert(1, ask); }
     bar.children.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)));
     // The program ended and the session keeps its screen: the strip "Session ended" over the last screen.
     let term = if super::view::ended(row) { with_ended_strip(term, row.claude.is_some()) } else { term };
