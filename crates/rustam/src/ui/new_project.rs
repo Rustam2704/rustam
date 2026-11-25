@@ -158,27 +158,34 @@ impl Ui {
         form.set_text(k, text);
         true
     }
-    /// The checks of Create, then the folder and the registration; the made folder (canonical) or the line to show.
-    fn create_project(&mut self, parent: &str, name: &str) -> Result<PathBuf, String> {
-        validate_name(name)?;
+    /// The checks of Create, then the folder and the registration; the made folder (canonical) or where its failure is said.
+    fn create_project(&mut self, parent: &str, name: &str) -> Result<PathBuf, Failed> {
+        validate_name(name).map_err(|e| Failed::Check(e.into()))?;
         let target = target_path(parent, name);
-        if !target.parent().is_some_and(Path::is_dir) { return Err("Parent folder does not exist".into()); }
-        let registry = self.registry.sink().map_err(|e| format!("Could not register project: {e}"))?;
-        if let Some(reason) = registry.registration_blocker(&target) { return Err(format!("Cannot be a project: {reason}")); }
-        if target.exists() && !target.is_dir() { return Err("Folder already exists".into()); }
-        std::fs::create_dir_all(&target).map_err(|e| format!("Could not create folder: {e}"))?;
+        if !target.parent().is_some_and(Path::is_dir) { return Err(Failed::Check("Parent folder does not exist".into())); }
+        let registry = self.registry.sink().map_err(|e| Failed::Check(format!("Could not register project: {e}")))?;
+        if let Some(reason) = registry.registration_blocker(&target) { return Err(Failed::Check(format!("Cannot be a project: {reason}"))); }
+        if target.exists() && !target.is_dir() { return Err(Failed::Check("Folder already exists".into())); }
+        std::fs::create_dir_all(&target).map_err(|e| Failed::Folder(format!("Could not create folder: {e}")))?;
         let path = std::fs::canonicalize(&target).unwrap_or(target);
-        registry.register_project(&path).map_err(|e| format!("Could not register project: {e}"))?;
+        registry.register_project(&path).map_err(|e| Failed::Register(format!("Could not register project: {e}")))?;
         Ok(path)
     }
-    /// Create (the button, Enter in a field): a failed step stays in the dialog, a passed one closes it, the project is
-    /// chosen and, with "Start a session", a session starts in it the way "+" of the session column starts one.
+    /// Create (the button, Enter in a field): a failed check stays in the dialog as its line, a folder that could not be
+    /// made is a toast over the dialog that stays, a failed registration a toast after it closed (the old hub's
+    /// `new_project.rs:204-206` and `window.rs:241-243`); a passed one closes it, the project is chosen and, with "Start a
+    /// session", a session starts in it the way "+" of the session column starts one.
     pub(super) fn submit_new_project(&mut self, cx: &mut Cx) {
         let Some(Dialog::NewProject(form)) = &self.dialog else { return };
         if form.denied.is_some() { return; }
         let (parent, name, start) = (form.text(0), form.text(1), form.start_session);
         match self.create_project(&parent, &name) {
-            Err(text) => if let Some(Dialog::NewProject(form)) = self.dialog.as_mut() { form.note = Some(Note { text, error: true }); },
+            Err(Failed::Check(text)) => if let Some(Dialog::NewProject(form)) = self.dialog.as_mut() { form.note = Some(Note { text, error: true }); },
+            Err(Failed::Folder(text)) => self.toast_error(text, cx),
+            Err(Failed::Register(text)) => {
+                self.close_dialog(cx);
+                self.toast_error(text, cx);
+            }
             Ok(dir) => {
                 self.close_dialog(cx);
                 self.new_project.want = Some(Want { dir: dir.clone(), from: self.state.selected_project });
@@ -202,6 +209,10 @@ impl Ui {
     }
 }
 
+/// Where a failed Create is said: a check as the dialog's line, the folder not made and the registration that failed
+/// as toasts (`submit_new_project`).
+enum Failed { Check(String), Folder(String), Register(String) }
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -219,7 +230,7 @@ mod tests {
 
     /// The registry's copy: the registered folders, and the folders it refuses (the other calls are not this dialog's).
     #[derive(Clone, Default)]
-    struct Copy { registered: Rc<RefCell<Vec<PathBuf>>>, refused: Rc<RefCell<Vec<PathBuf>>> }
+    struct Copy { registered: Rc<RefCell<Vec<PathBuf>>>, refused: Rc<RefCell<Vec<PathBuf>>>, broken: Rc<RefCell<bool>> }
     impl Sink for Copy {
         fn set_pinned(&mut self, _: &Path, _: bool) -> io::Result<()> { Ok(()) }
         fn set_archived(&mut self, _: &Path, _: bool) -> io::Result<()> { Ok(()) }
@@ -235,7 +246,11 @@ mod tests {
         fn set_claude_summary(&mut self, _: &Path, _: String) -> io::Result<()> { Ok(()) }
         fn missing_summaries(&mut self) -> io::Result<Vec<PathBuf>> { Ok(Vec::new()) }
         fn registration_blocker(&mut self, path: &Path) -> Option<String> { self.refused.borrow().iter().any(|r| path.starts_with(r)).then(|| "this folder is hidden by `exclude` in config.toml".into()) }
-        fn register_project(&mut self, path: &Path) -> io::Result<()> { self.registered.borrow_mut().push(path.to_path_buf()); Ok(()) }
+        fn register_project(&mut self, path: &Path) -> io::Result<()> {
+            if *self.broken.borrow() { return Err(io::Error::other("disk full")); }
+            self.registered.borrow_mut().push(path.to_path_buf());
+            Ok(())
+        }
         fn set_icon(&mut self, _: &Path, _: Option<String>) -> io::Result<()> { Ok(()) }
         fn touch_opened(&mut self, path: &Path) -> io::Result<()> { self.registered.borrow_mut().push(path.to_path_buf()); Ok(()) }
     }
@@ -369,6 +384,34 @@ mod tests {
         click(&mut r, button_key(1));
         assert!(p.join("quiet").is_dir() && copy.registered.borrow().len() == 1);
         assert!(r.started.borrow().is_empty() && r.ui.dialog.is_none());
+    }
+    /// The old hub says a folder it could not make in a toast over the dialog that stays, and a registration that failed in
+    /// a toast after the dialog closed — not as the dialog's line.
+    #[test]
+    fn a_folder_not_made_and_a_failed_registration_are_toasts_as_in_the_old_hub() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut r = rig("np-fail");
+        let copy = granted(&mut r);
+        let p = parent(&r);
+        let shut = p.join("shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o555)).unwrap();
+        run(&mut r, &format!("new-project;dialog-field 0 {};dialog-field 1 inner;dialog-key enter", shut.display()));
+        let made = shut.join("inner").exists();
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if made { eprintln!("skipped: a read-only folder is writable here"); return; }
+        let toast = r.ui.toasts.current().map(|(t, e)| (t.to_owned(), e));
+        assert!(toast.as_ref().is_some_and(|(t, e)| t.starts_with("Could not create folder: ") && *e), "{toast:?}");
+        assert_eq!((note(&r), copy.registered.borrow().len()), (None, 0), "no line in the dialog, nothing registered");
+        assert!(r.ui.dialog.is_some(), "the dialog stays");
+        let mut r = rig("np-fail-register");
+        let copy = granted(&mut r);
+        let p = parent(&r);
+        *copy.broken.borrow_mut() = true;
+        run(&mut r, &format!("new-project;dialog-field 0 {};dialog-field 1 made;dialog-key enter", p.display()));
+        assert!(p.join("made").is_dir() && r.ui.dialog.is_none(), "the folder was made, the dialog closed");
+        assert_eq!(r.ui.toasts.current(), Some(("Could not register project: disk full", true)));
+        assert!(r.started.borrow().is_empty(), "no session in a project that is not registered");
     }
     #[test]
     fn without_the_right_create_is_dimmed_and_nothing_is_made() {

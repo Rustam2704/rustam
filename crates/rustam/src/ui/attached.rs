@@ -280,7 +280,8 @@ mod tests {
         // over the word: its own items first (`term::behave::context_menu`)
         assert_eq!(labels(&w), ["Show location", "Open", "Copy", "Paste", "Open selection…", "Select all"]);
         let item = w.laid.get(menu::menu_key()).expect("the menu is a branch of this window's tree");
-        assert!(item.overlay.is_some_and(|o| o.modal) && item.rect.x == 30 && item.rect.y == 8, "{:?}", item.rect);
+        // Centred under the point (the old hub's popover), pushed in at the window's left edge.
+        assert!(item.overlay.is_some_and(|o| o.modal) && item.rect.x == 0 && item.rect.y == 8, "{:?}", item.rect);
         assert!(w.laid.get(menu::item_key(3)).is_some(), "its items are laid out");
         // Esc closes it; keys do not reach the terminal while it is open
         w.event(InputEvent::Key { raw: 1, keysym: ESC, unshifted: ESC, base: ESC, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, &mut cx);
