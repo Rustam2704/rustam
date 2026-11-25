@@ -606,6 +606,9 @@ impl Ui {
             self.link.want = None;
             return None;
         } else { row_project };
+        // The owner's start in a project the model does not hold yet (New project with "Start a session"): the want waits
+        // for the project, so that the tab is made as the owner's (it takes the keyboard) and not by a later refresh.
+        if by_owner && !self.model.projects.iter().any(|p| p.id == project) { return None; }
         self.reselect(cx, |s| { s.project = project; s.session = Some(row_id); });
         self.link.want = None;
         if by_owner { self.persist_project(); self.persist_tab(); }
@@ -2001,6 +2004,28 @@ mod tests {
         assert!(has_text(&ui.root, &row.name), "the frame of the click shows it");
         assert!(ui.pane.as_ref().is_some_and(|open| open.session == id && open.pane.is_held()), "its node waits for the session");
         assert!(ui.focus_term, "chosen as by the owner: the keyboard goes to it");
+    }
+    /// New project with "Start a session" starts in a project the model does not hold yet: the owner's choice of the tab
+    /// waits for the project, so the tab takes the keyboard when the project comes (it was made by the refresh as no one's).
+    #[test]
+    fn a_start_in_a_project_not_yet_in_the_model_takes_the_keyboard_when_the_project_comes() {
+        const Q: &str = "/w/new";
+        let (mut ui, mut cx, _, _path) = window("o4-new-project-focus", |_| {});
+        // As `submit_new_project`: the project is wanted, then its session starts.
+        ui.new_project.want = Some(super::super::new_project::Want { dir: Q.into(), from: ui.state.selected_project });
+        assert!(ui.begin(Q.into(), stable_id(Q), None, None, None, &mut cx));
+        // The data's row of the session in its project (`data::own_row`) comes before the registry's watch brings the
+        // project, and the session is up in between.
+        let mut model = ui.model.clone();
+        model.sessions.push(crate::ui::model::SessionRow { id: stable_id("n1"), project_id: stable_id(Q), name: "new-1".into(), subtitle: String::new(), live: true,
+            status: Status::Idle, time: String::new(), terminal: Some("n1".into()), card: None, own: None, claude: None, transcript: None, foreign_pid: None });
+        ui.apply_model(model.clone(), &mut cx);
+        ui.session_event(SessionEvent::Added("n1".into(), welcome()), &mut cx);
+        model.projects.push(ProjectRow { id: stable_id(Q), name: "new".into(), path: Q.into(), dir: Q.into(), ..project() });
+        ui.apply_model(model, &mut cx);
+        assert_eq!((ui.state.selected_project, ui.state.selected_session), (stable_id(Q), Some(stable_id("n1"))));
+        assert!(ui.pane.as_ref().is_some_and(|open| open.session == "n1"), "its node is made");
+        assert!(ui.focus_term, "chosen by the owner: the keyboard goes to it");
     }
     /// The tab shown at the click is the session's own tab once it is up: the same row and the same node, which connects
     /// now; a start that fails takes its tab away and the row chosen before the click is chosen again.
