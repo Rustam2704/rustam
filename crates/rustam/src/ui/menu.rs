@@ -200,7 +200,7 @@ pub fn actions_of(model: &Model, row: u64, rights: Rights) -> Option<Vec<Item>> 
 }
 /// The row a key of the tree is, when it has a menu.
 fn target_of(model: &Model, key: Key) -> Option<Target> {
-    model.projects.iter().find(|p| project_key(p.id) == key).map(|p| Target::Project(p.id))
+    super::view::project_of_key(model, key).map(|(id, _)| Target::Project(id))
         .or_else(|| model.sessions.iter().find(|s| session_key(s.id) == key).map(|s| Target::Session(s.id)))
         .or_else(|| model.background.iter().find(|b| background_key(b.id) == key).map(|b| Target::Background(b.id)))
 }
@@ -606,6 +606,17 @@ mod tests {
         r.ui.apply(out, &mut r.cx);
     }
     fn rows(r: &Rig) -> usize { (0..16).filter(|k| r.ui.laid.get(item_key(*k)).is_some()).count() }
+    #[test]
+    fn the_second_row_of_a_project_under_all_projects_has_the_projects_menu() {
+        let mut r = rig("menu-all-projects");
+        open_at(&mut r, project_key(0), 100, 100);
+        let first = rows(&r);
+        r.ui.event(esc(true), &mut r.cx);
+        r.ui.event(esc(false), &mut r.cx);
+        assert_eq!(rows(&r), 0);
+        open_at(&mut r, crate::ui::view::project_all_key(0), 100, 100);
+        assert!(first > 0 && rows(&r) == first, "{first} vs {}", rows(&r));
+    }
     fn menu_rect(r: &Rig) -> rustam_tree::RectPx { r.ui.laid.get(menu_key()).expect("the menu is laid out").rect }
     fn esc(pressed: bool) -> InputEvent { InputEvent::Key { raw: 1, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: Modifiers::default(), pressed, repeat: false } }
     fn letter(pressed: bool) -> InputEvent { InputEvent::Key { raw: 2, keysym: 0x78, unshifted: 0x78, base: 0x78, keypad: false, text: Some("x".into()), mods: Modifiers::default(), pressed, repeat: false } }

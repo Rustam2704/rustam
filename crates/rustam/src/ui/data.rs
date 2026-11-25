@@ -928,7 +928,7 @@ mod ui_tests {
     use super::*;
     use super::tests::{at, bg, live, loaded, world};
     use crate::app::{Cx, Rect, Size, Content};
-    use crate::ui::view::{project_key, session_key, background_key};
+    use crate::ui::view::{project_all_key, project_key, session_key, background_key};
     use crate::ui::painter::app_rect;
     use crate::ui::Ui;
     use rustam_tree::{Key, anim_rects};
@@ -957,20 +957,21 @@ mod ui_tests {
         let before = stats.counts().0;
         assert!(ui.apply_model(w.model(now()), &mut cx));
         assert_eq!(stats.counts().0, before + 1);
-        assert_eq!(anim_rects(&ui.laid).len(), 2, "the session's dot and its project's");
+        assert_eq!(anim_rects(&ui.laid).len(), 3, "the session's dot and its project's, in Pinned and in All projects");
         assert!(cx.take_deadline().is_some(), "the animation clock is armed");
         let project_row = app_rect(ui.laid.get(project_key(ui.model.projects[0].id)).unwrap().rect);
+        let all_row = app_rect(ui.laid.get(project_all_key(ui.model.projects[0].id)).unwrap().rect);
         let session_row = app_rect(ui.laid.get(session_key(stable_id("a2"))).unwrap().rect);
         let marks = cx.take_marks(FULL);
         assert!(!marks.is_empty());
-        assert!(marks.iter().all(|m| inside(*m, project_row) || inside(*m, session_row)), "{marks:?} vs {project_row:?} {session_row:?}");
+        assert!(marks.iter().all(|m| inside(*m, project_row) || inside(*m, all_row) || inside(*m, session_row)), "{marks:?} vs {project_row:?} {all_row:?} {session_row:?}");
         assert!(marks.iter().any(|m| inside(*m, project_row)) && marks.iter().any(|m| inside(*m, session_row)));
     }
     #[test]
     fn busy_to_idle_leaves_no_animation_and_no_clock() {
         let mut w = world(vec![live("a2", 1, "busy", "/w/pinned")]);
         let (mut ui, _, mut cx) = ui_for(&w);
-        assert_eq!(anim_rects(&ui.laid).len(), 2, "the session's dot and its project's");
+        assert_eq!(anim_rects(&ui.laid).len(), 3, "the session's dot and its project's two");
         cx.take_deadline();
         w.records(vec![live("a2", 1, "idle", "/w/pinned")]);
         assert!(ui.apply_model(w.model(now()), &mut cx));
@@ -987,7 +988,7 @@ mod ui_tests {
         busy.stream_status = None;
         cx.take_deadline();
         ui.apply_model(busy.model(now()), &mut cx);
-        assert_eq!(anim_rects(&ui.laid).len(), 2, "the dots are there");
+        assert_eq!(anim_rects(&ui.laid).len(), 3, "the dots are there");
         assert!(cx.take_deadline().is_none(), "but nothing ticks");
     }
     #[test]
@@ -1140,8 +1141,9 @@ mod ui_tests {
         assert_eq!(ui.model.projects[0].status, Status::Working, "the working tab speaks for its project, though Claude Code's list does not hold it");
         let row = app_rect(ui.laid.get(session_key(stable_id("r1"))).unwrap().rect);
         let project = app_rect(ui.laid.get(project_key(ui.model.projects[0].id)).unwrap().rect);
+        let all_row = app_rect(ui.laid.get(project_all_key(ui.model.projects[0].id)).unwrap().rect);
         let marks = cx.take_marks(FULL);
-        assert!(marks.iter().any(|m| inside(*m, row)) && marks.iter().all(|m| inside(*m, row) || inside(*m, project)), "only the row and the dot of its project: {marks:?} vs {row:?}, {project:?}");
+        assert!(marks.iter().any(|m| inside(*m, row)) && marks.iter().all(|m| inside(*m, row) || inside(*m, project) || inside(*m, all_row)), "only the row and the dots of its project: {marks:?} vs {row:?}, {project:?}, {all_row:?}");
     }
     #[test]
     fn removed_takes_the_row_and_the_terminal_away() {
