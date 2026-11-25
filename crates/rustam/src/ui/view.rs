@@ -350,7 +350,8 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     let row = |s: &SessionRow| {
         let mut item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
         // The old hub's tooltip of a session row is its first line (`workspace.rs:498`); a mark's tip takes its place below.
-        item.behave.tooltip = Some(s.name.clone());
+        // A row shown by a name keeps Claude Code's title on the tooltip's second line (`Model::titles`).
+        item.behave.tooltip = Some(match model.titles.get(&s.id) { Some(title) => format!("{}\n{title}", s.name), None => s.name.clone() });
         let (h, shaped) = with_time(session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H), &s.time);
         (h, super::ask::with_row_badge(shaped, asks_of(state, s)))
     };
@@ -739,7 +740,7 @@ pub(super) mod delegate_tests {
         model.sessions.extend([run(100, "Delegate one", false), run(101, "Delegate two", false), run(102, "Delegate live", true)]);
         model.delegates = [100, 101, 102].into_iter().collect();
         for (id, title) in [(100, "Delegate one"), (101, "Delegate two"), (102, "Delegate live")] {
-            model.index.sessions.push(crate::ui::search::SessionText { id, project_id: 0, title: title.into(), first_prompt: "run the delegate task".into() });
+            model.index.sessions.push(crate::ui::search::SessionText { id, project_id: 0, name: String::new(), title: title.into(), first_prompt: "run the delegate task".into() });
         }
         model
     }
@@ -1017,6 +1018,18 @@ pub(super) mod delegate_tests {
         let sessions = entries.iter().map(|(_, n)| n).find(|n| n.key == sessions_header_key()).unwrap();
         assert!(sessions.behave.click && sessions.behave.hover);
         assert_eq!(sessions.behave.tooltip.as_deref(), Some("Closed sessions"));
+    }
+    /// The tooltip of a session row is its first line (`workspace.rs:498`); a row shown by a name has Claude Code's title
+    /// under it (`Model::titles`), so the title of a named conversation stays in sight.
+    #[test]
+    fn a_named_rows_tooltip_has_its_title_under_the_name() {
+        let mut model = Model::sample();
+        let (named, plain) = (model.sessions[0].clone(), model.sessions[1].clone());
+        model.titles.insert(named.id, "Fix clipboard paste".into());
+        let entries = session_entries(&model, &ViewState::default(), &crate::ui::reorder::Lane::default());
+        let tip = |id: u64| entries.iter().map(|(_, n)| n).find(|n| n.key == session_key(id)).and_then(|n| n.behave.tooltip.clone());
+        assert_eq!(tip(named.id), Some(format!("{}\nFix clipboard paste", named.name)));
+        assert_eq!(tip(plain.id), Some(plain.name.clone()));
     }
     /// A session row is the old hub's (`workspace.rs:33`, `:526-545`): 58 px (the overview 44), no picture, the status
     /// mark first, the title bold (the overview's 16 px); a saved row keeps its time last.

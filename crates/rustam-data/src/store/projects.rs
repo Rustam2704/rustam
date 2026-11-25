@@ -321,7 +321,7 @@ mod tests {
         assert_eq!(names(&registry), vec!["keep".to_string()]);
         // a session whose cwd is the deleted folder does not bring it back
         let stamp = Utc::now();
-        let session = SessionMeta { id: "s".into(), path: "/tmp/s.jsonl".into(), cwd: gone.clone(), title: String::new(), first_prompt: String::new(),
+        let session = SessionMeta { id: "s".into(), path: "/tmp/s.jsonl".into(), cwd: gone.clone(), title: String::new(), name: String::new(), first_prompt: String::new(),
             last_text: String::new(), last_activity: stamp, started: stamp, git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false };
         assert_eq!(discover(&config, vec![session], &registry, &Places::under(&root)).len(), 1);
     }
@@ -337,7 +337,7 @@ mod tests {
         let mut registry = Registry::default();
         registry.projects.insert(normalize(&made), super::super::registry::Record { last_opened: Some(now), ..Default::default() });
         let hour_ago = now - chrono::Duration::hours(1);
-        let session = SessionMeta { id: "s".into(), path: "/tmp/s.jsonl".into(), cwd: old.clone(), title: String::new(), first_prompt: String::new(),
+        let session = SessionMeta { id: "s".into(), path: "/tmp/s.jsonl".into(), cwd: old.clone(), title: String::new(), name: String::new(), first_prompt: String::new(),
             last_text: String::new(), last_activity: hour_ago, started: hour_ago, git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false };
         let live = [(running.clone(), now - chrono::Duration::minutes(1))];
         let names: Vec<String> = discover_with_live(&config, vec![session], &live, &registry, &Places::under(&root)).into_iter().map(|p| p.name).collect();
@@ -347,7 +347,7 @@ mod tests {
     fn excluded_folders_stay_hidden_whatever_names_them() {
         let config = Config { roots: vec![], exclude: vec!["hidden-x".into(), "hub/app/target".into()], ..Config::default() };
         let stamp = Utc::now();
-        let session = |cwd: &str| SessionMeta { id: cwd.into(), path: "/nonexistent/s.jsonl".into(), cwd: cwd.into(), title: String::new(), first_prompt: String::new(),
+        let session = |cwd: &str| SessionMeta { id: cwd.into(), path: "/nonexistent/s.jsonl".into(), cwd: cwd.into(), title: String::new(), name: String::new(), first_prompt: String::new(),
             last_text: String::new(), last_activity: stamp, started: stamp, git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false };
         let mut registry = Registry::default();
         for path in ["/nonexistent-hub/opened", "/nonexistent-hub/hidden-x", "/nonexistent-hub/hub/app/target"] { registry.projects.insert(path.into(), Default::default()); }

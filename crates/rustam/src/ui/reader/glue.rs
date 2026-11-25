@@ -166,7 +166,7 @@ impl Ui {
         let session = self.model.sessions.iter().find(|s| s.id == row)?;
         let cwd = self.model.projects.iter().find(|p| p.id == session.project_id).map(|p| p.dir.display().to_string()).unwrap_or_default();
         let running = session.claude.as_deref().is_some_and(|c| self.live_tab_of(c).is_some());
-        Some(Head { title: session.name.clone(), cwd, resumable: session.claude.is_some(), running })
+        Some(Head { title: session.name.clone(), claude_title: self.model.titles.get(&row).cloned(), cwd, resumable: session.claude.is_some(), running })
     }
     /// "Send" or Enter: a session that resumes this conversation starts, with the text as its first message (the launch of the
     /// "Resume" item, with a message and without a new name). Nothing is sent while the text is blank or an earlier start is

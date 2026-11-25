@@ -42,8 +42,8 @@ pub type ContinueFn = Box<dyn FnMut(&str) -> Result<(PathBuf, String), String>>;
 /// `sessions.rs:697` by default) with the hub name (else the title), the id and the transcript. Nothing is read here.
 pub fn continue_in(projects: &[Project], names: &BTreeMap<String, String>, prompts: &super::settings::Prompts, id: &str) -> Result<(PathBuf, String), String> {
     let meta = projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).ok_or("the conversation is not in the list")?;
-    let name = names.get(id).cloned().unwrap_or_else(|| meta.title.clone());
-    Ok((meta.cwd.clone(), prompts.continue_text(&name, &meta.id, &meta.path)))
+    let name = meta.shown_name(names.get(id).map(String::as_str));
+    Ok((meta.cwd.clone(), prompts.continue_text(name, &meta.id, &meta.path)))
 }
 
 /// The reference text of `subject` from the loaded list (`projects`, the window's own load), by the old hub's own

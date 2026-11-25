@@ -122,6 +122,9 @@ pub struct Model {
     /// The rows that are a reader tab: the open row of a tab's saved conversation, which says "Read-only" (made by
     /// `Ui::inject_dead` and `order_tabs`). Its menu begins with "Close" (`menu.rs`), whatever the row says.
     pub readers: std::collections::HashSet<u64>,
+    /// Claude Code's title of each row that is shown by a name (`SessionMeta::titled`), by the row's id: the row's
+    /// tooltip and the reader's head show it under the name.
+    pub titles: HashMap<u64, String>,
 }
 
 pub const RECENT: usize = 8;
@@ -194,7 +197,7 @@ impl Model {
         }).collect();
         let index = super::search::Index {
             projects: projects.iter().map(|p: &ProjectRow| super::search::ProjectText { id: p.id, name: p.name.clone(), path: p.path.clone(), title: String::new(), summary: p.summary.clone(), tags: if p.id.is_multiple_of(5) { vec!["demo".into()] } else { Vec::new() } }).collect(),
-            sessions: sessions.iter().map(|s: &SessionRow| super::search::SessionText { id: s.id, project_id: s.project_id, title: s.name.clone(), first_prompt: format!("Please look at sample task {}", s.id + 1) }).collect(),
+            sessions: sessions.iter().map(|s: &SessionRow| super::search::SessionText { id: s.id, project_id: s.project_id, name: s.name.clone(), title: s.name.clone(), first_prompt: format!("Please look at sample task {}", s.id + 1) }).collect(),
         };
         Self { projects, sessions, background, background_total: 2, index, ..Self::default() }
     }

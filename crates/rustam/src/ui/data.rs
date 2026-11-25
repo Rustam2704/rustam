@@ -80,14 +80,13 @@ fn bg_status(b: &BgSession) -> Status {
     else if b.status == "busy" || b.state == "running" || b.state == "busy" { Status::Working }
     else { Status::Idle }
 }
-/// The name of a conversation's row: the live session's own name, else the name the hub keeps for the conversation
-/// (the registry's `session_names`: "Rename…", the names taken from the old hub — its `history_spec` put that name
-/// first too), else Claude Code's title, else the first request.
+/// The name of a conversation's row: the live session's own name, else `SessionMeta::shown_name` (the name the hub
+/// keeps for the conversation — the old hub's `history_spec` put that name first too —, else Claude Code's name of it,
+/// else its title), else the first request.
 fn session_name(meta: &SessionMeta, live: Option<&LiveSession>, hub: Option<&str>) -> String {
     let named = live.and_then(|l| l.name.as_deref()).map(str::trim).filter(|n| !n.is_empty())
-        .or_else(|| hub.map(str::trim).filter(|n| !n.is_empty()));
-    if let Some(n) = named { return clip(n, 80); }
-    if !meta.title.trim().is_empty() { return clip(&meta.title, 80); }
+        .unwrap_or_else(|| meta.shown_name(hub));
+    if !named.is_empty() { return clip(named, 80); }
     let prompt = clip(&meta.first_prompt, 80);
     if prompt.is_empty() { meta.id.chars().take(8).collect() } else { prompt }
 }
@@ -286,6 +285,7 @@ impl World {
         let mut sessions = Vec::new();
         let mut index = Index::default();
         let mut delegates = std::collections::HashSet::new();
+        let mut titles = HashMap::new();
         for (i, p) in self.projects.iter().enumerate() {
             let id = path_id(&p.path);
             let first_row = sessions.len();
@@ -337,7 +337,8 @@ impl World {
             for row in &sessions[first_row..] {
                 let Some(meta) = row.claude.as_deref().and_then(|c| p.sessions.iter().find(|s| s.id == c)) else { continue };
                 if meta.is_delegate { delegates.insert(row.id); }
-                index.sessions.push(SessionText { id: row.id, project_id: id, title: meta.title.clone(), first_prompt: meta.first_prompt.clone() });
+                if let Some(title) = meta.titled(&row.name) { titles.insert(row.id, title.to_owned()); }
+                index.sessions.push(SessionText { id: row.id, project_id: id, name: row.name.clone(), title: meta.title.clone(), first_prompt: meta.first_prompt.clone() });
             }
         }
         let mut background = Vec::new();
@@ -348,7 +349,7 @@ impl World {
             background.push(BgRow { id: stable_id(&b.id), project_id: path_id(&self.projects[i].path), name, subtitle, status: bg_status(b), time: ago(now, b.started_at), job: b.id.clone() });
         }
         let note = [self.note.as_deref(), self.sessions_error.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
-        Model { projects, sessions, background, background_total: self.bg.len(), loading: false, note: (!note.is_empty()).then_some(note), registry_unreadable: self.registry_unreadable.clone(), stream_status: stream, index, delegates, readers: Default::default() }
+        Model { projects, sessions, background, background_total: self.bg.len(), loading: false, note: (!note.is_empty()).then_some(note), registry_unreadable: self.registry_unreadable.clone(), stream_status: stream, index, delegates, readers: Default::default(), titles }
     }
 }
 
@@ -607,7 +608,7 @@ mod tests {
         assert_eq!(project_subtitle(Path::new("/home/someone"), "my home", None), "my home");
     }
     fn meta(id: &str, cwd: &str, hour: u32) -> SessionMeta {
-        SessionMeta { id: id.into(), path: PathBuf::new(), cwd: cwd.into(), title: format!("title {id}"), first_prompt: String::new(), last_text: format!("last {id}"),
+        SessionMeta { id: id.into(), path: PathBuf::new(), cwd: cwd.into(), title: format!("title {id}"), name: String::new(), first_prompt: String::new(), last_text: format!("last {id}"),
             last_activity: at(hour), started: at(hour), git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false }
     }
     fn project(path: &str, pinned: bool, archived: bool, sessions: Vec<SessionMeta>) -> Project {
@@ -657,6 +658,28 @@ mod tests {
         assert!(name("Mine") && !name("title a1"), "the hub's name replaces the title: {:?}", m.sessions.iter().map(|s| &s.name).collect::<Vec<_>>());
         assert!(name("running-name") && !name("Hub name of a2"), "the live session's own name comes first");
         assert!(name("title a3"), "no name of the hub: the title");
+    }
+    /// A conversation Claude Code knows by a name (`claude --name a-7`, which the window gives every session, or
+    /// `/rename`) is shown by that name, and its generated title stays: on the tooltip's and the reader's second line
+    /// (`Model::titles`) and in the search, which finds it by either. The hub's own name goes before Claude Code's; a
+    /// conversation without a name is as before (its title, nothing on a second line).
+    #[test]
+    fn a_named_conversation_is_shown_by_its_name_and_keeps_its_title() {
+        let mut l = loaded(Vec::new(), None);
+        l.projects[0].sessions[0].name = "pinned-7".into();
+        l.projects[0].sessions[1].name = "pinned-8".into();
+        l.session_names.insert("a2".into(), "Renamed in the hub".into());
+        let mut w = World::default(); w.replace(l);
+        let m = w.model(at(NOW));
+        let row = |name: &str| m.sessions.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("no row {name}: {:?}", m.sessions.iter().map(|s| &s.name).collect::<Vec<_>>()));
+        let (a1, a2, a3) = (row("pinned-7"), row("Renamed in the hub"), row("title a3"));
+        assert_eq!(m.titles.get(&a1.id).map(String::as_str), Some("title a1"), "the name is the first line, the title is kept");
+        assert_eq!(m.titles.get(&a2.id).map(String::as_str), Some("title a2"), "the hub's name goes before Claude Code's");
+        assert_eq!(m.titles.get(&a3.id), None, "without a name: the title is the first line, no second");
+        let found = |q: &str| m.index.find(q).sessions.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(found("pinned-7"), [a1.id], "found by its name");
+        assert_eq!(found("title a1"), [a1.id], "and by its title");
+        assert_eq!(found("Renamed in"), [a2.id]);
     }
     /// The name a conversation's row has — the one the column shows and the reader's tab takes (`Ui::reader_head`): the
     /// title; without one the first request; without text the short id.
