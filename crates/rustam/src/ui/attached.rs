@@ -59,6 +59,11 @@ pub struct Attached {
     route: PointerRoute,
     /// The rectangle and the scale the node was last given.
     placed: Option<(Rect, u32)>,
+    /// The saving of the pictures pasted into the node, off the window's loop: the same owner as `Ui`'s
+    /// (`reader::TermPictures`); what it saved this window takes in its wake.
+    pictures: super::reader::TermPictures,
+    /// Where they are saved (`reader::paste_dir`; a test gives its own folder).
+    paste_dir: std::path::PathBuf,
 }
 
 impl Attached {
@@ -68,6 +73,7 @@ impl Attached {
             pane, tree_id: super::data::stable_id(session), tree: TreeState::default(), viewport: SizePx::default(), scale120: 120,
             root: Node::new(TERM_VIEW, Kind::Col), laid: Laid::default(), measures: MeasureCache::default(), players: Players::new(now, render_stats),
             menu: None, toasts: Toasts::default(), pane_due: None, schedule: Schedule::new(script), started: now, route: PointerRoute::default(), placed: None,
+            pictures: Default::default(), paste_dir: super::reader::paste_dir(),
         };
         s.root = s.compose();
         s
@@ -115,16 +121,23 @@ impl Attached {
     fn overlays(&mut self) -> Overlays<'_> { Overlays { menu: &mut self.menu, toasts: &mut self.toasts, tree: &mut self.tree, route: &mut self.route } }
     /// What the node asked: a toast, or its menu at the point (`node_host::Overlays::asked`, as in `Ui`).
     fn pane_asked(&mut self, ask: Ask, cx: &mut Cx) {
-        // A pasted picture: saved by the same code as in `Ui` (`reader::save_picture_file`), here at once (this window has no
-        // worker), and its path goes into the program; a failure is a toast.
+        // A pasted picture: saved off the loop by the same owner as in `Ui` (`reader::TermPictures`); its path goes into the
+        // program when it is saved (`take_pictures`). The window's one node is the session, so no session is named.
         if let Ask::Picture { mime, bytes } = ask {
-            match super::reader::save_picture_file(&super::reader::paste_dir(), chrono::Local::now(), &mime, &bytes) {
-                Ok(path) => self.with_pane(cx, |pane, cx| pane.paste_picture_file(&path, cx)),
-                Err(why) => self.toast(why, cx),
-            }
+            self.pictures.save(self.paste_dir.clone(), String::new(), mime, bytes);
+            self.take_pictures(cx);
             return;
         }
         if self.overlays().asked(ask, cx.now()) { self.rebuild(cx); }
+    }
+    /// The pictures saved since the last wake: each file's path goes into the program, a failure is a toast.
+    fn take_pictures(&mut self, cx: &mut Cx) {
+        for (_, file) in self.pictures.take() {
+            match file {
+                Ok(path) => self.with_pane(cx, |pane, cx| pane.paste_picture_file(&path, cx)),
+                Err(why) => self.toast(why, cx),
+            }
+        }
     }
     fn toast(&mut self, text: impl Into<String>, cx: &mut Cx) {
         if self.toasts.push_with(text, false, None, cx.now()) { self.rebuild(cx); }
@@ -255,8 +268,14 @@ impl Content for Attached {
         let mut painter = CanvasPainter::new(canvas, &mut self.players, Some((self.tree_id, &mut self.pane)), None);
         paint(&self.laid, &self.root, &rects, &mut painter);
     }
-    fn attach(&mut self, handle: &LoopHandle<'static, Win>, cx: &mut Cx) { self.pane.attach(handle, cx); }
-    fn wake(&mut self, cx: &mut Cx) { self.with_pane(cx, |pane, cx| pane.wake(cx)); }
+    fn attach(&mut self, handle: &LoopHandle<'static, Win>, cx: &mut Cx) {
+        self.pictures.attach(handle);
+        self.pane.attach(handle, cx);
+    }
+    fn wake(&mut self, cx: &mut Cx) {
+        self.take_pictures(cx);
+        self.with_pane(cx, |pane, cx| pane.wake(cx));
+    }
     fn accepts_drop(&self, x: f64, y: f64) -> bool { self.menu.is_none() && self.pane.accepts_drop(x, y) }
 }
 
@@ -400,6 +419,32 @@ mod tests {
         touch(&mut w, &mut cx, TouchPhase::Down, 250.0, 90);
         assert_eq!(w.pane.tick_due(), None, "the finger stopped the glide");
         assert!(matches!(w.ticks(), Dues::Full(None)), "the stopped glide leaves the window no tick");
+    }
+    /// A picture pasted into the node is saved off the window's loop by `Ui`'s owner (`reader::TermPictures`): nothing goes
+    /// to the program in the call (before, the picture was decoded and written right there); its path, a blank after it,
+    /// goes in the wake after the loop brought the file; a picture that cannot be read is a toast.
+    #[test]
+    fn a_pasted_picture_is_saved_off_the_loop_and_its_path_goes_in_when_it_comes() {
+        let (mut w, mut cx) = window("picture");
+        let dir = crate::ui::test_dir::TestDir::new("at", "picture");
+        w.paste_dir = dir.to_path_buf();
+        w.pane.record_live();
+        let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        w.pictures.attach(&event_loop.handle());
+        let png = tiny_skia::Pixmap::new(4, 4).unwrap().encode_png().unwrap();
+        w.pane_asked(Ask::Picture { mime: "image/png".into(), bytes: png.clone() }, &mut cx);
+        assert!(w.pane.recorded_inputs().is_empty(), "nothing in the call");
+        w.pane_asked(Ask::Picture { mime: "image/png".into(), bytes: Vec::new() }, &mut cx);
+        let until = Instant::now() + std::time::Duration::from_secs(20);
+        while !w.toasts.is_shown() && Instant::now() < until {
+            event_loop.dispatch(Some(std::time::Duration::from_millis(100)), &mut ()).unwrap();
+            w.wake(&mut cx);
+        }
+        let files: Vec<_> = std::fs::read_dir(&*dir).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(files.len(), 1);
+        assert_eq!(std::fs::read(&files[0]).unwrap(), png, "the bytes as they came");
+        assert_eq!(w.pane.recorded_inputs(), vec![format!("{} ", files[0].display()).into_bytes()]);
+        assert!(w.toasts.is_shown(), "the empty picture is told");
     }
     /// A term the node drops (a finger lifted before its long touch) leaves this window's slot too.
     #[test]

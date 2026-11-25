@@ -41,7 +41,7 @@ use crate::wl::keys::key_event;
 use image::{Image, Preedit};
 use input::{WheelPlan, button_index, cell_at, wheel_plan};
 pub use state::{Ev, PaneState, enter_action, next, status_text};
-pub use behave::{Ask, MenuAct};
+pub use behave::{Ask, MenuAct, picture_path_text};
 pub use touch::LONG_PRESS;
 pub(crate) use behave::OPEN_PATH;
 

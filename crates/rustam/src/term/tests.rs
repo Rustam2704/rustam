@@ -616,11 +616,12 @@ fn a_pasted_picture_is_the_windows_to_save_and_its_file_goes_in_as_a_paste_of_it
     assert_eq!(p.take_asks(), [Ask::Toast("Could not read the image: its type is not supported")]);
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Empty }, &mut cx);
     assert!(p.take_asks().is_empty() && inputs(&mut p).is_empty());
-    // The saved file: its path as a normal paste, quoted for a shell when it has to be, in brackets when the program asked.
+    // The saved file: its path as a normal paste, quoted for a shell when it has to be, in brackets when the program asked,
+    // with a blank after it as pasted files have (the next typed letter does not stick to the path).
     p.paste_picture_file(std::path::Path::new("/c/paste/1.png"), &mut cx);
     out(&mut p, &mut cx, b"\x1b[?2004h");
     p.paste_picture_file(std::path::Path::new("/c/my paste/2.png"), &mut cx);
-    assert_eq!(inputs(&mut p), vec![b"/c/paste/1.png".to_vec(), b"\x1b[200~'/c/my paste/2.png'\x1b[201~".to_vec()]);
+    assert_eq!(inputs(&mut p), vec![b"/c/paste/1.png ".to_vec(), b"\x1b[200~'/c/my paste/2.png' \x1b[201~".to_vec()]);
 }
 
 #[test]

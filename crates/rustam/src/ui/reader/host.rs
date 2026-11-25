@@ -101,8 +101,9 @@ pub struct Host {
     next_thumb: u64,
     /// Where pasted pictures are saved; `None`: `paste_dir()` (a test gives its own folder).
     pub(super) paste_dir: Option<PathBuf>,
-    /// The pictures pasted into a terminal, saved: (its session, the file); `Ui::reader_wake` gives each to its node.
-    terminal_pictures: Vec<(String, PathBuf)>,
+    /// The saving of the pictures pasted into a terminal of this window (in the paste folder, as the composer's); what it
+    /// saved `Ui::reader_wake` gives to the session it was pasted into.
+    terminal_pictures: TermPictures,
     /// The readings given to the worker, as (request number, file), and the file stamps as the test gives them (no file is looked at when it is set).
     #[cfg(test)]
     asked: Vec<(u64, PathBuf)>,
@@ -135,6 +136,7 @@ impl Host {
         let dir = self.paste_folder();
         let _ = jobs.send(Box::new(move || prune_pastes(&dir, SystemTime::now())));
         self.jobs = Some(jobs);
+        self.terminal_pictures.attach(handle);
     }
     fn paste_folder(&self) -> PathBuf { self.paste_dir.clone().unwrap_or_else(paste_dir) }
     /// A job of the composer for `row`: on the reader's worker, the answer coming through the work channel. Without a loop (a
@@ -162,8 +164,6 @@ impl Host {
                 }
                 None => false,
             },
-            Work::ForTerminal(_, Err(why)) => { self.errors.push(why); true }
-            Work::ForTerminal(session, Ok(path)) => { self.terminal_pictures.push((session, path)); false }
             Work::Thumb(id, made) => {
                 let Some(compose) = Self::composer_of(&mut self.open, &mut self.kept, row) else { return false };
                 let Some(at) = compose.thumbs.iter().position(|t| t.id == id) else { return false };
@@ -406,14 +406,14 @@ impl Host {
         };
         for (id, path) in jobs { self.run(row, move || Work::Thumb(id, file_thumb(&path))); }
     }
-    /// A picture pasted into the terminal of `session`: saved in the paste folder on the worker, as the composer's pictures are
-    /// (`save_picture_file`); its file comes back through `take_terminal_pictures`, a failure as a toast.
+    /// A picture pasted into the terminal of `session`: saved in the paste folder off the window's loop (`TermPictures`, the
+    /// same saving as the `--attach` window's); its file comes back through `take_terminal_pictures`.
     pub fn save_for_terminal(&mut self, session: String, mime: String, bytes: Vec<u8>) {
-        let (dir, now) = (self.paste_folder(), Local::now());
-        self.run(0, move || Work::ForTerminal(session, save_picture_file(&dir, now, &mime, &bytes)));
+        let dir = self.paste_folder();
+        self.terminal_pictures.save(dir, session, mime, bytes);
     }
-    /// The pictures saved for terminals since the last take: (session, file).
-    pub fn take_terminal_pictures(&mut self) -> Vec<(String, PathBuf)> { std::mem::take(&mut self.terminal_pictures) }
+    /// The pictures saved for terminals since the last take: (session, its file or the toast text).
+    pub fn take_terminal_pictures(&mut self) -> Vec<TermSaved> { self.terminal_pictures.take() }
     pub fn compose_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) -> bool {
         let Some(reader) = self.open.as_mut().filter(|r| r.focus == Focus::Compose) else { return false };
         if text.is_empty() { reader.compose.editor.clear_preedit(); } else { reader.compose.editor.set_preedit(text, cursor.map(|c| c.0)); }

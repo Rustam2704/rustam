@@ -27,9 +27,29 @@ const THUMB_FILE_LIMIT: u64 = 20 << 20;
 const THUMB_DENSITY: u32 = 2;
 const PNG_MAGIC: [u8; 4] = [0x89, b'P', b'N', b'G'];
 
-/// `<dir>/<yyyymmdd-hhmmss-mmm>.png`
-fn pasted_png_path(dir: &Path, now: chrono::DateTime<Local>) -> PathBuf {
-    dir.join(format!("{}.png", now.format("%Y%m%d-%H%M%S-%3f")))
+/// The new file of a pasted picture: `<dir>/<yyyymmdd-hhmmss-mmm>.png`, or `…-mmm-2.png`, `…-mmm-3.png`, … when that name
+/// is taken (two pictures pasted in one millisecond). The file is made only when no file has the name (`create_new`), so a
+/// picture saved before is never written over.
+fn create_pasted_png(dir: &Path, now: chrono::DateTime<Local>) -> Result<(PathBuf, std::fs::File), String> {
+    let stamp = now.format("%Y%m%d-%H%M%S-%3f").to_string();
+    let mut n = 1u32;
+    loop {
+        let path = dir.join(if n == 1 { format!("{stamp}.png") } else { format!("{stamp}-{n}.png") });
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < u32::MAX => n += 1,
+            Err(e) => return Err(format!("Could not save the pasted image: {}: {e}", path.display())),
+        }
+    }
+}
+/// The size a PNG's header gives (its signature, then the `IHDR` chunk first, as the format has it), without reading its
+/// pixels; `None`: not a PNG.
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+    let be = |at: usize| bytes.get(at..at + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map(u32::from_be_bytes);
+    if !bytes.starts_with(&SIGNATURE) || be(8)? != 13 || bytes.get(12..16)? != b"IHDR" { return None; }
+    let (w, h) = (be(16)?, be(20)?);
+    (w > 0 && h > 0).then_some((w, h))
 }
 /// Claude Code's file mention: `@/abs/path` attaches the file to the message; a path with blanks needs `@"…"`.
 pub(super) fn mention(path: &Path) -> String {
@@ -106,27 +126,92 @@ pub(super) fn save_picture(dir: &Path, now: chrono::DateTime<Local>, mime: &str,
     let (path, (w, h, rgba)) = save_png(dir, now, mime, bytes)?;
     Ok((path, thumbnail(w, h, &rgba)))
 }
-/// A picture from the board saved as a PNG in the paste folder for a terminal, which takes its path (no thumbnail made);
-/// or the toast text. The same saving as the composer's (`save_picture`).
-pub(in crate::ui) fn save_picture_file(dir: &Path, now: chrono::DateTime<Local>, mime: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+/// A picture from the board saved as a PNG in the paste folder for a terminal, which takes its path; or the toast text. The
+/// terminal needs no pixels (no thumbnail; the program reads the file itself), so a PNG is checked by its header and written
+/// as it came, without decoding a screenshot's millions of pixels; a picture of another type is made a PNG, as the
+/// composer's (`save_png`).
+fn save_picture_file(dir: &Path, now: chrono::DateTime<Local>, mime: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    if bytes.starts_with(&PNG_MAGIC) {
+        png_size(bytes).ok_or_else(|| unreadable(mime))?;
+        return write_pasted(dir, now, bytes);
+    }
     save_png(dir, now, mime, bytes).map(|(path, _)| path)
 }
 /// A decoded picture: its width, height and RGBA pixels.
 type Decoded = (usize, usize, Vec<u8>);
-/// The saving itself: the picture decoded (a picture that cannot be, or no bytes at all, is refused), kept as it came when it
-/// is a PNG and made one otherwise, the folder's old files pruned, the file written. The path and the decoded picture.
+fn unreadable(mime: &str) -> String { format!("Could not read the image: {mime} could not be decoded") }
+/// The composer's saving: the picture decoded (a picture that cannot be, or no bytes at all, is refused), kept as it came
+/// when it is a PNG and made one otherwise, then written (`write_pasted`). The path and the decoded picture.
 fn save_png(dir: &Path, now: chrono::DateTime<Local>, mime: &str, bytes: &[u8]) -> Result<(PathBuf, Decoded), String> {
-    let unreadable = || format!("Could not read the image: {mime} could not be decoded");
-    let (w, h, rgba) = super::icons::decode_picture(bytes).ok_or_else(unreadable)?;
-    let png = if bytes.starts_with(&PNG_MAGIC) { bytes.to_vec() } else {
-        let size = IntSize::from_wh(u32::try_from(w).map_err(|_| unreadable())?, u32::try_from(h).map_err(|_| unreadable())?).ok_or_else(unreadable)?;
-        Pixmap::from_vec(rgba.clone(), size).and_then(|p| p.encode_png().ok()).ok_or_else(unreadable)?
+    let (w, h, rgba) = super::icons::decode_picture(bytes).ok_or_else(|| unreadable(mime))?;
+    let made;
+    let png = if bytes.starts_with(&PNG_MAGIC) { bytes } else {
+        let size = IntSize::from_wh(u32::try_from(w).map_err(|_| unreadable(mime))?, u32::try_from(h).map_err(|_| unreadable(mime))?).ok_or_else(|| unreadable(mime))?;
+        made = Pixmap::from_vec(rgba.clone(), size).and_then(|p| p.encode_png().ok()).ok_or_else(|| unreadable(mime))?;
+        made.as_slice()
     };
+    Ok((write_pasted(dir, now, png)?, (w, h, rgba)))
+}
+/// The bytes of a PNG written to a new file of the paste folder (`create_pasted_png`), the folder's old files pruned first;
+/// a file not written whole is removed. Its path.
+fn write_pasted(dir: &Path, now: chrono::DateTime<Local>, png: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
     std::fs::create_dir_all(dir).map_err(|e| format!("Could not save the pasted image: {}: {e}", dir.display()))?;
     prune_pastes(dir, SystemTime::now());
-    let path = pasted_png_path(dir, now);
-    std::fs::write(&path, png).map_err(|e| format!("Could not save the pasted image: {}: {e}", path.display()))?;
-    Ok((path, (w, h, rgba)))
+    let (path, mut file) = create_pasted_png(dir, now)?;
+    if let Err(e) = file.write_all(png) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("Could not save the pasted image: {}: {e}", path.display()));
+    }
+    Ok(path)
+}
+
+/// The saving of the pictures pasted into a terminal, for both windows (`Ui` through the reader's `Host`, `Attached`): one
+/// worker thread saves them one after another (`save_picture_file`), so a screenshot of megabytes never holds the window's
+/// loop; each saved file (or the toast text) comes back with the session it was pasted into through the loop's channel,
+/// which wakes the loop, and the loop's pass (`Content::wake`) takes it (`take`). Without a loop (a test, a window not
+/// attached yet) the picture is saved at once and waits for `take` the same way.
+#[derive(Default)]
+pub struct TermPictures {
+    jobs: Option<std::sync::mpsc::Sender<TermJob>>,
+    saved: Rc<RefCell<VecDeque<TermSaved>>>,
+}
+/// A picture saved for a terminal: the session it was pasted into, and its file or the toast text.
+pub type TermSaved = (String, Result<PathBuf, String>);
+struct TermJob { dir: PathBuf, now: chrono::DateTime<Local>, session: String, mime: String, bytes: Vec<u8> }
+impl TermJob {
+    fn save(self) -> TermSaved { (self.session, save_picture_file(&self.dir, self.now, &self.mime, &self.bytes)) }
+}
+impl TermPictures {
+    /// Join the window's loop: the worker starts; what it saves lands in `saved` through the loop's channel. The thread ends
+    /// when the window drops its end of the queue.
+    pub fn attach<D: 'static>(&mut self, handle: &LoopHandle<'static, D>) {
+        let (tx, rx) = channel::channel::<TermSaved>();
+        let saved = self.saved.clone();
+        if let Err(error) = handle.insert_source(rx, move |event, _, _| { if let channel::Event::Msg(done) = event { saved.borrow_mut().push_back(done); } }) {
+            eprintln!("rustam: picture channel: {error}");
+            return;
+        }
+        let (jobs, queue) = std::sync::mpsc::channel::<TermJob>();
+        let worker = std::thread::Builder::new().name("rustam-pictures".into()).spawn(move || {
+            for job in queue {
+                let session = job.session.clone();
+                // A job that panics takes only itself, and is told as a failure.
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.save()))
+                    .unwrap_or_else(|_| (session, Err("Could not save the pasted image".to_owned())));
+                let _ = tx.send(done);
+            }
+        });
+        match worker { Ok(_) => self.jobs = Some(jobs), Err(error) => eprintln!("rustam: picture worker: {error}") }
+    }
+    /// The picture pasted into the terminal of `session`, to be saved in `dir`: on the worker, or here without one.
+    pub fn save(&mut self, dir: PathBuf, session: String, mime: String, bytes: Vec<u8>) {
+        let job = TermJob { dir, now: Local::now(), session, mime, bytes };
+        let job = match self.jobs.as_ref() { Some(jobs) => match jobs.send(job) { Ok(()) => return, Err(back) => back.0 }, None => job };
+        self.saved.borrow_mut().push_back(job.save());
+    }
+    /// The pictures saved since the last take, in the order they were pasted.
+    pub fn take(&mut self) -> Vec<TermSaved> { self.saved.borrow_mut().drain(..).collect() }
 }
 
 /// Where a piece's thumbnail comes from: made already (a pasted picture), or to be made from a file on a worker.
@@ -142,8 +227,8 @@ pub(super) struct Thumb { pub(super) id: u64, pub(super) anchor: char, pub(super
 /// one per thumbnail the field has had: `ANCHOR0`, `ANCHOR0 + 1`, … (`ANCHORS` of them).
 pub(super) const ANCHOR0: u32 = 0x10_0000;
 pub(super) const ANCHORS: u32 = 0xfffe;
-/// What a worker did for the composer, or for a terminal (`ForTerminal`: its session and the picture's file).
-pub(super) enum Work { Saved(Result<(PathBuf, Option<Thumbnail>), String>), Thumb(u64, Option<Thumbnail>), ForTerminal(String, Result<PathBuf, String>) }
+/// What a worker did for the composer.
+pub(super) enum Work { Saved(Result<(PathBuf, Option<Thumbnail>), String>), Thumb(u64, Option<Thumbnail>) }
 
 /// A picture as a piece of text: no characters, the size of the picture.
 pub(super) fn image_span(like: &Span, image: ImageRef) -> Span { Span { text: String::new(), color: CLEAR, size: like.size, weight: 400, italic: false, image: Some(image), family: like.family.clone() } }
@@ -219,7 +304,7 @@ mod tests {
         let files = files_in(&dir);
         assert_eq!(files.len(), 1, "saved in the paste folder, as the composer saves it");
         assert_eq!(std::fs::read(&files[0]).unwrap(), bytes, "the same bytes");
-        assert_eq!(inputs(&ui), vec![shell_quote(&files[0]).into_bytes()], "the program gets the file's path as a paste");
+        assert_eq!(inputs(&ui), vec![format!("{} ", shell_quote(&files[0])).into_bytes()], "the program gets the file's path as a paste, a blank after it");
         // No picture read (an empty one): nothing saved, nothing for the program, the reason in a toast.
         ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Picture { mime: "image/png".into(), bytes: Vec::new() } }, &mut cx);
         assert_eq!((files_in(&dir).len(), inputs(&ui).len()), (1, 1));
@@ -229,12 +314,37 @@ mod tests {
         assert!(matches!(&list[0], ScriptAction::TermPicture(p) if p == Path::new("/tmp/x y.png")));
         let shot = dir.join("shot.png");
         std::fs::write(&shot, png(10, 10)).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(2));
         ui.run_script(ScriptAction::TermPicture(shot.clone()), &mut cx);
         let saved: Vec<_> = files_in(&dir).into_iter().filter(|f| *f != shot && *f != files[0]).collect();
         assert_eq!(saved.len(), 1);
         assert_eq!(std::fs::read(&saved[0]).unwrap(), std::fs::read(&shot).unwrap());
         assert_eq!(inputs(&ui).len(), 2);
+    }
+    /// The tab of the terminal a picture was pasted into is left before the picture is saved: the path still goes to that
+    /// session (asked of it, as the window's other pastes into a session not shown); a session that is gone by then is told.
+    #[test]
+    fn a_picture_saved_after_its_tab_was_left_goes_to_its_session_or_a_toast_says_it_has_ended() {
+        let dir = folder("left");
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        ui.reader.paste_dir = Some(dir.to_path_buf());
+        let sent: Rc<RefCell<Vec<(String, rustam_proto::frame::Message)>>> = Rc::default();
+        let log = sent.clone();
+        ui.link.hooks.send = Some(Box::new(move |session, message| { log.borrow_mut().push((session.to_owned(), message)); Ok(()) }));
+        assert!(ui.pane.is_none(), "no terminal is shown");
+        ui.reader.save_for_terminal("sample-tab".into(), "image/png".into(), png(8, 8));
+        ui.reader_wake(&mut cx);
+        let files = files_in(&dir);
+        assert_eq!(files.len(), 1);
+        let text = format!("{} ", shell_quote(&files[0]));
+        assert_eq!(*sent.borrow(), [("sample-tab".to_owned(), rustam_proto::frame::Message::Paste(rustam_proto::Paste { id: 1, text, wait: false }))]);
+        assert_eq!(ui.toasts.current(), None);
+        ui.reader.save_for_terminal("gone".into(), "image/png".into(), png(8, 8));
+        ui.reader_wake(&mut cx);
+        assert_eq!(sent.borrow().len(), 1, "nothing for a session that is gone");
+        let file = files_in(&dir).into_iter().find(|f| *f != files[0]).expect("the second picture was saved");
+        assert_eq!(ui.toasts.current(), Some((format!("The picture was not pasted: its session has ended (saved as {})", file.display()).as_str(), true)));
     }
     #[test]
     fn editing_the_path_hides_its_thumbnail_and_the_text_carries_it() {
@@ -323,7 +433,6 @@ mod tests {
     }
     #[test]
     fn thumbnails_keep_the_aspect_within_the_old_hubs_limits() {
-        use chrono::TimeZone;
         assert_eq!(thumb_size(1920, 1080), (64, 36));
         assert_eq!(thumb_size(3840, 400), (96, 36));
         assert_eq!(thumb_size(10, 400), (24, 36));
@@ -335,9 +444,59 @@ mod tests {
         assert_eq!(mention(Path::new("/a/x.png")), "@/a/x.png");
         assert_eq!(mention(Path::new("/a b/x.png")), "@\"/a b/x.png\"");
         assert!(is_image_file(Path::new("/a/Shot.PNG")) && is_image_file(Path::new("c.jpeg")) && !is_image_file(Path::new("/a/png")));
-        let t = Local.with_ymd_and_hms(2026, 11, 3, 15, 8, 12).unwrap();
-        assert_eq!(pasted_png_path(Path::new("/c/paste"), t), PathBuf::from("/c/paste/20261103-150812-000.png"));
         assert!(paste_dir().ends_with("rustam/paste"));
+    }
+    /// Two pictures pasted in one millisecond: the second gets the next name, the first is not written over.
+    #[test]
+    fn a_picture_pasted_in_the_same_millisecond_gets_the_next_name_and_the_first_stays() {
+        use chrono::TimeZone;
+        let dir = folder("same-ms");
+        let t = Local.with_ymd_and_hms(2026, 11, 3, 15, 8, 12).unwrap();
+        let (a, b) = (png(4, 4), png(6, 6));
+        let first = save_picture_file(&dir, t, "image/png", &a).unwrap();
+        let second = save_picture_file(&dir, t, "image/png", &b).unwrap();
+        let third = save_picture(&dir, t, "image/png", &a).unwrap().0;
+        assert_eq!([first.clone(), second.clone(), third], ["20261103-150812-000.png", "20261103-150812-000-2.png", "20261103-150812-000-3.png"].map(|n| dir.join(n)));
+        assert_eq!((std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap()), (a, b), "each file has its own picture");
+    }
+    /// The terminal's PNG is not decoded (a screenshot's millions of pixels): its header is checked and its bytes are written as
+    /// they came; the composer, which makes a thumbnail, decodes it.
+    #[test]
+    fn a_png_for_the_terminal_is_written_as_it_came_without_decoding_its_pixels() {
+        let dir = folder("as-it-came");
+        let now = Local::now();
+        let mut header_only = png(2880, 1800)[..33].to_vec();
+        header_only.extend_from_slice(b"not the pixels");
+        assert_eq!(png_size(&header_only), Some((2880, 1800)));
+        let path = save_picture_file(&dir, now, "image/png", &header_only).expect("its header is a PNG's");
+        assert_eq!(std::fs::read(&path).unwrap(), header_only, "the bytes as they came");
+        assert!(save_picture(&dir, now, "image/png", &header_only).is_err(), "the composer decodes it for its thumbnail");
+        for bad in [&b"\x89PNG"[..], &b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\0\0\0\0\x01"[..], &[]] {
+            assert_eq!(save_picture_file(&dir, now, "image/png", bad).err().as_deref(), Some("Could not read the image: image/png could not be decoded"));
+        }
+        assert_eq!(files_in(&dir), [path]);
+    }
+    /// The terminal's pictures are saved on the worker of `TermPictures`, not in the loop's call: right after `save` nothing
+    /// has come; the worker's files come through the loop, in the order pasted, each with the session it was pasted into.
+    #[test]
+    fn a_picture_for_a_terminal_is_saved_on_the_worker_and_comes_back_through_the_loop_with_its_session() {
+        let dir = folder("worker");
+        let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let mut pictures = TermPictures::default();
+        pictures.attach(&event_loop.handle());
+        pictures.save(dir.to_path_buf(), "s1".into(), "image/png".into(), png(8, 8));
+        pictures.save(dir.to_path_buf(), "s2".into(), "image/png".into(), Vec::new());
+        assert!(pictures.take().is_empty(), "nothing is done in the call");
+        let mut got = Vec::new();
+        let until = Instant::now() + std::time::Duration::from_secs(20);
+        while got.len() < 2 && Instant::now() < until {
+            event_loop.dispatch(Some(std::time::Duration::from_millis(100)), &mut ()).unwrap();
+            got.extend(pictures.take());
+        }
+        let sessions: Vec<&str> = got.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(sessions, ["s1", "s2"]);
+        assert!(got[0].1.as_ref().is_ok_and(|p| p.parent() == Some(dir.as_ref()) && p.is_file()));
+        assert!(got[1].1.is_err(), "an empty picture is a toast");
     }
     #[test]
     fn a_big_file_gets_no_thumbnail_and_an_unreadable_or_unsavable_picture_says_the_old_hubs_text() {

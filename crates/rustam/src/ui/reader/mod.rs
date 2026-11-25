@@ -87,7 +87,7 @@ mod select;
 mod testing;
 use self::{attach::*, compose::*, field::*, host::*, page::*, select::*};
 pub(super) use self::{attach::Thumbs, host::Host};
-pub(super) use self::attach::{paste_dir, save_picture_file};
+pub(super) use self::attach::{TermPictures, paste_dir};
 pub(super) use self::field::{FieldPointer, ViewPointer, field_pos, view_spot};
 pub(super) use self::select::{EDGE_STEP, display_rows, spot_in};
 
