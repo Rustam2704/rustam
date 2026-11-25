@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 rustam-proto = { path = "../rustam-proto" }
 rustam-client = { path = "../rustam-client" }
+rustam-data = { path = "../rustam-data" }
 libc = { workspace = true }
 serde_json = { workspace = true }
 rustix = { workspace = true, features = ["event", "termios"] }
