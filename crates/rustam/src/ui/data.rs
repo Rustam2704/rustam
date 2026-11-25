@@ -13,7 +13,7 @@ use rustam_proto::osc7501::{StreamState, StreamStatus};
 use chrono::{DateTime, Utc};
 #[cfg(test)]
 use rustam_data::load::Paths;
-use rustam_data::load::{Loaded, load};
+use rustam_data::load::{Loaded, load_with};
 use rustam_data::store::{BgSession, LiveSession, Project, SessionMeta, read_live_with_tasks};
 use rustam_data::watch::{Event, Watch};
 use crate::wl::Win;
@@ -41,6 +41,13 @@ pub fn ago(now: DateTime<Utc>, then: DateTime<Utc>) -> String {
 fn clip(text: &str, max: usize) -> String {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
     line.chars().take(max).collect()
+}
+/// The second line of a project's row (the old hub's `add_project`, `sidebar.rs:721`): the home folder's project shows its
+/// path, a project without a summary says how to get one, any other its summary.
+fn project_subtitle(path: &Path, summary: &str, home: Option<&str>) -> String {
+    if home.is_some_and(|h| !h.is_empty() && path == Path::new(h)) { path.display().to_string() }
+    else if summary.trim().is_empty() { "No summary yet — Regenerate with Claude".to_string() }
+    else { clip(summary, 120) }
 }
 fn home_short(path: &Path) -> String {
     let shown = path.display().to_string();
@@ -235,6 +242,15 @@ impl World {
         self.bg = list;
         changed
     }
+    /// The folders of the rustam sessions with the time each was first seen: the load makes a project of each, as of a
+    /// running Claude Code session (`load_with`), so a session started in a new folder brings its project.
+    pub fn running_folders(&self) -> Vec<rustam_data::store::projects::LiveFolder> {
+        self.rustam.iter().filter_map(|(id, info)| Some((PathBuf::from(info.cwd.as_deref()?), self.changed.get(id).copied()?))).collect()
+    }
+    /// The rustam session `id` runs in a folder no project of the last load holds: a load makes its project.
+    pub fn homeless(&self, id: &str) -> bool {
+        self.loaded && self.rustam.get(id).and_then(|info| info.cwd.as_deref()).is_some_and(|cwd| self.project_of_cwd(Path::new(cwd)).is_none())
+    }
     /// Project whose folder holds `cwd` (the deepest one).
     fn project_of_cwd(&self, cwd: &Path) -> Option<usize> {
         self.projects.iter().enumerate().filter(|(_, p)| cwd.starts_with(&p.path)).max_by_key(|(_, p)| p.path.as_os_str().len()).map(|(i, _)| i)
@@ -279,7 +295,7 @@ impl World {
                 name: clip(p.title.as_deref().filter(|t| !t.trim().is_empty()).unwrap_or(&p.name), 80),
                 path: home_short(&p.path),
                 dir: p.path.clone(),
-                subtitle: clip(&p.summary, 120),
+                subtitle: project_subtitle(&p.path, &p.summary, std::env::var("HOME").ok().as_deref()),
                 summary: p.summary.clone(),
                 key_files: p.key_files.clone(),
                 pinned: p.pinned,
@@ -490,9 +506,9 @@ impl Data {
         let Some(sender) = self.sender.clone() else { return };
         self.running = true;
         self.stats.loads.fetch_add(1, Ordering::Relaxed);
-        let (paths, write_cache) = (self.places.paths.clone(), self.write_cache);
+        let (paths, write_cache, running) = (self.places.paths.clone(), self.write_cache, self.world.running_folders());
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(|| load(&paths, write_cache)).map_err(|_| "worker panicked".to_string());
+            let result = std::panic::catch_unwind(|| load_with(&paths, write_cache, &running)).map_err(|_| "worker panicked".to_string());
             let _ = sender.send(result);
         });
     }
@@ -558,6 +574,10 @@ impl Data {
                     // at all (the hooks answer then); what was asked meanwhile has had its answer before this.
                     if matches!(*event, SessionEvent::UnitsReady(Err(_))) { self.sessions = None; }
                     changed |= self.world.session_event((*event).clone());
+                    // A session announced in a folder that is no project yet (`rustam-ctl run --project NEW`, a start in a
+                    // folder made outside the window): the list is read again with it, so its project appears now. Once per
+                    // session (its announcement): a folder the load keeps out (a temp dir, a hidden one) is not asked again.
+                    if let SessionEvent::Added(id, _) = &*event && self.world.homeless(id) { self.start_load(); }
                     if matches!(*event, SessionEvent::Added(..) | SessionEvent::Changed(..) | SessionEvent::Removed(..) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..)
                         | SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack | SessionEvent::UnitsReady(_)
                         | SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_)) { self.events.push(*event); }
@@ -577,6 +597,15 @@ mod tests {
     use chrono::TimeZone;
 
     pub(super) fn at(h: u32) -> DateTime<Utc> { Utc.with_ymd_and_hms(2026, 11, 18, h, 0, 0).unwrap() }
+    /// The old hub's second line of a project row: the home folder's path, the hint when there is no summary, the summary.
+    #[test]
+    fn a_project_rows_second_line_is_the_old_hubs() {
+        let home = Some("/home/someone");
+        assert_eq!(project_subtitle(Path::new("/home/someone"), "my home", home), "/home/someone");
+        assert_eq!(project_subtitle(Path::new("/home/someone/p"), "  ", home), "No summary yet — Regenerate with Claude");
+        assert_eq!(project_subtitle(Path::new("/home/someone/p"), "Window shell", home), "Window shell");
+        assert_eq!(project_subtitle(Path::new("/home/someone"), "my home", None), "my home");
+    }
     fn meta(id: &str, cwd: &str, hour: u32) -> SessionMeta {
         SessionMeta { id: id.into(), path: PathBuf::new(), cwd: cwd.into(), title: format!("title {id}"), first_prompt: String::new(), last_text: format!("last {id}"),
             last_activity: at(hour), started: at(hour), git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false }
@@ -832,6 +861,24 @@ mod registry_tests {
         data.transcripts_changed();
         assert_eq!((loads(&data), data.pending), (1, true), "a load runs: one more waits");
     }
+    /// A rustam session announced in a folder no project holds (`rustam-ctl run --project NEW`) makes the window read
+    /// the list again, with that folder among the running ones, so its project appears at once; a session inside a
+    /// known project asks for nothing.
+    #[test]
+    fn a_session_announced_in_a_new_folder_starts_a_load_that_carries_its_folder() {
+        let (mut data, _receiver, _root) = data();
+        data.world.replace(super::tests::loaded(Vec::new(), None));
+        let welcome = |cwd: &str| rustam_proto::Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("sh".into()), cwd: Some(cwd.into()), title: None, state: None,
+            claude_session_id: None, agents: rustam_proto::Agents::default(), stream_status: None, cols: None, rows: None };
+        data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(SessionEvent::Added("inside".into(), welcome("/w/plain/sub")))));
+        data.pump();
+        assert_eq!(loads(&data), 0, "a session in a known project asks for no load");
+        data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(SessionEvent::Added("fresh".into(), welcome("/w/fresh")))));
+        data.pump();
+        assert_eq!(loads(&data), 1, "a session in a new folder starts a load");
+        let folders: Vec<PathBuf> = data.world.running_folders().into_iter().map(|(dir, _)| dir).collect();
+        assert!(folders.contains(&PathBuf::from("/w/fresh")), "the load is given the session's folder: {folders:?}");
+    }
     #[test]
     fn a_registry_event_starts_a_load_and_a_second_one_during_it_gives_exactly_one_more() {
         let (mut data, _receiver, _root) = data();
@@ -910,7 +957,7 @@ mod ui_tests {
         let before = stats.counts().0;
         assert!(ui.apply_model(w.model(now()), &mut cx));
         assert_eq!(stats.counts().0, before + 1);
-        assert_eq!(anim_rects(&ui.laid).len(), 1);
+        assert_eq!(anim_rects(&ui.laid).len(), 2, "the session's dot and its project's");
         assert!(cx.take_deadline().is_some(), "the animation clock is armed");
         let project_row = app_rect(ui.laid.get(project_key(ui.model.projects[0].id)).unwrap().rect);
         let session_row = app_rect(ui.laid.get(session_key(stable_id("a2"))).unwrap().rect);
@@ -923,7 +970,7 @@ mod ui_tests {
     fn busy_to_idle_leaves_no_animation_and_no_clock() {
         let mut w = world(vec![live("a2", 1, "busy", "/w/pinned")]);
         let (mut ui, _, mut cx) = ui_for(&w);
-        assert_eq!(anim_rects(&ui.laid).len(), 1);
+        assert_eq!(anim_rects(&ui.laid).len(), 2, "the session's dot and its project's");
         cx.take_deadline();
         w.records(vec![live("a2", 1, "idle", "/w/pinned")]);
         assert!(ui.apply_model(w.model(now()), &mut cx));
@@ -940,7 +987,7 @@ mod ui_tests {
         busy.stream_status = None;
         cx.take_deadline();
         ui.apply_model(busy.model(now()), &mut cx);
-        assert_eq!(anim_rects(&ui.laid).len(), 1, "the dot is there");
+        assert_eq!(anim_rects(&ui.laid).len(), 2, "the dots are there");
         assert!(cx.take_deadline().is_none(), "but nothing ticks");
     }
     #[test]
@@ -1215,7 +1262,7 @@ mod ui_tests {
         let requests: Requests = Rc::default();
         let trusted: Trusted = Arc::default();
         let log = requests.clone();
-        ui.link.hooks.plugin = Box::new(|| None);
+        ui.link.hooks.plugin = std::sync::Arc::new(|| None);
         // A start that cannot be attached has its unit stopped (`launch.rs`): never the real systemd here.
         ui.link.hooks.stop = Box::new(|_| Ok(()));
         ui.link.hooks.start = Box::new(move |request| {
@@ -1349,7 +1396,9 @@ mod ui_tests {
         let mut w = world(vec![]);
         let (mut ui, mut cx, _, _, path) = ui_with_state(&w, "added");
         ui.run_script(ScriptAction::NewSession, &mut cx);
-        assert!(ui.state.selected_session.is_none());
+        // The tab is chosen at the click (owner's item 4 of 25.11); its node waits for the session.
+        assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
+        assert!(ui.pane.as_ref().is_some_and(|open| open.pane.is_held()));
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", Some("c-1"), Some("T"), Some(ProgramState::Running))));
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
         assert!(ui.pane.is_some() && ui.focus_term, "chosen as by the owner: the node is taken and the keyboard goes to it");
@@ -1476,7 +1525,7 @@ mod ui_tests {
         SessionRecord { id: "n1".into(), started: Some(SystemTime::UNIX_EPOCH + StdDuration::from_secs(1000)), program: Some("claude".into()), cwd: None, launch_name: None, pid: Some(5),
             claude_session_id: claude.map(String::from),
             state: code.map(|c| ProgramState::Exited { code: Some(c), signal: None }),
-            alive: (!alive.is_empty()).then(|| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(1500), Alive { time: "t".into(), processes: alive.iter().map(|n| Process { pid: 9, comm: (*n).into(), detached: false }).collect(), agents: Agents::default() })),
+            alive: (!alive.is_empty()).then(|| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(1500), Alive { time: "t".into(), processes: alive.iter().map(|n| Process { pid: 9, comm: (*n).into(), detached: false, ..Default::default() }).collect(), agents: Agents::default() })),
             ended: ended.map(|r| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(2000), r.to_string())),
             last_screen: None }
     }
@@ -1763,11 +1812,20 @@ mod ui_tests {
         ui.data = Some(data);
         ui.submit(request(vec![Command::OpenResume("/w/pinned".into(), "c-9".into())], None));
         ui.run_commands(&mut cx);
-        assert_eq!((requests.borrow()[0].launch_name.as_str(), requests.borrow()[0].resume.as_deref()), ("pinned-4", Some("c-9")));
+        assert_eq!((requests.borrow()[0].launch_name.as_str(), requests.borrow()[0].resume.as_deref(), requests.borrow()[0].rename), ("pinned-4", Some("c-9"), true));
         ui.session_event(SessionEvent::StartFailed(1), &mut cx);
         let id = stable_id("/w/pinned");
         assert!(ui.launch_program(vec!["claude".into()], "/w/pinned".into(), id, None, Some("c-9".into()), None, true, None, &mut cx));
-        assert_eq!(requests.borrow()[1].launch_name, "pinned-8", "a branch is a new session: the folder's next name");
+        assert_eq!((requests.borrow()[1].launch_name.as_str(), requests.borrow()[1].rename), ("pinned-8", false), "a branch is a new session: the folder's next name");
+        ui.session_event(SessionEvent::StartFailed(2), &mut cx);
+        // "Rename…" over the transcript of a dead tab, then its "Resume": the tab was started as "pinned-1", the hub now
+        // knows the conversation as "pinned-4"; the hub's name goes, and to Claude Code too.
+        assert!(ui.begin("/w/pinned".into(), id, Some("pinned-1".into()), Some("c-9".into()), None, &mut cx));
+        assert_eq!((requests.borrow()[2].launch_name.as_str(), requests.borrow()[2].rename), ("pinned-4", true));
+        ui.session_event(SessionEvent::StartFailed(3), &mut cx);
+        // A conversation the hub has no name for keeps its own: the tab's name, and Claude Code is not renamed.
+        assert!(ui.begin("/w/pinned".into(), id, Some("pinned-1".into()), Some("c-other".into()), None, &mut cx));
+        assert_eq!((requests.borrow()[3].launch_name.as_str(), requests.borrow()[3].rename), ("pinned-1", false));
     }
     #[test]
     fn the_second_start_waits_for_the_first_session_and_is_not_lost() {
@@ -1834,7 +1892,7 @@ mod ui_tests {
         ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "/opt/claude/bin/claude", true));
         let plugin = PathBuf::from("/data/rustam/mods/input-redo");
         let there = plugin.clone();
-        ui.link.hooks.plugin = Box::new(move || Some(there.clone()));
+        ui.link.hooks.plugin = std::sync::Arc::new(move || Some(there.clone()));
         ui.run_script(crate::ui::ScriptAction::NewSession, &mut cx);
         // The start goes with the answer of its folder's trust, in the loop's pass.
         ui.take_trusts(&mut cx);
@@ -1851,7 +1909,7 @@ mod ui_tests {
         let w = world(vec![]);
         let (mut ui, mut cx, requests, trusted, _state) = ui_with_state(&w, "cfg-wrapper");
         ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "/opt/x/cc-wrapper", true));
-        ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
+        ui.link.hooks.plugin = std::sync::Arc::new(|| Some(PathBuf::from("/p")));
         ui.run_script(crate::ui::ScriptAction::NewSession, &mut cx);
         ui.take_trusts(&mut cx);
         let log = requests.borrow();
@@ -1877,7 +1935,7 @@ mod ui_tests {
         let w = world(vec![]);
         let (mut ui, mut cx, requests, _, _state) = ui_with_state(&w, "cfg-sh");
         ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "claude", true));
-        ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
+        ui.link.hooks.plugin = std::sync::Arc::new(|| Some(PathBuf::from("/p")));
         let id = ui.model.projects[0].id;
         ui.begin_program(vec!["sh".into()], PathBuf::from("/w/pinned"), id, None, None, None, &mut cx);
         let log = requests.borrow();
@@ -1894,10 +1952,12 @@ mod ui_tests {
         store.put_tab(tab("s1", "sh")).unwrap();
         let (mut ui, _, _) = ui_for(&w);
         ui.open_state(path.to_path_buf());
-        ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
+        ui.link.hooks.plugin = std::sync::Arc::new(|| Some(PathBuf::from("/p")));
         assert!(ui.redo_for("c1") && ui.redo_for("c2"));
         assert!(!ui.redo_for("s1") && !ui.redo_for("unknown"), "a shell and a session without a tab take no redo key");
-        ui.link.hooks.plugin = Box::new(|| None);
+        // Another window, whose plugin folder is not there: what was checked is checked again.
+        ui.link.hooks.plugin = std::sync::Arc::new(|| None);
+        ui.link.plugin_there = None;
         assert!(!ui.redo_for("c1"), "no plugin folder: no redo");
     }
     #[test]

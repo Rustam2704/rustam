@@ -1,6 +1,6 @@
 use crate::{
     Agents, Alive, ClipboardRequest, ClipboardStore, Colors, End, Focus, Hello, HookEvent,
-    ClaudeSession, Paste, Pasted, ProgramState, Refused, Rejected, Resize, Role, Title, Welcome, osc7501::StreamStatus,
+    ClaudeSession, Paste, Pasted, ProgramState, Refused, Rejected, Resize, Role, StopProcess, Title, Welcome, osc7501::StreamStatus,
 };
 use std::io::{self, Write};
 
@@ -49,6 +49,8 @@ pub enum Message {
     ClaudeSession(ClaudeSession),
     Paste(Paste),
     Pasted(Pasted),
+    /// Observer → session: end one process of the job (`StopProcess`).
+    StopProcess(StopProcess),
 }
 
 #[derive(Debug)]
@@ -101,7 +103,7 @@ impl Message {
                     | Self::Bye
                     | Self::Paste(_)
             ),
-            Role::Observer => matches!(self, Self::WhoIsAlive | Self::End(_) | Self::Remove | Self::Paste(_)),
+            Role::Observer => matches!(self, Self::WhoIsAlive | Self::End(_) | Self::Remove | Self::Paste(_) | Self::StopProcess(_)),
             Role::Event => matches!(self, Self::HookEvent(_)),
         }
     }
@@ -178,6 +180,7 @@ impl Message {
             Self::ClaudeSession(_) => 32,
             Self::Paste(_) => 33,
             Self::Pasted(_) => 34,
+            Self::StopProcess(_) => 35,
         }
     }
 
@@ -211,13 +214,14 @@ impl Message {
             Refused,
             ClaudeSession,
             Paste,
-            Pasted
+            Pasted,
+            StopProcess
         )
     }
 }
 
 fn known_type(kind: u16) -> bool {
-    (1..=34).contains(&kind)
+    (1..=35).contains(&kind)
 }
 
 fn decode(kind: u16, body: &[u8]) -> Result<Message, serde_json::Error> {
@@ -247,7 +251,7 @@ fn decode(kind: u16, body: &[u8]) -> Result<Message, serde_json::Error> {
     messages!(1 => Hello, 3 => Resize, 4 => Colors, 5 => Focus, 8 => Welcome,
         12 => ClipboardStore, 13 => ClipboardRequest, 19 => End, 21 => ProgramState,
         22 => Agents, 23 => Title, 25 => Alive, 26 => StreamStatus, 27 => HookEvent,
-        29 => Rejected, 31 => Refused, 32 => ClaudeSession, 33 => Paste, 34 => Pasted)
+        29 => Rejected, 31 => Refused, 32 => ClaudeSession, 33 => Paste, 34 => Pasted, 35 => StopProcess)
 }
 
 pub fn write_frame(message: &Message, writer: &mut impl Write) -> Result<(), FrameError> {
@@ -421,6 +425,8 @@ mod tests {
                     pid: 1,
                     comm: "claude".into(),
                     detached: false,
+                    command: "claude --resume abc".into(),
+                    age: Some(75),
                 }],
                 agents,
             }),
@@ -440,7 +446,22 @@ mod tests {
             Message::ClaudeSession(ClaudeSession { id: "abc".into() }),
             Message::Paste(Paste { id: 7, text: "see /tmp/p".into(), wait: true }),
             Message::Pasted(Pasted { id: 7, refused: Some("not at the input box".into()) }),
+            Message::StopProcess(StopProcess { pid: 42 }),
         ]
+    }
+
+    #[test]
+    fn a_stop_of_one_process_is_asked_by_an_observer_only_and_an_older_list_reads() {
+        let ask = Message::StopProcess(StopProcess { pid: 9 });
+        assert_eq!(ask.type_number(), 35);
+        assert!(ask.allowed_from(Role::Observer) && !ask.allowed_from(Role::View) && !ask.allowed_from(Role::Event));
+        // An older session's list has no command line and no age.
+        let body = br#"{"time":"t","processes":[{"pid":3,"comm":"sleep","detached":true}],"agents":{"by_id":{},"tasks":[]}}"#;
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend(25u16.to_le_bytes());
+        frame.extend(body);
+        let got = FrameParser::default().push(&frame).unwrap();
+        assert!(matches!(got.as_slice(), [Message::Alive(a)] if a.processes[0].command.is_empty() && a.processes[0].age.is_none()), "{got:?}");
     }
 
     #[test]

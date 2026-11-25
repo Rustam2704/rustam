@@ -171,7 +171,7 @@ fn the_other_items_run_the_nodes_own_actions() {
     p.menu_act(MenuAct::OpenSelection, &mut cx);
     assert_eq!(launched(&mut p), [(OPEN.to_owned(), args(&["--menu", "/tmp/a.rs"]))], "as Ctrl+Shift+Alt+O");
     p.menu_act(MenuAct::Paste, &mut cx);
-    assert_eq!(cx.take_pastes(), [Board::Clipboard], "as Ctrl+Shift+V");
+    assert_eq!(cx.take_picture_pastes(), [Board::Clipboard], "as Ctrl+Shift+V");
     p.menu_act(MenuAct::SelectAll, &mut cx);
     assert_eq!(p.core.selection_text().as_deref(), Some("/tmp/a.rs rest\nline two\n\n"), "the whole terminal, empty rows too");
 }

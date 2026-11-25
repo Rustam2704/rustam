@@ -11,7 +11,7 @@ use super::text::TextMeasure;
 use super::view::{PROJECT_SCROLL, READER_SCROLL};
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave, Key(KeyStep), Mods(Modifiers), ImportRetry, ImportQuit }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarStop(usize), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, SettingsPrompt(usize), RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave, Key(KeyStep), Mods(Modifiers), ImportRetry, ImportQuit, TermPicture(std::path::PathBuf) }
 /// A scripted left-button step in logical window coordinates; it goes through the same input route as the real pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PointerStep { Press, Move, Release }
@@ -28,6 +28,13 @@ fn split_steps(raw: &str) -> Vec<String> {
     parts.push(part);
     parts
 }
+/// The script's `term-picture PATH`: the file's bytes as a picture on the board, its type by the file's extension.
+pub(super) fn picture_paste(path: &std::path::Path) -> Option<crate::app::Pasted> {
+    let bytes = std::fs::read(path).map_err(|e| eprintln!("script term-picture {}: {e}", path.display())).ok()?;
+    let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    let mime = match ext.as_deref() { Some("jpg" | "jpeg") => "image/jpeg", Some("gif") => "image/gif", Some("webp") => "image/webp", Some("bmp") => "image/bmp", _ => "image/png" };
+    Some(crate::app::Pasted::Picture { mime: mime.into(), bytes })
+}
 pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
     split_steps(raw).iter().filter(|part| !part.trim().is_empty()).map(|part| {
         // `type TEXT`: the rest of the part is typed as it is; `\n` is the Enter key.
@@ -35,6 +42,8 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
         // `term-text TEXT`: the terminal node shows TEXT as if its session had printed it (`\n` is a new line): the stand
         // has no session behind the node.
         if let Some(text) = part.trim().strip_prefix("term-text ") { return Ok(ScriptAction::TermText(text.replace("\\n", "\r\n"))); }
+        // `term-picture PATH`: the picture file's bytes are the board's answer to a paste in the terminal (a picture and no text).
+        if let Some(path) = part.trim().strip_prefix("term-picture ") { return Ok(ScriptAction::TermPicture(path.trim().into())); }
         // `icon-open N`, `icon-search TEXT`, `icon-page icons|emoji`, `icon-pick K`, `icon-emoji TEXT`, `icon-reset`,
         // `icon-file PATH`, `icon-close`: the icon chooser (see `icon_picker.rs`).
         if let Some(step) = icon_picker::parse_step(part) { return step.map(ScriptAction::Icon); }
@@ -82,6 +91,7 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["usage-refresh"] => Ok(ScriptAction::UsageRefresh),
             ["settings-open"] => Ok(ScriptAction::SettingsOpen),
             ["settings-empty"] => Ok(ScriptAction::SettingsEmpty),
+            ["settings-prompt", n] => n.parse().map(ScriptAction::SettingsPrompt).map_err(|_| format!("invalid prompt number: {n}")),
             ["registry-aside"] => Ok(ScriptAction::RegistryAside),
             ["registry-aside-confirm"] => Ok(ScriptAction::RegistryAsideConfirm),
             ["settings-restore"] => Ok(ScriptAction::SettingsRestore),
@@ -151,7 +161,8 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["dialog-program", "claude"] => Ok(ScriptAction::DialogProgram(new_session::Program::Claude)),
             ["resume-tab"] => Ok(ScriptAction::ResumeTab),
             ["drop-tab"] => Ok(ScriptAction::DropTab),
-            ["who-alive"] => Ok(ScriptAction::Bar(bar::Act::Who)),
+            // `stop-process N`: "Stop" of the N-th process (from 1) of the list under the bar.
+            ["stop-process", n] => n.parse().map(ScriptAction::BarStop).map_err(|_| format!("invalid process number: {n}")),
             ["close-session"] => Ok(ScriptAction::Bar(bar::Act::Close)),
             // `quit`: Ctrl+Q — the window leaves as by its close button.
             ["quit"] => Ok(ScriptAction::Quit),
@@ -372,6 +383,7 @@ impl Ui {
             ScriptAction::ResumeTab => if self.resume_tab(cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::DropTab => if self.drop_tab(cx) { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
             ScriptAction::Bar(act) => if self.bar_do(act, cx) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::BarStop(n) => if self.bar_stop_nth(n, cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::BarTool(tool) => if self.bar_tool(tool, cx) { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ReadTab => if self.read_tab(cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ScrollProjects(dy) => {
@@ -406,6 +418,11 @@ impl Ui {
             }
             ScriptAction::Mods(mods) => { self.event(InputEvent::Modifiers(mods), cx); (0, 0) }
             ScriptAction::TermText(text) => { self.with_pane(cx, |pane, cx| pane.script_output(text.as_bytes(), cx)); (0, 0) }
+            ScriptAction::TermPicture(path) => {
+                let Some(content) = picture_paste(&path) else { return (0, 0) };
+                self.with_pane(cx, |pane, cx| pane.event(InputEvent::Pasted { board: crate::app::Board::Clipboard, content }, cx));
+                (0, 0)
+            }
             ScriptAction::ReaderSearch(text) => { let m = TextMeasure::new(cx, &self.measures); let done = self.reader.search(&text, &m, self.state.scale120); if done { self.rebuild(cx) } else { (0, 0) } }
             ScriptAction::ReaderStep(dir) => { let m = TextMeasure::new(cx, &self.measures); let done = self.reader.step(dir, &m, self.state.scale120); if done { self.rebuild(cx) } else { (0, 0) } }
             ScriptAction::ReaderTools => if self.reader.tools() { self.rebuild(cx) } else { (0, 0) },
@@ -439,6 +456,7 @@ impl Ui {
             ScriptAction::UsageRefresh => if self.usage.refresh() { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::SettingsOpen => { self.open_settings(cx); (0, 0) }
             ScriptAction::SettingsEmpty => { self.empty_trash_now(cx); (0, 0) }
+            ScriptAction::SettingsPrompt(k) => { self.script_settings_prompt(k, cx); (0, 0) }
             ScriptAction::RegistryAside => { self.ask_set_aside(cx); (0, 0) }
             // The question's second button: the question closes, the work starts (as `dialog_reacted` does for a click).
             ScriptAction::RegistryAsideConfirm => { if self.close_dialog(cx) { self.set_aside_now(cx); } self.rebuild(cx) }

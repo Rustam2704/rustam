@@ -169,6 +169,9 @@ pub struct Pane {
     program: ProgramState,
     sink: Sink,
     started: bool,
+    /// The session is still starting (its tab is shown before systemd and the session answered): the node does not
+    /// connect and says nothing over its empty grid; keys wait in `queue`. Set by `hold`, cleared by `release`.
+    hold: bool,
     handle: Option<LoopHandle<'static, Win>>,
     inbox: Inbox,
     /// Events of a connection that was dropped carry an older number and are ignored.
@@ -203,6 +206,56 @@ pub struct Pane {
     pointer_in: bool,
     /// The shape the node last named for the pointer since it came (`sync_pointer_shape`).
     shape_said: Option<rustam_tree::Cursor>,
+    /// The last picture of this session's screen that an earlier node of it left (`Leftovers`): shown from the first
+    /// frame while the connection and the snapshot are on their way, when the grid it was drawn for is the node's grid.
+    kept_screen: Option<Image>,
+    /// The snapshot being read off the window's thread (`Loading`), and the core the worker gave back.
+    loading: Option<Loading>,
+}
+
+/// What a node that goes leaves for the next one (`Pane::leave`): the font with every glyph drawn so far (a new font
+/// is a fontconfig match, the faces' load and each glyph rasterized again), and the picture of the session's screen —
+/// the screen only, never the history (the history lives in the window only for the session shown).
+pub struct Leftovers { pub font: Option<KeptFont>, pub screen: Option<Image> }
+/// A font with its glyphs, for the look and the scale it was made at.
+pub struct KeptFont { look: Look, scale120: u32, glyphs: Glyphs }
+/// How many sessions' last pictures the window keeps (a picture is the screen's pixels, a few MB).
+const KEPT_SCREENS: usize = 4;
+/// The window's shelf of what its nodes left: one font, and the last pictures of the sessions shown most recently,
+/// newest first. The window owns it; a node going puts its leftovers here, the next node takes its session's.
+#[derive(Default)]
+pub struct Shelf { font: Option<KeptFont>, screens: std::collections::VecDeque<(String, Image)> }
+impl Shelf {
+    pub fn put(&mut self, session: &str, left: Leftovers) {
+        if left.font.is_some() { self.font = left.font; }
+        self.screens.retain(|(s, _)| s != session);
+        if let Some(screen) = left.screen {
+            self.screens.push_front((session.to_string(), screen));
+            self.screens.truncate(KEPT_SCREENS);
+        }
+    }
+    /// The font, and the picture of `session` (it leaves the shelf: the node now owns it).
+    pub fn take(&mut self, session: &str) -> Leftovers {
+        let screen = self.screens.iter().position(|(s, _)| s == session).and_then(|at| self.screens.remove(at)).map(|(_, image)| image);
+        Leftovers { font: self.font.take(), screen }
+    }
+}
+
+/// The snapshot of the connection is read into a new core on a worker thread: the history of a session is tens of
+/// thousands of lines, and parsing it in the window's thread held the window for the whole of it. The pieces go to
+/// the worker as they come; after `SnapshotEnd` the worker hands the core back (`core`) and wakes the loop (`ping`),
+/// and the node takes the core in that wake. What the session sends after `SnapshotEnd` waits in `after`, in order.
+struct Loading {
+    /// `None` once `SnapshotEnd` came: the worker parses what it has and gives the core back.
+    pieces: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    core: std::sync::mpsc::Receiver<TermCore>,
+    after: Vec<Message>,
+    handle: LoopHandle<'static, Win>,
+    token: calloop::RegistrationToken,
+}
+/// The loader's source belongs to it: a load given up (another connection, the node gone) leaves nothing in the loop.
+impl Drop for Loading {
+    fn drop(&mut self) { self.handle.remove(self.token); }
 }
 
 pub(crate) fn glyphs_at(look: &Look, scale120: u32, font_scale: f64) -> Result<Glyphs, String> {
@@ -236,7 +289,15 @@ impl Pane {
 
     /// The same with the font and the history of the owner's config.
     pub fn with_look(id: String, take: bool, stats: Stats, look: Look) -> Result<Self, String> {
-        let glyphs = glyphs_at(&look, 120, 1.0)?;
+        Self::with_leftovers(id, take, stats, look, Leftovers { font: None, screen: None })
+    }
+
+    /// The same, with what an earlier node left: its font when it is of this look, and this session's last picture.
+    pub fn with_leftovers(id: String, take: bool, stats: Stats, look: Look, left: Leftovers) -> Result<Self, String> {
+        let (glyphs, scale120) = match left.font.filter(|font| font.look == look) {
+            Some(font) => (font.glyphs, font.scale120),
+            None => (glyphs_at(&look, 120, 1.0)?, 120),
+        };
         let (cols, rows) = (80, 24);
         let image = Image::new(cols, rows, glyphs.metrics());
         Ok(Self {
@@ -244,7 +305,7 @@ impl Pane {
             take,
             stats,
             glyphs,
-            scale120: 120,
+            scale120,
             font_scale: 1.0,
             redo: false,
             end_shown_outside: false,
@@ -256,6 +317,7 @@ impl Pane {
             program: ProgramState::Running,
             sink: Sink::Off,
             started: false,
+            hold: false,
             handle: None,
             inbox: Rc::default(),
             generation: 0,
@@ -279,7 +341,66 @@ impl Pane {
             bar_repeat: None,
             pointer_in: false,
             shape_said: None,
+            kept_screen: left.screen,
+            loading: None,
         })
+    }
+
+    /// The snapshot that begins goes to a worker with a new core of this node's grid. Without the loop (tests that give
+    /// none) or without a thread it is read here, as before.
+    fn start_loading(&mut self) {
+        let Some(handle) = self.handle.clone() else { return };
+        let (cols, rows) = self.core.size();
+        let (scrollback, colors) = (self.look.scrollback, palette::palette());
+        let (pieces, incoming) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (give, core) = std::sync::mpsc::channel::<TermCore>();
+        // The ping only wakes the loop: the loop's pass wakes the node (`Content::wake`), which takes the core.
+        let Ok((ping, source)) = calloop::ping::make_ping() else { return };
+        let Ok(token) = handle.insert_source(source, |(), _, _| {}) else { return };
+        let loading = Loading { pieces: Some(pieces), core, after: Vec::new(), handle, token };
+        let worker = std::thread::Builder::new().name("rustam-snapshot".into()).spawn(move || {
+            let mut core = TermCore::new(cols, rows, scrollback, colors);
+            for piece in incoming { core.feed(&piece); }
+            if give.send(core).is_ok() { ping.ping(); }
+        });
+        if worker.is_ok() { self.loading = Some(loading); }
+    }
+
+    /// The worker's core of this connection, once its snapshot is read: it becomes the node's core at the node's grid
+    /// now, the snapshot ends as it did when read here, and what came after it is taken in its order.
+    fn take_loaded(&mut self, cx: &mut Cx) {
+        // A load belongs to one connection: a new connection or a state left drops it (`apply`, `reconnect`).
+        let Some(loading) = self.loading.as_ref().filter(|l| l.pieces.is_none()) else { return };
+        let Ok(core) = loading.core.try_recv() else { return };
+        let after = self.loading.take().map(|mut l| std::mem::take(&mut l.after)).unwrap_or_default();
+        self.core = core;
+        if self.core.size() != (self.image.cols, self.image.rows) { self.core.resize(self.image.cols, self.image.rows); }
+        self.core.set_caret_drawn(self.image.preedit.is_some());
+        self.snapshot_end(cx);
+        for message in after { self.on_message(message, cx); }
+    }
+
+    /// The node goes: what the next one may take. The font is left at the base size only (a zoomed one is this node's
+    /// own); the picture only when it shows the session's screen as the connection last had it.
+    pub fn leave(self) -> Leftovers {
+        let font = (self.font_scale == 1.0).then_some(KeptFont { look: self.look, scale120: self.scale120, glyphs: self.glyphs });
+        // Before the snapshot a painted picture is the one this node took from the shelf (or its own from before a reconnect).
+        let shows_screen = self.painted && matches!(self.state, PaneState::Connecting | PaneState::Snapshot | PaneState::Live | PaneState::Ended(_));
+        let mut image = self.image;
+        image.preedit = None;
+        Leftovers { font, screen: shows_screen.then_some(image) }
+    }
+
+    /// A kept picture drawn for the grid the node has now takes the place of its empty one.
+    fn take_kept_screen(&mut self) {
+        let Some(kept) = self.kept_screen.take() else { return };
+        let same = (kept.cols, kept.rows, kept.cell_w, kept.cell_h) == (self.image.cols, self.image.rows, self.image.cell_w, self.image.cell_h);
+        if same && !self.painted {
+            let preedit = self.image.preedit.take();
+            self.image = kept;
+            self.image.preedit = preedit;
+            self.painted = true;
+        }
     }
 
     pub fn state(&self) -> &PaneState {
@@ -319,6 +440,8 @@ impl Pane {
             self.painted = false;
             self.unconsumed = true;
         }
+        // Only before the snapshot: once the session's screen is in the core, the core's frames are the picture.
+        if matches!(self.state, PaneState::Connecting | PaneState::Snapshot) { self.take_kept_screen(); } else { self.kept_screen = None; }
         cx.mark(rect);
         self.ensure_connected(cx);
         self.announce_size(cx);
@@ -452,8 +575,20 @@ impl Pane {
         self.handle = Some(handle.clone());
     }
 
+    /// The session of this node is not up yet: no connection until `release` (see `hold`).
+    pub fn hold(&mut self) { self.hold = true; }
+    /// Whether the node waits for its session to come up (`hold`).
+    pub fn is_held(&self) -> bool { self.hold }
+    /// The session is up: the node connects now (when placed and given its loop), and the keys typed meanwhile go after
+    /// its snapshot as before.
+    pub fn release(&mut self, cx: &mut Cx) {
+        if !std::mem::take(&mut self.hold) { return; }
+        cx.mark(self.rect);
+        self.ensure_connected(cx);
+    }
+
     fn ensure_connected(&mut self, cx: &mut Cx) {
-        if self.started || self.rect.empty() {
+        if self.started || self.hold || self.rect.empty() {
             return;
         }
         let Some(handle) = self.handle.clone() else { return };
@@ -462,9 +597,11 @@ impl Pane {
         let hello = ViewHello { size: size.clone(), colors: palette::hello_colors(), focused: self.focused };
         let inbox = self.inbox.clone();
         let generation = self.generation;
+        crate::timing::mark(format_args!("pane {}: connect", self.id));
         let conn = Conn::view(&handle, &self.id, hello, self.take, move |event| {
             inbox.borrow_mut().push_back((generation, event));
         });
+        crate::timing::mark(format_args!("pane {}: connected", self.id));
         match conn {
             Ok(conn) => {
                 self.sink = Sink::Conn(conn);
@@ -479,6 +616,7 @@ impl Pane {
         self.sink = Sink::Off;
         self.generation += 1;
         self.inbox.borrow_mut().clear();
+        self.loading = None;
         // Input typed while connecting was never sent: the new connection takes it. A dead state's queue is stale.
         if !matches!(self.state, PaneState::Connecting | PaneState::Snapshot) {
             self.queue.clear();
@@ -496,6 +634,8 @@ impl Pane {
             self.state = new;
             cx.mark(self.rect);
         }
+        // A load belongs to its snapshot: the node left it (closed, refused, taken by another window) and the load goes.
+        if self.state != PaneState::Snapshot { self.loading = None; }
     }
 
     fn send(&mut self, message: Message, cx: &mut Cx) {
@@ -524,6 +664,11 @@ impl Pane {
     }
 
     fn on_message(&mut self, message: Message, cx: &mut Cx) {
+        // The snapshot is over and its core is still in the worker: what follows it waits for that core.
+        if let Some(loading) = self.loading.as_mut().filter(|l| l.pieces.is_none()) {
+            loading.after.push(message);
+            return;
+        }
         match message {
             Message::Welcome(w) => {
                 self.apply(Ev::Welcome, cx);
@@ -532,22 +677,23 @@ impl Pane {
                     self.unconsumed = false;
                     self.program = w.state.unwrap_or(ProgramState::Running);
                     self.local.cwd = w.cwd.as_ref().map(std::path::PathBuf::from);
+                    self.start_loading();
                 }
             }
-            Message::Snapshot(bytes) | Message::Output(bytes) => self.feed(&bytes, cx),
-            Message::SnapshotEnd => {
-                self.apply(Ev::SnapshotEnd, cx);
-                if self.state == PaneState::Live {
-                    // the core now holds the session's screen and its modes: the waiting input is encoded by them
-                    for pending in std::mem::take(&mut self.queue) {
-                        self.send_pending(pending, cx);
-                    }
-                    self.unconsumed = true;
-                    if self.program != ProgramState::Running {
-                        self.apply(Ev::Program(self.program.clone()), cx);
-                    }
+            Message::Snapshot(bytes) => match self.loading.as_ref().and_then(|l| l.pieces.as_ref()) {
+                Some(pieces) => {
+                    self.stats.bump(&self.stats.0.bytes, bytes.len() as u64);
+                    // A worker that is gone (it panicked) leaves the snapshot to this thread.
+                    if let Err(back) = pieces.send(bytes) { self.loading = None; self.feed(&back.0, cx); }
                 }
-            }
+                None => self.feed(&bytes, cx),
+            },
+            Message::Output(bytes) => self.feed(&bytes, cx),
+            Message::SnapshotEnd => match self.loading.as_mut() {
+                // The worker parses what it has and gives the core back (`take_loaded`).
+                Some(loading) => loading.pieces = None,
+                None => self.snapshot_end(cx),
+            },
             Message::ProgramState(p) => {
                 self.program = p.clone();
                 if self.state != PaneState::Snapshot {
@@ -572,6 +718,21 @@ impl Pane {
             Message::TooSlow => self.apply(Ev::TooSlow, cx),
             Message::Closing => self.apply(Ev::Closing, cx),
             _ => {}
+        }
+    }
+
+    /// The snapshot is in the core: the node goes live.
+    fn snapshot_end(&mut self, cx: &mut Cx) {
+        self.apply(Ev::SnapshotEnd, cx);
+        if self.state == PaneState::Live {
+            // the core now holds the session's screen and its modes: the waiting input is encoded by them
+            for pending in std::mem::take(&mut self.queue) {
+                self.send_pending(pending, cx);
+            }
+            self.unconsumed = true;
+            if self.program != ProgramState::Running {
+                self.apply(Ev::Program(self.program.clone()), cx);
+            }
         }
     }
 
@@ -867,7 +1028,7 @@ impl Content for Pane {
             InputEvent::KeyboardFocus(focused) => self.set_focus(*focused, cx),
             InputEvent::Modifiers(m) => self.mods = *m,
             InputEvent::Key { keysym, pressed: true, repeat: false, .. }
-                if matches!(*keysym, KEY_ENTER | KEY_KP_ENTER) && enter_action(&self.state, self.take).is_some() =>
+                if matches!(*keysym, KEY_ENTER | KEY_KP_ENTER) && !self.hold && enter_action(&self.state, self.take).is_some() =>
             {
                 if let Some(take) = enter_action(&self.state, self.take) {
                     self.reconnect(take, cx);
@@ -943,7 +1104,11 @@ impl Content for Pane {
         if self.rect.empty() {
             return;
         }
-        let status = status_text(&self.state, self.end_shown_outside);
+        // Over the session's last picture the wait for its connection and snapshot is said by nothing: the picture is
+        // what the owner sees until the live screen takes its place.
+        let waiting = matches!(self.state, PaneState::Connecting | PaneState::Snapshot);
+        let status = if waiting && (self.painted || self.hold) { None } else { status_text(&self.state, self.end_shown_outside) };
+        crate::timing::mark(format_args!("pane {}: draw {:?} painted={}", self.id, self.state, self.painted));
         for &d in damage {
             let clip = d.intersect(self.rect);
             if clip.empty() {
@@ -961,6 +1126,7 @@ impl Content for Pane {
     }
 
     fn wake(&mut self, cx: &mut Cx) {
+        let (started, state) = (Instant::now(), self.state.clone());
         loop {
             let item = self.inbox.borrow_mut().pop_front();
             let Some((generation, event)) = item else { break };
@@ -968,7 +1134,13 @@ impl Content for Pane {
                 self.on_conn(event, cx);
             }
         }
+        self.take_loaded(cx);
+        let fed = started.elapsed();
         self.settle(cx);
+        if crate::timing::on() && (state != self.state || started.elapsed().as_micros() > 2000) {
+            crate::timing::mark(format_args!("pane {}: wake {:?} -> {:?}, fed {:.1} ms, frame {:.1} ms", self.id, state, self.state,
+                fed.as_secs_f64() * 1000.0, (started.elapsed() - fed).as_secs_f64() * 1000.0));
+        }
     }
 
     /// The end of a synchronized-output block (the core checks its own deadline), the long touch of a finger and the

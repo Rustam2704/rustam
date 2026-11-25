@@ -1,7 +1,7 @@
 //! Event driven observation of Claude's session records and background jobs.
-use std::{cell::RefCell, collections::HashMap, ffi::CString, io, os::{fd::{FromRawFd, OwnedFd}, unix::ffi::OsStrExt}, path::{Path, PathBuf}, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, ffi::CString, io, os::{fd::{FromRawFd, OwnedFd}, unix::ffi::OsStrExt}, path::{Path, PathBuf}, rc::Rc, sync::Arc};
 
-use calloop::{channel, generic::Generic, timer::{TimeoutAction, Timer}, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use calloop::{channel, generic::Generic, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use crate::{load::Paths, store::{self, BgSession, LiveSession, subagents}, sys::proc};
 
 const MASK: u32 = libc::IN_CREATE | libc::IN_DELETE | libc::IN_MOVED_TO | libc::IN_MOVED_FROM |
@@ -95,19 +95,12 @@ fn watch_config(fd: i32, config: &Path, watches: &Watches) -> io::Result<()> {
     Ok(())
 }
 
-fn queue_task<'l, D: 'l>(path: PathBuf, handle: &LoopHandle<'l, D>, timers: &Rc<RefCell<HashMap<PathBuf, RegistrationToken>>>, callback: &EventCallback<'l>) {
-    if timers.borrow().contains_key(&path) { return; }
-    let key = path.clone();
-    let timers_done = timers.clone();
-    let callback_done = callback.clone();
-    match handle.insert_source(Timer::from_duration(Duration::from_secs(2)), move |_, _, _| {
-        timers_done.borrow_mut().remove(&key);
-        emit(&callback_done, Event::Tasks(key.clone()));
-        TimeoutAction::Drop
-    }) {
-        Ok(token) => { timers.borrow_mut().insert(path, token); }
-        Err(error) => eprintln!("schedule task change: {error}"),
-    }
+/// A task file's change is told at once, once per file per pass of the inotify source (one write gives several
+/// events). The old hub's GIO monitors (`TASK_FILE_RATE_LIMIT_MS`, 2 s) limit only `CHANGED` (`IN_MODIFY`), which is
+/// not watched here; the events watched here (`IN_CLOSE_WRITE`, create, delete, move) GIO passes on at once. The read
+/// they start is itself one at a time with one follow-up (`start_live` in the window).
+fn note_task(tasks: &mut Vec<PathBuf>, path: PathBuf) {
+    if !tasks.contains(&path) { tasks.push(path); }
 }
 
 pub struct Watch<'l, D> {
@@ -119,7 +112,6 @@ pub struct Watch<'l, D> {
     watches: Rc<RefCell<HashMap<i32, Vec<Kind>>>>,
     processes: Rc<RefCell<HashMap<u32, RegistrationToken>>>,
     tasks: HashMap<String, Vec<i32>>,
-    timers: Rc<RefCell<HashMap<PathBuf, RegistrationToken>>>,
     callback: EventCallback<'l>,
     bg: Rc<RefCell<BgState>>,
 }
@@ -144,7 +136,6 @@ impl<'l, D: 'l> Watch<'l, D> {
         add_dir(raw, &paths.claude.join("daemon"), Kind::Daemon, &watches)?;
         add_dir(raw, &paths.claude.join("jobs"), Kind::Jobs, &watches)?;
         let callback: EventCallback<'l> = Rc::new(RefCell::new(Box::new(on_event)));
-        let timers = Rc::new(RefCell::new(HashMap::new()));
         let (sender, receiver) = channel::channel();
         let bg = Rc::new(RefCell::new(BgState { running: false, pending: false, sender, read }));
         let bg_done = bg.clone();
@@ -163,8 +154,6 @@ impl<'l, D: 'l> Watch<'l, D> {
         let processes = Rc::new(RefCell::new(HashMap::new()));
         let watches_event = watches.clone();
         let callback_event = callback.clone();
-        let timers_event = timers.clone();
-        let handle_event = handle.clone();
         let bg_event = bg.clone();
         let claude = paths.claude.clone();
         let config = paths.config.clone();
@@ -175,6 +164,8 @@ impl<'l, D: 'l> Watch<'l, D> {
             let mut registry = false;
             // The kernel's queue was full (`IN_Q_OVERFLOW`, `wd` −1): events were dropped, which ones is unknown.
             let mut overflow = false;
+            // The task files that changed in this pass, each told once after it (`note_task`).
+            let mut tasks = Vec::new();
             loop {
                 // SAFETY: the buffer is writable and `raw` remains owned by the registered source.
                 let n = unsafe { libc::read(raw, bytes.as_mut_ptr().cast(), bytes.len()) };
@@ -228,11 +219,9 @@ impl<'l, D: 'l> Watch<'l, D> {
                                 start_bg(&bg_event);
                             }
                             Kind::Transcript(path) if event.mask & (libc::IN_CLOSE_WRITE | libc::IN_MOVE_SELF | libc::IN_DELETE_SELF) != 0 => {
-                                queue_task(path, &handle_event, &timers_event, &callback_event);
+                                note_task(&mut tasks, path);
                             }
-                            Kind::TaskDir(dir) if event.mask & MASK != 0 => {
-                                queue_task(dir.join(name), &handle_event, &timers_event, &callback_event);
-                            }
+                            Kind::TaskDir(dir) if event.mask & MASK != 0 => note_task(&mut tasks, dir.join(name)),
                             _ => {}
                         }
                     }
@@ -253,10 +242,11 @@ impl<'l, D: 'l> Watch<'l, D> {
                 start_bg(&bg_event);
             }
             if registry { emit(&callback_event, Event::Registry); }
+            for path in tasks { emit(&callback_event, Event::Tasks(path)); }
             Ok(PostAction::Continue)
         }).map_err(|error| io::Error::other(error.to_string()))?;
         start_bg(&bg);
-        Ok(Self { paths: paths.clone(), handle: handle.clone(), inotify, channel, fd: raw, watches, processes, tasks: HashMap::new(), timers, callback, bg })
+        Ok(Self { paths: paths.clone(), handle: handle.clone(), inotify, channel, fd: raw, watches, processes, tasks: HashMap::new(), callback, bg })
     }
 
     pub fn sync(&mut self, live: &[LiveSession]) {
@@ -308,7 +298,6 @@ impl<'l, D: 'l> Watch<'l, D> {
 impl<D> Drop for Watch<'_, D> {
     fn drop(&mut self) {
         for (_, token) in self.processes.borrow_mut().drain() { self.handle.remove(token); }
-        for (_, token) in self.timers.borrow_mut().drain() { self.handle.remove(token); }
         self.handle.remove(self.inotify);
         self.handle.remove(self.channel);
     }
@@ -317,7 +306,7 @@ impl<D> Drop for Watch<'_, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, sync::{atomic::{AtomicUsize, Ordering}, mpsc, Mutex}, time::{Instant, SystemTime, UNIX_EPOCH}};
+    use std::{fs, sync::{atomic::{AtomicUsize, Ordering}, mpsc, Mutex}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
     use calloop::EventLoop;
 
     fn paths() -> (Paths, crate::test_dir::TestDir) {
@@ -372,6 +361,33 @@ mod tests {
         fs::write(&tmp, b"{}").unwrap();
         fs::rename(tmp, paths.claude.join("daemon/roster.json")).unwrap();
         assert!(until(&mut loop_, || seen.borrow().iter().any(|e| matches!(e, Event::BgChanged))), "the daemon's rename wakes the loop");
+    }
+
+    /// A task file's change is told with the events read in the same pass, not two seconds later: by the time the
+    /// marker behind it is announced, so is the task file (one inotify queue keeps the order).
+    #[test]
+    fn a_task_file_change_is_told_at_once() {
+        let (paths, root) = paths();
+        let cwd = root.join("project");
+        let id = "task-session";
+        let tasks = subagents::tasks_dir(paths.cache.parent(), &cwd, id).unwrap();
+        fs::create_dir_all(&tasks).unwrap();
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let events = seen.clone();
+        let mut watch = Watch::with_bg_reader(&loop_.handle(), &paths, move |event| events.borrow_mut().push(event), Arc::new(|| Some(Vec::new()))).unwrap();
+        let session = LiveSession { session_id: id.into(), pid: std::process::id(), cwd, status: "idle".into(), agents: true,
+            ..LiveSession::default() };
+        watch.sync(&[session]);
+        fs::write(tasks.join("a.output"), b"done").unwrap();
+        fs::write(tasks.join("b.output"), b"done").unwrap();
+        marker(&mut loop_, &paths, &seen);
+        let told: Vec<PathBuf> = seen.borrow().iter().filter_map(|e| match e { Event::Tasks(p) => Some(p.clone()), _ => None }).collect();
+        for name in ["a.output", "b.output"] {
+            assert!(told.contains(&tasks.join(name)), "{name} was not told with its pass: {told:?}");
+        }
+        // each file at most once per pass: a create and a close of one write are one word
+        assert!(told.len() <= 4, "{told:?}");
     }
 
     fn registry_events(seen: &Seen) -> usize { seen.borrow().iter().filter(|e| matches!(e, Event::Registry)).count() }

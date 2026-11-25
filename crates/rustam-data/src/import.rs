@@ -262,6 +262,39 @@ pub fn import_settings_with(
     Ok(Settings::Imported { projects })
 }
 
+/// The project roots the old hub and rustam's builds before 2026-11-25 used when `config.toml` named none: their
+/// built-in default. `Config` has no default roots any more; [`carry_roots`] writes these into a config that came from
+/// the old hub, so that no project of such an installation drops out of the list.
+pub const FORMER_DEFAULT_ROOTS: [&str; 2] = ["/home/user/ai/claude", "/home/user/ai"];
+
+/// The one-time carry of the former built-in roots ([`FORMER_DEFAULT_ROOTS`]) into the settings the old hub's data was
+/// imported into (`new`, `<config>/rustam`, from `old`, `<config>/claude-hub`): when `new/config.toml` has no `roots`
+/// key (missing, or a file without it) these roots were the ones in force, and the file gets them, written in front of
+/// its own bytes, which stay as they were. Nothing is done when the old hub's data is not there (no import was made
+/// from it), when the key is there (whatever its value, an empty list too: that is the owner's word) or when the file
+/// does not parse (the window says why; the next start looks again). The caller holds [`lock`] of `new`. Returns
+/// whether the file was written; written once, the key is there and every later call does nothing.
+pub fn carry_roots(old: &Path, new: &Path) -> io::Result<bool> {
+    if old.join("projects.json").symlink_metadata().is_err() || new.join("projects.json").symlink_metadata().is_err() {
+        return Ok(false);
+    }
+    let file = new.join("config.toml");
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    match text.parse::<toml::Table>() {
+        Ok(table) if !table.contains_key("roots") => {}
+        _ => return Ok(false),
+    }
+    let roots = toml::Value::Array(FORMER_DEFAULT_ROOTS.iter().map(|root| toml::Value::String((*root).to_owned())).collect());
+    // In front: a top-level key after a `[table]` header would belong to that table.
+    let carried = format!("# The project roots that applied before rustam had no built-in ones (carried over once).\nroots = {roots}\n{text}");
+    crate::store::atomic_write(&file, carried.as_bytes())?;
+    Ok(true)
+}
+
 /// Copies the old hub's cache index `old_cache/index.json` to `new_cache/index.json` when rustam has none yet: a
 /// temporary copy hard-linked to the name, which never replaces a file. Returns whether it was copied. The temporary
 /// copy has one fixed name (`index.json.import`) and the caller holds [`lock`], so a copy found at the start is the
@@ -325,6 +358,60 @@ mod cache_folder_tests {
 mod tests {
     use super::*;
     use crate::test_dir::TestDir;
+
+    /// A config that came from the old hub and names no roots gets the former default once, in front of its own bytes;
+    /// one that names roots (an empty list too), one that does not parse, and one with no old hub beside it are left.
+    #[test]
+    fn the_former_roots_are_carried_once_into_an_imported_config_without_them() {
+        use crate::store::projects::load_config;
+        let d = TestDir::new("import", "carry-roots");
+        let (old, new) = (d.join("claude-hub"), d.join("rustam"));
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        let config = new.join("config.toml");
+        let own = "claude_bin = \"/opt/claude\"\n# the owner's note\n[extra]\nkey = 1\n";
+        fs::write(&config, own).unwrap();
+        // No import was made from the old hub (its registry is not there): nothing.
+        fs::write(new.join("projects.json"), "{}").unwrap();
+        assert!(!carry_roots(&old, &new).unwrap());
+        assert_eq!(fs::read_to_string(&config).unwrap(), own);
+        fs::write(old.join("projects.json"), "{}").unwrap();
+        assert!(carry_roots(&old, &new).unwrap());
+        let text = fs::read_to_string(&config).unwrap();
+        assert!(text.ends_with(own), "the owner's bytes stay as they were: {text}");
+        let loaded = load_config(&config, None);
+        assert_eq!(loaded.load_error, None);
+        assert_eq!(loaded.roots, FORMER_DEFAULT_ROOTS.map(PathBuf::from));
+        assert_eq!(loaded.claude_bin, "/opt/claude");
+        // Once: the key is there now.
+        assert!(!carry_roots(&old, &new).unwrap());
+        assert_eq!(fs::read_to_string(&config).unwrap(), text);
+        // The owner's own roots, an empty list among them, are his word.
+        for named in ["roots = []\n", "roots = [\"/w\"]\n"] {
+            fs::write(&config, named).unwrap();
+            assert!(!carry_roots(&old, &new).unwrap());
+            assert_eq!(fs::read_to_string(&config).unwrap(), named);
+        }
+        // A file that does not parse is not written over.
+        fs::write(&config, "roots = [\n").unwrap();
+        assert!(!carry_roots(&old, &new).unwrap());
+        assert_eq!(fs::read_to_string(&config).unwrap(), "roots = [\n");
+        // No config at all: the roots are its only key.
+        fs::remove_file(&config).unwrap();
+        assert!(carry_roots(&old, &new).unwrap());
+        assert_eq!(load_config(&config, None).roots, FORMER_DEFAULT_ROOTS.map(PathBuf::from));
+    }
+
+    /// The config has no built-in roots: a file without the key, or no file, walks no folder of anyone's.
+    #[test]
+    fn a_config_without_roots_has_none() {
+        use crate::store::projects::{Config, load_config};
+        let d = TestDir::new("import", "no-roots");
+        fs::create_dir_all(&d).unwrap();
+        assert!(Config::default().roots.is_empty());
+        fs::write(d.join("config.toml"), "claude_bin = \"claude\"\n").unwrap();
+        assert!(load_config(&d.join("config.toml"), None).roots.is_empty());
+    }
 
     #[test]
     fn icons_are_moved_in_both_forms_and_nothing_else_changes() {

@@ -83,12 +83,12 @@ pub fn enter_action(state: &PaneState, asked: bool) -> Option<bool> {
 }
 
 /// The label for the state; `None` when nothing needs saying. `end_shown_outside`: the window shows the end of the
-/// program itself (the hub's strip "Session ended" stands over the screen of an exited program), so an exit is not
-/// said again here; the other ends (asked to close, processes left) and a lost connection are the node's to say.
+/// program itself (the hub's strip "Session ended" stands over the screen of an exited program, also one that left
+/// processes behind), so that end is not said again here; asking to close and a lost connection are the node's to say.
 pub fn status_text(state: &PaneState, end_shown_outside: bool) -> Option<String> {
     use PaneState as S;
     Some(match state {
-        S::Ended(ProgramState::Exited { .. }) if end_shown_outside => return None,
+        S::Ended(ProgramState::Exited { .. } | ProgramState::Leftover) if end_shown_outside => return None,
         S::Connecting => "Connecting…".into(),
         S::Snapshot => "Loading…".into(),
         S::Live => return None,
@@ -199,7 +199,9 @@ mod tests {
         assert_eq!(status_text(&S::Ended(ProgramState::Exited { code: None, signal: Some(9) }), true), None);
         assert!(status_text(&S::Closed("eof".into()), true).unwrap().starts_with("Disconnected: eof"));
         assert!(status_text(&S::TooSlow, true).unwrap().starts_with("Disconnected"));
-        assert!(status_text(&S::Ended(ProgramState::Leftover), true).unwrap().contains("Processes"));
+        // A program that left processes behind ended too: the window's strip says it, over the last line of the screen.
+        assert_eq!(status_text(&S::Ended(ProgramState::Leftover), true), None);
+        assert!(status_text(&S::Ended(ProgramState::Leftover), false).unwrap().contains("Processes"), "the --attach window says it");
         assert!(status_text(&S::Ended(ProgramState::CloseRequested), true).unwrap().contains("close"));
         assert!(status_text(&S::Ended(exited(3)), false).unwrap().contains("code 3"), "the --attach window says it");
     }

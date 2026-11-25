@@ -99,13 +99,21 @@ pub fn section_header(key: Key, label: &str, expanded: bool) -> Node {
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     n.children.push(text(key.child_text("label"), format!("{}  {}", if expanded { "▾" } else { "▸" }, label), MUTED, 11.0, false)); n
 }
-/// A heading of a section that does not fold (the old hub's "Open" of the session column has no action): the band of
-/// `section_header` without its arrow, its hover and its click.
-pub fn section_title(key: Key, label: &str) -> Node {
-    let mut n = section_header(key, label, true);
-    n.behave = Behave::default();
-    if let Some(Fills { hover, .. }) = &mut n.style.fill { *hover = None; }
-    n.children = vec![text(key.child_text("label"), label, MUTED, 11.0, false)];
+/// The side of a section band's picture (the old hub's `SECTION_PX`).
+pub const SECTION_PX: f32 = 44.0;
+/// The band of a project section (Pinned, Recent, All projects), the same node in the full list and in the rail: the
+/// old hub's `section-band` row (`sidebar.rs:658-681`, `375-387`): `HEAD_H` tall, the section's picture centred in it,
+/// no words (the name is the tooltip); the whole band folds the section.
+pub fn section_band(key: Key, section: super::icons::Section, name: &str) -> Node {
+    let mut n = Node::new(key, Kind::Row);
+    n.size.w = fill(); n.size.h = fixed(HEAD_H);
+    n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
+    // `.section-band { background-color: #161616 }`, `#242424` under the pointer.
+    n.style.fill = Some(Fills { normal: rgba(22, 22, 22), hover: Some(rgba(0x24, 0x24, 0x24)), pressed: None, disabled: None, selected: None });
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(name.into()), ..Behave::default() };
+    let mut picture = Node::new(key.child_text("picture"), Kind::Leaf(Leaf::Image(ImageSpec { source: section.source(), tint: None, round: false })));
+    picture.size.w = fixed(SECTION_PX); picture.size.h = fixed(SECTION_PX);
+    n.children.push(picture);
     n
 }
 pub fn status_color(status: Status) -> Color {
@@ -120,18 +128,64 @@ fn rail_row(key: Key, title: &str, selected: bool) -> Node {
     n.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Arrow, tab_stop: true, tooltip: Some(title.into()), ..Behave::default() };
     n
 }
-/// The badge of a project in place of the plain plate of a row's first child (the image of `row_item` and `rail_badge`).
+/// The badge of a project in place of the plain plate of a row's first child (the image of `row_item` and `rail_badge`),
+/// dimmed as the old hub's avatars of the project column (`icons::dimmed_source`).
 pub fn with_badge(mut row: Node, name: &str, icon: Option<&str>) -> Node {
-    if let Some(Kind::Leaf(Leaf::Image(spec))) = row.children.first_mut().map(|c| &mut c.kind) { spec.source = super::icons::source(name, icon); }
+    // The rail's badge stands in a stack with its dot over its corner (`rail_badge`): the picture is the first leaf down
+    // the first children.
+    let mut first = row.children.first_mut();
+    while let Some(c) = first.take_if(|c| !matches!(c.kind, Kind::Leaf(_))) { first = c.children.first_mut(); }
+    if let Some(Kind::Leaf(Leaf::Image(spec))) = first.map(|c| &mut c.kind) { spec.source = super::icons::dimmed_source(name, icon); }
     row
 }
-/// A project in the rail: the badge and the status dot, no text.
+/// A project's row of the full list (the list, its search results, the dragged row's ghost): `row_item` with the
+/// project's badge, 12 px in from both edges as the old hub's row (`sidebar.rs:712`).
+/// Its name is the old hub's `.project-name` (15 px, bold); under the pointer it is `#282828`, and chosen it is the
+/// accent with black words (`style.css`: `.sidebar row:hover`, `.sidebar row:selected { background-color: #1ba7e9;
+/// color: #000000 }`).
+pub fn project_row(key: Key, p: &super::model::ProjectRow, selected: bool) -> Node {
+    let mut row = with_badge(row_item(key, &p.name, &p.subtitle, &p.time, p.status, selected, true), &p.name, p.icon.as_deref());
+    row.style.padding.left = 12.0; row.style.padding.right = 12.0;
+    if let Some(fills) = &mut row.style.fill { fills.hover = Some(PROJECT_HOVER); fills.selected = Some(ACCENT); }
+    fn words(node: &mut Node, title: Key, selected: bool) {
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut node.kind {
+            for span in &mut spec.spans {
+                if node.key == title { span.size = 15.0; span.weight = 700; }
+                if selected { span.color = BG; }
+            }
+        }
+        for child in &mut node.children { words(child, title, selected); }
+    }
+    words(&mut row, key.child_text("title"), selected);
+    row
+}
+/// The fill of a row of the project column under the pointer (the old hub's `.sidebar row:hover`, `.rail-button:hover`).
+pub const PROJECT_HOVER: Color = Color { r: 0x28, g: 0x28, b: 0x28, a: 255 };
+/// The fill of the chosen project's row in the rail (the old hub's `.rail-row.rail-selected`).
+pub const RAIL_SELECTED: Color = Color { r: 0x14, g: 0x38, b: 0x4a, a: 255 };
+/// The status dot of a row: the film of the blinking dot for a working session or project, else the still disc.
+fn status_dot(key: Key, status: Status) -> Node { dot(key, if status == Status::Working { Dot::Blink } else { Dot::Disc(status_color(status)) }) }
+/// A project in the rail: the badge with the status dot over its bottom right corner, no text (the old hub's rail: the
+/// dot on the avatar's overlay, aligned to its end both ways, 2 px past its edges, `sidebar.rs:396-402`, `.rail-dot`). A
+/// working project's dot blinks, as in the list.
 pub fn rail_badge(key: Key, title: &str, status: Status, selected: bool) -> Node {
     let mut n = rail_row(key, title, selected);
     let mut icon = Node::new(key.child_text("icon"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Theme(title.into()), tint: None, round: true })));
     icon.size.w = fixed(32.0); icon.size.h = fixed(32.0);
-    n.children.push(icon);
-    if status != Status::Gone { n.children.push(dot(key.child_text("dot"), Dot::Disc(status_color(status)))); }
+    if status == Status::Gone { n.children.push(icon); return n; }
+    let mut corner = Node::new(key.child_text("corner"), Kind::Col);
+    corner.size.w = fixed(34.0); corner.size.h = fixed(34.0);
+    corner.flex = Flex { justify: Justify::End, align: Align::End, ..Flex::default() };
+    corner.children.push(status_dot(key.child_text("dot"), status));
+    // A stack gives its children its whole square: the picture keeps its 32 px in a holder that leaves the 2 px free.
+    let mut holder = Node::new(key.child_text("holder"), Kind::Col);
+    holder.size.w = fixed(34.0); holder.size.h = fixed(34.0);
+    holder.style.padding = Edges { left: 0.0, top: 0.0, right: 2.0, bottom: 2.0 };
+    holder.children.push(icon);
+    let mut badge = Node::new(key.child_text("badge"), Kind::Stack);
+    badge.size.w = fixed(34.0); badge.size.h = fixed(34.0);
+    badge.children = vec![holder, corner];
+    n.children.push(badge);
     n
 }
 /// The side of the status marks of a row (the still dot, the blinking one, the ring; the stop is a theme icon, `stop`).
@@ -170,19 +224,36 @@ pub fn spinner(key: Key) -> Node {
 }
 /// The side of a button's spinner (GTK's spinner of 16 px).
 pub const SPINNER: f32 = 16.0;
-/// A session in the rail: two or three letters of its name, in the colour of its status.
+/// A session in the rail as the old hub's (`workspace.rs:497-503`, `style.css:53`, `.rail-abbr`): its letters in the
+/// dimmed colour, bold, and its status dot beside them (3 px apart, blinking while it works), both in the middle.
 pub fn rail_letters(key: Key, title: &str, status: Status, selected: bool) -> Node {
     let mut n = rail_row(key, title, selected);
-    n.style.padding.left = 8.0;
-    let color = if status == Status::Gone { MUTED } else { status_color(status) };
-    n.children.push(text(key.child_text("letters"), abbreviation(title), color, 13.0, false));
+    n.flex.gap = 3.0; n.flex.justify = Justify::Center;
+    n.style.padding = Edges { left: 2.0, top: 0.0, right: 2.0, bottom: 0.0 };
+    let mut letters = text(key.child_text("letters"), abbreviation(title), MUTED, 13.0, false);
+    if let Kind::Leaf(Leaf::Text(spec)) = &mut letters.kind { for s in &mut spec.spans { s.weight = 700; } }
+    n.children.push(letters);
+    if status != Status::Gone {
+        let look = if status == Status::Working { Dot::Blink } else { Dot::Disc(status_color(status)) };
+        n.children.push(dot(key.child_text("dot"), look));
+    }
     n
 }
-/// The first letters of up to three words; one word gives its first two.
+/// The old hub's letters of a session in the rail (`workspace.rs:12-26`, `session_abbr`): a trailing number keeps its
+/// last two digits and the words before it give the rest of three places (two without a number) by their first letters,
+/// one word without a number gives its first two; all lowercase ("setup-12" → "s12", "claude-hub" → "ch").
 pub fn abbreviation(name: &str) -> String {
-    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let letters: String = if words.len() >= 2 { words.iter().take(3).filter_map(|w| w.chars().next()).collect() } else { words.first().map(|w| w.chars().take(2).collect()).unwrap_or_default() };
-    letters.to_uppercase()
+    let name = name.trim();
+    let digit_start = name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let (base, number) = if digit_start < name.len() { (name[..digit_start].trim_end_matches(['-', '_', ' ']), &name[digit_start..]) } else { (name, "") };
+    let number = if number.len() > 2 { &number[number.len() - 2..] } else { number };
+    let slots = if number.is_empty() { 2 } else { 3 - number.len() };
+    let words: Vec<_> = base.split(['-', '_', '.', ' ']).filter(|w| !w.is_empty()).collect();
+    let mut letters: String = words.iter().filter_map(|w| w.chars().next()).take(slots).collect();
+    if number.is_empty() && letters.chars().count() < slots && let Some(first) = words.first() {
+        letters.extend(first.chars().skip(1).take(slots - letters.chars().count()));
+    }
+    format!("{}{number}", letters.to_lowercase())
 }
 pub fn row_item(key: Key, title: &str, subtitle: &str, trailing: &str, status: Status, selected: bool, animated: bool) -> Node {
     let mut n = Node::new(key, Kind::Row);
@@ -280,6 +351,28 @@ mod tests {
             assert_eq!((mark.w, mark.h), (side, side), "{row:?} {name}");
             assert!(mark.x > right.x && mark.x + mark.w < right.x + right.w, "{row:?} {name} lies inside its column: {mark:?} in {right:?}");
         }
+    }
+    /// The owner's word 25.11: the folded columns blink too. A working project's dot in the rail is the same film of the
+    /// same size as in the list, over its badge's bottom right corner; a working session's rail row has it after its letters.
+    #[test]
+    fn the_folded_columns_have_the_same_blinking_dots() {
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        let working = ui.model.projects.iter().find(|p| p.status == Status::Working).map(|p| p.id).expect("the sample has a working project");
+        let film = |ui: &Ui, key: Key| matches!(find(&ui.root, key).map(|n| &n.kind), Some(Kind::Leaf(Leaf::Anim(_))));
+        assert!(film(&ui, project_key(working).child_text("dot")), "the list's dot of a working project blinks");
+        ui.state.project_folded = true; ui.state.session_folded = true;
+        ui.rebuild(&mut cx);
+        assert!(ui.laid.get(project_key(working).child_text("labels")).is_none(), "the project column is the rail");
+        assert!(film(&ui, project_key(working).child_text("dot")), "the rail's dot of a working project blinks");
+        let (dot, icon) = (ui.laid.get(project_key(working).child_text("dot")).unwrap().rect, ui.laid.get(project_key(working).child_text("icon")).unwrap().rect);
+        assert_eq!((dot.w, dot.h), (10, 10), "the same size as every dot");
+        assert_eq!((dot.x + dot.w, dot.y + dot.h), (icon.x + icon.w + 2, icon.y + icon.h + 2), "over the badge's bottom right corner: {dot:?} {icon:?}");
+        assert!(film(&ui, session_key(0).child_text("dot")), "the rail's dot of a working session blinks");
+        let (dot, letters) = (ui.laid.get(session_key(0).child_text("dot")).unwrap().rect, ui.laid.get(session_key(0).child_text("letters")).unwrap().rect);
+        assert_eq!((dot.w, dot.h), (10, 10));
+        assert!(dot.x >= letters.x + letters.w, "after the letters");
     }
     /// The stop of an ended tab is the old hub's theme icon `media-playback-stop-symbolic` in the muted colour, drawn by
     /// the theme icons' path; a square glyph stands in for it where no theme has it (not a filled box of the tree).

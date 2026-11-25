@@ -151,7 +151,7 @@ enum Kind {
 
 fn finish(kind: &Kind, bytes: &[u8]) -> Pasted {
     match kind {
-        Kind::Picture(_) if bytes.is_empty() => Pasted::Empty,
+        // A picture announced and none read is a picture all the same: its receiver says it could not be read.
         Kind::Picture(mime) => Pasted::Picture { mime: mime.clone(), bytes: bytes.to_vec() },
         Kind::Text => Pasted::Text(String::from_utf8_lossy(bytes).into_owned()),
         Kind::Files => {
@@ -521,6 +521,6 @@ mod tests {
             finish(&Kind::Picture("image/png".into()), b"\x89PNG"),
             Pasted::Picture { mime: "image/png".into(), bytes: b"\x89PNG".to_vec() }
         );
-        assert_eq!(finish(&Kind::Picture("image/png".into()), b""), Pasted::Empty);
+        assert_eq!(finish(&Kind::Picture("image/png".into()), b""), Pasted::Picture { mime: "image/png".into(), bytes: Vec::new() }, "its receiver tells it could not be read");
     }
 }

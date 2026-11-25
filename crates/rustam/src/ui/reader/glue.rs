@@ -193,6 +193,10 @@ impl Ui {
     pub(in crate::ui) fn reader_wake(&mut self, cx: &mut Cx) {
         let changed = self.reader.take();
         for why in std::mem::take(&mut self.reader.errors) { self.toast_error(why, cx); }
+        // A picture pasted into a terminal, saved: its path goes into that terminal's program (a node shown no more takes nothing).
+        for (session, path) in self.reader.take_terminal_pictures() {
+            if self.pane.as_ref().is_some_and(|open| open.session == session) { self.with_pane(cx, |pane, cx| pane.paste_picture_file(&path, cx)); }
+        }
         if changed { self.rebuild(cx); }
     }
     /// The script's `compose-attach PATH`: the composer takes the keyboard and the file is pasted into it, as a paste of copied files.

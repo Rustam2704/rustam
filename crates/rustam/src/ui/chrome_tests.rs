@@ -29,6 +29,7 @@ fn texts(node: &Node, out: &mut Vec<String>) {
 }
 fn shown(ui: &Ui) -> Vec<String> { let mut out = Vec::new(); texts(&ui.root, &mut out); out }
 fn has(ui: &Ui, what: &str) -> bool { shown(ui).iter().any(|t| t == what) }
+fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
 fn click_at(ui: &mut Ui, cx: &mut Cx, x: f64, y: f64) {
     ui.event(InputEvent::PointerMove { x, y }, cx);
     ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, cx);
@@ -80,6 +81,83 @@ fn the_rail_keeps_only_the_plate() {
     let plate = ui.laid.get(account::bar_key()).unwrap().rect;
     assert_eq!((plate.w, plate.h), (40, 40));
     assert!(has(&ui, "Z") && !has(&ui, "Zed") && !has(&ui, "Pro"));
+}
+/// The rail's account area is one row as high as the full column's bar, at the bottom; the list has the rest of the
+/// column, with a long list and with every section folded (a short one).
+#[test]
+fn the_rail_account_area_is_one_bar_high() {
+    let (mut ui, mut cx) = rig();
+    ui.account.finish(Some(info()));
+    ui.state.project_folded = true;
+    // The owner's window: 1,4 times, about 1000 by 720 points.
+    for (collapsed, size, scale) in [([false; 4], (1405, 942), 120), ([true; 4], (1405, 942), 120), ([false; 4], (1400, 1008), 168), ([true; 4], (1400, 1008), 168)] {
+        ui.state.collapsed = collapsed;
+        ui.resize(Size { w: size.0, h: size.1 }, scale, &mut cx);
+        ui.rebuild(&mut cx);
+        let area = ui.laid.get(account::rail_key()).unwrap().rect;
+        let list = ui.laid.get(super::view::PROJECT_SCROLL).unwrap().rect;
+        let panel = ui.laid.get(Key::from_text("projects-panel")).unwrap().rect;
+        assert_eq!(area.h, rustam_tree::logical_px(account::BAR, scale), "{collapsed:?} at {scale}");
+        assert_eq!(area.bottom(), panel.bottom(), "the area is at the bottom");
+        assert_eq!(list.bottom(), area.y, "the list goes down to it");
+    }
+}
+/// The full bar's menu is a drop-up panel as wide as the bar: it stands on the bar with its head (the name, the e-mail,
+/// the plan) at the top and "Quit" last; the bar is lit and its chevron turns while it is open.
+#[test]
+fn the_account_menu_is_a_drop_up_panel_as_wide_as_the_bar() {
+    let (mut ui, mut cx) = rig();
+    ui.account.finish(Some(info()));
+    ui.rebuild(&mut cx);
+    let chevron = |ui: &Ui| match &find(&ui.root, account::chevron_key()).expect("the chevron").kind {
+        Kind::Leaf(Leaf::Image(spec)) => format!("{:?}", spec.source),
+        other => panic!("{other:?}"),
+    };
+    assert!(chevron(&ui).contains("pan-up"), "closed: the chevron points up");
+    click(&mut ui, &mut cx, account::bar_key());
+    let bar = ui.laid.get(account::bar_key()).unwrap().rect;
+    let (menu, panel) = (ui.laid.get(account::menu_key()).unwrap().rect, ui.laid.get(account::panel_key()).unwrap().rect);
+    assert_eq!((menu.x, menu.bottom()), (bar.x, bar.y), "standing on the bar: {menu:?} {bar:?}");
+    assert!(menu.w >= bar.w && menu.w <= bar.w + 30, "as wide as the bar or a little wider: {menu:?} {bar:?}");
+    assert!(panel.x > bar.x && panel.bottom() < bar.y && panel.y >= 0, "the panel inside, a gap above the bar: {panel:?}");
+    // In a wider column the menu is exactly as wide as the bar.
+    ui.state.set_projects_column(super::columns::Column { width: 320.0, folded: false });
+    ui.rebuild(&mut cx);
+    let (bar, menu) = (ui.laid.get(account::bar_key()).unwrap().rect, ui.laid.get(account::menu_key()).unwrap().rect);
+    assert_eq!((menu.x, menu.w), (bar.x, bar.w));
+    let head = ui.laid.get(account::menu_key().child_text("head")).unwrap().rect;
+    let (settings, quit) = (ui.laid.get(account::item_key(0)).unwrap().rect, ui.laid.get(account::item_key(3)).unwrap().rect);
+    assert!(head.y < settings.y && settings.y < quit.y && quit.bottom() <= panel.bottom(), "the head at the top, Quit last");
+    assert!(ui.laid.get(account::item_key(3).child_text("icon")).is_some(), "every item has its icon");
+    assert!(chevron(&ui).contains("pan-down"), "open: the chevron points down");
+    let lit = find(&ui.root, account::bar_key()).unwrap().style.fill.as_ref().unwrap().normal;
+    assert_ne!(lit.a, 0, "the bar of the open menu is lit");
+}
+/// From the rail the same menu grows up from the rail's row, wider than the rail (over the column beside it), and stays
+/// inside a short window.
+#[test]
+fn the_rail_menu_grows_up_from_its_row_and_stays_in_the_window() {
+    let (mut ui, mut cx) = rig();
+    ui.account.finish(Some(info()));
+    ui.state.project_folded = true;
+    ui.rebuild(&mut cx);
+    click(&mut ui, &mut cx, account::bar_key());
+    assert!(ui.account.open);
+    let (row, menu) = (ui.laid.get(account::rail_key()).unwrap().rect, ui.laid.get(account::menu_key()).unwrap().rect);
+    assert_eq!((menu.x, menu.bottom()), (row.x, row.y), "on the rail's row: {menu:?} {row:?}");
+    assert!(menu.w > row.w, "wider than the rail");
+    assert!(has(&ui, "zed@example.com") && ui.laid.get(account::item_key(3)).is_some(), "the same menu");
+    click_at(&mut ui, &mut cx, 1300.0, 100.0);
+    assert!(!ui.account.open, "a click outside closes it");
+    click(&mut ui, &mut cx, account::bar_key());
+    // A window lower than the bar's top and the menu together: the menu is moved down into it.
+    ui.resize(Size { w: 900, h: 260 }, 120, &mut cx);
+    let menu = ui.laid.get(account::menu_key()).unwrap().rect;
+    assert!(menu.y >= 0 && menu.bottom() <= 260, "inside the window: {menu:?}");
+    // Esc closes it (the click outside and the chosen item: `the_account_menu_opens_upward_and_only_quit_works`,
+    // `header_menu.rs` tests).
+    ui.event(key(0xff1b, true), &mut cx);
+    assert!(!ui.account.open && ui.laid.get(account::menu_key()).is_none());
 }
 #[test]
 fn opening_asks_for_the_sources_that_are_due_and_never_twice_at_once() {
@@ -191,7 +269,7 @@ fn the_account_menu_opens_upward_and_only_quit_works() {
     assert!(ui.account.open);
     let (bar, menu) = (ui.laid.get(account::bar_key()).unwrap().rect, ui.laid.get(account::menu_key()).unwrap().rect);
     assert!(menu.bottom() <= bar.y + 1 && menu.x == bar.x, "{menu:?} over {bar:?}");
-    assert!(has(&ui, "zed@example.com") && has(&ui, "Settings…") && has(&ui, "Quit"));
+    assert!(has(&ui, "Zed") && has(&ui, "zed@example.com") && has(&ui, "Pro") && has(&ui, "Settings…") && has(&ui, "Quit"));
     // "Quit" is the last item: Settings…, the separator, the old header menu's three (`header_menu.rs`).
     click(&mut ui, &mut cx, account::item_key(3));
     assert!(!ui.account.open && cx.take_quit());
@@ -204,7 +282,8 @@ fn the_sample_window_asks_for_nothing_and_shows_a_made_up_account_and_two_limits
     assert!(has(&ui, "Sample User") && has(&ui, "Max") && has(&ui, "S"));
     ui.run_script(ScriptAction::UsageOpen, &mut cx);
     assert!(ui.usage.asked.is_empty());
-    assert!(has(&ui, "5h") && has(&ui, "Week") && has(&ui, "23%") && has(&ui, "41%"));
+    assert!(has(&ui, "Week") && has(&ui, "Fable") && has(&ui, "67%") && has(&ui, "82%") && !has(&ui, "5h"), "Claude's week and Fable, no 5-hour window");
+    assert!(has(&ui, "Antigravity · main") && has(&ui, "Claude+GPT Week") && has(&ui, "0%"));
     let places = ui.places().clone();
     ui.account.ask(&places);
     assert!(ui.account.asked);

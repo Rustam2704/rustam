@@ -9,7 +9,7 @@ const LAST: u64 = 512 * 1024;
 const COUNT_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// Raised when `parse_session` records something new: entries written by an older version do not have it.
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 #[derive(Default, Serialize, Deserialize)]
 struct Cache { #[serde(default)] version: u32, entries: HashMap<PathBuf, Entry> }
 #[derive(Serialize, Deserialize)]
@@ -119,6 +119,9 @@ pub fn scan_project_dirs(dirs: &[PathBuf], cache_path: &Path, write_cache: bool)
 #[derive(Default)]
 struct ParseState {
     cwd: Option<PathBuf>, first: String, last: String, title: String,
+    /// The name the conversation was given (`claude --name`, which the window passes to every session it starts, or
+    /// Claude Code's `/rename`): Claude Code keeps it in `custom-title` records, and it wins over the generated title.
+    custom: String,
     started: Option<DateTime<Utc>>, activity: Option<DateTime<Utc>>,
     branch: Option<String>, count: i32,
     /// Records of a `claude -p` run / of a claude in a terminal were seen (`entrypoint`).
@@ -132,6 +135,11 @@ fn text_of(item: &Value, kind: &str) -> String {
         .filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(" ")).unwrap_or_default()
 }
 fn compact(s: &str, max: usize) -> String { s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect() }
+/// The name a `custom-title` record gives the conversation (blank names are no name).
+fn custom_title(item: &Value, kind: &str) -> Option<String> {
+    if kind != "custom-title" { return None; }
+    item.get("customTitle").and_then(Value::as_str).map(|t| compact(t, 200)).filter(|t| !t.is_empty())
+}
 fn absorb(state: &mut ParseState, item: &Value, first_window: bool, count: bool) {
     if first_window {
         if state.cwd.is_none() { state.cwd = item.get("cwd").and_then(Value::as_str).map(PathBuf::from); }
@@ -144,6 +152,7 @@ fn absorb(state: &mut ParseState, item: &Value, first_window: bool, count: bool)
     match item.get("entrypoint").and_then(Value::as_str) { Some("sdk-cli") => state.sdk = true, Some("cli") => state.cli = true, _ => {} }
     let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
     if kind == "ai-title" { if let Some(t) = item.get("aiTitle").and_then(Value::as_str) { state.title = compact(t, 200); } }
+    if let Some(t) = custom_title(item, kind) { state.custom = t; }
     if !matches!(kind, "user" | "assistant") || item.get("isMeta").and_then(Value::as_bool) == Some(true) { return; }
     let text = text_of(item, kind);
     if text.trim().is_empty() { return; }
@@ -220,7 +229,7 @@ pub fn parse_session(path: &Path) -> io::Result<SessionMeta> {
     let delegate = first.starts_with("You are a delegate")
         || first.starts_with("You are an analyst delegate")
         || first.starts_with(&summary_prefix);
-    let title = if !state.title.is_empty() { state.title } else if !first.is_empty() { compact(&first, 80) } else { id.clone() };
+    let title = if !state.custom.is_empty() { state.custom } else if !state.title.is_empty() { state.title } else if !first.is_empty() { compact(&first, 80) } else { id.clone() };
     Ok(SessionMeta { id, path: path.to_path_buf(), cwd: state.cwd.unwrap_or_default(), title, first_prompt: first, last_text: state.last, last_activity: activity, started, git_branch: state.branch, msg_count: state.count, bytes: size, is_delegate: delegate, headless: state.sdk && !state.cli })
 }
 
@@ -233,22 +242,50 @@ pub fn ai_title(path: &Path) -> Option<String> {
     let mut reader = BufReader::new(file.take(LAST));
     let mut line = Vec::new();
     if start > 0 { reader.read_until(b'\n', &mut line).ok()?; }
-    let mut title = None;
+    let (mut title, mut custom) = (None, None);
     loop {
         line.clear();
         if reader.read_until(b'\n', &mut line).ok()? == 0 { break; }
         if line.last() != Some(&b'\n') { break; }
         let Ok(item) = serde_json::from_slice::<Value>(&line) else { continue; };
-        if item.get("type").and_then(Value::as_str) == Some("ai-title") {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "ai-title" {
             if let Some(value) = item.get("aiTitle").and_then(Value::as_str) { title = Some(compact(value, 200)); }
         }
+        if let Some(name) = custom_title(&item, kind) { custom = Some(name); }
     }
-    title
+    // the given name wins over the generated title, as in `parse_session`
+    custom.or(title)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A session the window started is `claude --name p1-2`: Claude Code writes the name as `custom-title` records (at the
+    /// start and again later). Once the session has ended, its saved row and reader keep that name, not the first
+    /// request (the old hub kept the name it started the session with); a generated title does not replace it.
+    #[test]
+    fn the_name_given_to_the_session_is_the_title_of_the_saved_conversation() {
+        let dir = crate::test_dir::TestDir::new("index", "custom-title");
+        let path = dir.join("named.jsonl");
+        let name = |n: &str| format!("{{\"type\":\"custom-title\",\"customTitle\":\"{n}\",\"sessionId\":\"x\"}}\n");
+        let turn = |kind: &str, text: &str| format!("{{\"cwd\":\"/tmp\",\"type\":\"{kind}\",\"timestamp\":\"2026-11-25T23:38:00Z\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}\n");
+        let ai = "{\"type\":\"ai-title\",\"aiTitle\":\"Single word reply\"}\n".to_string();
+        fs::write(&path, [name("p1-2"), turn("user", "Reply with the single word: two"), turn("assistant", "two"), ai.clone(), name("p1-2")].concat()).unwrap();
+        let meta = parse_session(&path).unwrap();
+        assert_eq!(meta.title, "p1-2");
+        assert_eq!(meta.first_prompt, "Reply with the single word: two", "the first request stays what it was");
+        assert_eq!(ai_title(&path).as_deref(), Some("p1-2"), "the live session's title poll says the same");
+        // `/rename` later in the conversation: the last name wins; a blank name is no name
+        fs::write(&path, [name("p1-2"), turn("user", "hello"), name("renamed"), name("  ")].concat()).unwrap();
+        assert_eq!(parse_session(&path).unwrap().title, "renamed");
+        // without a name the generated title and then the first request are the title, as before
+        fs::write(&path, [turn("user", "hello"), ai].concat()).unwrap();
+        assert_eq!(parse_session(&path).unwrap().title, "Single word reply");
+        fs::write(&path, turn("user", "hello")).unwrap();
+        assert_eq!(parse_session(&path).unwrap().title, "hello");
+    }
 
     #[test]
     fn the_first_and_last_text_are_what_was_said_not_the_records_of_claude_code() {

@@ -243,6 +243,8 @@ pub struct Ui {
     handle: Option<LoopHandle<'static, Win>>,
     term_stats: TermStats,
     pane: Option<Open>,
+    /// What the nodes that went left for the next ones: the font, the last pictures of the sessions shown (`term::Shelf`).
+    shelf: crate::term::Shelf,
     /// When the node asked to be woken (the loop has one exact-time slot, shared with the script).
     pane_due: Option<Instant>,
     /// The keyboard goes to the terminal.
@@ -362,7 +364,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, focus_term: false, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -460,12 +462,16 @@ impl Ui {
         let wanted = view::selected_screen(&self.model, &self.state).map(str::to_string);
         if self.pane.as_ref().map(|o| &o.session) == wanted.as_ref() { return; }
         self.state.held = None;
-        self.pane = None; self.pane_due = None; self.route.node_gone(); self.focus_term = false; self.pane_focus_told = false;
+        if let Some(open) = self.pane.take() { self.shelf.put(&open.session, open.pane.leave()); }
+        self.pane_due = None; self.route.node_gone(); self.focus_term = false; self.pane_focus_told = false;
         let Some(session) = wanted else { return };
         let redo = self.redo_for(&session);
-        match Pane::with_look(session.clone(), by_owner, self.term_stats.clone(), self.settings.look.clone()) {
+        crate::timing::mark(format_args!("pane {session}: made"));
+        match Pane::with_leftovers(session.clone(), by_owner, self.term_stats.clone(), self.settings.look.clone(), self.shelf.take(&session)) {
             Ok(mut pane) => {
                 pane.set_redo(redo);
+                // The tab of a start on its way: the node waits for its session (`Pane::hold`, released on `Added`).
+                if self.link.starting() == Some(session.as_str()) { pane.hold(); }
                 // The window's strip "Session ended" says that the program exited (`bar::with_ended_strip`).
                 pane.set_end_shown_outside(true);
                 if let Some(handle) = &self.handle { pane.give_loop(handle); }
@@ -505,7 +511,7 @@ impl Ui {
         tree.children.extend(self.move_branch());
         tree.children.extend(self.quick_branch());
         tree.children.extend(self.usage.popup(self.state.tree.scroll.get(&usage::USAGE_SCROLL).copied().unwrap_or_default().y, self.state.scale120));
-        tree.children.extend(self.account.menu_branch(&self.header_items()));
+        tree.children.extend(self.account.menu_branch(&self.header_items(), self.state.project_folded));
         // The settings page has the toast over it (the old hub said the trash's result on the Settings dialog itself); a
         // branch painted after the modal one takes the pointer, so a click closes that toast as anywhere else.
         let toast = self.toasts.branch(work, self.state.scale120);
@@ -601,6 +607,7 @@ impl Ui {
         self.select_session(id, cx)
     }
     fn select_session(&mut self, id: u64, cx: &mut Cx) -> bool {
+        crate::timing::mark(format_args!("select session row {id}"));
         if self.state.selected_session == Some(id) || !self.model.sessions.iter().any(|s| s.id == id && s.project_id == self.state.selected_project) { return false; }
         self.reselect(cx, |s| { s.session = Some(id); s.reading = None; })
     }
@@ -985,11 +992,11 @@ mod tests {
             assert_eq!(s.right() + laid.get(Key::from_text("session-divider")).unwrap().rect.w, w.x);
             assert!(laid.get(project_key(0)).is_some());
             assert!(laid.get(session_key(0)).is_some());
-            assert_eq!(anim_rects(&laid).len(), 3);
+            assert_eq!(anim_rects(&laid).len(), 6, "three working sessions and their three projects");
             assert!(anim_rects(&laid).iter().all(|(_, asset, _, fps)| *asset == 1 && *fps == widgets::FILM_FPS));
             let mut painter = CountPainter::default();
             paint(&laid, &root, &[RectPx { x: 0, y: 0, w: state.viewport.w, h: state.viewport.h }], &mut painter);
-            assert!(painter.fills > 0 && painter.texts > 0 && painter.anims == 3);
+            assert!(painter.fills > 0 && painter.texts > 0 && painter.anims == 6);
         }
     }
     #[test]
@@ -1132,14 +1139,14 @@ mod tests {
         cx.set_now(cx.now() + Duration::from_millis(70));
         ui.rebuild(&mut cx);
         let dots = cx.take_marks(full);
-        assert_eq!(dots.len(), 3, "at the next key the three status dots turn: {dots:?}");
+        assert_eq!(dots.len(), 6, "at the next key the six status dots turn (three sessions, their projects): {dots:?}");
         assert!(dots.iter().all(|d| d.area() <= 20 * 20), "only the dots: {dots:?}");
     }
     #[test]
     fn three_working_sessions_make_three_players_with_one_asset() {
         let (ui, _, _) = fresh();
         let rects = anim_rects(&ui.laid);
-        assert_eq!(rects.len(), 3);
+        assert_eq!(rects.len(), 6, "the three sessions' dots and their projects'");
         assert!(rects.iter().all(|(_, asset, _, fps)| *asset == 1 && *fps == widgets::FILM_FPS && widgets::FILM_FPS == 15));
     }
     #[test]
@@ -1383,6 +1390,31 @@ mod tests {
         click_key(&mut ui, &mut cx, project_key(1));
         assert_eq!(ui.state.selected_project, 1);
     }
+    /// Folding the project column moves nothing up or down (the old hub's `pair_rail`): every band and row of the list
+    /// stands in the rail at the same height and as tall, with sections folded too, and back again.
+    #[test]
+    fn folding_the_project_column_keeps_every_band_and_row_where_it_was() {
+        let (mut ui, mut cx, _state) = with_state("rail-heights");
+        ui.model.projects[0].pinned = true;
+        let laid = |ui: &Ui| -> Vec<(Key, i32, i32)> {
+            let list = ui.laid.get(view::PROJECT_SCROLL).unwrap();
+            let entries = if ui.state.project_folded { view::project_rail_entries(&ui.model, &ui.state) } else { view::section_entries(&ui.model, &ui.state, &reorder::Lane::default()) };
+            entries.iter().filter_map(|(_, n)| ui.laid.get(n.key).map(|item| (n.key, item.rect.y - list.rect.y, item.rect.h))).collect()
+        };
+        for collapsed in [[false; 4], [true, false, true, false]] {
+            ui.state.collapsed = collapsed;
+            ui.rebuild(&mut cx);
+            let full = laid(&ui);
+            assert!(full.len() > 5, "{collapsed:?}: the list is laid out");
+            click_key(&mut ui, &mut cx, Key::from_text("fold-projects"));
+            let rail = laid(&ui);
+            // The archived projects are not in the rail (the old hub's), and they close the list: what stays is the start.
+            assert_eq!(rail, full[..rail.len()].to_vec(), "{collapsed:?}: the rail is the list's bands and rows where they stood");
+            assert!(full[rail.len()..].iter().all(|(k, _, _)| *k == Key::from_text("section").child_number(3) || ui.model.projects.iter().any(|p| p.archived && view::project_key(p.id) == *k)));
+            click_key(&mut ui, &mut cx, Key::from_text("fold-projects"));
+            assert_eq!(laid(&ui), full, "{collapsed:?}: unfolded, all is back");
+        }
+    }
     #[test]
     fn f9_hides_and_shows_the_project_panel() {
         let (mut ui, mut cx, path) = with_state("f9");
@@ -1466,8 +1498,11 @@ mod tests {
         assert_eq!(width_of(&ui, "sessions-panel"), 52);
         click_key(&mut ui, &mut cx, session_key(1));
         assert_eq!(ui.state.selected_session, Some(1));
-        assert_eq!(widgets::abbreviation("Session 2"), "S2");
-        assert_eq!(widgets::abbreviation("rustam"), "RU");
+        // The old hub's letters (`workspace.rs:738-743`).
+        for (name, expected) in [("setup-7", "s7"), ("claude-hub-2", "ch2"), ("setup-12", "s12"), ("setup", "se"), ("claude-hub", "ch"),
+            ("my big project 3", "mb3"), ("x", "x"), ("teaching-1", "t1"), ("Session 2", "s2"), ("rustam", "ru")] {
+            assert_eq!(widgets::abbreviation(name), expected, "{name}");
+        }
     }
     /// Cyrillic layout, the key that is F on the first layout: the window reads F, the event itself is not changed for others.
     #[test]

@@ -204,13 +204,16 @@ pub struct Gate {
     /// The owner pressed "Set aside and start empty" while the registry was on a worker (`set_aside_now`); made when it
     /// is back (`take_registry`). One flag: pressing again while it waits is the same wish.
     aside: bool,
+    /// The owner pressed "Set aside…" (the question) while the registry was on a worker (`ask_set_aside`); the
+    /// question opens when it is back (`take_registry`). One flag: pressing again while it waits is the same wish.
+    ask_aside: bool,
 }
 impl Default for Gate {
     fn default() -> Self { Self::off("sample data") }
 }
 impl Gate {
     fn made(off: Option<String>, delete_off: Option<String>, opener: Opening) -> Self {
-        Self { off, delete_off, opener, held: Held::Shut, icons: None, post: None, inbox: Rc::default(), done: VecDeque::new(), seen: 0, home: None, started: Vec::new(), aside: false }
+        Self { off, delete_off, opener, held: Held::Shut, icons: None, post: None, inbox: Rc::default(), done: VecDeque::new(), seen: 0, home: None, started: Vec::new(), aside: false, ask_aside: false }
     }
     /// No right to write (and none to delete): `phrase` says why.
     pub fn off(phrase: &str) -> Self {
@@ -435,9 +438,13 @@ impl Ui {
         }
     }
     /// "Set aside…" under the note of an unreadable registry: the question first. Without the right to write, why; a
-    /// registry that is not unreadable (the note is gone) has nothing to ask about. True when something changed on screen.
+    /// registry that is not unreadable (the note is gone) has nothing to ask about. While the registry is on a worker
+    /// the press waits for it and the question opens when it is back (`take_registry`), asked of the registry as it
+    /// came back. True when something changed on screen.
     pub(super) fn ask_set_aside(&mut self, cx: &mut Cx) -> bool {
-        if let Some(why) = self.registry.why_off().map(str::to_owned) { self.toast(why, cx); return true; }
+        // Only the standing reason: a registry that is away on a worker is no refusal.
+        if let Some(why) = self.registry.off.clone() { self.toast(why, cx); return true; }
+        if self.registry.reading() { self.registry.ask_aside = true; return false; }
         let Some(error) = self.model.registry_unreadable.clone() else { return false };
         let file = self.places.paths.config.join("projects.json");
         let body = format!("The project registry {} cannot be read: {error}. It is kept next to itself as projects.json.bad-<time>, and the registry starts empty: pins, titles, badges and session names begin again. Your conversations are not touched.", file.display());
@@ -501,6 +508,7 @@ impl Ui {
         if back && let Some((home, restored)) = self.registry.home.take() { self.start_home(&home, restored, cx); }
         if back { for (cwd, name) in std::mem::take(&mut self.registry.started) { self.record_started(cwd, name, cx); } }
         if back && std::mem::take(&mut self.registry.aside) { self.set_aside_now(cx); }
+        if back && std::mem::take(&mut self.registry.ask_aside) { self.ask_set_aside(cx); }
         if changed || back { self.rebuild(cx); }
     }
 }
@@ -772,6 +780,39 @@ pub(in crate::ui) mod tests {
         r.ui.registry = Gate::granted(Box::new(|| Err("the store is broken".to_owned())));
         r.ui.set_aside_now(&mut r.cx);
         assert_eq!(r.ui.toasts.current(), Some(("Could not set the registry aside: the store is broken", true)));
+    }
+
+    /// "Set aside…" pressed while the registry is on a worker shows no message: the question opens once the registry is
+    /// back, once however often it was pressed, and only if the registry is still unreadable then.
+    #[test]
+    fn the_set_aside_question_asked_while_the_registry_is_read_opens_when_it_is_back() {
+        let mut r = rig("data-ask-aside-wait");
+        let (mut gate, slow) = slow_gate();
+        gate.start();
+        r.ui.registry = gate;
+        r.ui.model.registry_unreadable = Some("key must be a string at line 1 column 3".into());
+        assert!(r.ui.registry.reading());
+        run(&mut r, "registry-aside");
+        run(&mut r, "registry-aside");
+        assert!(r.ui.dialog.is_none() && !r.ui.toasts.is_shown(), "no question and no message yet: {:?}", r.ui.toasts.current());
+        slow.release.send(()).unwrap();
+        slow.back(&mut r);
+        assert!(matches!(r.ui.dialog.as_ref(), Some(Dialog::Alert { title, .. }) if title == "Set the project registry aside?"), "the question opened when the registry came back");
+        assert!(!r.ui.toasts.is_shown(), "{:?}", r.ui.toasts.current());
+        run(&mut r, "dialog-key esc");
+        r.ui.take_registry(&mut r.cx);
+        assert!(r.ui.dialog.is_none(), "the wish is gone once the question opened");
+        // A registry that reads fine by the time it is back has nothing to ask about.
+        let mut r = rig("data-ask-aside-fine");
+        let (mut gate, slow) = slow_gate();
+        gate.start();
+        r.ui.registry = gate;
+        r.ui.model.registry_unreadable = Some("broken".into());
+        run(&mut r, "registry-aside");
+        r.ui.model.registry_unreadable = None;
+        slow.release.send(()).unwrap();
+        slow.back(&mut r);
+        assert!(r.ui.dialog.is_none() && !r.ui.toasts.is_shown());
     }
 
     // ---- the real registry of the store, on a copy of the folders ----

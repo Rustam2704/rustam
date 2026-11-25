@@ -120,7 +120,7 @@ impl Dialog {
     #[cfg(test)]
     pub fn focus(&self) -> usize { match self { Dialog::Alert { focus, .. } | Dialog::Prompt { focus, .. } => *focus, Dialog::Form(form) => form.focus, Dialog::Settings(page) => page.focus, Dialog::NewProject(form) => form.focus } }
     /// The dialog has a text field (the input method goes with it).
-    pub fn has_field(&self) -> bool { matches!(self, Dialog::Prompt { .. } | Dialog::Form(_) | Dialog::NewProject(_)) }
+    pub fn has_field(&self) -> bool { matches!(self, Dialog::Prompt { .. } | Dialog::Form(_) | Dialog::NewProject(_)) || matches!(self, Dialog::Settings(page) if page.field_focus().is_some()) }
     fn slots(&self) -> usize { match self { Dialog::Alert { buttons, .. } => buttons.len().max(1), Dialog::Prompt { .. } => 3, Dialog::Form(_) | Dialog::NewProject(_) => FORM_ORDER.len(), Dialog::Settings(page) => if page.listing.is_some() { 8 } else if page.asking.is_some() { 2 } else { 3 } } }
     /// The field the keys edit (the focused one); `any_focus`: the input method's text goes to a `Prompt`'s field whoever has the focus.
     fn editor_mut(&mut self, any_focus: bool) -> Option<&mut Editor> {
@@ -128,7 +128,8 @@ impl Dialog {
             Dialog::Prompt { editor, focus, .. } => (any_focus || *focus == 0).then_some(&mut **editor),
             Dialog::Form(form) => { let k = form.focus; (k < 2).then(|| &mut form.fields[k].editor) }
             Dialog::NewProject(form) => { let k = form.focus; (k < 2).then(|| &mut form.fields[k].editor) }
-            Dialog::Alert { .. } | Dialog::Settings(_) => None,
+            Dialog::Settings(page) => { let k = page.field_focus()?; page.prompts.0.get_mut(k) }
+            Dialog::Alert { .. } => None,
         }
     }
     /// The editor of the field `k` (as `field_n_key` names it), whoever has the focus: the pointer's place in it
@@ -138,7 +139,8 @@ impl Dialog {
             Dialog::Prompt { editor, .. } => (k == 0).then_some(&mut **editor),
             Dialog::Form(form) => form.fields.get_mut(k).filter(|_| k < 2).map(|f| &mut f.editor),
             Dialog::NewProject(form) => form.fields.get_mut(k).filter(|_| k < 2).map(|f| &mut f.editor),
-            Dialog::Alert { .. } | Dialog::Settings(_) => None,
+            Dialog::Settings(page) => page.prompts.0.get_mut(k).filter(|_| page.listing.is_none() && !page.list_busy),
+            Dialog::Alert { .. } => None,
         }
     }
     /// After an edit of a form: its default name follows the folder, its error goes (a new project: the checks run again).
@@ -174,7 +176,8 @@ impl Dialog {
         match self {
             Dialog::Alert { buttons, focus, .. } => { if k >= buttons.len() { return Reaction::Stay(false); } *focus = k; }
             Dialog::Prompt { focus, .. } => { if k > 1 { return Reaction::Stay(false); } *focus = k + 1; }
-            Dialog::Settings(page) => { if k > if page.listing.is_some() { 7 } else { 2 } { return Reaction::Stay(false); } page.focus = k; }
+            // 3 and 4: "Reset to default" of the section "Prompts".
+            Dialog::Settings(page) => { if k > if page.listing.is_some() { 7 } else { 4 } { return Reaction::Stay(false); } page.focus = k; }
             Dialog::Form(form) => match k {
                 0 | 1 => form.focus = k + 3,
                 2 | 3 => { form.focus = 2; form.program = if k == 2 { Program::Claude } else { Program::Codex }; return Reaction::Stay(true); }
@@ -197,11 +200,16 @@ impl Dialog {
             Dialog::Prompt { focus, .. } if k == 0 && *focus != 0 => { *focus = 0; true }
             Dialog::Form(form) if k < 2 && form.focus != k => { form.focus = k; true }
             Dialog::NewProject(form) if k < 2 && form.focus != k => { form.focus = k; true }
+            Dialog::Settings(page) if k < page.prompts.0.len() && page.asking.is_none() && page.field_focus() != Some(k) => { page.focus = super::settings_dialog::FOCUS_FIELD + k; true }
             _ => false,
         }
     }
     /// A key press (the dialog takes every key: Esc cancels, Enter presses the focused button, Tab walks the buttons).
     pub fn key(&mut self, keysym: u32, unshifted: u32, mods: Modifiers, text: Option<&str>, cx: &mut Cx) -> Reaction {
+        // A prompt of the settings is a text of lines: Enter, Up and Down are its own; Esc and Tab stay the dialog's.
+        if let Dialog::Settings(page) = self && let Some(k) = page.field_focus() && !matches!(keysym, 0xff1b | 0xff09 | 0xfe20) {
+            return Reaction::Stay(super::overview::edit_key(&mut page.prompts.0[k], keysym, unshifted, mods, text, true, cx));
+        }
         match keysym {
             // Esc on the question of the settings page answers Cancel: the page stays.
             0xff1b => return if let Dialog::Settings(page) = self && page.cancel_question() { Reaction::Stay(true) } else { Reaction::Close },
@@ -209,7 +217,7 @@ impl Dialog {
                 let back = keysym == 0xfe20 || mods.shift;
                 let n = self.slots();
                 let (Dialog::Alert { focus, .. } | Dialog::Prompt { focus, .. }) = self else {
-                    if let Dialog::Settings(page) = self { page.focus = (page.focus + 1) % n; return Reaction::Stay(true); }
+                    if let Dialog::Settings(page) = self { page.tab(back, n); return Reaction::Stay(true); }
                     if let Dialog::NewProject(form) = self { form.focus = walk(form.focus, back); return Reaction::Stay(true); }
                     let Dialog::Form(form) = self else { return Reaction::Stay(false) };
                     form.focus = walk(form.focus, back);
@@ -262,6 +270,8 @@ impl Dialog {
     }
     /// The answer to `Cx::paste`: only the first line goes into the field.
     pub fn paste(&mut self, content: &str) -> bool {
+        // a prompt of the settings takes every line
+        if let Dialog::Settings(page) = self && let Some(k) = page.field_focus() { page.prompts.0[k].insert(content); return !content.is_empty(); }
         let Some(editor) = self.editor_mut(false) else { return false };
         let line = first_line(content);
         if line.is_empty() { return false; }
@@ -284,7 +294,7 @@ impl Dialog {
     }
 
     /// The field the input method stands at: a `Prompt`'s, a form's focused one.
-    pub fn ime_field(&self) -> Option<usize> { match self { Dialog::Prompt { .. } => Some(0), Dialog::Form(form) => (form.focus < 2).then_some(form.focus), Dialog::NewProject(form) => (form.focus < 2).then_some(form.focus), Dialog::Alert { .. } | Dialog::Settings(_) => None } }
+    pub fn ime_field(&self) -> Option<usize> { match self { Dialog::Prompt { .. } => Some(0), Dialog::Form(form) => (form.focus < 2).then_some(form.focus), Dialog::NewProject(form) => (form.focus < 2).then_some(form.focus), Dialog::Settings(page) => page.field_focus(), Dialog::Alert { .. } => None } }
 }
 
 /// A one-line field, its text drawn as every field of the window draws it (`edit_spans_with`, one text leaf `text`): with the
@@ -313,6 +323,21 @@ fn field(key: Key, focused: bool, editor: &Editor, placeholder: &str) -> Node {
     n.children.push(body);
     n
 }
+/// A field of lines (a prompt of the settings), drawn as `field` but wrapped and as tall as its text.
+pub(super) fn text_box(key: Key, focused: bool, editor: &Editor) -> Node {
+    let mut n = Node::new(key, Kind::Col);
+    n.size.w = fill();
+    n.style.radius = 6.0;
+    n.style.padding = Edges { left: FIELD_PAD, top: 6.0, right: FIELD_PAD, bottom: 6.0 };
+    n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
+    n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
+    n.behave = Behave { click: true, cursor: Cursor::Text, ..Behave::default() };
+    let (spans, caret) = edit_spans_with(editor, FIELD_TEXT, if focused { TEXT } else { Color { r: 0, g: 0, b: 0, a: 0 } });
+    let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: true, caret: Some(caret), ..TextSpec::default() })));
+    body.size.w = fill();
+    n.children.push(body);
+    n
+}
 fn button(k: usize, label: &str, danger: bool, focused: bool) -> Node { button_with(button_key(k), label, danger, focused) }
 /// A button of a dialog under its own `key` (the buttons of the question over the settings page).
 pub(super) fn button_with(key: Key, label: &str, danger: bool, focused: bool) -> Node {
@@ -327,6 +352,15 @@ pub(super) fn button_with(key: Key, label: &str, danger: bool, focused: bool) ->
     n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     n.children.push(text(key.child_text("label"), label, if danger { super::widgets::DANGER } else { TEXT }, 13.0, false));
+    n
+}
+/// The old hub's `suggested-action` button (Create, Start, the reader's Send; `style.css:10-11`): the accent with black
+/// text, lighter under the pointer.
+pub(super) fn suggested(mut n: Node) -> Node {
+    if let Some(fills) = &mut n.style.fill { fills.normal = ACCENT; fills.hover = Some(rgba(0x52, 0xbf, 0xf1)); fills.disabled = Some(rgba(18, 70, 96)); }
+    for child in &mut n.children {
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut child.kind { for s in &mut spec.spans { s.color = rgba(0, 0, 0); } }
+    }
     n
 }
 /// One of two buttons of a choice (the program of a new session): the chosen one is filled.
@@ -434,7 +468,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
                 col.children.push(e);
             }
             buttons.push(button(0, "Cancel", false, form.focus == 3));
-            buttons.push(button(1, form.start_label(), false, form.focus == 4));
+            buttons.push(suggested(button(1, form.start_label(), false, form.focus == 4)));
         }
         Dialog::NewProject(form) => {
             col.children.push(text(dialog_key().child_text("title"), "New project", TEXT, 16.0, false));
@@ -457,7 +491,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
                 col.children.push(wrapped(dialog_key().child_text("denied"), why, rgba(240, 138, 60)));
             }
             buttons.push(button(0, "Cancel", false, form.focus == 3));
-            let create = button(1, form.create_label(), false, form.focus == 4);
+            let create = suggested(button(1, form.create_label(), false, form.focus == 4));
             buttons.push(if form.denied.is_some() { super::view::dimmed(create) } else { create });
         }
     }
@@ -501,6 +535,8 @@ impl Ui {
     pub(super) fn close_dialog(&mut self, cx: &mut Cx) -> bool {
         let Some(dialog) = self.dialog.take() else { return false };
         if dialog.has_field() { cx.ime(None); }
+        // the settings page keeps what its prompts say when it closes (Close, Esc)
+        if let Dialog::Settings(page) = &dialog { self.keep_prompts(page.prompts.texts(), cx); }
         true
     }
     /// What a key or a click did: the dialog stays, or it closes and its act runs.
@@ -618,6 +654,22 @@ mod tests {
             Button { label: "Cancel".into(), act: DialogAct::Close, danger: false }])
     }
 
+    #[test]
+    fn the_button_that_does_the_dialogs_work_is_the_old_hubs_suggested_one() {
+        fn find(n: &Node, key: Key) -> Option<&Node> { if n.key == key { Some(n) } else { n.children.iter().find_map(|c| find(c, key)) } }
+        let look = |r: &(Ui, Cx), k: usize| {
+            let n = find(&r.0.root, button_key(k)).unwrap_or_else(|| panic!("button {k}"));
+            let label = match &n.children[0].kind { Kind::Leaf(Leaf::Text(spec)) => spec.spans[0].color, _ => panic!("a label") };
+            // (A dimmed one, the project form without the right to create, has the dimmed label.)
+            (n.style.fill.as_ref().map(|f| f.normal), if n.behave.disabled { rgba(0, 0, 0) } else { label })
+        };
+        for script in [ScriptAction::NewDialog, ScriptAction::NewProject] {
+            let mut r = rig();
+            r.0.run_script(script.clone(), &mut r.1);
+            assert_eq!(look(&r, 1), (Some(ACCENT), rgba(0, 0, 0)), "{script:?}: Start / Create");
+            assert_eq!(look(&r, 0), (Some(super::super::widgets::BUTTON_BG), TEXT), "{script:?}: Cancel is a plain button");
+        }
+    }
     #[test]
     fn rename_opens_a_prompt_with_the_name_selected_and_closes_the_menu() {
         let mut r = rig();

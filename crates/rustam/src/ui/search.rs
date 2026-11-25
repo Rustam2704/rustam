@@ -16,7 +16,7 @@ use super::columns::Column;
 use super::model::{Model, ProjectRow, SessionRow};
 use super::text::rgba;
 use super::view::{SEARCH_SCROLL, plain_row};
-use super::widgets::{ACCENT, MUTED, fill, fixed, row_item, text, with_badge};
+use super::widgets::{ACCENT, MUTED, fill, fixed, project_row, row_item, text};
 use super::Ui;
 use crate::app::{Cx, Pasted};
 use crate::wl::input::InputEvent;
@@ -117,7 +117,7 @@ pub fn rows(model: &Model, picks: &[Pick], cursor: Option<usize>, delegates: &[(
                 let Some(p) = projects.get(&id) else { continue };
                 if !std::mem::replace(&mut shown.0, true) { out.push(header("search-projects-header", "Projects")); }
                 // The badge of the project's own row in the list (same function), so the picture / initials match.
-                out.push((ROW, with_badge(row_item(pick.key(), &p.name, &p.subtitle, &p.time, p.status, selected, false), &p.name, p.icon.as_deref())));
+                out.push((ROW, project_row(pick.key(), p, selected)));
             }
             Pick::Session { project, row } => {
                 let Some(s) = sessions.get(&row) else { continue };
@@ -501,7 +501,7 @@ mod tests {
         assert!(p.icon.is_some());
         let list = rows(&model, &[Pick::Project(p.id)], None, &[], false);
         let Some(Kind::Leaf(Leaf::Image(spec))) = list[1].1.children.first().map(|c| &c.kind) else { panic!("no icon") };
-        assert_eq!(spec.source, super::super::icons::source(&p.name, p.icon.as_deref()));
+        assert_eq!(spec.source, super::super::icons::dimmed_source(&p.name, p.icon.as_deref()));
     }
     #[test]
     fn enter_on_a_found_conversation_chooses_its_project_and_row() {
@@ -543,7 +543,7 @@ mod tests {
         let p = model.projects.iter().find(|p| p.icon.is_some()).expect("the sample has a project with a picture");
         let rows = rows(&model, &[Pick::Project(p.id)], None, &[], false);
         let Some(Kind::Leaf(Leaf::Image(spec))) = rows[1].1.children.first().map(|c| &c.kind) else { panic!("the row starts with the badge") };
-        assert_eq!(spec.source, crate::ui::icons::source(&p.name, p.icon.as_deref()));
+        assert_eq!(spec.source, crate::ui::icons::dimmed_source(&p.name, p.icon.as_deref()));
     }
     #[test]
     fn the_script_types_into_the_field_picks_a_row_and_an_empty_text_clears() {
