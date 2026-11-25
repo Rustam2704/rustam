@@ -137,7 +137,7 @@ pub enum Claim<'l, D> {
     Forwarded,
 }
 
-struct Hub { sender: channel::Sender<(Request, Answer)>, handover: Option<Handover> }
+struct Hub { sender: channel::Sender<(Request, Answer)>, handover: Option<Handover>, outcomes: Outcomes }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> { mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
 
@@ -163,25 +163,31 @@ impl Future for Reply {
     }
 }
 
-/// The answer to the launch that sent a request, given by the window's loop (`Run` waits for it). The loop's source marks
-/// it taken before it hands the request on, so an answer that is let go without a word says "taken" — the loop had the
-/// request —, and one that never reached the loop (it lay in the channel when the window began to leave) says that the
-/// window is closing, and the launch waits for the name. `give` tells the outcome itself: a `--close-tab` the window
-/// refused is answered with its reason, and the launch exits with an error.
-pub struct Answer { reply: Option<Reply>, taken: bool }
+/// The answers to the launch that sent a request, given by the window's loop, in two steps. "Taken" (`Run`, `Take`) is
+/// given by the loop's source as it hands the request on, so a launch learns within its limit that the window has its
+/// command; a request that never reached the loop (it lay in the channel when the window began to leave) is told that
+/// the window is closing, and the launch waits for the name. The outcome (`Outcome`, asked only by a launch that called
+/// `Take`) is what the window gives once it served the commands (`give`): a `--close-tab` it refused is answered with its
+/// reason, and the launch exits with an error. It has no limit: a command may wait in the window's queue behind its first
+/// load or a start that is not resolved, and the launch is not told of a failure of what the window will do. An outcome
+/// let go without a word says done: the window had the request.
+pub struct Answer { taken: Option<Reply>, outcome: Option<Reply> }
 impl Answer {
     /// An answer nobody waits for: the window's own request, a click on the tray icon, a test.
-    pub fn none() -> Self { Self { reply: None, taken: true } }
-    fn held(reply: Reply) -> Self { Self { reply: Some(reply), taken: false } }
-    /// An answer as the loop hands it on (taken), with what reads it: for the tests of the window that gives it.
+    pub fn none() -> Self { Self { taken: None, outcome: None } }
+    /// An answer as the loop hands it on (taken), with what reads its outcome: for the tests of the window that gives it.
     pub fn watched() -> (Self, Told) {
         let reply = Reply::default();
-        (Self { reply: Some(reply.clone()), taken: true }, Told(reply))
+        (Self { taken: None, outcome: Some(reply.clone()) }, Told(reply))
     }
-    /// Whether a launch waits for this answer.
-    pub fn is_awaited(&self) -> bool { self.reply.is_some() }
+    /// Whether a launch waits for the outcome of this request.
+    pub fn is_awaited(&self) -> bool { self.outcome.is_some() }
     pub fn give(mut self, outcome: Outcome) {
-        if let Some(reply) = self.reply.take() { reply.answer(outcome); }
+        if let Some(reply) = self.outcome.take() { reply.answer(outcome); }
+    }
+    /// The loop has the request: the launch is told it was taken.
+    fn take(&mut self) {
+        if let Some(reply) = self.taken.take() { reply.answer(Ok(())); }
     }
 }
 impl Default for Answer { fn default() -> Self { Self::none() } }
@@ -190,11 +196,27 @@ pub struct Told(Reply);
 impl Told { pub fn get(&self) -> Option<Outcome> { locked(&(self.0).0).0.clone() } }
 impl Drop for Answer {
     fn drop(&mut self) {
-        if let Some(reply) = self.reply.take() { reply.answer(if self.taken { Ok(()) } else { Err(CLOSING.to_owned()) }); }
+        if let Some(reply) = self.taken.take() { reply.answer(Err(CLOSING.to_owned())); }
+        if let Some(reply) = self.outcome.take() { reply.answer(Ok(())); }
     }
 }
 impl std::fmt::Debug for Answer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(if self.is_awaited() { "Answer(awaited)" } else { "Answer(none)" }) }
+}
+
+/// The outcomes that launches which called `Take` have yet to ask for (`Outcome`), by ticket. An entry lives from the
+/// `Take` that made it to the `Outcome` that takes it out; its reply holds the outcome if the window gave it first.
+#[derive(Clone, Default)]
+struct Outcomes(Arc<Mutex<(u64, std::collections::HashMap<u64, Reply>)>>);
+impl Outcomes {
+    fn open(&self) -> (u64, Reply) {
+        let mut state = locked(&self.0);
+        state.0 += 1;
+        let (ticket, reply) = (state.0, Reply::default());
+        state.1.insert(ticket, reply.clone());
+        (ticket, reply)
+    }
+    fn close(&self, ticket: u64) -> Option<Reply> { locked(&self.0).1.remove(&ticket) }
 }
 
 #[derive(Default)]
@@ -260,13 +282,10 @@ const CLOSING: &str = "window event loop is unavailable";
 /// The answer of a `Handover` to a call whose command was not taken.
 const NOT_TAKEN: &str = "the import window was left before it took the command";
 
-#[zbus::interface(name = "dev.rustam.Hub1")]
 impl Hub {
-    /// Answered by the window's loop, not by this bus thread: "taken" means the loop has the request (a window whose loop
-    /// stands answers nothing, and the launch's own limit, `CALL_TIMEOUT`, tells it so), and a command the window holds
-    /// the answer for (`--close-tab`) is answered when it is served, with the reason it was refused (`Failed`). A window
-    /// of an older build answered as soon as the request lay in the channel; its launches understand both answers.
-    async fn run(&self, commands: Vec<WireCommand>, activation_token: String) -> zbus::fdo::Result<()> {
+    /// Hands one launch's request to the window's loop and returns when the loop has taken it (a handover: when the
+    /// handover answers). `outcome`: where the window gives what came of the commands (`Take`).
+    async fn pass(&self, commands: Vec<WireCommand>, activation_token: String, outcome: Option<Reply>) -> zbus::fdo::Result<()> {
         let commands = commands.into_iter().map(Command::from_wire)
             .collect::<Result<Vec<_>, _>>()
             .map_err(zbus::fdo::Error::InvalidArgs)?;
@@ -276,11 +295,43 @@ impl Hub {
         let reply = match &self.handover {
             None => {
                 let reply = Reply::default();
-                self.sender.send((request, Answer::held(reply.clone()))).map_err(|_| closing())?;
+                self.sender.send((request, Answer { taken: Some(reply.clone()), outcome })).map_err(|_| closing())?;
                 reply
             }
-            Some(handover) => handover.accept(request, &self.sender).map_err(|()| closing())?,
+            // The import window keeps the commands for the main window: their outcome is not its to tell (the dropped
+            // outcome says done).
+            Some(handover) => {
+                if let Some(outcome) = outcome { outcome.answer(Ok(())); }
+                handover.accept(request, &self.sender).map_err(|()| closing())?
+            }
         };
+        reply.await.map_err(zbus::fdo::Error::Failed)
+    }
+}
+
+#[zbus::interface(name = "dev.rustam.Hub1")]
+impl Hub {
+    /// Answered by the window's loop, not by this bus thread: "taken" means the loop has the request (a window whose loop
+    /// stands answers nothing, and the launch's own limit, `CALL_TIMEOUT`, tells it so). A window of an older build
+    /// answered as soon as the request lay in the channel.
+    async fn run(&self, commands: Vec<WireCommand>, activation_token: String) -> zbus::fdo::Result<()> {
+        self.pass(commands, activation_token, None).await
+    }
+
+    /// `Run` for a launch that also wants to know what came of its commands (`--close-tab`): answered, as `Run`, when the
+    /// loop has taken the request, with the ticket to ask `Outcome` with. Added beside `Run`; a window of an older build
+    /// has no such method, and its launch calls `Run`.
+    async fn take(&self, commands: Vec<WireCommand>, activation_token: String) -> zbus::fdo::Result<u64> {
+        let (ticket, outcome) = self.outcomes.open();
+        let taken = self.pass(commands, activation_token, Some(outcome)).await;
+        if taken.is_err() { self.outcomes.close(ticket); }
+        taken.map(|()| ticket)
+    }
+
+    /// The outcome of the commands a `Take` handed over, when the window has served them: done, or the reason the window
+    /// refused one (`Failed`). It may be long (the commands wait in the window's queue), so the launch asks with no limit.
+    async fn outcome(&self, ticket: u64) -> zbus::fdo::Result<()> {
+        let reply = self.outcomes.close(ticket).ok_or_else(|| zbus::fdo::Error::InvalidArgs(format!("no command with ticket {ticket}")))?;
         reply.await.map_err(zbus::fdo::Error::Failed)
     }
 
@@ -383,7 +434,7 @@ fn claim_on<'l, D: 'l>(
     let (sender, receiver) = channel::channel();
     let connection = quick(bus)
         .map_err(|e| e.to_string())?
-        .serve_at(OBJECT_PATH, Hub { sender: sender.clone(), handover: handover.clone() })
+        .serve_at(OBJECT_PATH, Hub { sender: sender.clone(), handover: handover.clone(), outcomes: Outcomes::default() })
         .map_err(|e| e.to_string())?
         .build()
         .map_err(|e| e.to_string())?;
@@ -396,7 +447,7 @@ fn claim_on<'l, D: 'l>(
                 let mut on_request = on_request;
                 let token = handle.insert_source(receiver, move |event, _, _| {
                     // The loop has the request: an answer let go from here on says "taken".
-                    if let channel::Event::Msg((request, mut answer)) = event { answer.taken = true; on_request(request, answer); }
+                    if let channel::Event::Msg((request, mut answer)) = event { answer.take(); on_request(request, answer); }
                 }).map_err(|e| e.to_string())?;
                 if sender.send((own, Answer::none())).is_err() {
                     handle.remove(token);
@@ -414,7 +465,7 @@ fn claim_on<'l, D: 'l>(
             Err(zbus::Error::NameTaken) | Ok(RequestNameReply::Exists) => {
                 let commands = own.commands.iter().map(Command::to_wire).collect::<Result<Vec<_>, _>>()?;
                 let before = owner_of(&connection, name.as_str())?;
-                match run_on_owner(&connection, bus, name.as_str(), &commands, own.activation_token.clone().unwrap_or_default()) {
+                match run_on_owner(&connection, bus, name.as_str(), &commands, own.activation_token.clone().unwrap_or_default(), false) {
                     Ok(()) => return Ok(Claim::Forwarded),
                     // No reply: the owner left without answering (the name is free or taken by another: ask again),
                     // or it holds the name and does not answer (frozen): that is the launch's error, not a wait.
@@ -472,7 +523,9 @@ fn send_on(bus: Bus<'_>, instance: Option<&str>, request: &Request) -> Result<Se
         .map_err(|e| e.to_string())?;
     let commands = request.commands.iter().map(Command::to_wire).collect::<Result<Vec<_>, _>>()?;
     let before = owner_of(&connection, name.as_str())?;
-    match run_on_owner(&connection, bus, name.as_str(), &commands, request.activation_token.clone().unwrap_or_default()) {
+    // The outcome of a `--close-tab` is the launch's: a refusal is its error (exit 1).
+    let outcome = !quit && request.commands.iter().any(|c| matches!(c, Command::CloseTab(_)));
+    match run_on_owner(&connection, bus, name.as_str(), &commands, request.activation_token.clone().unwrap_or_default(), outcome) {
         Ok(()) => {}
         // No reply: the window that held the name is gone (for a `Quit`, it has taken it), or it still holds it and
         // does not answer.
@@ -532,16 +585,36 @@ fn owner_closing(error: &zbus::Error) -> bool {
 /// until the owner has decided, which may take minutes. So the launch first asks the owner (`HoldsCalls`, answered at
 /// once by every window) whether it does, and then waits for the answer on a connection with no limit. A window of an
 /// older build has no such method; it is called with the limit, as any other.
-fn run_on_owner(connection: &Connection, bus: Bus<'_>, name: &str, commands: &[WireCommand], token: String) -> zbus::Result<()> {
+///
+/// `outcome`: the launch waits for what came of its commands (`--close-tab`), not only for their being taken. It calls
+/// `Take` instead of `Run` — answered, with the same limit, when the window's loop has the request — and then asks for the
+/// outcome (`Outcome`) on a connection with no limit: the command may wait its turn in the window's queue, and a launch
+/// does not tell of a failure of what the window will do. A window of an older build has no `Take`: `Run`, as before.
+fn run_on_owner(connection: &Connection, bus: Bus<'_>, name: &str, commands: &[WireCommand], token: String, outcome: bool) -> zbus::Result<()> {
     let proxy = Proxy::new(connection, name, OBJECT_PATH, INTERFACE)?;
-    match proxy.call::<_, _, bool>("HoldsCalls", &()) {
-        Ok(true) => {
-            let patient = bus()?.build()?;
-            Proxy::new(&patient, name, OBJECT_PATH, INTERFACE)?.call::<_, _, ()>("Run", &(commands, token))
-        }
+    let holds = match proxy.call::<_, _, bool>("HoldsCalls", &()) {
+        Ok(holds) => holds,
         // The owner holds the name and answers nothing, not even this: no need to wait for a second limit.
-        Err(error) if no_reply(&error) => Err(error),
-        Ok(false) | Err(_) => proxy.call::<_, _, ()>("Run", &(commands, token)),
+        Err(error) if no_reply(&error) => return Err(error),
+        Err(_) => false,
+    };
+    let patient = if holds { Some(bus()?.build()?) } else { None };
+    let caller = match &patient { Some(patient) => Proxy::new(patient, name, OBJECT_PATH, INTERFACE)?, None => proxy };
+    if !outcome { return caller.call::<_, _, ()>("Run", &(commands, token)); }
+    match caller.call::<_, _, u64>("Take", &(commands, &token)) {
+        Ok(ticket) => {
+            let patient = match patient { Some(patient) => patient, None => bus()?.build()? };
+            match Proxy::new(&patient, name, OBJECT_PATH, INTERFACE)?.call::<_, _, ()>("Outcome", &(ticket,)) {
+                // The window took the command and left before it was asked what came of it (it served it, or it dropped
+                // its queue as it went): taken is all there is to tell.
+                Err(error) if owner_leaving(&error) || no_reply(&error) => Ok(()),
+                outcome => outcome,
+            }
+        }
+        Err(zbus::Error::MethodError(error, ..)) if error.as_str() == "org.freedesktop.DBus.Error.UnknownMethod" => {
+            caller.call::<_, _, ()>("Run", &(commands, token))
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -712,7 +785,7 @@ mod tests {
         drop(receiver);
         let (told, came) = std::sync::mpsc::channel();
         let first = Builder::address(bus.address.as_str()).unwrap()
-            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, handover: None }, told }).unwrap()
+            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, handover: None, outcomes: Outcomes::default() }, told }).unwrap()
             .name(name.as_str()).unwrap().build().unwrap();
         let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: Some("t".into()) };
         let address = bus.address.clone();
@@ -945,7 +1018,7 @@ mod tests {
         drop(receiver);
         let (told, came) = std::sync::mpsc::channel();
         let owner = Builder::address(bus.address.as_str()).unwrap()
-            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, handover: None }, told }).unwrap()
+            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, handover: None, outcomes: Outcomes::default() }, told }).unwrap()
             .name(name.as_str()).unwrap().build().unwrap();
         let (done, seen) = std::sync::mpsc::channel();
         let address = bus.address.clone();
@@ -1084,6 +1157,50 @@ mod tests {
     }
 
     #[test]
+    fn a_close_the_window_serves_later_than_the_limit_is_waited_for_and_an_older_launch_is_told_taken() {
+        let bus = PrivateBus::start("later");
+        let address = bus.address.clone();
+        let (ready, up) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+            let kept = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let keep = kept.clone();
+            let own = Request { commands: Vec::new(), activation_token: None };
+            // The window takes the close and serves it only later (its queue waits for the first load).
+            let claim = claim_on(&at(&address), &event_loop.handle(), Some("later"), own, move |request: Request, answer: Answer| {
+                if !request.commands.is_empty() { keep.borrow_mut().push((std::time::Instant::now(), answer)); }
+            }, |_| {}, None);
+            let Ok(Claim::First(instance)) = claim else { panic!("the owner did not become the first") };
+            ready.send(()).unwrap();
+            let mut served = 0;
+            while served < 2 {
+                event_loop.dispatch(Some(std::time::Duration::from_millis(100)), &mut ()).unwrap();
+                let due = kept.borrow().first().is_some_and(|(at, _)| at.elapsed() > CALL_TIMEOUT + std::time::Duration::from_secs(1));
+                if due {
+                    let (_, answer) = kept.borrow_mut().remove(0);
+                    answer.give(Err("No tab with id late".to_owned()));
+                    served += 1;
+                }
+            }
+            drop(instance);
+        });
+        up.recv_timeout(std::time::Duration::from_secs(20)).expect("the owner never came up");
+        let started = std::time::Instant::now();
+        let close = Request { commands: vec![Command::CloseTab("late".into())], activation_token: None };
+        assert_eq!(send_on(&at(&bus.address), Some("later"), &close), Err("No tab with id late".to_owned()), "the outcome, not a launch's timeout");
+        assert!(started.elapsed() > CALL_TIMEOUT, "the window gave the outcome after {:?}: the test did not hold it past the limit", started.elapsed());
+        // A launch of an older build calls `Run`: it is answered when the loop took the request, and does not wait.
+        let connection = quick(&at(&bus.address)).unwrap().build().unwrap();
+        let name = bus_name(Some("later")).unwrap();
+        let proxy = Proxy::new(&connection, name.as_str(), OBJECT_PATH, INTERFACE).unwrap();
+        let wire = vec![Command::CloseTab("late".into()).to_wire().unwrap()];
+        let started = std::time::Instant::now();
+        assert!(proxy.call::<_, _, ()>("Run", &(wire, String::new())).is_ok(), "an older launch is told taken");
+        assert!(started.elapsed() < CALL_TIMEOUT, "an older launch waited {:?}", started.elapsed());
+        owner.join().unwrap();
+    }
+
+    #[test]
     fn a_window_whose_loop_stands_does_not_answer_taken() {
         let bus = PrivateBus::start("stands");
         let address = bus.address.clone();
@@ -1102,6 +1219,8 @@ mod tests {
         up.recv_timeout(std::time::Duration::from_secs(20)).expect("the owner never came up");
         let sent = send_on(&at(&bus.address), Some("stands"), &Request { commands: vec![Command::Select("/a".into())], activation_token: None });
         assert_eq!(sent, Err(NOT_ANSWERING.to_owned()), "the command lies in the channel: it is not taken");
+        let close = send_on(&at(&bus.address), Some("stands"), &Request { commands: vec![Command::CloseTab("s1".into())], activation_token: None });
+        assert_eq!(close, Err(NOT_ANSWERING.to_owned()), "a close waits for its outcome only once it is taken");
         done.send(()).unwrap();
         owner.join().unwrap();
     }

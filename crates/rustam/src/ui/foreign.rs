@@ -206,6 +206,19 @@ pub(super) mod tests {
         assert_eq!(r.started.borrow().iter().map(|s| s.resume.clone()).collect::<Vec<_>>(), vec![Some("c3".to_string())]);
         assert!(!r.ui.toasts.is_shown());
     }
+    /// The last load still has the live record of a `claude` that has exited since: its Resume starts (the old hub asked
+    /// the process at the press, `sessions.rs:725`).
+    #[test]
+    fn resume_of_a_conversation_whose_process_has_just_exited_starts() {
+        let mut r = rig("refuse-exited");
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        r.ui.model.sessions[1].foreign_pid = Some(gone);
+        assert!(r.ui.begin(r.dir.clone(), 0, None, Some("c2".into()), None, &mut r.cx));
+        assert_eq!(r.started.borrow().iter().map(|s| s.resume.clone()).collect::<Vec<_>>(), vec![Some("c2".to_string())], "the Resume of an exited process starts");
+        assert!(!r.ui.toasts.is_shown());
+    }
     #[test]
     fn a_click_on_a_background_row_attaches_like_the_menu_item_and_a_second_one_waits() {
         let mut r = rig("attach");

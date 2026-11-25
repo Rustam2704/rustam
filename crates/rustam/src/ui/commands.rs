@@ -9,9 +9,9 @@
 //!   command that starts a session waits while an earlier start is unresolved ("waiting for its own"): it is served
 //!   in the `wake` that sees the earlier session come up or fail, so nothing is lost and nothing is polled;
 //! - the activation token of a request belongs to `Ui` until the window takes it (`take_activation`) to raise itself;
-//! - the answer a launch waits for belongs to `Waiting`: a request is answered "taken" when `wake` moves it into the
-//!   queue, except one with a `--close-tab`, which is answered when its commands are served, with the reason the window
-//!   refused a close (the launch exits with that error, RU-81).
+//! - the outcome a launch waits for belongs to `Waiting`: every request is told "taken" by the transport as the loop gets
+//!   it (within the launch's limit); a request with a `--close-tab` is then told its outcome when its commands are served,
+//!   with the reason the window refused a close (the launch exits with that error, RU-81), however long it waited its turn.
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
