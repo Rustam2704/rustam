@@ -199,7 +199,9 @@ impl Model {
             projects: projects.iter().map(|p: &ProjectRow| super::search::ProjectText { id: p.id, name: p.name.clone(), path: p.path.clone(), title: String::new(), summary: p.summary.clone(), tags: if p.id.is_multiple_of(5) { vec!["demo".into()] } else { Vec::new() } }).collect(),
             sessions: sessions.iter().map(|s: &SessionRow| super::search::SessionText { id: s.id, project_id: s.project_id, name: s.name.clone(), title: s.name.clone(), first_prompt: format!("Please look at sample task {}", s.id + 1) }).collect(),
         };
-        Self { projects, sessions, background, background_total: 2, index, ..Self::default() }
+        // The saved conversation is shown by a name and has Claude Code's title too (the reader's head shows both).
+        let titles = [(12, "Explain the reader of the sample".to_owned())].into();
+        Self { projects, sessions, background, background_total: 2, index, titles, ..Self::default() }
     }
 }
 
