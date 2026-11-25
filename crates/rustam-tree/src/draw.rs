@@ -7,6 +7,11 @@ pub trait Painter {
     fn pop_clip(&mut self);
     fn fill(&mut self, rect: RectPx, color: Color, radius: f32, opacity: f32);
     fn stroke(&mut self, rect: RectPx, stroke: &Stroke, radius: f32, opacity: f32);
+    /// The line of `Style::underline` along the bottom of `rect`; a painter that knows its scale draws it as thick.
+    fn underline(&mut self, rect: RectPx, stroke: &Stroke, opacity: f32) {
+        let h = (stroke.width.round() as i32).clamp(1, rect.h.max(1));
+        self.fill(RectPx { x: rect.x, y: rect.y + rect.h - h, w: rect.w, h }, stroke.color, 0.0, opacity);
+    }
     fn text(&mut self, rect: RectPx, spec: &TextSpec, opacity: f32);
     fn image(&mut self, rect: RectPx, spec: &ImageSpec, opacity: f32);
     /// The film of `key` in `rect`, at `opacity` (its own and its ancestors', as a picture's).
@@ -113,6 +118,10 @@ pub fn resolve(laid: &mut Laid, root: &Node, state: &TreeState) {
             ]
             .hash(&mut hasher);
             stroke.width.to_bits().hash(&mut hasher);
+        }
+        if let Some(line) = node.style.underline {
+            [line.color.r, line.color.g, line.color.b, line.color.a].hash(&mut hasher);
+            line.width.to_bits().hash(&mut hasher);
         }
         // The leaf's Debug representation covers nested text spans and image sources.
         match &node.kind {
@@ -313,6 +322,9 @@ pub fn paint(laid: &Laid, root: &Node, damage: &[RectPx], painter: &mut dyn Pain
                 if let Some(node) = node_at(root, &item.node) {
                     if let Some(stroke) = &node.style.stroke {
                         painter.stroke(item.rect, stroke, node.style.radius, opacity);
+                    }
+                    if let Some(line) = &node.style.underline {
+                        painter.underline(item.rect, line, opacity);
                     }
                     // A text or a picture sits in the content box (inside the padding); a text is cut at the
                     // node's own edge, as CSS cuts an overflow at the padding box.

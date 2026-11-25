@@ -1012,7 +1012,7 @@ mod ui_tests {
         let marks = cx.take_marks(FULL);
         assert!(!marks.is_empty() && marks.iter().all(|m| inside(*m, sessions_panel)), "{marks:?}");
         assert!(marks.iter().any(|m| inside(*m, row) || m.y1 >= row.y1));
-        assert!(marks.iter().all(|m| m.y0 >= app_rect(ui.laid.get(Key::from_text("background-header")).unwrap().rect).y0), "nothing above the Background header: {marks:?}");
+        assert!(marks.iter().all(|m| m.y0 >= row.y0), "nothing above the background row: {marks:?}");
     }
     #[test]
     fn gone_pid_turns_the_row_off() {

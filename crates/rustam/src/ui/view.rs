@@ -4,7 +4,7 @@ use super::model::{Card, Model, SessionRow, Status, split_sections};
 use super::text::rgba;
 use super::data::stable_id;
 use super::columns::{Column, DIVIDER, FULL_MIN, MIN_WORK};
-use super::widgets::{BG, ACCENT, MUTED, TEXT, ROW_H, HEAD_H, TOP_H, Mark, divider, fill, fixed, icon_button, panel, project_row, PROJECT_HOVER, RAIL_SELECTED, rail_badge, rail_letters, row_item, section_band, section_header, text, text_button, vscroll, with_badge, with_mark};
+use super::widgets::{BG, ACCENT, MUTED, TEXT, ROW_H, HEAD_H, TOP_H, Mark, divider, fill, fixed, icon_button, panel, project_row, PROJECT_HOVER, RAIL_SELECTED, rail_badge, rail_letters, row_item, section_band, text, text_button, vscroll, with_badge, with_mark};
 
 pub const PROJECT_SCROLL: Key = Key(101);
 pub const SESSION_SCROLL: Key = Key(102);
@@ -141,12 +141,22 @@ pub(super) fn dimmed(mut button: Node) -> Node {
 
 pub(super) fn section_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     if model.loading { return vec![(ROW_H, note_row(Key::from_text("loading"), "Loading…"))]; }
-    project_entries(model, state, lane, false)
+    lined(project_entries(model, state, lane, false), PROJECT_LINE)
 }
 /// The rail of the project list: the same rows in the same order and height, as badges (the section bands keep their place).
 pub(super) fn project_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
     if model.loading { return Vec::new(); }
-    project_entries(model, state, &super::reorder::Lane::default(), true)
+    lined(project_entries(model, state, &super::reorder::Lane::default(), true), RAIL_LINE)
+}
+/// The old hub's line under every row of the project list (`.sidebar row`, `style.css:12`) and of the session column
+/// (`.workspace-list row`, `:36`) and of a rail (`.rail-row`, `:54`): its bands and headers are rows too.
+const PROJECT_LINE: rustam_tree::Color = rustam_tree::Color { r: 31, g: 31, b: 31, a: 255 };
+const RAIL_LINE: rustam_tree::Color = rustam_tree::Color { r: 28, g: 28, b: 28, a: 255 };
+/// Each entry of a column with the old hub's 1 px line along its bottom (`Style::underline`, inside the row's height:
+/// nothing moves).
+fn lined(mut entries: Vec<(f32, Node)>, color: rustam_tree::Color) -> Vec<(f32, Node)> {
+    for (_, n) in &mut entries { n.style.underline = Some(rustam_tree::Stroke { color, width: 1.0 }); }
+    entries
 }
 /// The height of the archived projects' head (the old hub's 28 px row, `sidebar.rs:633`).
 pub const ARCHIVED_H: f32 = 28.0;
@@ -219,20 +229,17 @@ fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
     let (open, saved, delegates) = column_groups(model, state);
     out.push((HEAD_H, open_band()));
     out.extend(open.into_iter().map(letters));
+    // The background jobs stand under the open rows, as in the list (`session_entries`).
+    for b in model.background.iter().filter(|b| b.project_id == state.selected_project) { out.push(tall(rail_letters(background_key(b.id), &b.name, b.status, false))); }
     out.push((HEAD_H, sessions_band()));
     if state.sessions_open { out.extend(saved.into_iter().map(letters)); }
     if state.sessions_open && !delegates.is_empty() {
         out.push(place(delegates_key(), SESSION_ROW_H));
         if state.delegates_open { out.extend(delegates.into_iter().map(letters)); }
     }
-    let rows: Vec<_> = model.background.iter().filter(|b| b.project_id == state.selected_project).collect();
-    if !rows.is_empty() || model.background_total > 0 {
-        let mut band = section_header(Key::from_text("background-header"), "", true);
-        band.children.clear(); band.behave.tooltip = Some("Background".into());
-        out.push((HEAD_H, band));
-    }
-    for b in rows { out.push(tall(rail_letters(background_key(b.id), &b.name, b.status, false))); }
-    out
+    // The rail row chosen is `#14384a` (`.rail-row.rail-selected`, `style.css:89`), as the list's.
+    for (_, n) in &mut out { if let Some(fills) = &mut n.style.fill { fills.selected = Some(SESSION_SELECTED); } }
+    lined(out, RAIL_LINE)
 }
 /// The side of the picture of a band of the session column (`sidebar.rs:162`, `SECTION_PX`).
 const BAND_PICTURE: f32 = 44.0;
@@ -306,6 +313,8 @@ pub(super) fn session_shape(mut n: Node, h: f32) -> (f32, Node) {
     let key = n.key;
     n.size.h = fixed(h);
     n.style.padding.left = 10.0;
+    // The old hub's session row on the black column: `#242424` under the pointer, `#14384a` chosen (`style.css:37-38`).
+    if let Some(fills) = &mut n.style.fill { fills.hover = Some(rgba(36, 36, 36)); fills.selected = Some(SESSION_SELECTED); }
     n.children.retain(|c| c.key != key.child_text("icon"));
     let overview = key == Key::from_text("overview");
     if let Some(title) = n.children.iter_mut().find(|c| c.key == key.child_text("labels")).and_then(|l| l.children.iter_mut().find(|c| c.key == key.child_text("title")))
@@ -322,6 +331,18 @@ pub(super) fn session_shape(mut n: Node, h: f32) -> (f32, Node) {
 }
 /// The width of the place of a row's status mark: the old dot label's `min_chars(2)` in the 13 px font.
 const MARK_W: f32 = 18.0;
+/// The time of the last change last in a row of `session_shape` whose mark took its right column (an open row: the dot
+/// stands first), as the old hub's every session row (`workspace.rs:435`, `:526-545`); a row that has its time keeps it.
+fn with_time((h, mut n): (f32, Node), time: &str) -> (f32, Node) {
+    let key = n.key.child_text("time");
+    fn has(n: &Node, key: Key) -> bool { n.key == key || n.children.iter().any(|c| has(c, key)) }
+    if !time.is_empty() && !has(&n, key) { n.children.push(text(key, time, MUTED, 11.0, false)); }
+    (h, n)
+}
+/// The chosen row of the session column (`.workspace-list row:selected`).
+const SESSION_SELECTED: rustam_tree::Color = rustam_tree::Color { r: 20, g: 56, b: 74, a: 255 };
+/// The ground of the session column (`.session-column, .workspace-list`, `style.css:34`).
+const SESSION_GROUND: rustam_tree::Color = rustam_tree::Color { r: 0, g: 0, b: 0, a: 255 };
 fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     let mut out = Vec::new();
     out.push(session_shape(row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false), OVERVIEW_ROW_H));
@@ -330,7 +351,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         let mut item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
         // The old hub's tooltip of a session row is its first line (`workspace.rs:498`); a mark's tip takes its place below.
         item.behave.tooltip = Some(s.name.clone());
-        let (h, shaped) = session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H);
+        let (h, shaped) = with_time(session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H), &s.time);
         (h, super::ask::with_row_badge(shaped, asks_of(state, s)))
     };
     // "Open" is there always, with nothing under it too, as "Sessions" below (the old hub's `workspace.rs:402` puts its
@@ -342,6 +363,13 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         if lane.drags(s.id) { item.behave.drag = true; item = lane.look(s.id, item); }
         (h, match lane.line.filter(|slot| slot.row == s.id) { Some(slot) => super::reorder::mark(item, slot.after), None => item })
     }));
+    // The project's background jobs follow the open rows under "Open", with no header of their own (the old hub's
+    // `workspace.rs:440-445`: a running job is one more open row).
+    for b in model.background.iter().filter(|b| b.project_id == state.selected_project) {
+        let mut item = row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false);
+        item.behave.tooltip = Some(b.name.clone());
+        out.push(with_time(session_shape(item, SESSION_ROW_H), &b.time));
+    }
     // "Sessions" folds the saved conversations and the delegates' runs with their own fold (the old hub's rule: the fold
     // of the runs is there only while "Sessions" is open); both are folded until clicked. The header is there always, with
     // nothing under it too (the old hub's `workspace.rs:448`).
@@ -354,15 +382,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         out.push((SESSION_ROW_H, fold));
         if state.delegates_open { out.extend(delegates.into_iter().map(&row)); }
     }
-    let rows: Vec<_> = model.background.iter().filter(|b| b.project_id == state.selected_project).collect();
-    let label = if model.background_total > rows.len() { format!("Background  {} of {}", rows.len(), model.background_total) } else { "Background".to_string() };
-    if !rows.is_empty() || model.background_total > 0 { out.push((HEAD_H,section_header(Key::from_text("background-header"), &label, true))); }
-    for b in rows {
-        let mut item = row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false);
-        item.behave.tooltip = Some(b.name.clone());
-        out.push(session_shape(item, SESSION_ROW_H));
-    }
-    out
+    lined(out, RAIL_LINE)
 }
 /// Where the row `key` lies in the list that holds it, as `view` makes the lists: the list's scroller and the row's top
 /// and bottom in its content, device px (the sums `vscroll` lays the rows out by). `None`: no list holds it (its section
@@ -604,19 +624,23 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let mut project_children = vec![project_head];
     let head = TOP_H;
     let note = [model.note.as_deref(), state.note.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
+    // The note lies under the list, above the account bar: the list starts under the head in both views, so a note that
+    // only the full column has moves no row when the column folds.
+    let mut under_list = Vec::new();
     if !note.is_empty() && !state.project_folded {
         // Wrapped to the panel's width and as high as its lines: the layout measures the text in the width of the column
         // (a wrapped text of a column is as high as its content). The whole text is the tooltip too.
         let mut line = text(Key::from_text("registry-note"), note.clone(), rgba(240, 138, 60), 11.0, false);
         if let Kind::Leaf(Leaf::Text(spec)) = &mut line.kind { spec.wrap = true; }
         line.size.w = fill(); line.style.padding = Edges { left: 12.0, top: 0.0, right: 8.0, bottom: 2.0 }; line.behave.tooltip = Some(note);
-        project_children.push(line);
+        line.style.padding.top = 4.0;
+        under_list.push(line);
         // The way out of an unreadable registry file (the file is kept beside, the registry starts empty): asked first.
         if model.registry_unreadable.is_some() {
             let mut aside = text_button(Key::from_text(REGISTRY_ASIDE), "Set aside…");
             aside.size.w = fixed(112.0); aside.size.h = fixed(28.0);
             aside.behave.tooltip = Some("Keep the unreadable projects.json beside it and start with an empty registry".into());
-            project_children.push(aside);
+            under_list.push(aside);
         }
     }
     let strip_height = if chrome.strip.is_some() { super::account::BAR } else { 0.0 };
@@ -629,6 +653,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     // The old hub's rail scrolls without a bar (`sidebar.rs:227`, `PolicyType::External`): a bar would lie over its badges.
     if state.project_folded && let Kind::Scroll(spec) = &mut project_list.kind { spec.bar = false; }
     project_children.push(project_list);
+    project_children.extend(under_list);
     project_children.extend(chrome.strip);
     if !state.projects_hidden {
         root.children.push(panel(Key::from_text("projects-panel"), Some(state.shown_columns().0.shown()), project_children));
@@ -655,7 +680,9 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let mut session_head = Node::new(Key::from_text("session-top-clip"), Kind::Clip);
     session_head.size.w = fill(); session_head.size.h = fixed(TOP_H);
     session_head.children.push(session_top);
-    root.children.push(panel(Key::from_text("sessions-panel"), Some(state.shown_columns().1.shown()), vec![session_head, vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale)]));
+    let mut sessions_panel = panel(Key::from_text("sessions-panel"), Some(state.shown_columns().1.shown()), vec![session_head, vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale)]);
+    if let Some(fills) = &mut sessions_panel.style.fill { fills.normal = SESSION_GROUND; }
+    root.children.push(sessions_panel);
     root.children.push(divider(Key::from_text("session-divider")));
 
     if let Some(id) = selected_screen(model, state) {
@@ -816,7 +843,10 @@ pub(super) mod delegate_tests {
             let key = Key::from_text("section").child_number(n);
             let of = |entries: &[(f32, Node)]| entries.iter().find(|(_, node)| node.key == key).cloned().unwrap_or_else(|| panic!("{name}: no band"));
             let (height, band) = of(&full);
-            assert_eq!(of(&rail), (height, band.clone()), "{name}: one band in both views");
+            // One band in both views; only its line is the rail's (`.rail-row` `#1c1c1c`, the list's `#1f1f1f`).
+            let mut in_rail = of(&rail);
+            in_rail.1.style.underline = band.style.underline;
+            assert_eq!(in_rail, (height, band.clone()), "{name}: one band in both views");
             assert_eq!((height, band.behave.tooltip.as_deref()), (HEAD_H, Some(name)));
             let [picture] = band.children.as_slice() else { panic!("{name}: the picture alone, no words") };
             assert!(matches!(&picture.kind, Kind::Leaf(Leaf::Image(spec)) if Section::of(&spec.source) == Some(section)), "{name}");
@@ -910,6 +940,66 @@ pub(super) mod delegate_tests {
         let ImageSource::Theme(text) = &spec.source else { return None };
         crate::ui::theme_icons::decode(text).map(|(name, _)| name.to_owned())
     }
+    /// The old hub's row separators and session colours (`style.css:12`, `:34-38`, `:54`, `:89`): every row and band of
+    /// both columns, list and rail, has its 1 px line along the bottom; a session row is `#242424` under the pointer and
+    /// `#14384a` chosen; the session column is black.
+    #[test]
+    fn the_columns_rows_have_the_old_hubs_lines_and_the_session_column_its_colours() {
+        let model = Model::sample();
+        let state = ViewState { sessions_open: true, ..ViewState::default() };
+        let lane = crate::ui::reorder::Lane::default();
+        let line = |c: (u8, u8, u8)| Some(rustam_tree::Stroke { color: rgba(c.0, c.1, c.2), width: 1.0 });
+        for (h, n) in section_entries(&model, &state, &lane) { assert!(h > 0.0); assert_eq!(n.style.underline, line((31, 31, 31)), "{:?}", n.key); }
+        for (_, n) in project_rail_entries(&model, &state) { assert_eq!(n.style.underline, line((28, 28, 28)), "{:?}", n.key); }
+        for (_, n) in session_entries(&model, &state, &lane) { assert_eq!(n.style.underline, line((28, 28, 28)), "{:?}", n.key); }
+        for (_, n) in session_rail_entries(&model, &state) { assert_eq!(n.style.underline, line((28, 28, 28)), "{:?}", n.key); }
+        let rows = session_entries(&model, &state, &lane);
+        let row = &rows.iter().find(|(_, n)| n.key == Key::from_text("overview")).unwrap().1;
+        let fills = row.style.fill.as_ref().unwrap();
+        assert_eq!((fills.hover, fills.selected), (Some(rgba(36, 36, 36)), Some(rgba(20, 56, 74))));
+        let rail = session_rail_entries(&model, &state);
+        let letters = rail.iter().find(|(_, n)| model.sessions.iter().any(|s| session_key(s.id) == n.key)).unwrap();
+        assert_eq!(letters.1.style.fill.as_ref().unwrap().selected, Some(rgba(20, 56, 74)));
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        let tree = view(&model, &state);
+        let panel = find(&tree, Key::from_text("sessions-panel")).unwrap();
+        assert_eq!(panel.style.fill.as_ref().unwrap().normal, rgba(0, 0, 0));
+    }
+    /// The old hub's background jobs are open rows (`workspace.rs:440-445`): under "Open" after the tabs, before the
+    /// "Sessions" band, with no header of their own, in the list and in the rail alike.
+    /// The old hub shows the time of the last change at the end of an open row too (`workspace.rs:435`): the dot first,
+    /// the time last; a saved row keeps its one time.
+    #[test]
+    fn an_open_row_shows_its_time_last_and_a_saved_row_its_one_time() {
+        let mut model = Model::sample();
+        let state = ViewState { sessions_open: true, ..ViewState::default() };
+        let open = model.sessions.iter().position(|s| s.project_id == state.selected_project && s.live && s.status != Status::Gone && s.terminal.is_some()).unwrap();
+        model.sessions[open].time = "5m".into();
+        let entries = session_entries(&model, &state, &crate::ui::reorder::Lane::default());
+        let row = &entries.iter().find(|(_, n)| n.key == session_key(model.sessions[open].id)).unwrap().1;
+        let last = row.children.last().unwrap();
+        let Kind::Leaf(Leaf::Text(spec)) = &last.kind else { panic!("the time last: {:?}", last.key) };
+        assert_eq!((last.key, spec.spans[0].text.as_str()), (session_key(model.sessions[open].id).child_text("time"), "5m"));
+        assert_eq!(row.children[0].children.iter().filter(|c| c.key == session_key(model.sessions[open].id).child_text("dot")).count(), 1, "the dot first");
+        let saved = model.sessions.iter().find(|s| s.project_id == state.selected_project && !s.live && !s.time.is_empty()).unwrap();
+        let row = &entries.iter().find(|(_, n)| n.key == session_key(saved.id)).unwrap().1;
+        fn count(n: &Node, key: Key) -> usize { usize::from(n.key == key) + n.children.iter().map(|c| count(c, key)).sum::<usize>() }
+        assert_eq!(count(row, session_key(saved.id).child_text("time")), 1, "one time");
+    }
+    #[test]
+    fn the_background_jobs_stand_under_open_without_a_header() {
+        let model = Model::sample();
+        let state = ViewState { sessions_open: true, ..ViewState::default() };
+        let jobs: Vec<Key> = model.background.iter().filter(|b| b.project_id == state.selected_project).map(|b| background_key(b.id)).collect();
+        assert!(!jobs.is_empty(), "the sample has a job in the selected project");
+        let open = model.sessions.iter().filter(|s| s.project_id == state.selected_project && s.live).count();
+        for keys in [keys(&session_entries(&model, &state, &crate::ui::reorder::Lane::default())), keys(&session_rail_entries(&model, &state))] {
+            assert!(!keys.contains(&Key::from_text("background-header")), "no header");
+            let band = keys.iter().position(|k| *k == sessions_header_key()).unwrap();
+            assert_eq!(keys[band - jobs.len()..band], jobs[..], "the jobs right before the Sessions band");
+            assert_eq!(band - jobs.len(), 2 + open, "after the overview, the Open band and the open rows");
+        }
+    }
     /// The old hub's bands of the session column (`workspace.rs:486-495`, `:528-535`): its pictures alone, no words, the
     /// tooltips "Open sessions" and "Closed sessions"; the open band has no action and no highlight.
     #[test]
@@ -983,21 +1073,25 @@ pub(super) mod delegate_tests {
     fn a_project_without_sessions_still_has_the_open_and_sessions_headings() {
         let mut model = Model::sample();
         model.sessions.clear();
+        // Nor background jobs: they would stand under "Open" (`the_background_jobs_stand_under_open_without_a_header`).
+        model.background.clear();
         let entries = session_entries(&model, &ViewState::default(), &crate::ui::reorder::Lane::default());
         let keys: Vec<_> = entries.iter().map(|(_, n)| n.key).collect();
         assert_eq!(keys[..3], [Key::from_text("overview"), Key::from_text("open-header"), sessions_header_key()]);
     }
     #[test]
-    fn the_list_of_projects_starts_where_the_note_ends_and_ends_above_the_account_bar() {
+    fn the_list_of_projects_ends_where_the_note_starts_and_the_note_ends_above_the_account_bar() {
         let mut model = Model::sample();
         model.note = Some("Could not read the registry: the file /home/someone/.config/rustam/projects.json holds a line that is no JSON at all, at line 1 column 1; nothing is written until it is repaired".into());
+        let plain = rig(Model::sample()).ui.laid.get(PROJECT_SCROLL).unwrap().rect;
         let r = rig(model);
         let note = r.ui.laid.get(Key::from_text("registry-note")).unwrap().rect;
         let list = r.ui.laid.get(PROJECT_SCROLL).unwrap().rect;
         let strip = r.ui.laid.get(crate::ui::account::bar_key()).map(|s| s.rect.y).unwrap_or(r.ui.state.viewport.h);
         assert!(note.h > 0, "the note has the height the layout measured");
-        assert_eq!(list.y, note.y + note.h, "the list starts where the note ends");
-        assert!(list.y + list.h <= strip, "and ends above the account bar: {} + {} > {strip}", list.y, list.h);
+        assert_eq!(list.y, plain.y, "the list starts under the head with the note as without it, so folding moves no row");
+        assert_eq!(list.y + list.h, note.y, "the list ends where the note starts");
+        assert!(note.y + note.h <= strip, "and the note ends above the account bar: {} + {} > {strip}", note.y, note.h);
     }
     #[test]
     fn delegates_stand_under_their_fold_folded_and_an_open_one_stands_with_the_open_rows() {

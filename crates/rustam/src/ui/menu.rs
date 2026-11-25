@@ -517,13 +517,18 @@ impl Ui {
     /// moves the least that shows the whole row (the rule of the search results' keyboard pick, `view::in_view`), and the
     /// window is laid out again so that the row is there to be pressed.
     fn reveal_row(&mut self, key: Key, cx: &mut Cx) {
-        let Some((list, top, bottom)) = super::view::row_span(&self.model, &self.state, key) else { return };
-        let Some(view) = self.laid.get(list).map(|item| item.rect.h) else { return };
+        if self.scroll_to_row(key) { self.rebuild(cx); }
+    }
+    /// The list holding `key` moves the least that shows the whole row (only its scroll offset; the caller lays the
+    /// window out again). `true`: it moved.
+    pub(super) fn scroll_to_row(&mut self, key: Key) -> bool {
+        let Some((list, top, bottom)) = super::view::row_span(&self.model, &self.state, key) else { return false };
+        let Some(view) = self.laid.get(list).map(|item| item.rect.h) else { return false };
         let offset = self.state.tree.scroll.get(&list).copied().unwrap_or_default().y;
         let wanted = super::view::in_view(offset, view, top, bottom);
-        if wanted == offset { return; }
+        if wanted == offset { return false; }
         self.state.tree.scroll.insert(list, rustam_tree::Offset { x: 0, y: wanted });
-        self.rebuild(cx);
+        true
     }
     pub(super) fn script_menu_item(&mut self, k: usize, cx: &mut Cx) -> (usize, u64) {
         self.apply(Outcome { actions: vec![Action::Click(item_key(k))], ..Outcome::default() }, cx)
@@ -1209,6 +1214,26 @@ mod tests {
     }
 
     // ---- the terminal's menu (right button, long touch) and its message ----
+    /// A session chosen below the edge of its list (`select-session`, as Ctrl+Tab) comes into view: the list scrolls
+    /// to show the whole row; a row already in view moves nothing.
+    #[test]
+    fn a_session_chosen_below_the_edge_comes_into_view() {
+        let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 600 }, 120, &mut cx);
+        let list = ui.laid.get(crate::ui::view::SESSION_SCROLL).unwrap().rect;
+        let last = ui.model.sessions.iter().filter(|s| s.project_id == ui.state.selected_project && s.live).count() - 1;
+        let id = ui.model.sessions.iter().filter(|s| s.project_id == ui.state.selected_project).nth(last).unwrap().id;
+        let key = crate::ui::view::session_key(id);
+        let row = ui.laid.get(key).unwrap().rect;
+        assert!(row.y + row.h > list.y + list.h, "the row starts below the edge");
+        ui.run_script(ScriptAction::SelectSession(last as u64), &mut cx);
+        let row = ui.laid.get(key).unwrap().rect;
+        assert!(row.y >= list.y && row.y + row.h <= list.y + list.h, "the whole row is shown: {row:?} in {list:?}");
+        let offset = ui.state.tree.scroll.get(&crate::ui::view::SESSION_SCROLL).copied().unwrap_or_default().y;
+        ui.run_script(ScriptAction::SelectSession(last as u64 - 1), &mut cx);
+        assert_eq!(ui.state.tree.scroll.get(&crate::ui::view::SESSION_SCROLL).copied().unwrap_or_default().y, offset, "a row in view moves nothing");
+    }
     /// The sample's tab with a terminal node (`select-session 13`), and the node's rectangle.
     fn with_term() -> (Ui, Cx, rustam_tree::RectPx) {
         let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
