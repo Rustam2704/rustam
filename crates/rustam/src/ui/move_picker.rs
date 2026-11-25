@@ -39,7 +39,11 @@ const INNER: f32 = WIDTH - 2.0 * PAD;
 
 /// The open chooser: the conversation (Claude Code's id; none on data that cannot be written, opened only to look),
 /// what its own project is, where it stands and the search field.
-pub struct Popup { conversation: Option<String>, own: Own, at: Point, search: Editor }
+pub struct Popup { conversation: Option<String>, own: Own, at: Point, search: Editor,
+    /// The project row the keyboard stands on (an index into the list shown); `None`: the field has it. The old hub's
+    /// popover moved the focus from the search entry into its buttons with Down and back with Up, and Enter pressed the
+    /// focused button (in the field, nothing).
+    cursor: Option<usize> }
 /// The project a conversation is in, which the list leaves out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Own {
@@ -82,15 +86,15 @@ fn line(key: Key, text: &str, color: Color, size: f32) -> Node {
     n.size.w = fill();
     n
 }
-fn row(c: &Choice) -> Node {
+fn row(c: &Choice, chosen: bool) -> Node {
     let key = row_key(c.project);
     let mut n = Node::new(key, Kind::Col);
     n.size.w = fixed(INNER); n.size.h = fixed(ROW);
     n.flex = Flex { justify: Justify::Center, gap: 2.0, ..Flex::default() };
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
-    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
+    n.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: Some(super::widgets::SELECTED) });
+    n.behave = Behave { hover: true, click: true, selected: chosen, cursor: Cursor::Arrow, ..Behave::default() };
     n.children.push(line(key.child_text("title"), &c.title, super::widgets::TEXT, 13.0));
     n.children.push(line(key.child_text("path"), &c.path, MUTED, 11.0));
     n
@@ -108,6 +112,15 @@ pub(super) fn popup_frame(key: Key, width: f32, height: f32, at: Point) -> Node 
     col.overlay = Some(Overlay { anchor: Anchor::Point(at), min_width_of_anchor: false, prefer: Side::Below, modal: true });
     col
 }
+/// What a chooser's list shows when the typed text matches nothing: the side search's muted "Nothing found" line
+/// (`search::rows`), so an empty box is not taken for a list still coming. `key` is the list's key.
+pub(super) fn nothing_found(key: Key, width: f32) -> Node {
+    let mut n = super::widgets::text(key.child_text("none"), NOTHING_FOUND, MUTED, 11.0, true);
+    n.size.w = fixed(width); n.size.h = fixed(30.0);
+    n.style.padding = Edges { left: 8.0, top: 10.0, right: 8.0, bottom: 0.0 };
+    n
+}
+pub(super) const NOTHING_FOUND: &str = "Nothing found";
 /// The editing of a chooser's search field by the keyboard, a paste and the input method (Esc and Enter are the
 /// chooser's own). `None`: not such an event; `Some(true)`: the field may have changed; `Some(false)`: taken, nothing to do.
 pub(super) fn field_input(editor: &mut Editor, ev: &InputEvent, cx: &mut Cx) -> Option<bool> {
@@ -129,7 +142,8 @@ fn branch(p: &Popup, model: &Model) -> Node {
     let mut content = Node::new(list_key().child_text("content"), Kind::Col);
     content.size.w = fixed(INNER);
     content.flex.gap = 2.0;
-    content.children = choices(model, &p.own, &p.search.text()).iter().map(row).collect();
+    content.children = choices(model, &p.own, &p.search.text()).iter().enumerate().map(|(k, c)| row(c, p.cursor == Some(k))).collect();
+    if content.children.is_empty() { content.children.push(nothing_found(list_key(), INNER)); }
     let mut scroll = Node::new(list_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
     scroll.size.w = fixed(INNER); scroll.size.h = fixed(HEIGHT - 2.0 * PAD - LINE - GAP);
     scroll.children.push(content);
@@ -183,7 +197,7 @@ impl Ui {
         // The modal branch dims the window by default; this one does not (a popover).
         self.state.tree.set_overlay_dim(popup_key(), Color { r: 0, g: 0, b: 0, a: 0 });
         self.state.tree.scroll.remove(&list_key());
-        self.move_picker.open = Some(Popup { conversation, own, at, search: Editor::new() });
+        self.move_picker.open = Some(Popup { conversation, own, at, search: Editor::new(), cursor: None });
         true
     }
     /// The chooser closes (true when it was open); the input method is let go.
@@ -234,27 +248,56 @@ impl Ui {
         let p = self.move_picker.open.as_ref()?;
         if key == search_key() { return Some(false); }
         if key == clear_key(search_key()) {
-            if let Some(p) = self.move_picker.open.as_mut() { p.search.set_text(""); }
+            if let Some(p) = self.move_picker.open.as_mut() { p.search.set_text(""); p.cursor = None; }
             self.state.tree.scroll.remove(&list_key());
             return Some(true);
         }
         let project = choices(&self.model, &p.own, &p.search.text()).into_iter().find(|c| row_key(c.project) == key)?.project;
         Some(self.move_choose(project, cx))
     }
-    /// While the chooser is open it takes the keyboard and the input method whole: Esc closes it, the rest edits the
-    /// search field (Enter does nothing, as in the old hub). The pointer goes to the tree (the modal branch: a click
+    /// While the chooser is open it takes the keyboard and the input method whole: Esc closes it, Up and Down walk
+    /// between the field and the rows, Enter presses the chosen row (in the field it does nothing, as in the old hub),
+    /// the rest edits the search field. The pointer goes to the tree (the modal branch: a click
     /// outside closes it). True when the event was taken.
     pub(super) fn move_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
         let Some(p) = self.move_picker.open.as_mut() else { return false };
         let before = p.search.text();
         match ev {
             InputEvent::Key { keysym: 0xff1b, pressed: true, .. } => { self.move_close(cx); self.rebuild(cx); return true; }
+            // Enter presses the row the keyboard stands on; in the field it does nothing, as in the old hub.
+            InputEvent::Key { keysym: 0xff0d | 0xff8d, pressed: true, .. } => {
+                let project = p.cursor.and_then(|k| choices(&self.model, &p.own, &before).into_iter().nth(k)).map(|c| c.project);
+                if let Some(project) = project && self.move_choose(project, cx) { self.rebuild(cx); }
+                return true;
+            }
             InputEvent::Key { keysym: 0xff0d | 0xff8d, .. } => return true,
+            InputEvent::Key { keysym: delta @ (0xff52 | 0xff54), pressed: true, .. } => { let down = *delta == 0xff54; self.move_step(down); self.rebuild(cx); return true; }
             _ => match field_input(&mut p.search, ev, cx) { None => return false, Some(false) => return true, Some(true) => {} },
         }
-        if p.search.text() != before { self.state.tree.scroll.remove(&list_key()); }
+        if p.search.text() != before { p.cursor = None; self.state.tree.scroll.remove(&list_key()); }
         self.rebuild(cx);
         true
+    }
+    /// Down: from the field to the first row, then one row on (stays at the last); Up: one row back, from the first to
+    /// the field. The list scrolls to show the row.
+    fn move_step(&mut self, down: bool) {
+        let Some(p) = self.move_picker.open.as_mut() else { return };
+        let count = choices(&self.model, &p.own, &p.search.text()).len();
+        if count == 0 { p.cursor = None; return; }
+        p.cursor = match (p.cursor.map(|k| k.min(count - 1)), down) {
+            (None, true) => Some(0),
+            (Some(k), true) => Some((k + 1).min(count - 1)),
+            (None | Some(0), false) => None,
+            (Some(k), false) => Some(k - 1),
+        };
+        let Some(k) = p.cursor else { return };
+        let Some(view) = self.laid.get(list_key()).map(|item| item.rect.h) else { return };
+        let scale = self.state.scale120;
+        let top = rustam_tree::logical_px(k as f32 * (ROW + 2.0), scale);
+        let bottom = rustam_tree::logical_px(k as f32 * (ROW + 2.0) + ROW, scale);
+        let offset = self.state.tree.scroll.get(&list_key()).copied().unwrap_or_default().y;
+        let wanted = if top < offset { top } else if bottom > offset + view { bottom - view } else { offset };
+        if wanted != offset { self.state.tree.scroll.insert(list_key(), rustam_tree::Offset { x: 0, y: wanted }); }
     }
     /// After every layout: the input method stands at the search field's caret (`caret::ime_area`).
     /// The field keeps the scroll its text is drawn with (`caret::scroll`).
@@ -273,7 +316,7 @@ impl Ui {
                 None => false,
             },
             Step::Search(text) => match self.move_picker.open.as_mut() {
-                Some(p) => { p.search.set_text(&text); self.state.tree.scroll.remove(&list_key()); true }
+                Some(p) => { p.search.set_text(&text); p.cursor = None; self.state.tree.scroll.remove(&list_key()); true }
                 None => false,
             },
             Step::Pick(k) => {
@@ -416,6 +459,7 @@ mod tests {
         let width = r.ui.laid.get(search_key()).unwrap().rect.w;
         run(&mut r, "move-search zz");
         assert!(shown(&r).is_empty());
+        assert!(r.ui.laid.get(list_key().child_text("none")).is_some(), "\"Nothing found\" instead of an empty box");
         let (icon, field) = (r.ui.laid.get(clear).expect("the clear icon").rect, r.ui.laid.get(search_key()).unwrap().rect);
         assert_eq!(field.w, width, "the field keeps its width");
         assert!(icon.x > field.x + field.w / 2 && icon.x + icon.w <= field.x + field.w, "{icon:?} at the right end of {field:?}");
@@ -456,6 +500,25 @@ mod tests {
         r.ui.event(InputEvent::KeyboardFocus(false), &mut r.cx);
         assert!(!open(&r));
         assert_eq!(calls.borrow().len(), 2);
+    }
+    /// The old hub's popover walked by the keyboard: Enter in the field does nothing, Down goes into the rows (the row is
+    /// drawn chosen), Up from the first row goes back to the field, Enter on a row moves the conversation there.
+    #[test]
+    fn down_walks_into_the_rows_and_enter_moves_to_the_chosen_one() {
+        let (mut r, calls, q) = window("m4-keys", true);
+        let press = |r: &mut Rig, keysym: u32| r.ui.event(InputEvent::Key { raw: 5, keysym, unshifted: keysym, base: keysym, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, &mut r.cx);
+        let chosen = |r: &Rig| r.ui.laid.get(row_key(5)).is_some_and(|i| i.behave.selected);
+        run(&mut r, "menu session 2;menu-item 8");
+        press(&mut r, 0xff0d);
+        assert!(open(&r) && calls.borrow().is_empty() && !chosen(&r), "Enter in the field does nothing");
+        press(&mut r, 0xff54);
+        assert!(chosen(&r));
+        press(&mut r, 0xff52);
+        assert!(!chosen(&r), "Up from the first row: back to the field");
+        press(&mut r, 0xff54);
+        press(&mut r, 0xff0d);
+        assert!(!open(&r));
+        assert_eq!(*calls.borrow(), [format!("c3 {} []", q.display())]);
     }
     #[test]
     fn a_running_conversation_and_a_window_without_the_right_say_why_and_move_nothing() {

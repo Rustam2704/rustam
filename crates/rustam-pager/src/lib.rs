@@ -344,6 +344,12 @@ impl Pager {
         margin: i32,
         measure: &mut dyn FnMut(&Item, i32) -> i32,
     ) -> Window {
+        // A view standing at the end stays at the end when the viewport changes (the box below the text grew or shrank): the end is
+        // judged by the viewport it was placed in, since the same offset in a lower view no longer reaches the end.
+        let ended = self.keep.is_none() && self.viewport > 0 && viewport != self.viewport && self.at_end(self.viewport);
+        if ended {
+            self.keep = Some(Keep::End);
+        }
         self.viewport = viewport;
         let view = i64::from(viewport.max(0));
         let margin = i64::from(margin.max(0));

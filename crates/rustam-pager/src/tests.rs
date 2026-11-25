@@ -518,6 +518,28 @@ fn a_short_conversation_at_its_end_stays_at_the_end_after_another_scale() {
 }
 
 #[test]
+fn a_view_at_the_end_stays_at_the_end_when_the_viewport_gets_lower_or_higher() {
+    let mut p = pager(200);
+    p.scroll_to_end(600);
+    p.window(600, 100, &mut lines);
+    assert!(p.at_end(600));
+    // The composer grew by four lines: the text area is 100 px lower, and the last line is still at its bottom.
+    let w = p.window(500, 100, &mut lines);
+    assert!(p.at_end(500), "offset {} total {}", p.offset(), p.total());
+    assert_eq!(w.offset, w.total - 500);
+    assert_eq!(w.items.last().map(|it| it.index), Some(199), "the last paragraph is shown");
+    // It shrank back: the end stays the end.
+    p.window(600, 100, &mut lines);
+    assert!(p.at_end(600));
+    // A view the reader scrolled up stays where it is when the viewport changes.
+    p.scroll_by(-1000, 600);
+    p.window(600, 100, &mut lines);
+    let before = p.offset();
+    p.window(500, 100, &mut lines);
+    assert_eq!(p.offset(), before, "a view off the end is not sent to the end");
+}
+
+#[test]
 fn another_placing_of_the_view_takes_the_kept_place_away() {
     let mut p = tall(40);
     p.scroll_to_end(400);
