@@ -286,7 +286,10 @@ fn the_sample_window_asks_for_nothing_and_shows_a_made_up_account_and_two_limits
     assert!(has(&ui, "Sample User") && has(&ui, "Max") && has(&ui, "S"));
     ui.run_script(ScriptAction::UsageOpen, &mut cx);
     assert!(ui.usage.asked.is_empty());
-    assert!(has(&ui, "Week") && has(&ui, "Fable") && has(&ui, "77%") && has(&ui, "89%") && !has(&ui, "5h"), "Claude's week and Fable, no 5-hour window");
+    // "5h" is looked for in the popup only: the project list shows a project's time ("5h" ago).
+    let mut popup = Vec::new();
+    texts(find(&ui.root, usage::popup_key()).expect("the usage popup"), &mut popup);
+    assert!(has(&ui, "Week") && has(&ui, "Fable") && has(&ui, "77%") && has(&ui, "89%") && !popup.iter().any(|t| t == "5h"), "Claude's week and Fable, no 5-hour window");
     assert!(has(&ui, "Antigravity · main") && has(&ui, "Claude+GPT Week") && has(&ui, "0%"));
     let places = ui.places().clone();
     ui.account.ask(&places);

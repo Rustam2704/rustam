@@ -135,8 +135,12 @@ pub fn with_badge(mut row: Node, name: &str, icon: Option<&str>) -> Node {
 /// Its name is the old hub's `.project-name` (15 px, bold); under the pointer it is `#282828`, and chosen it is the
 /// accent with black words (`style.css`: `.sidebar row:hover`, `.sidebar row:selected { background-color: #1ba7e9;
 /// color: #000000 }`).
+/// Its status dot is over its picture's corner as in the rail (`project_badge`), and its right column holds the time alone
+/// (`row_item`'s right column of a row without a status).
 pub fn project_row(key: Key, p: &super::model::ProjectRow, selected: bool) -> Node {
-    let mut row = with_badge(row_item(key, &p.name, &p.subtitle, &p.time, p.status, selected, true), &p.name, p.icon.as_deref());
+    let mut row = row_item(key, &p.name, &p.subtitle, &p.time, Status::Gone, selected, true);
+    row.children[0] = project_badge(key, &p.name, p.status);
+    let mut row = with_badge(row, &p.name, p.icon.as_deref());
     row.style.padding.left = 12.0; row.style.padding.right = 12.0;
     if let Some(fills) = &mut row.style.fill { fills.hover = Some(PROJECT_HOVER); fills.selected = Some(ACCENT); }
     fn words(node: &mut Node, title: Key, selected: bool) {
@@ -162,13 +166,15 @@ fn status_dot(key: Key, status: Status) -> Node { dot(key, if status == Status::
 /// working project's dot blinks, as in the list.
 pub fn rail_badge(key: Key, title: &str, status: Status, selected: bool) -> Node {
     let mut n = rail_row(key, title, selected);
+    n.children.push(project_badge(key, title, status));
+    n
+}
+/// A project's picture with its status dot over its bottom right corner, the one look of the rail and of the full list
+/// (the owner 26.11: the project's dot always by its picture; the rail's way, `sidebar.rs:396-402`). A project without a
+/// status has no dot and the same square, so that the names of the list stand in one line.
+pub fn project_badge(key: Key, title: &str, status: Status) -> Node {
     let mut icon = Node::new(key.child_text("icon"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Theme(title.into()), tint: None, round: true })));
     icon.size.w = fixed(32.0); icon.size.h = fixed(32.0);
-    if status == Status::Gone { n.children.push(icon); return n; }
-    let mut corner = Node::new(key.child_text("corner"), Kind::Col);
-    corner.size.w = fixed(34.0); corner.size.h = fixed(34.0);
-    corner.flex = Flex { justify: Justify::End, align: Align::End, ..Flex::default() };
-    corner.children.push(status_dot(key.child_text("dot"), status));
     // A stack gives its children its whole square: the picture keeps its 32 px in a holder that leaves the 2 px free.
     let mut holder = Node::new(key.child_text("holder"), Kind::Col);
     holder.size.w = fixed(34.0); holder.size.h = fixed(34.0);
@@ -176,9 +182,15 @@ pub fn rail_badge(key: Key, title: &str, status: Status, selected: bool) -> Node
     holder.children.push(icon);
     let mut badge = Node::new(key.child_text("badge"), Kind::Stack);
     badge.size.w = fixed(34.0); badge.size.h = fixed(34.0);
-    badge.children = vec![holder, corner];
-    n.children.push(badge);
-    n
+    badge.children.push(holder);
+    if status != Status::Gone {
+        let mut corner = Node::new(key.child_text("corner"), Kind::Col);
+        corner.size.w = fixed(34.0); corner.size.h = fixed(34.0);
+        corner.flex = Flex { justify: Justify::End, align: Align::End, ..Flex::default() };
+        corner.children.push(status_dot(key.child_text("dot"), status));
+        badge.children.push(corner);
+    }
+    badge
 }
 /// The side of the status marks of a row (the still dot, the blinking one, the ring; the stop is a theme icon, `stop`).
 pub const DOT: f32 = 10.0;
@@ -323,15 +335,22 @@ mod tests {
     use super::super::view::{project_key, session_key};
     use super::super::{Ui, UiStats};
 
-    /// Every kind of status mark in the session column and the project list (the sample: working sessions blink, then a
-    /// blocked, a done and an idle one, the stop of the ended tab 14 and the ring of the dormant tab 15) is laid out as
-    /// the same square, inside its row's right column.
+    /// Every kind of status mark in the session column (the sample: working sessions blink, then a blocked, a done and an
+    /// idle one, the stop of the ended tab 14 and the ring of the dormant tab 15) is laid out as the same square, inside its
+    /// row's right column; a project's dot is the same square over its picture's corner (`project_badge`).
     #[test]
     fn every_status_mark_is_the_same_square() {
         let mut ui = Ui::new(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new());
         let mut cx = Cx::default();
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
-        let marks = [(session_key(0), "dot"), (session_key(3), "dot"), (session_key(4), "dot"), (session_key(7), "dot"), (session_key(14), "stop"), (session_key(15), "ring"), (project_key(0), "dot"), (project_key(1), "dot")];
+        for project in [project_key(0), project_key(1)] {
+            let (dot, icon) = (ui.laid.get(project.child_text("dot")).unwrap().rect, ui.laid.get(project.child_text("icon")).unwrap().rect);
+            assert_eq!((dot.w, dot.h), (10, 10), "{project:?}");
+            assert_eq!((dot.x + dot.w, dot.y + dot.h), (icon.x + icon.w + 2, icon.y + icon.h + 2), "{project:?}: over the picture's corner");
+            let right = find(&ui.root, project.child_text("right")).expect("the right column");
+            assert_eq!(right.children.iter().map(|c| c.key).collect::<Vec<_>>(), [project.child_text("time")], "{project:?}: the time alone on the right");
+        }
+        let marks = [(session_key(0), "dot"), (session_key(3), "dot"), (session_key(4), "dot"), (session_key(7), "dot"), (session_key(14), "stop"), (session_key(15), "ring")];
         let blinking = find(&ui.root, session_key(0).child_text("dot"));
         assert!(matches!(blinking.map(|n| &n.kind), Some(Kind::Leaf(Leaf::Anim(_)))), "session 1 works: its dot is the film");
         assert!(ui.model.sessions.iter().any(|s| s.id == 0 && s.status == Status::Working));

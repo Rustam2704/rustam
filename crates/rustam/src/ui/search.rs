@@ -401,6 +401,12 @@ mod tests {
     }
     use crate::wl::input::Modifiers;
 
+    /// The picture a row starts with: the first leaf down its first children (a project's picture is inside its badge).
+    fn first_picture(row: &Node) -> Option<&Kind> {
+        let mut first = row.children.first();
+        while let Some(c) = first.filter(|c| !matches!(c.kind, Kind::Leaf(_))) { first = c.children.first(); }
+        first.map(|c| &c.kind)
+    }
     fn project(id: u64, name: &str, path: &str, title: &str, summary: &str, tags: &[&str]) -> ProjectText {
         ProjectText { id, name: name.into(), path: path.into(), title: title.into(), summary: summary.into(), tags: tags.iter().map(|t| t.to_string()).collect() }
     }
@@ -515,7 +521,7 @@ mod tests {
         let p = &model.projects[0];
         assert!(p.icon.is_some());
         let list = rows(&model, &[Pick::Project(p.id)], None, &[], false);
-        let Some(Kind::Leaf(Leaf::Image(spec))) = list[1].1.children.first().map(|c| &c.kind) else { panic!("no icon") };
+        let Some(Kind::Leaf(Leaf::Image(spec))) = first_picture(&list[1].1) else { panic!("no icon") };
         assert_eq!(spec.source, super::super::icons::dimmed_source(&p.name, p.icon.as_deref()));
     }
     #[test]
@@ -557,7 +563,7 @@ mod tests {
         let model = Model::sample();
         let p = model.projects.iter().find(|p| p.icon.is_some()).expect("the sample has a project with a picture");
         let rows = rows(&model, &[Pick::Project(p.id)], None, &[], false);
-        let Some(Kind::Leaf(Leaf::Image(spec))) = rows[1].1.children.first().map(|c| &c.kind) else { panic!("the row starts with the badge") };
+        let Some(Kind::Leaf(Leaf::Image(spec))) = first_picture(&rows[1].1) else { panic!("the row starts with the badge") };
         assert_eq!(spec.source, crate::ui::icons::dimmed_source(&p.name, p.icon.as_deref()));
     }
     #[test]

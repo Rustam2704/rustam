@@ -237,8 +237,9 @@ fn text_wrap_changes_column_height_and_ellipsis_shrinks() {
 }
 
 /// The row of a session in a narrow column (the old hub's `clip.rs` lets the column go to 0, GTK's `size_allocate` still
-/// gives the row its minimum): the name keeps a whole "…" and what does not fit on the right is clipped by the clip around
-/// the row. Before, the fill got only its `min` (0): 3 px at 90, nothing at 62.
+/// gives the row its minimum): the name keeps its first 3 characters and the "…" (the owner 26.11: never a lone "…") and
+/// what does not fit on the right is clipped by the clip around the row. Before, the fill got only its `min` (0): 3 px at
+/// 90, nothing at 62; then the lone "…".
 #[test]
 fn a_fill_in_a_narrow_row_keeps_its_contents_least_width_and_the_rest_is_clipped() {
     let session_row = |w: i32| {
@@ -256,10 +257,10 @@ fn a_fill_in_a_narrow_row_keeps_its_contents_least_width_and_the_rest_is_clipped
     };
     for w in [90, 62] {
         let laid = session_row(w);
-        // TestMeasure: 7 px a character, so the "…" is 7 px.
-        assert_eq!((rect(&laid, 3).x, rect(&laid, 3).w), (45, 7), "at {w} px the labels keep the width of the \"…\"");
-        assert_eq!(rect(&laid, 4).w, 7, "the name is as wide as its \"…\"");
-        assert_eq!(rect(&laid, 6).x, 59, "the right column follows; past the edge it is clipped");
+        // TestMeasure: 7 px a character, so 3 characters and the "…" are 28 px.
+        assert_eq!((rect(&laid, 3).x, rect(&laid, 3).w), (45, 28), "at {w} px the labels keep 3 characters and the \"…\"");
+        assert_eq!(rect(&laid, 4).w, 28, "the name is as wide as \"aaa…\"");
+        assert_eq!(rect(&laid, 6).x, 80, "the right column follows; past the edge it is clipped");
         let right = laid.items.iter().find(|i| i.key == key(6)).unwrap();
         assert_eq!(right.clip.right(), w, "clipped by the clip around the row");
     }
@@ -271,6 +272,27 @@ fn a_fill_in_a_narrow_row_keeps_its_contents_least_width_and_the_rest_is_clipped
     plain.size.w = AxisRule::new(SizeRule::Fill(1));
     row.children = vec![fixed(node(11, Kind::Stack), 80.0, 10.0), plain];
     assert_eq!(rect(&layout_at(&row, 100, 20), 12).w, 35);
+}
+
+/// The least width of an ellipsizing fill: 3 characters (grapheme clusters: "a" with a combining accent is one) and the
+/// "…"; a text that is whole in that or less keeps just its own width, never more.
+#[test]
+fn an_ellipsizing_fill_keeps_three_characters_or_its_whole_shorter_text() {
+    let least = |text: &str| {
+        let mut name = text_node(2, 0, false, true);
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut name.kind { spec.spans[0].text = text.into(); }
+        name.size.w = AxisRule::new(SizeRule::Fill(1));
+        let mut row = node(1, Kind::Row);
+        row.children = vec![fixed(node(3, Kind::Stack), 50.0, 10.0), name];
+        let mut clip = node(0, Kind::Clip);
+        clip.children = vec![row];
+        rect(&layout_at(&clip, 40, 20), 2).w
+    };
+    assert_eq!(least("project-name"), 28, "\"pro…\": 3 × 7 + 7");
+    // TestMeasure counts chars: the cluster "a\u{301}" is 14 px, so "a\u{301}bc…" is 35, not "a\u{301}b…".
+    assert_eq!(least("a\u{301}bcdef"), 35);
+    assert_eq!(least("abcd"), 28, "four characters: their own width, as wide as \"abc…\" here");
+    assert_eq!(least("ab"), 14, "a short text needs only itself");
 }
 
 #[test]

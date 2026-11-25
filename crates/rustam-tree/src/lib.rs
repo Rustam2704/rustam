@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation;
 
 mod draw;
 mod input;
@@ -277,6 +278,9 @@ impl Span {
         Self { text: text.into(), color, size, weight: 400, italic: false, image: None, family: None }
     }
 }
+/// How many characters an ellipsizing text keeps before its "…" at the least (its least width, the owner's word 26.11: "at
+/// least 3 characters, the dots past the edge"): narrower than that, its row overflows and is clipped.
+pub const ELLIPSIS_KEEPS: usize = 3;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TextSpec {
     pub spans: Vec<Span>,
@@ -1147,8 +1151,9 @@ impl Context<'_> {
             _ => node.children.iter().any(Self::shrinkable),
         }
     }
-    /// The least width of a node (GTK's minimum width). A text that ends in "…" needs the "…" whole: Pango ellipsizes even
-    /// when that needs more room (`gtklabel.c` `get_static_size` 1177-1182). A text that wraps, a terminal, an animation
+    /// The least width of a node (GTK's minimum width). A text that ends in "…" needs its first characters and the "…"
+    /// (`ellipsis_width`; GTK's needs the "…" alone, `gtklabel.c` `get_static_size` 1177-1182, and a narrow column showed
+    /// nothing but "…", which the owner turned down 26.11). A text that wraps, a terminal, an animation
     /// and anything that clips or scrolls may go down to nothing (the old hub's `clip.rs` reports a minimum of 0); any other
     /// text and a picture need their own width. A row needs the sum of its children's and its gaps, a column or a stack
     /// the widest of its children's; then the node's padding, and its own `min`/`max` and fixed width decide.
@@ -1176,11 +1181,31 @@ impl Context<'_> {
         };
         content.saturating_add(l).saturating_add(r).clamp(min, max)
     }
-    /// The width of the "…" of an ellipsizing text, in the style of its first piece of text.
+    /// The least width of an ellipsizing text: its first `ELLIPSIS_KEEPS` characters (grapheme clusters, pictures in the
+    /// text kept whole) and the "…" in the style of the last of them, as the painter shortens it (the kept text, then the
+    /// "…" measured on its own); a text that is whole in less needs only its own width. A row narrower than that overflows
+    /// and its clip cuts what is past its edge: a name is never shortened to a lone "…" (the owner, 26.11).
     fn ellipsis_width(&self, spec: &TextSpec) -> i32 {
-        let Some(first) = spec.spans.iter().find(|s| s.image.is_none()) else { return 0 };
-        let dots = TextSpec { spans: vec![Span { text: "…".into(), ..first.clone() }], wrap: false, ellipsis: false, selectable: false, caret: None };
-        self.measure.text(&dots, None, self.scale120).w
+        let whole = TextSpec { spans: spec.spans.clone(), wrap: false, ellipsis: false, selectable: false, caret: None };
+        let mut kept = TextSpec { spans: Vec::new(), ..whole.clone() };
+        let mut left = ELLIPSIS_KEEPS;
+        let mut cut = false;
+        for span in &spec.spans {
+            if span.image.is_some() { kept.spans.push(span.clone()); continue; }
+            let clusters: Vec<&str> = span.text.graphemes(true).collect();
+            if clusters.len() > left {
+                kept.spans.push(Span { text: clusters[..left].concat(), ..span.clone() });
+                cut = true;
+                break;
+            }
+            left -= clusters.len();
+            kept.spans.push(span.clone());
+        }
+        let whole_w = self.measure.text(&whole, None, self.scale120).w;
+        let Some(last) = kept.spans.iter().rev().find(|s| s.image.is_none()).filter(|_| cut) else { return whole_w };
+        let dots = TextSpec { spans: vec![Span { text: "…".into(), ..last.clone() }], ..whole.clone() };
+        let shortened = self.measure.text(&kept, None, self.scale120).w.saturating_add(self.measure.text(&dots, None, self.scale120).w);
+        shortened.min(whole_w)
     }
     fn allocate_fill(&self, lengths: &mut [i32], fill: &[(usize, u16, i32)], mut free: i32) {
         let mut active: Vec<_> = fill.to_vec();
