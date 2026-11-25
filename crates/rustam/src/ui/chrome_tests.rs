@@ -247,8 +247,12 @@ fn esc_and_a_click_outside_close_the_window_and_no_key_reaches_the_terminal() {
     assert!(ui.usage.open);
     let (ring, popup) = (ui.laid.get(usage::ring_key()).unwrap().rect, ui.laid.get(usage::popup_key()).unwrap().rect);
     assert!(popup.y >= ring.bottom() && popup.right() <= 1405, "the window is under the ring and inside the window");
-    ui.event(key(0xffc6, true), &mut cx);
-    assert!(!ui.state.projects_hidden && ui.swallowed.is_empty(), "not even the window's own combinations run");
+    // A window combination goes through it and closes it, as the old hub's accelerators went through its popovers.
+    ui.event(key(0xffc6, true), &mut cx); ui.event(key(0xffc6, false), &mut cx);
+    assert!(ui.state.projects_hidden && !ui.usage.open && ui.swallowed.is_empty(), "F9 folds the panel and closes the window");
+    ui.event(key(0xffc6, true), &mut cx); ui.event(key(0xffc6, false), &mut cx);
+    click(&mut ui, &mut cx, usage::ring_key());
+    assert!(ui.usage.open);
     ui.event(key(0x78, true), &mut cx); ui.event(key(0x78, false), &mut cx);
     ui.event(key(0xff1b, true), &mut cx);
     assert!(!ui.usage.open && ui.laid.get(usage::popup_key()).is_none());
