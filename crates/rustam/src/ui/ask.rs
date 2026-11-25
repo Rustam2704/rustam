@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use calloop::LoopHandle;
 use rustam_data::ask::{self as store, Answer, AskChange, AskSet, AskWatch, Draft};
-use rustam_tree::{Align, Behave, Cursor, Edges, Fills, Flex, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, Stroke};
+use rustam_tree::{Align, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, Stroke};
 use super::Ui;
 use super::lines::LinesField;
 use super::text::TextMeasure;
@@ -33,6 +33,7 @@ use crate::app::{Board, Content, Cx, Pasted};
 use crate::wl::Win;
 use crate::wl::input::InputEvent;
 
+mod picture;
 mod voice;
 
 /// The panel's width when the owner has not set one (logical points), and the least it is made.
@@ -166,6 +167,8 @@ pub struct Questions {
     drag: Option<(f32, i32)>,
     /// Dictation into the answer fields (Space held in a field).
     voice: voice::Voice,
+    /// Pictures pasted into the fields, being saved.
+    pictures: picture::Pictures,
 }
 impl Questions {
     pub fn set_root(&mut self, root: Option<PathBuf>) { self.root = root; }
@@ -398,9 +401,11 @@ impl Questions {
         let mut head = Node::new(Key::from_text("ask-head"), Kind::Row);
         head.size.w = fill(); head.size.h = fixed(40.0);
         head.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
-        head.style.padding = Edges { left: PAD + 2.0, top: 0.0, right: 4.0, bottom: 0.0 };
+        // The close button's box ends where the cards' own "×" boxes end, and its glyph is in the middle of it.
+        head.style.padding = Edges { left: PAD + 2.0, top: 0.0, right: PAD + CARD_PAD, bottom: 0.0 };
         head.children.push(text(Key::from_text("ask-title"), "Questions", TEXT, 14.0, true));
         let mut close = icon_button(close_key(), "×");
+        close.size.w = fixed(28.0); close.size.h = fixed(28.0); close.flex.justify = Justify::Center;
         close.behave.tooltip = Some("Hide the questions".into());
         head.children.push(close);
         let mut content = Node::new(Key::from_text("ask-content"), Kind::Col);
@@ -484,7 +489,7 @@ impl Questions {
             number.size.w = fill();
             top.children.push(number);
             let mut remove = icon_button(own_remove_key(n), "×");
-            remove.size.w = fixed(28.0); remove.size.h = fixed(24.0);
+            remove.size.w = fixed(28.0); remove.size.h = fixed(28.0); remove.flex.justify = Justify::Center;
             remove.behave.tooltip = Some("Remove".into());
             ring(&mut remove, focus == Some(Spot::OwnRemove(n)));
             top.children.push(remove);
@@ -495,7 +500,7 @@ impl Questions {
         let mut buttons = Node::new(own_key().child_text("buttons"), Kind::Row);
         buttons.size.w = fill(); buttons.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
         let mut add = icon_button(own_add_key(), "+");
-        add.size.w = fixed(40.0); add.size.h = fixed(32.0);
+        add.size.w = fixed(40.0); add.size.h = fixed(32.0); add.flex.justify = Justify::Center;
         add.behave.tooltip = Some("Add a card".into());
         add.style.fill = Some(Fills { normal: CHOICE_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
         if let Some(label) = add.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.size = 18.0; } }
@@ -580,6 +585,7 @@ impl Ui {
     /// Join the loop: the root is made, watched, and read once.
     pub(super) fn ask_attach(&mut self, handle: &LoopHandle<'static, Win>) {
         self.questions.voice.attach(handle);
+        self.questions.pictures.attach(handle);
         let Some(root) = self.questions.root.clone() else { return };
         if let Err(e) = std::fs::create_dir_all(&root) { eprintln!("rustam: questions: {}: {e}", root.display()); return; }
         let inbox = self.questions.inbox.clone();
@@ -916,8 +922,9 @@ impl Ui {
                 if (*keysym == 0x20 || enter) && !mods.ctrl && !mods.alt { self.ask_activate(spot, cx); self.rebuild(cx); }
                 true
             }
-            InputEvent::Pasted { content, .. } if self.ask_keys() => {
+            InputEvent::Pasted { board, content } if self.ask_keys() => {
                 let Some(spot) = self.questions.focus.filter(|s| s.is_field()) else { return true };
+                if self.ask_paste_other(&session, spot, *board, content, cx) { return true; }
                 if let Pasted::Text(t) = content && let Some(field) = self.questions.field_mut(&session, spot) { field.paste(t); }
                 self.questions.touch(&session, spot);
                 self.rebuild(cx);
@@ -1500,5 +1507,49 @@ mod tests {
         space(&mut r, true, true);
         r.ui.event(InputEvent::KeyboardFocus(false), &mut r.cx);
         assert_eq!(log.borrow().last().map(String::as_str), Some("release"));
+    }
+
+    #[test]
+    fn the_glyphs_of_the_small_buttons_stand_in_the_middle_of_their_boxes_and_the_close_box_ends_with_the_cards_cross() {
+        let (mut r, _root, _) = window("ask-centred");
+        click(&mut r, button_key());
+        let n = r.ui.questions.own_cards("s1")[0].n;
+        let middle = |r: &Rig, key: Key| {
+            let (b, g) = (r.ui.laid.get(key).unwrap().rect, r.ui.laid.get(key.child_text("label")).unwrap().rect);
+            ((b.x * 2 + b.w) - (g.x * 2 + g.w), (b.y * 2 + b.h) - (g.y * 2 + g.h))
+        };
+        for (name, key) in [("close", close_key()), ("remove", own_remove_key(n)), ("add", own_add_key())] {
+            let (dx, dy) = middle(&r, key);
+            assert!(dx.abs() <= 2 && dy.abs() <= 2, "the glyph of {name} is off its box's middle by ({dx}, {dy}) half pixels");
+        }
+        let (close, remove) = (r.ui.laid.get(close_key()).unwrap().rect, r.ui.laid.get(own_remove_key(n)).unwrap().rect);
+        assert_eq!(close.x + close.w, remove.x + remove.w, "the two crosses end at the same line");
+        assert_eq!((close.w, close.h), (remove.w, remove.h), "and are the same square");
+    }
+
+    #[test]
+    fn a_picture_or_files_pasted_into_a_card_put_their_paths_at_the_caret() {
+        let (mut r, _root, _) = window("ask-picture");
+        let dir = r.scratch.join("paste");
+        r.ui.questions.pictures.dir = Some(dir.clone());
+        click(&mut r, button_key());
+        own_type(&mut r, 0, "see");
+        let png = tiny_skia::Pixmap::new(4, 4).unwrap().encode_png().unwrap();
+        // The board said "a picture, not read": the field asks for the picture itself, and nothing is typed meanwhile.
+        r.ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Image }, &mut r.cx);
+        assert_eq!(r.ui.questions.own_cards("s1")[0].field.text(), "see");
+        r.ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Picture { mime: "image/png".into(), bytes: png.clone() } }, &mut r.cx);
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(files.len(), 1, "the picture is a file in the paste folder");
+        assert_eq!(std::fs::read(&files[0]).unwrap(), png);
+        assert_eq!(r.ui.questions.own_cards("s1")[0].field.text(), format!("see {} ", files[0].display()), "its path stands at the caret, parted by spaces");
+        assert!(r.ui.questions.own.get("s1").is_some_and(|o| o.dirty), "the draft has changed");
+        r.ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Files(vec!["/a/one.png".into(), "/b/two.txt".into()]) }, &mut r.cx);
+        assert!(r.ui.questions.own_cards("s1")[0].field.text().ends_with(" /a/one.png /b/two.txt "), "files copied in a file manager come as their paths");
+        // A picture that cannot be saved is told, and the field keeps its text.
+        let before = r.ui.questions.own_cards("s1")[0].field.text();
+        r.ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Picture { mime: "image/png".into(), bytes: Vec::new() } }, &mut r.cx);
+        assert_eq!(r.ui.questions.own_cards("s1")[0].field.text(), before);
+        assert!(toast(&mut r).is_some());
     }
 }

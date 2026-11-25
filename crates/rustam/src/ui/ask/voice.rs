@@ -47,7 +47,7 @@ type Starter = Box<dyn FnMut(Option<&Path>, Sink) -> Box<dyn Dictation>>;
 
 /// The field a hold speaks into, within its session.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Target { Answer { set: String, question: usize }, Own(u64) }
+pub(super) enum Target { Answer { set: String, question: usize }, Own(u64) }
 
 struct Running {
     serial: u64,
@@ -120,7 +120,7 @@ fn spaces(editor: &Editor) -> (bool, bool) {
 
 impl super::Questions {
     /// The lasting name of the field at a place of the panel.
-    fn target_of(&self, session: &str, spot: Spot) -> Option<Target> {
+    pub(super) fn target_of(&self, session: &str, spot: Spot) -> Option<Target> {
         match spot {
             Spot::Field(k, q) => Some(Target::Answer { set: self.list(session).get(k)?.set.id.clone(), question: q }),
             Spot::Own(n) => Some(Target::Own(n)),
@@ -128,13 +128,13 @@ impl super::Questions {
         }
     }
     /// The field a target names, and that its draft has changed (`touch`).
-    fn target_field(&mut self, session: &str, target: &Target) -> Option<&mut LinesField> {
+    pub(super) fn target_field(&mut self, session: &str, target: &Target) -> Option<&mut LinesField> {
         match target {
             Target::Answer { set, question } => self.sets.get_mut(session)?.iter_mut().find(|s| s.set.id == *set)?.cards.get_mut(*question).map(|c| &mut c.field),
             Target::Own(n) => self.own.get_mut(session)?.field_mut(*n),
         }
     }
-    fn target_touch(&mut self, session: &str, target: &Target) {
+    pub(super) fn target_touch(&mut self, session: &str, target: &Target) {
         match target {
             Target::Answer { set, .. } => if let Some(shown) = self.sets.get_mut(session).and_then(|l| l.iter_mut().find(|s| s.set.id == *set)) { shown.dirty = true; },
             Target::Own(_) => if let Some(own) = self.own.get_mut(session) { own.dirty = true; },

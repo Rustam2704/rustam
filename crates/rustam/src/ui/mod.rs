@@ -931,6 +931,7 @@ impl Content for Ui {
         self.take_registry(cx);
         self.take_questions(cx);
         self.take_voice(cx);
+        self.take_ask_pictures(cx);
         self.run_commands(cx);
         self.sync_pane_focus(cx);
         self.with_pane(cx, |pane, cx| pane.wake(cx));
