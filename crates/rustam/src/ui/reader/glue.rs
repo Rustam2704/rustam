@@ -222,8 +222,7 @@ impl Ui {
     /// The place of the text under the device point `p`: in the paragraph of the tree whose rectangle has its height (the gap
     /// under a paragraph is its own), on the line and between the characters nearest to it; above the paragraphs of the tree the
     /// beginning of the first, below them the end of the last. The layout is the painter's (the paragraph's own text and width).
-    /// With the place, the lines on screen of its paragraph (for three clicks; none when its text is not laid out).
-    fn reader_spot(&self, p: Point, cx: &Cx) -> Option<(Spot, Rows)> {
+    fn reader_spot(&self, p: Point, cx: &Cx) -> Option<Spot> {
         let ready = self.reader.ready()?;
         let placed: Vec<(&Para, RectPx)> = ready.frame.paras.iter().filter_map(|q| self.laid.get(para_key(q.id)).map(|i| (q, i.rect))).collect();
         let (first, last) = (placed.first()?, placed.last()?);
@@ -232,13 +231,13 @@ impl Ui {
             else { (placed.iter().find(|(_, r)| p.y >= r.y && p.y < r.bottom())?.0, None) };
         let block = para.id as usize;
         let Some(text) = self.laid.get(para_key(para.id).child_text("text")).map(|i| i.rect) else {
-            return edge.map(|at| (Spot { block, at }, Vec::new()));
+            return edge.map(|at| Spot { block, at });
         };
         let measure = |s: &str, st: &TextStyle| cx.measure_text(s, st);
         let lines = text::layout(&para.spec, Some(text.w), self.state.scale120.max(1), measure);
         let full: String = para.spec.spans.iter().map(|s| s.text.as_str()).collect();
         let at = edge.unwrap_or_else(|| spot_in(&full, &lines, measure, (p.x - text.x, p.y - text.y)));
-        Some((Spot { block, at }, display_rows(&full, &lines)))
+        Some(Spot { block, at })
     }
     /// The pointer moved with the button held on the text, to the device point `p` (or it stays there and the moment of the
     /// next step came, `reader_edge`). Above or below the text the reader scrolls by the distance the pointer is out, and the
@@ -259,7 +258,7 @@ impl Ui {
             drag.edge = scrolled.then(|| (p, now + EDGE_STEP));
         }
         let inside = Point { x: p.x, y: p.y.clamp(area.y, (area.bottom() - 1).max(area.y)) };
-        if let Some((spot, rows)) = self.reader_spot(inside, cx) && self.reader.ready_mut().is_some_and(|r| r.drag_to(spot, &rows)) { self.rebuild(cx); }
+        if let Some(spot) = self.reader_spot(inside, cx) && self.reader.ready_mut().is_some_and(|r| r.drag_to(spot)) { self.rebuild(cx); }
     }
     /// The loop's slot came: when the moment of the drag's next step is here, the reader scrolls on to the held pointer
     /// (`reader_drag` at its last point). True when it was the drag's moment.

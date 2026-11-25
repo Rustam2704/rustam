@@ -88,7 +88,7 @@ pub(super) fn display_rows(full: &str, lines: &text::Lines) -> Vec<(usize, usize
     }
     rows.into_iter().map(|(_, a, b)| (a, b)).collect()
 }
-/// What three clicks at the byte `at` select, as the old hub's text view (`GtkTextView`) does: its line on screen, not the
+/// What three clicks in a text field (`field.rs`) select at the byte `at`, as the old hub's text view (`GtkTextView`) does: its line on screen, not the
 /// line between new lines (`gtk_text_view_extend_selection`, `GTK_TEXT_EXTEND_SELECTION_LINE`, GTK 4.24). The line on screen
 /// is the first of the place's line of text whose end is past the place (else its last); it is selected from its start to
 /// its end, and a line that wraps ends before its last character (the blank where it wraps: `move_iter_to_line_end`). A place
@@ -105,28 +105,26 @@ pub(super) fn display_line_at(full: &str, rows: &[(usize, usize)], at: usize) ->
     let b = if b < end { full[..b].chars().next_back().map_or(b, |c| b - c.len_utf8()) } else { b };
     (a, b.max(a))
 }
-/// The lines on screen of one paragraph (see `display_rows`), for three clicks on it.
+/// The lines on screen of a field's text (see `display_rows`), for three clicks in it.
 pub(super) type Rows = Vec<(usize, usize)>;
 
 /// A place in the text of the conversation: the block (its index in the conversation, which is also its paragraph's id) and the
 /// byte in the paragraph's whole text (`full_of`). Not a place on the screen: scrolling, zoom and a new layout do not move it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Spot { pub(super) block: usize, pub(super) at: usize }
-/// What a drag selects by: characters (one click), words (two) or lines (three), as a text view of GTK does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Unit { Char, Word, Line }
-/// A press of the left button on the text that is waiting for its release: what it selects by, the part it selected first,
-/// whether the pointer moved since, and whether the selection stays when it did not (two or three clicks, Shift). `edge`: the
+/// A press of the left button on the text that is waiting for its release: whether it selects by words (two clicks) or by
+/// characters (one), the part it selected first, whether the pointer moved since, and whether the selection stays when it
+/// did not (two clicks, Shift). `edge`: the
 /// pointer is above or below the reader and the last step scrolled it: the device point and the moment of the next step
 /// (one moment of the window's shared slot, `Host::edge_due`; it goes with the drag).
-pub(super) struct Drag { unit: Unit, origin: (Spot, Spot), moved: bool, keep: bool, pub(super) edge: Option<(Point, Instant)> }
+pub(super) struct Drag { words: bool, origin: (Spot, Spot), moved: bool, keep: bool, pub(super) edge: Option<(Point, Instant)> }
 /// The time between two steps of the scroll while the pointer is held still above or below the reader: GTK's text view scrolls
 /// again at every frame there (the scroll moves its scrollbar, the window lays out anew and sends the pointer's place again,
 /// `gtk_window_native_layout` → `gdk_surface_request_motion`), so one frame of 60 Hz.
 pub(in crate::ui) const EDGE_STEP: Interval = Interval::from_millis(16);
-/// The last press on the text, to count two and three clicks.
-pub(super) struct Clicks { at: Instant, block: usize, point: (f64, f64), n: u8 }
-/// Clicks closer in time than this, on the same place, are one double or triple click (the terminal's value).
+/// The last press on the text, to tell the second click from the first.
+pub(super) struct Clicks { at: Instant, block: usize, point: (f64, f64) }
+/// Clicks closer in time than this, on the same place, are one double click (the terminal's value).
 pub(super) const MULTI_CLICK: Interval = Interval::from_millis(400);
 /// ... and closer than this, logical points.
 pub(super) const CLICK_SLOP: f64 = 4.0;
@@ -137,41 +135,39 @@ impl Ready {
         let (a, b) = self.chosen?;
         (a != b).then(|| (a.min(b), a.max(b)))
     }
-    /// The part `unit` of the text around `spot`; `rows`: the lines on screen of its paragraph.
-    fn unit_at(&self, spot: Spot, unit: Unit, rows: &[(usize, usize)]) -> (Spot, Spot) {
-        let full = full_of(&self.blocks[spot.block]);
-        let (a, b) = match unit { Unit::Char => (spot.at, spot.at), Unit::Word => word_at(&full, spot.at), Unit::Line => display_line_at(&full, rows, spot.at) };
+    /// The part of the text a press or a drag takes at `spot`: the word there (`words`) or the place itself.
+    fn part_at(&self, spot: Spot, words: bool) -> (Spot, Spot) {
+        let (a, b) = if words { word_at(&full_of(&self.blocks[spot.block]), spot.at) } else { (spot.at, spot.at) };
         (Spot { block: spot.block, at: a }, Spot { block: spot.block, at: b })
     }
-    /// How many clicks a press at `point` (logical) on `block` at `now` makes: two or three when the one before was close in
-    /// time and place (a fourth begins again at one).
+    /// How many clicks a press at `point` (logical) on `block` at `now` makes: two when the one before was close in time and
+    /// place, and every click that follows as close is the second again. The conversation's text has no selection by three
+    /// clicks (the owner's word of 25.11).
     pub(super) fn count_click(&mut self, now: Instant, block: usize, point: (f64, f64)) -> u8 {
         let n = match &self.clicks {
-            Some(c) if now.saturating_duration_since(c.at) <= MULTI_CLICK && c.block == block && (c.point.0 - point.0).abs() <= CLICK_SLOP && (c.point.1 - point.1).abs() <= CLICK_SLOP => if c.n >= 3 { 1 } else { c.n + 1 },
+            Some(c) if now.saturating_duration_since(c.at) <= MULTI_CLICK && c.block == block && (c.point.0 - point.0).abs() <= CLICK_SLOP && (c.point.1 - point.1).abs() <= CLICK_SLOP => 2,
             _ => 1,
         };
-        self.clicks = Some(Clicks { at: now, block, point, n });
+        self.clicks = Some(Clicks { at: now, block, point });
         n
     }
     /// A press of the left button on the text: with Shift the selection is carried to `spot`; else one click puts its beginning
-    /// there, two select the word, three the line on screen (`rows`: the lines on screen of the paragraph). The drag that
-    /// follows goes on by the same unit.
-    pub(super) fn press(&mut self, spot: Spot, clicks: u8, shift: bool, rows: &[(usize, usize)]) {
+    /// there, two select the word. The drag that follows goes on by the same part (characters or words).
+    pub(super) fn press(&mut self, spot: Spot, clicks: u8, shift: bool) {
         if shift && let Some((anchor, _)) = self.chosen {
             self.chosen = Some((anchor, spot));
-            self.drag = Some(Drag { unit: Unit::Char, origin: (anchor, anchor), moved: false, keep: true, edge: None });
+            self.drag = Some(Drag { words: false, origin: (anchor, anchor), moved: false, keep: true, edge: None });
             return;
         }
-        let unit = match clicks { 1 => Unit::Char, 2 => Unit::Word, _ => Unit::Line };
-        let (a, b) = self.unit_at(spot, unit, rows);
+        let words = clicks >= 2;
+        let (a, b) = self.part_at(spot, words);
         self.chosen = Some((a, b));
-        self.drag = Some(Drag { unit, origin: (a, b), moved: false, keep: clicks >= 2, edge: None });
+        self.drag = Some(Drag { words, origin: (a, b), moved: false, keep: words, edge: None });
     }
-    /// The pointer moved with the button held, to `spot` (`rows`: the lines on screen of its paragraph): the selection runs
-    /// from the part first selected to the unit there.
-    pub(super) fn drag_to(&mut self, spot: Spot, rows: &[(usize, usize)]) -> bool {
+    /// The pointer moved with the button held, to `spot`: the selection runs from the part first selected to the part there.
+    pub(super) fn drag_to(&mut self, spot: Spot) -> bool {
         let Some(drag) = self.drag.as_ref() else { return false };
-        let ((from, to), origin) = (self.unit_at(spot, drag.unit, rows), drag.origin);
+        let ((from, to), origin) = (self.part_at(spot, drag.words), drag.origin);
         let next = if from < origin.0 { (origin.1, from) } else { (origin.0, to) };
         if let Some(d) = self.drag.as_mut() { d.moved = true; }
         let changed = self.chosen != Some(next);
@@ -268,7 +264,7 @@ mod tests {
         assert_eq!(&full[word_at(&full, 9).0..word_at(&full, 9).1], " ", "a blank is a word of its own");
         assert_eq!(line_at(&full, 6), (4, 15), "hello world");
         assert_eq!(line_at(&full, full.len()), (16, full.len()));
-        // Narrow: `hello world` wraps after `hello `. Three clicks take the line on screen, a wrapped one without its blank.
+        // Narrow: `hello world` wraps after `hello `. Three clicks in a field take the line on screen, a wrapped one without its blank.
         let narrow = text::layout(&spec, Some(64), 120, stub);
         let rows = display_rows(&full, &narrow);
         assert_eq!(rows, vec![(0, 3), (4, 10), (10, 15), (16, 20)]);
@@ -278,44 +274,34 @@ mod tests {
         assert_eq!(line(15), "world", "the end of the line of text: its last line on screen");
     }
     #[test]
-    fn a_drag_selects_in_one_paragraph_and_across_three_two_clicks_a_word_three_a_line() {
+    fn a_drag_selects_in_one_paragraph_and_across_three_and_two_clicks_a_word() {
         let mut r = Ready::new(transcript(), 1.0, (11.0, None));
         assert_eq!(full_of(&r.blocks[1]), "Claude\nmessage 1");
-        // The lines on screen of a paragraph that does not wrap: its lines of text.
-        let rows = |r: &Ready, block: usize| -> Rows { let full = full_of(&r.blocks[block]); let mut at = 0; full.split('\n').map(|l| { let row = (at, at + l.len()); at += l.len() + 1; row }).filter(|(a, b)| b > a).collect() };
-        r.press(spot(1, 7), 1, false, &[]);
-        assert!(r.drag_to(spot(1, 14), &[]));
+        r.press(spot(1, 7), 1, false);
+        assert!(r.drag_to(spot(1, 14)));
         assert_eq!(r.release(), (false, Some("message".to_string())), "inside one paragraph");
         // Across three paragraphs: the tool output (block 2) is hidden and is not copied; an empty line between the paragraphs.
-        r.press(spot(0, 2), 1, false, &[]);
-        r.drag_to(spot(3, 4), &[]);
+        r.press(spot(0, 2), 1, false);
+        r.drag_to(spot(3, 4));
         assert_eq!(r.release().1.as_deref(), Some("u\nmessage 0\n\nClaude\nmessage 1\n\nYou\n"));
         r.tools = true; r.reshow();
         assert_eq!(r.selected_text().as_deref(), Some("u\nmessage 0\n\nClaude\nmessage 1\n\nTool output\nmessage 2\n\nYou\n"), "shown: copied");
         // Dragged back above where it began: from the press back to the pointer.
-        r.press(spot(3, 11), 1, false, &[]);
-        r.drag_to(spot(3, 4), &[]);
+        r.press(spot(3, 11), 1, false);
+        r.drag_to(spot(3, 4));
         assert_eq!(r.selected_text().as_deref(), Some("message"));
         r.release();
-        r.press(spot(1, 9), 2, false, &[]);
+        r.press(spot(1, 9), 2, false);
         assert_eq!(r.release(), (false, Some("message".to_string())), "two clicks: the word, and it stays");
-        let one = rows(&r, 1);
-        r.press(spot(1, 9), 3, false, &one);
-        assert_eq!(r.release().1.as_deref(), Some("message 1"), "three clicks: the line on screen");
-        r.press(spot(1, 7), 3, false, &one);
-        assert_eq!(r.release(), (false, None), "three clicks at the very start of a line on screen select nothing (GTK's text view)");
-        r.press(spot(1, 9), 3, false, &one);
-        r.drag_to(spot(0, 5), &rows(&r, 0));
-        assert_eq!(r.release().1.as_deref(), Some("message 0\n\nClaude\nmessage 1"), "a drag of lines takes whole lines on screen");
-        r.press(spot(1, 9), 2, false, &[]);
-        r.drag_to(spot(4, 2), &[]);
+        r.press(spot(1, 9), 2, false);
+        r.drag_to(spot(4, 2));
         assert_eq!(r.release().1.as_deref(), Some("message 1\n\nTool output\nmessage 2\n\nYou\nmessage 3\n\nClaude"), "a drag of words ends at a whole word");
-        r.press(spot(0, 0), 1, true, &[]);
+        r.press(spot(0, 0), 1, true);
         assert_eq!(r.release().1.as_deref(), Some("You\nmessage 0\n\nClaude\n"), "Shift+click carries the end, the beginning stays");
-        r.press(spot(0, 1), 1, false, &[]);
+        r.press(spot(0, 1), 1, false);
         assert_eq!((r.release(), r.chosen), ((true, None), None), "a click without a move leaves nothing selected");
         let now = Instant::now();
-        assert_eq!((r.count_click(now, 1, (5.0, 5.0)), r.count_click(now, 1, (6.0, 5.0)), r.count_click(now, 1, (6.0, 5.0)), r.count_click(now, 1, (6.0, 5.0))), (1, 2, 3, 1));
+        assert_eq!((r.count_click(now, 1, (5.0, 5.0)), r.count_click(now, 1, (6.0, 5.0)), r.count_click(now, 1, (6.0, 5.0)), r.count_click(now, 1, (6.0, 5.0))), (1, 2, 2, 2), "a third click is the second again: the word stays, no line is taken");
         assert_eq!(r.count_click(now + Interval::from_millis(500), 1, (6.0, 5.0)), 1, "too late");
         assert_eq!(r.count_click(now, 2, (6.0, 5.0)), 1, "another paragraph");
     }

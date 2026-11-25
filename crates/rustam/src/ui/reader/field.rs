@@ -47,6 +47,10 @@ pub(super) fn pos_of(editor: &Editor, byte: usize) -> Pos {
     }
     Pos { line: editor.lines().len().saturating_sub(1), col: editor.lines().last().map_or(0, |l| l.graphemes(true).count()) }
 }
+/// What a press in a field selects by, and the drag after it: characters (one click), words (two) or lines (three), as a
+/// text view of GTK does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unit { Char, Word, Line }
 /// The left button in a field held by a `rustam_edit::Editor`, as a GTK entry takes it: one click puts the caret at the place
 /// (with Shift it carries the selection there), two select the word, three the whole text; a drag with the button held carries
 /// the selection on by the unit of the press, from the part the press selected, as the composer's (`ViewPointer`). It keeps the
