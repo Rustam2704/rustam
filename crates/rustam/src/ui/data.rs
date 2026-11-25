@@ -702,6 +702,19 @@ mod tests {
         assert_eq!(found("title a1"), [a1.id], "and by its title");
         assert_eq!(found("Renamed in"), [a2.id]);
     }
+    /// A named conversation that has neither a generated title nor a request (only `/rename`): its title is its id, and
+    /// the id is not shown beside the name — the reader's head and the tooltip say nothing of it.
+    #[test]
+    fn a_named_conversation_whose_title_is_its_id_has_no_title_beside_the_name() {
+        let mut l = loaded(Vec::new(), None);
+        let id = l.projects[0].sessions[0].id.clone();
+        l.projects[0].sessions[0].name = "e3-renamed".into();
+        l.projects[0].sessions[0].title = id;
+        let mut w = World::default(); w.replace(l);
+        let m = w.model(at(NOW));
+        let row = m.sessions.iter().find(|s| s.name == "e3-renamed").expect("the named row");
+        assert_eq!(m.titles.get(&row.id), None, "the id is no title");
+    }
     /// The name a conversation's row has — the one the column shows and the reader's tab takes (`Ui::reader_head`): the
     /// title; without one the first request; without text the short id.
     #[test]

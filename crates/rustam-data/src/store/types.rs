@@ -69,9 +69,10 @@ impl SessionMeta {
         [hub, Some(self.name.as_str()), Some(self.title.as_str())].into_iter().flatten().map(str::trim).find(|n| !n.is_empty()).unwrap_or("")
     }
     /// The title, when the conversation is shown by a name that is not it (`shown_name`): the second line of the
-    /// reader's head and of the row's tooltip.
+    /// reader's head and of the row's tooltip. A conversation with neither a generated title nor a request has its id
+    /// for a title (`shown_name`'s last resort): the id names nothing, so it is no title beside the name.
     pub fn titled(&self, shown: &str) -> Option<&str> {
-        Some(self.title.trim()).filter(|t| !t.is_empty() && *t != shown.trim())
+        Some(self.title.trim()).filter(|t| !t.is_empty() && *t != shown.trim() && *t != self.id)
     }
 }
 
