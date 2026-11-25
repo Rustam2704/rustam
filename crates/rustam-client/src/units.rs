@@ -106,6 +106,12 @@ fn open_bus(news: channel::Sender<BusNews>, stop: &Stop) -> Result<Opened<Connec
     let signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
     let owners = proxy.receive_owner_changed().map_err(|e| e.to_string())?;
     let units = list_with_proxy(&proxy)?;
+    // What a launch killed between its file and its unit left is reset now, as the link to systemd opens: each such
+    // directory is asked about under its lock (`launch::reset_left_env_files`).
+    if let Some(runtime_root) = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from) {
+        let loaded = |id: &str| { let unit = names::session_unit(id).ok_or("invalid session id")?; rows(&proxy, &unit).map(|rows| !rows.is_empty()) };
+        for dir in crate::launch::reset_left_env_files(&runtime_root, loaded) { eprintln!("rustam: removed the env file a cut-short launch left in {}", dir.display()); }
+    }
     let relist_on = connection.clone();
     // The owner reader ends with its connection (its stream ends silently: the signal reader says `Lost`).
     let watch = move || { thread::spawn(move || watch_owner(owners, || relist(&relist_on), |event| news.send(BusNews::Unit(event)).is_ok())); };
