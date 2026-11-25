@@ -135,6 +135,19 @@ pub struct World {
 fn stream_to_status(s: &StreamStatus) -> Status {
     match s.state { StreamState::Working => Status::Working, StreamState::Done => Status::Done, StreamState::Blocked | StreamState::Error => Status::Blocked, StreamState::Idle | StreamState::Clear | StreamState::Other(_) => Status::Idle }
 }
+/// The dot of a rustam session, the one rule behind its row, the narrow column, its project's dot and the tray: the
+/// state of its main turn (`turn`, its stream status), except that while the session still has work in flight — agents
+/// or background tasks (shells, monitors, workflows) — a turn that is over or never told reads Working until the set is
+/// empty. A turn that waits for the owner stays Blocked: that is the louder news. `None`: nothing is known.
+pub fn session_dot(turn: Option<Status>, agents: &rustam_proto::Agents) -> Option<Status> {
+    let busy = !agents.by_id.is_empty() || !agents.tasks.is_empty();
+    match turn {
+        Some(Status::Blocked) => Some(Status::Blocked),
+        _ if busy => Some(Status::Working),
+        turn => turn,
+    }
+}
+fn rustam_dot(info: &SessionInfo) -> Option<Status> { session_dot(info.stream_status.as_ref().map(stream_to_status), &info.agents) }
 /// The one word of a row whose program ended (the old hub's "Session ended" of the strip, in a subtitle).
 pub const ENDED: &str = "ended";
 /// What the program of a rustam session is doing, in words.
@@ -270,7 +283,7 @@ impl World {
             .filter_map(|(id, info)| info.cwd.as_deref().and_then(|cwd| self.project_of_cwd(Path::new(cwd))).map(|i| (i, id, info))).collect();
         let mut stream = self.stream_status.clone();
         for info in self.rustam.values() {
-            if let (Some(claude), Some(s)) = (&info.claude_session_id, &info.stream_status) { stream.get_or_insert_with(HashMap::new).insert(claude.clone(), stream_to_status(s)); }
+            if let (Some(claude), Some(s)) = (&info.claude_session_id, rustam_dot(info)) { stream.get_or_insert_with(HashMap::new).insert(claude.clone(), s); }
         }
         // The dot of a project is the loudest status among its live sessions (the old hub's `project_dot`; its background
         // jobs are the background rows' own news and do not move it), each session counted with the status its own row shows (the stream's word over the live record's).
@@ -356,8 +369,8 @@ impl World {
 /// The row of a rustam session that has no transcript in the store (yet): its name is the title, else the program.
 fn own_row(id: &str, info: &SessionInfo, project_id: u64, time: String) -> SessionRow {
     let name = info.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).or(info.program.as_deref()).map_or_else(|| "session".to_string(), |n| clip(n, 80));
-    let status = match (&info.stream_status, &info.program_state) {
-        (Some(s), _) => stream_to_status(s),
+    let status = match (rustam_dot(info), &info.program_state) {
+        (Some(s), _) => s,
         (None, Some(ProgramState::Exited { .. })) => Status::Gone,
         _ => Status::Idle,
     };
@@ -1167,6 +1180,50 @@ mod ui_tests {
         let all_row = app_rect(ui.laid.get(project_all_key(ui.model.projects[0].id)).unwrap().rect);
         let marks = cx.take_marks(FULL);
         assert!(marks.iter().any(|m| inside(*m, row)) && marks.iter().all(|m| inside(*m, row) || inside(*m, project) || inside(*m, all_row)), "only the row and the dots of its project: {marks:?} vs {row:?}, {project:?}, {all_row:?}");
+    }
+    #[test]
+    fn the_dot_is_the_main_turn_and_the_work_left_in_flight() {
+        use rustam_proto::{Agent, BackgroundTask, frame::Message};
+        let line = |state: StreamState, id: Option<&str>| Message::StreamStatus(StreamStatus { state, id: id.map(String::from), app: Some("claude-code".into()), ..working() });
+        let agents = |ids: &[(&str, bool)], tasks: &[&str]| Message::Agents(Agents {
+            by_id: ids.iter().map(|(id, background)| (id.to_string(), Agent { background: *background })).collect(),
+            tasks: tasks.iter().map(|id| BackgroundTask { id: id.to_string(), kind: "shell".into() }).collect() });
+        // Both kinds of row: a tab whose conversation the store knows ("a2"), and one it does not.
+        for claude in [Some("a2"), None] {
+            let mut w = world(vec![]);
+            let start = welcome("/w/pinned", claude, None, Some(ProgramState::Running));
+            added(&mut w, "r1", start.clone());
+            let mut info = SessionInfo::from(&start);
+            let mut dot = |message: Message| {
+                info.apply(&message);
+                w.session_event(SessionEvent::Changed("r1".into(), info.clone()));
+                let m = w.model(now());
+                let row = m.sessions.iter().find(|s| s.id == stable_id("r1")).unwrap().status;
+                if matches!(row, Status::Working | Status::Blocked) { assert_eq!(m.projects[0].status, row, "the project's dot follows the row ({claude:?})"); }
+                row
+            };
+            // rustam-11, 26.11 00:21: a subagent ends while the turn goes on; its status line is cleared.
+            assert_eq!(dot(line(StreamState::Working, None)), Status::Working);
+            assert_eq!(dot(agents(&[("a7468a4da2444390c", false)], &[])), Status::Working);
+            assert_eq!(dot(line(StreamState::Working, Some("a7468a4da2444390c"))), Status::Working);
+            assert_eq!(dot(line(StreamState::Clear, Some("a7468a4da2444390c"))), Status::Working, "a subagent's line is not the turn ({claude:?})");
+            assert_eq!(dot(agents(&[], &[])), Status::Working);
+            // star-time-30: the turn is over with one shell still running ("shell · tasks: 1").
+            assert_eq!(dot(line(StreamState::Done, None)), Status::Done);
+            assert_eq!(dot(agents(&[], &["b3"])), Status::Working, "a shell in the background is work ({claude:?})");
+            assert_eq!(dot(agents(&[("a9", true)], &[])), Status::Working, "so is a background agent");
+            // The owner is asked: that is louder than the work in flight.
+            assert_eq!(dot(line(StreamState::Blocked, None)), Status::Blocked);
+            assert_eq!(dot(line(StreamState::Done, None)), Status::Working);
+            // The set is empty (SubagentStop / Stop with an empty list): the turn's own word again.
+            assert_eq!(dot(agents(&[], &[])), Status::Done);
+        }
+        // The rule alone: a turn never told, with work in flight, is Working; with none, nothing is known.
+        let busy = Agents { by_id: Default::default(), tasks: vec![BackgroundTask { id: "m".into(), kind: "monitor".into() }] };
+        assert_eq!(session_dot(None, &busy), Some(Status::Working));
+        assert_eq!(session_dot(None, &Agents::default()), None);
+        assert_eq!(session_dot(Some(Status::Idle), &busy), Some(Status::Working));
+        assert_eq!(session_dot(Some(Status::Idle), &Agents::default()), Some(Status::Idle));
     }
     #[test]
     fn removed_takes_the_row_and_the_terminal_away() {

@@ -22,14 +22,13 @@ use super::model::{Model, Status};
 use crate::wl::Win;
 
 /// The state of the icon for the whole model, by the rules of `AppState` (needs input > working > finished > nothing):
-/// a session that waits is `Attention`; one that works, or is idle with agents or background tasks still running,
-/// or a background job that works, is `Working`; a live session whose work is finished is `Done`; a row without a
-/// live session (`Gone`, a dead tab) is nothing.
+/// a session that waits is `Attention`; one that works, or a background job that works, is `Working`; a live session
+/// whose work is finished is `Done`; a row without a live session (`Gone`, a dead tab) is nothing. A session whose turn
+/// is over while its agents or background tasks still run is already `Working` in its row (`data::session_dot`).
 pub fn summary(model: &Model) -> AppState {
     let sessions = model.sessions.iter().map(|s| match s.status {
         Status::Blocked => AppState::Attention,
         Status::Working => AppState::Working,
-        Status::Idle | Status::Done if s.own.as_ref().is_some_and(|o| o.agents + o.tasks > 0) => AppState::Working,
         Status::Idle | Status::Done => AppState::Done,
         Status::Gone => AppState::Quiet,
     });
@@ -110,12 +109,14 @@ mod tests {
 
     #[test]
     fn the_model_gives_the_state_of_the_icon() {
+        // The row's status is the one rule (`data::session_dot`): the tray does not count agents again.
         let agents = OwnState { state: None, agents: 1, tasks: 0 };
         let table = [
             (with(vec![], vec![]), AppState::Quiet, "nothing at all"),
             (with(vec![row(Status::Gone, None)], vec![bg(Status::Idle)]), AppState::Quiet, "a dead tab and an idle job are nothing"),
             (with(vec![row(Status::Working, None)], vec![]), AppState::Working, "a session works"),
-            (with(vec![row(Status::Idle, Some(agents))], vec![]), AppState::Working, "idle, but agents run"),
+            (with(vec![row(Status::Working, Some(agents.clone()))], vec![]), AppState::Working, "the turn is over, but agents run"),
+            (with(vec![row(Status::Done, Some(agents))], vec![]), AppState::Done, "the row is the one rule"),
             (with(vec![], vec![bg(Status::Working)]), AppState::Working, "a background job works"),
             (with(vec![row(Status::Blocked, None), row(Status::Working, None)], vec![]), AppState::Attention, "waiting for the owner beats working"),
             (with(vec![], vec![bg(Status::Blocked)]), AppState::Attention, "a job waits for the owner"),

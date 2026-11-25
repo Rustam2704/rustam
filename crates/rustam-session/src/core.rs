@@ -234,6 +234,10 @@ impl Core {
             match hit {
                 Hit::Osc7501(payload) => match parse_osc7501(&payload) {
                     Some(ParsedOsc7501::Query) => actions.push(Action::Pty(osc7501_query_reply().to_vec())),
+                    // Claude Code writes one status line per agent: its main turn's without an `id`, each subagent's
+                    // with `id=<agent id>` (and `state=clear:id=<agent id>` when that subagent's line goes away).
+                    // The session's status is its main turn's; the subagents are the agent set's, from the hooks.
+                    Some(ParsedOsc7501::Status(status)) if status.id.is_some() => (),
                     Some(ParsedOsc7501::Status(status)) if self.status.as_ref() != Some(&status) => {
                         let previous = self.status.replace(status.clone()).map(|s| s.state);
                         actions.push(Action::Status { status, previous });
@@ -335,6 +339,25 @@ mod tests {
         assert_eq!(c.status().map(|s| s.state.clone()), Some(rustam_proto::osc7501::StreamState::Idle));
         actions = c.feed("\x1b]0;◐ x\x07\x1b]0;◑ x\x07\x1b]0;✳ x\x07".as_bytes());
         assert_eq!(actions.iter().filter(|a| matches!(a, Action::Title(_))).count(), 1);
+    }
+    #[test]
+    fn a_subagent_status_line_is_not_the_sessions_status() {
+        // rustam-11 on 26.11 00:21: the turn goes on while a subagent ends; Claude Code clears that subagent's line
+        // (`state=clear:id=<agent id>`), and the session's status said Clear (a blue dot) for a working turn.
+        let mut c = core();
+        let states = |actions: Vec<Action>| -> Vec<StreamState> {
+            actions.into_iter().filter_map(|a| match a { Action::Status { status, .. } => Some(status.state), _ => None }).collect()
+        };
+        assert_eq!(states(c.feed(b"\x1b]7501;state=working:app=claude-code\x07")), [StreamState::Working]);
+        let title = "\x1b]7501;state=working:app=claude-code:id=a7468a4da2444390c:title=bw==\x07";
+        assert!(states(c.feed(title.as_bytes())).is_empty());
+        assert!(states(c.feed(b"\x1b]7501;state=done:app=claude-code:id=a7468a4da2444390c\x07")).is_empty());
+        assert!(states(c.feed(b"\x1b]7501;state=clear:id=a7468a4da2444390c\x07")).is_empty());
+        let status = c.status().expect("the main turn's status");
+        assert_eq!((&status.state, status.id.as_deref()), (&StreamState::Working, None));
+        // The main turn's own end is still seen, with the state it ended from.
+        let actions = c.feed(b"\x1b]7501;state=done:app=claude-code\x07");
+        assert!(matches!(&actions[..], [Action::Status { status, previous: Some(StreamState::Working) }] if status.state == StreamState::Done));
     }
     #[test]
     fn version_color_kitty_and_sync() {
