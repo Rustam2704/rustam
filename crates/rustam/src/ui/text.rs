@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use crate::app::{Cx, Size};
 use crate::panel_render::text::TextStyle;
 use rustam_tree::{Color, ImageSpec, Measure, RectPx, SizePx, Span, TextSpec};
@@ -186,10 +187,62 @@ fn push_token(token: &str, span: &Span, style: &TextStyle, limit: i32, wrap: boo
     }
 }
 
-/// Measurements remembered by (text, style, width, scale); owned by the Ui so it
+/// The key of a text laid out at a width and a scale: the spans' text hashed as bytes, every other field by its `Debug` form
+/// (fed to the hasher, not written out). The text of a reader's paragraph can be a megabyte: a key made by formatting the
+/// whole spec escaped every character of it on every layout and every paint.
+pub fn text_key(spec: &TextSpec, width: Option<i32>, scale120: u32) -> u64 {
+    struct Feed<'a>(&'a mut DefaultHasher);
+    impl std::fmt::Write for Feed<'_> { fn write_str(&mut self, s: &str) -> std::fmt::Result { self.0.write(s.as_bytes()); Ok(()) } }
+    use std::fmt::Write as _;
+    let mut h = DefaultHasher::new();
+    for span in &spec.spans {
+        span.text.hash(&mut h);
+        let _ = write!(Feed(&mut h), "{:?}{}{}{}{:?}{:?}", span.color, span.size, span.weight, span.italic, span.image, span.family);
+    }
+    let _ = write!(Feed(&mut h), "{}{}{}{:?}{width:?}{scale120}", spec.wrap, spec.ellipsis, spec.selectable, spec.caret);
+    h.finish()
+}
+
+/// Measurements remembered by (text, style, width, scale) (`text_key`); owned by the Ui so it
 /// outlives single layouts. Oldest entries leave first once the limit is reached.
 #[derive(Default)]
-pub struct MeasureCache { inner: RefCell<(HashMap<String, SizePx>, VecDeque<String>)> }
+pub struct MeasureCache { inner: RefCell<(HashMap<u64, SizePx>, VecDeque<u64>)> }
+
+/// The texts as the painter laid them out (`layout`), by `text_key`, with the bottom of each piece's line: owned by the Ui
+/// so a paint reuses the layout of the paint before. A text that did not change is not laid out again (each of its words was
+/// shaped to measure it), and a piece outside the painted area is not drawn. Oldest entries leave first.
+#[derive(Default)]
+pub struct LaidTexts { laid: HashMap<u64, (Lines, Vec<i32>)>, order: VecDeque<u64>, #[cfg(test)] made: u64 }
+/// How many texts the painter keeps laid out: more than the leaves of one window's screen.
+const LAID_LIMIT: usize = 256;
+impl LaidTexts {
+    /// The layout of `spec` at `width` and `scale120` (made with `lay` when it is not kept), and the bottom of each piece's line.
+    pub fn get(&mut self, spec: &TextSpec, width: Option<i32>, scale120: u32, lay: impl FnOnce() -> Lines) -> &(Lines, Vec<i32>) {
+        let key = text_key(spec, width, scale120);
+        if !self.laid.contains_key(&key) {
+            if self.order.len() >= LAID_LIMIT && let Some(old) = self.order.pop_front() { self.laid.remove(&old); }
+            let lines = lay();
+            let bottoms = line_bottoms(&lines);
+            #[cfg(test)] { self.made += 1; }
+            self.order.push_back(key);
+            self.laid.insert(key, (lines, bottoms));
+        }
+        &self.laid[&key]
+    }
+    /// How many layouts the painter has made (a text that was kept is not counted again).
+    #[cfg(test)]
+    pub fn made(&self) -> u64 { self.made }
+}
+/// The bottom of each piece's line, device pixels inside the text: the top of the next line, the text's height for the last.
+fn line_bottoms(lines: &Lines) -> Vec<i32> {
+    let mut bottoms = vec![0; lines.pieces.len()];
+    let (mut below, mut line) = (lines.size.h, None);
+    for (i, piece) in lines.pieces.iter().enumerate().rev() {
+        if line != Some(piece.y) { if let Some(y) = line { below = y; } line = Some(piece.y); }
+        bottoms[i] = below.max(piece.y + 1);
+    }
+    bottoms
+}
 impl MeasureCache {
     #[cfg(test)]
     pub fn len(&self) -> usize { self.inner.borrow().0.len() }
@@ -204,12 +257,12 @@ impl Measure for TextMeasure<'_> {
         // Without a font engine every text measures empty; that must not be remembered, or the window keeps the empty
         // sizes (labels of no width, a body of one line) after the engine is there.
         if !self.cx.can_measure() { return layout(spec, max_width_px, scale120, |s, st| self.cx.measure_text(s, st)).size; }
-        let key = format!("{spec:?}:{max_width_px:?}:{scale120}");
+        let key = text_key(spec, max_width_px, scale120);
         if let Some(size) = self.cache.inner.borrow().0.get(&key) { return *size; }
         let measured = layout(spec, max_width_px, scale120, |s, st| self.cx.measure_text(s, st)).size;
         let mut cache = self.cache.inner.borrow_mut();
         if cache.1.len() >= CACHE_LIMIT && let Some(old) = cache.1.pop_front() { cache.0.remove(&old); }
-        cache.1.push_back(key.clone()); cache.0.insert(key, measured);
+        cache.1.push_back(key); cache.0.insert(key, measured);
         measured
     }
     fn image(&self, _spec: &ImageSpec, scale120: u32) -> SizePx { let n = (32 * scale120 / 120) as i32; SizePx { w: n, h: n } }

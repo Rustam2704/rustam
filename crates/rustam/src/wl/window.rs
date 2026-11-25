@@ -158,6 +158,9 @@ pub struct Win {
     pub(super) text_input: TextInput,
     /// The last answer given to the compositor for the drag in progress (`None`: not answered yet).
     drag_answer: Option<bool>,
+    /// The touchpad's scroll going on: the path of its vertical moves (surface px) and their speed (`InputEvent::WheelGlide`
+    /// at its stop). Begun again at every stop.
+    swipe: (f64, crate::kinetic::Tracker),
     mods: InputMods,
     layouts: super::keys::Layouts,
     events: Vec<InputEvent>,
@@ -1005,6 +1008,7 @@ pub fn run(
         clipboard,
         text_input: TextInput::bind(&globals, &qh),
         drag_answer: None,
+        swipe: (0.0, crate::kinetic::Tracker::new()),
         mods: InputMods::default(),
         layouts: super::keys::Layouts::default(),
         events: Vec::new(),
@@ -1435,25 +1439,43 @@ impl PointerHandler for Win {
                     })
                 }
                 PointerEventKind::Axis {
+                    time,
                     horizontal,
                     vertical,
                     ..
-                } => self.events.push(InputEvent::Wheel {
-                    x,
-                    y,
-                    horizontal_steps: wheel_steps(
-                        horizontal.value120,
-                        horizontal.discrete,
-                        horizontal.absolute,
-                    ),
-                    vertical_steps: wheel_steps(
-                        vertical.value120,
-                        vertical.discrete,
-                        vertical.absolute,
-                    ),
-                    horizontal_pixels: horizontal.absolute,
-                    vertical_pixels: vertical.absolute,
-                }),
+                } => {
+                    let pixels = |a: &smithay_client_toolkit::seat::pointer::AxisScroll| {
+                        wheel_pixels(a.value120, a.discrete, a.absolute)
+                    };
+                    self.events.push(InputEvent::Wheel {
+                        x,
+                        y,
+                        horizontal_steps: wheel_steps(
+                            horizontal.value120,
+                            horizontal.discrete,
+                            horizontal.absolute,
+                        ),
+                        vertical_steps: wheel_steps(
+                            vertical.value120,
+                            vertical.discrete,
+                            vertical.absolute,
+                        ),
+                        horizontal_pixels: pixels(&horizontal),
+                        vertical_pixels: pixels(&vertical),
+                    });
+                    let moved = pixels(&vertical);
+                    if moved != 0.0 {
+                        self.swipe.0 += moved;
+                        self.swipe.1.push(time, self.swipe.0);
+                    }
+                    if vertical.stop {
+                        let velocity = self.swipe.1.velocity(time);
+                        self.swipe = (0.0, crate::kinetic::Tracker::new());
+                        if velocity != 0.0 {
+                            self.events.push(InputEvent::WheelGlide { x, y, velocity });
+                        }
+                    }
+                }
             }
         }
     }
@@ -1505,6 +1527,18 @@ impl TouchHandler for Win {
         let ended = self.touches.cancel_all();
         self.events.extend(ended);
     }
+}
+/// The pixels of an axis event: a wheel's detent (`value120`, or `discrete` before it) has none — its `absolute` is the
+/// compositor's 15 per detent, which a scroll would take for pixels (GTK takes the steps, `GDK_SCROLL_UNIT_WHEEL`); a
+/// touchpad's move has no steps and its pixels are its own (`GDK_SCROLL_UNIT_SURFACE`).
+fn wheel_pixels(value120: i32, discrete: i32, absolute: f64) -> f64 {
+    if value120 != 0 || discrete != 0 { 0.0 } else { absolute }
+}
+#[test]
+fn a_detent_is_steps_and_a_touchpad_pixels() {
+    assert_eq!((wheel_steps(120, 0, 15.0), wheel_pixels(120, 0, 15.0)), (1.0, 0.0));
+    assert_eq!((wheel_steps(0, -1, -15.0), wheel_pixels(0, -1, -15.0)), (-1.0, 0.0));
+    assert_eq!(wheel_pixels(0, 0, 7.5), 7.5);
 }
 fn wheel_steps(value120: i32, discrete: i32, absolute: f64) -> f64 {
     if value120 != 0 {

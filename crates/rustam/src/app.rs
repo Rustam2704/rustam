@@ -478,13 +478,11 @@ impl<'a> Canvas<'a> {
     pub fn draw_text(&mut self, x: i32, y: i32, value: &str, style: &text::TextStyle) {
         let mut style = style.clone();
         style.dpr = self.scale120 as f64 / 120.0;
-        let run = self.text.shape(value, &style);
-        let w = (run.width * style.dpr).ceil() as u32 + 2;
-        let h = (run.height * style.dpr).ceil() as u32 + 2;
-        let Some(mut pixmap) = Pixmap::new(w.max(1), h.max(1)) else {
+        // The picture of the piece is the engine's, kept from the frames before (`Fonts::drawn`).
+        let Some(pixmap) = self.text.drawn(value, &style) else {
             return;
         };
-        self.text.draw(&mut pixmap, &run, &style);
+        let (w, h) = (pixmap.width(), pixmap.height());
         let r = Rect::new(x, y, x + w as i32, y + h as i32).intersect(self.clip);
         if r.empty() {
             return;
@@ -583,8 +581,8 @@ fn copy_rows(data: &mut [u8], stride: usize, clip: Rect, dst: Rect, src: &[u8], 
 fn measure_text(engine: &mut Fonts, value: &str, style: &text::TextStyle, scale120: u32) -> Size {
     let mut style = style.clone();
     style.dpr = scale120 as f64 / 120.0;
-    let run = engine.shape(value, &style);
-    Size { w: (run.width * style.dpr).ceil() as u32, h: (run.height * style.dpr).ceil() as u32 }
+    let (width, height) = engine.size_of(value, &style);
+    Size { w: (width * style.dpr).ceil() as u32, h: (height * style.dpr).ceil() as u32 }
 }
 /// How far the centre of pixel (`x`, `y`) lies outside the rectangle `r` with corners of `radius` (negative: inside),
 /// in pixels. Measured from the pixel's centre to the true edge (corner arcs centred `radius` in from the sides), so

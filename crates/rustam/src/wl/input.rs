@@ -46,6 +46,10 @@ pub enum InputEvent {
         horizontal_pixels: f64,
         vertical_pixels: f64,
     },
+    /// A touchpad's scroll ended, the fingers lifted (`wl_pointer.axis_stop`): `velocity` is the speed of its last moves,
+    /// surface px per second, in the sign of the wheel's steps (positive: down the content). The scroll under the pointer
+    /// glides on from it, as GTK's kinetic scrolling does after a touchpad's scroll.
+    WheelGlide { x: f64, y: f64, velocity: f64 },
     /// The answer to `Cx::paste`.
     Pasted {
         board: crate::app::Board,

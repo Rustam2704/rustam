@@ -5,7 +5,7 @@ use crate::panel_render::text::TextStyle;
 use rustam_tree::{AnimSpec, Color, ImageSource, ImageSpec, Key, Painter, RectPx, Stroke, TermSpec, TextSpec};
 use super::icons::{Cache as Icons, Picture as IconPicture};
 use super::reader::Thumbs;
-use super::text::{layout, rgba};
+use super::text::{LaidTexts, layout, rgba};
 use super::usage::{Picture, RING_ASSET};
 
 pub fn app_rect(r: RectPx) -> Rect { Rect::new(r.x, r.y, r.right(), r.bottom()) }
@@ -42,14 +42,17 @@ pub struct CanvasPainter<'a, 'b> {
     thumbs: Option<&'a Thumbs>,
     /// The picture of the last screen of the shown card (`card_screen.rs`), drawn into the node that names `SCREEN_ASSET`.
     card_screen: Option<&'a tiny_skia::Pixmap>,
+    /// The texts laid out by the paints before (`text.rs`); with none, each text is laid out again.
+    laid: Option<&'a mut LaidTexts>,
     clips: Vec<Rect>,
     scale120: u32,
 }
 impl<'a, 'b> CanvasPainter<'a, 'b> {
-    pub fn new(canvas: &'a mut Canvas<'b>, players: &'a mut Players, pane: Option<(u64, &'a mut Pane)>, ring: Option<&'a mut Picture>) -> Self { let scale120 = canvas.scale120(); Self { canvas, players, pane, ring, icons: None, thumbs: None, card_screen: None, clips: Vec::new(), scale120 } }
+    pub fn new(canvas: &'a mut Canvas<'b>, players: &'a mut Players, pane: Option<(u64, &'a mut Pane)>, ring: Option<&'a mut Picture>) -> Self { let scale120 = canvas.scale120(); Self { canvas, players, pane, ring, icons: None, thumbs: None, card_screen: None, laid: None, clips: Vec::new(), scale120 } }
     pub fn with_icons(mut self, icons: &'a mut Icons) -> Self { self.icons = Some(icons); self }
     pub fn with_thumbs(mut self, thumbs: Option<&'a Thumbs>) -> Self { self.thumbs = thumbs; self }
     pub fn with_card_screen(mut self, picture: Option<&'a tiny_skia::Pixmap>) -> Self { self.card_screen = picture; self }
+    pub fn with_laid(mut self, laid: &'a mut LaidTexts) -> Self { self.laid = Some(laid); self }
     /// The badge of a project in `rect` (a square, centred in it): its picture, or the plate with the initials.
     fn badge(&mut self, rect: RectPx, clip: Rect, (name, icon, dim): (&str, Option<&str>, bool), opacity: f32) {
         let side = rect.w.min(rect.h).max(1);
@@ -113,16 +116,26 @@ impl Painter for CanvasPainter<'_, '_> {
     fn text(&mut self, rect: RectPx, spec: &TextSpec, opacity: f32) {
         // A field's text that scrolls to its caret (`Caret::scroll`) is cut at its own box, as a GTK entry's text area.
         let clip = if !spec.wrap && spec.caret.is_some_and(|c| c.scroll.is_some()) { self.clip().intersect(app_rect(rect)) } else { self.clip() };
-        let lines = layout(spec, Some(rect.w), self.scale120, |s, st| self.canvas.measure_text(s, st));
-        let (thumbs, scale120) = (self.thumbs, self.scale120);
+        let scale120 = self.scale120;
+        let canvas = &mut *self.canvas;
+        let fresh;
+        let (lines, bottoms) = match self.laid.as_deref_mut() {
+            Some(laid) => { let (l, b) = laid.get(spec, Some(rect.w), scale120, || layout(spec, Some(rect.w), scale120, |s, st| canvas.measure_text(s, st))); (l, b.as_slice()) }
+            None => { fresh = layout(spec, Some(rect.w), scale120, |s, st| canvas.measure_text(s, st)); (&fresh, &[][..]) }
+        };
+        let thumbs = self.thumbs;
+        // A piece whose line is above or below the painted area is not drawn: drawing a piece shapes it and puts its glyphs
+        // on a picture of their own before the cut (`Canvas::draw_text`). The text glyphs stand inside their line; 2 px of room.
+        let outside = |i: usize, piece: &super::text::Piece| bottoms.get(i).is_some_and(|&bottom| rect.y + bottom + 2 < clip.y0 || rect.y + piece.y - 2 >= clip.y1);
         self.canvas.with_clip(clip, |canvas| {
             // The caret: a line over the text at its place from the same layout (`caret::line`), drawn after the text.
-            let caret = spec.caret.filter(|c| c.color.a > 0).and_then(|c| Some((super::caret::line(&lines, (rect.x, rect.y), scale120)?, c.color)));
+            let caret = spec.caret.filter(|c| c.color.a > 0).and_then(|c| Some((super::caret::line(lines, (rect.x, rect.y), scale120)?, c.color)));
             // The selection: its ground under the selected text, from the same layout (GTK's `selection` node), drawn first.
             if let Some((_, _, ground)) = spec.caret.and_then(|c| c.selection) {
-                for b in super::text::selection_boxes(&lines, (rect.x, rect.y)) { canvas.fill_rect(b, color(ground, opacity)); }
+                for b in super::text::selection_boxes(lines, (rect.x, rect.y)) { canvas.fill_rect(b, color(ground, opacity)); }
             }
-            for piece in lines.pieces {
+            for (i, piece) in lines.pieces.iter().enumerate() {
+                if outside(i, piece) { continue; }
                 // A picture in the text: the reader's thumbnail, drawn from its pixels (nearest pixel) into its piece.
                 if let Some(image) = &piece.span.image {
                     let ImageSource::Raster(id) = &image.source else { continue };

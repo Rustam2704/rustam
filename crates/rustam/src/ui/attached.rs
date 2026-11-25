@@ -181,7 +181,7 @@ impl Attached {
         // Over an open menu: its items' hover and press, the wheel moves its items (the same steps as `Ui`'s).
         // The tree names the pointer's shape over its own nodes (a menu item, a toast: the arrow), as in `Ui`: without
         // it the text bar of the terminal's last move stayed over the menu.
-        if let Some(out) = node_host::tree_pointer(&mut self.tree, &self.laid, &ev, self.scale120, cx.now().saturating_duration_since(self.started)) { cx.cursor(out.cursor); self.apply(out, cx); }
+        if let Some(out) = node_host::tree_pointer(&mut self.tree, &self.laid, &ev, self.scale120, cx.now().saturating_duration_since(self.started), (rustam_tree::Key::from_text("no-floor"), 0)) { cx.cursor(out.cursor); self.apply(out, cx); }
     }
     /// One step of `--script` in this window: the steps that act on a terminal (`term-text`, `press`/`move`/`release`,
     /// `hover`, `term-menu`, `menu-item`, `menu-close`, `toast`, `wait`); any other step names a part of the hub's window

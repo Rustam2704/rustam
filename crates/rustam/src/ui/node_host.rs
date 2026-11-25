@@ -19,7 +19,7 @@
 //! it by reference (`Overlays` is a window's own fields lent for one call), or the window owns one of the type
 //! (`PointerRoute`).
 use std::time::{Duration, Instant};
-use rustam_tree::{Button, Color, Key, Laid, Outcome, Point, TreeState, diff};
+use rustam_tree::{Button, Color, Key, Laid, Outcome, Point, SizePx, TreeState, diff};
 use crate::anim::Players;
 use crate::app::{Cx, Dues};
 use crate::term::{Ask, Pane};
@@ -235,8 +235,9 @@ pub(super) fn point_of(ev: &InputEvent) -> Option<(f64, f64)> {
 
 /// The tree's outcome of an event of the pointer that is not the node's, at the event's point: a move, the leave (the
 /// tree forgets its hover and capture), the left and the right button (`since`: the time since the window started, for
-/// the double click), the wheel. `None` for any other event; an outcome here names the pointer's shape.
-pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, scale120: u32, since: Duration) -> Option<Outcome> {
+/// the double click), the wheel (`floor`: the scroll whose wheel step goes at least so many device px). `None` for any other
+/// event; an outcome here names the pointer's shape.
+pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, scale120: u32, since: Duration, floor: (Key, i32)) -> Option<Outcome> {
     Some(match *ev {
         InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => tree.pointer_move(laid, device_point(x, y, scale120)),
         InputEvent::PointerLeave => tree.pointer_leave(laid),
@@ -244,8 +245,8 @@ pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, s
             tree.button(laid, pressed, device_point(x, y, scale120), if button == LEFT { Button::Primary } else { Button::Secondary }, since)
         }
         InputEvent::Wheel { x, y, horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels } => {
-            let (dx, dy) = wheel_delta(horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels);
-            tree.wheel(laid, device_point(x, y, scale120), dx, dy)
+            let least = |key: Key| if key == floor.0 { floor.1 } else { 0 };
+            tree.wheel_with(laid, device_point(x, y, scale120), |key, viewport| wheel_delta((horizontal_steps, vertical_steps), (horizontal_pixels, vertical_pixels), viewport, scale120, least(key)))
         }
         _ => return None,
     })
@@ -257,11 +258,23 @@ pub(super) fn device_point(x: f64, y: f64, scale120: u32) -> Point {
     Point { x: (x * s).floor() as i32, y: (y * s).floor() as i32 }
 }
 
-/// The wheel's move in the tree's pixels: the device's pixels when it gives them, otherwise 40 per step.
-pub(super) fn wheel_delta(horizontal_steps: f64, vertical_steps: f64, horizontal_pixels: f64, vertical_pixels: f64) -> (i32, i32) {
-    let dx = if horizontal_pixels != 0.0 { horizontal_pixels as i32 } else { (horizontal_steps * 40.0) as i32 };
-    let dy = if vertical_pixels != 0.0 { vertical_pixels as i32 } else { (vertical_steps * 40.0) as i32 };
-    (dx, dy)
+/// GTK's factor of a touchpad's move (`MAGIC_SCROLL_FACTOR` of gtkscrolledwindow.c, GTK 4.24): a scrolled window moves 2.5
+/// of the surface pixels the touchpad gives (`GDK_SCROLL_UNIT_SURFACE`), and its glide starts at 2.5 times their speed.
+pub(super) const TOUCHPAD_FACTOR: f64 = 2.5;
+/// How far one wheel step moves a scroll whose viewport is `page` device px high (or wide): GTK's step of a wheel detent,
+/// `pow(page_size, 2/3)` of the logical page (`get_wheel_detent_scroll_step`, gtkscrolledwindow.c), in device px, and never
+/// less than `floor` device px.
+pub(super) fn wheel_step(page: i32, scale120: u32, floor: i32) -> f64 {
+    let s = f64::from(scale120.max(1)) / 120.0;
+    ((f64::from(page.max(0)) / s).powf(2.0 / 3.0) * s).max(f64::from(floor))
+}
+/// The wheel's move in the tree's device pixels in a scroll with `viewport` (device px): a touchpad's own pixels (logical,
+/// the compositor's surface units) times GTK's factor; a wheel's steps (the window gives no pixels for them) times the step of
+/// that scroll (`wheel_step`, at least `floor`).
+pub(super) fn wheel_delta((horizontal_steps, vertical_steps): (f64, f64), (horizontal_pixels, vertical_pixels): (f64, f64), viewport: SizePx, scale120: u32, floor: i32) -> (i32, i32) {
+    let s = f64::from(scale120) / 120.0;
+    let axis = |steps: f64, pixels: f64, page: i32| (if pixels != 0.0 { pixels * TOUCHPAD_FACTOR * s } else { steps * wheel_step(page, scale120, floor) }).round() as i32;
+    (axis(horizontal_steps, horizontal_pixels, viewport.w), axis(vertical_steps, vertical_pixels, viewport.h))
 }
 
 /// The new layout `next` against the one on screen `old`: what moved is marked to be drawn again. Returns the number of
@@ -388,7 +401,11 @@ mod tests {
     #[test]
     fn points_and_wheel_steps_in_the_trees_pixels() {
         assert_eq!(device_point(10.5, 3.9, 180), Point { x: 15, y: 5 });
-        assert_eq!(wheel_delta(0.0, 1.5, 0.0, 0.0), (0, 60));
-        assert_eq!(wheel_delta(2.0, 1.0, 7.0, -3.0), (7, -3), "the device's own pixels come first");
+        let page = SizePx { w: 1000, h: 729 };
+        // GTK's step of a detent: 729^(2/3) = 80.99… logical px; at the scale 1.5 the logical page is 486, 486^(2/3) = 61.8, 92.7 device px
+        assert_eq!(wheel_delta((0.0, 1.5), (0.0, 0.0), page, 120, 0), (0, 121));
+        assert_eq!(wheel_delta((0.0, -1.0), (0.0, 0.0), page, 180, 0), (0, -93));
+        assert_eq!(wheel_delta((0.0, 1.0), (0.0, 0.0), page, 120, 200), (0, 200), "never less than the floor");
+        assert_eq!(wheel_delta((2.0, 1.0), (7.0, -3.0), page, 120, 0), (18, -8), "the touchpad's own pixels come first, times 2.5");
     }
 }

@@ -22,9 +22,9 @@ pub(super) fn full_of(block: &Block) -> String {
 /// The tool output is smaller: the old hub's `tool_result` tag has the scale 0.9.
 const TOOL_SCALE: f32 = 0.9;
 /// One line of the reader's text as a multiple of its size (what the arrow keys scroll by, and what a page keeps of the one before).
-const LINE: f32 = 1.4;
+pub(super) const LINE: f32 = 1.4;
 /// The size of the reader's text, logical px: the size of the config's `font` (pt, at 96 dpi, as GTK takes it) times the zoom.
-fn text_px(pt: f64, zoom: f32) -> f32 { (pt * 96.0 / 72.0) as f32 * zoom }
+pub(super) fn text_px(pt: f64, zoom: f32) -> f32 { (pt * 96.0 / 72.0) as f32 * zoom }
 /// The text of a paragraph at the size `size` (logical px): the label line (role and local time; none for a tool call) and the
 /// text, both of the paragraph's size, as one tag of the old hub covers both. The second number is where the text begins in the
 /// joined string (what the hits count from). `family`: the config's font family (the old hub's text view is monospace in it); `None`:
@@ -473,6 +473,7 @@ fn paragraph(para: &Para, gap: i32, scale: u32) -> Node {
 mod tests {
     use super::*;
     use super::super::testing::*;
+    use crate::app::Canvas;
 
     #[test]
     fn the_line_under_the_title_joins_only_the_parts_that_have_text() {
@@ -775,5 +776,102 @@ mod tests {
         assert_eq!((ui.reader.focus(), find_of(&ui).as_str(), ui.reader.query()), (Focus::Text, "", Some("")));
         assert!(!cx.take_quit());
         assert_eq!(cx.take_ime(), Some(None), "let go");
+    }
+    /// The time of a wheel step on a real conversation: `RUSTAM_SCROLL_BENCH=<transcript.jsonl> cargo test --release
+    /// scroll_bench -- --ignored --nocapture`. Each of 50 steps is the wheel's event (with the layout it makes) and the
+    /// painting of what it marked; the median and the worst of each are printed.
+    #[test]
+    #[ignore = "a measure, run by hand on a big conversation"]
+    fn scroll_bench() {
+        let Some(path) = std::env::var_os("RUSTAM_SCROLL_BENCH") else { return };
+        let Ok(mut fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { return };
+        let t = transcript::read(Path::new(&path), LIMIT).unwrap();
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, t);
+        let bounds = Rect::new(0, 0, 1405, 942);
+        let mut frame = vec![0u8; 1405 * 942 * 4];
+        let marks = cx.take_marks(bounds);
+        ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts, 120), &marks);
+        let (mut events, mut paints, mut areas) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..50 {
+            let at = Instant::now();
+            wheel(&mut ui, &mut cx, -1.0);
+            events.push(at.elapsed().as_secs_f64() * 1000.0);
+            let marks = cx.take_marks(bounds);
+            areas.push(marks.iter().map(|r| i64::from(r.x1 - r.x0) * i64::from(r.y1 - r.y0)).sum::<i64>());
+            let at = Instant::now();
+            ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts, 120), &marks);
+            paints.push(at.elapsed().as_secs_f64() * 1000.0);
+        }
+        let sum: Vec<f64> = events.iter().zip(&paints).map(|(a, b)| a + b).collect();
+        let report = |name: &str, v: &[f64]| { let mut s = v.to_vec(); s.sort_by(f64::total_cmp); eprintln!("scroll-bench {name}: median {:.2} ms, worst {:.2} ms", s[s.len() / 2], s[s.len() - 1]); };
+        report("event+layout", &events);
+        report("paint", &paints);
+        report("step", &sum);
+        eprintln!("scroll-bench marked area per step: {:?}", &areas[..5]);
+        eprintln!("scroll-bench measured paragraphs: {}", ready_of(&ui).measured);
+    }
+    /// A detent of the wheel (steps, no pixels) moves the reader as far as GTK's step of its page (`pow(page, 2/3)`, the old
+    /// hub's `GtkScrolledWindow`) and never less than the terminal's step (three of its rows at the same font), on a tall page
+    /// and on a short one. Before: the compositor's 15 px of a detent were taken for pixels.
+    #[test]
+    fn a_wheel_step_goes_as_far_as_gtks_and_never_less_than_the_terminals() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let terminal = crate::term::glyphs_at(&ui.settings.look, 120, 1.0).ok().map(|g| 3 * i64::from(g.metrics().cell_h));
+        for h in [942, 420] {
+            ui.resize(Size { w: 1405, h }, 120, &mut cx);
+            let before = ready_of(&ui).pager.offset();
+            wheel(&mut ui, &mut cx, -1.0);
+            let step = before - ready_of(&ui).pager.offset();
+            let page = ui.laid.get(READER_SCROLL).unwrap().rect.h;
+            let gtk = crate::ui::node_host::wheel_step(page, 120, 0).round() as i64;
+            assert!(step >= gtk, "{h}: a step of {step} px, GTK's {gtk}");
+            assert!(step >= i64::from(ui.reader.wheel_floor(120)), "{h}: a step of {step} px is three lines of the text at least");
+            if let Some(terminal) = terminal { assert!(step >= terminal, "{h}: a step of {step} px, the terminal's {terminal}"); }
+        }
+    }
+    /// A scroll that brings no paragraph in lays out and measures none again: the painter keeps the layout of each text
+    /// (`LaidTexts`) and the pager its heights. Before: every paint laid out every paragraph of the window, word by word.
+    #[test]
+    fn a_scroll_lays_out_and_measures_no_paragraph_again() {
+        let Ok(mut fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let mut frame = vec![0u8; 1405 * 942 * 4];
+        let mut paint = |ui: &mut Ui, cx: &mut Cx| {
+            let marks = cx.take_marks(Rect::new(0, 0, 1405, 942));
+            ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts, 120), &marks);
+        };
+        paint(&mut ui, &mut cx);
+        let (made, measured) = (ui.painted.made(), ready_of(&ui).measured);
+        assert!(made > 0);
+        let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
+        for _ in 0..3 {
+            ui.event(InputEvent::Wheel { x: f64::from(scroll.x + 60), y: f64::from(scroll.y + 60), horizontal_steps: 0.0, vertical_steps: 0.0, horizontal_pixels: 0.0, vertical_pixels: -1.0 }, &mut cx);
+            paint(&mut ui, &mut cx);
+        }
+        assert!(!ready_of(&ui).pager.at_end(ready_of(&ui).viewport), "it scrolled");
+        assert_eq!((ui.painted.made(), ready_of(&ui).measured), (made, measured), "nothing laid out or measured again");
+    }
+    /// A touchpad's scroll that ends with the fingers moving glides on (GTK's kinetic scrolling), at 2.5 times the touchpad's
+    /// speed, on the ticks it asks for; any wheel stops it.
+    #[test]
+    fn a_touchpads_lift_glides_the_reader_on() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
+        let (x, y) = (f64::from(scroll.x + 60), f64::from(scroll.y + 60));
+        let (before, now) = (ready_of(&ui).pager.offset(), cx.now());
+        ui.event(InputEvent::WheelGlide { x, y, velocity: -1000.0 }, &mut cx);
+        ui.tick(now + Interval::from_millis(300), &mut cx);
+        let glided = before - ready_of(&ui).pager.offset();
+        // 2500 px/s decaying with `kinetic`'s 0.325 s: 490 px by 300 ms (the pager's offset moves more as the paragraphs it
+        // passes are measured); at the touchpad's own speed the whole glide would be 1000 * 0.325 = 325 px.
+        assert!(glided > 325, "glided {glided} px");
+        ui.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: 0.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, &mut cx);
+        let stopped = ready_of(&ui).pager.offset();
+        ui.tick(now + Interval::from_millis(600), &mut cx);
+        assert_eq!(ready_of(&ui).pager.offset(), stopped, "the wheel stopped the glide");
     }
 }
