@@ -847,6 +847,8 @@ impl Content for Ui {
         // Every gesture the window holds is let go here, in one place, before anything takes the event: the drag on the
         // reader's text with its scroll past the edge, the press in its search field, the row in the hand; and, on the leave,
         // which side a held button belongs to (the tree forgets its capture, the terminal node is told the leave below).
+        // A key held when the keyboard leaves the window counts as released: a dictation held by Space ends as a release does.
+        if matches!(ev, InputEvent::KeyboardFocus(false)) { self.voice_keyboard_left(); }
         if matches!(ev, InputEvent::PointerLeave | InputEvent::KeyboardFocus(false)) && (self.reader_let_go(cx) | self.reorder_cancel() | self.field_let_go(cx) | self.summary_let_go(cx)) { self.rebuild(cx); }
         if matches!(ev, InputEvent::PointerLeave) { self.route.let_go(); }
         if let InputEvent::KeyboardFocus(focused) = ev {
@@ -912,6 +914,7 @@ impl Content for Ui {
         self.session_news(model, events, cx);
         self.take_registry(cx);
         self.take_questions(cx);
+        self.take_voice(cx);
         self.run_commands(cx);
         self.sync_pane_focus(cx);
         self.with_pane(cx, |pane, cx| pane.wake(cx));

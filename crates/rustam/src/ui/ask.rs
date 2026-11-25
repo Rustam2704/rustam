@@ -28,6 +28,8 @@ use crate::app::{Board, Content, Cx, Pasted};
 use crate::wl::Win;
 use crate::wl::input::InputEvent;
 
+mod voice;
+
 /// The panel's width when the owner has not set one (logical points), and the least it is made.
 pub const WIDTH: f32 = 380.0;
 pub const MIN_WIDTH: f32 = 240.0;
@@ -106,6 +108,8 @@ pub struct Questions {
     watch: Option<AskWatch<'static, Win>>,
     /// The divider in the hand: the panel's width and the pointer's x when it was taken.
     drag: Option<(f32, i32)>,
+    /// Dictation into the answer fields (Space held in a field).
+    voice: voice::Voice,
 }
 impl Questions {
     pub fn set_root(&mut self, root: Option<PathBuf>) { self.root = root; }
@@ -384,6 +388,7 @@ impl Ui {
     pub(super) fn ask_keys(&self) -> bool { self.questions.focus.is_some() && !self.focus_term && self.state.ask_open && self.dialog.is_none() && !self.search.focused }
     /// Join the loop: the root is made, watched, and read once.
     pub(super) fn ask_attach(&mut self, handle: &LoopHandle<'static, Win>) {
+        self.questions.voice.attach(handle);
         let Some(root) = self.questions.root.clone() else { return };
         if let Err(e) = std::fs::create_dir_all(&root) { eprintln!("rustam: questions: {}: {e}", root.display()); return; }
         let inbox = self.questions.inbox.clone();
@@ -425,6 +430,7 @@ impl Ui {
         let session = self.ask_session();
         if session != self.questions.shown {
             if let Some(old) = self.questions.shown.take() { self.questions.save(&old); }
+            self.voice_cancel();
             self.questions.focus = None;
             self.questions.shown = session.clone();
         }
@@ -460,6 +466,7 @@ impl Ui {
     fn ask_focus(&mut self, spot: Option<Spot>) {
         let left_field = matches!(self.questions.focus, Some(Spot::Field(..))) && self.questions.focus != spot;
         if left_field && let Some(s) = self.questions.shown.clone() { self.questions.save(&s); }
+        if self.questions.focus != spot { self.voice_cancel(); }
         self.questions.focus = spot;
         if spot.is_some() { self.focus_term = false; }
     }
@@ -574,6 +581,7 @@ impl Ui {
         let Some(session) = self.questions.shown.clone().filter(|_| self.state.ask_open) else { return false };
         let held = self.questions.focus.and_then(|spot| match spot { Spot::Field(k, q) => Some((k, q)), _ => None })
             .filter(|(k, q)| self.questions.list(&session).get(*k).and_then(|s| s.cards.get(*q)).is_some_and(|c| c.field.pointer.held()));
+        if self.voice_event(&session, ev, cx) { return true; }
         match ev {
             InputEvent::PointerButton { x, y, button: 0x110..=0x112, pressed: true } => {
                 let p = self.point(*x, *y);
@@ -921,5 +929,114 @@ mod tests {
         assert_eq!(parse_step("ask-dismiss 0"), Some(Ok(Step::Dismiss(0))));
         assert!(matches!(parse_step("ask-choose 0"), Some(Err(_))));
         assert_eq!(parse_step("quick-open"), None);
+    }
+
+    fn space(r: &mut Rig, pressed: bool, repeat: bool) {
+        r.ui.event(InputEvent::Key { raw: 57, keysym: 0x20, unshifted: 0x20, base: 0x20, keypad: false, text: pressed.then(|| " ".to_string()), mods: Modifiers::default(), pressed, repeat }, &mut r.cx);
+    }
+    fn down(r: &mut Rig, keysym: u32, text: &str) {
+        r.ui.event(InputEvent::Key { raw: 30, keysym, unshifted: keysym, base: keysym, keypad: false, text: Some(text.to_string()), mods: Modifiers::default(), pressed: true, repeat: false }, &mut r.cx);
+    }
+    fn said(r: &mut Rig, event: rustam_voice::Event) {
+        r.ui.questions.voice.push(event, false);
+        r.ui.take_voice(&mut r.cx);
+    }
+    fn field(r: &Rig) -> &LinesField { &r.ui.questions.list("s1")[0].cards[2].field }
+
+    #[test]
+    fn a_tap_of_space_types_a_space_and_fast_typing_keeps_its_order() {
+        let (mut r, root, _) = window("ask-voice-tap");
+        let id = ask(&mut r, &root, "s1", &input());
+        let log = r.ui.questions.voice.fake();
+        click(&mut r, field_key(&id, 2));
+        key(&mut r, 0x61, Some("a"), Modifiers::default());
+        space(&mut r, true, false);
+        assert_eq!(field(&r).text(), "a", "nothing is typed while it is not known whether the key is held");
+        space(&mut r, false, false);
+        assert_eq!(field(&r).text(), "a ", "released before it repeated: a space");
+        // The next letter goes down before Space comes up.
+        space(&mut r, true, false);
+        down(&mut r, 0x62, "b");
+        space(&mut r, false, false);
+        assert_eq!(field(&r).text(), "a  b", "the space is typed before the letter, and once");
+        assert!(log.borrow().is_empty(), "no hold was started");
+    }
+
+    #[test]
+    fn space_held_in_a_field_dictates_at_the_caret_with_spaces_around_the_words() {
+        let (mut r, root, _) = window("ask-voice-hold");
+        let id = ask(&mut r, &root, "s1", &input());
+        let log = r.ui.questions.voice.fake();
+        click(&mut r, field_key(&id, 2));
+        r.ui.run_script(super::super::ScriptAction::Ask(Step::Type(0, 2, "one two".into())), &mut r.cx);
+        for _ in 0..4 { key(&mut r, 0xff51, None, Modifiers::default()); }
+        space(&mut r, true, false);
+        space(&mut r, true, true);
+        assert_eq!(log.borrow().len(), 1, "the first repeat starts the hold");
+        assert!(log.borrow()[0].starts_with("start"));
+        assert_eq!(field(&r).editor.preedit().map(|(t, _)| t), Some("…"), "the field shows it is listening");
+        space(&mut r, true, true);
+        down(&mut r, 0x62, "b");
+        assert_eq!(log.borrow().len(), 1, "more repeats and other keys change nothing while it is held");
+        said(&mut r, rustam_voice::Event::Interim("привет".into()));
+        assert_eq!(field(&r).editor.preedit().map(|(t, _)| t), Some(" привет"), "what is heard is the preview, parted from the word before");
+        assert_eq!(field(&r).text(), "one two");
+        space(&mut r, false, false);
+        assert_eq!(log.borrow().last().map(String::as_str), Some("release"));
+        said(&mut r, rustam_voice::Event::Done(Some("привет мир".into())));
+        assert_eq!(field(&r).text(), "one привет мир two", "the words stand where the key was held");
+        assert_eq!(field(&r).editor.preedit(), None);
+        key(&mut r, 0x21, Some("!"), Modifiers::default());
+        assert_eq!(field(&r).text(), "one привет мир! two", "the caret is after the words");
+        assert!(r.ui.questions.list("s1")[0].dirty, "the draft has changed");
+        assert_eq!(log.borrow().last().map(String::as_str), Some("drop"), "the finished hold is let go");
+        // A hold that hears nothing leaves the field as it was.
+        space(&mut r, true, false);
+        space(&mut r, true, true);
+        space(&mut r, false, false);
+        said(&mut r, rustam_voice::Event::Done(None));
+        assert_eq!(field(&r).text(), "one привет мир! two");
+        assert_eq!(field(&r).editor.preedit(), None);
+    }
+
+    #[test]
+    fn esc_or_leaving_the_field_discards_a_hold_and_an_error_is_said_with_what_was_heard_kept() {
+        let (mut r, root, _) = window("ask-voice-cancel");
+        let id = ask(&mut r, &root, "s1", &input());
+        let log = r.ui.questions.voice.fake();
+        click(&mut r, field_key(&id, 2));
+        space(&mut r, true, false);
+        space(&mut r, true, true);
+        said(&mut r, rustam_voice::Event::Interim("heard".into()));
+        key(&mut r, 0xff1b, None, Modifiers::default());
+        assert_eq!(log.borrow().last().map(String::as_str), Some("drop"), "Esc discards the hold");
+        assert_eq!((field(&r).text(), field(&r).editor.preedit()), (String::new(), None));
+        assert!(r.ui.ask_keys(), "and the field keeps the keyboard");
+        r.ui.questions.voice.push(rustam_voice::Event::Done(Some("late".into())), false);
+        r.ui.take_voice(&mut r.cx);
+        assert_eq!(field(&r).text(), "", "a discarded hold's late text is not inserted");
+        space(&mut r, false, false);
+        assert_eq!(field(&r).text(), "", "and the key's release types nothing");
+
+        space(&mut r, true, false);
+        space(&mut r, true, true);
+        click(&mut r, field_key(&id, 0));
+        assert_eq!(log.borrow().last().map(String::as_str), Some("drop"), "the keyboard going to another field discards the hold");
+        assert_eq!(field(&r).editor.preedit(), None);
+
+        click(&mut r, field_key(&id, 2));
+        space(&mut r, true, false);
+        space(&mut r, true, true);
+        r.ui.questions.voice.push(rustam_voice::Event::Done(Some("old".into())), true);
+        r.ui.take_voice(&mut r.cx);
+        assert_eq!(field(&r).text(), "", "an earlier hold's event is not this hold's");
+        said(&mut r, rustam_voice::Event::Failed { message: "Voice stream error: gone".into(), salvaged: Some("kept words".into()) });
+        assert_eq!(field(&r).text(), "kept words", "what was recognised before the error is inserted");
+        assert_eq!(toast(&mut r).as_deref(), Some("Voice stream error: gone"));
+        // The window loses the keyboard while the key is held: that is its release.
+        space(&mut r, true, false);
+        space(&mut r, true, true);
+        r.ui.event(InputEvent::KeyboardFocus(false), &mut r.cx);
+        assert_eq!(log.borrow().last().map(String::as_str), Some("release"));
     }
 }
