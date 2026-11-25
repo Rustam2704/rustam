@@ -277,6 +277,13 @@ pub struct Pasted {
     pub refused: Option<String>,
 }
 
+/// Rows of the shown screen (0 is the top row) whose last cell wraps into the next row (`Message::SnapshotWraps`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotWraps {
+    #[serde(default)]
+    pub lines: Vec<u16>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
