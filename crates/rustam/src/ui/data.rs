@@ -91,6 +91,14 @@ fn session_name(meta: &SessionMeta, live: Option<&LiveSession>, hub: Option<&str
     if prompt.is_empty() { meta.id.chars().take(8).collect() } else { prompt }
 }
 
+/// The grey line under a row's name, as the old hub's (`history_spec` and its open rows): a row that shows a name says
+/// Claude's title of the conversation there (rows named `rustam-7`, `rustam-8` are told apart by it); a row whose first
+/// line is the title already, or a conversation with nothing but its id for a title, says the last reply.
+fn second_line(meta: &SessionMeta, name: &str) -> String {
+    let title = clip(&meta.title, 120);
+    if title.is_empty() || meta.title == meta.id || clip(&meta.title, 80) == name { clip(&meta.last_text, 120) } else { title }
+}
+
 type LiveKey = (String, u32, String, Option<String>, bool);
 fn live_key(l: &LiveSession) -> LiveKey { (l.session_id.clone(), l.pid, l.status.clone(), l.name.clone(), l.agents) }
 
@@ -309,15 +317,16 @@ impl World {
                 let hub = self.session_names.get(&s.id).map(String::as_str);
                 let (mut status, wait_text) = session_status(live);
                 if let Some(over) = stream.as_ref().and_then(|m| m.get(&s.id)) { status = *over; }
-                let subtitle = wait_text.unwrap_or_else(|| clip(&s.last_text, 120));
+                let name = session_name(s, live, hub);
+                let subtitle = wait_text.unwrap_or_else(|| second_line(s, &name));
                 match owner {
                     Some(rid) => {
                         let info = self.rustam.get(rid);
                         let subtitle = match info { Some(i) => with_marks(Some(subtitle), i), None => subtitle };
                         // The tab runs a conversation of the store: its transcript is the store's (read and shown by "Read transcript").
-                        SessionRow { id: stable_id(rid), project_id: id, name: session_name(s, live, hub), subtitle, live: true, status, time: self.changed_ago(rid, now), terminal: Some(rid.to_string()), card: None, own: info.map(own_state), transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: None }
+                        SessionRow { id: stable_id(rid), project_id: id, name: name.clone(), subtitle, live: true, status, time: self.changed_ago(rid, now), terminal: Some(rid.to_string()), card: None, own: info.map(own_state), transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: None }
                     }
-                    None => SessionRow { id: stable_id(&s.id), project_id: id, name: session_name(s, live, hub), subtitle, live: live.is_some(), status,
+                    None => SessionRow { id: stable_id(&s.id), project_id: id, name, subtitle, live: live.is_some(), status,
                         time: ago(now, s.last_activity), terminal: None, card: None, own: None, transcript: Some(s.path.clone()), claude: Some(s.id.clone()), foreign_pid: live.map(|l| l.pid) },
                 }
             };
@@ -606,6 +615,18 @@ mod tests {
         assert_eq!(project_subtitle(Path::new("/home/someone/p"), "  ", home), "No summary yet — Regenerate with Claude");
         assert_eq!(project_subtitle(Path::new("/home/someone/p"), "Window shell", home), "Window shell");
         assert_eq!(project_subtitle(Path::new("/home/someone"), "my home", None), "my home");
+    }
+    /// The old hub's second line: under a name stands the conversation's title (Claude's, or the first request the index
+    /// gives for one), and a row that is its title already says the last reply.
+    #[test]
+    fn a_named_rows_second_line_is_the_title_and_a_titled_rows_is_the_last_reply() {
+        let m = meta("a", "/w", 1);
+        assert_eq!(second_line(&m, "rustam-7"), "title a", "rows named rustam-7, rustam-8 are told apart by the title");
+        assert_eq!(second_line(&m, "title a"), "last a", "the title is the first line already");
+        let bare = SessionMeta { title: "a".into(), ..meta("a", "/w", 1) };
+        assert_eq!(second_line(&bare, "rustam-7"), "last a", "an id is no title");
+        let none = SessionMeta { title: "  ".into(), ..meta("a", "/w", 1) };
+        assert_eq!(second_line(&none, "rustam-7"), "last a");
     }
     fn meta(id: &str, cwd: &str, hour: u32) -> SessionMeta {
         SessionMeta { id: id.into(), path: PathBuf::new(), cwd: cwd.into(), title: format!("title {id}"), name: String::new(), first_prompt: String::new(), last_text: format!("last {id}"),
