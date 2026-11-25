@@ -108,7 +108,8 @@ pub fn section_band(key: Key, section: super::icons::Section, name: &str) -> Nod
     let mut n = Node::new(key, Kind::Row);
     n.size.w = fill(); n.size.h = fixed(HEAD_H);
     n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
-    n.style.fill = Some(Fills { normal: rgba(22, 22, 22), hover: Some(rgba(30, 37, 41)), pressed: None, disabled: None, selected: None });
+    // `.section-band { background-color: #161616 }`, `#242424` under the pointer.
+    n.style.fill = Some(Fills { normal: rgba(22, 22, 22), hover: Some(rgba(0x24, 0x24, 0x24)), pressed: None, disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(name.into()), ..Behave::default() };
     let mut picture = Node::new(key.child_text("picture"), Kind::Leaf(Leaf::Image(ImageSpec { source: section.source(), tint: None, round: false })));
     picture.size.w = fixed(SECTION_PX); picture.size.h = fixed(SECTION_PX);
@@ -144,11 +145,29 @@ pub fn with_badge(mut row: Node, name: &str, icon: Option<&str>) -> Node {
 }
 /// A project's row of the full list (the list, its search results, the dragged row's ghost): `row_item` with the
 /// project's badge, 12 px in from both edges as the old hub's row (`sidebar.rs:712`).
+/// Its name is the old hub's `.project-name` (15 px, bold); under the pointer it is `#282828`, and chosen it is the
+/// accent with black words (`style.css`: `.sidebar row:hover`, `.sidebar row:selected { background-color: #1ba7e9;
+/// color: #000000 }`).
 pub fn project_row(key: Key, p: &super::model::ProjectRow, selected: bool) -> Node {
     let mut row = with_badge(row_item(key, &p.name, &p.subtitle, &p.time, p.status, selected, false), &p.name, p.icon.as_deref());
     row.style.padding.left = 12.0; row.style.padding.right = 12.0;
+    if let Some(fills) = &mut row.style.fill { fills.hover = Some(PROJECT_HOVER); fills.selected = Some(ACCENT); }
+    fn words(node: &mut Node, title: Key, selected: bool) {
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut node.kind {
+            for span in &mut spec.spans {
+                if node.key == title { span.size = 15.0; span.weight = 700; }
+                if selected { span.color = BG; }
+            }
+        }
+        for child in &mut node.children { words(child, title, selected); }
+    }
+    words(&mut row, key.child_text("title"), selected);
     row
 }
+/// The fill of a row of the project column under the pointer (the old hub's `.sidebar row:hover`, `.rail-button:hover`).
+pub const PROJECT_HOVER: Color = Color { r: 0x28, g: 0x28, b: 0x28, a: 255 };
+/// The fill of the chosen project's row in the rail (the old hub's `.rail-row.rail-selected`).
+pub const RAIL_SELECTED: Color = Color { r: 0x14, g: 0x38, b: 0x4a, a: 255 };
 /// A project in the rail: the badge and the status dot, no text.
 pub fn rail_badge(key: Key, title: &str, status: Status, selected: bool) -> Node {
     let mut n = rail_row(key, title, selected);

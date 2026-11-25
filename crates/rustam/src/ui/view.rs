@@ -4,7 +4,7 @@ use super::model::{Card, Model, SessionRow, Status, split_sections};
 use super::text::rgba;
 use super::data::stable_id;
 use super::columns::{Column, DIVIDER, FULL_MIN, MIN_WORK};
-use super::widgets::{BG, ACCENT, MUTED, TEXT, ROW_H, HEAD_H, TOP_H, Mark, divider, fill, fixed, icon_button, panel, project_row, rail_badge, rail_letters, row_item, section_band, section_header, text, text_button, vscroll, with_badge, with_mark};
+use super::widgets::{BG, ACCENT, MUTED, TEXT, ROW_H, HEAD_H, TOP_H, Mark, divider, fill, fixed, icon_button, panel, project_row, PROJECT_HOVER, RAIL_SELECTED, rail_badge, rail_letters, row_item, section_band, section_header, text, text_button, vscroll, with_badge, with_mark};
 
 pub const PROJECT_SCROLL: Key = Key(101);
 pub const SESSION_SCROLL: Key = Key(102);
@@ -140,7 +140,10 @@ fn project_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
             let p = &model.projects[i];
             let selected = state.selected_project == p.id;
             if rail {
-                out.push((ROW_H, with_badge(rail_badge(project_key(p.id), &p.name, p.status, selected), &p.name, p.icon.as_deref())));
+                let mut badge = with_badge(rail_badge(project_key(p.id), &p.name, p.status, selected), &p.name, p.icon.as_deref());
+                // The old hub's rail row: `#282828` under the pointer, `#14384a` chosen.
+                if let Some(fills) = &mut badge.style.fill { fills.hover = Some(PROJECT_HOVER); fills.selected = Some(RAIL_SELECTED); }
+                out.push((ROW_H, badge));
                 continue;
             }
             let mut row = project_row(project_key(p.id), p, selected);
@@ -161,7 +164,7 @@ fn archived_header(key: Key, count: usize, open: bool) -> Node {
     n.size.w = fill(); n.size.h = fixed(ARCHIVED_H);
     n.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
     n.style.padding.left = 12.0;
-    n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None });
+    n.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(PROJECT_HOVER), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None });
     n.behave = Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Arrow, tooltip: Some("Archived".into()), ..Behave::default() };
     n.children.push(super::theme_icons::symbol(key.child_text("icon"), "package-x-generic-symbolic", "", MUTED));
     let mut label = text(key.child_text("label"), format!("{count} {}", if open { "▾" } else { "▸" }), MUTED, 13.0, false);
@@ -507,7 +510,10 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let project_height = (state.viewport.h - rustam_tree::logical_px(head + strip_height, scale)).max(0);
     // With a query the results take the place of the sections; the rail ignores the query.
     let project_entries = if state.project_folded { project_rail_entries(model, state) } else { chrome.search_rows.take().unwrap_or_else(|| section_entries(model, state, &chrome.reorder.pinned)) };
-    project_children.push(vscroll(list_key, project_entries, project_offset, project_height, scale));
+    let mut project_list = vscroll(list_key, project_entries, project_offset, project_height, scale);
+    // The old hub's rail scrolls without a bar (`sidebar.rs:227`, `PolicyType::External`): a bar would lie over its badges.
+    if state.project_folded && let Kind::Scroll(spec) = &mut project_list.kind { spec.bar = false; }
+    project_children.push(project_list);
     project_children.extend(chrome.strip);
     if !state.projects_hidden {
         root.children.push(panel(Key::from_text("projects-panel"), Some(state.shown_columns().0.shown()), project_children));
@@ -695,6 +701,41 @@ pub(super) mod delegate_tests {
             assert_eq!((picture.size.w.rule, picture.size.h.rule), (rustam_tree::SizeRule::Fixed(44.0), rustam_tree::SizeRule::Fixed(44.0)));
             assert_eq!((band.flex.align, band.flex.justify), (Align::Center, Justify::Center), "{name}: centred");
         }
+    }
+    /// The rail of the projects scrolls without a bar (the old hub's `External` policy); the full list keeps its bar.
+    #[test]
+    fn the_project_rail_has_no_scroll_bar() {
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        let model = Model::sample();
+        for (folded, bar) in [(false, true), (true, false)] {
+            let tree = view(&model, &ViewState { project_folded: folded, ..ViewState::default() });
+            assert!(matches!(&find(&tree, PROJECT_SCROLL).unwrap().kind, Kind::Scroll(spec) if spec.bar == bar), "folded {folded}");
+        }
+    }
+    /// The old hub's project rows (`style.css`): the name 15 px bold; `#282828` under the pointer; the chosen row in the
+    /// list is the accent with black words, in the rail `#14384a`.
+    #[test]
+    fn a_project_row_is_chosen_and_hovered_as_the_old_hubs() {
+        let model = Model::sample();
+        let p = &model.projects[0];
+        let state = ViewState { selected_project: p.id, ..ViewState::default() };
+        let find = |entries: Vec<(f32, Node)>| entries.into_iter().map(|(_, n)| n).find(|n| n.key == project_key(p.id)).unwrap();
+        let row = find(section_entries(&model, &state, &crate::ui::reorder::Lane::default()));
+        let fills = row.style.fill.clone().unwrap();
+        assert_eq!((fills.hover, fills.selected, row.behave.selected), (Some(PROJECT_HOVER), Some(ACCENT), true));
+        fn spans(node: &Node, out: &mut Vec<(Key, rustam_tree::Span)>) {
+            if let Kind::Leaf(Leaf::Text(spec)) = &node.kind { out.extend(spec.spans.iter().map(|s| (node.key, s.clone()))); }
+            for c in &node.children { spans(c, out); }
+        }
+        let mut words = Vec::new(); spans(&row, &mut words);
+        assert!(words.len() >= 2 && words.iter().all(|(_, s)| s.color == BG), "black words on the accent: {words:?}");
+        let title = words.iter().find(|(k, _)| *k == project_key(p.id).child_text("title")).unwrap();
+        assert_eq!((title.1.size, title.1.weight), (15.0, 700));
+        let other = find(section_entries(&model, &ViewState { selected_project: u64::MAX, ..ViewState::default() }, &crate::ui::reorder::Lane::default()));
+        let mut words = Vec::new(); spans(&other, &mut words);
+        assert!(words.iter().all(|(_, s)| s.color != BG), "a row not chosen keeps its colours");
+        let rail = find(project_rail_entries(&model, &state)).style.fill.unwrap();
+        assert_eq!((rail.hover, rail.selected), (Some(PROJECT_HOVER), Some(RAIL_SELECTED)));
     }
     /// The archived projects' head is the old hub's 28 px flat row with its icon and "N ▸", and the rail leaves the
     /// archived projects out (`sidebar.rs:350`).
