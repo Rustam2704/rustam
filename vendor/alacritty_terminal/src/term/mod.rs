@@ -1573,12 +1573,30 @@ impl<T: EventListener> Handler for Term<T> {
 
         trace!("Erasing chars: count={}, col={}", count, cursor.point.column);
 
-        let start = cursor.point.column;
-        let end = cmp::min(start + count, Column(self.columns()));
+        let mut start = cursor.point.column;
+        let mut end = cmp::min(start + count, Column(self.columns()));
 
         // Cleared cells have current background color set.
         let bg = self.grid.cursor.template.bg;
         let line = cursor.point.line;
+
+        // rustam (vendor/PATCH.md): a wide character cut by an edge of the range is erased whole, as VTE, xterm and
+        // writing over it (`write_at_cursor`) do; otherwise its other half is left as a spacer without its character.
+        if end > start {
+            let row = &self.grid[line];
+            if start.0 > 0 && row[start].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                start -= 1;
+            }
+            if end.0 < self.columns() && row[end].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                end += 1;
+            }
+            // The wide character at the start of a row may have left a leading spacer at the end of the row above.
+            if start.0 == 0 && row[start].flags.contains(Flags::WIDE_CHAR) && line != self.topmost_line() {
+                let column = self.last_column();
+                self.grid[line - 1i32][column].flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
+            }
+        }
+
         self.damage.damage_line(line.0 as usize, start.0, end.0);
         let row = &mut self.grid[line];
         for cell in &mut row[start..end] {
