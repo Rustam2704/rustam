@@ -707,10 +707,14 @@ impl Pane {
                 self.core.reset();
                 self.unconsumed = true;
             }
-            // The session's answer to a text this node asked it to paste: a refusal is told as the original told it.
-            Message::Pasted(answer) => {
-                if let Some(why) = answer.refused { eprintln!("rustam: {why}"); }
-                else { self.scroll_to_bottom(); }
+            // The session's answer to a text this node asked it to paste (`behave.rs`).
+            Message::Pasted(answer) => self.paste_answered(answer.refused.as_deref()),
+            // A text another client asked for (`rustam-ctl paste`) went to the program: the bottom is shown, as after
+            // a paste of this node's own.
+            Message::TextPasted => self.scroll_to_bottom(),
+            // Rows whose wrap flag the snapshot's stream could not carry; they come before `SnapshotEnd`.
+            Message::SnapshotWraps(wraps) => {
+                if self.state == PaneState::Snapshot { self.core.set_wrapped(&wraps.lines); }
             }
             Message::Busy => self.apply(Ev::Busy, cx),
             Message::Refused(r) => self.apply(Ev::Refused(r.reason), cx),
