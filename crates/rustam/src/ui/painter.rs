@@ -108,6 +108,11 @@ impl Painter for CanvasPainter<'_, '_> {
         let (radius, width) = (self.device(radius), (stroke.width * self.scale120 as f32 / 120.0).max(1.0));
         self.canvas.with_clip(clip, |canvas| canvas.rounded_rect(app_rect(rect), radius, transparent, color(stroke.color, opacity), width));
     }
+    /// The line is as thick as the scale makes its logical width (1 px of the old hub's CSS is 1.5 px at 150 %).
+    fn underline(&mut self, rect: RectPx, stroke: &Stroke, opacity: f32) {
+        let h = rustam_tree::logical_px(stroke.width, self.scale120).clamp(1, rect.h.max(1));
+        self.fill(RectPx { x: rect.x, y: rect.y + rect.h - h, w: rect.w, h }, stroke.color, 0.0, opacity);
+    }
     /// `rect` is the content box of the leaf; the tree has already cut the drawing at the leaf's own edge (its padding
     /// stays drawable, as a CSS overflow is cut at the padding box).
     fn text(&mut self, rect: RectPx, spec: &TextSpec, opacity: f32) {

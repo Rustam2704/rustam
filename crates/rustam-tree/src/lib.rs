@@ -130,6 +130,8 @@ pub struct Edges {
 pub struct Style {
     pub fill: Option<Fills>,
     pub stroke: Option<Stroke>,
+    /// A line along the bottom edge only, over the fill (a CSS `border-bottom`: the old hub's row separators).
+    pub underline: Option<Stroke>,
     pub radius: f32,
     pub padding: Edges,
     pub opacity: f32,
@@ -139,6 +141,7 @@ impl Default for Style {
         Self {
             fill: None,
             stroke: None,
+            underline: None,
             radius: 0.0,
             padding: Edges::default(),
             opacity: 1.0,
