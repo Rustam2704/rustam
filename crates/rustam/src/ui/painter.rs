@@ -162,6 +162,15 @@ impl Painter for CanvasPainter<'_, '_> {
             square(self.canvas, clip, (x0, y0), side, pixmap, opacity);
             return;
         }
+        if let Some(chevron) = super::icons::Chevron::of(&spec.source) {
+            // A column's fold toggle: the old hub's drawn chevron at the leaf's side, centred, in the tint.
+            let side = rect.w.min(rect.h).max(1);
+            let (x0, y0) = (rect.x + (rect.w - side) / 2, rect.y + (rect.h - side) / 2);
+            let tint = spec.tint.unwrap_or(super::widgets::TEXT);
+            let Some(pixmap) = self.icons.as_deref_mut().and_then(|icons| icons.chevron(chevron, side as u32, [tint.r, tint.g, tint.b])) else { return };
+            square(self.canvas, clip, (x0, y0), side, pixmap, opacity * f32::from(tint.a) / 255.0);
+            return;
+        }
         if let ImageSource::Theme(text) = &spec.source && let Some((name, glyph)) = super::theme_icons::decode(text) {
             self.symbol(rect, clip, name, glyph, spec.tint.unwrap_or(super::widgets::TEXT), opacity);
             return;

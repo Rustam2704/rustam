@@ -118,10 +118,38 @@ impl Section {
 /// The first asset id of the sections' pictures (`Section::source`): ids of their own, as `usage::RING_ASSET`.
 const SECTION_ASSET: u64 = 0x5345_4354_0000;
 
+/// The chevron of a column's fold toggle: the old hub's `panel_icon` (`collapsible.rs:5-23`), one stroke of 2 units with
+/// round ends in a 20-unit box, pointing where the column goes (`Unfold`: `>`, `Fold`: `<`), in the button's colour.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Chevron { Fold, Unfold }
+impl Chevron {
+    /// The image source of the chevron (the painter asks `Cache::chevron` for it).
+    pub fn source(self) -> ImageSource { ImageSource::Raster(CHEVRON_ASSET + self as u64) }
+    /// The chevron a source made by `source` names; `None` for any other source.
+    pub fn of(source: &ImageSource) -> Option<Self> {
+        let ImageSource::Raster(id) = source else { return None };
+        [Self::Fold, Self::Unfold].into_iter().find(|c| CHEVRON_ASSET + *c as u64 == *id)
+    }
+    /// The old hub's drawing as an SVG: from the tail at (tail, 3.5) to the tip at (tip, 10) and back to (tail, 16.5).
+    fn svg(self) -> String {
+        let (tip, tail) = match self { Self::Unfold => (13.25, 6.75), Self::Fold => (6.75, 13.25) };
+        format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M{tail} 3.5L{tip} 10L{tail} 16.5" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##)
+    }
+}
+const CHEVRON_ASSET: u64 = 0x4348_4556_0000;
+
 /// The pictures made so far, the files found for the names, and how many files were opened to make them.
 #[derive(Default)]
-pub struct Cache { entries: HashMap<Key, Picture>, reads: usize, symbols: super::theme_icons::Cache, sections: HashMap<(Section, u32), Option<Pixmap>> }
+pub struct Cache { entries: HashMap<Key, Picture>, reads: usize, symbols: super::theme_icons::Cache, sections: HashMap<(Section, u32), Option<Pixmap>>, chevrons: HashMap<(Chevron, u32, [u8; 3]), Option<Pixmap>> }
 impl Cache {
+    /// The fold toggle's chevron `side` device pixels square in `colour`, made once per (chevron, side, colour).
+    pub fn chevron(&mut self, chevron: Chevron, side: u32, colour: [u8; 3]) -> Option<&Pixmap> {
+        self.chevrons.entry((chevron, side, colour)).or_insert_with(|| {
+            let mut drawn = svg(chevron.svg().as_bytes(), side.max(1), false)?;
+            super::theme_icons::recolour(&mut drawn, colour);
+            Some(drawn)
+        }).as_ref()
+    }
     /// The picture of `section` scaled to a square of `side` device pixels, made once per (section, side).
     pub fn section(&mut self, section: Section, side: u32) -> Option<&Pixmap> {
         self.sections.entry((section, side)).or_insert_with(|| scaled_png(section.bytes(), side)).as_ref()

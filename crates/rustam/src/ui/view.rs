@@ -448,6 +448,11 @@ const PLUS_W: f32 = 34.0;
 fn fold_button(key: &str, glyph: &str, tip: &str) -> Node {
     let mut n = header_button(key, glyph, tip);
     n.flex.justify = Justify::Center;
+    // The old hub's toggle shows its drawn chevron (`panel_icon`, 20 px) in the button's colour, not a letter: "›" opens.
+    let chevron = if glyph == "›" { super::icons::Chevron::Unfold } else { super::icons::Chevron::Fold };
+    let mut picture = Node::new(Key::from_text(key).child_text("label"), Kind::Leaf(Leaf::Image(ImageSpec { source: chevron.source(), tint: Some(TEXT), round: false })));
+    picture.size.w = fixed(20.0); picture.size.h = fixed(20.0);
+    n.children = vec![picture];
     n
 }
 /// The "+" of a column head, 34 px wide as the old hub's.
@@ -704,6 +709,28 @@ pub(super) mod delegate_tests {
             assert_eq!((picture.size.w.rule, picture.size.h.rule), (rustam_tree::SizeRule::Fixed(44.0), rustam_tree::SizeRule::Fixed(44.0)));
             assert_eq!((band.flex.align, band.flex.justify), (Align::Center, Justify::Center), "{name}: centred");
         }
+    }
+    /// A column's fold toggle shows the old hub's drawn chevron (20 px), pointing where the column goes, not a letter.
+    #[test]
+    fn the_fold_toggles_show_the_old_hubs_chevron() {
+        use crate::ui::icons::Chevron;
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        let model = Model::sample();
+        for (folded, chevron) in [(false, Chevron::Fold), (true, Chevron::Unfold)] {
+            let tree = view(&model, &ViewState { project_folded: folded, session_folded: folded, ..ViewState::default() });
+            for key in ["fold-projects", "fold-sessions"] {
+                let [picture] = find(&tree, Key::from_text(key)).unwrap().children.as_slice() else { panic!("{key}: the chevron alone") };
+                assert!(matches!(&picture.kind, Kind::Leaf(Leaf::Image(spec)) if Chevron::of(&spec.source) == Some(chevron)), "{key} folded {folded}");
+                assert_eq!(picture.size.w.rule, rustam_tree::SizeRule::Fixed(20.0));
+            }
+        }
+        let mut cache = crate::ui::icons::Cache::default();
+        let left = cache.chevron(Chevron::Fold, 20, [216, 216, 216]).cloned().expect("drawn");
+        let right = cache.chevron(Chevron::Unfold, 20, [216, 216, 216]).cloned().expect("drawn");
+        let ink = |p: &tiny_skia::Pixmap, x: u32, y: u32| p.pixel(x, y).map_or(0, |c| c.alpha());
+        // The tip of "<" is on the left at mid height, of ">" on the right; the tails the other way round.
+        assert!(ink(&left, 7, 10) > 128 && ink(&left, 13, 10) == 0, "<");
+        assert!(ink(&right, 13, 10) > 128 && ink(&right, 7, 10) == 0, ">");
     }
     /// The rail of the projects scrolls without a bar (the old hub's `External` policy); the full list keeps its bar.
     #[test]
