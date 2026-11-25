@@ -99,6 +99,23 @@ pub fn section_header(key: Key, label: &str, expanded: bool) -> Node {
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     n.children.push(text(key.child_text("label"), format!("{}  {}", if expanded { "▾" } else { "▸" }, label), MUTED, 11.0, false)); n
 }
+/// The side of a section band's picture (the old hub's `SECTION_PX`).
+pub const SECTION_PX: f32 = 44.0;
+/// The band of a project section (Pinned, Recent, All projects), the same node in the full list and in the rail: the
+/// old hub's `section-band` row (`sidebar.rs:658-681`, `375-387`): `HEAD_H` tall, the section's picture centred in it,
+/// no words (the name is the tooltip); the whole band folds the section.
+pub fn section_band(key: Key, section: super::icons::Section, name: &str) -> Node {
+    let mut n = Node::new(key, Kind::Row);
+    n.size.w = fill(); n.size.h = fixed(HEAD_H);
+    n.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
+    // `.section-band { background-color: #161616 }`, `#242424` under the pointer.
+    n.style.fill = Some(Fills { normal: rgba(22, 22, 22), hover: Some(rgba(0x24, 0x24, 0x24)), pressed: None, disabled: None, selected: None });
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(name.into()), ..Behave::default() };
+    let mut picture = Node::new(key.child_text("picture"), Kind::Leaf(Leaf::Image(ImageSpec { source: section.source(), tint: None, round: false })));
+    picture.size.w = fixed(SECTION_PX); picture.size.h = fixed(SECTION_PX);
+    n.children.push(picture);
+    n
+}
 /// A heading of a section that does not fold (the old hub's "Open" of the session column has no action): the band of
 /// `section_header` without its arrow, its hover and its click.
 pub fn section_title(key: Key, label: &str) -> Node {
@@ -120,15 +137,41 @@ fn rail_row(key: Key, title: &str, selected: bool) -> Node {
     n.behave = Behave { hover: true, click: true, selected, cursor: Cursor::Arrow, tab_stop: true, tooltip: Some(title.into()), ..Behave::default() };
     n
 }
-/// The badge of a project in place of the plain plate of a row's first child (the image of `row_item` and `rail_badge`).
+/// The badge of a project in place of the plain plate of a row's first child (the image of `row_item` and `rail_badge`),
+/// dimmed as the old hub's avatars of the project column (`icons::dimmed_source`).
 pub fn with_badge(mut row: Node, name: &str, icon: Option<&str>) -> Node {
     // The rail's badge stands in a stack with its dot over its corner (`rail_badge`): the picture is the first leaf down
     // the first children.
     let mut first = row.children.first_mut();
     while let Some(c) = first.take_if(|c| !matches!(c.kind, Kind::Leaf(_))) { first = c.children.first_mut(); }
-    if let Some(Kind::Leaf(Leaf::Image(spec))) = first.map(|c| &mut c.kind) { spec.source = super::icons::source(name, icon); }
+    if let Some(Kind::Leaf(Leaf::Image(spec))) = first.map(|c| &mut c.kind) { spec.source = super::icons::dimmed_source(name, icon); }
     row
 }
+/// A project's row of the full list (the list, its search results, the dragged row's ghost): `row_item` with the
+/// project's badge, 12 px in from both edges as the old hub's row (`sidebar.rs:712`).
+/// Its name is the old hub's `.project-name` (15 px, bold); under the pointer it is `#282828`, and chosen it is the
+/// accent with black words (`style.css`: `.sidebar row:hover`, `.sidebar row:selected { background-color: #1ba7e9;
+/// color: #000000 }`).
+pub fn project_row(key: Key, p: &super::model::ProjectRow, selected: bool) -> Node {
+    let mut row = with_badge(row_item(key, &p.name, &p.subtitle, &p.time, p.status, selected, true), &p.name, p.icon.as_deref());
+    row.style.padding.left = 12.0; row.style.padding.right = 12.0;
+    if let Some(fills) = &mut row.style.fill { fills.hover = Some(PROJECT_HOVER); fills.selected = Some(ACCENT); }
+    fn words(node: &mut Node, title: Key, selected: bool) {
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut node.kind {
+            for span in &mut spec.spans {
+                if node.key == title { span.size = 15.0; span.weight = 700; }
+                if selected { span.color = BG; }
+            }
+        }
+        for child in &mut node.children { words(child, title, selected); }
+    }
+    words(&mut row, key.child_text("title"), selected);
+    row
+}
+/// The fill of a row of the project column under the pointer (the old hub's `.sidebar row:hover`, `.rail-button:hover`).
+pub const PROJECT_HOVER: Color = Color { r: 0x28, g: 0x28, b: 0x28, a: 255 };
+/// The fill of the chosen project's row in the rail (the old hub's `.rail-row.rail-selected`).
+pub const RAIL_SELECTED: Color = Color { r: 0x14, g: 0x38, b: 0x4a, a: 255 };
 /// The status dot of a row: the film of the blinking dot for a working session or project, else the still disc.
 fn status_dot(key: Key, status: Status) -> Node { dot(key, if status == Status::Working { Dot::Blink } else { Dot::Disc(status_color(status)) }) }
 /// A project in the rail: the badge with the status dot over its bottom right corner, no text (the old hub's rail: the
