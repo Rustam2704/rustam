@@ -203,7 +203,7 @@ impl Ui {
             }
             List::Open => {
                 let s = self.model.sessions.iter().find(|s| s.id == held.id)?;
-                row_item(ghost_key(), &s.name, &s.subtitle, &s.time, s.status, false, false)
+                super::view::session_shape(row_item(ghost_key(), &s.name, &s.subtitle, &s.time, s.status, false, false), super::view::SESSION_ROW_H).1
             }
         };
         let k = 120.0 / self.state.scale120.max(1) as f32;

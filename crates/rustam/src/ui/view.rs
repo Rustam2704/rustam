@@ -175,15 +175,54 @@ fn archived_header(key: Key, count: usize, open: bool) -> Node {
     n.children.push(label);
     n
 }
-/// The rail of the session column: a row per session with letters (the headers are left out).
+/// The rail of the session column: the list's own entries in the same order and heights (the old hub's rail is the
+/// folded form of the list, `workspace.rs:479-514`, `collapsible.rs:25`): a session is its letters, a band keeps its
+/// picture, the fold of the delegates' runs keeps its place empty. Nothing moves up or down when the column folds.
 fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
-    let mut out = vec![(ROW_H,rail_letters(Key::from_text("overview"), "Overview", Status::Gone, state.selected_session.is_none()))];
-    for id in session_ring(model, state) {
-        if let Some(s) = model.sessions.iter().find(|s| s.id == id) { out.push((ROW_H,rail_letters(session_key(s.id), &s.name, s.status, state.selected_session == Some(s.id)))); }
+    // The overview has an empty place in the rail, as the fold of the runs (the old rail has no button for either).
+    let place = |key: Key, h: f32| { let mut n = Node::new(key, Kind::Row); n.size.w = fill(); n.size.h = fixed(h); (h, n) };
+    let tall = |mut n: Node| { n.size.h = fixed(SESSION_ROW_H); (SESSION_ROW_H, n) };
+    let mut out = vec![place(Key::from_text("overview"), OVERVIEW_ROW_H)];
+    let letters = |s: &SessionRow| tall(rail_letters(session_key(s.id), &s.name, s.status, state.selected_session == Some(s.id)));
+    let (open, saved, delegates) = column_groups(model, state);
+    out.push((HEAD_H, open_band()));
+    out.extend(open.into_iter().map(letters));
+    out.push((HEAD_H, sessions_band()));
+    if state.sessions_open { out.extend(saved.into_iter().map(letters)); }
+    if state.sessions_open && !delegates.is_empty() {
+        out.push(place(delegates_key(), SESSION_ROW_H));
+        if state.delegates_open { out.extend(delegates.into_iter().map(letters)); }
     }
-    for b in model.background.iter().filter(|b| b.project_id == state.selected_project) { out.push((ROW_H,rail_letters(background_key(b.id), &b.name, b.status, false))); }
+    let rows: Vec<_> = model.background.iter().filter(|b| b.project_id == state.selected_project).collect();
+    if !rows.is_empty() || model.background_total > 0 {
+        let mut band = section_header(Key::from_text("background-header"), "", true);
+        band.children.clear(); band.behave.tooltip = Some("Background".into());
+        out.push((HEAD_H, band));
+    }
+    for b in rows { out.push(tall(rail_letters(background_key(b.id), &b.name, b.status, false))); }
     out
 }
+/// The side of the picture of a band of the session column (`sidebar.rs:162`, `SECTION_PX`).
+const BAND_PICTURE: f32 = 44.0;
+/// A band of the session column as the old hub's (`workspace.rs:486-495`, `:528-535`, `style.css:94-95`): `HEAD_H` tall,
+/// the lighter ground of `.section-band` (`#242424` under the pointer when it folds), its picture alone in the middle and
+/// its tooltip. The same node in the list and in the rail.
+fn session_band(key: Key, picture: &str, tip: &str, folds: bool) -> Node {
+    let mut n = Node::new(key, Kind::Row);
+    n.size.w = fill(); n.size.h = fixed(HEAD_H);
+    n.flex.align = Align::Center; n.flex.justify = Justify::Center;
+    n.style.fill = Some(Fills { normal: rgba(22, 22, 22), hover: folds.then(|| rgba(36, 36, 36)), pressed: None, disabled: None, selected: None });
+    if folds { n.behave = rustam_tree::Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Arrow, ..rustam_tree::Behave::default() }; }
+    n.behave.tooltip = Some(tip.into());
+    let mut icon = super::theme_icons::symbol(key.child_text("picture"), picture, "", TEXT);
+    icon.size.w = fixed(BAND_PICTURE); icon.size.h = fixed(BAND_PICTURE);
+    n.children.push(icon);
+    n
+}
+/// The band of the open sessions: no fold (the old hub's `header:open` has no action).
+fn open_band() -> Node { session_band(Key::from_text("open-header"), super::theme_icons::SECTION_OPEN, "Open sessions", false) }
+/// The band of the saved conversations: it folds them (the old hub's `header:sessions`, `Action::ToggleSessions`).
+fn sessions_band() -> Node { session_band(sessions_header_key(), super::theme_icons::SECTION_CLOSED, "Closed sessions", true) }
 /// The sessions of the selected project in the order of the column (open, then saved while "Sessions" is open, then the
 /// delegates' runs while their fold is open too): what Ctrl+Tab and Ctrl+1..9 walk and the rail shows. A folded row is
 /// in neither.
@@ -222,19 +261,46 @@ fn note_row(key: Key, label: &str) -> Node {
     n.size.h = fixed(ROW_H); n.style.padding = Edges { left: 12.0, top: 12.0, right: 8.0, bottom: 0.0 };
     n
 }
+/// The height of a row of the session column (the old hub's `row_height`, `workspace.rs:33`: 58, the overview 44); the
+/// rail's rows are as high (`session_rail_entries`).
+pub(super) const SESSION_ROW_H: f32 = 58.0;
+pub(super) const OVERVIEW_ROW_H: f32 = 44.0;
+/// A row of `row_item` laid out as the old hub's session row (`workspace.rs:526-545`, `style.css:16`, `:51`): `h` high,
+/// no picture, the status mark first (in a place two dots wide, empty without one), the title bold (the overview's
+/// 16 px), the time last; 10 px in from the left.
+pub(super) fn session_shape(mut n: Node, h: f32) -> (f32, Node) {
+    let key = n.key;
+    n.size.h = fixed(h);
+    n.style.padding.left = 10.0;
+    n.children.retain(|c| c.key != key.child_text("icon"));
+    let overview = key == Key::from_text("overview");
+    if let Some(title) = n.children.iter_mut().find(|c| c.key == key.child_text("labels")).and_then(|l| l.children.iter_mut().find(|c| c.key == key.child_text("title")))
+        && let Kind::Leaf(Leaf::Text(spec)) = &mut title.kind {
+        for s in &mut spec.spans { s.weight = 700; if overview { s.size = 16.0; } }
+    }
+    // The column of the mark: the one of `row_item` when it holds a mark (not the time), else an empty one.
+    let right = key.child_text("right");
+    let marked = n.children.iter().find(|c| c.key == right).is_some_and(|r| r.children.iter().any(|c| c.key != key.child_text("time")));
+    let mut place = if marked { let at = n.children.iter().position(|c| c.key == right).unwrap_or(0); n.children.remove(at) } else { Node::new(key.child_text("mark"), Kind::Col) };
+    place.size.w = fixed(MARK_W); place.flex.align = Align::Center; place.flex.justify = Justify::Center;
+    n.children.insert(0, place);
+    (h, n)
+}
+/// The width of the place of a row's status mark: the old dot label's `min_chars(2)` in the 13 px font.
+const MARK_W: f32 = 18.0;
 fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     let mut out = Vec::new();
-    out.push((ROW_H,row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false)));
+    out.push(session_shape(row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false), OVERVIEW_ROW_H));
     let (open, saved, delegates) = column_groups(model, state);
     let row = |s: &SessionRow| {
         let mut item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
         // The old hub's tooltip of a session row is its first line (`workspace.rs:498`); a mark's tip takes its place below.
         item.behave.tooltip = Some(s.name.clone());
-        (ROW_H,match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item })
+        session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H)
     };
     // "Open" is there always, with nothing under it too, as "Sessions" below (the old hub's `workspace.rs:402` puts its
     // band before it looks at the tabs).
-    out.push((HEAD_H,super::widgets::section_title(Key::from_text("open-header"), "Open")));
+    out.push((HEAD_H,open_band()));
     // The open rows are dragged to a new place (the order of the tabs); the line shows where a drop would put the row.
     out.extend(open.into_iter().map(|s| {
         let (h, mut item) = row(s);
@@ -244,11 +310,13 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     // "Sessions" folds the saved conversations and the delegates' runs with their own fold (the old hub's rule: the fold
     // of the runs is there only while "Sessions" is open); both are folded until clicked. The header is there always, with
     // nothing under it too (the old hub's `workspace.rs:448`).
-    out.push((HEAD_H,section_header(sessions_header_key(), "Sessions", state.sessions_open)));
+    out.push((HEAD_H,sessions_band()));
     if state.sessions_open { out.extend(saved.into_iter().map(&row)); }
     if state.sessions_open && !delegates.is_empty() {
         let label = format!("{} Delegate runs ({})", if state.delegates_open { "▾" } else { "▸" }, delegates.len());
-        out.push((ROW_H,plain_row(delegates_key(), &label, None)));
+        let mut fold = plain_row(delegates_key(), &label, None);
+        fold.size.h = fixed(SESSION_ROW_H);
+        out.push((SESSION_ROW_H, fold));
         if state.delegates_open { out.extend(delegates.into_iter().map(&row)); }
     }
     let rows: Vec<_> = model.background.iter().filter(|b| b.project_id == state.selected_project).collect();
@@ -257,7 +325,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     for b in rows {
         let mut item = row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false);
         item.behave.tooltip = Some(b.name.clone());
-        out.push((ROW_H,item));
+        out.push(session_shape(item, SESSION_ROW_H));
     }
     out
 }
@@ -610,12 +678,14 @@ pub(super) mod delegate_tests {
     }
     fn keys(entries: &[(f32, Node)]) -> Vec<Key> { entries.iter().map(|(_, n)| n.key).collect() }
     struct Rig { ui: Ui, cx: Cx }
+    const RIG_H: i32 = 1500;
     fn rig(model: Model) -> Rig {
         let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
         // "Sessions" open: the saved rows and the fold of the runs are listed.
         ui.state.sessions_open = true;
         let mut cx = Cx::default();
-        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        // High enough for the sample's 15 open rows of 58 px and the saved ones under them to be laid out.
+        ui.resize(Size { w: 1405, h: RIG_H as u32 }, 120, &mut cx);
         Rig { ui, cx }
     }
     fn press(r: &mut Rig, k: Key, button: u32) {
@@ -789,16 +859,81 @@ pub(super) mod delegate_tests {
         let rail = project_rail_entries(&model, &state);
         assert!(!rail.iter().any(|(_, n)| n.key == key || n.key == project_key(model.projects[3].id)), "no archived band or row in the rail");
     }
+    /// The picture of the band `key` in `entries`, by its theme name.
+    fn band_picture(entries: &[(f32, Node)], key: Key) -> Option<String> {
+        let band = entries.iter().map(|(_, n)| n).find(|n| n.key == key)?;
+        let Kind::Leaf(Leaf::Image(spec)) = &band.children.first()?.kind else { return None };
+        let ImageSource::Theme(text) = &spec.source else { return None };
+        crate::ui::theme_icons::decode(text).map(|(name, _)| name.to_owned())
+    }
+    /// The old hub's bands of the session column (`workspace.rs:486-495`, `:528-535`): its pictures alone, no words, the
+    /// tooltips "Open sessions" and "Closed sessions"; the open band has no action and no highlight.
     #[test]
-    fn the_open_heading_has_no_arrow_no_hover_and_no_click() {
+    fn the_session_bands_are_the_old_pictures_with_their_tooltips() {
         let model = Model::sample();
         let entries = session_entries(&model, &ViewState::default(), &crate::ui::reorder::Lane::default());
         let key = Key::from_text("open-header");
-        assert_eq!(label(&entries, key).as_deref(), Some("Open"), "no arrow: it does not fold");
+        assert_eq!(band_picture(&entries, key).as_deref(), Some(crate::ui::theme_icons::SECTION_OPEN));
+        assert_eq!(band_picture(&entries, sessions_header_key()).as_deref(), Some(crate::ui::theme_icons::SECTION_CLOSED));
+        assert_eq!(label(&entries, key), None, "no words");
         let head = entries.iter().map(|(_, n)| n).find(|n| n.key == key).unwrap();
         assert!(!head.behave.hover && !head.behave.click && head.style.fill.as_ref().is_some_and(|f| f.hover.is_none()), "no action, no highlight");
-        // The folding headings keep theirs.
-        assert!(label(&entries, Key::from_text("sessions-header")).is_some_and(|l| l.starts_with('▸')));
+        assert_eq!(head.behave.tooltip.as_deref(), Some("Open sessions"));
+        // The folding band keeps its click and its highlight.
+        let sessions = entries.iter().map(|(_, n)| n).find(|n| n.key == sessions_header_key()).unwrap();
+        assert!(sessions.behave.click && sessions.behave.hover);
+        assert_eq!(sessions.behave.tooltip.as_deref(), Some("Closed sessions"));
+    }
+    /// A session row is the old hub's (`workspace.rs:33`, `:526-545`): 58 px (the overview 44), no picture, the status
+    /// mark first, the title bold (the overview's 16 px); a saved row keeps its time last.
+    #[test]
+    fn a_session_row_is_the_old_rows_shape_and_height() {
+        let model = Model::sample();
+        let state = ViewState { sessions_open: true, ..ViewState::default() };
+        let entries = session_entries(&model, &state, &crate::ui::reorder::Lane::default());
+        let get = |k: Key| entries.iter().find(|(_, n)| n.key == k).unwrap();
+        let (h, overview) = get(Key::from_text("overview"));
+        assert_eq!(*h, OVERVIEW_ROW_H);
+        let title = |n: &Node| { let labels = n.children.iter().find(|c| c.key == n.key.child_text("labels")).unwrap(); let Kind::Leaf(Leaf::Text(s)) = &labels.children[0].kind else { panic!() }; (s.spans[0].weight, s.spans[0].size) };
+        assert_eq!(title(overview), (700, 16.0));
+        let live = model.sessions.iter().find(|s| s.project_id == 0 && s.live && s.status == Status::Done).unwrap();
+        let (h, row) = get(session_key(live.id));
+        assert_eq!(*h, SESSION_ROW_H);
+        assert!(row.children.iter().all(|c| c.key != row.key.child_text("icon")), "no picture");
+        assert_eq!(row.children[0].key, row.key.child_text("right"), "the mark first");
+        assert!(row.children[0].children.iter().any(|c| c.key == row.key.child_text("dot")));
+        assert_eq!(title(row), (700, 13.0));
+        let saved = model.sessions.iter().find(|s| s.project_id == 0 && !s.live).unwrap();
+        let (_, row) = get(session_key(saved.id));
+        assert_eq!(row.children[0].key, row.key.child_text("mark"), "an empty place without a mark");
+        assert_eq!(row.children.last().map(|c| c.key), Some(row.key.child_text("right")), "the time last");
+    }
+    /// The owner's "the sections jump when the column folds": the rail has the list's entries, keys and heights in the
+    /// same order (the bands with their pictures, the fold of the runs as an empty place), for every fold of the column.
+    #[test]
+    fn the_session_rail_keeps_every_band_and_row_at_the_height_of_the_list() {
+        let mut model = with_delegates();
+        model.background.push(crate::ui::model::BgRow { id: 1, project_id: 0, name: "bg".into(), subtitle: String::new(), time: String::new(), status: Status::Working, job: "job".into() });
+        let lane = crate::ui::reorder::Lane::default();
+        for (sessions_open, delegates_open) in [(false, false), (true, false), (true, true)] {
+            let state = ViewState { sessions_open, delegates_open, ..ViewState::default() };
+            let full: Vec<_> = session_entries(&model, &state, &lane).iter().map(|(h, n)| (*h, n.key)).collect();
+            let rail: Vec<_> = session_rail_entries(&model, &state).iter().map(|(h, n)| (*h, n.key)).collect();
+            assert_eq!(rail, full, "sessions open {sessions_open}, runs open {delegates_open}");
+        }
+        let state = ViewState { sessions_open: true, ..ViewState::default() };
+        let rail = session_rail_entries(&model, &state);
+        assert_eq!(band_picture(&rail, sessions_header_key()).as_deref(), Some(crate::ui::theme_icons::SECTION_CLOSED), "the band keeps its picture");
+        let place = rail.iter().map(|(_, n)| n).find(|n| n.key == delegates_key()).unwrap();
+        assert!(place.children.is_empty() && !place.behave.click, "the fold of the runs is an empty place in the rail");
+        let overview = rail.iter().map(|(_, n)| n).find(|n| n.key == Key::from_text("overview")).unwrap();
+        assert!(overview.children.is_empty() && !overview.behave.click, "so is the overview");
+        // A session: its old letters in the dimmed colour and its status dot beside them.
+        let s = model.sessions.iter().find(|s| s.project_id == 0 && s.live && s.status != Status::Gone).unwrap();
+        let row = rail.iter().map(|(_, n)| n).find(|n| n.key == session_key(s.id)).unwrap();
+        let Kind::Leaf(Leaf::Text(spec)) = &row.children[0].kind else { panic!("letters first") };
+        assert_eq!((spec.spans[0].text.as_str(), spec.spans[0].color, spec.spans[0].weight), (crate::ui::widgets::abbreviation(&s.name).as_str(), MUTED, 700));
+        assert_eq!(row.children[1].key, session_key(s.id).child_text("dot"), "the dot beside the letters");
     }
     #[test]
     fn a_project_without_sessions_still_has_the_open_and_sessions_headings() {
@@ -854,16 +989,14 @@ pub(super) mod delegate_tests {
         assert!(ks.contains(&sessions_header_key()) && ks.contains(&session_key(0)) && ks.contains(&session_key(102)));
         for id in [6, 12, 100, 101] { assert!(!ks.contains(&session_key(id)), "{id} is folded"); }
         assert!(!ks.contains(&delegates_key()), "no fold of the runs while \"Sessions\" is folded");
-        assert_eq!(label(&session_entries(&model, &folded, &lane), sessions_header_key()).as_deref(), Some("▸  Sessions"));
         let ring = session_ring(&model, &folded);
         assert!(ring.contains(&102) && ring.iter().all(|id| ![6, 12, 100, 101].contains(id)), "{ring:?}");
         assert!(!keys(&session_rail_entries(&model, &folded)).contains(&session_key(12)));
         let open = ViewState { sessions_open: true, ..ViewState::default() };
-        assert_eq!(label(&session_entries(&model, &open, &lane), sessions_header_key()).as_deref(), Some("▾  Sessions"));
         assert_eq!(&session_ring(&model, &open)[ring.len()..], &[6, 12], "open: the saved rows follow the open ones");
         // A project with no saved conversation and no run has the header too (the old hub pushed it always).
         let bare = Model { sessions: Vec::new(), ..model };
-        assert_eq!(label(&session_entries(&bare, &open, &lane), sessions_header_key()).as_deref(), Some("▾  Sessions"));
+        assert!(keys(&session_entries(&bare, &open, &lane)).contains(&sessions_header_key()));
     }
     #[test]
     fn a_click_on_sessions_and_the_script_step_fold_it_and_another_project_keeps_it() {
@@ -910,10 +1043,10 @@ pub(super) mod delegate_tests {
         let mut r = rig(with_delegates());
         r.ui.rebuild(&mut r.cx);
         let panel = r.ui.laid.get(Key::from_text("sessions-panel")).unwrap().rect;
-        r.cx.take_marks(Rect::new(0, 0, 1405, 942));
+        r.cx.take_marks(Rect::new(0, 0, 1405, RIG_H));
         press(&mut r, delegates_key(), 0x110);
         assert!(r.ui.state.delegates_open && r.ui.laid.get(session_key(100)).is_some());
-        let marks = r.cx.take_marks(Rect::new(0, 0, 1405, 942));
+        let marks = r.cx.take_marks(Rect::new(0, 0, 1405, RIG_H));
         assert!(!marks.is_empty());
         for m in &marks { assert!(m.x0 >= panel.x && m.x1 <= panel.x + panel.w, "{m:?} is outside the session column {panel:?}"); }
         press(&mut r, delegates_key(), 0x110);

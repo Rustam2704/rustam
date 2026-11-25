@@ -116,15 +116,6 @@ pub fn section_band(key: Key, section: super::icons::Section, name: &str) -> Nod
     n.children.push(picture);
     n
 }
-/// A heading of a section that does not fold (the old hub's "Open" of the session column has no action): the band of
-/// `section_header` without its arrow, its hover and its click.
-pub fn section_title(key: Key, label: &str) -> Node {
-    let mut n = section_header(key, label, true);
-    n.behave = Behave::default();
-    if let Some(Fills { hover, .. }) = &mut n.style.fill { *hover = None; }
-    n.children = vec![text(key.child_text("label"), label, MUTED, 11.0, false)];
-    n
-}
 pub fn status_color(status: Status) -> Color {
     match status { Status::Working => rgba(232, 197, 71), Status::Blocked => rgba(240, 138, 60), Status::Done => rgba(82, 200, 120), Status::Gone => rgba(105, 111, 117), Status::Idle => rgba(27, 167, 233) }
 }
@@ -233,21 +224,36 @@ pub fn spinner(key: Key) -> Node {
 }
 /// The side of a button's spinner (GTK's spinner of 16 px).
 pub const SPINNER: f32 = 16.0;
-/// A session in the rail: two or three letters of its name, in the colour of its status.
+/// A session in the rail as the old hub's (`workspace.rs:497-503`, `style.css:53`, `.rail-abbr`): its letters in the
+/// dimmed colour, bold, and its status dot beside them (3 px apart, blinking while it works), both in the middle.
 pub fn rail_letters(key: Key, title: &str, status: Status, selected: bool) -> Node {
     let mut n = rail_row(key, title, selected);
-    n.style.padding.left = 8.0;
-    let color = if status == Status::Gone { MUTED } else { status_color(status) };
-    n.children.push(text(key.child_text("letters"), abbreviation(title), color, 13.0, false));
-    // The old hub's rail row: the letters, then the row's dot (`workspace.rs:500-502`); a working one blinks.
-    if status != Status::Gone { n.flex.gap = 3.0; n.children.push(status_dot(key.child_text("dot"), status)); }
+    n.flex.gap = 3.0; n.flex.justify = Justify::Center;
+    n.style.padding = Edges { left: 2.0, top: 0.0, right: 2.0, bottom: 0.0 };
+    let mut letters = text(key.child_text("letters"), abbreviation(title), MUTED, 13.0, false);
+    if let Kind::Leaf(Leaf::Text(spec)) = &mut letters.kind { for s in &mut spec.spans { s.weight = 700; } }
+    n.children.push(letters);
+    if status != Status::Gone {
+        let look = if status == Status::Working { Dot::Blink } else { Dot::Disc(status_color(status)) };
+        n.children.push(dot(key.child_text("dot"), look));
+    }
     n
 }
-/// The first letters of up to three words; one word gives its first two.
+/// The old hub's letters of a session in the rail (`workspace.rs:12-26`, `session_abbr`): a trailing number keeps its
+/// last two digits and the words before it give the rest of three places (two without a number) by their first letters,
+/// one word without a number gives its first two; all lowercase ("setup-12" → "s12", "claude-hub" → "ch").
 pub fn abbreviation(name: &str) -> String {
-    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let letters: String = if words.len() >= 2 { words.iter().take(3).filter_map(|w| w.chars().next()).collect() } else { words.first().map(|w| w.chars().take(2).collect()).unwrap_or_default() };
-    letters.to_uppercase()
+    let name = name.trim();
+    let digit_start = name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let (base, number) = if digit_start < name.len() { (name[..digit_start].trim_end_matches(['-', '_', ' ']), &name[digit_start..]) } else { (name, "") };
+    let number = if number.len() > 2 { &number[number.len() - 2..] } else { number };
+    let slots = if number.is_empty() { 2 } else { 3 - number.len() };
+    let words: Vec<_> = base.split(['-', '_', '.', ' ']).filter(|w| !w.is_empty()).collect();
+    let mut letters: String = words.iter().filter_map(|w| w.chars().next()).take(slots).collect();
+    if number.is_empty() && letters.chars().count() < slots && let Some(first) = words.first() {
+        letters.extend(first.chars().skip(1).take(slots - letters.chars().count()));
+    }
+    format!("{}{number}", letters.to_lowercase())
 }
 pub fn row_item(key: Key, title: &str, subtitle: &str, trailing: &str, status: Status, selected: bool, animated: bool) -> Node {
     let mut n = Node::new(key, Kind::Row);
