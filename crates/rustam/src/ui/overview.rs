@@ -196,6 +196,38 @@ fn button(key: Key, value: &str, on: bool, off: Option<&str>) -> Node {
         Some(why) => { let mut n = dimmed(n); n.behave.tooltip = Some(why.to_owned()); n }
     }
 }
+/// An icon alone on a flat button (the old hub's `add_css_class("flat")` with an icon child): no box until the pointer
+/// is on it; `w` wide, as tall as the page's buttons, the icon `side` square in the middle; `tip` its tooltip, or the
+/// reason it is dimmed (`off`).
+fn flat_icon(key: Key, name: &str, glyph: &str, w: f32, side: f32, tip: &str, off: Option<&str>) -> Node {
+    let mut n = super::theme_icons::with_symbol(button(key, glyph, false, off), name);
+    n.size.w = fixed(w); n.style.padding.left = 0.0;
+    if let Some(fills) = &mut n.style.fill { fills.normal = Color { a: 0, ..fills.normal }; }
+    for child in &mut n.children { if matches!(child.kind, Kind::Leaf(Leaf::Image(_))) { child.size.w = fixed(side); child.size.h = fixed(side); } }
+    if off.is_none() { n.behave.tooltip = Some(tip.into()); }
+    n
+}
+/// The colour of the icon of an icon button.
+fn tint_icon(n: &mut Node, color: Color) {
+    for child in &mut n.children { if let Kind::Leaf(Leaf::Image(spec)) = &mut child.kind { spec.tint = Some(color); } }
+}
+/// The old hub's "Pin" (`project_page.rs:307-315`): a toggle with the nail of the pinned section, 31 px, in its own
+/// colours, at 45 % while the project is not pinned; its tooltip says what a click does ("Pin" / "Unpin").
+/// GTK's button around the pin's 31 px image: 5 px above and below (10 px at the sides).
+const PIN_H: f32 = 41.0;
+fn pin_button(pinned: bool, off: Option<&str>) -> Node {
+    let mut n = super::theme_icons::with_symbol(button(pin_key(), "⚲", pinned, off), super::theme_icons::PIN);
+    n.size.w = fixed(51.0); n.size.h = fixed(PIN_H); n.style.padding.left = 0.0;
+    for child in &mut n.children {
+        if let Kind::Leaf(Leaf::Image(spec)) = &mut child.kind {
+            child.size.w = fixed(31.0); child.size.h = fixed(31.0);
+            let base = spec.tint.unwrap_or(super::widgets::TEXT);
+            spec.tint = Some(Color { a: if pinned { 255 } else { 115 }, ..base });
+        }
+    }
+    if off.is_none() { n.behave.tooltip = Some(if pinned { "Unpin" } else { "Pin" }.into()); }
+    n
+}
 /// Why a project with no folder cannot do what needs one (the reference's own words, `conversation.rs`).
 const NO_FOLDER: &str = "the project has no folder";
 fn row(key: &str, gap: f32) -> Node {
@@ -254,16 +286,17 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     });
     // The old hub's `project_controls` (a flow of Pin, Archive and the trash beside the title, `project_page.rs:304-323`).
     let mut controls = flow("ov-controls", 12.0);
-    controls.children.push(button(pin_key(), if p.pinned { "Unpin" } else { "Pin" }, p.pinned, off));
+    controls.children.push(pin_button(p.pinned, off));
     controls.children.push(button(archive_key(), if p.archived { "Unarchive" } else { "Archive" }, p.archived, off));
     // "Delete" (`delete.rs`): without the right to delete it is dimmed, says why and still takes the click, to say why.
-    let mut delete = button(delete_key(), "✕", false, delete_off);
-    if delete_off.is_some() { delete.behave.disabled = false; delete.behave.click = true; }
-    // The old hub's button is the theme's `user-trash-symbolic` alone (`project_page.rs:320-323`), with its tooltip.
-    let mut delete = super::theme_icons::with_symbol(delete, "user-trash-symbolic");
-    delete.size.w = fixed(34.0); delete.style.padding.left = 0.0;
-    if delete_off.is_none() { delete.behave.tooltip = Some("Move the project folder to the Trash and its session history to the hub trash".into()); }
+    // The old hub's button is the theme's `user-trash-symbolic` alone on a flat button, red (`destructive-action`;
+    // dimmed it is grey, `style.css:103`), with its tooltip (`project_page.rs:320-323`).
+    let mut delete = flat_icon(delete_key(), "user-trash-symbolic", "✕", 34.0, super::theme_icons::SIZE, "Move the project folder to the Trash and its session history to the hub trash", delete_off);
+    if delete_off.is_some() { delete.behave.disabled = false; delete.behave.click = true; } else { tint_icon(&mut delete, super::widgets::DANGER); }
     controls.children.push(delete);
+    // A line of a GTK flow box is as tall as its tallest child and the others fill it: Archive and the trash are as tall
+    // as the pin.
+    for button in &mut controls.children { button.size.h = fixed(PIN_H); }
     // The buttons take one line of theirs and the title the rest (its name ends in "…"). Narrower than that, the title
     // gives up its room first (as before) and then the buttons, which go on to more lines (their labels end in "…",
     // so the tree may narrow them).
@@ -277,7 +310,8 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     path.behave.click = true; path.behave.hover = true; path.behave.cursor = rustam_tree::Cursor::Arrow;
     place.children.push(path);
     let no_folder = p.dir.as_os_str().is_empty().then_some(NO_FOLDER);
-    place.children.push(button(folder_key(), "Open folder", false, no_folder));
+    // The old hub's "Open folder" is Dolphin's folder icon, 20 px, alone on a flat button (`project_page.rs:416-419`).
+    place.children.push(flat_icon(folder_key(), super::theme_icons::FOLDER, "▭", 40.0, 20.0, "Open folder", no_folder));
     col.children.push(place);
 
     col.children.push(label("ov-summary-label", "Summary"));
@@ -303,7 +337,8 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
     if let rustam_tree::SizeRule::Fixed(w) = regenerate.size.w.rule { regenerate.size.w = fixed(w + super::widgets::SPINNER + 6.0); }
     if running { regenerate.children.insert(0, super::widgets::spinner(regenerate_key().child_text("spinner"))); }
     tools.children.push(regenerate);
-    tools.children.push(button(reference_key(), "Copy reference", false, None));
+    // The old hub's "Copy reference" is the chain link, 16 px, alone on a flat button (`project_page.rs:518-524`).
+    tools.children.push(flat_icon(reference_key(), super::theme_icons::LINK, "⛓", 36.0, 16.0, "Copy reference", None));
     tools.children.push(button(send_key(), "Send to session", false, None));
     col.children.push(tools);
 
@@ -919,7 +954,7 @@ mod tests {
         let idle = rects(&r);
         // the room kept for the spinner is shared by both sides: half of it stands before the idle label
         let label_x = |r: &Rig| r.ui.laid.get(regenerate_key().child_text("label")).expect("the label").rect.x;
-        let (plain, idle_x) = (r.ui.laid.get(reference_key().child_text("label")).expect("a label").rect.x - idle[1].x, label_x(&r) - idle[0].x);
+        let (plain, idle_x) = (r.ui.laid.get(send_key().child_text("label")).expect("a label").rect.x - idle[2].x, label_x(&r) - idle[0].x);
         assert!((idle_x - plain - 11).abs() <= 1, "the idle label stands {idle_x} px in, a plain button's {plain} px");
         click(&mut r, regenerate_key());
         assert_eq!(started.borrow().len(), 1);
@@ -980,7 +1015,27 @@ mod tests {
         let colour = |n: &Node| match &n.kind { Kind::Leaf(Leaf::Text(spec)) => spec.spans[0].color, _ => panic!("not a text") };
         let page_node = page(&p, &r.ui.overview, None, None);
         assert_eq!(find(&page_node, folder_key()).and_then(|n| n.behave.tooltip.as_deref()), Some(NO_FOLDER));
-        assert!(find(&page_node, pin_key()).is_some_and(|n| n.behave.tooltip.is_none() && !n.behave.disabled), "a working button has no reason");
+        // The old hub's icons stand where it had them, at its sizes: the nail (31 px, 45 % unpinned), the red trash, the
+        // folder (20 px), the chain link (16 px); no text in place of any.
+        let mut q = p.clone(); q.dir = r.ui.model.projects[0].dir.clone(); q.pinned = false;
+        let unpinned = page(&q, &r.ui.overview, None, None);
+        let icon_of = |key: Key| -> (String, f32, Color) {
+            let n = find(&unpinned, key).expect("the button");
+            n.children.iter().find_map(|c| match &c.kind {
+                Kind::Leaf(Leaf::Image(spec)) => match &spec.source { rustam_tree::ImageSource::Theme(t) => super::super::theme_icons::decode(t).map(|(name, _)| (name.to_owned(), match c.size.w.rule { SizeRule::Fixed(w) => w, _ => 0.0 }, spec.tint.unwrap_or(TEXT))), _ => None },
+                _ => None,
+            }).unwrap_or_else(|| panic!("{key:?} has an icon"))
+        };
+        let (name, side, tint) = icon_of(pin_key());
+        assert_eq!((name.as_str(), side, tint.a), (super::super::theme_icons::PIN, 31.0, 115));
+        assert_eq!(icon_of(delete_key()), ("user-trash-symbolic".to_owned(), 16.0, super::super::widgets::DANGER));
+        assert_eq!(icon_of(folder_key()).0.as_str(), super::super::theme_icons::FOLDER);
+        assert_eq!(icon_of(folder_key()).1, 20.0);
+        assert_eq!((icon_of(reference_key()).0.as_str(), icon_of(reference_key()).1), (super::super::theme_icons::LINK, 16.0));
+        assert_eq!(find(&unpinned, reference_key()).and_then(|n| n.behave.tooltip.as_deref()), Some("Copy reference"));
+        // The old hub's pin, a picture alone, says what a click does.
+        assert!(find(&page_node, pin_key()).is_some_and(|n| n.behave.tooltip.as_deref() == Some(if p.pinned { "Unpin" } else { "Pin" }) && !n.behave.disabled), "a working button has no reason");
+        assert!(find(&page_node, archive_key()).is_some_and(|n| n.behave.tooltip.is_none() && !n.behave.disabled), "a working button has no reason");
         // The summary's text is the window's (#d8d8d8), the labels the old hub's dimmed grey (#8a8a8a).
         p.summary = "s".into();
         let page_node = page(&p, &r.ui.overview, None, None);

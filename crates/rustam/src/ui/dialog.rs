@@ -354,6 +354,15 @@ pub(super) fn button_with(key: Key, label: &str, danger: bool, focused: bool) ->
     n.children.push(text(key.child_text("label"), label, if danger { super::widgets::DANGER } else { TEXT }, 13.0, false));
     n
 }
+/// The old hub's `suggested-action` button (Create, Start, the reader's Send; `style.css:10-11`): the accent with black
+/// text, lighter under the pointer.
+pub(super) fn suggested(mut n: Node) -> Node {
+    if let Some(fills) = &mut n.style.fill { fills.normal = ACCENT; fills.hover = Some(rgba(0x52, 0xbf, 0xf1)); fills.disabled = Some(rgba(18, 70, 96)); }
+    for child in &mut n.children {
+        if let Kind::Leaf(Leaf::Text(spec)) = &mut child.kind { for s in &mut spec.spans { s.color = rgba(0, 0, 0); } }
+    }
+    n
+}
 /// One of two buttons of a choice (the program of a new session): the chosen one is filled.
 fn choice(k: usize, label: &str, chosen: bool, focused: bool) -> Node {
     let mut n = button(k, label, false, focused);
@@ -459,7 +468,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
                 col.children.push(e);
             }
             buttons.push(button(0, "Cancel", false, form.focus == 3));
-            buttons.push(button(1, form.start_label(), false, form.focus == 4));
+            buttons.push(suggested(button(1, form.start_label(), false, form.focus == 4)));
         }
         Dialog::NewProject(form) => {
             col.children.push(text(dialog_key().child_text("title"), "New project", TEXT, 16.0, false));
@@ -482,7 +491,7 @@ pub fn branch(dialog: &Dialog, viewport: SizePx, scale120: u32) -> Node {
                 col.children.push(wrapped(dialog_key().child_text("denied"), why, rgba(240, 138, 60)));
             }
             buttons.push(button(0, "Cancel", false, form.focus == 3));
-            let create = button(1, form.create_label(), false, form.focus == 4);
+            let create = suggested(button(1, form.create_label(), false, form.focus == 4));
             buttons.push(if form.denied.is_some() { super::view::dimmed(create) } else { create });
         }
     }
@@ -645,6 +654,22 @@ mod tests {
             Button { label: "Cancel".into(), act: DialogAct::Close, danger: false }])
     }
 
+    #[test]
+    fn the_button_that_does_the_dialogs_work_is_the_old_hubs_suggested_one() {
+        fn find(n: &Node, key: Key) -> Option<&Node> { if n.key == key { Some(n) } else { n.children.iter().find_map(|c| find(c, key)) } }
+        let look = |r: &(Ui, Cx), k: usize| {
+            let n = find(&r.0.root, button_key(k)).unwrap_or_else(|| panic!("button {k}"));
+            let label = match &n.children[0].kind { Kind::Leaf(Leaf::Text(spec)) => spec.spans[0].color, _ => panic!("a label") };
+            // (A dimmed one, the project form without the right to create, has the dimmed label.)
+            (n.style.fill.as_ref().map(|f| f.normal), if n.behave.disabled { rgba(0, 0, 0) } else { label })
+        };
+        for script in [ScriptAction::NewDialog, ScriptAction::NewProject] {
+            let mut r = rig();
+            r.0.run_script(script.clone(), &mut r.1);
+            assert_eq!(look(&r, 1), (Some(ACCENT), rgba(0, 0, 0)), "{script:?}: Start / Create");
+            assert_eq!(look(&r, 0), (Some(super::super::widgets::BUTTON_BG), TEXT), "{script:?}: Cancel is a plain button");
+        }
+    }
     #[test]
     fn rename_opens_a_prompt_with_the_name_selected_and_closes_the_menu() {
         let mut r = rig();

@@ -480,6 +480,43 @@ fn forgotten_heights_at_the_end_stay_at_the_end() {
     assert_eq!(p.offset(), p.total() - 400, "the last line is at the bottom of the view");
 }
 
+/// A few tall paragraphs (RU-82): their estimates add up to less than the view, so the end computed from the estimates is the start.
+fn few_tall_at_end(viewport: i32) -> Pager {
+    let mut p = Pager::new(20, 4);
+    p.set_width(50);
+    p.set_items((0..8).map(|i| text_item(i, "tall")).collect());
+    p.window(viewport, 100, &mut |_: &Item, _: i32| 400);
+    p.scroll_to_end(viewport);
+    p.window(viewport, 100, &mut |_: &Item, _: i32| 400);
+    assert!(p.at_end(viewport) && p.offset() > 0, "at the end before the change");
+    p
+}
+
+#[test]
+fn a_short_conversation_at_its_end_stays_at_the_end_after_another_width() {
+    let mut p = few_tall_at_end(600);
+    p.set_width(70);
+    let w = p.window(600, 100, &mut |_: &Item, _: i32| 400);
+    assert!(p.at_end(600), "offset {} total {}", p.offset(), p.total());
+    assert_eq!(w.offset, w.total - 600);
+    assert_eq!(w.items.last().map(|it| it.index), Some(7), "the last paragraph is shown");
+    assert!(w.items.iter().all(|it| it.height == 400), "what is shown is measured, not estimated");
+}
+
+#[test]
+fn a_short_conversation_at_its_end_stays_at_the_end_after_another_scale() {
+    let mut p = few_tall_at_end(600);
+    p.set_metrics(26, 5);
+    let w = p.window(600, 100, &mut |_: &Item, _: i32| 400);
+    assert!(p.at_end(600), "offset {} total {}", p.offset(), p.total());
+    assert_eq!(w.offset, w.total - 600);
+    // A scroll after the change is the reader's: the end is not kept against it.
+    p.set_width(90);
+    p.scroll_by(i64::MIN / 2, 600);
+    p.window(600, 100, &mut |_: &Item, _: i32| 400);
+    assert_eq!(p.offset(), 0, "the scroll to the top was not undone by the kept end");
+}
+
 #[test]
 fn another_placing_of_the_view_takes_the_kept_place_away() {
     let mut p = tall(40);
