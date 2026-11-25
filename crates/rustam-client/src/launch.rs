@@ -347,7 +347,11 @@ mod tests {
     /// that is not UTF-8 as the bytes it was, and the file is gone once the session has read it. systemd keeps what is in
     /// a runtime directory that was there before the unit started; the whole scheme stands on it. The unit has a name of
     /// its own (a window lists `rustam-s-*` only) and the session writes its journal records to the test's socket.
+    /// The logic without systemd is covered by `the_variables_go_to_a_private_file_and_a_failed_try_takes_it_back`
+    /// (the window's side) and `rustam-session`'s `env_file_reaches_the_program_as_bytes_and_is_taken` (the session's).
     #[test]
+    #[ignore = "starts a real transient unit in the user's systemd session; run on purpose after `cargo build --workspace`: \
+        cargo test -p rustam-client a_live_unit_gets_the_bytes -- --ignored"]
     fn a_live_unit_gets_the_bytes_from_the_file_in_its_runtime_directory() {
         let work = rustam_testdir::TestDir::new("launch", "live-env");
         let work: &Path = &work;
