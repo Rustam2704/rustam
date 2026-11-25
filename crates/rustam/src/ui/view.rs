@@ -160,16 +160,17 @@ pub(super) fn project_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32
 /// picture, the fold of the delegates' runs keeps its place empty. Nothing moves up or down when the column folds.
 fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
     // The overview has an empty place in the rail, as the fold of the runs (the old rail has no button for either).
-    let place = |key: Key| { let mut n = Node::new(key, Kind::Row); n.size.w = fill(); n.size.h = fixed(ROW_H); n };
-    let mut out = vec![(ROW_H, place(Key::from_text("overview")))];
-    let letters = |s: &SessionRow| (ROW_H, rail_letters(session_key(s.id), &s.name, s.status, state.selected_session == Some(s.id)));
+    let place = |key: Key, h: f32| { let mut n = Node::new(key, Kind::Row); n.size.w = fill(); n.size.h = fixed(h); (h, n) };
+    let tall = |mut n: Node| { n.size.h = fixed(SESSION_ROW_H); (SESSION_ROW_H, n) };
+    let mut out = vec![place(Key::from_text("overview"), OVERVIEW_ROW_H)];
+    let letters = |s: &SessionRow| tall(rail_letters(session_key(s.id), &s.name, s.status, state.selected_session == Some(s.id)));
     let (open, saved, delegates) = column_groups(model, state);
     out.push((HEAD_H, open_band()));
     out.extend(open.into_iter().map(letters));
     out.push((HEAD_H, sessions_band()));
     if state.sessions_open { out.extend(saved.into_iter().map(letters)); }
     if state.sessions_open && !delegates.is_empty() {
-        out.push((ROW_H, place(delegates_key())));
+        out.push(place(delegates_key(), SESSION_ROW_H));
         if state.delegates_open { out.extend(delegates.into_iter().map(letters)); }
     }
     let rows: Vec<_> = model.background.iter().filter(|b| b.project_id == state.selected_project).collect();
@@ -178,7 +179,7 @@ fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
         band.children.clear(); band.behave.tooltip = Some("Background".into());
         out.push((HEAD_H, band));
     }
-    for b in rows { out.push((ROW_H,rail_letters(background_key(b.id), &b.name, b.status, false))); }
+    for b in rows { out.push(tall(rail_letters(background_key(b.id), &b.name, b.status, false))); }
     out
 }
 /// The side of the picture of a band of the session column (`sidebar.rs:162`, `SECTION_PX`).
@@ -240,15 +241,42 @@ fn note_row(key: Key, label: &str) -> Node {
     n.size.h = fixed(ROW_H); n.style.padding = Edges { left: 12.0, top: 12.0, right: 8.0, bottom: 0.0 };
     n
 }
+/// The height of a row of the session column (the old hub's `row_height`, `workspace.rs:33`: 58, the overview 44); the
+/// rail's rows are as high (`session_rail_entries`).
+pub(super) const SESSION_ROW_H: f32 = 58.0;
+pub(super) const OVERVIEW_ROW_H: f32 = 44.0;
+/// A row of `row_item` laid out as the old hub's session row (`workspace.rs:526-545`, `style.css:16`, `:51`): `h` high,
+/// no picture, the status mark first (in a place two dots wide, empty without one), the title bold (the overview's
+/// 16 px), the time last; 10 px in from the left.
+pub(super) fn session_shape(mut n: Node, h: f32) -> (f32, Node) {
+    let key = n.key;
+    n.size.h = fixed(h);
+    n.style.padding.left = 10.0;
+    n.children.retain(|c| c.key != key.child_text("icon"));
+    let overview = key == Key::from_text("overview");
+    if let Some(title) = n.children.iter_mut().find(|c| c.key == key.child_text("labels")).and_then(|l| l.children.iter_mut().find(|c| c.key == key.child_text("title")))
+        && let Kind::Leaf(Leaf::Text(spec)) = &mut title.kind {
+        for s in &mut spec.spans { s.weight = 700; if overview { s.size = 16.0; } }
+    }
+    // The column of the mark: the one of `row_item` when it holds a mark (not the time), else an empty one.
+    let right = key.child_text("right");
+    let marked = n.children.iter().find(|c| c.key == right).is_some_and(|r| r.children.iter().any(|c| c.key != key.child_text("time")));
+    let mut place = if marked { let at = n.children.iter().position(|c| c.key == right).unwrap_or(0); n.children.remove(at) } else { Node::new(key.child_text("mark"), Kind::Col) };
+    place.size.w = fixed(MARK_W); place.flex.align = Align::Center; place.flex.justify = Justify::Center;
+    n.children.insert(0, place);
+    (h, n)
+}
+/// The width of the place of a row's status mark: the old dot label's `min_chars(2)` in the 13 px font.
+const MARK_W: f32 = 18.0;
 fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane) -> Vec<(f32, Node)> {
     let mut out = Vec::new();
-    out.push((ROW_H,row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false)));
+    out.push(session_shape(row_item(Key::from_text("overview"), "Overview", "", "", Status::Gone, state.selected_session.is_none(), false), OVERVIEW_ROW_H));
     let (open, saved, delegates) = column_groups(model, state);
     let row = |s: &SessionRow| {
         let mut item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
         // The old hub's tooltip of a session row is its first line (`workspace.rs:498`); a mark's tip takes its place below.
         item.behave.tooltip = Some(s.name.clone());
-        (ROW_H,match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item })
+        session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H)
     };
     // "Open" is there always, with nothing under it too, as "Sessions" below (the old hub's `workspace.rs:402` puts its
     // band before it looks at the tabs).
@@ -266,7 +294,9 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     if state.sessions_open { out.extend(saved.into_iter().map(&row)); }
     if state.sessions_open && !delegates.is_empty() {
         let label = format!("{} Delegate runs ({})", if state.delegates_open { "▾" } else { "▸" }, delegates.len());
-        out.push((ROW_H,plain_row(delegates_key(), &label, None)));
+        let mut fold = plain_row(delegates_key(), &label, None);
+        fold.size.h = fixed(SESSION_ROW_H);
+        out.push((SESSION_ROW_H, fold));
         if state.delegates_open { out.extend(delegates.into_iter().map(&row)); }
     }
     let rows: Vec<_> = model.background.iter().filter(|b| b.project_id == state.selected_project).collect();
@@ -275,7 +305,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     for b in rows {
         let mut item = row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false);
         item.behave.tooltip = Some(b.name.clone());
-        out.push((ROW_H,item));
+        out.push(session_shape(item, SESSION_ROW_H));
     }
     out
 }
@@ -626,12 +656,14 @@ pub(super) mod delegate_tests {
     }
     fn keys(entries: &[(f32, Node)]) -> Vec<Key> { entries.iter().map(|(_, n)| n.key).collect() }
     struct Rig { ui: Ui, cx: Cx }
+    const RIG_H: i32 = 1500;
     fn rig(model: Model) -> Rig {
         let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
         // "Sessions" open: the saved rows and the fold of the runs are listed.
         ui.state.sessions_open = true;
         let mut cx = Cx::default();
-        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        // High enough for the sample's 15 open rows of 58 px and the saved ones under them to be laid out.
+        ui.resize(Size { w: 1405, h: RIG_H as u32 }, 120, &mut cx);
         Rig { ui, cx }
     }
     fn press(r: &mut Rig, k: Key, button: u32) {
@@ -728,6 +760,30 @@ pub(super) mod delegate_tests {
         let sessions = entries.iter().map(|(_, n)| n).find(|n| n.key == sessions_header_key()).unwrap();
         assert!(sessions.behave.click && sessions.behave.hover);
         assert_eq!(sessions.behave.tooltip.as_deref(), Some("Closed sessions"));
+    }
+    /// A session row is the old hub's (`workspace.rs:33`, `:526-545`): 58 px (the overview 44), no picture, the status
+    /// mark first, the title bold (the overview's 16 px); a saved row keeps its time last.
+    #[test]
+    fn a_session_row_is_the_old_rows_shape_and_height() {
+        let model = Model::sample();
+        let state = ViewState { sessions_open: true, ..ViewState::default() };
+        let entries = session_entries(&model, &state, &crate::ui::reorder::Lane::default());
+        let get = |k: Key| entries.iter().find(|(_, n)| n.key == k).unwrap();
+        let (h, overview) = get(Key::from_text("overview"));
+        assert_eq!(*h, OVERVIEW_ROW_H);
+        let title = |n: &Node| { let labels = n.children.iter().find(|c| c.key == n.key.child_text("labels")).unwrap(); let Kind::Leaf(Leaf::Text(s)) = &labels.children[0].kind else { panic!() }; (s.spans[0].weight, s.spans[0].size) };
+        assert_eq!(title(overview), (700, 16.0));
+        let live = model.sessions.iter().find(|s| s.project_id == 0 && s.live && s.status == Status::Done).unwrap();
+        let (h, row) = get(session_key(live.id));
+        assert_eq!(*h, SESSION_ROW_H);
+        assert!(row.children.iter().all(|c| c.key != row.key.child_text("icon")), "no picture");
+        assert_eq!(row.children[0].key, row.key.child_text("right"), "the mark first");
+        assert!(row.children[0].children.iter().any(|c| c.key == row.key.child_text("dot")));
+        assert_eq!(title(row), (700, 13.0));
+        let saved = model.sessions.iter().find(|s| s.project_id == 0 && !s.live).unwrap();
+        let (_, row) = get(session_key(saved.id));
+        assert_eq!(row.children[0].key, row.key.child_text("mark"), "an empty place without a mark");
+        assert_eq!(row.children.last().map(|c| c.key), Some(row.key.child_text("right")), "the time last");
     }
     /// The owner's "the sections jump when the column folds": the rail has the list's entries, keys and heights in the
     /// same order (the bands with their pictures, the fold of the runs as an empty place), for every fold of the column.
@@ -864,10 +920,10 @@ pub(super) mod delegate_tests {
         let mut r = rig(with_delegates());
         r.ui.rebuild(&mut r.cx);
         let panel = r.ui.laid.get(Key::from_text("sessions-panel")).unwrap().rect;
-        r.cx.take_marks(Rect::new(0, 0, 1405, 942));
+        r.cx.take_marks(Rect::new(0, 0, 1405, RIG_H));
         press(&mut r, delegates_key(), 0x110);
         assert!(r.ui.state.delegates_open && r.ui.laid.get(session_key(100)).is_some());
-        let marks = r.cx.take_marks(Rect::new(0, 0, 1405, 942));
+        let marks = r.cx.take_marks(Rect::new(0, 0, 1405, RIG_H));
         assert!(!marks.is_empty());
         for m in &marks { assert!(m.x0 >= panel.x && m.x1 <= panel.x + panel.w, "{m:?} is outside the session column {panel:?}"); }
         press(&mut r, delegates_key(), 0x110);
