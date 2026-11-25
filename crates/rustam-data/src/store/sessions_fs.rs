@@ -822,6 +822,7 @@ mod tests {
             path: transcript.clone(),
             cwd: cwd.clone(),
             title: "Test".into(),
+            name: String::new(),
             first_prompt: "test".into(),
             last_text: "".into(),
             last_activity: chrono::Utc::now(),

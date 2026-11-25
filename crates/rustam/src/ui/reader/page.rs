@@ -328,7 +328,8 @@ fn header(head: &Head, ready: Option<&Ready>) -> Node {
     let mut n = Node::new(Key::from_text("reader-head"), Kind::Col);
     n.size.w = fill(); n.size.h = fixed(HEAD);
     n.style.padding = Edges { left: PAD, top: 8.0, right: PAD, bottom: 0.0 };
-    let mut parts = vec![head.cwd.clone()];
+    // A conversation shown by a name keeps Claude Code's title in sight: it leads the line under the name.
+    let mut parts: Vec<String> = head.claude_title.iter().cloned().chain([head.cwd.clone()]).collect();
     if let Some(r) = ready {
         if let Some(time) = r.blocks.iter().rev().find_map(|b| b.time) { parts.push(time.with_timezone(&Local).format("%Y-%m-%d").to_string()); }
         parts.push(format!("{} messages", r.blocks.iter().filter(|b| matches!(b.role, Role::User | Role::Assistant)).count()));
@@ -487,6 +488,19 @@ mod tests {
         assert_eq!(parts(&["", "2026-11-23", "200 messages"]), "2026-11-23 · 200 messages");
         assert_eq!(parts(&["/tmp/p", "200 messages"]), "/tmp/p · 200 messages");
         assert_eq!(parts(&["  "]), "");
+    }
+    /// A conversation shown by a name has Claude Code's title as the first part of the line under the name; one without
+    /// a name has the line as before.
+    #[test]
+    fn the_head_of_a_named_conversation_keeps_its_title_on_the_second_line() {
+        let line = |claude_title: Option<&str>| {
+            let head = Head { title: "p1-2".into(), claude_title: claude_title.map(str::to_owned), cwd: "/tmp/p".into(), resumable: true, running: false };
+            let n = header(&head, None);
+            let texts: Vec<String> = n.children.iter().filter_map(|c| match &c.kind { Kind::Leaf(Leaf::Text(spec)) => Some(spec.spans.iter().map(|s| s.text.as_str()).collect()), _ => None }).collect();
+            texts
+        };
+        assert_eq!(line(Some("Fix clipboard paste")), ["p1-2", "Fix clipboard paste · /tmp/p"]);
+        assert_eq!(line(None), ["p1-2", "/tmp/p"]);
     }
     #[test]
     fn the_tree_holds_the_window_of_a_thousand_blocks_at_the_end() {

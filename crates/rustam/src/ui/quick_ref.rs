@@ -254,7 +254,7 @@ mod tests {
         for i in 1..=40u64 { model.projects.push(ProjectRow { id: 100 + i, name: format!("proj {i}"), path: format!("proj{i}"), dir: std::path::PathBuf::from(format!("/proj{i}")), ..base.clone() }); }
         model.index = Index {
             projects: model.projects.iter().map(|p| ProjectText { id: p.id, name: p.name.clone(), path: p.path.clone(), ..ProjectText::default() }).collect(),
-            sessions: vec![SessionText { id: 3, project_id: 0, title: "Fix the tray".into(), first_prompt: String::new() }],
+            sessions: vec![SessionText { id: 3, project_id: 0, name: String::new(), title: "Fix the tray".into(), first_prompt: String::new() }],
         };
         r.ui.apply_model(model, &mut r.cx);
         r.ui.link.hooks.reference = Box::new(|subject| Ok(match subject { Subject::Project(dir) => format!("project {}", dir.display()), Subject::Session(id) => format!("conversation {id}") }));
