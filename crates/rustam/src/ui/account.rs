@@ -23,13 +23,29 @@ use super::widgets::{MUTED, TEXT, fill, fixed, text};
 
 /// The height of the bar (the rail's plate sits in a row of the same height).
 pub const BAR: f32 = 48.0;
-const MENU_W: f32 = 220.0;
-const ROW: f32 = 30.0;
-const HEAD: f32 = 26.0;
-const PAD: f32 = 4.0;
+/// The menu is a drop-up account menu as in Codex and Claude Desktop: a panel standing on the bar, as wide as the bar
+/// (never narrower than `MENU_W`, so that the longest item is not cut; from the rail it is `MENU_W` wide, over the
+/// column beside it), with the account's head
+/// at the top and lines with an icon each under it.
+const MENU_W: f32 = 248.0;
+/// The panel's distance from the bar's sides and from its top edge.
+const MARGIN: f32 = 6.0;
+const GAP: f32 = 4.0;
+const ROW: f32 = 32.0;
+const HEAD: f32 = 52.0;
+const PAD: f32 = 6.0;
+const MENU_BG: Color = Color { r: 22, g: 26, b: 30, a: 255 };
+/// The bar while its menu is open (its hover colour, kept).
+const BAR_OPEN: Color = Color { r: 28, g: 43, b: 50, a: 255 };
 
 pub fn bar_key() -> Key { Key::from_text("account-bar") }
 pub fn menu_key() -> Key { Key::from_text("account-menu") }
+/// The rail's account area: one row, `BAR` high, the plate in its middle.
+pub fn rail_key() -> Key { Key::from_text("account-rail") }
+/// The chevron at the right of the full bar: ⌃ while the menu is closed, ⌄ while it is open.
+pub fn chevron_key() -> Key { bar_key().child_text("chevron") }
+/// The visible panel of the menu (the branch around it keeps the gap to the bar and the margins).
+pub fn panel_key() -> Key { menu_key().child_text("panel") }
 fn items_key() -> Key { Key::from_text("account-item") }
 pub fn item_key(k: usize) -> Key { items_key().child_number(k as u64) }
 
@@ -41,19 +57,43 @@ pub const ITEMS: [(&str, Act, bool); 1] = [("Settings…", Act::Settings, true)]
 /// The position of the item that `key` is among the `count` items of the menu, when it is one (the one rule of every
 /// menu, `menu::child_index`).
 pub fn item_index(key: Key, count: usize) -> Option<usize> { super::menu::child_index(items_key(), key, count) }
-/// The separator between the account's items and the header's.
+/// The separator between the groups of the menu: the head, the account's items, the summaries, "Quit".
 const SEPARATOR: f32 = 9.0;
-/// A row of the menu: the label at the left, the hover of the other menus.
+/// The theme icon of an item of the menu, by its label (the old hub's lines had a 16 px picture before the name,
+/// `account.rs:26-40`).
+fn item_icon(label: &str) -> &'static str {
+    match label {
+        super::header_menu::GENERATE => "document-edit-symbolic",
+        super::header_menu::CANCEL => "process-stop-symbolic",
+        "Quit" => "system-shutdown-symbolic",
+        _ => "emblem-system-symbolic",
+    }
+}
+/// "Quit" stands in a group of its own, last.
+fn starts_group(label: &str) -> bool { label == "Quit" }
+/// A row of the menu: the icon and the label at the left, the hover of the other menus.
 fn menu_row(key: Key, label: &'static str) -> Node {
     let mut row = Node::new(key, Kind::Row);
-    row.size.w = fixed(MENU_W - 2.0 * PAD); row.size.h = fixed(ROW);
-    row.flex.align = Align::Center;
-    row.style.radius = 5.0;
+    row.size.w = fill(); row.size.h = fixed(ROW);
+    row.flex = Flex { gap: 10.0, align: Align::Center, ..Flex::default() };
+    row.style.radius = 6.0;
     row.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
     row.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
     row.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
-    row.children.push(text(key.child_text("label"), label, TEXT, 13.0, false));
+    row.children.push(super::theme_icons::symbol(key.child_text("icon"), item_icon(label), "", TEXT));
+    row.children.push(text(key.child_text("label"), label, TEXT, 13.0, true));
     row
+}
+/// A separator of the menu: a line of the menu's stroke across the middle of its strip.
+fn separator(key: Key) -> Node {
+    let mut strip = Node::new(key, Kind::Col);
+    strip.size.w = fill(); strip.size.h = fixed(SEPARATOR);
+    strip.flex.justify = Justify::Center;
+    let mut line = Node::new(key.child_text("line"), Kind::Row);
+    line.size.w = fill(); line.size.h = fixed(1.0);
+    line.style.fill = Some(Fills { normal: super::widgets::EDGE, hover: None, pressed: None, disabled: None, selected: None });
+    strip.children.push(line);
+    strip
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,11 +182,13 @@ impl Strip {
         let hover = Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(rgba(28, 43, 50)), pressed: Some(rgba(24, 58, 75)), disabled: None, selected: None };
         let behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(tooltip), ..Behave::default() };
         if rail {
-            let mut row = Node::new(Key::from_text("account-rail"), Kind::Row);
+            let mut row = Node::new(rail_key(), Kind::Row);
             row.size.w = fill(); row.size.h = fixed(BAR);
             row.flex = Flex { align: Align::Center, justify: Justify::Center, ..Flex::default() };
             let mut plate = self.badge(bar_key(), 40.0);
-            plate.style.fill = Some(Fills { normal: super::widgets::SELECTED, hover: Some(super::widgets::PRESSED), pressed: Some(super::widgets::ROW_PRESSED), disabled: None, selected: None });
+            // The plate of an open menu stays lit, as the full bar does.
+            let normal = if self.open { super::widgets::PRESSED } else { super::widgets::SELECTED };
+            plate.style.fill = Some(Fills { normal, hover: Some(super::widgets::PRESSED), pressed: Some(super::widgets::ROW_PRESSED), disabled: None, selected: None });
             plate.behave = behave;
             row.children.push(plate);
             return row;
@@ -154,8 +196,8 @@ impl Strip {
         let mut bar = Node::new(bar_key(), Kind::Row);
         bar.size.w = fill(); bar.size.h = fixed(BAR);
         bar.flex = Flex { gap: 10.0, align: Align::Center, ..Flex::default() };
-        bar.style.padding = Edges { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 };
-        bar.style.fill = Some(hover);
+        bar.style.padding = Edges { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 };
+        bar.style.fill = Some(if self.open { Fills { normal: BAR_OPEN, ..hover } } else { hover });
         bar.behave = behave;
         bar.children.push(self.badge(bar_key().child_text("badge"), 28.0));
         let mut labels = Node::new(bar_key().child_text("labels"), Kind::Col);
@@ -163,56 +205,75 @@ impl Strip {
         labels.children.push(text(bar_key().child_text("name"), self.name(), TEXT, 13.0, true));
         if !self.plan().is_empty() { labels.children.push(text(bar_key().child_text("plan"), self.plan(), MUTED, 11.0, true)); }
         bar.children.push(labels);
+        // The chevron says which way the bar goes: up to open the menu, down to close it.
+        let (icon, glyph) = if self.open { ("pan-down-symbolic", "⌄") } else { ("pan-up-symbolic", "⌃") };
+        bar.children.push(super::theme_icons::symbol(chevron_key(), icon, glyph, MUTED));
         bar
+    }
+    /// The head of the menu: who is signed in — the plate, the name, the e-mail under it and the plan at the right.
+    fn head(&self) -> Node {
+        let key = menu_key().child_text("head");
+        let mut head = Node::new(key, Kind::Row);
+        head.size.w = fill(); head.size.h = fixed(HEAD);
+        head.flex = Flex { gap: 10.0, align: Align::Center, ..Flex::default() };
+        head.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
+        head.children.push(self.badge(key.child_text("badge"), 32.0));
+        let mut labels = Node::new(key.child_text("labels"), Kind::Col);
+        labels.size.w = fill();
+        labels.children.push(text(key.child_text("name"), self.name(), TEXT, 13.0, true));
+        if !self.email().is_empty() { labels.children.push(text(menu_key().child_text("email"), self.email(), MUTED, 11.0, true)); }
+        head.children.push(labels);
+        if !self.plan().is_empty() {
+            let mut plan = text(key.child_text("plan"), self.plan(), MUTED, 11.0, false);
+            plan.style.padding = Edges { left: 7.0, top: 2.0, right: 7.0, bottom: 2.0 };
+            plan.style.radius = 9.0;
+            plan.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
+            head.children.push(plan);
+        }
+        head
     }
     /// The menu as a branch over the root, opening upward from the bar; `None` when it is closed. `window`: the items of
     /// the old header menu as the window stands now, shown after a separator with the old menu's rules (a dimmed item
     /// that knows why says it in its tooltip and, clicked, in a message).
-    pub fn menu_branch(&self, window: &[Item]) -> Option<Node> {
+    /// `rail`: the menu stands on the rail's row instead of the full bar (the same menu, `MENU_W` wide, over the column
+    /// beside the rail).
+    pub fn menu_branch(&self, window: &[Item], rail: bool) -> Option<Node> {
         if !self.open { return None; }
-        let head = !self.email().is_empty();
-        let separator = if window.is_empty() { 0.0 } else { SEPARATOR };
-        let mut col = Node::new(menu_key(), Kind::Col);
-        col.size.w = fixed(MENU_W); col.size.h = fixed(2.0 * PAD + if head { HEAD } else { 0.0 } + ROW * (ITEMS.len() + window.len()) as f32 + separator);
-        col.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
-        col.style.radius = 8.0;
-        col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
-        col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
-        col.overlay = Some(Overlay { anchor: Anchor::NodeRect(bar_key()), min_width_of_anchor: false, prefer: Side::Above, modal: true });
-        if head {
-            let mut line = text(menu_key().child_text("email"), self.email(), MUTED, 11.0, true);
-            line.size.h = fixed(HEAD); line.style.padding = Edges { left: 10.0, top: 6.0, right: 8.0, bottom: 0.0 };
-            col.children.push(line);
-        }
+        let mut panel = Node::new(panel_key(), Kind::Col);
+        panel.size.w = fill();
+        panel.style.padding = Edges { left: PAD, top: PAD, right: PAD, bottom: PAD };
+        panel.style.radius = 10.0;
+        panel.style.fill = Some(Fills { normal: MENU_BG, hover: None, pressed: None, disabled: None, selected: None });
+        panel.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
+        panel.children.push(self.head());
+        panel.children.push(separator(menu_key().child_text("separator-head")));
         for (k, (label, _, works)) in ITEMS.iter().enumerate() {
-            let key = item_key(k);
-            let mut row = menu_row(key, label);
-            // The old hub's "Settings…" line has its icon before the name (`account.rs:26-65`: 16 px, 10 px to the text).
-            if matches!(ITEMS[k].1, Act::Settings) {
-                row.children.insert(0, super::theme_icons::symbol(key.child_text("icon"), "emblem-system-symbolic", "", TEXT));
-                row.flex.gap = 10.0;
-            }
-            col.children.push(if *works { row } else { dimmed(row) });
+            let row = menu_row(item_key(k), label);
+            panel.children.push(if *works { row } else { dimmed(row) });
         }
-        if window.is_empty() { return Some(col); }
-        // The separator: a line of the menu's stroke across the middle of its strip.
-        let mut strip = Node::new(menu_key().child_text("separator"), Kind::Col);
-        strip.size.w = fixed(MENU_W - 2.0 * PAD); strip.size.h = fixed(SEPARATOR);
-        strip.flex.justify = Justify::Center;
-        let mut line = Node::new(menu_key().child_text("separator-line"), Kind::Row);
-        line.size.w = fill(); line.size.h = fixed(1.0);
-        line.style.fill = Some(Fills { normal: super::widgets::EDGE, hover: None, pressed: None, disabled: None, selected: None });
-        strip.children.push(line);
-        col.children.push(strip);
+        // The old header menu's items, a group after a separator, "Quit" alone in the last group.
         for (k, item) in window.iter().enumerate() {
+            if k == 0 { panel.children.push(separator(menu_key().child_text("separator"))); }
+            if starts_group(item.label) { panel.children.push(separator(menu_key().child_text("separator").child_number(k as u64))); }
             let row = menu_row(item_key(ITEMS.len() + k), item.label);
-            if item.act.is_some() { col.children.push(row); continue; }
+            if item.act.is_some() { panel.children.push(row); continue; }
             // Dimmed to the eye; one that knows why still takes the click, to say so (as `menu.rs` `item_node`).
             let mut row = dimmed(row);
             if let Some(why) = item.why { row.behave.disabled = false; row.behave.click = true; row.behave.tooltip = Some(why.into()); }
-            col.children.push(row);
+            panel.children.push(row);
         }
-        Some(col)
+        let separators = 1 + usize::from(!window.is_empty()) + window.iter().filter(|i| starts_group(i.label)).count();
+        let height = 2.0 * PAD + HEAD + ROW * (ITEMS.len() + window.len()) as f32 + SEPARATOR * separators as f32;
+        panel.size.h = fixed(height);
+        // The branch: the panel with the margins at the bar's sides and the gap above it; as wide as the bar it opens from
+        // (the rail's row is narrower than `MENU_W`, so from the rail it is `MENU_W` wide).
+        let mut branch = Node::new(menu_key(), Kind::Col);
+        branch.size.w = fixed(MENU_W + 2.0 * MARGIN); branch.size.h = fixed(height + GAP);
+        branch.style.padding = Edges { left: MARGIN, top: 0.0, right: MARGIN, bottom: GAP };
+        let anchor = if rail { rail_key() } else { bar_key() };
+        branch.overlay = Some(Overlay { anchor: Anchor::NodeRect(anchor), min_width_of_anchor: true, prefer: Side::Above, modal: true });
+        branch.children.push(panel);
+        Some(branch)
     }
 }
 

@@ -505,7 +505,7 @@ impl Ui {
         tree.children.extend(self.move_branch());
         tree.children.extend(self.quick_branch());
         tree.children.extend(self.usage.popup(self.state.tree.scroll.get(&usage::USAGE_SCROLL).copied().unwrap_or_default().y, self.state.scale120));
-        tree.children.extend(self.account.menu_branch(&self.header_items()));
+        tree.children.extend(self.account.menu_branch(&self.header_items(), self.state.project_folded));
         // The settings page has the toast over it (the old hub said the trash's result on the Settings dialog itself); a
         // branch painted after the modal one takes the pointer, so a click closes that toast as anywhere else.
         let toast = self.toasts.branch(work, self.state.scale120);
