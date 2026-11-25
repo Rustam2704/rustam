@@ -1288,6 +1288,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "rustam-client",
+ "rustam-data",
  "rustam-proto",
  "rustam-testdir",
  "rustix",
