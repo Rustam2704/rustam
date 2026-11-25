@@ -194,11 +194,26 @@ impl Ui {
     pub(in crate::ui) fn reader_wake(&mut self, cx: &mut Cx) {
         let changed = self.reader.take();
         for why in std::mem::take(&mut self.reader.errors) { self.toast_error(why, cx); }
-        // A picture pasted into a terminal, saved: its path goes into that terminal's program (a node shown no more takes nothing).
-        for (session, path) in self.reader.take_terminal_pictures() {
-            if self.pane.as_ref().is_some_and(|open| open.session == session) { self.with_pane(cx, |pane, cx| pane.paste_picture_file(&path, cx)); }
+        // A picture pasted into a terminal, saved: its path goes to the session it was pasted into, a failure is told.
+        for (session, file) in self.reader.take_terminal_pictures() {
+            match file {
+                Ok(path) => self.paste_saved_picture(&session, &path, cx),
+                Err(why) => self.toast_error(why, cx),
+            }
         }
         if changed { self.rebuild(cx); }
+    }
+    /// The saved picture of a paste into the terminal of `session` goes to that session, whichever tab is shown now: its
+    /// node takes it when it is shown (a paste as the node's own); a session whose tab was left meanwhile is asked to paste
+    /// it into its input box (`paste_to`; its refusal comes back as a toast); a session that is gone is told in a toast.
+    fn paste_saved_picture(&mut self, session: &str, path: &Path, cx: &mut Cx) {
+        if self.pane.as_ref().is_some_and(|open| open.session == session) {
+            self.with_pane(cx, |pane, cx| pane.paste_picture_file(path, cx));
+            return;
+        }
+        let label = self.live_targets().into_iter().find(|(_, terminal, _)| terminal == session).map(|(_, _, label)| label);
+        let Some(label) = label else { self.toast_error(format!("The picture was not pasted: its session has ended (saved as {})", path.display()), cx); return };
+        if let Err(why) = self.paste_to(session, &label, crate::term::picture_path_text(path), false) { self.toast_error(why, cx); }
     }
     /// The script's `compose-attach PATH`: the composer takes the keyboard and the file is pasted into it, as a paste of copied files.
     pub(in crate::ui) fn reader_attach(&mut self, path: PathBuf, cx: &mut Cx) -> bool {

@@ -224,6 +224,10 @@ fn chord_name(keysym: u32, base: u32) -> u32 {
     }
 }
 
+/// The path of a saved picture as the program gets it, the node's paste or the session's (`Ui::paste_saved_picture`): in
+/// shell quotes when it needs them, with a blank after it, as pasted files' paths (`pasted`), so the next typed letter
+/// does not stick to the path.
+pub fn picture_path_text(path: &Path) -> String { format!("{} ", shell_quote(path)) }
 /// Paths in single quotes unless they are plainly safe. (original :423)
 pub(super) fn shell_quote(path: &Path) -> String {
     let s = path.to_string_lossy();
@@ -561,11 +565,11 @@ impl Pane {
         }
     }
 
-    /// The file of a picture pasted into the node (saved by the window): its path as a normal paste, in shell quotes when
-    /// it needs them; Claude Code takes a pasted path of a picture as an attached image.
+    /// The file of a picture pasted into the node (saved by the window): its path as a normal paste (`picture_path_text`);
+    /// Claude Code takes a pasted path of a picture as an attached image.
     pub fn paste_picture_file(&mut self, path: &Path, cx: &mut Cx) {
         self.scroll_to_bottom();
-        self.send_pending(Pending::Paste(shell_quote(path)), cx);
+        self.send_pending(Pending::Paste(picture_path_text(path)), cx);
     }
 
     /// The session's answer to a text this node asked it to paste: the box was not on screen — the window's toast
