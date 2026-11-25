@@ -331,6 +331,14 @@ pub(super) fn session_shape(mut n: Node, h: f32) -> (f32, Node) {
 }
 /// The width of the place of a row's status mark: the old dot label's `min_chars(2)` in the 13 px font.
 const MARK_W: f32 = 18.0;
+/// The time of the last change last in a row of `session_shape` whose mark took its right column (an open row: the dot
+/// stands first), as the old hub's every session row (`workspace.rs:435`, `:526-545`); a row that has its time keeps it.
+fn with_time((h, mut n): (f32, Node), time: &str) -> (f32, Node) {
+    let key = n.key.child_text("time");
+    fn has(n: &Node, key: Key) -> bool { n.key == key || n.children.iter().any(|c| has(c, key)) }
+    if !time.is_empty() && !has(&n, key) { n.children.push(text(key, time, MUTED, 11.0, false)); }
+    (h, n)
+}
 /// The chosen row of the session column (`.workspace-list row:selected`).
 const SESSION_SELECTED: rustam_tree::Color = rustam_tree::Color { r: 20, g: 56, b: 74, a: 255 };
 /// The ground of the session column (`.session-column, .workspace-list`, `style.css:34`).
@@ -343,7 +351,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         let mut item = row_item(session_key(s.id), &s.name, &s.subtitle, &s.time, s.status, state.selected_session == Some(s.id), true);
         // The old hub's tooltip of a session row is its first line (`workspace.rs:498`); a mark's tip takes its place below.
         item.behave.tooltip = Some(s.name.clone());
-        let (h, shaped) = session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H);
+        let (h, shaped) = with_time(session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H), &s.time);
         (h, super::ask::with_row_badge(shaped, asks_of(state, s)))
     };
     // "Open" is there always, with nothing under it too, as "Sessions" below (the old hub's `workspace.rs:402` puts its
@@ -360,7 +368,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
     for b in model.background.iter().filter(|b| b.project_id == state.selected_project) {
         let mut item = row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false);
         item.behave.tooltip = Some(b.name.clone());
-        out.push(session_shape(item, SESSION_ROW_H));
+        out.push(with_time(session_shape(item, SESSION_ROW_H), &b.time));
     }
     // "Sessions" folds the saved conversations and the delegates' runs with their own fold (the old hub's rule: the fold
     // of the runs is there only while "Sessions" is open); both are folded until clicked. The header is there always, with
@@ -959,6 +967,25 @@ pub(super) mod delegate_tests {
     }
     /// The old hub's background jobs are open rows (`workspace.rs:440-445`): under "Open" after the tabs, before the
     /// "Sessions" band, with no header of their own, in the list and in the rail alike.
+    /// The old hub shows the time of the last change at the end of an open row too (`workspace.rs:435`): the dot first,
+    /// the time last; a saved row keeps its one time.
+    #[test]
+    fn an_open_row_shows_its_time_last_and_a_saved_row_its_one_time() {
+        let mut model = Model::sample();
+        let state = ViewState { sessions_open: true, ..ViewState::default() };
+        let open = model.sessions.iter().position(|s| s.project_id == state.selected_project && s.live && s.status != Status::Gone && s.terminal.is_some()).unwrap();
+        model.sessions[open].time = "5m".into();
+        let entries = session_entries(&model, &state, &crate::ui::reorder::Lane::default());
+        let row = &entries.iter().find(|(_, n)| n.key == session_key(model.sessions[open].id)).unwrap().1;
+        let last = row.children.last().unwrap();
+        let Kind::Leaf(Leaf::Text(spec)) = &last.kind else { panic!("the time last: {:?}", last.key) };
+        assert_eq!((last.key, spec.spans[0].text.as_str()), (session_key(model.sessions[open].id).child_text("time"), "5m"));
+        assert_eq!(row.children[0].children.iter().filter(|c| c.key == session_key(model.sessions[open].id).child_text("dot")).count(), 1, "the dot first");
+        let saved = model.sessions.iter().find(|s| s.project_id == state.selected_project && !s.live && !s.time.is_empty()).unwrap();
+        let row = &entries.iter().find(|(_, n)| n.key == session_key(saved.id)).unwrap().1;
+        fn count(n: &Node, key: Key) -> usize { usize::from(n.key == key) + n.children.iter().map(|c| count(c, key)).sum::<usize>() }
+        assert_eq!(count(row, session_key(saved.id).child_text("time")), 1, "one time");
+    }
     #[test]
     fn the_background_jobs_stand_under_open_without_a_header() {
         let model = Model::sample();
