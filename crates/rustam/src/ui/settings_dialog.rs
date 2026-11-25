@@ -28,6 +28,7 @@ use rustam_tree::{Key, Kind, Leaf, Node};
 use crate::wl::Win;
 use super::account::pipe;
 use super::dialog::{Dialog, DialogAct, Reaction, dialog_key};
+use super::settings::{Prompt, Prompts};
 use super::widgets::{MUTED, TEXT, fill, text};
 
 const COUNT_FAILED: &str = "Could not count the trash";
@@ -167,6 +168,23 @@ impl Trash {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum State { Sample, Counting, Count(Sizes), Failed(String), Emptying }
 
+/// The focus of the first field of the section "Prompts" (the next one is `FOCUS_FIELD + 1`); their "Reset to
+/// default" are the buttons 3 and 4.
+pub const FOCUS_FIELD: usize = 10;
+const FOCUS_RESET: usize = 3;
+/// The fields of the section "Prompts": one editor per prompt (`Prompt::ALL`), filled from the settings when the page
+/// opens; the settings take their texts when it closes (`Ui::keep_prompts`).
+#[derive(Clone, Debug)]
+pub struct PromptFields(pub Vec<rustam_edit::Editor>);
+impl PartialEq for PromptFields { fn eq(&self, other: &Self) -> bool { self.texts() == other.texts() } }
+impl Eq for PromptFields {}
+impl PromptFields {
+    pub fn new(prompts: &Prompts) -> Self {
+        Self(Prompt::ALL.iter().map(|p| { let mut editor = rustam_edit::Editor::new(); editor.set_text(prompts.get(*p)); editor }).collect())
+    }
+    pub fn texts(&self) -> Vec<String> { self.0.iter().map(rustam_edit::Editor::text).collect() }
+}
+
 /// The open window of settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
@@ -180,10 +198,26 @@ pub struct Page {
     pub list_busy: bool,
     pub selected: Option<usize>,
     pub offset: usize,
+    /// The section "Prompts".
+    pub prompts: PromptFields,
 }
 impl Page {
-    pub fn open(trash: &Trash) -> Self {
-        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0 }
+    pub fn open(trash: &Trash, prompts: &Prompts) -> Self {
+        Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0, prompts: PromptFields::new(prompts) }
+    }
+    /// The prompt field that has the keyboard, on the page itself (not its question or the restore chooser).
+    pub fn field_focus(&self) -> Option<usize> {
+        let k = self.focus.checked_sub(FOCUS_FIELD)?;
+        (k < self.prompts.0.len() && self.asking.is_none() && self.listing.is_none() && !self.list_busy).then_some(k)
+    }
+    /// Tab (`back`: Shift+Tab) on the page: the trash's buttons, then each prompt and its "Reset to default"; on the
+    /// question and the chooser it walks their `n` buttons as before.
+    pub fn tab(&mut self, back: bool, n: usize) {
+        if self.asking.is_some() || self.listing.is_some() || self.list_busy { self.focus = (self.focus + 1) % n; return; }
+        let mut order = vec![0, 2, 1];
+        for k in 0..self.prompts.0.len() { order.extend([FOCUS_FIELD + k, FOCUS_RESET + k]); }
+        let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+        self.focus = order[if back { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() }];
     }
     /// "Empty…" works: emptying is allowed and the trash holds something that was counted.
     pub fn can_empty(&self) -> bool { self.denied.is_none() && matches!(&self.state, State::Count(s) if s.entries > 0) }
@@ -208,6 +242,11 @@ impl Page {
             (false, 0) => Reaction::Stay(false),
             (false, 2) if self.can_restore() => Reaction::Run(DialogAct::ListTrash, None),
             (false, 2) => Reaction::Stay(false),
+            // "Reset to default" of a prompt: its field gets the built-in text (kept when the page closes).
+            (false, k) if (FOCUS_RESET..FOCUS_RESET + Prompt::ALL.len()).contains(&k) => {
+                self.prompts.0[k - FOCUS_RESET].set_text(Prompt::ALL[k - FOCUS_RESET].default_text());
+                Reaction::Stay(true)
+            }
             (false, _) => Reaction::Close,
         }
     }
@@ -245,6 +284,15 @@ pub fn content(page: &Page) -> Vec<Node> {
         wrapped(key.child_text("caption"), &page.caption(), 12.0),
     ];
     if let (Some(phrase), false) = (page.denied, page.state == State::Sample) { out.push(wrapped(key.child_text("denied"), phrase, 12.0)); }
+    // The section "Prompts": each prompt's title, its field of lines, what its labels stand for, "Reset to default".
+    out.push(text(key.child_text("group-prompts"), "Prompts", MUTED, 12.0, false));
+    for (k, prompt) in Prompt::ALL.iter().enumerate() {
+        out.push(text(key.child_text("prompt-title").child_number(k as u64), prompt.title(), TEXT, 13.0, false));
+        out.push(super::dialog::text_box(super::dialog::field_n_key(k), page.field_focus() == Some(k), &page.prompts.0[k]));
+        out.push(wrapped(key.child_text("prompt-note").child_number(k as u64), prompt.note(), 12.0));
+        let reset = super::dialog::button_with(super::dialog::button_key(FOCUS_RESET + k), "Reset to default", false, page.asking.is_none() && page.focus == FOCUS_RESET + k);
+        out.push(if page.prompts.0[k].text() == prompt.default_text() { super::view::dimmed(reset) } else { reset });
+    }
     out
 }
 /// The existing dialog's button rows form the restore chooser, four copies at a time.
@@ -296,10 +344,28 @@ impl super::Ui {
     /// "Settings…": the page opens (the menus close) and the trash is counted.
     pub(super) fn open_settings(&mut self, cx: &mut crate::app::Cx) {
         self.close_chrome();
-        self.open_dialog(Dialog::Settings(Box::new(Page::open(&self.trash))), cx);
+        self.open_dialog(Dialog::Settings(Box::new(Page::open(&self.trash, &self.settings.prompts))), cx);
         self.trash.ask(Job::Count);
         // A job that could not start has answered already.
         self.take_trash(cx);
+    }
+    /// The script's `settings-prompt N`: the page (opened when it is not) with the keyboard in the field of prompt `N`.
+    pub(super) fn script_settings_prompt(&mut self, k: usize, cx: &mut crate::app::Cx) {
+        if !matches!(self.dialog, Some(Dialog::Settings(_))) { self.open_settings(cx); }
+        if let Some(dialog) = self.dialog.as_mut() && dialog.focus_field(k) { self.rebuild(cx); }
+    }
+    /// The page closed with `texts` in its prompt fields (in `Prompt::ALL` order): the settings take them, and a window
+    /// that reads the hub's data and may change it writes them into its `config.toml` (`save_prompts`: only their keys).
+    /// An empty field is the default. The config's next load gives the same prompts back.
+    pub(super) fn keep_prompts(&mut self, texts: Vec<String>, cx: &mut crate::app::Cx) {
+        let [summary, continue_new]: [String; 2] = match texts.try_into() { Ok(texts) => texts, Err(_) => return };
+        let config = rustam_data::store::projects::Config { prompt_summary: summary.clone(), prompt_continue: continue_new.clone(), ..Default::default() };
+        let prompts = Prompts::from_config(&config);
+        if prompts == self.settings.prompts { return; }
+        self.settings.prompts = prompts;
+        if self.data.is_none() || !self.registry_writable() { return; }
+        let path = self.places.paths.config.join("config.toml");
+        if let Err(why) = rustam_data::store::projects::save_prompts(&path, &summary, &continue_new) { self.toast_error(format!("Could not save the prompts: {why}"), cx); }
     }
     /// "Empty…" of the page (or the script's `settings-empty`) asks "Empty the hub trash?" about the count shown; Empty of
     /// the question starts the emptying. Only a page that may empty does either; the right is checked again by the
@@ -448,6 +514,32 @@ mod tests {
         Some(write::empty_trash_access(&real, false, &home.join(".local/share/rustam/trash")))
     }
 
+    /// The section "Prompts": typed lines (Enter is a new line) and "Reset to default" stay in the field; Esc closes the
+    /// page and the settings take the texts — what a summary is then asked; an emptied field is the default.
+    #[test]
+    fn the_prompts_section_edits_resets_and_the_settings_take_it_on_close() {
+        let (mut ui, mut cx) = rig(granted());
+        ui.run_script(parse_script("settings-prompt 0").unwrap().remove(0), &mut cx);
+        for line in ["Prompts", "Generate summary", "Continue in new session", "Reset to default"] { assert!(has(&ui, line), "{line}"); }
+        let key = |ui: &mut Ui, cx: &mut Cx, sym: u32, typed: Option<&str>| { if let Some(d) = ui.dialog.as_mut() { let _ = d.key(sym, sym, crate::wl::input::Modifiers::default(), typed, cx); } };
+        if let Some(Dialog::Settings(page)) = ui.dialog.as_mut() { page.prompts.0[0].set_text("Mine"); }
+        key(&mut ui, &mut cx, 0xff0d, None);
+        key(&mut ui, &mut cx, 0x78, Some("x"));
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.prompts.texts()[0] == "Mine\nx"), "Enter is a new line, not Close");
+        if let Some(Dialog::Settings(page)) = ui.dialog.as_mut() { page.prompts.0[1].set_text("changed"); page.focus = 4; }
+        if let Some(d) = ui.dialog.as_mut() { assert_eq!(d.press(4), Reaction::Stay(true)); }
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.prompts.texts()[1] == crate::ui::settings::Prompt::Continue.default_text()));
+        key(&mut ui, &mut cx, 0xff1b, None);
+        if let Some(Dialog::Settings(_)) = &ui.dialog { ui.close_dialog(&mut cx); }
+        assert!(ui.dialog.is_none());
+        assert_eq!(ui.settings.prompts.summary, "Mine\nx");
+        assert_eq!(ui.settings.prompts.continue_new, rustam_data::store::projects::CONTINUE_PROMPT);
+        ui.open_settings(&mut cx);
+        assert!(has(&ui, "Mine\nx"), "the page opens on the kept text");
+        if let Some(Dialog::Settings(page)) = ui.dialog.as_mut() { page.prompts.0[0].set_text(""); }
+        ui.close_dialog(&mut cx);
+        assert_eq!(ui.settings.prompts.summary, rustam_data::store::summary::PROMPT);
+    }
     #[test]
     fn the_item_opens_the_page_which_counts_and_the_count_changes_the_caption() {
         let (mut ui, mut cx) = rig(granted());

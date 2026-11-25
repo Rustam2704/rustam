@@ -1153,7 +1153,7 @@ mod tests {
         assert!(r.ui.menu.as_ref().unwrap().items[2].act.is_none(), "an open session with no conversation yet");
         open_at(&mut r, session_key(2), 300, 200);
         assert_eq!(r.ui.menu.as_ref().unwrap().items[5].act, Some(Act::ContinueNew));
-        assert_eq!(crate::ui::conversation::continue_text("Mine", "abc-1", std::path::Path::new("/c/p/abc-1.jsonl")),
+        assert_eq!(crate::ui::settings::Prompts::default().continue_text("Mine", "abc-1", std::path::Path::new("/c/p/abc-1.jsonl")),
             "Continue from session \"Mine\" (id abc-1, transcript /c/p/abc-1.jsonl). Read its last messages before acting. Task: ");
         // The lookup failed (the conversation is not in the store's list): a message, no dialog.
         r.ui.link.hooks.continued = Box::new(|_| Err("the conversation is not in the list".into()));
