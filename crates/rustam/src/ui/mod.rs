@@ -78,7 +78,7 @@ use self::columns::Column;
 use self::painter::{CanvasPainter, app_rect, tree_rect};
 use self::text::{MeasureCache, TextMeasure};
 use self::reader::READER_TOOLS;
-use self::view::{DROP_TAB, FOREIGN_MONITOR, FOREIGN_READ, FOREIGN_SHOW, READER_SCROLL, RESUME_TAB, ViewState, background_key, TERM_VIEW, project_key, selected_reader, session_key, view_with};
+use self::view::{DROP_TAB, FOREIGN_MONITOR, FOREIGN_READ, FOREIGN_SHOW, READER_SCROLL, RESUME_TAB, ViewState, background_key, TERM_VIEW, selected_reader, session_key, view_with};
 
 #[derive(Default)]
 pub struct UiStats {
@@ -981,7 +981,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use super::menu::RowKind;
-    use super::view::{PROJECT_SCROLL, view};
+    use super::view::{PROJECT_SCROLL, project_key, view};
     use rustam_tree::{Color, ImageSpec, Measure, Painter, Stroke, TermSpec, TextSpec, diff};
     struct MockMeasure;
     impl Measure for MockMeasure {
