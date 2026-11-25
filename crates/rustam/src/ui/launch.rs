@@ -883,6 +883,7 @@ impl Ui {
         let kind = if fork { TabKind::Fork } else if resume.is_some() { TabKind::Resume } else if program.get(1).is_some_and(|a| a == "attach") { TabKind::Attach } else { TabKind::New };
         let (cols, rows, cell_w, cell_h) = self.link.size.unwrap_or(DEFAULT_SIZE);
         let plugin_dirs = if is_claude { (self.link.hooks.plugin)().into_iter().collect() } else { Vec::new() };
+        crate::timing::mark(format_args!("launch: plugin folder checked"));
         let fullscreen = is_claude && self.settings.fullscreen;
         let request = SessionRequest { program: program.clone(), project_dir: dir.clone(), launch_name: launch_name.clone(), cols, rows, cell_w, cell_h,
             colors: crate::term::palette::hello_colors(), plugin_dirs, fullscreen, resume: resume.clone(), fork, prompt, claude: is_claude };
@@ -927,6 +928,7 @@ impl Ui {
     pub(super) fn take_trusts(&mut self, cx: &mut Cx) {
         while let Some(answer) = self.link.trusts.take() {
             let Some((_, request)) = self.link.trusting.take_if(|(number, _)| *number == answer.number) else { continue };
+            crate::timing::mark(format_args!("launch: folder trust answered {:?}", answer.result.as_ref().map_err(ToString::to_string)));
             self.trusted(&answer.dir, answer.result);
             self.refresh_note();
             // A hook's answer (no client: tests, the sample) is taken as at the start itself (`launch_program`).
