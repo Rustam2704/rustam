@@ -31,6 +31,9 @@ use crate::wl::input::InputEvent;
 /// The panel's width when the owner has not set one (logical points), and the least it is made.
 pub const WIDTH: f32 = 380.0;
 pub const MIN_WIDTH: f32 = 240.0;
+/// The least the work area keeps beside the panel: the bar over the terminal with its name, the questions' button and its
+/// own buttons (a narrower work area pushed them, and the panel after them, past the window's edge).
+pub const WORK_LEAST: f32 = 440.0;
 const PAD: f32 = 10.0;
 const CARD_PAD: f32 = 10.0;
 const SIZE: f32 = 13.0;
@@ -895,12 +898,15 @@ mod tests {
     fn the_panel_gives_way_before_the_work_area_goes_under_its_least() {
         let mut state = ViewState { ask_open: true, ask_width: WIDTH, ..ViewState::default() };
         assert_eq!(state.shown_ask(), WIDTH, "a wide window: the whole width");
-        state.viewport.w = 900;
+        state.viewport.w = 1150;
         let work = |s: &ViewState| s.work_width_px() as f32;
-        assert!(state.shown_ask() < WIDTH && state.shown_ask() >= MIN_WIDTH);
-        assert!(work(&state) >= super::super::columns::MIN_WORK - 1.0, "the work area keeps its least: {}", work(&state));
-        state.viewport.w = 700;
-        assert!(work(&state) >= super::super::columns::MIN_WORK - 1.0, "narrower still: the columns give too ({})", work(&state));
+        assert!(state.shown_ask() < WIDTH && state.shown_ask() >= MIN_WIDTH, "{}", state.shown_ask());
+        assert!(work(&state) >= WORK_LEAST - 1.0, "the work area keeps the bar's least: {}", work(&state));
+        state.viewport.w = 900;
+        assert_eq!(state.shown_ask(), MIN_WIDTH, "the panel at its least, the columns give");
+        assert!(work(&state) >= WORK_LEAST - 1.0, "narrower: the columns give too ({})", work(&state));
+        state.viewport.w = 650;
+        assert!(work(&state) >= WORK_LEAST - 1.0, "narrower still: the panel gives below its least ({})", work(&state));
         state.ask_open = false;
         assert_eq!(state.shown_ask(), 0.0);
     }

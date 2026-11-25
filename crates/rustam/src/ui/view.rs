@@ -83,10 +83,13 @@ impl ViewState {
         let (shown_projects, shown_sessions) = self.shown_columns();
         let (other, dividers) = if projects { (shown_sessions.shown(), 2.0 * DIVIDER) }
             else if self.projects_hidden { (0.0, DIVIDER) } else { (shown_projects.shown(), 2.0 * DIVIDER) };
-        self.logical_width() - other - dividers - MIN_WORK - self.ask_part()
+        self.logical_width() - other - dividers - self.work_least() - self.ask_part()
     }
     /// The questions panel with its divider, as shown (0 without it).
     fn ask_part(&self) -> f32 { if self.ask_open { self.shown_ask() + DIVIDER } else { 0.0 } }
+    /// The least the work area keeps: `MIN_WORK`, and beside the questions panel what the bar over the terminal needs
+    /// (`ask::WORK_LEAST`), so the panel never pushes the bar's buttons past the window's edge.
+    fn work_least(&self) -> f32 { if self.ask_open { super::ask::WORK_LEAST.max(MIN_WORK) } else { MIN_WORK } }
     /// The questions panel's width on the screen: its full width while the two columns as the owner left them and the
     /// work area's least leave room for it; else it gives first, down to `MIN_WIDTH`, and the columns give after it
     /// (`shown_columns`); below that the panel is as wide as the columns at their least leave, so the work area keeps
@@ -96,7 +99,7 @@ impl ViewState {
         let (projects, sessions) = (self.projects_column(), self.sessions_column());
         let least = |c: Column| if c.folded { c.shown() } else { FULL_MIN };
         let (p_shown, p_least, dividers) = if self.projects_hidden { (0.0, 0.0, 2.0 * DIVIDER) } else { (projects.shown(), least(projects), 3.0 * DIVIDER) };
-        let room = |columns: f32| self.logical_width() - dividers - MIN_WORK - columns;
+        let room = |columns: f32| self.logical_width() - dividers - self.work_least() - columns;
         let with_columns = room(p_shown + sessions.shown());
         let width = if with_columns >= super::ask::MIN_WIDTH { self.ask_width.min(with_columns) } else { super::ask::MIN_WIDTH.min(room(p_least + least(sessions))) };
         width.max(0.0)
@@ -105,7 +108,7 @@ impl ViewState {
     pub fn widest_ask(&self) -> f32 {
         let (projects, sessions) = self.shown_columns();
         let (p, dividers) = if self.projects_hidden { (0.0, 2.0 * DIVIDER) } else { (projects.shown(), 3.0 * DIVIDER) };
-        self.logical_width() - dividers - MIN_WORK - p - sessions.shown()
+        self.logical_width() - dividers - self.work_least() - p - sessions.shown()
     }
     /// The two columns (projects, sessions) as the window shows them — the one place this is derived. The saved widths
     /// (`project_width`, `session_width`: the owner's wish, written to the state file) are narrowed so the work area
@@ -115,7 +118,7 @@ impl ViewState {
     pub fn shown_columns(&self) -> (Column, Column) {
         let (mut projects, mut sessions) = (self.projects_column(), self.sessions_column());
         let (projects_shown, dividers) = if self.projects_hidden { (0.0, DIVIDER) } else { (projects.shown(), 2.0 * DIVIDER) };
-        let mut excess = projects_shown + sessions.shown() + self.ask_part() - (self.logical_width() - dividers - MIN_WORK);
+        let mut excess = projects_shown + sessions.shown() + self.ask_part() - (self.logical_width() - dividers - self.work_least());
         for (column, visible) in [(&mut sessions, true), (&mut projects, !self.projects_hidden)] {
             if excess <= 0.0 || column.folded || !visible { continue; }
             let give = (column.width - FULL_MIN).clamp(0.0, excess);
