@@ -282,7 +282,7 @@ impl Ui {
     }
     /// The project, and a conversation in it, chosen from the results. True when the selection moved.
     fn search_choose(&mut self, project: u64, row: Option<u64>, cx: &mut Cx) -> bool {
-        self.link.cancel_restore();
+        self.owner_chose();
         let mut changed = self.select_project(project, cx);
         if changed { self.persist_project(); }
         let moved = row.is_some_and(|row| self.select_session(row, cx));

@@ -9,6 +9,20 @@ use super::widgets::{BG, ACCENT, MUTED, TEXT, ROW_H, HEAD_H, TOP_H, Mark, divide
 pub const PROJECT_SCROLL: Key = Key(101);
 pub const SESSION_SCROLL: Key = Key(102);
 pub fn project_key(id: u64) -> Key { Key::from_text("project-row").child_number(id) }
+/// The second row of a pinned or recent project: its row under "All projects" (`split_sections`). `project_key` is the
+/// project's first row, in the first section that lists it.
+pub fn project_all_key(id: u64) -> Key { project_key(id).child_text("in-all") }
+/// The project a row of the project list stands for, and whether the row is its second one (under "All projects"):
+/// every click, menu and lookup of a project row goes through this, so both rows are the same project.
+pub fn project_of_key(model: &Model, key: Key) -> Option<(u64, bool)> {
+    model.projects.iter().find_map(|p| if project_key(p.id) == key { Some((p.id, false)) } else if project_all_key(p.id) == key { Some((p.id, true)) } else { None })
+}
+/// The key of the row of project `id` the window marks as chosen: the owner's pick between its two rows
+/// (`ViewState::project_in_all`) when it has two, else its one row.
+pub fn chosen_project_key(model: &Model, state: &ViewState, id: u64) -> Key {
+    let two = model.projects.iter().find(|p| p.id == id).is_some_and(|p| !p.archived && split_sections(&model.projects)[..2].iter().flatten().any(|&i| model.projects[i].id == id));
+    if two && state.project_in_all { project_all_key(id) } else { project_key(id) }
+}
 pub fn session_key(id: u64) -> Key { Key::from_text("session-row").child_number(id) }
 pub const TERM_VIEW: Key = Key(103);
 /// The scrolling text of the reader (see `reader.rs`).
@@ -47,6 +61,11 @@ pub struct ViewState {
     /// are listed. Folded at start, kept when another project is chosen (the old hub's `sessions_expanded`, a field in
     /// memory: not kept in the state file).
     pub sessions_open: bool,
+    /// The chosen project has two rows (pinned or recent, and under "All projects") and the owner clicked the second one:
+    /// that row is the one marked. Cleared whenever another project is chosen (`Ui::reselect`), so a project reached
+    /// another way — a tab, a new project, a command line — is marked in its first row, as the old hub's
+    /// `select_current` (`sidebar.rs:595-613`). In memory only.
+    pub project_in_all: bool,
     /// The last screen of a session that ended while its terminal was shown: the node keeps it (see `launch.rs`).
     pub held: Option<Held>,
     /// The questions panel (`ask.rs`): the number of questions each session waits answers to (by its id), the panel's full
@@ -61,7 +80,7 @@ pub struct ViewState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false } }
 }
 impl ViewState {
     pub fn projects_column(&self) -> Column { Column { width: self.project_width, folded: self.project_folded } }
@@ -167,7 +186,9 @@ pub const ARCHIVED_H: f32 = 28.0;
 fn project_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane, rail: bool) -> Vec<(f32, Node)> {
     use super::icons::Section;
     let mut out = Vec::new();
-    for (section, rows) in split_sections(&model.projects).iter().enumerate() {
+    let sections = split_sections(&model.projects);
+    let chosen = chosen_project_key(model, state, state.selected_project);
+    for (section, rows) in sections.iter().enumerate() {
         if rows.is_empty() || (rail && section == 3) { continue; }
         let key = Key::from_text("section").child_number(section as u64);
         let head = match section {
@@ -180,9 +201,13 @@ fn project_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         if state.collapsed[section] { continue; }
         for &i in rows {
             let p = &model.projects[i];
-            let selected = state.selected_project == p.id;
+            // A pinned or recent project stands under "All projects" a second time, under its own key; the chosen
+            // project is marked in the one row the owner picked (`chosen_project_key`), in the list and in the rail alike.
+            let copy = section == 2 && sections[..2].iter().any(|rows| rows.contains(&i));
+            let key = if copy { project_all_key(p.id) } else { project_key(p.id) };
+            let selected = state.selected_project == p.id && key == chosen;
             if rail {
-                let mut badge = with_badge(rail_badge(project_key(p.id), &p.name, p.status, selected), &p.name, p.icon.as_deref());
+                let mut badge = with_badge(rail_badge(key, &p.name, p.status, selected), &p.name, p.icon.as_deref());
                 // The old hub's rail row: `#282828` under the pointer, `#14384a` chosen.
                 if let Some(fills) = &mut badge.style.fill { fills.hover = Some(PROJECT_HOVER); fills.selected = Some(RAIL_SELECTED); }
                 // Its tooltip: the name and the summary, or the folder when there is none (`sidebar.rs:407-411`).
@@ -191,7 +216,7 @@ fn project_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
                 out.push((ROW_H, badge));
                 continue;
             }
-            let mut row = project_row(project_key(p.id), p, selected);
+            let mut row = project_row(key, p, selected);
             // The old hub's tooltip of a project row is its name (`sidebar.rs:669`): the row cuts a long name.
             row.behave.tooltip = Some(p.name.clone());
             // Only the pinned rows are dragged (to reorder them); the line shows where a drop would put the row.

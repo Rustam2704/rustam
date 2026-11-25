@@ -128,13 +128,17 @@ pub struct Model {
 }
 
 pub const RECENT: usize = 8;
-/// Section of each project row: 0 pinned, 1 recent, 2 all, 3 archived. Rows keep the order the store gave them.
+/// The project rows of each section: 0 pinned, 1 recent, 2 all, 3 archived. Pinned, recent and archived keep the order
+/// the store gave them; "All projects" lists every project that is not archived — the pinned and recent ones too — by
+/// name, as the old hub's `sections` (`sidebar.rs:105-112`). A project in Pinned or Recent therefore has two rows.
 pub fn split_sections(projects: &[ProjectRow]) -> [Vec<usize>; 4] {
     let mut out: [Vec<usize>; 4] = Default::default();
     for (i, p) in projects.iter().enumerate() {
-        let section = if p.archived { 3 } else if p.pinned { 0 } else if out[1].len() < RECENT { 1 } else { 2 };
-        out[section].push(i);
+        if p.archived { out[3].push(i); continue; }
+        if p.pinned { out[0].push(i); } else if out[1].len() < RECENT { out[1].push(i); }
+        out[2].push(i);
     }
+    out[2].sort_by_cached_key(|&i| projects[i].name.to_lowercase());
     out
 }
 
@@ -236,7 +240,16 @@ mod tests {
         let [pinned, recent, all, archived] = split_sections(&rows);
         assert_eq!(pinned, vec![0]);
         assert_eq!(recent, (2..10).collect::<Vec<_>>());
-        assert_eq!(all, (10..14).collect::<Vec<_>>());
+        // every project that is not archived, by name ("10" < "11" < … < "2" < "3": the names are the ids as text)
+        let mut by_name: Vec<usize> = [0].into_iter().chain(2..14).collect();
+        by_name.sort_by_key(|i| i.to_string());
+        assert_eq!(all, by_name);
         assert_eq!(archived, vec![1, 14]);
+    }
+    #[test]
+    fn all_projects_sorts_by_name_without_case() {
+        let mut rows = vec![row(0, true, false), row(1, false, false), row(2, false, false)];
+        for (r, name) in rows.iter_mut().zip(["beta", "Gamma", "alpha"]) { r.name = name.into(); }
+        assert_eq!(split_sections(&rows)[2], vec![2, 0, 1], "alpha, beta, Gamma: the pinned and recent ones too");
     }
 }

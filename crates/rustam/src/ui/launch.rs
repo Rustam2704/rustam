@@ -596,6 +596,13 @@ impl Ui {
         self.link.want = state.selected_tab.get(&dir).filter(|_| !state.overview_active).map(|session| Want { session: session.clone(), by_owner: false, project_id: None });
         Some(id)
     }
+    /// The owner chose something himself (a row, the overview, a search result): the tab of the last run no longer
+    /// applies, and neither does a start of his that still waits for its project — it would come later, whenever the
+    /// project does, and take the keyboard away from what he chose since.
+    pub(super) fn owner_chose(&mut self) {
+        let waits_for_project = self.link.want.as_ref().is_some_and(|w| w.by_owner && w.project_id.is_some_and(|p| !self.model.projects.iter().any(|q| q.id == p)));
+        if waits_for_project { self.link.want = None; } else { self.link.cancel_restore(); }
+    }
     /// Select the wanted tab when its row exists. `Some(by_owner)` when it did; the caller connects the node.
     pub fn resolve_want(&mut self, cx: &mut Cx) -> Option<bool> {
         let want = self.link.want.as_ref()?;
@@ -2037,6 +2044,28 @@ mod tests {
         assert_eq!((ui.state.selected_project, ui.state.selected_session), (stable_id(Q), Some(stable_id("n1"))));
         assert!(ui.pane.as_ref().is_some_and(|open| open.session == "n1"), "its node is made");
         assert!(ui.focus_term, "chosen by the owner: the keyboard goes to it");
+    }
+    /// The start waits for a project that does not come (its registration failed, a folder outside the roots), and the
+    /// owner goes on to another row: the wait ends there. A project that comes later takes nothing from him.
+    #[test]
+    fn a_start_that_waits_for_its_project_is_given_up_when_the_owner_chooses_something_else() {
+        const Q: &str = "/w/late";
+        let (mut ui, mut cx, _, _path) = window("o4-new-project-given-up", |_| {});
+        assert!(ui.begin(Q.into(), stable_id(Q), None, None, None, &mut cx));
+        let mut model = ui.model.clone();
+        model.sessions.push(crate::ui::model::SessionRow { id: stable_id("n1"), project_id: stable_id(Q), name: "late-1".into(), subtitle: String::new(), live: true,
+            status: Status::Idle, time: String::new(), terminal: Some("n1".into()), card: None, own: None, claude: None, transcript: None, foreign_pid: None });
+        ui.apply_model(model.clone(), &mut cx);
+        ui.session_event(SessionEvent::Added("n1".into(), welcome()), &mut cx);
+        assert!(ui.link.want.is_some(), "the start waits for its project");
+        // the owner chooses a row of the project he is in
+        let (here, before) = (ui.state.selected_project, stable_id("t-live"));
+        ui.owner_chose();
+        ui.reselect(&mut cx, |s| s.session = Some(before));
+        assert!(ui.link.want.is_none(), "his later choice ends the wait");
+        model.projects.push(ProjectRow { id: stable_id(Q), name: "late".into(), path: Q.into(), dir: Q.into(), ..project() });
+        ui.apply_model(model, &mut cx);
+        assert_eq!((ui.state.selected_project, ui.state.selected_session), (here, Some(before)), "the project that came later took nothing");
     }
     /// The tab shown at the click is the session's own tab once it is up: the same row and the same node, which connects
     /// now; a start that fails takes its tab away and the row chosen before the click is chosen again.
