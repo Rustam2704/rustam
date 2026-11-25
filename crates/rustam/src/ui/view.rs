@@ -585,19 +585,23 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let mut project_children = vec![project_head];
     let head = TOP_H;
     let note = [model.note.as_deref(), state.note.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
+    // The note lies under the list, above the account bar: the list starts under the head in both views, so a note that
+    // only the full column has moves no row when the column folds.
+    let mut under_list = Vec::new();
     if !note.is_empty() && !state.project_folded {
         // Wrapped to the panel's width and as high as its lines: the layout measures the text in the width of the column
         // (a wrapped text of a column is as high as its content). The whole text is the tooltip too.
         let mut line = text(Key::from_text("registry-note"), note.clone(), rgba(240, 138, 60), 11.0, false);
         if let Kind::Leaf(Leaf::Text(spec)) = &mut line.kind { spec.wrap = true; }
         line.size.w = fill(); line.style.padding = Edges { left: 12.0, top: 0.0, right: 8.0, bottom: 2.0 }; line.behave.tooltip = Some(note);
-        project_children.push(line);
+        line.style.padding.top = 4.0;
+        under_list.push(line);
         // The way out of an unreadable registry file (the file is kept beside, the registry starts empty): asked first.
         if model.registry_unreadable.is_some() {
             let mut aside = text_button(Key::from_text(REGISTRY_ASIDE), "Set aside…");
             aside.size.w = fixed(112.0); aside.size.h = fixed(28.0);
             aside.behave.tooltip = Some("Keep the unreadable projects.json beside it and start with an empty registry".into());
-            project_children.push(aside);
+            under_list.push(aside);
         }
     }
     let strip_height = if chrome.strip.is_some() { super::account::BAR } else { 0.0 };
@@ -610,6 +614,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     // The old hub's rail scrolls without a bar (`sidebar.rs:227`, `PolicyType::External`): a bar would lie over its badges.
     if state.project_folded && let Kind::Scroll(spec) = &mut project_list.kind { spec.bar = false; }
     project_children.push(project_list);
+    project_children.extend(under_list);
     project_children.extend(chrome.strip);
     if !state.projects_hidden {
         root.children.push(panel(Key::from_text("projects-panel"), Some(state.shown_columns().0.shown()), project_children));
@@ -994,16 +999,18 @@ pub(super) mod delegate_tests {
         assert_eq!(keys[..3], [Key::from_text("overview"), Key::from_text("open-header"), sessions_header_key()]);
     }
     #[test]
-    fn the_list_of_projects_starts_where_the_note_ends_and_ends_above_the_account_bar() {
+    fn the_list_of_projects_ends_where_the_note_starts_and_the_note_ends_above_the_account_bar() {
         let mut model = Model::sample();
         model.note = Some("Could not read the registry: the file /home/someone/.config/rustam/projects.json holds a line that is no JSON at all, at line 1 column 1; nothing is written until it is repaired".into());
+        let plain = rig(Model::sample()).ui.laid.get(PROJECT_SCROLL).unwrap().rect;
         let r = rig(model);
         let note = r.ui.laid.get(Key::from_text("registry-note")).unwrap().rect;
         let list = r.ui.laid.get(PROJECT_SCROLL).unwrap().rect;
         let strip = r.ui.laid.get(crate::ui::account::bar_key()).map(|s| s.rect.y).unwrap_or(r.ui.state.viewport.h);
         assert!(note.h > 0, "the note has the height the layout measured");
-        assert_eq!(list.y, note.y + note.h, "the list starts where the note ends");
-        assert!(list.y + list.h <= strip, "and ends above the account bar: {} + {} > {strip}", list.y, list.h);
+        assert_eq!(list.y, plain.y, "the list starts under the head with the note as without it, so folding moves no row");
+        assert_eq!(list.y + list.h, note.y, "the list ends where the note starts");
+        assert!(note.y + note.h <= strip, "and the note ends above the account bar: {} + {} > {strip}", note.y, note.h);
     }
     #[test]
     fn delegates_stand_under_their_fold_folded_and_an_open_one_stands_with_the_open_rows() {

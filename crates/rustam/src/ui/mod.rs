@@ -609,7 +609,11 @@ impl Ui {
     fn select_session(&mut self, id: u64, cx: &mut Cx) -> bool {
         crate::timing::mark(format_args!("select session row {id}"));
         if self.state.selected_session == Some(id) || !self.model.sessions.iter().any(|s| s.id == id && s.project_id == self.state.selected_project) { return false; }
-        self.reselect(cx, |s| { s.session = Some(id); s.reading = None; })
+        let chosen = self.reselect(cx, |s| { s.session = Some(id); s.reading = None; });
+        // The chosen row comes into view in its list (the keyboard's Ctrl+Tab, Ctrl+1..9 and `select-session` choose
+        // rows below the edge too); a row clicked is in view already and nothing moves.
+        if chosen { self.scroll_to_row(view::session_key(id)); }
+        chosen
     }
     fn apply(&mut self, outcome: Outcome, cx: &mut Cx) -> (usize, u64) {
         let mut changed = outcome.changed;
