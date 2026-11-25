@@ -243,6 +243,8 @@ pub struct Ui {
     handle: Option<LoopHandle<'static, Win>>,
     term_stats: TermStats,
     pane: Option<Open>,
+    /// What the nodes that went left for the next ones: the font, the last pictures of the sessions shown (`term::Shelf`).
+    shelf: crate::term::Shelf,
     /// When the node asked to be woken (the loop has one exact-time slot, shared with the script).
     pane_due: Option<Instant>,
     /// The keyboard goes to the terminal.
@@ -360,7 +362,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, pane_due: None, focus_term: false, link, places, inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, focus_term: false, link, places, inbox: None, commands: std::collections::VecDeque::new(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -458,10 +460,12 @@ impl Ui {
         let wanted = view::selected_screen(&self.model, &self.state).map(str::to_string);
         if self.pane.as_ref().map(|o| &o.session) == wanted.as_ref() { return; }
         self.state.held = None;
-        self.pane = None; self.pane_due = None; self.route.node_gone(); self.focus_term = false; self.pane_focus_told = false;
+        if let Some(open) = self.pane.take() { self.shelf.put(&open.session, open.pane.leave()); }
+        self.pane_due = None; self.route.node_gone(); self.focus_term = false; self.pane_focus_told = false;
         let Some(session) = wanted else { return };
         let redo = self.redo_for(&session);
-        match Pane::with_look(session.clone(), by_owner, self.term_stats.clone(), self.settings.look.clone()) {
+        crate::timing::mark(format_args!("pane {session}: made"));
+        match Pane::with_leftovers(session.clone(), by_owner, self.term_stats.clone(), self.settings.look.clone(), self.shelf.take(&session)) {
             Ok(mut pane) => {
                 pane.set_redo(redo);
                 // The window's strip "Session ended" says that the program exited (`bar::with_ended_strip`).
@@ -599,6 +603,7 @@ impl Ui {
         self.select_session(id, cx)
     }
     fn select_session(&mut self, id: u64, cx: &mut Cx) -> bool {
+        crate::timing::mark(format_args!("select session row {id}"));
         if self.state.selected_session == Some(id) || !self.model.sessions.iter().any(|s| s.id == id && s.project_id == self.state.selected_project) { return false; }
         self.reselect(cx, |s| { s.session = Some(id); s.reading = None; })
     }

@@ -5,6 +5,7 @@ mod fonts;
 mod kinetic;
 mod migrate;
 mod term;
+mod timing;
 mod ui;
 mod wl;
 use rustam_panel::render as panel_render;
@@ -240,6 +241,7 @@ fn hold_exit_signals() {
 /// A failed start says why in one readable line (`rustam: …`, the error's own text) and exits with 1; returned from
 /// `main` as it is, the error was printed in its debug form (`Error: "…"`, `Error: NoCompositor`).
 fn main() -> std::process::ExitCode {
+    timing::start();
     match start() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

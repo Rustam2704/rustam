@@ -871,6 +871,7 @@ impl Ui {
             }
         }
         if self.link.waiting.is_some() || self.link.store.is_none() { return false; }
+        crate::timing::mark(format_args!("launch: begin {program:?}"));
         self.link.notes.launch = None;
         // Claude Code is the program of the settings (`claude_bin`), whatever its file is called.
         let is_claude = program.first().is_some_and(|p| *p == self.settings.claude_bin);
@@ -914,6 +915,7 @@ impl Ui {
     /// over the window's own bus connection and the window's loop goes on; the answer is `SessionEvent::Started` of this
     /// ticket. Without the window's sessions (tests, the sample) the hook answers at once: that answer is returned.
     fn send_start(&mut self, request: SessionRequest) -> Option<SessionEvent> {
+        crate::timing::mark(format_args!("launch: start sent"));
         let (ticket, now) = match self.data.as_ref().and_then(super::data::Data::sessions) {
             Some(sessions) => match sessions.start(request) { Ok(ticket) => (ticket, None), Err(error) => (0, Some(Err(error))) },
             None => { self.link.tickets += 1; (self.link.tickets, Some((self.link.hooks.start)(request))) }
@@ -1005,6 +1007,7 @@ impl Ui {
                 // Attached (again): the bar no longer says "Disconnected".
                 out.changed |= self.state.bars.found(id);
                 if let Some(waiting) = self.link.waiting.take_if(|w| w.is_session(id)) {
+                    crate::timing::mark(format_args!("launch: session {id} added"));
                     self.state.launching = false;
                     out.reader = waiting.reader;
                     if waiting.kind == TabKind::New { out.started = Some((waiting.dir.clone(), waiting.launch_name.clone())); }
@@ -1106,6 +1109,7 @@ impl Ui {
             }
             // systemd's answer to this window's start: the start now waits for its session (`Added`), or it is over.
             SessionEvent::Started(ticket, result) => {
+                crate::timing::mark(format_args!("launch: systemd answered {}", result.is_ok()));
                 match result {
                     Ok(pending) => if let Some(waiting) = self.link.waiting.as_mut().filter(|w| w.ticket == *ticket && w.session.is_none()) { waiting.session = Some(pending.clone()); },
                     Err(error) => if let Some(waiting) = self.link.waiting.take_if(|w| w.ticket == *ticket && w.session.is_none()) {
