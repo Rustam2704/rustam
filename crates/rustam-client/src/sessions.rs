@@ -286,8 +286,11 @@ impl<'l, D: 'l> Hub<'l, D> {
     }
     /// Ask systemd for a session: the ids of its tries are made here, so the news of its unit that comes before the
     /// answer is kept and told after it (`answer`). The answer is `SessionEvent::Started` with this ticket.
-    fn start(&self, request: SessionRequest) -> Result<Ticket, StartError> {
-        let ids = crate::launch::start_ids()?;
+    #[cfg(test)]
+    fn start(&self, request: SessionRequest) -> Result<Ticket, StartError> { self.start_as(request, crate::launch::start_ids()?) }
+    /// The same with the ids of its tries made by the caller (`launch::start_ids`): the window shows the new session's tab
+    /// under the first of them before systemd answers.
+    fn start_as(&self, request: SessionRequest, ids: [String; 3]) -> Result<Ticket, StartError> {
         let ticket = { let mut state = self.state.borrow_mut(); state.next_ticket += 1; state.next_ticket };
         self.state.borrow_mut().starting.push(Starting { ticket, ids: ids.clone(), held: Vec::new() });
         let Err(why) = self.run(Call::Start(ticket, ids, Box::new(request))) else { return Ok(ticket) };
@@ -418,8 +421,9 @@ impl<'l, D: 'l> Sessions<'l, D> {
         Ok(Self { hub, handle: handle.clone(), answers, _units: units })
     }
     /// Start a session over the window's bus connection, without waiting: systemd's answer is `SessionEvent::Started`
-    /// with the ticket returned here (an error here: nothing was sent).
-    pub fn start(&self, request: SessionRequest) -> Result<Ticket, StartError> { self.hub.start(request) }
+    /// with the ticket returned here (an error here: nothing was sent). `ids`: the ids of its three tries, made by the
+    /// caller before (`launch::start_ids`), so it knows the session's id (the first, unless that name is taken) at once.
+    pub fn start(&self, request: SessionRequest, ids: [String; 3]) -> Result<Ticket, StartError> { self.hub.start_as(request, ids) }
     /// Stop the unit of a session, without waiting: the answer is `SessionEvent::Stopped`.
     pub fn stop(&self, id: &str) { self.hub.call(Call::Stop(id.to_owned())); }
     /// Read what the journal holds of a session, without waiting: the answer is `SessionEvent::Journal`.

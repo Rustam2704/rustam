@@ -428,6 +428,9 @@ impl Host {
     pub fn compose_failed(&mut self, row: u64) { if let Some(compose) = Self::composer_of(&mut self.open, &mut self.kept, row) { compose.sending = false; } }
     #[cfg(test)]
     pub fn compose_value(&self) -> Option<String> { self.open.as_ref().map(|r| r.compose.text()) }
+    /// The text of `row`'s composer (shown or kept) and whether it waits for the answer of its message.
+    #[cfg(test)]
+    pub fn compose_of(&mut self, row: u64) -> Option<(String, bool)> { Self::composer_of(&mut self.open, &mut self.kept, row).map(|c| (c.text(), c.sending)) }
     /// Whether the open reader's field waits for the answer of its message.
     #[cfg(test)]
     pub fn compose_sending(&self) -> Option<bool> { self.open.as_ref().map(|r| r.compose.sending) }
