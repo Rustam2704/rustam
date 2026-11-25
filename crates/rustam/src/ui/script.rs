@@ -343,17 +343,17 @@ impl Ui {
             // Script numbers are positions in the lists, as the help says; row ids are hashes with real data.
             ScriptAction::SelectProject(n) => {
                 let id = usize::try_from(n).ok().and_then(|n| self.model.projects.get(n)).map(|p| p.id);
-                self.link.cancel_restore();
+                self.owner_chose();
                 if id.is_some_and(|id| self.select_project(id, cx)) { self.persist_project(); self.sync_pane(false); self.rebuild(cx) } else { (0, 0) }
             }
             ScriptAction::SelectSession(n) => {
                 let selected = self.state.selected_project;
                 let id = usize::try_from(n).ok().and_then(|n| self.model.sessions.iter().filter(|s| s.project_id == selected).nth(n)).map(|s| s.id);
-                self.link.cancel_restore();
+                self.owner_chose();
                 if id.is_some_and(|id| self.select_session(id, cx)) { self.persist_tab(); self.sync_pane(true); self.rebuild(cx) } else { (0, 0) }
             }
             ScriptAction::OpenSession(session) => {
-                self.link.cancel_restore();
+                self.owner_chose();
                 if self.open_session(&session, cx) { self.persist_tab(); self.sync_pane(true); self.rebuild(cx) } else { (0, 0) }
             }
             ScriptAction::Fold(side) => { self.fold(side); self.rebuild(cx) }

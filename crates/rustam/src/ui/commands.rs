@@ -28,12 +28,15 @@ pub type Inbox = Rc<RefCell<Vec<(Request, Answer)>>>;
 /// request has left (`until`), with the first refusal one of them met.
 #[derive(Default)]
 pub(super) struct Waiting { queued: u64, served: u64, held: VecDeque<Held> }
-struct Held { until: u64, refusal: Option<String>, answer: Answer }
+/// A held answer and its commands: the ones counted after `from` up to `until`.
+struct Held { from: u64, until: u64, refusal: Option<String>, answer: Answer }
 impl Waiting {
     /// The command that leaves the queue now was refused: the request it came with is told why.
     fn refused(&mut self, why: String) {
         let command = self.served + 1;
-        if let Some(held) = self.held.iter_mut().find(|held| held.until >= command) { held.refusal.get_or_insert(why); }
+        // only the request this command came with: a command of a request nobody waits for (the window's own, an older
+        // launch's `Run`) stands in the same count, and its refusal is not the next waiting launch's
+        if let Some(held) = self.held.iter_mut().find(|held| held.from < command && command <= held.until) { held.refusal.get_or_insert(why); }
     }
     /// `count` commands left the queue: the answers whose commands are all gone are given.
     fn left(&mut self, count: usize) {
@@ -54,10 +57,11 @@ impl Ui {
     /// `submit` for a request whose launch waits for `answer`: it is let go here ("taken"), or held until the commands
     /// are served when one of them is a `--close-tab`.
     pub fn submit_answered(&mut self, request: Request, answer: Answer) {
+        let from = self.waiting.queued;
         self.waiting.queued += request.commands.len() as u64;
         let holds = request.commands.iter().any(|c| matches!(c, Command::CloseTab(_)));
         self.commands.extend(request.commands);
-        if holds && answer.is_awaited() { self.waiting.held.push_back(Held { until: self.waiting.queued, refusal: None, answer }); }
+        if holds && answer.is_awaited() { self.waiting.held.push_back(Held { from, until: self.waiting.queued, refusal: None, answer }); }
         if request.activation_token.is_some() { self.activation = request.activation_token; }
     }
     pub(super) fn take_inbox(&mut self) {
@@ -128,7 +132,7 @@ impl Ui {
         // A folder just made has its canonical path only now.
         let path: PathBuf = path.canonicalize().unwrap_or(path);
         self.set_command_note(None);
-        self.link.cancel_restore();
+        self.owner_chose();
         let mut changed = cleared;
         if registered {
             // The model holds the project once the watch brings the registry's change: it is chosen then.
@@ -308,6 +312,23 @@ mod tests {
         assert_eq!(unknown_told.get(), Some(Err("No tab with id nope".to_owned())), "the refusal goes back to its launch");
         assert_eq!(known_told.get(), Some(Ok(())), "a close that was asked is answered as done");
         assert_eq!(both_told.get(), Some(Err("The tab s1 cannot be closed now: the question who is alive is already on its way".to_owned())), "the first refusal of the request");
+    }
+    /// A refused close of a request nobody waits for (the window's own, an older launch's `Run`) stands in the same count
+    /// as the launches' commands: its refusal is not given to the next launch that waits, whose own close was done.
+    #[test]
+    fn a_refusal_of_a_request_nobody_waits_for_is_not_the_next_launchs() {
+        use rustam_instance::Answer;
+        let mut r = rig("life-close-tab-foreign-refusal");
+        r.ui.link.hooks.send = Some(Box::new(|_, _| Ok(())));
+        let inbox: super::Inbox = Rc::default();
+        r.ui.set_inbox(inbox.clone());
+        let (known, known_told) = Answer::watched();
+        let request = |commands: Vec<Command>| Request { commands, activation_token: None };
+        inbox.borrow_mut().push((request(vec![Command::CloseTab("nope".into())]), Answer::none()));
+        inbox.borrow_mut().push((request(vec![Command::CloseTab("s1".into())]), known));
+        r.ui.take_inbox();
+        r.ui.run_commands(&mut r.cx);
+        assert_eq!(known_told.get(), Some(Ok(())), "its own close was asked: the other request's refusal is not its outcome");
     }
     #[test]
     fn close_tab_of_a_running_session_that_cannot_be_asked_says_why_in_every_case() {

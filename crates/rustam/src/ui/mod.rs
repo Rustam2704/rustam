@@ -170,14 +170,14 @@ impl Fixed {
 impl Ui {
     fn click_project(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
         let id = self.model.projects.iter().find(|p| project_key(p.id) == key).map(|p| p.id)?;
-        self.link.cancel_restore();
+        self.owner_chose();
         let moved = self.select_project(id, cx);
         if moved { self.persist_project(); }
         Some(Clicked::changed(moved))
     }
     fn click_session(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
         let (id, has_terminal) = self.model.sessions.iter().find(|s| session_key(s.id) == key).map(|s| (s.id, s.terminal.is_some()))?;
-        self.link.cancel_restore();
+        self.owner_chose();
         let moved = self.select_session(id, cx);
         let mut changed = moved;
         if moved { self.persist_tab(); }
@@ -188,14 +188,14 @@ impl Ui {
     fn click_background(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
         let id = self.model.background.iter().find(|b| background_key(b.id) == key).map(|b| b.id)?;
         // Choosing a background row is "Attach".
-        self.link.cancel_restore();
+        self.owner_chose();
         Some(Clicked::changed(self.attach_background(id, cx)))
     }
     fn click_fixed(&mut self, fixed: Fixed, cx: &mut Cx) -> bool {
         match fixed {
             Fixed::ReaderTools => self.reader.tools(),
             Fixed::Overview => {
-                self.link.cancel_restore();
+                self.owner_chose();
                 let left = self.state.selected_session.is_some();
                 self.reselect(cx, |s| { s.session = None; s.reading = None; });
                 if left { self.persist_tab(); }
@@ -681,7 +681,7 @@ impl Ui {
     fn toggle_panel(&mut self) { self.state.projects_hidden = !self.state.projects_hidden; self.persist_columns(); }
     /// A row of the session column chosen by the owner (a click, Ctrl+Tab, Ctrl+1..9): the same steps as the click.
     fn choose_session(&mut self, id: u64, cx: &mut Cx) -> (usize, u64) {
-        self.link.cancel_restore();
+        self.owner_chose();
         if !self.select_session(id, cx) { return (0, 0); }
         self.persist_tab(); self.sync_pane(true);
         if self.pane.is_some() { self.focus_term = true; }
