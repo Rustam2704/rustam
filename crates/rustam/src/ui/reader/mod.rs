@@ -166,7 +166,7 @@ pub fn sample_transcript() -> Transcript {
     // The end of a conversation the owner closed with `/exit`: the records Claude Code writes for it, as the reader shows
     // them (`<command-name>/exit</command-name>…` is the command, `<local-command-stdout>See ya!…` its output).
     let mut blocks = blocks;
-    for text in ["/exit", "See ya!"] { blocks.push(Block { role: Role::User, time: Some(now), text: text.into() }); }
+    for (role, text) in [(Role::User, "/exit"), (Role::Output, "See ya!")] { blocks.push(Block { role, time: Some(now), text: text.into() }); }
     Transcript { blocks, previous: None, truncated: false, total_lines: 302 }
 }
 
