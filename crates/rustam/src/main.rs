@@ -128,7 +128,7 @@ impl wl::Leaving for rustam_instance::Instance<'static, wl::Win> {
 }
 fn single_instance(instance: Option<String>, own: Request, inbox: ui::Inbox) -> wl::BeforeWindow {
     Box::new(move |handle| {
-        let claim = rustam_instance::claim(handle, instance.as_deref(), own, move |request| inbox.borrow_mut().push(request))?;
+        let claim = rustam_instance::claim(handle, instance.as_deref(), own, move |request, answer| inbox.borrow_mut().push((request, answer)), wl::Win::bus_lost)?;
         Ok(match claim {
             Claim::First(first) => Some(Box::new(first) as wl::Guard),
             Claim::Forwarded => None,
@@ -149,7 +149,7 @@ impl wl::Leaving for ImportGuard {
 /// not answered until it is settled whether the main window takes them.
 fn import_instance(own: Request, inbox: ui::Inbox, handover: Handover, end: migrate::End) -> wl::BeforeWindow {
     Box::new(move |handle| {
-        let claim = rustam_instance::claim_import(handle, own, handover.clone(), move |request| inbox.borrow_mut().push(request))?;
+        let claim = rustam_instance::claim_import(handle, own, handover.clone(), move |request, answer| inbox.borrow_mut().push((request, answer)), wl::Win::bus_lost)?;
         Ok(match claim {
             Claim::First(instance) => Some(Box::new(ImportGuard { instance, handover, end }) as wl::Guard),
             Claim::Forwarded => None,
@@ -163,7 +163,8 @@ fn is_control_launch(options: &Options) -> bool {
 }
 /// Serves a control launch: hands its commands to the window and prints nothing on success. No window: `--quit` has
 /// nothing to do (exit code 0), `--close-tab` failed (exit code 1); both say so on stderr. For `--quit`, `send` returns
-/// only when the window has left the bus.
+/// only when the window has left the bus. A `--close-tab` the window refused (no such tab, or it cannot be closed now)
+/// comes back as `send`'s error with the window's reason: `main` prints it and exits with 1.
 fn serve_control(options: &Options) -> Result<(), Box<dyn Error>> {
     let request = Request { commands: options.commands.clone(), activation_token: None };
     match rustam_instance::send(options.instance.as_deref(), &request)? {

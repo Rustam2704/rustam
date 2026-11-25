@@ -74,7 +74,7 @@ impl Ui {
         self.import_finished(cx);
         let Some(inbox) = &self.inbox else { return };
         let requests = std::mem::take(&mut *inbox.borrow_mut());
-        if requests.iter().any(|request| request.commands.contains(&rustam_instance::Command::Quit)) { self.import_quit(cx); }
+        if requests.iter().any(|(request, _)| request.commands.contains(&rustam_instance::Command::Quit)) { self.import_quit(cx); }
     }
     /// Leave without the move; the window's end is "Quit".
     pub(super) fn import_quit(&mut self, cx: &mut Cx) {
@@ -307,10 +307,10 @@ mod tests {
         let (mut ui, mut cx, _end, _loop) = window_over(dirs(&root), std::io::Error::other("failed"));
         let inbox: crate::ui::Inbox = Default::default();
         ui.set_inbox(inbox.clone());
-        inbox.borrow_mut().push(Request { commands: vec![Command::Select("/a".into()), Command::OpenNew("/b".into())], activation_token: None });
+        inbox.borrow_mut().push((Request { commands: vec![Command::Select("/a".into()), Command::OpenNew("/b".into())], activation_token: None }, Default::default()));
         ui.wake(&mut cx);
         assert!(!cx.take_quit() && ui.commands.is_empty(), "the commands are not served here: {:?}", ui.commands);
-        inbox.borrow_mut().push(Request { commands: vec![Command::Quit], activation_token: None });
+        inbox.borrow_mut().push((Request { commands: vec![Command::Quit], activation_token: None }, Default::default()));
         ui.wake(&mut cx);
         assert!(cx.take_quit(), "--quit leaves");
     }

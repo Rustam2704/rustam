@@ -26,9 +26,9 @@ fn main() -> Result<(), String> {
         activation_token: std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|s| !s.is_empty()),
     };
     let handle = event_loop.handle();
-    match claim(&handle, cli.instance.as_deref(), own, |request| {
+    match claim(&handle, cli.instance.as_deref(), own, |request, _answer| {
         println!("{request:?}");
-    })? {
+    }, |_| eprintln!("the bus connection is gone"))? {
         Claim::Forwarded => println!("forwarded"),
         Claim::First(_instance) => {
             let deadline = exit_after.map(|duration| Instant::now() + duration);

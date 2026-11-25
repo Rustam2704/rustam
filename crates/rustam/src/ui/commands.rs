@@ -8,36 +8,71 @@
 //!   in order. A command waits while the first load of the store is not done (the projects are not known yet) and a
 //!   command that starts a session waits while an earlier start is unresolved ("waiting for its own"): it is served
 //!   in the `wake` that sees the earlier session come up or fail, so nothing is lost and nothing is polled;
-//! - the activation token of a request belongs to `Ui` until the window takes it (`take_activation`) to raise itself.
+//! - the activation token of a request belongs to `Ui` until the window takes it (`take_activation`) to raise itself;
+//! - the answer a launch waits for belongs to `Waiting`: a request is answered "taken" when `wake` moves it into the
+//!   queue, except one with a `--close-tab`, which is answered when its commands are served, with the reason the window
+//!   refused a close (the launch exits with that error, RU-81).
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
-use rustam_instance::{Command, Request};
+use rustam_instance::{Answer, Command, Request};
 use super::Ui;
 use crate::app::Cx;
 
-/// Requests that the transport has taken and the window has not yet looked at.
-pub type Inbox = Rc<RefCell<Vec<Request>>>;
+/// Requests that the transport has taken and the window has not yet looked at, each with the answer its launch waits for.
+pub type Inbox = Rc<RefCell<Vec<(Request, Answer)>>>;
+
+/// The launches whose answer waits until their commands are served. Commands are counted as they join the queue
+/// (`queued`) and as they leave it, served or dropped (`served`); a held answer is given once every command of its
+/// request has left (`until`), with the first refusal one of them met.
+#[derive(Default)]
+pub(super) struct Waiting { queued: u64, served: u64, held: VecDeque<Held> }
+struct Held { until: u64, refusal: Option<String>, answer: Answer }
+impl Waiting {
+    /// The command that leaves the queue now was refused: the request it came with is told why.
+    fn refused(&mut self, why: String) {
+        let command = self.served + 1;
+        if let Some(held) = self.held.iter_mut().find(|held| held.until >= command) { held.refusal.get_or_insert(why); }
+    }
+    /// `count` commands left the queue: the answers whose commands are all gone are given.
+    fn left(&mut self, count: usize) {
+        self.served += count as u64;
+        while self.held.front().is_some_and(|held| held.until <= self.served) {
+            let Some(held) = self.held.pop_front() else { break };
+            held.answer.give(held.refusal.map_or(Ok(()), Err));
+        }
+    }
+}
 
 impl Ui {
     /// The window reads the requests of the transport from this box in `wake`.
     pub fn set_inbox(&mut self, inbox: Inbox) { self.inbox = Some(inbox); }
     /// One request: its commands join the queue (nothing is run here), its token waits for the window.
-    pub fn submit(&mut self, request: Request) {
+    #[cfg(test)]
+    pub fn submit(&mut self, request: Request) { self.submit_answered(request, Answer::none()); }
+    /// `submit` for a request whose launch waits for `answer`: it is let go here ("taken"), or held until the commands
+    /// are served when one of them is a `--close-tab`.
+    pub fn submit_answered(&mut self, request: Request, answer: Answer) {
+        self.waiting.queued += request.commands.len() as u64;
+        let holds = request.commands.iter().any(|c| matches!(c, Command::CloseTab(_)));
         self.commands.extend(request.commands);
+        if holds && answer.is_awaited() { self.waiting.held.push_back(Held { until: self.waiting.queued, refusal: None, answer }); }
         if request.activation_token.is_some() { self.activation = request.activation_token; }
     }
     pub(super) fn take_inbox(&mut self) {
         let Some(inbox) = &self.inbox else { return };
         let requests = std::mem::take(&mut *inbox.borrow_mut());
-        for request in requests { self.submit(request); }
+        for (request, answer) in requests { self.submit_answered(request, answer); }
     }
     /// Serve the queue from its front, as far as it can go now. The window is rebuilt once at the end.
     pub fn run_commands(&mut self, cx: &mut Cx) {
         // A `Quit` anywhere in the queue is served at once, before the first load and before any unresolved start: the
         // window leaves (`cx.quit()`, as Ctrl+Q) and the rest of the queue is dropped, nobody is left to serve it.
         if self.commands.iter().any(|c| matches!(c, Command::Quit)) {
+            let dropped = self.commands.len();
             self.commands.clear();
+            self.waiting.left(dropped);
             cx.quit();
             return;
         }
@@ -47,6 +82,7 @@ impl Ui {
             if self.commands.is_empty() || (starts && self.state.launching) { break; }
             let Some(command) = self.commands.pop_front() else { break };
             changed |= self.run_command(command, cx);
+            self.waiting.left(1);
         }
         if changed { self.sync_pane(false); self.rebuild(cx); }
     }
@@ -62,7 +98,10 @@ impl Ui {
             Command::Select(path) => { cleared = self.search_clear(); (path, None) }
             Command::OpenNew(path) => (path, Some(None)),
             Command::OpenResume(path, id) => (path, Some(Some(id))),
-            Command::CloseTab(id) => return self.close_tab(&id, cx),
+            Command::CloseTab(id) => {
+                if let Err(why) = self.try_close_tab(&id, cx) { self.waiting.refused(why); }
+                return true;
+            }
             // Served in `run_commands`, before any command waits; no queue of this window holds it here.
             Command::Quit => { cx.quit(); return false; }
         };
@@ -108,6 +147,11 @@ impl Ui {
     /// button); a tab that runs nothing (a card, a held last screen, an ended session): `close_nonlive`; a reader tab:
     /// `close_reader`. No such tab: an error toast and nothing else changes. True when something changed on screen.
     pub(super) fn close_tab(&mut self, id: &str, cx: &mut Cx) -> bool {
+        let _ = self.try_close_tab(id, cx);
+        true
+    }
+    /// `close_tab` with its outcome: `Err` is the refusal, the text the window's toast shows (and the launch's error).
+    fn try_close_tab(&mut self, id: &str, cx: &mut Cx) -> Result<(), String> {
         let named = |s: &&super::model::SessionRow| s.terminal.as_deref() == Some(id) || s.card.as_ref().is_some_and(|c| c.session == id);
         let mut rows: Vec<&super::model::SessionRow> = self.model.sessions.iter().filter(named).collect();
         if rows.is_empty() { rows = self.model.sessions.iter().filter(|s| s.claude.as_deref() == Some(id)).collect(); }
@@ -120,21 +164,23 @@ impl Ui {
             (Some(terminal), _) if running => {
                 // A close that cannot start is told (as an unknown tab is), and nothing else changes.
                 if let Some(why) = self.close_refusal(&terminal) {
-                    self.toast_error(format!("The tab {id} cannot be closed now: {why}"), cx);
-                    return true;
+                    let why = format!("The tab {id} cannot be closed now: {why}");
+                    self.toast_error(why.clone(), cx);
+                    return Err(why);
                 }
                 if self.state.selected_project != project_id && self.select_project(project_id, cx) { self.persist_project(); }
                 self.select_session(row_id, cx);
                 self.bar_do_on(&terminal, super::bar::Act::Close, cx);
-                true
+                Ok(())
             }
-            (Some(session), _) | (None, Some(session)) => self.close_nonlive(None, Some(&session), cx) || self.no_such_tab(id, cx),
-            (None, None) => self.close_reader(row_id, cx) || self.no_such_tab(id, cx),
+            (Some(session), _) | (None, Some(session)) => if self.close_nonlive(None, Some(&session), cx) { Ok(()) } else { self.no_such_tab(id, cx) },
+            (None, None) => if self.close_reader(row_id, cx) { Ok(()) } else { self.no_such_tab(id, cx) },
         }
     }
-    fn no_such_tab(&mut self, id: &str, cx: &mut Cx) -> bool {
-        self.toast_error(format!("No tab with id {id}"), cx);
-        true
+    fn no_such_tab(&mut self, id: &str, cx: &mut Cx) -> Result<(), String> {
+        let why = format!("No tab with id {id}");
+        self.toast_error(why.clone(), cx);
+        Err(why)
     }
     /// Register the folder of `--open-new` with the window's one registry owner, as the dialog of a new project does (its
     /// texts); the id the project gets in the model (`data::stable_id` of the canonical path), or why it cannot be one.
@@ -233,6 +279,35 @@ mod tests {
         assert_eq!(r.ui.toasts.current(), Some(("No tab with id nope", true)));
         assert!(sent.borrow().is_empty());
         assert_eq!(r.ui.model.sessions.iter().map(|s| (s.id, s.terminal.clone())).collect::<Vec<_>>(), tabs, "the tabs stay as they were");
+    }
+    #[test]
+    fn a_launch_is_told_taken_when_the_window_takes_its_request_and_a_close_tab_waits_for_its_outcome() {
+        use rustam_instance::Answer;
+        let mut r = rig("life-close-tab-answer");
+        r.ui.link.hooks.send = Some(Box::new(|_, _| Ok(())));
+        let inbox: super::Inbox = Rc::default();
+        r.ui.set_inbox(inbox.clone());
+        let (select, select_told) = Answer::watched();
+        let (unknown, unknown_told) = Answer::watched();
+        let (known, known_told) = Answer::watched();
+        let (both, both_told) = Answer::watched();
+        let known_dir = r.ui.model.projects[0].dir.clone();
+        let request = |commands: Vec<Command>| Request { commands, activation_token: None };
+        inbox.borrow_mut().push((request(vec![Command::Select(known_dir)]), select));
+        inbox.borrow_mut().push((request(vec![Command::CloseTab("nope".into())]), unknown));
+        inbox.borrow_mut().push((request(vec![Command::CloseTab("s1".into())]), known));
+        inbox.borrow_mut().push((request(vec![Command::CloseTab("s1".into()), Command::CloseTab("gone".into())]), both));
+        // Taken by the window's pass: the plain request is answered now, the closes wait for their turn.
+        r.ui.model.loading = true;
+        r.ui.take_inbox();
+        r.ui.run_commands(&mut r.cx);
+        assert_eq!(select_told.get(), Some(Ok(())), "taken when the window took it");
+        assert_eq!((unknown_told.get(), known_told.get()), (None, None), "a close is answered when it is served");
+        r.ui.model.loading = false;
+        r.ui.run_commands(&mut r.cx);
+        assert_eq!(unknown_told.get(), Some(Err("No tab with id nope".to_owned())), "the refusal goes back to its launch");
+        assert_eq!(known_told.get(), Some(Ok(())), "a close that was asked is answered as done");
+        assert_eq!(both_told.get(), Some(Err("The tab s1 cannot be closed now: the question who is alive is already on its way".to_owned())), "the first refusal of the request");
     }
     #[test]
     fn close_tab_of_a_running_session_that_cannot_be_asked_says_why_in_every_case() {

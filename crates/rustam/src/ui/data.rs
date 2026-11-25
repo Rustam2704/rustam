@@ -1815,8 +1815,8 @@ mod ui_tests {
         let (mut ui, mut cx, _, _, _state) = ui_with_state(&w, "cmd-inbox");
         let inbox: crate::ui::Inbox = Rc::default();
         ui.set_inbox(inbox.clone());
-        inbox.borrow_mut().push(request(vec![Command::Select("/w/plain".into())], Some("t1")));
-        inbox.borrow_mut().push(request(Vec::new(), None));
+        inbox.borrow_mut().push((request(vec![Command::Select("/w/plain".into())], Some("t1")), Default::default()));
+        inbox.borrow_mut().push((request(Vec::new(), None), Default::default()));
         ui.wake(&mut cx);
         assert!(inbox.borrow().is_empty());
         assert_eq!(ui.state.selected_project, project_id(&ui, "/w/plain"));

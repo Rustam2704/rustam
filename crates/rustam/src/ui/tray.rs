@@ -91,7 +91,7 @@ impl Ui {
 }
 /// A click: an empty request, so that the window wakes and looks at its inbox.
 /// A click on the item is a request with no commands; the token the panel gave with the click lets the window raise itself.
-fn click(inbox: &Inbox, token: Option<String>) { inbox.borrow_mut().push(Request { commands: Vec::new(), activation_token: token }); }
+fn click(inbox: &Inbox, token: Option<String>) { inbox.borrow_mut().push((Request { commands: Vec::new(), activation_token: token }, rustam_instance::Answer::none())); }
 
 #[cfg(test)]
 mod tests {
@@ -158,6 +158,6 @@ mod tests {
     fn a_click_wakes_the_window_through_its_inbox() {
         let inbox: Inbox = Default::default();
         click(&inbox, Some("token".into()));
-        assert_eq!(inbox.borrow().as_slice(), [Request { commands: Vec::new(), activation_token: Some("token".into()) }], "the token of the click goes with the request");
+        assert_eq!(inbox.borrow().iter().map(|(request, _)| request.clone()).collect::<Vec<_>>(), [Request { commands: Vec::new(), activation_token: Some("token".into()) }], "the token of the click goes with the request");
     }
 }

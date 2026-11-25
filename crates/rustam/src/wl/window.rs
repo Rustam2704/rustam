@@ -899,6 +899,16 @@ pub trait Leaving {
     fn closing(&mut self) {}
 }
 impl Leaving for () {}
+impl Win {
+    /// The connection that holds the window's bus name is gone (the session bus went away or cut it off): the name is
+    /// no longer this window's, a launch that comes now would start a second window, and no launch can reach this one.
+    /// The window leaves by the door SIGTERM takes (`leave`: the state written, the sessions let go, never ended), as
+    /// the old hub did: GLib ends a program whose session bus connection closes with SIGTERM.
+    pub fn bus_lost(&mut self) {
+        eprintln!("rustam: the connection to the session bus is gone; the window leaves (its sessions keep running)");
+        self.exit = true;
+    }
+}
 pub type Guard = Box<dyn Leaving>;
 /// Runs once after the event loop exists and before the window does. `None`: no window (the launch was handed to
 /// another instance); `Some(guard)`: go on, the guard is dropped when the window is gone.

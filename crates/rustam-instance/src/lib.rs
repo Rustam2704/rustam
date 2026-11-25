@@ -137,26 +137,64 @@ pub enum Claim<'l, D> {
     Forwarded,
 }
 
-struct Hub { sender: channel::Sender<Request>, handover: Option<Handover> }
+struct Hub { sender: channel::Sender<(Request, Answer)>, handover: Option<Handover> }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> { mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
 
+/// What a launch is told of its commands: taken (and served, where the window holds the answer), or why not.
+pub type Outcome = Result<(), String>;
+
 /// The answer of one held call, given once by the window's thread and awaited by the call's task.
 #[derive(Clone, Default)]
-struct Reply(Arc<Mutex<(Option<bool>, Option<Waker>)>>);
+struct Reply(Arc<Mutex<(Option<Outcome>, Option<Waker>)>>);
 impl Reply {
-    fn answer(&self, yes: bool) {
+    /// The first answer stands; a later one is not heard.
+    fn answer(&self, outcome: Outcome) {
         let mut state = locked(&self.0);
-        state.0 = Some(yes);
+        if state.0.is_none() { state.0 = Some(outcome); }
         if let Some(waker) = state.1.take() { waker.wake(); }
     }
 }
 impl Future for Reply {
-    type Output = bool;
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
+    type Output = Outcome;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Outcome> {
         let mut state = locked(&self.0);
-        match state.0 { Some(yes) => Poll::Ready(yes), None => { state.1 = Some(cx.waker().clone()); Poll::Pending } }
+        match &state.0 { Some(outcome) => Poll::Ready(outcome.clone()), None => { state.1 = Some(cx.waker().clone()); Poll::Pending } }
     }
+}
+
+/// The answer to the launch that sent a request, given by the window's loop (`Run` waits for it). The loop's source marks
+/// it taken before it hands the request on, so an answer that is let go without a word says "taken" — the loop had the
+/// request —, and one that never reached the loop (it lay in the channel when the window began to leave) says that the
+/// window is closing, and the launch waits for the name. `give` tells the outcome itself: a `--close-tab` the window
+/// refused is answered with its reason, and the launch exits with an error.
+pub struct Answer { reply: Option<Reply>, taken: bool }
+impl Answer {
+    /// An answer nobody waits for: the window's own request, a click on the tray icon, a test.
+    pub fn none() -> Self { Self { reply: None, taken: true } }
+    fn held(reply: Reply) -> Self { Self { reply: Some(reply), taken: false } }
+    /// An answer as the loop hands it on (taken), with what reads it: for the tests of the window that gives it.
+    pub fn watched() -> (Self, Told) {
+        let reply = Reply::default();
+        (Self { reply: Some(reply.clone()), taken: true }, Told(reply))
+    }
+    /// Whether a launch waits for this answer.
+    pub fn is_awaited(&self) -> bool { self.reply.is_some() }
+    pub fn give(mut self, outcome: Outcome) {
+        if let Some(reply) = self.reply.take() { reply.answer(outcome); }
+    }
+}
+impl Default for Answer { fn default() -> Self { Self::none() } }
+/// What an `Answer::watched` was told; `None`: nothing yet.
+pub struct Told(Reply);
+impl Told { pub fn get(&self) -> Option<Outcome> { locked(&(self.0).0).0.clone() } }
+impl Drop for Answer {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() { reply.answer(if self.taken { Ok(()) } else { Err(CLOSING.to_owned()) }); }
+    }
+}
+impl std::fmt::Debug for Answer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(if self.is_awaited() { "Answer(awaited)" } else { "Answer(none)" }) }
 }
 
 #[derive(Default)]
@@ -185,7 +223,7 @@ impl Handover {
     pub fn imported(&self) {
         let mut state = locked(&self.0);
         state.imported = true;
-        for (reply, _) in state.held.drain(..) { reply.answer(true); }
+        for (reply, _) in state.held.drain(..) { reply.answer(Ok(())); }
     }
     /// The commands of every call taken, in arrival order. Called once the window is gone (`Instance` dropped).
     pub fn requests(&self) -> Vec<Request> { std::mem::take(&mut locked(&self.0).kept) }
@@ -198,16 +236,17 @@ impl Handover {
     fn close(&self) {
         let mut state = locked(&self.0);
         state.closed = true;
-        for (reply, quit) in state.held.drain(..) { reply.answer(quit); }
+        for (reply, quit) in state.held.drain(..) { reply.answer(if quit { Ok(()) } else { Err(NOT_TAKEN.to_owned()) }); }
     }
     /// Keeps `request` and passes it to the window's loop, under one lock. `Err`: the window is closing, nothing was kept.
-    fn accept(&self, request: Request, sender: &channel::Sender<Request>) -> Result<Reply, ()> {
+    /// The handover answers the call itself, so what goes to the loop carries an answer nobody waits for.
+    fn accept(&self, request: Request, sender: &channel::Sender<(Request, Answer)>) -> Result<Reply, ()> {
         let mut state = locked(&self.0);
         if state.closed { return Err(()); }
-        sender.send(request.clone()).map_err(|_| ())?;
+        sender.send((request.clone(), Answer::none())).map_err(|_| ())?;
         let reply = Reply::default();
         if state.imported || request.commands.is_empty() {
-            reply.answer(true);
+            reply.answer(Ok(()));
         } else {
             state.held.push((reply.clone(), request.commands.contains(&Command::Quit)));
         }
@@ -223,6 +262,10 @@ const NOT_TAKEN: &str = "the import window was left before it took the command";
 
 #[zbus::interface(name = "dev.rustam.Hub1")]
 impl Hub {
+    /// Answered by the window's loop, not by this bus thread: "taken" means the loop has the request (a window whose loop
+    /// stands answers nothing, and the launch's own limit, `CALL_TIMEOUT`, tells it so), and a command the window holds
+    /// the answer for (`--close-tab`) is answered when it is served, with the reason it was refused (`Failed`). A window
+    /// of an older build answered as soon as the request lay in the channel; its launches understand both answers.
     async fn run(&self, commands: Vec<WireCommand>, activation_token: String) -> zbus::fdo::Result<()> {
         let commands = commands.into_iter().map(Command::from_wire)
             .collect::<Result<Vec<_>, _>>()
@@ -230,10 +273,15 @@ impl Hub {
         let activation_token = if activation_token.is_empty() { None } else { Some(activation_token) };
         let request = Request { commands, activation_token };
         let closing = || zbus::fdo::Error::Failed(CLOSING.to_owned());
-        let Some(handover) = &self.handover else {
-            return self.sender.send(request).map_err(|_| closing());
+        let reply = match &self.handover {
+            None => {
+                let reply = Reply::default();
+                self.sender.send((request, Answer::held(reply.clone()))).map_err(|_| closing())?;
+                reply
+            }
+            Some(handover) => handover.accept(request, &self.sender).map_err(|()| closing())?,
         };
-        if handover.accept(request, &self.sender).map_err(|()| closing())?.await { Ok(()) } else { Err(zbus::fdo::Error::Failed(NOT_TAKEN.to_owned())) }
+        reply.await.map_err(zbus::fdo::Error::Failed)
     }
 
     /// Whether a call to `Run` may be held for long on purpose (a `Handover` that is not settled yet); see `run_on_owner`.
@@ -246,20 +294,66 @@ impl Hub {
 /// failure: the owner answers `CLOSING` (or leaves the bus before it answers), and this launch waits for the bus to
 /// announce that the name changed hands (`NameOwnerChanged`, subscribed to before the name is asked for, so no change
 /// is missed), then asks again: it becomes the first, or forwards to whoever took the name meanwhile.
+///
+/// `on_request` gets each request in the loop with the answer its launch waits for (`Answer`). `on_lost` is called in the
+/// loop once, when the connection that holds the name is gone (the bus closed it or went away): the name is no longer
+/// this window's, and a launch that comes now would start a window of its own.
 pub fn claim<'l, D: 'l>(
     handle: &LoopHandle<'l, D>,
     instance: Option<&str>,
     own: Request,
-    on_request: impl FnMut(Request) + 'l,
+    on_request: impl FnMut(Request, Answer) + 'l,
+    on_lost: impl FnMut(&mut D) + 'l,
 ) -> Result<Claim<'l, D>, String> {
-    claim_on(&Builder::session, handle, instance, own, on_request, None)
+    claim_on(&Builder::session, handle, instance, own, on_request, on_lost, None)
 }
 
 /// `claim` for the main window's name, for a window that only stands in for it for a while (see `Handover`): the calls it
 /// takes are kept in `handover` and answered by it. The window's `Instance` closes the handover (`closing`), and its drop
 /// lets the answers out before the connection goes.
-pub fn claim_import<'l, D: 'l>(handle: &LoopHandle<'l, D>, own: Request, handover: Handover, on_request: impl FnMut(Request) + 'l) -> Result<Claim<'l, D>, String> {
-    claim_on(&Builder::session, handle, None, own, on_request, Some(handover))
+pub fn claim_import<'l, D: 'l>(handle: &LoopHandle<'l, D>, own: Request, handover: Handover, on_request: impl FnMut(Request, Answer) + 'l, on_lost: impl FnMut(&mut D) + 'l) -> Result<Claim<'l, D>, String> {
+    claim_on(&Builder::session, handle, None, own, on_request, on_lost, Some(handover))
+}
+
+/// Runs `future` on this thread to its end; the thread sleeps until a waker of the future wakes it.
+fn block_on<F: Future>(future: F) -> F::Output {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark { fn wake(self: Arc<Self>) { self.0.unpark(); } }
+    let mut future = std::pin::pin!(future);
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        if let Poll::Ready(value) = future.as_mut().poll(&mut cx) { return value; }
+        std::thread::park();
+    }
+}
+
+/// The watch of the connection that holds the name: a thread of its own sleeps until the connection is closed (the bus
+/// went away or cut it off) or the instance stops it (`stop`, from its drop). Only a closing it did not ask for is told to
+/// the loop, as an event (`lost`). The thread holds a handle of the connection while it waits, so the instance stops it
+/// and waits for it before the connection goes: otherwise the name would outlive the instance.
+struct Watch { stop: Reply, thread: Option<std::thread::JoinHandle<()>> }
+impl Watch {
+    fn start(connection: &Connection, lost: channel::Sender<()>) -> Result<Self, String> {
+        let stop = Reply::default();
+        let (stopped, connection) = (stop.clone(), connection.inner().clone());
+        let thread = std::thread::Builder::new().name("rustam-bus-watch".into()).spawn(move || {
+            let mut closed = std::pin::pin!(connection.closed());
+            let mut stopped = stopped;
+            let gone = block_on(std::future::poll_fn(|cx| {
+                if closed.as_mut().poll(cx).is_ready() { return Poll::Ready(true); }
+                Pin::new(&mut stopped).poll(cx).map(|_| false)
+            }));
+            if gone { let _ = lost.send(()); }
+        }).map_err(|e| e.to_string())?;
+        Ok(Self { stop, thread: Some(thread) })
+    }
+}
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop.answer(Ok(()));
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
 }
 
 /// How long a call of a launch waits for its answer. A window answers in milliseconds, and the cold start of a busy
@@ -281,7 +375,8 @@ fn claim_on<'l, D: 'l>(
     handle: &LoopHandle<'l, D>,
     instance: Option<&str>,
     own: Request,
-    on_request: impl FnMut(Request) + 'l,
+    on_request: impl FnMut(Request, Answer) + 'l,
+    on_lost: impl FnMut(&mut D) + 'l,
     handover: Option<Handover>,
 ) -> Result<Claim<'l, D>, String> {
     let name = bus_name(instance)?;
@@ -300,13 +395,20 @@ fn claim_on<'l, D: 'l>(
             Ok(RequestNameReply::PrimaryOwner) => {
                 let mut on_request = on_request;
                 let token = handle.insert_source(receiver, move |event, _, _| {
-                    if let channel::Event::Msg(request) = event { on_request(request); }
+                    // The loop has the request: an answer let go from here on says "taken".
+                    if let channel::Event::Msg((request, mut answer)) = event { answer.taken = true; on_request(request, answer); }
                 }).map_err(|e| e.to_string())?;
-                if sender.send(own).is_err() {
+                if sender.send((own, Answer::none())).is_err() {
                     handle.remove(token);
                     return Err(CLOSING.to_owned());
                 }
-                return Ok(Claim::First(Instance { connection: Some(connection), handle: handle.clone(), token: Some(token), handover }));
+                let (lost, gone) = channel::channel::<()>();
+                let mut on_lost = on_lost;
+                let lost_token = handle.insert_source(gone, move |event, _, data| {
+                    if let channel::Event::Msg(()) = event { on_lost(data); }
+                }).map_err(|e| e.to_string())?;
+                let watch = Watch::start(&connection, lost)?;
+                return Ok(Claim::First(Instance { connection: Some(connection), handle: handle.clone(), token: Some(token), lost: Some(lost_token), watch: Some(watch), handover }));
             }
             // With `DoNotQueue`, zbus reports an already-owned name as `NameTaken`.
             Err(zbus::Error::NameTaken) | Ok(RequestNameReply::Exists) => {
@@ -400,6 +502,9 @@ fn send_on(bus: Bus<'_>, instance: Option<&str>, request: &Request) -> Result<Se
         }
         // The owner was gone when the call came: nothing to wait for.
         Err(error) if owner_leaving(&error) => return Ok(Sent::NoWindow),
+        // The window served the command and refused it (`--close-tab` of a tab it has not, or cannot close now): its
+        // reason is the launch's error.
+        Err(zbus::Error::MethodError(name, Some(why), _)) if name.as_str() == "org.freedesktop.DBus.Error.Failed" => return Err(why),
         Err(error) => return Err(error.to_string()),
     }
     if quit { wait_until_left(&mut changes, before.as_deref())?; }
@@ -486,6 +591,10 @@ pub struct Instance<'l, D> {
     handle: LoopHandle<'l, D>,
     /// The source that takes requests; `None` once `closing` has removed it.
     token: Option<RegistrationToken>,
+    /// The source that tells the loop the connection is gone (`on_lost`); `None` once `closing` has removed it.
+    lost: Option<RegistrationToken>,
+    /// The watch of the connection; stopped (and waited for) before the connection goes.
+    watch: Option<Watch>,
     /// The calls this instance holds for a window that stands in for the main one (`claim_import`).
     handover: Option<Handover>,
 }
@@ -497,6 +606,7 @@ impl<D> Instance<'_, D> {
     /// call does nothing.
     pub fn closing(&mut self) {
         if let Some(token) = self.token.take() { self.handle.remove(token); }
+        if let Some(token) = self.lost.take() { self.handle.remove(token); }
         if let Some(handover) = &self.handover { handover.close(); }
     }
 }
@@ -504,6 +614,7 @@ impl<D> Instance<'_, D> {
 impl<D> Drop for Instance<'_, D> {
     fn drop(&mut self) {
         self.closing();
+        drop(self.watch.take());
         // The answers of the held calls leave through this connection from tasks of its own; closing it at once could cut
         // them off. `graceful_shutdown` returns when the last of those tasks has let go of it.
         if self.handover.is_some() && let Some(connection) = self.connection.take() { connection.graceful_shutdown(); }
@@ -611,7 +722,7 @@ mod tests {
             let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let log = std::rc::Rc::clone(&got);
             let claim = claim_on(&at(&address), &event_loop.handle(), Some("closing"), sent,
-                move |request| log.borrow_mut().push(request), None);
+                move |request, _| log.borrow_mut().push(request), |_| {}, None);
             let instance = match claim {
                 Ok(Claim::First(instance)) => instance,
                 Ok(Claim::Forwarded) => panic!("forwarded to an instance that is closing"),
@@ -635,7 +746,7 @@ mod tests {
         let log = std::rc::Rc::clone(&taken);
         let own = Request { commands: vec![Command::Select("/first".into())], activation_token: None };
         let Ok(Claim::First(mut first)) = claim_on(&at(&bus.address), &event_loop.handle(), Some("leaving"), own,
-            move |request| log.borrow_mut().push(request), None) else { panic!("the first launch did not become the first") };
+            move |request, _| log.borrow_mut().push(request), |_| {}, None) else { panic!("the first launch did not become the first") };
         first.closing();
         first.closing(); // once only: the drop below removes nothing twice
         let (outcome, seen) = std::sync::mpsc::channel();
@@ -643,7 +754,7 @@ mod tests {
         let second = std::thread::spawn(move || {
             let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
             let own = Request { commands: vec![Command::Select("/second".into())], activation_token: None };
-            let claim = claim_on(&at(&address), &event_loop.handle(), Some("leaving"), own, |_| {}, None);
+            let claim = claim_on(&at(&address), &event_loop.handle(), Some("leaving"), own, |_, _| {}, |_| {}, None);
             let first = matches!(claim, Ok(Claim::First(_)));
             outcome.send(if first { "first" } else { "not the first" }).unwrap();
             event_loop.dispatch(Some(std::time::Duration::ZERO), &mut ()).unwrap();
@@ -681,7 +792,7 @@ mod tests {
             std::thread::spawn(move || {
                 let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
                 let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: None };
-                let claimed = claim_on(&at(&address), &event_loop.handle(), Some("frozen"), own, |_| {}, None);
+                let claimed = claim_on(&at(&address), &event_loop.handle(), Some("frozen"), own, |_, _| {}, |_| {}, None);
                 let _ = done.send(claimed.err());
             })
         };
@@ -741,7 +852,7 @@ mod tests {
         let start = |commands: Vec<Command>, tag: &'static str| against_vanishing(&bus, tag, move |address| {
             let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
             let own = Request { commands, activation_token: None };
-            claim_on(&at(&address), &event_loop.handle(), Some(tag), own, |_| {}, None).map(|claim| matches!(claim, Claim::First(_)))
+            claim_on(&at(&address), &event_loop.handle(), Some(tag), own, |_, _| {}, |_| {}, None).map(|claim| matches!(claim, Claim::First(_)))
         });
         assert_eq!(start(vec![new], "unans6"), Err(UNANSWERED_COMMAND.to_owned()), "claim --open-new");
         assert_eq!(start(vec![Command::Select("/a".into())], "unans7"), Ok(true), "claim --select takes the name the owner left");
@@ -758,11 +869,11 @@ mod tests {
             let (kept, count) = (handover.clone(), std::rc::Rc::new(std::cell::Cell::new(0)));
             let counted = count.clone();
             let own = Request { commands: Vec::new(), activation_token: None };
-            let claim = claim_on(&at(&address), &event_loop.handle(), Some(tag), own, move |_| {
+            let claim = claim_on(&at(&address), &event_loop.handle(), Some(tag), own, move |_, _| {
                 let _kept = locked(&kept.0); // the call that sent this request holds the lock until the handover keeps it
                 counted.set(counted.get() + 1);
                 arrived.send(()).unwrap();
-            }, Some(handover.clone()));
+            }, |_| {}, Some(handover.clone()));
             let Ok(Claim::First(instance)) = claim else { panic!("the window did not become the first") };
             ready.send(()).unwrap();
             while count.get() < expect { event_loop.dispatch(None, &mut ()).unwrap(); }
@@ -925,7 +1036,7 @@ mod tests {
             let got = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let log = std::rc::Rc::clone(&got);
             let own = Request { commands: vec![Command::Select("/tmp".into())], activation_token: None };
-            let claim = claim_on(&at(&address), &event_loop.handle(), Some("quit"), own, move |request| log.borrow_mut().push(request), None);
+            let claim = claim_on(&at(&address), &event_loop.handle(), Some("quit"), own, move |request, _| log.borrow_mut().push(request), |_| {}, None);
             let Ok(Claim::First(instance)) = claim else { panic!("the owner did not become the first") };
             ready.send(()).unwrap();
             while !got.borrow().iter().any(|r| r.commands.contains(&Command::Quit)) {
@@ -942,5 +1053,90 @@ mod tests {
         assert!(gone.load(Ordering::SeqCst), "the launch returned before the window left the bus");
         let got = owner.join().expect("the owner");
         assert!(got.iter().any(|r| r.commands == [Command::Quit]), "the request arrived in the owner's callback");
+    }
+
+    #[test]
+    fn the_launch_gets_the_outcome_the_window_gives_and_a_refusal_is_its_error() {
+        let bus = PrivateBus::start("outcome");
+        let address = bus.address.clone();
+        let (ready, up) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+            let served = std::rc::Rc::new(std::cell::Cell::new(0));
+            let count = served.clone();
+            let own = Request { commands: Vec::new(), activation_token: None };
+            let claim = claim_on(&at(&address), &event_loop.handle(), Some("outcome"), own, move |request: Request, answer: Answer| {
+                if let [Command::CloseTab(id)] = request.commands.as_slice() {
+                    answer.give(if id == "nope" { Err(format!("No tab with id {id}")) } else { Ok(()) });
+                    count.set(count.get() + 1);
+                }
+            }, |_| {}, None);
+            let Ok(Claim::First(instance)) = claim else { panic!("the owner did not become the first") };
+            ready.send(()).unwrap();
+            while served.get() < 2 { event_loop.dispatch(None, &mut ()).unwrap(); }
+            drop(instance);
+        });
+        up.recv_timeout(std::time::Duration::from_secs(20)).expect("the owner never came up");
+        let close = |id: &str| send_on(&at(&bus.address), Some("outcome"), &Request { commands: vec![Command::CloseTab(id.into())], activation_token: None });
+        assert_eq!(close("nope"), Err("No tab with id nope".to_owned()), "the refusal of the window is the launch's error");
+        assert_eq!(close("s1"), Ok(Sent::Delivered));
+        owner.join().unwrap();
+    }
+
+    #[test]
+    fn a_window_whose_loop_stands_does_not_answer_taken() {
+        let bus = PrivateBus::start("stands");
+        let address = bus.address.clone();
+        let (ready, up) = std::sync::mpsc::channel();
+        let (done, finish) = std::sync::mpsc::channel::<()>();
+        let owner = std::thread::spawn(move || {
+            let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+            let own = Request { commands: Vec::new(), activation_token: None };
+            let claim = claim_on(&at(&address), &event_loop.handle(), Some("stands"), own, |_, _| {}, |_| {}, None);
+            let Ok(Claim::First(instance)) = claim else { panic!("the owner did not become the first") };
+            ready.send(()).unwrap();
+            // The loop is never dispatched: the window's thread stands while its bus thread is alive.
+            let _ = finish.recv();
+            drop(instance);
+        });
+        up.recv_timeout(std::time::Duration::from_secs(20)).expect("the owner never came up");
+        let sent = send_on(&at(&bus.address), Some("stands"), &Request { commands: vec![Command::Select("/a".into())], activation_token: None });
+        assert_eq!(sent, Err(NOT_ANSWERING.to_owned()), "the command lies in the channel: it is not taken");
+        done.send(()).unwrap();
+        owner.join().unwrap();
+    }
+
+    #[test]
+    fn the_loop_is_told_when_the_connection_that_holds_the_name_is_gone() {
+        let bus = PrivateBus::start("lost");
+        let mut event_loop = calloop::EventLoop::<bool>::try_new().unwrap();
+        let own = Request { commands: Vec::new(), activation_token: None };
+        let claim = claim_on(&at(&bus.address), &event_loop.handle(), Some("lost"), own, |_, _| {}, |lost: &mut bool| *lost = true, None);
+        let Ok(Claim::First(instance)) = claim else { panic!("the window did not become the first") };
+        let mut lost = false;
+        event_loop.dispatch(Some(std::time::Duration::ZERO), &mut lost).unwrap();
+        assert!(!lost, "nothing is lost while the bus is there");
+        drop(bus);
+        let started = std::time::Instant::now();
+        while !lost && started.elapsed() < std::time::Duration::from_secs(20) {
+            event_loop.dispatch(Some(std::time::Duration::from_secs(20)), &mut lost).unwrap();
+        }
+        assert!(lost, "the window was not told that its bus connection is gone");
+        drop(instance);
+    }
+
+    #[test]
+    fn an_instance_that_goes_on_its_own_tells_no_loss_and_gives_the_name_back() {
+        let bus = PrivateBus::start("own_end");
+        let mut event_loop = calloop::EventLoop::<bool>::try_new().unwrap();
+        let own = Request { commands: Vec::new(), activation_token: None };
+        let claim = claim_on(&at(&bus.address), &event_loop.handle(), Some("own_end"), own, |_, _| {}, |lost: &mut bool| *lost = true, None);
+        let Ok(Claim::First(instance)) = claim else { panic!("the window did not become the first") };
+        drop(instance);
+        let mut lost = false;
+        event_loop.dispatch(Some(std::time::Duration::from_millis(200)), &mut lost).unwrap();
+        assert!(!lost, "the instance's own end is no loss");
+        let request = Request { commands: vec![Command::Select("/a".into())], activation_token: None };
+        assert_eq!(send_on(&at(&bus.address), Some("own_end"), &request), Ok(Sent::NoWindow), "the name was given back with the instance");
     }
 }
