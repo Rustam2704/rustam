@@ -152,7 +152,7 @@ mod tests {
         r.ui.registry = Gate::granted(Box::new(move || Ok(Box::new(Rec { log: sink_log.clone(), missing: missing.clone(), fail: fail.clone() }) as Box<dyn Sink>)));
         let started = Rc::new(RefCell::new(Vec::new()));
         let s = started.clone();
-        r.ui.overview.summaries.start = Box::new(move |_, dir, _| { s.borrow_mut().push(dir.to_path_buf()); Ok(()) });
+        r.ui.overview.summaries.start = Box::new(move |_, _, dir, _| { s.borrow_mut().push(dir.to_path_buf()); Ok(()) });
         r.ui.rebuild(&mut r.cx);
         (r, log, started)
     }

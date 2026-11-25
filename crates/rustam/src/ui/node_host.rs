@@ -125,6 +125,8 @@ impl Overlays<'_> {
                 self.route.grab = false;
                 true
             }
+            // A pasted picture is the window's to save (`Ui::pane_asked`, `Attached::pane_asked`): no overlay shows it.
+            Ask::Picture { .. } => false,
         }
     }
     /// A click on `key` when it is a key of the overlays (`None` otherwise): on the toast it closes it at once (painted

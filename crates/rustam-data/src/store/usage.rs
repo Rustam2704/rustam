@@ -24,9 +24,8 @@ fn reset_at(value: &Value) -> Option<DateTime<Local>> {
         .map(|d| d.with_timezone(&Local))
         .or_else(|| value.as_i64().and_then(|n| Local.timestamp_opt(n, 0).single()))
 }
-fn reset_time(value: &Value) -> String {
-    reset_at(value).map(|d| format!("resets {}", d.format("%a %H:%M"))).unwrap_or_default()
-}
+fn reset_time(value: &Value) -> String { reset_at(value).map(reset_words).unwrap_or_default() }
+fn reset_words(at: DateTime<Local>) -> String { format!("resets {}", at.format("%a %H:%M")) }
 /// Reset column text: `HH:MM` when the reset is less than 24 h away (or already past), else the weekday (`Thu`).
 pub fn reset_label(at: DateTime<Local>, now: DateTime<Local>) -> String {
     if at - now < chrono::Duration::hours(24) { at.format("%H:%M").to_string() } else { at.format("%a").to_string() }
@@ -93,7 +92,8 @@ pub fn parse_codex(bytes: &[u8], now: DateTime<Local>) -> Result<Vec<Pool>, Stri
     Err("Codex rate limits missing".into())
 }
 
-pub fn parse_agy(bytes: &[u8], account: &str) -> Result<Vec<Pool>, String> {
+/// The rows of `agy -p /usage`, read at `now`.
+pub fn parse_agy(bytes: &[u8], account: &str, now: DateTime<Local>) -> Result<Vec<Pool>, String> {
     let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
     let mut buckets: Vec<String> = Vec::new();
     // (bucket index, 0 = 5h / 1 = week / 2 = other, pool): the popover wants 5h first, then the week row, per bucket.
@@ -105,10 +105,17 @@ pub fn parse_agy(bytes: &[u8], account: &str) -> Result<Vec<Pool>, String> {
         // (16.11.2026) does not say whether it is used or left, and is shown as printed, without a bar
         let says_remaining = fields[1].contains("Remaining");
         let remaining = fields[2].trim().trim_end_matches('%').parse::<f64>().ok().filter(|_| says_remaining);
-        let reset_value = fields.get(3).map(|s| Value::String((*s).to_owned()));
-        let reset = reset_value.as_ref().map(reset_time).unwrap_or_default();
+        // A reset time that is not ahead of the reading is none: agy prints 1970-01-01, the unset time, for a window it
+        // has no time for (the main account's "Claude and GPT models", 25.11.2026), and it read as "02:00".
+        let resets = fields.get(3).and_then(|s| reset_at(&Value::String((*s).to_owned()))).filter(|at| *at > now);
+        // Nothing used: no window runs and there is no reset to wait for. agy then prints the time of the reading plus
+        // the window, which moves on with every reading (both accounts, 16.11 and 25.11.2026).
+        let unused = remaining == Some(100.0);
+        let resets = resets.filter(|_| !unused);
         let detail = if fields[2].trim() == "disabled" { "disabled".to_owned() }
-            else if !says_remaining { format!("{} (agy does not say: used or left)", fields[2].trim()) } else { reset };
+            else if !says_remaining { format!("{} (agy does not say: used or left)", fields[2].trim()) }
+            else if unused { "not used since the window reset".to_owned() }
+            else { resets.map_or_else(|| "agy gives no reset time".to_owned(), reset_words) };
         let window = fields[1].trim_end_matches(" Remaining");
         let bucket = fields[0].trim();
         // "Gemini Models" is the bucket of the ordinary Gemini models; a bucket of one model ("Gemini 4 Argon") is
@@ -121,7 +128,7 @@ pub fn parse_agy(bytes: &[u8], account: &str) -> Result<Vec<Pool>, String> {
         let short = if window_short.is_empty() { trim_label(&format!("{bucket_short} {window}"), 14) } else { format!("{bucket_short} {window_short}") };
         let index = buckets.iter().position(|b| b == bucket).unwrap_or_else(|| { buckets.push(bucket.to_owned()); buckets.len() - 1 });
         let name = format!("Antigravity {account} — {bucket} · {window}");
-        rows.push((index, rank, pool(name, short, remaining.map(|n| 100.0 - n), detail, reset_value.as_ref().and_then(reset_at))));
+        rows.push((index, rank, pool(name, short, remaining.map(|n| 100.0 - n), detail, resets)));
     }
     rows.sort_by_key(|(index, rank, _)| (*index, *rank));
     let out: Vec<Pool> = rows.into_iter().map(|(_, _, p)| p).collect();
@@ -259,7 +266,7 @@ pub fn fetch_agy(account: &str) -> Result<Vec<Pool>, String> {
     let mut cmd = Command::new("agy-as");
     cmd.args([account, "-p", "/usage"]);
     // a sign-in prompt waits 60 s; it is recognised after 20
-    parse_agy(&command(cmd, Duration::from_secs(20))?, account)
+    parse_agy(&command(cmd, Duration::from_secs(20))?, account, Local::now())
 }
 pub fn fetch_flow(home: Option<&Path>, account: &str) -> Result<Vec<Pool>, String> {
     let script = home.ok_or("home directory missing")?.join("ai/claude/google-gen/flow/run.sh");
@@ -292,10 +299,27 @@ mod tests {
     #[test] fn a_bucket_of_one_gemini_model_is_named_by_the_model() {
         // `agy -p /usage` of 16.11.2026
         let text = "Gemini Models\tWeekly Limit Remaining\t46%\t2026-11-22T00:11:09Z\nGemini Models\tFive Hour Limit Remaining\t100%\t2026-11-16T06:39:43Z\nClaude and GPT models\tWeekly Limit Remaining\t3%\t2026-11-22T00:03:23Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t2026-11-16T06:39:43Z\nGemini 4 Argon\tGemini 4 Argon Weekly Limit\t0%\t2026-11-22T00:11:04Z\n";
-        let p = parse_agy(text.as_bytes(), "main").unwrap();
+        let read = DateTime::parse_from_rfc3339("2026-11-16T01:39:43Z").unwrap().with_timezone(&Local);
+        let p = parse_agy(text.as_bytes(), "main", read).unwrap();
         assert_eq!(shorts(&p), ["Gemini 5h", "Gemini Week", "Claude+GPT 5h", "Claude+GPT Week", "Argon Week"]);
         assert_eq!(p[3].used_percent, Some(97.0));
         assert_eq!((p[4].used_percent, p[4].detail.as_str()), (None, "0% (agy does not say: used or left)"));
+        assert!(p[3].resets_at.is_some() && p[4].resets_at.is_some(), "a window in use keeps its reset time");
+    }
+    #[test] fn an_unused_window_and_the_unset_time_of_1970_have_no_reset_time() {
+        // `agy-as main|second -p /usage` of 25.11.2026: nothing used since the reset of 22.11; main prints 1970-01-01 for
+        // its "Claude and GPT models", second the time of the reading plus the window
+        let read = DateTime::parse_from_rfc3339("2026-11-25T21:33:40Z").unwrap().with_timezone(&Local);
+        for (account, bytes) in [("main", include_bytes!("../../tests/fixtures/usage/agy-main-2026-11-25.txt").as_slice()), ("second", include_bytes!("../../tests/fixtures/usage/agy-second-2026-11-25.txt").as_slice())] {
+            let p = parse_agy(bytes, account, read).unwrap();
+            assert_eq!(shorts(&p), ["Gemini 5h", "Gemini Week", "Claude+GPT 5h", "Claude+GPT Week"]);
+            for pool in &p {
+                assert_eq!((pool.used_percent, pool.resets_at, pool.detail.as_str()), (Some(0.0), None, "not used since the window reset"), "{account}: {}", pool.name);
+            }
+        }
+        // a window in use whose reset time agy does not give: no time, and the row says so
+        let p = parse_agy(b"Claude and GPT models\tWeekly Limit Remaining\t40%\t1970-01-01T00:00:00Z\n", "main", read).unwrap();
+        assert_eq!((p[0].used_percent, p[0].resets_at, p[0].detail.as_str()), (Some(60.0), None, "agy gives no reset time"));
     }
     #[test] fn codex_fixture() {
         let fixture = include_bytes!("../../tests/fixtures/usage/codex.jsonl");
@@ -309,7 +333,8 @@ mod tests {
     }
     #[test] fn agy_fixture() {
         for (account, bytes) in [("second", include_bytes!("../../tests/fixtures/usage/agy-second.txt").as_slice()), ("main", include_bytes!("../../tests/fixtures/usage/agy-main.txt").as_slice())] {
-            let p=parse_agy(bytes,account).unwrap(); assert_eq!(p.len(),4); assert!(p[0].used_percent.is_some());
+            let read = DateTime::parse_from_rfc3339("2026-11-02T12:00:00Z").unwrap().with_timezone(&Local);
+            let p=parse_agy(bytes,account,read).unwrap(); assert_eq!(p.len(),4); assert!(p[0].used_percent.is_some());
             assert_eq!(shorts(&p), ["Gemini 5h", "Gemini Week", "Claude+GPT 5h", "Claude+GPT Week"]);
             assert_eq!(p[2].used_percent, None); assert_eq!(p[2].detail, "disabled");
             assert!(p[1].resets_at.is_some());

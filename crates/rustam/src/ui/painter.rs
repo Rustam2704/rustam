@@ -51,17 +51,18 @@ impl<'a, 'b> CanvasPainter<'a, 'b> {
     pub fn with_thumbs(mut self, thumbs: Option<&'a Thumbs>) -> Self { self.thumbs = thumbs; self }
     pub fn with_card_screen(mut self, picture: Option<&'a tiny_skia::Pixmap>) -> Self { self.card_screen = picture; self }
     /// The badge of a project in `rect` (a square, centred in it): its picture, or the plate with the initials.
-    fn badge(&mut self, rect: RectPx, clip: Rect, name: &str, icon: Option<&str>, opacity: f32) {
+    fn badge(&mut self, rect: RectPx, clip: Rect, (name, icon, dim): (&str, Option<&str>, bool), opacity: f32) {
         let side = rect.w.min(rect.h).max(1);
         let (x0, y0) = (rect.x + (rect.w - side) / 2, rect.y + (rect.h - side) / 2);
         let Some(icons) = self.icons.as_deref_mut() else { return };
         let (opacity, scale120) = (opacity.clamp(0.0, 1.0), self.scale120);
-        match icons.picture(name, icon, side as u32) {
+        match icons.badge(name, icon, side as u32, dim) {
             IconPicture::Pixels(pixmap) => square(self.canvas, clip, (x0, y0), side, pixmap, opacity),
-            IconPicture::Plate { color: [r, g, b], letters } => self.canvas.with_clip(clip, |canvas| {
+            IconPicture::Plate { color: [r, g, b], letters, ink } => self.canvas.with_clip(clip, |canvas| {
                 let plate = [*r, *g, *b, (255.0 * opacity).round() as u8];
                 canvas.rounded_rect(Rect::new(x0, y0, x0 + side, y0 + side), (side / 2) as u32, plate, plate, 0.0);
-                let st = plate_style(side, scale120, opacity);
+                let mut st = plate_style(side, scale120, opacity);
+                st.colour = [*ink, *ink, *ink, 255];
                 let glyph = canvas.measure_text(letters, &st);
                 canvas.draw_text(x0 + (side - glyph.w as i32) / 2, y0 + (side - glyph.h as i32) / 2, letters, &st);
             }),
@@ -153,12 +154,29 @@ impl Painter for CanvasPainter<'_, '_> {
             if let Some(pixmap) = self.card_screen { self.canvas.with_clip(clip, |canvas| canvas.blend_picture(app_rect(rect), pixmap, opacity)); }
             return;
         }
+        if let Some(section) = super::icons::Section::of(&spec.source) {
+            // A project section's picture: the old hub's PNG at the leaf's side, centred in it.
+            let side = rect.w.min(rect.h).max(1);
+            let (x0, y0) = (rect.x + (rect.w - side) / 2, rect.y + (rect.h - side) / 2);
+            let Some(pixmap) = self.icons.as_deref_mut().and_then(|icons| icons.section(section, side as u32)) else { return };
+            square(self.canvas, clip, (x0, y0), side, pixmap, opacity);
+            return;
+        }
+        if let Some(chevron) = super::icons::Chevron::of(&spec.source) {
+            // A column's fold toggle: the old hub's drawn chevron at the leaf's side, centred, in the tint.
+            let side = rect.w.min(rect.h).max(1);
+            let (x0, y0) = (rect.x + (rect.w - side) / 2, rect.y + (rect.h - side) / 2);
+            let tint = spec.tint.unwrap_or(super::widgets::TEXT);
+            let Some(pixmap) = self.icons.as_deref_mut().and_then(|icons| icons.chevron(chevron, side as u32, [tint.r, tint.g, tint.b])) else { return };
+            square(self.canvas, clip, (x0, y0), side, pixmap, opacity * f32::from(tint.a) / 255.0);
+            return;
+        }
         if let ImageSource::Theme(text) = &spec.source && let Some((name, glyph)) = super::theme_icons::decode(text) {
             self.symbol(rect, clip, name, glyph, spec.tint.unwrap_or(super::widgets::TEXT), opacity);
             return;
         }
-        if let ImageSource::Theme(text) = &spec.source && let Some((name, icon)) = super::icons::decode(text) {
-            self.badge(rect, clip, name, icon, opacity);
+        if let ImageSource::Theme(text) = &spec.source && let Some(badge) = super::icons::decode_badge(text) {
+            self.badge(rect, clip, badge, opacity);
             return;
         }
         let bg = spec.tint.unwrap_or(rgba(33, 56, 67));

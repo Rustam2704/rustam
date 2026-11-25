@@ -97,7 +97,10 @@ pub struct Loaded {
 /// The project list of `paths`. `write_cache`: the index cache `paths.cache/index.json` is brought up to date with
 /// the transcripts read (the window passes it when `write::access` gave it the right to write); without it the cache
 /// is only read. The settings folder is never written here.
-pub fn load(paths: &Paths, write_cache: bool) -> Loaded {
+pub fn load(paths: &Paths, write_cache: bool) -> Loaded { load_with(paths, write_cache, &[]) }
+/// `load`, with the folders of the sessions the caller runs (the window's rustam sessions): they make projects as the
+/// running Claude Code sessions of the records do (`projects::discover_with_live`).
+pub fn load_with(paths: &Paths, write_cache: bool, running: &[projects::LiveFolder]) -> Loaded {
     let config_path = paths.config.join("config.toml");
     // load_config initializes a missing file. Use the same in-memory default in that case.
     let places = Places { paths: paths.clone(), ..Places::from_env() };
@@ -119,8 +122,9 @@ pub fn load(paths: &Paths, write_cache: bool) -> Loaded {
         .map(|entry| entry.path()).filter(|path| path.is_dir()).collect();
     let (mut sessions, _) = index::scan_project_dirs(&transcripts, &paths.cache.join("index.json"), write_cache);
     sessions.retain(|s| !s.headless);
-    let projects = projects::discover(&config, sessions, &registry, &places);
     let live = store::read_live(&paths.claude.join("sessions"));
+    let folders: Vec<projects::LiveFolder> = live.iter().map(|s| (s.cwd.clone(), s.started_at)).chain(running.iter().cloned()).collect();
+    let projects = projects::discover_with_live(&config, sessions, &folders, &registry, &places);
     let session_counters = registry.projects.iter().map(|(path, record)| (path.clone(), record.session_counter)).collect();
     let saved_names = store::saved_names(&projects, &registry.session_names);
     Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_counters, saved_names }

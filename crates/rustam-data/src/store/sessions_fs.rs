@@ -367,7 +367,7 @@ fn with_cwd(line: &[u8], old_cwd: &str, new_cwd: &str) -> Option<Vec<u8>> {
 }
 fn move_validated(session: &SessionMeta, target: &Path, checked: &Validated,
     projects_root: &Path, trash_root: &Path) -> io::Result<PathBuf> {
-    let Validated { source, sibling, seen } = checked;
+    let Validated { source, sibling, .. } = checked;
     if !target.is_dir() || target == session.cwd { return Err(io::Error::other("Choose another project")); }
     let _change = Change;
     let dir = projects_root.join(encode(target));
@@ -378,7 +378,38 @@ fn move_validated(session: &SessionMeta, target: &Path, checked: &Validated,
     let old_cwd = session.cwd.to_string_lossy();
     let new_cwd = target.to_string_lossy();
     let trash = trash_copy(session, source, sibling, trash_root, Some(target))?;
-    fs::create_dir_all(&dir)?;
+    let made_dir = !dir.exists();
+    // Up to the removal of the source the move is one action with its copy in the trash: a step that fails takes back
+    // what this call made — the new transcript, its folder and the trash copy — so the trash never keeps the copy of a
+    // move that did not happen.
+    if let Err(error) = write_moved(session, &dir, &dest, &dest_sibling, checked, projects_root, &old_cwd, &new_cwd) {
+        let _ = fs::remove_file(&dest);
+        let _ = fs::remove_dir_all(&dest_sibling);
+        if made_dir { let _ = fs::remove_dir(&dir); }
+        let _ = fs::remove_dir_all(&trash);
+        return Err(error);
+    }
+    // Remove the source sibling first. remove_dir_all may delete part of it before failing, so from here the
+    // complete destination is never rolled back: a duplicate is recoverable, a half-deleted session is not.
+    if sibling.exists() {
+        if let Err(error) = fs::remove_dir_all(sibling) {
+            return Err(io::Error::other(format!("Moved to {}, but the old session folder could not be removed: {error}", dest.display())));
+        }
+    }
+    // The destination is complete and the source sibling is gone: never roll back from here (no copy may be lost).
+    if let Err(error) = fs::remove_file(source) {
+        return Err(io::Error::other(format!("Moved to {}, but the old transcript could not be removed: {error}", dest.display())));
+    }
+    Ok(dest)
+}
+/// The writing half of `move_validated`: the new transcript (with its `cwd` rewritten) and a copy of the session's
+/// folder at the destination, and the check that the source did not change meanwhile. The caller takes back what this
+/// made when it fails.
+#[allow(clippy::too_many_arguments)]
+fn write_moved(session: &SessionMeta, dir: &Path, dest: &Path, dest_sibling: &Path, checked: &Validated,
+    projects_root: &Path, old_cwd: &str, new_cwd: &str) -> io::Result<()> {
+    let Validated { source, sibling, seen } = checked;
+    fs::create_dir_all(dir)?;
     let tmp = dir.join(format!(".{}.{}.tmp", session.id, std::process::id()));
     let write_res = (|| -> io::Result<()> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -395,50 +426,21 @@ fn move_validated(session: &SessionMeta, target: &Path, checked: &Validated,
         loop {
             line.clear();
             if input.read_until(b'\n', &mut line)? == 0 { break; }
-            match with_cwd(&line, &old_cwd, &new_cwd) { Some(text) => out.write_all(&text)?, None => out.write_all(&line)? }
+            match with_cwd(&line, old_cwd, new_cwd) { Some(text) => out.write_all(&text)?, None => out.write_all(&line)? }
         }
         out.flush()?;
         out.get_ref().sync_all()
     })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    if let Err(e) = fs::hard_link(&tmp, &dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
+    let linked = write_res.and_then(|()| fs::hard_link(&tmp, dest));
     let _ = fs::remove_file(&tmp);
+    linked?;
     // the transcript's name in its folder, and the folder's own name if this move made it
-    for named_in in [dir.as_path(), projects_root] {
+    for named_in in [dir, projects_root] {
         if let Ok(dir_file) = fs::File::open(named_in) { let _ = dir_file.sync_all(); }
     }
-    if sibling.exists() {
-        if let Err(error) = copy_tree(sibling, &dest_sibling) {
-            let _ = fs::remove_file(&dest);
-            let _ = fs::remove_dir_all(&dest_sibling);
-            return Err(error);
-        }
-    }
-    // Lines appended to the source since the check are in neither copy: undo this call's work, the source is intact.
-    if let Err(error) = unchanged(source, seen) {
-        let _ = fs::remove_file(&dest);
-        let _ = fs::remove_dir_all(&dest_sibling);
-        let _ = fs::remove_dir_all(&trash);
-        return Err(error);
-    }
-    // Remove the source sibling first. remove_dir_all may delete part of it before failing, so from here the
-    // complete destination is never rolled back: a duplicate is recoverable, a half-deleted session is not.
-    if sibling.exists() {
-        if let Err(error) = fs::remove_dir_all(sibling) {
-            return Err(io::Error::other(format!("Moved to {}, but the old session folder could not be removed: {error}", dest.display())));
-        }
-    }
-    // The destination is complete and the source sibling is gone: never roll back from here (no copy may be lost).
-    if let Err(error) = fs::remove_file(source) {
-        return Err(io::Error::other(format!("Moved to {}, but the old transcript could not be removed: {error}", dest.display())));
-    }
-    Ok(dest)
+    if sibling.exists() { copy_tree(sibling, dest_sibling)?; }
+    // Lines appended to the source since the check are in neither copy: the caller undoes this call's work.
+    unchanged(source, seen)
 }
 
 #[cfg(test)]
@@ -599,6 +601,27 @@ mod tests {
         fs::remove_file(sibling.join("link")).unwrap();
         let kept = delete_validated(&meta, &checked(&transcript, &sibling), &trash).unwrap();
         assert!(kept.join("half-id.jsonl").is_file() && kept.join("manifest.json").is_file() && !transcript.exists());
+    }
+    /// A move whose new transcript cannot be written after its copy went to the trash is one action that did not
+    /// happen: the copy is taken back out of the trash, the source stays, nothing is left at the destination.
+    #[test]
+    fn a_move_that_fails_after_its_trash_copy_takes_the_copy_back() {
+        let root = crate::test_dir::TestDir::new("sessions-fs", "move-fails-after-trash");
+        let (meta, transcript, sibling, projects, trash, target) = one_session(&root, "undo-id");
+        // where the target project's transcripts go stands a file: the folder cannot be made, after the trash copy
+        let blocked = projects.join(encode(&fs::canonicalize(&target).unwrap()));
+        fs::write(&blocked, "not a folder").unwrap();
+        let target = fs::canonicalize(&target).unwrap();
+        assert!(move_validated(&meta, &target, &checked(&transcript, &sibling), &projects, &trash).is_err());
+        assert!(trash.is_dir(), "the trash copy was made before the failing step");
+        assert_eq!(fs::read_dir(&trash).unwrap().count(), 0, "the copy of a move that did not happen stays in the trash");
+        assert!(transcript.is_file() && sibling.join("tool.txt").is_file(), "the source is intact");
+        assert_eq!(fs::read_to_string(&blocked).unwrap(), "not a folder");
+        // once the way is free the same move goes through and keeps its copy
+        fs::remove_file(&blocked).unwrap();
+        let dest = move_validated(&meta, &target, &checked(&transcript, &sibling), &projects, &trash).unwrap();
+        assert!(dest.is_file() && !transcript.exists());
+        assert_eq!(fs::read_dir(&trash).unwrap().count(), 1);
     }
     /// A pipe or a socket in the session folder is refused at once: opening a pipe waits for a writer for ever, and
     /// the copy runs under the writers' lock of the settings folder. Nothing of the session is removed or kept half-copied.

@@ -22,7 +22,6 @@ const SHIFT_ENTER: &[u8] = b"\x1b\r";
 const CTRL_ENTER: &[u8] = b"\x1b[13;5u";
 /// Ctrl+Z is undo (Ctrl+_), never a job suspend: no Ctrl+Z chord may reach the program. (original :16)
 const CTRL_UNDERSCORE: &[u8] = b"\x1f";
-const CTRL_V: &[u8] = b"\x16";
 /// Ctrl+Backspace: Claude Code's "delete word backward". (original :19)
 const CTRL_W: &[u8] = b"\x17";
 /// xterm-style Ctrl+Delete: Claude Code deletes the word after the cursor. (original :21)
@@ -52,6 +51,8 @@ pub(super) const BTN_MIDDLE: u32 = 0x112;
 
 /// Ctrl+Shift+A found the input box with nothing typed in it. (original `select_input_box`, :311)
 pub const INPUT_BOX_EMPTY: &str = "The input box is empty";
+/// A paste found a picture on the board of a type the window cannot read.
+const PICTURE_UNREADABLE: &str = "Could not read the image: its type is not supported";
 
 /// The items of the terminal's context menu. (original `show_context_menu`, :451-487)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +76,9 @@ pub enum Ask {
     Toast(&'static str),
     /// The context menu at a point (device pixels of the window): each item's label, act and whether it works.
     Menu { at: (i32, i32), items: Vec<(&'static str, MenuAct, bool)> },
+    /// A picture pasted from the board (no text there): the window saves it as a file and gives its path back
+    /// (`Pane::paste_picture_file`).
+    Picture { mime: String, bytes: Vec<u8> },
 }
 
 /// The path of a `file://` link, whatever its host (`ls --hyperlink` writes the machine's name there), as the original
@@ -421,7 +425,8 @@ impl Pane {
                     cx.copy(Board::Clipboard, text);
                 }
             }
-            Chord::Paste => cx.paste(Board::Clipboard),
+            // A bare picture on the board is read too: the window saves it and the program gets its path.
+            Chord::Paste => cx.paste_picture(Board::Clipboard),
             Chord::Undo => self.send_input(CTRL_UNDERSCORE.to_vec(), cx),
             Chord::Redo => {
                 if self.redo {
@@ -491,8 +496,8 @@ impl Pane {
 
     // ---- paste ----
 
-    /// The answer to `Cx::paste`. (original `paste_like_kitty`, :401: files as quoted paths, a picture as Ctrl+V,
-    /// anything else as a normal paste)
+    /// The answer to `Cx::paste_picture`. (original `paste_like_kitty`, :401: files as quoted paths, anything else as a
+    /// normal paste; a picture there was Ctrl+V for the program to read the board itself, here the window reads it)
     pub(super) fn pasted(&mut self, content: Pasted, cx: &mut Cx) {
         match content {
             Pasted::Text(text) => {
@@ -508,10 +513,20 @@ impl Pane {
                     self.paste_into_input(format!("{} ", paths.join(" ")), cx);
                 }
             }
-            // The terminal asks with `Cx::paste` and so never gets the picture itself; Claude Code reads the board on Ctrl+V.
-            Pasted::Image | Pasted::Picture { .. } => self.send_input(CTRL_V.to_vec(), cx),
+            // The picture is not left for the program to find on the board by a side way (Claude Code reads the X
+            // clipboard first, which another program may hold): the window saves it and the program gets its path.
+            Pasted::Picture { mime, bytes } => self.local.asks.push(Ask::Picture { mime, bytes }),
+            // A picture of a type the window cannot read: nothing goes to the program.
+            Pasted::Image => self.local.asks.push(Ask::Toast(PICTURE_UNREADABLE)),
             Pasted::Empty => {}
         }
+    }
+
+    /// The file of a picture pasted into the node (saved by the window): its path as a normal paste, in shell quotes when
+    /// it needs them; Claude Code takes a pasted path of a picture as an attached image.
+    pub fn paste_picture_file(&mut self, path: &Path, cx: &mut Cx) {
+        self.scroll_to_bottom();
+        self.send_pending(Pending::Paste(shell_quote(path)), cx);
     }
 
     /// Text of the node's own (dropped files' paths) into Claude Code's input box, now or never: the node asks its
@@ -694,6 +709,18 @@ impl Pane {
     pub fn script_output(&mut self, bytes: &[u8], cx: &mut Cx) {
         self.feed(bytes, cx);
         self.settle(cx);
+    }
+    /// A test of the window: the node takes input as a live one and keeps what it would send its session.
+    #[cfg(test)]
+    pub fn record_live(&mut self) {
+        self.sink = super::Sink::Record(Vec::new());
+        self.state = PaneState::Live;
+    }
+    /// The bytes for the program the node kept since `record_live`.
+    #[cfg(test)]
+    pub fn recorded_inputs(&self) -> Vec<Vec<u8>> {
+        use rustam_proto::frame::Message;
+        match &self.sink { super::Sink::Record(sent) => sent.iter().filter_map(|m| match m { Message::Input(b) => Some(b.clone()), _ => None }).collect(), _ => Vec::new() }
     }
 
     /// The pointer's shape at its place, as VTE's `apply_mouse_cursor` picks it (vte.cc; the old hub turns hyperlinks

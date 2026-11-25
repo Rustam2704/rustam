@@ -220,6 +220,39 @@ pub(super) fn recolour(pixmap: &mut Pixmap, color: [u8; 3]) {
     }
 }
 
+/// The icons the old hub drew from its own files, not from the theme (`project_page.rs:129-133, 307`): Dolphin's folder
+/// (Breeze `places/22/folder.svg`, tinted with the text), the chain link of "Copy reference" (tinted), the nail of
+/// "Pin" (its own colours). Drawn from the window's bytes, never looked up; a `-symbolic` name takes the text colour.
+pub const FOLDER: &str = "rustam-folder-symbolic";
+pub const LINK: &str = "rustam-link-symbolic";
+pub const PIN: &str = "rustam-section-pinned";
+const OWN: [(&str, &[u8]); 3] = [
+    (FOLDER, include_bytes!("../../assets/icons/folder.svg")),
+    (LINK, include_bytes!("../../assets/icons/link.svg")),
+    (PIN, include_bytes!("../../assets/icons/section-pinned.png")),
+];
+/// The fold toggle of a column head that points to the start (the column hides): the old hub's drawn chevron
+/// (`collapsible.rs:7-23`, `panel_icon(false)`: 20 × 20, a 2 px line with round ends from (13.25, 3.5) to (6.75, 10)
+/// to (13.25, 16.5), in the button's text colour).
+pub const FOLD_HIDE: &str = "rustam-fold-hide-symbolic";
+/// The same chevron pointing to the end (the folded column shows again, `panel_icon(true)`).
+pub const FOLD_SHOW: &str = "rustam-fold-show-symbolic";
+/// The picture of the session column's "Open" band (the old hub's `data/icons/section-open.png`, `workspace.rs:29`).
+pub const SECTION_OPEN: &str = "rustam-section-open";
+/// The picture of the session column's band of the saved conversations ("Sessions"; `section-closed.png`).
+pub const SECTION_CLOSED: &str = "rustam-section-closed";
+/// The pictures the window carries itself, under names no theme uses: the old hub's own icon files and its drawn icons.
+/// They are drawn as a theme's file is (`draw`; a `-symbolic` one in the colour of its node).
+fn builtin(name: &str) -> Option<&'static [u8]> {
+    match name {
+        FOLD_HIDE => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M13.25 3.5 L6.75 10 L13.25 16.5" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##),
+        FOLD_SHOW => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M6.75 3.5 L13.25 10 L6.75 16.5" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##),
+        SECTION_OPEN => Some(include_bytes!("../../assets/icons/section-open.png")),
+        SECTION_CLOSED => Some(include_bytes!("../../assets/icons/section-closed.png")),
+        _ => OWN.iter().find(|(own, _)| *own == name).map(|(_, bytes)| *bytes),
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Lookup { name: String, size: u32, scale: u32 }
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -249,6 +282,11 @@ impl Cache {
         self.pictures[&made].as_ref()
     }
     fn make(&mut self, name: &str, side: u32, scale120: u32, color: [u8; 3]) -> Option<Pixmap> {
+        if let Some(bytes) = builtin(name) {
+            let mut pixmap = draw(bytes, side.max(1))?;
+            if name.ends_with("-symbolic") { recolour(&mut pixmap, color); }
+            return Some(pixmap);
+        }
         let scale = scale120.div_ceil(120).max(1);
         let size = ((side * 120 + scale120 / 2) / scale120).max(1);
         let path = self.file_of(name, size, scale)?;
@@ -377,5 +415,19 @@ mod tests {
         assert_eq!(spec.tint, Some(super::super::widgets::TEXT));
         assert_eq!(button.children[0].key, Key::from_text("b").child_text("label"));
         assert_eq!(super::super::icons::decode(text), None, "not taken for a project's badge");
+    }
+    #[test]
+    fn the_old_hubs_own_icons_are_drawn_from_the_windows_bytes_and_never_looked_up() {
+        let (roots, _, _dir) = roots("own");
+        let mut cache = Cache::with_themes(Themes::new(&roots, Some("T")));
+        for name in [FOLDER, LINK] {
+            let p = cache.picture(name, 20, 120, [10, 200, 30]).unwrap_or_else(|| panic!("{name} draws"));
+            // (Premultiplied: the colour of a pixel is exact only where it is nearly opaque.)
+            let solid: Vec<_> = p.pixels().iter().filter(|px| px.alpha() > 200).map(|px| px.demultiply()).collect();
+            assert!(!solid.is_empty() && solid.iter().all(|px| px.green().abs_diff(200) <= 3 && px.red().abs_diff(10) <= 3), "{name} takes the text colour");
+        }
+        let pin = cache.picture(PIN, 31, 120, [10, 200, 30]).expect("the nail draws").clone();
+        assert!(pin.pixels().iter().any(|px| px.alpha() > 0 && px.demultiply().green() != 200), "the nail keeps its own colours");
+        assert_eq!(cache.reads(), 0, "no file is read and no theme is asked");
     }
 }

@@ -5,6 +5,7 @@ mod fonts;
 mod kinetic;
 mod migrate;
 mod term;
+mod timing;
 mod ui;
 mod wl;
 use rustam_panel::render as panel_render;
@@ -221,6 +222,13 @@ fn import_phase(places: &Arc<rustam_data::load::Places>, state: &Path, token: &O
     if let Some(line) = outcome.line() {
         eprintln!("{line}");
     }
+    // Before anything reads the config: the roots of a config that came from the old hub (`migrate::carry_roots`). A
+    // failure is said and the start goes on; the next start tries again.
+    match migrate::carry_roots(&migrate::Dirs::from_paths(&places.paths, state.to_path_buf())) {
+        Ok(true) => eprintln!("rustam: the former project roots were written to {}", places.paths.config.join("config.toml").display()),
+        Ok(false) => {}
+        Err(e) => eprintln!("rustam: the former project roots could not be written to the config: {e}"),
+    }
     Ok(Import::Done(carried))
 }
 /// SIGTERM, SIGINT and SIGHUP are held for this thread from here on, before the process has started any thread (the
@@ -241,6 +249,7 @@ fn hold_exit_signals() {
 /// A failed start says why in one readable line (`rustam: …`, the error's own text) and exits with 1; returned from
 /// `main` as it is, the error was printed in its debug form (`Error: "…"`, `Error: NoCompositor`).
 fn main() -> std::process::ExitCode {
+    timing::start();
     match start() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

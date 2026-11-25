@@ -61,7 +61,7 @@ fn toast(r: &Rig) -> Option<String> { r.ui.toasts.current().map(|(t, _)| t.to_ow
 fn clear(r: &mut Rig) { while r.ui.toasts.is_shown() { r.ui.toasts.dismiss(std::time::Instant::now()); } }
 fn alert(r: &Rig) -> (String, String) { match r.ui.dialog.as_ref() { Some(Dialog::Alert { title, body, .. }) => (title.clone(), body.clone()), other => panic!("no question: {other:?}") } }
 fn messages(sent: &Sent) -> Vec<String> { sent.borrow().iter().map(|(id, m)| format!("{id} {}", match m { Message::WhoIsAlive => "who".into(), Message::End(e) => format!("end {:?}", e.mode), Message::Remove => "remove".into(), other => format!("{other:?}") })).collect() }
-fn alive(n: u32) -> Alive { Alive { time: "12:00".into(), processes: (0..n).map(|i| Process { pid: 10 + i, comm: "p".into(), detached: false }).collect(), agents: Agents::default() } }
+fn alive(n: u32) -> Alive { Alive { time: "12:00".into(), processes: (0..n).map(|i| Process { pid: 10 + i, comm: "p".into(), detached: false, ..Default::default() }).collect(), agents: Agents::default() } }
 fn job(id: &str, conversation: &str, cwd: &Path) -> BgSession {
     BgSession { id: id.into(), state: String::new(), status: String::new(), cwd: cwd.to_path_buf(), name: None, session_id: Some(conversation.into()), waiting_for: None, pid: Some(std::process::id()), started_at: chrono::Utc::now() }
 }

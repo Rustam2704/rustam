@@ -174,7 +174,7 @@ fn run(name: Option<String>, project: Option<String>, detach: bool, nested: bool
     let claude = program.first().is_some_and(|p| is_claude(p));
     let id = rustam_client::launch::start_session(SessionRequest { program, project_dir: project, launch_name,
         cols: size.cols, rows: size.rows, cell_w: size.cell_w, cell_h: size.cell_h,
-        colors: Default::default(), plugin_dirs: extra_plugin_dirs, resume: None, fork: false, prompt: None, fullscreen: false, claude }).map_err(|e| e.to_string())?;
+        colors: Default::default(), plugin_dirs: extra_plugin_dirs, resume: None, fork: false, rename: false, prompt: None, fullscreen: false, claude }).map_err(|e| e.to_string())?;
     print_id(&id, &mut std::io::stdout())?;
     if detach { Ok(0) } else { session::attach(&id, &session::AttachOptions { resize: true, no_take: false, nested }) }
 }

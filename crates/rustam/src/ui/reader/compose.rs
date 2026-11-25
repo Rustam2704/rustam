@@ -255,7 +255,8 @@ pub(super) fn composer(c: &Composer, focused: bool, waiting: bool, running: bool
     scroll.children.push(content);
     field.children.push(scroll);
     row.children.push(field);
-    let mut send = text_button(compose_send_key(), "Send");
+    // The old hub's Send is a `suggested-action` button (`transcript_page.rs:197`).
+    let mut send = super::super::dialog::suggested(text_button(compose_send_key(), "Send"));
     send.size.w = fixed(k(SEND_W)); send.size.h = fixed(k(SEND_H));
     send.style.padding.left = k(send.style.padding.left);
     for label in &mut send.children { if let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.size *= c.zoom; } } }
@@ -348,8 +349,9 @@ mod tests {
         type_in(&mut ui, &mut cx, "\n");
         assert_eq!(started.borrow().len(), 2, "it can be sent again");
         ui.session_event(SessionEvent::Added("n1".into(), welcome()), &mut cx);
-        assert_eq!(value(&ui), "", "the session is up: the field is empty");
-        assert!(!ui.reader.open.as_ref().unwrap().compose.sending);
+        // The new tab is chosen now (its row was in the list from the click); the reader is kept with its field.
+        assert_eq!(ui.state.selected_session, Some(crate::ui::data::stable_id("n1")));
+        assert_eq!(ui.reader.compose_of(1), Some((String::new(), false)), "the session is up: the field is empty");
     }
     /// The rig's state file lives in the test's own folder, and the folder goes with the rig (before, 16 folders
     /// `rustam-t40-PID-NAME` stayed in the temporary folder after every run).

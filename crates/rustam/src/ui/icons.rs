@@ -57,22 +57,33 @@ pub fn plate_color(name: &str) -> [u8; 3] {
 
 /// The text of a node's image source for the badge of a project.
 pub fn source(name: &str, icon: Option<&str>) -> ImageSource { ImageSource::Theme(format!("{name}{SEP}{}", icon.unwrap_or(""))) }
+/// Before the name in the text of a dimmed badge's source (`dimmed_source`).
+const DIM: char = '\u{3}';
+/// The source of a badge of the project column (its rows, its rail, its search results): the old hub dims those
+/// avatars, in the list and the rail alike (`.rail-avatar { filter: brightness(60%) }`, the owner 03.11).
+pub fn dimmed_source(name: &str, icon: Option<&str>) -> ImageSource { ImageSource::Theme(format!("{DIM}{name}{SEP}{}", icon.unwrap_or(""))) }
 /// The name and the badge from the text of a source made by `source`; `None` for any other source text.
-pub fn decode(text: &str) -> Option<(&str, Option<&str>)> {
+#[cfg(test)]
+pub fn decode(text: &str) -> Option<(&str, Option<&str>)> { decode_badge(text).map(|(name, icon, _)| (name, icon)) }
+/// The name, the badge and whether it is dimmed, from the text of a source made by `source` or `dimmed_source`.
+pub fn decode_badge(text: &str) -> Option<(&str, Option<&str>, bool)> {
     let (name, icon) = text.split_once(SEP)?;
-    Some((name, Some(icon).filter(|i| !i.is_empty())))
+    let (name, dim) = name.strip_prefix(DIM).map_or((name, false), |n| (n, true));
+    Some((name, Some(icon).filter(|i| !i.is_empty()), dim))
 }
+/// What the old hub's `brightness(60%)` leaves of a colour channel.
+fn dimmed(channel: u8) -> u8 { (u16::from(channel) * 6 / 10) as u8 }
 
 /// What the painter draws for a badge.
 pub enum Picture {
     /// A finished round picture of the badge's size (premultiplied).
     Pixels(Pixmap),
-    /// A round plate of a colour; the letters are drawn over it by the painter (it owns the text drawing).
-    Plate { color: [u8; 3], letters: String },
+    /// A round plate of a colour; the letters are drawn over it by the painter (it owns the text drawing) in grey `ink`.
+    Plate { color: [u8; 3], letters: String, ink: u8 },
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct Key { name: String, icon: Option<String>, size: u32 }
+struct Key { name: String, icon: Option<String>, size: u32, dim: bool }
 
 /// The name the icon chooser's grid draws its choices under: a named badge fills the whole side there (the old hub's
 /// 34 px image in a grid button), not 5/8 of it.
@@ -83,20 +94,86 @@ pub fn grid_source(icon: &str) -> ImageSource { source(GRID, Some(icon)) }
 /// The colour a symbolic badge is drawn in (the text of the menus).
 const SYMBOLIC: [u8; 3] = [super::widgets::TEXT.r, super::widgets::TEXT.g, super::widgets::TEXT.b];
 
+/// The pictures of the project sections' bands: the old hub's PNGs (`data/icons/section-*.png`, 62 px drawn at 44
+/// logical px, `sidebar.rs:159-180`), built into the binary as the old hub built them in.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Section { Pinned, Recent, All }
+impl Section {
+    const ALL: [Self; 3] = [Self::Pinned, Self::Recent, Self::All];
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::Pinned => include_bytes!("../../assets/sections/section-pinned.png"),
+            Self::Recent => include_bytes!("../../assets/sections/section-recent.png"),
+            Self::All => include_bytes!("../../assets/sections/section-all.png"),
+        }
+    }
+    /// The image source of the section's picture (the painter asks `Cache::section` for it).
+    pub fn source(self) -> ImageSource { ImageSource::Raster(SECTION_ASSET + self as u64) }
+    /// The section a source made by `source` names; `None` for any other source.
+    pub fn of(source: &ImageSource) -> Option<Self> {
+        let ImageSource::Raster(id) = source else { return None };
+        Self::ALL.into_iter().find(|s| SECTION_ASSET + *s as u64 == *id)
+    }
+}
+/// The first asset id of the sections' pictures (`Section::source`): ids of their own, as `usage::RING_ASSET`.
+const SECTION_ASSET: u64 = 0x5345_4354_0000;
+
+/// The chevron of a column's fold toggle: the old hub's `panel_icon` (`collapsible.rs:5-23`), one stroke of 2 units with
+/// round ends in a 20-unit box, pointing where the column goes (`Unfold`: `>`, `Fold`: `<`), in the button's colour.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Chevron { Fold, Unfold }
+impl Chevron {
+    /// The image source of the chevron (the painter asks `Cache::chevron` for it).
+    pub fn source(self) -> ImageSource { ImageSource::Raster(CHEVRON_ASSET + self as u64) }
+    /// The chevron a source made by `source` names; `None` for any other source.
+    pub fn of(source: &ImageSource) -> Option<Self> {
+        let ImageSource::Raster(id) = source else { return None };
+        [Self::Fold, Self::Unfold].into_iter().find(|c| CHEVRON_ASSET + *c as u64 == *id)
+    }
+    /// The old hub's drawing as an SVG: from the tail at (tail, 3.5) to the tip at (tip, 10) and back to (tail, 16.5).
+    fn svg(self) -> String {
+        let (tip, tail) = match self { Self::Unfold => (13.25, 6.75), Self::Fold => (6.75, 13.25) };
+        format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M{tail} 3.5L{tip} 10L{tail} 16.5" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##)
+    }
+}
+const CHEVRON_ASSET: u64 = 0x4348_4556_0000;
+
 /// The pictures made so far, the files found for the names, and how many files were opened to make them.
 #[derive(Default)]
-pub struct Cache { entries: HashMap<Key, Picture>, reads: usize, symbols: super::theme_icons::Cache }
+pub struct Cache { entries: HashMap<Key, Picture>, reads: usize, symbols: super::theme_icons::Cache, sections: HashMap<(Section, u32), Option<Pixmap>>, chevrons: HashMap<(Chevron, u32, [u8; 3]), Option<Pixmap>> }
 impl Cache {
+    /// The fold toggle's chevron `side` device pixels square in `colour`, made once per (chevron, side, colour).
+    pub fn chevron(&mut self, chevron: Chevron, side: u32, colour: [u8; 3]) -> Option<&Pixmap> {
+        self.chevrons.entry((chevron, side, colour)).or_insert_with(|| {
+            let mut drawn = svg(chevron.svg().as_bytes(), side.max(1), false)?;
+            super::theme_icons::recolour(&mut drawn, colour);
+            Some(drawn)
+        }).as_ref()
+    }
+    /// The picture of `section` scaled to a square of `side` device pixels, made once per (section, side).
+    pub fn section(&mut self, section: Section, side: u32) -> Option<&Pixmap> {
+        self.sections.entry((section, side)).or_insert_with(|| scaled_png(section.bytes(), side)).as_ref()
+    }
     /// The pictures of the theme icons of the buttons (see `theme_icons.rs`), kept with the badges' for the painter.
     pub fn symbols(&mut self) -> &mut super::theme_icons::Cache { &mut self.symbols }
     /// A cache that looks the named badges (and the buttons' icons) up in `themes`, not in the folders of the environment.
     #[cfg(test)]
     pub fn with_themes(themes: Themes) -> Self { Self { symbols: super::theme_icons::Cache::with_themes(themes), ..Self::default() } }
     /// The picture of badge `icon` of project `name` at `size` device pixels; made now when it is not there yet.
-    pub fn picture(&mut self, name: &str, icon: Option<&str>, size: u32) -> &Picture {
-        let key = Key { name: name.to_owned(), icon: icon.map(str::to_owned), size };
+    #[cfg(test)]
+    pub fn picture(&mut self, name: &str, icon: Option<&str>, size: u32) -> &Picture { self.badge(name, icon, size, false) }
+    /// The picture of `picture`, dimmed as the old hub's `brightness(60%)` (`dim`): every colour at 60 %, the clear
+    /// stays clear; made once per (name, badge, size, dim) as the plain one.
+    pub fn badge(&mut self, name: &str, icon: Option<&str>, size: u32, dim: bool) -> &Picture {
+        let key = Key { name: name.to_owned(), icon: icon.map(str::to_owned), size, dim };
         if !self.entries.contains_key(&key) {
-            let made = self.make(name, icon, size);
+            let mut made = self.make(name, icon, size);
+            if dim {
+                match &mut made {
+                    Picture::Pixels(pixmap) => for p in pixmap.data_mut().as_chunks_mut::<4>().0 { for c in &mut p[..3] { *c = dimmed(*c); } },
+                    Picture::Plate { color, ink, .. } => { *color = color.map(dimmed); *ink = dimmed(*ink); }
+                }
+            }
             self.entries.insert(key.clone(), made);
         }
         &self.entries[&key]
@@ -124,7 +201,7 @@ impl Cache {
             }
             Icon::Initials => None,
         };
-        pixels.map_or_else(|| Picture::Plate { color: plate_color(name), letters: initials(name) }, Picture::Pixels)
+        pixels.map_or_else(|| Picture::Plate { color: plate_color(name), letters: initials(name), ink: 255 }, Picture::Pixels)
     }
     /// How many badge files were opened (a picture read from the cache opens none).
     #[cfg(test)]
@@ -143,6 +220,16 @@ fn svg(bytes: &[u8], side: u32, cover: bool) -> Option<Pixmap> {
     let mut pixmap = Pixmap::new(side, side)?;
     resvg::render(&tree, Transform::from_row(scale, 0.0, 0.0, scale, dx, dy), &mut pixmap.as_mut());
     Some(pixmap)
+}
+
+/// A PNG scaled smoothly to a square of `side` pixels (GTK draws a texture at the asked pixel size the same way).
+fn scaled_png(bytes: &[u8], side: u32) -> Option<Pixmap> {
+    let source = Pixmap::decode_png(bytes).ok()?;
+    let mut out = Pixmap::new(side.max(1), side.max(1))?;
+    let (sx, sy) = (side as f32 / source.width() as f32, side as f32 / source.height() as f32);
+    let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..PixmapPaint::default() };
+    out.draw_pixmap(0, 0, source.as_ref(), &paint, Transform::from_scale(sx, sy), None);
+    Some(out)
 }
 
 /// The named badge's file (SVG or PNG, drawn as the buttons' icons are) `glyph` pixels wide in the middle of a clear
@@ -334,6 +421,25 @@ mod tests {
         let ImageSource::Theme(text) = source("p", None) else { panic!("a theme source") };
         assert_eq!(decode(&text), Some(("p", None)));
         assert_eq!(decode("Session 1"), None);
+        let ImageSource::Theme(text) = dimmed_source("dr-manhattan", Some("emoji:🦊")) else { panic!("a theme source") };
+        assert_eq!(decode_badge(&text), Some(("dr-manhattan", Some("emoji:🦊"), true)));
+        let ImageSource::Theme(text) = source("dr-manhattan", None) else { panic!("a theme source") };
+        assert_eq!(decode_badge(&text), Some(("dr-manhattan", None, false)));
+    }
+    /// The old hub dims the project column's avatars (`.rail-avatar { filter: brightness(60%) }`): a picture's colours
+    /// and a plate with its letters at 60 %, the clear corners clear; the plain picture stays as it is beside it.
+    #[test]
+    fn a_dimmed_badge_is_the_picture_at_sixty_percent() {
+        let path = red_png("dim", 40, 40);
+        let icon = format!("file:{}", path.display());
+        let mut cache = Cache::default();
+        let Picture::Pixels(p) = cache.badge("x", Some(&icon), 32, true) else { panic!("the file is read") };
+        assert_eq!(p.pixel(16, 16).map(|c| (c.red(), c.green(), c.blue(), c.alpha())), Some((120, 18, 18, 255)));
+        assert_eq!(alpha(p, 0, 0), 0);
+        let Picture::Pixels(p) = cache.picture("x", Some(&icon), 32) else { panic!("the file is read") };
+        assert_eq!(p.pixel(16, 16).map(|c| c.red()), Some(200), "the plain picture is not dimmed");
+        let Picture::Plate { color, ink, .. } = cache.badge("dr-manhattan", None, 32, true) else { panic!("the plate") };
+        assert_eq!((*color, *ink), (plate_color("dr-manhattan").map(|c| (u16::from(c) * 6 / 10) as u8), 153));
     }
     #[test]
     fn an_emoji_is_a_colour_picture_of_the_asked_size() {
@@ -364,7 +470,7 @@ mod tests {
     #[test]
     fn a_file_that_is_not_there_or_not_a_picture_is_the_initials() {
         let mut cache = Cache::default();
-        let Picture::Plate { letters, color } = cache.picture("dr-manhattan", Some("file:/nonexistent/rustam/none.png"), 32) else { panic!("a missing file shows the plate") };
+        let Picture::Plate { letters, color, .. } = cache.picture("dr-manhattan", Some("file:/nonexistent/rustam/none.png"), 32) else { panic!("a missing file shows the plate") };
         assert_eq!((letters.as_str(), *color), ("DM", plate_color("dr-manhattan")));
         let mut cache = Cache::with_themes(Themes::new(&[], None));
         let Picture::Plate { letters, .. } = cache.picture("n", Some("icon:folder-symbolic"), 32) else { panic!("a name with no file shows the plate") };

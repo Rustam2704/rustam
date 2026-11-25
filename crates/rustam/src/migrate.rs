@@ -112,6 +112,14 @@ pub fn run(dirs: &Dirs) -> io::Result<Outcome> {
     })
 }
 
+/// The step of the settings after the move, at every start of the main window: a config that came from the old hub and
+/// names no project roots gets the roots that applied to it until rustam stopped having built-in ones
+/// (`import::carry_roots`, under the import's lock). True when the file was written.
+pub fn carry_roots(dirs: &Dirs) -> io::Result<bool> {
+    let _lock = import::lock(&dirs.new_config)?;
+    import::carry_roots(&dirs.old_config, &dirs.new_config)
+}
+
 /// The shared cell the import window gives its end through: `Some` when a retry moved the data, `None` when the window
 /// was left without it (Quit, the close button, a signal).
 pub type End = Rc<RefCell<Option<Outcome>>>;
@@ -284,6 +292,28 @@ mod tests {
         assert_eq!(s.collapsed, [false, true, false, true]);
         assert_eq!(s.selected_project.as_deref(), Some(Path::new("/p/a")));
         assert_eq!(listing(&root.join("config")), ["claude-hub", "rustam"], "no temporary directory is left");
+    }
+
+    /// After the move, a config without roots (the old hub's had none) gets the former default once; the old hub's
+    /// file is not touched; without the old hub nothing is written.
+    #[test]
+    fn the_moved_config_gets_the_former_roots_once() {
+        let root = TestDir::new("m2", "roots");
+        let d = old_hub(&root, STATE);
+        run(&d).unwrap();
+        let old_before = snapshot(&d.old_config);
+        assert!(carry_roots(&d).unwrap());
+        assert!(!carry_roots(&d).unwrap());
+        let config = load_config(&d.new_config.join("config.toml"), None);
+        assert_eq!(config.roots, rustam_data::import::FORMER_DEFAULT_ROOTS.map(PathBuf::from));
+        assert_eq!(config.claude_bin, "/opt/claude");
+        assert_eq!(snapshot(&d.old_config), old_before);
+        let bare = TestDir::new("m2", "roots-none");
+        let d = dirs(&bare);
+        fs::create_dir_all(&d.new_config).unwrap();
+        fs::write(d.new_config.join("config.toml"), "").unwrap();
+        assert!(!carry_roots(&d).unwrap());
+        assert_eq!(fs::read_to_string(d.new_config.join("config.toml")).unwrap(), "");
     }
 
     #[test]

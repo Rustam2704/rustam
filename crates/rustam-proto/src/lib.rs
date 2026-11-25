@@ -187,11 +187,26 @@ impl Agents {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One process of the session's job. `command`: its command line with its arguments (empty from an older session, or
+/// for a process that has none); `age`: how many seconds it had lived when the list was made (`None` from an older
+/// session).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Process {
     pub pid: u32,
     pub comm: String,
     pub detached: bool,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub age: Option<u64>,
+}
+
+/// Observer → session: end this one process of the job (SIGTERM through a pidfd). A pid that is not in the job is left
+/// alone. The session sends a fresh `Alive` to its observers when the process is gone (or at once when it was not
+/// there). An older session skips the message as an unknown type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopProcess {
+    pub pid: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

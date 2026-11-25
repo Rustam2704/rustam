@@ -37,17 +37,13 @@ pub type ReferenceFn = Box<dyn FnMut(Subject<'_>) -> Result<String, String>>;
 /// box gets, or why there is none.
 pub type ContinueFn = Box<dyn FnMut(&str) -> Result<(PathBuf, String), String>>;
 
-/// The original's text (`sessions.rs:697`): the conversation's hub name (else its title), its id and its transcript.
-pub fn continue_text(name: &str, id: &str, transcript: &Path) -> String {
-    format!("Continue from session \"{}\" (id {}, transcript {}). Read its last messages before acting. Task: ", name, id, transcript.display())
-}
-
 /// "Continue in new session…" of the conversation `id` from the loaded list (`projects`, the window's own load) and the
-/// hub's names of that load (`names`): its folder and its text (the hub name, else the title). Nothing is read here.
-pub fn continue_in(projects: &[Project], names: &BTreeMap<String, String>, id: &str) -> Result<(PathBuf, String), String> {
+/// hub's names of that load (`names`): its folder and its text, the settings' prompt (`prompts`, the original's text
+/// `sessions.rs:697` by default) with the hub name (else the title), the id and the transcript. Nothing is read here.
+pub fn continue_in(projects: &[Project], names: &BTreeMap<String, String>, prompts: &super::settings::Prompts, id: &str) -> Result<(PathBuf, String), String> {
     let meta = projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).ok_or("the conversation is not in the list")?;
     let name = names.get(id).cloned().unwrap_or_else(|| meta.title.clone());
-    Ok((meta.cwd.clone(), continue_text(&name, &meta.id, &meta.path)))
+    Ok((meta.cwd.clone(), prompts.continue_text(&name, &meta.id, &meta.path)))
 }
 
 /// The reference text of `subject` from the loaded list (`projects`, the window's own load), by the old hub's own
@@ -73,7 +69,7 @@ impl Ui {
     /// "Continue in new session…" of the conversation `id`, as `reference_for`: from the loaded list, or the hook.
     fn continued_for(&mut self, id: &str) -> Result<(PathBuf, String), String> {
         match &self.data {
-            Some(data) => continue_in(data.projects(), data.session_names(), id),
+            Some(data) => continue_in(data.projects(), data.session_names(), &self.settings.prompts, id),
             None => (self.link.hooks.continued)(id),
         }
     }
@@ -272,7 +268,7 @@ mod tests {
         let meta = loaded.projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).ok_or("the conversation is not in the list")?;
         let names = if loaded.registry_unreadable.is_none() { registry::load(&paths.config.join("projects.json")).session_names } else { Default::default() };
         let name = names.get(id).cloned().unwrap_or_else(|| meta.title.clone());
-        Ok((meta.cwd.clone(), continue_text(&name, &meta.id, &meta.path)))
+        Ok((meta.cwd.clone(), crate::ui::settings::Prompts::default().continue_text(&name, &meta.id, &meta.path)))
     }
 
     /// A4-03: "Copy reference", "Send reference" and "Continue in new session…" take their text from the list the
@@ -295,9 +291,13 @@ mod tests {
             assert_eq!(reference_in(world.projects(), subject), old_reference(&paths, subject), "{subject:?}");
         }
         assert!(reference_in(world.projects(), Subject::Project(&project)).unwrap().starts_with("Project Proj — "));
-        let continued = continue_in(world.projects(), world.session_names(), "conv-r");
+        let prompts = crate::ui::settings::Prompts::default();
+        let continued = continue_in(world.projects(), world.session_names(), &prompts, "conv-r");
         assert_eq!(continued, old_continue(&paths, "conv-r"));
         assert!(continued.unwrap().1.starts_with("Continue from session \"Named\" (id conv-r"), "the hub name of the load");
-        assert_eq!(continue_in(world.projects(), world.session_names(), "nope"), old_continue(&paths, "nope"));
+        // the prompt of the settings is what the new session gets
+        let changed = crate::ui::settings::Prompts { continue_new: "Go on with {name} ({id}): ".into(), ..prompts.clone() };
+        assert_eq!(continue_in(world.projects(), world.session_names(), &changed, "conv-r").unwrap().1, "Go on with Named (conv-r): ");
+        assert_eq!(continue_in(world.projects(), world.session_names(), &prompts, "nope"), old_continue(&paths, "nope"));
     }
 }

@@ -22,7 +22,7 @@ use rustam_tree::{Anchor, Fills, Justify, Key, Kind, Node, Overlay, Point, RectP
 use super::Ui;
 use super::model::split_sections;
 use super::view::{PROJECT_SCROLL, SESSION_SCROLL, column_groups, project_key, session_key};
-use super::widgets::{ACCENT, fill, fixed, row_item, with_badge};
+use super::widgets::{ACCENT, fill, fixed, project_row, row_item};
 use super::text::rgba;
 use crate::app::Cx;
 use crate::wl::input::InputEvent;
@@ -199,11 +199,11 @@ impl Ui {
         let mut row = match held.list {
             List::Pinned => {
                 let p = self.model.projects.iter().find(|p| p.id == held.id)?;
-                with_badge(row_item(ghost_key(), &p.name, &p.subtitle, &p.time, p.status, false, false), &p.name, p.icon.as_deref())
+                project_row(ghost_key(), p, false)
             }
             List::Open => {
                 let s = self.model.sessions.iter().find(|s| s.id == held.id)?;
-                row_item(ghost_key(), &s.name, &s.subtitle, &s.time, s.status, false, false)
+                super::view::session_shape(row_item(ghost_key(), &s.name, &s.subtitle, &s.time, s.status, false, false), super::view::SESSION_ROW_H).1
             }
         };
         let k = 120.0 / self.state.scale120.max(1) as f32;

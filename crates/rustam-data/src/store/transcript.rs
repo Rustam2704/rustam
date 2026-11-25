@@ -2,8 +2,9 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::{fs::File, io::{self, BufRead, BufReader}, path::{Path, PathBuf}};
 
+/// `Output`: what Claude Code writes in the user's place as the output of a shell line (`!`) or of a slash command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Role { User, Assistant, Tool, ToolResult, System, Summary }
+pub enum Role { User, Assistant, Tool, ToolResult, System, Summary, Output }
 #[derive(Clone, Debug)]
 pub struct Block { pub role: Role, pub time: Option<DateTime<Utc>>, pub text: String }
 #[derive(Debug)]
@@ -37,23 +38,34 @@ fn tag_inside<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let len = text[from..].find(&format!("</{name}>"))?;
     Some(&text[from..from + len])
 }
-/// What the reader shows of a user turn (its `<system-reminder>` blocks already taken away): the text itself; a slash command
-/// as the command with its arguments; the output of a local command as its text; nothing for the notes that are only
-/// Claude Code's (a finished background task, the caveat before a command, an empty output).
-fn user_text(text: &str) -> Option<String> {
-    if !is_service_record(text) { return Some(text.to_owned()); }
+/// What the reader shows of a user turn (its `<system-reminder>` blocks already taken away), and as whose: the text itself, the
+/// user's; a slash command as the command with its arguments, and a shell line as `! line`, as the user typed them; the output of
+/// a local command or of a shell line as its text, `Output` (a shell line's stdout, then its stderr on the next line); nothing for
+/// the notes that are only Claude Code's (a finished background task, the caveat before a command, an empty output).
+fn user_text(text: &str) -> Option<(Role, String)> {
+    if !is_service_record(text) { return Some((Role::User, text.to_owned())); }
     let begins = text.trim_start();
     if begins.starts_with("<task-notification") || begins.starts_with("<local-command-caveat") { return None; }
     if let Some(name) = tag_inside(begins, "command-name") {
         let args = tag_inside(begins, "command-args").unwrap_or("").trim();
-        return Some(if args.is_empty() { name.trim().to_owned() } else { format!("{} {args}", name.trim()) });
+        return Some((Role::User, if args.is_empty() { name.trim().to_owned() } else { format!("{} {args}", name.trim()) }));
     }
     if begins.starts_with("<local-command-") {
         let out = tag_inside(begins, "local-command-stdout").or_else(|| tag_inside(begins, "local-command-stderr"))?.trim();
-        return (!out.is_empty()).then(|| out.to_owned());
+        return (!out.is_empty()).then(|| (Role::Output, out.to_owned()));
     }
-    if let Some(message) = tag_inside(begins, "command-message") { return Some(format!("/{}", message.trim())); }
-    Some(text.to_owned())
+    if let Some(line) = tag_inside(begins, "bash-input") {
+        let line = line.trim();
+        return (!line.is_empty()).then(|| (Role::User, format!("! {line}")));
+    }
+    if begins.starts_with("<bash-stdout") || begins.starts_with("<bash-stderr") {
+        // The output keeps the indent of its first line; only the blank lines around it go.
+        let part = |name| tag_inside(begins, name).map(|s| s.trim_end().trim_start_matches(['\n', '\r'])).filter(|s| !s.is_empty());
+        let out = [part("bash-stdout"), part("bash-stderr")].into_iter().flatten().collect::<Vec<_>>().join("\n");
+        return (!out.is_empty()).then_some((Role::Output, out));
+    }
+    if let Some(message) = tag_inside(begins, "command-message") { return Some((Role::User, format!("/{}", message.trim()))); }
+    Some((Role::User, text.to_owned()))
 }
 fn previous_path(text: &str) -> Option<PathBuf> {
     if !text.contains("This session is being continued from a previous conversation") { return None; }
@@ -97,7 +109,7 @@ pub fn read(path: &Path, max_blocks: usize) -> io::Result<Transcript> {
                 if let Some(s) = content.and_then(Value::as_str) {
                     let text = strip_reminders(s);
                     if result.previous.is_none() { result.previous = previous_path(&text); }
-                    if let Some(text) = user_text(&text) { push(Role::User, text); }
+                    if let Some((role, text)) = user_text(&text) { push(role, text); }
                 } else if let Some(items) = content.and_then(Value::as_array) {
                     let mut user = String::new();
                     let mut results = Vec::new();
@@ -111,7 +123,7 @@ pub fn read(path: &Path, max_blocks: usize) -> io::Result<Transcript> {
                     }
                     let text = strip_reminders(&user);
                     if result.previous.is_none() { result.previous = previous_path(&text); }
-                    if let Some(text) = user_text(&text) { push(Role::User, text); }
+                    if let Some((role, text)) = user_text(&text) { push(role, text); }
                     for text in results { push(Role::ToolResult, text); }
                 }
             }
@@ -163,12 +175,25 @@ mod tests {
     #[test] fn a_command_record_without_arguments_is_the_command() {
         assert_eq!(user_blocks("<command-name>/exit</command-name>\n            <command-message>exit</command-message>\n            <command-args></command-args>"), ["/exit"]);
     }
+    fn blocks_of(text: &str) -> Vec<(Role, String)> {
+        let line = serde_json::json!({"type": "user", "message": {"content": text}}).to_string();
+        sample(&[line.as_str()], 10).blocks.iter().map(|b| (b.role, b.text.clone())).collect()
+    }
     #[test] fn the_output_of_a_local_command_is_its_text_without_tags() {
-        assert_eq!(user_blocks("<local-command-stdout>See ya!</local-command-stdout>"), ["See ya!"]);
-        assert_eq!(user_blocks("<local-command-stderr>no such file</local-command-stderr>"), ["no such file"]);
+        assert_eq!(blocks_of("<local-command-stdout>See ya!</local-command-stdout>"), [(Role::Output, "See ya!".to_owned())]);
+        assert_eq!(blocks_of("<local-command-stderr>no such file</local-command-stderr>"), [(Role::Output, "no such file".to_owned())]);
+    }
+    #[test] fn a_shell_line_is_the_users_as_typed() {
+        assert_eq!(blocks_of("<bash-input>ls -la</bash-input>"), [(Role::User, "! ls -la".to_owned())]);
+    }
+    #[test] fn the_output_of_a_shell_line_is_its_stdout_then_its_stderr() {
+        assert_eq!(blocks_of("<bash-stdout>  a.txt\nb.txt\n</bash-stdout><bash-stderr></bash-stderr>"), [(Role::Output, "  a.txt\nb.txt".to_owned())]);
+        assert_eq!(blocks_of("<bash-stdout></bash-stdout><bash-stderr>ls: cannot access 'x'</bash-stderr>"), [(Role::Output, "ls: cannot access 'x'".to_owned())]);
+        assert_eq!(blocks_of("<bash-stdout>one\n</bash-stdout><bash-stderr>two\n</bash-stderr>"), [(Role::Output, "one\ntwo".to_owned())]);
+        assert!(blocks_of("<bash-stdout></bash-stdout><bash-stderr></bash-stderr>").is_empty());
     }
     #[test] fn an_empty_output_and_the_notes_of_claude_code_are_not_shown() {
-        assert!(user_blocks("<local-command-stdout></local-command-stdout>").is_empty());
+        assert!(blocks_of("<local-command-stdout></local-command-stdout>").is_empty());
         assert!(user_blocks("<local-command-caveat>Caveat: the messages below were generated by the user</local-command-caveat>").is_empty());
         assert!(user_blocks("<system-reminder>be brief</system-reminder>").is_empty());
         assert!(user_blocks("<task-notification><status>completed</status></task-notification>").is_empty());

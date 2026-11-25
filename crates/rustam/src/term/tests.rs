@@ -549,7 +549,7 @@ fn ctrl_v_asks_for_the_clipboard_and_the_answer_is_pasted() {
     history(&mut p, &mut cx);
     p.core.scroll(4);
     p.event(letter('v', true, false, false), &mut cx);
-    assert_eq!(cx.take_pastes(), vec![Board::Clipboard]);
+    assert_eq!(cx.take_picture_pastes(), vec![Board::Clipboard], "a bare picture is read too");
     assert!(inputs(&mut p).is_empty());
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("a\nb".into()) }, &mut cx);
     assert_eq!(p.core.display_offset(), 0, "direct text paste shows where it went");
@@ -605,11 +605,22 @@ fn a_node_that_is_not_live_asks_nothing() {
 }
 
 #[test]
-fn a_pasted_picture_is_ctrl_v_for_the_program() {
-    let (mut p, mut cx) = pane_sized(20, 5);
+fn a_pasted_picture_is_the_windows_to_save_and_its_file_goes_in_as_a_paste_of_its_path() {
+    let (mut p, mut cx) = pane_sized(40, 5);
+    // The picture itself goes to the window (it saves it); the program gets nothing yet, not Ctrl+V.
+    let picture = Pasted::Picture { mime: "image/png".into(), bytes: b"\x89PNG".to_vec() };
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: picture }, &mut cx);
+    assert_eq!(p.take_asks(), [Ask::Picture { mime: "image/png".into(), bytes: b"\x89PNG".to_vec() }]);
+    // A picture of a type the window cannot read: a toast, nothing for the program; an empty board: nothing at all.
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Image }, &mut cx);
+    assert_eq!(p.take_asks(), [Ask::Toast("Could not read the image: its type is not supported")]);
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Empty }, &mut cx);
-    assert_eq!(inputs(&mut p), vec![vec![0x16u8]]);
+    assert!(p.take_asks().is_empty() && inputs(&mut p).is_empty());
+    // The saved file: its path as a normal paste, quoted for a shell when it has to be, in brackets when the program asked.
+    p.paste_picture_file(std::path::Path::new("/c/paste/1.png"), &mut cx);
+    out(&mut p, &mut cx, b"\x1b[?2004h");
+    p.paste_picture_file(std::path::Path::new("/c/my paste/2.png"), &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"/c/paste/1.png".to_vec(), b"\x1b[200~'/c/my paste/2.png'\x1b[201~".to_vec()]);
 }
 
 #[test]
@@ -1532,4 +1543,69 @@ fn a_core_rebuilt_at_80_by_24_gets_the_nodes_grid_back() {
     out(&mut p, &mut cx, b"x");
     assert_eq!(p.state, PaneState::Connecting);
     assert_eq!((p.core.size(), (p.image.cols, p.image.rows)), (grid, grid));
+}
+
+fn picture(p: &Pane) -> Vec<u8> { p.image.parts().iter().flat_map(|(_, part)| part.iter().copied()).collect() }
+
+/// o-speed (owner 25.11, item 6): a session chosen again shows its last screen from the first frame. The node that
+/// went left its picture and its font; the new node of the session takes both, and while the session does not answer
+/// at all (no `Welcome`, no snapshot) the picture stands with no label over it and the keys typed wait for the
+/// connection. A picture drawn for another grid is not taken: the node starts empty, as before.
+#[test]
+fn a_session_chosen_again_shows_its_last_screen_while_it_has_not_answered() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    out(&mut p, &mut cx, b"last screen");
+    p.tick(Instant::now(), &mut cx);
+    let (rect, shown) = (p.rect, picture(&p));
+    let left = p.leave();
+    assert!(left.font.is_some() && left.screen.is_some(), "a live node leaves its font and its picture");
+    let mut again = Pane::with_leftovers("t".into(), false, Stats::default(), Look::default(), left).unwrap();
+    again.sink = Sink::Record(Vec::new());
+    again.set_rect(rect, 120, &mut cx);
+    again.wake(&mut cx);
+    assert_eq!(again.state, PaneState::Connecting, "nothing came from the session");
+    assert!(again.painted && picture(&again) == shown, "the last screen is the node's picture");
+    again.event(key('x'), &mut cx);
+    assert!(inputs(&mut again).is_empty() && again.queue.len() == 1, "the key waits for the connection");
+    // The same node put on the shelf and taken for another grid starts empty.
+    let mut shelf = Shelf::default();
+    shelf.put("t", again.leave());
+    let left = shelf.take("t");
+    assert!(left.screen.is_some() && shelf.take("t").screen.is_none(), "the picture leaves the shelf with its node");
+    let mut other = Pane::with_leftovers("t".into(), false, Stats::default(), Look::default(), left).unwrap();
+    other.sink = Sink::Record(Vec::new());
+    other.set_rect(Rect::new(0, 0, rect.x1 + 3 * other.glyphs.metrics().cell_w as i32, rect.y1), 120, &mut cx);
+    assert!(!other.painted, "a picture of another grid is not shown");
+}
+
+/// o-speed (owner 25.11, item 6): the snapshot — the screen and the whole history — is parsed by a worker, not in the
+/// window's thread: after the window took every piece its own core is still empty; the worker's core comes back in a
+/// later wake, takes the node's grid, the output that came after the snapshot follows it in order, and the key typed
+/// while it loaded goes once the node is live.
+#[test]
+fn the_snapshot_is_parsed_off_the_window_thread_and_what_followed_it_comes_after() {
+    let event_loop = calloop::EventLoop::<'static, Win>::try_new().unwrap();
+    let (mut p, mut cx) = pane();
+    // The loop without a placement: the node does not connect (no socket in a test), it only loads.
+    p.handle = Some(event_loop.handle());
+    let lines: Vec<String> = (0..3000).map(|n| format!("line {n}")).collect();
+    push(&p, welcome());
+    push(&p, Message::Snapshot(lines.join("\r\n").into_bytes()));
+    p.wake(&mut cx);
+    assert_eq!(p.state, PaneState::Snapshot);
+    assert!(p.loading.is_some() && p.core.history_len() == 0, "the window's thread parsed nothing");
+    p.event(key('x'), &mut cx);
+    push(&p, Message::SnapshotEnd);
+    push(&p, Message::Output(b"!".to_vec()));
+    let until = Instant::now() + std::time::Duration::from_secs(20);
+    while p.state != PaneState::Live && Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        p.wake(&mut cx);
+    }
+    assert_eq!(p.state, PaneState::Live, "the worker's core came back");
+    assert!(p.loading.is_none());
+    assert_eq!(p.core.size(), (p.image.cols, p.image.rows), "the core has the node's grid");
+    assert!(p.core.history_len() > 2000, "the history is in the node's core: {}", p.core.history_len());
+    assert_eq!(p.core.row_text(p.image.rows - 1), "line 2999!", "the output after the snapshot follows it");
+    assert_eq!(inputs(&mut p), vec![b"x".to_vec()], "the key typed while loading went once live");
 }
