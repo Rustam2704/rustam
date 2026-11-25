@@ -179,6 +179,15 @@ fn seed(path: &Path) -> String {
 /// Directories whose sub-folders are scratch space, never projects by themselves.
 pub fn temp_roots(places: &Places) -> &[PathBuf] { &places.temp_roots }
 pub fn discover(config: &Config, sessions: Vec<SessionMeta>, registry: &Registry, places: &Places) -> Vec<Project> {
+    discover_with_live(config, sessions, &[], registry, places)
+}
+/// A session running now: its folder and when it started (a Claude Code record, a session of rustam).
+pub type LiveFolder = (PathBuf, DateTime<Utc>);
+/// `discover`, with the sessions that run now. A running session makes its folder a project as a transcript does (outside
+/// temp dirs, unless hidden or deleted) — it may not have written a line yet, or it is no Claude Code at all — and its
+/// start counts as activity, as the old hub's `recency` ("a claude that runs there now"): a new project with a live
+/// session is at the top of Recent at once.
+pub fn discover_with_live(config: &Config, sessions: Vec<SessionMeta>, live: &[LiveFolder], registry: &Registry, places: &Places) -> Vec<Project> {
     let mut map: BTreeMap<PathBuf, Source> = BTreeMap::new();
     for path in root_dirs(config) { map.insert(path, Source::Roots); }
     // A session alone makes a project only outside temp/cache dirs: delegates' throwaway `claude` runs in a scratchpad
@@ -189,6 +198,11 @@ pub fn discover(config: &Config, sessions: Vec<SessionMeta>, registry: &Registry
         let path = normalize(&s.cwd);
         if temp.iter().any(|t| path.starts_with(t)) { continue; }
         map.entry(path).or_insert(Source::Transcript);
+    }
+    let live: Vec<(PathBuf, DateTime<Utc>)> = live.iter().filter(|(cwd, _)| !cwd.as_os_str().is_empty()).map(|(cwd, at)| (normalize(cwd), *at)).collect();
+    for (path, _) in &live {
+        if temp.iter().any(|t| path.starts_with(t)) { continue; }
+        map.entry(path.clone()).or_insert(Source::Transcript);
     }
     for path in registry.projects.keys() { map.entry(normalize(path)).or_insert(Source::Registry); }
     // hidden in config.toml means hidden (owner 12.11), also when claude was run there or the hub once opened it
@@ -205,7 +219,7 @@ pub fn discover(config: &Config, sessions: Vec<SessionMeta>, registry: &Registry
         let mut sess = grouped.remove(&path).unwrap_or_default();
         sess.sort_by_key(|a| std::cmp::Reverse(a.last_activity));
         let last_activity: Option<DateTime<Utc>> = key.iter().filter_map(|f| mtime(f)).map(DateTime::<Utc>::from)
-            .chain(sess.iter().map(|s| s.last_activity)).max();
+            .chain(sess.iter().map(|s| s.last_activity)).chain(live.iter().filter(|(cwd, _)| *cwd == path).map(|(_, at)| *at)).max();
         let record = registry.projects.get(&path);
         let summary = match record { Some(r) if !r.summary_source.is_empty() && r.summary_source != "seed" => r.summary.clone(), _ => seed(&path) };
         let name = if places.home.as_deref() == Some(path.as_path()) { "Home".into() }
@@ -219,11 +233,14 @@ pub fn discover(config: &Config, sessions: Vec<SessionMeta>, registry: &Registry
     projects
 }
 /// Pinned projects first; among them the manual `pin_order` (ranked before unranked), then — also for every project
-/// without a rank — newest activity, then name, so the order is always deterministic.
+/// without a rank — newest activity, then name, so the order is always deterministic. A project with no activity yet
+/// (no files, no conversations: just made) counts the moment it was opened or created, as the old hub's `recency`: it
+/// is at the top of Recent at once, not at the end of All.
 pub fn project_order(a: &Project, b: &Project) -> std::cmp::Ordering {
     let rank = |p: &Project| if p.pinned { p.pin_order.map_or((1, 0), |r| (0, r)) } else { (2, 0) };
+    let recency = |p: &Project| p.last_activity.or(p.last_opened);
     b.pinned.cmp(&a.pinned).then_with(|| rank(a).cmp(&rank(b)))
-        .then_with(|| b.last_activity.cmp(&a.last_activity)).then_with(|| a.name.cmp(&b.name))
+        .then_with(|| recency(b).cmp(&recency(a))).then_with(|| a.name.cmp(&b.name))
 }
 
 #[cfg(test)]
@@ -283,6 +300,24 @@ mod tests {
         let session = SessionMeta { id: "s".into(), path: "/tmp/s.jsonl".into(), cwd: gone.clone(), title: String::new(), first_prompt: String::new(),
             last_text: String::new(), last_activity: stamp, started: stamp, git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false };
         assert_eq!(discover(&config, vec![session], &registry, &Places::under(&root)).len(), 1);
+    }
+    /// A project just made (registered, nothing in it yet) and a folder where a session runs now (no transcript yet, not
+    /// registered) are listed first among the unpinned — the top of Recent — before a project worked in an hour ago.
+    #[test]
+    fn a_project_just_made_and_a_folder_with_a_running_session_lead_the_unpinned() {
+        let root = crate::test_dir::TestDir::new("projects", "discover-fresh");
+        let (old, made, running) = (root.join("old"), root.join("made"), root.join("running"));
+        for dir in [&old, &made, &running] { fs::create_dir_all(dir).unwrap(); }
+        let config = Config { roots: vec![], ..Config::default() };
+        let now = Utc::now();
+        let mut registry = Registry::default();
+        registry.projects.insert(normalize(&made), super::super::registry::Record { last_opened: Some(now), ..Default::default() });
+        let hour_ago = now - chrono::Duration::hours(1);
+        let session = SessionMeta { id: "s".into(), path: "/tmp/s.jsonl".into(), cwd: old.clone(), title: String::new(), first_prompt: String::new(),
+            last_text: String::new(), last_activity: hour_ago, started: hour_ago, git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false };
+        let live = [(running.clone(), now - chrono::Duration::minutes(1))];
+        let names: Vec<String> = discover_with_live(&config, vec![session], &live, &registry, &Places::under(&root)).into_iter().map(|p| p.name).collect();
+        assert_eq!(names, ["made", "running", "old"], "the made project and the running folder lead; the old one follows");
     }
     #[test]
     fn excluded_folders_stay_hidden_whatever_names_them() {
