@@ -721,6 +721,11 @@ impl App {
             }
             Event::Pidfd => {
                 if let Some(status) = self.program.reap()? {
+                    // The end of the program is kept in the journal: its exit code, or the signal that ended it. A kill from
+                    // outside leaves no other trace (no output, no record of the kernel), and the state the window gets
+                    // ("processes left") does not carry it.
+                    let (message, fields) = exit_record(self.program.child.id(), status.code(), status.signal(), status.core_dumped());
+                    self.journal.record("exit", &message, &fields);
                     self.process(Event::Pty, handle)?;
                     if let Some(token) = self.pid_token.take() {
                         handle.remove(token);
@@ -1056,5 +1061,37 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+
+/// The journal record of the program's end: the message and the fields (`RUSTAM_PID`, `RUSTAM_EXIT_CODE` or
+/// `RUSTAM_EXIT_SIGNAL` with `RUSTAM_CORE`).
+fn exit_record(pid: u32, code: Option<i32>, signal: Option<i32>, core: bool) -> (String, Vec<(&'static str, String)>) {
+    let mut fields = vec![("RUSTAM_PID", pid.to_string())];
+    let message = match (code, signal) {
+        (Some(code), _) => { fields.push(("RUSTAM_EXIT_CODE", code.to_string())); format!("Program {pid} exited with code {code}") }
+        (None, Some(signal)) => {
+            fields.push(("RUSTAM_EXIT_SIGNAL", signal.to_string()));
+            fields.push(("RUSTAM_CORE", core.to_string()));
+            let name = match signal { 1 => " (SIGHUP)", 2 => " (SIGINT)", 3 => " (SIGQUIT)", 6 => " (SIGABRT)", 9 => " (SIGKILL)", 11 => " (SIGSEGV)", 15 => " (SIGTERM)", _ => "" };
+            format!("Program {pid} killed by signal {signal}{name}{}", if core { ", core dumped" } else { "" })
+        }
+        (None, None) => "Program {pid} ended, its status not known".replace("{pid}", &pid.to_string()),
+    };
+    (message, fields)
+}
+
+#[cfg(test)]
+mod exit_record_tests {
+    use super::exit_record;
+    #[test]
+    fn the_end_of_the_program_names_its_code_or_its_signal() {
+        let (message, fields) = exit_record(42, None, Some(9), false);
+        assert_eq!(message, "Program 42 killed by signal 9 (SIGKILL)");
+        assert_eq!(fields, [("RUSTAM_PID", "42".to_string()), ("RUSTAM_EXIT_SIGNAL", "9".to_string()), ("RUSTAM_CORE", "false".to_string())]);
+        let (message, fields) = exit_record(7, Some(1), None, false);
+        assert_eq!(message, "Program 7 exited with code 1");
+        assert_eq!(fields[1], ("RUSTAM_EXIT_CODE", "1".to_string()));
+        assert_eq!(exit_record(7, None, Some(11), true).0, "Program 7 killed by signal 11 (SIGSEGV), core dumped");
     }
 }
