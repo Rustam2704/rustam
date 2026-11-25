@@ -801,6 +801,11 @@ impl Pane {
         self.send_pending(Pending::Bytes(bytes), cx);
     }
 
+    /// Enter for the program, as the key sends it (the questions panel sends its pasted answers with it).
+    pub fn press_enter(&mut self, cx: &mut Cx) {
+        self.send_input(b"\r".to_vec(), cx);
+    }
+
     /// Input for the program: encoded by the core's modes and sent when live, kept as it is until the snapshot ends
     /// while connecting, dropped in the other states.
     fn send_pending(&mut self, pending: Pending, cx: &mut Cx) {

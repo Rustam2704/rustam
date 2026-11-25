@@ -42,7 +42,7 @@ pub(super) fn hit_boxes(spec: &TextSpec, body_at: usize, size: (i32, u32), cx: &
 }
 /// The place in the joined text of a laid-out paragraph nearest to the point (`x`, `y`), device pixels inside the paragraph: on
 /// the line the point is on, the boundary of characters nearest to it; above the first line the beginning, below the last the end.
-pub(super) fn spot_in(full: &str, lines: &text::Lines, measure: impl Fn(&str, &TextStyle) -> crate::app::Size, (x, y): (i32, i32)) -> usize {
+pub(in crate::ui) fn spot_in(full: &str, lines: &text::Lines, measure: impl Fn(&str, &TextStyle) -> crate::app::Size, (x, y): (i32, i32)) -> usize {
     let starts = piece_starts(full, &lines.pieces);
     if y >= lines.size.h { return full.len(); }
     let Some(line) = lines.pieces.iter().map(|p| p.y).filter(|&top| top <= y).max() else { return 0 };
@@ -80,7 +80,7 @@ fn line_at(full: &str, at: usize) -> (usize, usize) {
 }
 /// The lines on screen of a laid-out paragraph: for each line of the layout, the bytes of the joined text it shows (its
 /// pieces, with the blank a wrap leaves at its end). An empty line has no pieces and so no line here.
-pub(super) fn display_rows(full: &str, lines: &text::Lines) -> Vec<(usize, usize)> {
+pub(in crate::ui) fn display_rows(full: &str, lines: &text::Lines) -> Vec<(usize, usize)> {
     let mut rows: Vec<(i32, usize, usize)> = Vec::new();
     for (piece, from) in lines.pieces.iter().zip(piece_starts(full, &lines.pieces)) {
         let to = from + piece.text.len();

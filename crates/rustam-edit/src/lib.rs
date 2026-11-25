@@ -197,6 +197,13 @@ impl Editor {
         self.caret
     }
 
+    /// The characters just before and just after the caret on its line; none at the line's start or end.
+    pub fn beside_caret(&self) -> (Option<char>, Option<char>) {
+        let line = &self.lines[self.caret.line];
+        let at = byte_of(line, self.caret.col);
+        (line[..at].chars().next_back(), line[at..].chars().next())
+    }
+
     /// The ordered ends of the selection; `None` means there is no selection.
     pub fn selection(&self) -> Option<(Pos, Pos)> {
         if self.caret == self.anchor {
