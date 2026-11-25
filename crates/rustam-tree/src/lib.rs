@@ -6,7 +6,7 @@ use std::ops::Range;
 
 mod draw;
 mod input;
-pub use draw::{anim_rects, diff, paint, Painter};
+pub use draw::{anim_rects, diff, diff_scrolled, paint, Painter, Shift};
 pub use input::{hit, reconcile, tooltip_at, Action, Button, KeyInput, Outcome, OverlayId, TreeState};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]

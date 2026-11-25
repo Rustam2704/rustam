@@ -797,9 +797,16 @@ mod tests {
             let at = Instant::now();
             wheel(&mut ui, &mut cx, -1.0);
             events.push(at.elapsed().as_secs_f64() * 1000.0);
+            let shift = cx.take_shift();
             let marks = cx.take_marks(bounds);
             areas.push(marks.iter().map(|r| i64::from(r.x1 - r.x0) * i64::from(r.y1 - r.y0)).sum::<i64>());
             let at = Instant::now();
+            // The window's move of the drawn pixels (`present::shift_rows`), then the marks.
+            if let Some((r, dy)) = shift {
+                let (stride, a, b) = (1405 * 4, r.x0 as usize * 4, r.x1 as usize * 4);
+                let rows: Vec<i32> = if dy > 0 { (r.y0 + dy..r.y1).rev().collect() } else { (r.y0..r.y1 + dy).collect() };
+                for y in rows { let (to, from) = (y as usize * stride, (y - dy) as usize * stride); frame.copy_within(from + a..from + b, to + a); }
+            }
             ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts, 120), &marks);
             paints.push(at.elapsed().as_secs_f64() * 1000.0);
         }
@@ -810,6 +817,30 @@ mod tests {
         report("step", &sum);
         eprintln!("scroll-bench marked area per step: {:?}", &areas[..5]);
         eprintln!("scroll-bench measured paragraphs: {}", ready_of(&ui).measured);
+    }
+    /// A wheel step that only moves the reader's text shifts the pixels already drawn in its viewport, and marks only the
+    /// strip the move uncovers and the bar (before: the whole reader, ≈780 000 px, was drawn again at every step).
+    #[test]
+    fn a_scroll_step_shifts_the_drawn_text_and_marks_only_the_uncovered_strip() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let bounds = Rect::new(0, 0, 1405, 942);
+        cx.take_shift();
+        cx.take_marks(bounds);
+        let view = ui.laid.get(READER_SCROLL).unwrap().clone();
+        let region = crate::ui::painter::app_rect(view.inner.intersect(view.clip));
+        let laid = ui.laid.clone();
+        wheel(&mut ui, &mut cx, -1.0);
+        let (moved, step) = cx.take_shift().expect("a shift");
+        assert!(step > 0 && moved.y0 == region.y0 && moved.y1 == region.y1 && moved.x0 == region.x0 && region.x1 - moved.x1 <= 8, "the drawn text of the viewport, but the bar column, moves down: {moved:?} of {region:?}");
+        let block = laid.items.iter().find(|i| i.kind_tag == rustam_tree::KindTag::Text && i.clip == view.inner.intersect(view.clip) && i.rect.intersect(view.inner).h > 0 && ui.laid.get(i.key).is_some()).expect("a text in view");
+        assert_eq!(ui.laid.get(block.key).unwrap().rect.y - block.rect.y, step, "as far as its text moved");
+        let marked: u64 = cx.take_marks(bounds).iter().map(|r| r.intersect(region).area()).sum();
+        let strip = u64::try_from(step).unwrap() * u64::from(moved.width().unsigned_abs());
+        // the uncovered strip, and the bar where it was, where its pixels went and where it is (4 px wide, the viewport high)
+        let bar = 3 * 4 * u64::from(region.height().unsigned_abs());
+        assert!(marked <= strip + bar, "marked {marked} px of the viewport, the strip is {strip} px");
+        assert!(marked >= strip, "the strip is drawn");
     }
     /// A detent of the wheel (steps, no pixels) moves the reader as far as GTK's step of its page (`pow(page, 2/3)`, the old
     /// hub's `GtkScrolledWindow`) and never less than the terminal's step (three of its rows at the same font), on a tall page

@@ -43,6 +43,10 @@ impl Rect {
     pub fn empty(self) -> bool {
         self.width() == 0 || self.height() == 0
     }
+    /// The same rectangle `dy` px lower (higher when negative).
+    pub fn down(self, dy: i32) -> Self {
+        Self::new(self.x0, self.y0 + dy, self.x1, self.y1 + dy)
+    }
     pub fn intersect(self, other: Self) -> Self {
         Self::new(
             self.x0.max(other.x0),
@@ -234,6 +238,15 @@ pub struct ImeArea {
     pub rect: Rect,
 }
 
+/// A pass's move of drawn pixels (`Cx::shift`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shift {
+    None,
+    Move(Rect, i32),
+    /// Two regions moved: neither is shifted, both are marked whole.
+    Whole,
+}
+
 /// What one pass of the loop (an event, a time, a frame signal, a wake-up) gives the content and takes back from it.
 /// `now` is the pass's one "now": the loop reads the clock once per pass and every part of the content reads the
 /// time from here, so two parts of one pass never see two different times.
@@ -244,6 +257,8 @@ pub struct Cx {
     pastes: Vec<Board>,
     picture_pastes: Vec<Board>,
     marks: Vec<Rect>,
+    /// The pixels already drawn in a region move by a distance in the picture (`Cx::shift`).
+    shift: Shift,
     /// Every rectangle the pass marked and their area, whoever marked it (the tree's rebuild, the terminal node): a
     /// script step's line is the difference across the step (`node_host::step_marks`). `take_marks` does not reset it.
     marked: (u64, u64),
@@ -263,7 +278,7 @@ impl Default for Cx {
 impl Cx {
     /// A pass at `now`, without the text engine.
     pub fn new(now: Instant) -> Self {
-        Self { now, ime: None, copies: Vec::new(), pastes: Vec::new(), picture_pastes: Vec::new(), marks: Vec::new(), marked: (0, 0), deadline: None, timer: None, quit: false, hide_pointer: None, cursor: None, text: None, scale120: 0 }
+        Self { now, ime: None, copies: Vec::new(), pastes: Vec::new(), picture_pastes: Vec::new(), marks: Vec::new(), shift: Shift::None, marked: (0, 0), deadline: None, timer: None, quit: false, hide_pointer: None, cursor: None, text: None, scale120: 0 }
     }
     pub fn with_text(text: Rc<RefCell<Fonts>>, scale120: u32, now: Instant) -> Self {
         Self { text: Some(text), scale120, ..Self::new(now) }
@@ -330,6 +345,26 @@ impl Cx {
     }
     pub fn take_pastes(&mut self) -> Vec<Board> {
         std::mem::take(&mut self.pastes)
+    }
+    /// The pixels already drawn in `region` move `dy` px down (up when negative) in the window's picture before the marks
+    /// are drawn: a scroll moved only its content. What was marked before in this pass is stale where it lands too, so it
+    /// is marked there; two shifts of one region add up, of two regions both are drawn whole instead (`Shift::Whole`).
+    pub fn shift(&mut self, region: Rect, dy: i32) {
+        let carried: Vec<Rect> = self.marks.iter().map(|m| m.intersect(region).down(dy).intersect(region)).filter(|r| !r.empty()).collect();
+        for r in carried { self.mark(r); }
+        // kept merged and bounded: many shifts in one pass (a batch of wheel events) do not double the marks each time
+        let all = Rect::new(-(1 << 29), -(1 << 29), 1 << 29, 1 << 29);
+        self.marks = merge_damage(std::mem::take(&mut self.marks), all);
+        self.shift = match self.shift {
+            Shift::None => Shift::Move(region, dy),
+            Shift::Move(was, d) if was == region => Shift::Move(region, d + dy),
+            Shift::Move(was, _) => { self.mark(was); self.mark(region); Shift::Whole }
+            Shift::Whole => { self.mark(region); Shift::Whole }
+        };
+    }
+    /// The shift asked in this pass (taken with the marks: read it before `take_marks`).
+    pub fn take_shift(&mut self) -> Option<(Rect, i32)> {
+        match std::mem::replace(&mut self.shift, Shift::None) { Shift::Move(region, dy) => Some((region, dy)), _ => None }
     }
     pub fn take_marks(&mut self, bounds: Rect) -> Vec<Rect> {
         merge_damage(std::mem::take(&mut self.marks), bounds)

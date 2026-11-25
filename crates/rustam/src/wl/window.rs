@@ -103,6 +103,8 @@ pub struct Stats {
     /// The passes in which the exact-time slot came (`Content::timer` was called).
     pub timers: u64,
     pub damage_pixels: u64,
+    /// The pixels the content drew (the damage less what a shift of drawn pixels made right, `Cx::shift`).
+    pub painted_pixels: u64,
     /// Bytes copied into the shm buffers from the one shown (`present::Frame::present_bytes`).
     pub present_bytes: u64,
     /// The most shm buffers one chain made (`present::Chain::buffers`).
@@ -173,6 +175,9 @@ pub struct Win {
     /// Damage not yet committed, kept merged and bounded (`app::merge_damage`): it waits while the window is suspended
     /// or a commit waits for its frame signal.
     pending: Vec<Rect>,
+    /// The pixels of a region move a distance in the next commit's buffer before its damage is drawn (`Cx::shift`), the
+    /// shifts of the passes since the last commit added up; `pending` holds what the move drags along stale.
+    moved: Option<(Rect, i32)>,
     /// Also the owner of "a commit waits for its frame signal" (`Clock::awaiting_frame`).
     clock: Clock,
     timer: Option<Instant>,
@@ -221,10 +226,16 @@ impl Win {
         self.apply_cx(&mut cx);
         self.pending.clear();
         self.pending.push(self.bounds());
+        self.moved = None;
         self.rebuild = false;
         Ok(())
     }
     fn apply_cx(&mut self, cx: &mut Cx) {
+        if let Some((region, dy)) = cx.take_shift() {
+            let (pending, moved) = shift_pending(std::mem::take(&mut self.pending), self.moved, region, dy, self.bounds());
+            self.pending = pending;
+            self.moved = moved;
+        }
         let marks = cx.take_marks(self.bounds());
         if !marks.is_empty() {
             let pending = std::mem::take(&mut self.pending);
@@ -350,7 +361,7 @@ impl Win {
         let chain = self.chain.as_mut().ok_or("missing window picture")?;
         // The chain hands out a free buffer, caught up from the one shown for what it lacks outside the damage; the
         // content draws the damage straight into it, and Wayland receives the same rectangles.
-        let frame = match chain.begin(&self.shm, &rects) {
+        let frame = match chain.begin(&self.shm, &rects, self.moved) {
             Ok(frame) => frame,
             Err(e) => {
                 // No buffer this time (all held by the compositor, or none could be made): nothing is drawn, the
@@ -362,7 +373,8 @@ impl Win {
                 return Ok(());
             }
         };
-        let Frame { target, index: idx, damage: rects, present_bytes, stale_outside_bytes } = frame;
+        let Frame { target, index: idx, damage: rects, shown, present_bytes, stale_outside_bytes } = frame;
+        self.moved = None;
         let mut text = self.text.borrow_mut();
         self.content.draw(&mut Canvas::new(target, &mut text, self.scale120), &rects);
         drop(text);
@@ -378,13 +390,14 @@ impl Win {
         chain.buffer(idx).buffer()
             .attach_to(surface)
             .map_err(|e| format!("SHM attach: {e}"))?;
-        for r in &rects {
+        self.stats.painted_pixels += rects.iter().map(|r| r.area()).sum::<u64>();
+        for r in &shown {
             surface.damage_buffer(r.x0, r.y0, r.width(), r.height());
             self.stats.damage_pixels += r.area();
         }
         surface.frame(&self.qh, FrameCallbackData(surface.clone()));
         self.window.commit();
-        chain.finish(idx, &rects);
+        chain.finish(idx, &shown);
         self.stats.buffers = self.stats.buffers.max(chain.buffers() as u64);
         self.clock.on_commit();
         self.stats.commits += 1;
@@ -637,6 +650,26 @@ fn timer_slot(slot: Option<Instant>, dues: crate::app::Dues, asked: Option<Insta
     match dues {
         crate::app::Dues::Full(set) => set,
         crate::app::Dues::Asked => [slot, asked].into_iter().flatten().min(),
+    }
+}
+
+/// A pass shifted the pixels of `region` by `dy` (`Cx::shift`) before the next commit, which may already carry a shift
+/// (`moved`): what is pending is stale in the buffer and the move drags it, so it is pending where it lands too. Shifts of
+/// one region add up; a second region, or a move as far as the region is high, draws the regions whole instead.
+fn shift_pending(pending: Vec<Rect>, moved: Option<(Rect, i32)>, region: Rect, dy: i32, bounds: Rect) -> (Vec<Rect>, Option<(Rect, i32)>) {
+    let carried: Vec<Rect> = pending.iter().map(|p| p.intersect(region).down(dy).intersect(region)).filter(|r| !r.empty()).collect();
+    let total = match moved {
+        None => Some(dy),
+        Some((was, d)) if was == region => Some(d + dy),
+        Some(_) => None,
+    };
+    match total.filter(|t| t.abs() < region.height()) {
+        Some(0) => (crate::app::merge_damage(pending.into_iter().chain(carried), bounds), None),
+        Some(t) => (crate::app::merge_damage(pending.into_iter().chain(carried), bounds), Some((region, t))),
+        None => {
+            let whole = moved.map(|(r, _)| r).into_iter().chain([region]);
+            (crate::app::merge_damage(pending.into_iter().chain(whole), bounds), None)
+        }
     }
 }
 
@@ -1019,6 +1052,7 @@ pub fn run(
         configured: false,
         rebuild: true,
         pending: Vec::new(),
+        moved: None,
         clock: Clock::default(),
         timer: None,
         content,
