@@ -204,7 +204,8 @@ fn the_sample_window_asks_for_nothing_and_shows_a_made_up_account_and_two_limits
     assert!(has(&ui, "Sample User") && has(&ui, "Max") && has(&ui, "S"));
     ui.run_script(ScriptAction::UsageOpen, &mut cx);
     assert!(ui.usage.asked.is_empty());
-    assert!(has(&ui, "5h") && has(&ui, "Week") && has(&ui, "23%") && has(&ui, "41%"));
+    assert!(has(&ui, "Week") && has(&ui, "Fable") && has(&ui, "67%") && has(&ui, "82%") && !has(&ui, "5h"), "Claude's week and Fable, no 5-hour window");
+    assert!(has(&ui, "Antigravity · main") && has(&ui, "Claude+GPT Week") && has(&ui, "0%"));
     let places = ui.places().clone();
     ui.account.ask(&places);
     assert!(ui.account.asked);
