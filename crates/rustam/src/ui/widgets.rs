@@ -99,15 +99,6 @@ pub fn section_header(key: Key, label: &str, expanded: bool) -> Node {
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     n.children.push(text(key.child_text("label"), format!("{}  {}", if expanded { "▾" } else { "▸" }, label), MUTED, 11.0, false)); n
 }
-/// A heading of a section that does not fold (the old hub's "Open" of the session column has no action): the band of
-/// `section_header` without its arrow, its hover and its click.
-pub fn section_title(key: Key, label: &str) -> Node {
-    let mut n = section_header(key, label, true);
-    n.behave = Behave::default();
-    if let Some(Fills { hover, .. }) = &mut n.style.fill { *hover = None; }
-    n.children = vec![text(key.child_text("label"), label, MUTED, 11.0, false)];
-    n
-}
 pub fn status_color(status: Status) -> Color {
     match status { Status::Working => rgba(232, 197, 71), Status::Blocked => rgba(240, 138, 60), Status::Done => rgba(82, 200, 120), Status::Gone => rgba(105, 111, 117), Status::Idle => rgba(27, 167, 233) }
 }

@@ -220,6 +220,28 @@ pub(super) fn recolour(pixmap: &mut Pixmap, color: [u8; 3]) {
     }
 }
 
+/// The fold toggle of a column head that points to the start (the column hides): the old hub's drawn chevron
+/// (`collapsible.rs:7-23`, `panel_icon(false)`: 20 × 20, a 2 px line with round ends from (13.25, 3.5) to (6.75, 10)
+/// to (13.25, 16.5), in the button's text colour).
+pub const FOLD_HIDE: &str = "rustam-fold-hide-symbolic";
+/// The same chevron pointing to the end (the folded column shows again, `panel_icon(true)`).
+pub const FOLD_SHOW: &str = "rustam-fold-show-symbolic";
+/// The picture of the session column's "Open" band (the old hub's `data/icons/section-open.png`, `workspace.rs:29`).
+pub const SECTION_OPEN: &str = "rustam-section-open";
+/// The picture of the session column's band of the saved conversations ("Sessions"; `section-closed.png`).
+pub const SECTION_CLOSED: &str = "rustam-section-closed";
+/// The pictures the window carries itself, under names no theme uses: the old hub's own icon files and its drawn icons.
+/// They are drawn as a theme's file is (`draw`; a `-symbolic` one in the colour of its node).
+fn builtin(name: &str) -> Option<&'static [u8]> {
+    match name {
+        FOLD_HIDE => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M13.25 3.5 L6.75 10 L13.25 16.5" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##),
+        FOLD_SHOW => Some(br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M6.75 3.5 L13.25 10 L6.75 16.5" fill="none" stroke="#000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##),
+        SECTION_OPEN => Some(include_bytes!("../../assets/icons/section-open.png")),
+        SECTION_CLOSED => Some(include_bytes!("../../assets/icons/section-closed.png")),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Lookup { name: String, size: u32, scale: u32 }
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -249,6 +271,11 @@ impl Cache {
         self.pictures[&made].as_ref()
     }
     fn make(&mut self, name: &str, side: u32, scale120: u32, color: [u8; 3]) -> Option<Pixmap> {
+        if let Some(bytes) = builtin(name) {
+            let mut pixmap = draw(bytes, side.max(1))?;
+            if name.ends_with("-symbolic") { recolour(&mut pixmap, color); }
+            return Some(pixmap);
+        }
         let scale = scale120.div_ceil(120).max(1);
         let size = ((side * 120 + scale120 / 2) / scale120).max(1);
         let path = self.file_of(name, size, scale)?;
