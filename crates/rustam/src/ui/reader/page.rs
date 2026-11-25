@@ -351,6 +351,8 @@ fn button(key: Key, label: &'static str, width: f32, selected: bool, works: bool
     button.children.push(text_node(key.child_text("label"), label, TEXT, 12.0, false));
     if works { button } else { dimmed(button) }
 }
+/// The width of the search's counter ("1082 of 1090" at 12 px, and its room while there is no query).
+const COUNT_W: f32 = 100.0;
 fn bar(c: &Controls) -> Node {
     let mut n = Node::new(Key::from_text("reader-bar"), Kind::Row);
     n.size.w = fill(); n.size.h = fixed(BAR);
@@ -394,11 +396,14 @@ fn bar(c: &Controls) -> Node {
         None => field.children.push(text_node(find_text_key(), "Find", MUTED, FIND_SIZE, true)),
     }
     n.children.push(field);
-    if let Some(counter) = counter {
-        let mut count = text_node(Key::from_text("reader-count"), counter, MUTED, 12.0, false);
-        count.size.w = fixed(76.0);
-        n.children.push(count);
-    }
+    // The counter's room is kept while there is no query: the first typed letter does not narrow the field under the
+    // caret. Wide enough for "1082 of 1090" (a long conversation's counts).
+    let mut count = match counter {
+        Some(counter) => text_node(Key::from_text("reader-count"), counter, MUTED, 12.0, false),
+        None => Node::new(Key::from_text("reader-count-room"), Kind::Row),
+    };
+    count.size.w = fixed(COUNT_W);
+    n.children.push(count);
     // The old hub's session actions are a menu button with the theme's `view-more-symbolic` alone (`transcript_page.rs:41`).
     n.children.push(icon(button(actions_key(), "⋯", 32.0, false, true), "view-more-symbolic", "Session actions"));
     n
@@ -560,10 +565,13 @@ mod tests {
     fn typed_keys_make_the_query_and_escape_clears_it_without_quitting() {
         let (mut ui, mut cx) = rig();
         open(&mut ui, &mut cx, transcript());
+        let field = |ui: &Ui| ui.laid.get(find_key()).expect("the field").rect;
+        let empty = field(&ui);
         for ev in "needle".chars().flat_map(key_events) { ui.event(ev, &mut cx); }
         assert_eq!(ui.reader.query(), Some("needle"));
         assert!(ui.reader.counter().unwrap().ends_with("of 2"));
         assert!(ui.laid.get(Key::from_text("reader-count")).is_some());
+        assert_eq!(field(&ui), empty, "the counter's coming does not narrow the field");
         press(&mut ui, &mut cx, 0xff0d, false);
         press(&mut ui, &mut cx, 0xff0d, true);
         press(&mut ui, &mut cx, 0xff08, false);
