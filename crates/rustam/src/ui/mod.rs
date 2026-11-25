@@ -6,6 +6,7 @@ mod node_host;
 mod bar;
 mod caret;
 mod field_mouse;
+mod lines;
 #[cfg(test)]
 mod chrome_tests;
 #[cfg(test)]
