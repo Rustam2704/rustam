@@ -13,7 +13,7 @@
 //!   window's keyboard focus (`event` in `mod.rs`), a chosen item, a model without the row;
 //! - the actions: `Act`; those the window can do are run in `Ui::run_act`, the rest are shown dimmed (`act: None`);
 //!   the answers ("Path copied!") are toasts (`toast.rs`), the questions ("Rename…") are dialogs (`dialog.rs`).
-use rustam_tree::{Action, Align, Anchor, Behave, Color, Cursor, Edges, Fills, Key, Kind, Laid, Leaf, Measure, Node, Outcome, Overlay, Point, ScrollOffsets, Side, SizePx, Stroke, TreeState};
+use rustam_tree::{Action, Align, Anchor, Behave, Color, Cursor, Edges, Fills, Key, Kind, Laid, Leaf, Measure, Node, Outcome, Overlay, Point, RectPx, ScrollOffsets, Side, SizePx, Stroke, TreeState};
 use super::Ui;
 use super::dialog::{Dialog, DialogAct};
 use super::bar;
@@ -64,6 +64,10 @@ const NO_DELETE: &str = "Deleting is off: this window may not change the project
 #[derive(Clone, Debug, PartialEq)]
 pub struct Menu {
     pub anchor: Point, pub target: Target, pub items: Vec<Item>,
+    /// The node the menu was opened from (a row, a button; device px): the menu stands centred under it, above it when
+    /// there is no room below, as the old hub's popover pointing at its widget (`context.rs:41-50`, `project_page.rs:551`).
+    /// `None`: the menu stands at `anchor` (`anchor`).
+    pub around: Option<RectPx>,
     /// The "Actions" menu of the reader: only the items of the row's menu that act on the conversation (`actions_of`).
     pub actions: bool,
     /// The list of live sessions of the page's "Send to session" (`send_items`); the target is the page's project.
@@ -217,11 +221,21 @@ fn width(menu: &Menu, viewport: SizePx, scale120: u32) -> f32 {
 }
 /// The menu's size in device pixels: the item rows are fixed and the width is fitted, so it is known before the layout.
 pub fn size(menu: &Menu, viewport: SizePx, scale120: u32) -> SizePx { SizePx { w: px(width(menu, viewport, scale120), scale120), h: px(height(menu, viewport, scale120), scale120) } }
-/// The anchor the tree is given: the click point, moved left by the menu's width when the menu would pass the right edge.
-fn anchor(menu: &Menu, viewport: SizePx, scale120: u32) -> Point {
+/// The anchor the tree is given, as the old hub's popovers stand (the tree flips it up at the bottom edge and pushes it
+/// in at the sides):
+/// - opened from a node (`Menu::around`): centred under the node, or above it (GTK's popover pointing at its widget);
+/// - the terminal's: centred under the click point (the old hub's own popover, `terminal.rs:453-454`, keeps GTK's
+///   centring);
+/// - the reader's text: starting at the click point (GTK's text view menu is aligned to its start), moved left by the
+///   menu's width when the menu would pass the right edge.
+fn anchor(menu: &Menu, viewport: SizePx, scale120: u32) -> Anchor {
     let size = size(menu, viewport, scale120);
+    if let Some(node) = menu.around {
+        return Anchor::Rect(RectPx { x: (node.x + node.w / 2 - size.w / 2).max(0), y: node.y, w: size.w, h: node.h });
+    }
+    if menu.target == Target::Terminal { return Anchor::Point(Point { x: (menu.anchor.x - size.w / 2).max(0), y: menu.anchor.y }); }
     let x = if menu.anchor.x + size.w > viewport.w { (menu.anchor.x - size.w).max(0) } else { menu.anchor.x };
-    Point { x, y: menu.anchor.y }
+    Anchor::Point(Point { x, y: menu.anchor.y })
 }
 
 /// `width`: the menu's (logical).
@@ -252,7 +266,7 @@ fn branch(menu: &Menu, offset_px: i32, viewport: SizePx, scale120: u32) -> Node 
     col.style.radius = 8.0;
     col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
     col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
-    col.overlay = Some(Overlay { anchor: Anchor::Point(anchor(menu, viewport, scale120)), min_width_of_anchor: false, prefer: Side::Below, modal: true });
+    col.overlay = Some(Overlay { anchor: anchor(menu, viewport, scale120), min_width_of_anchor: false, prefer: Side::Below, modal: true });
     let entries = menu.items.iter().enumerate().map(|(k, it)| (ROW, item_node(k, it, w))).collect();
     col.children.push(vscroll(scroll_key(), entries, offset_px, px(h - 2.0 * PAD, scale120), scale120));
     col
@@ -275,7 +289,7 @@ pub fn scroll_by_key(tree: &mut TreeState, laid: &Laid, keysym: u32, scale120: u
 /// (`term::Ask::Menu`). Every window that shows the node makes it here: `Ui` and the window of `--attach` (`attached.rs`).
 pub fn term_menu(at: (i32, i32), items: Vec<(&'static str, crate::term::MenuAct, bool)>) -> Menu {
     let items = items.into_iter().map(|(label, act, works)| item(label, Act::Term(act), works)).collect();
-    Menu { anchor: Point { x: at.0, y: at.1 }, target: Target::Terminal, items, actions: false, sends: false, width: WIDTH }
+    Menu { anchor: Point { x: at.0, y: at.1 }, around: None, target: Target::Terminal, items, actions: false, sends: false, width: WIDTH }
 }
 /// The window's tree: the root, and over it the open menu. The root is always inside the same stack, so opening
 /// and closing a menu changes nothing in the layout of the rest. `scroll`: the window's tree's offsets (the menu's
@@ -295,7 +309,8 @@ impl Ui {
     pub(super) fn open_menu(&mut self, key: Key, at: Point) -> bool {
         let Some(target) = target_of(&self.model, key) else { return false };
         let Some(items) = items_of(&self.model, target, self.rights()) else { return false };
-        self.show_menu(Menu { anchor: at, target, items, actions: false, sends: false, width: WIDTH });
+        let around = self.laid.get(key).map(|i| i.rect);
+        self.show_menu(Menu { anchor: at, around, target, items, actions: false, sends: false, width: WIDTH });
         true
     }
     /// Every menu of this window opens here, the same way as in the window of `--attach` (`node_host::show_menu`).
@@ -310,13 +325,15 @@ impl Ui {
     pub(super) fn open_send_menu(&mut self, project: u64, at: Point) -> bool {
         let items = send_items(self.live_targets());
         if items.len() < 2 { return false; }
-        self.show_menu(Menu { anchor: at, target: Target::Project(project), items, actions: false, sends: true, width: WIDTH });
+        let around = self.laid.get(super::overview::send_key()).map(|i| i.rect);
+        self.show_menu(Menu { anchor: at, around, target: Target::Project(project), items, actions: false, sends: true, width: WIDTH });
         true
     }
     /// The reader's "Actions" button: the menu of the conversation's actions opens at the point.
     pub(super) fn open_actions(&mut self, row: u64, at: Point) -> bool {
         let Some(items) = actions_of(&self.model, row, self.rights()) else { return false };
-        self.show_menu(Menu { anchor: at, target: Target::Session(row), items, actions: true, sends: false, width: WIDTH });
+        let around = self.laid.get(super::reader::actions_key()).map(|i| i.rect);
+        self.show_menu(Menu { anchor: at, around, target: Target::Session(row), items, actions: true, sends: false, width: WIDTH });
         true
     }
     /// What the registry gate says the owner may do now.
@@ -428,7 +445,7 @@ impl Ui {
     /// (dimmed without a selection), Select All. A menu already open is replaced, as for the rows.
     pub(super) fn open_reader_menu(&mut self, at: Point, copy: bool, cx: &mut Cx) {
         let items = vec![item("Copy", Act::ReaderCopy, copy), item("Select All", Act::ReaderSelectAll, true)];
-        self.show_menu(Menu { anchor: at, target: Target::Reader, items, actions: false, sends: false, width: WIDTH });
+        self.show_menu(Menu { anchor: at, around: None, target: Target::Reader, items, actions: false, sends: false, width: WIDTH });
         self.rebuild(cx);
     }
     /// The script's `term-menu X Y`: the right button at the point (X, Y) of the terminal (points from its top left
@@ -602,7 +619,9 @@ mod tests {
         open_at(&mut r, project_key(0), 100, 100);
         let (rect, want) = (menu_rect(&r), size(r.ui.menu.as_ref().unwrap(), r.ui.state.viewport, 120));
         assert_eq!((rect.w, rect.h), (want.w, want.h));
-        assert_eq!((rect.x, rect.y), (100, 100));
+        // Under its row and centred on it, wherever in the row the click was (the old hub's popover points at the row).
+        let row = r.ui.laid.get(project_key(0)).expect("the row").rect;
+        assert_eq!((rect.x, rect.y), ((row.x + row.w / 2 - rect.w / 2).max(0), row.bottom()));
     }
     /// w65e: the menu is as wide as its widest item, as GTK's popover of the old hub ("Send reference to current
     /// session" passed the right edge of a 230 px menu), at least 230; a window narrower than that limits it and the
@@ -720,24 +739,38 @@ mod tests {
             [ScriptAction::DialogKey(0xff57), ScriptAction::DialogKey(0xff50), ScriptAction::DialogKey(0xff54), ScriptAction::DialogKey(0xff56)]));
     }
     #[test]
-    fn at_the_bottom_edge_the_menu_turns_up_and_at_the_right_edge_left() {
+    fn a_rows_menu_stands_under_its_row_inside_the_window_wherever_the_click_was() {
         let mut r = rig("edges");
         let window = rustam_tree::RectPx { x: 0, y: 0, w: 1405, h: 942 };
-        open_at(&mut r, project_key(0), 100, 930);
-        let m = menu_rect(&r);
-        assert!(m.y >= 0 && m.bottom() <= 930 && m.x == 100, "{m:?}");
-        open_at(&mut r, project_key(0), 1400, 100);
-        let m = menu_rect(&r);
-        assert!(m.right() <= 1400 && m.y == 100 && m.x >= 0, "{m:?}");
-        open_at(&mut r, project_key(0), 1400, 930);
-        let m = menu_rect(&r);
-        assert!(m.right() <= 1400 && m.bottom() <= 930 && m.intersect(window) == m, "{m:?}");
-        // At scale 1.4 the same.
+        open_at(&mut r, project_key(0), 100, 100);
+        let first = menu_rect(&r);
+        for (x, y) in [(100, 930), (1400, 100), (1400, 930), (3, 120)] {
+            open_at(&mut r, project_key(0), x, y);
+            let m = menu_rect(&r);
+            assert!(m == first && m.intersect(window) == m, "{m:?} for a click at {x},{y}");
+        }
+        // At scale 1.4 the same: under the row, inside the window.
         r.ui.resize(Size { w: 1405, h: 942 }, 168, &mut r.cx);
         let (vw, vh) = (r.ui.state.viewport.w, r.ui.state.viewport.h);
         open_at(&mut r, project_key(0), vw - 5, vh - 5);
-        let m = menu_rect(&r);
-        assert!(m.right() <= vw - 5 && m.bottom() <= vh - 5 && m.x >= 0 && m.y >= 0, "{m:?}");
+        let (m, row) = (menu_rect(&r), r.ui.laid.get(project_key(0)).expect("the row").rect);
+        assert!(m.y == row.bottom() && m.right() <= vw && m.bottom() <= vh && m.x >= 0, "{m:?} under {row:?}");
+    }
+    /// The terminal's menu stands centred under the click point (the old hub's popover, `terminal.rs:453-454`); the
+    /// reader's text menu starts at it (GTK's text view aligns its menu to the start) and turns left at the right edge.
+    #[test]
+    fn the_terminals_menu_is_centred_under_the_point_and_the_readers_starts_at_it() {
+        let viewport = SizePx { w: 1000, h: 800 };
+        let mut menu = term_menu((500, 300), vec![("Copy", crate::term::MenuAct::Copy, true)]);
+        let w = size(&menu, viewport, 120).w;
+        assert!(matches!(anchor(&menu, viewport, 120), Anchor::Point(p) if p == Point { x: 500 - w / 2, y: 300 }));
+        menu.target = Target::Reader;
+        assert!(matches!(anchor(&menu, viewport, 120), Anchor::Point(p) if p == Point { x: 500, y: 300 }));
+        menu.anchor = Point { x: 990, y: 300 };
+        assert!(matches!(anchor(&menu, viewport, 120), Anchor::Point(p) if p == Point { x: 990 - w, y: 300 }));
+        // Opened from a node: centred under it.
+        menu.around = Some(RectPx { x: 100, y: 40, w: 280, h: 40 });
+        assert!(matches!(anchor(&menu, viewport, 120), Anchor::Rect(a) if a == RectPx { x: 240 - w / 2, y: 40, w, h: 40 }));
     }
     #[test]
     fn esc_a_click_outside_and_losing_the_focus_close_the_menu() {
@@ -1187,8 +1220,8 @@ mod tests {
         assert!(matches!(ui.menu.as_ref().map(|m| m.target), Some(Target::Terminal)));
         assert_eq!(term_labels(&ui), [("Copy", false), ("Paste", true), ("Open selection…", false), ("Select all", true)]);
         let m = ui.laid.get(menu_key()).expect("a branch of the tree").rect;
-        assert_eq!((m.x, m.y), (t.x + 40, t.y + 40));
-        // the release lands on the first item's corner: it is no click on it
+        assert_eq!((m.x, m.y), ((t.x + 40 - m.w / 2).max(0), t.y + 40), "centred under the point");
+        // the release lands on the menu's top edge, above its first item: it is no click on it
         press(&mut ui, &mut cx, at, 0x111, false);
         assert!(ui.menu.is_some() && cx.take_pastes().is_empty() && cx.take_copies().is_empty());
         // the pointer moves over the terminal under the open menu: it does not reach the node (no held button)
@@ -1209,7 +1242,9 @@ mod tests {
         ui.run_script(ScriptAction::TermMenu(x, y), &mut cx);
         let m = ui.laid.get(menu_key()).expect("open").rect;
         let (cx_, cy) = (t.x + t.w - 20, t.y + t.h - 10);
-        assert!(m.right() <= cx_ && m.bottom() <= cy && m.x >= 0 && m.y >= 0, "{m:?} at {cx_},{cy}");
+        // Above the point at the bottom edge; at the right edge pushed in (GTK's popover slides), so it ends at the window's.
+        let right = ui.state.viewport.w;
+        assert!(m.right() <= right && m.bottom() <= cy && m.x >= 0 && m.y >= 0, "{m:?} at {cx_},{cy}");
         ui.run_script(ScriptAction::MenuItem(3), &mut cx);
         assert!(ui.menu.is_none(), "Select all ran and the menu closed");
         ui.run_script(ScriptAction::TermMenu(x, y), &mut cx);
