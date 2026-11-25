@@ -351,6 +351,25 @@ pub fn snapshot<T: EventListener>(term: &Term<T>) -> Vec<Vec<u8>> {
     o.chunks
 }
 
+/// Rows of the shown screen whose wrap flag the stream of `snapshot` loses: a cursor (the saved one, then the cursor
+/// itself) waiting to wrap at the end of a row that wraps is made by writing that row's last cell again, and a written
+/// cell has no wrap flag. The receiver sets the flag on the last cell of these rows after the stream
+/// (`Message::SnapshotWraps`); a receiver that does not know the message keeps the flag lost, as before.
+pub fn lost_wraps<T: EventListener>(term: &Term<T>) -> Vec<u16> {
+    let grid = term.grid();
+    let Some(last) = grid.columns().checked_sub(1) else { return Vec::new() };
+    let mut lines = Vec::new();
+    for cur in [&grid.saved_cursor, &grid.cursor] {
+        let line = cur.point.line;
+        if cur.input_needs_wrap && grid[line][Column(last)].flags.contains(Flags::WRAPLINE)
+            && let Ok(line) = u16::try_from(line.0) && !lines.contains(&line)
+        {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
 /// The visible screen only (the alternate one while it is shown), no history: a stream that an EMPTY core of
 /// the same size turns into the same rows, colours and attributes. No modes, titles or cursor: it is what the
 /// card of an ended session draws. Pieces are joined; the stream is valid UTF-8 (cells are written as characters,

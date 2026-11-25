@@ -395,6 +395,13 @@ fn bar(c: &Controls) -> Node {
         // The old hub's hint (`transcript_page.rs`: `set_placeholder_text(Some("Find"))`).
         None => field.children.push(text_node(find_text_key(), "Find", MUTED, FIND_SIZE, true)),
     }
+    // A GTK search entry's clear icon (`edit-clear-symbolic`) at its right end while it holds text; a click empties it.
+    // It sits inside the field, whose width does not change: only the text's room narrows, as in the entry.
+    if c.find.is_some_and(|e| !e.is_empty()) {
+        let mut clear = super::super::theme_icons::symbol(find_clear_key(), "edit-clear-symbolic", "✕", MUTED);
+        clear.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some("Clear".into()), ..Behave::default() };
+        field.children.push(clear);
+    }
     n.children.push(field);
     // The counter's room is kept while there is no query: the first typed letter does not narrow the field under the
     // caret. Wide enough for "1082 of 1090" (a long conversation's counts).

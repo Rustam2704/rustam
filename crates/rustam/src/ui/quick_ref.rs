@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use rustam_edit::Editor;
 use rustam_tree::{Behave, Color, Cursor, Edges, Fills, Key, Kind, Leaf, Node, Offset, Point, ScrollAxis, ScrollSpec, Span, TextSpec, logical_px};
 use super::Ui;
-use super::icon_picker::text_field;
+use super::icon_picker::{clear_key, search_field};
 use super::menu::Target;
 use super::model::{Model, ProjectRow};
 use super::move_picker::{field_input, popup_frame};
@@ -87,7 +87,7 @@ fn row(k: usize, hit: &Hit, chosen: bool) -> Node {
 }
 fn branch(p: &Popup, model: &Model) -> Node {
     let mut col = popup_frame(popup_key(), WIDTH, HEIGHT, p.at);
-    col.children.push(text_field(search_key(), INNER, &p.search, true, PLACEHOLDER));
+    col.children.push(search_field(search_key(), INNER, &p.search, true, PLACEHOLDER));
     let mut content = Node::new(list_key().child_text("content"), Kind::Col);
     content.size.w = fixed(INNER);
     content.flex.gap = 2.0;
@@ -166,6 +166,11 @@ impl Ui {
     pub(super) fn quick_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         let p = self.quick.open.as_ref()?;
         if key == search_key() { return Some(false); }
+        if key == clear_key(search_key()) {
+            if let Some(p) = self.quick.open.as_mut() { p.search.set_text(""); p.cursor = 0; }
+            self.state.tree.scroll.remove(&list_key());
+            return Some(true);
+        }
         let k = (0..hits(&self.model, &p.search.text()).len()).find(|k| row_key(*k) == key)?;
         Some(self.quick_choose(k, cx))
     }

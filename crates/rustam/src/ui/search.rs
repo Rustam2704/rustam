@@ -190,6 +190,8 @@ pub fn field_node(search: &Search) -> Node {
     let mut body = Node::new(field_key().child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap: false, ellipsis: true, caret, ..TextSpec::default() })));
     body.size.w = fill();
     n.children.push(body);
+    // The old hub's field is a GTK search entry (`sidebar.rs`): its magnifier, and its clear icon while it holds text.
+    super::icon_picker::search_icons(&mut n, field_key(), !search.editor.text().is_empty());
     n
 }
 
@@ -251,6 +253,13 @@ impl Ui {
     }
     /// A click on the field, or on a result. `None` when the key is neither.
     pub(super) fn search_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        // The field's clear icon: the query goes, the field takes the keyboard (a GTK search entry's icon).
+        if key == super::icon_picker::clear_key(field_key()) {
+            self.end_edit(true, cx);
+            self.search.focused = true; self.focus_term = false;
+            self.search_set("");
+            return Some(true);
+        }
         if key == field_key() {
             let was = self.search.focused;
             self.end_edit(true, cx);
@@ -369,18 +378,23 @@ mod tests {
     /// the keyboard and without it; grey is only the hint of the empty field.
     #[test]
     fn the_typed_text_is_the_text_colour_and_only_the_empty_fields_hint_is_grey() {
-        let colours = |s: &Search| match &field_node(s).children[0].kind {
+        let leaf = |s: &Search| field_node(s).children.into_iter().find(|c| c.key == field_key().child_text("text")).expect("the field's text leaf");
+        let colours = |s: &Search| match leaf(s).kind {
             Kind::Leaf(Leaf::Text(t)) => t.spans.iter().filter(|s| !s.text.is_empty()).map(|s| s.color).collect::<Vec<_>>(),
             _ => panic!("the field's text leaf"),
         };
+        let keys = |s: &Search| field_node(s).children.iter().map(|c| c.key).collect::<Vec<_>>();
+        let (icon, text, clear) = (field_key().child_text("icon"), field_key().child_text("text"), super::super::icon_picker::clear_key(field_key()));
         let mut s = Search::default();
         assert_eq!(colours(&s), [MUTED], "the hint");
+        assert_eq!(keys(&s), [icon, text], "a search entry's magnifier before the text, no clear icon while empty");
         s.focused = true;
         assert_eq!(colours(&s), [MUTED], "the hint stays under the caret of the empty field with the keyboard");
-        assert!(matches!(&field_node(&s).children[0].kind, Kind::Leaf(Leaf::Text(t)) if t.caret.is_some()), "and the caret is drawn");
+        assert!(matches!(&leaf(&s).kind, Kind::Leaf(Leaf::Text(t)) if t.caret.is_some()), "and the caret is drawn");
         s.focused = false;
         s.editor.set_text("sample words");
         assert_eq!(colours(&s), [super::super::widgets::TEXT], "the text without the keyboard");
+        assert_eq!(keys(&s), [icon, text, clear], "the clear icon at the right end while the field holds text");
         s.focused = true;
         assert_eq!(colours(&s), [super::super::widgets::TEXT], "the text with the keyboard");
     }

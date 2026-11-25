@@ -501,6 +501,15 @@ impl Host {
         }
         FindKey::Edited
     }
+    /// The field's clear icon: the field is emptied and keeps the keyboard (a GTK search entry's icon leaves the focus in
+    /// it), the search with it; the reader stays where it is. True when something changed.
+    pub fn find_clear(&mut self, m: &dyn Measure, scale: u32) -> bool {
+        let Some(Reader { body: Body::Ready(ready), focus, .. }) = self.open.as_mut() else { return false };
+        *focus = Focus::Search;
+        ready.find.set_text("");
+        ready.sync_query(m, scale);
+        true
+    }
     /// After an edit of the search field: the search follows its text.
     pub fn find_sync(&mut self, m: &dyn Measure, scale: u32) { if let Some(ready) = self.ready_mut() { ready.sync_query(m, scale); } }
     /// The board's text for the search field: its first line goes in at the caret (as in the dialog's field).

@@ -157,6 +157,26 @@ fn ctrl_click_after_a_wide_character_takes_the_word_under_the_pointer() {
     assert_eq!(p.local.launched, word, "the blank in column 2 is no word");
 }
 
+/// A path that wraps over two rows opens whole from a click on either row, as VTE matched it on the wrapped line.
+#[test]
+fn ctrl_click_on_a_wrapped_path_takes_the_whole_path() {
+    let (mut p, mut cx) = live(20, 5);
+    let (cols, _) = p.core.size();
+    let path = "/tmp/".to_owned() + &"d".repeat(usize::from(cols) + 2) + "/f.rs";
+    out(&mut p, &mut cx, format!("see {path} ok\r\nnext /tmp/b").as_bytes());
+    assert!(p.core.wraps_into_next(0) && !p.core.wraps_into_next(1), "the setup wraps row 0 only");
+    p.event(InputEvent::Modifiers(Modifiers { ctrl: true, ..Modifiers::default() }), &mut cx);
+    let whole = vec![(OPEN_PATH.to_owned(), vec![path.clone()])];
+    click(&mut p, &mut cx, 6, 0);
+    assert_eq!(p.local.launched, whole, "a click on the first row");
+    p.local.launched.clear();
+    click(&mut p, &mut cx, 1, 1);
+    assert_eq!(p.local.launched, whole, "a click on the second row");
+    p.local.launched.clear();
+    click(&mut p, &mut cx, 7, 2);
+    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), vec!["/tmp/b".to_owned()])], "a row that does not wrap is its own");
+}
+
 /// A2-05: a click in the input box after a wide character sends the right number of arrows. The caret is on the
 /// second row; the click on `h` of the first row is 2 characters into the draft (✅ and the blank), the caret 13.
 #[test]

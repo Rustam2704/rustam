@@ -1,6 +1,7 @@
 use crate::{
     Agents, Alive, ClipboardRequest, ClipboardStore, Colors, End, Focus, Hello, HookEvent,
     ClaudeSession, Paste, Pasted, ProgramState, Refused, Rejected, Resize, Role, StopProcess, Title, Welcome, osc7501::StreamStatus,
+    SnapshotWraps,
 };
 use std::io::{self, Write};
 
@@ -51,6 +52,13 @@ pub enum Message {
     Pasted(Pasted),
     /// Observer → session: end one process of the job (`StopProcess`).
     StopProcess(StopProcess),
+    /// Session → view, between the last `Snapshot` piece and `SnapshotEnd`: rows of the shown screen whose last cell
+    /// carries the wrap flag that the snapshot's byte stream cannot restore (the cursor waiting to wrap there is
+    /// made by writing that cell again, which clears the flag). A view that does not know it skips it.
+    SnapshotWraps(SnapshotWraps),
+    /// Session → view: a text another client asked for (`rustam-ctl paste`) went to the program. The view shows the
+    /// bottom of its terminal, as after a paste of its own. A view that does not know it skips it.
+    TextPasted,
 }
 
 #[derive(Debug)]
@@ -125,6 +133,8 @@ impl Message {
                     | Self::CoreReset
                     | Self::Refused(_)
                     | Self::Pasted(_)
+                    | Self::SnapshotWraps(_)
+                    | Self::TextPasted
             ),
             Role::Observer => matches!(
                 self,
@@ -181,6 +191,8 @@ impl Message {
             Self::Paste(_) => 33,
             Self::Pasted(_) => 34,
             Self::StopProcess(_) => 35,
+            Self::SnapshotWraps(_) => 36,
+            Self::TextPasted => 37,
         }
     }
 
@@ -190,7 +202,8 @@ impl Message {
                 match self {
                     Self::Input(v) | Self::ClipboardData(v) | Self::Snapshot(v) | Self::Output(v) => Ok(v.clone()),
                     Self::Bye | Self::SnapshotEnd | Self::Busy | Self::Evicted | Self::TooSlow |
-                    Self::Closing | Self::WhoIsAlive | Self::Remove | Self::Bell | Self::Accepted | Self::CoreReset => serde_json::to_vec(&()),
+                    Self::Closing | Self::WhoIsAlive | Self::Remove | Self::Bell | Self::Accepted | Self::CoreReset |
+                    Self::TextPasted => serde_json::to_vec(&()),
                     $(Self::$variant(v) => serde_json::to_vec(v),)*
                 }
             }
@@ -215,13 +228,14 @@ impl Message {
             ClaudeSession,
             Paste,
             Pasted,
-            StopProcess
+            StopProcess,
+            SnapshotWraps
         )
     }
 }
 
 fn known_type(kind: u16) -> bool {
-    (1..=35).contains(&kind)
+    (1..=37).contains(&kind)
 }
 
 fn decode(kind: u16, body: &[u8]) -> Result<Message, serde_json::Error> {
@@ -243,6 +257,7 @@ fn decode(kind: u16, body: &[u8]) -> Result<Message, serde_json::Error> {
                 24 => { serde_json::from_slice::<()>(body)?; Ok(Message::Bell) },
                 28 => { serde_json::from_slice::<()>(body)?; Ok(Message::Accepted) },
                 30 => { serde_json::from_slice::<()>(body)?; Ok(Message::CoreReset) },
+                37 => { serde_json::from_slice::<()>(body)?; Ok(Message::TextPasted) },
                 $($number => serde_json::from_slice(body).map(Message::$variant),)*
                 _ => unreachable!("known types checked before decoding"),
             }
@@ -251,7 +266,8 @@ fn decode(kind: u16, body: &[u8]) -> Result<Message, serde_json::Error> {
     messages!(1 => Hello, 3 => Resize, 4 => Colors, 5 => Focus, 8 => Welcome,
         12 => ClipboardStore, 13 => ClipboardRequest, 19 => End, 21 => ProgramState,
         22 => Agents, 23 => Title, 25 => Alive, 26 => StreamStatus, 27 => HookEvent,
-        29 => Rejected, 31 => Refused, 32 => ClaudeSession, 33 => Paste, 34 => Pasted, 35 => StopProcess)
+        29 => Rejected, 31 => Refused, 32 => ClaudeSession, 33 => Paste, 34 => Pasted, 35 => StopProcess,
+        36 => SnapshotWraps)
 }
 
 pub fn write_frame(message: &Message, writer: &mut impl Write) -> Result<(), FrameError> {
@@ -447,6 +463,8 @@ mod tests {
             Message::Paste(Paste { id: 7, text: "see /tmp/p".into(), wait: true }),
             Message::Pasted(Pasted { id: 7, refused: Some("not at the input box".into()) }),
             Message::StopProcess(StopProcess { pid: 42 }),
+            Message::SnapshotWraps(SnapshotWraps { lines: vec![0, 4] }),
+            Message::TextPasted,
         ]
     }
 
@@ -462,6 +480,20 @@ mod tests {
         frame.extend(body);
         let got = FrameParser::default().push(&frame).unwrap();
         assert!(matches!(got.as_slice(), [Message::Alive(a)] if a.processes[0].command.is_empty() && a.processes[0].age.is_none()), "{got:?}");
+    }
+
+    #[test]
+    fn the_snapshot_wraps_and_a_foreign_paste_go_to_a_view_only() {
+        let wraps = Message::SnapshotWraps(SnapshotWraps { lines: vec![2] });
+        assert_eq!((wraps.type_number(), Message::TextPasted.type_number()), (36, 37));
+        for m in [wraps, Message::TextPasted] {
+            assert!(m.allowed_to(Role::View) && !m.allowed_to(Role::Observer) && !m.allowed_from(Role::View));
+        }
+        // a field the sender leaves out reads as empty
+        let mut frame = 2u32.to_le_bytes().to_vec();
+        frame.extend(36u16.to_le_bytes());
+        frame.extend(b"{}");
+        assert_eq!(FrameParser::default().push(&frame).unwrap(), [Message::SnapshotWraps(SnapshotWraps::default())]);
     }
 
     #[test]

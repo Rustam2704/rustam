@@ -617,7 +617,11 @@ impl Ui {
     fn select_session(&mut self, id: u64, cx: &mut Cx) -> bool {
         crate::timing::mark(format_args!("select session row {id}"));
         if self.state.selected_session == Some(id) || !self.model.sessions.iter().any(|s| s.id == id && s.project_id == self.state.selected_project) { return false; }
-        self.reselect(cx, |s| { s.session = Some(id); s.reading = None; })
+        let chosen = self.reselect(cx, |s| { s.session = Some(id); s.reading = None; });
+        // The chosen row comes into view in its list (the keyboard's Ctrl+Tab, Ctrl+1..9 and `select-session` choose
+        // rows below the edge too); a row clicked is in view already and nothing moves.
+        if chosen { self.scroll_to_row(view::session_key(id)); }
+        chosen
     }
     fn apply(&mut self, outcome: Outcome, cx: &mut Cx) -> (usize, u64) {
         let mut changed = outcome.changed;
@@ -713,6 +717,10 @@ impl Ui {
     /// Only an outcome of a pointer event knows it: the tree names it from the nodes under the point (or the node that
     /// holds the pointer while a drag goes on); any other outcome carries the default and says nothing.
     fn set_cursor(&self, cursor: Cursor, cx: &mut Cx) { cx.cursor(cursor); }
+    /// Every open popup closes (not a dialog); true when one was open.
+    fn close_popups(&mut self, cx: &mut Cx) -> bool {
+        self.close_menu() | self.close_chrome() | self.icon_close(cx) | self.move_close(cx) | self.quick_close(cx)
+    }
     fn point(&self, x: f64, y: f64) -> Point { node_host::device_point(x, y, self.state.scale120) }
 }
 /// The key as the window's combinations read it: a key whose letter on the active layout is not ASCII is read by the
@@ -747,6 +755,12 @@ impl Ui {
         // or to the window's own key combinations. A right button outside it closes it and goes on to open the next one.
         // An open dialog takes the keyboard and the input method whole, and the pointer too (see `dialog.rs`).
         if self.dialog_event(&ev, cx) { return; }
+        // A window combination goes through an open popup (a menu, the account and usage popups, the icon, move and quick
+        // reference choosers), as the old hub's application accelerators went through its GTK popovers: they are children
+        // of the window, which runs its accelerators first. The popup closes first, since what it was opened over may
+        // change. A dialog keeps every key: the old hub's dialogs were modal windows of their own.
+        if let InputEvent::Key { keysym, unshifted, mods, pressed: true, .. } = &ev
+            && chord(*keysym, *unshifted, *mods).is_some() && self.close_popups(cx) { self.rebuild(cx); }
         if self.chrome_event(&ev, cx) { return; }
         if self.icon_event(&ev, cx) { return; }
         if self.move_event(&ev, cx) { return; }
@@ -1599,6 +1613,35 @@ mod tests {
         assert!(matches!(parse_script("quit").as_deref(), Ok([ScriptAction::Quit])));
         ui.run_script(ScriptAction::Quit, &mut cx);
         assert!(cx.take_quit());
+    }
+    /// The old hub's accelerators ran through its GTK popovers, not through its modal dialogs (windows of their own).
+    #[test]
+    fn a_window_combination_goes_through_an_open_popup_and_closes_it_but_not_through_a_dialog() {
+        let (mut ui, mut cx, _state) = with_state("keys-over");
+        ui.run_script(ScriptAction::Menu(RowKind::Project, 0), &mut cx);
+        assert!(ui.menu.is_some());
+        tap(&mut ui, &mut cx, 26, 0x71, true, false);
+        assert!(ui.menu.is_none() && cx.take_quit(), "Ctrl+Q over a menu quits");
+        assert!(ui.swallowed.is_empty(), "the release is the window's too");
+        ui.run_script(ScriptAction::UsageOpen, &mut cx);
+        let shown = ui.state.projects_hidden;
+        tap(&mut ui, &mut cx, 75, 0xffc6, false, false);
+        assert!(!ui.chrome_open() && ui.state.projects_hidden != shown, "F9 over the usage popup folds the panel");
+        tap(&mut ui, &mut cx, 75, 0xffc6, false, false);
+        ui.run_script(ScriptAction::Quick(quick_ref::Step::Open), &mut cx);
+        assert!(ui.quick.is_open());
+        tap(&mut ui, &mut cx, 26, 0x71, true, false);
+        assert!(!ui.quick.is_open() && cx.take_quit(), "Ctrl+Q over the quick reference quits");
+        // A key that is not the window's stays the popup's.
+        ui.run_script(ScriptAction::Menu(RowKind::Project, 0), &mut cx);
+        assert!(ui.menu.is_some(), "the menu opens again");
+        tap(&mut ui, &mut cx, 116, 0xff54, false, false);
+        assert!(ui.menu.is_some(), "Down stays the menu's");
+        ui.run_script(ScriptAction::MenuClose, &mut cx);
+        ui.run_script(ScriptAction::NewDialog, &mut cx);
+        assert!(ui.dialog.is_some());
+        tap(&mut ui, &mut cx, 26, 0x71, true, false);
+        assert!(ui.dialog.is_some() && !cx.take_quit(), "a dialog keeps Ctrl+Q");
     }
     #[test]
     fn a_test_window_has_places_under_a_root_that_does_not_exist() {

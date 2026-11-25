@@ -403,7 +403,9 @@ impl App {
     }
     /// What the owner of the texts asked for: the bytes to the program, each answer to its asker while connected.
     fn paste_step(&mut self, step: paste::Step) -> io::Result<()> {
+        let tell_view = step.tells_view(self.session.view);
         self.pty.queue(step.bytes)?;
+        if let Some(view) = self.session.view.filter(|_| tell_view) { self.send(view, Message::TextPasted); }
         for (id, answer) in step.answers {
             if self.conns.peers.contains_key(&id) { self.send(id, Message::Pasted(answer)); }
         }

@@ -101,6 +101,8 @@ pub fn compose_scroll_key() -> Key { Key::from_text("reader-compose-scroll") }
 pub fn compose_send_key() -> Key { Key::from_text("reader-compose-send") }
 pub fn find_key() -> Key { Key::from_text("reader-find") }
 fn find_text_key() -> Key { Key::from_text("reader-find-text") }
+/// The clear icon at the right end of the search field, shown while it holds text (a GTK search entry's).
+pub fn find_clear_key() -> Key { Key::from_text("reader-find-clear") }
 /// The key of a paragraph of the conversation in the tree (its id is its block's index) and of its text.
 fn para_key(id: u64) -> Key { Key::from_text("para").child_number(id) }
 /// The size of the search field's text, and its padding on the left.

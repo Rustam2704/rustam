@@ -138,6 +138,7 @@ impl Ui {
         if key == refresh_key() { return Some(self.reader_refresh(false, cx)); }
         if key == previous_key() { return Some(self.reader.open_previous()); }
         if key == top_key() { return Some(self.reader.scroll_to_start()); }
+        if key == find_clear_key() { let m = TextMeasure::new(cx, &self.measures); return Some(self.reader.find_clear(&m, self.state.scale120)); }
         if key == actions_key() { return Some(self.reader_actions()); }
         None
     }
@@ -469,6 +470,30 @@ mod tests {
         assert_eq!((ui.reader.focus(), ui.reader.query()), (Focus::Text, Some("")));
         assert_eq!(top(&ui), at, "Esc kept the place");
         assert_eq!(ui.state.tree.scroll.get(&READER_SCROLL).map(|o| i64::from(o.y)), Some(ready_of(&ui).pager.offset()), "the tree shows what the pager holds");
+    }
+    /// The search field is a GTK search entry: the clear icon stands at its right end only while it holds text, the field
+    /// keeps its width, and a click on the icon empties the field and the search, the keyboard staying in it and the reader
+    /// where it is; the script's `reader-find-clear` is the same click.
+    #[test]
+    fn the_find_fields_clear_icon_empties_it_and_keeps_the_keyboard_there() {
+        let (mut ui, mut cx, _, _dir) = compose_rig("find-clear");
+        assert!(ui.laid.get(find_clear_key()).is_none(), "no clear icon while the field is empty");
+        let width = ui.laid.get(find_key()).expect("the field").rect.w;
+        chord(&mut ui, &mut cx, 'f', false);
+        type_in(&mut ui, &mut cx, "needle");
+        assert_eq!(ui.laid.get(find_key()).expect("the field").rect.w, width, "the icon does not change the field's width");
+        let icon = ui.laid.get(find_clear_key()).expect("the clear icon while the field holds text").rect;
+        let field = ui.laid.get(find_key()).unwrap().rect;
+        assert!(icon.x + icon.w <= field.x + field.w && icon.x > field.x + field.w / 2, "at the field's right end: {icon:?} in {field:?}");
+        let at = top(&ui);
+        let point = centre(&ui, find_clear_key());
+        click(&mut ui, &mut cx, point);
+        assert_eq!((ui.reader.focus(), ui.reader.query()), (Focus::Search, Some("")), "emptied, the keyboard kept");
+        assert_eq!(top(&ui), at, "the reader stays where it was");
+        assert!(ui.laid.get(find_clear_key()).is_none(), "the icon goes with the text");
+        type_in(&mut ui, &mut cx, "needle");
+        for step in crate::ui::parse_script("reader-find-clear").unwrap() { ui.run_script(step, &mut cx); }
+        assert_eq!(ui.reader.query(), Some(""), "the script's step is the same click");
     }
     /// Page Up and Page Down move the view by what is seen less a line, Up and Down by a line, Home and End to the ends; in the
     /// composer and in the search field the same keys stay the field's.

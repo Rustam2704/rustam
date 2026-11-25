@@ -186,6 +186,26 @@ pub(super) fn text_field(key: Key, width: f32, editor: &Editor, focused: bool, p
     n.children.push(body);
     n
 }
+/// `text_field` as a GTK search entry (the old hub's choosers' `gtk::SearchEntry`): the theme's magnifier before the
+/// text and, while the field holds text, the clear icon at its right end (`clear_key`), whose click empties it. The field's
+/// width does not change with the icon: only the text's room narrows.
+pub(super) fn search_field(key: Key, width: f32, editor: &Editor, focused: bool, placeholder: &str) -> Node {
+    let mut n = text_field(key, width, editor, focused, placeholder);
+    search_icons(&mut n, key, !editor.text().is_empty());
+    n
+}
+/// The search entry's icons put into the field `n` (keyed `key`): the magnifier first, the clear icon last when `filled`.
+pub(super) fn search_icons(n: &mut Node, key: Key, filled: bool) {
+    n.flex.gap = 6.0;
+    n.children.insert(0, super::theme_icons::symbol(key.child_text("icon"), "system-search-symbolic", "⌕", MUTED));
+    if filled {
+        let mut clear = super::theme_icons::symbol(clear_key(key), "edit-clear-symbolic", "✕", MUTED);
+        clear.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some("Clear".into()), ..Behave::default() };
+        n.children.push(clear);
+    }
+}
+/// The clear icon of the search field `field`.
+pub fn clear_key(field: Key) -> Key { field.child_text("clear") }
 fn tab(page: Page, label: &str, shown: Page) -> Node {
     let key = tab_key(page);
     let mut n = Node::new(key, Kind::Row);
@@ -237,7 +257,7 @@ fn branch(p: &Popup) -> Node {
     col.style.fill = Some(Fills { normal: super::widgets::POPUP_BG, hover: None, pressed: None, disabled: None, selected: None });
     col.style.stroke = Some(Stroke { color: super::widgets::EDGE, width: 1.0 });
     col.overlay = Some(Overlay { anchor: Anchor::Point(p.at), min_width_of_anchor: false, prefer: Side::Below, modal: true });
-    col.children.push(field(search_key(), &p.search, p.field == Field::Search, SEARCH_PLACEHOLDER));
+    col.children.push(search_field(search_key(), GRID_W, &p.search, p.field == Field::Search, SEARCH_PLACEHOLDER));
     let mut tabs = Node::new(Key::from_text("icon-tabs"), Kind::Row);
     tabs.size.w = fixed(GRID_W); tabs.size.h = fixed(LINE);
     tabs.flex = Flex { justify: Justify::Center, ..Flex::default() };
@@ -341,6 +361,13 @@ impl Ui {
     }
     pub(super) fn icon_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         let p = self.icon_picker.open.as_mut()?;
+        // The search field's clear icon: the field is emptied and takes the keyboard, the grid shows everything from its top.
+        if key == clear_key(search_key()) {
+            p.field = Field::Search;
+            p.search.set_text("");
+            self.state.tree.scroll.remove(&grid_key());
+            return Some(true);
+        }
         if key == search_key() || key == custom_key() {
             let field = if key == search_key() { Field::Search } else { Field::Custom };
             return Some(std::mem::replace(&mut p.field, field) != field);
