@@ -80,12 +80,22 @@ fn bg_status(b: &BgSession) -> Status {
     else if b.status == "busy" || b.state == "running" || b.state == "busy" { Status::Working }
     else { Status::Idle }
 }
-/// The name of a conversation's row: the live session's own name, else `SessionMeta::shown_name` (the name the hub
-/// keeps for the conversation — the old hub's `history_spec` put that name first too —, else Claude Code's name of it,
-/// else its title), else the first request.
-fn session_name(meta: &SessionMeta, live: Option<&LiveSession>, hub: Option<&str>) -> String {
-    let named = live.and_then(|l| l.name.as_deref()).map(str::trim).filter(|n| !n.is_empty())
-        .unwrap_or_else(|| meta.shown_name(hub));
+/// The name the hub keeps for a conversation (the registry's `session_names`) and when the owner gave it
+/// (`session_named_at`; `None` for a name without a time).
+type HubName<'a> = (&'a str, Option<i64>);
+/// The name of a conversation's row: `SessionMeta::shown_name` (the name the hub keeps for the conversation — the old
+/// hub's `history_spec` put that name first too —, else Claude Code's name of it, else its title), else the first
+/// request. A running Claude Code's own name goes first only when the program took it after the hub's name was given
+/// (its `nameSince` later than `session_named_at`: a `/rename` after the owner's "Rename…"), or when the hub's name has
+/// no time (an older registry): the newer of the two names is the one shown.
+fn session_name(meta: &SessionMeta, live: Option<&LiveSession>, hub: Option<HubName<'_>>) -> String {
+    let own = live.and_then(|l| l.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(|n| (n, l.name_since)));
+    let program_newer = |since: Option<i64>| match hub {
+        None | Some((_, None)) => true,
+        Some((_, Some(at))) => since.is_some_and(|since| since > at),
+    };
+    let named = own.filter(|&(_, since)| program_newer(since)).map(|(n, _)| n)
+        .unwrap_or_else(|| meta.shown_name(hub.map(|(n, _)| n)));
     if !named.is_empty() { return clip(named, 80); }
     let prompt = clip(&meta.first_prompt, 80);
     if prompt.is_empty() { meta.id.chars().take(8).collect() } else { prompt }
@@ -131,6 +141,8 @@ pub struct World {
     sessions_error: Option<String>,
     /// The hub's names of conversations of the last load (the registry's `session_names`).
     session_names: BTreeMap<String, String>,
+    /// When the hub gave each of `session_names` (the registry's `session_named_at`).
+    session_named_at: BTreeMap<String, i64>,
     /// The counters of the names of new sessions of the last load (the registry's `session_counter`, by canonical
     /// folder): a start written to the registry comes back with the next load (`store::next_session_name`).
     session_counters: BTreeMap<PathBuf, u64>,
@@ -204,6 +216,7 @@ impl World {
         }
         self.live = live;
         self.session_names = l.session_names;
+        self.session_named_at = l.session_named_at;
         self.session_counters = l.session_counters;
         self.saved_names = l.saved_names;
         self.generation += 1;
@@ -213,6 +226,13 @@ impl World {
     pub fn projects(&self) -> &[Project] { &self.projects }
     /// The hub's names of conversations of the last load.
     pub fn session_names(&self) -> &BTreeMap<String, String> { &self.session_names }
+    /// The name `name` the window has just written to the registry for the conversation `id` ("Rename…"), at `at`: the
+    /// copy holds what the registry holds now, so every place the model feeds shows it in the frame of the rename;
+    /// the next load brings the same name from the file.
+    pub fn named(&mut self, id: &str, name: &str, at: i64) {
+        self.session_names.insert(id.to_owned(), name.to_owned());
+        self.session_named_at.insert(id.to_owned(), at);
+    }
     /// The counters of the names of new sessions of the last load.
     pub fn session_counters(&self) -> &BTreeMap<PathBuf, u64> { &self.session_counters }
     /// The (canonical folder, name) pairs of the saved conversations of the last load: names a new session passes over.
@@ -314,7 +334,7 @@ impl World {
             });
             let row = |s: &SessionMeta, owner: Option<&str>| {
                 let live = live_by_id.get(s.id.as_str()).copied();
-                let hub = self.session_names.get(&s.id).map(String::as_str);
+                let hub = self.session_names.get(&s.id).map(|n| (n.as_str(), self.session_named_at.get(&s.id).copied()));
                 let (mut status, wait_text) = session_status(live);
                 if let Some(over) = stream.as_ref().and_then(|m| m.get(&s.id)) { status = *over; }
                 let name = session_name(s, live, hub);
@@ -454,6 +474,8 @@ impl Data {
     pub fn projects(&self) -> &[Project] { self.world.projects() }
     /// The hub's names of conversations of the last load.
     pub fn session_names(&self) -> &BTreeMap<String, String> { self.world.session_names() }
+    /// A name the window has just written to the registry (`World::named`).
+    pub fn named(&mut self, id: &str, name: &str, at: i64) { self.world.named(id, name, at); }
     pub fn session_counters(&self) -> &BTreeMap<PathBuf, u64> { self.world.session_counters() }
     pub fn saved_names(&self) -> &[(PathBuf, String)] { self.world.saved_names() }
     /// The live sessions of the last load.
@@ -650,7 +672,7 @@ mod tests {
                 project("/w/plain", false, false, vec![meta("b1", "/w/plain", 6)]),
                 project("/w/old", false, true, vec![]),
             ],
-            live, registry_unreadable: note.map(String::from), session_names: Default::default(), session_counters: Default::default(), saved_names: Default::default(),
+            live, registry_unreadable: note.map(String::from), session_names: Default::default(), session_named_at: Default::default(), session_counters: Default::default(), saved_names: Default::default(),
         }
     }
     pub(super) fn world(live: Vec<LiveSession>) -> World { let mut w = World::default(); w.replace(loaded(live, None)); w }
@@ -679,6 +701,24 @@ mod tests {
         assert!(name("Mine") && !name("title a1"), "the hub's name replaces the title: {:?}", m.sessions.iter().map(|s| &s.name).collect::<Vec<_>>());
         assert!(name("running-name") && !name("Hub name of a2"), "the live session's own name comes first");
         assert!(name("title a3"), "no name of the hub: the title");
+    }
+    /// o-rename: of a running Claude Code's own name and the hub's ("Rename…") the newer one is the row's: the hub's
+    /// once the owner gave it after the program took its own (`claude --name` at the start), the program's again once
+    /// it renames itself later (`/rename`, its `nameSince`); a hub name without a time stays behind the program's as
+    /// before, and a program that says no time stays behind a hub name that has one.
+    #[test]
+    fn of_a_running_programs_name_and_the_hubs_the_newer_is_shown() {
+        let ms = |h: u32| at(h).timestamp_millis();
+        let row = |since: Option<i64>, hub: Option<(&str, Option<i64>)>| {
+            let mut l = live("a2", 1, "idle", "/w/pinned");
+            (l.name, l.name_since) = (Some("pinned-8".into()), since);
+            session_name(&meta("a2", "/w/pinned", 8), Some(&l), hub)
+        };
+        assert_eq!(row(Some(ms(9)), Some(("Owner", Some(ms(10))))), "Owner", "renamed in the hub after the program's start");
+        assert_eq!(row(Some(ms(11)), Some(("Owner", Some(ms(10))))), "pinned-8", "the program renamed itself after the hub");
+        assert_eq!(row(Some(ms(9)), Some(("Owner", None))), "pinned-8", "a hub name without a time: the program's as before");
+        assert_eq!(row(None, Some(("Owner", Some(ms(10))))), "Owner", "a program that says no time: the hub's, which is known newer");
+        assert_eq!(row(Some(ms(9)), None), "pinned-8", "no hub name: the program's");
     }
     /// A conversation Claude Code knows by a name (`claude --name a-7`, which the window gives every session, or
     /// `/rename`) is shown by that name, and its generated title stays: on the tooltip's and the reader's second line
@@ -894,7 +934,7 @@ mod registry_tests {
         data.sender = Some(sender);
         (data, receiver, root)
     }
-    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default(), session_counters: Default::default(), saved_names: Default::default() })))); }
+    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), session_counters: Default::default(), saved_names: Default::default() })))); }
     fn loads(data: &Data) -> u64 { data.stats.loads.load(Ordering::Relaxed) }
 
     #[test]
@@ -961,7 +1001,7 @@ mod registry_tests {
         assert!(data.world.live().iter().any(|l| l.session_id == "a1" && l.agents), "the read's tasks are the world's");
         assert_eq!((data.live_read.running, data.live_read.pending), (true, false), "the waiting read started");
         // A load reads the records only: the tasks stay the last read's until the next one.
-        data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: vec![super::tests::live("a1", 7, "idle", "/w")], registry_unreadable: None, session_names: Default::default(), session_counters: Default::default(), saved_names: Default::default() }))));
+        data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: vec![super::tests::live("a1", 7, "idle", "/w")], registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), session_counters: Default::default(), saved_names: Default::default() }))));
         data.pump();
         assert!(data.world.live().iter().any(|l| l.session_id == "a1" && l.agents));
     }
@@ -1872,6 +1912,77 @@ mod ui_tests {
         // A conversation the hub has no name for keeps its own: the tab's name, and Claude Code is not renamed.
         assert!(ui.begin("/w/pinned".into(), id, Some("pinned-1".into()), Some("c-other".into()), None, &mut cx));
         assert_eq!((requests.borrow()[3].launch_name.as_str(), requests.borrow()[3].rename), ("pinned-1", false));
+    }
+    /// o-rename (owner 26.11: "after the rename there is no refresh that would pull the new name"): "Rename…" is the
+    /// conversation's name in the frame of the rename, without a load, a restart or a Resume, on every kind of row —
+    /// the window's tab where Claude Code runs under the name it was started with, a Claude Code running outside the
+    /// window, a saved conversation open in the reader — and everywhere the model feeds: the row, the tab's head, the
+    /// reader's head, the search. A later `/rename` of the program itself (a load with its newer `nameSince`) is
+    /// shown again.
+    #[test]
+    fn a_rename_is_shown_in_its_own_frame_on_every_kind_of_row() {
+        use crate::ui::menu::{Act, Target};
+        use crate::ui::registry::{Gate, tests::SendRec};
+        let transcript = TestDir::new("o-rename", "frame").file("a3.jsonl");
+        std::fs::write(&*transcript, "{}\n").unwrap();
+        let started = |id: &str, pid: u32, name: &str| { let mut s = live(id, pid, "idle", "/w/pinned"); (s.name, s.name_since) = (Some(name.into()), Some(at(9).timestamp_millis())); s };
+        let made = |lives: Vec<LiveSession>| { let mut l = loaded(lives, None); l.projects[0].sessions[2].path = transcript.to_path_buf(); l };
+        let mut w = World::default();
+        w.replace(made(vec![started("a1", 1, "pinned-1"), started("a2", 2, "pinned-8")]));
+        w.session_event_at(SessionEvent::Added("r1".into(), welcome("/w/pinned", Some("a1"), None, Some(ProgramState::Running))), now());
+        let (mut ui, _, mut cx) = ui_for(&w);
+        let mut data = Data::for_paths(rustam_data::load::Paths { config: "/nonexistent/o-rename/config".into(), cache: "/nonexistent/o-rename/cache".into(), claude: "/nonexistent/o-rename/claude".into() }, false, Arc::new(UiStats::default()));
+        data.world = w;
+        ui.data = Some(data);
+        let log = super::super::registry::tests::Log::default();
+        let sink_log = log.clone();
+        ui.registry = Gate::granted(Box::new(move || Ok(Box::new(SendRec { log: sink_log.clone(), behind: Arc::default() }))));
+        let (tab, foreign, saved) = (stable_id("r1"), stable_id("a2"), stable_id("a3"));
+        let name = |ui: &Ui, id: u64| ui.model.sessions.iter().find(|s| s.id == id).map(|s| s.name.clone()).unwrap_or_default();
+        let found = |ui: &Ui, q: &str| ui.model.index.find(q).sessions.iter().map(|&(id, _)| id).collect::<Vec<_>>();
+        assert_eq!((name(&ui, tab), name(&ui, foreign), name(&ui, saved)), ("pinned-1".into(), "pinned-8".into(), "title a3".into()));
+        // The window's tab: its row, its head over the terminal and the search have the new name at once.
+        ui.reselect(&mut cx, |s| s.session = Some(tab));
+        ui.rename_conversation(Target::Session(tab), "Owner tab".into(), &mut cx);
+        ui.rebuild(&mut cx);
+        assert_eq!(name(&ui, tab), "Owner tab", "the tab's row, over the program's name it was started with");
+        fn texts(node: &rustam_tree::Node, out: &mut Vec<String>) {
+            if let rustam_tree::Kind::Leaf(rustam_tree::Leaf::Text(spec)) = &node.kind { out.push(spec.spans.iter().map(|s| s.text.as_str()).collect()); }
+            for child in &node.children { texts(child, out); }
+        }
+        let mut shown = Vec::new();
+        texts(&ui.root, &mut shown);
+        assert!(shown.iter().any(|t| t.starts_with("Owner tab · ")), "the tab's head: {shown:?}");
+        assert!(found(&ui, "Owner tab").contains(&tab), "the search");
+        // A Claude Code running outside the window.
+        ui.rename_conversation(Target::Session(foreign), "Owner foreign".into(), &mut cx);
+        assert_eq!(name(&ui, foreign), "Owner foreign");
+        // A saved conversation open in the reader: the reader's head.
+        ui.run_act(Act::Read, Target::Session(saved), &mut cx);
+        assert!(ui.reader_head().is_some(), "the saved conversation is open in the reader");
+        ui.rename_conversation(Target::Session(saved), "Owner saved".into(), &mut cx);
+        ui.rebuild(&mut cx);
+        assert_eq!(name(&ui, saved), "Owner saved");
+        let mut shown = Vec::new();
+        texts(&ui.root, &mut shown);
+        let head = shown.iter().position(|t| t == "Owner saved").unwrap_or_else(|| panic!("the reader's head: {shown:?}"));
+        assert!(shown[head + 1].starts_with("title a3 · "), "the title beside the name in the reader's head: {shown:?}");
+        assert!(found(&ui, "Owner saved").contains(&saved) && found(&ui, "title a3").contains(&saved), "found by the name and by the title");
+        // The next load brings the same names from the registry; then the outside program renames itself (`/rename`).
+        let at_rename = ui.data.as_ref().unwrap().world.session_named_at.clone();
+        let reload = |lives: Vec<LiveSession>| { let mut l = made(lives); l.session_names = ui.data.as_ref().unwrap().session_names().clone(); l.session_named_at = at_rename.clone(); l };
+        let later = { let mut s = started("a2", 2, "renamed-by-program"); s.name_since = Some(Utc::now().timestamp_millis() + 60_000); s };
+        let (same, renamed) = (reload(vec![started("a1", 1, "pinned-1"), started("a2", 2, "pinned-8")]), reload(vec![started("a1", 1, "pinned-1"), later]));
+        let data = ui.data.as_mut().unwrap();
+        data.world.replace(same);
+        let model = data.model_now();
+        ui.apply_model(model, &mut cx);
+        assert_eq!((name(&ui, tab), name(&ui, foreign), name(&ui, saved)), ("Owner tab".into(), "Owner foreign".into(), "Owner saved".into()), "the load keeps what the frame showed");
+        let data = ui.data.as_mut().unwrap();
+        data.world.replace(renamed);
+        let model = data.model_now();
+        ui.apply_model(model, &mut cx);
+        assert_eq!(name(&ui, foreign), "renamed-by-program", "the program's own later name");
     }
     #[test]
     fn the_second_start_waits_for_the_first_session_and_is_not_lost() {

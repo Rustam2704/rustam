@@ -230,12 +230,22 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
         let result = (self.link.hooks.spawn)(self.handle.as_ref(), command);
         self.set_command_note(result.err().map(|e| format!("Could not open the folder: {e}")));
     }
-    /// The answer of the rename dialog: the name goes to the registry when this window may write it.
+    /// The answer of the rename dialog: the name goes to the registry when this window may write it. Written, it is the
+    /// name of the conversation at once: the window's copy of the registry's names takes it (`Data::named`) and the
+    /// model is made again from it, so the row, the tab's head, the reader, the tray and the search show it in this
+    /// very frame — also over a running Claude Code's own name, which is older than it (`data::session_name`).
     pub(super) fn rename_conversation(&mut self, target: Target, name: String, cx: &mut Cx) {
         let Target::Session(id) = target else { return };
         if let Some(why) = self.rename_off() { self.toast_error(why, cx); return; }
         let Some(conversation) = self.conversation_of(id) else { self.toast_error("The session has no conversation to name yet", cx); return };
-        if self.registry_write("name", cx, |sink| sink.set_session_name(&conversation, name)) { self.toast("Renamed", cx); }
+        let shown = name.clone();
+        if !self.registry_write("name", cx, |sink| sink.set_session_name(&conversation, name)) { return; }
+        if let Some(data) = self.data.as_mut() {
+            data.named(&conversation, &shown, chrono::Utc::now().timestamp_millis());
+            let model = data.model_now();
+            self.apply_model(model, cx);
+        }
+        self.toast("Renamed", cx);
     }
     // The question and the answer of "Delete…" are in `delete.rs` (one for an open session and a saved conversation, as
     // the original's `delete_dialog`).

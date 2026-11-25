@@ -395,6 +395,7 @@ impl Store {
         // what is still on disk, so the page shows it and a second Delete works on the real state
         for project in &mut self.projects { project.sessions.retain(|s| s.path != session.path); }
         if self.writable().is_ok() && self.registry.session_names.remove(&session.id).is_some() {
+            self.registry.session_named_at.remove(&session.id);
             // the transcript is in the trash either way; a name that could not be dropped is only a stale line
             if let Err(error) = registry::save(&self.registry_path, &self.registry) { eprintln!("drop session name: {error}"); }
         }
@@ -404,6 +405,7 @@ impl Store {
     pub fn set_session_name(&mut self, id: &str, name: String) -> io::Result<()> {
         self.writable()?;
         self.registry.session_names.insert(id.to_owned(), name);
+        self.registry.session_named_at.insert(id.to_owned(), Utc::now().timestamp_millis());
         registry::save(&self.registry_path, &self.registry)
     }
     pub fn next_session_name(&self, cwd: &Path) -> String {
@@ -852,13 +854,30 @@ pub(crate) mod tests {
         assert_eq!(empty.registry.session_names.len(), 2);
         for _ in 0..3 { assert_eq!(Store::load(&places).registry.session_names.len(), 2); }
         assert_eq!(registry::load(&reg_path).session_names.len(), 2);
-        // the hub deletes a named session: its name goes in the same call, the other stays
+        // o-rename: a name the hub gives keeps when it was given; an older registry's name has no time
         let mut store = Store::load(&places);
+        let before = Utc::now().timestamp_millis();
+        store.set_session_name("kept-id", "Renamed".into()).unwrap();
+        let named = registry::load(&reg_path);
+        assert_eq!(named.session_names.get("kept-id").map(String::as_str), Some("Renamed"));
+        assert!(named.session_named_at.get("kept-id").is_some_and(|&at| at >= before && at <= Utc::now().timestamp_millis()));
+        assert_eq!(named.session_named_at.get("gone-id"), None);
+        // the hub deletes a named session: its name goes in the same call, the other stays
         let session = index::scan(&claude.join("projects"), &dir.join("cache/index.json")).0.into_iter().find(|s| s.id == "kept-id").expect("the transcript is scanned");
         let trashed = store.delete_session(&session, true).unwrap();
         assert!(trashed.join("kept-id.jsonl").exists());
         assert_eq!(store.session_name("kept-id"), None);
         assert_eq!(registry::load(&reg_path).session_names.keys().collect::<Vec<_>>(), ["gone-id"]);
+        assert!(registry::load(&reg_path).session_named_at.is_empty(), "the time of the name went with it");
+    }
+    /// o-rename: the session file of a running Claude Code says when it took its name (`nameSince`: at the start for
+    /// `--name`, later for `/rename`); an older file without it reads as no time.
+    #[test]
+    fn a_live_records_name_since_is_read() {
+        let with: LiveSession = serde_json::from_str(r#"{"pid":7,"sessionId":"s","cwd":"/w","name":"rustam-11","nameSource":"user","nameSince":1795641488881,"status":"idle","kind":"interactive","startedAt":1795641488808}"#).unwrap();
+        assert_eq!((with.name.as_deref(), with.name_since), (Some("rustam-11"), Some(1795641488881)));
+        let without: LiveSession = serde_json::from_str(r#"{"pid":7,"sessionId":"s","cwd":"/w","name":"x","status":"idle","kind":"interactive","startedAt":1795641488808}"#).unwrap();
+        assert_eq!(without.name_since, None);
     }
 }
 

@@ -32,6 +32,10 @@ impl Default for Record {
 pub struct Registry {
     pub projects: BTreeMap<PathBuf, Record>,
     #[serde(default)] pub session_names: BTreeMap<String, String>,
+    /// When the owner gave each name of `session_names` in the hub ("Rename…"), in milliseconds since the epoch, by
+    /// Claude Code's id: a running Claude Code's own name goes before the hub's only when the program took it later
+    /// (its `nameSince`, `/rename`). A name without a time (an older registry, the old hub's names) has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub session_named_at: BTreeMap<String, i64>,
     /// Projects the owner deleted from the hub: `discover` never lists them again (config.toml is owner-edited and untouched).
     #[serde(default)] pub deleted_projects: BTreeSet<PathBuf>,
     /// Why a registry could not be read. Saving is refused so defaults never overwrite it.
@@ -49,7 +53,7 @@ pub fn load(path: &Path) -> Registry {
     };
     if let Ok(value) = serde_json::from_slice::<Registry>(&bytes) { return value; }
     if let Ok(projects) = serde_json::from_slice::<BTreeMap<PathBuf, Record>>(&bytes) {
-        return Registry { projects, session_names: BTreeMap::new(), deleted_projects: BTreeSet::new(), load_error: None };
+        return Registry { projects, ..Registry::default() };
     }
     let error = serde_json::from_slice::<Registry>(&bytes).unwrap_err().to_string();
     eprintln!("Cannot parse registry {}: {error}", path.display());

@@ -86,6 +86,8 @@ pub struct Loaded {
     /// The hub's names of conversations (the registry's `session_names`), by Claude Code's id; empty when the registry
     /// could not be read.
     pub session_names: std::collections::BTreeMap<String, String>,
+    /// When the hub gave each of `session_names` (the registry's `session_named_at`, milliseconds since the epoch).
+    pub session_named_at: std::collections::BTreeMap<String, i64>,
     /// The counters of the names of new sessions (the registry's `session_counter` of each record), by the record's
     /// canonical folder: what the next name is counted from (`store::next_session_name`). Empty with `session_names`.
     pub session_counters: std::collections::BTreeMap<PathBuf, u64>,
@@ -127,7 +129,7 @@ pub fn load_with(paths: &Paths, write_cache: bool, running: &[projects::LiveFold
     let projects = projects::discover_with_live(&config, sessions, &folders, &registry, &places);
     let session_counters = registry.projects.iter().map(|(path, record)| (path.clone(), record.session_counter)).collect();
     let saved_names = store::saved_names(&projects, &registry.session_names);
-    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_counters, saved_names }
+    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_named_at: registry.session_named_at, session_counters, saved_names }
 }
 
 /// The folder of the input-redo plugin when it is already in the hub's data folder (`store::mods::input_redo` writes
