@@ -118,6 +118,10 @@ pub struct Arc { start: u16, len: u16, color: [u8; 3] }
 fn level(percent: f64) -> [u8; 3] {
     if percent <= 25.0 { [27, 167, 233] } else if percent <= 50.0 { [82, 200, 120] } else if percent <= 75.0 { [232, 197, 71] } else { [229, 72, 77] }
 }
+/// The colour of a model's own limit (Fable) and of its part of Claude's week: its level's colour lightened, so that its
+/// part of the week never reads as one bar with the rest when both are at the same level (the owner, 26.11: two red parts
+/// side by side read as "what is this strip?"). The model's own row has the same light colour, which is the legend.
+fn model_level(percent: f64) -> [u8; 3] { level(percent).map(|c| c + ((255 - c as u16) * 45 / 100) as u8) }
 fn permille(percent: f64) -> u16 { (percent * 10.0).round().clamp(0.0, 1000.0) as u16 }
 /// The model inside Claude's week (Fable): its pool, the use of its own limit and the share of the week it took, in
 /// percent; `None` when no model has taken a share of the week.
@@ -139,7 +143,7 @@ pub fn arcs_of(pools: &[Pool]) -> Vec<Arc> {
     let Some(week) = pools.iter().find(|p| p.name == CLAUDE_WEEK).and_then(|p| p.used_percent).map(|w| w.clamp(0.0, 100.0)) else { return Vec::new() };
     let Some((_, own, share)) = model_split(pools) else { return vec![Arc { start: 0, len: permille(week), color: level(week) }].into_iter().filter(|a| a.len > 0).collect() };
     let share = share.clamp(0.0, week);
-    let first = Arc { start: 0, len: permille(share), color: level(own) };
+    let first = Arc { start: 0, len: permille(share), color: model_level(own) };
     let start = first.len + 30;
     let rest = Arc { start, len: permille(week - share).min(1000_u16.saturating_sub(start)), color: level(week) };
     [first, rest].into_iter().filter(|a| a.len > 0).collect()
@@ -235,8 +239,9 @@ impl Usage {
             let detail = format!("resets {}", store::reset_label(at, now));
             Pool { name: name.into(), short: short.into(), used_percent: Some(percent), detail, resets_at: Some(at), week_share: None }
         };
-        let fable = Pool { week_share: Some(41.0), ..pool("Claude — Fable week", "Fable", 82.0, chrono::Duration::days(3)) };
-        usage.slots[0].pools = vec![pool(CLAUDE_WEEK, "Week", 67.0, chrono::Duration::days(3)), fable];
+        // the owner's case of 26.11: the week and Fable both red, Fable's part of the week light red
+        let fable = Pool { week_share: Some(44.5), ..pool("Claude — Fable week", "Fable", 89.0, chrono::Duration::days(3)) };
+        usage.slots[0].pools = vec![pool(CLAUDE_WEEK, "Week", 77.0, chrono::Duration::days(3)), fable];
         usage.slots[0].answered = true;
         let unused = Pool { detail: "not used since the window reset".into(), resets_at: None, ..pool("Antigravity main — Claude and GPT models · Weekly Limit", "Claude+GPT Week", 0.0, chrono::Duration::zero()) };
         let agy = &mut usage.slots[Source::AgyMain.index()];
@@ -388,7 +393,8 @@ impl Usage {
         (22.0, line)
     }
     /// The row of `pool`, one of `pools` (the limits of its source): Claude's week is drawn as the ring, the part of it
-    /// one model took first, in the colour of that model's own level, then a gap and the rest in the week's colour.
+    /// one model took first, in the light colour of that model's own level (`model_level`), then a gap and the rest in the
+    /// week's colour; the model's own row is drawn in the same light colour, the legend of that part.
     fn row(key: Key, pool: &Pool, pools: &[Pool]) -> (f32, Node) {
         let mut row = Node::new(key, Kind::Row);
         row.size.w = fill(); row.size.h = fixed(24.0);
@@ -418,7 +424,8 @@ impl Usage {
             track.flex.gap = BAR_GAP;
             let week = percent.clamp(0.0, 100.0);
             let parts = match model_split(pools).filter(|_| is_week) {
-                Some((_, own, share)) => { let share = share.clamp(0.0, week); vec![("model", share, level(own)), ("fill", week - share, level(week))] }
+                Some((_, own, share)) => { let share = share.clamp(0.0, week); vec![("model", share, model_level(own)), ("fill", week - share, level(week))] }
+                None if pool.week_share.is_some() => vec![("fill", week, model_level(percent))],
                 None => vec![("fill", week, level(percent))],
             };
             for (i, (name, part, [r, g, b])) in parts.into_iter().enumerate() {
@@ -539,17 +546,19 @@ mod tests {
         }).collect()
     }
     fn colour(percent: f64) -> Color { let [r, g, b] = level(percent); rgba(r, g, b) }
+    fn light(percent: f64) -> Color { let [r, g, b] = model_level(percent); rgba(r, g, b) }
     #[test]
-    fn the_week_bar_shows_fables_part_in_the_colour_of_its_own_level_and_the_rest_in_the_weeks() {
+    fn the_week_bar_shows_fables_part_in_the_light_colour_of_its_own_level_and_the_rest_in_the_weeks() {
         let pools = [limit(CLAUDE_WEEK, "Week", 67.0, None), limit("Claude — Fable week", "Fable", 82.0, Some(41.0))];
         let key = Key::from_text("week");
         let (_, week) = Usage::row(key, &pools[0], &pools);
-        assert_eq!(parts(&week, key), [("model", 41.0, colour(82.0)), ("fill", 24.0, colour(67.0))], "Fable's 41 of the week red (82% of its own limit), the other 26 yellow less the gap");
+        assert_eq!(parts(&week, key), [("model", 41.0, light(82.0)), ("fill", 24.0, colour(67.0))], "Fable's 41 of the week light red (82% of its own limit), the other 26 yellow less the gap");
         assert_eq!((colour(82.0), colour(67.0)), (rgba(229, 72, 77), rgba(232, 197, 71)));
+        assert_eq!(light(82.0), rgba(240, 154, 157), "red lightened 45% towards white");
         let line = "Week 67% · Fable 82% of its limit (41% of the week)";
         assert_eq!(week.behave.tooltip.as_deref(), Some(format!("{CLAUDE_WEEK}\n{line}\nresets Thu 03:00 · 33% remaining").as_str()));
         let (_, fable) = Usage::row(key, &pools[1], &pools);
-        assert_eq!(parts(&fable, key), [("fill", 82.0, colour(82.0))], "Fable's own row stays: its own limit, one colour");
+        assert_eq!(parts(&fable, key), [("fill", 82.0, light(82.0))], "Fable's own row: its own limit, one bar in the light colour of its part of the week (the legend)");
         assert!(fable.behave.tooltip.as_deref().is_some_and(|t| t.contains(line)));
         let mut usage = Usage::default();
         usage.slots[0].pools = pools.to_vec();
@@ -576,6 +585,13 @@ mod tests {
             assert_eq!(parts(&row, key), [("fill", 40.0, colour(40.0))]);
         }
         assert!(arcs_of(&[limit("Claude — 5 hours", "5h", 90.0, None)]).is_empty(), "a 5-hour window alone draws no ring");
+    }
+    #[test]
+    fn the_rings_first_arc_is_fables_part_in_its_light_colour_apart_from_the_rest_at_the_same_level() {
+        // the owner's case of 26.11: both red, the week 77%, Fable 89% of its own limit and 44.5% of the week
+        let pools = [limit(CLAUDE_WEEK, "Week", 77.0, None), limit("Claude — Fable week", "Fable", 89.0, Some(44.5))];
+        assert_eq!(arcs_of(&pools), [Arc { start: 0, len: 445, color: model_level(89.0) }, Arc { start: 475, len: 325, color: level(77.0) }]);
+        assert_ne!(model_level(89.0), level(77.0), "the two red parts differ");
     }
     #[test]
     fn the_short_name_column_holds_the_longest_pool_name_whole() {
