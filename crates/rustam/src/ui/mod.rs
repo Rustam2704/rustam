@@ -1226,14 +1226,17 @@ mod tests {
         cx.set_now(cx.now() + Duration::from_millis(70));
         ui.rebuild(&mut cx);
         let dots = cx.take_marks(full);
-        assert_eq!(dots.len(), 6, "at the next key the six status dots turn (three sessions, their projects): {dots:?}");
+        // The sample's working projects in sight at 942 px are Rustam and Project 8: Project 15's row (y 903) is past the
+        // list's end (894) in the merged layout of 26.11 (each branch alone still had it in sight).
+        assert_eq!(dots.len(), 5, "at the next key the five status dots in sight turn (three sessions, two projects): {dots:?}");
         assert!(dots.iter().all(|d| d.area() <= 20 * 20), "only the dots: {dots:?}");
     }
     #[test]
     fn three_working_sessions_make_three_players_with_one_asset() {
         let (ui, _, _) = fresh();
         let rects = anim_rects(&ui.laid);
-        assert_eq!(rects.len(), 6, "the three sessions' dots and their projects'");
+        // Three sessions' dots and the two working projects in sight (Project 15's row is past the list's end at 942 px).
+        assert_eq!(rects.len(), 5, "the three sessions' dots and the projects' in sight");
         assert!(rects.iter().all(|(_, asset, _, fps)| *asset == 1 && *fps == widgets::FILM_FPS && widgets::FILM_FPS == 15));
     }
     #[test]
