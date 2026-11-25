@@ -70,6 +70,9 @@ pub struct Form {
     folder: Folder,
     /// Start's outcome for the texts of now: the line it left, until the next edit (`Ui::submit_new_session`).
     refused: Option<String>,
+    /// A field was edited since the dialog opened: from then on the line under the fields says what the checks say. Until
+    /// then only Start's outcome is shown, as the old hub's error label stayed hidden until its Start (`new_session.rs:72`).
+    touched: bool,
     /// "Continue in new session…": the conversation (Claude Code's id) whose text the started session's input box gets
     /// once it is up; the text is made at Start, as the original's `open_session_with_reference` makes it.
     pub continues: Option<String>,
@@ -104,7 +107,7 @@ impl Folder {
 
 impl Form {
     pub fn new(folder: String, (counters, running): (BTreeMap<PathBuf, u64>, Vec<(PathBuf, String)>)) -> Self {
-        let mut form = Form { fields: [Field::new("Folder", "/path/to/project", &folder), Field::new("Name", "session name (for @mentions)", "")], program: Program::Claude, error: None, focus: 1, choosing: None, last_auto: String::new(), seen: [folder.clone(), String::new()], counters, running, armed: None, folder: Folder::default(), refused: None, continues: None };
+        let mut form = Form { fields: [Field::new("Folder", "/path/to/project", &folder), Field::new("Name", "session name (for @mentions)", "")], program: Program::Claude, error: None, focus: 1, choosing: None, last_auto: String::new(), seen: [folder.clone(), String::new()], counters, running, armed: None, folder: Folder::default(), refused: None, touched: false, continues: None };
         let name = form.default_name(&folder);
         form.fields[1].editor.set_text(&name);
         form.fields[1].editor.select_all();
@@ -136,8 +139,8 @@ impl Form {
     /// An act on these texts failed (Start, "Choose…"): its line stays until the next edit (`Form::refused`).
     pub(super) fn refuse(&mut self, line: String) { self.refused = Some(line); }
     /// The one writer of the line under the fields (`Ui::recheck_new_session`): Start's outcome for these texts, else
-    /// what the checks say now.
-    fn show_line(&mut self, line: Option<String>) { self.error = self.refused.clone().or(line); }
+    /// what the checks say now once a field was edited (`touched`): a form just opened shows nothing.
+    fn show_line(&mut self, line: Option<String>) { self.error = self.refused.clone().or(line.filter(|_| self.touched)); }
     pub fn text(&self, k: usize) -> String { self.fields[k].editor.text() }
     /// The next name of this folder: `<folder>-<N>`, N one more than the registry's counter of the folder, past the names
     /// running in it (`store::next_session_name`).
@@ -154,6 +157,7 @@ impl Form {
     pub fn sync(&mut self) {
         let now = [self.text(0), self.text(1)];
         if now == self.seen { return; }
+        self.touched = true;
         if now[0] != self.seen[0] && now[1] == self.last_auto {
             let next = self.default_name(&now[0]);
             self.fields[1].editor.set_text(&next);
@@ -309,6 +313,21 @@ mod tests {
         assert!(parse_script("dialog-field x y").is_err() && parse_script("dialog-program rust").is_err());
         run(&mut r, "dialog-key esc;new-session");
         assert_eq!(r.started.borrow().len(), 1, "`new-session` is still the quick path without a dialog");
+    }
+    /// As the old hub's hidden error label: a form just opened says nothing under its fields, even with an empty name; Start
+    /// shows the check's line, and so does an edit that leaves the name empty.
+    #[test]
+    fn the_line_under_the_fields_comes_after_start_or_an_edit_not_on_open() {
+        let mut r = rig("dlg-quiet");
+        r.ui.open_new_dialog_at(String::new(), None, &mut r.cx);
+        assert_eq!((form(&r).text(1).as_str(), form(&r).error.as_deref()), ("", None), "opened with an empty name: no line");
+        enter(&mut r);
+        assert_eq!(form(&r).error.as_deref(), Some("Name must not be empty"), "Start shows it");
+        assert!(r.started.borrow().is_empty());
+        run(&mut r, "dialog-key esc;new-dialog");
+        assert_eq!((form(&r).text(1).as_str(), form(&r).error.as_deref()), ("p-1", None));
+        r.ui.event(key(0xff08, Modifiers::default()), &mut r.cx); // the name is selected whole: Backspace empties it
+        assert_eq!((form(&r).text(1).as_str(), form(&r).error.as_deref()), ("", Some("Name must not be empty")), "the edit shows it");
     }
     /// The dialog's default name passes over the names it is given as taken, a saved conversation's among them.
     #[test]
