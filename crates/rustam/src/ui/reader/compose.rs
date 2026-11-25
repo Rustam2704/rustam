@@ -348,8 +348,9 @@ mod tests {
         type_in(&mut ui, &mut cx, "\n");
         assert_eq!(started.borrow().len(), 2, "it can be sent again");
         ui.session_event(SessionEvent::Added("n1".into(), welcome()), &mut cx);
-        assert_eq!(value(&ui), "", "the session is up: the field is empty");
-        assert!(!ui.reader.open.as_ref().unwrap().compose.sending);
+        // The new tab is chosen now (its row was in the list from the click); the reader is kept with its field.
+        assert_eq!(ui.state.selected_session, Some(crate::ui::data::stable_id("n1")));
+        assert_eq!(ui.reader.compose_of(1), Some((String::new(), false)), "the session is up: the field is empty");
     }
     /// The rig's state file lives in the test's own folder, and the folder goes with the rig (before, 16 folders
     /// `rustam-t40-PID-NAME` stayed in the temporary folder after every run).

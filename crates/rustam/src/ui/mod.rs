@@ -468,6 +468,8 @@ impl Ui {
         match Pane::with_leftovers(session.clone(), by_owner, self.term_stats.clone(), self.settings.look.clone(), self.shelf.take(&session)) {
             Ok(mut pane) => {
                 pane.set_redo(redo);
+                // The tab of a start on its way: the node waits for its session (`Pane::hold`, released on `Added`).
+                if self.link.starting() == Some(session.as_str()) { pane.hold(); }
                 // The window's strip "Session ended" says that the program exited (`bar::with_ended_strip`).
                 pane.set_end_shown_outside(true);
                 if let Some(handle) = &self.handle { pane.give_loop(handle); }

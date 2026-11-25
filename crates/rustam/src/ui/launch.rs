@@ -41,6 +41,8 @@ const DEFAULT_SIZE: (u16, u16, u16, u16) = (138, 53, 10, 20);
 pub const SAVE_DELAY: Duration = Duration::from_millis(500);
 /// What the row of a dead tab's reader says under its name (the old hub's reader tab).
 pub const READ_ONLY: &str = "Read-only";
+/// What the row of a session that is still starting says under its name.
+pub const STARTING: &str = "Starting…";
 /// The smallest window the window itself allows (`set_min_size` of `wl/window.rs`).
 const MIN_WINDOW: [u32; 2] = [640, 400];
 
@@ -52,14 +54,15 @@ pub type ReconnectFn = Box<dyn FnMut(&str) -> Result<(), String>>;
 /// Bring the window of a foreign terminal forward: takes the process and its ancestors (the terminal is one of them).
 pub type FocusFn = Box<dyn FnMut(&[u32]) -> Result<(), String>>;
 /// The folder of the input-redo plugin when it is there (`plugin_hook`).
-pub type PluginFn = Box<dyn FnMut() -> Option<PathBuf>>;
+/// It compares and writes files, so it runs on a worker (`trust::Trusts::ask`), once per window for the nodes (`redo_for`).
+pub type PluginFn = std::sync::Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 /// The input-redo plugin of a window. With the right to write (`may_write`): the store's folder with the files as this
 /// build has them (`store::mods::input_redo` writes those that differ or are missing, at each ask). Without it: only
 /// the folder that is already there (`load::existing_input_redo`); a test window writes nothing.
 pub fn plugin_hook(places: &std::sync::Arc<rustam_data::load::Places>, may_write: bool) -> PluginFn {
     let places = places.clone();
-    if !may_write { return Box::new(move || rustam_data::load::existing_input_redo(&places.data)); }
-    Box::new(move || rustam_data::store::mods::input_redo(&places.data).map_err(|error| eprintln!("rustam: input-redo plugin: {error}")).ok())
+    if !may_write { return std::sync::Arc::new(move || rustam_data::load::existing_input_redo(&places.data)); }
+    std::sync::Arc::new(move || rustam_data::store::mods::input_redo(&places.data).map_err(|error| eprintln!("rustam: input-redo plugin: {error}")).ok())
 }
 /// Start a helper program apart from the window (the loop handle is `None` until the window is attached to its loop).
 pub type SpawnFn = Box<dyn FnMut(Option<&LoopHandle<'static, Win>>, std::process::Command) -> io::Result<u32>>;
@@ -71,7 +74,7 @@ pub type JournalFn = Box<dyn FnMut(&str) -> Result<Option<SessionRecord>, String
 impl Default for Hooks {
     fn default() -> Self {
         // The window gives the plugin hook its folders (`Ui::with_places`, `live_data`); a bare `Hooks` has none.
-        Self { plugin: Box::new(|| None), start: Box::new(rustam_client::launch::start_session_nowait), journal: Box::new(rustam_client::journal::read_session), send: None, stop: Box::new(rustam_client::units::stop_session),
+        Self { plugin: std::sync::Arc::new(|| None), start: Box::new(rustam_client::launch::start_session_nowait), journal: Box::new(rustam_client::journal::read_session), send: None, stop: Box::new(rustam_client::units::stop_session),
             reference: Box::new(|_| Err("the window has no data source".to_owned())),
             continued: Box::new(|_| Err("the window has no data source".to_owned())),
             focus: Box::new(rustam_client::focus::activate_window_for),
@@ -88,10 +91,21 @@ impl Default for Hooks {
 /// gets its text back when it fails; another start leaves it alone).
 /// `ticket`: the start asked of the client (`Sessions::start`); `session`: systemd's answer to it (`SessionEvent::Started`),
 /// `None` while the answer is on its way — the window goes on meanwhile, "+" stays dimmed.
-struct Waiting { ticket: u64, session: Option<PendingSession>, dir: PathBuf, launch_name: String, project_id: u64, program: Vec<String>, resume: Option<String>, replaces: Vec<String>, kind: TabKind, paste: Option<String>, reader: Option<u64> }
+/// `ids`: the ids of the start's three tries (`launch::start_ids`), made at the click; its tab is shown under the first
+/// until systemd says which try it took (`shown`).
+/// `from`: the project and the row chosen at the click, chosen again when the start fails while its tab is chosen.
+struct Waiting { ticket: u64, ids: [String; 3], from: (u64, Option<u64>), session: Option<PendingSession>, dir: PathBuf, launch_name: String, project_id: u64, program: Vec<String>, resume: Option<String>, replaces: Vec<String>, kind: TabKind, paste: Option<String>, reader: Option<u64> }
 impl Waiting {
     fn is_session(&self, id: &str) -> bool { self.session.as_ref().is_some_and(|s| s.id == id) }
     fn is_job(&self, job: u32) -> bool { self.session.as_ref().is_some_and(|s| s.job == job) }
+    /// The session id the tab of this start stands for now: systemd's answer, else the first try's.
+    fn shown(&self) -> &str { self.session.as_ref().map_or(self.ids[0].as_str(), |s| s.id.as_str()) }
+    /// The row of the tab of this start, shown from the click until its session is `Added` (the old hub showed its
+    /// page at once and started the process behind it): the launch name, working, in the start's project.
+    fn row(&self) -> SessionRow {
+        SessionRow { id: stable_id(self.shown()), project_id: self.project_id, name: self.launch_name.clone(), subtitle: STARTING.into(), live: true, status: Status::Working,
+            time: String::new(), terminal: Some(self.shown().to_owned()), card: None, own: None, transcript: None, claude: None, foreign_pid: None }
+    }
 }
 /// A tab of the file without a live session, with what the journal said about it (read once, when it died; `None`
 /// while that read is on its way: `SessionEvent::Journal` fills it).
@@ -160,7 +174,9 @@ fn reason_words(reason: &str, state: Option<&ProgramState>) -> String {
 /// `reader`: the reader row of the start that came up or failed (`Waiting::reader`); `toast`: an error to tell.
 #[derive(Default)]
 /// `started`: a new session (not a resume, a branch or an attach) came up: its folder and name, to be counted.
-pub struct Absorbed { changed: bool, came_up: bool, failed: bool, reader: Option<u64>, toast: Option<String>, started: Option<(PathBuf, String)> }
+/// `up`: the session of the start that came up (its node, made at the click, connects now).
+/// `back`: the start failed while its tab was chosen: the project and row chosen before its click.
+pub struct Absorbed { changed: bool, came_up: bool, up: Option<String>, back: Option<(u64, Option<u64>)>, failed: bool, reader: Option<u64>, toast: Option<String>, started: Option<(PathBuf, String)> }
 
 /// A tab to select as soon as its row exists. `by_owner`: the owner asked for it (the "+" button), so the
 /// terminal takes the focus; otherwise it is the tab of the last run, returned without taking anything.
@@ -201,6 +217,8 @@ pub struct Link {
     trusting: Option<(u64, Box<SessionRequest>)>,
     /// The number of the last trust asked.
     trust_asks: u64,
+    /// Whether the input-redo plugin is there, as last checked (`Ui::plugin_there`); `None`: not checked yet.
+    pub(super) plugin_there: Option<bool>,
     /// A test's hold on the hooks' answers: kept here instead of taken at once, to be given as news when the test likes.
     #[cfg(test)]
     pub deferred: Option<Vec<SessionEvent>>,
@@ -213,6 +231,8 @@ impl Link {
     #[cfg(test)]
     pub fn store(&self) -> Option<&Store> { self.store.as_ref() }
     pub fn is_waiting(&self) -> bool { self.waiting.is_some() }
+    /// The session id the tab of the start on its way stands for (its node waits for the session: `Pane::hold`).
+    pub(super) fn starting(&self) -> Option<&str> { self.waiting.as_ref().map(Waiting::shown) }
     /// Why nothing can start now: an earlier launch is unresolved, or the window has no state file (the sample).
     pub(super) fn cannot_start(&self) -> Option<&'static str> {
         if self.waiting.is_some() { Some("An earlier session is still starting") } else if self.store.is_none() { Some("This window has no state file: sessions cannot be started here") } else { None }
@@ -254,7 +274,15 @@ impl Ui {
     pub(super) fn redo_for(&mut self, session: &str) -> bool {
         let claude = self.link.store.as_ref().and_then(|s| s.state().tabs.iter().find(|t| t.session == session).map(|t| t.program.clone()))
             .is_some_and(|program| tab_runs_claude(&program, &self.settings.claude_bin));
-        claude && (self.link.hooks.plugin)().is_some()
+        claude && self.plugin_there()
+    }
+    /// Whether the input-redo plugin is in the hub's data folder: the last launch's answer (`take_trusts`), else asked of
+    /// the hook once (the first node of a Claude tab before any launch).
+    fn plugin_there(&mut self) -> bool {
+        if let Some(there) = self.link.plugin_there { return there; }
+        let there = (self.link.hooks.plugin)().is_some();
+        self.link.plugin_there = Some(there);
+        there
     }
     /// Open the window's state file (live mode only): the sections come back folded as they were left.
     pub fn open_state(&mut self, path: PathBuf) {
@@ -321,6 +349,9 @@ impl Ui {
         let ids: std::collections::HashSet<u64> = model.sessions.iter().map(|s| s.id).collect();
         model.readers.retain(|id| ids.contains(id));
         if model.loading { return; }
+        // The tab of the start on its way, until its session is up (the model of the data then has its own row).
+        if let Some(waiting) = &self.link.waiting && model.projects.iter().any(|p| p.id == waiting.project_id)
+            && !model.sessions.iter().any(|s| s.terminal.as_deref() == Some(waiting.shown())) { model.sessions.push(waiting.row()); }
         for dead in &self.link.dead {
             let Some(project) = model.projects.iter().find(|p| p.dir == dead.tab.project) else { continue };
             if model.sessions.iter().any(|s| s.terminal.as_deref() == Some(dead.tab.session.as_str())) { continue; }
@@ -353,9 +384,12 @@ impl Ui {
             *slot = (*slot).min(at);
         }
         let rank: HashMap<u64, usize> = model.projects.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let starting = self.link.waiting.as_ref().map(Waiting::shown);
         let mut readers = Vec::new();
         let mut keyed: Vec<((usize, u8, u32, usize), SessionRow)> = std::mem::take(&mut model.sessions).into_iter().enumerate().map(|(i, mut row)| {
-            let own = row.terminal.as_deref().or(row.card.as_ref().map(|c| c.session.as_str())).and_then(|s| place.get(s).copied());
+            let own = row.terminal.as_deref().or(row.card.as_ref().map(|c| c.session.as_str())).and_then(|s| place.get(s).copied())
+                // The tab of a start on its way takes the place after the last one, as its tab will (`put_tab`).
+                .or_else(|| (starting.is_some() && row.terminal.as_deref() == starting).then_some((u32::MAX, usize::MAX)));
             let read = (row.terminal.is_none() && row.card.is_none() && row.transcript.is_some()).then_some(row.claude.as_ref()).flatten()
                 .and_then(|c| reader_place.get(&(row.project_id, c.clone())).copied());
             // The reader of a dead tab is that tab: an open row, "Read-only" under its name (the old hub's reader tab,
@@ -789,6 +823,10 @@ impl Ui {
     /// reason is the launch note (told as a toast by `settle`), and the reader's message of this start gets its text back.
     fn launch_failed(&mut self, waiting: &Waiting, why: String, out: &mut Absorbed) {
         self.state.launching = false;
+        // The tab shown for it goes (the model shown next is built without it: `waiting` is over); when it was chosen,
+        // what was chosen before the click is chosen again (`settle`).
+        if self.state.selected_session == Some(stable_id(waiting.shown())) { out.back = Some(waiting.from); }
+        self.model.sessions.retain(|s| s.terminal.as_deref() != Some(waiting.shown()));
         self.link.notes.launch = Some(why);
         self.refresh_note();
         out.changed = true; out.failed = true; out.reader = waiting.reader;
@@ -847,6 +885,8 @@ impl Ui {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_program(&mut self, program: Vec<String>, dir: PathBuf, project_id: u64, launch_name: Option<String>, resume: Option<String>, replaces: Option<String>, fork: bool, prompt: Option<String>, cx: &mut Cx) -> bool {
         let mut replaces: Vec<String> = replaces.into_iter().collect();
+        // The reader's Send is the one start with a first message (`prompt`): its reader stays in view (`show_starting`).
+        let select = prompt.is_none();
         if let Some(conversation) = resume.as_deref().filter(|_| !fork) {
             if let Some(session) = self.live_tab_of(conversation) {
                 self.link.want = Some(Want { session, by_owner: true, project_id: None });
@@ -872,6 +912,10 @@ impl Ui {
         }
         if self.link.waiting.is_some() || self.link.store.is_none() { return false; }
         crate::timing::mark(format_args!("launch: begin {program:?}"));
+        let ids = match rustam_client::launch::start_ids() {
+            Ok(ids) => ids,
+            Err(error) => { self.link.notes.launch = Some(format!("Could not start the session: {error}")); self.refresh_note(); self.toast_error(format!("Could not start the session: {error}"), cx); return true; }
+        };
         self.link.notes.launch = None;
         // Claude Code is the program of the settings (`claude_bin`), whatever its file is called.
         let is_claude = program.first().is_some_and(|p| *p == self.settings.claude_bin);
@@ -882,13 +926,14 @@ impl Ui {
         let launch_name = launch_name.or(known).unwrap_or_else(|| self.next_launch_name(&dir));
         let kind = if fork { TabKind::Fork } else if resume.is_some() { TabKind::Resume } else if program.get(1).is_some_and(|a| a == "attach") { TabKind::Attach } else { TabKind::New };
         let (cols, rows, cell_w, cell_h) = self.link.size.unwrap_or(DEFAULT_SIZE);
-        let plugin_dirs = if is_claude { (self.link.hooks.plugin)().into_iter().collect() } else { Vec::new() };
-        crate::timing::mark(format_args!("launch: plugin folder checked"));
+        // The plugin's folder of a Claude start comes with its trust's answer (`take_trusts`): checked off the loop.
+        let plugin_dirs = Vec::new();
         let fullscreen = is_claude && self.settings.fullscreen;
         let request = SessionRequest { program: program.clone(), project_dir: dir.clone(), launch_name: launch_name.clone(), cols, rows, cell_w, cell_h,
             colors: crate::term::palette::hello_colors(), plugin_dirs, fullscreen, resume: resume.clone(), fork, prompt, claude: is_claude };
         // The ticket comes with the start (`send_start`); until then it is 0, which no answer has.
-        self.link.waiting = Some(Waiting { ticket: 0, session: None, dir: dir.clone(), launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind, paste: None, reader: None });
+        let from = (self.state.selected_project, self.state.selected_session);
+        self.link.waiting = Some(Waiting { ticket: 0, ids, from, session: None, dir: dir.clone(), launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind, paste: None, reader: None });
         self.state.launching = true;
         // The trust of a folder is Claude Code's own setting: another program does not need it. Claude Code reads it when
         // it starts, so the start goes after it: written off the loop (`Trusts`), the start goes when its answer comes
@@ -897,16 +942,31 @@ impl Ui {
             self.link.trust_asks += 1;
             let number = self.link.trust_asks;
             self.link.trusting = Some((number, Box::new(request)));
-            self.link.trusts.ask(number, &dir);
+            self.link.trusts.ask(number, &dir, self.link.hooks.plugin.clone());
             self.refresh_note();
             // The answers already in (only before the window joins its loop: then the write is made in `ask`) are taken
             // the way the loop's pass takes them; with the loop the answer is on its way and comes in a later pass.
             self.take_trusts(cx);
+            self.show_starting(select, cx);
             return true;
         }
         if let Some(answer) = self.send_start(request) { self.answer_now(answer); }
         self.refresh_note();
+        self.show_starting(select, cx);
         true
+    }
+    /// The tab of the start on its way is shown and chosen now, in the frame of the click: its row (`Waiting::row`, put
+    /// in by `inject_dead`) and its terminal node, which waits for the session (`Pane::hold`) and connects when the
+    /// session is `Added` (`settle`). A start that is already over (a hook answered it at once) shows nothing.
+    /// `select`: false for a start that carries the reader's message: the reader stays in view with its text until the
+    /// session takes it (A5a-02), the new tab is only in the list and is chosen when it is up.
+    fn show_starting(&mut self, select: bool, cx: &mut Cx) {
+        let Some(waiting) = &self.link.waiting else { return };
+        if select { self.link.want = Some(Want { session: waiting.shown().to_owned(), by_owner: true, project_id: Some(waiting.project_id) }); }
+        self.reinject_dead();
+        crate::timing::mark(format_args!("launch: tab shown"));
+        if select && let Some(by_owner) = self.resolve_want(cx) { self.sync_pane(by_owner); }
+        self.rebuild(cx);
     }
     /// A failed trust write is the launch note; the start goes on (as in the old hub).
     fn trusted(&mut self, dir: &Path, result: io::Result<bool>) {
@@ -918,7 +978,7 @@ impl Ui {
     fn send_start(&mut self, request: SessionRequest) -> Option<SessionEvent> {
         crate::timing::mark(format_args!("launch: start sent"));
         let (ticket, now) = match self.data.as_ref().and_then(super::data::Data::sessions) {
-            Some(sessions) => match sessions.start(request) { Ok(ticket) => (ticket, None), Err(error) => (0, Some(Err(error))) },
+            Some(sessions) => match sessions.start(request, self.link.waiting.as_ref().map(|w| w.ids.clone()).unwrap_or_default()) { Ok(ticket) => (ticket, None), Err(error) => (0, Some(Err(error))) },
             None => { self.link.tickets += 1; (self.link.tickets, Some((self.link.hooks.start)(request))) }
         };
         if let Some(waiting) = self.link.waiting.as_mut() { waiting.ticket = ticket; }
@@ -927,7 +987,9 @@ impl Ui {
     /// The answers of the trust writes: the start that waited for one goes now (an answer of no start waiting is let go).
     pub(super) fn take_trusts(&mut self, cx: &mut Cx) {
         while let Some(answer) = self.link.trusts.take() {
-            let Some((_, request)) = self.link.trusting.take_if(|(number, _)| *number == answer.number) else { continue };
+            let Some((_, mut request)) = self.link.trusting.take_if(|(number, _)| *number == answer.number) else { continue };
+            self.link.plugin_there = Some(answer.plugin.is_some());
+            request.plugin_dirs = answer.plugin.into_iter().collect();
             crate::timing::mark(format_args!("launch: folder trust answered {:?}", answer.result.as_ref().map_err(ToString::to_string)));
             self.trusted(&answer.dir, answer.result);
             self.refresh_note();
@@ -1023,7 +1085,7 @@ impl Ui {
                     self.link.want = Some(Want { session: id.clone(), by_owner: true, project_id: Some(waiting.project_id) });
                     // "Continue in new session…": the session is up and connected; it keeps the text until its input box is ready.
                     if let Some(text) = waiting.paste && let Err(why) = self.paste_when_ready(id, text) { self.link.notes.launch = Some(why); }
-                    out.changed = true; out.came_up = true;
+                    out.changed = true; out.came_up = true; out.up = Some(id.clone());
                 }
             }
             SessionEvent::Changed(id, info) => {
@@ -1113,7 +1175,16 @@ impl Ui {
             SessionEvent::Started(ticket, result) => {
                 crate::timing::mark(format_args!("launch: systemd answered {}", result.is_ok()));
                 match result {
-                    Ok(pending) => if let Some(waiting) = self.link.waiting.as_mut().filter(|w| w.ticket == *ticket && w.session.is_none()) { waiting.session = Some(pending.clone()); },
+                    Ok(pending) => if let Some(waiting) = self.link.waiting.as_mut().filter(|w| w.ticket == *ticket && w.session.is_none()) {
+                        let shown = waiting.shown().to_owned();
+                        waiting.session = Some(pending.clone());
+                        // The first try's name was taken: the tab shown at the click is the one of the try systemd took.
+                        if shown != pending.id {
+                            self.link.want = Some(Want { session: pending.id.clone(), by_owner: true, project_id: Some(waiting.project_id) });
+                            self.model.sessions.retain(|s| s.terminal.as_deref() != Some(shown.as_str()));
+                            out.changed = true;
+                        }
+                    },
                     Err(error) => if let Some(waiting) = self.link.waiting.take_if(|w| w.ticket == *ticket && w.session.is_none()) {
                         self.launch_failed(&waiting, format!("Could not start the session: {error}"), &mut out);
                     },
@@ -1140,6 +1211,13 @@ impl Ui {
     }
     /// After the model: a launch that came up selects its row.
     fn settle(&mut self, absorbed: Absorbed, cx: &mut Cx, note_before: &Option<String>) {
+        if let Some((project, session)) = absorbed.back {
+            self.reselect(cx, |s| { s.project = project; s.session = session; });
+            self.sync_pane(false);
+            // The file named the failed start's tab as the project's chosen one (`show_starting`): it names this one again.
+            self.persist_project();
+            self.persist_tab();
+        }
         if absorbed.failed { self.reader_start_failed(absorbed.reader, cx); }
         if let Some(why) = absorbed.toast { self.toast_error(why, cx); }
         if let Some((cwd, name)) = absorbed.started { self.record_started(cwd, name, cx); }
@@ -1149,6 +1227,11 @@ impl Ui {
             if let Some(reader) = absorbed.reader { self.reader.compose_done(reader); }
             self.reinject_dead();
             if let Some(by_owner) = self.resolve_want(cx) { self.sync_pane(by_owner); }
+        }
+        // The node made at the click is kept (the row has the same id) and connects now, with the redo key of its program.
+        if let Some(id) = absorbed.up && self.pane.as_ref().is_some_and(|open| open.session == id && open.pane.is_held()) {
+            let redo = self.redo_for(&id);
+            self.with_pane(cx, |pane, cx| { pane.set_redo(redo); pane.release(cx); });
         }
         if absorbed.changed || self.state.note != *note_before { self.rebuild(cx); }
     }
@@ -1205,7 +1288,7 @@ mod tests {
         let starts: Starts = Rc::default();
         let log = starts.clone();
         ui.link.hooks.journal = Box::new(|_| Ok(None));
-        ui.link.hooks.plugin = Box::new(|| None);
+        ui.link.hooks.plugin = std::sync::Arc::new(|| None);
         ui.link.trusts.work = Arc::new(|_| Ok(true));
         ui.link.hooks.stop = Box::new(|_| Ok(()));
         ui.link.hooks.start = Box::new(move |request| { log.borrow_mut().push(request); let n = log.borrow().len(); Ok(PendingSession { id: format!("n{n}"), job: n as u32 }) });
@@ -1681,7 +1764,7 @@ mod tests {
         let own = ui.link.trusts.take().expect("the trust was answered");
         ui.take_trusts(&mut cx);
         assert!(starts.borrow().is_empty() && ui.link.is_waiting(), "no answer taken: the start waits");
-        ui.link.trusts.hand_in(super::super::trust::Answer { number: own.number + 7, dir: own.dir.clone(), result: Ok(true) });
+        ui.link.trusts.hand_in(super::super::trust::Answer { number: own.number + 7, dir: own.dir.clone(), result: Ok(true), plugin: None });
         ui.take_trusts(&mut cx);
         assert!(starts.borrow().is_empty() && ui.link.is_waiting(), "an answer of another number is not this start's");
         ui.link.trusts.hand_in(own);
@@ -1840,12 +1923,76 @@ mod tests {
         use super::super::bar::Tool;
         let (mut ui, mut cx, _, _, _, _) = reading_window("w61a-other-start");
         ui.run_script(super::super::ScriptAction::BarTool(Tool::Read), &mut cx);
+        let reader = ui.reader.row().unwrap();
         assert!(ui.reader.compose_type("go on") && ui.reader_send(&mut cx));
         assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
         ui.session_event(SessionEvent::StartFailed(1), &mut cx);
         assert_eq!(ui.reader.compose_sending(), Some(true), "another start's failure is not the reader's answer");
         assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
         ui.session_event(SessionEvent::Added("n2".into(), welcome()), &mut cx);
-        assert_eq!((ui.reader.compose_value().as_deref(), ui.reader.compose_sending()), (Some("go on"), Some(true)), "another start came up: the draft stays");
+        // The start's tab is chosen from the click; the reader is kept with its field.
+        assert_eq!(ui.reader.compose_of(reader), Some(("go on".to_owned(), true)), "another start came up: the draft stays");
+    }
+    /// Owner's item 4 of 25.11 (the old hub showed the page at once and started the process behind it): after "New
+    /// session" the frame of the click has the new tab, chosen, while nothing answered the start (here its folder trust
+    /// never comes, so systemd is not even asked): its row says "Starting…" after the last tab, and its node does not
+    /// connect and says nothing over its empty grid.
+    #[test]
+    fn a_new_sessions_tab_is_chosen_in_the_frame_of_the_click_before_anything_answers_its_start() {
+        let (mut ui, mut cx, starts, _path) = window("o4-tab-at-once", |_| {});
+        let loop_ = calloop::EventLoop::<()>::try_new().unwrap();
+        ui.link.trusts.attach(&loop_.handle());
+        assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
+        assert!(starts.borrow().is_empty() && ui.link.is_waiting(), "nothing answered: no start was sent yet");
+        let id = ui.link.starting().expect("the id of the first try").to_owned();
+        let row = ui.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id.as_str())).expect("the tab's row is in the model").clone();
+        assert_eq!((row.subtitle.as_str(), row.status, ui.state.selected_session), (STARTING, Status::Working, Some(row.id)));
+        let at = ui.model.sessions.iter().position(|s| s.id == row.id).unwrap();
+        // The last tab is the reader tab of place 3 (c-b); the rows that are no tabs come after it.
+        assert_eq!((names(&ui)[at - 1].as_str(), names(&ui)[at + 1].as_str()), ("c-b", "c-z"), "after the last tab: {:?}", names(&ui));
+        assert!(has_text(&ui.root, &row.name), "the frame of the click shows it");
+        assert!(ui.pane.as_ref().is_some_and(|open| open.session == id && open.pane.is_held()), "its node waits for the session");
+        assert!(ui.focus_term, "chosen as by the owner: the keyboard goes to it");
+    }
+    /// The tab shown at the click is the session's own tab once it is up: the same row and the same node, which connects
+    /// now; a start that fails takes its tab away and the row chosen before the click is chosen again.
+    #[test]
+    fn the_tab_shown_at_the_click_is_kept_when_the_session_is_up_and_goes_when_its_start_fails() {
+        let (mut ui, mut cx, _, _path) = window("o4-tab-kept", |_| {});
+        let before = stable_id("t-live");
+        ui.reselect(&mut cx, |s| s.session = Some(before));
+        ui.sync_pane(false);
+        assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
+        assert_eq!(ui.state.selected_session, Some(stable_id("n1")), "the hook answered n1 at once");
+        assert!(ui.pane.as_ref().is_some_and(|open| open.session == "n1" && open.pane.is_held()));
+        ui.session_event(SessionEvent::Added("n1".into(), welcome()), &mut cx);
+        assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
+        assert!(ui.pane.as_ref().is_some_and(|open| open.session == "n1" && !open.pane.is_held()), "the node connects now");
+        // A second start fails: its row goes, the tab chosen before its click is chosen again.
+        assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
+        assert_eq!(ui.state.selected_session, Some(stable_id("n2")));
+        ui.session_event(SessionEvent::StartFailed(2), &mut cx);
+        assert!(ui.model.sessions.iter().all(|s| s.terminal.as_deref() != Some("n2")), "its row went: {:?}", names(&ui));
+        assert_eq!(ui.state.selected_session, Some(stable_id("n1")), "the row chosen before the click");
+        assert!(ui.pane.as_ref().is_some_and(|open| open.session == "n1"));
+        assert_eq!(ui.link.store().unwrap().state().selected_tab.get(Path::new(P)).map(String::as_str), Some("n1"), "the file names it again");
+        assert!(error_toast(&ui, "Could not start the session"));
+    }
+    /// The input-redo plugin's files (compared and written at every Claude start) are checked by the trust's worker, not
+    /// on the window's thread; their folder goes with the start.
+    #[test]
+    fn the_plugin_files_of_a_claude_start_are_checked_off_the_window_thread() {
+        let (mut ui, mut cx, starts, _path) = window("o4-plugin", |_| {});
+        let mut loop_ = calloop::EventLoop::<()>::try_new().unwrap();
+        ui.link.trusts.attach(&loop_.handle());
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let on = seen.clone();
+        ui.link.hooks.plugin = Arc::new(move || { *on.lock().unwrap() = Some(std::thread::current().id()); Some(PathBuf::from("/p")) });
+        assert!(ui.begin(P.into(), stable_id(P), None, None, None, &mut cx));
+        loop_.dispatch(Some(Duration::from_secs(10)), &mut ()).unwrap();
+        ui.take_trusts(&mut cx);
+        assert_ne!(*seen.lock().unwrap(), Some(std::thread::current().id()), "checked by the worker");
+        assert!(seen.lock().unwrap().is_some());
+        assert_eq!(starts.borrow()[0].plugin_dirs, [PathBuf::from("/p")]);
     }
 }

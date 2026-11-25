@@ -7,8 +7,9 @@ use calloop::{channel, LoopHandle};
 
 /// What is done with a folder: `rustam_data::store::trust::ensure_trusted` (a test gives its own).
 pub type Work = Arc<dyn Fn(&Path) -> io::Result<bool> + Send + Sync>;
-/// The answer of one trust: the number it was asked under, its folder, what the write said.
-pub struct Answer { pub number: u64, pub dir: PathBuf, pub result: io::Result<bool> }
+/// The answer of one trust: the number it was asked under, its folder, what the write said, and the folder of the
+/// input-redo plugin when it is there (checked and written by the same worker: `launch::plugin_hook`).
+pub struct Answer { pub number: u64, pub dir: PathBuf, pub result: io::Result<bool>, pub plugin: Option<PathBuf> }
 /// The owner of the trust writes on their way: the channel their answers come back by, and those not taken yet.
 pub struct Trusts { inbox: Rc<RefCell<VecDeque<Answer>>>, tx: Option<channel::Sender<Answer>>, pub work: Work }
 impl Default for Trusts {
@@ -33,12 +34,14 @@ impl Trusts {
     /// Write the trust of `dir`; its answer comes as `take`. With the loop the write is on a worker thread; before the
     /// window joins its loop (tests) it is written now and its answer waits in the inbox all the same, for the loop's
     /// pass (`take_trusts`) to take.
-    pub fn ask(&self, number: u64, dir: &Path) {
+    /// `plugin`: the input-redo plugin's check and write, made by the same worker after the trust.
+    pub fn ask(&self, number: u64, dir: &Path, plugin: super::launch::PluginFn) {
         let (work, dir) = (self.work.clone(), dir.to_path_buf());
         let write = move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&dir)))
                 .unwrap_or_else(|_| Err(io::Error::other("the worker thread panicked")));
-            Answer { number, dir, result }
+            let plugin = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plugin())).unwrap_or(None);
+            Answer { number, dir, result, plugin }
         };
         match self.tx.clone() {
             Some(tx) => { std::thread::spawn(move || { let _ = tx.send(write()); }); }

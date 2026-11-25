@@ -1215,7 +1215,7 @@ mod ui_tests {
         let requests: Requests = Rc::default();
         let trusted: Trusted = Arc::default();
         let log = requests.clone();
-        ui.link.hooks.plugin = Box::new(|| None);
+        ui.link.hooks.plugin = std::sync::Arc::new(|| None);
         // A start that cannot be attached has its unit stopped (`launch.rs`): never the real systemd here.
         ui.link.hooks.stop = Box::new(|_| Ok(()));
         ui.link.hooks.start = Box::new(move |request| {
@@ -1349,7 +1349,9 @@ mod ui_tests {
         let mut w = world(vec![]);
         let (mut ui, mut cx, _, _, path) = ui_with_state(&w, "added");
         ui.run_script(ScriptAction::NewSession, &mut cx);
-        assert!(ui.state.selected_session.is_none());
+        // The tab is chosen at the click (owner's item 4 of 25.11); its node waits for the session.
+        assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
+        assert!(ui.pane.as_ref().is_some_and(|open| open.pane.is_held()));
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", Some("c-1"), Some("T"), Some(ProgramState::Running))));
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
         assert!(ui.pane.is_some() && ui.focus_term, "chosen as by the owner: the node is taken and the keyboard goes to it");
@@ -1834,7 +1836,7 @@ mod ui_tests {
         ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "/opt/claude/bin/claude", true));
         let plugin = PathBuf::from("/data/rustam/mods/input-redo");
         let there = plugin.clone();
-        ui.link.hooks.plugin = Box::new(move || Some(there.clone()));
+        ui.link.hooks.plugin = std::sync::Arc::new(move || Some(there.clone()));
         ui.run_script(crate::ui::ScriptAction::NewSession, &mut cx);
         // The start goes with the answer of its folder's trust, in the loop's pass.
         ui.take_trusts(&mut cx);
@@ -1851,7 +1853,7 @@ mod ui_tests {
         let w = world(vec![]);
         let (mut ui, mut cx, requests, trusted, _state) = ui_with_state(&w, "cfg-wrapper");
         ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "/opt/x/cc-wrapper", true));
-        ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
+        ui.link.hooks.plugin = std::sync::Arc::new(|| Some(PathBuf::from("/p")));
         ui.run_script(crate::ui::ScriptAction::NewSession, &mut cx);
         ui.take_trusts(&mut cx);
         let log = requests.borrow();
@@ -1877,7 +1879,7 @@ mod ui_tests {
         let w = world(vec![]);
         let (mut ui, mut cx, requests, _, _state) = ui_with_state(&w, "cfg-sh");
         ui.settings = crate::ui::settings::Settings::from_config(&config_with("monospace 11", 100, "claude", true));
-        ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
+        ui.link.hooks.plugin = std::sync::Arc::new(|| Some(PathBuf::from("/p")));
         let id = ui.model.projects[0].id;
         ui.begin_program(vec!["sh".into()], PathBuf::from("/w/pinned"), id, None, None, None, &mut cx);
         let log = requests.borrow();
@@ -1894,10 +1896,12 @@ mod ui_tests {
         store.put_tab(tab("s1", "sh")).unwrap();
         let (mut ui, _, _) = ui_for(&w);
         ui.open_state(path.to_path_buf());
-        ui.link.hooks.plugin = Box::new(|| Some(PathBuf::from("/p")));
+        ui.link.hooks.plugin = std::sync::Arc::new(|| Some(PathBuf::from("/p")));
         assert!(ui.redo_for("c1") && ui.redo_for("c2"));
         assert!(!ui.redo_for("s1") && !ui.redo_for("unknown"), "a shell and a session without a tab take no redo key");
-        ui.link.hooks.plugin = Box::new(|| None);
+        // Another window, whose plugin folder is not there: what was checked is checked again.
+        ui.link.hooks.plugin = std::sync::Arc::new(|| None);
+        ui.link.plugin_there = None;
         assert!(!ui.redo_for("c1"), "no plugin folder: no redo");
     }
     #[test]

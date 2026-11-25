@@ -169,6 +169,9 @@ pub struct Pane {
     program: ProgramState,
     sink: Sink,
     started: bool,
+    /// The session is still starting (its tab is shown before systemd and the session answered): the node does not
+    /// connect and says nothing over its empty grid; keys wait in `queue`. Set by `hold`, cleared by `release`.
+    hold: bool,
     handle: Option<LoopHandle<'static, Win>>,
     inbox: Inbox,
     /// Events of a connection that was dropped carry an older number and are ignored.
@@ -314,6 +317,7 @@ impl Pane {
             program: ProgramState::Running,
             sink: Sink::Off,
             started: false,
+            hold: false,
             handle: None,
             inbox: Rc::default(),
             generation: 0,
@@ -571,8 +575,20 @@ impl Pane {
         self.handle = Some(handle.clone());
     }
 
+    /// The session of this node is not up yet: no connection until `release` (see `hold`).
+    pub fn hold(&mut self) { self.hold = true; }
+    /// Whether the node waits for its session to come up (`hold`).
+    pub fn is_held(&self) -> bool { self.hold }
+    /// The session is up: the node connects now (when placed and given its loop), and the keys typed meanwhile go after
+    /// its snapshot as before.
+    pub fn release(&mut self, cx: &mut Cx) {
+        if !std::mem::take(&mut self.hold) { return; }
+        cx.mark(self.rect);
+        self.ensure_connected(cx);
+    }
+
     fn ensure_connected(&mut self, cx: &mut Cx) {
-        if self.started || self.rect.empty() {
+        if self.started || self.hold || self.rect.empty() {
             return;
         }
         let Some(handle) = self.handle.clone() else { return };
@@ -1012,7 +1028,7 @@ impl Content for Pane {
             InputEvent::KeyboardFocus(focused) => self.set_focus(*focused, cx),
             InputEvent::Modifiers(m) => self.mods = *m,
             InputEvent::Key { keysym, pressed: true, repeat: false, .. }
-                if matches!(*keysym, KEY_ENTER | KEY_KP_ENTER) && enter_action(&self.state, self.take).is_some() =>
+                if matches!(*keysym, KEY_ENTER | KEY_KP_ENTER) && !self.hold && enter_action(&self.state, self.take).is_some() =>
             {
                 if let Some(take) = enter_action(&self.state, self.take) {
                     self.reconnect(take, cx);
@@ -1091,7 +1107,7 @@ impl Content for Pane {
         // Over the session's last picture the wait for its connection and snapshot is said by nothing: the picture is
         // what the owner sees until the live screen takes its place.
         let waiting = matches!(self.state, PaneState::Connecting | PaneState::Snapshot);
-        let status = if waiting && self.painted { None } else { status_text(&self.state, self.end_shown_outside) };
+        let status = if waiting && (self.painted || self.hold) { None } else { status_text(&self.state, self.end_shown_outside) };
         crate::timing::mark(format_args!("pane {}: draw {:?} painted={}", self.id, self.state, self.painted));
         for &d in damage {
             let clip = d.intersect(self.rect);
