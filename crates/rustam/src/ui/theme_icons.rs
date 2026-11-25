@@ -220,6 +220,18 @@ pub(super) fn recolour(pixmap: &mut Pixmap, color: [u8; 3]) {
     }
 }
 
+/// The icons the old hub drew from its own files, not from the theme (`project_page.rs:129-133, 307`): Dolphin's folder
+/// (Breeze `places/22/folder.svg`, tinted with the text), the chain link of "Copy reference" (tinted), the nail of
+/// "Pin" (its own colours). Drawn from the window's bytes, never looked up; a `-symbolic` name takes the text colour.
+pub const FOLDER: &str = "rustam-folder-symbolic";
+pub const LINK: &str = "rustam-link-symbolic";
+pub const PIN: &str = "rustam-section-pinned";
+const OWN: [(&str, &[u8]); 3] = [
+    (FOLDER, include_bytes!("../../assets/icons/folder.svg")),
+    (LINK, include_bytes!("../../assets/icons/link.svg")),
+    (PIN, include_bytes!("../../assets/icons/section-pinned.png")),
+];
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Lookup { name: String, size: u32, scale: u32 }
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -249,6 +261,11 @@ impl Cache {
         self.pictures[&made].as_ref()
     }
     fn make(&mut self, name: &str, side: u32, scale120: u32, color: [u8; 3]) -> Option<Pixmap> {
+        if let Some((_, bytes)) = OWN.iter().find(|(own, _)| *own == name) {
+            let mut pixmap = draw(bytes, side.max(1))?;
+            if name.ends_with("-symbolic") { recolour(&mut pixmap, color); }
+            return Some(pixmap);
+        }
         let scale = scale120.div_ceil(120).max(1);
         let size = ((side * 120 + scale120 / 2) / scale120).max(1);
         let path = self.file_of(name, size, scale)?;
@@ -377,5 +394,19 @@ mod tests {
         assert_eq!(spec.tint, Some(super::super::widgets::TEXT));
         assert_eq!(button.children[0].key, Key::from_text("b").child_text("label"));
         assert_eq!(super::super::icons::decode(text), None, "not taken for a project's badge");
+    }
+    #[test]
+    fn the_old_hubs_own_icons_are_drawn_from_the_windows_bytes_and_never_looked_up() {
+        let (roots, _, _dir) = roots("own");
+        let mut cache = Cache::with_themes(Themes::new(&roots, Some("T")));
+        for name in [FOLDER, LINK] {
+            let p = cache.picture(name, 20, 120, [10, 200, 30]).unwrap_or_else(|| panic!("{name} draws"));
+            // (Premultiplied: the colour of a pixel is exact only where it is nearly opaque.)
+            let solid: Vec<_> = p.pixels().iter().filter(|px| px.alpha() > 200).map(|px| px.demultiply()).collect();
+            assert!(!solid.is_empty() && solid.iter().all(|px| px.green().abs_diff(200) <= 3 && px.red().abs_diff(10) <= 3), "{name} takes the text colour");
+        }
+        let pin = cache.picture(PIN, 31, 120, [10, 200, 30]).expect("the nail draws").clone();
+        assert!(pin.pixels().iter().any(|px| px.alpha() > 0 && px.demultiply().green() != 200), "the nail keeps its own colours");
+        assert_eq!(cache.reads(), 0, "no file is read and no theme is asked");
     }
 }

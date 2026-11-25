@@ -377,6 +377,9 @@ fn bar(c: &Controls) -> Node {
     field.style.padding.right = FIND_PAD;
     field.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: None, pressed: None, disabled: None, selected: None });
     if searching { field.style.stroke = Some(Stroke { color: ACCENT, width: 2.0 }); }
+    // The old hub's field is a GTK search entry: the theme's magnifier before the text (`transcript_page.rs:40`).
+    field.flex.gap = 6.0;
+    field.children.push(super::super::theme_icons::symbol(find_key().child_text("icon"), "system-search-symbolic", "⌕", MUTED));
     // The field's text with its caret (drawn while it has the keyboard) and its selection, as the composer's; the hint while it is empty.
     match c.find.filter(|e| searching || !e.is_empty() || e.preedit().is_some()) {
         Some(editor) => {
@@ -396,7 +399,8 @@ fn bar(c: &Controls) -> Node {
         count.size.w = fixed(76.0);
         n.children.push(count);
     }
-    n.children.push(button(actions_key(), "Actions", 80.0, false, true));
+    // The old hub's session actions are a menu button with the theme's `view-more-symbolic` alone (`transcript_page.rs:41`).
+    n.children.push(icon(button(actions_key(), "⋯", 32.0, false, true), "view-more-symbolic", "Session actions"));
     n
 }
 /// The scrolling text: the room before, the paragraphs of the window (each with its boxes under the text), the room after.
@@ -606,6 +610,18 @@ mod tests {
         let at = centre(&ui, top_key());
         click(&mut ui, &mut cx, at);
         assert_eq!(ui.reader.paragraphs().first(), Some(&0), "scrolled to the beginning");
+    }
+    #[test]
+    fn the_bar_has_the_old_hubs_icons_where_it_had_them() {
+        let (ui, _cx, _) = file_rig(&Rc::default(), None);
+        let icon = |key: Key| find(&ui.root, key).and_then(|n| n.children.iter().find_map(|c| match &c.kind {
+            Kind::Leaf(Leaf::Image(spec)) => match &spec.source { rustam_tree::ImageSource::Theme(t) => super::super::super::theme_icons::decode(t).map(|(name, _)| name.to_owned()), _ => None },
+            _ => None,
+        }));
+        assert_eq!(icon(actions_key()).as_deref(), Some("view-more-symbolic"), "the session actions are the three dots");
+        assert_eq!(ui.laid.get(actions_key()).and_then(|b| b.behave.tooltip.clone()).as_deref(), Some("Session actions"));
+        assert_eq!(icon(find_key()).as_deref(), Some("system-search-symbolic"), "the field is a search entry with its magnifier");
+        for (key, name) in [(refresh_key(), "view-refresh-symbolic"), (top_key(), "go-top-symbolic")] { assert_eq!(icon(key).as_deref(), Some(name)); }
     }
     #[test]
     fn the_script_names_the_new_reader_actions() {
