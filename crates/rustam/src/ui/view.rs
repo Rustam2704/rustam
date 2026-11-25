@@ -159,7 +159,9 @@ pub(super) fn project_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32
 /// folded form of the list, `workspace.rs:479-514`, `collapsible.rs:25`): a session is its letters, a band keeps its
 /// picture, the fold of the delegates' runs keeps its place empty. Nothing moves up or down when the column folds.
 fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
-    let mut out = vec![(ROW_H,rail_letters(Key::from_text("overview"), "Overview", Status::Gone, state.selected_session.is_none()))];
+    // The overview has an empty place in the rail, as the fold of the runs (the old rail has no button for either).
+    let place = |key: Key| { let mut n = Node::new(key, Kind::Row); n.size.w = fill(); n.size.h = fixed(ROW_H); n };
+    let mut out = vec![(ROW_H, place(Key::from_text("overview")))];
     let letters = |s: &SessionRow| (ROW_H, rail_letters(session_key(s.id), &s.name, s.status, state.selected_session == Some(s.id)));
     let (open, saved, delegates) = column_groups(model, state);
     out.push((HEAD_H, open_band()));
@@ -167,9 +169,7 @@ fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
     out.push((HEAD_H, sessions_band()));
     if state.sessions_open { out.extend(saved.into_iter().map(letters)); }
     if state.sessions_open && !delegates.is_empty() {
-        let mut place = Node::new(delegates_key(), Kind::Row);
-        place.size.w = fill(); place.size.h = fixed(ROW_H);
-        out.push((ROW_H, place));
+        out.push((ROW_H, place(delegates_key())));
         if state.delegates_open { out.extend(delegates.into_iter().map(letters)); }
     }
     let rows: Vec<_> = model.background.iter().filter(|b| b.project_id == state.selected_project).collect();
@@ -747,6 +747,14 @@ pub(super) mod delegate_tests {
         assert_eq!(band_picture(&rail, sessions_header_key()).as_deref(), Some(crate::ui::theme_icons::SECTION_CLOSED), "the band keeps its picture");
         let place = rail.iter().map(|(_, n)| n).find(|n| n.key == delegates_key()).unwrap();
         assert!(place.children.is_empty() && !place.behave.click, "the fold of the runs is an empty place in the rail");
+        let overview = rail.iter().map(|(_, n)| n).find(|n| n.key == Key::from_text("overview")).unwrap();
+        assert!(overview.children.is_empty() && !overview.behave.click, "so is the overview");
+        // A session: its old letters in the dimmed colour and its status dot beside them.
+        let s = model.sessions.iter().find(|s| s.project_id == 0 && s.live && s.status != Status::Gone).unwrap();
+        let row = rail.iter().map(|(_, n)| n).find(|n| n.key == session_key(s.id)).unwrap();
+        let Kind::Leaf(Leaf::Text(spec)) = &row.children[0].kind else { panic!("letters first") };
+        assert_eq!((spec.spans[0].text.as_str(), spec.spans[0].color, spec.spans[0].weight), (crate::ui::widgets::abbreviation(&s.name).as_str(), MUTED, 700));
+        assert_eq!(row.children[1].key, session_key(s.id).child_text("dot"), "the dot beside the letters");
     }
     #[test]
     fn a_project_without_sessions_still_has_the_open_and_sessions_headings() {

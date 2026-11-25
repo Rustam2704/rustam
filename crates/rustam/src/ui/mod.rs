@@ -1464,8 +1464,11 @@ mod tests {
         assert_eq!(width_of(&ui, "sessions-panel"), 52);
         click_key(&mut ui, &mut cx, session_key(1));
         assert_eq!(ui.state.selected_session, Some(1));
-        assert_eq!(widgets::abbreviation("Session 2"), "S2");
-        assert_eq!(widgets::abbreviation("rustam"), "RU");
+        // The old hub's letters (`workspace.rs:738-743`).
+        for (name, expected) in [("setup-7", "s7"), ("claude-hub-2", "ch2"), ("setup-12", "s12"), ("setup", "se"), ("claude-hub", "ch"),
+            ("my big project 3", "mb3"), ("x", "x"), ("teaching-1", "t1"), ("Session 2", "s2"), ("rustam", "ru")] {
+            assert_eq!(widgets::abbreviation(name), expected, "{name}");
+        }
     }
     /// Cyrillic layout, the key that is F on the first layout: the window reads F, the event itself is not changed for others.
     #[test]
