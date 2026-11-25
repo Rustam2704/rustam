@@ -16,7 +16,7 @@ use super::Ui;
 use super::icon_picker::{clear_key, search_field};
 use super::menu::Target;
 use super::model::{Model, ProjectRow};
-use super::move_picker::{field_input, popup_frame};
+use super::move_picker::{field_input, nothing_found, popup_frame};
 use super::widgets::{fill, fixed};
 use crate::app::Cx;
 use crate::wl::input::InputEvent;
@@ -95,6 +95,7 @@ fn branch(p: &Popup, model: &Model) -> Node {
     let found = hits(model, &p.search.text());
     let chosen = p.cursor.min(found.len().saturating_sub(1));
     content.children = found.iter().enumerate().map(|(k, h)| row(k, h, k == chosen)).collect();
+    if content.children.is_empty() { content.children.push(nothing_found(list_key(), INNER)); }
     let mut scroll = Node::new(list_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
     scroll.size.w = fixed(INNER); scroll.size.h = fixed(HEIGHT - 2.0 * PAD - LINE - GAP);
     scroll.children.push(content);
@@ -338,6 +339,22 @@ mod tests {
         key(&mut r, 0xff0d, None, Modifiers::default());
         assert_eq!(sent.borrow().len(), 1, "Enter takes the first row of the opened list");
         assert!(!open(&r));
+    }
+    /// A text that matches nothing says so under the field instead of an empty box; Enter then sends nothing and the
+    /// popup stays.
+    #[test]
+    fn a_query_with_no_results_says_nothing_found() {
+        let (mut r, sent) = window("k2-none");
+        run(&mut r, "select-session 0;quick-open;quick-search zzqqxx");
+        assert_eq!(shown(&r), 0);
+        let none = list_key().child_text("none");
+        assert!(r.ui.laid.get(none).is_some(), "the line is laid out");
+        let text = |n: &Node| match &n.kind { Kind::Leaf(Leaf::Text(t)) => t.spans.iter().map(|s| s.text.clone()).collect::<String>(), _ => String::new() };
+        assert_eq!(text(&r.ui.quick_branch().unwrap().children[1].children[0].children[0]), "Nothing found");
+        key(&mut r, 0xff0d, None, Modifiers::default());
+        assert!(open(&r) && sent.borrow().is_empty());
+        run(&mut r, "quick-search");
+        assert!(r.ui.laid.get(none).is_none() && shown(&r) == LIMIT, "the list again, without the line");
     }
     #[test]
     fn a_conversation_sends_its_reference_a_project_its_own_and_the_answer_is_told() {

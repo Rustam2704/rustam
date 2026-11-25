@@ -108,6 +108,15 @@ pub(super) fn popup_frame(key: Key, width: f32, height: f32, at: Point) -> Node 
     col.overlay = Some(Overlay { anchor: Anchor::Point(at), min_width_of_anchor: false, prefer: Side::Below, modal: true });
     col
 }
+/// What a chooser's list shows when the typed text matches nothing: the side search's muted "Nothing found" line
+/// (`search::rows`), so an empty box is not taken for a list still coming. `key` is the list's key.
+pub(super) fn nothing_found(key: Key, width: f32) -> Node {
+    let mut n = super::widgets::text(key.child_text("none"), NOTHING_FOUND, MUTED, 11.0, true);
+    n.size.w = fixed(width); n.size.h = fixed(30.0);
+    n.style.padding = Edges { left: 8.0, top: 10.0, right: 8.0, bottom: 0.0 };
+    n
+}
+pub(super) const NOTHING_FOUND: &str = "Nothing found";
 /// The editing of a chooser's search field by the keyboard, a paste and the input method (Esc and Enter are the
 /// chooser's own). `None`: not such an event; `Some(true)`: the field may have changed; `Some(false)`: taken, nothing to do.
 pub(super) fn field_input(editor: &mut Editor, ev: &InputEvent, cx: &mut Cx) -> Option<bool> {
@@ -130,6 +139,7 @@ fn branch(p: &Popup, model: &Model) -> Node {
     content.size.w = fixed(INNER);
     content.flex.gap = 2.0;
     content.children = choices(model, &p.own, &p.search.text()).iter().map(row).collect();
+    if content.children.is_empty() { content.children.push(nothing_found(list_key(), INNER)); }
     let mut scroll = Node::new(list_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
     scroll.size.w = fixed(INNER); scroll.size.h = fixed(HEIGHT - 2.0 * PAD - LINE - GAP);
     scroll.children.push(content);
@@ -416,6 +426,7 @@ mod tests {
         let width = r.ui.laid.get(search_key()).unwrap().rect.w;
         run(&mut r, "move-search zz");
         assert!(shown(&r).is_empty());
+        assert!(r.ui.laid.get(list_key().child_text("none")).is_some(), "\"Nothing found\" instead of an empty box");
         let (icon, field) = (r.ui.laid.get(clear).expect("the clear icon").rect, r.ui.laid.get(search_key()).unwrap().rect);
         assert_eq!(field.w, width, "the field keeps its width");
         assert!(icon.x > field.x + field.w / 2 && icon.x + icon.w <= field.x + field.w, "{icon:?} at the right end of {field:?}");

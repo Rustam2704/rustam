@@ -242,6 +242,7 @@ fn grid(page: Page, query: &str) -> Node {
         row.children = line.iter().map(|c| cell(page, c)).collect();
         content.children.push(row);
     }
+    if content.children.is_empty() { content.children.push(super::move_picker::nothing_found(grid_key(), GRID_W)); }
     let mut scroll = Node::new(grid_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
     scroll.size.w = fixed(GRID_W); scroll.size.h = fixed(GRID_H);
     scroll.children.push(content);
@@ -592,6 +593,9 @@ mod tests {
         assert!(r.ui.laid.get(cell_key(Page::Icons, 34)).is_some() && r.ui.laid.get(cell_key(Page::Icons, 0)).is_none(), "camera-photo shown, folder hidden");
         run(&mut r, "icon-page emoji");
         assert!(r.ui.laid.get(cell_key(Page::Emoji, 34)).is_some() && r.ui.laid.get(cell_key(Page::Icons, 34)).is_none(), "the emoji page with its own filter");
+        assert!(r.ui.laid.get(grid_key().child_text("none")).is_none());
+        run(&mut r, "icon-search zzqqxx");
+        assert!(r.ui.laid.get(grid_key().child_text("none")).is_some(), "\"Nothing found\" instead of an empty grid");
     }
     #[test]
     fn a_named_icon_an_emoji_a_custom_emoji_and_reset_are_written_and_the_chooser_closes() {
