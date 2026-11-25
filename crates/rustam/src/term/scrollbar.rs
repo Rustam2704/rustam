@@ -43,7 +43,7 @@ pub(super) struct View {
     /// How far the view is scrolled up into the history, lines.
     pub offset: usize,
     pub rows: u16,
-    /// The alternate screen has no history: the trough is shown empty.
+    /// The alternate screen: no history, the slider fills the lane (`span`).
     pub alt: bool,
     /// The pointer is over the slider or drags it.
     pub hot: bool,
@@ -63,11 +63,15 @@ fn lane(strip: Rect, scale120: u32) -> Rect {
 }
 
 /// The slider along a lane of `lane` px: `(top, length)`. Length = lane × rows / (history + rows), at least `min_len`;
-/// top = (history − offset) × (lane − length) / history. No history: the whole lane. The alternate screen: none.
+/// top = (history − offset) × (lane − length) / history. No history: the whole lane. The alternate screen has no history
+/// either: the whole lane, as VTE's adjustment there (lower = the screen's first row, upper − lower = the page) and GTK's
+/// range, whose slider a scrollbar always shows (`gtkrange.c`: visible when `upper != lower || !GTK_IS_SCALE`), long
+/// trough × page / (upper − lower). `None` only for a lane with no room.
 pub(super) fn span(lane: i32, view: View, min_len: i32) -> Option<(i32, i32)> {
-    if view.alt || lane <= 0 {
+    if lane <= 0 {
         return None;
     }
+    let view = if view.alt { View { history: 0, offset: 0, ..view } } else { view };
     let total = view.history as i64 + i64::from(view.rows);
     let len = if total == 0 { lane } else { (i64::from(lane) * i64::from(view.rows) / total) as i32 };
     let len = len.max(min_len).min(lane);
@@ -78,7 +82,7 @@ pub(super) fn span(lane: i32, view: View, min_len: i32) -> Option<(i32, i32)> {
     Some(((above * i64::from(lane - len) / view.history as i64) as i32, len))
 }
 
-/// The slider's rectangle, `None` on the alternate screen.
+/// The slider's rectangle, `None` only when the lane has no room.
 pub(super) fn thumb(strip: Rect, view: View, scale120: u32) -> Option<Rect> {
     let lane = lane(strip, scale120);
     let (top, len) = span(lane.height(), view, edge_px(MIN_LEN, scale120) as i32)?;
@@ -324,10 +328,13 @@ mod tests {
     }
 
     #[test]
-    fn the_slider_fills_the_lane_without_history_and_is_gone_on_the_alternate_screen() {
+    fn the_slider_fills_the_lane_without_history_and_on_the_alternate_screen() {
         assert_eq!(span(200, view(0, 0, 24), 8), Some((0, 200)));
-        assert_eq!(span(200, View { alt: true, ..view(0, 0, 24) }, 8), None);
-        assert_eq!(span(200, View { alt: true, ..view(50, 0, 24) }, 8), None);
+        // the alternate screen has no history, as VTE's: the slider is the whole lane (it was not drawn at all, and a
+        // program on that screen showed a black strip the owner could not see as a scrollbar)
+        assert_eq!(span(200, View { alt: true, ..view(0, 0, 24) }, 8), Some((0, 200)));
+        assert_eq!(span(200, View { alt: true, ..view(50, 7, 24) }, 8), Some((0, 200)));
+        assert_eq!(span(0, view(0, 0, 24), 8), None);
     }
 
     #[test]
@@ -375,10 +382,11 @@ mod tests {
         // the highlight alone: its place once
         let hot = View { hot: true, ..was };
         assert_eq!(changed(strip, was, hot, 120), [at(was), None]);
-        // to and from the alternate screen: the place it leaves or takes
+        // to and from the alternate screen: the place it leaves and the whole lane it takes, and back
         let alt = View { alt: true, ..was };
-        assert_eq!(changed(strip, was, alt, 120), [at(was), None]);
-        assert_eq!(changed(strip, alt, was, 120), [None, at(was)]);
+        assert_eq!(at(alt), Some(Rect::new(304, 3, 312, 203)));
+        assert_eq!(changed(strip, was, alt, 120), [at(was), at(alt)]);
+        assert_eq!(changed(strip, alt, was, 120), [at(alt), at(was)]);
         assert_eq!(changed(strip, alt, View { history: 90, ..alt }, 120), [None, None]);
     }
 
@@ -389,7 +397,7 @@ mod tests {
         assert_eq!(hit(strip, v, 120, 10.0), Some(Hit::Above));
         assert_eq!(hit(strip, v, 120, 160.0), Some(Hit::Thumb));
         assert_eq!(hit(strip, view(76, 76, 24), 120, 160.0), Some(Hit::Below));
-        assert_eq!(hit(strip, View { alt: true, ..v }, 120, 160.0), None);
+        assert_eq!(hit(strip, View { alt: true, ..v }, 120, 160.0), Some(Hit::Thumb));
     }
 
     #[test]
