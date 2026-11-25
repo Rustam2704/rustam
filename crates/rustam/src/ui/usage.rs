@@ -18,7 +18,8 @@
 //!   footer says "Refreshing…"); before any has answered the window says "Open to load usage", as the old hub's `render`;
 //! - the ring: `Picture` keeps the arcs made from Claude's week and the picture made from them. The picture is made
 //!   again only when the arcs (or the size on the screen) change;
-//! - the sample window (`--sample`) has two made-up limits and reads nothing.
+//! - the sample window (`--sample`) has made-up limits (Claude's week with Fable's part, two of Antigravity) and reads
+//!   nothing.
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -44,6 +45,8 @@ const WIDTH: f32 = 420.0;
 const MAX_HEIGHT: f32 = 600.0;
 const PAD: f32 = 4.0;
 const BAR: f32 = 100.0;
+/// The gap between the model's part of Claude's week and the rest in the week's bar (the ring's gap).
+const BAR_GAP: f32 = 2.0;
 /// The column of a pool's short name: wide enough for the longest ("Claude+GPT Week", 12 px) to stand whole, else it reads
 /// as "Claude+GPT …" and is not told from the 5-hour one. In DejaVu Sans, the window's default interface font, the name is
 /// 112.2 px (measured by the test), so 112 cut it by a fraction of a pixel.
@@ -116,12 +119,25 @@ fn level(percent: f64) -> [u8; 3] {
     if percent <= 25.0 { [27, 167, 233] } else if percent <= 50.0 { [82, 200, 120] } else if percent <= 75.0 { [232, 197, 71] } else { [229, 72, 77] }
 }
 fn permille(percent: f64) -> u16 { (percent * 10.0).round().clamp(0.0, 1000.0) as u16 }
+/// The model inside Claude's week (Fable): its pool, the use of its own limit and the share of the week it took, in
+/// percent; `None` when no model has taken a share of the week.
+fn model_split(pools: &[Pool]) -> Option<(&Pool, f64, f64)> {
+    pools.iter().find_map(|p| Some((p, p.used_percent?, p.week_share?))).filter(|(_, _, share)| *share > 0.0)
+}
+/// "Week 67% · Fable 82% of its limit (41% of the week)": the week and the part of it one model took, for the
+/// tooltips of the ring and of the week's rows. `None` without a week.
+fn week_line(pools: &[Pool]) -> Option<String> {
+    let week = pools.iter().find(|p| p.name == CLAUDE_WEEK)?.used_percent?;
+    let mut line = format!("Week {week:.0}%");
+    if let Some((model, own, share)) = model_split(pools) { line += &format!(" · {} {own:.0}% of its limit ({share:.0}% of the week)", model.short); }
+    Some(line)
+}
 /// The arcs of Claude's week: the share of the week that one model's use takes (in the colour of the model's own
 /// level), a gap of 0.03 of the circle, the rest of the week (in the colour of the week's level). No week, no arcs.
+/// Only the week: a 5-hour pool, where an account still has one, is never drawn.
 pub fn arcs_of(pools: &[Pool]) -> Vec<Arc> {
     let Some(week) = pools.iter().find(|p| p.name == CLAUDE_WEEK).and_then(|p| p.used_percent).map(|w| w.clamp(0.0, 100.0)) else { return Vec::new() };
-    let model = pools.iter().find_map(|p| Some((p.used_percent?, p.week_share?))).filter(|(_, share)| *share > 0.0);
-    let Some((own, share)) = model else { return vec![Arc { start: 0, len: permille(week), color: level(week) }].into_iter().filter(|a| a.len > 0).collect() };
+    let Some((_, own, share)) = model_split(pools) else { return vec![Arc { start: 0, len: permille(week), color: level(week) }].into_iter().filter(|a| a.len > 0).collect() };
     let share = share.clamp(0.0, week);
     let first = Arc { start: 0, len: permille(share), color: level(own) };
     let start = first.len + 30;
@@ -209,7 +225,8 @@ pub struct Usage {
 /// Why a worker's job could not start: the channel into the window's loop did not come up (`account::pipe`).
 pub(super) const NO_LOOP: &str = "the window is not attached to its loop";
 impl Usage {
-    /// The `--sample` window: two made-up limits of Claude, nothing is read.
+    /// The `--sample` window: made-up limits in the shapes the sources give since 25.11.2026, nothing is read. Claude:
+    /// the week and Fable's part of it (no 5-hour window); Antigravity: a week in use and an unused one.
     pub fn sample() -> Self {
         let mut usage = Self::default();
         let now = Local::now();
@@ -218,8 +235,12 @@ impl Usage {
             let detail = format!("resets {}", store::reset_label(at, now));
             Pool { name: name.into(), short: short.into(), used_percent: Some(percent), detail, resets_at: Some(at), week_share: None }
         };
-        usage.slots[0].pools = vec![pool("Claude — 5 hours", "5h", 23.0, chrono::Duration::minutes(160)), pool(CLAUDE_WEEK, "Week", 41.0, chrono::Duration::days(3))];
+        let fable = Pool { week_share: Some(41.0), ..pool("Claude — Fable week", "Fable", 82.0, chrono::Duration::days(3)) };
+        usage.slots[0].pools = vec![pool(CLAUDE_WEEK, "Week", 67.0, chrono::Duration::days(3)), fable];
         usage.slots[0].answered = true;
+        let unused = Pool { detail: "not used since the window reset".into(), resets_at: None, ..pool("Antigravity main — Claude and GPT models · Weekly Limit", "Claude+GPT Week", 0.0, chrono::Duration::zero()) };
+        let agy = &mut usage.slots[Source::AgyMain.index()];
+        (agy.pools, agy.answered) = (vec![pool("Antigravity main — Gemini Models · Weekly Limit", "Gemini Week", 12.0, chrono::Duration::days(5)), unused], true);
         usage.picture.set(arcs_of(&usage.slots[0].pools));
         usage
     }
@@ -332,16 +353,15 @@ impl Usage {
         changed
     }
 
-    /// "Claude week: N% · detail", the model's line, the failure of the last reading.
+    /// "Claude", then "Week 67% · Fable 82% of its limit (41% of the week)", then when the week resets; the failure of
+    /// the last reading.
     fn tooltip(&self) -> String {
         let slot = &self.slots[0];
-        let Some(week) = slot.pools.iter().find(|p| p.name == CLAUDE_WEEK).and_then(|p| p.used_percent.map(|n| (n, p))) else {
+        let (Some(line), Some(week)) = (week_line(&slot.pools), slot.pools.iter().find(|p| p.name == CLAUDE_WEEK)) else {
             return if slot.reading { "Claude week: loading…".into() } else if let Some(error) = &slot.error { format!("Claude week: not read — {error}") } else { "Usage: click to read".into() };
         };
-        let mut tip = format!("Claude week: {:.0}% · {}", week.0, week.1.detail);
-        if let Some(model) = slot.pools.iter().find(|p| p.week_share.is_some()) {
-            tip += &format!("\n{}: {:.0}% of its own limit — {:.0}% of the week", model.short, model.used_percent.unwrap_or(0.0), model.week_share.unwrap_or(0.0));
-        }
+        let mut tip = format!("Claude\n{line}");
+        if !week.detail.is_empty() { tip += &format!("\n{}", week.detail); }
         if let Some(error) = &slot.error { tip += &format!(" (last refresh failed: {error})"); }
         tip
     }
@@ -367,13 +387,21 @@ impl Usage {
         line.style.padding = Edges { left: 10.0, top: 4.0, right: 10.0, bottom: 0.0 };
         (22.0, line)
     }
-    fn row(key: Key, pool: &Pool) -> (f32, Node) {
+    /// The row of `pool`, one of `pools` (the limits of its source): Claude's week is drawn as the ring, the part of it
+    /// one model took first, in the colour of that model's own level, then a gap and the rest in the week's colour.
+    fn row(key: Key, pool: &Pool, pools: &[Pool]) -> (f32, Node) {
         let mut row = Node::new(key, Kind::Row);
         row.size.w = fill(); row.size.h = fixed(24.0);
         row.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
         row.style.padding = Edges { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 };
         // Every part of the row carries the limit's tooltip, as the old hub's `pool_row` (label, bar, percent, reset, "off").
-        row.behave.tooltip = Some(tooltip(pool));
+        // The week and the model inside it name both parts of the week.
+        let is_week = pool.name == CLAUDE_WEEK;
+        let mut tip = tooltip(pool);
+        if let Some(line) = week_line(pools).filter(|_| is_week || pool.week_share.is_some()) {
+            tip = match tip.split_once('\n') { Some((name, tail)) => format!("{name}\n{line}\n{tail}"), None => format!("{tip}\n{line}") };
+        }
+        row.behave.tooltip = Some(tip);
         let mut short = text(key.child_text("short"), pool.short.as_str(), TEXT, 12.0, true);
         short.size.w = fixed(SHORT);
         row.children.push(short);
@@ -387,11 +415,18 @@ impl Usage {
         track.size.w = fixed(BAR); track.size.h = fixed(6.0); track.style.radius = 3.0;
         if let Some(percent) = pool.used_percent {
             track.style.fill = Some(Fills { normal: rgba(42, 42, 42), hover: None, pressed: None, disabled: None, selected: None });
-            let share = (percent / 100.0).clamp(0.0, 1.0) as f32;
-            if share > 0.0 {
-                let [r, g, b] = level(percent);
-                let mut bar = Node::new(key.child_text("fill"), Kind::Col);
-                bar.size.w = fixed(BAR * share); bar.size.h = fixed(6.0); bar.style.radius = 3.0;
+            track.flex.gap = BAR_GAP;
+            let week = percent.clamp(0.0, 100.0);
+            let parts = match model_split(pools).filter(|_| is_week) {
+                Some((_, own, share)) => { let share = share.clamp(0.0, week); vec![("model", share, level(own)), ("fill", week - share, level(week))] }
+                None => vec![("fill", week, level(percent))],
+            };
+            for (i, (name, part, [r, g, b])) in parts.into_iter().enumerate() {
+                // the gap stands before every part but the first, out of that part's length
+                let width = BAR * (part / 100.0) as f32 - if i > 0 { BAR_GAP } else { 0.0 };
+                if width <= 0.0 { continue; }
+                let mut bar = Node::new(key.child_text(name), Kind::Col);
+                bar.size.w = fixed(width); bar.size.h = fixed(6.0); bar.style.radius = 3.0;
                 bar.style.fill = Some(Fills { normal: rgba(r, g, b), hover: None, pressed: None, disabled: None, selected: None });
                 track.children.push(bar);
             }
@@ -428,7 +463,7 @@ impl Usage {
                 head.behave.tooltip = Some(tooltip(pool));
             }
             out.push((26.0, head));
-            if !source.one_line() { for (i, pool) in slot.pools.iter().enumerate() { out.push(Self::row(key.child_number(i as u64), pool)); } }
+            if !source.one_line() { for (i, pool) in slot.pools.iter().enumerate() { out.push(Self::row(key.child_number(i as u64), pool, &slot.pools)); } }
             let note = key.child_text("note");
             if let Some(error) = &slot.error {
                 let line = if slot.pools.is_empty() { error.clone() } else { format!("Not updated — the last read failed: {error}") };
@@ -491,13 +526,64 @@ mod tests {
         usage.slots[Source::Codex.index()].reading = true;
         assert_eq!(usage.footer_text(), "Refreshing…");
     }
+    fn limit(name: &str, short: &str, percent: f64, week_share: Option<f64>) -> Pool {
+        Pool { name: name.into(), short: short.into(), used_percent: Some(percent), detail: "resets Thu 03:00".into(), resets_at: None, week_share }
+    }
+    /// The parts of a row's bar: (key name, width, colour).
+    fn parts(row: &Node, key: Key) -> Vec<(&'static str, f32, Color)> {
+        let track = row.children.iter().find(|c| c.key == key.child_text("track")).unwrap();
+        track.children.iter().map(|part| {
+            let name = ["model", "fill"].into_iter().find(|n| part.key == key.child_text(n)).unwrap();
+            let rustam_tree::SizeRule::Fixed(width) = part.size.w.rule else { panic!("a part has a fixed width") };
+            (name, width, part.style.fill.as_ref().unwrap().normal)
+        }).collect()
+    }
+    fn colour(percent: f64) -> Color { let [r, g, b] = level(percent); rgba(r, g, b) }
+    #[test]
+    fn the_week_bar_shows_fables_part_in_the_colour_of_its_own_level_and_the_rest_in_the_weeks() {
+        let pools = [limit(CLAUDE_WEEK, "Week", 67.0, None), limit("Claude — Fable week", "Fable", 82.0, Some(41.0))];
+        let key = Key::from_text("week");
+        let (_, week) = Usage::row(key, &pools[0], &pools);
+        assert_eq!(parts(&week, key), [("model", 41.0, colour(82.0)), ("fill", 24.0, colour(67.0))], "Fable's 41 of the week red (82% of its own limit), the other 26 yellow less the gap");
+        assert_eq!((colour(82.0), colour(67.0)), (rgba(229, 72, 77), rgba(232, 197, 71)));
+        let line = "Week 67% · Fable 82% of its limit (41% of the week)";
+        assert_eq!(week.behave.tooltip.as_deref(), Some(format!("{CLAUDE_WEEK}\n{line}\nresets Thu 03:00 · 33% remaining").as_str()));
+        let (_, fable) = Usage::row(key, &pools[1], &pools);
+        assert_eq!(parts(&fable, key), [("fill", 82.0, colour(82.0))], "Fable's own row stays: its own limit, one colour");
+        assert!(fable.behave.tooltip.as_deref().is_some_and(|t| t.contains(line)));
+        let mut usage = Usage::default();
+        usage.slots[0].pools = pools.to_vec();
+        assert_eq!(usage.tooltip(), format!("Claude\n{line}\nresets Thu 03:00"));
+    }
+    #[test]
+    fn the_levels_are_the_owners_quarters() {
+        for (percent, rgb) in [(0.0, [27, 167, 233]), (25.0, [27, 167, 233]), (25.5, [82, 200, 120]), (50.0, [82, 200, 120]), (50.5, [232, 197, 71]), (75.0, [232, 197, 71]), (75.5, [229, 72, 77]), (100.0, [229, 72, 77])] {
+            assert_eq!(level(percent), rgb, "{percent}%");
+        }
+    }
+    #[test]
+    fn the_ring_and_the_bar_are_the_week_with_or_without_a_five_hour_window() {
+        let week = limit(CLAUDE_WEEK, "Week", 40.0, None);
+        let five = limit("Claude — 5 hours", "5h", 90.0, None);
+        for pools in [vec![week.clone()], vec![five, week]] {
+            let arcs = arcs_of(&pools);
+            assert_eq!(arcs, [Arc { start: 0, len: 400, color: level(40.0) }], "{pools:?}");
+            let mut usage = Usage::default();
+            usage.slots[0].pools = pools.clone();
+            assert_eq!(usage.tooltip(), "Claude\nWeek 40%\nresets Thu 03:00", "no 5-hour words in the ring's tooltip");
+            let key = Key::from_text("week");
+            let (_, row) = Usage::row(key, pools.last().unwrap(), &pools);
+            assert_eq!(parts(&row, key), [("fill", 40.0, colour(40.0))]);
+        }
+        assert!(arcs_of(&[limit("Claude — 5 hours", "5h", 90.0, None)]).is_empty(), "a 5-hour window alone draws no ring");
+    }
     #[test]
     fn the_short_name_column_holds_the_longest_pool_name_whole() {
         // The column is a fixed width (the layout of a test has no fonts), and the names are measured with the font: the
         // widest short name, shaped at the row's 12 px, is not wider than the column. DejaVu Sans is wider than the usual
         // interface fonts, so a name that fits it fits them.
         let pool = Pool { name: "Claude+GPT week".into(), short: "Claude+GPT Week".into(), used_percent: Some(10.0), detail: String::new(), resets_at: None, week_share: None };
-        let (_, row) = Usage::row(Key::from_text("pool"), &pool);
+        let (_, row) = Usage::row(Key::from_text("pool"), &pool, &[]);
         let short = row.children.iter().find(|c| c.key == Key::from_text("pool").child_text("short")).unwrap();
         assert_eq!(short.size.w.rule, rustam_tree::SizeRule::Fixed(SHORT));
         if !std::path::Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
