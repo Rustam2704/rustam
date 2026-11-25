@@ -11,7 +11,7 @@ use super::text::TextMeasure;
 use super::view::{PROJECT_SCROLL, READER_SCROLL};
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarStop(usize), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, SettingsPrompt(usize), RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave, Key(KeyStep), Mods(Modifiers), ImportRetry, ImportQuit, TermPicture(std::path::PathBuf) }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Wheel(f64, f64, f64), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarStop(usize), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderScroll(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, AccountMenu, SettingsOpen, SettingsEmpty, SettingsPrompt(usize), RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave, Key(KeyStep), Mods(Modifiers), ImportRetry, ImportQuit, TermPicture(std::path::PathBuf) }
 /// A scripted left-button step in logical window coordinates; it goes through the same input route as the real pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PointerStep { Press, Move, Release }
@@ -127,6 +127,14 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
             ["open-session", id] if rustam_proto::names::valid_id(id) => Ok(ScriptAction::OpenSession(id.to_string())),
             ["open-session", id] => Err(format!("invalid session id: {id}")),
             ["scroll-projects", n] => n.parse().map(ScriptAction::ScrollProjects).map_err(|_| format!("invalid scroll amount: {n}")),
+            // `wheel X,Y,DY`: the wheel at X, Y (logical points) moves DY pixels, as a touchpad's scroll there.
+            ["wheel", xyd] => {
+                let mut parts = xyd.split(',').map(str::parse::<f64>);
+                match (parts.next(), parts.next(), parts.next(), parts.next()) {
+                    (Some(Ok(x)), Some(Ok(y)), Some(Ok(dy)), None) => Ok(ScriptAction::Wheel(x, y, dy)),
+                    _ => Err(format!("wheel requires X,Y,DY: {xyd}")),
+                }
+            }
             ["hover", xy] => { let (x, y) = xy.split_once(',').ok_or("hover requires X,Y")?; Ok(ScriptAction::Hover(x.parse().map_err(|_| "invalid hover X")?, y.parse().map_err(|_| "invalid hover Y")?)) },
             // `compose-press DX,DY` / `compose-move DX,DY` / `compose-release DX,DY`: the pointer at DX, DY logical points from
             // the top left of the reader composer's text.
@@ -391,6 +399,10 @@ impl Ui {
                 let p = Point { x: item.rect.x + 8, y: item.rect.y + 8 };
                 let out = self.state.tree.wheel(&self.laid, p, 0, dy);
                 self.apply(out, cx)
+            }
+            ScriptAction::Wheel(x, y, dy) => {
+                self.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: 0.0, horizontal_pixels: 0.0, vertical_pixels: dy }, cx);
+                (0, 0)
             }
             ScriptAction::Hover(x, y) => { let p = self.point(f64::from(x), f64::from(y)); self.tip_moved(p, cx); let out = self.state.tree.pointer_move(&self.laid, p); self.set_cursor(out.cursor, cx); self.apply(out, cx) }
             ScriptAction::Toast(text) => { self.toast(text, cx); (0, 0) }

@@ -4,8 +4,10 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+mod bars;
 mod draw;
 mod input;
+pub use bars::{bars_frame, BarPaint, Bars};
 pub use draw::{anim_rects, diff, paint, Painter};
 pub use input::{hit, reconcile, tooltip_at, Action, Button, KeyInput, Outcome, OverlayId, TreeState};
 
@@ -444,6 +446,8 @@ pub struct Laid {
     pub modal_top: Option<usize>,
     pub hit_bins: BTreeMap<i32, Vec<usize>>,
     pub hit_global: Vec<usize>,
+    /// What each scroll node's bar draws now, by the node's key (`bars_frame` puts it here; the layout leaves it empty).
+    pub bars: BTreeMap<Key, BarPaint>,
 }
 impl Laid {
     pub fn get(&self, key: Key) -> Option<&Item> {
@@ -497,6 +501,19 @@ pub fn layout(
     measure: &dyn Measure,
     scroll: &ScrollOffsets,
 ) -> Laid {
+    let mut laid = place_all(root, window, scale120, measure, scroll, None);
+    draw::resolve(&mut laid, root, &TreeState::default());
+    laid
+}
+
+fn place_all(
+    root: &Node,
+    window: SizePx,
+    scale120: u32,
+    measure: &dyn Measure,
+    scroll: &ScrollOffsets,
+    bars: Option<&Bars>,
+) -> Laid {
     let bounds = RectPx {
         x: 0,
         y: 0,
@@ -507,15 +524,15 @@ pub fn layout(
         scale120,
         measure,
         scroll,
+        bars,
         window: bounds,
         laid: Laid::default(),
     };
     ctx.place(root, bounds, bounds, None, &mut Vec::new());
-    let mut laid = ctx.laid;
-    draw::resolve(&mut laid, root, &TreeState::default());
-    laid
+    ctx.laid
 }
 
+/// The layout with the window's state: its scroll offsets, and its bars' width (a bar the pointer is over is wider).
 pub fn layout_with_state(
     root: &Node,
     window: SizePx,
@@ -523,7 +540,7 @@ pub fn layout_with_state(
     measure: &dyn Measure,
     state: &TreeState,
 ) -> Laid {
-    let mut laid = layout(root, window, scale120, measure, &state.scroll);
+    let mut laid = place_all(root, window, scale120, measure, &state.scroll, Some(&state.bars));
     draw::resolve(&mut laid, root, state);
     laid
 }
@@ -532,6 +549,7 @@ struct Context<'a> {
     scale120: u32,
     measure: &'a dyn Measure,
     scroll: &'a ScrollOffsets,
+    bars: Option<&'a Bars>,
     window: RectPx,
     laid: Laid,
 }
@@ -1249,31 +1267,39 @@ impl Context<'_> {
         let vertical = !matches!(spec.axis, ScrollAxis::Horizontal);
         let viewport = if vertical { inner.h } else { inner.w };
         let total = if vertical { content.h } else { content.w };
-        // The bar is there only when there is something to scroll (GTK's automatic scrollbar of the old hub).
+        // The bar is there only when there is something to scroll (GTK's automatic scrollbar of the old hub). Its items
+        // are what takes the pointer: across the axis the overlay indicator's widget (thin, or wide while the pointer
+        // is over it, `bars::widget_width`), along it the trough, 9 px from both ends; the slider at least 40 px long.
+        // What it draws is `bars_frame`'s.
         if spec.bar && total > viewport {
             let pos = if vertical { offset.y } else { offset.x };
+            let over = self.bars.is_some_and(|b| b.is_over(node.key));
+            let across = self.px(bars::widget_width(over));
+            let end = self.px(bars::END_MARGIN);
+            let lane = (viewport - 2 * end).max(0);
             let track = if vertical {
                 RectPx {
-                    x: inner.right().saturating_sub(4.min(inner.w)),
-                    y: inner.y,
-                    w: 4.min(inner.w),
-                    h: inner.h,
+                    x: inner.right().saturating_sub(across.min(inner.w)),
+                    y: inner.y + end.min(inner.h / 2),
+                    w: across.min(inner.w),
+                    h: lane,
                 }
             } else {
                 RectPx {
-                    x: inner.x,
-                    y: inner.bottom().saturating_sub(4.min(inner.h)),
-                    w: inner.w,
-                    h: 4.min(inner.h),
+                    x: inner.x + end.min(inner.w / 2),
+                    y: inner.bottom().saturating_sub(across.min(inner.h)),
+                    w: lane,
+                    h: across.min(inner.h),
                 }
             };
             let thumb_len = if total <= 0 {
-                viewport
+                lane
             } else {
-                ((i64::from(viewport) * i64::from(viewport)) / i64::from(total)) as i32
+                ((i64::from(lane) * i64::from(viewport)) / i64::from(total)) as i32
             }
-            .clamp(0, viewport);
-            let travel = viewport - thumb_len;
+            .max(self.px(bars::MIN_LEN))
+            .clamp(0, lane);
+            let travel = lane - thumb_len;
             let shift = if total <= viewport {
                 0
             } else {

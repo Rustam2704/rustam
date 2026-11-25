@@ -59,6 +59,8 @@ pub struct TreeState {
     last_click: Option<(Key, Duration)>,
     /// The scroll thumb held by the pointer: the pointer takes the events until the button goes up.
     bar_drag: Option<BarDrag>,
+    /// The scroll nodes' bars: shown, swelled, fading (`bars.rs`).
+    pub bars: crate::Bars,
 }
 /// A held scroll thumb: the scroll node it belongs to and where on the thumb (along the bar) the pointer took it.
 #[derive(Clone, Copy, Debug)]
@@ -175,6 +177,10 @@ fn active<'a>(laid: &'a Laid, chain: &[Key], test: impl Fn(&Item) -> bool) -> Op
         .find(|item| !item.behave.disabled && test(item))
 }
 impl TreeState {
+    /// The scroll node whose thumb the pointer holds.
+    pub fn held_bar(&self) -> Option<Key> {
+        self.bar_drag.map(|d| d.scroll)
+    }
     pub fn set_focus_fallback(&mut self, key: Key) {
         self.focus_fallback = Some(key);
     }
@@ -211,11 +217,13 @@ impl TreeState {
     }
     /// The offset (along the bar's axis) at which the thumb starts at `start`.
     fn offset_at_thumb(laid: &Laid, scroll: Key, bar: &Bar, start: i32) -> Option<i32> {
-        let content = laid.get(scroll)?.content_size?;
-        let (track_start, viewport) = bar.along(bar.track);
+        let item = laid.get(scroll)?;
+        let (content, seen) = (item.content_size?, item.scroll_viewport?);
+        // The trough is shorter than the view (its ends' margins): the thumb's travel stands for the scroll's range.
+        let (track_start, lane) = bar.along(bar.track);
         let (_, thumb_len) = bar.along(bar.thumb);
-        let total = if bar.vertical { content.h } else { content.w };
-        let travel = viewport - thumb_len;
+        let (total, viewport) = if bar.vertical { (content.h, seen.h) } else { (content.w, seen.w) };
+        let travel = lane - thumb_len;
         if travel <= 0 || total <= viewport {
             return None;
         }
@@ -252,7 +260,9 @@ impl TreeState {
             self.bar_drag = Some(BarDrag { scroll, grab: pointer - thumb_start });
             return true;
         }
-        let (_, page) = bar.along(bar.track);
+        // A page is the view (the adjustment's page size), not the trough.
+        let Some(seen) = laid.get(scroll).and_then(|i| i.scroll_viewport) else { return true };
+        let page = if bar.vertical { seen.h } else { seen.w };
         let previous = self.scroll.get(&scroll).copied().unwrap_or_default();
         let along = if bar.vertical { previous.y } else { previous.x };
         let page = if pointer < thumb_start { -page } else { page };

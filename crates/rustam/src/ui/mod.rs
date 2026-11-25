@@ -570,6 +570,7 @@ impl Ui {
         self.stats.marked_area.fetch_add(area, Ordering::Relaxed);
         self.laid = next;
         reconcile(&mut self.state.tree, &self.laid);
+        node_host::bars_frame(&mut self.state.tree, &mut self.laid, self.state.scale120, cx);
         self.place_pane(cx);
         self.reader_ime(cx);
         self.dialog_ime(cx);
@@ -779,7 +780,11 @@ impl Ui {
             // over the terminal the text bar, as over VTE's view in the old hub
             if pointer { self.set_cursor(Cursor::Text, cx); }
             self.with_pane(cx, |pane, cx| pane.event(for_pane, cx));
-            if routed.is_some_and(|r| r.entered) { let out = self.state.tree.pointer_leave(&self.laid); self.apply(out, cx); }
+            if routed.is_some_and(|r| r.entered) {
+                let out = self.state.tree.pointer_leave(&self.laid);
+                self.apply(out, cx);
+                self.bars_pointer(&InputEvent::PointerLeave, cx);
+            }
             // Leaving the window also clears the tree's hover.
             if !matches!(ev, InputEvent::PointerLeave) { return; }
         }
@@ -792,6 +797,7 @@ impl Ui {
             self.set_cursor(out.cursor, cx);
             let scrolled = out.changed && matches!(ev, InputEvent::Wheel { .. });
             self.apply(out, cx);
+            self.bars_pointer(&ev, cx);
             // A drag of a selection goes on when the wheel moved the text under the still pointer: the pointer's place is sent
             // again (as GTK's window does after a layout, `gdk_surface_request_motion`), and the drag's own step takes it (the
             // wheel's event carries the pointer's place).
@@ -813,6 +819,15 @@ impl Ui {
             _ => Outcome::default(),
         };
         self.apply(out, cx);
+    }
+    /// The pointer's part for the scroll bars: a move over a list shows its bar, near its edge swells it (a new width of
+    /// what takes the pointer: the tree is laid out again); what changed of the bars is marked.
+    fn bars_pointer(&mut self, ev: &InputEvent, cx: &mut Cx) {
+        if node_host::bars_pointer(&mut self.state.tree, &self.laid, ev, self.state.scale120, cx.now()) {
+            self.rebuild(cx);
+        } else {
+            node_host::bars_frame(&mut self.state.tree, &mut self.laid, self.state.scale120, cx);
+        }
     }
     /// The terminal has the keyboard only when the window has it AND the focus inside the window is in the terminal.
     /// `Ui` owns the focus inside the window, so it tells the node the product of the two, and only when it changes:
@@ -911,6 +926,7 @@ impl Content for Ui {
         self.players.tick(now, cx);
         self.touch_tick(now, cx);
         self.with_pane(cx, |pane, cx| pane.tick(now, cx));
+        node_host::bars_frame(&mut self.state.tree, &mut self.laid, self.state.scale120, cx);
     }
     /// The loop's one exact-time slot may be the script's, the node's or the toasts': whoever's time has come is served,
     /// and the later time of the other is asked for again.
@@ -928,13 +944,17 @@ impl Content for Ui {
         self.reader_edge(now, cx);
         self.overview_edge(now, cx);
         if self.save_timer(now) { self.rebuild(cx); }
+        // a bar's fade out whose time came
+        node_host::bars_frame(&mut self.state.tree, &mut self.laid, self.state.scale120, cx);
         self.sync_pane_focus(cx);
         self.ask_save_time(cx);
     }
     fn dues(&self) -> crate::app::Dues { crate::app::Dues::Full(self.due()) }
-    /// The window's frame ticks are the films', the list's glide and the node's (a taken frame, its glide).
+    /// The window's frame ticks are the films', the list's glide, the scroll bars' transitions and the node's (a taken
+    /// frame, its glide).
     fn ticks(&self) -> crate::app::Dues {
-        node_host::ticks(&self.players, self.pane.as_ref().map(|open| &open.pane), self.glide_due())
+        let own = self.glide_due().into_iter().chain(self.state.tree.bars.tick_due()).min();
+        node_host::ticks(&self.players, self.pane.as_ref().map(|open| &open.pane), own)
     }
     fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]) {
         let rects: Vec<RectPx> = damage.iter().copied().map(tree_rect).collect();
@@ -1185,7 +1205,7 @@ mod tests {
         assert!(!marks.is_empty() && marks.iter().all(|m| m.y0 >= first.y && m.y1 <= second.bottom()), "{marks:?}");
     }
     #[test]
-    fn script_and_pointer_hover_mark_and_lighten_the_scroll_thumb() {
+    fn the_pointer_shows_the_project_lists_bar_swells_it_at_the_edge_and_lightens_the_thumb_under_it() {
         let now = Instant::now();
         let mut ui = Ui::new_at(Model::sample(), Arc::new(UiStats::default()), Arc::default(), Vec::new(), now);
         let mut cx = Cx::new(now);
@@ -1195,20 +1215,27 @@ mod tests {
         let scroll = ui.laid.index.get(&PROJECT_SCROLL).copied();
         let key = ui.laid.items.iter().find(|i| i.parent == scroll && i.kind_tag == rustam_tree::KindTag::ScrollThumb).expect("the project list scrolls").key;
         let thumb = ui.laid.get(key).expect("the project list scrolls").rect;
-        let (x, y) = (thumb.x + thumb.w / 2, thumb.y + thumb.h / 2);
-        let normal = ui.laid.get(key).unwrap().fill;
-        let marked = ui.run_step(ScriptAction::Hover(x, y), &mut cx);
-        assert!(marked.0 > 0 && marked.1 > 0, "the script reports the thumb's repaint: {marked:?}");
+        assert!(ui.laid.bars.is_empty() && ui.state.tree.bars.tick_due().is_none(), "an idle list shows no bar and ticks nothing");
+        // a move over the list, away from its edge: the bar fades in, thin (3 px, 4 px from the edge), 20 % white
+        ui.event(InputEvent::PointerMove { x: f64::from(thumb.x - 80), y: f64::from(thumb.y + 5) }, &mut cx);
+        let t = now + Duration::from_millis(300);
+        cx.set_now(t);
+        ui.tick(t, &mut cx);
+        let paint = ui.laid.bars[&PROJECT_SCROLL];
+        let edge = ui.laid.get(PROJECT_SCROLL).unwrap().inner.right();
+        assert_eq!((paint.slider.x, paint.slider.w, paint.slider_color.a), (edge - 7, 3, 51));
+        assert!(cx.take_marks(full).iter().any(|m| m.x1 == edge), "the bar's place is repainted");
+        // on the thumb: over (wide, what takes the pointer is 24 px) and under the pointer (40 %)
+        ui.event(InputEvent::PointerMove { x: f64::from(thumb.x + thumb.w / 2), y: f64::from(thumb.y + thumb.h / 2) }, &mut cx);
         assert_eq!(ui.state.tree.hover, Some(key));
-        assert_eq!(cx.take_marks(full), vec![app_rect(thumb)]);
-        let hovered = ui.laid.get(key).unwrap().fill;
-        assert_ne!(hovered, normal, "the hovered thumb is lighter");
-        ui.event(InputEvent::PointerMove { x: 100.0, y: 100.0 }, &mut cx);
-        cx.take_marks(full);
-        ui.event(InputEvent::PointerMove { x: f64::from(x), y: f64::from(y) }, &mut cx);
-        assert_eq!(ui.state.tree.hover, Some(key));
-        assert_eq!(ui.laid.get(key).unwrap().fill, hovered);
-        assert!(cx.take_marks(full).contains(&app_rect(thumb)), "the real pointer repaints the thumb too");
+        assert_eq!(ui.laid.get(key).unwrap().rect.w, 24);
+        let t = t + Duration::from_millis(200);
+        cx.set_now(t);
+        ui.tick(t, &mut cx);
+        let paint = ui.laid.bars[&PROJECT_SCROLL];
+        assert_eq!((paint.slider.x, paint.slider.w, paint.slider_color.a, paint.trough_color.a), (edge - 16, 8, 102, 26));
+        // over it never fades: no time is held for it
+        assert_eq!(ui.state.tree.bars.due(None), None);
     }
     #[test]
     fn pressing_moving_and_releasing_on_the_scroll_thumb_scrolls_the_project_list_and_a_track_press_pages_it() {

@@ -390,13 +390,21 @@ mod tests {
         ui.touch_tick(t0 + Duration::from_millis(16), &mut cx);
         let glide = ui.glide_due().expect("the glide holds its next tick");
         let films = ui.players.due();
-        assert_eq!(ui.ticks(), Dues::of([Some(glide), films].into_iter().flatten()));
+        // the list's bar fades in as the glide scrolls it: its frames are the window's too
+        let bar = ui.state.tree.bars.tick_due();
+        assert!(bar.is_some());
+        assert_eq!(ui.ticks(), Dues::of([Some(glide), films, bar].into_iter().flatten()));
         let at = spot(&ui);
         finger(&mut ui, &mut cx, TouchPhase::Down, at, 500, t0 + Duration::from_millis(20));
         assert_eq!(ui.glide_due(), None);
-        assert_eq!(ui.ticks(), Dues::Full(ui.players.due()), "only the films' tick is left");
-        // With the films frozen nothing ticks at all.
+        let bar = ui.state.tree.bars.tick_due();
+        assert_eq!(ui.ticks(), Dues::of([ui.players.due(), bar].into_iter().flatten()), "only the films' and the bar's fade are left");
+        // With the films frozen and the bar's fade in done nothing ticks at all.
         ui.players.sync(&[], t0 + Duration::from_millis(30), &mut cx);
+        // (the fade in takes 1 s; the fade out is a timer 2 s after the scroll, not a tick)
+        let later = cx.now() + Duration::from_millis(1500);
+        cx.set_now(later);
+        ui.tick(later, &mut cx);
         assert_eq!(ui.ticks(), Dues::Full(None));
     }
     #[test]

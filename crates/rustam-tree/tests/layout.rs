@@ -397,8 +397,9 @@ fn scroll_clamps_reports_size_and_thumb() {
         .iter()
         .find(|i| i.kind_tag == KindTag::ScrollThumb)
         .unwrap();
-    assert_eq!(thumb.rect.h, 50);
-    assert_eq!(thumb.rect.y, 50);
+    // the trough is the view less 9 at both ends (82); the thumb its half, at the end of it
+    assert_eq!(thumb.rect.h, 41);
+    assert_eq!(thumb.rect.y, 9 + 41);
     assert_eq!(
         laid.items
             .iter()

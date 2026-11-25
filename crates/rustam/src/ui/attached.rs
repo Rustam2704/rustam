@@ -94,6 +94,7 @@ impl Attached {
         let marked = node_host::mark_moved(&self.laid, &next, cx);
         self.laid = next;
         reconcile(&mut self.tree, &self.laid);
+        node_host::bars_frame(&mut self.tree, &mut self.laid, self.scale120, cx);
         self.place_pane(cx);
         marked
     }
@@ -131,7 +132,7 @@ impl Attached {
     }
     /// The earliest time of the window's three owners of the loop's slot.
     fn due(&self) -> Option<Instant> {
-        self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).min()
+        self.schedule.due().into_iter().chain(self.pane_due).chain(self.toasts.due()).chain(self.tree.bars.due(self.tree.held_bar())).min()
     }
     fn close_menu(&mut self, cx: &mut Cx) -> bool {
         if self.menu.take().is_none() { return false; }
@@ -172,7 +173,7 @@ impl Attached {
         let leave = matches!(ev, InputEvent::PointerLeave);
         if routed.node {
             self.with_pane(cx, |pane, cx| pane.event(ev.clone(), cx));
-            if routed.entered { let out = self.tree.pointer_leave(&self.laid); self.apply(out, cx); }
+            if routed.entered { let out = self.tree.pointer_leave(&self.laid); self.apply(out, cx); self.bars_pointer(&InputEvent::PointerLeave, cx); }
             // Leaving the window also clears the tree's hover.
             if !leave { return; }
         }
@@ -181,7 +182,19 @@ impl Attached {
         // Over an open menu: its items' hover and press, the wheel moves its items (the same steps as `Ui`'s).
         // The tree names the pointer's shape over its own nodes (a menu item, a toast: the arrow), as in `Ui`: without
         // it the text bar of the terminal's last move stayed over the menu.
-        if let Some(out) = node_host::tree_pointer(&mut self.tree, &self.laid, &ev, self.scale120, cx.now().saturating_duration_since(self.started)) { cx.cursor(out.cursor); self.apply(out, cx); }
+        if let Some(out) = node_host::tree_pointer(&mut self.tree, &self.laid, &ev, self.scale120, cx.now().saturating_duration_since(self.started)) {
+            cx.cursor(out.cursor);
+            self.apply(out, cx);
+            self.bars_pointer(&ev, cx);
+        }
+    }
+    /// The pointer's part for the scroll bars of the menu, as in `Ui`.
+    fn bars_pointer(&mut self, ev: &InputEvent, cx: &mut Cx) {
+        if node_host::bars_pointer(&mut self.tree, &self.laid, ev, self.scale120, cx.now()) {
+            self.rebuild(cx);
+        } else {
+            node_host::bars_frame(&mut self.tree, &mut self.laid, self.scale120, cx);
+        }
     }
     /// One step of `--script` in this window: the steps that act on a terminal (`term-text`, `press`/`move`/`release`,
     /// `hover`, `term-menu`, `menu-item`, `menu-close`, `toast`, `wait`); any other step names a part of the hub's window
@@ -238,6 +251,7 @@ impl Content for Attached {
     fn tick(&mut self, now: Instant, cx: &mut Cx) {
         self.players.tick(now, cx);
         self.with_pane(cx, |pane, cx| pane.tick(now, cx));
+        node_host::bars_frame(&mut self.tree, &mut self.laid, self.scale120, cx);
     }
     fn timer(&mut self, now: Instant, cx: &mut Cx) {
         if let Some(action) = self.schedule.take_due(now) {
@@ -246,10 +260,11 @@ impl Content for Attached {
         }
         if node_host::node_due(&mut self.pane_due, now) { self.with_pane(cx, |pane, cx| pane.timer(now, cx)); }
         if self.toasts.expire(now) { self.rebuild(cx); }
+        node_host::bars_frame(&mut self.tree, &mut self.laid, self.scale120, cx);
     }
     fn dues(&self) -> Dues { Dues::Full(self.due()) }
     /// The window's frame ticks are the films' and the node's, as in `Ui` (`node_host::ticks`).
-    fn ticks(&self) -> Dues { node_host::ticks(&self.players, Some(&self.pane), None) }
+    fn ticks(&self) -> Dues { node_host::ticks(&self.players, Some(&self.pane), self.tree.bars.tick_due()) }
     fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]) {
         let rects: Vec<RectPx> = damage.iter().copied().map(tree_rect).collect();
         let mut painter = CanvasPainter::new(canvas, &mut self.players, Some((self.tree_id, &mut self.pane)), None);

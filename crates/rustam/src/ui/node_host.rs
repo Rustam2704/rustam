@@ -251,6 +251,25 @@ pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, s
     })
 }
 
+/// The tree's scroll bars taken to the pass's time (`rustam_tree::bars_frame`): a moved offset shows its bar, a fade out
+/// whose time came starts, and what changed of them is marked. After every layout, frame tick and timer of the window.
+pub(super) fn bars_frame(tree: &mut TreeState, laid: &mut Laid, scale120: u32, cx: &mut Cx) {
+    for r in rustam_tree::bars_frame(tree, laid, scale120, cx.now()) { cx.mark(app_rect(r)); }
+}
+
+/// A pointer event's part for the scroll bars (`TreeState::bars_pointer`): `true` when a bar's "over" changed, so the
+/// width of what takes the pointer did and the window lays the tree out again.
+pub(super) fn bars_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, scale120: u32, now: Instant) -> bool {
+    let point = match *ev {
+        InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } | InputEvent::PointerButton { x, y, .. } => {
+            Some(device_point(x, y, scale120))
+        }
+        InputEvent::PointerLeave => None,
+        _ => return false,
+    };
+    tree.bars_pointer(laid, point, scale120, now)
+}
+
 /// A point of the window (logical) in the tree's device pixels.
 pub(super) fn device_point(x: f64, y: f64, scale120: u32) -> Point {
     let s = f64::from(scale120) / 120.0;
