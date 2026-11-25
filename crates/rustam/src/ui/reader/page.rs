@@ -3,7 +3,7 @@
 use super::*;
 
 fn name_of(role: Role) -> Option<&'static str> {
-    match role { Role::User => Some("You"), Role::Assistant => Some("Claude"), Role::ToolResult => Some("Tool output"), Role::System => Some("System"), Role::Summary => Some("Summary"), Role::Tool => None }
+    match role { Role::User => Some("You"), Role::Assistant => Some("Claude"), Role::ToolResult => Some("Tool output"), Role::System => Some("System"), Role::Summary => Some("Summary"), Role::Output => Some("Output"), Role::Tool => None }
 }
 fn label_color(role: Role) -> Color {
     match role { Role::User => ACCENT, Role::Assistant => TEXT, _ => MUTED }
