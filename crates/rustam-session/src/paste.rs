@@ -38,6 +38,14 @@ pub struct Step {
     pub answers: Vec<(u64, Pasted)>,
 }
 
+impl Step {
+    /// A text of a connection other than `view` went to the program in this step: the view is told
+    /// (`Message::TextPasted`), so it shows the bottom of its terminal as after a paste of its own.
+    pub fn tells_view(&self, view: Option<u64>) -> bool {
+        view.is_some_and(|view| self.answers.iter().any(|(from, answer)| *from != view && answer.refused.is_none()))
+    }
+}
+
 fn done(id: u64) -> Pasted {
     Pasted { id, refused: None }
 }
@@ -184,6 +192,16 @@ mod tests {
         bytes.extend(text);
         bytes.extend("\x1b[C".repeat(n).into_bytes());
         bytes
+    }
+
+    #[test]
+    fn the_view_hears_of_a_text_of_another_client_that_went_in() {
+        let step = |answers: Vec<(u64, Pasted)>| Step { bytes: Vec::new(), answers };
+        assert!(step(vec![(OBSERVER, done(1))]).tells_view(Some(VIEW)), "`rustam-ctl paste` went in");
+        assert!(!step(vec![(VIEW, done(1))]).tells_view(Some(VIEW)), "the view's own: its `Pasted` tells it");
+        assert!(!step(vec![(OBSERVER, refused(1, EXITED))]).tells_view(Some(VIEW)), "a refusal moved nothing");
+        assert!(!step(vec![(OBSERVER, done(1))]).tells_view(None), "no view connected");
+        assert!(step(vec![(VIEW, done(1)), (OBSERVER, done(2))]).tells_view(Some(VIEW)));
     }
 
     #[test]

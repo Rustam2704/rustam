@@ -11,8 +11,9 @@
 //!   preview (`Editor::commit_preedit`), with the spaces Claude Code puts around dictated words;
 //! - Esc, or the keyboard leaving the field, discards the hold: nothing is inserted.
 //!
-//! Who owns what: one hold at a time is `Voice::running`, and its field is named by session, set and question, not by
-//! a place in a list. The worker thread of the hold only sends events; they reach the loop through a channel and are
+//! Who owns what: one hold at a time is `Voice::running`, and its field is named by session and `Target` (a set's id and
+//! question, or the lasting number of one of the owner's own cards), not by a place in a list: a card removed meanwhile
+//! does not send the words into another field, and removing the hold's own card discards it. The worker thread of the hold only sends events; they reach the loop through a channel and are
 //! applied in `Ui::take_voice`, tagged with the hold's number so that a discarded hold's late events change nothing.
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -21,7 +22,8 @@ use calloop::LoopHandle;
 use calloop::channel::{Event as Msg, Sender, channel};
 use rustam_edit::{Editor, Move};
 use rustam_voice::{Breaker, Env, Event, Hold, Mic};
-use super::{Shown, Spot};
+use super::Spot;
+use crate::ui::lines::LinesField;
 use crate::app::Cx;
 use crate::ui::Ui;
 use crate::wl::Win;
@@ -43,12 +45,15 @@ type Sink = Box<dyn Fn(Event) + Send>;
 /// Starts a hold for a project folder; the real one opens the microphone and connects.
 type Starter = Box<dyn FnMut(Option<&Path>, Sink) -> Box<dyn Dictation>>;
 
+/// The field a hold speaks into, within its session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Target { Answer { set: String, question: usize }, Own(u64) }
+
 struct Running {
     serial: u64,
     hold: Box<dyn Dictation>,
     session: String,
-    set: String,
-    question: usize,
+    target: Target,
     /// A space goes before / after the dictated words (what stood beside the caret when the hold began).
     lead: bool,
     tail: bool,
@@ -114,7 +119,27 @@ fn spaces(editor: &Editor) -> (bool, bool) {
 }
 
 impl super::Questions {
-    fn shown_by_id(&mut self, session: &str, set: &str) -> Option<&mut Shown> { self.sets.get_mut(session)?.iter_mut().find(|s| s.set.id == set) }
+    /// The lasting name of the field at a place of the panel.
+    fn target_of(&self, session: &str, spot: Spot) -> Option<Target> {
+        match spot {
+            Spot::Field(k, q) => Some(Target::Answer { set: self.list(session).get(k)?.set.id.clone(), question: q }),
+            Spot::Own(n) => Some(Target::Own(n)),
+            _ => None,
+        }
+    }
+    /// The field a target names, and that its draft has changed (`touch`).
+    fn target_field(&mut self, session: &str, target: &Target) -> Option<&mut LinesField> {
+        match target {
+            Target::Answer { set, question } => self.sets.get_mut(session)?.iter_mut().find(|s| s.set.id == *set)?.cards.get_mut(*question).map(|c| &mut c.field),
+            Target::Own(n) => self.own.get_mut(session)?.field_mut(*n),
+        }
+    }
+    fn target_touch(&mut self, session: &str, target: &Target) {
+        match target {
+            Target::Answer { set, .. } => if let Some(shown) = self.sets.get_mut(session).and_then(|l| l.iter_mut().find(|s| s.set.id == *set)) { shown.dirty = true; },
+            Target::Own(_) => if let Some(own) = self.own.get_mut(session) { own.dirty = true; },
+        }
+    }
 }
 
 impl Ui {
@@ -122,7 +147,7 @@ impl Ui {
     pub(super) fn voice_event(&mut self, session: &str, ev: &InputEvent, cx: &mut Cx) -> bool {
         match ev {
             InputEvent::Key { keysym, mods, pressed, repeat, .. } if self.ask_keys() => {
-                let Some(Spot::Field(k, q)) = self.questions.focus else { return false };
+                let Some(spot) = self.questions.focus.filter(|s| s.is_field()) else { return false };
                 if self.questions.voice.running.is_some() {
                     // The keys are the hold's until it ends: Space up finishes it, Esc discards it, nothing is typed over the preview.
                     match (*keysym, *pressed) {
@@ -134,13 +159,13 @@ impl Ui {
                 }
                 let plain = !mods.ctrl && !mods.alt && !mods.logo && !mods.shift;
                 if *keysym != SPACE || !plain {
-                    if *pressed && std::mem::take(&mut self.questions.voice.pending) { self.voice_type_space(session, k, q, cx); }
+                    if *pressed && std::mem::take(&mut self.questions.voice.pending) { self.voice_type_space(session, spot, cx); }
                     return false;
                 }
                 match (*pressed, *repeat) {
                     (true, false) => self.questions.voice.pending = true,
-                    (true, true) => if std::mem::take(&mut self.questions.voice.pending) { self.voice_begin(session, k, q, cx); },
-                    (false, _) => if std::mem::take(&mut self.questions.voice.pending) { self.voice_type_space(session, k, q, cx); self.rebuild(cx); },
+                    (true, true) => if std::mem::take(&mut self.questions.voice.pending) { self.voice_begin(session, spot, cx); },
+                    (false, _) => if std::mem::take(&mut self.questions.voice.pending) { self.voice_type_space(session, spot, cx); self.rebuild(cx); },
                 }
                 true
             }
@@ -148,16 +173,16 @@ impl Ui {
         }
     }
     /// The tap: one space, typed as the key would have typed it.
-    fn voice_type_space(&mut self, session: &str, k: usize, q: usize, cx: &mut Cx) {
-        let Some(card) = self.questions.card_mut(session, k, q) else { return };
-        if card.field.key(SPACE, SPACE, Modifiers::default(), Some(" "), cx) && let Some(shown) = self.questions.shown_mut(session, k) { shown.dirty = true; }
+    fn voice_type_space(&mut self, session: &str, spot: Spot, cx: &mut Cx) {
+        let Some(field) = self.questions.field_mut(session, spot) else { return };
+        if field.key(SPACE, SPACE, Modifiers::default(), Some(" "), cx) { self.questions.touch(session, spot); }
     }
-    fn voice_begin(&mut self, session: &str, k: usize, q: usize, cx: &mut Cx) {
-        let Some(set) = self.questions.list(session).get(k).map(|s| s.set.id.clone()) else { return };
+    fn voice_begin(&mut self, session: &str, spot: Spot, cx: &mut Cx) {
+        let Some(target) = self.questions.target_of(session, spot) else { return };
         let project = self.model.projects.iter().find(|p| p.id == self.state.selected_project).map(|p| PathBuf::from(&p.path));
-        let Some(card) = self.questions.card_mut(session, k, q) else { return };
-        let (lead, tail) = spaces(&card.field.editor);
-        card.field.editor.set_preedit(LISTENING, None);
+        let Some(field) = self.questions.target_field(session, &target) else { return };
+        let (lead, tail) = spaces(&field.editor);
+        field.editor.set_preedit(LISTENING, None);
         let voice = &mut self.questions.voice;
         voice.serial += 1;
         let serial = voice.serial;
@@ -166,7 +191,7 @@ impl Ui {
             None => Box::new(|_| {}),
         };
         let hold = (voice.start)(project.as_deref(), sink);
-        voice.running = Some(Running { serial, hold, session: session.to_owned(), set, question: q, lead, tail, released: false });
+        voice.running = Some(Running { serial, hold, session: session.to_owned(), target, lead, tail, released: false });
         self.rebuild(cx);
     }
     /// The keyboard left the window: Space counts as released. A hold ends as a release does; a tap in waiting types nothing.
@@ -181,20 +206,25 @@ impl Ui {
     pub(super) fn voice_cancel(&mut self) {
         self.questions.voice.pending = false;
         let Some(run) = self.questions.voice.running.take() else { return };
-        if let Some(card) = self.questions.shown_by_id(&run.session, &run.set).and_then(|s| s.cards.get_mut(run.question)) { card.field.editor.clear_preedit(); }
+        if let Some(field) = self.questions.target_field(&run.session, &run.target) { field.editor.clear_preedit(); }
+    }
+    /// The owner's card `n` of the session goes: a hold speaking into it is discarded with it.
+    pub(super) fn voice_card_gone(&mut self, session: &str, n: u64) {
+        let into = self.questions.voice.running.as_ref().is_some_and(|r| r.session == session && r.target == Target::Own(n));
+        if into { self.voice_cancel(); }
     }
     /// What the hold's thread said since the loop last woke.
     pub(in crate::ui) fn take_voice(&mut self, cx: &mut Cx) {
         let events = std::mem::take(&mut *self.questions.voice.inbox.borrow_mut());
         for (serial, event) in events {
             let Some(run) = self.questions.voice.running.as_ref().filter(|r| r.serial == serial) else { continue };
-            let (session, set, question) = (run.session.clone(), run.set.clone(), run.question);
+            let (session, target) = (run.session.clone(), run.target.clone());
             let (lead, tail) = (if run.lead { " " } else { "" }, if run.tail { " " } else { "" });
             let (said, error) = match event {
                 Event::Level(_) => continue,
                 Event::Interim(text) => {
                     let shown = if text.is_empty() { LISTENING.to_owned() } else { format!("{lead}{text}") };
-                    if let Some(card) = self.questions.shown_by_id(&session, &set).and_then(|s| s.cards.get_mut(question)) { card.field.editor.set_preedit(&shown, None); }
+                    if let Some(field) = self.questions.target_field(&session, &target) { field.editor.set_preedit(&shown, None); }
                     self.rebuild(cx);
                     continue;
                 }
@@ -202,17 +232,16 @@ impl Ui {
                 Event::Failed { message, salvaged } => (salvaged, Some(message)),
             };
             self.questions.voice.running = None;
-            if let Some(shown) = self.questions.shown_by_id(&session, &set) && let Some(card) = shown.cards.get_mut(question) {
-                match said {
-                    Some(text) => {
-                        card.field.editor.commit_preedit(&format!("{lead}{text}{tail}"));
-                        // The caret stays after the words, before the space that parts them from what follows.
-                        if !tail.is_empty() { card.field.editor.move_caret(Move::Left, false); }
-                        shown.dirty = true;
-                    }
-                    None => card.field.editor.clear_preedit(),
+            let changed = self.questions.target_field(&session, &target).is_some_and(|field| match said {
+                Some(text) => {
+                    field.editor.commit_preedit(&format!("{lead}{text}{tail}"));
+                    // The caret stays after the words, before the space that parts them from what follows.
+                    if !tail.is_empty() { field.editor.move_caret(Move::Left, false); }
+                    true
                 }
-            }
+                None => { field.editor.clear_preedit(); false }
+            });
+            if changed { self.questions.target_touch(&session, &target); }
             if let Some(message) = error { self.toast_error(message, cx); }
             self.rebuild(cx);
         }

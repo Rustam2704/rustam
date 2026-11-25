@@ -9,8 +9,13 @@
 //!   closed, another session shown, the window leaving — and read when the set is first read;
 //! - the life of a set is the window's: sent and taken by the session, or dismissed, both files go; the session's unit
 //!   gone (its `Removed`, or not among the live units at the start), its folder goes;
-//! - whether the panel shows for a session is derived, never stored: while the session has a set the owner has not
-//!   closed the panel for (`Questions.closed`). A new set is one he has not closed it for, so it opens the panel;
+//! - the owner's own cards (his points and questions to the session, sent together as one message): `Questions.own`
+//!   while the window runs, and the file `own.cards.json` in the session's folder, written by the window alone at the
+//!   same events as the drafts (and when a card is removed); none, no file. Each card has a lasting number, never its
+//!   place in the list;
+//! - whether the panel shows for a session is derived, never stored on disk: while the session has a set the owner has
+//!   not closed the panel for (`Questions.closed`), or he opened it with its button and has not closed it
+//!   (`Questions.opened`, the window's memory only). A new set is one he has not closed it for, so it opens the panel;
 //! - what has the keyboard in the panel: `Questions.focus`, which counts only while the terminal does not have it
 //!   (`Ui::ask_keys`); a click in the terminal gives the keyboard back to it, a click in the panel takes it.
 use std::cell::RefCell;
@@ -40,6 +45,7 @@ const PAD: f32 = 10.0;
 const CARD_PAD: f32 = 10.0;
 const SIZE: f32 = 13.0;
 const HINT: &str = "Your answer or comment";
+const OWN_HINT: &str = "Your point or question";
 
 pub fn panel_key() -> Key { Key::from_text("ask-panel") }
 pub fn divider_key() -> Key { Key::from_text("ask-divider") }
@@ -53,6 +59,43 @@ fn option_key(id: &str, q: usize, o: usize) -> Key { question_key(id, q).child_t
 pub fn field_key(id: &str, q: usize) -> Key { question_key(id, q).child_text("field") }
 fn send_key(id: &str) -> Key { set_key(id).child_text("send") }
 fn dismiss_key(id: &str) -> Key { set_key(id).child_text("dismiss") }
+fn own_key() -> Key { Key::from_text("ask-own") }
+fn own_card_key(n: u64) -> Key { own_key().child_text("card").child_number(n) }
+pub fn own_field_key(n: u64) -> Key { own_card_key(n).child_text("field") }
+fn own_remove_key(n: u64) -> Key { own_card_key(n).child_text("remove") }
+fn own_add_key() -> Key { own_key().child_text("add") }
+fn own_send_key() -> Key { own_key().child_text("send") }
+
+/// One of the owner's own cards: its lasting number (removing another card does not change it) and its field.
+struct OwnCard { n: u64, field: LinesField }
+/// The owner's own cards of a session, whether they changed since their file was written, and the number of the paste
+/// that carries them while the session has not answered it.
+#[derive(Default)]
+struct Own { cards: Vec<OwnCard>, next: u64, dirty: bool, sending: Option<u64> }
+impl Own {
+    fn new(texts: &[String]) -> Self {
+        let cards = texts.iter().zip(0..).map(|(t, n)| OwnCard { n, field: LinesField::new(t) }).collect();
+        Self { cards, next: texts.len() as u64, dirty: false, sending: None }
+    }
+    fn texts(&self) -> Vec<String> { self.cards.iter().map(|c| c.field.text()).collect() }
+    /// A new empty card at the end; its number.
+    fn add(&mut self) -> u64 {
+        let n = self.next;
+        self.next += 1;
+        self.cards.push(OwnCard { n, field: LinesField::new("") });
+        self.dirty = true;
+        n
+    }
+    /// Card `n` goes; the place it had.
+    fn remove(&mut self, n: u64) -> Option<usize> {
+        let at = self.cards.iter().position(|c| c.n == n)?;
+        self.cards.remove(at);
+        self.dirty = true;
+        Some(at)
+    }
+    fn field(&self, n: u64) -> Option<&LinesField> { self.cards.iter().find(|c| c.n == n).map(|c| &c.field) }
+    fn field_mut(&mut self, n: u64) -> Option<&mut LinesField> { self.cards.iter_mut().find(|c| c.n == n).map(|c| &mut c.field) }
+}
 
 /// One question as the owner answers it: the marks of its options, the field, whether its details are shown.
 struct Card { chosen: Vec<bool>, field: LinesField, details: bool }
@@ -86,11 +129,20 @@ impl Shown {
     }
 }
 
-/// What has the keyboard in the panel: (set, question[, option]) by their places in the shown session's list.
+/// What has the keyboard in the panel: (set, question[, option]) by their places in the shown session's list; the
+/// owner's own cards by their lasting numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Spot { Details(usize, usize), Choice(usize, usize, usize), Field(usize, usize), Send(usize), Dismiss(usize) }
+pub enum Spot { Details(usize, usize), Choice(usize, usize, usize), Field(usize, usize), Send(usize), Dismiss(usize), Own(u64), OwnRemove(u64), OwnAdd, OwnSend }
 impl Spot {
-    fn set(self) -> usize { match self { Spot::Details(s, _) | Spot::Choice(s, _, _) | Spot::Field(s, _) | Spot::Send(s) | Spot::Dismiss(s) => s } }
+    /// The set of a place of the sets; none for the owner's own cards.
+    fn set(self) -> Option<usize> {
+        match self {
+            Spot::Details(s, _) | Spot::Choice(s, _, _) | Spot::Field(s, _) | Spot::Send(s) | Spot::Dismiss(s) => Some(s),
+            Spot::Own(_) | Spot::OwnRemove(_) | Spot::OwnAdd | Spot::OwnSend => None,
+        }
+    }
+    /// A text field: an answer's, or one of the owner's own cards.
+    fn is_field(self) -> bool { matches!(self, Spot::Field(..) | Spot::Own(_)) }
 }
 
 #[derive(Default)]
@@ -101,6 +153,10 @@ pub struct Questions {
     sets: BTreeMap<String, Vec<Shown>>,
     /// (session, set id) the owner closed the panel for.
     closed: BTreeSet<(String, String)>,
+    /// The sessions the owner opened the panel for with its button and has not closed it for since.
+    opened: BTreeSet<String>,
+    /// The owner's own cards of each session read so far (from its file when first shown).
+    own: BTreeMap<String, Own>,
     focus: Option<Spot>,
     /// The session whose sets the panel showed at the last rebuild: its drafts are written when another one is shown.
     shown: Option<String>,
@@ -146,14 +202,30 @@ impl Questions {
     fn list(&self, session: &str) -> &[Shown] { self.sets.get(session).map_or(&[], Vec::as_slice) }
     /// The number of questions the session's sets hold.
     pub fn count(&self, session: &str) -> usize { self.list(session).iter().map(|s| s.set.questions.len()).sum() }
-    /// The panel shows for the session: it has a set the owner did not close the panel for.
-    pub fn open_for(&self, session: &str) -> bool { self.list(session).iter().any(|s| !self.closed.contains(&(session.to_owned(), s.set.id.clone()))) }
-    /// The panel's button: closed for every set the session has now, or open again.
+    /// The panel shows for the session: it has a set the owner did not close the panel for, or he opened it himself.
+    pub fn open_for(&self, session: &str) -> bool {
+        self.opened.contains(session) || self.list(session).iter().any(|s| !self.closed.contains(&(session.to_owned(), s.set.id.clone())))
+    }
+    /// The panel's button: closed for every set the session has now, or open again (and held open by the owner).
     fn toggle(&mut self, session: &str) {
         let ids: Vec<(String, String)> = self.list(session).iter().map(|s| (session.to_owned(), s.set.id.clone())).collect();
-        if self.open_for(session) { self.save(session); self.closed.extend(ids); self.focus = None; } else { for id in ids { self.closed.remove(&id); } }
+        if self.open_for(session) {
+            self.save(session);
+            self.closed.extend(ids);
+            self.opened.remove(session);
+            self.focus = None;
+        } else {
+            for id in ids { self.closed.remove(&id); }
+            self.opened.insert(session.to_owned());
+        }
     }
-    /// The drafts of the session's sets that changed go to their files.
+    /// The owner's own cards of the session, read from their file the first time.
+    fn own_mut(&mut self, session: &str) -> &mut Own {
+        let root = self.root.clone();
+        self.own.entry(session.to_owned()).or_insert_with(|| Own::new(&root.map(|r| store::read_cards(&r, session)).unwrap_or_default()))
+    }
+    fn own_cards(&self, session: &str) -> &[OwnCard] { self.own.get(session).map_or(&[], |o| o.cards.as_slice()) }
+    /// The drafts of the session's sets that changed, and its own cards when they did, go to their files.
     fn save(&mut self, session: &str) {
         let Some(root) = self.root.clone() else { return };
         for shown in self.sets.get_mut(session).into_iter().flatten().filter(|s| s.dirty) {
@@ -162,8 +234,17 @@ impl Questions {
                 Err(e) => eprintln!("rustam: questions: draft of {session}/{}: {e}", shown.set.id),
             }
         }
+        if let Some(own) = self.own.get_mut(session).filter(|o| o.dirty) {
+            match store::write_cards(&root, session, &own.texts()) {
+                Ok(()) => own.dirty = false,
+                Err(e) => eprintln!("rustam: questions: own cards of {session}: {e}"),
+            }
+        }
     }
-    fn save_all(&mut self) { let names: Vec<String> = self.sets.keys().cloned().collect(); for s in names { self.save(&s); } }
+    fn save_all(&mut self) {
+        let names: BTreeSet<String> = self.sets.keys().chain(self.own.keys()).cloned().collect();
+        for s in names { self.save(&s); }
+    }
     /// The set is over (sent and taken, or dismissed): both its files go.
     fn finish(&mut self, session: &str, id: &str) {
         if let Some(root) = &self.root && let Err(e) = store::remove_set(root, session, id) { eprintln!("rustam: questions: remove {session}/{id}: {e}"); }
@@ -175,6 +256,8 @@ impl Questions {
     fn forget(&mut self, session: &str) {
         if let Some(root) = &self.root && let Err(e) = store::remove_session(root, session) { eprintln!("rustam: questions: remove {session}: {e}"); }
         self.sets.remove(session);
+        self.own.remove(session);
+        self.opened.remove(session);
         self.closed.retain(|(s, _)| s != session);
         if self.shown.as_deref() == Some(session) { self.focus = None; }
     }
@@ -190,16 +273,58 @@ impl Questions {
             out.push(Spot::Send(k));
             out.push(Spot::Dismiss(k));
         }
+        let cards = self.own_cards(session);
+        for card in cards { out.push(Spot::Own(card.n)); out.push(Spot::OwnRemove(card.n)); }
+        out.push(Spot::OwnAdd);
+        if !cards.is_empty() { out.push(Spot::OwnSend); }
         out
     }
     fn card_mut(&mut self, session: &str, k: usize, q: usize) -> Option<&mut Card> { self.sets.get_mut(session)?.get_mut(k)?.cards.get_mut(q) }
     fn shown_mut(&mut self, session: &str, k: usize) -> Option<&mut Shown> { self.sets.get_mut(session)?.get_mut(k) }
-    /// The field of the session's lists under these keys of a hit, as (set, question).
-    fn field_in(&self, session: &str, hits: &[Key]) -> Option<(usize, usize)> {
-        self.list(session).iter().enumerate().find_map(|(k, s)| (0..s.cards.len()).find(|q| hits.contains(&field_key(&s.set.id, *q))).map(|q| (k, q)))
+    /// The text field at a place: an answer's or an own card's.
+    fn field(&self, session: &str, spot: Spot) -> Option<&LinesField> {
+        match spot {
+            Spot::Field(k, q) => self.list(session).get(k)?.cards.get(q).map(|c| &c.field),
+            Spot::Own(n) => self.own.get(session)?.field(n),
+            _ => None,
+        }
+    }
+    fn field_mut(&mut self, session: &str, spot: Spot) -> Option<&mut LinesField> {
+        match spot {
+            Spot::Field(k, q) => self.card_mut(session, k, q).map(|c| &mut c.field),
+            Spot::Own(n) => self.own.get_mut(session)?.field_mut(n),
+            _ => None,
+        }
+    }
+    /// The key of the text field at a place.
+    fn field_key_of(&self, session: &str, spot: Spot) -> Option<Key> {
+        match spot {
+            Spot::Field(k, q) => self.list(session).get(k).map(|s| field_key(&s.set.id, q)),
+            Spot::Own(n) => Some(own_field_key(n)),
+            _ => None,
+        }
+    }
+    /// The draft the field at a place belongs to has changed.
+    fn touch(&mut self, session: &str, spot: Spot) {
+        match spot {
+            Spot::Field(k, _) => if let Some(shown) = self.shown_mut(session, k) { shown.dirty = true; },
+            Spot::Own(_) => if let Some(own) = self.own.get_mut(session) { own.dirty = true; },
+            _ => {}
+        }
+    }
+    /// The text field of the session's panel under these keys of a hit.
+    fn field_in(&self, session: &str, hits: &[Key]) -> Option<Spot> {
+        let answer = self.list(session).iter().enumerate().find_map(|(k, s)| (0..s.cards.len()).find(|q| hits.contains(&field_key(&s.set.id, *q))).map(|q| Spot::Field(k, q)));
+        answer.or_else(|| self.own_cards(session).iter().find(|c| hits.contains(&own_field_key(c.n))).map(|c| Spot::Own(c.n)))
     }
     /// What a key of the panel stands for.
     fn spot_of(&self, session: &str, key: Key) -> Option<Spot> {
+        if key == own_add_key() { return Some(Spot::OwnAdd); }
+        if key == own_send_key() { return Some(Spot::OwnSend); }
+        for card in self.own_cards(session) {
+            if key == own_field_key(card.n) { return Some(Spot::Own(card.n)); }
+            if key == own_remove_key(card.n) { return Some(Spot::OwnRemove(card.n)); }
+        }
         for (k, s) in self.list(session).iter().enumerate() {
             let id = &s.set.id;
             if key == send_key(id) { return Some(Spot::Send(k)); }
@@ -233,9 +358,10 @@ fn click_row(key: Key) -> Node {
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     n
 }
-/// The button over the terminal: the number of the shown session's questions; it opens and closes the panel.
+/// The button over the terminal: the number of the shown session's questions, when it has any; it opens and closes the
+/// panel.
 pub fn button(count: usize, open: bool) -> Node {
-    let label = format!("Questions {count}");
+    let label = if count == 0 { "Questions".to_owned() } else { format!("Questions {count}") };
     let mut n = icon_button(button_key(), &label);
     n.size.w = rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Content, min: None, max: None };
     n.size.h = fixed(22.0);
@@ -332,10 +458,60 @@ impl Questions {
             block.children.push(buttons);
             content.children.push(block);
         }
+        content.children.push(self.own_section(session, focus));
         let mut scroll = Node::new(scroll_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
         scroll.size.w = fill(); scroll.size.h = fill();
         scroll.children.push(content);
         panel(panel_key(), Some(width), vec![head, scroll])
+    }
+    /// The owner's own cards under the sets: each its number, its field and «×»; then «+» and, with a card, «Send».
+    fn own_section(&self, session: &str, focus: Option<Spot>) -> Node {
+        let own = self.own.get(session);
+        let cards = self.own_cards(session);
+        let mut section = Node::new(own_key(), Kind::Col);
+        section.size.w = fill(); section.flex.gap = 8.0;
+        if !self.list(session).is_empty() { section.children.push(text(own_key().child_text("title"), "Your points", MUTED, 12.0, true)); }
+        for (i, card) in cards.iter().enumerate() {
+            let n = card.n;
+            let mut node = Node::new(own_card_key(n), Kind::Col);
+            node.size.w = fill(); node.flex.gap = 4.0;
+            node.style.padding = Edges { left: CARD_PAD, top: 4.0, right: CARD_PAD, bottom: CARD_PAD };
+            node.style.radius = 6.0;
+            node.style.fill = Some(Fills { normal: CHOICE_BG, hover: None, pressed: None, disabled: None, selected: None });
+            let mut top = Node::new(own_card_key(n).child_text("top"), Kind::Row);
+            top.size.w = fill(); top.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
+            let mut number = text(own_card_key(n).child_text("number"), format!("{}.", i + 1), MUTED, SIZE, false);
+            number.size.w = fill();
+            top.children.push(number);
+            let mut remove = icon_button(own_remove_key(n), "×");
+            remove.size.w = fixed(28.0); remove.size.h = fixed(24.0);
+            remove.behave.tooltip = Some("Remove".into());
+            ring(&mut remove, focus == Some(Spot::OwnRemove(n)));
+            top.children.push(remove);
+            node.children.push(top);
+            node.children.push(card.field.node(own_field_key(n), focus == Some(Spot::Own(n)), OWN_HINT, SIZE));
+            section.children.push(node);
+        }
+        let mut buttons = Node::new(own_key().child_text("buttons"), Kind::Row);
+        buttons.size.w = fill(); buttons.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
+        let mut add = icon_button(own_add_key(), "+");
+        add.size.w = fixed(40.0); add.size.h = fixed(32.0);
+        add.behave.tooltip = Some("Add a card".into());
+        add.style.fill = Some(Fills { normal: CHOICE_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+        if let Some(label) = add.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.size = 18.0; } }
+        ring(&mut add, focus == Some(Spot::OwnAdd));
+        buttons.children.push(add);
+        if !cards.is_empty() {
+            let sending = own.is_some_and(|o| o.sending.is_some());
+            let mut send = text_button(own_send_key(), if sending { "Sending…" } else { "Send" });
+            send.size.w = fixed(110.0); send.size.h = fixed(32.0);
+            send.behave.tooltip = Some("Send your cards to the session as one message (Ctrl+Enter)".into());
+            send.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0x0b, g: 0x4a, b: 0x68, a: 255 }, hover: Some(super::widgets::CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+            ring(&mut send, focus == Some(Spot::OwnSend));
+            buttons.children.push(if sending { super::view::dimmed(send) } else { send });
+        }
+        section.children.push(buttons);
+        section
     }
 }
 
@@ -353,6 +529,14 @@ pub enum Step {
     /// `ask-send S`, `ask-dismiss S`.
     Send(usize),
     Dismiss(usize),
+    /// `ask-own-add`: «+» under the owner's own cards.
+    OwnAdd,
+    /// `ask-own-type N TEXT`: the owner's card N (its place, from 0) takes the keyboard and TEXT is typed at its caret.
+    OwnType(usize, String),
+    /// `ask-own-remove N`: «×» of the owner's card N.
+    OwnRemove(usize),
+    /// `ask-own-send`: «Send» of the owner's cards.
+    OwnSend,
 }
 pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
     let part = part.trim();
@@ -368,6 +552,13 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
         "ask-choose" => numbers(3).map(|n| Step::Choose(n[0], n[1], n[2])),
         "ask-send" => numbers(1).map(|n| Step::Send(n[0])),
         "ask-dismiss" => numbers(1).map(|n| Step::Dismiss(n[0])),
+        "ask-own-add" => Ok(Step::OwnAdd),
+        "ask-own-remove" => numbers(1).map(|n| Step::OwnRemove(n[0])),
+        "ask-own-send" => Ok(Step::OwnSend),
+        "ask-own-type" => match rest.split_once(' ').and_then(|(n, t)| Some((n.parse().ok()?, t))) {
+            Some((n, t)) => Ok(Step::OwnType(n, t.replace("\\n", "\n"))),
+            None => Err("ask-own-type: N TEXT expected".into()),
+        },
         "ask-type" => {
             let mut parts = rest.splitn(3, ' ');
             match (parts.next().and_then(|s| s.parse().ok()), parts.next().and_then(|q| q.parse().ok()), parts.next()) {
@@ -436,6 +627,7 @@ impl Ui {
         }
         self.state.ask_open = session.as_deref().is_some_and(|s| self.questions.open_for(s));
         let Some(session) = session.filter(|_| self.state.ask_open) else { return };
+        self.questions.own_mut(&session);
         let scale = self.state.scale120;
         let inner = self.state.shown_ask() - 2.0 * PAD - 2.0 * CARD_PAD - 2.0 * super::lines::PAD_X;
         let width = rustam_tree::logical_px(inner.max(20.0), scale);
@@ -444,12 +636,14 @@ impl Ui {
         for shown in self.questions.sets.get_mut(&session).into_iter().flatten() {
             for (q, card) in shown.cards.iter_mut().enumerate() { card.field.fit(field_key(&shown.set.id, q), width, scale, SIZE, scroll, &measure); }
         }
+        for card in self.questions.own.get_mut(&session).into_iter().flat_map(|o| o.cards.iter_mut()) {
+            card.field.fit(own_field_key(card.n), width, scale, SIZE, scroll, &measure);
+        }
     }
-    /// The panel and the button over the terminal, for the view.
+    /// The panel and the button over the terminal, for the view: the button stands for every live session shown.
     pub(super) fn ask_parts(&self) -> (Option<Node>, Option<Node>) {
         let Some(session) = self.questions.shown.as_deref() else { return (None, None) };
         let count = self.questions.count(session);
-        if count == 0 { return (None, None); }
         let open = self.state.ask_open;
         let focus = self.questions.focus.filter(|_| self.ask_keys());
         (open.then(|| self.questions.panel(session, self.state.shown_ask(), focus)), Some(button(count, open)))
@@ -457,10 +651,10 @@ impl Ui {
     /// The input method's box at the caret of the field that has the keyboard.
     pub(super) fn ask_ime(&mut self, cx: &mut Cx) {
         if !self.ask_keys() { return; }
-        let (Some(Spot::Field(k, q)), Some(session)) = (self.questions.focus, self.questions.shown.clone()) else { return };
-        let Some(id) = self.questions.list(&session).get(k).map(|s| s.set.id.clone()) else { return };
-        let Some(card) = self.questions.card_mut(&session, k, q) else { return };
-        if let Some(area) = card.field.ime_area(&self.root, &self.laid, field_key(&id, q), self.state.scale120, cx) { cx.ime(Some(area)); }
+        let (Some(spot), Some(session)) = (self.questions.focus, self.questions.shown.clone()) else { return };
+        let Some(key) = self.questions.field_key_of(&session, spot) else { return };
+        let Some(field) = self.questions.field(&session, spot) else { return };
+        if let Some(area) = field.ime_area(&self.root, &self.laid, key, self.state.scale120, cx) { cx.ime(Some(area)); }
     }
     /// The place with the keyboard moves to `spot`; leaving a field writes the drafts.
     fn ask_focus(&mut self, spot: Option<Spot>) {
@@ -475,13 +669,78 @@ impl Ui {
         self.ask_focus(None);
         if self.pane.is_some() { self.focus_term = true; }
     }
-    fn ask_toggle(&mut self) -> bool {
+    /// The button: the panel closes, or opens; opened with nothing in it, it gives the owner his first card to write in.
+    fn ask_toggle(&mut self, cx: &mut Cx) -> bool {
         let Some(session) = self.questions.shown.clone() else { return false };
-        if self.questions.count(&session) == 0 { return false; }
         let was_open = self.questions.open_for(&session);
         self.questions.toggle(&session);
-        if was_open { self.ask_to_terminal(); }
+        if was_open { self.ask_to_terminal(); return true; }
+        if self.questions.count(&session) == 0 && self.questions.own_mut(&session).cards.is_empty() { self.own_add(cx); }
         true
+    }
+    /// «+»: a new empty card at the end of the owner's own ones takes the keyboard and is scrolled into view.
+    fn own_add(&mut self, cx: &mut Cx) {
+        let Some(session) = self.questions.shown.clone() else { return };
+        let n = self.questions.own_mut(&session).add();
+        self.ask_focus(Some(Spot::Own(n)));
+        self.rebuild(cx);
+        let (Some(view), Some(card)) = (self.laid.get(scroll_key()), self.laid.get(own_card_key(n))) else { return };
+        let offset = self.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default().y;
+        // The card with «+» and «Send» under it, so that the next card is one press away too.
+        let end = self.laid.get(own_key().child_text("buttons")).map_or(card.rect.y + card.rect.h, |b| b.rect.y + b.rect.h);
+        let top = card.rect.y - view.inner.y + offset;
+        let wanted = super::view::in_view(offset, view.inner.h, top, end - view.inner.y + offset);
+        if wanted == offset { return; }
+        self.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset { x: 0, y: wanted });
+        self.rebuild(cx);
+    }
+    /// «×»: card `n` goes with a hold speaking into it. The keyboard stays where it is, unless it was on that card: then
+    /// it goes to the card that took its place, the one before, or «+».
+    fn own_remove(&mut self, n: u64) {
+        let Some(session) = self.questions.shown.clone() else { return };
+        self.voice_card_gone(&session, n);
+        let Some(at) = self.questions.own_mut(&session).remove(n) else { return };
+        if matches!(self.questions.focus, Some(Spot::Own(m) | Spot::OwnRemove(m)) if m == n) {
+            let cards = self.questions.own_cards(&session);
+            let next = cards.get(at).or_else(|| at.checked_sub(1).and_then(|p| cards.get(p))).map_or(Spot::OwnAdd, |c| Spot::Own(c.n));
+            self.questions.focus = Some(next);
+        }
+        self.questions.save(&session);
+    }
+    /// «Send» of the owner's cards: the ones with text as one message (`store::own_text`), the way the answers go
+    /// (`ask_send`); all empty, nothing goes. Taken, the cards are gone and the keyboard is the terminal's again.
+    fn own_send(&mut self, cx: &mut Cx) -> bool {
+        let Some(session) = self.questions.shown.clone() else { return false };
+        let own = self.questions.own_mut(&session);
+        if own.sending.is_some() { return false; }
+        let text = store::own_text(&own.texts());
+        if text.is_empty() { return false; }
+        self.questions.save(&session);
+        let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str()));
+        let name = row.map_or(session.clone(), |r| r.name.clone());
+        if row.is_some_and(|r| r.claude.is_some()) {
+            match self.paste_to(&session, &name, text, false) {
+                Ok(ask) => self.questions.own_mut(&session).sending = Some(ask),
+                Err(why) => self.toast_error(why, cx),
+            }
+            return true;
+        }
+        let pasted = self.pane.as_ref().is_some_and(|o| o.session == session)
+            && self.with_pane(cx, |pane, cx| pane.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text(text) }, cx)).is_some();
+        if !pasted { self.toast_error(format!("Not sent: the terminal of {name} is not shown"), cx); return true; }
+        self.own_done(&session);
+        true
+    }
+    /// The lasting number of the shown session's own card at place `i`.
+    fn own_number(&self, i: usize) -> Option<u64> { self.questions.own_cards(self.questions.shown.as_deref()?).get(i).map(|c| c.n) }
+    /// The session took the owner's cards: they go, with their file; the panel stays as it is.
+    fn own_done(&mut self, session: &str) {
+        let own = self.questions.own_mut(session);
+        own.cards.clear();
+        own.sending = None;
+        own.dirty = true;
+        self.questions.save(session);
+        if self.questions.shown.as_deref() == Some(session) { self.ask_to_terminal(); }
     }
     /// Press or toggle the place: a mark, the details, Send, Dismiss; a field takes the keyboard.
     fn ask_activate(&mut self, spot: Spot, cx: &mut Cx) -> bool {
@@ -493,7 +752,10 @@ impl Ui {
                 self.questions.save(&session);
             }
             Spot::Details(k, q) => { self.ask_focus(Some(spot)); if let Some(card) = self.questions.card_mut(&session, k, q) { card.details = !card.details; } }
-            Spot::Field(..) => self.ask_focus(Some(spot)),
+            Spot::Field(..) | Spot::Own(_) => self.ask_focus(Some(spot)),
+            Spot::OwnRemove(n) => self.own_remove(n),
+            Spot::OwnAdd => self.own_add(cx),
+            Spot::OwnSend => return self.own_send(cx),
             Spot::Send(k) => return self.ask_send(k, cx),
             Spot::Dismiss(k) => {
                 let Some(id) = self.questions.list(&session).get(k).map(|s| s.set.id.clone()) else { return false };
@@ -531,6 +793,16 @@ impl Ui {
     /// The session's answer to a paste: the set it carried is done when it went in (Enter sends it in Claude Code's box),
     /// and waits as it was when it was refused (`paste_answered` says why).
     pub(super) fn ask_pasted(&mut self, session: &str, answer: &rustam_proto::Pasted, cx: &mut Cx) {
+        if self.questions.own.get(session).is_some_and(|o| o.sending == Some(answer.id)) {
+            if answer.refused.is_some() {
+                self.questions.own_mut(session).sending = None;
+            } else {
+                if self.pane.as_ref().is_some_and(|o| o.session == session) { self.with_pane(cx, |pane, cx| pane.press_enter(cx)); }
+                self.own_done(session);
+            }
+            self.rebuild(cx);
+            return;
+        }
         let Some(k) = self.questions.list(session).iter().position(|s| s.sending == Some(answer.id)) else { return };
         if answer.refused.is_some() {
             if let Some(shown) = self.questions.shown_mut(session, k) { shown.sending = None; }
@@ -554,7 +826,7 @@ impl Ui {
     pub(super) fn ask_flush(&mut self) { self.questions.save_all(); }
     /// A click on the panel or its button. `None`: not the panel's key.
     pub(super) fn ask_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
-        if key == button_key() || key == close_key() { return Some(self.ask_toggle()); }
+        if key == button_key() || key == close_key() { return Some(self.ask_toggle(cx)); }
         let session = self.questions.shown.clone()?;
         let spot = self.questions.spot_of(&session, key)?;
         Some(self.ask_activate(spot, cx))
@@ -579,8 +851,7 @@ impl Ui {
     /// with the keyboard. A press elsewhere in the window takes the keyboard from the panel. True when it was taken.
     pub(super) fn ask_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
         let Some(session) = self.questions.shown.clone().filter(|_| self.state.ask_open) else { return false };
-        let held = self.questions.focus.and_then(|spot| match spot { Spot::Field(k, q) => Some((k, q)), _ => None })
-            .filter(|(k, q)| self.questions.list(&session).get(*k).and_then(|s| s.cards.get(*q)).is_some_and(|c| c.field.pointer.held()));
+        let held = self.questions.focus.filter(|spot| self.questions.field(&session, *spot).is_some_and(|f| f.pointer.held()));
         if self.voice_event(&session, ev, cx) { return true; }
         match ev {
             InputEvent::PointerButton { x, y, button: 0x110..=0x112, pressed: true } => {
@@ -591,33 +862,36 @@ impl Ui {
                     return false;
                 }
                 self.focus_term = false;
-                let Some((k, q)) = self.questions.field_in(&session, &hits) else { return false };
-                self.ask_focus(Some(Spot::Field(k, q)));
-                let id = self.questions.list(&session)[k].set.id.clone();
+                let Some(spot) = self.questions.field_in(&session, &hits) else { return false };
+                self.ask_focus(Some(spot));
                 let (now, shift, scale) = (cx.now(), self.fields.shift(), self.state.scale120);
-                if let InputEvent::PointerButton { button: 0x110, .. } = ev && let Some(card) = self.questions.card_mut(&session, k, q) {
-                    card.field.press(&self.root, &self.laid, field_key(&id, q), p, (*x, *y), now, shift, scale, cx);
+                if let InputEvent::PointerButton { button: 0x110, .. } = ev && let Some(key) = self.questions.field_key_of(&session, spot) && let Some(field) = self.questions.field_mut(&session, spot) {
+                    field.press(&self.root, &self.laid, key, p, (*x, *y), now, shift, scale, cx);
                 }
                 self.rebuild(cx);
                 false
             }
             InputEvent::PointerMove { x, y } if held.is_some() => {
-                let (k, q) = held.unwrap_or_default();
-                let id = self.questions.list(&session)[k].set.id.clone();
+                let Some(spot) = held else { return true };
                 let (p, scale) = (self.point(*x, *y), self.state.scale120);
-                let moved = self.questions.card_mut(&session, k, q).is_some_and(|card| card.field.drag(&self.root, &self.laid, field_key(&id, q), p, scale, cx));
+                let key = self.questions.field_key_of(&session, spot);
+                let moved = key.is_some_and(|key| self.questions.field_mut(&session, spot).is_some_and(|field| field.drag(&self.root, &self.laid, key, p, scale, cx)));
                 if moved { self.rebuild(cx); }
                 true
             }
             InputEvent::PointerButton { button: 0x110, pressed: false, .. } if held.is_some() => {
-                let (k, q) = held.unwrap_or_default();
-                if let Some(text) = self.questions.card_mut(&session, k, q).and_then(|card| card.field.release()) { cx.copy(Board::Primary, text); }
+                let Some(spot) = held else { return false };
+                if let Some(text) = self.questions.field_mut(&session, spot).and_then(|field| field.release()) { cx.copy(Board::Primary, text); }
                 false
             }
             InputEvent::Key { keysym, unshifted, mods, text, pressed: true, .. } if self.ask_keys() => {
                 let Some(spot) = self.questions.focus else { return false };
                 let enter = matches!(keysym, 0xff0d | 0xff8d);
-                if enter && mods.ctrl { self.ask_send(spot.set(), cx); self.rebuild(cx); return true; }
+                if enter && mods.ctrl {
+                    match spot.set() { Some(k) => { self.ask_send(k, cx); } None => { self.own_send(cx); } }
+                    self.rebuild(cx);
+                    return true;
+                }
                 match *keysym {
                     0xff09 | 0xfe20 if !mods.ctrl && !mods.alt => {
                         let spots = self.questions.spots(&session);
@@ -631,10 +905,10 @@ impl Ui {
                     0xff1b => { self.ask_to_terminal(); self.rebuild(cx); return true; }
                     _ => {}
                 }
-                if let Spot::Field(k, q) = spot {
-                    let Some(card) = self.questions.card_mut(&session, k, q) else { return false };
-                    if !card.field.key(*keysym, *unshifted, *mods, text.as_deref(), cx) { return false; }
-                    if let Some(shown) = self.questions.shown_mut(&session, k) { shown.dirty = true; }
+                if spot.is_field() {
+                    let Some(field) = self.questions.field_mut(&session, spot) else { return false };
+                    if !field.key(*keysym, *unshifted, *mods, text.as_deref(), cx) { return false; }
+                    self.questions.touch(&session, spot);
                     self.rebuild(cx);
                     return true;
                 }
@@ -643,24 +917,24 @@ impl Ui {
                 true
             }
             InputEvent::Pasted { content, .. } if self.ask_keys() => {
-                let Some(Spot::Field(k, q)) = self.questions.focus else { return true };
-                if let Pasted::Text(t) = content && let Some(card) = self.questions.card_mut(&session, k, q) { card.field.paste(t); }
-                if let Some(shown) = self.questions.shown_mut(&session, k) { shown.dirty = true; }
+                let Some(spot) = self.questions.focus.filter(|s| s.is_field()) else { return true };
+                if let Pasted::Text(t) = content && let Some(field) = self.questions.field_mut(&session, spot) { field.paste(t); }
+                self.questions.touch(&session, spot);
                 self.rebuild(cx);
                 true
             }
             InputEvent::Preedit { text, cursor } if self.ask_keys() => {
-                let Some(Spot::Field(k, q)) = self.questions.focus else { return true };
-                if let Some(card) = self.questions.card_mut(&session, k, q) {
-                    if text.is_empty() { card.field.editor.clear_preedit(); } else { card.field.editor.set_preedit(text, cursor.map(|c| c.0)); }
+                let Some(spot) = self.questions.focus.filter(|s| s.is_field()) else { return true };
+                if let Some(field) = self.questions.field_mut(&session, spot) {
+                    if text.is_empty() { field.editor.clear_preedit(); } else { field.editor.set_preedit(text, cursor.map(|c| c.0)); }
                 }
                 self.rebuild(cx);
                 true
             }
             InputEvent::Commit(t) if self.ask_keys() => {
-                let Some(Spot::Field(k, q)) = self.questions.focus else { return true };
-                if let Some(card) = self.questions.card_mut(&session, k, q) { card.field.editor.commit_preedit(t); }
-                if let Some(shown) = self.questions.shown_mut(&session, k) { shown.dirty = true; }
+                let Some(spot) = self.questions.focus.filter(|s| s.is_field()) else { return true };
+                if let Some(field) = self.questions.field_mut(&session, spot) { field.editor.commit_preedit(t); }
+                self.questions.touch(&session, spot);
                 self.rebuild(cx);
                 true
             }
@@ -670,7 +944,17 @@ impl Ui {
     /// A step of `--script`.
     pub(super) fn script_ask(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {
         let done = match step {
-            Step::Toggle => self.ask_toggle(),
+            Step::Toggle => self.ask_toggle(cx),
+            Step::OwnAdd => self.ask_activate(Spot::OwnAdd, cx),
+            Step::OwnSend => self.ask_activate(Spot::OwnSend, cx),
+            Step::OwnRemove(i) => match self.own_number(i) { Some(n) => self.ask_activate(Spot::OwnRemove(n), cx), None => false },
+            Step::OwnType(i, text) => {
+                let (Some(session), Some(n)) = (self.questions.shown.clone(), self.own_number(i)) else { return (0, 0) };
+                self.ask_focus(Some(Spot::Own(n)));
+                if let Some(field) = self.questions.field_mut(&session, Spot::Own(n)) { field.editor.insert(&text); }
+                self.questions.touch(&session, Spot::Own(n));
+                true
+            }
             Step::Details(k, q) => self.ask_activate(Spot::Details(k, q), cx),
             Step::Choose(k, q, o) => self.ask_activate(Spot::Choice(k, q, o), cx),
             Step::Type(k, q, text) => {
@@ -753,7 +1037,7 @@ mod tests {
     #[test]
     fn a_set_for_the_shown_session_opens_the_panel_and_marks_its_row_and_one_for_another_tells_in_a_toast() {
         let (mut r, root, _) = window("ask-open");
-        assert!(r.ui.laid.get(panel_key()).is_none() && r.ui.laid.get(button_key()).is_none(), "nothing asked: no panel, no button");
+        assert!(r.ui.laid.get(panel_key()).is_none() && r.ui.laid.get(button_key()).is_some(), "nothing asked: no panel, the button stands");
         let id = ask(&mut r, &root, "s1", &input());
         assert!(r.ui.laid.get(panel_key()).is_some(), "the panel opens by itself");
         assert!(r.ui.laid.get(button_key()).is_some());
@@ -830,7 +1114,7 @@ mod tests {
         r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id: ask_id, refused: None }), &mut r.cx);
         assert_eq!(r.ui.questions.count("s1"), 0);
         assert_eq!(files(&root, "s1"), 0, "both files went");
-        assert!(r.ui.laid.get(panel_key()).is_none() && r.ui.laid.get(button_key()).is_none());
+        assert!(r.ui.laid.get(panel_key()).is_none() && r.ui.laid.get(button_key()).is_some(), "the panel the set opened goes with it");
         assert!(r.ui.focus_term, "the keyboard is the terminal's again");
     }
 
@@ -928,7 +1212,185 @@ mod tests {
         assert_eq!(parse_step("ask-send 0"), Some(Ok(Step::Send(0))));
         assert_eq!(parse_step("ask-dismiss 0"), Some(Ok(Step::Dismiss(0))));
         assert!(matches!(parse_step("ask-choose 0"), Some(Err(_))));
+        assert_eq!(parse_step("ask-own-add"), Some(Ok(Step::OwnAdd)));
+        assert_eq!(parse_step("ask-own-type 1 первый\\nвторой"), Some(Ok(Step::OwnType(1, "первый\nвторой".into()))));
+        assert_eq!(parse_step("ask-own-remove 2"), Some(Ok(Step::OwnRemove(2))));
+        assert_eq!(parse_step("ask-own-send"), Some(Ok(Step::OwnSend)));
+        assert!(matches!(parse_step("ask-own-type x"), Some(Err(_))));
         assert_eq!(parse_step("quick-open"), None);
+    }
+
+    fn own(r: &Rig, session: &str) -> Vec<(u64, String)> { r.ui.questions.own_cards(session).iter().map(|c| (c.n, c.field.text())).collect() }
+    fn own_type(r: &mut Rig, i: usize, text: &str) { r.ui.run_script(super::super::ScriptAction::Ask(Step::OwnType(i, text.into())), &mut r.cx); }
+    fn texts(r: &Rig, session: &str) -> Vec<String> { own(r, session).into_iter().map(|(_, t)| t).collect() }
+
+    #[test]
+    fn the_button_stands_without_questions_and_opens_the_panel_with_a_first_card_to_write_in() {
+        let (mut r, _root, _) = window("ask-own-open");
+        let label = |n: Option<Node>| n.and_then(|n| n.children.into_iter().next()).and_then(|l| match l.kind { Kind::Leaf(Leaf::Text(spec)) => Some(spec.spans.into_iter().map(|s| s.text).collect::<String>()), _ => None });
+        assert!(r.ui.laid.get(button_key()).is_some() && r.ui.laid.get(panel_key()).is_none());
+        assert_eq!(label(r.ui.ask_parts().1).as_deref(), Some("Questions"), "no number without questions");
+        assert_eq!(label(Some(button(3, false))).as_deref(), Some("Questions 3"));
+        click(&mut r, button_key());
+        assert!(r.ui.laid.get(panel_key()).is_some(), "the button opens the panel without questions");
+        let cards = own(&r, "s1");
+        assert_eq!(cards.len(), 1, "an empty panel gives the first card by itself");
+        assert_eq!(r.ui.questions.focus, Some(Spot::Own(cards[0].0)));
+        assert!(r.ui.ask_keys() && !r.ui.focus_term, "with the keyboard in it");
+        assert!(r.ui.laid.get(own_field_key(cards[0].0)).is_some() && r.ui.laid.get(own_add_key()).is_some() && r.ui.laid.get(own_send_key()).is_some());
+        assert!(r.ui.laid.get(session_key(1).child_text("ask")).is_none(), "the row's mark is only for Claude's questions");
+        key(&mut r, 0x61, Some("a"), Modifiers::default());
+        assert_eq!(texts(&r, "s1"), ["a"]);
+        click(&mut r, button_key());
+        assert!(r.ui.laid.get(panel_key()).is_none() && r.ui.focus_term, "and closes it");
+        click(&mut r, session_key(4));
+        click(&mut r, session_key(1));
+        assert!(r.ui.laid.get(panel_key()).is_none(), "closed stays closed");
+        click(&mut r, button_key());
+        assert_eq!(texts(&r, "s1"), ["a"], "the card is kept, and no second one comes by itself");
+        // Opened by the owner, it stays open after the last set of Claude goes.
+        let root = r.ui.questions.root.clone().unwrap();
+        let id = ask(&mut r, &root, "s1", &Input { title: None, questions: vec![q("Go?", &[], false)] });
+        click(&mut r, dismiss_key(&id));
+        assert!(r.ui.laid.get(panel_key()).is_some());
+        click(&mut r, close_key());
+        assert!(r.ui.laid.get(panel_key()).is_none());
+    }
+
+    #[test]
+    fn plus_adds_a_card_with_the_keyboard_in_view_and_the_cross_removes_that_one() {
+        let (mut r, _root, _) = window("ask-own-cards");
+        click(&mut r, button_key());
+        own_type(&mut r, 0, "one");
+        click(&mut r, own_add_key());
+        let second = own(&r, "s1")[1].0;
+        assert_eq!(r.ui.questions.focus, Some(Spot::Own(second)), "the new card takes the keyboard");
+        key(&mut r, 0x62, Some("b"), Modifiers::default());
+        click(&mut r, own_add_key());
+        own_type(&mut r, 2, "three");
+        assert_eq!(texts(&r, "s1"), ["one", "b", "three"]);
+        let third = own(&r, "s1")[2].0;
+        click(&mut r, own_remove_key(second));
+        assert_eq!(texts(&r, "s1"), ["one", "three"], "the card of that cross goes");
+        assert_eq!(r.ui.questions.focus, Some(Spot::Own(third)), "the keyboard stays where it was");
+        click(&mut r, own_remove_key(third));
+        let first = own(&r, "s1")[0].0;
+        assert_eq!(r.ui.questions.focus, Some(Spot::Own(first)), "its own card gone, the keyboard goes to the one before");
+        // Many cards: the new one is scrolled into view.
+        for _ in 0..14 { click(&mut r, own_add_key()); }
+        let last = own(&r, "s1").last().unwrap().0;
+        let view = r.ui.laid.get(scroll_key()).unwrap().inner;
+        let card = r.ui.laid.get(own_card_key(last)).unwrap().rect;
+        let add = r.ui.laid.get(own_add_key()).unwrap().rect;
+        assert!(r.ui.state.tree.scroll.get(&scroll_key()).is_some_and(|o| o.y > 0), "the panel scrolled");
+        assert!(card.y >= view.y && add.y + add.h <= view.y + view.h, "the new card and «+» under it are in view: {card:?} {add:?} in {view:?}");
+    }
+
+    #[test]
+    fn send_pastes_the_cards_as_one_message_a_refusal_keeps_them_and_taken_they_go() {
+        let (mut r, root, sent) = window("ask-own-send");
+        click(&mut r, button_key());
+        own_type(&mut r, 0, "only\nsecond line");
+        click(&mut r, own_send_key());
+        assert_eq!(sent.borrow().last().cloned(), Some(("s1".to_owned(), "only\nsecond line".to_owned())), "one card: its text as it is");
+        let id = r.ui.questions.own["s1"].sending.expect("waits for the session's answer");
+        r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id, refused: Some("Claude Code is not at its input box".into()) }), &mut r.cx);
+        assert_eq!(toast(&mut r).as_deref(), Some("Claude Code is not at its input box"));
+        assert_eq!(texts(&r, "s1"), ["only\nsecond line"], "the cards stay");
+        click(&mut r, own_add_key());
+        click(&mut r, own_add_key());
+        own_type(&mut r, 2, "третий пункт");
+        key(&mut r, 0xff0d, None, Modifiers { ctrl: true, ..Modifiers::default() });
+        assert_eq!(sent.borrow().len(), 2, "Ctrl+Enter in a card sends them");
+        assert_eq!(sent.borrow()[1].1, "1. only\n   second line\n\n2. третий пункт", "several: a numbered list, the empty card left out");
+        let id = r.ui.questions.own["s1"].sending.unwrap();
+        r.ui.session_event(rustam_client::sessions::SessionEvent::Pasted("s1".into(), rustam_proto::Pasted { id, refused: None }), &mut r.cx);
+        assert!(own(&r, "s1").is_empty(), "taken: the cards go");
+        assert!(store::read_cards(&root, "s1").is_empty() && !root.join("s1").join("own.cards.json").exists());
+        assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(own_send_key()).is_none(), "the panel stays, its section empty");
+        assert!(r.ui.focus_term, "the keyboard is the terminal's again");
+        // Nothing written: Send sends nothing.
+        click(&mut r, own_add_key());
+        click(&mut r, own_send_key());
+        assert_eq!(sent.borrow().len(), 2);
+        // A shell gets the cards as a paste at its prompt, and they are done.
+        click(&mut r, session_key(4));
+        click(&mut r, button_key());
+        own_type(&mut r, 0, "echo hi");
+        click(&mut r, own_send_key());
+        assert_eq!(sent.borrow().len(), 2, "no paste is asked of the session");
+        assert!(own(&r, "s4").is_empty());
+    }
+
+    #[test]
+    fn the_cards_are_kept_on_closing_on_another_session_and_after_a_restart() {
+        let (mut r, root, _) = window("ask-own-draft");
+        click(&mut r, button_key());
+        own_type(&mut r, 0, "первый\nвторой");
+        click(&mut r, own_add_key());
+        own_type(&mut r, 1, "two");
+        click(&mut r, button_key());
+        assert_eq!(store::read_cards(&root, "s1"), ["первый\nвторой", "two"], "closing the panel writes them");
+        click(&mut r, session_key(4));
+        click(&mut r, session_key(1));
+        click(&mut r, button_key());
+        assert_eq!(texts(&r, "s1"), ["первый\nвторой", "two"]);
+        own_type(&mut r, 1, "!");
+        click(&mut r, session_key(4));
+        assert_eq!(store::read_cards(&root, "s1"), ["первый\nвторой", "two!"], "another session shown writes them");
+        let id = ask(&mut r, &root, "s1", &input());
+        assert_eq!(store::read_sets(&root, "s1").0.len(), 1, "the cards' file is not a set");
+        assert_eq!(r.ui.questions.list("s1").len(), 1);
+        let mut again = Questions::default();
+        again.set_root(Some(root.clone()));
+        again.reread_all();
+        assert_eq!(again.list("s1")[0].set.id, id);
+        assert_eq!(again.own_mut("s1").texts(), ["первый\nвторой", "two!"], "a new window reads them");
+        r.ui.ask_session_gone("s1");
+        assert!(!root.join("s1").exists());
+    }
+
+    #[test]
+    fn tab_walks_the_cards_after_the_sets_and_dictation_goes_to_its_card_whatever_else_is_removed() {
+        let (mut r, root, _) = window("ask-own-keys");
+        let id = ask(&mut r, &root, "s1", &input());
+        click(&mut r, own_add_key());
+        click(&mut r, own_add_key());
+        let [a, b] = [own(&r, "s1")[0].0, own(&r, "s1")[1].0];
+        assert!(r.ui.laid.get(own_key().child_text("title")).is_some(), "the cards stand under Claude's set");
+        click(&mut r, field_key(&id, 2));
+        let mut walk = Vec::new();
+        for _ in 0..8 { key(&mut r, 0xff09, None, Modifiers::default()); walk.push(r.ui.questions.focus); }
+        assert_eq!(walk, [Some(Spot::Send(0)), Some(Spot::Dismiss(0)), Some(Spot::Own(a)), Some(Spot::OwnRemove(a)), Some(Spot::Own(b)), Some(Spot::OwnRemove(b)), Some(Spot::OwnAdd), Some(Spot::OwnSend)]);
+        key(&mut r, 0xff09, None, Modifiers::default());
+        assert_eq!(r.ui.questions.focus, Some(Spot::Details(0, 0)), "and round to the first place");
+        key(&mut r, 0xfe20, None, Modifiers { shift: true, ..Modifiers::default() });
+        key(&mut r, 0xfe20, None, Modifiers { shift: true, ..Modifiers::default() });
+        assert_eq!(r.ui.questions.focus, Some(Spot::OwnAdd));
+        key(&mut r, 0x20, Some(" "), Modifiers::default());
+        let c = own(&r, "s1")[2].0;
+        assert_eq!(r.ui.questions.focus, Some(Spot::Own(c)), "Space on «+» presses it");
+        // Dictation into card b; card a removed meanwhile does not take the words.
+        let log = r.ui.questions.voice.fake();
+        click(&mut r, own_field_key(b));
+        own_type(&mut r, 1, "x");
+        space(&mut r, true, false);
+        space(&mut r, true, true);
+        said(&mut r, rustam_voice::Event::Interim("привет".into()));
+        assert_eq!(r.ui.questions.own["s1"].field(b).unwrap().editor.preedit().map(|(t, _)| t), Some(" привет"));
+        click(&mut r, own_remove_key(a));
+        assert_eq!(log.borrow().len(), 1, "the hold runs on");
+        space(&mut r, false, false);
+        said(&mut r, rustam_voice::Event::Done(Some("привет мир".into())));
+        assert_eq!(texts(&r, "s1"), ["x привет мир", ""], "the words are in their card");
+        assert!(r.ui.questions.own["s1"].dirty);
+        // Removing the hold's own card discards the hold.
+        space(&mut r, true, false);
+        space(&mut r, true, true);
+        click(&mut r, own_remove_key(b));
+        assert_eq!(log.borrow().last().map(String::as_str), Some("drop"));
+        said(&mut r, rustam_voice::Event::Done(Some("late".into())));
+        assert_eq!(texts(&r, "s1"), [""]);
     }
 
     fn space(r: &mut Rig, pressed: bool, repeat: bool) {

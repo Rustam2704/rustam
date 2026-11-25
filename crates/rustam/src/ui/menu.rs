@@ -486,7 +486,7 @@ impl Ui {
                 // a held last screen the reader takes its place; otherwise the same steps as a click on the row: the reader
                 // opens in the work area.
                 if self.model.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.terminal.is_none()) && !self.transcript_available(id, cx) { return; }
-                self.link.cancel_restore();
+                self.owner_chose();
                 if self.read_live(id, cx) || self.read_held(id) { return; }
                 if self.select_session(id, cx) { self.persist_tab(); self.sync_pane(true); }
             }

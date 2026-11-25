@@ -97,6 +97,28 @@ fn input_before_snapshot_end_waits_and_goes_in_order() {
 }
 
 #[test]
+fn the_snapshot_wraps_mark_rows_of_the_snapshot_only() {
+    let (mut p, mut cx) = pane();
+    push(&p, welcome());
+    p.wake(&mut cx);
+    let (cols, _) = p.core.size();
+    // a row that ends at the last column, the next row goes on without the wrap flag (what the stream leaves)
+    let row = "a".repeat(usize::from(cols) - 10) + " https://x";
+    push(&p, Message::Snapshot(format!("{row}\x1b[2;1H/y ok").into_bytes()));
+    push(&p, Message::SnapshotWraps(rustam_proto::SnapshotWraps { lines: vec![0] }));
+    push(&p, Message::SnapshotEnd);
+    p.wake(&mut cx);
+    assert_eq!(p.state, PaneState::Live);
+    assert_eq!(p.core.link_at(0, cols - 3).map(|l| l.url).as_deref(), Some("https://x/y"), "row 0 wraps into row 1");
+    // once live, the message changes nothing
+    out(&mut p, &mut cx, b"\x1b[2J\x1b[H");
+    out(&mut p, &mut cx, format!("{row}\x1b[2;1H/y ok").as_bytes());
+    push(&p, Message::SnapshotWraps(rustam_proto::SnapshotWraps { lines: vec![0] }));
+    p.wake(&mut cx);
+    assert_eq!(p.core.link_at(0, cols - 3).map(|l| l.url).as_deref(), Some("https://x"));
+}
+
+#[test]
 fn messages_move_the_state() {
     let (mut p, mut cx) = pane();
     push(&p, Message::Busy);
@@ -591,9 +613,22 @@ fn pasted_files_become_quoted_paths_asked_of_the_session() {
     p.wake(&mut cx);
     assert_eq!(*p.state(), before);
     assert_eq!(p.core.display_offset(), 4, "a refused paste stays at the history being read");
+    assert_eq!(p.take_asks(), [Ask::Toast(rustam_inputbox::NOT_AT_INPUT)], "the refusal is told in the toast, as the original");
     push(&p, Message::Pasted(rustam_proto::Pasted { id: 3, refused: None }));
     p.wake(&mut cx);
     assert_eq!(p.core.display_offset(), 0, "an accepted paste shows the input box");
+}
+
+#[test]
+fn a_paste_of_another_client_shows_the_bottom_too() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    history(&mut p, &mut cx);
+    p.core.scroll(4);
+    let before = p.state().clone();
+    push(&p, Message::TextPasted);
+    p.wake(&mut cx);
+    assert_eq!(*p.state(), before);
+    assert_eq!(p.core.display_offset(), 0, "`rustam-ctl paste` shows the input box as the window's own paste");
 }
 
 #[test]
@@ -602,6 +637,7 @@ fn a_node_that_is_not_live_asks_nothing() {
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Files(vec!["/tmp/a".into()]) }, &mut cx);
     assert!(paste_asks(&mut p).is_empty());
     assert!(inputs(&mut p).is_empty());
+    assert_eq!(p.take_asks(), [Ask::Toast(rustam_inputbox::NOT_AT_INPUT)]);
 }
 
 #[test]
@@ -766,6 +802,26 @@ fn history_chords_scroll_the_view() {
     assert_eq!(p.core.display_offset(), 5, "Shift+Page Up scrolls one page back");
     p.event(named(0xff56, false, true, false), &mut cx);
     assert_eq!(p.core.display_offset(), 0, "Shift+Page Down scrolls it forward again");
+    // Shift+Home / Shift+End, as VTE.
+    p.event(named(0xff50, false, true, false), &mut cx);
+    assert_eq!(p.core.display_offset(), p.core.history_len(), "Shift+Home goes to the top");
+    p.event(named(0xff57, false, true, false), &mut cx);
+    assert_eq!(p.core.display_offset(), 0, "Shift+End goes to the bottom");
+    assert!(inputs(&mut p).is_empty());
+}
+
+#[test]
+fn shift_scroll_keys_are_the_programs_on_the_alternate_screen() {
+    let (mut p, mut cx) = pane_sized(20, 5);
+    history(&mut p, &mut cx);
+    out(&mut p, &mut cx, b"\x1b[?1049h");
+    sent(&mut p).clear();
+    p.event(named(0xff55, false, true, false), &mut cx);
+    p.event(named(0xff50, false, true, false), &mut cx);
+    assert_eq!(inputs(&mut p).len(), 2, "both keys went to the program");
+    sent(&mut p).clear();
+    // Ctrl+Shift still scrolls the view (the old hub's own keys, not VTE's).
+    p.event(named(0xff52, true, true, false), &mut cx);
     assert!(inputs(&mut p).is_empty());
 }
 
