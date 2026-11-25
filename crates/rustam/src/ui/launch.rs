@@ -1022,8 +1022,11 @@ impl Ui {
     /// terminal (the store's live record of it, the same the card of `foreign.rs` is built from: the row's `foreign_pid`)
     /// — a toast with "Show", the card's "Show its window"; it runs as a background session of Claude Code (the jobs
     /// alive now, `running_bg`) — a toast with the job's id. True when it was refused (nothing starts).
+    /// The row's pid is as old as the last load of the store: the process itself is asked whether it still runs, now, as
+    /// the old hub asked (`proc::alive` at the press), so a `claude` that has just exited does not block its Resume.
     fn refuse_running(&mut self, conversation: &str, cx: &mut Cx) -> bool {
-        let foreign = self.model.sessions.iter().filter(|r| r.terminal.is_none() && r.claude.as_deref() == Some(conversation)).find_map(|r| r.foreign_pid);
+        let foreign = self.model.sessions.iter().filter(|r| r.terminal.is_none() && r.claude.as_deref() == Some(conversation)).find_map(|r| r.foreign_pid)
+            .filter(|pid| rustam_data::sys::proc::alive(*pid, None));
         if let Some(pid) = foreign {
             let show = super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui, _| { ui.show_window_of(pid); }) };
             self.toast_button_with(format!("This conversation is running in another terminal (pid {pid})"), false, Some(show), cx);

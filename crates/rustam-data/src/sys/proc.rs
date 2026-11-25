@@ -1,9 +1,11 @@
-//! Child processes. One owner for "ask it to exit, then make it" (owner 11.11: a session that does not leave on
-//! SIGTERM gets 3 seconds and is then killed), used by every place that stops a claude — and one owner for the
-//! helpers the hub starts: `spawn_detached` for those it does not wait for (collected when they exit, never left
+//! Child processes. "Ask it to exit, then make it" (owner 11.11: a program that does not leave on SIGTERM gets 3
+//! seconds and is then killed) has the owner of the wait: for a session's program, the session process
+//! (`rustam-session`, its grace timer), which outlives the window; for the window's helpers, `stop_helpers`, which the
+//! window waits on as it leaves. The window keeps no SIGKILL timer of its own, which its leaving would drop. One owner for
+//! the helpers the hub starts: `spawn_detached` for those it does not wait for (collected when they exit, never left
 //! `<defunct>`), `run_bounded` for those whose output it wants (a time limit and an output limit, both enforced here).
 use std::{io::{self, Read, Write}, os::fd::{AsRawFd, FromRawFd, OwnedFd}, process::{Command, ExitStatus, Stdio}, time::{Duration, Instant}};
-use calloop::{generic::Generic, timer::{TimeoutAction, Timer}, Interest, LoopHandle, Mode, PostAction};
+use calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction};
 
 /// How long a process gets to exit on SIGTERM before SIGKILL.
 pub const GRACE: Duration = Duration::from_secs(3);
@@ -31,29 +33,6 @@ fn stat_alive(stat: &str, start: Option<u64>) -> bool {
     // after the state (field 3) the iterator stands at field 4; the start time is field 22
     start.is_none_or(|start| fields.nth(18).and_then(|v| v.parse::<u64>().ok()) == Some(start))
 }
-
-/// `false`: the process is gone (or the signal may not be sent).
-fn signal(process: &OwnedFd, signal: i32) -> bool {
-    // SAFETY: the descriptor is a live pidfd; a null siginfo makes this the same as kill(2).
-    unsafe { libc::syscall(libc::SYS_pidfd_send_signal, process.as_raw_fd(), signal, std::ptr::null::<libc::siginfo_t>(), 0) == 0 }
-}
-
-/// Request that a non-session helper exits, then kill that same process after `grace`.
-/// The owner must not use this for a rustam session. The live Claude records are checked as a
-/// second guard; a newly starting session without a readable record still needs caller ownership.
-pub fn terminate_after<Data>(handle: &LoopHandle<'_, Data>, places: &crate::load::Places, pid: i32, grace: Duration) {
-    if pid <= 0 { return; }
-    if crate::store::read_live(&crate::store::sessions_dir(places)).iter().any(|s| s.pid == pid as u32) { return; }
-    let Some(process) = pidfd(pid) else { return };
-    if !signal(&process, libc::SIGTERM) { return; }
-    if let Err(error) = handle.insert_source(Timer::from_duration(grace), move |_, _, _| {
-        signal(&process, libc::SIGKILL);
-        TimeoutAction::Drop
-    }) { eprintln!("schedule helper termination: {error}"); }
-}
-
-/// `terminate_after` with the owner's grace period, for non-session helpers only.
-pub fn terminate<Data>(handle: &LoopHandle<'_, Data>, places: &crate::load::Places, pid: i32) { terminate_after(handle, places, pid, GRACE); }
 
 /// Run `then` on `handle` when the current process for `pid` has ended.
 /// The pidfd is owned by the source, and the source removes itself after the event.

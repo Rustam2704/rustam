@@ -892,8 +892,13 @@ mod tests {
         r.ui.focus_term = true;
         open_at(&mut r, project_key(0), 100, 100);
         r.ui.event(letter(true), &mut r.cx); r.ui.event(letter(false), &mut r.cx);
-        r.ui.event(InputEvent::Key { raw: 3, keysym: 0xffc6, unshifted: 0xffc6, base: 0xffc6, keypad: false, text: None, mods: Modifiers::default(), pressed: true, repeat: false }, &mut r.cx);
-        assert!(r.ui.menu.is_some() && !r.ui.state.projects_hidden && r.ui.swallowed.is_empty(), "keys are taken by the menu, not even the window's own combinations run");
+        assert!(r.ui.menu.is_some() && r.ui.swallowed.is_empty(), "a key that is not the window's is taken by the menu");
+        // A window combination goes through the menu and closes it (the old hub's accelerators went through its popovers).
+        let f9 = |pressed| InputEvent::Key { raw: 3, keysym: 0xffc6, unshifted: 0xffc6, base: 0xffc6, keypad: false, text: None, mods: Modifiers::default(), pressed, repeat: false };
+        r.ui.event(f9(true), &mut r.cx); r.ui.event(f9(false), &mut r.cx);
+        assert!(r.ui.menu.is_none() && r.ui.state.projects_hidden && r.ui.swallowed.is_empty(), "F9 folds the panel and closes the menu");
+        r.ui.event(f9(true), &mut r.cx); r.ui.event(f9(false), &mut r.cx);
+        open_at(&mut r, project_key(0), 100, 100);
         r.ui.event(InputEvent::Pasted { board: Board::Clipboard, content: crate::app::Pasted::Text("x".into()) }, &mut r.cx);
         assert!(r.ui.menu.is_some());
     }
