@@ -4,7 +4,7 @@ use super::model::{Card, Model, SessionRow, Status, split_sections};
 use super::text::rgba;
 use super::data::stable_id;
 use super::columns::{Column, DIVIDER, FULL_MIN, MIN_WORK};
-use super::widgets::{BG, ACCENT, MUTED, TEXT, ROW_H, HEAD_H, TOP_H, Mark, divider, fill, fixed, icon_button, panel, project_row, PROJECT_HOVER, RAIL_SELECTED, rail_badge, rail_letters, row_item, section_band, section_header, text, text_button, vscroll, with_badge, with_mark};
+use super::widgets::{BG, ACCENT, MUTED, TEXT, ROW_H, HEAD_H, TOP_H, Mark, divider, fill, fixed, icon_button, panel, project_row, PROJECT_HOVER, RAIL_SELECTED, rail_badge, rail_letters, row_item, section_band, text, text_button, vscroll, with_badge, with_mark};
 
 pub const PROJECT_SCROLL: Key = Key(101);
 pub const SESSION_SCROLL: Key = Key(102);
@@ -197,19 +197,14 @@ fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
     let (open, saved, delegates) = column_groups(model, state);
     out.push((HEAD_H, open_band()));
     out.extend(open.into_iter().map(letters));
+    // The background jobs stand under the open rows, as in the list (`session_entries`).
+    for b in model.background.iter().filter(|b| b.project_id == state.selected_project) { out.push(tall(rail_letters(background_key(b.id), &b.name, b.status, false))); }
     out.push((HEAD_H, sessions_band()));
     if state.sessions_open { out.extend(saved.into_iter().map(letters)); }
     if state.sessions_open && !delegates.is_empty() {
         out.push(place(delegates_key(), SESSION_ROW_H));
         if state.delegates_open { out.extend(delegates.into_iter().map(letters)); }
     }
-    let rows: Vec<_> = model.background.iter().filter(|b| b.project_id == state.selected_project).collect();
-    if !rows.is_empty() || model.background_total > 0 {
-        let mut band = section_header(Key::from_text("background-header"), "", true);
-        band.children.clear(); band.behave.tooltip = Some("Background".into());
-        out.push((HEAD_H, band));
-    }
-    for b in rows { out.push(tall(rail_letters(background_key(b.id), &b.name, b.status, false))); }
     // The rail row chosen is `#14384a` (`.rail-row.rail-selected`, `style.css:89`), as the list's.
     for (_, n) in &mut out { if let Some(fills) = &mut n.style.fill { fills.selected = Some(SESSION_SELECTED); } }
     lined(out, RAIL_LINE)
@@ -325,6 +320,13 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         if lane.drags(s.id) { item.behave.drag = true; item = lane.look(s.id, item); }
         (h, match lane.line.filter(|slot| slot.row == s.id) { Some(slot) => super::reorder::mark(item, slot.after), None => item })
     }));
+    // The project's background jobs follow the open rows under "Open", with no header of their own (the old hub's
+    // `workspace.rs:440-445`: a running job is one more open row).
+    for b in model.background.iter().filter(|b| b.project_id == state.selected_project) {
+        let mut item = row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false);
+        item.behave.tooltip = Some(b.name.clone());
+        out.push(session_shape(item, SESSION_ROW_H));
+    }
     // "Sessions" folds the saved conversations and the delegates' runs with their own fold (the old hub's rule: the fold
     // of the runs is there only while "Sessions" is open); both are folded until clicked. The header is there always, with
     // nothing under it too (the old hub's `workspace.rs:448`).
@@ -336,14 +338,6 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         fold.size.h = fixed(SESSION_ROW_H);
         out.push((SESSION_ROW_H, fold));
         if state.delegates_open { out.extend(delegates.into_iter().map(&row)); }
-    }
-    let rows: Vec<_> = model.background.iter().filter(|b| b.project_id == state.selected_project).collect();
-    let label = if model.background_total > rows.len() { format!("Background  {} of {}", rows.len(), model.background_total) } else { "Background".to_string() };
-    if !rows.is_empty() || model.background_total > 0 { out.push((HEAD_H,section_header(Key::from_text("background-header"), &label, true))); }
-    for b in rows {
-        let mut item = row_item(background_key(b.id), &b.name, &b.subtitle, &b.time, b.status, false, false);
-        item.behave.tooltip = Some(b.name.clone());
-        out.push(session_shape(item, SESSION_ROW_H));
     }
     lined(out, RAIL_LINE)
 }
@@ -921,6 +915,22 @@ pub(super) mod delegate_tests {
         let panel = find(&tree, Key::from_text("sessions-panel")).unwrap();
         assert_eq!(panel.style.fill.as_ref().unwrap().normal, rgba(0, 0, 0));
     }
+    /// The old hub's background jobs are open rows (`workspace.rs:440-445`): under "Open" after the tabs, before the
+    /// "Sessions" band, with no header of their own, in the list and in the rail alike.
+    #[test]
+    fn the_background_jobs_stand_under_open_without_a_header() {
+        let model = Model::sample();
+        let state = ViewState { sessions_open: true, ..ViewState::default() };
+        let jobs: Vec<Key> = model.background.iter().filter(|b| b.project_id == state.selected_project).map(|b| background_key(b.id)).collect();
+        assert!(!jobs.is_empty(), "the sample has a job in the selected project");
+        let open = model.sessions.iter().filter(|s| s.project_id == state.selected_project && s.live).count();
+        for keys in [keys(&session_entries(&model, &state, &crate::ui::reorder::Lane::default())), keys(&session_rail_entries(&model, &state))] {
+            assert!(!keys.contains(&Key::from_text("background-header")), "no header");
+            let band = keys.iter().position(|k| *k == sessions_header_key()).unwrap();
+            assert_eq!(keys[band - jobs.len()..band], jobs[..], "the jobs right before the Sessions band");
+            assert_eq!(band - jobs.len(), 2 + open, "after the overview, the Open band and the open rows");
+        }
+    }
     /// The old hub's bands of the session column (`workspace.rs:486-495`, `:528-535`): its pictures alone, no words, the
     /// tooltips "Open sessions" and "Closed sessions"; the open band has no action and no highlight.
     #[test]
@@ -994,6 +1004,8 @@ pub(super) mod delegate_tests {
     fn a_project_without_sessions_still_has_the_open_and_sessions_headings() {
         let mut model = Model::sample();
         model.sessions.clear();
+        // Nor background jobs: they would stand under "Open" (`the_background_jobs_stand_under_open_without_a_header`).
+        model.background.clear();
         let entries = session_entries(&model, &ViewState::default(), &crate::ui::reorder::Lane::default());
         let keys: Vec<_> = entries.iter().map(|(_, n)| n.key).collect();
         assert_eq!(keys[..3], [Key::from_text("overview"), Key::from_text("open-header"), sessions_header_key()]);

@@ -91,14 +91,6 @@ pub fn text_button(key: Key, label: &str) -> Node {
     n.behave.tooltip = None;
     n
 }
-pub fn section_header(key: Key, label: &str, expanded: bool) -> Node {
-    let mut n = Node::new(key, Kind::Row);
-    n.size.w = fill(); n.size.h = fixed(HEAD_H);
-    n.style.padding = Edges { left: 12.0, top: 14.0, right: 8.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: rgba(22, 22, 22), hover: Some(rgba(30, 37, 41)), pressed: None, disabled: None, selected: None });
-    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
-    n.children.push(text(key.child_text("label"), format!("{}  {}", if expanded { "▾" } else { "▸" }, label), MUTED, 11.0, false)); n
-}
 /// The side of a section band's picture (the old hub's `SECTION_PX`).
 pub const SECTION_PX: f32 = 44.0;
 /// The band of a project section (Pinned, Recent, All projects), the same node in the full list and in the rail: the
