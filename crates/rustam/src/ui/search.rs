@@ -157,9 +157,11 @@ fn row_span(picks: &[Pick], at: usize) -> (f32, f32) {
 
 /// The field and what it holds. `delegates_open`: the delegates' runs found when their fold was opened. The fold is open
 /// while the same runs are found: in the old hub the fold is a widget made anew (folded) whenever the runs found change.
-pub struct Search { pub(super) editor: Editor, pub(super) focused: bool, cursor: Option<usize>, delegates_open: Option<Vec<u64>> }
+/// `list`: the list of the results has the keyboard (Tab from the field, as from the old hub's GtkSearchEntry to its
+/// GtkListBox): the keys walk and open its rows. The field and the list never both have it.
+pub struct Search { pub(super) editor: Editor, pub(super) focused: bool, list: bool, cursor: Option<usize>, delegates_open: Option<Vec<u64>> }
 impl Default for Search {
-    fn default() -> Self { Self { editor: Editor::new(), focused: false, cursor: None, delegates_open: None } }
+    fn default() -> Self { Self { editor: Editor::new(), focused: false, list: false, cursor: None, delegates_open: None } }
 }
 fn delegate_rows(delegates: &[(u64, u64)]) -> Vec<u64> { delegates.iter().map(|&(_, row)| row).collect() }
 impl Search {
@@ -230,14 +232,35 @@ impl Ui {
         if self.state.shown_columns().0.folded && !self.state.project_folded { self.ask_yield(); }
         if self.state.project_folded { let column = Column { folded: false, ..self.state.projects_column() }; self.state.set_projects_column(column); self.persist_columns(); }
         self.search.focused = true;
+        self.search.list = false;
         self.focus_term = false;
         self.search.editor.select_all();
     }
-    /// The field gives the keyboard up. True when it had it.
+    /// The field, or the list of its results, gives the keyboard up. True when one had it.
     pub(super) fn search_blur(&mut self, cx: &mut Cx) -> bool {
-        if !std::mem::take(&mut self.search.focused) { return false; }
+        let list = std::mem::take(&mut self.search.list);
+        if !std::mem::take(&mut self.search.focused) { return list; }
         cx.ime(None);
         true
+    }
+    /// The field or the list of its results has the keyboard.
+    pub(super) fn search_keys(&self) -> bool { self.search.focused || self.search.list }
+    /// Tab in the field: the keyboard goes to the list of the results, as GTK's focus goes from the old hub's search entry
+    /// to the list box whose rows the results are; its highlighted row (the first when none is) is shown. False when there
+    /// are no results to go to (the keyboard then leaves the field for the window's walk).
+    fn search_to_list(&mut self, cx: &mut Cx) -> bool {
+        if !self.search.active() || self.search_picks().is_empty() { return false; }
+        self.search_blur(cx);
+        self.search.list = true;
+        self.search.cursor.get_or_insert(0);
+        self.search_step(0);
+        true
+    }
+    /// Back from the list to the field (Esc, Shift+Tab): the field has the keyboard with its text and caret as they were.
+    fn search_list_back(&mut self) {
+        self.search.list = false;
+        self.search.focused = true;
+        self.focus_term = false;
     }
     /// Esc with no one else taking it: a query that is there goes. True when it did.
     pub(super) fn search_clear(&mut self) -> bool {
@@ -259,14 +282,14 @@ impl Ui {
         // The field's clear icon: the query goes, the field takes the keyboard (a GTK search entry's icon).
         if key == super::icon_picker::clear_key(field_key()) {
             self.end_edit(true, cx);
-            self.search.focused = true; self.focus_term = false;
+            self.search.focused = true; self.search.list = false; self.focus_term = false;
             self.search_set("");
             return Some(true);
         }
         if key == field_key() {
             let was = self.search.focused;
             self.end_edit(true, cx);
-            self.search.focused = true; self.focus_term = false;
+            self.search.focused = true; self.search.list = false; self.focus_term = false;
             return Some(!was);
         }
         if key == delegates_group_key() { return Some(self.search_toggle_delegates()); }
@@ -336,6 +359,7 @@ impl Ui {
     /// Everything the keyboard, the input method and the pointer bring while the field has the keyboard. True when the
     /// event was taken. A press outside the field gives the keyboard up and goes on to what it hit.
     pub(super) fn search_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        if self.search.list { return self.search_list_event(ev, cx); }
         if !self.search.focused { return false; }
         let before = self.search.editor.text();
         match ev {
@@ -352,8 +376,9 @@ impl Ui {
                 // Page Up / Page Down walk the results a page at a time, as GtkListBox does with its rows.
                 0xff55 => self.search_step(-self.search_page()),
                 0xff56 => self.search_step(self.search_page()),
-                // Tab and Shift+Tab take the keyboard out of the field, as from the old hub's GtkSearchEntry; the window
-                // walks its focus on from there.
+                // Tab takes the keyboard to the list of the results, as from the old hub's GtkSearchEntry to its list box;
+                // with no results, and on Shift+Tab, it leaves the field and the window walks its focus on from there.
+                0xff09 if !mods.shift && self.search_to_list(cx) => {}
                 0xff09 | 0xfe20 => { self.search_blur(cx); return false; }
                 _ => if !edit_key(&mut self.search.editor, *keysym, *unshifted, *mods, text.as_deref(), false, cx) { return false; },
             },
@@ -364,6 +389,34 @@ impl Ui {
             _ => return false,
         }
         if self.search.editor.text() != before { self.search_changed(); }
+        self.rebuild(cx);
+        true
+    }
+    /// The keys of the list of the results while it has the keyboard, a GtkListBox's: the arrows walk its rows, Page Up /
+    /// Page Down a page, Home / End to the first / last; Enter and Space open the highlighted one. Esc and Shift+Tab go
+    /// back to the field, Tab on to the window's walk. A press anywhere takes the keyboard from the list (a press on a
+    /// result chooses it as ever). Other keys are not the list's.
+    fn search_list_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        match ev {
+            InputEvent::PointerButton { pressed: true, .. } => { self.search.list = false; self.rebuild(cx); return false; }
+            InputEvent::Key { keysym, mods, pressed: true, .. } => {
+                let all = self.search_picks().len() as i32;
+                match *keysym {
+                    0xff52 => self.search_step(-1),
+                    0xff54 => self.search_step(1),
+                    0xff55 => self.search_step(-self.search_page()),
+                    0xff56 => self.search_step(self.search_page()),
+                    0xff50 => self.search_step(-all),
+                    0xff57 => self.search_step(all),
+                    0xff0d | 0xff8d | 0x20 => { let at = self.search.cursor.unwrap_or(0); self.search_enter(at, cx); }
+                    0xff1b | 0xfe20 => self.search_list_back(),
+                    0xff09 if mods.shift => self.search_list_back(),
+                    0xff09 => { self.search.list = false; return false; }
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        }
         self.rebuild(cx);
         true
     }
@@ -692,5 +745,51 @@ mod tests {
         open(&mut r);
         key(&mut r, 0xfe20, None, shift);
         assert!(!r.ui.search.focused, "Shift+Tab too");
+    }
+    /// The results had no keyboard of their own: Home / End in the field moved its caret and there was no way to the first
+    /// or last result. As from the old hub's search entry to its GtkListBox, Tab takes the keyboard to the list: the arrows,
+    /// pages, Home and End walk it, Enter or Space opens the row, Esc and Shift+Tab go back to the field, typing is not the list's.
+    #[test]
+    fn tab_gives_the_results_the_keyboard_and_the_list_keys_walk_and_open_them() {
+        let shift = Modifiers { shift: true, ..Modifiers::default() };
+        let mut r = rig(Model::sample());
+        open(&mut r);
+        typed(&mut r, "s");
+        let all = picks(&r.ui.model, "s");
+        let n = all.len();
+        assert!(n > 3, "{n} results");
+        plain(&mut r, 0xff09);
+        assert!(r.ui.search.list && !r.ui.search.focused && r.ui.search_keys(), "Tab: the list has the keyboard, the field not");
+        assert_eq!(r.ui.search.cursor, Some(0), "its first row is highlighted");
+        plain(&mut r, 0xff57);
+        assert_eq!(r.ui.search.cursor, Some(n - 1), "End: the last row");
+        plain(&mut r, 0xff50);
+        assert_eq!(r.ui.search.cursor, Some(0), "Home: the first row");
+        plain(&mut r, 0xff54);
+        plain(&mut r, 0xff54);
+        assert_eq!(r.ui.search.cursor, Some(2), "Down walks");
+        plain(&mut r, 0xff52);
+        assert_eq!(r.ui.search.cursor, Some(1), "Up walks back");
+        typed(&mut r, "x");
+        assert_eq!(r.ui.search.editor.text(), "s", "typing is not the list's");
+        assert!(r.ui.search.list);
+        plain(&mut r, 0xff1b);
+        assert!(r.ui.search.focused && !r.ui.search.list, "Esc: back to the field");
+        assert_eq!((r.ui.search.editor.text(), r.ui.search.cursor), ("s".to_owned(), Some(1)), "with its text and the highlight kept");
+        plain(&mut r, 0xff09);
+        key(&mut r, 0xfe20, None, shift);
+        assert!(r.ui.search.focused && !r.ui.search.list, "Shift+Tab: back to the field");
+        plain(&mut r, 0xff09);
+        assert_eq!(r.ui.search.cursor, Some(1), "the highlight stays when the list takes the keyboard again");
+        let (project, row) = match all[1] { Pick::Project(id) => (id, None), Pick::Session { project, row } => (project, Some(row)) };
+        plain(&mut r, 0x20);
+        assert!(!r.ui.search_keys(), "Space opened the row: the list gave the keyboard up");
+        assert_eq!(r.ui.state.selected_project, project);
+        if let Some(row) = row { assert_eq!(r.ui.state.selected_session, Some(row)); }
+        // with no results Tab leaves the field as before
+        open(&mut r);
+        r.ui.search_set("nothing like it at all");
+        plain(&mut r, 0xff09);
+        assert!(!r.ui.search_keys(), "no results: Tab leaves the field for the window's walk");
     }
 }

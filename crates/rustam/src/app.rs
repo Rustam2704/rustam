@@ -316,7 +316,7 @@ pub struct Cx {
 /// A test's context: its "now" is the moment it is made and stays so until the test moves it (`Cx::set_now`).
 #[cfg(test)]
 impl Default for Cx {
-    fn default() -> Self { Self::new(Instant::now()) }
+    fn default() -> Self { Self::new(crate::clock::now()) }
 }
 impl Cx {
     /// A pass at `now`, without the text engine.

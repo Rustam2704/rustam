@@ -126,7 +126,53 @@ impl Ui {
                 true
             }
             InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.fields.pointer.held() => { self.field_let_go(cx); false }
+            // The right button: the field takes the keyboard (its selection kept) and its menu opens at the point, as
+            // GtkText's context menu in the old hub's entries.
+            InputEvent::PointerButton { x, y, button: 0x111, pressed: true } => {
+                let p = self.point(*x, *y);
+                let Some(f) = self.field_at(p) else { return false };
+                self.field_focus(f, cx);
+                self.open_field_menu(f, p, cx)
+            }
             _ => false,
+        }
+    }
+    /// The menu of the field `f` at the device point `at`: GtkText's Cut, Copy, Paste, Delete and Select All (its "Insert
+    /// Emoji" has no chooser here). Cut, Copy and Delete are dimmed without a selection, Select All in an empty field.
+    fn open_field_menu(&mut self, f: FieldId, at: Point, cx: &mut Cx) -> bool {
+        use super::menu::{Act, Menu, Target, WIDTH, item};
+        let Some((editor, _)) = self.field_editor(f) else { return false };
+        let (selected, any) = (editor.selected_text().is_some_and(|s| !s.is_empty()), !editor.text().is_empty());
+        let items = vec![item("Cut", Act::FieldCut, selected), item("Copy", Act::FieldCopy, selected), item("Paste", Act::FieldPaste, true),
+            item("Delete", Act::FieldDelete, selected), item("Select All", Act::FieldSelectAll, any)];
+        self.show_menu(Menu { anchor: at, around: None, target: Target::Field, items, actions: false, sends: false, width: WIDTH });
+        self.rebuild(cx);
+        true
+    }
+    /// The script's `field-menu`: the right button in the middle of the text of the search field (`None`) or of the dialog's
+    /// field `k`, through the window's pointer path.
+    pub(super) fn script_field_menu(&mut self, k: Option<usize>, cx: &mut Cx) -> (usize, u64) {
+        let f = k.map_or(FieldId::Search, FieldId::Dialog);
+        let Some(r) = self.laid.get(f.text_key()).map(|i| i.rect) else { return (0, 0) };
+        let scale = f64::from(self.state.scale120) / 120.0;
+        let (x, y) = (f64::from(r.x + r.w / 2) / scale, f64::from(r.y + r.h / 2) / scale);
+        for ev in [InputEvent::PointerMove { x, y }, InputEvent::PointerButton { x, y, button: 0x111, pressed: true }, InputEvent::PointerButton { x, y, button: 0x111, pressed: false }] {
+            crate::app::Content::event(self, ev, cx);
+        }
+        self.rebuild(cx)
+    }
+    /// An item of a field's menu: the key it stands for (Ctrl+X, Ctrl+C, Ctrl+V, Delete, Ctrl+A) is given to the field
+    /// that has the keyboard, through the window's own way of a key, so each field edits, copies and asks for the
+    /// clipboard by its one path (`overview::edit_key`) and says it changed as on a typed key.
+    pub(super) fn field_menu_act(&mut self, act: super::menu::Act, cx: &mut Cx) {
+        use super::menu::Act;
+        let (keysym, ctrl) = match act { Act::FieldCut => (0x78, true), Act::FieldCopy => (0x63, true), Act::FieldPaste => (0x76, true), Act::FieldDelete => (0xffff, false), Act::FieldSelectAll => (0x61, true), _ => return };
+        let mods = crate::wl::input::Modifiers { ctrl, ..crate::wl::input::Modifiers::default() };
+        // The menu is done (an open menu would take the key itself).
+        self.close_menu();
+        // No keyboard sends code 0 (evdev codes come shifted by 8): the press and its release are this act's alone.
+        for pressed in [true, false] {
+            self.event_inner(InputEvent::Key { raw: 0, keysym, unshifted: keysym, base: keysym, keypad: false, text: None, mods, pressed, repeat: false }, cx);
         }
     }
     /// The button went up, or the window let the gesture go (the pointer left it, it lost the keyboard): the press is over and
@@ -182,6 +228,55 @@ mod tests {
     fn click(ui: &mut Ui, cx: &mut Cx, at: (f64, f64)) { ui.event(InputEvent::PointerMove { x: at.0, y: at.1 }, cx); button(ui, cx, at, true); button(ui, cx, at, false); }
     fn later(cx: &mut Cx) { let t = cx.now() + Duration::from_millis(1000); cx.set_now(t); }
 
+    /// The fields had no menu on the right button. As GtkText's in the old hub: the right button gives the field the
+    /// keyboard and opens Cut, Copy, Paste, Delete, Select All over everything (over the dialog too); each item is the
+    /// field's own key, so a dialog's field, the search field and the others edit by the one path.
+    #[test]
+    fn the_right_button_opens_the_fields_menu_over_a_dialog_and_its_items_are_the_fields_keys() {
+        use super::super::menu::{Act, Target, item_key};
+        let Some((mut ui, mut cx)) = rig() else { return };
+        dialog(&mut ui, &mut cx);
+        let at = place_of(&mut ui, &mut cx, FieldId::Dialog(1), 3, 11);
+        ui.dialog_field_clicked(0);
+        ui.rebuild(&mut cx);
+        let right = |ui: &mut Ui, cx: &mut Cx, (x, y): (f64, f64)| for pressed in [true, false] { ui.event(InputEvent::PointerButton { x, y, button: 0x111, pressed }, cx); };
+        right(&mut ui, &mut cx, at);
+        assert_eq!(ui.dialog.as_ref().and_then(dialog::Dialog::ime_field), Some(1), "the right button gave the field the keyboard");
+        let menu = ui.menu.clone().expect("the field's menu");
+        assert_eq!(menu.target, Target::Field);
+        let items: Vec<(&str, bool)> = menu.items.iter().map(|i| (i.label, i.act.is_some())).collect();
+        assert_eq!(items, [("Cut", false), ("Copy", false), ("Paste", true), ("Delete", false), ("Select All", true)], "nothing selected");
+        // the menu is over the modal dialog: its item is what the pointer hits
+        let r = ui.laid.get(item_key(4)).expect("Select All laid").rect;
+        let centre = (f64::from(r.x + r.w / 2), f64::from(r.y + r.h / 2));
+        assert!(rustam_tree::hit(&ui.laid, Point { x: r.x + r.w / 2, y: r.y + r.h / 2 }).contains(&item_key(4)), "the menu is over the dialog");
+        click(&mut ui, &mut cx, centre);
+        assert!(ui.menu.is_none() && ui.dialog.is_some(), "the item closed the menu, the dialog stays");
+        assert_eq!(name(&mut ui).selected_text().as_deref(), Some("hello world"), "Select All");
+        right(&mut ui, &mut cx, at);
+        assert_eq!(ui.menu.as_ref().map(|m| m.items.iter().filter(|i| i.act.is_some()).count()), Some(5), "with a selection every item works");
+        ui.run_act(Act::FieldCut, Target::Field, &mut cx);
+        assert!(ui.menu.is_none(), "the act closed its menu");
+        assert_eq!((cx.take_copies(), name(&mut ui).text()), (vec![(Board::Clipboard, "hello world".to_owned())], String::new()), "Cut");
+        ui.run_act(Act::FieldPaste, Target::Field, &mut cx);
+        assert_eq!(cx.take_pastes(), vec![Board::Clipboard], "Paste asks the board");
+        // Esc closes the menu over the dialog, not the dialog
+        right(&mut ui, &mut cx, at);
+        ui.event(InputEvent::Key { raw: 9, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: Modifiers::default(), pressed: true, repeat: false }, &mut cx);
+        ui.event(InputEvent::Key { raw: 9, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: Modifiers::default(), pressed: false, repeat: false }, &mut cx);
+        assert!(ui.menu.is_none() && ui.dialog.is_some(), "Esc closed the menu and left the dialog");
+        // the search field: the same menu, its Copy is the field's
+        ui.close_dialog(&mut cx);
+        run(&mut ui, &mut cx, "search project");
+        ui.search.editor.select_all();
+        ui.search_blur(&mut cx);
+        ui.rebuild(&mut cx);
+        let f = ui.laid.get(search::field_key()).unwrap().rect;
+        right(&mut ui, &mut cx, (f64::from(f.x + f.w / 2), f64::from(f.y + f.h / 2)));
+        assert!(ui.search.focused && ui.menu.as_ref().is_some_and(|m| m.target == Target::Field), "the search field took the keyboard and has the menu");
+        ui.run_act(Act::FieldCopy, Target::Field, &mut cx);
+        assert_eq!(cx.take_copies(), vec![(Board::Clipboard, "project".to_owned())], "Copy");
+    }
     /// A click in the middle of a word of a dialog field without the keyboard puts the caret there (not at the end, not with the
     /// text selected) and gives the field the keyboard; two clicks select the word, three the whole text, and each selection
     /// goes to the primary selection when the button goes up.

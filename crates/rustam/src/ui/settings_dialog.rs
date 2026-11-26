@@ -527,6 +527,36 @@ mod tests {
         ui.run_script(parse_script(&format!("settings-prompt {last}")).unwrap().remove(0), &mut cx);
         assert!(whole(&ui, field_n_key(last)), "settings-prompt brings its field into view");
     }
+    /// The page did not move by the keys of the old hub's GtkScrolledWindow: off a prompt's field, Page Up / Page Down
+    /// scroll it a page (nine tenths of its view), Home / End to its top and end; in a prompt's field they are the field's.
+    #[test]
+    fn page_up_page_down_home_and_end_scroll_the_page_off_a_field() {
+        use crate::ui::dialog::scroll_key;
+        let (mut ui, mut cx) = rig(None);
+        ui.resize(Size { w: 1405, h: 300 }, 120, &mut cx);
+        ui.open_settings(&mut cx);
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.field_focus().is_none()), "a button has the keyboard");
+        let at = |ui: &Ui| ui.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default().y;
+        let press = |ui: &mut Ui, cx: &mut Cx, raw: u32, keysym: u32| ui.event(InputEvent::Key { raw, keysym, unshifted: keysym, base: keysym, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, cx);
+        let item = ui.laid.get(scroll_key()).unwrap();
+        let (view, content) = (item.scroll_viewport.unwrap().h, item.content_size.unwrap().h);
+        assert!(content > view + view * 9 / 10, "a page longer than two views: {content} in {view}");
+        press(&mut ui, &mut cx, 40, 0xff56);
+        assert_eq!(at(&ui), view * 9 / 10, "Page Down: nine tenths of the view");
+        press(&mut ui, &mut cx, 41, 0xff57);
+        assert_eq!(at(&ui), content - view, "End: the end of the page");
+        press(&mut ui, &mut cx, 42, 0xff55);
+        assert_eq!(at(&ui), content - view - view * 9 / 10, "Page Up");
+        press(&mut ui, &mut cx, 43, 0xff50);
+        assert_eq!(at(&ui), 0, "Home: the top");
+        press(&mut ui, &mut cx, 44, 0xff55);
+        assert_eq!(at(&ui), 0, "the top stops it");
+        // in a prompt's field Home is the field's: the page stays
+        ui.run_script(parse_script("settings-prompt 0").unwrap().remove(0), &mut cx);
+        let before = at(&ui);
+        press(&mut ui, &mut cx, 45, 0xff57);
+        assert_eq!(at(&ui), before, "End in a field moves its caret, not the page");
+    }
     /// The page is a dialog window of the old hub's: it stands in the middle of the window (it stood on the window's bottom
     /// edge: placed below a point at 3/10 of the height, it did not fit there and was pushed up to the edge); in a low
     /// window it is as tall as the window less `MARGIN` above and below, and its lines scroll.

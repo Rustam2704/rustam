@@ -394,7 +394,8 @@ pub fn button(count: usize, open: bool) -> Node {
     n.size.w = rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Content, min: None, max: None };
     n.size.h = fixed(22.0);
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: if open { super::widgets::SELECTED } else { rustam_tree::Color { r: 0x0b, g: 0x4a, b: 0x68, a: 255 } }, hover: Some(super::widgets::CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+    // On exactly while the panel shows the questions; the count is the button's own mark of them.
+    n.style.fill = Some(super::widgets::toggle_fill(open));
     n.behave.tooltip = Some(if open { "Hide the questions" } else { "Show the questions" }.into());
     if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = TEXT; s.size = 12.0; } }
     n
@@ -625,7 +626,7 @@ impl Ui {
     /// The rustam session shown: a live tab's, or the one whose program ended and whose last screen the tab holds (its
     /// reports stay; `report.rs`).
     /// In the reader of a saved conversation: the session that ran it, while that session has reports (`report.rs`).
-    fn ask_session(&self) -> Option<String> { super::view::selected_terminal(&self.model, &self.state).or_else(|| self.held_session()).or_else(|| self.reader_session()).map(str::to_owned) }
+    fn ask_session(&self) -> Option<String> { super::view::selected_terminal(&self.model, &self.state).or_else(|| self.ended_session()).or_else(|| self.reader_session()).map(str::to_owned) }
     /// The pictures of the questions the open panel shows (thumbnails under each `short`), for the gallery's prepare.
     pub(super) fn ask_images(&self) -> Vec<PathBuf> {
         let Some(session) = self.questions.shown.as_deref().filter(|_| self.state.ask_open) else { return Vec::new() };
@@ -634,7 +635,7 @@ impl Ui {
     /// Where the sets are (`<state>/rustam/ask`, from `main`); without it the window has no questions.
     pub fn set_ask_root(&mut self, root: Option<PathBuf>) { self.questions.set_root(root); }
     /// The panel has the keyboard: a place of it is chosen and nothing else holds the keys.
-    pub(super) fn ask_keys(&self) -> bool { self.questions.focus.is_some() && !self.focus_term && self.questions.showing && self.dialog.is_none() && !self.search.focused }
+    pub(super) fn ask_keys(&self) -> bool { self.questions.focus.is_some() && !self.focus_term && self.questions.showing && self.dialog.is_none() && !self.search_keys() }
     /// Join the loop: the root is made, watched, and read once.
     pub(super) fn ask_attach(&mut self, handle: &LoopHandle<'static, Win>) {
         self.questions.voice.attach(handle);
@@ -1475,6 +1476,29 @@ mod tests {
         r.ui.state.scale120 = 240;
         r.ui.rebuild(&mut r.cx);
         assert_ne!(r.ui.state.bar_least, 500.0, "measured at the new scale");
+    }
+
+    /// The lead's decision (26.11, w6-cols3): with no right panel open the bar over the terminal is measured too and the
+    /// work area keeps it, so at 640 «Questions», «Reports» and «Close» stay whole in the window. The rig's font needs less
+    /// than the live one (86 px against 280): the live bar's 280 is set as the measured value, which the cache keeps.
+    #[test]
+    fn with_the_panel_closed_the_bar_keeps_questions_reports_and_close_whole_in_a_narrow_window() {
+        let (mut r, _, _) = window("ask-closed-bar");
+        assert!(!r.ui.state.ask_open);
+        assert!(r.ui.state.bar_least > 0.0, "the bar is measured with the panel closed");
+        r.ui.state.project_width = 300.0;
+        r.ui.state.session_width = 250.0;
+        r.ui.state.viewport.w = 640;
+        r.ui.rebuild(&mut r.cx);
+        r.ui.state.bar_least = 280.0;
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(r.ui.state.bar_least, 280.0, "the bar did not change: not measured again");
+        assert!(r.ui.state.work_width_px() >= 280, "the work area keeps the bar's least: {}", r.ui.state.work_width_px());
+        for key in [button_key(), super::super::report::button_key(), super::super::bar::Act::Close.key()] {
+            let item = r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} in the bar"));
+            assert!(item.clip.intersect(item.rect) == item.rect && item.rect.x + item.rect.w <= r.ui.state.viewport.w, "{key:?} whole in the window: {:?} {:?}", item.rect, item.clip);
+        }
+        assert_eq!((r.ui.state.project_width, r.ui.state.session_width), (300.0, 250.0), "the owner's widths are kept");
     }
 
     /// The rig measures text narrower than the window's font (its bar needs 86 px where the live one needs 280): the

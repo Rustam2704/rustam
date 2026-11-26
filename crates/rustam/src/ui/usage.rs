@@ -380,7 +380,8 @@ impl Usage {
     }
     /// The wall-clock time at the loop's `now`.
     fn wall(&self, now: Instant) -> DateTime<Local> {
-        let (at, wall) = self.clock.unwrap_or_else(|| (Instant::now(), Local::now()));
+        // The loop's `now` is of the window's clock (`crate::clock`), which counts sleep as the wall clock does.
+        let (at, wall) = self.clock.unwrap_or_else(|| (crate::clock::now(), Local::now()));
         let ahead = |d: Duration| chrono::Duration::from_std(d).unwrap_or_default();
         if now >= at { wall + ahead(now - at) } else { wall - ahead(at - now) }
     }
