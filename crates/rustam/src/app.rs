@@ -215,6 +215,13 @@ pub enum Board {
     Primary,
 }
 
+/// One paste asked of the window: the board, and the ticket of whoever asked (0: nobody was named, `Cx::claim_pastes`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PasteAsk {
+    pub board: Board,
+    pub ticket: u64,
+}
+
 /// What `Cx::paste` found: the answer arrives as `InputEvent::Pasted`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pasted {
@@ -241,8 +248,9 @@ pub struct Cx {
     now: Instant,
     ime: Option<Option<ImeArea>>,
     copies: Vec<(Board, String)>,
-    pastes: Vec<Board>,
-    picture_pastes: Vec<Board>,
+    /// The pastes asked in this pass, each with the ticket of whoever asked (`PasteAsk`).
+    pastes: Vec<PasteAsk>,
+    picture_pastes: Vec<PasteAsk>,
     marks: Vec<Rect>,
     /// Every rectangle the pass marked and their area, whoever marked it (the tree's rebuild, the terminal node): a
     /// script step's line is the difference across the step (`node_host::step_marks`). `take_marks` does not reset it.
@@ -306,15 +314,26 @@ impl Cx {
     }
     /// Ask for what lies in the selection; the answer comes as `InputEvent::Pasted`.
     pub fn paste(&mut self, board: Board) {
-        self.pastes.push(board);
+        self.pastes.push(PasteAsk { board, ticket: 0 });
     }
     /// The same, and a bare picture on the board is read too: it comes as `Pasted::Picture` (the receiver that can
     /// take a picture asks for it; the terminal asks with `paste` and gets `Pasted::Image`).
     pub fn paste_picture(&mut self, board: Board) {
-        self.picture_pastes.push(board);
+        self.picture_pastes.push(PasteAsk { board, ticket: 0 });
     }
+    /// The content names who asked the pastes of this pass that have no ticket yet: each gets the next ticket from
+    /// `next`, and its answer comes as `InputEvent::PasteAnswer` with that ticket (an asked paste without a ticket is
+    /// answered as `InputEvent::Pasted`). The tickets given, in the order the pastes were asked.
+    pub fn claim_pastes(&mut self, mut next: impl FnMut() -> u64) -> Vec<u64> {
+        self.pastes.iter_mut().chain(self.picture_pastes.iter_mut()).filter(|a| a.ticket == 0).map(|a| { a.ticket = next(); a.ticket }).collect()
+    }
+    #[cfg(test)]
     pub fn take_picture_pastes(&mut self) -> Vec<Board> {
-        std::mem::take(&mut self.picture_pastes)
+        std::mem::take(&mut self.picture_pastes).into_iter().map(|a| a.board).collect()
+    }
+    /// The pastes asked, with their tickets: (plain pastes, picture pastes). The window reads the boards for them.
+    pub fn take_paste_asks(&mut self) -> (Vec<PasteAsk>, Vec<PasteAsk>) {
+        (std::mem::take(&mut self.pastes), std::mem::take(&mut self.picture_pastes))
     }
     /// Ask for the input method: `Some` turns it on with the cursor cell, `None` turns it off. Asked again with
     /// the same answer it changes nothing; the window acts only on a change.
@@ -328,8 +347,9 @@ impl Cx {
     pub fn take_copies(&mut self) -> Vec<(Board, String)> {
         std::mem::take(&mut self.copies)
     }
+    #[cfg(test)]
     pub fn take_pastes(&mut self) -> Vec<Board> {
-        std::mem::take(&mut self.pastes)
+        std::mem::take(&mut self.pastes).into_iter().map(|a| a.board).collect()
     }
     pub fn take_marks(&mut self, bounds: Rect) -> Vec<Rect> {
         merge_damage(std::mem::take(&mut self.marks), bounds)

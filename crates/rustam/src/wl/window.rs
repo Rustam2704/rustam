@@ -62,7 +62,7 @@ use super::clipboard::{self, Clipboard, Target};
 use super::clock::Clock;
 use super::input::{InputEvent, Modifiers as InputMods, TouchTable};
 use super::text_input::TextInput;
-use crate::app::{Board, Canvas, Content, Cx, Pasted, Rect, Size, device_size};
+use crate::app::{Canvas, Content, Cx, PasteAsk, Pasted, Rect, Size, device_size};
 use super::present::{Chain, Frame, NoBuffer, ShmBuffer};
 
 struct Plain;
@@ -258,14 +258,15 @@ impl Win {
         {
             self.show_pointer(look);
         }
-        for board in cx.take_pastes() {
-            if let Some(content) = self.clipboard.paste(board, &self.loop_handle) {
-                self.deliver(board, content);
+        let (pastes, picture_pastes) = cx.take_paste_asks();
+        for ask in pastes {
+            if let Some(content) = self.clipboard.paste(ask, &self.loop_handle) {
+                self.deliver(ask, content);
             }
         }
-        for board in cx.take_picture_pastes() {
-            if let Some(content) = self.clipboard.paste_picture(board, &self.loop_handle) {
-                self.deliver(board, content);
+        for ask in picture_pastes {
+            if let Some(content) = self.clipboard.paste_picture(ask, &self.loop_handle) {
+                self.deliver(ask, content);
             }
         }
     }
@@ -285,14 +286,16 @@ impl Win {
             PointerRequest::None => {}
         }
     }
-    /// The answer to a paste: an event for the content, delivered in this or the next pass of `process`.
-    pub(super) fn deliver(&mut self, board: Board, content: Pasted) {
-        self.events.push(InputEvent::Pasted { board, content });
+    /// The answer to a paste: an event for the content, delivered in this or the next pass of `process`. A paste whose
+    /// asker the content named (`Cx::claim_pastes`) is answered with its ticket.
+    pub(super) fn deliver(&mut self, ask: PasteAsk, content: Pasted) {
+        let PasteAsk { board, ticket } = ask;
+        self.events.push(if ticket == 0 { InputEvent::Pasted { board, content } } else { InputEvent::PasteAnswer { ticket, board, content } });
     }
     /// A drop read from its pipe, or a paste: the event for the content at the point it was made.
     pub(super) fn deliver_to(&mut self, target: Target, content: Pasted) {
         match target {
-            Target::Board(board) => self.deliver(board, content),
+            Target::Board(ask) => self.deliver(ask, content),
             Target::Drop { x, y } => self.events.push(InputEvent::Dropped { x, y, content }),
         }
     }
