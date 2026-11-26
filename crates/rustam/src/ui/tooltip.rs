@@ -91,15 +91,20 @@ impl Tip {
         was_shown || at_once
     }
     /// A new layout under a still pointer at `point`, which now lies over the tooltip `under`. The tooltip of the node that
-    /// is still under it stays as it is — a layout does not restart its wait — and a new text of it is drawn; anything else
-    /// is taken as a move to that point would take it. True when the screen changed.
-    pub fn relaid(&mut self, under: Option<(Key, String)>, point: Point, now: Instant) -> bool {
+    /// is still under it stays as it is — a layout does not restart its wait — and a new text of it is drawn. Another node
+    /// under the pointer (the wheel or the touchpad scrolled a list, a toast or a menu came) starts no tooltip: only the
+    /// pointer's rest after a move does (lead's decision B2; a row's name popped up after a touchpad scroll, live w6). What
+    /// waited or was shown goes. True when the screen changed.
+    pub fn relaid(&mut self, under: Option<(Key, String)>, _point: Point, now: Instant) -> bool {
         if let (Some((key, text)), Some(t)) = (&under, self.target.as_mut()) && t.key == *key {
             if t.due.is_some() || t.text == *text { return false; }
             t.text.clone_from(text);
             return true;
         }
-        self.moved(under, point, now)
+        let shown = self.is_shown();
+        if shown { self.browse_until = Some(now + BROWSE); }
+        self.target = None;
+        shown
     }
     /// The node whose tooltip waits or is shown.
     fn key(&self) -> Option<Key> { self.target.as_ref().map(|t| t.key) }
@@ -345,12 +350,23 @@ mod tests {
         let shape = rustam_tree::still_pointer(&ui.laid, &ui.state.tree).map(|(_, out)| out.cursor);
         assert!(shape.is_some());
         assert_eq!(cx.take_cursor(), shape, "the shape of what is under the pointer now");
-        match under {
-            // the plate goes with the node that left
-            None => assert!(ui.tip.shown().is_none() && ui.tip.due().is_none() && ui.laid.get(tip_key()).is_none()),
-            // browsing: the one under the pointer now shows at once
-            Some((_, text)) => assert_eq!(ui.tip.shown(), Some(text.as_str())),
-        }
+        // the plate goes with the node that left; the one under the pointer now neither shows nor waits (B2: a layout
+        // under a still pointer starts no tooltip, only a rest after a move does)
+        assert!(ui.tip.shown().is_none() && ui.tip.due().is_none() && ui.laid.get(tip_key()).is_none(), "{under:?}");
+    }
+    /// w7-livefix B2 (live w6: a row's name popped up after a touchpad scroll under a pointer that did not move): the wheel
+    /// brings another node under the still pointer; no wait starts, nothing shows. The next move over it starts the wait.
+    #[test]
+    fn a_scroll_under_a_still_pointer_starts_no_tooltip() {
+        let mut tip = Tip::default();
+        let now = Instant::now();
+        let (a, b, p) = (Key::from_text("row a"), Key::from_text("row b"), Point { x: 5, y: 5 });
+        assert!(!tip.moved(Some((a, "a".into())), p, now));
+        assert!(!tip.dismiss(Some(a)) && tip.due().is_none(), "the wheel drops the wait");
+        assert!(!tip.relaid(Some((b, "b".into())), p, now + ms(10)));
+        assert_eq!(tip.due(), None, "the row the scroll brought under the pointer waits for nothing");
+        assert!(!tip.moved(Some((b, "b".into())), Point { x: 6, y: 5 }, now + ms(20)));
+        assert_eq!(tip.due(), Some(now + ms(20) + DELAY), "a move over it starts the wait");
     }
     #[test]
     fn the_plate_takes_no_pointer_what_lies_below_it_does() {

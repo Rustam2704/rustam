@@ -384,6 +384,7 @@ impl Pane {
         self.core = core;
         if self.core.size() != (self.image.cols, self.image.rows) { self.core.resize(self.image.cols, self.image.rows); }
         self.core.set_caret_drawn(self.image.preedit.is_some());
+        self.core.set_focused(self.focused);
         self.snapshot_end(cx);
         for message in after { self.on_message(message, cx); }
     }
@@ -985,16 +986,11 @@ impl Pane {
         }
         self.focused = focused;
         self.send(Message::Focus(Focus { focused }), cx);
-        // The cursor row is drawn again: a block cursor is hollow while the window is not focused.
-        if let Some(cursor) = self.core.cursor() {
-            let frame = rustam_term::Frame { rows: vec![cursor.row], ..rustam_term::Frame::default() };
-            let dirty = self.image.apply(&self.core, &frame, &mut self.glyphs, self.focused, &self.stats);
-            let (x0, x1) = (self.rect.x0, self.rect.x0 + self.image.width() as i32);
-            let ch = self.image.cell_h as i32;
-            for (top, bottom) in dirty {
-                cx.mark(Rect::new(x0, self.rect.y0 + i32::from(top) * ch, x1, self.rect.y0 + i32::from(bottom) * ch));
-            }
-        }
+        // The cursor row is drawn again by the next frame: a block cursor is hollow while the window is not focused, and
+        // the core's fingerprint of the cursor row holds the focus. A row drawn here, outside a frame, would be a row the
+        // core does not know of: after a scroll of the view it stood in the picture under another row's fingerprint.
+        self.core.set_focused(focused);
+        self.unconsumed = true;
     }
 
     fn paint(&self, canvas: &mut Canvas<'_>, status: Option<&str>) {

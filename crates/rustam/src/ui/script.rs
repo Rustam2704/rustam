@@ -314,7 +314,7 @@ fn parse_key(combo: &str) -> Result<KeyStep, String> {
         "enter" => Some(0xff0d), "esc" | "escape" => Some(0xff1b), "tab" => Some(0xff09), "space" => Some(0x20),
         "backspace" => Some(0xff08), "delete" => Some(0xffff), "left" => Some(0xff51), "right" => Some(0xff53),
         "up" => Some(0xff52), "down" => Some(0xff54), "home" => Some(0xff50), "end" => Some(0xff57),
-        "pageup" => Some(0xff55), "pagedown" => Some(0xff56), _ => None,
+        "pageup" => Some(0xff55), "pagedown" => Some(0xff56), "menu" => Some(0xff67), "f10" => Some(0xffc7), _ => None,
     };
     let mut chars = name.chars();
     let (keysym, unshifted, ch) = match (named, chars.next(), chars.next()) {

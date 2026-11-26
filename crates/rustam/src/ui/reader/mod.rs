@@ -87,6 +87,7 @@ mod select;
 mod testing;
 use self::{attach::*, compose::*, field::*, host::*, page::*, select::*};
 pub(super) use self::{attach::Thumbs, compose::Focus, host::Host};
+pub(super) use self::page::least_row as bar_least_row;
 pub(super) use self::attach::{TermPictures, paste_dir};
 // The gallery's pictures are decoded and scaled as the composer's thumbnails are (`gallery.rs`).
 pub(super) use self::attach::{fit_in, is_image_file, shrink, thumbable};

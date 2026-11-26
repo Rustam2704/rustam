@@ -134,6 +134,9 @@ struct ParseState {
     renamed: Option<(String, Option<i64>)>,
     /// Of the window being read: its last name (`custom-title`) and the time of its last record that has one.
     window_custom: Option<String>, window_time: Option<i64>,
+    /// The last change of the name has met no record with a time yet: the next one, when it is `/rename`'s own record,
+    /// gives the change its time (`is_rename_command`).
+    rename_open: bool,
     started: Option<DateTime<Utc>>, activity: Option<DateTime<Utc>>,
     branch: Option<String>, count: i32,
     /// Records of a `claude -p` run / of a claude in a terminal were seen (`entrypoint`).
@@ -152,12 +155,24 @@ fn custom_title(item: &Value, kind: &str) -> Option<String> {
     if kind != "custom-title" { return None; }
     item.get("customTitle").and_then(Value::as_str).map(|t| compact(t, 200)).filter(|t| !t.is_empty())
 }
+/// Claude Code's record of the owner's `/rename` (`system`, `local_command`, its `<command-name>`).
+fn is_rename_command(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("system")
+        && item.get("subtype").and_then(Value::as_str) == Some("local_command")
+        && item.get("content").and_then(Value::as_str).is_some_and(|c| c.contains("<command-name>/rename</command-name>"))
+}
 fn absorb(state: &mut ParseState, item: &Value, first_window: bool, count: bool) {
     if first_window {
         if state.cwd.is_none() { state.cwd = item.get("cwd").and_then(Value::as_str).map(PathBuf::from); }
         if state.branch.is_none() { state.branch = item.get("gitBranch").and_then(Value::as_str).map(str::to_owned); }
     }
     if let Some(t) = item.get("timestamp").and_then(super::timestamp::parse) {
+        // `/rename` in Claude Code writes the new `custom-title` first and then, as the next record with a time, its own
+        // `local_command` record: that is the time the owner renamed it, not the turn before (a window's Rename…
+        // written just before it would else be later and win over the owner's last action).
+        if std::mem::take(&mut state.rename_open) && is_rename_command(item) {
+            if let Some((_, at)) = state.renamed.as_mut() { *at = Some(t.timestamp_millis()); }
+        }
         if first_window && state.started.is_none() { state.started = Some(t); }
         state.activity = Some(state.activity.map_or(t, |a| a.max(t)));
         state.window_time = Some(t.timestamp_millis());
@@ -168,7 +183,10 @@ fn absorb(state: &mut ParseState, item: &Value, first_window: bool, count: bool)
     if let Some(t) = custom_title(item, kind) {
         // The name before this record: this window's last, else the one an earlier window ended with.
         let before = state.window_custom.as_deref().or_else(|| Some(state.custom.as_str()).filter(|c| !c.is_empty()));
-        if before.is_some_and(|before| before != t) { state.renamed = Some((t.clone(), state.window_time)); }
+        if before.is_some_and(|before| before != t) {
+            state.renamed = Some((t.clone(), state.window_time));
+            state.rename_open = true;
+        }
         state.window_custom = Some(t.clone());
         state.custom = t;
     }
@@ -192,7 +210,7 @@ fn said(item: &Value, kind: &str, text: &str) -> Option<String> {
 }
 fn read_first(path: &Path, state: &mut ParseState) -> io::Result<()> {
     let file = File::open(path)?;
-    (state.window_custom, state.window_time) = (None, None);
+    (state.window_custom, state.window_time, state.rename_open) = (None, None, false);
     let mut reader = BufReader::new(file.take(COUNT_LIMIT));
     let mut line = Vec::new();
     let mut total = 0u64;
@@ -216,7 +234,7 @@ fn read_window(path: &Path, start: u64, limit: u64, skip_partial: bool, state: &
         before[0] != b'\n'
     } else { false };
     file.seek(SeekFrom::Start(start))?;
-    (state.window_custom, state.window_time) = (None, None);
+    (state.window_custom, state.window_time, state.rename_open) = (None, None, false);
     let mut reader = BufReader::new(file.take(limit));
     let mut line = Vec::new();
     if partial { reader.read_until(b'\n', &mut line)?; }
@@ -313,6 +331,29 @@ mod tests {
         assert_eq!((meta.name.as_str(), meta.title.as_str(), meta.shown_name(None)), ("", "Single word reply", "Single word reply"));
         fs::write(&path, turn("user", "hello")).unwrap();
         assert_eq!(parse_session(&path).unwrap().title, "hello");
+    }
+
+    /// w7-livefix A1 (live w6live4): Rename… → `win-name-a` in the window, then `/rename cc-name-b` in Claude Code with no
+    /// turn between: Claude Code writes both `custom-title` records and then `/rename`'s `local_command` record. The
+    /// change has the time of that record, so once the program has ended the owner's last action (`/rename`) still wins
+    /// over the window's earlier Rename…; it had the turn's time before it, earlier than Rename…, and the tab went back.
+    #[test]
+    fn a_rename_in_claude_code_has_the_time_of_its_own_command_record() {
+        let dir = crate::test_dir::TestDir::new("index", "rename-command");
+        let path = dir.join("renamed.jsonl");
+        let name = |n: &str| format!("{{\"type\":\"custom-title\",\"customTitle\":\"{n}\",\"sessionId\":\"x\"}}\n");
+        let turn = |at: &str| format!("{{\"cwd\":\"/tmp\",\"type\":\"user\",\"timestamp\":\"{at}\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"Reply with the single word: pong\"}}]}}}}\n");
+        let command = |what: &str, at: &str| format!("{{\"type\":\"system\",\"subtype\":\"local_command\",\"content\":\"<command-name>/{what}</command-name>\\n <command-args>cc-name-b</command-args>\",\"timestamp\":\"{at}\"}}\n");
+        let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap().timestamp_millis();
+        fs::write(&path, [name("p1-4"), turn("2026-11-26T02:44:32.088Z"), name("p1-4"), name("win-name-a"), name("cc-name-b"),
+            command("rename", "2026-11-26T02:44:43.420Z"), turn("2026-11-26T02:44:49.430Z")].concat()).unwrap();
+        let meta = parse_session(&path).unwrap();
+        assert_eq!((meta.name.as_str(), meta.renamed_at), ("cc-name-b", Some(at("2026-11-26T02:44:43.420Z"))));
+        let window_rename = Some(at("2026-11-26T02:44:38Z"));
+        assert_eq!(meta.shown_name(Some(("win-name-a", window_rename))), "cc-name-b", "the owner's last action wins after the end");
+        // a window's Rename… alone (no command record after it) keeps the time of the turn before it
+        fs::write(&path, [name("p1-4"), turn("2026-11-26T02:44:32.088Z"), name("win-name-a"), command("clear", "2026-11-26T02:44:43.420Z")].concat()).unwrap();
+        assert_eq!(parse_session(&path).unwrap().renamed_at, Some(at("2026-11-26T02:44:32.088Z")), "another command is no rename");
     }
 
     /// p-names: the time of a rename in a big transcript, of which the head and the tail are read: a `/rename` in the

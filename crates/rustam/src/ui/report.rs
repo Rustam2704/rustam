@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use calloop::LoopHandle;
-use rustam_data::report::{self as store, Report, ReportChange, ReportWatch, Section};
+use rustam_data::report::{self as store, Job, Origin, Report, ReportChange, ReportWatch, Scanner, Section, Worker};
 use rustam_tree::{Align, AxisRule, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Stroke, Wrap};
 use super::Ui;
 use super::gallery::Gallery;
@@ -47,8 +47,13 @@ pub fn images_key(id: &str, s: usize) -> Key { section_key(id, s).child_text("im
 fn archive_key() -> Key { Key::from_text("report-archive") }
 /// The line under the panel's head that leads to the «Archive» («N older reports ↓»).
 fn older_key() -> Key { Key::from_text("report-older") }
+/// The folded band of the reports of the project's closed tabs («From closed tabs»).
+fn closed_key() -> Key { Key::from_text("report-closed") }
 /// The dot of the button while the session has a report the owner has not seen.
 pub fn dot_key() -> Key { button_key().child_text("dot") }
+
+/// What the journal says of a session: the Claude Code conversation it ran and the folder it ran in.
+type Journaled = (Option<String>, Option<String>);
 
 /// Opens a link's target; the window's spawns `xdg-open`.
 type Opener = Box<dyn FnMut(&str)>;
@@ -67,69 +72,88 @@ pub struct Reports {
     expanded: BTreeSet<String>,
     /// The sessions whose «Archive» is unfolded.
     archive: BTreeSet<String>,
+    /// The sessions whose band «From closed tabs» is unfolded.
+    closed_open: BTreeSet<String>,
     /// The panel stands right of the terminal at this layout (`Ui::report_prepare`).
     pub(super) showing: bool,
     /// The links of the last built panel by their keys.
     links: RefCell<HashMap<Key, String>>,
     /// The selection of the panel's text (`read_select.rs`); the panel names its texts to it as it is made.
     pub(super) select: ReadSelect,
-    /// The Claude Code conversation each session with reports ran, as its journal says (the session writes the record
-    /// `claude-session` once, when it learns the id): asked once per session while a reader is open; `None` while the
-    /// answer is awaited or when the journal has none.
-    conversations: HashMap<String, Option<String>>,
-    inbox: Rc<RefCell<Vec<ReportChange>>>,
+    /// What the journal says of a session whose reports lack their origin (the conversation it ran, the folder it ran
+    /// in): asked once per session; `None` while the answer is awaited. Only for reports written before they carried
+    /// their origin, while the journal still has the session.
+    journal: HashMap<String, Option<Journaled>>,
+    /// The reports whose completed origin was sent to the worker this run (each is sent once).
+    completing: BTreeSet<(String, String)>,
+    /// The sessions with a report whose origin the window has not completed yet.
+    unchecked: BTreeSet<String>,
+    /// The reads the worker gave back since the loop last took them.
+    inbox: Rc<RefCell<Vec<store::Read>>>,
+    /// The store's worker (`report_attach`): it reads, marks, removes and writes origins off the window's loop.
+    worker: Option<Worker>,
+    /// Without a worker (the window not attached to a loop: tests, the sample) the same jobs are done in place.
+    local: Option<RefCell<Scanner>>,
     watch: Option<ReportWatch<'static, Win>>,
     opener: Option<Opener>,
 }
 
 impl Reports {
-    pub fn set_root(&mut self, root: Option<PathBuf>) { self.root = root; }
-    /// Read the session's reports again; the ids of the new ones.
-    fn reread(&mut self, session: &str) -> Vec<String> {
-        let Some(root) = self.root.clone() else { return Vec::new() };
-        let (fresh, bad) = store::read_reports(&root, session);
-        for line in bad { eprintln!("rustam: reports: skipped {line}"); }
-        let old: BTreeSet<String> = self.list(session).iter().map(|r| r.id.clone()).collect();
-        let news: Vec<String> = fresh.iter().filter(|r| !old.contains(&r.id)).map(|r| r.id.clone()).collect();
+    pub fn set_root(&mut self, root: Option<PathBuf>) { self.local = root.clone().map(|r| RefCell::new(Scanner::new(r))); self.root = root; }
+    /// A job for the store: to the worker, or done in place without one.
+    fn job(&self, job: Job) {
+        if let Some(worker) = &self.worker { worker.send(job); return; }
+        if let Some(local) = &self.local { local.borrow_mut().run(job, &mut |read| self.inbox.borrow_mut().push(read)); }
+    }
+    /// A session's reports as the worker read them; the ids of the new ones (none for a read of the window's start). A
+    /// report never becomes unread: the window's mark stands over a read made before the worker wrote it.
+    fn apply(&mut self, read: store::Read) -> Vec<String> {
+        let store::Read { session, reports: mut fresh, start } = read;
+        let old: BTreeMap<String, bool> = self.list(&session).iter().map(|r| (r.id.clone(), r.read)).collect();
+        for r in &mut fresh { r.read |= old.get(&r.id).copied().unwrap_or(false); }
+        let news: Vec<String> = if start { Vec::new() } else { fresh.iter().filter(|r| !old.contains_key(&r.id)).map(|r| r.id.clone()).collect() };
         let ids: BTreeSet<&str> = fresh.iter().map(|r| r.id.as_str()).collect();
-        self.flipped.retain(|(id, _)| ids.contains(id.as_str()) || !old.contains(id));
-        self.expanded.retain(|id| ids.contains(id.as_str()) || !old.contains(id));
-        if fresh.is_empty() { self.lists.remove(session); } else { self.lists.insert(session.to_owned(), fresh); }
+        self.flipped.retain(|(id, _)| ids.contains(id.as_str()) || !old.contains_key(id));
+        self.expanded.retain(|id| ids.contains(id.as_str()) || !old.contains_key(id));
+        if fresh.iter().any(|r| !r.input.origin.as_ref().is_some_and(|o| o.checked)) { self.unchecked.insert(session.clone()); } else { self.unchecked.remove(&session); }
+        if fresh.is_empty() { self.lists.remove(&session); } else { self.lists.insert(session, fresh); }
         news
     }
-    fn reread_all(&mut self) -> Vec<(String, Vec<String>)> {
-        let Some(root) = self.root.clone() else { return Vec::new() };
-        let mut names: BTreeSet<String> = store::sessions(&root).into_iter().collect();
-        names.extend(self.lists.keys().cloned());
-        names.into_iter().map(|s| { let news = self.reread(&s); (s, news) }).collect()
-    }
     fn list(&self, session: &str) -> &[Report] { self.lists.get(session).map_or(&[], Vec::as_slice) }
-    /// The journal's answer for a session: the conversation it ran. True when it is news.
-    pub(super) fn learn(&mut self, session: &str, conversation: Option<String>) -> bool {
-        let known = self.conversations.get(session);
-        if conversation.is_none() && known.is_some() || known == Some(&conversation) { return false; }
-        self.conversations.insert(session.to_owned(), conversation);
+    /// The journal's answer for a session: the conversation it ran and the folder it ran in. True when it is news.
+    pub(super) fn learn(&mut self, session: &str, conversation: Option<String>, cwd: Option<String>) -> bool {
+        if !self.journal.contains_key(session) && !self.lists.contains_key(session) { return false; }
+        let answer = Some((conversation, cwd));
+        if self.journal.get(session) == Some(&answer) { return false; }
+        self.journal.insert(session.to_owned(), answer);
         true
+    }
+    /// The conversation a report was written in: its origin's, else the journal's for its session.
+    fn conversation_of<'a>(&'a self, report: &'a Report) -> Option<&'a str> {
+        report.input.origin.as_ref().and_then(|o| o.conversation.as_deref())
+            .or_else(|| self.journal.get(&report.session).and_then(|j| j.as_ref()).and_then(|(c, _)| c.as_deref()))
     }
     /// The session with reports that ran `conversation`; of several, the one with the newest report.
     fn of_conversation(&self, conversation: &str) -> Option<&str> {
-        self.lists.iter().filter(|(s, _)| self.conversations.get(*s).is_some_and(|c| c.as_deref() == Some(conversation)))
+        self.lists.iter().filter(|(_, list)| list.iter().any(|r| self.conversation_of(r) == Some(conversation)))
             .max_by(|a, b| a.1.last().map(|r| &r.id).cmp(&b.1.last().map(|r| &r.id))).map(|(s, _)| s.as_str())
     }
     /// The session has a report the owner has not seen.
     pub fn unread(&self, session: &str) -> bool { self.list(session).iter().any(|r| !r.read) }
     pub fn open_for(&self, session: &str) -> bool { self.opened.contains(session) }
     /// The panel showed the session's reports: each is marked read, in memory and on disk.
+    /// The marks are written by the worker: the window does not wait for the disk.
     pub(super) fn mark_read(&mut self, session: &str) {
-        let root = self.root.clone();
+        let mut ids = Vec::new();
         for report in self.lists.get_mut(session).into_iter().flatten().filter(|r| !r.read) {
             report.read = true;
-            if let Some(root) = &root && let Err(e) = store::mark_read(root, session, &report.id) { eprintln!("rustam: reports: mark {session}/{}: {e}", report.id); }
+            ids.push(report.id.clone());
         }
+        if !ids.is_empty() { self.job(Job::Mark(session.to_owned(), ids)); }
     }
-    /// «×» of a report: it goes with its files.
+    /// «×» of a report: it goes with its files (removed by the worker).
     fn remove(&mut self, session: &str, id: &str) {
-        if let Some(root) = &self.root && let Err(e) = store::remove_report(root, session, id) { eprintln!("rustam: reports: remove {session}/{id}: {e}"); }
+        self.job(Job::Remove(session.to_owned(), id.to_owned()));
         if let Some(list) = self.lists.get_mut(session) { list.retain(|r| r.id != id); if list.is_empty() { self.lists.remove(session); } }
         self.flipped.retain(|(r, _)| r != id);
         self.expanded.remove(id);
@@ -386,7 +410,7 @@ impl Reports {
         node
     }
     /// The panel of the session's reports, `width` logical points wide.
-    fn panel(&self, session: &str, width: f32, gallery: &Gallery) -> Node {
+    fn panel(&self, session: &str, closed: &[&Report], width: f32, gallery: &Gallery) -> Node {
         self.links.borrow_mut().clear();
         let mut head = Node::new(Key::from_text("report-head"), Kind::Row);
         head.size.w = fill(); head.size.h = fixed(40.0);
@@ -421,6 +445,21 @@ impl Reports {
                     if open { for report in older.iter().rev() { content.children.push(self.card(session, report, gallery)); } }
                 }
             }
+        }
+        // The reports of the project's closed tabs that ran no Claude Code (one that did is read in the reader of its
+        // conversation): folded under their band, each card as in its own session's panel.
+        if !closed.is_empty() {
+            let open = self.closed_open.contains(session);
+            let mut band = Node::new(closed_key(), Kind::Row);
+            band.size.w = fill();
+            band.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
+            band.style.padding = Edges { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 };
+            band.style.radius = 4.0;
+            band.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+            band.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { "Fold the reports of closed tabs" } else { "Show the reports of this project's closed tabs" }.into()), ..Behave::default() };
+            band.children.push(text(closed_key().child_text("label"), format!("{} From closed tabs ({})", if open { "▾" } else { "▸" }, closed.len()), MUTED, 12.0, true));
+            content.children.push(band);
+            if open { for report in closed { content.children.push(self.card(&report.session, report, gallery)); } }
         }
         let mut scroll = Node::new(scroll_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
         scroll.size.w = fill(); scroll.size.h = fill();
@@ -520,29 +559,34 @@ pub(super) enum Right { Questions, Reports }
 impl Ui {
     /// Where the reports are (`<state>/rustam/report`, from `main`); without it the window has no reports.
     pub fn set_report_root(&mut self, root: Option<PathBuf>) { self.reports.set_root(root); }
-    /// Join the loop: the root is made, watched, and read once.
+    /// Join the loop: the root is made and watched, the store's worker starts and reads it once. Every read after this is
+    /// the worker's (the watch's changes go to it straight): the window's loop only takes what it read
+    /// (`take_reports`).
     pub(super) fn report_attach(&mut self, handle: &LoopHandle<'static, Win>) {
         let Some(root) = self.reports.root.clone() else { return };
         if let Err(e) = std::fs::create_dir_all(&root) { eprintln!("rustam: reports: {}: {e}", root.display()); return; }
         let inbox = self.reports.inbox.clone();
-        match ReportWatch::new(handle, &root, move |change| inbox.borrow_mut().push(change)) {
+        let worker = match Worker::spawn(handle, root.clone(), move |read| inbox.borrow_mut().push(read)) {
+            Ok(worker) => worker,
+            Err(e) => { eprintln!("rustam: reports: worker: {e}"); return; }
+        };
+        let jobs = worker.sender();
+        match ReportWatch::new(handle, &root, move |change| { let _ = jobs.send(match change { ReportChange::Session(s) => Job::Session(s), ReportChange::All => Job::All }); }) {
             Ok(watch) => self.reports.watch = Some(watch),
             Err(e) => eprintln!("rustam: reports: watch: {e}"),
         }
-        self.reports.reread_all();
+        worker.send(Job::Start);
+        self.reports.worker = Some(worker);
+        self.reports.local = None;
     }
     /// What the watch said since the loop last woke: the sessions named are read again; a new report opens the panel of
     /// its session (the questions stay over it while they are open), and one for another session says so in a toast.
     pub(super) fn take_reports(&mut self, cx: &mut Cx) {
-        let changes = std::mem::take(&mut *self.reports.inbox.borrow_mut());
-        if changes.is_empty() { return; }
+        let reads = std::mem::take(&mut *self.reports.inbox.borrow_mut());
+        if reads.is_empty() { return; }
         let mut news = Vec::new();
-        for change in changes {
-            match change {
-                ReportChange::Session(s) => { let n = self.reports.reread(&s); news.push((s, n)); }
-                ReportChange::All => news.extend(self.reports.reread_all()),
-            }
-        }
+        for read in reads { let session = read.session.clone(); let n = self.reports.apply(read); news.push((session, n)); }
+        self.report_origins();
         let shown = super::view::selected_terminal(&self.model, &self.state).map(str::to_owned);
         for (session, ids) in news.into_iter().filter(|(_, ids)| !ids.is_empty()) {
             self.reports.opened.insert(session.clone());
@@ -574,15 +618,33 @@ impl Ui {
     pub(super) fn right_parts(&self) -> (Option<Node>, Vec<Node>) {
         let (questions, ask_button) = self.ask_parts();
         let Some(session) = self.questions.shown_session() else { return (questions, ask_button.into_iter().collect()) };
-        let reports = self.reports.showing.then(|| self.reports.panel(session, self.state.shown_ask(), &self.gallery));
+        let reports = self.reports.showing.then(|| self.reports.panel(session, &self.closed_reports(session), self.state.shown_ask(), &self.gallery));
         // A tab whose program ended (its held screen or its card) asks nothing any more: its bar has «Reports» alone, while
         // it has reports; so has the reader of the conversation a session with reports ran. An open panel the window had no
         // room for keeps its buttons as they are: a click on one is the owner's asking, and it stands.
-        if self.ended_session() == Some(session) || self.reader_session() == Some(session) {
-            let has = !self.reports.list(session).is_empty();
-            return (reports, has.then(|| button(self.reports.unread(session), self.reports.showing)).into_iter().collect());
-        }
+        if self.ended_session() == Some(session) || self.reader_session() == Some(session) { return (reports, self.held_buttons(session)); }
         (questions.or(reports), self.right_buttons(session, ask_button))
+    }
+    /// The reports of the closed tabs of the shown session's project, newest first: written in a session that ran no
+    /// Claude Code (by their origin, or the journal for an old one) in this project's folder, whose tab is gone (no live
+    /// tab, no ended tab and no held screen is that session's).
+    pub(super) fn closed_reports(&self, session: &str) -> Vec<&Report> {
+        let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session))
+            .or_else(|| self.model.sessions.iter().find(|s| Some(s.id) == self.state.selected_session && s.project_id == self.state.selected_project));
+        let Some(dir) = row.and_then(|row| self.model.projects.iter().find(|p| p.id == row.project_id)).map(|p| p.dir.to_string_lossy().into_owned()).filter(|d| !d.is_empty()) else { return Vec::new() };
+        let tabbed = |s: &str| s == session || self.state.held.as_ref().is_some_and(|h| h.session == s)
+            || self.model.sessions.iter().any(|r| r.terminal.as_deref() == Some(s) || r.card.as_ref().is_some_and(|c| c.session == s));
+        let mut out: Vec<&Report> = self.reports.lists.iter().filter(|(s, _)| !tabbed(s)).flat_map(|(_, list)| list.iter())
+            .filter(|r| self.reports.conversation_of(r).is_none() && r.input.origin.as_ref().and_then(|o| o.project.as_deref()) == Some(dir.as_str()))
+            .collect();
+        out.sort_by(|a, b| b.id.cmp(&a.id));
+        out
+    }
+    /// The bar's buttons of a session that asks nothing any more (an ended tab, the reader of its conversation):
+    /// «Reports» alone, while it has reports.
+    fn held_buttons(&self, session: &str) -> Vec<Node> {
+        let has = !self.reports.list(session).is_empty();
+        has.then(|| button(self.reports.unread(session), self.reports.showing)).into_iter().collect()
     }
     /// The session of an ended tab the selected row stands for: the one whose last screen the tab holds (`view::holds`),
     /// or, with no screen held, the one its card names (a tab without a record of its conversation shows the card).
@@ -599,14 +661,39 @@ impl Ui {
         let conversation = self.model.sessions.iter().find(|s| s.id == row)?.claude.as_deref()?;
         self.reports.of_conversation(conversation)
     }
-    /// While a reader is open: the journal is asked once for each session with reports which conversation it ran (by the
-    /// client's worker; the answer comes as `SessionEvent::Journal` and `Reports::learn` keeps it).
-    pub(super) fn report_links(&mut self) {
-        if self.reader.row().is_none() { return; }
-        let unknown: Vec<String> = self.reports.lists.keys().filter(|s| !self.reports.conversations.contains_key(*s)).cloned().collect();
-        for session in unknown {
-            self.reports.conversations.insert(session.clone(), None);
-            self.read_journal(&session);
+    /// Before each layout: the origin of each report that lacks it is completed once and written into its file by the
+    /// worker (the report store is its own index). From the session's live tab: its conversation and its project's
+    /// folder; from its journal (asked once, by the client's worker; the answer comes as `SessionEvent::Journal` and
+    /// `Reports::learn` keeps it) when the tab is gone: the conversation it ran and the folder it ran in. A journal with
+    /// nothing of the session leaves the missing fields missing; the origin is checked all the same, never asked again.
+    pub(super) fn report_links(&mut self) { self.report_origins(); }
+    fn report_origins(&mut self) {
+        if self.reports.unchecked.is_empty() { return; }
+        let sessions: Vec<String> = self.reports.unchecked.iter().cloned().collect();
+        for session in sessions {
+            let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str()));
+            let from_tab = row.map(|row| (row.claude.clone(), self.model.projects.iter().find(|p| p.id == row.project_id).map(|p| p.dir.to_string_lossy().into_owned()).filter(|d| !d.is_empty())));
+            let known = match from_tab {
+                Some(known) => known,
+                None => match self.reports.journal.get(&session) {
+                    Some(Some(answer)) => answer.clone(),
+                    Some(None) => continue,
+                    None => { self.reports.journal.insert(session.clone(), None); self.read_journal(&session); continue; }
+                },
+            };
+            let todo: Vec<(String, Origin)> = self.reports.list(&session).iter()
+                .filter(|r| !r.input.origin.as_ref().is_some_and(|o| o.checked) && !self.reports.completing.contains(&(session.clone(), r.id.clone())))
+                .map(|r| {
+                    let had = r.input.origin.clone().unwrap_or_default();
+                    (r.id.clone(), Origin { session: session.clone(), conversation: had.conversation.or_else(|| known.0.clone()), project: had.project.or_else(|| known.1.clone()), checked: true })
+                }).collect();
+            for (id, origin) in todo {
+                // In memory at once (the reader and «From closed tabs» go by it); on disk by the worker.
+                if let Some(r) = self.reports.lists.get_mut(&session).and_then(|l| l.iter_mut().find(|r| r.id == id)) { r.input.origin = Some(origin.clone()); }
+                self.reports.completing.insert((session.clone(), id.clone()));
+                self.reports.job(Job::Origin(session.clone(), id, origin));
+            }
+            self.reports.unchecked.remove(&session);
         }
     }
     /// «Questions» and «Reports»: the first items of the bar's icon flow, each an item of its own, so in a bar too narrow
@@ -619,15 +706,16 @@ impl Ui {
     }
     /// The least the work area keeps, the right panel open or not, is what the bar over the shown live terminal needs for
     /// its buttons, laid out from the same nodes the bar is made of (`bar::least_row`), so a longer label or another
-    /// button moves it with them; a layout that changes none of it measures nothing. No live session's bar shown: 0.
+    /// button moves it with them; a layout that changes none of it measures nothing. The open reader's bar is measured the
+    /// same way from its own nodes (`reader::bar_least_row`: Resume, «Reports», ⋯). Neither shown: 0.
     pub(super) fn right_least(&mut self, session: Option<&str>, cx: &mut Cx) {
         let row = session.and_then(|s| self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(s)));
         let node = row.zip(session).and_then(|(row, session)| {
             let ask = super::ask::button(self.questions.count(session), self.questions.showing);
             super::bar::least_row(row, self.state.bars.get(session), self.right_buttons(session, Some(ask)))
-        });
-        // No live session's bar (none shown, a reader, a held last screen): the work area keeps its plain least, not the
-        // bar measured for the terminal shown before; that one is measured afresh when it is shown again.
+        }).or_else(|| self.reader.row().map(|_| super::reader::bar_least_row(self.reader_session().map(|s| self.held_buttons(s)).unwrap_or_default())));
+        // No bar of a live session or of a reader (none shown, a held last screen): the work area keeps its plain least, not
+        // the bar measured for what was shown before; that one is measured afresh when it is shown again.
         let Some(node) = node else {
             self.state.bar_least = 0.0;
             self.state.measured.bar = None;
@@ -651,8 +739,10 @@ impl Ui {
         let Some(session) = self.questions.shown_session().filter(|_| self.reports.showing) else { return Vec::new() };
         let r = &self.reports;
         let archive = r.archive.contains(session);
+        let closed = if r.closed_open.contains(session) { self.closed_reports(session) } else { Vec::new() };
         r.list(session).iter()
             .filter(|x| !r.archived(session, &x.id) || archive && r.expanded.contains(&x.id))
+            .chain(closed.into_iter().filter(|x| r.unfolded(&x.session, &x.id)))
             .flat_map(|x| x.input.sections.iter().enumerate().filter(|(s, _)| r.section_open(x, *s)).flat_map(|(_, sec)| sec.images.iter().map(PathBuf::from)))
             .collect()
     }
@@ -712,6 +802,25 @@ impl Ui {
             _ => false,
         }
     }
+    /// One selection in the window, at the part the last press went to: a press of a pointer button outside the panel, or
+    /// a key other than Ctrl+C and the modifiers (the panel takes no other key, so it went to another part), takes the
+    /// panel's selection away; Ctrl+C then copies what that part selected. Its own text menu (Copy, Select All) is the
+    /// panel's. Seen before any part of the window takes the input (`Ui::event`); takes nothing.
+    pub(super) fn report_select_elsewhere(&mut self, ev: &InputEvent, cx: &mut Cx) {
+        if self.menu.as_ref().is_some_and(|m| m.target == super::menu::Target::Report) { return; }
+        let elsewhere = match ev {
+            InputEvent::PointerButton { x, y, pressed: true, .. } => {
+                !(self.reports.showing && rustam_tree::hit(&self.laid, self.point(*x, *y)).contains(&panel_key()))
+            }
+            InputEvent::Key { keysym, unshifted, mods, pressed: true, .. } => {
+                let modifier = matches!(keysym, 0xffe1..=0xffee | 0xfe01..=0xfe0f);
+                let copy = *unshifted == 0x63 && mods.ctrl && !mods.alt && !mods.logo;
+                !modifier && !copy
+            }
+            _ => false,
+        };
+        if elsewhere && self.reports.select.clear() { self.rebuild(cx); }
+    }
     /// The menu of the panel's text at the device point `at`: Copy (dimmed without a selection), Select All.
     fn open_report_menu(&mut self, at: rustam_tree::Point, cx: &mut Cx) {
         let copy = self.reports.select.selected().is_some();
@@ -749,16 +858,24 @@ impl Ui {
         }
         let link = self.reports.links.borrow().get(&key).cloned();
         if let Some(target) = link { self.reports.open_link(&target); return Some(false); }
-        let reports: Vec<(String, usize)> = self.reports.list(&session).iter().map(|r| (r.id.clone(), r.input.sections.len())).collect();
-        for (id, sections) in &reports {
-            if key == remove_key(id) { self.reports.remove(&session, id); return Some(true); }
-            if key == title_key(id) && self.reports.archived(&session, id) {
+        if key == closed_key() {
+            if !self.reports.closed_open.remove(&session) { self.reports.closed_open.insert(session); }
+            return Some(true);
+        }
+        // The session's own reports, and those of the closed tabs while their band is unfolded: each by its own session.
+        let mut reports: Vec<(String, String, usize)> = self.reports.list(&session).iter().map(|r| (r.session.clone(), r.id.clone(), r.input.sections.len())).collect();
+        if self.reports.closed_open.contains(&session) {
+            reports.extend(self.closed_reports(&session).iter().map(|r| (r.session.clone(), r.id.clone(), r.input.sections.len())));
+        }
+        for (session, id, sections) in &reports {
+            if key == remove_key(id) { self.reports.remove(session, id); return Some(true); }
+            if key == title_key(id) && self.reports.archived(session, id) {
                 if !self.reports.expanded.remove(id) { self.reports.expanded.insert(id.clone()); }
                 return Some(true);
             }
             for s in 0..*sections {
                 if key == heading_key(id, s) { self.reports.flip(id, s); return Some(true); }
-                let images = self.reports.list(&session).iter().find(|r| &r.id == id).and_then(|r| r.input.sections.get(s)).map(|sec| sec.images.clone()).unwrap_or_default();
+                let images = self.reports.list(session).iter().find(|r| &r.id == id).and_then(|r| r.input.sections.get(s)).map(|sec| sec.images.clone()).unwrap_or_default();
                 if let Some(i) = super::gallery::hit(images_key(id, s), key, images.len()) {
                     self.gallery_open(images.into_iter().map(PathBuf::from).collect(), i, cx);
                     return Some(true);
@@ -790,7 +907,7 @@ impl Ui {
                     Err(e) => { eprintln!("rustam: script: report-show {}: {e}", path.display()); return (0, 0); }
                 };
                 if let Err(e) = store::write_report(&root, &session, &input, std::time::SystemTime::now()) { eprintln!("rustam: script: report-show: {e}"); return (0, 0); }
-                self.reports.inbox.borrow_mut().push(ReportChange::Session(session.clone()));
+                self.reports.job(Job::Session(session.clone()));
                 self.take_reports(cx);
                 true
             }
@@ -821,7 +938,7 @@ mod tests {
 
     type Opened = Rc<RefCell<Vec<String>>>;
     fn section(heading: &str, open: bool) -> Section { Section { heading: heading.into(), open, text: Some("See https://example.org/a, and /tmp/x.log.".into()), list: vec!["one ~/notes.txt".into(), "two".into()], table: Some(Table { head: vec!["Name".into(), "Value".into()], rows: vec![vec!["a".into(), "1".into()], vec!["b".into(), "/etc/hosts".into()]] }), images: Vec::new() } }
-    fn input(title: &str) -> Input { Input { title: title.into(), summary: Some("All done.".into()), sections: vec![section("Open part", true), section("Folded part", false)] } }
+    fn input(title: &str) -> Input { Input { title: title.into(), summary: Some("All done.".into()), sections: vec![section("Open part", true), section("Folded part", false)], origin: None } }
     /// The rig's window with report and ask roots of its own, session 1 ("s1") shown, "s4" (a shell) in the column, and
     /// the links it opens recorded.
     fn window(name: &str) -> (Rig, PathBuf, Opened) {
@@ -842,7 +959,7 @@ mod tests {
     }
     fn report(r: &mut Rig, root: &std::path::Path, session: &str, input: &Input) -> String {
         let id = store::write_report(root, session, input, SystemTime::now()).unwrap();
-        r.ui.reports.inbox.borrow_mut().push(ReportChange::Session(session.into()));
+        r.ui.reports.job(Job::Session(session.into()));
         r.ui.take_reports(&mut r.cx);
         id
     }
@@ -1145,7 +1262,6 @@ mod tests {
     #[test]
     fn the_reader_of_a_conversation_shows_the_reports_of_the_session_that_ran_it() {
         let (mut r, root, _) = window("report-reader");
-        let id = report(&mut r, &root, "gone-1", &input("From a closed tab"));
         let asked: Opened = Opened::default();
         let log = asked.clone();
         r.ui.link.hooks.journal = Box::new(move |session| {
@@ -1153,6 +1269,11 @@ mod tests {
             Ok(Some(rustam_client::journal::SessionRecord { id: session.into(), started: None, program: None, cwd: None, launch_name: None, pid: None,
                 claude_session_id: (session == "gone-1").then(|| "c-read".to_owned()), state: None, alive: None, ended: None, last_screen: None }))
         });
+        // An old report, without its origin: the window asks the journal once and writes what it says into the report.
+        let id = report(&mut r, &root, "gone-1", &input("From a closed tab"));
+        r.ui.report_links();
+        let origin = store::read_reports(&root, "gone-1").0[0].input.origin.clone();
+        assert_eq!(origin, Some(Origin { session: "gone-1".into(), conversation: Some("c-read".into()), project: None, checked: true }), "the link is in the report now");
         let mut model = r.ui.model.clone();
         let saved = |id: u64, conversation: &str| SessionRow { id, name: format!("saved {id}"), terminal: None, live: false, card: None, own: None,
             claude: Some(conversation.into()), transcript: Some(PathBuf::from(format!("/nowhere/{conversation}.jsonl"))), ..model.sessions[0].clone() };
@@ -1164,11 +1285,99 @@ mod tests {
         r.ui.choose_session(7, &mut r.cx);
         assert!(laid(&r, Key::from_text("reader")), "the reader shows the conversation");
         assert!(laid(&r, button_key()) && laid(&r, panel_key()) && laid(&r, title_key(&id)), "its session's reports stand beside it");
-        assert_eq!(r.ui.state.bar_least, 0.0, "beside a reader the work area keeps its plain least, not the last terminal's bar");
+        // Beside a reader the work area keeps what the reader's own bar needs (Resume, «Reports», ⋯), measured from its
+        // nodes, not the last terminal's bar nor the plain `MIN_WORK`.
+        let with_reports = r.ui.state.bar_least;
+        let reports_w = r.ui.laid.get(button_key()).expect("«Reports» laid").rect.w as f32;
+        assert!(with_reports != 500.0 && with_reports >= 72.0 + 32.0 + reports_w, "the reader's bar is measured: {with_reports}");
         r.ui.choose_session(8, &mut r.cx);
         assert!(laid(&r, Key::from_text("reader")) && !laid(&r, button_key()) && !laid(&r, panel_key()), "another conversation has none");
+        let without = r.ui.state.bar_least;
+        assert!(without >= 72.0 + 32.0 && without < with_reports, "without «Reports» its bar needs less: {without} < {with_reports}");
         r.ui.choose_session(7, &mut r.cx);
         assert_eq!(asked.borrow().iter().filter(|s| *s == "gone-1").count(), 1, "the journal is asked once per session");
+    }
+    /// A report of a session without Claude Code outlives its tab (hour-crit-04 B3): its origin, completed from the live
+    /// tab, names the project; once the tab is closed, every tab of that project shows it in its panel under the folded
+    /// band «From closed tabs», and a click unfolds it. A closed Claude Code session's report is not there (its
+    /// conversation's reader shows it), nor one of another project.
+    #[test]
+    fn the_reports_of_a_closed_tab_without_claude_code_stand_in_the_project_s_other_tabs() {
+        let (mut r, root, _) = window("report-closed");
+        let mut model = r.ui.model.clone();
+        let tab = |id: u64, terminal: &str, claude: Option<&str>| SessionRow { id, name: format!("t{id}"), terminal: Some(terminal.into()), claude: claude.map(Into::into), ..model.sessions[0].clone() };
+        model.sessions.extend([tab(9, "s9", None), tab(10, "s10", Some("c-10"))]);
+        r.ui.apply_model(model, &mut r.cx);
+        let shell = report(&mut r, &root, "s9", &input("From a shell"));
+        let claude = report(&mut r, &root, "s10", &input("From Claude Code"));
+        r.ui.report_links();
+        let dir = r.ui.model.projects.iter().find(|p| p.id == r.ui.model.sessions[0].project_id).unwrap().dir.to_string_lossy().into_owned();
+        let origin = store::read_reports(&root, "s9").0[0].input.origin.clone();
+        assert_eq!(origin, Some(Origin { session: "s9".into(), conversation: None, project: Some(dir), checked: true }), "the live tab gives the project");
+        assert_eq!(store::read_reports(&root, "s10").0[0].input.origin.as_ref().and_then(|o| o.conversation.as_deref()), Some("c-10"));
+        // Both tabs are closed.
+        let mut model = r.ui.model.clone();
+        model.sessions.retain(|s| s.id != 9 && s.id != 10);
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.choose_session(4, &mut r.cx);
+        if !laid(&r, panel_key()) { assert_eq!(r.ui.report_click(button_key(), &mut r.cx), Some(true)); r.ui.rebuild(&mut r.cx); }
+        assert!(laid(&r, panel_key()) && laid(&r, closed_key()), "the shell tab of the same project has the band");
+        assert!(!laid(&r, title_key(&shell)), "folded");
+        assert_eq!(r.ui.report_click(closed_key(), &mut r.cx), Some(true));
+        r.ui.rebuild(&mut r.cx);
+        assert!(laid(&r, title_key(&shell)) && !laid(&r, title_key(&claude)), "unfolded: the shell's report, not Claude Code's");
+        assert_eq!(r.ui.report_click(remove_key(&shell), &mut r.cx), Some(true));
+        r.ui.rebuild(&mut r.cx);
+        assert!(store::read_reports(&root, "s9").0.is_empty() && !laid(&r, closed_key()), "«×» removes it, by its own session");
+    }
+    /// One selection in the window (hour-crit-04 B1): text selected in the panel, then a press in the reader beside it
+    /// (where the owner selects next) or a key that goes to it (Ctrl+A selects its conversation): Ctrl+C no longer copies
+    /// the report's text, the panel lets it go and draws none. Ctrl+C itself and Ctrl alone keep it.
+    #[test]
+    fn a_press_in_the_reader_after_a_selection_in_the_panel_gives_ctrl_c_to_the_reader() {
+        use crate::app::{Board, Content};
+        use crate::wl::input::Modifiers;
+        let (mut r, root, _) = window("report-one-selection");
+        r.ui.link.hooks.journal = Box::new(|session| Ok(Some(rustam_client::journal::SessionRecord { id: session.into(), started: None, program: None, cwd: None,
+            launch_name: None, pid: None, claude_session_id: Some("c-read".into()), state: None, alive: None, ended: None, last_screen: None })));
+        report(&mut r, &root, "gone-1", &input("Selected first"));
+        let mut model = r.ui.model.clone();
+        model.sessions.push(SessionRow { id: 7, name: "saved".into(), terminal: None, live: false, card: None, own: None, claude: Some("c-read".into()),
+            transcript: Some(PathBuf::from("/nowhere/c-read.jsonl")), ..model.sessions[0].clone() });
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.choose_session(7, &mut r.cx);
+        assert!(laid(&r, Key::from_text("reader")) && laid(&r, panel_key()), "the reader with the panel beside it");
+        let centre = |r: &Rig, key: Key| { let i = r.ui.laid.get(key).unwrap().inner; (f64::from(i.x + i.w / 2), f64::from(i.y + i.h / 2)) };
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        let key = |r: &mut Rig, letter: u32| for pressed in [true, false] {
+            r.ui.event(InputEvent::Key { raw: 30, keysym: letter, unshifted: letter, base: letter, keypad: false, text: None, mods: ctrl, pressed, repeat: false }, &mut r.cx);
+        };
+        let press = |r: &mut Rig, (x, y): (f64, f64)| for pressed in [true, false] {
+            r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed }, &mut r.cx);
+        };
+        let select = |r: &mut Rig| { assert!(r.ui.reports.select.select_all()); r.ui.rebuild(&mut r.cx); r.cx.take_copies(); };
+        let report_copied = |r: &mut Rig| r.cx.take_copies().iter().any(|(b, t)| *b == Board::Clipboard && t.contains("Selected first"));
+
+        select(&mut r);
+        key(&mut r, 0x63);
+        assert!(report_copied(&mut r), "Ctrl+C right after the selection copies the report's text");
+        assert!(r.ui.reports.select.selected().is_some(), "and keeps it");
+        let at = centre(&r, Key::from_text("reader"));
+        press(&mut r, at);
+        assert_eq!(r.ui.reports.select.selected(), None, "a press in the reader takes the panel's selection away");
+        key(&mut r, 0x63);
+        assert!(!report_copied(&mut r), "Ctrl+C after it is the reader's, not the report's");
+
+        select(&mut r);
+        key(&mut r, 0x61);
+        assert_eq!(r.ui.reports.select.selected(), None, "a key that goes to another part (Ctrl+A in the reader) takes it away too");
+        key(&mut r, 0x63);
+        assert!(!report_copied(&mut r));
+
+        select(&mut r);
+        r.ui.event(InputEvent::Key { raw: 37, keysym: 0xffe3, unshifted: 0xffe3, base: 0xffe3, keypad: false, text: None, mods: Modifiers::default(), pressed: true, repeat: false }, &mut r.cx);
+        key(&mut r, 0x63);
+        assert!(report_copied(&mut r), "Ctrl alone keeps the selection");
     }
     /// A measure with width (the rig's gives text none): 7 px a character, 15 px a line, a wrapping text broken at the
     /// width it is given.
@@ -1196,7 +1405,7 @@ mod tests {
         let id = report(&mut r, &root, "s1", &long);
         let gallery = Gallery::default();
         for width in [240.0_f32, 380.0] {
-            let panel = r.ui.reports.panel("s1", width, &gallery);
+            let panel = r.ui.reports.panel("s1", &[], width, &gallery);
             let mut top = Node::new(Key::from_text("narrow-root"), Kind::Row);
             top.flex.align = Align::Start;
             top.children.push(panel);
