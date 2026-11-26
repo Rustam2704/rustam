@@ -108,7 +108,9 @@ fn second_line(meta: &SessionMeta, name: &str) -> String {
 type LiveKey = (String, u32, String, Option<String>, Option<i64>, Option<String>, bool);
 fn live_key(l: &LiveSession) -> LiveKey { (l.session_id.clone(), l.pid, l.status.clone(), l.name.clone(), l.name_since, l.name_source.clone(), l.agents) }
 
-pub struct RecordsOutcome { pub changed: bool, pub unknown: bool }
+/// `ended`: a session of the last records is live no more — its program ended, so its transcript holds its last word (the
+/// name a `/rename` gave it, its last reply) and the list is read again (`Data::poll`).
+pub struct RecordsOutcome { pub changed: bool, pub unknown: bool, pub ended: bool }
 
 #[derive(Default)]
 pub struct World {
@@ -172,17 +174,18 @@ pub fn session_dot(turn: Option<Status>, agents: &rustam_proto::Agents) -> Optio
     }
 }
 fn rustam_dot(info: &SessionInfo) -> Option<Status> {
-    let turn = info.stream_status.as_ref().map(stream_to_status).or_else(|| waits_for_first_prompt(info).then_some(Status::Done));
+    let turn = if waits_for_first_prompt(info) { Some(Status::Done) } else { info.stream_status.as_ref().map(stream_to_status) };
     session_dot(turn, &info.agents)
 }
 /// What the second line of a fresh Claude Code session says while it waits for its first prompt.
 pub const FIRST_PROMPT: &str = "waiting for a prompt";
-/// A running Claude Code that has told no turn yet waits for the owner, as one whose turn is over does (lead's decision
-/// B1, w7-livefix): Claude Code writes its stream status when a turn starts, so before the first prompt there is none,
-/// and "nothing known" must not read as working (owner 26.11, TASK.md 39: blue is a turn or background work). Claude
-/// Code is known by its session id (its hooks tell it at the start) or by the program's name.
+/// A running Claude Code at rest — no stream status, or one that says no turn runs, waits or is done (its "idle" at the
+/// start) — waits for the owner, as one whose turn is over does (lead's decision B1, w7-livefix): neither must read as
+/// the blue of work (owner 26.11, TASK.md 39: blue is a turn or background work). Claude Code is known by its session id
+/// (its hooks tell it at the start) or by the program's name.
 fn waits_for_first_prompt(info: &SessionInfo) -> bool {
-    info.stream_status.is_none() && info.program_state == Some(ProgramState::Running)
+    let at_rest = info.stream_status.as_ref().is_none_or(|s| stream_to_status(s) == Status::Idle);
+    at_rest && info.program_state == Some(ProgramState::Running)
         && (info.claude_session_id.is_some() || info.program.as_deref() == Some("claude"))
 }
 /// The one word of a row whose program ended (the old hub's "Session ended" of the strip, in a subtitle).
@@ -322,8 +325,9 @@ impl World {
         let known = self.known_ids();
         let unknown = fresh.iter().any(|l| !known.contains(l.session_id.as_str()) && self.seen.get(&l.session_id) != Some(&l.status));
         self.seen = fresh.iter().map(|s| (s.session_id.clone(), s.status.clone())).collect();
+        let ended = self.live.iter().any(|l| !fresh.iter().any(|f| f.session_id == l.session_id));
         self.live = fresh;
-        RecordsOutcome { changed, unknown }
+        RecordsOutcome { changed, unknown, ended }
     }
     pub fn gone(&mut self, pid: u32) -> bool {
         let before = self.live.len();
@@ -675,7 +679,9 @@ impl Data {
                             let out = self.world.records(fresh);
                             changed |= out.changed;
                             self.sync_watch();
-                            if out.unknown { self.start_load(); }
+                            // w7-livefix A1: the list was read last before the end (at Rename…, say): a `/rename` after it
+                            // was seen only in the live record, and the tab fell back to the older name when it went.
+                            if out.unknown || out.ended { self.start_load(); }
                         }
                         Some(_) => {}
                         None => eprintln!("rustam: live read: worker panicked"),
@@ -684,7 +690,11 @@ impl Data {
                 }
                 // The registry changed (here or in the old hub): a full load; one running load keeps one more waiting.
                 Inbound::Watch(Event::Registry) => self.start_load(),
-                Inbound::Watch(Event::Gone(pid)) => { self.stats.gone.fetch_add(1, Ordering::Relaxed); changed |= self.world.gone(pid); }
+                Inbound::Watch(Event::Gone(pid)) => {
+                    self.stats.gone.fetch_add(1, Ordering::Relaxed);
+                    // a live Claude Code ended: its transcript is read again, as when its record goes (`RecordsOutcome::ended`)
+                    if self.world.gone(pid) { changed = true; self.start_load(); }
+                }
                 Inbound::Watch(Event::BgChanged) => { self.stats.bg_changed.fetch_add(1, Ordering::Relaxed); }
                 Inbound::Watch(Event::Bg(list)) => {
                     self.stats.bg.fetch_add(1, Ordering::Relaxed);
@@ -986,13 +996,25 @@ mod tests {
         let mut w = world(vec![live("a2", 1, "idle", "/w/pinned"), live("b1", 3, "idle", "/w/plain")]);
         let before = w.model(at(NOW));
         let out = w.records(vec![live("a2", 1, "busy", "/w/pinned"), live("b1", 3, "idle", "/w/plain")]);
-        assert!(out.changed && !out.unknown);
+        assert!(out.changed && !out.unknown && !out.ended);
         let after = w.model(at(NOW));
         let changed: Vec<_> = before.sessions.iter().zip(&after.sessions).filter(|(a, b)| a != b).map(|(a, _)| a.name.as_str()).collect();
         assert_eq!(changed, ["title a2"]);
         let projects: Vec<_> = before.projects.iter().zip(&after.projects).filter(|(a, b)| a != b).map(|(a, _)| a.name.as_str()).collect();
         assert_eq!(projects, ["pinned"]);
         assert_eq!(before.background, after.background);
+    }
+    /// w7-livefix A1 (rig w7live1: after `/exit` the tab showed the name of Rename… although `/rename` came later): the
+    /// list was read last at Rename…; the record of the session goes with its program, and that asks for a new read of
+    /// the list, whose transcript now holds the `/rename`. A pid that leaves (`gone`) is the same news.
+    #[test]
+    fn a_live_session_whose_record_goes_asks_for_a_new_read_of_the_list() {
+        let mut w = world(vec![live("a2", 1, "idle", "/w/pinned"), live("b1", 3, "idle", "/w/plain")]);
+        let out = w.records(vec![live("b1", 3, "idle", "/w/plain")]);
+        assert!(out.changed && out.ended, "a2's program ended");
+        let out = w.records(vec![live("b1", 3, "idle", "/w/plain"), live("c1", 4, "idle", "/w/plain")]);
+        assert!(!out.ended, "a new one ends nothing");
+        assert!(w.gone(4) && !w.gone(4), "the pid went once");
     }
     #[test]
     fn repeated_records_change_nothing() {
@@ -1490,6 +1512,10 @@ mod ui_tests {
             assert_eq!(row(&w).status, Status::Done, "waits for the owner ({claude:?}, {program})");
             if claude.is_none() { assert_eq!(row(&w).subtitle, FIRST_PROMPT, "not \"running\""); }
             let mut info = SessionInfo::from(&start);
+            // rig w7live1: Claude Code says "idle" at its start; still waiting for the owner
+            info.apply(&line(StreamState::Idle));
+            w.session_event(SessionEvent::Changed("r1".into(), info.clone()));
+            assert_eq!(row(&w).status, Status::Done, "idle Claude Code waits ({claude:?})");
             info.apply(&line(StreamState::Working));
             w.session_event(SessionEvent::Changed("r1".into(), info));
             assert_eq!(row(&w).status, Status::Working, "the first turn works ({claude:?})");
