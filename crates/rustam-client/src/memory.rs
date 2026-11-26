@@ -125,6 +125,31 @@ fn slice_on(connection: &Connection, slice: &str, limits: Option<&MemoryLimits>)
     unit_cgroup_on(connection, slice, "Slice")
 }
 
+/// Put `hold` in place (the main window's targeted brake, `budget::hold`): each held child gets its own `memory.high` — a
+/// command's scope by `SetUnitProperties(runtime)` (systemd owns its cgroup attributes, so a reload keeps it), a whole
+/// session's unit at its program group `job/` (delegated to its `rustam-session`; systemd never writes inside it, and
+/// `rustam-session` in `main/` stays free) — and the slice gets its high (`hold.slice_high`). The slice's unit name is its
+/// cgroup directory's name. Every step is tried; the first failure is the answer.
+pub(crate) fn hold_on(connection: &Connection, slice_cgroup: &Path, hold: &crate::budget::Hold) -> Result<(), String> {
+    let manager = crate::units::proxy(connection)?;
+    let mut first: Option<String> = None;
+    let mut note = |result: Result<(), String>| if let Err(why) = result && first.is_none() { first = Some(why); };
+    for (unit, level) in &hold.caps {
+        if unit.is_empty() || unit.contains('/') || unit.starts_with('.') { note(Err(format!("{unit:?} is not a unit of the work slice"))); continue; }
+        if unit.ends_with(".service") {
+            let file = slice_cgroup.join(unit).join("job").join("memory.high");
+            note(fs::write(&file, level.to_string()).map_err(|e| format!("{}: {e}", file.display())));
+        } else {
+            note(set_properties(&manager, unit, vec![("MemoryHigh".into(), PropValue::Bytes(*level))]).map_err(|e| format!("{unit}: {e}")));
+        }
+    }
+    match slice_cgroup.file_name().and_then(|name| name.to_str()) {
+        Some(slice) => note(set_properties(&manager, slice, vec![("MemoryHigh".into(), PropValue::Bytes(hold.slice_high))]).map_err(|e| format!("{slice}: {e}"))),
+        None => note(Err(format!("{} names no slice", slice_cgroup.display()))),
+    }
+    first.map_or(Ok(()), Err)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +206,57 @@ mod tests {
         let raised = MemoryLimits { all_high: 250 << 20, ..limits };
         slice_on(&connection, &slice.0, Some(&raised)).unwrap();
         assert_eq!(crate::budget::read_budget(&cgroup).unwrap().high, Some(250 << 20));
+    }
+    /// The targeted brake on a live slice of its own: a 300 MB eater in its own scope pushes the slice (budget 150 MB, swap
+    /// 50 MB) past its high with the swap used up — then every command of the slice crawls. The decision holds the eater
+    /// alone and lifts the slice's high: a small command of the same slice runs at once again. Run with `--ignored`.
+    #[test]
+    #[ignore = "starts a transient slice and a 300 MB scope on the user's systemd (pmem2t-*); about 0.3 GB of memory"]
+    fn a_live_hold_slows_the_eater_and_not_a_small_command_of_the_same_slice() {
+        use std::{process::{Command, Stdio}, time::{Duration, Instant}};
+        struct Units;
+        impl Drop for Units {
+            fn drop(&mut self) { let _ = Command::new("systemctl").args(["--user", "stop", "pmem2t-eater.scope", "pmem2t-work.slice", "pmem2t.slice"]).status(); }
+        }
+        let _units = Units;
+        let small = || {
+            let at = Instant::now();
+            let ok = Command::new("timeout").args(["60", "systemd-run", "--user", "--quiet", "--scope", "--slice=pmem2t-work.slice", "git", "--version"])
+                .stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success();
+            assert!(ok, "the small command ran");
+            at.elapsed()
+        };
+        let connection = crate::units::connection().unwrap();
+        let mib = 1u64 << 20;
+        let limits = MemoryLimits { session_high: 0, session_swap: 0, all_high: 150 * mib, all_max: 400 * mib, all_swap: 50 * mib };
+        let cgroup = slice_on(&connection, "pmem2t-work.slice", Some(&limits)).unwrap();
+        let mut eater = Command::new("systemd-run").args(["--user", "--quiet", "--scope", "--unit=pmem2t-eater", "--slice=pmem2t-work.slice", "python3", "-c",
+            "a=bytearray(300<<20)\nfor i in range(0,len(a),4096): a[i]=1\nimport time; time.sleep(600)"]).spawn().unwrap();
+        // The eater fills its share: past the high, with the swap used up.
+        let start = Instant::now();
+        while !(fs::read_to_string(cgroup.join("memory.swap.current")).is_ok_and(|t| parse_number(&t).is_some_and(|n| n >= 48 * mib))
+            && crate::budget::read_budget(&cgroup).unwrap().current > 150 * mib) {
+            assert!(start.elapsed() < Duration::from_secs(60), "the eater did not fill the slice: {:?}", crate::budget::read_budget(&cgroup));
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let before = small();
+        let rule = crate::budget::Rule { budget: limits.all_high, fence: limits.all_max };
+        let list = crate::budget::consumers(&cgroup);
+        let want = crate::budget::hold(rule, &list);
+        let change = crate::budget::changes(&want, &list, crate::budget::read_budget(&cgroup).unwrap().high).expect("something to hold");
+        println!("slice {:?}; hold {change:?}", crate::budget::read_budget(&cgroup).unwrap());
+        assert_eq!(change.caps.iter().map(|(unit, _)| unit.as_str()).collect::<Vec<_>>(), ["pmem2t-eater.scope"]);
+        hold_on(&connection, &cgroup, &change).unwrap();
+        let eater_high = fs::read_to_string(cgroup.join("pmem2t-eater.scope/memory.high")).unwrap();
+        assert_eq!(parse_limit(&eater_high).flatten().map(|n| n / mib), Some(change.caps[0].1 / mib), "the eater has its own brake");
+        assert_eq!(crate::budget::read_budget(&cgroup).unwrap().high.map(|n| n / mib), Some(change.slice_high / mib), "the slice's high is lifted");
+        let after = small();
+        println!("a small command of the slice: {before:?} before the hold, {after:?} after it");
+        assert!(after < Duration::from_millis(1500), "{after:?}");
+        assert!(crate::budget::changes(&crate::budget::hold(rule, &crate::budget::consumers(&cgroup)), &crate::budget::consumers(&cgroup),
+            crate::budget::read_budget(&cgroup).unwrap().high).is_none(), "once in place, nothing is left to do");
+        let _ = eater.kill();
+        let _ = eater.wait();
     }
     #[test]
     fn the_slice_gets_the_budget_the_swap_and_the_fence() {

@@ -1,4 +1,4 @@
-use crate::{budget::{Budget, BudgetWatch, Consumer}, conn::{Conn, ConnEvent}, journal::SessionRecord, launch::{PendingSession, SessionRequest, StartError}, units::{BusNews, UnitEvent, UnitInfo, UnitSource}};
+use crate::{budget::{Budget, BudgetWatch, Consumer, Hold, Rule}, conn::{Conn, ConnEvent}, journal::SessionRecord, launch::{PendingSession, SessionRequest, StartError}, units::{BusNews, UnitEvent, UnitInfo, UnitSource}};
 use calloop::{channel, LoopHandle, RegistrationToken};
 use rustam_proto::{unit::MemoryLimits, frame::Message, osc7501::StreamStatus, Agents, Alive, Pasted, ProgramState, Welcome};
 use std::{cell::RefCell, collections::{HashMap, HashSet}, path::PathBuf, rc::Rc};
@@ -89,11 +89,13 @@ pub enum Call { Start(Ticket, [String; 3], Box<SessionRequest>), Stop(String), J
     /// answer says where its cgroup is.
     Budget(Option<MemoryLimits>),
     /// Stop a unit by its name (a heavy command's scope, a whole session's unit).
-    StopUnit(String) }
+    StopUnit(String),
+    /// Put the targeted brake in place on the work slice at this cgroup (`budget::hold`; `memory::hold_on`).
+    Hold(PathBuf, Hold) }
 /// What a call answers on the worker: an event of the window, or where the work slice's cgroup is (the loop starts following
 /// it; only the bus knows the path).
 #[derive(Debug, Clone)]
-enum Reply { Event(Box<SessionEvent>), Slice { asked: bool, cgroup: Result<PathBuf, String> } }
+enum Reply { Event(Box<SessionEvent>), Slice { asked: bool, cgroup: Result<PathBuf, String> }, Held(Result<(), String>) }
 impl Call {
     /// The call itself, on the window's bus connection; its answer is what the window gets.
     fn run(self, connection: &Connection) -> Reply {
@@ -104,6 +106,7 @@ impl Call {
             Call::Journal(id) => { let result = crate::journal::read_session(&id); SessionEvent::Journal(id, result) }
             Call::Focus(pids) => SessionEvent::Focused(crate::focus::activate_window_on(&pids, Some(connection))),
             Call::Budget(limits) => return Reply::Slice { asked: limits.is_some(), cgroup: crate::memory::work_slice_on(connection, limits.as_ref()) },
+            Call::Hold(cgroup, hold) => return Reply::Held(crate::memory::hold_on(connection, &cgroup, &hold)),
         }))
     }
     /// The answer a call gets when it cannot be made (its worker panicked, the bus could not be reached): an error, so
@@ -115,11 +118,12 @@ impl Call {
             Call::Journal(id) => SessionEvent::Journal(id, Err(why.into())),
             Call::Focus(_) => SessionEvent::Focused(Err(why.into())),
             Call::Budget(limits) => return Reply::Slice { asked: limits.is_some(), cgroup: Err(why.into()) },
+            Call::Hold(..) => return Reply::Held(Err(why.into())),
         }))
     }
     /// Whether the call is made to the systemd manager (a start, a stop): it cannot be while the manager is off the bus.
     /// The journal is read from its files and a window is brought forward by its compositor: those go on meanwhile.
-    fn needs_manager(&self) -> bool { matches!(self, Call::Start(..) | Call::Stop(_) | Call::StopUnit(_) | Call::Budget(_)) }
+    fn needs_manager(&self) -> bool { matches!(self, Call::Start(..) | Call::Stop(_) | Call::StopUnit(_) | Call::Budget(_) | Call::Hold(..)) }
 }
 /// How a call is sent off (a worker thread; a test keeps the calls and answers them when it likes).
 type Run<'l> = Rc<dyn Fn(Call) + 'l>;
@@ -169,6 +173,13 @@ struct State<'l, D> {
     /// The watch of the work slice's budget (`Sessions` makes it; a hub of a test has none). Reads happen only on its
     /// inotify events and after this window's own actions on the slice.
     budget: Option<Rc<BudgetWatch<'l, D>>>,
+    /// The budget this window owns (`set_budget`: only the main window): with it, each reading of the slice decides who is
+    /// held (`budget::hold`). `None`: the window only looks.
+    governor: Option<Rule>,
+    /// A `Call::Hold` is on its way: no second one until it is answered (the answer reads the slice again).
+    holding: bool,
+    /// The last failure of a hold, told once in the journal (not again on each reading while it lasts).
+    hold_failed: Option<String>,
 }
 /// The handler lives apart from the state: it is called with the state released, so it may call `Sessions::get`.
 type Emit<'l> = Rc<RefCell<Box<dyn FnMut(SessionEvent) + 'l>>>;
@@ -232,10 +243,26 @@ impl<D> Clone for Hub<'_, D> { fn clone(&self) -> Self { Self { state: self.stat
 impl<'l, D: 'l> Hub<'l, D> {
     fn new(handle: &LoopHandle<'l, D>, connect: Connect<'l, D>, on_event: impl FnMut(SessionEvent) + 'l) -> Self {
         let state = State { handle: handle.clone(), connect, conns: HashMap::new(), info: HashMap::new(), closing: HashSet::new(),
-            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, budget: None };
+            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, budget: None, governor: None, holding: false, hold_failed: None };
         Self { state: Rc::new(RefCell::new(state)), emit: Rc::new(RefCell::new(Box::new(on_event))) }
     }
     fn emit(&self, event: SessionEvent) { (self.emit.borrow_mut())(event); }
+    /// The targeted brake (main window only): on a reading of the slice, decide who is held (`budget::hold` over the
+    /// children as they are now) and put in place what is not so yet (`budget::changes`). One hold at a time; its answer
+    /// reads the slice again. The decision is made from the cgroup files each time, so a window that starts again takes the
+    /// holds where they are.
+    fn govern(&self, budget: &Budget) {
+        let (rule, cgroup) = {
+            let state = self.state.borrow();
+            let (Some(rule), false) = (state.governor, state.holding) else { return };
+            let Some(cgroup) = state.budget.as_ref().and_then(|watch| watch.cgroup()) else { return };
+            (rule, cgroup)
+        };
+        let list = crate::budget::consumers(&cgroup);
+        let Some(change) = crate::budget::changes(&crate::budget::hold(rule, &list), &list, budget.high) else { return };
+        self.state.borrow_mut().holding = true;
+        self.call(Call::Hold(cgroup, change));
+    }
     /// Send a blocking call off, or keep it while the bus connection is being opened (`Bus::Opening`; a call made while
     /// it is `Down` asks for a new bus reader and is kept so). The error: why it cannot be made now (the manager is
     /// off the bus, or there is no bus reader to ask); nothing was sent.
@@ -335,6 +362,19 @@ impl<'l, D: 'l> Hub<'l, D> {
     fn reply(&self, reply: Reply) {
         match reply {
             Reply::Event(event) => self.answer(*event),
+            Reply::Held(result) => {
+                let watch = {
+                    let mut state = self.state.borrow_mut();
+                    state.holding = false;
+                    match result {
+                        Ok(()) => state.hold_failed = None,
+                        Err(why) => { if state.hold_failed.as_deref() != Some(why.as_str()) { eprintln!("rustam: the memory brake was not put in place: {why}"); } state.hold_failed = Some(why); }
+                    }
+                    state.budget.clone()
+                };
+                // The slice as the hold left it: a reading that differs is told (and decided on) again.
+                if let Some(watch) = watch { watch.refresh(); }
+            }
             Reply::Slice { asked, cgroup } => {
                 match &cgroup { Ok(_) if asked => self.emit(SessionEvent::BudgetSet(Ok(()))), Err(why) if asked => self.emit(SessionEvent::BudgetSet(Err(why.clone()))), _ => {} }
                 let Ok(cgroup) = cgroup else { return };
@@ -450,7 +490,7 @@ impl<'l, D: 'l> Sessions<'l, D> {
         let hub = Hub::new(handle, connect, on_event);
         let told = hub.clone();
         // Without the watch (no inotify descriptor to be had) the sessions run on; the budget is just not seen.
-        match BudgetWatch::new(handle, move |budget| told.emit(SessionEvent::Budget(budget))) {
+        match BudgetWatch::new(handle, move |budget| { told.emit(SessionEvent::Budget(budget)); told.govern(&budget); }) {
             Ok(watch) => hub.state.borrow_mut().budget = Some(Rc::new(watch)),
             Err(why) => eprintln!("rustam: the memory budget is not watched: {why}"),
         }
@@ -482,7 +522,10 @@ impl<'l, D: 'l> Sessions<'l, D> {
     /// owner changes it in Settings): the work slice gets `MemoryHigh` (`all_high`, the budget), `MemorySwapMax` and
     /// `MemoryMax` (the fence) over the bus and is started, so its cgroup exists; then it is followed. The answer is
     /// `SessionEvent::BudgetSet`, then a fresh `SessionEvent::Budget`. Nothing is held per session any more.
-    pub fn set_budget(&self, limits: MemoryLimits) { self.hub.call(Call::Budget(Some(limits))); }
+    pub fn set_budget(&self, limits: MemoryLimits) {
+        self.hub.state.borrow_mut().governor = Some(Rule { budget: limits.all_high, fence: limits.all_max });
+        self.hub.call(Call::Budget(Some(limits)));
+    }
     /// Follow the work slice if it is there already (any other window): no limits are set. The first reading comes as
     /// `SessionEvent::Budget`; a slice that is not there says nothing.
     pub fn watch_budget(&self) { self.hub.call(Call::Budget(None)); }
@@ -506,7 +549,13 @@ impl<'l, D: 'l> Sessions<'l, D> {
         Ok(())
     }
     /// Stop a unit of the work slice by its name, without waiting: the answer is `SessionEvent::Stopped(unit, result)`.
-    pub fn stop_unit_named(&self, unit: &str) { self.hub.call(Call::StopUnit(unit.to_owned())); }
+    /// A paused one is thawed first: a frozen process never sees the SIGTERM of the stop, which would then wait out the
+    /// unit's whole stop timeout holding its memory (p-mem-crit2 B5).
+    pub fn stop_unit_named(&self, unit: &str) {
+        let cgroup = self.hub.state.borrow().budget.as_ref().and_then(|watch| watch.cgroup());
+        if let Some(cgroup) = cgroup { let _ = crate::budget::pause_unit(&cgroup, unit, false); }
+        self.hub.call(Call::StopUnit(unit.to_owned()));
+    }
     /// Read what the journal holds of a session, without waiting: the answer is `SessionEvent::Journal`.
     pub fn journal(&self, id: &str) { self.hub.call(Call::Journal(id.to_owned())); }
     /// Bring the window of a foreign terminal forward (`focus::activate_window_for`), without waiting: `SessionEvent::Focused`.
@@ -871,6 +920,42 @@ mod tests {
         events.borrow_mut().clear();
         hub.reply(Reply::Slice { asked: true, cgroup: Ok(slice.path().to_owned()) });
         assert!(matches!(&events.borrow()[..], [SessionEvent::BudgetSet(Ok(())), SessionEvent::Budget(b)] if b.current == 10), "{:?}", events.borrow());
+        loop_.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+    }
+    #[test]
+    fn the_main_window_holds_the_largest_child_one_hold_at_a_time() {
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let (hub, _events, _) = rig(&loop_.handle(), Vec::new());
+        let calls = keep_calls(&hub);
+        let slice = rustam_testdir::TestDir::new("sessions", "budget-govern");
+        let mib = 1u64 << 20;
+        let write = |dir: &std::path::Path, files: &[(&str, String)]| { std::fs::create_dir_all(dir).unwrap(); for (name, text) in files { std::fs::write(dir.join(name), text).unwrap(); } };
+        write(&slice, &[("memory.current", format!("{}\n", 1000 * mib)), ("memory.events", "high 1\n".into()), ("memory.high", format!("{}\n", 1000 * mib))]);
+        write(&slice.join("rustam-w-abc123def456-7.scope"), &[("memory.current", format!("{}\n", 960 * mib)), ("memory.high", "max\n".into())]);
+        write(&slice.join("rustam-w-abc123def456-8.scope"), &[("memory.current", format!("{}\n", 40 * mib)), ("memory.high", "max\n".into())]);
+        let told = hub.clone();
+        let watch = BudgetWatch::new(&loop_.handle(), move |budget| told.govern(&budget)).unwrap();
+        hub.state.borrow_mut().budget = Some(Rc::new(watch));
+        // A window that does not own the budget only looks.
+        hub.reply(Reply::Slice { asked: false, cgroup: Ok(slice.path().to_owned()) });
+        assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
+        // The owner: the 960 MiB command is held at the target less the small one, the slice's high goes above the usage.
+        hub.state.borrow_mut().governor = Some(Rule { budget: 1000 * mib, fence: 1500 * mib });
+        let watch = hub.state.borrow().budget.clone().unwrap();
+        watch.unwatch();
+        watch.watch(slice.path()).unwrap();
+        let held = |calls: &[Call]| calls.iter().filter_map(|c| match c { Call::Hold(_, hold) => Some(hold.clone()), _ => None }).collect::<Vec<_>>();
+        assert_eq!(held(&calls.borrow()), vec![Hold { slice_high: 1100 * mib, caps: vec![("rustam-w-abc123def456-7.scope".into(), 950 * mib - 40 * mib)] }]);
+        // No second hold while the first is on its way, whatever the slice says meanwhile.
+        std::fs::write(slice.join("memory.current"), format!("{}\n", 1001 * mib)).unwrap();
+        watch.refresh();
+        assert_eq!(held(&calls.borrow()).len(), 1);
+        // The answer (here: the brake in place, as the files now say) reads the slice again and nothing is left to do.
+        std::fs::write(slice.join("rustam-w-abc123def456-7.scope/memory.high"), format!("{}\n", 910 * mib)).unwrap();
+        std::fs::write(slice.join("memory.high"), format!("{}\n", 1100 * mib)).unwrap();
+        hub.reply(Reply::Held(Ok(())));
+        assert!(!hub.state.borrow().holding);
+        assert_eq!(held(&calls.borrow()).len(), 1, "{:?}", calls.borrow());
         loop_.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
     }
     #[test]

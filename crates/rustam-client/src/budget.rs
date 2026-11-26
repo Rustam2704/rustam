@@ -23,6 +23,8 @@ pub struct Budget {
     pub oom_kills: u64,
     pub stall_pct: f32,
     pub children: u32,
+    /// How many children are held now (have a `memory.high` of their own: `hold`).
+    pub held: u32,
 }
 impl Budget {
     /// The heavy work is within a twentieth of the budget (or past it).
@@ -57,6 +59,7 @@ impl Budget {
             Err(e) => Err(e),
         };
         let current = fs::read_to_string(cgroup.join("memory.current"))?;
+        let children = child_dirs(cgroup);
         let (high_events, _max, oom_kills) = optional("memory.events")?.map_or((0, 0, 0), |text| parse_events(&text));
         Ok(Self {
             current: parse_number(&current).ok_or_else(|| invalid("memory.current", &current))?,
@@ -65,7 +68,8 @@ impl Budget {
             swap_max: optional("memory.swap.max")?.and_then(|text| parse_limit(&text)).flatten(),
             high_events, oom_kills,
             stall_pct: optional("memory.pressure")?.and_then(|text| parse_pressure(&text)).unwrap_or(0.0),
-            children: u32::try_from(child_dirs(cgroup).len()).unwrap_or(u32::MAX),
+            children: u32::try_from(children.len()).unwrap_or(u32::MAX),
+            held: u32::try_from(children.iter().filter(|(_, dir)| cap_of(&program_group(dir)).is_some()).count()).unwrap_or(u32::MAX),
         })
     }
 }
@@ -78,7 +82,8 @@ pub fn read_budget(slice_cgroup: &Path) -> io::Result<Budget> { Budget::read(sli
 pub fn parse_cmdline(raw: &[u8]) -> String {
     let args: Vec<String> = raw.split(|byte| *byte == 0).filter(|arg| !arg.is_empty()).map(|arg| String::from_utf8_lossy(arg).into_owned()).collect();
     let shell = args.first().is_some_and(|program| matches!(program.rsplit('/').next(), Some("bash" | "sh" | "zsh")));
-    let text = match args.as_slice() { [_, flag, command, ..] if shell && flag == "-c" => command.clone(), _ => args.join(" ") };
+    // Claude Code's wrapper around a command (`source <snapshot> … && eval '<command>' …`) is shown as the command.
+    let text = match args.as_slice() { [_, flag, command, ..] if shell && flag == "-c" => names::shown_command(command), _ => args.join(" ") };
     text.chars().take(120).collect()
 }
 /// The processes of a group (`cgroup.procs`), lowest pid first.
@@ -93,11 +98,13 @@ fn program_group(unit_dir: &Path) -> PathBuf {
     let job = unit_dir.join("job");
     if unit_dir.extension().is_some_and(|ext| ext == "service") && job.is_dir() { job } else { unit_dir.to_owned() }
 }
+/// The group's own brake (`memory.high`); none when it is `max` or unreadable.
+fn cap_of(group: &Path) -> Option<u64> { fs::read_to_string(group.join("memory.high")).ok().and_then(|text| parse_limit(&text)).flatten() }
 fn consumer(dir: &Path, unit: String) -> Consumer {
     let number = |name: &str| fs::read_to_string(dir.join(name)).ok().and_then(|text| parse_number(&text)).unwrap_or(0);
     let group = program_group(dir);
     let command = pids(&group).into_iter().find_map(|pid| fs::read(format!("/proc/{pid}/cmdline")).ok()).map(|raw| parse_cmdline(&raw)).filter(|text| !text.is_empty()).unwrap_or_else(|| unit.clone());
-    let cap = fs::read_to_string(group.join("memory.high")).ok().and_then(|text| parse_limit(&text)).flatten();
+    let cap = cap_of(&group);
     Consumer { session: names::session_of_work_unit(&unit).map(str::to_owned), command, current: number("memory.current"), swap: number("memory.swap.current"),
         frozen: fs::read_to_string(group.join("cgroup.freeze")).is_ok_and(|text| text.trim() == "1"), cap, unit }
 }
@@ -166,10 +173,13 @@ pub fn hold(rule: Rule, list: &[Consumer]) -> Hold {
 pub fn changes(want: &Hold, list: &[Consumer], slice_high_now: Option<u64>) -> Option<Hold> {
     const SLACK: u64 = 16 << 20;
     let differs = |now: Option<u64>, wanted: u64| now.is_none_or(|now| now.abs_diff(wanted) > SLACK.max(now / 100));
+    // The slice's high follows the usage while someone is held: it is set again only when it is off by more than a twentieth,
+    // not at every command that starts or ends.
+    let slice_differs = slice_high_now.is_none_or(|now| now.abs_diff(want.slice_high) > SLACK.max(want.slice_high / 20));
     let caps: Vec<(String, u64)> = want.caps.iter()
         .filter(|(unit, level)| list.iter().find(|c| c.unit == *unit).is_some_and(|c| differs(c.cap, *level)))
         .cloned().collect();
-    (!caps.is_empty() || differs(slice_high_now, want.slice_high)).then_some(Hold { slice_high: want.slice_high, caps })
+    (!caps.is_empty() || slice_differs).then_some(Hold { slice_high: want.slice_high, caps })
 }
 /// Freeze (`on`) or thaw one child of the slice: its processes and all their children stop where they are (`cgroup.freeze`,
 /// no privilege needed for the user's own units). A session's unit is frozen at its program (`job/`), never at
@@ -298,7 +308,7 @@ mod tests {
         assert!(read_budget(dir).is_err());
         write(dir, &[("memory.current", "1000\n"), ("memory.high", "2000\n"), ("memory.swap.current", "5\n"), ("memory.swap.max", "64\n"),
             ("memory.events", "low 0\nhigh 3\nmax 0\noom 1\noom_kill 1\n"), ("memory.pressure", "some avg10=1.50 avg60=0 avg300=0 total=0\n")]);
-        assert_eq!(read_budget(dir).unwrap(), Budget { current: 1000, high: Some(2000), swap: 5, swap_max: Some(64), high_events: 3, oom_kills: 1, stall_pct: 1.5, children: 0 });
+        assert_eq!(read_budget(dir).unwrap(), Budget { current: 1000, high: Some(2000), swap: 5, swap_max: Some(64), high_events: 3, oom_kills: 1, stall_pct: 1.5, children: 0, held: 0 });
         write(dir, &[("memory.high", "max\n")]);
         fs::remove_file(dir.join("memory.pressure")).unwrap();
         let budget = read_budget(dir).unwrap();
@@ -309,6 +319,7 @@ mod tests {
     fn a_command_line_is_the_command_it_runs() {
         assert_eq!(parse_cmdline(b"/bin/bash\0-c\0cargo build && cargo test\0"), "cargo build && cargo test");
         assert_eq!(parse_cmdline(b"sleep\x00300\x00"), "sleep 300");
+        assert_eq!(parse_cmdline(b"/bin/bash\0-c\0source /s.sh 2>/dev/null || true && eval 'cargo test' < /dev/null && pwd -P >| /tmp/c\0"), "cargo test");
         assert_eq!(parse_cmdline(b"codex\0--model\0x\0"), "codex --model x");
         assert_eq!(parse_cmdline(b"bash\0--norc\0"), "bash --norc");
         assert_eq!(parse_cmdline(b""), "");
@@ -471,8 +482,9 @@ mod tests {
         let big = [child("a", 20 * GIB, Some(10 * GIB))];
         assert_eq!(changes(&Hold { slice_high: GIB, caps: vec![("a".into(), 10 * GIB + 50 * mib)] }, &big, Some(GIB)), None);
         // The slice's high likewise; a child with no cap is always to be set; a child that is gone is left alone.
-        assert_eq!(changes(&want(GIB), &list, Some(GIB + 15 * mib)), None);
-        assert_eq!(changes(&want(GIB), &list, Some(GIB + 17 * mib)), Some(Hold { slice_high: GIB, caps: Vec::new() }));
+        // The slice's high is set again only when off by more than a twentieth (51 MiB of 1 GiB), so commands that come and go do not move it.
+        assert_eq!(changes(&want(GIB), &list, Some(GIB + 50 * mib)), None);
+        assert_eq!(changes(&want(GIB), &list, Some(GIB + 60 * mib)), Some(Hold { slice_high: GIB, caps: Vec::new() }));
         assert_eq!(changes(&want(GIB), &list, None), Some(Hold { slice_high: GIB, caps: Vec::new() }));
         let free = [child("a", 20 * GIB, None), child("b", GIB, Some(GIB))];
         assert_eq!(changes(&want(GIB), &free, Some(GIB)).map(|h| h.caps.len()), Some(1));
