@@ -162,8 +162,7 @@ impl Fonts {
         fonts.ui = ui;
         Ok(fonts)
     }
-    /// The engine's name of the interface font.
-    #[cfg(test)]
+    /// The engine's name of the interface font (a worker's own engine is made with it: `reader::host`).
     pub fn ui(&self) -> &str { &self.ui }
     /// The engine's family for `family`, the first time it is asked: the file fontconfig matches for the name, and the one
     /// it matches for the name in bold when that is of the same family, are added to the engine's files — when the engine

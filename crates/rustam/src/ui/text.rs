@@ -416,6 +416,21 @@ fn line_bottoms(lines: &Lines) -> Vec<i32> {
 impl MeasureCache {
     #[cfg(test)]
     pub fn len(&self) -> usize { self.inner.borrow().len() }
+    /// The size remembered for the text of key `key` (`text_key`), when it was measured (a use of it: it is kept).
+    pub fn size_of(&self, key: u64) -> Option<SizePx> { self.inner.borrow_mut().get(&key).copied() }
+    /// The layout of the text of key `key`, made here or on a worker: its size is remembered, and a wrapped text's layout is
+    /// handed to the painter (`LaidTexts::adopt`).
+    pub fn put(&self, key: u64, lines: Lines, wrap: bool) {
+        let measured = lines.size;
+        if wrap {
+            let mut handed = self.handed.borrow_mut();
+            if handed.len() >= HANDED_LIMIT { handed.pop_front(); }
+            handed.push_back((key, lines));
+        }
+        self.put_size(key, measured);
+    }
+    /// The size of the text of key `key`, measured here or on a worker.
+    pub fn put_size(&self, key: u64, measured: SizePx) { self.inner.borrow_mut().put(key, measured); }
 }
 
 pub struct TextMeasure<'a> { cx: &'a Cx, cache: &'a MeasureCache }
@@ -445,12 +460,7 @@ impl Measure for TextMeasure<'_> {
             crate::timing::mark(format_args!("slow text {:.2} ms, wrap {} width {width:?}: {head:?}", took.as_secs_f64() * 1000.0, spec.wrap));
         }
         let measured = lines.size;
-        if spec.wrap {
-            let mut handed = self.cache.handed.borrow_mut();
-            if handed.len() >= HANDED_LIMIT { handed.pop_front(); }
-            handed.push_back((key, lines));
-        }
-        self.cache.inner.borrow_mut().put(key, measured);
+        self.cache.put(key, lines, spec.wrap);
         cut(measured)
     }
     fn image(&self, _spec: &ImageSpec, scale120: u32) -> SizePx { let n = (32 * scale120 / 120) as i32; SizePx { w: n, h: n } }
@@ -485,6 +495,21 @@ mod tests {
         assert!(lines.pieces.len() >= 2000);
         assert!(lines.pieces.iter().all(|p| p.span.text.is_empty() && p.span.size == 13.0), "each piece keeps the style only");
         assert_eq!(lines.pieces.iter().map(|p| p.text.as_str()).collect::<String>(), long);
+    }
+    /// The painter's layouts leave by their last use, not by their first: a text painted at every step of a long scroll stays
+    /// while the texts that came after it and went push the kept ones out (before: the first laid left first, on the screen or not).
+    #[test]
+    fn the_painter_keeps_the_layout_it_used_last() {
+        let mut laid = LaidTexts::default();
+        let lay = |spec: &TextSpec| layout(spec, Some(400), 120, stub);
+        let kept = spec("on the screen", true, false);
+        laid.get(&kept, Some(400), 120, || lay(&kept));
+        for i in 0..LAID_GENERATION * 2 {
+            let other = spec(&format!("text {i}"), true, false);
+            laid.get(&other, Some(400), 120, || lay(&other));
+            laid.get(&kept, Some(400), 120, || panic!("the text in use was laid out again after {i} others"));
+        }
+        assert!(laid.laid.len() <= 2 * LAID_GENERATION);
     }
     #[test]
     fn ellipsis_preserves_graphemes_and_wraps_words() {
