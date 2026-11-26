@@ -88,6 +88,8 @@ mod testing;
 use self::{attach::*, compose::*, field::*, host::*, page::*, select::*};
 pub(super) use self::{attach::Thumbs, compose::Focus, host::Host};
 pub(super) use self::attach::{TermPictures, paste_dir};
+// The gallery's pictures are decoded and scaled as the composer's thumbnails are (`gallery.rs`).
+pub(super) use self::attach::{fit_in, is_image_file, shrink, thumbable};
 pub(super) use self::field::{FieldPointer, ViewPointer, field_pos, view_spot};
 pub(super) use self::select::{EDGE_STEP, display_rows, spot_in};
 

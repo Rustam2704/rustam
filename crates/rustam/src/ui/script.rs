@@ -5,13 +5,13 @@ use std::time::{Duration, Instant};
 use crate::app::{Content, Cx};
 use crate::wl::input::{InputEvent, Modifiers, TouchPhase};
 use rustam_tree::{Key, Point};
-use super::{Chord, Side, Ui, account, ask, bar, delete, icon_picker, move_picker, new_session, quick_ref, reader, reorder};
+use super::{Chord, Side, Ui, account, ask, bar, delete, icon_picker, move_picker, new_session, quick_ref, reader, reorder, report};
 use super::menu::RowKind;
 use super::text::TextMeasure;
 use super::view::{PROJECT_SCROLL, READER_SCROLL};
 
 #[derive(Clone, Debug)]
-pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Wheel(f64, f64, f64), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarStop(usize), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderFindClear, ReaderScroll(i32), ReaderWheel(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, UsageReading(u8), AccountMenu, SettingsOpen, SettingsEmpty, SettingsPrompt(usize), RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), Ask(ask::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave, Key(KeyStep), Mods(Modifiers), ImportRetry, ImportQuit, TermPicture(std::path::PathBuf) }
+pub enum ScriptAction { SelectProject(u64), SelectSession(u64), OpenSession(String), ScrollProjects(i32), Wheel(f64, f64, f64), Hover(i32, i32), Wait(u64), Type(String), Pointer(PointerStep, f64, f64), NewSession, ResumeTab, DropTab, ReadTab, Bar(bar::Act), BarStop(usize), BarTool(bar::Tool),Fold(Side), TogglePanel, StepSession(i32), DragDivider(Side, f32), Menu(RowKind, usize), MenuItem(usize), MenuClose, ReaderSearch(String), ReaderStep(i32), ReaderTools, ReaderFindClear, ReaderScroll(i32), ReaderWheel(i32), ReaderPrevious, ReaderRefresh, ReaderActions, ReaderZoom(i32), ReaderSelect(usize, usize), ReaderCopy, Compose(String), ComposeSend, ComposeAttach(std::path::PathBuf),Toast(String), DialogKey(u32), DialogType(String), OverviewPin, OverviewArchive, OverviewTitle(String), OverviewSummary(String), OverviewCopyPath, OverviewRegenerate, OverviewReference, OverviewSend,UsageOpen, UsageClose, UsageRefresh, UsageReading(u8), AccountMenu, SettingsOpen, SettingsEmpty, SettingsPrompt(usize), RegistryAside, RegistryAsideConfirm, SettingsRestore, SettingsRestorePick(usize), SettingsRestoreConfirm, Search(String), SearchPick(usize), DelegatesToggle, SearchDelegates, DragPinned(usize, usize), DragOpen(usize, usize), SessionsToggle,NewDialog, DialogField(usize, String), DialogProgram(new_session::Program), NewProject, NewProjectHere(usize), Touch(TouchPhase, Option<(f64, f64)>), DialogChoose(std::path::PathBuf), Icon(icon_picker::Step), ToastOk(String), ToastButton, Move(move_picker::Step), Quit, CloseTab(String), Quick(quick_ref::Step), Ask(ask::Step), Report(report::Step), AccountItem(usize), SettingsCount(usize, u64), ComposeDrop(std::path::PathBuf), ComposePointer(PointerStep, f64, f64), Delete(delete::Step), TermMenu(f64, f64), TermText(String), ReaderMenu(f64, f64), Leave, Key(KeyStep), Mods(Modifiers), ImportRetry, ImportQuit, TermPicture(std::path::PathBuf), Gallery(super::gallery::Step) }
 /// A scripted left-button step in logical window coordinates; it goes through the same input route as the real pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PointerStep { Press, Move, Release }
@@ -54,6 +54,10 @@ pub fn parse_script(raw: &str) -> Result<Vec<ScriptAction>, String> {
         // `quick-open`, `quick-search TEXT`, `quick-pick K`: the "Quick reference" popup (see `quick_ref.rs`).
         if let Some(step) = quick_ref::parse_step(part) { return step.map(ScriptAction::Quick); }
         if let Some(step) = ask::parse_step(part) { return step.map(ScriptAction::Ask); }
+        // `report-toggle`, `report-show PATH`, `report-section R S`, …: the reports panel (see `report.rs`).
+        if let Some(step) = report::parse_step(part) { return step.map(ScriptAction::Report); }
+        // `gallery-open PATH… [@N]`, `gallery-next`, `gallery-prev`, `gallery-close`: the picture viewer (see `gallery.rs`).
+        if let Some(step) = super::gallery::parse_step(part) { return step.map(ScriptAction::Gallery); }
         // `reader-search TEXT`: the rest of the part is the search text.
         if let Some(text) = part.trim().strip_prefix("reader-search ") { return Ok(ScriptAction::ReaderSearch(text.to_string())); }
         // `compose TEXT`: the composer of the reader takes the keyboard and the rest of the part is typed into it (`\n` is a new line).
@@ -394,6 +398,8 @@ impl Ui {
             ScriptAction::Delete(step) => self.script_delete(step, cx),
             ScriptAction::Quick(step) => self.script_quick(step, cx),
             ScriptAction::Ask(step) => self.script_ask(step, cx),
+            ScriptAction::Report(step) => self.script_report(step, cx),
+            ScriptAction::Gallery(step) => self.script_gallery(step, cx),
             ScriptAction::AccountItem(k) => if self.chrome_click(account::item_key(k), cx) == Some(true) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ResumeTab => if self.resume_tab(cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::DropTab => if self.drop_tab(cx) { self.sync_pane(false); self.rebuild(cx) } else { (0, 0) },

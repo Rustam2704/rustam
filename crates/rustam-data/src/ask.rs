@@ -5,13 +5,18 @@
 //! `<session>/<id>.answers.json` its draft, `<session>/own.cards.json` the owner's own cards for the session (his points
 //! to send in one message; never a set). Files are written to a dotfile in the same folder and renamed into place, so
 //! a reader sees a whole file or none, and dotfiles are never sets.
-use std::{collections::HashMap, ffi::{CString, OsString}, fs, io::{self, Write}, os::{fd::{FromRawFd, OwnedFd}, unix::ffi::OsStrExt}, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
+use std::{ffi::OsString, fs, io, path::{Path, PathBuf}, time::SystemTime};
+#[cfg(test)]
+use std::time::UNIX_EPOCH;
 
-use calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use calloop::LoopHandle;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::import::rename_no_replace;
+use crate::{files::{ignore_missing, invalid, session_dir, state_root, write_new, write_synced}, item_watch::FolderWatch};
+pub use crate::files::{remove_session, sessions, valid_session};
+/// What changed under the root: the sets of one session, or anything (the event queue overflowed, the root went).
+pub use crate::item_watch::Change as AskChange;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
@@ -22,6 +27,9 @@ pub struct Question {
     pub options: Vec<String>,
     #[serde(default)]
     pub multi: bool,
+    /// Pictures shown under `short` (absolute paths); a click opens them in the window's viewer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 /// What `rustam-ctl ask` takes and what a set's file holds.
@@ -89,30 +97,15 @@ fn question(n: usize, value: Value) -> Result<Question, String> {
         return Err(format!("question {n}, option {}: empty", m + 1));
     }
     if q.multi && q.options.is_empty() { return Err(format!("question {n}: \"multi\" without \"options\"")); }
+    if let Some(m) = q.images.iter().position(|p| !p.starts_with('/')) {
+        return Err(format!("question {n}, image {}: not an absolute path", m + 1));
+    }
     Ok(q)
 }
 
 /// `$XDG_STATE_HOME/rustam/ask`, without the variable `$HOME/.local/state/rustam/ask`.
 pub fn ask_root(env: &impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, String> {
-    let base = match env("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(env("HOME").filter(|v| !v.is_empty()).ok_or("neither XDG_STATE_HOME nor HOME is set")?)
-            .join(".local/state"),
-    };
-    Ok(base.join("rustam").join("ask"))
-}
-
-/// A session id (and a set id) that is one plain path part: `[A-Za-z0-9_-]`, 1 to 64 characters.
-pub fn valid_session(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-fn invalid(what: &str, name: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, format!("invalid {what} {name:?}"))
-}
-
-fn session_dir(root: &Path, session: &str) -> io::Result<PathBuf> {
-    if valid_session(session) { Ok(root.join(session)) } else { Err(invalid("session id", session)) }
+    state_root(env, "ask")
 }
 
 fn checked_id(id: &str) -> io::Result<&str> {
@@ -125,53 +118,12 @@ fn set_id(name: &str) -> Option<&str> {
     name.strip_suffix(".json").filter(|id| valid_session(id))
 }
 
-fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
-    match result {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    }
-}
-
-/// Writes `bytes` to `path` and puts them on the disk; `new` refuses a file that is already there.
-fn write_synced(path: &Path, bytes: &[u8], new: bool) -> io::Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true);
-    if new { options.create_new(true); } else { options.create(true).truncate(true); }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-fn sync_dir(dir: &Path) {
-    if let Ok(dir) = fs::File::open(dir) { let _ = dir.sync_all(); }
-}
-
 /// Writes a new set and returns its id, `<milliseconds of now, 13 digits>-<nnn>`: ids sort by time as strings. A set of
 /// the same millisecond already there (or being written) takes the next `nnn`.
 pub fn write_set(root: &Path, session: &str, input: &Input, now: SystemTime) -> io::Result<String> {
-    let dir = session_dir(root, session)?;
-    fs::create_dir_all(&dir)?;
     let mut bytes = serde_json::to_vec_pretty(input).map_err(io::Error::other)?;
     bytes.push(b'\n');
-    let millis = now.duration_since(UNIX_EPOCH).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?.as_millis();
-    for n in 0..=999u32 {
-        let id = format!("{millis:013}-{n:03}");
-        let temp = dir.join(format!(".{id}.tmp"));
-        match write_synced(&temp, &bytes, true) {
-            Ok(()) => {}
-            // Another writer holds this id's temp file: its set takes this id.
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => { let _ = fs::remove_file(&temp); return Err(e); }
-        }
-        match rename_no_replace(&temp, &dir.join(format!("{id}.json"))) {
-            Ok(()) => { sync_dir(&dir); return Ok(id); }
-            Err(e) => {
-                let _ = fs::remove_file(&temp);
-                if e.kind() != io::ErrorKind::AlreadyExists { return Err(e); }
-            }
-        }
-    }
-    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("no free set id in {millis:013}-000 to -999")))
+    write_new(root, session, &bytes, now)
 }
 
 /// The sets of a session sorted by id, and a line `"<path>: <reason>"` for each file that is not a valid set.
@@ -195,17 +147,6 @@ pub fn read_sets(root: &Path, session: &str) -> (Vec<AskSet>, Vec<String>) {
     sets.sort_by(|a, b| a.id.cmp(&b.id));
     log.sort();
     (sets, log)
-}
-
-/// The sessions that have a folder under the root, sorted.
-pub fn sessions(root: &Path) -> Vec<String> {
-    let Ok(entries) = fs::read_dir(root) else { return Vec::new() };
-    let mut names: Vec<String> = entries.flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|entry| entry.file_name().to_str().filter(|name| valid_session(name)).map(str::to_owned))
-        .collect();
-    names.sort();
-    names
 }
 
 /// The draft of a set; a missing or broken one is empty.
@@ -270,11 +211,6 @@ pub fn remove_set(root: &Path, session: &str, id: &str) -> io::Result<()> {
     ignore_missing(fs::remove_file(dir.join(format!("{id}.json"))))
 }
 
-/// Removes the session's folder with everything in it. A missing one is not an error.
-pub fn remove_session(root: &Path, session: &str) -> io::Result<()> {
-    ignore_missing(fs::remove_dir_all(session_dir(root, session)?))
-}
-
 fn indent(line: &str) -> String {
     if line.trim().is_empty() { String::new() } else { format!("   {line}") }
 }
@@ -303,131 +239,17 @@ pub fn answer_text(set: &AskSet, draft: &Draft) -> String {
     lines.join("\n")
 }
 
-/// What changed under the root: the sets of one session, or anything (the event queue overflowed, the root went).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AskChange { Session(String), All }
-
-const ROOT_MASK: u32 = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE | libc::IN_MOVED_FROM;
-const SESSION_MASK: u32 = libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_DELETE | libc::IN_MOVED_FROM;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Watched { Root, Session(String) }
-
-struct Watches { fd: i32, root: PathBuf, by_wd: HashMap<i32, Watched> }
-
-impl Watches {
-    fn add(&mut self, path: &Path, watched: Watched, mask: u32) -> io::Result<()> {
-        let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        // SAFETY: `fd` is our inotify descriptor and the C string lives through this call.
-        let wd = unsafe { libc::inotify_add_watch(self.fd, path.as_ptr(), mask | libc::IN_ONLYDIR) };
-        if wd < 0 { return Err(io::Error::last_os_error()); }
-        self.by_wd.insert(wd, watched);
-        Ok(())
-    }
-
-    /// Every session folder there is now; watching one again keeps its watch.
-    fn add_sessions(&mut self) {
-        for session in sessions(&self.root) {
-            let path = self.root.join(&session);
-            let _ = self.add(&path, Watched::Session(session), SESSION_MASK);
-        }
-    }
-
-    /// A session folder moved away keeps its watch in the kernel: it is let go so its events are not read as this name.
-    fn forget(&mut self, session: &str) {
-        let gone: Vec<i32> = self.by_wd.iter().filter(|(_, w)| matches!(w, Watched::Session(s) if s == session)).map(|(wd, _)| *wd).collect();
-        for wd in gone {
-            self.by_wd.remove(&wd);
-            // SAFETY: `fd` is our inotify descriptor; `wd` is a watch of it.
-            unsafe { libc::inotify_rm_watch(self.fd, wd); }
-        }
-    }
-
-    fn event(&mut self, wd: i32, mask: u32, name: &str, changes: &mut Vec<AskChange>) {
-        let mut push = |change: AskChange| if !changes.contains(&change) { changes.push(change) };
-        if mask & libc::IN_Q_OVERFLOW != 0 {
-            self.add_sessions();
-            push(AskChange::All);
-            return;
-        }
-        let Some(watched) = self.by_wd.get(&wd).cloned() else { return };
-        if mask & libc::IN_IGNORED != 0 {
-            self.by_wd.remove(&wd);
-            if watched == Watched::Root { push(AskChange::All); }
-            return;
-        }
-        match watched {
-            Watched::Root => {
-                if mask & libc::IN_ISDIR == 0 || !valid_session(name) { return; }
-                if mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
-                    // Watched before it is announced: a set written in between is found when the session is read.
-                    let path = self.root.join(name);
-                    let _ = self.add(&path, Watched::Session(name.into()), SESSION_MASK);
-                } else if mask & libc::IN_MOVED_FROM != 0 {
-                    self.forget(name);
-                }
-                push(AskChange::Session(name.into()));
-            }
-            Watched::Session(session) => if set_id(name).is_some() { push(AskChange::Session(session)) },
-        }
-    }
-
-    /// Every event waiting on the descriptor, as changes in their first order, each once.
-    fn read(&mut self) -> Vec<AskChange> {
-        const HEADER: usize = std::mem::size_of::<libc::inotify_event>();
-        let mut changes = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            // SAFETY: the buffer is ours and `len` is its size.
-            let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted { continue; }
-            let Ok(n) = usize::try_from(n) else { break };
-            if n == 0 { break; }
-            let mut at = 0;
-            while at + HEADER <= n {
-                // SAFETY: the kernel wrote a whole event header at `at`; it is read without assuming alignment.
-                let event: libc::inotify_event = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(at).cast()) };
-                let start = at + HEADER;
-                let end = start + event.len as usize;
-                let Some(name) = buf.get(start..end) else { break };
-                let name = name.split(|b| *b == 0).next().unwrap_or_default();
-                self.event(event.wd, event.mask, std::str::from_utf8(name).unwrap_or(""), &mut changes);
-                at = end;
-            }
-        }
-        if changes.contains(&AskChange::All) { changes = vec![AskChange::All]; }
-        changes
-    }
-}
+fn is_set(name: &str) -> bool { set_id(name).is_some() }
 
 /// Watches the root for session folders and each session folder for its set files, and says which session changed.
 /// Drafts and dotfiles (temp files) are not changes.
-pub struct AskWatch<'l, D> {
-    handle: LoopHandle<'l, D>,
-    token: RegistrationToken,
-}
+pub struct AskWatch<'l, D> { _watch: FolderWatch<'l, D> }
 
 impl<'l, D: 'l> AskWatch<'l, D> {
     /// `root` must exist; it is not created here.
-    pub fn new(handle: &LoopHandle<'l, D>, root: &Path, mut on_change: impl FnMut(AskChange) + 'l) -> io::Result<Self> {
-        // SAFETY: returns a new owned file descriptor or -1.
-        let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        if raw < 0 { return Err(io::Error::last_os_error()); }
-        // SAFETY: `raw` is a new descriptor nobody else owns.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        let mut watches = Watches { fd: raw, root: root.to_path_buf(), by_wd: HashMap::new() };
-        watches.add(root, Watched::Root, ROOT_MASK)?;
-        watches.add_sessions();
-        let token = handle.insert_source(Generic::new(fd, Interest::READ, Mode::Level), move |_, _, _| {
-            for change in watches.read() { on_change(change); }
-            Ok(PostAction::Continue)
-        }).map_err(|e| io::Error::other(e.error.to_string()))?;
-        Ok(Self { handle: handle.clone(), token })
+    pub fn new(handle: &LoopHandle<'l, D>, root: &Path, on_change: impl FnMut(AskChange) + 'l) -> io::Result<Self> {
+        Ok(Self { _watch: FolderWatch::new(handle, root, is_set, on_change)? })
     }
-}
-
-impl<D> Drop for AskWatch<'_, D> {
-    fn drop(&mut self) { self.handle.remove(self.token); }
 }
 
 #[cfg(test)]
@@ -437,7 +259,7 @@ mod tests {
     use calloop::EventLoop;
     use std::{cell::RefCell, rc::Rc, time::{Duration, Instant}};
 
-    fn q(short: &str) -> Question { Question { short: short.into(), details: None, options: Vec::new(), multi: false } }
+    fn q(short: &str) -> Question { Question { short: short.into(), details: None, options: Vec::new(), multi: false, images: Vec::new() } }
     fn input() -> Input { Input { title: Some("Plan".into()), questions: vec![q("One?"), q("Two?")] } }
     fn at(millis: u64) -> SystemTime { UNIX_EPOCH + Duration::from_millis(millis) }
     fn names(dir: &Path) -> Vec<String> {
@@ -454,8 +276,13 @@ mod tests {
         let parsed = parse_input(full).unwrap();
         assert_eq!(parsed.title.as_deref(), Some("Panel"));
         assert_eq!(parsed.questions[0], Question { short: "Which side?".into(), details: Some("Left or right".into()),
-            options: vec!["Left".into(), "Right".into()], multi: true });
+            options: vec!["Left".into(), "Right".into()], multi: true, images: Vec::new() });
         assert_eq!(parsed.questions[1], q("Why?"));
+        // Pictures under a question go through as they were given, and back out the same.
+        let pictured = parse_input(br#"{"questions": [{"short": "Look", "images": ["/p/a.png", "/p/b.png"]}]}"#).unwrap();
+        assert_eq!(pictured.questions[0].images, vec!["/p/a.png".to_owned(), "/p/b.png".to_owned()]);
+        assert_eq!(serde_json::from_str::<Input>(&serde_json::to_string(&pictured).unwrap()).unwrap(), pictured);
+        assert!(!serde_json::to_string(&input()).unwrap().contains("images"), "no pictures, no field");
         assert_eq!(parse_input(br#"{"questions": [{"short": "Only"}]}"#).unwrap(), Input { title: None, questions: vec![q("Only")] });
     }
 
@@ -468,6 +295,7 @@ mod tests {
         assert_eq!(err(r#"{"questions": [{"short": "a"}, {"short": "  "}]}"#), "question 2: \"short\" is empty");
         assert_eq!(err(r#"{"questions": [{"short": "a"}, {"short": "b"}, {"short": "c", "options": [" ", "x"]}]}"#), "question 3, option 1: empty");
         assert_eq!(err(r#"{"questions": [{"short": "a", "multi": true}]}"#), "question 1: \"multi\" without \"options\"");
+        assert_eq!(err(r#"{"questions": [{"short": "a"}, {"short": "b", "images": ["/p/a.png", "b.png"]}]}"#), "question 2, image 2: not an absolute path");
         assert_eq!(err(r#"{"questions": [{"short": "a"}, {"short": 5}]}"#), "question 2: invalid type: integer `5`, expected a string");
         assert_eq!(err(r#"{"questions": [{"details": "x"}]}"#), "question 1: missing field `short`");
         assert!(err(r#"{"questions": 3}"#).starts_with("\"questions\": invalid type"));
@@ -593,7 +421,7 @@ mod tests {
 
     #[test]
     fn answer_text_lists_each_question() {
-        let pick = Question { short: "Side?".into(), details: Some("ignored".into()), options: vec!["Left".into(), "Right".into(), "Top".into()], multi: true };
+        let pick = Question { short: "Side?".into(), details: Some("ignored".into()), options: vec!["Left".into(), "Right".into(), "Top".into()], multi: true, images: Vec::new() };
         let draft = Draft { answers: vec![
             Answer { chosen: vec![2, 0, 9], text: "both\n\n  and more  \n\n".into() },
             Answer { chosen: vec![], text: "  ".into() },

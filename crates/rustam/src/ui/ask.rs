@@ -39,9 +39,6 @@ mod voice;
 /// The panel's width when the owner has not set one (logical points), and the least it is made.
 pub const WIDTH: f32 = 380.0;
 pub const MIN_WIDTH: f32 = 240.0;
-/// The least the work area keeps beside the panel: the bar over the terminal with its name, the questions' button and its
-/// own buttons (a narrower work area pushed them, and the panel after them, past the window's edge).
-pub const WORK_LEAST: f32 = 440.0;
 const PAD: f32 = 10.0;
 const CARD_PAD: f32 = 10.0;
 const SIZE: f32 = 13.0;
@@ -57,6 +54,8 @@ fn set_key(id: &str) -> Key { Key::from_text("ask-set").child_text(id) }
 fn question_key(id: &str, q: usize) -> Key { set_key(id).child_number(q as u64) }
 fn details_key(id: &str, q: usize) -> Key { question_key(id, q).child_text("details") }
 fn option_key(id: &str, q: usize, o: usize) -> Key { question_key(id, q).child_text("option").child_number(o as u64) }
+/// The strip of a question's pictures (`gallery::strip`); thumbnail i is `images_key(id, q).child_number(i)`.
+fn images_key(id: &str, q: usize) -> Key { question_key(id, q).child_text("images") }
 pub fn field_key(id: &str, q: usize) -> Key { question_key(id, q).child_text("field") }
 fn send_key(id: &str) -> Key { set_key(id).child_text("send") }
 fn dismiss_key(id: &str) -> Key { set_key(id).child_text("dismiss") }
@@ -169,9 +168,13 @@ pub struct Questions {
     voice: voice::Voice,
     /// Pictures pasted into the fields, being saved.
     pictures: picture::Pictures,
+    /// The panel stands right of the terminal at this layout (`Ui::ask_prepare`); else the reports may stand there.
+    pub(super) showing: bool,
 }
 impl Questions {
     pub fn set_root(&mut self, root: Option<PathBuf>) { self.root = root; }
+    /// The session whose terminal the work area showed at the last layout: the one the right panel is for.
+    pub(super) fn shown_session(&self) -> Option<&str> { self.shown.as_deref() }
     /// Read the session's sets again: the ones already shown keep the owner's answers, new ones come with their drafts,
     /// gone ones go. The ids of the new ones.
     fn reread(&mut self, session: &str) -> Vec<String> {
@@ -320,7 +323,29 @@ impl Questions {
         let answer = self.list(session).iter().enumerate().find_map(|(k, s)| (0..s.cards.len()).find(|q| hits.contains(&field_key(&s.set.id, *q))).map(|q| Spot::Field(k, q)));
         answer.or_else(|| self.own_cards(session).iter().find(|c| hits.contains(&own_field_key(c.n))).map(|c| Spot::Own(c.n)))
     }
+    /// The node of a place: what is scrolled into view when the place takes the keyboard.
+    fn spot_key(&self, session: &str, spot: Spot) -> Option<Key> {
+        let id = |k: usize| self.list(session).get(k).map(|s| s.set.id.clone());
+        Some(match spot {
+            Spot::Details(k, q) => details_key(&id(k)?, q),
+            Spot::Choice(k, q, o) => option_key(&id(k)?, q, o),
+            Spot::Field(k, q) => field_key(&id(k)?, q),
+            Spot::Send(k) => send_key(&id(k)?),
+            Spot::Dismiss(k) => dismiss_key(&id(k)?),
+            Spot::Own(n) => own_field_key(n),
+            Spot::OwnRemove(n) => own_remove_key(n),
+            Spot::OwnAdd => own_add_key(),
+            Spot::OwnSend => own_send_key(),
+        })
+    }
     /// What a key of the panel stands for.
+    /// The pictures of the question whose thumbnail `key` is, and which of them it is.
+    fn image_at(&self, session: &str, key: Key) -> Option<(Vec<PathBuf>, usize)> {
+        self.list(session).iter().find_map(|shown| shown.set.questions.iter().enumerate().find_map(|(q, question)| {
+            let at = super::gallery::hit(images_key(&shown.set.id, q), key, question.images.len())?;
+            Some((question.images.iter().map(PathBuf::from).collect(), at))
+        }))
+    }
     fn spot_of(&self, session: &str, key: Key) -> Option<Spot> {
         if key == own_add_key() { return Some(Spot::OwnAdd); }
         if key == own_send_key() { return Some(Spot::OwnSend); }
@@ -397,7 +422,7 @@ pub fn with_row_badge(mut row: Node, count: usize) -> Node {
 
 impl Questions {
     /// The panel of the session's sets, `width` logical points wide; `focus`: the place with the keyboard, when the panel has it.
-    fn panel(&self, session: &str, width: f32, focus: Option<Spot>) -> Node {
+    fn panel(&self, session: &str, width: f32, focus: Option<Spot>, gallery: &super::gallery::Gallery) -> Node {
         let mut head = Node::new(Key::from_text("ask-head"), Kind::Row);
         head.size.w = fill(); head.size.h = fixed(40.0);
         head.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
@@ -427,6 +452,7 @@ impl Questions {
                 node.style.radius = 6.0;
                 node.style.fill = Some(Fills { normal: CHOICE_BG, hover: None, pressed: None, disabled: None, selected: None });
                 node.children.push(wrapped(question_key(id, q).child_text("short"), format!("{number}. {}", question.short), TEXT, SIZE));
+                if !question.images.is_empty() { node.children.push(super::gallery::strip(images_key(id, q), &question.images.iter().map(PathBuf::from).collect::<Vec<_>>(), gallery)); }
                 if let Some(details) = question.details.as_deref().filter(|d| !d.trim().is_empty()) {
                     let mut toggle = click_row(details_key(id, q));
                     toggle.children.push(text(details_key(id, q).child_text("label"), if card.details { "▾ Details" } else { "▸ Details" }, ACCENT, 12.0, false));
@@ -542,6 +568,10 @@ pub enum Step {
     OwnRemove(usize),
     /// `ask-own-send`: «Send» of the owner's cards.
     OwnSend,
+    /// `ask-image S Q I`: a click on picture I of question Q of set S (the viewer opens on that question's pictures).
+    Image(usize, usize, usize),
+    /// `ask-show PATH`: the set of the JSON file comes for the shown session, as `rustam-ctl ask` gives it.
+    Show(PathBuf),
 }
 pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
     let part = part.trim();
@@ -560,6 +590,9 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
         "ask-own-add" => Ok(Step::OwnAdd),
         "ask-own-remove" => numbers(1).map(|n| Step::OwnRemove(n[0])),
         "ask-own-send" => Ok(Step::OwnSend),
+        "ask-show" if !rest.is_empty() => Ok(Step::Show(PathBuf::from(rest))),
+        "ask-show" => Err("ask-show: PATH expected".into()),
+        "ask-image" => numbers(3).map(|n| Step::Image(n[0], n[1], n[2])),
         "ask-own-type" => match rest.split_once(' ').and_then(|(n, t)| Some((n.parse().ok()?, t))) {
             Some((n, t)) => Ok(Step::OwnType(n, t.replace("\\n", "\n"))),
             None => Err("ask-own-type: N TEXT expected".into()),
@@ -578,10 +611,15 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
 impl Ui {
     /// The session whose terminal the work area shows live: the one the panel is for.
     fn ask_session(&self) -> Option<String> { super::view::selected_terminal(&self.model, &self.state).map(str::to_owned) }
+    /// The pictures of the questions the open panel shows (thumbnails under each `short`), for the gallery's prepare.
+    pub(super) fn ask_images(&self) -> Vec<PathBuf> {
+        let Some(session) = self.questions.shown.as_deref().filter(|_| self.state.ask_open) else { return Vec::new() };
+        self.questions.list(session).iter().flat_map(|s| s.set.questions.iter()).flat_map(|q| q.images.iter().map(PathBuf::from)).collect()
+    }
     /// Where the sets are (`<state>/rustam/ask`, from `main`); without it the window has no questions.
     pub fn set_ask_root(&mut self, root: Option<PathBuf>) { self.questions.set_root(root); }
     /// The panel has the keyboard: a place of it is chosen and nothing else holds the keys.
-    pub(super) fn ask_keys(&self) -> bool { self.questions.focus.is_some() && !self.focus_term && self.state.ask_open && self.dialog.is_none() && !self.search.focused }
+    pub(super) fn ask_keys(&self) -> bool { self.questions.focus.is_some() && !self.focus_term && self.questions.showing && self.dialog.is_none() && !self.search.focused }
     /// Join the loop: the root is made, watched, and read once.
     pub(super) fn ask_attach(&mut self, handle: &LoopHandle<'static, Win>) {
         self.questions.voice.attach(handle);
@@ -632,8 +670,13 @@ impl Ui {
             self.questions.focus = None;
             self.questions.shown = session.clone();
         }
-        self.state.ask_open = session.as_deref().is_some_and(|s| self.questions.open_for(s));
-        let Some(session) = session.filter(|_| self.state.ask_open) else { return };
+        let open = session.as_deref().is_some_and(|s| self.questions.open_for(s));
+        self.questions.showing = open;
+        // The reports stand in the same place when the questions do not (`report.rs`).
+        self.report_prepare(session.as_deref());
+        self.state.ask_open = open || self.reports.showing;
+        self.right_least(session.as_deref(), cx);
+        let Some(session) = session.filter(|_| open) else { return };
         self.questions.own_mut(&session);
         let scale = self.state.scale120;
         let inner = self.state.shown_ask() - 2.0 * PAD - 2.0 * CARD_PAD - 2.0 * super::lines::PAD_X;
@@ -651,9 +694,9 @@ impl Ui {
     pub(super) fn ask_parts(&self) -> (Option<Node>, Option<Node>) {
         let Some(session) = self.questions.shown.as_deref() else { return (None, None) };
         let count = self.questions.count(session);
-        let open = self.state.ask_open;
+        let open = self.questions.showing;
         let focus = self.questions.focus.filter(|_| self.ask_keys());
-        (open.then(|| self.questions.panel(session, self.state.shown_ask(), focus)), Some(button(count, open)))
+        (open.then(|| self.questions.panel(session, self.state.shown_ask(), focus, &self.gallery)), Some(button(count, open)))
     }
     /// The input method's box at the caret of the field that has the keyboard.
     pub(super) fn ask_ime(&mut self, cx: &mut Cx) {
@@ -682,8 +725,22 @@ impl Ui {
         let was_open = self.questions.open_for(&session);
         self.questions.toggle(&session);
         if was_open { self.ask_to_terminal(); return true; }
+        // Opened, the questions take the place of the reports.
+        self.report_close(&session);
         if self.questions.count(&session) == 0 && self.questions.own_mut(&session).cards.is_empty() { self.own_add(cx); }
         true
+    }
+    /// The reports' button opens them: the questions close for the session's sets as with their own button.
+    pub(super) fn ask_close_for_reports(&mut self, session: &str) {
+        if !self.questions.open_for(session) { return; }
+        self.questions.toggle(session);
+        if self.questions.shown.as_deref() == Some(session) { self.ask_to_terminal(); }
+    }
+    /// A test's set came: the watch's word for it.
+    #[cfg(test)]
+    pub(super) fn questions_changed(&mut self, session: &str, cx: &mut Cx) {
+        self.questions.inbox.borrow_mut().push(AskChange::Session(session.into()));
+        self.take_questions(cx);
     }
     /// «+»: a new empty card at the end of the owner's own ones takes the keyboard and is scrolled into view.
     fn own_add(&mut self, cx: &mut Cx) {
@@ -697,6 +754,18 @@ impl Ui {
         let end = self.laid.get(own_key().child_text("buttons")).map_or(card.rect.y + card.rect.h, |b| b.rect.y + b.rect.h);
         let top = card.rect.y - view.inner.y + offset;
         let wanted = super::view::in_view(offset, view.inner.h, top, end - view.inner.y + offset);
+        if wanted == offset { return; }
+        self.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset { x: 0, y: wanted });
+        self.rebuild(cx);
+    }
+    /// Tab moved the keyboard: the panel scrolls so that the place which has it is in view (the least scroll that shows it).
+    fn ask_scroll_to_focus(&mut self, cx: &mut Cx) {
+        let (Some(session), Some(spot)) = (self.questions.shown.clone(), self.questions.focus) else { return };
+        let Some(key) = self.questions.spot_key(&session, spot) else { return };
+        let (Some(view), Some(item)) = (self.laid.get(scroll_key()), self.laid.get(key)) else { return };
+        let offset = self.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default().y;
+        let top = item.rect.y - view.inner.y + offset;
+        let wanted = super::view::in_view(offset, view.inner.h, top, top + item.rect.h);
         if wanted == offset { return; }
         self.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset { x: 0, y: wanted });
         self.rebuild(cx);
@@ -833,8 +902,10 @@ impl Ui {
     pub(super) fn ask_flush(&mut self) { self.questions.save_all(); }
     /// A click on the panel or its button. `None`: not the panel's key.
     pub(super) fn ask_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        if let Some(done) = self.report_click(key, cx) { return Some(done); }
         if key == button_key() || key == close_key() { return Some(self.ask_toggle(cx)); }
         let session = self.questions.shown.clone()?;
+        if let Some((paths, at)) = self.questions.image_at(&session, key) { self.gallery_open(paths, at, cx); return Some(true); }
         let spot = self.questions.spot_of(&session, key)?;
         Some(self.ask_activate(spot, cx))
     }
@@ -857,7 +928,7 @@ impl Ui {
     /// The panel's own input: the left button in a field (its caret, its selection), the keys and the text of the place
     /// with the keyboard. A press elsewhere in the window takes the keyboard from the panel. True when it was taken.
     pub(super) fn ask_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
-        let Some(session) = self.questions.shown.clone().filter(|_| self.state.ask_open) else { return false };
+        let Some(session) = self.questions.shown.clone().filter(|_| self.questions.showing) else { return false };
         let held = self.questions.focus.filter(|spot| self.questions.field(&session, *spot).is_some_and(|f| f.pointer.held()));
         if self.voice_event(&session, ev, cx) { return true; }
         match ev {
@@ -907,6 +978,7 @@ impl Ui {
                         let next = (at + if back { -1 } else { 1 }).rem_euclid(spots.len().max(1) as i64) as usize;
                         self.ask_focus(spots.get(next).copied());
                         self.rebuild(cx);
+                        self.ask_scroll_to_focus(cx);
                         return true;
                     }
                     0xff1b => { self.ask_to_terminal(); self.rebuild(cx); return true; }
@@ -975,6 +1047,18 @@ impl Ui {
             }
             Step::Send(k) => self.ask_send(k, cx),
             Step::Dismiss(k) => self.ask_activate(Spot::Dismiss(k), cx),
+            Step::Show(path) => {
+                let (Some(root), Some(session)) = (self.questions.root.clone(), self.questions.shown.clone()) else { return (0, 0) };
+                match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| store::parse_input(&b)).and_then(|input| store::write_set(&root, &session, &input, std::time::SystemTime::now()).map_err(|e| e.to_string())) {
+                    Ok(_) => { self.questions.inbox.borrow_mut().push(AskChange::Session(session)); self.take_questions(cx); true }
+                    Err(e) => { eprintln!("rustam: script: ask-show {}: {e}", path.display()); false }
+                }
+            }
+            Step::Image(k, q, i) => {
+                let Some(session) = self.questions.shown.clone() else { return (0, 0) };
+                let Some(key) = self.questions.list(&session).get(k).map(|s| images_key(&s.set.id, q).child_number(i as u64)) else { return (0, 0) };
+                return if self.ask_click(key, cx).is_some() { self.rebuild(cx) } else { (0, 0) };
+            }
         };
         if !done { return (0, 0); }
         self.rebuild(cx)
@@ -995,7 +1079,7 @@ mod tests {
 
     type Sent = Rc<RefCell<Vec<(String, String)>>>;
     fn q(short: &str, options: &[&str], multi: bool) -> Question {
-        Question { short: short.into(), details: None, options: options.iter().map(|s| s.to_string()).collect(), multi }
+        Question { short: short.into(), details: None, options: options.iter().map(|s| s.to_string()).collect(), multi, images: Vec::new() }
     }
     fn input() -> Input {
         Input { title: Some("Plan".into()), questions: vec![
@@ -1041,6 +1125,39 @@ mod tests {
         }
     }
     fn files(root: &std::path::Path, session: &str) -> usize { std::fs::read_dir(root.join(session)).map_or(0, |d| d.count()) }
+
+    #[test]
+    fn pictures_under_a_question_open_the_viewer_which_steps_and_closes() {
+        use super::super::gallery::{self, tests::png, viewer_key};
+        let (mut r, root, _) = window("ask-images");
+        let good = png(&r.scratch, "shot.png", 300, 150);
+        let missing = r.scratch.join("gone.png");
+        let images = vec![good.to_string_lossy().into_owned(), missing.to_string_lossy().into_owned()];
+        let id = ask(&mut r, &root, "s1", &Input { title: None, questions: vec![Question { images, ..q("Look?", &[], false) }] });
+        let strip = images_key(&id, 0);
+        let (short, row) = (r.ui.laid.get(question_key(&id, 0).child_text("short")).unwrap().rect, r.ui.laid.get(strip).expect("the strip is laid").rect);
+        assert!(row.y >= short.bottom(), "the strip is under the question");
+        assert!(r.ui.laid.get(strip.child_number(0)).is_some() && r.ui.laid.get(strip.child_number(1)).is_some(), "two thumbnails");
+        assert!(r.ui.laid.get(strip.child_number(2)).is_none());
+        let thumb = r.ui.laid.get(strip.child_number(0)).unwrap().rect;
+        assert!(thumb.w <= 160 && thumb.h <= 120);
+        assert!(r.ui.gallery.pixmap(gallery::thumb_id(&good)).is_some(), "the thumbnail's pixels are made");
+        assert!(r.ui.laid.get(strip.child_number(1).child_text("plate")).is_some(), "the missing file shows its plate");
+        click(&mut r, strip.child_number(1));
+        assert_eq!(r.ui.gallery.position(), Some((1, 2)), "the viewer opens at the clicked picture");
+        assert_eq!(r.ui.laid.get(viewer_key()).map(|v| v.rect), Some(r.ui.viewer_area()), "over the work area");
+        assert_eq!(Some(r.ui.viewer_area()), r.ui.laid.get(Key::from_text("work-column")).map(|c| c.rect), "the terminal's column, not the whole window");
+        key(&mut r, 0xff53, None, Modifiers::default());
+        assert_eq!(r.ui.gallery.position(), Some((1, 2)), "Right stops at the end");
+        key(&mut r, 0xff51, None, Modifiers::default());
+        assert_eq!(r.ui.gallery.position(), Some((0, 2)), "Left goes back");
+        key(&mut r, 0xff1b, None, Modifiers::default());
+        assert!(!r.ui.gallery_is_open() && r.ui.laid.get(viewer_key()).is_none(), "Esc closes");
+        r.ui.script_ask(Step::Image(0, 0, 0), &mut r.cx);
+        assert_eq!(r.ui.gallery.position(), Some((0, 2)));
+        click(&mut r, viewer_key());
+        assert!(!r.ui.gallery_is_open(), "a click closes");
+    }
 
     #[test]
     fn a_set_for_the_shown_session_opens_the_panel_and_marks_its_row_and_one_for_another_tells_in_a_toast() {
@@ -1181,6 +1298,27 @@ mod tests {
     }
 
     #[test]
+    fn tab_scrolls_the_panel_to_the_place_that_takes_the_keyboard() {
+        let (mut r, root, _) = window("ask-tab-scroll");
+        let many = Input { title: None, questions: (0..14).map(|i| q(&format!("Question {i}?"), &["Yes", "No"], false)).collect() };
+        let id = ask(&mut r, &root, "s1", &many);
+        click(&mut r, field_key(&id, 0));
+        let inside = |r: &Rig, key: Key| {
+            let (view, item) = (r.ui.laid.get(scroll_key()).unwrap().inner, r.ui.laid.get(key).unwrap().rect);
+            item.y >= view.y && item.y + item.h <= view.y + view.h
+        };
+        // Down to the last question's field: each place Tab gives the keyboard to is in view.
+        for _ in 0..(13 * 3) {
+            key(&mut r, 0xff09, None, Modifiers::default());
+            let spot = r.ui.questions.focus.unwrap();
+            let k = r.ui.questions.spot_key("s1", spot).unwrap();
+            assert!(inside(&r, k), "{spot:?} is in view");
+        }
+        assert_eq!(r.ui.questions.focus, Some(Spot::Field(0, 13)));
+        assert!(r.ui.state.tree.scroll.get(&scroll_key()).is_some_and(|o| o.y > 0), "the panel scrolled");
+    }
+
+    #[test]
     fn the_input_method_shows_its_text_at_the_caret_in_the_middle_of_a_field_and_puts_the_result_there() {
         let (mut r, root, _) = window("ask-ime");
         let id = ask(&mut r, &root, "s1", &input());
@@ -1226,7 +1364,8 @@ mod tests {
 
     #[test]
     fn the_panel_gives_way_before_the_work_area_goes_under_its_least() {
-        let mut state = ViewState { ask_open: true, ask_width: WIDTH, ..ViewState::default() };
+        const WORK_LEAST: f32 = 440.0;
+        let mut state = ViewState { ask_open: true, ask_width: WIDTH, bar_least: WORK_LEAST, ..ViewState::default() };
         assert_eq!(state.shown_ask(), WIDTH, "a wide window: the whole width");
         state.viewport.w = 1150;
         let work = |s: &ViewState| s.work_width_px() as f32;

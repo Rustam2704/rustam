@@ -42,16 +42,19 @@ pub struct CanvasPainter<'a, 'b> {
     thumbs: Option<&'a Thumbs>,
     /// The picture of the last screen of the shown card (`card_screen.rs`), drawn into the node that names `SCREEN_ASSET`.
     card_screen: Option<&'a tiny_skia::Pixmap>,
+    /// The pictures of the thumbnail strips and the viewer (`gallery.rs`), drawn into the nodes that name a gallery id.
+    gallery: Option<&'a super::gallery::Gallery>,
     /// The texts laid out by the paints before (`text.rs`); with none, each text is laid out again.
     laid: Option<&'a mut LaidTexts>,
     clips: Vec<Rect>,
     scale120: u32,
 }
 impl<'a, 'b> CanvasPainter<'a, 'b> {
-    pub fn new(canvas: &'a mut Canvas<'b>, players: &'a mut Players, pane: Option<(u64, &'a mut Pane)>, ring: Option<&'a mut Picture>) -> Self { let scale120 = canvas.scale120(); Self { canvas, players, pane, ring, icons: None, thumbs: None, card_screen: None, laid: None, clips: Vec::new(), scale120 } }
+    pub fn new(canvas: &'a mut Canvas<'b>, players: &'a mut Players, pane: Option<(u64, &'a mut Pane)>, ring: Option<&'a mut Picture>) -> Self { let scale120 = canvas.scale120(); Self { canvas, players, pane, ring, icons: None, thumbs: None, card_screen: None, gallery: None, laid: None, clips: Vec::new(), scale120 } }
     pub fn with_icons(mut self, icons: &'a mut Icons) -> Self { self.icons = Some(icons); self }
     pub fn with_thumbs(mut self, thumbs: Option<&'a Thumbs>) -> Self { self.thumbs = thumbs; self }
     pub fn with_card_screen(mut self, picture: Option<&'a tiny_skia::Pixmap>) -> Self { self.card_screen = picture; self }
+    pub fn with_gallery(mut self, gallery: &'a super::gallery::Gallery) -> Self { self.gallery = Some(gallery); self }
     pub fn with_laid(mut self, laid: &'a mut LaidTexts) -> Self { self.laid = Some(laid); self }
     /// The badge of a project in `rect` (a square, centred in it): its picture, or the plate with the initials.
     fn badge(&mut self, rect: RectPx, clip: Rect, (name, icon, dim): (&str, Option<&str>, bool), opacity: f32) {
@@ -170,6 +173,14 @@ impl Painter for CanvasPainter<'_, '_> {
             // The last screen of the shown card: its pixels into the node's box (the view sized the box to the picture or
             // to the room, keeping the aspect).
             if let Some(pixmap) = self.card_screen { self.canvas.with_clip(clip, |canvas| canvas.blend_picture(app_rect(rect), pixmap, opacity)); }
+            return;
+        }
+        if let ImageSource::Raster(id) = spec.source.clone() && super::gallery::is_gallery_id(id) {
+            // A thumbnail or the viewer's picture: fitted into the leaf keeping its aspect, centred (nothing until it is made).
+            if let Some(pixmap) = self.gallery.and_then(|g| g.pixmap(id)) {
+                let at = super::gallery::fit(rect, pixmap.width(), pixmap.height());
+                self.canvas.with_clip(clip, |canvas| canvas.blend_picture(app_rect(at), pixmap, opacity));
+            }
             return;
         }
         if let Some(section) = super::icons::Section::of(&spec.source) {

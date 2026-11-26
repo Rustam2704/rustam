@@ -356,6 +356,23 @@ pub fn held_column(row: &SessionRow, term: Node, can_resume: bool) -> Node {
     column.children = vec![clipped(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, None)), with_ended_strip(term, can_resume)];
     column
 }
+/// What the bar of a live session needs so that no button of it goes past the work area's edge, as one row of its own
+/// content width: the bar's padding, the name down to its first letter and "…", the buttons of the right panels (`ask`,
+/// which lead the icons and give way last) and the bar's own text buttons; the icons give way before them. The window lays
+/// it out to keep the work area at least this wide beside the right panel (`ViewState::bar_least`).
+pub fn least_row(row: &SessionRow, entry: Option<&Entry>, ask: Option<Node>) -> Option<Node> {
+    let own = row.own.as_ref()?;
+    let mut bar = Node::new(Key::from_text("bar-least"), Kind::Row);
+    bar.size.w = AxisRule::new(SizeRule::Content); bar.size.h = fixed(28.0);
+    bar.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
+    bar.style.padding = Edges { left: 10.0, top: 3.0, right: 6.0, bottom: 3.0 };
+    // The name keeps its first three letters and "…" in a narrow bar (as the live bar shows it).
+    let first: String = row.name.chars().take(3).chain(['…']).collect();
+    bar.children.push(text(Key::from_text("bar-least-name"), first, MUTED, 12.0, false));
+    bar.children.extend(ask);
+    bar.children.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)));
+    Some(bar)
+}
 /// The work area of a live rustam session: the bar (28 high), the list when shown, the terminal for the rest. `ask`: the
 /// button of the session's questions (`ask.rs`), right after the name, which gives way to it.
 pub fn work_column(row: &SessionRow, entry: Option<&Entry>, term: Node, ask: Option<Node>) -> Node {
@@ -614,7 +631,10 @@ mod tests {
         let close = ui.laid.get(Act::Close.key()).unwrap();
         assert!(!close.culled && close.rect.right() <= term.right(), "Close is in the bar: {:?}, the work area ends at {}", close.rect, term.right());
         let name = ui.laid.get(Key::from_text("bar-name")).unwrap().rect;
-        assert!(name.w > 0 && name.right() <= close.rect.x);
+        // The rig measures words 0 wide, so the name has no letters of its own to keep here: with «Questions» and
+        // «Reports» the buttons take what the bar has and the name is down to nothing (with real letters it keeps its
+        // first ones: `a_narrowing_bar_gives_up_the_name_then_the_icons_and_keeps_close`); it never goes over Close.
+        assert!(name.right() <= close.rect.x);
     }
     /// The bar alone, with the questions button and letters 7 px wide: as the work area narrows, the name goes down to its
     /// first letters and "…" first, then the icons give way from the last (Rename) to the first, and Close is the last

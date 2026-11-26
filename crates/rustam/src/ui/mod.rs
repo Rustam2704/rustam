@@ -1,6 +1,8 @@
 pub mod data;
 mod account;
 mod ask;
+mod report;
+mod gallery;
 mod attached;
 pub use self::attached::Attached;
 mod node_host;
@@ -136,11 +138,12 @@ type ClickOwner = fn(&mut Ui, Key, &mut Cx) -> Option<Clicked>;
 /// window's: the dialog over everything, then the toast's button, the toast and the open menu (their keys are parsed as
 /// in `--attach`, `node_host::Overlays::click`), the popups, the account and usage chrome above the overview, the
 /// search, the rows of the lists, the reader, the window's fixed buttons, the bar and the toggles.
-const CLICK_OWNERS: [ClickOwner; 18] = [
+const CLICK_OWNERS: [ClickOwner; 19] = [
     |ui, key, cx| dialog::button_index(key).or_else(|| settings_dialog::question_button(key)).map(|k| Clicked::changed(ui.dialog_button(k, cx))),
     |ui, key, _| dialog::field_index(key).map(|k| Clicked::changed(ui.dialog_field_clicked(k))),
     |ui, key, cx| (key == toast::toast_button_key()).then(|| Clicked::changed(ui.toast_button(cx))),
     |ui, key, cx| ui.overlay_click(key, cx).map(Clicked::changed),
+    |ui, key, cx| ui.gallery_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.icon_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.move_click(key, cx).map(Clicked::changed),
     |ui, key, cx| ui.quick_click(key, cx).map(Clicked::changed),
@@ -312,6 +315,7 @@ pub struct Ui {
     quick: quick_ref::QuickRef,
     /// The sessions' questions to the owner and the panel that answers them (see `ask.rs`).
     questions: ask::Questions,
+    reports: report::Reports,
     /// The batch of "Generate missing summaries" while it runs (see `header_menu.rs`).
     batch: Option<header_menu::Batch>,
     /// What the window takes from the hub's config (see `settings.rs`): the last load's, until the next one.
@@ -325,6 +329,8 @@ pub struct Ui {
     usage: usage::Usage,
     /// The picture of the last screen of the shown dead tab's card (`card_screen.rs`).
     card_screen: card_screen::CardScreen,
+    /// The viewer of pictures and the pixels of the thumbnails the panels show (`gallery.rs`).
+    gallery: gallery::Gallery,
     /// The hub's trash as the settings page shows it: who may empty it, the one count or emptying at work.
     trash: settings_dialog::Trash,
     /// The search field of the project column: the query and who has the keyboard (see `search.rs`).
@@ -379,7 +385,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, focus_term: false, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, focus_term: false, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -526,7 +532,7 @@ impl Ui {
     fn compose(&self, work: RectPx) -> Node {
         if self.import.is_some() { return self.compose_import_gate(); }
         let (search_field, search_rows) = self.search_parts();
-        let (ask, ask_button) = self.ask_parts();
+        let (ask, ask_button) = self.right_parts();
         let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button };
         let mut tree = menu::wrap(view_with(&self.model, &self.state, self.reader.node(&self.state, self.reader_head().as_ref()).or_else(|| self.overview_node()), chrome), self.menu.as_ref(), &self.state.tree.scroll, self.state.viewport, self.state.scale120);
         // The picture of a row in the hand, over the lists and under the windows that come after it.
@@ -534,6 +540,8 @@ impl Ui {
         tree.children.extend(self.icon_branch());
         tree.children.extend(self.move_branch());
         tree.children.extend(self.quick_branch());
+        // The picture viewer over the work area (`gallery.rs`).
+        tree.children.extend(self.gallery_branch());
         tree.children.extend(self.usage.popup(self.state.tree.scroll.get(&usage::USAGE_SCROLL).copied().unwrap_or_default().y, self.state.scale120));
         tree.children.extend(self.account.menu_branch(&self.header_items(), self.state.project_folded));
         // The settings page has the toast over it (the old hub said the trash's result on the Settings dialog itself); a
@@ -577,6 +585,7 @@ impl Ui {
         laps.lap("reader");
         self.card_screen.prepare(view::selected_card(&self.model, &self.state), &self.settings.look, self.state.scale120);
         self.ask_prepare(cx);
+        self.gallery_prepare();
         {
             let measure = TextMeasure::new(cx, &self.measures);
             self.toasts.fit(&measure, self.state.scale120, self.toast_work_rect(&self.laid).w);
@@ -669,6 +678,7 @@ impl Ui {
                 Action::DismissOverlay(id) if id == icon_picker::popup_key() => changed |= self.icon_close(cx),
                 Action::DismissOverlay(id) if id == move_picker::popup_key() => changed |= self.move_close(cx),
                 Action::DismissOverlay(id) if id == quick_ref::popup_key() => changed |= self.quick_close(cx),
+                Action::DismissOverlay(id) if id == gallery::viewer_key() => changed |= self.gallery_dismiss(cx),
                 Action::DismissOverlay(id) if id == usage::popup_key() => changed |= self.usage.close(),
                 Action::DismissOverlay(id) if id == account::menu_key() => changed |= self.account.close(),
                 // The first owner in `CLICK_OWNERS` that knows the key takes the click.
@@ -848,12 +858,13 @@ impl Ui {
                 }
             } else if let Some(at) = self.swallowed.iter().position(|r| r == raw) { self.swallowed.remove(at); return; }
         }
+        if self.gallery_event(&ev, cx) { return; }
         if self.overview_event(&ev, cx) { return; }
         if self.ask_event(&ev, cx) { return; }
         if self.search_event(&ev, cx) { return; }
         if self.reader_key(&ev, cx) { return; }
         if self.bar_enter(&ev, cx) { return; }
-        let menu =self.menu.is_some() || self.dialog.is_some() || self.chrome_open() || self.icon_picker.is_open() || self.move_picker.is_open() || self.quick.is_open();
+        let menu =self.menu.is_some() || self.dialog.is_some() || self.chrome_open() || self.icon_picker.is_open() || self.move_picker.is_open() || self.quick.is_open() || self.gallery.is_open();
         // The pointer, the fingers and a drop go by the route's rules (the same as in `--attach`): inside the terminal's
         // rectangle, a held button on its side, a finger where it went down; a press decides where the keyboard goes.
         let inside = node_host::point_of(&ev).is_some_and(|(x, y)| self.in_term(x, y));
@@ -986,6 +997,8 @@ impl Content for Ui {
         self.deleting.stops.attach(handle);
         self.registry.attach(handle);
         self.ask_attach(handle);
+        self.report_attach(handle);
+        self.gallery.attach(handle);
         if self.data.is_some() {
             if let Some(why) = self.account.ask(&self.places) { self.toast_error(format!("Could not read the account: {why}"), cx); }
             self.usage.startup(cx.now());
@@ -1005,6 +1018,7 @@ impl Content for Ui {
         if let Some(problem) = self.data.as_mut().and_then(Data::take_config_problem) { self.config_problem(problem, cx); }
         self.take_inbox();
         self.reader_wake(cx);
+        self.gallery_wake(cx);
         if self.account.take() | self.usage.take(cx.now()) { self.rebuild(cx); }
         self.take_trash(cx);
         self.take_picks(cx);
@@ -1015,6 +1029,7 @@ impl Content for Ui {
         self.session_news(model, events, cx);
         self.take_registry(cx);
         self.take_questions(cx);
+        self.take_reports(cx);
         self.take_voice(cx);
         self.take_ask_pictures(cx);
         self.run_commands(cx);
@@ -1064,7 +1079,7 @@ impl Content for Ui {
     fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]) {
         let rects: Vec<RectPx> = damage.iter().copied().map(tree_rect).collect();
         let pane = self.pane.as_mut().map(|open| (open.tree_id, &mut open.pane));
-        let mut painter = CanvasPainter::new(canvas, &mut self.players, pane, Some(&mut self.usage.picture)).with_icons(&mut self.icons).with_thumbs(self.reader.thumbs()).with_card_screen(self.card_screen.pixmap()).with_laid(&mut self.painted);
+        let mut painter = CanvasPainter::new(canvas, &mut self.players, pane, Some(&mut self.usage.picture)).with_icons(&mut self.icons).with_thumbs(self.reader.thumbs()).with_card_screen(self.card_screen.pixmap()).with_gallery(&self.gallery).with_laid(&mut self.painted);
         paint(&self.laid, &self.root, &rects, &mut painter);
     }
 }

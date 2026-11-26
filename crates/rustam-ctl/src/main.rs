@@ -9,7 +9,7 @@ use std::{env, path::PathBuf};
 #[cfg(test)]
 use rustam_proto::unit::PropValue;
 use rustam_client::launch::is_claude;
-use rustam_data::ask;
+use rustam_data::{ask, report};
 #[cfg(test)]
 use rustam_client::launch::add_environment;
 
@@ -22,6 +22,8 @@ enum Command {
     Paste { id: String, text: String },
     /// `source` is a file path or `-` (stdin); without `session` the session is `RUSTAM_SESSION`.
     Ask { source: String, session: Option<String> },
+    /// `source` is a file path or `-` (stdin); without `session` the session is `RUSTAM_SESSION`.
+    Report { source: String, session: Option<String> },
     PluginDir,
     Help,
 }
@@ -73,28 +75,32 @@ fn parse(args: &[String]) -> Result<Command, String> {
             Ok(Command::End { id: rest[0].clone(), all: rest.len() == 2 }),
         "paste" if rest.len() == 2 && names::valid_id(&rest[0]) && !rest[1].is_empty() =>
             Ok(Command::Paste { id: rest[0].clone(), text: rest[1].clone() }),
-        "ask" => {
-            let (mut source, mut session) = (None, None);
-            let mut pos = 0;
-            while pos < rest.len() {
-                match rest[pos].as_str() {
-                    "--session" => {
-                        let value = rest.get(pos + 1).filter(|s| ask::valid_session(s)).ok_or("ask: --session requires a session id")?;
-                        session = Some(value.clone());
-                        pos += 2;
-                    }
-                    other if source.is_none() && !other.is_empty() && (other == "-" || !other.starts_with('-')) => {
-                        source = Some(other.to_owned());
-                        pos += 1;
-                    }
-                    other => return Err(format!("invalid ask argument: {other}")),
-                }
-            }
-            Ok(Command::Ask { source: source.ok_or("ask requires a file (or - for stdin)")?, session })
-        }
+        "ask" => source_and_session("ask", rest).map(|(source, session)| Command::Ask { source, session }),
+        "report" => source_and_session("report", rest).map(|(source, session)| Command::Report { source, session }),
         "plugin-dir" if rest.is_empty() => Ok(Command::PluginDir),
         _ => Err(format!("invalid {command} command or arguments")),
     }
+}
+
+/// The arguments of `ask` and `report`: `FILE|- [--session ID]` in any order.
+fn source_and_session(command: &str, rest: &[String]) -> Result<(String, Option<String>), String> {
+    let (mut source, mut session) = (None, None);
+    let mut pos = 0;
+    while pos < rest.len() {
+        match rest[pos].as_str() {
+            "--session" => {
+                let value = rest.get(pos + 1).filter(|s| ask::valid_session(s)).ok_or_else(|| format!("{command}: --session requires a session id"))?;
+                session = Some(value.clone());
+                pos += 2;
+            }
+            other if source.is_none() && !other.is_empty() && (other == "-" || !other.starts_with('-')) => {
+                source = Some(other.to_owned());
+                pos += 1;
+            }
+            other => return Err(format!("invalid {command} argument: {other}")),
+        }
+    }
+    Ok((source.ok_or_else(|| format!("{command} requires a file (or - for stdin)"))?, session))
 }
 
 /// The exit codes of every command: the one list the commands return and `--help` prints.
@@ -123,7 +129,7 @@ pub(crate) mod exit {
 }
 
 fn help_text() -> String {
-    let mut text = format!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n               start a session and attach to it; prints the session id on stdout\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code {} if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  paste ID TEXT   put TEXT into Claude Code's input box of the session (refused when the box is not on screen)\n  ask FILE|- [--session ID]   give the owner a set of questions (JSON from FILE or stdin) in the window;\n                              the session is $RUSTAM_SESSION without --session; prints the set id on stdout\n  plugin-dir   create the Claude Code plugin and print its directory\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n\nExit codes:\n  0      done (attach: also when the session ended or another terminal took the view)\n",
+    let mut text = format!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n               start a session and attach to it; prints the session id on stdout\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code {} if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  paste ID TEXT   put TEXT into Claude Code's input box of the session (refused when the box is not on screen)\n  ask FILE|- [--session ID]   give the owner a set of questions (JSON from FILE or stdin) in the window;\n                              the session is $RUSTAM_SESSION without --session; prints the set id on stdout\n  report FILE|- [--session ID]   show the owner a report (JSON from FILE or stdin) in the window's Reports panel;\n                                 the session is $RUSTAM_SESSION without --session; prints the report id on stdout\n  plugin-dir   create the Claude Code plugin and print its directory\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n\nExit codes:\n  0      done (attach: also when the session ended or another terminal took the view)\n",
         exit::BUSY);
     for (code, meaning) in exit::LIST { text.push_str(&format!("  {code:<6} {meaning}\n")) }
     text.push_str("  128+N  attach stopped by signal N (SIGHUP and SIGTERM leave the session running and give 0)\n");
@@ -183,23 +189,46 @@ fn run(name: Option<String>, project: Option<String>, detach: bool, nested: bool
 /// `RUSTAM_SESSION`; its id goes to `out`. No session is a wrong command line; a set that is not valid is an error.
 fn ask_command(source: &str, session: Option<String>, env: &impl Fn(&str) -> Option<std::ffi::OsString>,
     input: &mut impl std::io::Read, out: &mut impl std::io::Write, now: std::time::SystemTime) -> Result<i32, String> {
-    let session = session.or_else(|| env("RUSTAM_SESSION").and_then(|s| s.into_string().ok()).filter(|s| !s.is_empty()));
-    let Some(session) = session else {
-        return session::say(exit::USAGE, "ask: no session: run it inside a rustam session or give --session ID");
-    };
-    if !ask::valid_session(&session) { return session::say(exit::USAGE, &format!("ask: invalid session id {session:?}")) }
-    let bytes = if source == "-" {
-        let mut bytes = Vec::new();
-        input.read_to_end(&mut bytes).map_err(|e| format!("ask: stdin: {e}"))?;
-        bytes
-    } else {
-        std::fs::read(source).map_err(|e| format!("ask: {source}: {e}"))?
-    };
+    let session = match target_session("ask", session, env) { Ok(session) => session, Err(text) => return session::say(exit::USAGE, &text) };
+    let bytes = read_source("ask", source, input)?;
     let set = ask::parse_input(&bytes).map_err(|e| format!("ask: {e}"))?;
     let root = ask::ask_root(env).map_err(|e| format!("ask: {e}"))?;
     let id = ask::write_set(&root, &session, &set, now).map_err(|e| format!("ask: {}: {e}", root.join(&session).display()))?;
     print_id(&id, out)?;
     Ok(0)
+}
+
+/// `report`: like `ask`, for a report. The same title sent again is a new report, never a replacement.
+fn report_command(source: &str, session: Option<String>, env: &impl Fn(&str) -> Option<std::ffi::OsString>,
+    input: &mut impl std::io::Read, out: &mut impl std::io::Write, now: std::time::SystemTime) -> Result<i32, String> {
+    let session = match target_session("report", session, env) { Ok(session) => session, Err(text) => return session::say(exit::USAGE, &text) };
+    let bytes = read_source("report", source, input)?;
+    let parsed = report::parse_input(&bytes).map_err(|e| format!("report: {e}"))?;
+    let root = report::report_root(env).map_err(|e| format!("report: {e}"))?;
+    let id = report::write_report(&root, &session, &parsed, now).map_err(|e| format!("report: {}: {e}", root.join(&session).display()))?;
+    print_id(&id, out)?;
+    Ok(0)
+}
+
+/// The session of `ask` and `report`: the one given, else `RUSTAM_SESSION`; the error is the line to tell.
+fn target_session(command: &str, session: Option<String>, env: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<String, String> {
+    let session = session.or_else(|| env("RUSTAM_SESSION").and_then(|s| s.into_string().ok()).filter(|s| !s.is_empty()));
+    let Some(session) = session else {
+        return Err(format!("{command}: no session: run it inside a rustam session or give --session ID"));
+    };
+    if !ask::valid_session(&session) { return Err(format!("{command}: invalid session id {session:?}")) }
+    Ok(session)
+}
+
+/// The bytes of `source`: the file, or `input` for `-`.
+fn read_source(command: &str, source: &str, input: &mut impl std::io::Read) -> Result<Vec<u8>, String> {
+    if source == "-" {
+        let mut bytes = Vec::new();
+        input.read_to_end(&mut bytes).map_err(|e| format!("{command}: stdin: {e}"))?;
+        Ok(bytes)
+    } else {
+        std::fs::read(source).map_err(|e| format!("{command}: {source}: {e}"))
+    }
 }
 
 fn execute(command: Command) -> Result<i32, String> {
@@ -212,6 +241,8 @@ fn execute(command: Command) -> Result<i32, String> {
         Command::Paste { id, text } => session::paste(&id, &text),
         Command::Ask { source, session } =>
             ask_command(&source, session, &|key| env::var_os(key), &mut std::io::stdin(), &mut std::io::stdout(), std::time::SystemTime::now()),
+        Command::Report { source, session } =>
+            report_command(&source, session, &|key| env::var_os(key), &mut std::io::stdin(), &mut std::io::stdout(), std::time::SystemTime::now()),
         Command::PluginDir => { println!("{}", plugin::plugin_dir()?.display()); Ok(0) }
     }
 }
@@ -357,6 +388,57 @@ mod tests {
         assert_eq!(ask_command("-", None, &env(Some("sess1")), &mut &br#"{"questions": []}"#[..], &mut Vec::new(), now),
             Err("ask: no questions: \"questions\" must list at least one".into()));
         assert_eq!(ask::read_sets(&root, "sess1").0.len(), 1, "nothing written for a wrong set");
+    }
+    #[test]
+    fn parse_report() {
+        assert_eq!(parse(&args(&["report", "r.json"])), Ok(Command::Report { source: "r.json".into(), session: None }));
+        assert_eq!(parse(&args(&["report", "-", "--session", "abc"])), Ok(Command::Report { source: "-".into(), session: Some("abc".into()) }));
+        assert_eq!(parse(&args(&["report", "--session", "abc", "r.json"])), Ok(Command::Report { source: "r.json".into(), session: Some("abc".into()) }));
+        assert_eq!(parse(&args(&["report", "--session"])), Err("report: --session requires a session id".into()));
+        assert_eq!(parse(&args(&["report", "a", "b"])), Err("invalid report argument: b".into()));
+        let never = |_: Command| -> Result<i32, String> { panic!("a wrong command line must not run anything") };
+        for wrong in [&["report"][..], &["report", "--session", "abc"], &["report", "f.json", "--session"], &["report", "f", "--session", "../x"],
+            &["report", "a", "b"], &["report", "--bogus"]] {
+            assert!(matches!(outcome(&args(wrong), never), Err(Failure::Usage(_))), "{wrong:?}");
+        }
+        assert!(help_text().contains("  report FILE|- [--session ID]   show the owner a report (JSON from FILE or stdin) in the window's Reports panel;\n"));
+    }
+    #[test]
+    fn report_writes_one_report_under_the_state_root_and_prints_its_id() {
+        let dir = rustam_testdir::TestDir::new("ctl-report", "run");
+        let state = dir.to_path_buf();
+        let env = |session: Option<&'static str>| {
+            let state = state.clone();
+            move |key: &str| match key {
+                "XDG_STATE_HOME" => Some(state.clone().into_os_string()),
+                "RUSTAM_SESSION" => session.map(Into::into),
+                _ => None,
+            }
+        };
+        let now = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_000);
+        let json = br#"{"title": "Night", "sections": [{"heading": "Done", "list": ["a", "b"]}]}"#;
+        let mut out = Vec::new();
+        assert_eq!(report_command("-", None, &env(Some("sess1")), &mut &json[..], &mut out, now), Ok(0));
+        assert_eq!(out, b"1700000000000-000\n");
+        let root = state.join("rustam/report");
+        let (reports, log) = report::read_reports(&root, "sess1");
+        assert!(log.is_empty(), "{log:?}");
+        assert_eq!(reports.len(), 1);
+        assert_eq!((reports[0].id.as_str(), reports[0].input.title.as_str(), reports[0].input.sections[0].list.len(), reports[0].read),
+            ("1700000000000-000", "Night", 2, false));
+        let mut out = Vec::new();
+        assert_eq!(report_command("-", None, &env(Some("sess1")), &mut &json[..], &mut out, now), Ok(0));
+        assert_eq!(out, b"1700000000000-001\n");
+        assert_eq!(report::read_reports(&root, "sess1").0.len(), 2, "the same title twice is two reports");
+        let file = dir.join("report.json");
+        std::fs::write(&file, json).unwrap();
+        assert_eq!(report_command(file.to_str().unwrap(), Some("other".into()), &env(Some("sess1")), &mut &b""[..], &mut Vec::new(), now), Ok(0));
+        assert_eq!(report::read_reports(&root, "other").0.len(), 1, "--session wins over RUSTAM_SESSION");
+        assert_eq!(report::read_reports(&root, "sess1").0.len(), 2);
+        assert_eq!(report_command("-", None, &env(None), &mut &json[..], &mut Vec::new(), now), Ok(exit::USAGE), "no session is a usage error");
+        assert_eq!(report_command("-", None, &env(Some("sess1")), &mut &br#"{"title": "t", "sections": [{"heading": "h"}]}"#[..], &mut Vec::new(), now),
+            Err("report: section 1: nothing in it".into()));
+        assert_eq!(report::read_reports(&root, "sess1").0.len(), 2, "nothing written for a wrong report");
     }
     #[test]
     fn run_prints_the_session_id_on_stdout() {
