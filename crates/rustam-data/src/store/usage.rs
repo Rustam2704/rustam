@@ -30,6 +30,13 @@ fn reset_words(at: DateTime<Local>) -> String { format!("resets {}", at.format("
 pub fn reset_label(at: DateTime<Local>, now: DateTime<Local>) -> String {
     if at - now < chrono::Duration::hours(24) { at.format("%H:%M").to_string() } else { at.format("%a").to_string() }
 }
+/// The first moment after `now` at which `reset_label(at, _)` reads otherwise: the weekday turns into `HH:MM` the first
+/// instant the reset is less than 24 h away; after that the label never changes (a past reset stays `HH:MM`, as in the
+/// old hub). `None`: it already reads `HH:MM`.
+pub fn reset_label_changes(at: DateTime<Local>, now: DateTime<Local>) -> Option<DateTime<Local>> {
+    let turn = at - chrono::Duration::hours(24);
+    (now <= turn).then(|| turn + chrono::Duration::nanoseconds(1))
+}
 fn percent(value: &Value) -> Option<f64> { value.as_f64().filter(|n| n.is_finite()) }
 fn pool(name: impl Into<String>, short: impl Into<String>, used_percent: Option<f64>, detail: String, resets_at: Option<DateTime<Local>>) -> Pool {
     Pool { name: name.into(), short: short.into(), used_percent, detail, resets_at, week_share: None }
@@ -352,6 +359,16 @@ mod tests {
         assert_eq!(reset_label(now + chrono::Duration::hours(4), now), (now + chrono::Duration::hours(4)).format("%H:%M").to_string());
         let later = now + chrono::Duration::hours(30);
         assert_eq!(reset_label(later, now), later.format("%a").to_string());
+    }
+    #[test] fn the_reset_column_changes_once_at_the_exact_moment() {
+        let now = Local.with_ymd_and_hms(2026, 11, 3, 12, 0, 0).unwrap();
+        let later = now + chrono::Duration::hours(30);
+        let turn = reset_label_changes(later, now).unwrap();
+        assert_eq!(turn, now + chrono::Duration::hours(6) + chrono::Duration::nanoseconds(1));
+        let before = turn - chrono::Duration::nanoseconds(1);
+        assert_eq!((reset_label(later, before), reset_label(later, turn)), (later.format("%a").to_string(), later.format("%H:%M").to_string()));
+        assert_eq!(reset_label_changes(later, turn), None, "HH:MM from then on");
+        assert_eq!(reset_label_changes(now - chrono::Duration::hours(1), now), None, "a past reset stays HH:MM");
     }
     #[test] fn labels_trim() { assert_eq!(trim_label("A very long bucket name", 14).chars().count(), 14); assert_eq!(trim_label(" ab ", 14), "ab"); }
 }

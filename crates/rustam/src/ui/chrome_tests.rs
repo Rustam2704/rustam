@@ -454,6 +454,35 @@ fn the_reset_column_is_the_time_of_the_reset_and_a_sections_line_stands_under_it
     assert!(line.y > title.y);
 }
 #[test]
+fn the_open_window_rewrites_a_reset_label_at_the_exact_moment_it_reads_otherwise() {
+    let (mut ui, mut cx) = rig();
+    let t0 = Instant::now();
+    let wall = chrono::Local::now();
+    ui.usage.set_clock(t0, wall);
+    let mut week = pool(CLAUDE_WEEK, "Week", 40.0, None);
+    // a day and ten minutes away: the weekday now, `HH:MM` from ten minutes on
+    let at = wall + chrono::Duration::hours(24) + chrono::Duration::minutes(10);
+    week.resets_at = Some(at);
+    ui.usage.finish(Source::Claude, Ok(vec![week]), t0);
+    assert!(ui.usage.due().is_none(), "a closed window holds no time");
+    assert!(ui.usage.open_window(t0));
+    ui.rebuild(&mut cx);
+    let (day, time) = (at.format("%a").to_string(), at.format("%H:%M").to_string());
+    assert!(has(&ui, &day) && !has(&ui, &time), "{:?}", shown(&ui));
+    let due = t0 + Duration::from_secs(600) + Duration::from_nanos(1);
+    assert_eq!((ui.usage.due(), ui.due()), (Some(due), Some(due)), "the one exact moment, handed to the loop's slot");
+    ui.timer(due - Duration::from_nanos(1), &mut cx);
+    assert!(has(&ui, &day), "nothing before its time");
+    ui.timer(due, &mut cx);
+    assert!(has(&ui, &time) && !has(&ui, &day), "the label changed while the window is open: {:?}", shown(&ui));
+    assert!(ui.usage.due().is_none(), "no label will change again: no time is asked");
+    ui.usage.close();
+    ui.usage.open_window(t0);
+    assert_eq!(ui.usage.due(), Some(due), "opened again: the time is taken from what is shown");
+    ui.usage.close();
+    assert!(ui.usage.due().is_none());
+}
+#[test]
 fn the_ring_reads_claude_every_five_minutes_on_one_time_of_its_own() {
     let (mut ui, mut cx) = rig();
     let five = Duration::from_secs(300);
