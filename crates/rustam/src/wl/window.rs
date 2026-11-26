@@ -382,7 +382,9 @@ impl Win {
         self.content.draw(&mut Canvas::new(target, &mut text, self.scale120), &rects);
         drop(text);
         if let Some((began, cpu)) = began {
-            crate::timing::mark(format_args!("draw {:.2} ms, cpu {:.2} ms, {} px", began.elapsed().as_secs_f64() * 1000.0, crate::timing::cpu_ms() - cpu, rects.iter().map(|r| r.area()).sum::<u64>()));
+            // A draw of one rectangle names it, so a drawing that keeps coming can be told by its place.
+            let only = match rects.as_slice() { [r] => format!(" at {},{} {}x{}", r.x0, r.y0, r.width(), r.height()), _ => String::new() };
+            crate::timing::mark(format_args!("draw {:.2} ms, cpu {:.2} ms, {} px{only}", began.elapsed().as_secs_f64() * 1000.0, crate::timing::cpu_ms() - cpu, rects.iter().map(|r| r.area()).sum::<u64>()));
         }
         self.stats.present_bytes += present_bytes;
         self.stats.stale_outside_bytes += stale_outside_bytes;
