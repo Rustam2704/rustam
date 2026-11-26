@@ -20,7 +20,7 @@ use rustam_proto::frame::Message;
 use rustam_proto::{Alive, End, EndMode, ProgramState};
 use rustam_tree::{Align, AxisRule, Edges, SizeRule, Fills, Flex, Key, Kind, Node, Wrap};
 use super::Ui;
-use super::data::program_words;
+use super::data::{own_words, program_words};
 use super::menu::{self, Target};
 use super::model::{OwnState, SessionRow};
 use super::text::rgba;
@@ -331,18 +331,18 @@ fn list(entry: &Entry, alive: &Alive, choice: &[Act]) -> Node {
 }
 /// What the bar says after the row's name: what its program does, or that this window is cut off from the session (the
 /// words of the terminal's own label for a closed connection, `term/state.rs`).
-fn bar_words(state: Option<&ProgramState>, lost: Option<&str>) -> String {
-    match lost { Some(reason) => format!("Disconnected: {reason}. Press Enter to reconnect"), None => program_words(state) }
+fn bar_words(own: &OwnState, lost: Option<&str>) -> String {
+    match lost { Some(reason) => format!("Disconnected: {reason}. Press Enter to reconnect"), None => own_words(own) }
 }
 /// The bar of a tab (28 high): the row's name with what its program does, then the questions button when there is one and
 /// the four icon buttons.
-fn name_bar(row: &SessionRow, state: Option<&ProgramState>, lost: Option<&str>, ask: Vec<Node>) -> Node {
+fn name_bar(row: &SessionRow, words: &str, ask: Vec<Node>) -> Node {
     let mut bar = Node::new(Key::from_text("bar"), Kind::Row);
     bar.size.w = fill(); bar.size.h = fixed(28.0);
     bar.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
     bar.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
     bar.style.padding = Edges { left: 10.0, top: 3.0, right: 6.0, bottom: 3.0 };
-    bar.children.push(text(Key::from_text("bar-name"), format!("{} · {}", row.name, bar_words(state, lost)), MUTED, 12.0, true));
+    bar.children.push(text(Key::from_text("bar-name"), format!("{} · {words}", row.name), MUTED, 12.0, true));
     // The icons are a flow one line high in a clip: in a narrow bar, once the name is down to its first letters and "…",
     // the row narrows the flow, its last icons go to a next line the clip does not show, and the buttons after it (Close)
     // stay in the bar. They give way from the last: Rename first, then Show location, Read, Copy reference, and the
@@ -372,7 +372,7 @@ fn clipped(bar: Node) -> Node {
 pub fn held_column(row: &SessionRow, term: Node, can_resume: bool, ask: Vec<Node>) -> Node {
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children = vec![clipped(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, ask)), with_ended_strip(term, can_resume)];
+    column.children = vec![clipped(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask)), with_ended_strip(term, can_resume)];
     column
 }
 /// The work area of a dead tab's card: the bar of a tab whose program ended over it (the name and the four icon buttons,
@@ -381,7 +381,7 @@ pub fn held_column(row: &SessionRow, term: Node, can_resume: bool, ask: Vec<Node
 pub fn card_column(row: &SessionRow, card: Node, ask: Vec<Node>) -> Node {
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children = vec![clipped(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, ask)), card];
+    column.children = vec![clipped(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask)), card];
     column
 }
 /// What the bar of a live session needs so that no button of it goes past the work area's edge, as one row of its own
@@ -398,7 +398,7 @@ pub fn least_row(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>) -> Opt
 /// buttons, the four icons) and, over a held last screen (`strip`: whether it can resume), the strip "Session ended"
 /// whole (p-crit3 B3).
 pub fn ended_least_row(row: &SessionRow, ask: Vec<Node>, strip: Option<bool>) -> Node {
-    let bar = least_bar(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, ask));
+    let bar = least_bar(name_bar(row, &program_words(Some(&ProgramState::Exited { code: None, signal: None })), ask));
     match strip { Some(can_resume) => with_least_strip(bar, can_resume), None => bar }
 }
 /// The widest of the bar's least and the ended strip's.
@@ -425,7 +425,7 @@ fn least_bar(mut bar: Node) -> Node {
 }
 /// The bar of a live session as its work area shows it: the name bar and the bar's own text buttons after it.
 fn live_bar(row: &SessionRow, own: &OwnState, entry: Option<&Entry>, ask: Vec<Node>) -> Node {
-    let mut bar = name_bar(row, own.state.as_ref(), entry.and_then(|e| e.lost.as_deref()), ask);
+    let mut bar = name_bar(row, &bar_words(own, entry.and_then(|e| e.lost.as_deref())), ask);
     bar.children.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)));
     bar
 }
@@ -633,7 +633,7 @@ mod tests {
     }
     fn own_row(state: ProgramState) -> SessionRow {
         SessionRow { id: 5, project_id: 0, name: "work".into(), subtitle: String::new(), live: true, status: Status::Idle, time: String::new(), terminal: Some("s1".into()), card: None,
-            own: Some(OwnState { state: Some(state), agents: 0, tasks: 0 }), transcript: None, claude: None, foreign_pid: None }
+            own: Some(OwnState { state: Some(state), agents: 0, tasks: 0, shell: None }), transcript: None, claude: None, foreign_pid: None }
     }
     fn window(rows: Vec<SessionRow>, selected: u64) -> (Ui, Cx, Log, Stops) {
         let model = Model { projects: vec![project()], sessions: rows, ..Model::default() };
@@ -1058,6 +1058,32 @@ mod tests {
         let (ui, _, _, _) = window(vec![ended], 9);
         assert!(find(&ui.root, session_key(9)).and_then(|m| find(m, session_key(9).child_text("stop"))).is_some());
     }
+    /// p-crit4 B2: the bar above a shell's terminal says what the row says, from the one source (`data::own_words`):
+    /// "at the prompt", "running cat", not "running" beside a row's "at the prompt".
+    #[test]
+    fn the_bar_of_a_shell_says_what_its_row_says() {
+        let words = |shell: Option<rustam_proto::Activity>, state: ProgramState| {
+            let own = OwnState { state: Some(state), agents: 0, tasks: 0, shell };
+            let mut term = Node::new(crate::ui::view::TERM_VIEW, Kind::Leaf(rustam_tree::Leaf::Term(rustam_tree::TermSpec { id: 1 })));
+            term.size.w = fill();
+            let column = work_column(&SessionRow { own: Some(own.clone()), ..own_row(ProgramState::Running) }, None, term, vec![]);
+            let bar = find(&column, Key::from_text("bar-name")).expect("the bar's name");
+            let Kind::Leaf(rustam_tree::Leaf::Text(t)) = &bar.kind else { panic!("text") };
+            (t.spans[0].text.clone(), format!("work · {}", own_words(&own)))
+        };
+        let at = |working, command: Option<&str>| Some(rustam_proto::Activity { working, command: command.map(String::from) });
+        for (shell, state, says) in [
+            (at(false, None), ProgramState::Running, crate::ui::data::AT_THE_PROMPT.to_string()),
+            (at(true, None), ProgramState::Running, crate::ui::data::RUNNING.to_string()),
+            (at(false, Some("cat")), ProgramState::Running, "running cat".to_string()),
+            (None, ProgramState::Running, crate::ui::data::RUNNING.to_string()),
+            (at(false, None), ProgramState::Leftover, "processes left".to_string()),
+        ] {
+            let (bar, row) = words(shell.clone(), state);
+            assert_eq!(bar, row, "{shell:?}");
+            assert_eq!(bar, format!("work · {says}"));
+        }
+    }
     /// A dead tab's card had no menu and no bar, so its "Rename…" could not be reached. It has the menu of a tab (the right
     /// button on its row) and the bar of a tab whose program ended over it, whose icons run the row's acts; its "Close"
     /// lets the tab go as "Discard" does.
@@ -1122,7 +1148,7 @@ mod tests {
         assert!(!bars.disconnected("a", "eof", true), "a list asked for is no close");
         assert!(bars.found("a") && !bars.found("a"), "attached again, once");
         assert!(!bars.disconnected("b", "eof", false) && bars.get("b").is_none(), "an ending session gets no entry");
-        let own = OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 };
+        let own = OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0, shell: None };
         bars.lost("a", "refused");
         assert_eq!(bar_buttons(&own, bars.get("a")), [(Act::Close, true)], "nothing that sends acts while cut off");
         let leftover = OwnState { state: Some(ProgramState::Leftover), ..own };

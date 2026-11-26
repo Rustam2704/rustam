@@ -195,11 +195,17 @@ pub const FIRST_PROMPT: &str = "waiting for a prompt";
 pub const RUNNING: &str = "running";
 /// What the second line of a shell says while the shell holds its terminal.
 pub const AT_THE_PROMPT: &str = "at the prompt";
+/// What a rustam session's program does, in words: the one source of the row's second line and of the bar above the
+/// terminal (p-crit4 B2: the bar said "running" while the row said "at the prompt"). A running shell says what its session
+/// sees of its terminal (`shell_words`), any other program its state (`program_words`).
+pub fn own_words(own: &OwnState) -> String {
+    shell_words(own).unwrap_or_else(|| program_words(own.state.as_ref()))
+}
 /// The words of a running shell, as its session sees the terminal: at its prompt, or running its command (by name when
 /// it is known). `None` for any other program and from a session too old to tell.
-fn shell_words(info: &SessionInfo) -> Option<String> {
-    if info.program_state != Some(ProgramState::Running) || !info.program.as_deref().is_some_and(rustam_proto::is_shell) { return None; }
-    let activity = info.activity.as_ref()?;
+fn shell_words(own: &OwnState) -> Option<String> {
+    if own.state != Some(ProgramState::Running) { return None; }
+    let activity = own.shell.as_ref()?;
     // The name follows who holds the terminal, the work follows the output (w10-dot2): "running cat" with no work is
     // cat waiting for input.
     Some(match (activity.working, &activity.command) {
@@ -504,13 +510,16 @@ fn own_row(id: &str, info: &SessionInfo, project_id: u64, time: String) -> Sessi
     let subtitle = with_marks(waits_for_first_prompt(info).then(|| FIRST_PROMPT.to_string()), info);
     SessionRow { id: stable_id(id), project_id, name, subtitle, live: true, status, time, terminal: Some(id.to_string()), card: None, own: Some(own_state(info)), transcript: None, claude: None, foreign_pid: None }
 }
-fn own_state(info: &SessionInfo) -> OwnState { OwnState { state: info.program_state.clone(), agents: info.agents.by_id.len(), tasks: info.agents.tasks.len() } }
+fn own_state(info: &SessionInfo) -> OwnState {
+    let shell = info.program.as_deref().is_some_and(rustam_proto::is_shell).then(|| info.activity.clone()).flatten();
+    OwnState { state: info.program_state.clone(), agents: info.agents.by_id.len(), tasks: info.agents.tasks.len(), shell }
+}
 /// The second line of a rustam session's row: its state (the words of the program; with the transcript's text the state
 /// is named only when it is not "running"), then "agents: N" and "tasks: N" when there are any.
 fn with_marks(text: Option<String>, info: &SessionInfo) -> String {
     let mut parts: Vec<String> = Vec::new();
     match text {
-        None => parts.push(shell_words(info).unwrap_or_else(|| program_words(info.program_state.as_ref()))),
+        None => parts.push(own_words(&own_state(info))),
         Some(text) => {
             if info.program_state.as_ref().is_some_and(|s| *s != ProgramState::Running) { parts.push(program_words(info.program_state.as_ref())); }
             if !text.is_empty() { parts.push(text); }

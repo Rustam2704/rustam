@@ -337,7 +337,7 @@ mod tests {
         /// The state of the program of the row of `s1`; `None`: the window knows nothing of it.
         fn own(ui: &mut Ui, state: Option<ProgramState>) {
             for row in ui.model.sessions.iter_mut().filter(|s| s.terminal.as_deref() == Some("s1")) {
-                row.own = state.clone().map(|state| OwnState { state: Some(state), agents: 0, tasks: 0 });
+                row.own = state.clone().map(|state| OwnState { state: Some(state), agents: 0, tasks: 0, shell: None });
             }
         }
         type Setup = fn(&mut Ui);

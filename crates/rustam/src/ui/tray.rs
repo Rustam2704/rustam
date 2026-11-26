@@ -110,7 +110,7 @@ mod tests {
     #[test]
     fn the_model_gives_the_state_of_the_icon() {
         // The row's status is the one rule (`data::session_dot`): the tray does not count agents again.
-        let agents = OwnState { state: None, agents: 1, tasks: 0 };
+        let agents = OwnState { state: None, agents: 1, tasks: 0, shell: None };
         let table = [
             (with(vec![], vec![]), AppState::Quiet, "nothing at all"),
             (with(vec![row(Status::Gone, None)], vec![bg(Status::Idle)]), AppState::Quiet, "a dead tab and an idle job are nothing"),
