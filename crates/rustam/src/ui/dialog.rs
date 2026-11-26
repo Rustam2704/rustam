@@ -89,7 +89,12 @@ pub enum Reaction {
     Close,
     /// Closed, and the act runs with the text of the field (for `Prompt`).
     Run(DialogAct, Option<String>),
+    /// The dialog's page scrolls (the settings page, by the keys of its GtkScrolledWindow in the old hub).
+    Scroll(ScrollTo),
 }
+/// Where a key scrolls a dialog's page: a page up or down (GTK's page increment, nine tenths of the view), its top or end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollTo { PageUp, PageDown, Top, End }
 
 pub fn dialog_key() -> Key { Key::from_text("dialog") }
 pub fn field_key() -> Key { Key::from_text("dialog-field") }
@@ -244,6 +249,11 @@ impl Dialog {
                 let n = self.slots();
                 if let Dialog::Settings(page) = self { page.tab(matches!(keysym, 0xff51 | 0xff52), n); }
                 return Reaction::Stay(true);
+            }
+            // Its page is a GtkScrolledWindow, whose keys its buttons do not take: Page Up / Page Down scroll a page,
+            // Home / End to the top and the end. On the question and the restore chooser the page does not scroll.
+            0xff55 | 0xff56 | 0xff50 | 0xff57 if matches!(self, Dialog::Settings(page) if page.asking.is_none() && page.listing.is_none() && !page.list_busy) => {
+                return Reaction::Scroll(match keysym { 0xff55 => ScrollTo::PageUp, 0xff56 => ScrollTo::PageDown, 0xff50 => ScrollTo::Top, _ => ScrollTo::End });
             }
             _ => {}
         }
@@ -573,6 +583,7 @@ impl Ui {
             // An edit: the rebuild runs the checks of the new session's form (`recheck_new_session`, their one path).
             Reaction::Stay(true) => { self.rebuild(cx); }
             Reaction::Close => { self.close_dialog(cx); self.rebuild(cx); }
+            Reaction::Scroll(to) => { if self.dialog_scroll(to) { self.rebuild(cx); } }
             // The form checks first: on an error it stays open with the message, so it is not closed before.
             Reaction::Run(DialogAct::NewSession, _) => self.submit_new_session(cx),
             Reaction::Run(DialogAct::NewProject, _) => self.submit_new_project(cx),
@@ -630,6 +641,19 @@ impl Ui {
     pub(super) fn dialog_reveal(&mut self, before: Option<Key>, cx: &mut Cx) {
         let Some(now) = self.dialog.as_ref().and_then(Dialog::focused_node).filter(|now| Some(*now) != before) else { return };
         if rustam_tree::reveal(&self.laid, &mut self.state.tree.scroll, now) { self.rebuild(cx); }
+    }
+    /// A key scrolls the dialog's page (`Reaction::Scroll`): its scroll's offset moves a page (nine tenths of its view, GTK's
+    /// page increment) or to an end, kept inside the content. True when it moved.
+    fn dialog_scroll(&mut self, to: ScrollTo) -> bool {
+        let Some(item) = self.laid.get(scroll_key()) else { return false };
+        let (Some(content), Some(view)) = (item.content_size, item.scroll_viewport) else { return false };
+        let now = self.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default();
+        let page = (view.h * 9 / 10).max(1);
+        let y = match to { ScrollTo::PageUp => now.y - page, ScrollTo::PageDown => now.y + page, ScrollTo::Top => 0, ScrollTo::End => content.h };
+        let next = rustam_tree::clamp_scroll(rustam_tree::Offset { x: now.x, y }, content, view, ScrollAxis::Vertical);
+        if next == now { return false; }
+        self.state.tree.scroll.insert(scroll_key(), next);
+        true
     }
     /// After every layout: the field with the keyboard keeps the scroll its text is drawn with (`caret::scroll`), so the next
     /// layout moves the text from where it is on screen; the input method is asked to stand at the caret of the same layout
