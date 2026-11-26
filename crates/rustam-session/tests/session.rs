@@ -1010,6 +1010,10 @@ fn shell_session(dir: &TempDir, id: &str) -> (Session, UnixStream, Watch) {
     view.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
     let (welcome, mut watch) = Watch::open(dir);
     watch.settle(&welcome.expect("a shell tells its activity"));
+    // The first prompt gives no frame: a pause lets bash reach its line editor, so the first line is typed at the prompt
+    // as the owner types it, not ahead (a line typed ahead has its prompt and echo written after readline let the
+    // terminal go back to canonical mode: the shell runs it). It only paces the input; nothing is asserted on time.
+    std::thread::sleep(Duration::from_millis(500));
     (session, view, watch)
 }
 fn type_line(view: &mut UnixStream, line: &str) { view.write_all(&encode_frame(&Message::Input(format!("{line}\r").into_bytes())).unwrap()).unwrap(); }
@@ -1052,6 +1056,32 @@ fn a_loop_of_short_commands_does_not_blink() {
     assert!(spell.iter().all(|a| a.working), "no rest inside the loop: {spell:?}");
     assert!(count <= 4, "the loop blinks: {count} frames");
     assert!((1..=2).contains(&spell.len()), "one or two frames of work: {spell:?}");
+    type_line(&mut view, "exit");
+    session.wait();
+}
+
+/// hour-crit-06 A1: the owner's bash, no OSC 133, `PS1='[\u@\h \W]\$ '`: an empty Enter, Backspace, Ctrl+U and Tab Tab
+/// at the prompt are no work, and a quiet `sleep 1` is at rest all along and gives its name back at its end, with no work
+/// after it.
+#[test]
+fn the_owners_keys_at_the_prompt_are_not_work() {
+    let dir = TempDir::new("w12-dot3-keys");
+    let _journal = journal_receiver(&dir.path().join("journal"));
+    let (mut session, mut view, mut watch) = shell_session(&dir, "w12d000000b2");
+    let key = |view: &mut UnixStream, bytes: &[u8]| {
+        // Paced as the owner types (see `the_prompt_after_a_command_is_not_work`); nothing is asserted on time.
+        std::thread::sleep(Duration::from_millis(300));
+        view.write_all(&encode_frame(&Message::Input(bytes.to_vec())).unwrap()).unwrap();
+    };
+    key(&mut view, b"PS1='[\\u@\\h \\W]\\$ '\r");
+    for bytes in [b"\r".as_slice(), b"\r", b"ab\x7f\x7f", b"echo some words\x15", b"ec\t\t", b"\x15", b"sleep 1\r"] { key(&mut view, bytes); }
+    let before = watch.until(|a| a.command.as_deref() == Some("sleep"));
+    assert!(before.iter().all(|a| !a.working), "the keys at the prompt are no work: {before:?}");
+    assert_eq!(watch.next(), rustam_proto::Activity { working: false, command: None }, "sleep ends: at the prompt at once, no work");
+    key(&mut view, b"cat\r");
+    let after = watch.until(|a| a.command.as_deref() == Some("cat"));
+    assert!(after.iter().all(|a| !a.working), "no work after sleep: {after:?}");
+    key(&mut view, b"\x04");
     type_line(&mut view, "exit");
     session.wait();
 }

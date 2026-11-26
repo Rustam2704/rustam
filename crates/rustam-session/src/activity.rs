@@ -14,7 +14,7 @@
 //!   or of the shell running a command line (a loop, a builtin: the terminal is back in canonical mode). Lead's decision
 //!   w12-dot3: bash's prompt with its bracketed-paste codes is longer than any echo room.
 //! - a shell's OSC 133 marks are taken at their word: `C` (the command starts) is work; `D` (it ended), `A` and `B` (the
-//!   prompt) are rest at once, and what the shell writes until the next `C` is its prompt and line editing, not work.
+//!   prompt) are rest at once and a look at who holds the terminal. The output after a mark is read as any other.
 //! - Claude Code tells its own status (its hooks and OSC 7501): nothing is said for it. Codex's OSC 7501 is read first
 //!   by the window.
 //!
@@ -95,8 +95,6 @@ pub struct Activity {
     echo: usize,
     echo_until: Option<Instant>,
     marks: Marks,
-    /// The shell said its prompt is up (OSC 133) and no command started since.
-    at_prompt: bool,
     /// The command that holds a shell's terminal, by name when known (`None` inside: no name).
     held: Option<Option<String>>,
     /// The one look at a shell's terminal asked for after a line, or after a fork of the shell was found.
@@ -110,7 +108,7 @@ pub struct Activity {
 }
 impl Activity {
     pub fn new(kind: Kind) -> Self {
-        Self { kind, working: false, last_output: None, echo: 0, echo_until: None, marks: Marks::default(), at_prompt: false,
+        Self { kind, working: false, last_output: None, echo: 0, echo_until: None, marks: Marks::default(),
             held: None, look_at: None, look_due: false, fork_looked: false, told: rustam_proto::Activity { working: false, command: None } }
     }
     /// What the window is told in `Welcome`: `None` for a program that tells its own status.
@@ -125,9 +123,14 @@ impl Activity {
     pub fn output(&mut self, bytes: &[u8], now: Instant, shell_edits: bool) {
         if self.kind == Kind::Claude || bytes.is_empty() { return; }
         match self.marks.last(bytes) {
-            Some(Mark::Command) => { self.at_prompt = false; self.work(now); }
-            Some(Mark::Prompt) => { self.at_prompt = true; self.rest(); }
-            None if self.at_prompt => (),
+            Some(Mark::Command) => self.work(now),
+            // The prompt: rest at once, and the command that held the terminal has given it back, so one look names no
+            // command (hour-crit-06 B2: the name stuck after 133;D, as `rest` alone does not look). The marks do not stop
+            // the reading of the output after them (hour-crit-06 B1: a lone 133;A left the dot dead until a 133;C).
+            Some(Mark::Prompt) => {
+                self.rest();
+                if self.held.is_some() { self.look_due = true; }
+            }
             // The shell's own output in its line editor is its prompt, its line editing and its completion lists: not
             // work (p-crit4 B3). A quiet spell still ends a command's work, so a loop does not blink.
             // A command that held the terminal at rest (`cat` waiting, then Ctrl+D) has given it back: one look names
@@ -342,6 +345,30 @@ mod tests {
         a.output(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ", t + Duration::from_secs(5), true);
         assert_eq!(a.news(t, || Holder::Shell), told(false, None), "its end is rest at once");
         assert_eq!(a.deadline(), None);
+    }
+
+    /// hour-crit-06 B1, B2: a lone prompt mark does not leave the dot dead (a command's output after it is work), and the
+    /// end mark of a quiet command takes its name at once.
+    #[test]
+    fn the_marks_neither_stop_the_reading_nor_keep_a_name() {
+        let t = Instant::now();
+        let mut a = Activity::new(Kind::Shell);
+        a.output(b"\x1b]133;A\x07$ ", t, true);
+        assert_eq!(a.news(t, || unreachable!()), None);
+        // No 133;C comes (a shell that marks only its prompt): a command's output is still work.
+        a.output(b"output of make\r\n", t + MS, false);
+        assert_eq!(a.news(t + MS, || command("make")), told(true, Some("make")), "not dead after a lone 133;A");
+        // `sleep 4`, quiet, marked: its end mark looks at the terminal at once.
+        let t = t + Duration::from_secs(10);
+        a.output(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ", t, true);
+        assert_eq!(a.news(t, || Holder::Shell), told(false, None));
+        a.input(b"sleep 4\r", t);
+        a.output(b"sleep 4\r\n\x1b]133;C\x07", t + MS, false);
+        assert_eq!(a.news(t + MS, || command("sleep")), told(true, Some("sleep")));
+        a.due(t + MS + QUIET);
+        assert_eq!(a.news(t + MS + QUIET, || command("sleep")), told(false, Some("sleep")), "quiet: at rest, still named");
+        a.output(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ", t + Duration::from_secs(4), true);
+        assert_eq!(a.news(t + Duration::from_secs(4), || Holder::Shell), told(false, None), "its end takes the name at once");
     }
 
     #[test]
