@@ -23,12 +23,9 @@ pub fn session_properties(input: SessionUnit<'_>) -> Option<Vec<(String, PropVal
     if input.command.is_empty() {
         return None;
     }
-    let mut env: BTreeMap<String, String> = input
-        .inherited_env
-        .iter()
-        .filter(|(key, _)| !key.starts_with("CLAUDE"))
-        .cloned()
-        .collect();
+    // `inherited_env` comes cleaned of the caller's own variables (`names::claude_env`, `names::unit_only_env`) by the
+    // one place that reads the caller's environment (`rustam-client` `launch::unit_env`).
+    let mut env: BTreeMap<String, String> = input.inherited_env.iter().cloned().collect();
     for (key, value) in [
         (names::SESSION_ENV, input.id),
         (names::PROJECT_ENV, input.project_dir),
@@ -71,10 +68,7 @@ mod tests {
             id: "abc123def456",
             project_dir: "/project",
             launch_name: "Work",
-            inherited_env: &[
-                ("CLAUDE_CODE_X".into(), "bad".into()),
-                ("PATH".into(), "/bin".into()),
-            ],
+            inherited_env: &[("PATH".into(), "/bin".into())],
             command: &[
                 "/usr/bin/rustam-session".into(),
                 "--id".into(),
@@ -86,7 +80,6 @@ mod tests {
         let PropValue::Strings(env) = get("Environment") else {
             panic!("Environment type")
         };
-        assert!(!env.iter().any(|s| s.starts_with("CLAUDE")));
         assert!(env.contains(&"PATH=/bin".into()));
         assert!(env.contains(&"RUSTAM_PROTO=1".into()));
         assert_eq!(get("TimeoutStopUSec"), &PropValue::Micros(5_000_000));

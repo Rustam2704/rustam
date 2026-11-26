@@ -91,6 +91,13 @@ pub fn text_button(key: Key, label: &str) -> Node {
     n.behave.tooltip = None;
     n
 }
+/// The fill of a button that opens and closes something (the bar's «Questions» and «Reports»): on — the look of a chosen
+/// choice, as a pressed toggle (`dialog::choice`) — exactly while what it opens is shown; off, a text button's. A "new"
+/// mark of the button is its own (a dot, a count) and does not change this.
+pub fn toggle_fill(on: bool) -> Fills {
+    if on { Fills { normal: PRESSED, hover: Some(CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None } }
+    else { Fills { normal: CHOICE_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None } }
+}
 /// The side of a section band's picture (the old hub's `SECTION_PX`).
 pub const SECTION_PX: f32 = 44.0;
 /// The band of a project section (Pinned, Recent, All projects), the same node in the full list and in the rail: the

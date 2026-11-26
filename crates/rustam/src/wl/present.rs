@@ -319,7 +319,9 @@ mod tests {
                     Rect::new(x, y, x + 1 + rng.next(9), y + 1 + rng.next(7))
                 })
                 .collect();
-            for r in merge_damage(changed.iter().copied(), bounds) {
+            // the content changes inside the rectangles themselves: a merge of them may take in pixels besides, which a
+            // merge of them with what is pending need not (it merges in another order)
+            for r in changed.iter().map(|r| r.intersect(bounds)) {
                 for (x, y) in (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))) {
                     let i = (y as usize * w + x as usize) * 4;
                     want[i..i + 4].copy_from_slice(&[pass as u8, (x * 7) as u8, (y * 11) as u8, 255 - pass as u8]);

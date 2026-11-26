@@ -235,9 +235,9 @@ pub(super) fn point_of(ev: &InputEvent) -> Option<(f64, f64)> {
 
 /// The tree's outcome of an event of the pointer that is not the node's, at the event's point: a move, the leave (the
 /// tree forgets its hover and capture), the left and the right button (`since`: the time since the window started, for
-/// the double click), the wheel (`wheel`: its steps and pixels in the tree's device px, `WheelStep::delta`). `None` for any
-/// other event; an outcome here names the pointer's shape.
-pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, scale120: u32, since: Duration, wheel: impl FnOnce((f64, f64), (f64, f64)) -> (i32, i32)) -> Option<Outcome> {
+/// the double click), the wheel (`wheel`: its steps and pixels in the tree's device px of the scroll it reaches, by that
+/// scroll's key, `WheelStep::delta`). `None` for any other event; an outcome here names the pointer's shape.
+pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, scale120: u32, since: Duration, wheel: impl FnMut(Key, (f64, f64), (f64, f64)) -> (i32, i32)) -> Option<Outcome> {
     Some(match *ev {
         InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => tree.pointer_move(laid, device_point(x, y, scale120)),
         InputEvent::PointerLeave => tree.pointer_leave(laid),
@@ -245,8 +245,8 @@ pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, s
             tree.button(laid, pressed, device_point(x, y, scale120), if button == LEFT { Button::Primary } else { Button::Secondary }, since)
         }
         InputEvent::Wheel { x, y, horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels } => {
-            let (dx, dy) = wheel((horizontal_steps, vertical_steps), (horizontal_pixels, vertical_pixels));
-            tree.wheel(laid, device_point(x, y, scale120), dx, dy)
+            let wheel = std::cell::RefCell::new(wheel);
+            tree.wheel_with(laid, device_point(x, y, scale120), |scroll, _| (wheel.borrow_mut())(scroll, (horizontal_steps, vertical_steps), (horizontal_pixels, vertical_pixels)))
         }
         _ => return None,
     })
@@ -284,17 +284,18 @@ pub(super) fn device_point(x: f64, y: f64, scale120: u32) -> Point {
 /// one). The row's height is the node's when it has that font (`Pane::row_px`), else the font's own (`term::glyphs_at`),
 /// found again only when the look or the scale changed.
 ///
-/// It keeps what a move left under a whole pixel (`rest`, as the terminal keeps its fraction of a step, `Pane::wheel`): a
+/// It keeps what a move left under a whole pixel (`rests`, as the terminal keeps its fraction of a step, `Pane::wheel`): a
 /// touchpad's slow moves are fractions of a pixel, and each one rounded alone moved the list by none or by one pixel
-/// whatever it was, so a slow move stuttered and lost its way.
+/// whatever it was, so a slow move stuttered and lost its way. The fraction is the scroll's it was left in, by the scroll's
+/// key: what one list kept does not move the next list the wheel goes to.
 #[derive(Default)]
-pub(super) struct WheelStep { made: Option<(Look, u32, f64)>, rest: (f64, f64) }
+pub(super) struct WheelStep { made: Option<(Look, u32, f64)>, rests: std::collections::HashMap<Key, (f64, f64)> }
 impl WheelStep {
-    /// The tree's whole device px for the wheel's `steps` and a touchpad's `pixels` (`wheel_delta`), the fractions of
-    /// earlier moves added.
-    pub(super) fn delta(&mut self, look: &Look, scale120: u32, pane: Option<&Pane>, steps: (f64, f64), pixels: (f64, f64)) -> (i32, i32) {
+    /// The tree's whole device px of the scroll `scroll` for the wheel's `steps` and a touchpad's `pixels` (`wheel_delta`),
+    /// the fractions of that scroll's earlier moves added.
+    pub(super) fn delta(&mut self, scroll: Key, look: &Look, scale120: u32, pane: Option<&Pane>, steps: (f64, f64), pixels: (f64, f64)) -> (i32, i32) {
         let step = self.px(look, scale120, pane);
-        wheel_delta(steps, pixels, step, &mut self.rest)
+        wheel_delta(steps, pixels, step, self.rests.entry(scroll).or_default())
     }
     pub(super) fn px(&mut self, look: &Look, scale120: u32, pane: Option<&Pane>) -> f64 {
         if let Some((made, at, px)) = &self.made && made == look && *at == scale120 { return *px; }
@@ -458,6 +459,20 @@ mod tests {
         let moved: i32 = (0..20).map(|_| wheel_delta((0.0, 0.0), (0.0, 0.1), 51.0, &mut rest).1).sum();
         assert_eq!(moved, 6);
         assert!((rest.1 - 0.8).abs() < 1e-9, "{rest:?}");
+    }
+    /// The fraction of a pixel a touchpad's move left is the scroll's it was made in: it does not move another list the wheel
+    /// goes to next, and it is still there when the wheel comes back (it was one for the window, 26.11).
+    #[test]
+    fn the_fraction_a_move_left_stays_with_its_scroll() {
+        let look = Look::default();
+        let mut step = WheelStep { made: Some((look.clone(), 120, 51.0)), ..WheelStep::default() };
+        let (a, b) = (Key::from_text("list-a"), Key::from_text("list-b"));
+        let mut slow = |key| step.delta(key, &look, 120, None, (0.0, 0.0), (0.0, 0.2)).1;
+        // 0.2 surface px are 0.68 px of the tree: none of it yet in the first list
+        assert_eq!(slow(a), 0);
+        assert_eq!(slow(b), 0, "the first list's 0.68 px do not move the second");
+        assert_eq!(slow(a), 1, "the first list's fraction waited for it");
+        assert_eq!(slow(b), 1);
     }
     /// The wheel's step is the terminal's, three rows of its font, at every scale; it is the node's own row when the node has
     /// that font, and it is found again when the scale changes.

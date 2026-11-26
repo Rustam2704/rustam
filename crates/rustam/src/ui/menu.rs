@@ -45,6 +45,9 @@ pub enum Act {
     ReaderCopy, ReaderSelectAll,
     /// The items of the menu of the Reports panel's text (`Target::Report`, `report.rs`).
     ReportCopy, ReportSelectAll,
+    /// The items of the menu of a one-line field (`Target::Field`, `field_mouse.rs`): GtkText's Cut, Copy, Paste, Delete,
+    /// Select All. Each is the field's own key (`Ui::field_menu_act`).
+    FieldCut, FieldCopy, FieldPaste, FieldDelete, FieldSelectAll,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of the window's header. */ Window,
@@ -53,7 +56,9 @@ pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of t
     /// The menu of the text of the conversation the reader shows (right button on it): Copy, Select All.
     Reader,
     /// The menu of the Reports panel's text (right button on the panel): Copy, Select All.
-    Report }
+    Report,
+    /// The menu of the one-line field that has the keyboard (right button on it): Cut, Copy, Paste, Delete, Select All.
+    Field }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub label: &'static str, pub act: Option<Act>, pub danger: bool,
@@ -208,6 +213,8 @@ pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Ite
         Target::Reader => None,
         // Made by the Reports panel from its selection (`open_report_menu`).
         Target::Report => None,
+        // Made by the field from its editor when the menu is asked for (`open_field_menu`).
+        Target::Field => None,
     }
 }
 /// The items of the reader's "Actions" menu, in this order. They are taken from the saved conversation's own menu, so the acts and the
@@ -386,14 +393,23 @@ pub fn term_menu(at: (i32, i32), items: Vec<(&'static str, crate::term::MenuAct,
 /// The window's tree: the root, and over it the open menu. The root is always inside the same stack, so opening
 /// and closing a menu changes nothing in the layout of the rest. `scroll`: the window's tree's offsets (the menu's
 /// items are scrolled by its `scroll_key`).
-pub fn wrap(mut root: Node, menu: Option<&Menu>, scroll: &ScrollOffsets, viewport: SizePx, scale120: u32) -> Node {
+pub fn wrap(root: Node, menu: Option<&Menu>, scroll: &ScrollOffsets, viewport: SizePx, scale120: u32) -> Node {
+    let mut stack = wrap_lit(root, menu);
+    stack.children.extend(menu.map(|menu| over(menu, scroll, viewport, scale120)));
+    stack
+}
+/// The window's stack with the root alone, the owner of the open menu lit in it; the caller puts the menu's branch
+/// (`over`) after its other branches, so the menu stands over them (a field's menu over a dialog or a chooser).
+pub fn wrap_lit(mut root: Node, menu: Option<&Menu>) -> Node {
     let mut stack = Node::new(Key::from_text("window"), Kind::Stack);
     stack.size.w = fill(); stack.size.h = fill();
     if let Some((owner, _)) = menu.and_then(|m| m.around) { light(&mut root, owner); }
     stack.children.push(root);
-    let offset = scroll.get(&scroll_key()).copied().unwrap_or_default().y;
-    if let Some(menu) = menu { stack.children.push(branch(menu, offset, viewport, scale120)); }
     stack
+}
+/// The open menu's branch, its items scrolled by the tree's own offset of `scroll_key`.
+pub fn over(menu: &Menu, scroll: &ScrollOffsets, viewport: SizePx, scale120: u32) -> Node {
+    branch(menu, scroll.get(&scroll_key()).copied().unwrap_or_default().y, viewport, scale120)
 }
 
 impl Ui {
@@ -445,6 +461,9 @@ impl Ui {
         // The text's menu keeps its items too; it goes with the text it was opened on.
         if menu.target == Target::Reader { if !text { self.menu = None; } return; }
         if menu.target == Target::Report { if !report { self.menu = None; } return; }
+        // A field's menu keeps the items it was opened with (as GtkText's popover); its acts are keys of the field that
+        // has the keyboard.
+        if menu.target == Target::Field { return; }
         // The header's menu follows the window's state (the right to write, a batch that runs).
         if menu.target == Target::Window { menu.items = header; return; }
         // The terminal's menu keeps the items it was opened with (the original's popover too); it goes with its node.
@@ -536,6 +555,7 @@ impl Ui {
             (Act::Term(act), Target::Terminal) => { self.with_pane(cx, |pane, cx| pane.menu_act(act, cx)); }
             (Act::ReaderCopy | Act::ReaderSelectAll, Target::Reader) => self.reader_menu_act(act, cx),
             (Act::ReportCopy | Act::ReportSelectAll, Target::Report) => self.report_menu_act(act, cx),
+            (Act::FieldCut | Act::FieldCopy | Act::FieldPaste | Act::FieldDelete | Act::FieldSelectAll, Target::Field) => self.field_menu_act(act, cx),
             _ => {}
         }
     }

@@ -74,6 +74,10 @@ impl Rect {
     fn touches(self, other: Self) -> bool {
         self.x0 <= other.x1 && other.x0 <= self.x1 && self.y0 <= other.y1 && other.y0 <= self.y1
     }
+    /// Whether the two share a pixel (not only an edge).
+    fn overlaps(self, other: Self) -> bool {
+        self.x0 < other.x1 && other.x0 < self.x1 && self.y0 < other.y1 && other.y0 < self.y1
+    }
     fn union(self, other: Self) -> Self {
         Self::new(
             self.x0.min(other.x0),
@@ -89,7 +93,8 @@ impl Rect {
 /// frame signal (suspended, minimized) and every commit sends at most this many `damage_buffer` requests and paint walks.
 pub const MAX_DAMAGE: usize = 16;
 
-/// The rectangles clipped to `bounds`, those that touch merged into one; above `MAX_DAMAGE` the two whose bounding box
+/// The rectangles clipped to `bounds`, those that overlap merged into one, and those that only touch when their bounding box
+/// is not much more than the two (`absorb`); above `MAX_DAMAGE` the two whose bounding box
 /// adds the least area are merged into it, so the set never grows past the limit.
 pub fn merge_damage(rects: impl IntoIterator<Item = Rect>, bounds: Rect) -> Vec<Rect> {
     let mut out: Vec<Rect> = Vec::new();
@@ -103,13 +108,43 @@ pub fn merge_damage(rects: impl IntoIterator<Item = Rect>, bounds: Rect) -> Vec<
             let (i, j) = cheapest_pair(&out);
             let b = out.swap_remove(j);
             let a = out.swap_remove(i);
-            absorb(&mut out, a.union(b));
+            absorb_whole(&mut out, a.union(b));
         }
     }
     out
 }
-/// Add `r` to a set of rectangles that touch none of each other, merging every one it touches (a merge can reach more).
+/// Add `r` to a set of rectangles that overlap none of each other: merged with one it touches or overlaps when their
+/// bounding box adds at most a quarter of the two (a merge can reach more); where it overlaps one whose box with it would
+/// take in much more, only its parts outside that one go in. It merged every rectangle it touched into their box: the strip
+/// a scroll uncovers at the top of a list, the column of its bar along its side and the row whose hover moved under the
+/// still pointer made the whole list (133 146 px drawn for a 4 px move of the project column, 26.11).
 fn absorb(out: &mut Vec<Rect>, mut r: Rect) {
+    let mut i = 0;
+    while i < out.len() {
+        let o = out[i];
+        if r.touches(o) && r.union(o).area() * 4 <= (r.area() + o.area()) * 5 {
+            r = r.union(out.swap_remove(i));
+            i = 0;
+        } else if r.overlaps(o) {
+            for part in r.minus(o) { place(out, part); }
+            return;
+        } else {
+            i += 1;
+        }
+    }
+    out.push(r);
+}
+/// Add `r` to a set of rectangles that overlap none of each other, without merging: only its parts outside them go in.
+fn place(out: &mut Vec<Rect>, r: Rect) {
+    if let Some(&o) = out.iter().find(|o| r.overlaps(**o)) {
+        for part in r.minus(o) { place(out, part); }
+        return;
+    }
+    out.push(r);
+}
+/// Add `r` to a set of rectangles that overlap none of each other, merging every one it touches into their box (a merge
+/// can reach more): the set gets smaller, which is what bounding it to `MAX_DAMAGE` needs.
+fn absorb_whole(out: &mut Vec<Rect>, mut r: Rect) {
     let mut i = 0;
     while i < out.len() {
         if r.touches(out[i]) {
@@ -281,7 +316,7 @@ pub struct Cx {
 /// A test's context: its "now" is the moment it is made and stays so until the test moves it (`Cx::set_now`).
 #[cfg(test)]
 impl Default for Cx {
-    fn default() -> Self { Self::new(Instant::now()) }
+    fn default() -> Self { Self::new(crate::clock::now()) }
 }
 impl Cx {
     /// A pass at `now`, without the text engine.
@@ -876,6 +911,24 @@ mod tests {
         );
         assert!(merge_damage([Rect::new(4, 4, 4, 10)], b).is_empty());
     }
+    /// The strip a 4 px scroll uncovers at the top of a list and its bar's column along the side touch, and stay two: their
+    /// box was the whole list, drawn for every move. Two halves of one band that touch are still one.
+    #[test]
+    fn a_strip_and_a_column_that_touch_stay_two() {
+        let b = Rect::new(0, 0, 1100, 740);
+        let (strip, column) = (Rect::new(0, 40, 168, 44), Rect::new(168, 40, 180, 740));
+        assert_eq!(merge_damage([strip, column], b), vec![strip, column]);
+        // and the row whose hover moved, across the list and over the column: what is drawn is what was marked
+        let row = Rect::new(0, 300, 180, 366);
+        let set = merge_damage([strip, column, row], b);
+        let area: u64 = set.iter().map(|r| r.area()).sum();
+        assert_eq!(area, strip.area() + column.area() + row.area() - row.intersect(column).area(), "{set:?}");
+        for m in [strip, column, row] {
+            assert_eq!(set.iter().map(|r| r.intersect(m).area()).sum::<u64>(), m.area(), "{m:?} is covered");
+        }
+        for (i, a) in set.iter().enumerate() { assert!(set[i + 1..].iter().all(|o| !a.overlaps(*o))); }
+        assert_eq!(merge_damage([Rect::new(0, 0, 50, 10), Rect::new(50, 0, 100, 10)], b), vec![Rect::new(0, 0, 100, 10)]);
+    }
     /// A 10 px square with a radius of 5 and a 1 px stroke (the dormant tab's ring): its corners are empty, the middle
     /// of each side is the line, the centre is the fill; drawn as a whole it is round and the same on all four sides.
     #[test]
@@ -951,7 +1004,7 @@ mod tests {
             assert!(pending.iter().any(|r| r.intersect(*m) == *m), "{m:?} is covered");
         }
         for (i, a) in pending.iter().enumerate() {
-            assert!(pending[i + 1..].iter().all(|b| !a.touches(*b)), "the kept rectangles touch none of each other");
+            assert!(pending[i + 1..].iter().all(|b| !a.overlaps(*b)), "the kept rectangles overlap none of each other");
         }
         // two areas far apart stay two
         let two = merge_damage([Rect::new(0, 0, 10, 10), Rect::new(1900, 1300, 1910, 1310)], bounds);
