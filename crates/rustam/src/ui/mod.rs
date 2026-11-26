@@ -643,6 +643,12 @@ impl Ui {
         self.players.sync(&placements, cx.now(), cx);
         laps.lap("rest");
         laps.mark("rebuild parts");
+        // The tooltip and the pointer's shape under a still pointer follow this layout; a tooltip that came or went is
+        // drawn by one more (it is measured and composed there; the second finds it as it is and stops).
+        if self.relaid_pointer(cx) {
+            let (more, more_area) = self.rebuild_now(cx);
+            return (count + more, area + more_area);
+        }
         (count, area)
     }
     fn select_project(&mut self, id: u64, cx: &mut Cx) -> bool {

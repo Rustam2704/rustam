@@ -10,7 +10,7 @@ mod draw;
 mod input;
 pub use bars::{bars_frame, BarPaint, Bars};
 pub use draw::{anim_rects, diff, diff_scrolled, paint, Painter, Shift};
-pub use input::{hit, reconcile, tooltip_at, Action, Button, KeyInput, Outcome, OverlayId, TreeState};
+pub use input::{hit, reconcile, still_pointer, tooltip_at, Action, Button, KeyInput, Outcome, OverlayId, TreeState};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Key(pub u64);

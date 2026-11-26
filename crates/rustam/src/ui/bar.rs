@@ -356,6 +356,14 @@ pub fn held_column(row: &SessionRow, term: Node, can_resume: bool, ask: Vec<Node
     column.children = vec![clipped(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, ask)), with_ended_strip(term, can_resume)];
     column
 }
+/// The work area of a dead tab's card: the bar of a tab whose program ended over it (the name and the four icon buttons,
+/// as over a held last screen), so that its acts — "Rename…" among them — are reached as on any tab.
+pub fn card_column(row: &SessionRow, card: Node) -> Node {
+    let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
+    column.size.w = fill(); column.size.h = fill();
+    column.children = vec![clipped(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, Vec::new())), card];
+    column
+}
 /// What the bar of a live session needs so that no button of it goes past the work area's edge, as one row of its own
 /// content width: the bar's padding, the name down to its first letter and "…", the buttons of the right panels (`ask`,
 /// which lead the icons and give way last) and the bar's own text buttons; the icons give way before them. The window lays
@@ -431,9 +439,10 @@ impl Ui {
             Tool::EndedResume => self.ended_resume(cx),
             Tool::EndedClose => self.ended_close(cx),
             _ => {
-                // The row of the bar: the live session's, or the one that stands for a held last screen.
+                // The row of the bar: the live session's, the one that stands for a held last screen, or a dead tab's card.
                 let live = self.bar_target().and_then(|(id, _)| self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id.as_str())).map(|s| s.id));
-                let Some(row_id) = live.or_else(|| self.held_selected().and(self.state.selected_session)) else { return false };
+                let card = || super::view::selected_card(&self.model, &self.state).and(self.state.selected_session);
+                let Some(row_id) = live.or_else(|| self.held_selected().and(self.state.selected_session)).or_else(card) else { return false };
                 let Some(row) = self.model.sessions.iter().find(|s| s.id == row_id) else { return false };
                 let (row_id, works) = (row.id, tool.works(row));
                 let Some(act) = tool.act().filter(|_| works) else { return false };
@@ -697,13 +706,13 @@ mod tests {
         assert_eq!(term.y, bar.bottom(), "the terminal takes the rest under the bar");
         assert!(shown(&ui, Act::Close) && !shown(&ui, Act::Remove));
         assert!(ui.laid.get(Key::from_text("bar-who")).is_none() && !has_words(&ui.root, "Who's alive"), "the list has no button of its own");
-        // A dead tab (card), and a stored row without a terminal: no bar.
+        // A dead tab (card): the bar of an ended tab, without the buttons of a session; a stored row without a terminal: no bar.
         let card = SessionRow { terminal: None, own: None, card: Some(Card { session: "s1".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: false, tip: String::new(), screen: None }), ..own_row(ProgramState::Running) };
         let stored = SessionRow { id: 6, terminal: None, own: None, card: None, ..own_row(ProgramState::Running) };
-        for row in [card, stored] {
+        for (row, bar) in [(card, true), (stored, false)] {
             let id = row.id;
             let (ui, _, _, _) = window(vec![row], id);
-            assert!(ui.laid.get(Key::from_text("bar")).is_none() && !shown(&ui, Act::Close) && ui.laid.get(session_key(id)).is_some());
+            assert!(ui.laid.get(Key::from_text("bar")).is_some() == bar && !shown(&ui, Act::Close) && ui.laid.get(session_key(id)).is_some());
         }
     }
     fn has_words(n: &Node, words: &str) -> bool {
@@ -960,6 +969,36 @@ mod tests {
         let ended = SessionRow { card: Some(Card { ended: true, ..card.clone() }), ..row(None) };
         let (ui, _, _, _) = window(vec![ended], 9);
         assert!(find(&ui.root, session_key(9)).and_then(|m| find(m, session_key(9).child_text("stop"))).is_some());
+    }
+    /// A dead tab's card had no menu and no bar, so its "Rename…" could not be reached. It has the menu of a tab (the right
+    /// button on its row) and the bar of a tab whose program ended over it, whose icons run the row's acts; its "Close"
+    /// lets the tab go as "Discard" does.
+    #[test]
+    fn a_card_has_the_menu_and_the_bar_of_a_tab_whose_program_ended() {
+        let card = Card { session: "s9".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: true, tip: "/p".into(), screen: None };
+        let row = SessionRow { id: 9, name: "sleeper".into(), terminal: None, own: None, card: Some(card), ..own_row(ProgramState::Running) };
+        let (mut ui, mut cx, _, _) = window(vec![row], 9);
+        // the bar over the card: the name, "ended", the four icons
+        let bar_name = find(&ui.root, Key::from_text("bar-name")).expect("a bar over the card");
+        assert!(matches!(&bar_name.kind, Kind::Leaf(rustam_tree::Leaf::Text(t)) if t.spans[0].text == format!("sleeper · {}", crate::ui::data::ENDED)));
+        assert!(find(&ui.root, Key::from_text("dead-card")).is_some(), "the card is under it");
+        for tool in Tool::ICONS { assert!(ui.laid.get(tool.key()).is_some(), "{tool:?}"); }
+        assert!(!disabled(&ui, Tool::Rename.key()));
+        click(&mut ui, &mut cx, Tool::Rename.key());
+        assert!(matches!(&ui.dialog, Some(crate::ui::dialog::Dialog::Prompt { .. })), "Rename… opened its prompt");
+        ui.close_dialog(&mut cx);
+        // the right button on the row (its entry, `open_menu`): the tab's menu
+        assert!(ui.open_menu(session_key(9), rustam_tree::Point { x: 10, y: 10 }));
+        let menu = ui.menu.clone().expect("the row's menu");
+        assert_eq!(menu.target, Target::Session(9));
+        let labels: Vec<&str> = menu.items.iter().map(|i| i.label).collect();
+        assert_eq!(labels, ["Close", "Copy reference", "Continue in new session…", "Rename…", "Move to project…", "Delete…"]);
+        let on = |label: &str| menu.items.iter().find(|i| i.label == label).is_some_and(|i| i.act.is_some());
+        assert!(on("Close") && on("Rename…"));
+        // its Close: the card goes as by Discard
+        ui.script_menu_close(&mut cx);
+        ui.run_act(menu::Act::Close, Target::Session(9), &mut cx);
+        assert_eq!(ui.state.selected_session, None, "the card went");
     }
     #[test]
     fn script_actions_take_the_same_paths_as_the_buttons() {

@@ -792,7 +792,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
         return root;
     }
     if let Some(node) = reader { root.children.push(node); return root; }
-    if let Some((card, row)) = selected_row(model, state).and_then(|row| row.card.as_ref().map(|c| (c, row))) { root.children.push(dead_card(card, row, chrome.card_screen.as_ref(), state)); return root; }
+    if let Some((card, row)) = selected_row(model, state).and_then(|row| row.card.as_ref().map(|c| (c, row))) { root.children.push(bar::card_column(row, dead_card(card, row, chrome.card_screen.as_ref(), state))); return root; }
     if let Some((row, pid)) = selected_foreign(model, state).and_then(|row| row.foreign_pid.map(|pid| (row, pid))) { root.children.push(foreign_card(row, pid)); return root; }
     let selected = model.projects.iter().find(|p| p.id == state.selected_project);
     let mut work = panel(Key::from_text("work-panel"), None, Vec::new());
