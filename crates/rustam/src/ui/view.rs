@@ -80,8 +80,9 @@ pub struct ViewState {
     pub ask_insisted: std::collections::BTreeSet<String>,
     /// The shown session's open panel is one the owner asked for (`ask_insisted`): made before every layout.
     pub ask_insist: bool,
-    /// The least the work area keeps beside the right panel: what the bar over the shown terminal needs for its buttons
-    /// (`bar::least_row`), measured while the panel is open when the bar's content or the scale changes (`Ui::right_least`).
+    /// The least the work area keeps, the right panel open or not: what the bar over the shown terminal needs for its
+    /// buttons (`bar::least_row`), measured when the bar's content or the scale changes (`Ui::right_least`); 0 when the
+    /// work area shows no live session's bar.
     pub bar_least: f32,
     /// The least width of each column (projects, sessions) at which every row still shows its name's first characters and
     /// "…" (`rustam_tree::least_width` of its rows), measured when a narrow window makes the columns give way
@@ -133,10 +134,10 @@ impl ViewState {
     }
     /// The questions panel with its divider, as shown (0 without it).
     fn ask_part(&self) -> f32 { if self.ask_stands() { self.shown_ask() + DIVIDER } else { 0.0 } }
-    /// The least the work area keeps: `MIN_WORK`, and beside the right panel what the bar over the terminal needs
-    /// (`bar_least`), so the panel never pushes the bar's buttons past the window's edge.
-    /// An open panel without room keeps it too: its buttons stay in the bar with their "new" dot.
-    fn work_least(&self) -> f32 { if self.ask_open { self.bar_least.max(MIN_WORK) } else { MIN_WORK } }
+    /// The least the work area keeps: `MIN_WORK`, and what the bar over the terminal needs (`bar_least`), with the right
+    /// panel open or not, so neither the panel nor the columns push the bar's buttons («Questions», «Reports» with its
+    /// "new" dot, «Close») past the window's edge.
+    fn work_least(&self) -> f32 { self.bar_least.max(MIN_WORK) }
     /// The right panel's width on the screen (0 when it does not stand): `room`.
     pub fn shown_ask(&self) -> f32 { self.room().ask }
     /// The right panel is open and the window has room for it (`room`). Open without room, it does not stand, its
@@ -160,8 +161,9 @@ impl ViewState {
     /// 3. a panel the owner asked for himself (`ask_insist`) still stands: the project column folds to its rail, then the
     ///    session column, then the work area goes down to `MIN_WORK`, each step taken only when the last was not enough.
     ///    The folds are the view's, not the owner's: closed, or with room again, the columns are back at his widths;
-    /// 4. else the panel does not stand (`ask_stands`) and the columns give as without it, down to `FULL_MIN` last; the
-    ///    work area still keeps what the bar needs, so the panel's buttons and their "new" dot stay seen.
+    /// 4. else the panel does not stand (`ask_stands`) and the columns give as without it: to their readable least, then
+    ///    the project column folds, then the session column, until the work area keeps what its bar needs, so the bar's
+    ///    buttons and the "new" dot stay seen with the panel open or closed.
     ///
     /// A rail does not give.
     pub fn room(&self) -> Room { self.room_with(self.column_least) }
@@ -174,7 +176,6 @@ impl ViewState {
     fn room_with(&self, column_least: [f32; 2]) -> Room {
         let (projects, sessions) = (self.projects_column(), self.sessions_column());
         let dividers = if self.projects_hidden { DIVIDER } else { 2.0 * DIVIDER };
-        let columns = sessions.shown() + if self.projects_hidden { 0.0 } else { projects.shown() };
         let readable = column_least.map(|least| least.max(FULL_MIN));
         if self.ask_open {
             let mut folded = (projects, sessions);
@@ -186,19 +187,35 @@ impl ViewState {
                 if short <= 0.0 { return Room { projects: p, sessions: s, ask: super::ask::MIN_WIDTH }; }
                 if !self.ask_insist { break; }
                 // The next step for a panel the owner asked for; each starts again from the owner's widths.
-                if !self.projects_hidden && !folded.0.folded { folded.0.folded = true; }
-                else if !folded.1.folded { folded.1.folded = true; }
-                else {
-                    // Both rails and still short: the panel at its least, the work area below its bar's, to `MIN_WORK`.
-                    let most = left + self.work_least() - MIN_WORK;
-                    return Room { projects: folded.0, sessions: folded.1, ask: super::ask::MIN_WIDTH.min(most.max(0.0)) };
+                match self.fold_next(folded) {
+                    Some(next) => folded = next,
+                    None => {
+                        // Both rails and still short: the panel at its least, the work area below its bar's, to `MIN_WORK`.
+                        let most = left + self.work_least() - MIN_WORK;
+                        return Room { projects: folded.0, sessions: folded.1, ask: super::ask::MIN_WIDTH.min(most.max(0.0)) };
+                    }
                 }
             }
         }
-        let excess = columns - (self.logical_width() - dividers - self.work_least());
-        let (projects, sessions, short) = self.give(projects, sessions, excess, readable);
-        let (projects, sessions, _) = self.give(projects, sessions, short, [FULL_MIN; 2]);
-        Room { projects, sessions, ask: 0.0 }
+        // No panel stands: the columns give to their readable least, then fold in the same order (projects, then sessions)
+        // while the work area would be narrower than its bar's buttons need; with both rails it takes what is left.
+        let mut folded = (projects, sessions);
+        loop {
+            let (p, s) = folded;
+            let columns = s.shown() + if self.projects_hidden { 0.0 } else { p.shown() };
+            let (p, s, short) = self.give(p, s, columns - (self.logical_width() - dividers - self.work_least()), readable);
+            match self.fold_next(folded).filter(|_| short > 0.0) {
+                Some(next) => folded = next,
+                None => return Room { projects: p, sessions: s, ask: 0.0 },
+            }
+        }
+    }
+    /// The view's next fold when the columns at their least are not enough: the project column (when shown) to its rail,
+    /// then the session column; `None` when both are rails. The owner's widths are kept: each fold is tried from them.
+    fn fold_next(&self, (projects, sessions): (Column, Column)) -> Option<(Column, Column)> {
+        if !self.projects_hidden && !projects.folded { Some((Column { folded: true, ..projects }, sessions)) }
+        else if !sessions.folded { Some((projects, Column { folded: true, ..sessions })) }
+        else { None }
     }
     /// The columns narrowed by `excess` in their order of giving way (sessions, then projects), each down to its `least`
     /// (projects, sessions) or its own narrower width, and what is still short.
@@ -1448,6 +1465,18 @@ pub(super) mod delegate_tests {
         assert_eq!(at(&mut state, 760).1, 173.0);
         assert_eq!(state.shown_columns().1.shown(), super::super::columns::RAIL);
     }
+    /// The lead's decision (26.11, w6-cols3): the bar over the terminal keeps room for all its buttons with the right panel
+    /// closed too. With the live window's measures (bar 280, columns 146/128) at 640 the work area is at least the bar's,
+    /// the columns giving to their readable least; before, it was 220 px and «Reports» fell off the bar.
+    #[test]
+    fn without_the_panel_the_work_area_keeps_what_its_bar_needs() {
+        let mut state = ViewState { bar_least: 280.0, column_least: [146.0, 128.0], viewport: SizePx { w: 640, h: 700 }, ..ViewState::default() };
+        let room = state.room();
+        assert!(state.work_width_px() >= 280, "{} {room:?}", state.work_width_px());
+        assert!(!room.projects.folded && !room.sessions.folded && room.sessions.width >= 128.0 && room.projects.width >= 146.0, "the columns at their readable least: {room:?}");
+        state.viewport.w = 1400;
+        assert_eq!(state.shown_columns(), (state.projects_column(), state.sessions_column()), "wide: the owner's widths");
+    }
     /// A panel the owner asked for (`ask_insist`) stands in any window: after the columns at their readable least the
     /// project column folds, then the session column, then the work area goes to `MIN_WORK`; the owner's columns are
     /// never changed, and without his asking the panel gives way as before.
@@ -1473,15 +1502,23 @@ pub(super) mod delegate_tests {
         assert_eq!(at(&mut state, 1400), (false, false, 173.0, super::super::ask::WIDTH), "wide: the owner's widths");
         assert_eq!((state.projects_column(), state.sessions_column()), owner, "the owner's columns never changed");
     }
-    /// Without the right panel the columns give to their readable least first and to `FULL_MIN` only after.
+    /// Without the right panel the columns give to their readable least first, then the project column folds, then the
+    /// session column (the lead's decision 26.11, w6-cols3: the same order as for a panel the owner asked for).
     #[test]
-    fn without_the_panel_the_columns_give_to_their_readable_least_before_the_narrowest() {
+    fn without_the_panel_the_columns_give_to_their_readable_least_then_fold_projects_then_sessions() {
+        use super::super::columns::RAIL;
         let mut state = ViewState { project_width: 400.0, session_width: 300.0, column_least: [120.0, 100.0], viewport: SizePx { w: 640, h: 700 }, ..ViewState::default() };
         let room = state.room();
         assert_eq!((room.projects.width, room.sessions.width, room.ask), (330.0, 100.0, 0.0));
         state.column_least = [300.0, 300.0];
         let room = state.room();
-        assert_eq!((room.projects.width, room.sessions.width), (300.0, 130.0), "the readable least is not enough: down to FULL_MIN, sessions first");
+        assert_eq!((room.projects, room.sessions.width), (Column { width: 400.0, folded: true }, 300.0), "the readable least is not enough: the project column folds");
+        state.bar_least = 400.0;
+        let room = state.room();
+        assert!(room.projects.folded && room.sessions.folded, "a longer bar: the session column folds too: {room:?}");
+        assert_eq!(state.work_width_px(), 640 - 2 * (RAIL + DIVIDER) as i32, "both rails: the work area takes what is left");
+        assert_eq!((state.projects_column(), state.sessions_column()), (Column { width: 400.0, folded: false }, Column { width: 300.0, folded: false }), "the owner's columns never changed");
+        state.bar_least = 0.0;
         assert!(state.squeezed());
         state.viewport.w = 1400;
         assert!(!state.squeezed(), "a wide window measures nothing");
