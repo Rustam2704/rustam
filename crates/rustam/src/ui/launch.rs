@@ -512,11 +512,7 @@ impl Ui {
     }
     /// The open rows of the selected project around the selected one, as the column shows them: those to its right
     /// (nearest first), then those to its left (nearest first). Empty when nothing is selected or it is no open row.
-    fn tabs_beside_selected(&self) -> Vec<u64> {
-        let open: Vec<u64> = super::view::column_groups(&self.model, &self.state).0.iter().map(|s| s.id).collect();
-        let Some(at) = self.state.selected_session.and_then(|id| open.iter().position(|s| *s == id)) else { return Vec::new() };
-        open[at + 1..].iter().chain(open[..at].iter().rev()).copied().collect()
-    }
+    fn tabs_beside_selected(&self) -> Vec<u64> { self.state.selected_session.map(|id| super::selection::beside(&self.model, self.state.selected_project, id)).unwrap_or_default() }
     /// The tab where this conversation runs now: a row with a terminal that continues it (not one whose program ended).
     pub(super) fn live_tab_of(&self, conversation: &str) -> Option<String> {
         let in_file = |session: &str| self.link.store.as_ref().is_some_and(|s| s.state().tabs.iter().any(|t| t.session == session && t.claude_session_id.as_deref() == Some(conversation)));
@@ -1363,7 +1359,9 @@ impl Ui {
     /// After the model: a launch that came up selects its row.
     fn settle(&mut self, absorbed: Absorbed, cx: &mut Cx, note_before: &Option<String>) {
         if let Some((project, session)) = absorbed.back {
+            let from = self.selection();
             self.reselect(cx, |s| { s.project = project; s.session = session; });
+            self.tell_moved(from, &self.model, "the start failed: back to what was chosen before it");
             self.sync_pane(false);
             // The file named the failed start's tab as the project's chosen one (`show_starting`): it names this one again.
             self.persist_project();
@@ -1381,6 +1379,9 @@ impl Ui {
             self.reselect(cx, |s| s.session = next);
             self.persist_tab();
             self.sync_pane(next.is_some());
+            // The model that took the closed tab's row chose the tab beside it already (`Ui::keep_chosen_row`), with its
+            // node and without the keyboard, as for a row that went by itself: the owner's close gives it the keyboard.
+            if next.is_some() && self.keys == super::keyboard::Holder::Window && self.dialog.is_none() { self.give_keys(super::keyboard::Holder::Terminal); }
         }
         if absorbed.came_up {
             // The message of the composer is on its way into the new session: the field is empty now (only the field

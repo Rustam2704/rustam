@@ -139,8 +139,9 @@ impl Ui {
             self.new_project.want = Some(super::new_project::Want { dir: path.clone(), from: self.state.selected_project });
             self.resolve_new_project(cx);
         } else {
+            let from = self.selection();
             changed |= self.select_project(id, cx);
-            if changed { self.persist_project(); }
+            if changed { self.persist_project(); self.tell_moved(from, &self.model, "a command of another launch chose the project"); }
         }
         if let Some(resume) = start { changed |= self.begin(path, id, None, resume, None, cx); }
         changed || self.state.note != before

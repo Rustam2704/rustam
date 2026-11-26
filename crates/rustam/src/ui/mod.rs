@@ -438,14 +438,16 @@ impl Ui {
         self.inject_dead(&mut next);
         if next == self.model { return false; }
         let first = self.model.loading && !next.loading;
-        self.model = next;
+        let before = std::mem::replace(&mut self.model, next);
         self.icons.retain(&self.model.projects);
         self.sync_tray();
         if first || !self.model.projects.iter().any(|p| p.id == self.state.selected_project) {
             // The project of the last run, when it is still there; otherwise the one of the launch folder.
             let restored = if first { self.restored_project() } else { None };
             let cwd = std::env::current_dir().unwrap_or_default();
+            let from = self.selection();
             if let Some(id) = restored.or_else(|| initial_selection(&self.model, &cwd)) { self.reselect(cx, |s| s.project = id); }
+            if !first { self.tell_moved(from, &before, "the chosen project went from the model"); }
             // The home project, as the old hub at start: registered when missing, selected without a project of the last run.
             if first && let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) { self.start_home(&home, restored.is_some(), cx); }
         }
@@ -453,9 +455,7 @@ impl Ui {
         self.home_owed(cx);
         // The project the dialog just made, once the model holds it.
         self.resolve_new_project(cx);
-        // A row that went from the model is no longer chosen, nor read; the page of a project that went is left (`reselect`).
-        let row_went = self.state.selected_session.is_some_and(|id| !self.model.sessions.iter().any(|s| s.id == id && s.project_id == self.state.selected_project));
-        self.reselect(cx, |s| if row_went { s.session = None; });
+        self.keep_chosen_row(&before, cx);
         let restored = self.resolve_want(cx);
         self.sync_pane(restored.unwrap_or(false));
         // The tab of the last run takes the keyboard as the old hub's selected page did (`select_page` → `focus_page`):
@@ -466,6 +466,28 @@ impl Ui {
         self.reorder_keep();
         self.rebuild(cx);
         true
+    }
+    /// The chosen row in the new model. The row is the tab, whatever the model says of it now: a row that is there under
+    /// another project (its conversation's folder became a project of its own, it was moved) stays chosen and its project
+    /// with it. A row that went from the model is chosen no more, nor read: the tab beside it is chosen, as for a closed
+    /// tab (`settle`), and the project's overview only when no tab is left. The page of a project that went is left
+    /// (`reselect`). Each such move is told in the journal (`tell_moved`). `before`: the model the choice was made in.
+    fn keep_chosen_row(&mut self, before: &Model, cx: &mut Cx) {
+        let from = self.selection();
+        let Some(id) = from.session else { self.reselect(cx, |_| {}); return };
+        if self.model.sessions.iter().any(|s| s.id == id && s.project_id == from.project) { self.reselect(cx, |_| {}); return; }
+        let (to, why) = match self.model.sessions.iter().find(|s| s.id == id) {
+            Some(row) => (selection::Selection { project: row.project_id, ..from }, "the chosen row is under another project now"),
+            None => {
+                let open = |row: u64| self.model.sessions.iter().any(|s| s.id == row && s.project_id == from.project && view::is_open(s));
+                let next = selection::beside(before, from.project, id).into_iter().find(|row| open(*row));
+                (selection::Selection { session: next, reading: None, ..from }, if next.is_some() { "the chosen row went from the model; the tab beside it" } else { "the chosen row went from the model; no tab is left" })
+            }
+        };
+        self.reselect(cx, |s| *s = to);
+        self.tell_moved(from, before, why);
+        self.persist_project();
+        self.persist_tab();
     }
     /// A window without data (the sample) has no session list behind the row `open_session` made for a session started
     /// beside it, so nobody told that row what its program does: it stayed "running" after the program had ended. The
