@@ -137,9 +137,11 @@ impl Activity {
             // no command at once (a command at work is looked at when its work ends).
             // The echo of the owner's typing at the prompt uses its room as well, so the room does not cover a command's
             // first output.
+            // The line editor back after a command's work is the end of the command line, as a 133;D: rest at once (the
+            // live `ls` read 2 s of work for its listing). A loop does not reach the line editor between its commands.
             None if shell_edits => {
                 self.echo = self.echo.saturating_sub(bytes.len());
-                if !self.working && self.held.is_some() { self.look_due = true; }
+                if self.working { self.rest(); } else if self.held.is_some() { self.look_due = true; }
             }
             None if self.echo_until.is_some_and(|t| now <= t) && bytes.len() <= self.echo => self.echo -= bytes.len(),
             None => { self.echo = 0; self.work(now); }
@@ -433,6 +435,10 @@ mod tests {
         // A command's output read while it holds the terminal is work.
         a.output(b"x\r\n", t + Duration::from_secs(11), false);
         assert_eq!(a.news(t + Duration::from_secs(11), || command("yes")), told(true, Some("yes")));
+        // Its end: the prompt in the line editor is rest at once, not after a quiet spell.
+        a.output(PROMPT, t + Duration::from_secs(11) + MS, true);
+        assert_eq!(a.news(t + Duration::from_secs(11) + MS, || Holder::Shell), told(false, None));
+        assert_eq!(a.deadline(), None);
     }
 
     #[test]
