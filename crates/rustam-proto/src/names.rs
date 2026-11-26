@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+/// The slice every session unit lives in (`Slice=` of its properties); systemd nests it under `app.slice` by its name.
+pub const SESSIONS_SLICE: &str = "app-rustam.slice";
 pub const SESSION_UNIT_GLOB: &str = "rustam-s-*.service";
 pub const CLAUDE_DAEMON_UNIT: &str = "rustam-claude-daemon.service";
 pub const SESSION_ENV: &str = "RUSTAM_SESSION";
