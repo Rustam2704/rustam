@@ -92,6 +92,8 @@ pub(super) use self::attach::{TermPictures, paste_dir};
 pub(super) use self::attach::{fit_in, is_image_file, shrink, thumbable};
 pub(super) use self::field::{FieldPointer, ViewPointer, field_pos, view_spot};
 pub(super) use self::select::{EDGE_STEP, display_rows, spot_in};
+// The read-only selection of a panel's texts finds its places and clicks as the conversation's (`read_select.rs`).
+pub(super) use self::select::{CLICK_SLOP, MULTI_CLICK, word_at};
 
 /// The key of the "Tool output" switch in the reader's bar.
 pub const READER_TOOLS: &str = "reader-tools";

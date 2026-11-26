@@ -38,6 +38,7 @@ mod move_picker;
 mod header_menu;
 mod quick_ref;
 mod reader;
+mod read_select;
 mod registry;
 mod reorder;
 mod script;
@@ -844,6 +845,7 @@ impl Ui {
         if self.overview_event(&ev, cx) { return; }
         if self.ask_event(&ev, cx) { return; }
         if self.search_event(&ev, cx) { return; }
+        if self.report_event(&ev, cx) { return; }
         if self.reader_key(&ev, cx) { return; }
         if self.bar_enter(&ev, cx) { return; }
         let menu =self.menu.is_some() || self.dialog.is_some() || self.chrome_open() || self.icon_picker.is_open() || self.move_picker.is_open() || self.quick.is_open() || self.gallery.is_open();

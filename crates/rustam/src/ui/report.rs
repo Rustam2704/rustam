@@ -23,6 +23,9 @@ use rustam_data::report::{self as store, Report, ReportChange, ReportWatch, Sect
 use rustam_tree::{Align, AxisRule, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Stroke, Wrap};
 use super::Ui;
 use super::gallery::Gallery;
+use super::read_select::{Join, ReadSelect};
+use crate::app::Board;
+use crate::wl::input::InputEvent;
 use super::widgets::{ACCENT, CHOICE_BG, EDGE, HOVER, MUTED, PANEL_BG, PRESSED, SELECTED, TEXT, fill, fixed, icon_button, panel, text};
 use crate::app::Cx;
 use crate::wl::Win;
@@ -66,6 +69,8 @@ pub struct Reports {
     pub(super) showing: bool,
     /// The links of the last built panel by their keys.
     links: RefCell<HashMap<Key, String>>,
+    /// The selection of the panel's text (`read_select.rs`); the panel names its texts to it as it is made.
+    pub(super) select: ReadSelect,
     inbox: Rc<RefCell<Vec<ReportChange>>>,
     watch: Option<ReportWatch<'static, Win>>,
     opener: Option<Opener>,
@@ -209,7 +214,7 @@ impl Reports {
     fn rich(&self, key: Key, value: &str, color: rustam_tree::Color, size: f32) -> Node {
         // One line without links is the wrapped text itself: a row (a list item, a table's row) measures the height of
         // a wrapping text it holds directly at its width, not of one inside a column of its own.
-        if !value.contains('\n') && !pieces(value).iter().any(|p| matches!(p, Piece::Link(_))) { return wrapped(key, value, color, size, false); }
+        if !value.contains('\n') && !pieces(value).iter().any(|p| matches!(p, Piece::Link(_))) { return self.select.text(wrapped(key, value, color, size, false), Join::Line); }
         let mut col = Node::new(key, Kind::Col);
         col.size.w = fill(); col.flex.gap = 2.0;
         for (l, line) in value.lines().enumerate() {
@@ -217,7 +222,7 @@ impl Reports {
             let parts = pieces(line);
             if !parts.iter().any(|p| matches!(p, Piece::Link(_))) {
                 // An empty line keeps its height.
-                col.children.push(wrapped(line_key, if line.is_empty() { " " } else { line }, color, size, false));
+                col.children.push(self.select.text(wrapped(line_key, if line.is_empty() { " " } else { line }, color, size, false), Join::Line));
                 continue;
             }
             let mut flow = Node::new(line_key, Kind::Row);
@@ -231,7 +236,7 @@ impl Reports {
                         for word in words.split_inclusive(' ') {
                             let mut w = text(line_key.child_number(n), word, color, size, false);
                             w.size.w = content_w();
-                            flow.children.push(w);
+                            flow.children.push(self.select.text(w, Join::Nothing));
                             n += 1;
                         }
                     }
@@ -247,13 +252,14 @@ impl Reports {
                             node.style.underline = Some(Stroke { color: ACCENT, width: 1.0 });
                             node.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(format!("Open {target}")), ..Behave::default() };
                             node.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-                            node.children.push(text(part_key.child_text("text"), part, ACCENT, size, false));
+                            node.children.push(self.select.text(text(part_key.child_text("text"), part, ACCENT, size, false), Join::Nothing));
                             self.links.borrow_mut().insert(part_key, target.clone());
                             flow.children.push(node);
                         }
                     }
                 }
             }
+            self.select.join_last(Join::Line);
             col.children.push(flow);
         }
         // One line is its own node, for the same reason as above.
@@ -277,7 +283,9 @@ impl Reports {
                 // The cell is its text itself (a wrapping text inside a column of its own did not give the row its height).
                 let value = cells.get(c).map_or("", String::as_str);
                 let cell_key = row_key.child_number(c as u64);
-                let mut cell = if is_head { wrapped(cell_key, value, TEXT, 12.0, true) } else { self.rich(cell_key, value, TEXT, 12.0) };
+                let mut cell = if is_head { self.select.text(wrapped(cell_key, value, TEXT, 12.0, true), Join::Line) } else { self.rich(cell_key, value, TEXT, 12.0) };
+                // The cells of a row are copied apart by tabs, the rows by lines.
+                self.select.join_last(if c + 1 < columns { Join::Tab } else { Join::Line });
                 cell.size.w = fill();
                 cell.style.padding = Edges { left: 6.0, top: 4.0, right: 6.0, bottom: 4.0 };
                 cell.style.fill = plate(if is_head { SELECTED } else if r % 2 == 0 { CHOICE_BG } else { PANEL_BG });
@@ -302,7 +310,7 @@ impl Reports {
         let mut mark = text(heading_key(id, s).child_text("mark"), if open { "▾" } else { "▸" }, ACCENT, 13.0, false);
         mark.size.w = fixed(12.0);
         head.children.push(mark);
-        head.children.push(wrapped(heading_key(id, s).child_text("text"), section.heading.as_str(), TEXT, SIZE, true));
+        head.children.push(self.select.text(wrapped(heading_key(id, s).child_text("text"), section.heading.as_str(), TEXT, SIZE, true), Join::Line));
         node.children.push(head);
         if !open { return node; }
         let mut body = Node::new(section_key(id, s).child_text("body"), Kind::Col);
@@ -349,14 +357,14 @@ impl Reports {
             mark.size.w = fixed(12.0);
             title.children.push(mark);
         }
-        title.children.push(wrapped(title_key(id).child_text("text"), report.input.title.as_str(), ACCENT, 14.0, true));
+        title.children.push(self.select.text(wrapped(title_key(id).child_text("text"), report.input.title.as_str(), ACCENT, 14.0, true), Join::Line));
         top.children.push(title);
         let mut remove = icon_button(remove_key(id), "×");
         remove.size.w = fixed(28.0); remove.size.h = fixed(28.0); remove.flex.justify = Justify::Center;
         remove.behave.tooltip = Some("Remove this report".into());
         top.children.push(remove);
         node.children.push(top);
-        node.children.push(text(report_key(id).child_text("time"), when(id), MUTED, 11.0, false));
+        node.children.push(self.select.text(text(report_key(id).child_text("time"), when(id), MUTED, 11.0, false), Join::Line));
         if !unfolded { return node; }
         if let Some(summary) = report.input.summary.as_deref().filter(|s| !s.trim().is_empty()) { node.children.push(self.rich(report_key(id).child_text("summary"), summary, TEXT, SIZE)); }
         for (s, section) in report.input.sections.iter().enumerate() { node.children.push(self.section(report, s, section, gallery)); }
@@ -402,6 +410,7 @@ impl Reports {
         let mut scroll = Node::new(scroll_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
         scroll.size.w = fill(); scroll.size.h = fill();
         scroll.children.push(content);
+        self.select.built();
         panel(panel_key(), Some(width), vec![head, scroll])
     }
 }
@@ -589,6 +598,67 @@ impl Ui {
         let Some(root) = self.reports.root.clone() else { return };
         for session in store::sessions(&root).into_iter().filter(|s| !live.contains(s)) { self.reports.forget(&session); }
     }
+    /// The selection of the panel's text (`read_select.rs`): the left button presses, drags and lets go on it (the tree
+    /// still gets each, so a click without a move is a click on a link or a heading, and a drag lets the tree's press
+    /// go); the right button opens the text's
+    /// menu (Copy, Select All); Ctrl+C copies the selection while the keyboard is not in the terminal. True when taken.
+    pub(super) fn report_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        let Some(session) = self.questions.shown_session().map(str::to_owned) else { return false };
+        if self.right_panel(&session) != Some(Right::Reports) { return false; }
+        let scale = self.state.scale120;
+        match ev {
+            InputEvent::PointerButton { x, y, button, pressed: true } => {
+                let p = self.point(*x, *y);
+                if !rustam_tree::hit(&self.laid, p).contains(&panel_key()) { return false; }
+                self.focus_term = false;
+                match *button {
+                    0x110 => { if self.reports.select.press(&self.laid, p, (*x, *y), cx.now(), scale, cx) { self.rebuild(cx); } false }
+                    0x111 => { self.open_report_menu(p, cx); true }
+                    _ => false,
+                }
+            }
+            InputEvent::PointerMove { x, y } if self.reports.select.held() => {
+                let p = self.point(*x, *y);
+                // A press that drags the selection is no click any more: the tree lets its press go (a link or a heading
+                // under the release is not clicked).
+                if self.reports.select.drag_to(&self.laid, p, scale, cx) { self.state.tree.pressed = None; self.rebuild(cx); }
+                false
+            }
+            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.reports.select.held() => {
+                let (changed, text) = self.reports.select.release();
+                if let Some(text) = text { cx.copy(Board::Primary, text); }
+                if changed { self.rebuild(cx); }
+                false
+            }
+            InputEvent::Key { unshifted: 0x63, mods, pressed: true, .. } if mods.ctrl && !mods.alt && !mods.logo && !self.focus_term => {
+                let Some(text) = self.reports.select.selected() else { return false };
+                cx.copy(Board::Clipboard, text);
+                true
+            }
+            _ => false,
+        }
+    }
+    /// The menu of the panel's text at the device point `at`: Copy (dimmed without a selection), Select All.
+    fn open_report_menu(&mut self, at: rustam_tree::Point, cx: &mut Cx) {
+        let copy = self.reports.select.selected().is_some();
+        self.show_menu(super::menu::Menu { anchor: at, around: None, target: super::menu::Target::Report, items: vec![super::menu::item("Copy", super::menu::Act::ReportCopy, copy), super::menu::item("Select All", super::menu::Act::ReportSelectAll, true)], actions: false, sends: false, width: super::menu::WIDTH });
+        self.rebuild(cx);
+    }
+    /// An item of the text's menu.
+    pub(super) fn report_menu_act(&mut self, act: super::menu::Act, cx: &mut Cx) {
+        match act {
+            super::menu::Act::ReportCopy => { if let Some(text) = self.reports.select.selected() { cx.copy(Board::Clipboard, text); } }
+            super::menu::Act::ReportSelectAll => {
+                if self.reports.select.select_all() {
+                    if let Some(text) = self.reports.select.selected() { cx.copy(Board::Primary, text); }
+                    self.rebuild(cx);
+                }
+            }
+            _ => {}
+        }
+    }
+    /// Whether the text the panel's menu was opened on is still shown.
+    pub(super) fn report_menu_holds(&self) -> bool { self.questions.shown_session().is_some_and(|s| self.right_panel(s) == Some(Right::Reports)) }
     /// A click on the panel or its button. `None`: not the panel's key.
     pub(super) fn report_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         if key == button_key() || key == close_key() { return Some(self.report_toggle()); }
@@ -776,6 +846,48 @@ mod tests {
         assert!(links.iter().any(|(_, t)| t == "/etc/hosts"), "a path in a cell is a link");
         assert!(links.iter().any(|(_, t)| t == "~/notes.txt"), "a path in a list item is a link");
         let _ = id;
+    }
+
+    /// The left button pressed on the report's time and dragged up over the panel's head selects from the title's start
+    /// to the time's end, the release puts it in the primary selection, Ctrl+C in the clipboard, the right button opens
+    /// Copy and Select All; a click without a move takes the selection away. (The rig's measure gives words no width, so
+    /// a place inside a text is its end and the drag is by whole texts.)
+    #[test]
+    fn a_drag_over_the_panels_text_selects_it_and_ctrl_c_and_the_menu_copy_it() {
+        use crate::app::{Board, Content};
+        use crate::wl::input::Modifiers;
+        let (mut r, root, _) = window("report-select");
+        let id = report(&mut r, &root, "s1", &input("Selected"));
+        let centre = |r: &Rig, key: Key| { let i = r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is laid")).inner; (f64::from(i.x + i.w / 2), f64::from(i.y + i.h / 2)) };
+        let (tx, ty) = centre(&r, report_key(&id).child_text("time"));
+        let head = r.ui.laid.get(Key::from_text("report-head")).unwrap().rect;
+        r.ui.event(InputEvent::PointerMove { x: tx, y: ty }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x: tx, y: ty, button: 0x110, pressed: true }, &mut r.cx);
+        let (hx, hy) = (tx, f64::from(head.y + 4));
+        r.ui.event(InputEvent::PointerMove { x: hx, y: hy }, &mut r.cx);
+        assert!(r.ui.state.tree.pressed.is_none(), "the drag lets the tree's press go: its release clicks nothing");
+        r.cx.take_copies();
+        r.ui.event(InputEvent::PointerButton { x: hx, y: hy, button: 0x110, pressed: false }, &mut r.cx);
+        let want = format!("Selected\n{}", when(&id));
+        assert_eq!(r.cx.take_copies(), vec![(Board::Primary, want.clone())], "the release gives the primary selection");
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        let title = find(&r.ui.root, title_key(&id).child_text("text")).expect("the title's leaf");
+        assert!(matches!(&title.kind, Kind::Leaf(Leaf::Text(s)) if s.caret.and_then(|c| c.selection).is_some()), "the title is drawn selected");
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        for pressed in [true, false] {
+            r.ui.event(InputEvent::Key { raw: 46, keysym: 0x63, unshifted: 0x63, base: 0x63, keypad: false, text: None, mods: ctrl, pressed, repeat: false }, &mut r.cx);
+        }
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, want.clone())], "Ctrl+C copies it");
+        r.ui.event(InputEvent::PointerButton { x: tx, y: ty, button: 0x111, pressed: true }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x: tx, y: ty, button: 0x111, pressed: false }, &mut r.cx);
+        let items: Vec<(&str, bool)> = r.ui.menu.as_ref().map(|m| m.items.iter().map(|i| (i.label, i.act.is_some())).collect()).unwrap_or_default();
+        assert_eq!(items, [("Copy", true), ("Select All", true)], "the text's menu");
+        r.ui.run_script(super::super::script::ScriptAction::MenuItem(0), &mut r.cx);
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, want)], "Copy copies it");
+        click(&mut r, report_key(&id).child_text("summary"));
+        assert_eq!(r.ui.reports.select.selected(), None, "a click without a move takes the selection away");
+        click(&mut r, report_key(&id).child_text("summary"));
+        assert_eq!(r.ui.reports.select.selected().as_deref(), Some("."), "the second click selects the word (the place is the text's end in the rig)");
     }
 
     #[test]
