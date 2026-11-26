@@ -1059,7 +1059,7 @@ mod tests {
         r.ui.take_reports(&mut r.cx);
         assert_eq!(rebuilds(&r), before, "an empty folder");
         let id = report(&mut r, &root, "s1", &input("Night"));
-        assert!(laid(&r, report_key(&id)));
+        assert!(laid(&r, report_key("s1", &id)));
         let before = rebuilds(&r);
         r.ui.reports.job(Job::Session("s1".into()));
         r.ui.take_reports(&mut r.cx);
