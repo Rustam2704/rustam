@@ -349,7 +349,7 @@ impl Ui {
     }
     /// What the journal holds of a dead tab's session: read by the client's worker (the answer is
     /// `SessionEvent::Journal`); without the window's sessions (tests, the sample) the hook answers at once.
-    fn read_journal(&mut self, id: &str) {
+    pub(super) fn read_journal(&mut self, id: &str) {
         match self.data.as_ref().and_then(super::data::Data::sessions) {
             Some(sessions) => sessions.journal(id),
             None => { let record = (self.link.hooks.journal)(id); self.answer_now(SessionEvent::Journal(id.to_owned(), record)); }
@@ -1304,6 +1304,10 @@ impl Ui {
             SessionEvent::Focused(result) => self.set_command_note(result.as_ref().err().map(|e| format!("Could not bring the window forward: {e}"))),
             // The journal's record of a dead tab: its card says it, and the strip over its last screen knows its conversation.
             SessionEvent::Journal(id, record) => {
+                // The conversation the session ran, as the session itself journaled it when it learned it: the reader of
+                // that conversation finds the session's reports by it (`report.rs`).
+                let conversation = record.as_ref().ok().and_then(Option::as_ref).and_then(|r| r.claude_session_id.clone());
+                if self.reports.learn(id, conversation) { out.changed = true; }
                 if let Some(dead) = self.link.dead.iter_mut().find(|d| d.tab.session == *id && d.record.is_none()) {
                     dead.record = Some(record.clone());
                     let (conversation, can_resume) = (dead.resume_id(), dead.can_resume(&self.settings.claude_bin));

@@ -992,6 +992,7 @@ impl Pane {
             scrollbar::paint(canvas, strip, self.bar, scale);
             if let Some(text) = status {
                 let style = label_style(18.0);
+                let text = &crate::ui::text::shorten(text, rect.width(), |s| canvas.measure_text(s, &style).w as i32);
                 let m = canvas.measure_text(text, &style);
                 let x = rect.x0 + (rect.width() - m.w as i32).max(0) / 2;
                 let y = rect.y0 + (rect.height() - m.h as i32).max(0) / 2;
@@ -1014,7 +1015,10 @@ impl Pane {
         if let Some(text) = status {
             let bar = Rect::new(rect.x0, (rect.y1 - edge_px(24, scale) as i32).max(rect.y0), rect.x1, rect.y1);
             canvas.fill_rect(bar, [28, 36, 48, 255]);
-            canvas.draw_text(bar.x0 + edge_px(10, scale) as i32, bar.y0 + edge_px(3, scale) as i32, text, &label_style(14.0));
+            // A strip narrower than its line (the pane beside a right panel) ends it in "…", not mid-word at its edge.
+            let (style, pad) = (label_style(14.0), edge_px(10, scale) as i32);
+            let text = crate::ui::text::shorten(text, strip.x0 - bar.x0 - 2 * pad, |s| canvas.measure_text(s, &style).w as i32);
+            canvas.draw_text(bar.x0 + pad, bar.y0 + edge_px(3, scale) as i32, &text, &style);
         }
     }
 }

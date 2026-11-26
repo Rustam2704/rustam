@@ -34,6 +34,19 @@ fn clusters(s: &str) -> Vec<&str> {
     UnicodeSegmentation::graphemes(s, true).collect()
 }
 
+/// One line of text drawn straight on a canvas (not a tree node), shortened by the rule of `layout`'s ellipsis: whole
+/// when it is `room` wide or less, else its longest start that fits with "…" after it, else "…" alone.
+pub(crate) fn shorten(text: &str, room: i32, mut width: impl FnMut(&str) -> i32) -> String {
+    if width(text) <= room { return text.to_owned(); }
+    let mut c = clusters(text);
+    while !c.is_empty() {
+        c.pop();
+        let cut = c.concat().trim_end().to_owned() + "…";
+        if width(&cut) <= room { return cut; }
+    }
+    "…".into()
+}
+
 pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: impl FnMut(&str, &TextStyle) -> Size) -> Lines {
     let mut pieces = Vec::new();
     let mut x = 0_i32;
@@ -340,6 +353,15 @@ mod tests {
         let cut = layout(&spec("Session 3", false, true), Some(3), 120, stub);
         assert_eq!(cut.pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), ["…"]);
         assert_eq!(cut.size.w, 3, "the label keeps the width it was given");
+    }
+    /// The terminal's strip "Disconnected: … Press Enter to reconnect" beside a right panel was cut at the pane's edge
+    /// ("Press Er"); drawn straight on the canvas, it is shortened by the same rule as a node's text.
+    #[test]
+    fn a_line_drawn_on_the_canvas_is_shortened_with_an_ellipsis() {
+        let w = |s: &str| s.chars().count() as i32 * 10;
+        assert_eq!(shorten("Press Enter", 110, w), "Press Enter", "whole when it fits");
+        assert_eq!(shorten("Press Enter", 70, w), "Press…", "the longest start with \"…\", no space before it");
+        assert_eq!(shorten("Press Enter", 5, w), "…");
     }
     #[test]
     fn ellipsis_fits_width_and_wrap_height_grows_when_narrower() {
