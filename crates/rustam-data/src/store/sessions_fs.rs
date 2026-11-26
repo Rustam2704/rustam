@@ -823,6 +823,7 @@ mod tests {
             cwd: cwd.clone(),
             title: "Test".into(),
             name: String::new(),
+            renamed_at: None,
             first_prompt: "test".into(),
             last_text: "".into(),
             last_activity: chrono::Utc::now(),

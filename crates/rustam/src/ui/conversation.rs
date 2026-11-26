@@ -8,7 +8,6 @@
 //! - the right to rename and to delete: the window's one registry owner `Ui.registry` (`registry::Gate`, made once from `write::access` / `write::delete_access`). Deleting
 //!   is asked again by the registry itself (`Registry::delete_session`), so this file is not the only guard;
 //! - the answers: toasts (`toast.rs`); the question before a deletion: a dialog (`dialog.rs`), whose default button is Cancel.
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use rustam_data::store::Project;
 use rustam_data::store::registry::{reference_text, session_reference_text};
@@ -44,11 +43,12 @@ pub type ReferenceFn = Box<dyn FnMut(Subject<'_>) -> Result<String, String>>;
 pub type ContinueFn = Box<dyn FnMut(&str) -> Result<(PathBuf, String), String>>;
 
 /// "Continue in new session…" of the conversation `id` from the loaded list (`projects`, the window's own load) and the
-/// hub's names of that load (`names`): its folder and its text, the settings' prompt (`prompts`, the original's text
-/// `sessions.rs:697` by default) with the hub name (else the title), the id and the transcript. Nothing is read here.
-pub fn continue_in(projects: &[Project], names: &BTreeMap<String, String>, prompts: &super::settings::Prompts, id: &str) -> Result<(PathBuf, String), String> {
+/// hub's name of it in that load (`hub`, `World::hub_name`): its folder and its text, the settings' prompt (`prompts`,
+/// the original's text `sessions.rs:697` by default) with its name (`SessionMeta::shown_name`), the id and the
+/// transcript. Nothing is read here.
+pub fn continue_in(projects: &[Project], hub: Option<(&str, Option<i64>)>, prompts: &super::settings::Prompts, id: &str) -> Result<(PathBuf, String), String> {
     let meta = projects.iter().flat_map(|p| p.sessions.iter()).find(|s| s.id == id).ok_or("the conversation is not in the list")?;
-    let name = meta.shown_name(names.get(id).map(String::as_str));
+    let name = meta.shown_name(hub);
     Ok((meta.cwd.clone(), prompts.continue_text(name, &meta.id, &meta.path)))
 }
 
@@ -63,7 +63,12 @@ pub fn reference_in(projects: &[Project], subject: Subject<'_>) -> Result<String
 
 impl Ui {
     /// The conversation id of a row of the session column (an open session knows it once Claude Code has told it).
-    pub(super) fn conversation_of(&self, id: u64) -> Option<String> { self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.claude.clone()) }
+    /// The conversation of the row `id`: its own, else, for the card of a tab whose program ended, the conversation that
+    /// tab ran (its "Rename…" names that conversation; its card shows the name, `Link::inject_dead`).
+    pub(super) fn conversation_of(&self, id: u64) -> Option<String> {
+        let row = self.model.sessions.iter().find(|s| s.id == id)?;
+        row.claude.clone().or_else(|| row.card.as_ref().and_then(|card| self.link.dead_conversation(&card.session)))
+    }
     /// The reference of `subject`: a window with data takes it from its loaded list (the rows of the window are made from
     /// that same list, so every row it is asked for is there); a window without data (a test) asks its hook.
     fn reference_for(&mut self, subject: Subject<'_>) -> Result<String, String> {
@@ -75,7 +80,7 @@ impl Ui {
     /// "Continue in new session…" of the conversation `id`, as `reference_for`: from the loaded list, or the hook.
     fn continued_for(&mut self, id: &str) -> Result<(PathBuf, String), String> {
         match &self.data {
-            Some(data) => continue_in(data.projects(), data.session_names(), &self.settings.prompts, id),
+            Some(data) => continue_in(data.projects(), data.hub_name(id), &self.settings.prompts, id),
             None => (self.link.hooks.continued)(id),
         }
     }
@@ -258,7 +263,11 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
         if !self.registry_write("name", cx, |sink| sink.set_session_name(&conversation, name)) { return; }
         if let Some(data) = self.data.as_mut() {
             data.named(&conversation, &shown, chrono::Utc::now().timestamp_millis());
+            // A running Claude Code of the conversation takes the name too, over its messaging socket (never typed into
+            // its input, which may hold the owner's text).
+            let peer = data.live_peer(&conversation);
             let model = data.model_now();
+            if let Some((socket, sessions, pid)) = peer { (self.link.hooks.rename_live)(socket, sessions, pid, shown); }
             self.apply_model(model, cx);
         }
         self.toast("Renamed", cx);
@@ -318,12 +327,12 @@ mod tests {
         }
         assert!(reference_in(world.projects(), Subject::Project(&project)).unwrap().starts_with("Project Proj — "));
         let prompts = crate::ui::settings::Prompts::default();
-        let continued = continue_in(world.projects(), world.session_names(), &prompts, "conv-r");
+        let continued = continue_in(world.projects(), world.hub_name("conv-r"), &prompts, "conv-r");
         assert_eq!(continued, old_continue(&paths, "conv-r"));
         assert!(continued.unwrap().1.starts_with("Continue from session \"Named\" (id conv-r"), "the hub name of the load");
         // the prompt of the settings is what the new session gets
         let changed = crate::ui::settings::Prompts { continue_new: "Go on with {name} ({id}): ".into(), ..prompts.clone() };
-        assert_eq!(continue_in(world.projects(), world.session_names(), &changed, "conv-r").unwrap().1, "Go on with Named (conv-r): ");
-        assert_eq!(continue_in(world.projects(), world.session_names(), &prompts, "nope"), old_continue(&paths, "nope"));
+        assert_eq!(continue_in(world.projects(), world.hub_name("conv-r"), &changed, "conv-r").unwrap().1, "Go on with Named (conv-r): ");
+        assert_eq!(continue_in(world.projects(), world.hub_name("nope"), &prompts, "nope"), old_continue(&paths, "nope"));
     }
 }

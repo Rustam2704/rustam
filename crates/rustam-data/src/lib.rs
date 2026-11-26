@@ -7,6 +7,7 @@ pub mod sys {
 pub mod ask;
 pub mod import;
 pub mod load;
+pub mod peer;
 pub mod restore;
 pub mod trash;
 pub mod watch;

@@ -402,6 +402,9 @@ impl Ui {
     }
     /// Show a new model: rebuild only when it differs from the shown one.
     pub fn apply_model(&mut self, mut next: Model, cx: &mut Cx) -> bool {
+        // The rows of the tabs' conversations are named by the tabs (`sync_tab_names`): a model made before their names
+        // changed is made again.
+        if self.sync_tab_names() && !next.loading && let Some(data) = &self.data { next = data.model_now(); }
         self.inject_dead(&mut next);
         if next == self.model { return false; }
         let first = self.model.loading && !next.loading;
