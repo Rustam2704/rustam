@@ -831,12 +831,83 @@ fn a_moderately_slow_reader_gets_the_tail_and_the_end() {
     assert!(got.tail && got.closing && got.program_state, "output {} tail {} closing {}", got.output, got.tail, got.closing);
 }
 
+/// A FIFO at `path` opened for reading and writing: the open never blocks, a writer of the other end never blocks on
+/// its open either, and the program's `read` waits for a line written here.
+fn fifo(path: &Path) -> fs::File {
+    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `name` is a valid NUL-terminated path for the duration of the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo {}", path.display());
+    fs::OpenOptions::new().read(true).write(true).open(path).unwrap()
+}
+
+/// The events of the records that have reached the receiver since the last call (reads what is queued, does not wait).
+fn new_records(journal: &std::os::unix::net::UnixDatagram) -> Vec<String> {
+    journal.set_nonblocking(true).unwrap();
+    let mut buffer = vec![0u8; 65536];
+    let mut events = Vec::new();
+    while let Ok(size) = journal.recv(&mut buffer) {
+        let record = String::from_utf8_lossy(&buffer[..size]).into_owned();
+        events.extend(record.lines().find_map(|l| l.strip_prefix("RUSTAM_EVENT=")).map(str::to_owned));
+    }
+    events
+}
+
 /// A client that falls behind the live stream by more than the limit is told `TooSlow`, and gets nothing after it: the
-/// end does not turn that into a bare close. 30 MB, 640 KiB/s: the 4 MiB queue takes ~7 s to read.
+/// end does not turn that into a bare close.
+///
+/// The order is set by events, not by the speed of the machine: the program begins its 5 MB (more than the 4 MiB limit
+/// and the socket buffer) once the view has its snapshot, so all of it is live stream; the view reads nothing until the
+/// session records that it told the view `TooSlow`, then takes its queue a little at a time — so it keeps progressing
+/// and its queue is not empty — until the end is recorded, and the rest after it. A view that took its whole queue
+/// before the program ended would be gone with no view left, and the session would rightly wait for the next view for
+/// ever.
 #[test]
 fn a_reader_over_the_limit_is_still_told_too_slow() {
-    let got = slow_reader(30_000_000, 128 * 1024, 200, "qf7-slow30");
-    assert!(got.too_slow && !got.tail, "output {} tail {} too_slow {}", got.output, got.tail, got.too_slow);
+    let dir = TempDir::new("qf7-slow30");
+    let journal = journal_receiver(&dir.path().join("journal"));
+    let go_path = dir.path().join("go");
+    let mut go = fifo(&go_path);
+    let script = format!(
+        "read _ < '{}'; yes abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ | head -c 5000000; echo; \
+         echo TAILMARK; exit 3",
+        go_path.display());
+    let mut session = spawn_session(&dir, "f1f1f1f1f1f1", "80", "100", &["sh", "-c", &script]);
+    let mut stream = connect(&dir);
+    stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut parser = FrameParser::default();
+    let mut received = Vec::new();
+    let mut buf = vec![0u8; 32 * 1024];
+    while !received.iter().any(|m| matches!(m, Message::SnapshotEnd)) {
+        let size = stream.read(&mut buf).expect("no snapshot in time");
+        assert!(size > 0, "the session closed before the snapshot");
+        received.extend(parser.push(&buf[..size]).unwrap());
+    }
+    go.write_all(b"\n").unwrap();
+    wait_for_record(&journal, "too-slow", "");
+    let mut events = Vec::new();
+    let released = std::time::Instant::now();
+    loop {
+        events.extend(new_records(&journal));
+        let ended = events.iter().any(|e| e == "end");
+        let size = stream.read(&mut buf).expect("the session neither sent nor closed in time");
+        if size == 0 {
+            break;
+        }
+        received.extend(parser.push(&buf[..size]).unwrap());
+        if !ended {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let output: Vec<u8> = received.iter().filter_map(|m| match m { Message::Output(b) => Some(b.as_slice()), _ => None })
+        .flatten().copied().collect();
+    let tail = output.windows(8).any(|w| w == b"TAILMARK");
+    let too_slow = matches!(received.last(), Some(Message::TooSlow));
+    let seen = format!("output {} tail {tail} too_slow {too_slow}, {:?} after the release, records {events:?}",
+        output.len(), released.elapsed());
+    assert!(events.iter().any(|e| e == "end"), "the view's queue ran out before the end: {seen}");
+    assert!(too_slow && !tail, "{seen}");
+    session.wait();
 }
 
 /// A view that takes nothing is left once the term after the end has run out, and only it: an observer that reads has
