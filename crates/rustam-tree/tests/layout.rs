@@ -696,3 +696,54 @@ fn a_tooltip_of_the_name_shows_only_while_the_name_is_cut() {
     assert_eq!(tooltip_at(&long, at), Some((key(1), "the name".into())), "a cut name: its tooltip");
     assert_eq!(tooltip_at(&layout_at(&row(5, false), 100, 20), at), Some((key(1), "the name".into())), "no gate: as before");
 }
+
+/// The measure of the tests, noting the spec and width of every text asked.
+struct Asked(std::cell::RefCell<Vec<(TextSpec, Option<i32>)>>);
+impl Measure for Asked {
+    fn text(&self, spec: &TextSpec, max_width_px: Option<i32>, scale120: u32) -> SizePx {
+        self.0.borrow_mut().push((spec.clone(), max_width_px));
+        TestMeasure.text(spec, max_width_px, scale120)
+    }
+    fn image(&self, spec: &ImageSpec, scale120: u32) -> SizePx {
+        TestMeasure.image(spec, scale120)
+    }
+}
+
+/// Whether a name is cut (`Item::cut`) is told by the name's own size with no width, the size it is sized by: no other text
+/// is made or measured for it. Before, a copy of its spans without the ellipsis was measured at every place of every label.
+#[test]
+fn a_cut_name_is_told_by_its_own_measure_with_no_copy_of_its_text() {
+    let mut row = fixed(node(1, Kind::Row), 100.0, 20.0);
+    let mut name = text_node(2, 30, false, true);
+    name.size.w = AxisRule::new(SizeRule::Fill(1));
+    let mut short = text_node(3, 2, false, true);
+    short.size.w = AxisRule::new(SizeRule::Fixed(40.0));
+    row.children.extend([name, short]);
+    let asked = Asked(Default::default());
+    let laid = layout(&row, SizePx { w: 100, h: 20 }, 120, &asked, &ScrollOffsets::new());
+    assert!(laid.get(key(2)).unwrap().cut);
+    assert!(!laid.get(key(3)).unwrap().cut);
+    let asked = asked.0.borrow();
+    assert!(asked.iter().all(|(spec, _)| spec.ellipsis), "only the names' own specs: {asked:?}");
+}
+
+/// A report's head in a narrow panel: a column whose row holds a wrapped title filling the row beside its time. The column
+/// asks the row its height at the panel's width; the title is laid out only in the width the row gives it, never asked its
+/// one-line size with no width (its width is the fill's, not its content's), and the row is as tall as the title's lines.
+#[test]
+fn a_wrapped_title_filling_a_row_beside_its_time_is_measured_at_its_width_only() {
+    let mut title = text_node(3, 60, true, false);
+    title.size.w = AxisRule::new(SizeRule::Fill(1));
+    let time = text_node(4, 5, false, false);
+    let mut head = node(2, Kind::Row);
+    head.size.w = AxisRule::new(SizeRule::Fill(1));
+    head.children.extend([title, time]);
+    let mut panel = fixed(node(1, Kind::Col), 200.0, 300.0);
+    panel.children.push(head);
+    let noting = Noting(Default::default());
+    let laid = layout(&panel, SizePx { w: 200, h: 300 }, 120, &noting, &ScrollOffsets::new());
+    assert!(!noting.0.borrow().contains(&None), "asked with no width: {:?}", noting.0.borrow());
+    // 60 letters of 7 px in 200 - 35 px: three lines of 16.
+    let (row, title) = (laid.get(key(2)).unwrap().rect, laid.get(key(3)).unwrap().rect);
+    assert_eq!((row.h, title.w, title.h), (48, 165, 48));
+}

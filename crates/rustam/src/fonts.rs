@@ -213,6 +213,15 @@ impl Fonts {
         let engine = &mut self.engine;
         self.runs.get_or_put(key, || Rc::new(engine.shape(value, &style))).clone()
     }
+    /// Whether `value` in `style` (its `dpr` set by the caller) is shaped already (`runs`).
+    #[cfg(test)]
+    pub fn shaped(&mut self, value: &str, style: &TextStyle) -> bool {
+        let mut style = style.clone();
+        self.resolve(&mut style);
+        let key = RunKey { text: value.into(), family: style.family.as_str().into(), size_bits: style.size_px.to_bits(), bold: style.bold,
+            tabular: style.tabular_figures, dpr_bits: style.dpr.to_bits() };
+        self.runs.get(&key).is_some()
+    }
     /// The width and height of one line of `value` in `style` (its `dpr` set by the caller), in logical pixels.
     pub fn extent(&mut self, value: &str, style: &TextStyle) -> (f64, f64) {
         let run = self.shape(value, style);
