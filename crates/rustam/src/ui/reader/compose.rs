@@ -278,6 +278,32 @@ mod tests {
         Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("claude".into()), cwd: Some("/tmp/p".into()), title: None, state: None, claude_session_id: Some("conv-1".into()), agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None }
     }
 
+    /// The composer has the keyboard only while no other place of the window holds it: Ctrl+Shift+F gives it to the search
+    /// field and the composer loses its frame; typed letters are the field's, not the composer's; a click on it takes the
+    /// keyboard back.
+    #[test]
+    fn the_composer_gives_the_keyboard_up_to_the_search_and_takes_it_back_by_a_click() {
+        use crate::ui::{Holder, Keyboard, keyboard::tests::one_holder};
+        use crate::wl::input::{InputEvent, Modifiers};
+        let (mut ui, mut cx, _, _dir) = compose_rig("hold");
+        into_composer(&mut ui, &mut cx);
+        type_in(&mut ui, &mut cx, "a");
+        fn find(n: &rustam_tree::Node, k: rustam_tree::Key) -> Option<&rustam_tree::Node> { if n.key == k { return Some(n); } n.children.iter().find_map(|c| find(c, k)) }
+        let framed = |ui: &Ui| find(&ui.root, compose_field_key()).and_then(|n| n.style.stroke).is_some_and(|s| s.width == 2.0);
+        assert!(framed(&ui), "the composer is drawn with the keyboard");
+        let mods = Modifiers { ctrl: true, shift: true, ..Modifiers::default() };
+        for pressed in [true, false] { ui.event(InputEvent::Key { raw: 8, keysym: 0x46, unshifted: 0x66, base: 0x66, keypad: false, text: None, mods, pressed, repeat: false }, &mut cx); }
+        assert_eq!(one_holder(&ui), Keyboard::Has(Holder::Search));
+        assert!(!framed(&ui), "the composer is not drawn with the keyboard any more");
+        type_in(&mut ui, &mut cx, "s");
+        assert_eq!((value(&ui).as_str(), ui.search.editor.text().as_str()), ("a", "s"), "the letter is the field's, not the composer's");
+        into_composer(&mut ui, &mut cx);
+        assert_eq!(one_holder(&ui), Keyboard::Has(Holder::Window), "a click on the composer: the reader's page has it");
+        type_in(&mut ui, &mut cx, "b");
+        // (the test's clock stands still: the second click is a double click, the word "a" is selected and replaced)
+        assert_eq!(value(&ui), "b", "the letter is the composer's again");
+        assert!(framed(&ui), "drawn with the keyboard again");
+    }
     #[test]
     fn the_composer_shows_its_hint_and_a_click_gives_it_the_keyboard() {
         let (mut ui, mut cx, _, _dir) = compose_rig("hint");
@@ -466,7 +492,7 @@ mod tests {
         let (plain, pictures) = cx.take_paste_asks();
         assert!(plain.is_empty() && pictures.len() == 1 && pictures[0].ticket != 0, "the composer asked, and is named: {pictures:?}");
         ui.run_script(crate::ui::script::ScriptAction::SelectSession(1), &mut cx);
-        assert!(ui.pane.is_some() && ui.focus_term, "the terminal tab is shown with the keyboard");
+        assert!(ui.pane.is_some() && ui.term_keys(), "the terminal tab is shown with the keyboard");
         let seen = |ui: &mut Ui, cx: &mut Cx| ui.with_pane(cx, |pane, _| pane.input_seen()).unwrap() + sent.borrow().len();
         let before = seen(&mut ui, &mut cx);
         ui.event(InputEvent::PasteAnswer { ticket: pictures[0].ticket, board: Board::Clipboard, content: Pasted::Text("into-the-composer".into()) }, &mut cx);

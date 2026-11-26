@@ -1442,9 +1442,9 @@ mod tests {
     fn the_live_tab_of_the_last_run_comes_back_with_the_keyboard() {
         let (ui, _, _, _state) = window("restore-keys", |w| { w.selected_tab.insert(P.into(), "t-live".into()); });
         assert_eq!(ui.state.selected_session, Some(stable_id("t-live")));
-        assert!(ui.pane.is_some() && ui.focus_term, "the returned terminal has the keyboard");
+        assert!(ui.pane.is_some() && ui.term_keys(), "the returned terminal has the keyboard");
         let (ui, _, _, _state) = window("restore-keys-reader", |w| { w.selected_tab.insert(P.into(), "t-read".into()); });
-        assert!(ui.pane.is_none() && !ui.focus_term, "a reader came back: no terminal, no keyboard for one");
+        assert!(ui.pane.is_none() && !ui.term_keys(), "a reader came back: no terminal, no keyboard for one");
     }
     /// The readers of dead tabs are open rows that say "Read-only"; dragging an open row moves the places of the tabs in
     /// the file (the other tabs' numbers are reused, nothing else changes), Ctrl+Tab follows, and a new model keeps it.
@@ -1656,7 +1656,7 @@ mod tests {
         ui.state.selected_session = Some(stable_id("a2"));
         close(&mut ui, &mut cx, "a2");
         assert_eq!(ui.state.selected_session, Some(stable_id("a3")), "the right one");
-        assert!(ui.pane.as_ref().is_some_and(|o| o.session == "a3") && ui.focus_term, "its terminal has the keyboard");
+        assert!(ui.pane.as_ref().is_some_and(|o| o.session == "a3") && ui.term_keys(), "its terminal has the keyboard");
         close(&mut ui, &mut cx, "a3");
         assert_eq!(ui.state.selected_session, Some(stable_id("a1")), "no right one: the left one");
         close(&mut ui, &mut cx, "a1");
@@ -2141,7 +2141,7 @@ mod tests {
         assert_eq!((names(&ui)[at - 1].as_str(), names(&ui)[at + 1].as_str()), ("c-b", "c-z"), "after the last tab: {:?}", names(&ui));
         assert!(has_text(&ui.root, &row.name), "the frame of the click shows it");
         assert!(ui.pane.as_ref().is_some_and(|open| open.session == id && open.pane.is_held()), "its node waits for the session");
-        assert!(ui.focus_term, "chosen as by the owner: the keyboard goes to it");
+        assert!(ui.term_keys(), "chosen as by the owner: the keyboard goes to it");
     }
     /// New project with "Start a session" starts in a project the model does not hold yet: the owner's choice of the tab
     /// waits for the project, so the tab takes the keyboard when the project comes (it was made by the refresh as no one's).
@@ -2163,7 +2163,7 @@ mod tests {
         ui.apply_model(model, &mut cx);
         assert_eq!((ui.state.selected_project, ui.state.selected_session), (stable_id(Q), Some(stable_id("n1"))));
         assert!(ui.pane.as_ref().is_some_and(|open| open.session == "n1"), "its node is made");
-        assert!(ui.focus_term, "chosen by the owner: the keyboard goes to it");
+        assert!(ui.term_keys(), "chosen by the owner: the keyboard goes to it");
     }
     /// The start waits for a project that does not come (its registration failed, a folder outside the roots), and the
     /// owner goes on to another row: the wait ends there. A project that comes later takes nothing from him.

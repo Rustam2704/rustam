@@ -627,6 +627,54 @@ fn performance_1000_rows() {
     assert!(best.as_micros() < 2000);
 }
 
+/// The measure of the tests, noting the width every wrapped text is asked at.
+struct Noting(std::cell::RefCell<Vec<Option<i32>>>);
+impl Measure for Noting {
+    fn text(&self, spec: &TextSpec, max_width_px: Option<i32>, scale120: u32) -> SizePx {
+        if spec.wrap {
+            self.0.borrow_mut().push(max_width_px);
+        }
+        TestMeasure.text(spec, max_width_px, scale120)
+    }
+    fn image(&self, spec: &ImageSpec, scale120: u32) -> SizePx {
+        TestMeasure.image(spec, scale120)
+    }
+}
+
+/// The reader's page: a row with a side column and a vertical scroll that fills the rest; in the scroll a column of
+/// paragraphs, one a box of a fixed height with a wrapped text filling it, one a wrapped text as tall as its lines. Each
+/// wrapped text is laid out in the width the scroll gives it (as GTK and a browser do: the width by the container, the
+/// height by the text) and is never asked its one-line size with no width: that was a second whole layout of every new
+/// paragraph on the window's loop (14 ms on a long one, 26.11).
+#[test]
+fn a_wrapped_text_in_a_vertical_scroll_is_measured_at_the_scrolls_width_only() {
+    let fill = AxisRule::new(SizeRule::Fill(1));
+    let mut boxed = text_node(5, 300, true, false);
+    boxed.size = SizeRule2 { w: fill, h: fill };
+    let mut para = node(4, Kind::Stack);
+    para.size = SizeRule2 { w: fill, h: AxisRule::new(SizeRule::Fixed(40.0)) };
+    para.children.push(boxed);
+    let mut grown = text_node(6, 300, true, false);
+    grown.size.w = fill;
+    let mut content = node(3, Kind::Col);
+    content.size.w = fill;
+    content.style.padding = Edges { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 };
+    content.children.extend([para, grown]);
+    let mut scroll = node(2, Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: false }));
+    scroll.size = SizeRule2 { w: fill, h: fill };
+    scroll.children.push(content);
+    let mut root = node(1, Kind::Row);
+    root.children.extend([fixed(node(7, Kind::Col), 100.0, 50.0), scroll]);
+    let noting = Noting(Default::default());
+    let laid = layout(&root, SizePx { w: 700, h: 400 }, 120, &noting, &ScrollOffsets::new());
+    assert!(!noting.0.borrow().contains(&None), "asked with no width: {:?}", noting.0.borrow());
+    assert!(noting.0.borrow().iter().all(|&w| w == Some(580)), "{:?}", noting.0.borrow());
+    let (boxed, grown) = (laid.get(key(5)).unwrap().rect, laid.get(key(6)).unwrap().rect);
+    assert_eq!((boxed.x, boxed.y, boxed.w, boxed.h), (110, 0, 580, 40));
+    // 300 letters of 7 px in 580 px: four lines of 16.
+    assert_eq!((grown.x, grown.y, grown.w, grown.h), (110, 40, 580, 64));
+}
+
 /// w7-livefix B2: a row whose tooltip only repeats its name (`Behave::tooltip_when_cut`) has it while the name is cut
 /// ("…") and none while the whole name fits; a row without the gate keeps its tooltip either way.
 #[test]

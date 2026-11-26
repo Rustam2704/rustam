@@ -381,15 +381,17 @@ impl Ready {
 }
 
 impl Host {
-    /// The work area for the open reader; `None` when none is open.
-    pub fn node(&self, state: &ViewState, head: Option<&Head>) -> Option<Node> {
+    /// The work area for the open reader; `None` when none is open. `held`: the page has the keyboard (no other place of
+    /// the window holds it, `keyboard.rs`); without it neither its find field nor its composer is drawn with it.
+    pub fn node(&self, state: &ViewState, head: Option<&Head>, held: bool) -> Option<Node> {
         let reader = self.open.as_ref()?;
+        let focus = if held { reader.focus } else { Focus::Text };
         let (find, counter, tools, note) = match &reader.body {
             Body::Ready(r) => (Some(&r.find), (!r.query.is_empty()).then(|| r.counter()), r.tools, r.truncated.then(|| format!("Showing the first {} blocks of {} lines", spaced(LIMIT), r.total_lines))),
             _ => (None, None, false, None),
         };
         let ready = match &reader.body { Body::Ready(r) => Some(&**r), _ => None };
-        let controls = Controls { find, counter, tools, searching: reader.focus == Focus::Search, previous: ready.is_some_and(|r| r.previous.is_some()), resumable: head.is_some_and(|h| h.resumable), ready: ready.is_some(), buttons: head.map_or_else(Vec::new, |h| h.buttons.clone()),
+        let controls = Controls { find, counter, tools, searching: focus == Focus::Search, previous: ready.is_some_and(|r| r.previous.is_some()), resumable: head.is_some_and(|h| h.resumable), ready: ready.is_some(), buttons: head.map_or_else(Vec::new, |h| h.buttons.clone()),
             narrow: state.work_width_px() < rustam_tree::logical_px(NARROW_BAR, state.scale120) };
         let mut work = panel(Key::from_text("reader"), None, vec![]);
         if let Some(head) = head { work.children.push(header(head, ready)); }
@@ -418,7 +420,7 @@ impl Host {
             room.size.w = fill(); room.size.h = fill();
             work.children.push(room);
         }
-        work.children.push(composer(&reader.compose, reader.focus == Focus::Compose, state.launching, head.is_some_and(|h| h.running)));
+        work.children.push(composer(&reader.compose, focus == Focus::Compose, state.launching, head.is_some_and(|h| h.running)));
         Some(work)
     }
 }
@@ -1346,9 +1348,15 @@ mod tests {
         assert!(r.pager.y_of(index(r, 25)) < r.pager.offset(), "the long paragraph starts above the view");
         let cached = ui.measures.len();
         ui.reader_wake(&mut cx);
-        assert_eq!(ui.measures.len(), cached + 2, "the worker's two sizes (at the width, and with none, as the tree asks), nothing measured on the loop");
+        assert_eq!(ui.measures.len(), cached + 1, "the worker's size at the page's width, nothing measured on the loop");
         let r = ready_of(&ui);
         assert!(r.pending.is_empty());
+        // The tree lays every paragraph out at the page's width only: none is asked its one-line size with no width (that was
+        // the text's whole layout again on the loop, 14 ms on a long one).
+        for p in &r.frame.paras {
+            assert!(ui.measures.size_of(crate::ui::text::text_key(&p.spec, None, r.frame.scale)).is_none(), "block {} measured with no width", p.id);
+            assert!(ui.measures.size_of(crate::ui::text::text_key(&p.spec, Some(r.width), r.frame.scale)).is_some());
+        }
         let long = para_of(&ui, 25);
         assert!(!long.preview && long.spec.spans.last().unwrap().text.len() == full, "the whole text");
         eprintln!("estimated {estimated} px, laid {} px", long.height);
