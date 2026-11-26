@@ -905,8 +905,8 @@ mod tests {
     fn the_memory_section_shows_the_limits_in_force_and_says_why_a_text_is_not_taken() {
         let (mut ui, mut cx) = memory_rig();
         ui.open_settings(&mut cx);
-        for line in ["Memory", "Memory per session, GB", "Memory for all sessions, GB", "16.0", "25.6",
-            "A session over it is slowed down, not killed. Default: half of the RAM (16.0 GB)", "All rustam sessions together. Default: 80% of the RAM (25.6 GB)"] { assert!(has(&ui, line), "{line}"); }
+        for line in ["Memory", "Memory per session, GB", "Memory for all sessions, GB", "16.0", "25.5",
+            "A session over it is slowed down, not killed. Default: half of the RAM (16.0 GB)", "All rustam sessions together. Default: 80% of the RAM (25.5 GB)"] { assert!(has(&ui, line), "{line}"); }
         let at = |ui: &Ui, key: Key| ui.laid.get(key).unwrap().rect.y;
         assert!(at(&ui, crate::ui::dialog::field_n_key(MEMORY_AT)) < at(&ui, crate::ui::dialog::field_n_key(0)), "Memory is above Prompts");
         assert!(!has(&ui, "Not a number of GB: the last value stays."));

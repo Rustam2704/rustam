@@ -44,8 +44,8 @@ pub fn limits_over(machine: MemoryLimits, session_gb: f64, all_gb: f64) -> Memor
     let session_high = owner(session_gb).unwrap_or(machine.session_high).min(all_high);
     MemoryLimits { session_high, all_high, all_max: all_high.max(machine.all_max), ..machine }
 }
-/// A limit in GB as the page shows it (one decimal).
-pub fn gb_text(bytes: u64) -> String { format!("{:.1}", bytes as f64 / GIB as f64) }
+/// A limit in GB as the page shows it: one decimal, cut (not rounded), so the figure is never above the limit.
+pub fn gb_text(bytes: u64) -> String { format!("{:.1}", (bytes as f64 / GIB as f64 * 10.0).floor() / 10.0) }
 /// What a memory field says: nothing (empty: the default), a number of GB, or why it is not one.
 pub fn parse_gb(text: &str) -> Result<Option<f64>, &'static str> {
     let text = text.trim();
@@ -205,7 +205,7 @@ mod tests {
     fn the_notes_of_the_memory_fields_name_the_machines_default() {
         let m = machine();
         assert_eq!(MemoryField::Session.note(&m), "A session over it is slowed down, not killed. Default: half of the RAM (16.0 GB)");
-        assert_eq!(MemoryField::All.note(&m), "All rustam sessions together. Default: 80% of the RAM (25.6 GB)");
+        assert_eq!(MemoryField::All.note(&m), "All rustam sessions together. Default: 80% of the RAM (25.5 GB)", "25.599 GB is shown cut, not rounded up");
         assert_eq!((MemoryField::Session.title(), MemoryField::All.title()), ("Memory per session, GB", "Memory for all sessions, GB"));
         assert_eq!(MemoryField::Session.shown(&limits_over(m, 6.0, 0.0)), "6.0");
     }
