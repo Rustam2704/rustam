@@ -941,13 +941,15 @@ fn a_client_that_takes_nothing_is_left_and_the_reader_beside_it_is_not() {
 }
 
 /// The next `Activity` an observer gets, within ten seconds.
-fn next_activity(stream: &mut UnixStream, parser: &mut FrameParser) -> bool {
+fn next_activity(stream: &mut UnixStream, parser: &mut FrameParser) -> bool { next_activity_of(stream, parser).working }
+/// `next_activity`, the whole message: the command a shell runs too.
+fn next_activity_of(stream: &mut UnixStream, parser: &mut FrameParser) -> rustam_proto::Activity {
     let mut buffer = [0u8; 4096];
     loop {
         let size = stream.read(&mut buffer).expect("no activity in time");
         assert!(size > 0, "socket closed before an activity");
-        if let Some(working) = parser.push(&buffer[..size]).unwrap().into_iter().find_map(|m| match m { Message::Activity(a) => Some(a.working), _ => None }) {
-            return working;
+        if let Some(activity) = parser.push(&buffer[..size]).unwrap().into_iter().find_map(|m| match m { Message::Activity(a) => Some(a), _ => None }) {
+            return activity;
         }
     }
 }
@@ -969,12 +971,17 @@ fn a_shell_works_while_its_command_runs_and_rests_at_its_prompt() {
         let size = observer.read(&mut buffer).unwrap();
         if let Some(Message::Welcome(w)) = parser.push(&buffer[..size]).unwrap().into_iter().find(|m| matches!(m, Message::Welcome(_))) { break w; }
     };
-    assert_eq!(welcome.activity, Some(false), "a shell starts at rest");
+    assert_eq!(welcome.activity, Some(rustam_proto::Activity { working: false, command: None }), "a shell starts at rest");
     view.write_all(&encode_frame(&Message::Input(b"sleep 1\r".to_vec())).unwrap()).unwrap();
     let started = std::time::Instant::now();
-    assert!(next_activity(&mut observer, &mut parser), "the silent command is work");
+    let mut running = next_activity_of(&mut observer, &mut parser);
+    if running == (rustam_proto::Activity { working: true, command: None }) {
+        // The shell's fork was found before it started `sleep`: one more look names it.
+        running = next_activity_of(&mut observer, &mut parser);
+    }
+    assert_eq!(running, rustam_proto::Activity { working: true, command: Some("sleep".into()) }, "the silent command is work, named");
     assert!(started.elapsed() < Duration::from_millis(900), "found while it runs: {:?}", started.elapsed());
-    assert!(!next_activity(&mut observer, &mut parser), "the prompt again is rest");
+    assert_eq!(next_activity_of(&mut observer, &mut parser), rustam_proto::Activity { working: false, command: None }, "the prompt again is rest");
     assert!(started.elapsed() >= Duration::from_millis(900), "not before the command ended: {:?}", started.elapsed());
     view.write_all(&encode_frame(&Message::Input(b"exit\r".to_vec())).unwrap()).unwrap();
     session.wait();
@@ -997,7 +1004,7 @@ fn a_program_that_tells_nothing_rests_after_its_output_stops() {
         let size = observer.read(&mut buffer).unwrap();
         if let Some(Message::Welcome(w)) = parser.push(&buffer[..size]).unwrap().into_iter().find(|m| matches!(m, Message::Welcome(_))) { break w; }
     };
-    assert_eq!(welcome.activity, Some(false), "nothing written yet");
+    assert_eq!(welcome.activity, Some(rustam_proto::Activity { working: false, command: None }), "nothing written yet");
     fs::write(&ready, "").unwrap();
     assert!(next_activity(&mut observer, &mut parser), "its output is work");
     let wrote = std::time::Instant::now();

@@ -472,8 +472,53 @@ mod tests {
             Message::StopProcess(StopProcess { pid: 42 }),
             Message::SnapshotWraps(SnapshotWraps { lines: vec![0, 4] }),
             Message::TextPasted,
-            Message::Activity(Activity { working: true }),
+            Message::Activity(Activity { working: true, command: None }),
+            Message::Activity(Activity { working: true, command: Some("sleep".into()) }),
+            Message::Welcome(Welcome {
+                proto: 1, id: None, program_pid: Some(5), program_name: Some("bash".into()), cwd: None, title: None,
+                state: Some(ProgramState::Running), claude_session_id: None, agents: Agents::default(), stream_status: None,
+                activity: Some(Activity { working: true, command: Some("sleep".into()) }), cols: None, rows: None,
+            }),
+            Message::Welcome(Welcome {
+                proto: 1, id: None, program_pid: Some(5), program_name: Some("bash".into()), cwd: None, title: None,
+                state: Some(ProgramState::Running), claude_session_id: None, agents: Agents::default(), stream_status: None,
+                activity: Some(Activity { working: false, command: None }), cols: None, rows: None,
+            }),
         ]
+    }
+
+    fn frame_of(kind: u16, body: &[u8]) -> Vec<u8> {
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend(kind.to_le_bytes());
+        frame.extend(body);
+        frame
+    }
+
+    /// The command name of a shell is an addition to `Activity` and `Welcome` (both JSON bodies): a session older than
+    /// it sends neither and reads as before; the welcome keeps `activity` a bool, so an older window still reads it and
+    /// skips `activity_command`.
+    #[test]
+    fn the_command_of_a_shell_is_an_optional_addition_older_peers_read_past() {
+        let old = FrameParser::default().push(&frame_of(38, br#"{"working":true}"#)).unwrap();
+        assert_eq!(old, vec![Message::Activity(Activity { working: true, command: None })]);
+        let old = FrameParser::default().push(&frame_of(8, br#"{"proto":1,"activity":false}"#)).unwrap();
+        let Message::Welcome(welcome) = &old[0] else { panic!() };
+        assert_eq!(welcome.activity, Some(Activity { working: false, command: None }));
+        let old = FrameParser::default().push(&frame_of(8, br#"{"proto":1}"#)).unwrap();
+        let Message::Welcome(welcome) = &old[0] else { panic!() };
+        assert_eq!(welcome.activity, None, "an older session, or Claude Code, tells no activity");
+        // What a newer session writes: the welcome's own keys, the bool an older window reads.
+        let welcome = Welcome {
+            proto: 1, id: None, program_pid: None, program_name: None, cwd: None, title: None, state: None, claude_session_id: None,
+            agents: Agents::default(), stream_status: None, activity: Some(Activity { working: true, command: Some("sleep".into()) }), cols: None, rows: None,
+        };
+        let json: serde_json::Value = serde_json::from_slice(&Message::Welcome(welcome.clone()).body().unwrap()).unwrap();
+        assert_eq!((json["activity"].clone(), json["activity_command"].clone()), (serde_json::json!(true), serde_json::json!("sleep")));
+        let none = Welcome { activity: None, ..welcome };
+        let json: serde_json::Value = serde_json::from_slice(&Message::Welcome(none).body().unwrap()).unwrap();
+        assert!(json.get("activity").is_none() && json.get("activity_command").is_none(), "{json}");
+        let json: serde_json::Value = serde_json::from_slice(&Message::Activity(Activity { working: false, command: None }).body().unwrap()).unwrap();
+        assert_eq!(json, serde_json::json!({"working": false}), "an older window reads the same message as before");
     }
 
     #[test]

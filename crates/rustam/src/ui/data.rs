@@ -185,12 +185,27 @@ fn program_turn(info: &SessionInfo) -> Option<Status> {
     if info.program_state != Some(ProgramState::Running) { return told; }
     match told {
         Some(Status::Working | Status::Blocked) => told,
-        None if info.activity == Some(true) => Some(Status::Working),
+        None if info.activity.as_ref().is_some_and(|a| a.working) => Some(Status::Working),
         _ => Some(Status::Done),
     }
 }
 /// What the second line of a fresh Claude Code session says while it waits for its first prompt.
 pub const FIRST_PROMPT: &str = "waiting for a prompt";
+/// What the second line of a running program says when nothing more is known; a shell's command follows it by name.
+pub const RUNNING: &str = "running";
+/// What the second line of a shell says while the shell holds its terminal.
+pub const AT_THE_PROMPT: &str = "at the prompt";
+/// The words of a running shell, as its session sees the terminal: at its prompt, or running its command (by name when
+/// it is known). `None` for any other program and from a session too old to tell.
+fn shell_words(info: &SessionInfo) -> Option<String> {
+    if info.program_state != Some(ProgramState::Running) || !info.program.as_deref().is_some_and(rustam_proto::is_shell) { return None; }
+    let activity = info.activity.as_ref()?;
+    Some(match (activity.working, &activity.command) {
+        (false, _) => AT_THE_PROMPT.into(),
+        (true, Some(command)) => format!("{RUNNING} {command}"),
+        (true, None) => RUNNING.into(),
+    })
+}
 /// The second line of a tab that is starting, until its session comes (`launch.rs` `Waiting::row`).
 pub const STARTING: &str = "starting";
 /// A running Claude Code at rest — no stream status, or one that says no turn runs, waits or is done (its "idle" at the
@@ -207,7 +222,7 @@ pub const ENDED: &str = "ended";
 /// What the program of a rustam session is doing, in words.
 pub fn program_words(state: Option<&ProgramState>) -> String {
     match state {
-        Some(ProgramState::Running) => "running".into(),
+        Some(ProgramState::Running) => RUNNING.into(),
         Some(ProgramState::CloseRequested) => "asked to close".into(),
         Some(ProgramState::Leftover) => "processes left".into(),
         Some(ProgramState::Exited { code: Some(code), .. }) => format!("exited with code {code}"),
@@ -493,7 +508,7 @@ fn own_state(info: &SessionInfo) -> OwnState { OwnState { state: info.program_st
 fn with_marks(text: Option<String>, info: &SessionInfo) -> String {
     let mut parts: Vec<String> = Vec::new();
     match text {
-        None => parts.push(program_words(info.program_state.as_ref())),
+        None => parts.push(shell_words(info).unwrap_or_else(|| program_words(info.program_state.as_ref()))),
         Some(text) => {
             if info.program_state.as_ref().is_some_and(|s| *s != ProgramState::Running) { parts.push(program_words(info.program_state.as_ref())); }
             if !text.is_empty() { parts.push(text); }
@@ -1552,37 +1567,44 @@ mod ui_tests {
         };
         let mut w = world(vec![]);
         // A shell of a new session: at its prompt, `sleep 5`, the prompt again.
-        let start = Welcome { activity: Some(false), ..welcome("/w/pinned", None, None, Some(ProgramState::Running)) };
+        let rest = || Some(Activity { working: false, command: None });
+        let busy = |command: Option<&str>| Some(Activity { working: true, command: command.map(String::from) });
+        let start = Welcome { activity: rest(), ..welcome("/w/pinned", None, None, Some(ProgramState::Running)) };
         added(&mut w, "sh1", start.clone());
-        assert_eq!(row(&w, "sh1").status, Status::Done, "at the prompt");
+        assert_eq!((row(&w, "sh1").status, row(&w, "sh1").subtitle), (Status::Done, AT_THE_PROMPT.to_string()), "at the prompt");
         let mut info = SessionInfo::from(&start);
-        change(&mut w, "sh1", &mut info, Message::Activity(Activity { working: true }));
-        assert_eq!(row(&w, "sh1").status, Status::Working, "a command runs");
-        change(&mut w, "sh1", &mut info, Message::Activity(Activity { working: false }));
-        assert_eq!(row(&w, "sh1").status, Status::Done, "the prompt again");
-        // A session that comes up while its command runs says so in its welcome.
-        added(&mut w, "sh2", Welcome { activity: Some(true), ..start.clone() });
-        assert_eq!(row(&w, "sh2").status, Status::Working);
+        change(&mut w, "sh1", &mut info, Message::Activity(busy(Some("sleep")).unwrap()));
+        assert_eq!((row(&w, "sh1").status, row(&w, "sh1").subtitle.as_str()), (Status::Working, "running sleep"), "a command runs");
+        change(&mut w, "sh1", &mut info, Message::Activity(busy(None).unwrap()));
+        assert_eq!(row(&w, "sh1").subtitle, RUNNING, "a command whose name is not known");
+        change(&mut w, "sh1", &mut info, Message::Activity(rest().unwrap()));
+        assert_eq!((row(&w, "sh1").status, row(&w, "sh1").subtitle), (Status::Done, AT_THE_PROMPT.to_string()), "the prompt again");
+        // A session that comes up while its command runs says so in its welcome, with the command's name.
+        added(&mut w, "sh2", Welcome { activity: busy(Some("make")), ..start.clone() });
+        assert_eq!((row(&w, "sh2").status, row(&w, "sh2").subtitle.as_str()), (Status::Working, "running make"));
+        // A login shell is a shell too.
+        added(&mut w, "sh3", Welcome { program_name: Some("-bash".into()), activity: rest(), ..start.clone() });
+        assert_eq!(row(&w, "sh3").subtitle, AT_THE_PROMPT);
         // Codex tells its own status: working, idle; its word comes before the output the session sees.
         let codex = |state: StreamState| Message::StreamStatus(StreamStatus { state, app: Some("codex".into()), ..working() });
-        let start = Welcome { program_name: Some("codex".into()), activity: Some(false), ..welcome("/w/pinned", None, None, Some(ProgramState::Running)) };
+        let start = Welcome { program_name: Some("codex".into()), activity: rest(), ..welcome("/w/pinned", None, None, Some(ProgramState::Running)) };
         added(&mut w, "cx", start.clone());
         assert_eq!(row(&w, "cx").status, Status::Done, "Codex before its first word");
         let mut info = SessionInfo::from(&start);
         change(&mut w, "cx", &mut info, codex(StreamState::Working));
         assert_eq!(row(&w, "cx").status, Status::Working);
         change(&mut w, "cx", &mut info, codex(StreamState::Idle));
-        change(&mut w, "cx", &mut info, Message::Activity(Activity { working: true }));
+        change(&mut w, "cx", &mut info, Message::Activity(busy(None).unwrap()));
         assert_eq!(row(&w, "cx").status, Status::Done, "idle Codex waits for the owner, whatever it writes");
         change(&mut w, "cx", &mut info, codex(StreamState::Blocked));
         assert_eq!(row(&w, "cx").status, Status::Blocked);
         // A program that tells nothing: its output is work, its quiet is rest.
-        let start = Welcome { program_name: Some("htop".into()), activity: Some(true), ..welcome("/w/pinned", None, None, Some(ProgramState::Running)) };
+        let start = Welcome { program_name: Some("htop".into()), activity: busy(None), ..welcome("/w/pinned", None, None, Some(ProgramState::Running)) };
         added(&mut w, "u1", start.clone());
-        assert_eq!(row(&w, "u1").status, Status::Working, "it writes");
+        assert_eq!((row(&w, "u1").status, row(&w, "u1").subtitle.as_str()), (Status::Working, "running"), "it writes; not a shell: the words of before");
         let mut info = SessionInfo::from(&start);
-        change(&mut w, "u1", &mut info, Message::Activity(Activity { working: false }));
-        assert_eq!(row(&w, "u1").status, Status::Done, "quiet");
+        change(&mut w, "u1", &mut info, Message::Activity(rest().unwrap()));
+        assert_eq!((row(&w, "u1").status, row(&w, "u1").subtitle.as_str()), (Status::Done, "running"), "quiet, and never \"at the prompt\"");
         // An ended program is not at rest: it is gone, whatever was seen last.
         change(&mut w, "u1", &mut info, Message::ProgramState(ProgramState::Exited { code: Some(0), signal: None }));
         assert_eq!(row(&w, "u1").status, Status::Gone);
