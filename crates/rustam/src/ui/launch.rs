@@ -46,7 +46,15 @@ const MIN_WINDOW: [u32; 2] = [640, 400];
 
 /// The calls to the outside world, replaceable in tests.
 pub struct Hooks { pub plugin: PluginFn, pub start: StartFn, pub journal: JournalFn, pub send: Option<SendFn>, pub stop: StopFn, pub spawn: SpawnFn, pub reference: super::conversation::ReferenceFn, pub focus: FocusFn, pub pick: super::picker::PickFn, pub continued: super::conversation::ContinueFn,
-    pub reconnect: Option<ReconnectFn>, pub rename_live: RenameLiveFn }
+    pub reconnect: Option<ReconnectFn>, pub rename_live: RenameLiveFn,
+    /// The memory strip's calls without the window's sessions (tests, the sample): the window answers them at once.
+    pub memory_high: MemoryHighFn, pub memory_pause: MemoryPauseFn,
+    /// What a process holds (`/proc/<pid>/status`), read when the answer to "who is alive" arrives.
+    pub process_memory: Box<dyn FnMut(u32) -> Option<(u64, u64)>> }
+/// Set one session's `MemoryHigh` (bytes).
+pub type MemoryHighFn = Box<dyn FnMut(&str, u64) -> Result<(), String>>;
+/// Freeze (`true`) or thaw the program of a session.
+pub type MemoryPauseFn = Box<dyn FnMut(&str, bool) -> Result<(), String>>;
 /// Give a running Claude Code a new name over its messaging socket (`rustam_data::peer`): the socket, the folder of its
 /// session records (its key file), its pid and the name. The window's own copy has the name already; Claude Code takes
 /// it in its session file, transcript, `/status` and `--resume` list. On a worker: a failure is written to the log, and
@@ -90,6 +98,7 @@ impl Default for Hooks {
             pick: Box::new(super::picker::portal_pick),
             reconnect: None,
             rename_live: Box::new(rename_live_on_worker),
+            memory_high: Box::new(|_, _| Ok(())), memory_pause: Box::new(|_, _| Ok(())), process_memory: Box::new(rustam_client::memory::process_memory),
             spawn: Box::new(|handle, command| match handle { Some(handle) => rustam_data::sys::proc::spawn_detached(handle, command), None => Err(io::Error::other("the window is not attached to its loop")) }) }
     }
 }
@@ -1249,6 +1258,12 @@ impl Ui {
             }
             // The row goes away with the model; a tab of the file becomes a dead one, with what the journal knows of it.
             SessionEvent::Alive(id, alive) => { out.changed = true; if let Some(why) = self.bar_alive(id, alive.clone()) { out.toast = Some(why); } }
+            // The unit's memory (may come before its `Added`): kept for the row's mark and the strip; changed when what they show did.
+            SessionEvent::Memory(id, state) => out.changed |= self.state.memory.set(id, *state),
+            SessionEvent::HighSet(id, result) => {
+                out.changed |= self.state.memory.raise(id, false);
+                if let Err(why) = result { out.toast = Some(format!("Could not raise the memory limit of session {id}: {why}")); }
+            }
             SessionEvent::Removed(id, last) => {
                 // A start whose session ended before this window was attached to it (A4-01): the launch is over.
                 if let Some(waiting) = self.link.waiting.take_if(|w| w.is_session(id)) {
@@ -1257,6 +1272,7 @@ impl Ui {
                 self.answers_lost(id, "the session ended", &mut out);
                 let by_owner = self.state.bars.closed_by_owner(id);
                 self.state.bars.forget(id);
+                self.state.memory.forget(id);
                 self.ask_session_gone(id);
                 // The owner closed it from this window: its tab goes with it, as a closed reader tab goes. No last screen
                 // and no card stay; its conversation is in the column's saved ones, read only when the owner picks it.
@@ -1334,9 +1350,8 @@ impl Ui {
                     out.changed = true;
                 }
             }
-            // B2: the memory news is shown by the window's memory UI; nothing here yet.
-            SessionEvent::Bell(_) | SessionEvent::NewerPeer(_) | SessionEvent::Pasted(..)
-            | SessionEvent::Memory(..) | SessionEvent::LimitsSet(_) | SessionEvent::HighSet(..) => {}
+            // The answer to a change of the common limits is the Settings page's (B2b).
+            SessionEvent::Bell(_) | SessionEvent::NewerPeer(_) | SessionEvent::Pasted(..) | SessionEvent::LimitsSet(_) => {}
         }
         out
     }

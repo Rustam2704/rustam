@@ -51,6 +51,8 @@ pub struct ViewState {
     pub launching: bool,
     /// The lists "Who's alive" of the rustam sessions and their requests (see `bar.rs`).
     pub bars: Bars,
+    /// The last reading of each session's memory and the raises on their way (see `memory.rs`).
+    pub memory: super::memory::Memories,
     /// The row of a conversation running in another terminal whose reader the owner opened with "Read" (its card shows
     /// otherwise). Cleared by every change of the selection, so the card is what a chosen row shows first.
     pub reading: Option<u64>,
@@ -111,7 +113,7 @@ pub struct Room {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, column_least: [0.0; 2], kept_open: None, measured: Measured::default() } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), memory: Default::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, column_least: [0.0; 2], kept_open: None, measured: Measured::default() } }
 }
 impl ViewState {
     pub fn projects_column(&self) -> Column { Column { width: self.project_width, folded: self.project_folded } }
@@ -484,7 +486,8 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         // The name alone is shown only when the row cuts it (lead's decision B2): a whole name needs no tooltip.
         if !model.titles.contains_key(&s.id) { item.behave.tooltip_when_cut = Some(session_key(s.id).child_text("title")); }
         let (h, shaped) = with_time(session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H), &s.time);
-        (h, super::ask::with_row_badge(shaped, asks_of(state, s)))
+        let shaped = (h, super::memory::with_row_mark(shaped, s.terminal.as_deref().and_then(|id| state.memory.get(id))));
+        (shaped.0, super::ask::with_row_badge(shaped.1, asks_of(state, s)))
     };
     // "Open" is there always, with nothing under it too, as "Sessions" below (the old hub's `workspace.rs:402` puts its
     // band before it looks at the tabs).
@@ -838,7 +841,8 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
         // A live rustam session has its bar over the terminal; a held last screen has the strip "Session ended" over it.
         root.children.push(match (selected_row(model, state), &state.held) {
             (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, held.can_resume, std::mem::take(&mut chrome.ask_button)),
-            (Some(row), _) => bar::work_column(row, state.bars.get(id), term, std::mem::take(&mut chrome.ask_button)),
+            (Some(row), _) => super::memory::with_strip(bar::work_column(row, state.bars.get(id), term, std::mem::take(&mut chrome.ask_button)),
+                state.memory.strip(id, state.bars.get(id).is_some_and(|e| e.lost.is_some()))),
             (None, _) => term,
         });
         // The questions of the session, in a third column right of the work area.

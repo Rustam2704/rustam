@@ -258,8 +258,9 @@ impl World {
             SessionEvent::UnitsReady(Ok(_)) => false,
             // The answers to the window's own calls (`launch.rs` `absorb`).
             SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_)
-            // B2: the memory news is the window's to show; this piece only carries it.
-            | SessionEvent::Memory(..) | SessionEvent::LimitsSet(_) | SessionEvent::HighSet(..) => false,
+            // The memory of a session is the window's view state (`memory.rs`, `launch.rs` `absorb`), not a row of the model;
+            // the answer to a change of the common limits is the Settings page's (B2b).
+            | SessionEvent::Memory(..) | SessionEvent::HighSet(..) | SessionEvent::LimitsSet(_) => false,
         }
     }
     /// Keep the session's new state; its time of change moves when it is new, renamed or its program changed state (as

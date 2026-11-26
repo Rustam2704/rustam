@@ -7,6 +7,7 @@ mod attached;
 pub use self::attached::Attached;
 mod node_host;
 mod bar;
+mod memory;
 mod caret;
 mod field_mouse;
 mod keyboard;
@@ -160,7 +161,7 @@ const CLICK_OWNERS: [ClickOwner; 19] = [
     |ui, key, cx| ui.click_background(key, cx),
     |ui, key, cx| ui.reader_click(key, cx).map(Clicked::changed),
     |ui, key, cx| Fixed::from_key(key).map(|fixed| Clicked::changed(ui.click_fixed(fixed, cx))),
-    |ui, key, cx| ui.bar_tool_click(key, cx).or_else(|| ui.bar_click(key, cx)).map(Clicked::changed),
+    |ui, key, cx| ui.bar_tool_click(key, cx).or_else(|| ui.bar_click(key, cx)).or_else(|| ui.memory_click(key, cx)).map(Clicked::changed),
     |ui, key, _| ui.click_toggle(key).map(Clicked::changed),
 ];
 /// The window's own buttons with a fixed key (as `bar::Act::from_key`); what each does is `Ui::click_fixed`.
