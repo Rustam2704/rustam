@@ -323,7 +323,7 @@ mod tests {
         let b = on_screen[1];
         let expected = format!("\n\n{}\n\n{}", full_of(&ready_of(&ui).blocks[b as usize]), full_of(&ready_of(&ui).blocks[c as usize]));
         assert_eq!(cx.take_copies(), vec![(Board::Primary, expected.clone())], "the selection is the primary selection");
-        assert_eq!(ui.reader.focus(), Focus::Text);
+        assert_eq!(ui.reader_holds(), Focus::Text);
         assert!(ui.laid.get(para_key(c).child_text("chosen")).is_some() && ui.laid.get(para_key(b).child_text("chosen")).is_some(), "drawn under the text");
         chord(&mut ui, &mut cx, 'c', false);
         chord(&mut ui, &mut cx, 'c', true);
