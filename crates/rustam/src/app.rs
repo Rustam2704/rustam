@@ -687,9 +687,12 @@ pub(crate) fn measure_text(engine: &mut Fonts, value: &str, style: &text::TextSt
     style.dpr = scale120 as f64 / 120.0;
     let began = crate::timing::on().then(crate::timing::cpu_ms);
     let (width, height) = engine.extent(value, &style);
-    // The journal names a text whose measure alone takes a share of a frame (a face loaded for it, a fallback looked up).
+    // The journal names a text whose measure alone takes a share of a frame (a face loaded for it, a fallback looked up), and
+    // the thread that measured it: the time is that thread's (`cpu_ms`), and the reader's worker measures with an engine of its
+    // own (its first measure loads its faces), which is no time of the window's loop.
     if let Some(began) = began && crate::timing::cpu_ms() - began > 1.0 {
-        crate::timing::mark(format_args!("measure cpu {:.2} ms: {:?}", crate::timing::cpu_ms() - began, value.chars().take(24).collect::<String>()));
+        let thread = std::thread::current();
+        crate::timing::mark(format_args!("measure cpu {:.2} ms on {}: {:?} ({} {} px{})", crate::timing::cpu_ms() - began, thread.name().unwrap_or("an unnamed thread"), value.chars().take(24).collect::<String>(), style.family, style.size_px, if style.bold { " bold" } else { "" }));
     }
     Size { w: (width * style.dpr).ceil() as u32, h: (height * style.dpr).ceil() as u32 }
 }

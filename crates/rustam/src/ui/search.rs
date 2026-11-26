@@ -253,6 +253,13 @@ impl Ui {
     pub(super) fn search_walk_from(&self) -> Key {
         if self.keys == Holder::Results && let Some(last) = self.search_picks().last() { last.key() } else { field_key() }
     }
+    /// Before each layout: a field that does not stand (F9 took the project panel away, the project column is a rail)
+    /// holds no keyboard, nor do its results: they give it to the window's nodes, as a hidden GTK widget loses the focus
+    /// and as the questions panel's place does (`ask_prepare`).
+    pub(super) fn search_prepare(&mut self) {
+        let stands = !self.state.projects_hidden && !self.state.shown_columns().0.folded;
+        if !stands && self.search_keys() { self.give_keys(Holder::Window); }
+    }
     /// Tab in the field: the keyboard goes to the list of the results, as GTK's focus goes from the old hub's search entry
     /// to the list box whose rows the results are; its highlighted row (the first when none is) is shown. False when there
     /// are no results to go to (the keyboard then leaves the field for the window's walk).
@@ -552,6 +559,27 @@ mod tests {
         assert!(r.ui.swallowed.is_empty(), "the combination's release was taken");
         let field = r.ui.laid.get(field_key()).unwrap().rect;
         assert!(field.w > 0 && (r.ui.keys == crate::ui::Holder::Search));
+    }
+    /// hour-crit-05 C1: the field hidden by F9 or by the fold of its column kept the keyboard, and the typing went to a
+    /// field not on screen. A field that does not stand gives the keyboard to the window's nodes.
+    #[test]
+    fn a_field_that_does_not_stand_holds_no_keyboard() {
+        let mut r = rig(Model::sample());
+        open(&mut r);
+        typed(&mut r, "ab");
+        plain(&mut r, 0xffc6);
+        assert!(r.ui.state.projects_hidden && r.ui.laid.get(field_key()).is_none(), "F9 took the panel away");
+        assert_eq!(crate::ui::keyboard::tests::one_holder(&r.ui), crate::ui::Keyboard::Has(crate::ui::Holder::Window), "the hidden field gave the keyboard up");
+        typed(&mut r, "c");
+        assert_eq!(r.ui.search.editor.text(), "ab", "no key went to the hidden field");
+        // Back with F9 the field holds what it held; the keyboard comes with the owner's own step (Ctrl+Shift+F).
+        plain(&mut r, 0xffc6);
+        open(&mut r);
+        assert_eq!(r.ui.keys, crate::ui::Holder::Search);
+        r.ui.fold(crate::ui::Side::Projects);
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(field_key()).is_none(), "the column is a rail");
+        assert_eq!(r.ui.keys, crate::ui::Holder::Window, "the folded field gave the keyboard up");
     }
     #[test]
     fn typing_replaces_the_sections_with_results_and_esc_brings_back_the_sections_and_the_choice() {

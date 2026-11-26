@@ -718,14 +718,20 @@ impl Context<'_> {
                     }
                 }
                 Kind::Row => {
-                    let sizes: Vec<_> = node
-                        .children
-                        .iter()
-                        .map(|c| self.intrinsic(c, None))
-                        .collect();
                     // A flow among the children is as tall as its lines in the width the row gives it (as it is
                     // placed), not as one line: the row's height is taken at those widths.
                     let flows = node.children.iter().any(|c| c.flex.wrap.is_some_and(|w| w.own_widths) || matches!(&c.kind, Kind::Leaf(Leaf::Text(spec)) if spec.wrap));
+                    // Then a child is asked its size with no width only for a content width: a fill's or a fixed width
+                    // does not use its content (`resolved`), and its height is taken at its width below. Before, a
+                    // wrapped title filling a row beside its time was laid out whole in one line for nothing.
+                    let at_widths = child_w.is_some() && flows;
+                    let sizes: Vec<_> = node
+                        .children
+                        .iter()
+                        .map(|c| if at_widths && !matches!(c.size.w.rule, SizeRule::Content) {
+                            SizePx { w: self.resolved(c.size.w, 0, 0), h: 0 }
+                        } else { self.intrinsic(c, None) })
+                        .collect();
                     let h = match child_w {
                         Some(w) if flows => {
                             let lengths = self.linear_lengths(node, w, 0, true);
@@ -850,9 +856,11 @@ impl Context<'_> {
             pressed_paints: false,
             ring: None,
             cut: match &node.kind {
+                // With no width a text is not cut: its own size there is its whole width, the size the leaf is sized by (one
+                // measure for every width of a text that does not wrap). Before, a copy of its spans without the ellipsis was
+                // made and measured at every place: one more text, cloned and measured, per label per layout.
                 Kind::Leaf(Leaf::Text(spec)) if spec.ellipsis && !spec.wrap => {
-                    let whole = TextSpec { spans: spec.spans.clone(), wrap: false, ellipsis: false, selectable: false, caret: None };
-                    self.measure.text(&whole, None, self.scale120).w > inner.w
+                    self.measure.text(spec, None, self.scale120).w > inner.w
                 }
                 _ => false,
             },
@@ -1277,9 +1285,10 @@ impl Context<'_> {
     /// text kept whole) and the "…" in the style of the last of them, as the painter shortens it (the kept text, then the
     /// "…" measured on its own); a text that is whole in less needs only its own width. A row narrower than that overflows
     /// and its clip cuts what is past its edge: a name is never shortened to a lone "…" (the owner, 26.11).
+    /// With no width a text is not cut: the whole width is the text's own size there (no copy of its spans, as `Item::cut`).
     fn ellipsis_width(&self, spec: &TextSpec) -> i32 {
-        let whole = TextSpec { spans: spec.spans.clone(), wrap: false, ellipsis: false, selectable: false, caret: None };
-        let mut kept = TextSpec { spans: Vec::new(), ..whole.clone() };
+        let whole = TextSpec { spans: Vec::new(), wrap: false, ellipsis: spec.ellipsis, selectable: false, caret: None };
+        let mut kept = whole.clone();
         let mut left = ELLIPSIS_KEEPS;
         let mut cut = false;
         for span in &spec.spans {
@@ -1293,7 +1302,7 @@ impl Context<'_> {
             left -= clusters.len();
             kept.spans.push(span.clone());
         }
-        let whole_w = self.measure.text(&whole, None, self.scale120).w;
+        let whole_w = self.measure.text(spec, None, self.scale120).w;
         let Some(last) = kept.spans.iter().rev().find(|s| s.image.is_none()).filter(|_| cut) else { return whole_w };
         let dots = TextSpec { spans: vec![Span { text: "…".into(), ..last.clone() }], ..whole.clone() };
         let shortened = self.measure.text(&kept, None, self.scale120).w.saturating_add(self.measure.text(&dots, None, self.scale120).w);
