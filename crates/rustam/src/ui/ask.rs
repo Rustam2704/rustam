@@ -25,7 +25,7 @@ use std::rc::Rc;
 use calloop::LoopHandle;
 use rustam_data::ask::{self as store, Answer, AskChange, AskSet, AskWatch, Draft};
 use rustam_tree::{Align, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, Stroke};
-use super::Ui;
+use super::{Holder, Ui};
 use super::lines::LinesField;
 use super::text::TextMeasure;
 use super::widgets::{ACCENT, CHOICE_BG, HOVER, MUTED, PRESSED, TEXT, fill, fixed, icon_button, panel, text, text_button};
@@ -157,7 +157,6 @@ pub struct Questions {
     opened: BTreeSet<String>,
     /// The owner's own cards of each session read so far (from its file when first shown).
     own: BTreeMap<String, Own>,
-    pub(super) focus: Option<Spot>,
     /// The session whose sets the panel showed at the last rebuild: its drafts are written when another one is shown.
     shown: Option<String>,
     inbox: Rc<RefCell<Vec<AskChange>>>,
@@ -219,7 +218,6 @@ impl Questions {
             self.save(session);
             self.closed.extend(ids);
             self.opened.remove(session);
-            self.focus = None;
         } else {
             for id in ids { self.closed.remove(&id); }
             self.opened.insert(session.to_owned());
@@ -256,7 +254,6 @@ impl Questions {
         if let Some(root) = &self.root && let Err(e) = store::remove_set(root, session, id) { eprintln!("rustam: questions: remove {session}/{id}: {e}"); }
         if let Some(list) = self.sets.get_mut(session) { list.retain(|s| s.set.id != id); if list.is_empty() { self.sets.remove(session); } }
         self.closed.remove(&(session.to_owned(), id.to_owned()));
-        if self.shown.as_deref() == Some(session) { self.focus = None; }
     }
     /// The session's unit is gone: its folder goes with what is in it.
     fn forget(&mut self, session: &str) {
@@ -265,7 +262,6 @@ impl Questions {
         self.own.remove(session);
         self.opened.remove(session);
         self.closed.retain(|(s, _)| s != session);
-        if self.shown.as_deref() == Some(session) { self.focus = None; }
     }
     /// The places of the panel in the order Tab walks them, for the session's sets.
     fn spots(&self, session: &str) -> Vec<Spot> {
@@ -635,7 +631,7 @@ impl Ui {
     /// Where the sets are (`<state>/rustam/ask`, from `main`); without it the window has no questions.
     pub fn set_ask_root(&mut self, root: Option<PathBuf>) { self.questions.set_root(root); }
     /// The panel has the keyboard: a place of it is chosen and nothing else holds the keys.
-    pub(super) fn ask_keys(&self) -> bool { self.questions.focus.is_some() && !self.focus_term && self.questions.showing && self.dialog.is_none() && !self.search_keys() }
+    pub(super) fn ask_keys(&self) -> bool { self.ask_spot().is_some() && self.questions.showing && self.dialog.is_none() }
     /// Join the loop: the root is made, watched, and read once.
     pub(super) fn ask_attach(&mut self, handle: &LoopHandle<'static, Win>) {
         self.questions.voice.attach(handle);
@@ -682,9 +678,10 @@ impl Ui {
         self.report_links();
         let session = self.ask_session();
         if session != self.questions.shown {
+            // The place with the keyboard was the old session's: the keyboard goes to the window's nodes.
+            if self.ask_spot().is_some() { self.give_keys(Holder::Window); }
             if let Some(old) = self.questions.shown.take() { self.questions.save(&old); }
             self.voice_cancel();
-            self.questions.focus = None;
             self.questions.shown = session.clone();
         }
         let open = session.as_deref().is_some_and(|s| self.questions.open_for(s));
@@ -724,29 +721,37 @@ impl Ui {
         let Some(session) = self.questions.shown.as_deref() else { return (None, None) };
         let count = self.questions.count(session);
         let open = self.questions.showing;
-        let focus = self.questions.focus.filter(|_| self.ask_keys());
+        let focus = self.ask_spot().filter(|_| self.ask_keys());
         (open.then(|| self.questions.panel(session, self.state.shown_ask(), focus, &self.gallery)), Some(button(count, open)))
     }
     /// The input method's box at the caret of the field that has the keyboard.
     pub(super) fn ask_ime(&mut self, cx: &mut Cx) {
         if !self.ask_keys() { return; }
-        let (Some(spot), Some(session)) = (self.questions.focus, self.questions.shown.clone()) else { return };
+        let (Some(spot), Some(session)) = (self.ask_spot(), self.questions.shown.clone()) else { return };
         let Some(key) = self.questions.field_key_of(&session, spot) else { return };
         let Some(field) = self.questions.field(&session, spot) else { return };
         if let Some(area) = field.ime_area(&self.root, &self.laid, key, self.state.scale120, cx) { cx.ime(Some(area)); }
     }
     /// The place with the keyboard moves to `spot`; leaving a field writes the drafts.
+    /// The change itself is the window's one (`Ui::give_keys`, `keyboard.rs`), which calls `ask_left` / `ask_entered`.
     fn ask_focus(&mut self, spot: Option<Spot>) {
-        let left_field = matches!(self.questions.focus, Some(Spot::Field(..))) && self.questions.focus != spot;
-        if left_field && let Some(s) = self.questions.shown.clone() { self.questions.save(&s); }
-        if self.questions.focus != spot { self.voice_cancel(); }
-        self.questions.focus = spot;
-        if spot.is_some() { self.focus_term = false; }
+        match spot {
+            Some(spot) => self.give_keys(Holder::Questions(spot)),
+            None => if self.ask_spot().is_some() { self.give_keys(Holder::Window); },
+        }
     }
+    /// The panel's place `spot` lost the keyboard (`Ui::give_keys`): a field left writes the drafts; a dictation into the
+    /// place ends.
+    pub(super) fn ask_left(&mut self, spot: Spot) {
+        if matches!(spot, Spot::Field(..)) && let Some(s) = self.questions.shown.clone() { self.questions.save(&s); }
+        self.voice_cancel();
+    }
+    /// A place of the panel took the keyboard from elsewhere: a dictation held over from before ends.
+    pub(super) fn ask_entered(&mut self) { self.voice_cancel(); }
     /// The keyboard goes back to the terminal (Esc, the panel closed, the last set gone); the panel stays as it is.
     fn ask_to_terminal(&mut self) {
         self.ask_focus(None);
-        if self.pane.is_some() { self.focus_term = true; }
+        self.give_keys(Holder::Terminal);
     }
     /// The button: the panel closes, or opens; opened with nothing in it, it gives the owner his first card to write in.
     fn ask_toggle(&mut self, cx: &mut Cx) -> bool {
@@ -808,7 +813,7 @@ impl Ui {
     }
     /// Tab moved the keyboard: the panel scrolls so that the place which has it is in view (the least scroll that shows it).
     fn ask_scroll_to_focus(&mut self, cx: &mut Cx) {
-        let (Some(session), Some(spot)) = (self.questions.shown.clone(), self.questions.focus) else { return };
+        let (Some(session), Some(spot)) = (self.questions.shown.clone(), self.ask_spot()) else { return };
         let Some(key) = self.questions.spot_key(&session, spot) else { return };
         let (Some(view), Some(item)) = (self.laid.get(scroll_key()), self.laid.get(key)) else { return };
         let offset = self.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default().y;
@@ -824,10 +829,10 @@ impl Ui {
         let Some(session) = self.questions.shown.clone() else { return };
         self.voice_card_gone(&session, n);
         let Some(at) = self.questions.own_mut(&session).remove(n) else { return };
-        if matches!(self.questions.focus, Some(Spot::Own(m) | Spot::OwnRemove(m)) if m == n) {
+        if matches!(self.ask_spot(), Some(Spot::Own(m) | Spot::OwnRemove(m)) if m == n) {
             let cards = self.questions.own_cards(&session);
             let next = cards.get(at).or_else(|| at.checked_sub(1).and_then(|p| cards.get(p))).map_or(Spot::OwnAdd, |c| Spot::Own(c.n));
-            self.questions.focus = Some(next);
+            self.give_keys(Holder::Questions(next));
         }
         self.questions.save(&session);
     }
@@ -884,6 +889,7 @@ impl Ui {
             Spot::Dismiss(k) => {
                 let Some(id) = self.questions.list(&session).get(k).map(|s| s.set.id.clone()) else { return false };
                 self.questions.finish(&session, &id);
+                self.ask_places_gone(&session);
                 if self.questions.count(&session) == 0 { self.ask_to_terminal(); }
             }
         }
@@ -911,6 +917,7 @@ impl Ui {
             && self.with_pane(cx, |pane, cx| pane.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text(text) }, cx)).is_some();
         if !pasted { self.toast_error(format!("Not sent: the terminal of {name} is not shown"), cx); return true; }
         self.questions.finish(&session, &id);
+        self.ask_places_gone(&session);
         if self.questions.count(&session) == 0 { self.ask_to_terminal(); }
         true
     }
@@ -936,15 +943,21 @@ impl Ui {
         if self.pane.as_ref().is_some_and(|o| o.session == session) { self.with_pane(cx, |pane, cx| pane.press_enter(cx)); }
         let id = self.questions.list(session)[k].set.id.clone();
         self.questions.finish(session, &id);
+        self.ask_places_gone(session);
         if self.questions.shown.as_deref() == Some(session) && self.questions.count(session) == 0 { self.ask_to_terminal(); }
         self.rebuild(cx);
     }
     /// The session's unit went: its sets go with its folder.
-    pub(super) fn ask_session_gone(&mut self, session: &str) { self.questions.forget(session); }
+    pub(super) fn ask_session_gone(&mut self, session: &str) { self.questions.forget(session); self.ask_places_gone(session); }
+    /// A set of the shown session, or all of them, went: the places of the panel are numbered anew, so the place that had
+    /// the keyboard no longer stands and the keyboard goes to the window's nodes.
+    fn ask_places_gone(&mut self, session: &str) {
+        if self.questions.shown.as_deref() == Some(session) && self.ask_spot().is_some() { self.give_keys(Holder::Window); }
+    }
     /// The live units at the start: the folders of the others go.
     pub(super) fn ask_live(&mut self, live: &[String]) {
         let Some(root) = self.questions.root.clone() else { return };
-        for session in store::sessions(&root).into_iter().filter(|s| !live.contains(s)) { self.questions.forget(&session); }
+        for session in store::sessions(&root).into_iter().filter(|s| !live.contains(s)) { self.questions.forget(&session); self.ask_places_gone(&session); }
     }
     /// The window leaves: every changed draft is written.
     pub(super) fn ask_flush(&mut self) { self.questions.save_all(); }
@@ -977,17 +990,17 @@ impl Ui {
     /// with the keyboard. A press elsewhere in the window takes the keyboard from the panel. True when it was taken.
     pub(super) fn ask_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
         let Some(session) = self.questions.shown.clone().filter(|_| self.questions.showing) else { return false };
-        let held = self.questions.focus.filter(|spot| self.questions.field(&session, *spot).is_some_and(|f| f.pointer.held()));
+        let held = self.ask_spot().filter(|spot| self.questions.field(&session, *spot).is_some_and(|f| f.pointer.held()));
         if self.voice_event(&session, ev, cx) { return true; }
         match ev {
             InputEvent::PointerButton { x, y, button: 0x110..=0x112, pressed: true } => {
                 let p = self.point(*x, *y);
                 let hits = rustam_tree::hit(&self.laid, p);
                 if !hits.contains(&panel_key()) {
-                    if self.questions.focus.is_some() { self.ask_focus(None); self.rebuild(cx); }
+                    if self.ask_spot().is_some() { self.ask_focus(None); self.rebuild(cx); }
                     return false;
                 }
-                self.focus_term = false;
+                self.keys_off_terminal();
                 let Some(spot) = self.questions.field_in(&session, &hits) else { return false };
                 self.ask_focus(Some(spot));
                 let (now, shift, scale) = (cx.now(), self.fields.shift(), self.state.scale120);
@@ -1011,7 +1024,7 @@ impl Ui {
                 false
             }
             InputEvent::Key { keysym, unshifted, mods, text, pressed: true, .. } if self.ask_keys() => {
-                let Some(spot) = self.questions.focus else { return false };
+                let Some(spot) = self.ask_spot() else { return false };
                 let enter = matches!(keysym, 0xff0d | 0xff8d);
                 if enter && mods.ctrl {
                     match spot.set() { Some(k) => { self.ask_send(k, cx); } None => { self.own_send(cx); } }
@@ -1044,7 +1057,7 @@ impl Ui {
                 true
             }
             InputEvent::Pasted { board, content } if self.ask_keys() => {
-                let Some(spot) = self.questions.focus.filter(|s| s.is_field()) else { return true };
+                let Some(spot) = self.ask_spot().filter(|s| s.is_field()) else { return true };
                 if self.ask_paste_other(&session, spot, *board, content, cx) { return true; }
                 if let Pasted::Text(t) = content && let Some(field) = self.questions.field_mut(&session, spot) { field.paste(t); }
                 self.questions.touch(&session, spot);
@@ -1052,7 +1065,7 @@ impl Ui {
                 true
             }
             InputEvent::Preedit { text, cursor } if self.ask_keys() => {
-                let Some(spot) = self.questions.focus.filter(|s| s.is_field()) else { return true };
+                let Some(spot) = self.ask_spot().filter(|s| s.is_field()) else { return true };
                 if let Some(field) = self.questions.field_mut(&session, spot) {
                     if text.is_empty() { field.editor.clear_preedit(); } else { field.editor.set_preedit(text, cursor.map(|c| c.0)); }
                 }
@@ -1060,7 +1073,7 @@ impl Ui {
                 true
             }
             InputEvent::Commit(t) if self.ask_keys() => {
-                let Some(spot) = self.questions.focus.filter(|s| s.is_field()) else { return true };
+                let Some(spot) = self.ask_spot().filter(|s| s.is_field()) else { return true };
                 if let Some(field) = self.questions.field_mut(&session, spot) { field.editor.commit_preedit(t); }
                 self.questions.touch(&session, spot);
                 self.rebuild(cx);
@@ -1275,7 +1288,7 @@ mod tests {
         ask(&mut r, &root, "s1", &input());
         click(&mut r, button_key());
         assert!(r.ui.laid.get(panel_key()).is_none() && r.ui.laid.get(button_key()).is_some(), "closed, the button stays");
-        assert!(r.ui.focus_term, "the keyboard goes back to the terminal");
+        assert!(r.ui.term_keys(), "the keyboard goes back to the terminal");
         click(&mut r, session_key(4));
         click(&mut r, session_key(1));
         assert!(r.ui.laid.get(panel_key()).is_none(), "closed for these sets");
@@ -1331,7 +1344,7 @@ mod tests {
         assert_eq!(r.ui.questions.count("s1"), 0);
         assert_eq!(files(&root, "s1"), 0, "both files went");
         assert!(r.ui.laid.get(panel_key()).is_none() && r.ui.laid.get(button_key()).is_some(), "the panel the set opened goes with it");
-        assert!(r.ui.focus_term, "the keyboard is the terminal's again");
+        assert!(r.ui.term_keys(), "the keyboard is the terminal's again");
     }
 
     #[test]
@@ -1339,19 +1352,19 @@ mod tests {
         let (mut r, root, sent) = window("ask-keys");
         let id = ask(&mut r, &root, "s1", &input());
         click(&mut r, field_key(&id, 0));
-        assert!(r.ui.ask_keys() && !r.ui.focus_term, "a click in a field gives it the keyboard");
+        assert!(r.ui.ask_keys() && !r.ui.term_keys(), "a click in a field gives it the keyboard");
         key(&mut r, 0x61, Some("a"), Modifiers::default());
         key(&mut r, 0xff0d, None, Modifiers::default());
         key(&mut r, 0x62, Some("b"), Modifiers::default());
         assert_eq!(r.ui.questions.list("s1")[0].cards[0].field.text(), "a\nb", "Enter is a new line in the field");
         key(&mut r, 0xff09, None, Modifiers::default());
-        assert_eq!(r.ui.questions.focus, Some(Spot::Choice(0, 1, 0)));
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Choice(0, 1, 0)));
         key(&mut r, 0x20, Some(" "), Modifiers::default());
         assert!(r.ui.questions.list("s1")[0].cards[1].chosen[0]);
         key(&mut r, 0xfe20, None, Modifiers { shift: true, ..Modifiers::default() });
-        assert_eq!(r.ui.questions.focus, Some(Spot::Field(0, 0)));
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Field(0, 0)));
         key(&mut r, 0xff1b, None, Modifiers::default());
-        assert!(r.ui.focus_term && !r.ui.ask_keys());
+        assert!(r.ui.term_keys() && !r.ui.ask_keys());
         assert!(r.ui.laid.get(panel_key()).is_some(), "Esc leaves the panel open");
         click(&mut r, option_key(&id, 0, 0));
         key(&mut r, 0xff0d, None, Modifiers { ctrl: true, ..Modifiers::default() });
@@ -1371,11 +1384,11 @@ mod tests {
         // Down to the last question's field: each place Tab gives the keyboard to is in view.
         for _ in 0..(13 * 3) {
             key(&mut r, 0xff09, None, Modifiers::default());
-            let spot = r.ui.questions.focus.unwrap();
+            let spot = r.ui.ask_spot().unwrap();
             let k = r.ui.questions.spot_key("s1", spot).unwrap();
             assert!(inside(&r, k), "{spot:?} is in view");
         }
-        assert_eq!(r.ui.questions.focus, Some(Spot::Field(0, 13)));
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Field(0, 13)));
         assert!(r.ui.state.tree.scroll.get(&scroll_key()).is_some_and(|o| o.y > 0), "the panel scrolled");
     }
 
@@ -1613,14 +1626,14 @@ mod tests {
         assert!(r.ui.laid.get(panel_key()).is_some(), "the button opens the panel without questions");
         let cards = own(&r, "s1");
         assert_eq!(cards.len(), 1, "an empty panel gives the first card by itself");
-        assert_eq!(r.ui.questions.focus, Some(Spot::Own(cards[0].0)));
-        assert!(r.ui.ask_keys() && !r.ui.focus_term, "with the keyboard in it");
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Own(cards[0].0)));
+        assert!(r.ui.ask_keys() && !r.ui.term_keys(), "with the keyboard in it");
         assert!(r.ui.laid.get(own_field_key(cards[0].0)).is_some() && r.ui.laid.get(own_add_key()).is_some() && r.ui.laid.get(own_send_key()).is_some());
         assert!(r.ui.laid.get(session_key(1).child_text("ask")).is_none(), "the row's mark is only for Claude's questions");
         key(&mut r, 0x61, Some("a"), Modifiers::default());
         assert_eq!(texts(&r, "s1"), ["a"]);
         click(&mut r, button_key());
-        assert!(r.ui.laid.get(panel_key()).is_none() && r.ui.focus_term, "and closes it");
+        assert!(r.ui.laid.get(panel_key()).is_none() && r.ui.term_keys(), "and closes it");
         click(&mut r, session_key(4));
         click(&mut r, session_key(1));
         assert!(r.ui.laid.get(panel_key()).is_none(), "closed stays closed");
@@ -1642,7 +1655,7 @@ mod tests {
         own_type(&mut r, 0, "one");
         click(&mut r, own_add_key());
         let second = own(&r, "s1")[1].0;
-        assert_eq!(r.ui.questions.focus, Some(Spot::Own(second)), "the new card takes the keyboard");
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Own(second)), "the new card takes the keyboard");
         key(&mut r, 0x62, Some("b"), Modifiers::default());
         click(&mut r, own_add_key());
         own_type(&mut r, 2, "three");
@@ -1650,10 +1663,10 @@ mod tests {
         let third = own(&r, "s1")[2].0;
         click(&mut r, own_remove_key(second));
         assert_eq!(texts(&r, "s1"), ["one", "three"], "the card of that cross goes");
-        assert_eq!(r.ui.questions.focus, Some(Spot::Own(third)), "the keyboard stays where it was");
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Own(third)), "the keyboard stays where it was");
         click(&mut r, own_remove_key(third));
         let first = own(&r, "s1")[0].0;
-        assert_eq!(r.ui.questions.focus, Some(Spot::Own(first)), "its own card gone, the keyboard goes to the one before");
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Own(first)), "its own card gone, the keyboard goes to the one before");
         // Many cards: the new one is scrolled into view.
         for _ in 0..14 { click(&mut r, own_add_key()); }
         let last = own(&r, "s1").last().unwrap().0;
@@ -1686,7 +1699,7 @@ mod tests {
         assert!(own(&r, "s1").is_empty(), "taken: the cards go");
         assert!(store::read_cards(&root, "s1").is_empty() && !root.join("s1").join("own.cards.json").exists());
         assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(own_send_key()).is_none(), "the panel stays, its section empty");
-        assert!(r.ui.focus_term, "the keyboard is the terminal's again");
+        assert!(r.ui.term_keys(), "the keyboard is the terminal's again");
         // Nothing written: Send sends nothing.
         click(&mut r, own_add_key());
         click(&mut r, own_send_key());
@@ -1738,16 +1751,16 @@ mod tests {
         assert!(r.ui.laid.get(own_key().child_text("title")).is_some(), "the cards stand under Claude's set");
         click(&mut r, field_key(&id, 2));
         let mut walk = Vec::new();
-        for _ in 0..8 { key(&mut r, 0xff09, None, Modifiers::default()); walk.push(r.ui.questions.focus); }
+        for _ in 0..8 { key(&mut r, 0xff09, None, Modifiers::default()); walk.push(r.ui.ask_spot()); }
         assert_eq!(walk, [Some(Spot::Send(0)), Some(Spot::Dismiss(0)), Some(Spot::Own(a)), Some(Spot::OwnRemove(a)), Some(Spot::Own(b)), Some(Spot::OwnRemove(b)), Some(Spot::OwnAdd), Some(Spot::OwnSend)]);
         key(&mut r, 0xff09, None, Modifiers::default());
-        assert_eq!(r.ui.questions.focus, Some(Spot::Details(0, 0)), "and round to the first place");
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Details(0, 0)), "and round to the first place");
         key(&mut r, 0xfe20, None, Modifiers { shift: true, ..Modifiers::default() });
         key(&mut r, 0xfe20, None, Modifiers { shift: true, ..Modifiers::default() });
-        assert_eq!(r.ui.questions.focus, Some(Spot::OwnAdd));
+        assert_eq!(r.ui.ask_spot(), Some(Spot::OwnAdd));
         key(&mut r, 0x20, Some(" "), Modifiers::default());
         let c = own(&r, "s1")[2].0;
-        assert_eq!(r.ui.questions.focus, Some(Spot::Own(c)), "Space on «+» presses it");
+        assert_eq!(r.ui.ask_spot(), Some(Spot::Own(c)), "Space on «+» presses it");
         // Dictation into card b; card a removed meanwhile does not take the words.
         let log = r.ui.questions.voice.fake();
         click(&mut r, own_field_key(b));

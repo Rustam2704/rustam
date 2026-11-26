@@ -525,7 +525,7 @@ impl Ui {
                 (0, 0)
             }
             ScriptAction::Type(text) => {
-                if self.focus_term { for ev in text.chars().flat_map(key_events) { self.with_pane(cx, |pane, cx| pane.event(ev, cx)); } }
+                if self.term_keys() { for ev in text.chars().flat_map(key_events) { self.with_pane(cx, |pane, cx| pane.event(ev, cx)); } }
                 (0, 0)
             }
         }

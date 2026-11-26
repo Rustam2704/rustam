@@ -333,7 +333,7 @@ impl Ui {
         let at = self.laid.get(row).map_or(Point { x: self.state.viewport.w / 4, y: self.state.viewport.h / 8 }, |row| Point { x: row.rect.x, y: row.rect.y + row.rect.h });
         self.close_menu();
         self.end_edit(true, cx);
-        self.search_blur(cx);
+        self.search_blur();
         // The modal branch dims the window by default; this one does not (a popover).
         self.state.tree.set_overlay_dim(popup_key(), Color { r: 0, g: 0, b: 0, a: 0 });
         self.state.tree.scroll.remove(&grid_key());

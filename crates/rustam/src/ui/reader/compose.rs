@@ -466,7 +466,7 @@ mod tests {
         let (plain, pictures) = cx.take_paste_asks();
         assert!(plain.is_empty() && pictures.len() == 1 && pictures[0].ticket != 0, "the composer asked, and is named: {pictures:?}");
         ui.run_script(crate::ui::script::ScriptAction::SelectSession(1), &mut cx);
-        assert!(ui.pane.is_some() && ui.focus_term, "the terminal tab is shown with the keyboard");
+        assert!(ui.pane.is_some() && ui.term_keys(), "the terminal tab is shown with the keyboard");
         let seen = |ui: &mut Ui, cx: &mut Cx| ui.with_pane(cx, |pane, _| pane.input_seen()).unwrap() + sent.borrow().len();
         let before = seen(&mut ui, &mut cx);
         ui.event(InputEvent::PasteAnswer { ticket: pictures[0].ticket, board: Board::Clipboard, content: Pasted::Text("into-the-composer".into()) }, &mut cx);

@@ -1471,12 +1471,12 @@ mod ui_tests {
         assert_eq!(ui.state.selected_project, ui.model.projects[1].id);
         ui.run_script(ScriptAction::SelectSession(0), &mut cx);
         assert_eq!(ui.state.selected_session, Some(stable_id("r1")));
-        assert!(ui.pane.is_some() && ui.focus_term, "the owner chose the row: a node, and the keyboard goes to it");
+        assert!(ui.pane.is_some() && ui.term_keys(), "the owner chose the row: a node, and the keyboard goes to it");
         assert!(w.session_event(SessionEvent::Removed("r1".into(), None)));
         assert!(!w.session_event(SessionEvent::Removed("r1".into(), None)), "a second news item changes nothing");
         assert!(ui.apply_model(w.model(now()), &mut cx));
         assert_eq!(ui.model.sessions, base.sessions);
-        assert!(ui.pane.is_none() && !ui.focus_term && ui.state.selected_session.is_none());
+        assert!(ui.pane.is_none() && !ui.term_keys() && ui.state.selected_session.is_none());
         assert!(ui.laid.get(TERM_VIEW).is_none() && ui.laid.get(super::super::overview::title_key()).is_some());
     }
     #[test]
@@ -1719,7 +1719,7 @@ mod ui_tests {
         assert!(ui.pane.as_ref().is_some_and(|open| open.pane.is_held()));
         news(&mut ui, &mut cx, &mut w, SessionEvent::Added("n1".into(), welcome("/w/pinned", Some("c-1"), Some("T"), Some(ProgramState::Running))));
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
-        assert!(ui.pane.is_some() && ui.focus_term, "chosen as by the owner: the node is taken and the keyboard goes to it");
+        assert!(ui.pane.is_some() && ui.term_keys(), "chosen as by the owner: the node is taken and the keyboard goes to it");
         let file = stored(&mut ui, &path);
         assert_eq!(file.tabs.len(), 1);
         let tab = &file.tabs[0];
@@ -1792,7 +1792,7 @@ mod ui_tests {
         assert!(ui.pane.is_some(), "the node shows the tab");
         // No action of the owner: the node is not taken from another view; the keyboard, which nothing held, goes to the
         // returned terminal as the old hub's selected page took it (`select_page` → `focus_page`).
-        assert!(ui.focus_term, "the returned tab's terminal has the keyboard");
+        assert!(ui.term_keys(), "the returned tab's terminal has the keyboard");
         // The owner chose something before the tab came up: nothing is taken from him.
         drop(ui);
         let mut w = world(vec![]);
@@ -1969,7 +1969,7 @@ mod ui_tests {
         let (mut ui, mut cx, _, reads, path) = ui_with_journal(&w, "removed", Ok(Some(rec)));
         tab_up(&mut ui, &mut cx, &mut w);
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")));
-        assert!(ui.pane.is_some() && ui.focus_term);
+        assert!(ui.pane.is_some() && ui.term_keys());
         news(&mut ui, &mut cx, &mut w, SessionEvent::Removed("n1".into(), None));
         assert_eq!(ui.state.selected_session, Some(stable_id("n1")), "the selection stays on the row");
         assert!(ui.pane.is_some(), "the node keeps the last screen (u-t3: the old hub's ended tab)");
@@ -1979,7 +1979,7 @@ mod ui_tests {
         // Another row and back: the node is gone with its screen, the tab is its card.
         click(&mut ui, &mut cx, Key::from_text("overview"));
         click(&mut ui, &mut cx, session_key(stable_id("n1")));
-        assert!(ui.pane.is_none() && !ui.focus_term, "the node is gone");
+        assert!(ui.pane.is_none() && !ui.term_keys(), "the node is gone");
         assert!(ui.laid.get(Key::from_text("dead-card")).is_some() && ui.laid.get(TERM_VIEW).is_none());
         assert_eq!(*reads.borrow(), ["n1"]);
         assert_eq!(stored(&mut ui, &path).tabs.len(), 1, "the tab stays in the file");

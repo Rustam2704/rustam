@@ -1065,7 +1065,7 @@ mod tests {
     #[test]
     fn keys_do_not_reach_the_terminal_while_a_menu_is_open() {
         let mut r = rig("keys");
-        r.ui.focus_term = true;
+        r.ui.give_keys(crate::ui::Holder::Terminal);
         open_at(&mut r, project_key(0), 100, 100);
         r.ui.event(letter(true), &mut r.cx); r.ui.event(letter(false), &mut r.cx);
         assert!(r.ui.menu.is_some() && r.ui.swallowed.is_empty(), "a key that is not the window's is taken by the menu");
@@ -1515,7 +1515,7 @@ mod tests {
         let border = "─".repeat(40);
         let screen = format!("\x1b[2J\x1b[Houtput\r\n{border}\r\n\u{276F} \r\n{border}\r\n");
         ui.run_script(ScriptAction::TermText(screen), &mut cx);
-        ui.focus_term = true;
+        ui.give_keys(crate::ui::Holder::Terminal);
         let mods = Modifiers { ctrl: true, shift: true, ..Modifiers::default() };
         ui.event(InputEvent::Key { raw: 30, keysym: 0x41, unshifted: 0x61, base: 0x61, keypad: false, text: None, mods, pressed: true, repeat: false }, &mut cx);
         assert_eq!(toast_of_ui(&ui), Some(("The input box is empty".to_string(), false)));

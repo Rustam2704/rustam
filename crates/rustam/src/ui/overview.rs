@@ -7,7 +7,7 @@
 //! - the right to write and the registry open for writing: the window's one owner, `Ui.registry` (`registry.rs`); this
 //!   page is one of its writers. With no right every control of the registry is dimmed and one line says why;
 //! - the field being edited (the title or the summary): `Ui.overview.edit`, one field. Its editor holds the text while
-//!   the field has the keyboard, so a new model does not touch it. The field is left (and saved) by Enter (title),
+//!   the field has the keyboard (`Ui::keys` is `Holder::Overview`, `keyboard.rs`), so a new model does not touch it. The field is left (and saved) by Enter (title),
 //!   a click elsewhere, another selection or the window losing the keyboard; Esc leaves the title as it was.
 //!   Saving is an event of leaving: nothing waits on a timer.
 //! - the summaries Claude is writing: `Ui.overview.summaries`, the one list of the folders whose generator runs. A folder
@@ -50,8 +50,9 @@ pub struct Edit { field: Field, project: PathBuf, editor: Editor, base: String, 
 
 #[derive(Default)]
 pub struct Overview { edit: Option<Edit>, pub summaries: Summaries }
+#[cfg(test)]
 impl Overview {
-    /// A field of the overview is being edited (it has the keyboard).
+    /// A field of the overview is being edited.
     pub(super) fn editing(&self) -> bool { self.edit.is_some() }
 }
 
@@ -435,12 +436,14 @@ impl Ui {
         editor.set_text(&shown);
         if field == Field::Title { editor.select_all(); } else { editor.move_caret(Move::TextEnd, false); }
         self.overview.edit = Some(Edit { field, project: dir, editor, base: shown, pointer: ViewPointer::default(), edge: None });
+        self.give_keys(super::Holder::Overview);
         true
     }
     /// Leave the field. With `save` its text goes to the registry, when it is a change worth writing: a title that is
     /// empty or the same, a summary that is the same, is not written.
     pub(super) fn end_edit(&mut self, save: bool, cx: &mut Cx) -> bool {
         let Some(edit) = self.overview.edit.take() else { return false };
+        if self.keys == super::Holder::Overview { self.give_keys(super::Holder::Window); }
         cx.ime(None);
         if !save { return true; }
         let text = edit.editor.text();
