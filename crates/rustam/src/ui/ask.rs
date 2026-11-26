@@ -394,7 +394,8 @@ pub fn button(count: usize, open: bool) -> Node {
     n.size.w = rustam_tree::AxisRule { rule: rustam_tree::SizeRule::Content, min: None, max: None };
     n.size.h = fixed(22.0);
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: if open { super::widgets::SELECTED } else { rustam_tree::Color { r: 0x0b, g: 0x4a, b: 0x68, a: 255 } }, hover: Some(super::widgets::CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+    // On exactly while the panel shows the questions; the count is the button's own mark of them.
+    n.style.fill = Some(super::widgets::toggle_fill(open));
     n.behave.tooltip = Some(if open { "Hide the questions" } else { "Show the questions" }.into());
     if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = TEXT; s.size = 12.0; } }
     n

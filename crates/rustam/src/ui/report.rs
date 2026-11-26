@@ -460,7 +460,8 @@ pub fn button(unread: bool, open: bool) -> Node {
     n.size.h = fixed(22.0);
     n.flex.gap = 5.0;
     n.style.padding = Edges { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 };
-    n.style.fill = Some(Fills { normal: if open { SELECTED } else { super::widgets::BUTTON_BG }, hover: Some(super::widgets::CHOSEN_HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+    // On exactly while the panel shows the reports; the dot of a new one is apart from it.
+    n.style.fill = Some(super::widgets::toggle_fill(open));
     n.behave.tooltip = Some(if open { "Hide the reports" } else if unread { "Show the reports: a new one came" } else { "Show the reports" }.into());
     if let Some(label) = n.children.first_mut() && let Kind::Leaf(Leaf::Text(spec)) = &mut label.kind { for s in &mut spec.spans { s.color = TEXT; s.size = 12.0; } }
     if unread {
@@ -883,6 +884,40 @@ mod tests {
         assert!(!r.ui.reports.unread("s1"), "shown: read");
         click(&mut r, button_key());
         assert!(!laid(&r, panel_key()) && !r.ui.state.shown_columns().0.folded, "closed: the columns are back");
+    }
+
+    /// The lead's decision (26.11, w6-cols3): «Questions» and «Reports» have one look rule — on (as a pressed toggle)
+    /// exactly while their panel is shown, off otherwise; the dot of a new report is apart from it. Before, «Questions»
+    /// was drawn brighter closed than open, and «Reports» open was barely told from closed.
+    #[test]
+    fn questions_and_reports_look_on_exactly_while_their_panel_is_shown_and_the_dot_is_apart() {
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        let on = super::super::widgets::toggle_fill(true).normal;
+        let off = super::super::widgets::toggle_fill(false).normal;
+        assert_ne!(on, off);
+        let look = |r: &Rig| {
+            let fill = |key: Key| find(&r.ui.root, key).unwrap_or_else(|| panic!("{key:?} in the bar")).style.fill.as_ref().map(|f| f.normal);
+            let shown = |panel: Key| laid(r, panel);
+            (fill(super::super::ask::button_key()) == Some(on), shown(super::super::ask::panel_key()), fill(button_key()) == Some(on), shown(panel_key()), laid(r, dot_key()))
+        };
+        let (mut r, root, _) = window("report-look");
+        // 1. Nothing open: both off.
+        assert_eq!(look(&r), (false, false, false, false, false), "nothing open");
+        // 2. The questions open: «Questions» on, «Reports» off.
+        click(&mut r, super::super::ask::button_key());
+        assert_eq!(look(&r), (true, true, false, false, false), "the questions open");
+        click(&mut r, super::super::ask::button_key());
+        assert_eq!(look(&r), (false, false, false, false, false), "the questions closed");
+        // 3. A report came in a window with no room for the panel (it gave way): both off, the dot on «Reports».
+        r.ui.state.viewport.w = 560;
+        report(&mut r, &root, "s1", &input("Night"));
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(look(&r), (false, false, false, false, true), "a new report, its panel not shown: off with the dot");
+        // 4. The reports shown: «Reports» on, the dot gone with the reading, «Questions» off.
+        click(&mut r, button_key());
+        assert_eq!(look(&r), (false, false, true, true, false), "the reports shown");
+        click(&mut r, button_key());
+        assert_eq!(look(&r), (false, false, false, false, false), "the reports closed");
     }
 
     #[test]
