@@ -63,6 +63,8 @@ pub struct Frame<'a> {
     /// What the content must draw: the frame's damage, and with no whole buffer to copy from (`front`) also what the
     /// buffer lacks. The same rectangles go to `damage_buffer` and to `finish`.
     pub damage: Vec<Rect>,
+    /// What changed in the buffer: the damage and the region whose pixels moved. These go to `damage_buffer` and `finish`.
+    pub shown: Vec<Rect>,
     /// Bytes copied into the buffer from `front` (`--stats`).
     pub present_bytes: u64,
     /// Bytes the buffer lacked outside the frame's damage (`--stats`; equals `present_bytes` once there is a `front`).
@@ -89,7 +91,9 @@ impl<B: Held> Chain<B> {
     /// free one that lacks least, or a new one made with `create` (it lacks everything). What it lacks outside the
     /// damage is copied from `front`; with no `front` it is added to the frame's damage instead. Until `finish` the
     /// buffer counts as lacking everything.
-    pub fn begin_with(&mut self, damage: &[Rect], create: impl FnOnce(Size) -> Result<B, String>) -> Result<Frame<'_>, NoBuffer> {
+    ///
+    /// `moved`: the pixels of a region move a distance down (up when negative) before the damage is drawn (`Cx::shift`).
+    pub fn begin_with(&mut self, damage: &[Rect], moved: Option<(Rect, i32)>, create: impl FnOnce(Size) -> Result<B, String>) -> Result<Frame<'_>, NoBuffer> {
         let bounds = Rect::full(self.size);
         let free = self
             .slots
@@ -107,7 +111,11 @@ impl<B: Held> Chain<B> {
                 self.slots.len() - 1
             }
         };
-        let lacks = outside(&std::mem::replace(&mut self.slots[index].stale, vec![bounds]), damage);
+        // A moved region (`moved`) is taken from the picture shown, its pixels its distance away; there is none before the
+        // first commit, and then nothing moves (the region is drawn).
+        let moved = moved.map(|(r, dy)| (r.intersect(bounds), dy)).filter(|(r, dy)| self.front.is_some() && !r.empty() && *dy != 0 && dy.abs() < r.height());
+        let covered: Vec<Rect> = damage.iter().copied().chain(moved.map(|(r, _)| r)).collect();
+        let lacks = outside(&std::mem::replace(&mut self.slots[index].stale, vec![bounds]), &covered);
         let stale_outside_bytes = lacks.iter().map(|r| r.area()).sum::<u64>() * 4;
         let stride = self.size.w as usize * 4;
         let len = stride * self.size.h as usize;
@@ -126,16 +134,22 @@ impl<B: Held> Chain<B> {
                 for r in &lacks {
                     copy_rect(dst, stride, src, *r);
                 }
+                if let Some((region, dy)) = moved { copy_moved(dst, stride, src, region, dy); }
                 present_bytes = stale_outside_bytes;
                 dst
             }
             None => {
                 damage = merge_damage(damage.into_iter().chain(lacks), bounds);
-                self.slots[index].buf.bytes().ok_or(NoBuffer::Busy)?
+                let dst = self.slots[index].buf.bytes().ok_or(NoBuffer::Busy)?;
+                // this buffer is the one shown: its own rows move
+                if let Some((region, dy)) = moved { shift_rows(dst, stride, region, dy); }
+                dst
             }
         };
+        // The compositor and the other buffers are told of the damage and the moved region; the content draws the damage.
+        let shown = merge_damage(damage.iter().copied().chain(moved.map(|(r, _)| r)), bounds);
         let target = Target { data: &mut target[..len], w: self.size.w, h: self.size.h };
-        Ok(Frame { target, index, damage, present_bytes, stale_outside_bytes })
+        Ok(Frame { target, index, damage, shown, present_bytes, stale_outside_bytes })
     }
     /// The frame drawn into buffer `index` is committed with `damage` (`Frame::damage`): it is `front` now, and every
     /// other buffer lacks the damage too.
@@ -180,8 +194,35 @@ impl Held for ShmBuffer {
 }
 impl Chain<ShmBuffer> {
     /// `begin_with` making shm buffers.
-    pub fn begin(&mut self, shm: &Shm, damage: &[Rect]) -> Result<Frame<'_>, NoBuffer> {
-        self.begin_with(damage, |size| ShmBuffer::new(shm, size))
+    pub fn begin(&mut self, shm: &Shm, damage: &[Rect], moved: Option<(Rect, i32)>) -> Result<Frame<'_>, NoBuffer> {
+        self.begin_with(damage, moved, |size| ShmBuffer::new(shm, size))
+    }
+}
+
+/// The rows of `region` in `src` land `dy` rows lower (higher when negative) in `dst`, inside the region (both rows of
+/// `stride` bytes); the rows the move uncovers are not written (the content draws them).
+fn copy_moved(dst: &mut [u8], stride: usize, src: &[u8], region: Rect, dy: i32) {
+    let (a, b) = (region.x0 as usize * 4, region.x1 as usize * 4);
+    for y in region.y0.max(region.y0 + dy)..region.y1.min(region.y1 + dy) {
+        let (to, from) = (y as usize * stride, (y - dy) as usize * stride);
+        dst[to + a..to + b].copy_from_slice(&src[from + a..from + b]);
+    }
+}
+/// The rows of `region` in `buf` (rows of `stride` bytes) move `dy` rows down (up when negative), inside the region; the
+/// rows the move uncovers keep what they held (the content draws them).
+fn shift_rows(buf: &mut [u8], stride: usize, region: Rect, dy: i32) {
+    if dy == 0 || dy.abs() >= region.height() {
+        return;
+    }
+    let (a, b) = (region.x0 as usize * 4, region.x1 as usize * 4);
+    let mut row = |y: i32| {
+        let (to, from) = (y as usize * stride, (y - dy) as usize * stride);
+        buf.copy_within(from + a..from + b, to + a);
+    };
+    if dy > 0 {
+        for y in (region.y0 + dy..region.y1).rev() { row(y); }
+    } else {
+        for y in region.y0..region.y1 + dy { row(y); }
     }
 }
 
@@ -296,7 +337,7 @@ mod tests {
             if pending.is_empty() {
                 continue;
             }
-            let frame = match chain.begin_with(&pending, maker(&held)) {
+            let frame = match chain.begin_with(&pending, None, maker(&held)) {
                 Ok(frame) => frame,
                 Err(NoBuffer::Busy) => {
                     assert_eq!(policy, Policy::Random, "{policy:?} pass {pass}: a free buffer");
@@ -305,7 +346,7 @@ mod tests {
                 }
                 Err(NoBuffer::Create(e)) => panic!("{e}"),
             };
-            let Frame { target, index, damage, present_bytes, stale_outside_bytes } = frame;
+            let Frame { target, index, damage, present_bytes, stale_outside_bytes, .. } = frame;
             let inside = |x: usize, y: usize| damage.iter().any(|r| (r.x0..r.x1).contains(&(x as i32)) && (r.y0..r.y1).contains(&(y as i32)));
             for i in 0..w * size.h as usize {
                 let (x, y) = (i % w, i / w);
@@ -388,17 +429,17 @@ mod tests {
         let held = Rc::new(RefCell::new(Vec::new()));
         let full = Rect::full(size);
         for _ in 0..MAX_BUFFERS {
-            let f = chain.begin_with(&[full], maker(&held)).expect("a buffer");
+            let f = chain.begin_with(&[full], None, maker(&held)).expect("a buffer");
             let index = f.index;
             f.target.data.fill(index as u8);
             chain.finish(index, &[full]);
             held.borrow_mut()[index] = true;
         }
         let r = Rect::new(1, 1, 2, 2);
-        assert!(matches!(chain.begin_with(&[r], maker(&held)), Err(NoBuffer::Busy)));
+        assert!(matches!(chain.begin_with(&[r], None, maker(&held)), Err(NoBuffer::Busy)));
         assert_eq!(chain.slots.len(), MAX_BUFFERS);
         held.borrow_mut()[3] = false;
-        let f = chain.begin_with(&[r], maker(&held)).expect("the released buffer");
+        let f = chain.begin_with(&[r], None, maker(&held)).expect("the released buffer");
         assert_eq!((f.index, f.damage.as_slice()), (3, &[r][..]));
         assert_eq!(f.present_bytes, 4 * (12 - 1), "all but the pixel the frame draws, from the buffer shown (5)");
         assert!(f.target.data[..4].iter().all(|&b| b == 5));
@@ -411,9 +452,38 @@ mod tests {
         let size = Size { w: 5, h: 4 };
         let mut chain: Chain<FakeBuf> = Chain::new(size).expect("a chain");
         let held = Rc::new(RefCell::new(Vec::new()));
-        let f = chain.begin_with(&[Rect::new(1, 1, 2, 2)], maker(&held)).expect("a buffer");
+        let f = chain.begin_with(&[Rect::new(1, 1, 2, 2)], None, maker(&held)).expect("a buffer");
         assert_eq!(f.damage, vec![Rect::full(size)]);
         assert_eq!(f.present_bytes, 0);
+    }
+
+    /// A moved region: the buffer, caught up from the one shown, has the region's rows moved by the distance; the content
+    /// draws only the strip the move uncovered, and the compositor and the other buffers are told of the whole region.
+    #[test]
+    fn a_moved_region_is_shifted_in_the_buffer_and_only_its_uncovered_strip_is_drawn() {
+        let size = Size { w: 4, h: 6 };
+        let mut chain: Chain<FakeBuf> = Chain::new(size).expect("a chain");
+        let held = Rc::new(RefCell::new(Vec::new()));
+        let full = Rect::full(size);
+        // the picture: row y holds the value y (the region is rows 1..5, columns 1..3)
+        let f = chain.begin_with(&[full], None, maker(&held)).expect("a buffer");
+        let index = f.index;
+        for (i, px) in f.target.data.chunks_mut(4).enumerate() { px.fill((i / 4) as u8); }
+        chain.finish(index, &[full]);
+        held.borrow_mut()[index] = true;
+        let region = Rect::new(1, 1, 3, 5);
+        let strip = Rect::new(1, 1, 3, 3);
+        let f = chain.begin_with(&[strip], Some((region, 2)), maker(&held)).expect("the other buffer");
+        assert_ne!(f.index, index);
+        assert_eq!(f.damage, vec![strip], "the content draws the uncovered strip only");
+        assert_eq!(f.shown, vec![region], "the compositor is told of the region");
+        let at = |x: usize, y: usize| f.target.data[(y * 4 + x) * 4];
+        assert_eq!((at(1, 3), at(2, 4)), (1, 2), "rows 1 and 2 of the region moved two rows down");
+        assert_eq!((at(0, 3), at(3, 4), at(1, 5)), (3, 4, 5), "outside the region nothing moved");
+        // with no buffer shown to catch up from, nothing moves: the region is drawn whole
+        let mut fresh: Chain<FakeBuf> = Chain::new(size).expect("a chain");
+        let f = fresh.begin_with(&[strip], Some((region, 2)), maker(&Rc::new(RefCell::new(Vec::new())))).expect("a buffer");
+        assert_eq!(f.damage, vec![full]);
     }
 
     #[test]
