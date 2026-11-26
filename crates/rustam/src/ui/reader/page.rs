@@ -896,6 +896,7 @@ mod tests {
         ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts, 120), &marks);
         let (mut events, mut paints, mut areas) = (Vec::new(), Vec::new(), Vec::new());
         for _ in 0..50 {
+            let measured = ready_of(&ui).measured;
             let at = Instant::now();
             wheel(&mut ui, &mut cx, -1.0);
             events.push(at.elapsed().as_secs_f64() * 1000.0);
@@ -909,8 +910,15 @@ mod tests {
                 let rows: Vec<i32> = if dy > 0 { (r.y0 + dy..r.y1).rev().collect() } else { (r.y0..r.y1 + dy).collect() };
                 for y in rows { let (to, from) = (y as usize * stride, (y - dy) as usize * stride); frame.copy_within(from + a..from + b, to + a); }
             }
+            let made = ui.painted.made();
             ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts, 120), &marks);
             paints.push(at.elapsed().as_secs_f64() * 1000.0);
+            // A step over a frame's time: what it laid out and measured, and the text it brought in.
+            if events.last().unwrap() + paints.last().unwrap() > 16.0 {
+                let bytes: usize = ready_of(&ui).frame.paras.iter().map(|p| p.spec.spans.iter().map(|s| s.text.len()).sum::<usize>()).sum();
+                eprintln!("scroll-bench slow step {}: event {:.1} ms, paint {:.1} ms, painter layouts {}, measured {}, marked {} px, text in view {bytes} B",
+                    events.len(), events.last().unwrap(), paints.last().unwrap(), ui.painted.made() - made, ready_of(&ui).measured - measured, areas.last().unwrap());
+            }
         }
         let sum: Vec<f64> = events.iter().zip(&paints).map(|(a, b)| a + b).collect();
         let report = |name: &str, v: &[f64]| { let mut s = v.to_vec(); s.sort_by(f64::total_cmp); eprintln!("scroll-bench {name}: median {:.2} ms, worst {:.2} ms", s[s.len() / 2], s[s.len() - 1]); };
