@@ -156,7 +156,8 @@ impl Voice {
         let mut line = Node::new(key.child_text("line"), Kind::Col);
         line.size.w = fill(); line.size.h = fill();
         line.flex.justify = Justify::End;
-        line.style.padding = Edges { left: PAD_X, top: 0.0, right: PAD_X, bottom: 2.0 };
+        // Clear of the focus ring (2 points) by one point.
+        line.style.padding = Edges { left: PAD_X, top: 0.0, right: PAD_X, bottom: 3.0 };
         line.behave.no_pointer = true;
         line.children.push(track);
         let mut stack = Node::new(key, Kind::Stack);
