@@ -16,7 +16,7 @@
 //!   the Settings dialog itself, so there the toast is drawn over the page (`Ui::compose`).
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-use rustam_tree::{Align, Anchor, Behave, Color, Cursor, Edges, Fills, Key, Kind, Leaf, Measure, Node, Overlay, Point, RectPx, Side, Span, Stroke, TextSpec, logical_px};
+use rustam_tree::{Align, Anchor, Behave, Cursor, Edges, Fills, Key, Kind, Leaf, Measure, Node, Overlay, Point, RectPx, Side, Span, Stroke, TextSpec, logical_px};
 use super::text::rgba;
 use super::widgets::{TEXT, fixed, text};
 
@@ -191,8 +191,11 @@ impl Toasts {
             b.flex.align = Align::Center;
             b.style.radius = 6.0;
             b.style.padding = Edges { left: BUTTON_PAD, top: 4.0, right: BUTTON_PAD, bottom: 4.0 };
-            let white = |a: u8| Color { r: 255, g: 255, b: 255, a };
-            b.style.fill = Some(Fills { normal: white(24), hover: Some(white(44)), pressed: Some(white(64)), disabled: None, selected: None });
+            // The look of the window's other buttons (a dialog's plain button): its ground, its edge and the same fill
+            // under the pointer and pressed, so the button lights up as they do.
+            use super::widgets::{BUTTON_BG, EDGE, HOVER, PRESSED};
+            b.style.fill = Some(Fills { normal: BUTTON_BG, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+            b.style.stroke = Some(Stroke { color: EDGE, width: 1.0 });
             b.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
             b.children.push(text(toast_button_key().child_text("label"), button.label.as_str(), TEXT, 13.0, false));
             n.children.push(b);
@@ -382,6 +385,24 @@ mod tests {
         assert_eq!(ui.toasts.button(), Some("OK"));
         ui.run_script(parse_script("toast-button").unwrap().remove(0), &mut cx);
         assert!(!ui.toasts.is_shown());
+    }
+    /// The owner's case (26.11): the pointer on the toast's button lights it up as the window's other buttons (the theme's
+    /// fill under the pointer, the dialog button's look), and the button's place is painted again.
+    #[test]
+    fn the_button_under_the_pointer_lights_up_as_the_window_buttons() {
+        let (mut ui, mut cx) = ui();
+        ui.toast_button_with("1 question from far", false, Some(ToastButton { label: "Show".into(), action: Box::new(|_, _| {}) }), &mut cx);
+        let full = Rect::new(0, 0, 1405, 942);
+        cx.take_marks(full);
+        let button = ui.laid.get(toast_button_key()).expect("the button is laid out").rect;
+        ui.event(InputEvent::PointerMove { x: f64::from(button.x + button.w / 2), y: f64::from(button.y + button.h / 2) }, &mut cx);
+        assert_eq!(ui.state.tree.hover, Some(toast_button_key()));
+        assert!(cx.take_marks(full).iter().any(|m| m.x0 <= button.x && m.x1 >= button.right() && m.y0 <= button.y && m.y1 >= button.bottom()), "the button is painted again");
+        let dialog = crate::ui::dialog::button_with(Key::from_text("b"), "Show", false, false);
+        let fill = |n: &Node| n.style.fill.as_ref().map(|f| (f.normal, f.hover, f.pressed));
+        let ours = ui.toasts.branch(RectPx { x: 0, y: 0, w: 800, h: 600 }, 120).unwrap().children.into_iter().find(|n| n.key == toast_button_key()).unwrap();
+        assert_eq!(fill(&ours), fill(&dialog), "the window's button look");
+        assert_eq!(ours.style.fill.as_ref().and_then(|f| f.hover), Some(crate::ui::widgets::HOVER));
     }
     #[test]
     fn a_config_problem_is_a_toast_with_ok_for_eight_seconds() {
