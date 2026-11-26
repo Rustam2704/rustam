@@ -166,7 +166,7 @@ impl Painter for CanvasPainter<'_, '_> {
             square(self.canvas, clip, (x0, y0), side, pixmap, opacity);
             return;
         }
-        if spec.source == ImageSource::Raster(super::card_screen::SCREEN_ASSET) {
+        if super::card_screen::is_screen(&spec.source) {
             // The last screen of the shown card: its pixels into the node's box (the view sized the box to the picture or
             // to the room, keeping the aspect).
             if let Some(pixmap) = self.card_screen { self.canvas.with_clip(clip, |canvas| canvas.blend_picture(app_rect(rect), pixmap, opacity)); }
