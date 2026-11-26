@@ -634,7 +634,7 @@ impl Ui {
     pub(super) fn closed_reports(&self, session: &str) -> Vec<&Report> {
         let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session))
             .or_else(|| self.model.sessions.iter().find(|s| Some(s.id) == self.state.selected_session && s.project_id == self.state.selected_project));
-        let Some(dir) = row.and_then(|row| self.model.projects.iter().find(|p| p.id == row.project_id)).map(|p| p.dir.to_string_lossy().into_owned()) else { return Vec::new() };
+        let Some(dir) = row.and_then(|row| self.model.projects.iter().find(|p| p.id == row.project_id)).map(|p| p.dir.to_string_lossy().into_owned()).filter(|d| !d.is_empty()) else { return Vec::new() };
         let tabbed = |s: &str| s == session || self.state.held.as_ref().is_some_and(|h| h.session == s)
             || self.model.sessions.iter().any(|r| r.terminal.as_deref() == Some(s) || r.card.as_ref().is_some_and(|c| c.session == s));
         let mut out: Vec<&Report> = self.reports.lists.iter().filter(|(s, _)| !tabbed(s)).flat_map(|(_, list)| list.iter())
@@ -669,7 +669,7 @@ impl Ui {
         let sessions: Vec<String> = self.reports.unchecked.iter().cloned().collect();
         for session in sessions {
             let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str()));
-            let from_tab = row.map(|row| (row.claude.clone(), self.model.projects.iter().find(|p| p.id == row.project_id).map(|p| p.dir.to_string_lossy().into_owned())));
+            let from_tab = row.map(|row| (row.claude.clone(), self.model.projects.iter().find(|p| p.id == row.project_id).map(|p| p.dir.to_string_lossy().into_owned()).filter(|d| !d.is_empty())));
             let known = match from_tab {
                 Some(known) => known,
                 None => match self.reports.journal.get(&session) {
