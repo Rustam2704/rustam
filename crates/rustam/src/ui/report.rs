@@ -47,6 +47,8 @@ pub fn images_key(id: &str, s: usize) -> Key { section_key(id, s).child_text("im
 fn archive_key() -> Key { Key::from_text("report-archive") }
 /// The line under the panel's head that leads to the «Archive» («N older reports ↓»).
 fn older_key() -> Key { Key::from_text("report-older") }
+/// The folded band of the reports of the project's closed tabs («From closed tabs»).
+fn closed_key() -> Key { Key::from_text("report-closed") }
 /// The dot of the button while the session has a report the owner has not seen.
 pub fn dot_key() -> Key { button_key().child_text("dot") }
 
@@ -67,6 +69,8 @@ pub struct Reports {
     expanded: BTreeSet<String>,
     /// The sessions whose «Archive» is unfolded.
     archive: BTreeSet<String>,
+    /// The sessions whose band «From closed tabs» is unfolded.
+    closed_open: BTreeSet<String>,
     /// The panel stands right of the terminal at this layout (`Ui::report_prepare`).
     pub(super) showing: bool,
     /// The links of the last built panel by their keys.
@@ -403,7 +407,7 @@ impl Reports {
         node
     }
     /// The panel of the session's reports, `width` logical points wide.
-    fn panel(&self, session: &str, width: f32, gallery: &Gallery) -> Node {
+    fn panel(&self, session: &str, closed: &[&Report], width: f32, gallery: &Gallery) -> Node {
         self.links.borrow_mut().clear();
         let mut head = Node::new(Key::from_text("report-head"), Kind::Row);
         head.size.w = fill(); head.size.h = fixed(40.0);
@@ -438,6 +442,21 @@ impl Reports {
                     if open { for report in older.iter().rev() { content.children.push(self.card(session, report, gallery)); } }
                 }
             }
+        }
+        // The reports of the project's closed tabs that ran no Claude Code (one that did is read in the reader of its
+        // conversation): folded under their band, each card as in its own session's panel.
+        if !closed.is_empty() {
+            let open = self.closed_open.contains(session);
+            let mut band = Node::new(closed_key(), Kind::Row);
+            band.size.w = fill();
+            band.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
+            band.style.padding = Edges { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 };
+            band.style.radius = 4.0;
+            band.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+            band.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { "Fold the reports of closed tabs" } else { "Show the reports of this project's closed tabs" }.into()), ..Behave::default() };
+            band.children.push(text(closed_key().child_text("label"), format!("{} From closed tabs ({})", if open { "▾" } else { "▸" }, closed.len()), MUTED, 12.0, true));
+            content.children.push(band);
+            if open { for report in closed { content.children.push(self.card(&report.session, report, gallery)); } }
         }
         let mut scroll = Node::new(scroll_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
         scroll.size.w = fill(); scroll.size.h = fill();
@@ -596,7 +615,7 @@ impl Ui {
     pub(super) fn right_parts(&self) -> (Option<Node>, Vec<Node>) {
         let (questions, ask_button) = self.ask_parts();
         let Some(session) = self.questions.shown_session() else { return (questions, ask_button.into_iter().collect()) };
-        let reports = self.reports.showing.then(|| self.reports.panel(session, self.state.shown_ask(), &self.gallery));
+        let reports = self.reports.showing.then(|| self.reports.panel(session, &self.closed_reports(session), self.state.shown_ask(), &self.gallery));
         // A tab whose program ended (its held screen or its card) asks nothing any more: its bar has «Reports» alone, while
         // it has reports; so has the reader of the conversation a session with reports ran. An open panel the window had no
         // room for keeps its buttons as they are: a click on one is the owner's asking, and it stands.
@@ -605,6 +624,21 @@ impl Ui {
             return (reports, has.then(|| button(self.reports.unread(session), self.reports.showing)).into_iter().collect());
         }
         (questions.or(reports), self.right_buttons(session, ask_button))
+    }
+    /// The reports of the closed tabs of the shown session's project, newest first: written in a session that ran no
+    /// Claude Code (by their origin, or the journal for an old one) in this project's folder, whose tab is gone (no live
+    /// tab, no ended tab and no held screen is that session's).
+    pub(super) fn closed_reports(&self, session: &str) -> Vec<&Report> {
+        let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session))
+            .or_else(|| self.model.sessions.iter().find(|s| Some(s.id) == self.state.selected_session && s.project_id == self.state.selected_project));
+        let Some(dir) = row.and_then(|row| self.model.projects.iter().find(|p| p.id == row.project_id)).map(|p| p.dir.to_string_lossy().into_owned()) else { return Vec::new() };
+        let tabbed = |s: &str| s == session || self.state.held.as_ref().is_some_and(|h| h.session == s)
+            || self.model.sessions.iter().any(|r| r.terminal.as_deref() == Some(s) || r.card.as_ref().is_some_and(|c| c.session == s));
+        let mut out: Vec<&Report> = self.reports.lists.iter().filter(|(s, _)| !tabbed(s)).flat_map(|(_, list)| list.iter())
+            .filter(|r| self.reports.conversation_of(r).is_none() && r.input.origin.as_ref().and_then(|o| o.project.as_deref()) == Some(dir.as_str()))
+            .collect();
+        out.sort_by(|a, b| b.id.cmp(&a.id));
+        out
     }
     /// The session of an ended tab the selected row stands for: the one whose last screen the tab holds (`view::holds`),
     /// or, with no screen held, the one its card names (a tab without a record of its conversation shows the card).
@@ -698,8 +732,10 @@ impl Ui {
         let Some(session) = self.questions.shown_session().filter(|_| self.reports.showing) else { return Vec::new() };
         let r = &self.reports;
         let archive = r.archive.contains(session);
+        let closed = if r.closed_open.contains(session) { self.closed_reports(session) } else { Vec::new() };
         r.list(session).iter()
             .filter(|x| !r.archived(session, &x.id) || archive && r.expanded.contains(&x.id))
+            .chain(closed.into_iter().filter(|x| r.unfolded(&x.session, &x.id)))
             .flat_map(|x| x.input.sections.iter().enumerate().filter(|(s, _)| r.section_open(x, *s)).flat_map(|(_, sec)| sec.images.iter().map(PathBuf::from)))
             .collect()
     }
@@ -815,16 +851,24 @@ impl Ui {
         }
         let link = self.reports.links.borrow().get(&key).cloned();
         if let Some(target) = link { self.reports.open_link(&target); return Some(false); }
-        let reports: Vec<(String, usize)> = self.reports.list(&session).iter().map(|r| (r.id.clone(), r.input.sections.len())).collect();
-        for (id, sections) in &reports {
-            if key == remove_key(id) { self.reports.remove(&session, id); return Some(true); }
-            if key == title_key(id) && self.reports.archived(&session, id) {
+        if key == closed_key() {
+            if !self.reports.closed_open.remove(&session) { self.reports.closed_open.insert(session); }
+            return Some(true);
+        }
+        // The session's own reports, and those of the closed tabs while their band is unfolded: each by its own session.
+        let mut reports: Vec<(String, String, usize)> = self.reports.list(&session).iter().map(|r| (r.session.clone(), r.id.clone(), r.input.sections.len())).collect();
+        if self.reports.closed_open.contains(&session) {
+            reports.extend(self.closed_reports(&session).iter().map(|r| (r.session.clone(), r.id.clone(), r.input.sections.len())));
+        }
+        for (session, id, sections) in &reports {
+            if key == remove_key(id) { self.reports.remove(session, id); return Some(true); }
+            if key == title_key(id) && self.reports.archived(session, id) {
                 if !self.reports.expanded.remove(id) { self.reports.expanded.insert(id.clone()); }
                 return Some(true);
             }
             for s in 0..*sections {
                 if key == heading_key(id, s) { self.reports.flip(id, s); return Some(true); }
-                let images = self.reports.list(&session).iter().find(|r| &r.id == id).and_then(|r| r.input.sections.get(s)).map(|sec| sec.images.clone()).unwrap_or_default();
+                let images = self.reports.list(session).iter().find(|r| &r.id == id).and_then(|r| r.input.sections.get(s)).map(|sec| sec.images.clone()).unwrap_or_default();
                 if let Some(i) = super::gallery::hit(images_key(id, s), key, images.len()) {
                     self.gallery_open(images.into_iter().map(PathBuf::from).collect(), i, cx);
                     return Some(true);
@@ -1240,6 +1284,39 @@ mod tests {
         r.ui.choose_session(7, &mut r.cx);
         assert_eq!(asked.borrow().iter().filter(|s| *s == "gone-1").count(), 1, "the journal is asked once per session");
     }
+    /// A report of a session without Claude Code outlives its tab (hour-crit-04 B3): its origin, completed from the live
+    /// tab, names the project; once the tab is closed, every tab of that project shows it in its panel under the folded
+    /// band «From closed tabs», and a click unfolds it. A closed Claude Code session's report is not there (its
+    /// conversation's reader shows it), nor one of another project.
+    #[test]
+    fn the_reports_of_a_closed_tab_without_claude_code_stand_in_the_project_s_other_tabs() {
+        let (mut r, root, _) = window("report-closed");
+        let mut model = r.ui.model.clone();
+        let tab = |id: u64, terminal: &str, claude: Option<&str>| SessionRow { id, name: format!("t{id}"), terminal: Some(terminal.into()), claude: claude.map(Into::into), ..model.sessions[0].clone() };
+        model.sessions.extend([tab(9, "s9", None), tab(10, "s10", Some("c-10"))]);
+        r.ui.apply_model(model, &mut r.cx);
+        let shell = report(&mut r, &root, "s9", &input("From a shell"));
+        let claude = report(&mut r, &root, "s10", &input("From Claude Code"));
+        r.ui.report_links();
+        let dir = r.ui.model.projects.iter().find(|p| p.id == r.ui.model.sessions[0].project_id).unwrap().dir.to_string_lossy().into_owned();
+        let origin = store::read_reports(&root, "s9").0[0].input.origin.clone();
+        assert_eq!(origin, Some(Origin { session: "s9".into(), conversation: None, project: Some(dir), checked: true }), "the live tab gives the project");
+        assert_eq!(store::read_reports(&root, "s10").0[0].input.origin.as_ref().and_then(|o| o.conversation.as_deref()), Some("c-10"));
+        // Both tabs are closed.
+        let mut model = r.ui.model.clone();
+        model.sessions.retain(|s| s.id != 9 && s.id != 10);
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.choose_session(4, &mut r.cx);
+        if !laid(&r, panel_key()) { assert_eq!(r.ui.report_click(button_key(), &mut r.cx), Some(true)); r.ui.rebuild(&mut r.cx); }
+        assert!(laid(&r, panel_key()) && laid(&r, closed_key()), "the shell tab of the same project has the band");
+        assert!(!laid(&r, title_key(&shell)), "folded");
+        assert_eq!(r.ui.report_click(closed_key(), &mut r.cx), Some(true));
+        r.ui.rebuild(&mut r.cx);
+        assert!(laid(&r, title_key(&shell)) && !laid(&r, title_key(&claude)), "unfolded: the shell's report, not Claude Code's");
+        assert_eq!(r.ui.report_click(remove_key(&shell), &mut r.cx), Some(true));
+        r.ui.rebuild(&mut r.cx);
+        assert!(store::read_reports(&root, "s9").0.is_empty() && !laid(&r, closed_key()), "«×» removes it, by its own session");
+    }
     /// One selection in the window (hour-crit-04 B1): text selected in the panel, then a press in the reader beside it
     /// (where the owner selects next) or a key that goes to it (Ctrl+A selects its conversation): Ctrl+C no longer copies
     /// the report's text, the panel lets it go and draws none. Ctrl+C itself and Ctrl alone keep it.
@@ -1315,7 +1392,7 @@ mod tests {
         let id = report(&mut r, &root, "s1", &long);
         let gallery = Gallery::default();
         for width in [240.0_f32, 380.0] {
-            let panel = r.ui.reports.panel("s1", width, &gallery);
+            let panel = r.ui.reports.panel("s1", &[], width, &gallery);
             let mut top = Node::new(Key::from_text("narrow-root"), Kind::Row);
             top.flex.align = Align::Start;
             top.children.push(panel);

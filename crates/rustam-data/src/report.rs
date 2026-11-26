@@ -162,10 +162,16 @@ type Stamp = (u64, Option<SystemTime>);
 /// The reader of the store that keeps what it read: each report file with its stamp, so the next read of a session reads
 /// only the files that are new or changed (an origin written into a report, a report rewritten) and lists the folder
 /// for the rest.
-pub struct Scanner { root: PathBuf, known: HashMap<String, BTreeMap<String, (Stamp, Input)>>, #[cfg(test)] pub reads: usize }
+pub struct Scanner { root: PathBuf, known: HashMap<String, BTreeMap<String, (Stamp, Input)>> }
+
+#[cfg(test)]
+thread_local! {
+    /// The report files read on this thread (the tests' count).
+    static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 impl Scanner {
-    pub fn new(root: PathBuf) -> Self { Self { root, known: HashMap::new(), #[cfg(test)] reads: 0 } }
+    pub fn new(root: PathBuf) -> Self { Self { root, known: HashMap::new() } }
     /// The session's reports now, sorted by id, and a line `"<path>: <reason>"` for each file that is not a valid report.
     pub fn session(&mut self, session: &str) -> (Vec<Report>, Vec<String>) {
         let (mut reports, mut log) = (Vec::new(), Vec::new());
@@ -191,7 +197,7 @@ impl Scanner {
             let input = match old.get(&id) {
                 Some((was, input)) if *was == stamp => input.clone(),
                 _ => {
-                    #[cfg(test)] { self.reads += 1; }
+                    #[cfg(test)] READS.with(|n| n.set(n.get() + 1));
                     let path = dir.join(format!("{id}.json"));
                     match fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| parse_input(&bytes)) {
                         Ok(input) => input,
@@ -353,6 +359,56 @@ mod tests {
         names
     }
     fn ids(reports: &[Report]) -> Vec<&str> { reports.iter().map(|r| r.id.as_str()).collect() }
+
+    fn reads() -> usize { READS.with(std::cell::Cell::get) }
+
+    /// A change reads only the files that changed: the folder is listed, a file with the stamp it had is not read again.
+    /// An origin written into a report is read back, and a report without one (written before origins) still reads.
+    #[test]
+    fn a_second_read_of_a_session_reads_only_its_new_and_changed_files() {
+        let dir = TestDir::new("report-scan", "store");
+        let root = dir.join("report");
+        let ids: Vec<String> = (0..3).map(|i| write_report(&root, "s1", &input(), at(1_000 + i)).unwrap()).collect();
+        let mut scan = Scanner::new(root.clone());
+        let before = reads();
+        assert_eq!(scan.session("s1").0.len(), 3);
+        assert_eq!(reads() - before, 3, "the first read reads each file");
+        let before = reads();
+        mark_read(&root, "s1", &ids[0]).unwrap();
+        let (reports, _) = scan.session("s1");
+        assert_eq!((reads() - before, reports[0].read), (0, true), "nothing changed but a mark: no file is read, the mark is seen");
+        let origin = Origin { session: "s1".into(), conversation: Some("c-1".into()), project: Some("/w/p".into()), checked: true };
+        write_origin(&root, "s1", &ids[1], origin.clone()).unwrap();
+        write_report(&root, "s1", &input(), at(2_000)).unwrap();
+        let before = reads();
+        let (reports, _) = scan.session("s1");
+        assert_eq!(reads() - before, 2, "the report with its origin written and the new one");
+        assert_eq!((reports.len(), reports[1].input.origin.as_ref()), (4, Some(&origin)));
+        assert_eq!(reports[0].input.origin, None, "a report without an origin reads as before");
+        remove_report(&root, "s1", &ids[2]).unwrap();
+        assert_eq!(scan.session("s1").0.len(), 3, "a removed one is gone from the next read");
+    }
+
+    /// The window's start with 200 reports: the worker reads them all on its own thread and gives them to the loop as
+    /// events; the loop's thread reads no file.
+    #[test]
+    fn the_worker_reads_200_reports_off_the_loop_thread() {
+        let dir = TestDir::new("report-worker", "store");
+        let root = dir.join("report");
+        for i in 0..200u64 { write_report(&root, &format!("s{}", i % 10), &input(), at(1_000 + i)).unwrap(); }
+        let mut lp: EventLoop<()> = EventLoop::try_new().unwrap();
+        let got: Rc<RefCell<Vec<Read>>> = Rc::default();
+        let sink = got.clone();
+        let worker = Worker::spawn(&lp.handle(), root.clone(), move |read| sink.borrow_mut().push(read)).unwrap();
+        let before = reads();
+        worker.send(Job::Start);
+        let until = Instant::now() + Duration::from_secs(20);
+        while got.borrow().len() < 10 && Instant::now() < until { lp.dispatch(Some(Duration::from_millis(50)), &mut ()).unwrap(); }
+        let got = got.borrow();
+        assert_eq!(got.len(), 10, "one read per session");
+        assert!(got.iter().all(|r| r.start && r.reports.len() == 20));
+        assert_eq!(reads() - before, 0, "the loop's thread read no report");
+    }
 
     #[test]
     fn parse_good_and_minimal_input() {
