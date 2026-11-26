@@ -128,7 +128,7 @@ mod tests {
             // Holds the connection open and reads nothing more until the caller has given up.
             let _ = wait.recv();
         });
-        let big = Message::Paste(rustam_proto::Paste { id: 1, text: "x".repeat(8 * 1024 * 1024), wait: false });
+        let big = Message::Paste(rustam_proto::Paste { id: 1, text: "x".repeat(8 * 1024 * 1024), wait: false, terminal: false });
         let started = Instant::now();
         let error = request_until_in(&runtime, "abc123def456", big, Duration::from_millis(300), |_| true).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());

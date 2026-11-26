@@ -338,13 +338,13 @@ mod tests {
         let files = files_in(&dir);
         assert_eq!(files.len(), 1);
         let text = format!("{} ", shell_quote(&files[0]));
-        assert_eq!(*sent.borrow(), [("sample-tab".to_owned(), rustam_proto::frame::Message::Paste(rustam_proto::Paste { id: 1, text, wait: false }))]);
+        assert_eq!(*sent.borrow(), [("sample-tab".to_owned(), rustam_proto::frame::Message::Paste(rustam_proto::Paste { id: 1, text, wait: false, terminal: true }))], "into the terminal, as the shown node pastes it");
         assert_eq!(ui.toasts.current(), None);
         ui.reader.save_for_terminal("gone".into(), "image/png".into(), png(8, 8));
         ui.reader_wake(&mut cx);
         assert_eq!(sent.borrow().len(), 1, "nothing for a session that is gone");
         let file = files_in(&dir).into_iter().find(|f| *f != files[0]).expect("the second picture was saved");
-        assert_eq!(ui.toasts.current(), Some((format!("The picture was not pasted: its session has ended (saved as {})", file.display()).as_str(), true)));
+        assert_eq!(ui.toasts.current(), Some((format!("The paste did not reach its tab: its tab is closed (the picture is saved as {})", file.display()).as_str(), true)));
     }
     #[test]
     fn editing_the_path_hides_its_thumbnail_and_the_text_carries_it() {

@@ -102,6 +102,11 @@ impl Pastes {
             step.answers.push((from, refused(paste.id, EXITED)));
             return step;
         }
+        if paste.terminal {
+            step.bytes = paste_bytes(&paste.text, core);
+            step.answers.push((from, done(paste.id)));
+            return step;
+        }
         if !paste.wait {
             match into_input(core, &paste.text, actions) {
                 Some(bytes) => {
@@ -185,7 +190,21 @@ mod tests {
         core.feed(b"\x1b[2J\x1b[Hjust a shell $ ");
     }
     fn ask(text: &str, wait: bool) -> Paste {
-        Paste { id: 5, text: text.into(), wait }
+        Paste { id: 5, text: text.into(), wait, terminal: false }
+    }
+    /// A paste for the terminal of a tab the window does not show goes in whatever is on screen (a shell here), framed
+    /// when the program asked for bracketed paste, as the shown node's own paste; it never waits.
+    #[test]
+    fn a_terminal_paste_goes_into_a_shell_as_the_shown_node_would_paste_it() {
+        let (mut c, mut a, mut p) = (core(), Vec::new(), Pastes::default());
+        shell(&mut c);
+        let step = p.ask(VIEW, Paste { id: 4, text: "echo hi\n".into(), wait: false, terminal: true }, &mut c, &mut a, false, Instant::now());
+        assert_eq!(step.bytes, paste_bytes("echo hi\n", &c));
+        assert_eq!(step.answers, [(VIEW, done(4))]);
+        c.feed(b"\x1b[?2004h");
+        let step = p.ask(VIEW, Paste { id: 6, text: "x".into(), wait: true, terminal: true }, &mut c, &mut a, false, Instant::now());
+        assert_eq!(step.bytes, b"\x1b[200~x\x1b[201~", "framed once the program asked for it, and not kept to wait");
+        assert!(p.deadline().is_none());
     }
     fn walk(n: usize, text: &[u8]) -> Vec<u8> {
         let mut bytes = "\x1b[D".repeat(n).into_bytes();
@@ -324,8 +343,8 @@ mod tests {
     fn the_programs_end_refuses_every_waiting_text_and_every_new_one() {
         let (mut c, mut p, now, mut a) = (core(), Pastes::default(), Instant::now(), Vec::new());
         shell(&mut c);
-        p.ask(VIEW, Paste { id: 1, text: "a".into(), wait: true }, &mut c, &mut a, false, now);
-        p.ask(OBSERVER, Paste { id: 2, text: "b".into(), wait: true }, &mut c, &mut a, false, now);
+        p.ask(VIEW, Paste { id: 1, text: "a".into(), wait: true, terminal: false }, &mut c, &mut a, false, now);
+        p.ask(OBSERVER, Paste { id: 2, text: "b".into(), wait: true, terminal: false }, &mut c, &mut a, false, now);
         let step = p.program_exited();
         assert!(step.bytes.is_empty());
         assert_eq!(step.answers, vec![(VIEW, refused(1, EXITED)), (OBSERVER, refused(2, EXITED))]);
@@ -339,8 +358,8 @@ mod tests {
     fn a_waiting_text_goes_with_its_asker_and_the_others_stay() {
         let (mut c, mut p, now, mut a) = (core(), Pastes::default(), Instant::now(), Vec::new());
         shell(&mut c);
-        p.ask(VIEW, Paste { id: 1, text: "gone".into(), wait: true }, &mut c, &mut a, false, now);
-        p.ask(OBSERVER, Paste { id: 2, text: "stays".into(), wait: true }, &mut c, &mut a, false, now);
+        p.ask(VIEW, Paste { id: 1, text: "gone".into(), wait: true, terminal: false }, &mut c, &mut a, false, now);
+        p.ask(OBSERVER, Paste { id: 2, text: "stays".into(), wait: true, terminal: false }, &mut c, &mut a, false, now);
         p.asker_gone(VIEW);
         box_screen(&mut c);
         p.screen_changed(&mut c, &mut a, now);
@@ -348,7 +367,7 @@ mod tests {
         assert_eq!(step.bytes, walk(11, b"stays"), "only the other asker's text goes in");
         assert_eq!(step.answers, vec![(OBSERVER, done(2))]);
         // The last asker leaves while its text waits for the settle time: no text, no term.
-        p.ask(VIEW, Paste { id: 3, text: "late".into(), wait: true }, &mut c, &mut a, false, now);
+        p.ask(VIEW, Paste { id: 3, text: "late".into(), wait: true, terminal: false }, &mut c, &mut a, false, now);
         assert!(p.deadline().is_some());
         p.asker_gone(VIEW);
         assert_eq!(p.deadline(), None);
@@ -359,8 +378,8 @@ mod tests {
     fn several_waiting_texts_each_go_in_once_to_their_askers() {
         let (mut c, mut p, now, mut a) = (core(), Pastes::default(), Instant::now(), Vec::new());
         box_screen(&mut c);
-        p.ask(VIEW, Paste { id: 1, text: "one".into(), wait: true }, &mut c, &mut a, false, now);
-        p.ask(OBSERVER, Paste { id: 9, text: "two".into(), wait: true }, &mut c, &mut a, false, now);
+        p.ask(VIEW, Paste { id: 1, text: "one".into(), wait: true, terminal: false }, &mut c, &mut a, false, now);
+        p.ask(OBSERVER, Paste { id: 9, text: "two".into(), wait: true, terminal: false }, &mut c, &mut a, false, now);
         let step = p.serve(&mut c, &mut a,now + inputbox::INPUT_SETTLE);
         let mut expected = walk(11, b"one");
         expected.extend(walk(11, b"two"));

@@ -596,7 +596,7 @@ impl Pane {
         }
         self.local.pastes += 1;
         let id = self.local.pastes;
-        self.send(rustam_proto::frame::Message::Paste(rustam_proto::Paste { id, text, wait: false }), cx);
+        self.send(rustam_proto::frame::Message::Paste(rustam_proto::Paste { id, text, wait: false, terminal: false }), cx);
     }
 
     /// The node's terms: the end of a synchronized-output block and the long touch of a finger. Every request names all

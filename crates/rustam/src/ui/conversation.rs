@@ -21,7 +21,13 @@ pub const NO_SESSION: &str = "Select a live session first";
 
 /// A text this window asked a session to paste, until the session answers.
 #[derive(Debug)]
-pub struct Ask { id: u64, session: String, name: String, announce: bool }
+pub struct Ask { id: u64, session: String, name: String, tell: Tell }
+/// What the owner is told of a paste request's answer: "Sent to {name}" on acceptance, nothing, or — for the window's
+/// own paste into a tab it no longer shows — a refusal in the paste's words (`paste_not_reached`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tell { Sent, Quiet, Paste }
+/// The toast of a paste that did not reach the terminal of the tab named `name`.
+pub(super) fn paste_not_reached(name: &str, why: &str) -> String { format!("The paste did not reach {name}: {why}") }
 /// What the window keeps of "send to a session": the live session selected last (the original's `last_live`), the
 /// requests waiting for their answers, and the number of the last request.
 #[derive(Debug, Default)]
@@ -142,26 +148,35 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
     /// number of the request: the session's answer carries it back, so a caller that waits for it knows its own answer
     /// from the answer to another paste into the same session. `Err` when the request could not be sent.
     pub(super) fn paste_to(&mut self, session: &str, name: &str, text: String, announce: bool) -> Result<u64, String> {
-        self.ask_paste(session, name, text, announce, false)
+        let tell = if announce { Tell::Sent } else { Tell::Quiet };
+        self.ask_paste(session, name, text, tell, false, false).map_err(|why| format!("{NO_SESSION}: {why}"))
+    }
+    /// The window's own paste (Ctrl+V and its kin) for the terminal of `session`, whose tab was left before the board
+    /// was read (`ui/paste.rs`): `terminal` — into the terminal as its shown node would paste it (text, a saved picture's
+    /// path); otherwise into Claude Code's input box, as the node pastes copied files' paths. A request that cannot be
+    /// sent and a refusal are told in the paste's own words.
+    pub(super) fn paste_for_tab(&mut self, session: &str, name: &str, text: String, terminal: bool) -> Result<u64, String> {
+        self.ask_paste(session, name, text, Tell::Paste, false, terminal).map_err(|why| paste_not_reached(name, &why))
     }
     /// The text of "Continue in new session…" for the session `session` that has just come up (`launch.rs`, `Added`):
     /// the session keeps it until its input box is ready (`wait: true`, the original's `paste_when_input_ready`). Like
     /// the original, an acceptance says nothing; a refusal comes back with the session's reason. `Ok`: the request's number.
     pub(super) fn paste_when_ready(&mut self, session: &str, text: String) -> Result<u64, String> {
-        self.ask_paste(session, session, text, false, true)
+        self.ask_paste(session, session, text, Tell::Quiet, true, false).map_err(|why| format!("{NO_SESSION}: {why}"))
     }
-    /// One request to paste; `wait`: the session waits for its input box instead of refusing at once. `Ok`: its number.
-    fn ask_paste(&mut self, session: &str, name: &str, text: String, announce: bool, wait: bool) -> Result<u64, String> {
+    /// One request to paste; `wait`: the session waits for its input box instead of refusing at once; `terminal`: into
+    /// the terminal, not the box (`rustam_proto::Paste::terminal`). `Ok`: its number; `Err`: why it was not sent.
+    fn ask_paste(&mut self, session: &str, name: &str, text: String, tell: Tell, wait: bool, terminal: bool) -> Result<u64, String> {
         self.sending.next += 1;
         let id = self.sending.next;
-        let ask = rustam_proto::frame::Message::Paste(rustam_proto::Paste { id, text, wait });
+        let ask = rustam_proto::frame::Message::Paste(rustam_proto::Paste { id, text, wait, terminal });
         let sent = match (&mut self.link.hooks.send, &self.data) {
             (Some(send), _) => send(session, ask),
             (None, Some(data)) => data.send(session, ask),
             (None, None) => Err("sessions are unavailable".to_string()),
         };
-        sent.map_err(|why| format!("{NO_SESSION}: {why}"))?;
-        self.sending.asks.push(Ask { id, session: session.to_owned(), name: name.to_owned(), announce });
+        sent?;
+        self.sending.asks.push(Ask { id, session: session.to_owned(), name: name.to_owned(), tell });
         Ok(id)
     }
     /// The page's "Send to session" for one live session (the only one, or the one chosen from the list): the project's
@@ -182,10 +197,11 @@ pub(super) fn target_label(name: &str, dir: &str) -> String { if dir.is_empty() 
     pub(super) fn paste_answered(&mut self, session: &str, answer: rustam_proto::Pasted, cx: &mut Cx) {
         let Some(k) = self.sending.asks.iter().position(|a| a.id == answer.id && a.session == session) else { return };
         let ask = self.sending.asks.remove(k);
-        match answer.refused {
-            Some(why) => self.toast_error(why, cx),
-            None if ask.announce => self.toast(format!("Sent to {}", ask.name), cx),
-            None => {}
+        match (answer.refused, ask.tell) {
+            (Some(why), Tell::Paste) => self.toast_error(paste_not_reached(&ask.name, &why), cx),
+            (Some(why), _) => self.toast_error(why, cx),
+            (None, Tell::Sent) => self.toast(format!("Sent to {}", ask.name), cx),
+            (None, Tell::Quiet | Tell::Paste) => {}
         }
     }
     /// "Fork": a new session that continues a copy of the conversation (`claude --resume <id> --fork-session`).

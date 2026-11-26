@@ -211,9 +211,12 @@ impl Ui {
             self.with_pane(cx, |pane, cx| pane.paste_picture_file(path, cx));
             return;
         }
-        let label = self.live_targets().into_iter().find(|(_, terminal, _)| terminal == session).map(|(_, _, label)| label);
-        let Some(label) = label else { self.toast_error(format!("The picture was not pasted: its session has ended (saved as {})", path.display()), cx); return };
-        if let Err(why) = self.paste_to(session, &label, crate::term::picture_path_text(path), false) { self.toast_error(why, cx); }
+        if !self.live_targets().iter().any(|(_, terminal, _)| terminal == session) {
+            let name = self.paste_tab_name(session);
+            self.toast_error(format!("The paste did not reach {name}: its tab is closed (the picture is saved as {})", path.display()), cx);
+            return;
+        }
+        self.paste_into_left_terminal(session, crate::term::picture_path_text(path), true, cx);
     }
     /// The script's `compose-attach PATH`: the composer takes the keyboard and the file is pasted into it, as a paste of copied files.
     pub(in crate::ui) fn reader_attach(&mut self, path: PathBuf, cx: &mut Cx) -> bool {

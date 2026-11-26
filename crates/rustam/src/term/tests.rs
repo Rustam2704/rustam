@@ -597,7 +597,7 @@ fn pasted_files_become_quoted_paths_asked_of_the_session() {
     box_screen(&mut p, &mut cx);
     p.event(InputEvent::Pasted { board: Board::Clipboard, content: files() }, &mut cx);
     let text = "'/tmp/a b.png' /tmp/c.txt ".to_string();
-    assert_eq!(paste_asks(&mut p), vec![rustam_proto::Paste { id: 1, text: text.clone(), wait: false }, rustam_proto::Paste { id: 2, text, wait: false }]);
+    assert_eq!(paste_asks(&mut p), vec![rustam_proto::Paste { id: 1, text: text.clone(), wait: false, terminal: false }, rustam_proto::Paste { id: 2, text, wait: false, terminal: false }]);
     assert!(inputs(&mut p).is_empty(), "the view writes no paste to the program itself");
     // the view waits for the session's answer before moving to the box
     history(&mut p, &mut cx);

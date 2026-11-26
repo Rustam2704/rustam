@@ -1536,7 +1536,7 @@ mod tests {
         let sent: Rc<RefCell<Vec<(String, Message)>>> = Rc::default();
         let log = sent.clone();
         r.ui.link.hooks.send = Some(Box::new(move |id, message| { log.borrow_mut().push((id.to_owned(), message)); Ok(()) }));
-        let ask = |id: u64| Message::Paste(rustam_proto::Paste { id, text: "project /tmp/p".into(), wait: false });
+        let ask = |id: u64| Message::Paste(rustam_proto::Paste { id, text: "project /tmp/p".into(), wait: false, terminal: false });
         let row = |id: u64, name: &str, terminal: &str| crate::ui::model::SessionRow { id, project_id: 0, name: name.into(), subtitle: String::new(), live: true, status: Status::Idle, time: String::new(), terminal: Some(terminal.into()), card: None, own: None, claude: None, transcript: None, foreign_pid: None };
         // One live session whose terminal is not on screen (the page is shown): it is asked at once.
         r.ui.model.sessions.push(row(1, "Work tab", "s1"));
