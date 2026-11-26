@@ -18,7 +18,7 @@ use rustam_data::store::{BgSession, LiveSession, Project, SessionMeta, read_live
 use rustam_data::watch::{Event, Watch};
 use crate::wl::Win;
 use super::UiStats;
-use super::model::{BgRow, Model, OwnState, ProjectRow, SessionRow, Status};
+use super::model::{BgRow, Model, OwnState, PermissionAsk, ProjectRow, SessionRow, Status};
 use super::search::{Index, ProjectText, SessionText};
 
 /// FNV-1a over the text: a row id that survives reloads.
@@ -155,6 +155,10 @@ pub struct World {
     /// The (canonical folder, name) pairs of the saved conversations of the last load, made by the load itself
     /// (`Loaded::saved_names`): the window reads them, it never asks the file system for the folders.
     saved_names: Vec<(PathBuf, String)>,
+    /// The rustam sessions that wait for the owner to allow a tool (`permission_ask`), kept from one state of a session to
+    /// the next, so an ask keeps its place (`PermissionAsk::order`) while it lasts; `ask_count` gives the places.
+    asking: BTreeMap<String, PermissionAsk>,
+    ask_count: u64,
     /// The number of loads taken (`replace`): the registry's owner compares its copy with a new load once per load.
     generation: u64,
 }
@@ -172,6 +176,22 @@ pub fn session_dot(turn: Option<Status>, agents: &rustam_proto::Agents) -> Optio
         _ if busy => Some(Status::Working),
         turn => turn,
     }
+}
+/// What a running program asks the owner to allow, when it waits for that (Claude Code's OSC 7501 `state=blocked:
+/// kind=permission`, its `msg` "approve Bash: kill $(pgrep x)"): the request in words, a command alone for Bash
+/// ("kill $(pgrep x)"), "Tool: what" for any other tool, one line. `None`: it does not wait for a permission — a question
+/// (`kind=question`) or a turn over is no permission. Claude Code tells no severity of the request (no colour, no level in
+/// OSC 7501 or in its hooks), so every ask is one.
+pub fn permission_ask(info: &SessionInfo) -> Option<String> {
+    if info.program_state != Some(ProgramState::Running) { return None; }
+    let status = info.stream_status.as_ref().filter(|s| s.state == StreamState::Blocked && s.kind.as_deref() == Some("permission"))?;
+    Some(permission_words(status.msg.as_deref().or(status.title.as_deref()).unwrap_or("")))
+}
+pub(super) fn permission_words(msg: &str) -> String {
+    let line = msg.split_whitespace().collect::<Vec<_>>().join(" ");
+    let asked = line.strip_prefix("approve ").unwrap_or(&line);
+    let asked = asked.strip_prefix("Bash: ").unwrap_or(asked);
+    if asked.is_empty() { "a tool".into() } else { clip(asked, 300) }
 }
 fn rustam_dot(info: &SessionInfo) -> Option<Status> { session_dot(program_turn(info), &info.agents) }
 /// The work of a running program, one rule for every program (lead's decision w9-dot, owner 26.11, TASK.md 39: blue
@@ -247,7 +267,7 @@ impl World {
         match event {
             SessionEvent::Added(id, welcome) => { let info = SessionInfo::from(&welcome); self.store_info(id, info, now) }
             SessionEvent::Changed(id, info) => self.store_info(id, info, now),
-            SessionEvent::Removed(id, _) => { self.changed.remove(&id); self.rustam.remove(&id).is_some() }
+            SessionEvent::Removed(id, _) => { self.changed.remove(&id); self.asking.remove(&id); self.rustam.remove(&id).is_some() }
             SessionEvent::Bell(_) | SessionEvent::NewerPeer(_) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..) => false,
             // The copy keeps what the session said last: a closed connection or a failed one is the window's to show
             // (`launch.rs` `absorb`, the bar's "Disconnected"); the session's end comes as `Removed`, a new list of the
@@ -267,6 +287,13 @@ impl World {
     fn store_info(&mut self, id: String, info: SessionInfo, now: DateTime<Utc>) -> bool {
         let old = self.rustam.get(&id);
         if old.is_none_or(|o| o.title != info.title || o.program_state != info.program_state) { self.changed.insert(id.clone(), now); }
+        match permission_ask(&info) {
+            Some(what) => {
+                let order = match self.asking.get(&id) { Some(ask) => ask.order, None => { self.ask_count += 1; self.ask_count } };
+                self.asking.insert(id.clone(), PermissionAsk { what, order });
+            }
+            None => { self.asking.remove(&id); }
+        }
         self.rustam.insert(id, info.clone()) != Some(info)
     }
     /// The time of the row of the rustam session `id`: how long ago it last changed.
@@ -497,7 +524,7 @@ impl World {
             background.push(BgRow { id: stable_id(&b.id), project_id: path_id(&self.projects[i].path), name, subtitle, status: bg_status(b), time: ago(now, b.started_at), job: b.id.clone() });
         }
         let note = [self.note.as_deref(), self.sessions_error.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("; ");
-        Model { projects, sessions, background, background_total: self.bg.len(), loading: false, note: (!note.is_empty()).then_some(note), registry_unreadable: self.registry_unreadable.clone(), stream_status: stream, index, delegates, readers: Default::default(), titles }
+        Model { projects, sessions, background, background_total: self.bg.len(), loading: false, note: (!note.is_empty()).then_some(note), registry_unreadable: self.registry_unreadable.clone(), stream_status: stream, index, delegates, readers: Default::default(), titles, permission: self.asking.clone() }
     }
 }
 
@@ -2626,5 +2653,52 @@ mod ui_tests {
         assert_eq!(data.world.sessions_error.as_deref(), Some("rustam sessions are unavailable: no bus"));
         assert!(data.sessions().is_none());
         assert!(matches!(data.take_events().as_slice(), [SessionEvent::UnitsReady(Ok(_)), SessionEvent::UnitsReady(Err(_))]));
+    }
+
+    /// Owner 26.11 (p-perm): a session whose Claude Code waits for a permission is in `Model::permission` with the request
+    /// in words, from the moment its OSC 7501 says `state=blocked:kind=permission` until its next state, whatever ended the
+    /// prompt; each ask keeps the place it came at, so "Show" goes to the one that waits longest. A question, a program that
+    /// ended or a session that went asks nothing.
+    #[test]
+    fn a_permission_prompt_is_an_ask_from_its_osc_until_the_next_state() {
+        use rustam_proto::frame::Message;
+        let change = |w: &mut World, id: &str, info: &mut SessionInfo, message: Message| {
+            info.apply(&message);
+            w.session_event(SessionEvent::Changed(id.into(), info.clone()));
+        };
+        let blocked = |kind: &str, msg: &str| Message::StreamStatus(StreamStatus { state: StreamState::Blocked, kind: Some(kind.into()), app: Some("claude-code".into()), msg: Some(msg.into()), ..working() });
+        let mut w = world(vec![]);
+        let start = welcome("/w/pinned", None, None, Some(ProgramState::Running));
+        added(&mut w, "a", start.clone());
+        added(&mut w, "b", start.clone());
+        let (mut a, mut b) = (SessionInfo::from(&start), SessionInfo::from(&start));
+        assert!(w.model(now()).permission.is_empty());
+        change(&mut w, "a", &mut a, blocked("permission", "approve Bash: kill $(pgrep zzq)"));
+        change(&mut w, "b", &mut b, blocked("permission", "approve Write: /etc/hosts"));
+        let asks = w.model(now()).permission;
+        assert_eq!(asks.get("a").map(|x| x.what.as_str()), Some("kill $(pgrep zzq)"), "a Bash request is its command");
+        assert_eq!(asks.get("b").map(|x| x.what.as_str()), Some("Write: /etc/hosts"), "another tool is named");
+        assert!(asks["a"].order < asks["b"].order, "the first to ask waits longest");
+        // A new request of the same prompt keeps its place; the end of the prompt (allowed: working; refused or Esc: idle) ends the ask.
+        change(&mut w, "a", &mut a, blocked("permission", "approve Bash: kill $(pgrep zzq2)"));
+        let again = w.model(now()).permission;
+        assert_eq!((again["a"].order, again["a"].what.as_str()), (asks["a"].order, "kill $(pgrep zzq2)"));
+        change(&mut w, "a", &mut a, Message::StreamStatus(StreamStatus { state: StreamState::Idle, ..working() }));
+        assert!(!w.model(now()).permission.contains_key("a"), "Esc or No: idle ends it");
+        change(&mut w, "a", &mut a, blocked("permission", "approve Bash: ls"));
+        assert!(w.model(now()).permission["a"].order > asks["b"].order, "a new ask is newer than the one that waits");
+        change(&mut w, "a", &mut a, Message::StreamStatus(StreamStatus { state: StreamState::Working, ..working() }));
+        assert!(!w.model(now()).permission.contains_key("a"), "allowed: working ends it");
+        // A question is no permission; nor is a request of a program that ended; a session that went takes its ask along.
+        change(&mut w, "a", &mut a, blocked("question", "which one?"));
+        assert!(!w.model(now()).permission.contains_key("a"));
+        change(&mut w, "b", &mut b, Message::ProgramState(ProgramState::Exited { code: Some(0), signal: None }));
+        assert!(w.model(now()).permission.is_empty(), "an ended program asks nothing");
+        change(&mut w, "a", &mut a, blocked("permission", "approve Bash: ls"));
+        w.session_event(SessionEvent::Removed("a".into(), None));
+        assert!(w.model(now()).permission.is_empty());
+        // The words: one line, the "approve" of Claude Code's message left out, an empty one still says something.
+        assert_eq!(permission_words("approve Bash: printf 'a\\nb'\n  | wc -l"), "printf 'a\\nb' | wc -l");
+        assert_eq!(permission_words(""), "a tool");
     }
 }
