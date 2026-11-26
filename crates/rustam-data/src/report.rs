@@ -163,7 +163,13 @@ pub fn remove_report(root: &Path, session: &str, id: &str) -> io::Result<()> {
     let dir = session_dir(root, session)?;
     let id = checked_id(id)?;
     ignore_missing(fs::remove_file(dir.join(format!("{id}{READ}"))))?;
-    ignore_missing(fs::remove_file(dir.join(format!("{id}.json"))))
+    ignore_missing(fs::remove_file(dir.join(format!("{id}.json"))))?;
+    // The session's last report gone, its folder goes too (a closed tab left it on disk with nothing to show it); one that
+    // still holds anything (another report, a report being written) stays.
+    match fs::remove_dir(&dir) {
+        Err(e) if !matches!(e.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound) => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Watches the root for session folders and each session folder for its report files, and says which session
@@ -300,6 +306,9 @@ mod tests {
         remove_report(&root, "s1", &id).unwrap();
         remove_report(&root, "gone", &id).unwrap();
         assert_eq!(remove_report(&root, "../x", &id).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        remove_report(&root, "s1", &other).unwrap();
+        assert!(!root.join("s1").exists(), "the last report gone, its folder goes with it");
+        write_report(&root, "s1", &input(), at(3)).unwrap();
         fs::create_dir(root.join("x")).unwrap();
         remove_session(&root, "s1").unwrap();
         assert!(!root.join("s1").exists() && root.join("x").exists());

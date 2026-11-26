@@ -711,21 +711,66 @@ fn ctrl_shift_a_highlights_the_box_and_ctrl_c_copies_its_text() {
     let (mut p, mut cx) = pane_sized(40, 6);
     box_screen(&mut p, &mut cx);
     p.event(letter('a', true, true, false), &mut cx);
-    assert!(p.core.has_selection());
+    let highlighted = |p: &Pane| p.local.box_sel.as_ref().map(|s| (s.first, s.last));
+    assert_eq!(highlighted(&p), Some((3, 3)));
+    assert!(!p.core.has_selection(), "a layer over the box, not a selection of its text");
     assert!(inputs(&mut p).is_empty());
     p.event(letter('c', true, false, false), &mut cx);
     assert_eq!(cx.take_copies(), vec![(Board::Clipboard, "hello world".to_owned())]);
-    assert!(!p.core.has_selection());
+    assert_eq!(highlighted(&p), None);
     assert!(inputs(&mut p).is_empty());
     // any other key dismisses it and goes on
     p.event(letter('a', true, true, false), &mut cx);
     p.event(key('x'), &mut cx);
-    assert!(!p.core.has_selection());
+    assert_eq!(highlighted(&p), None);
     assert_eq!(inputs(&mut p), vec![b"x".to_vec()]);
     // new output dismisses it too
     p.event(letter('a', true, true, false), &mut cx);
     out(&mut p, &mut cx, b"\x1b[4;14Hz");
-    assert!(!p.core.has_selection());
+    assert_eq!(highlighted(&p), None);
+}
+
+/// The old hub draws the Ctrl+Shift+A highlight as #F3F3F3 at 28 % over the box's rows, the text keeping its colours
+/// (`terminal.rs:154`); rustam selected the rows, which paints them #F3F3F3 opaque with dark text. The rows are marked
+/// when the highlight comes and when it goes, and nothing outside them changes.
+#[test]
+fn ctrl_shift_a_lays_the_old_hubs_translucent_layer_over_the_box_rows() {
+    let Ok(mut fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    let (w, h) = (p.rect.width() as usize, p.rect.height() as usize);
+    let paint = |p: &mut Pane, fonts: &mut crate::fonts::Fonts| {
+        let mut d = vec![0u8; w * h * 4];
+        let mut canvas = Canvas::new(crate::app::Target { data: &mut d, w: w as u32, h: h as u32 }, fonts, 120);
+        p.draw(&mut canvas, &[p.rect]);
+        d
+    };
+    let px = |d: &[u8], x: usize, y: usize| {
+        let i = (y * w + x) * 4;
+        crate::app::canvas_px([d[i], d[i + 1], d[i + 2], d[i + 3]])
+    };
+    let ch = p.image.cell_h as usize;
+    // a blank cell at the right end of the box row and one of the row above it
+    let (x, in_box, above) = (p.image.width() as usize - 2, 3 * ch + ch / 2, 2 * ch + ch / 2);
+    let before = paint(&mut p, &mut fonts);
+    cx.take_marks(Rect::new(0, 0, 4000, 4000));
+    p.event(letter('a', true, true, false), &mut cx);
+    let row = p.box_rect(3, 3);
+    assert_eq!(cx.take_marks(Rect::new(0, 0, 4000, 4000)), vec![row], "the box row is drawn again");
+    let lit = paint(&mut p, &mut fonts);
+    let bg = palette::BG;
+    let a = u16::from(palette::BOX_HIGHLIGHT[3]);
+    let laid = |c: u8| ((u16::from(palette::BOX_HIGHLIGHT[0]) * a + u16::from(c) * (255 - a) + 127) / 255) as u8;
+    assert_eq!(px(&before, x, in_box)[..3], bg, "black before");
+    assert_eq!(px(&lit, x, in_box)[..3], [laid(bg[0]), laid(bg[1]), laid(bg[2])], "#F3F3F3 at 28 % over black");
+    assert_eq!(px(&lit, x, above), px(&before, x, above), "the row above is untouched");
+    // the letters keep their own colour under the layer: no cell of the box is painted as a selection
+    // (left of the caret: the block caret at column 13 is #F3F3F3 itself)
+    let caret_x = 13 * p.image.cell_w as usize;
+    assert!((0..caret_x).all(|x| px(&lit, x, in_box)[..3] != palette::SELECTION_BG), "no opaque selection colour");
+    p.event(key('x'), &mut cx);
+    assert!(cx.take_marks(Rect::new(0, 0, 4000, 4000)).contains(&row), "the row is drawn again when it goes");
+    assert_eq!(paint(&mut p, &mut fonts), before);
 }
 
 #[test]

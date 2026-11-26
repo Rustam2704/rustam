@@ -463,6 +463,7 @@ impl Pane {
     /// call its owner back while the owner is inside it, so it keeps the fault until the owner, at the end of the same
     /// call, takes it; nothing waits or asks for it otherwise. A fault in the second round is taken at the next call.
     fn settle(&mut self, cx: &mut Cx) {
+        self.mark_box_rows(cx);
         self.frame_step(cx);
         self.sync_ime(cx);
         self.sync_pointer_shape(cx);
@@ -472,6 +473,20 @@ impl Pane {
             self.sync_ime(cx);
             self.sync_pointer_shape(cx);
         }
+    }
+
+    /// The input box highlight came or went on these rows (`Local::box_marks`): they are drawn again.
+    fn mark_box_rows(&mut self, cx: &mut Cx) {
+        if let Some((first, last)) = self.local.box_marks.take() {
+            cx.mark(self.box_rect(first, last));
+        }
+    }
+
+    /// Where the screen rows `first..=last` lie, across the whole grid: the place of the input box highlight.
+    fn box_rect(&self, first: u16, last: u16) -> Rect {
+        let ch = self.image.cell_h as i32;
+        let (x0, y0) = (self.rect.x0, self.rect.y0);
+        Rect::new(x0, y0 + i32::from(first) * ch, x0 + self.image.width() as i32, y0 + (i32::from(last) + 1) * ch)
     }
 
     /// The core panicked and was rebuilt empty: the picture and what was marked on the old screen (clicks, selection,
@@ -992,6 +1007,7 @@ impl Pane {
             scrollbar::paint(canvas, strip, self.bar, scale);
             if let Some(text) = status {
                 let style = label_style(18.0);
+                let text = &crate::ui::text::shorten(text, rect.width(), |s| canvas.measure_text(s, &style).w as i32);
                 let m = canvas.measure_text(text, &style);
                 let x = rect.x0 + (rect.width() - m.w as i32).max(0) / 2;
                 let y = rect.y0 + (rect.height() - m.h as i32).max(0) / 2;
@@ -1010,11 +1026,18 @@ impl Pane {
             copied += canvas.copy_block(run, part, self.image.width());
         }
         self.stats.bump(&self.stats.0.copied, copied as u64);
+        // the input box highlighted by Ctrl+Shift+A: a translucent layer over its rows, as the old hub draws it
+        if let Some(sel) = self.local.box_sel.as_ref() {
+            canvas.fill_rect(self.box_rect(sel.first, sel.last).intersect(image), palette::BOX_HIGHLIGHT);
+        }
         scrollbar::paint(canvas, strip, self.bar, scale);
         if let Some(text) = status {
             let bar = Rect::new(rect.x0, (rect.y1 - edge_px(24, scale) as i32).max(rect.y0), rect.x1, rect.y1);
             canvas.fill_rect(bar, [28, 36, 48, 255]);
-            canvas.draw_text(bar.x0 + edge_px(10, scale) as i32, bar.y0 + edge_px(3, scale) as i32, text, &label_style(14.0));
+            // A strip narrower than its line (the pane beside a right panel) ends it in "…", not mid-word at its edge.
+            let (style, pad) = (label_style(14.0), edge_px(10, scale) as i32);
+            let text = crate::ui::text::shorten(text, strip.x0 - bar.x0 - 2 * pad, |s| canvas.measure_text(s, &style).w as i32);
+            canvas.draw_text(bar.x0 + pad, bar.y0 + edge_px(3, scale) as i32, &text, &style);
         }
     }
 }

@@ -10,7 +10,7 @@ mod draw;
 mod input;
 pub use bars::{bars_frame, BarPaint, Bars};
 pub use draw::{anim_rects, diff, diff_scrolled, paint, Painter, Shift};
-pub use input::{hit, reconcile, tooltip_at, Action, Button, KeyInput, Outcome, OverlayId, TreeState};
+pub use input::{hit, reconcile, still_pointer, tooltip_at, Action, Button, KeyInput, Outcome, OverlayId, TreeState};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Key(pub u64);
@@ -544,6 +544,15 @@ pub fn layout(
     let mut laid = place_all(root, window, scale120, measure, scroll, None);
     draw::resolve(&mut laid, root, &TreeState::default());
     laid
+}
+
+/// The least width of a node in device pixels, as the layout gives it (`Context::min_width`): what a row needs so that
+/// none of its texts is shorter than its first characters and "…". The window asks it of a column's rows to know how
+/// far the column may give way.
+pub fn least_width(node: &Node, scale120: u32, measure: &dyn Measure) -> i32 {
+    let scroll = ScrollOffsets::new();
+    let ctx = Context { scale120, measure, scroll: &scroll, bars: None, window: RectPx::default(), laid: Laid::default() };
+    ctx.min_width(node)
 }
 
 fn place_all(

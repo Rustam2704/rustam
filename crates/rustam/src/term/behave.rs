@@ -294,6 +294,22 @@ pub(super) struct ClickMark {
     pub(super) n: u8,
 }
 
+/// Claude Code's input box highlighted by Ctrl+Shift+A: screen rows `first..=last` and the text typed in it.
+/// (original `BoxSelection`, :287)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BoxSelection {
+    pub(super) first: u16,
+    pub(super) last: u16,
+    pub(super) draft: String,
+}
+
+impl Local {
+    /// The rows `first..=last` are to be drawn again (joined with any rows still waiting).
+    fn mark_box_rows(&mut self, first: u16, last: u16) {
+        self.box_marks = Some(self.box_marks.map_or((first, last), |(a, b)| (a.min(first), b.max(last))));
+    }
+}
+
 /// The state this behaviour keeps between events; everything else lives in the core or in the pane.
 #[derive(Default)]
 pub(super) struct Local {
@@ -308,8 +324,12 @@ pub(super) struct Local {
     moved: bool,
     /// A double / triple click or a Shift+click: the selection stays when the button goes up without a move.
     keep: bool,
-    /// The typed text of the input box when Ctrl+Shift+A highlighted it (the original's `BoxSelection`).
-    pub(super) box_draft: Option<String>,
+    /// The input box Ctrl+Shift+A highlighted: its screen rows and typed text (the original's `BoxSelection`). Not a
+    /// selection of the core: the pane lays `palette::BOX_HIGHLIGHT` over these rows when it paints.
+    pub(super) box_sel: Option<BoxSelection>,
+    /// Screen rows (inclusive) whose highlight came or went since the pane last marked them for drawing; `settle`
+    /// marks them.
+    pub(super) box_marks: Option<(u16, u16)>,
     /// Key symbols whose press a chord took: their release is not the program's either.
     swallowed: Vec<u32>,
     pub(super) cwd: Option<PathBuf>,
@@ -336,7 +356,8 @@ impl Local {
         }
         self.moved = false;
         self.keep = false;
-        self.box_draft = None;
+        self.box_sel = None;
+        self.box_marks = None;
     }
 }
 
@@ -390,9 +411,8 @@ impl Pane {
 
     /// The highlight is gone: output, scrolling, a press or any other key. (original `clear_box_selection`, :159-162)
     pub(super) fn drop_box_selection(&mut self) {
-        if self.local.box_draft.take().is_some() {
-            self.core.select_clear();
-            self.unconsumed = true;
+        if let Some(sel) = self.local.box_sel.take() {
+            self.local.mark_box_rows(sel.first, sel.last);
         }
     }
 
@@ -403,11 +423,10 @@ impl Pane {
             SelectBox::SendCtrlA => self.send_input(CTRL_A.to_vec(), cx),
             SelectBox::Empty => self.local.asks.push(Ask::Toast(INPUT_BOX_EMPTY)),
             SelectBox::Rows { first, last, draft } => {
-                let cols = self.core.size().0;
-                self.core.select_start(first as u16, 0, false, SelectKind::Line);
-                self.core.select_update(last as u16, cols.saturating_sub(1), true);
-                self.local.box_draft = Some(draft);
-                self.unconsumed = true;
+                let (first, last) = (first as u16, last as u16);
+                self.drop_box_selection();
+                self.local.box_sel = Some(BoxSelection { first, last, draft });
+                self.local.mark_box_rows(first, last);
             }
         }
     }
@@ -429,11 +448,11 @@ impl Pane {
             return taken.map(|i| self.local.swallowed.remove(i)).is_some();
         }
         let key = chord_name(*keysym, *base);
-        if self.local.box_draft.is_some() && !MODIFIER_KEYS.contains(keysym) {
+        if self.local.box_sel.is_some() && !MODIFIER_KEYS.contains(keysym) {
             // a highlighted input box behaves like a selection: Ctrl+C copies it, anything else dismisses it
             let copy = mods.ctrl && !mods.alt && key == KEY_C;
-            if copy && let Some(draft) = self.local.box_draft.clone() {
-                cx.copy(Board::Clipboard, draft);
+            if copy && let Some(sel) = self.local.box_sel.as_ref() {
+                cx.copy(Board::Clipboard, sel.draft.clone());
             }
             self.drop_box_selection();
             if copy {

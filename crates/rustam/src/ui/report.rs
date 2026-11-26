@@ -73,6 +73,10 @@ pub struct Reports {
     links: RefCell<HashMap<Key, String>>,
     /// The selection of the panel's text (`read_select.rs`); the panel names its texts to it as it is made.
     pub(super) select: ReadSelect,
+    /// The Claude Code conversation each session with reports ran, as its journal says (the session writes the record
+    /// `claude-session` once, when it learns the id): asked once per session while a reader is open; `None` while the
+    /// answer is awaited or when the journal has none.
+    conversations: HashMap<String, Option<String>>,
     inbox: Rc<RefCell<Vec<ReportChange>>>,
     watch: Option<ReportWatch<'static, Win>>,
     opener: Option<Opener>,
@@ -100,11 +104,23 @@ impl Reports {
         names.into_iter().map(|s| { let news = self.reread(&s); (s, news) }).collect()
     }
     fn list(&self, session: &str) -> &[Report] { self.lists.get(session).map_or(&[], Vec::as_slice) }
+    /// The journal's answer for a session: the conversation it ran. True when it is news.
+    pub(super) fn learn(&mut self, session: &str, conversation: Option<String>) -> bool {
+        let known = self.conversations.get(session);
+        if conversation.is_none() && known.is_some() || known == Some(&conversation) { return false; }
+        self.conversations.insert(session.to_owned(), conversation);
+        true
+    }
+    /// The session with reports that ran `conversation`; of several, the one with the newest report.
+    fn of_conversation(&self, conversation: &str) -> Option<&str> {
+        self.lists.iter().filter(|(s, _)| self.conversations.get(*s).is_some_and(|c| c.as_deref() == Some(conversation)))
+            .max_by(|a, b| a.1.last().map(|r| &r.id).cmp(&b.1.last().map(|r| &r.id))).map(|(s, _)| s.as_str())
+    }
     /// The session has a report the owner has not seen.
     pub fn unread(&self, session: &str) -> bool { self.list(session).iter().any(|r| !r.read) }
     pub fn open_for(&self, session: &str) -> bool { self.opened.contains(session) }
     /// The panel showed the session's reports: each is marked read, in memory and on disk.
-    fn mark_read(&mut self, session: &str) {
+    pub(super) fn mark_read(&mut self, session: &str) {
         let root = self.root.clone();
         for report in self.lists.get_mut(session).into_iter().flatten().filter(|r| !r.read) {
             report.read = true;
@@ -198,6 +214,13 @@ fn wrapped(key: Key, value: impl Into<String>, color: rustam_tree::Color, size: 
     n.size.w = fill();
     n
 }
+/// A piece of a flow (a word, a part of a link) that breaks between its letters when it alone is wider than the line: the
+/// flow narrows it to the line, and a narrow table cell («rustam-data/» in a column of 50 px) shows all of it on more
+/// lines instead of cutting it at the cell's edge.
+fn breaking(mut n: Node) -> Node {
+    if let Kind::Leaf(Leaf::Text(spec)) = &mut n.kind { spec.wrap = true; }
+    n
+}
 fn content_w() -> AxisRule { AxisRule { rule: SizeRule::Content, min: None, max: None } }
 fn plate(fill_color: rustam_tree::Color) -> Option<Fills> { Some(Fills { normal: fill_color, hover: None, pressed: None, disabled: None, selected: None }) }
 
@@ -226,7 +249,7 @@ impl Reports {
                     Piece::Words(words) => {
                         // Each word with the space after it, so the flow breaks the line between words.
                         for word in words.split_inclusive(' ') {
-                            let mut w = text(line_key.child_number(n), word, color, size, false);
+                            let mut w = breaking(text(line_key.child_number(n), word, color, size, false));
                             w.size.w = content_w();
                             flow.children.push(self.select.text(w, Join::Nothing));
                             n += 1;
@@ -244,7 +267,7 @@ impl Reports {
                             node.style.underline = Some(Stroke { color: ACCENT, width: 1.0 });
                             node.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(format!("Open {target}")), ..Behave::default() };
                             node.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-                            node.children.push(self.select.text(text(part_key.child_text("text"), part, ACCENT, size, false), Join::Nothing));
+                            node.children.push(self.select.text(breaking(text(part_key.child_text("text"), part, ACCENT, size, false)), Join::Nothing));
                             self.links.borrow_mut().insert(part_key, target.clone());
                             flow.children.push(node);
                         }
@@ -337,8 +360,9 @@ impl Reports {
         node.style.padding = Edges { left: CARD_PAD, top: CARD_PAD, right: CARD_PAD, bottom: CARD_PAD };
         node.style.radius = 6.0;
         node.style.fill = plate(CHOICE_BG);
-        let mut top = Node::new(report_key(id).child_text("top"), Kind::Row);
-        top.size.w = fill(); top.flex = Flex { gap: 6.0, align: Align::Start, ..Flex::default() };
+        // The title's row holds its wrapping text and «×» directly: a row measures the height of a wrapping text that is
+        // its own child at its width, so a title of several lines in a narrow panel pushes the time down (as a row inside
+        // a row it was one line high and the time stood over its second line).
         let mut title = Node::new(title_key(id), Kind::Row);
         title.size.w = fill(); title.flex = Flex { gap: 6.0, align: Align::Start, ..Flex::default() };
         if archived {
@@ -350,12 +374,11 @@ impl Reports {
             title.children.push(mark);
         }
         title.children.push(self.select.text(wrapped(title_key(id).child_text("text"), report.input.title.as_str(), ACCENT, 14.0, true), Join::Line));
-        top.children.push(title);
         let mut remove = icon_button(remove_key(id), "×");
         remove.size.w = fixed(28.0); remove.size.h = fixed(28.0); remove.flex.justify = Justify::Center;
         remove.behave.tooltip = Some("Remove this report".into());
-        top.children.push(remove);
-        node.children.push(top);
+        title.children.push(remove);
+        node.children.push(title);
         node.children.push(self.select.text(text(report_key(id).child_text("time"), when(id), MUTED, 11.0, false), Join::Line));
         if !unfolded { return node; }
         if let Some(summary) = report.input.summary.as_deref().filter(|s| !s.trim().is_empty()) { node.children.push(self.rich(report_key(id).child_text("summary"), summary, TEXT, SIZE)); }
@@ -541,29 +564,49 @@ impl Ui {
         if self.questions.open_for(session) { Some(Right::Questions) } else if self.reports.open_for(session) { Some(Right::Reports) } else { None }
     }
     /// Before each layout, after the questions' own (`ask_prepare`): the reports panel stands when the questions do not,
-    /// and what it shows is read.
+    /// and what it shows is read once the window has room for it (`ask_prepare`).
     pub(super) fn report_prepare(&mut self, session: Option<&str>) {
         let right = session.and_then(|s| self.right_panel(s));
         self.reports.showing = right == Some(Right::Reports);
-        if let Some(s) = session.filter(|_| self.reports.showing) { self.reports.mark_read(s); }
     }
     /// The panel and the buttons over the terminal (Questions and Reports side by side), for the view.
     pub(super) fn right_parts(&self) -> (Option<Node>, Vec<Node>) {
         let (questions, ask_button) = self.ask_parts();
         let Some(session) = self.questions.shown_session() else { return (questions, ask_button.into_iter().collect()) };
         let reports = self.reports.showing.then(|| self.reports.panel(session, self.state.shown_ask(), &self.gallery));
-        // A tab whose program ended asks nothing any more: its bar has «Reports» alone, while it has reports.
-        if self.held_session() == Some(session) {
+        // An open panel the window has no room for (`ViewState::ask_stands`): its buttons say so.
+        let no_room = self.state.ask_open && !self.state.ask_stands();
+        let room = |buttons: Vec<Node>| if no_room { buttons.into_iter().map(super::view::without_room).collect() } else { buttons };
+        // A tab whose program ended asks nothing any more: its bar has «Reports» alone, while it has reports; so has the
+        // reader of the conversation a session with reports ran.
+        if self.held_session() == Some(session) || self.reader_session() == Some(session) {
             let has = !self.reports.list(session).is_empty();
-            return (reports, has.then(|| button(self.reports.unread(session), self.reports.showing)).into_iter().collect());
+            return (reports, room(has.then(|| button(self.reports.unread(session), self.reports.showing)).into_iter().collect()));
         }
-        (questions.or(reports), self.right_buttons(session, ask_button))
+        (questions.or(reports), room(self.right_buttons(session, ask_button)))
     }
     /// The session whose program ended while its tab holds its last screen: the selected row stands for it (`view::holds`).
     pub(super) fn held_session(&self) -> Option<&str> {
         let held = self.state.held.as_ref()?;
         let row = self.model.sessions.iter().find(|s| Some(s.id) == self.state.selected_session && s.project_id == self.state.selected_project)?;
         (row.terminal.is_none() && super::view::holds(&self.state, row)).then_some(held.session.as_str())
+    }
+    /// The session whose reports the open reader shows: the one with reports that ran the reader's conversation (the
+    /// reports live under the rustam session's id, the reader knows the conversation's; the journal links the two).
+    pub(super) fn reader_session(&self) -> Option<&str> {
+        let row = self.reader.row()?;
+        let conversation = self.model.sessions.iter().find(|s| s.id == row)?.claude.as_deref()?;
+        self.reports.of_conversation(conversation)
+    }
+    /// While a reader is open: the journal is asked once for each session with reports which conversation it ran (by the
+    /// client's worker; the answer comes as `SessionEvent::Journal` and `Reports::learn` keeps it).
+    pub(super) fn report_links(&mut self) {
+        if self.reader.row().is_none() { return; }
+        let unknown: Vec<String> = self.reports.lists.keys().filter(|s| !self.reports.conversations.contains_key(*s)).cloned().collect();
+        for session in unknown {
+            self.reports.conversations.insert(session.clone(), None);
+            self.read_journal(&session);
+        }
     }
     /// «Questions» and «Reports»: the first items of the bar's icon flow, each an item of its own, so in a bar too narrow
     /// for both «Reports» goes whole to the line the bar's clip does not show and «Questions» stays. (As one row of both,
@@ -575,13 +618,16 @@ impl Ui {
     }
     /// While a right panel stands: the least the work area keeps beside it is what the bar over the terminal needs for
     /// its buttons, laid out from the same nodes the bar is made of (`bar::least_row`), so a longer label or another
-    /// button moves it with them.
+    /// button moves it with them; a layout that changes none of it measures nothing.
     pub(super) fn right_least(&mut self, session: Option<&str>, cx: &mut Cx) {
         let Some(session) = session.filter(|_| self.state.ask_open) else { return };
         let Some(row) = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session)) else { return };
         let ask = super::ask::button(self.questions.count(session), self.questions.showing);
         let Some(node) = super::bar::least_row(row, self.state.bars.get(session), self.right_buttons(session, Some(ask))) else { return };
         let scale = self.state.scale120.max(1);
+        // Measured again only when the bar's content or the scale changed (`ViewState::measured`).
+        if self.state.measured.bar.as_ref().is_some_and(|(last, at)| *at == scale && *last == node) { return; }
+        self.state.measured.bar = Some((node.clone(), scale));
         let measure = super::text::TextMeasure::new(cx, &self.measures);
         // The root of a layout takes the window's size: the row is laid out as the child of one, at its own width.
         let key = node.key;
@@ -998,6 +1044,78 @@ mod tests {
         click(&mut r, toast_button_key());
         assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (1, Some(5)), "its project and its tab are shown");
         assert!(laid(&r, panel_key()) && laid(&r, report_key(&third)), "the panel stands with its newest report");
+    }
+
+    /// The reports of a session whose tab is closed stay under its id; the reader of the conversation it ran shows them,
+    /// found through the journal's record of that conversation. A reader of another conversation has no «Reports».
+    #[test]
+    fn the_reader_of_a_conversation_shows_the_reports_of_the_session_that_ran_it() {
+        let (mut r, root, _) = window("report-reader");
+        let id = report(&mut r, &root, "gone-1", &input("From a closed tab"));
+        let asked: Opened = Opened::default();
+        let log = asked.clone();
+        r.ui.link.hooks.journal = Box::new(move |session| {
+            log.borrow_mut().push(session.to_owned());
+            Ok(Some(rustam_client::journal::SessionRecord { id: session.into(), started: None, program: None, cwd: None, launch_name: None, pid: None,
+                claude_session_id: (session == "gone-1").then(|| "c-read".to_owned()), state: None, alive: None, ended: None, last_screen: None }))
+        });
+        let mut model = r.ui.model.clone();
+        let saved = |id: u64, conversation: &str| SessionRow { id, name: format!("saved {id}"), terminal: None, live: false, card: None, own: None,
+            claude: Some(conversation.into()), transcript: Some(PathBuf::from(format!("/nowhere/{conversation}.jsonl"))), ..model.sessions[0].clone() };
+        let (one, other) = (saved(7, "c-read"), saved(8, "c-other"));
+        model.sessions.extend([one, other]);
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.choose_session(7, &mut r.cx);
+        assert!(laid(&r, Key::from_text("reader")), "the reader shows the conversation");
+        assert!(laid(&r, button_key()) && laid(&r, panel_key()) && laid(&r, title_key(&id)), "its session's reports stand beside it");
+        r.ui.choose_session(8, &mut r.cx);
+        assert!(laid(&r, Key::from_text("reader")) && !laid(&r, button_key()) && !laid(&r, panel_key()), "another conversation has none");
+        r.ui.choose_session(7, &mut r.cx);
+        assert_eq!(asked.borrow().iter().filter(|s| *s == "gone-1").count(), 1, "the journal is asked once per session");
+    }
+    /// A measure with width (the rig's gives text none): 7 px a character, 15 px a line, a wrapping text broken at the
+    /// width it is given.
+    struct Wide;
+    impl rustam_tree::Measure for Wide {
+        fn text(&self, spec: &rustam_tree::TextSpec, max: Option<i32>, _: u32) -> rustam_tree::SizePx {
+            let w = spec.spans.iter().map(|s| s.text.chars().count() as i32).sum::<i32>() * 7;
+            match max.filter(|_| spec.wrap) {
+                Some(m) if m > 0 && w > m => rustam_tree::SizePx { w: m, h: 15 * ((w + m - 1) / m) },
+                _ => rustam_tree::SizePx { w, h: 15 },
+            }
+        }
+        fn image(&self, _: &rustam_tree::ImageSpec, _: u32) -> rustam_tree::SizePx { rustam_tree::SizePx { w: 0, h: 0 } }
+    }
+    /// The narrow panel (w4-cols, 26.11): a long title pushed the time under it only by one line and stood over it, and a
+    /// table cell's long path ran past the panel's edge. At 240 and 380 points: the time is under the whole title, and
+    /// every leaf of the table is inside the panel.
+    #[test]
+    fn in_a_narrow_panel_the_title_wraps_over_its_time_and_the_table_keeps_inside() {
+        let (mut r, root, _) = window("report-narrow");
+        let mut long = input("Critic pass: a long report with everything in it, and a title of several lines");
+        long.sections[0].table = Some(Table { head: vec!["Part".into(), "State".into(), "Where".into()],
+            rows: vec![vec!["Store".into(), "done".into(), "/home/user/ai/claude/rustam/crates/rustam-data/src/report.rs".into()],
+                vec!["Panel".into(), "done".into(), "ui/report.rs and ui/gallery.rs".into()]] });
+        let id = report(&mut r, &root, "s1", &long);
+        let gallery = Gallery::default();
+        for width in [240.0_f32, 380.0] {
+            let panel = r.ui.reports.panel("s1", width, &gallery);
+            let mut top = Node::new(Key::from_text("narrow-root"), Kind::Row);
+            top.flex.align = Align::Start;
+            top.children.push(panel);
+            let laid = rustam_tree::layout(&top, rustam_tree::SizePx { w: width as i32, h: 4000 }, 120, &Wide, &Default::default());
+            let rect = |key: Key| laid.get(key).unwrap_or_else(|| panic!("{key:?} laid at {width}")).rect;
+            let (title, time) = (rect(title_key(&id).child_text("text")), rect(report_key(&id).child_text("time")));
+            assert!(title.h > 15, "at {width}: the title wraps ({title:?})");
+            assert!(time.y >= title.y + title.h, "at {width}: the time {time:?} is under the title {title:?}");
+            let edge = rect(panel_key());
+            let table = section_key(&id, 0).child_text("table");
+            let at = laid.index[&table];
+            let under = |mut i: usize| loop { if i == at { break true; } match laid.items[i].parent { Some(p) => i = p, None => break false } };
+            let inside: Vec<_> = laid.items.iter().enumerate().filter(|(n, i)| under(*n) && i.rect.w > 0).map(|(_, i)| i)
+                .filter(|i| i.rect.x + i.rect.w > edge.x + edge.w).map(|i| (i.key, i.rect)).collect();
+            assert!(inside.is_empty(), "at {width}: past the panel's right edge {}: {inside:?}", edge.x + edge.w);
+        }
     }
 
     #[test]

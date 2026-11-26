@@ -90,6 +90,17 @@ impl Tip {
         self.target = Some(Target { key, text, point, due: (!at_once).then_some(now + DELAY), fit: Fit::default() });
         was_shown || at_once
     }
+    /// A new layout under a still pointer at `point`, which now lies over the tooltip `under`. The tooltip of the node that
+    /// is still under it stays as it is — a layout does not restart its wait — and a new text of it is drawn; anything else
+    /// is taken as a move to that point would take it. True when the screen changed.
+    pub fn relaid(&mut self, under: Option<(Key, String)>, point: Point, now: Instant) -> bool {
+        if let (Some((key, text)), Some(t)) = (&under, self.target.as_mut()) && t.key == *key {
+            if t.due.is_some() || t.text == *text { return false; }
+            t.text.clone_from(text);
+            return true;
+        }
+        self.moved(under, point, now)
+    }
     /// The node whose tooltip waits or is shown.
     fn key(&self) -> Option<Key> { self.target.as_ref().map(|t| t.key) }
     /// A press, the wheel, a key, a finger or the pointer leaving: the tooltip goes, the wait is dropped, browsing ends;
@@ -163,7 +174,9 @@ impl super::Ui {
                 self.tip.dismiss(under)
             }
             InputEvent::Key { pressed: true, .. } => { let quiet = self.tip.key(); self.tip.dismiss(quiet) }
-            InputEvent::PointerLeave | InputEvent::Touch { .. } => self.tip.dismiss(None),
+            // The pointer is nowhere the tree can light or a layout can show a tooltip at (`relaid_pointer`) until it moves
+            // again; the tree hears of a leave after this, and a finger is no pointer.
+            InputEvent::PointerLeave | InputEvent::Touch { .. } => { self.state.tree.pointer_on_node(None); self.tip.dismiss(None) }
             _ => false,
         };
         if changed { self.rebuild(cx); }
@@ -171,8 +184,21 @@ impl super::Ui {
     /// The pointer is at `p` (device pixels) over the window's own nodes.
     /// The plate takes no pointer (`Behave::no_pointer`): a pointer on it points at the node below, as anywhere else.
     pub(super) fn tip_moved(&mut self, p: Point, cx: &mut crate::app::Cx) {
+        // The tree hears of the move after this; a layout this makes must already find the pointer here
+        // (`relaid_pointer`), not at its last place.
+        self.state.tree.pointer_on_node(Some(p));
         let under = rustam_tree::tooltip_at(&self.laid, p);
         if self.tip.moved(under, p, cx.now()) { self.rebuild(cx); }
+    }
+    /// After every layout, as the hover (`rustam_tree::hover_in`): the pointer's shape and the tooltip follow what the layout
+    /// put under a pointer that did not move (a row the wheel brought, a menu or a toast that came up). The tooltip keeps
+    /// its usual wait (`Tip::relaid`). Nothing while a held button has the pointer, as for its moves. True when the tooltip
+    /// changed what is drawn (the window is laid out once more).
+    pub(super) fn relaid_pointer(&mut self, cx: &mut crate::app::Cx) -> bool {
+        if self.route.grab || self.route.tree_grab { return false; }
+        let Some((p, out)) = rustam_tree::still_pointer(&self.laid, &self.state.tree) else { return false };
+        self.set_cursor(out.cursor, cx);
+        self.tip.relaid(out.tooltip, p, cx.now())
     }
 }
 
@@ -292,6 +318,39 @@ mod tests {
         ui.event(InputEvent::PointerMove { x: f64::from(other.x + 1), y: f64::from(other.y + other.h / 2) }, &mut cx);
         assert!(ui.tip.shown().is_some_and(|t| !t.is_empty()), "browsing: the next one at once");
         assert_ne!(ui.laid.get(tip_key()).map(|i| i.rect), None);
+    }
+    /// The pointer rests and a layout moves what lies under it (here the window gets narrower, as the wheel, a toast or a
+    /// menu move it): the tooltip and the pointer's shape follow that layout at once, as the hover does (`hover_in`),
+    /// without a move. Before, the plate of the node that left stayed shown and the shape stayed until the next move. A
+    /// layout under the same node does not restart the tooltip's wait.
+    #[test]
+    fn the_tooltip_and_the_shape_follow_a_layout_under_a_still_pointer() {
+        let (mut ui, mut cx) = ui();
+        // the rightmost node with a tooltip: a narrower window moves it from under the pointer
+        let item = ui.laid.items.iter().filter(|i| i.behave.tooltip.is_some() && !i.culled && i.rect.w > 4 && i.rect.h > 4).max_by_key(|i| i.rect.x).expect("a node with a tooltip");
+        let p = Point { x: item.rect.x + item.rect.w / 2, y: item.rect.y + item.rect.h / 2 };
+        let (key, _) = rustam_tree::tooltip_at(&ui.laid, p).expect("its tooltip");
+        ui.event(InputEvent::PointerMove { x: f64::from(p.x), y: f64::from(p.y) }, &mut cx);
+        let due = ui.tip.due().expect("the wait started");
+        // a layout over the same node keeps the wait where it was
+        cx.set_now(due - ms(100));
+        ui.rebuild(&mut cx);
+        assert_eq!(ui.tip.due(), Some(due), "a layout does not restart the wait");
+        ui.timer(due, &mut cx);
+        assert!(ui.tip.shown().is_some());
+        let _ = cx.take_cursor();
+        ui.resize(Size { w: 1205, h: 942 }, 120, &mut cx);
+        let under = rustam_tree::tooltip_at(&ui.laid, p);
+        assert_ne!(under.as_ref().map(|u| u.0), Some(key), "the node left the pointer");
+        let shape = rustam_tree::still_pointer(&ui.laid, &ui.state.tree).map(|(_, out)| out.cursor);
+        assert!(shape.is_some());
+        assert_eq!(cx.take_cursor(), shape, "the shape of what is under the pointer now");
+        match under {
+            // the plate goes with the node that left
+            None => assert!(ui.tip.shown().is_none() && ui.tip.due().is_none() && ui.laid.get(tip_key()).is_none()),
+            // browsing: the one under the pointer now shows at once
+            Some((_, text)) => assert_eq!(ui.tip.shown(), Some(text.as_str())),
+        }
     }
     #[test]
     fn the_plate_takes_no_pointer_what_lies_below_it_does() {
