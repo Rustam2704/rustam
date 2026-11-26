@@ -478,7 +478,7 @@ impl Ui {
                 let after = cx.marked();
                 (usize::try_from(after.0 - before.0).unwrap_or(usize::MAX), after.1 - before.1)
             }
-            ScriptAction::Compose(text) => if self.reader.compose_type(&text) { self.rebuild(cx) } else { (0, 0) },
+            ScriptAction::Compose(text) => if self.reader_compose_type(&text) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ComposeSend => if self.reader_send(cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ComposeAttach(path) => if self.reader_attach(path, cx) { self.rebuild(cx) } else { (0, 0) },
             ScriptAction::ComposeDrop(path) => self.script_compose_drop(path, cx),
@@ -525,7 +525,7 @@ impl Ui {
                 (0, 0)
             }
             ScriptAction::Type(text) => {
-                if self.focus_term { for ev in text.chars().flat_map(key_events) { self.with_pane(cx, |pane, cx| pane.event(ev, cx)); } }
+                if self.term_keys() { for ev in text.chars().flat_map(key_events) { self.with_pane(cx, |pane, cx| pane.event(ev, cx)); } }
                 (0, 0)
             }
         }

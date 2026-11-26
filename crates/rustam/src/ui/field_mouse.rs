@@ -60,7 +60,7 @@ impl Ui {
                 let focused = self.dialog.as_ref().and_then(dialog::Dialog::ime_field) == Some(k);
                 self.dialog.as_mut()?.field_editor_mut(k).map(|e| (e, focused))
             }
-            FieldId::Search => Some((&mut self.search.editor, self.search.focused)),
+            FieldId::Search => Some((&mut self.search.editor, self.keys == super::Holder::Search)),
             FieldId::Title => self.overview_title_editor().map(|e| (e, true)),
             FieldId::Quick => self.quick_field().map(|e| (e, true)),
             FieldId::Move => self.move_field().map(|e| (e, true)),
@@ -287,11 +287,11 @@ mod tests {
         ui.close_dialog(&mut cx);
         run(&mut ui, &mut cx, "search project");
         ui.search.editor.select_all();
-        ui.search_blur(&mut cx);
+        ui.search_blur();
         ui.rebuild(&mut cx);
         let f = ui.laid.get(search::field_key()).unwrap().rect;
         right(&mut ui, &mut cx, (f64::from(f.x + f.w / 2), f64::from(f.y + f.h / 2)));
-        assert!(ui.search.focused && ui.menu.as_ref().is_some_and(|m| m.target == Target::Field), "the search field took the keyboard and has the menu");
+        assert!((ui.keys == crate::ui::Holder::Search) && ui.menu.as_ref().is_some_and(|m| m.target == Target::Field), "the search field took the keyboard and has the menu");
         ui.run_act(Act::FieldCopy, Target::Field, &mut cx);
         assert_eq!(cx.take_copies(), vec![(Board::Clipboard, "project".to_owned())], "Copy");
     }
@@ -320,7 +320,7 @@ mod tests {
         ui.close_dialog(&mut cx);
         run(&mut ui, &mut cx, "search project");
         press(&mut ui, &mut cx, 0xff67, false);
-        assert!(ui.search.focused && ui.menu.as_ref().is_some_and(|m| m.target == Target::Field), "the Menu key in the search field: its menu");
+        assert!((ui.keys == crate::ui::Holder::Search) && ui.menu.as_ref().is_some_and(|m| m.target == Target::Field), "the Menu key in the search field: its menu");
         assert_eq!(ui.search.editor.text(), "project", "the key typed nothing");
     }
     /// A click in the middle of a word of a dialog field without the keyboard puts the caret there (not at the end, not with the
@@ -402,11 +402,11 @@ mod tests {
         let Some((mut ui, mut cx)) = rig() else { return };
         run(&mut ui, &mut cx, "search sample");
         let (at, end) = (place_of(&mut ui, &mut cx, FieldId::Search, 3, 6), place_of(&mut ui, &mut cx, FieldId::Search, 6, 6));
-        ui.search_blur(&mut cx);
+        ui.search_blur();
         ui.rebuild(&mut cx);
-        assert!(!ui.search.focused);
+        assert!(!(ui.keys == crate::ui::Holder::Search));
         click(&mut ui, &mut cx, at);
-        assert!(ui.search.focused, "the field has the keyboard");
+        assert!((ui.keys == crate::ui::Holder::Search), "the field has the keyboard");
         assert_eq!((ui.search.editor.caret(), ui.search.editor.selection()), (Pos { line: 0, col: 3 }, None), "\"sam|ple\"");
         later(&mut cx);
         cx.take_copies();

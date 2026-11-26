@@ -398,15 +398,17 @@ impl Ready {
 }
 
 impl Host {
-    /// The work area for the open reader; `None` when none is open.
-    pub fn node(&self, state: &ViewState, head: Option<&Head>) -> Option<Node> {
+    /// The work area for the open reader; `None` when none is open. `held`: the reader's part that has the keyboard, when the
+    /// reader holds it (`Holder::Reader`, `keyboard.rs`); without it neither its find field nor its composer is drawn with it.
+    pub fn node(&self, state: &ViewState, head: Option<&Head>, held: Option<Focus>) -> Option<Node> {
         let reader = self.open.as_ref()?;
+        let focus = held.unwrap_or(Focus::Text);
         let (find, counter, tools, note) = match &reader.body {
             Body::Ready(r) => (Some(&r.find), (!r.query.is_empty()).then(|| r.counter()), r.tools, r.truncated.then(|| format!("Showing the first {} blocks of {} lines", spaced(LIMIT), r.total_lines))),
             _ => (None, None, false, None),
         };
         let ready = match &reader.body { Body::Ready(r) => Some(&**r), _ => None };
-        let controls = Controls { find, counter, tools, searching: reader.focus == Focus::Search, previous: ready.is_some_and(|r| r.previous.is_some()), resumable: head.is_some_and(|h| h.resumable), ready: ready.is_some(), buttons: head.map_or_else(Vec::new, |h| h.buttons.clone()),
+        let controls = Controls { find, counter, tools, searching: focus == Focus::Search, previous: ready.is_some_and(|r| r.previous.is_some()), resumable: head.is_some_and(|h| h.resumable), ready: ready.is_some(), buttons: head.map_or_else(Vec::new, |h| h.buttons.clone()),
             narrow: state.work_width_px() < rustam_tree::logical_px(NARROW_BAR, state.scale120) };
         let mut work = panel(Key::from_text("reader"), None, vec![]);
         if let Some(head) = head { work.children.push(header(head, ready)); }
@@ -435,7 +437,7 @@ impl Host {
             room.size.w = fill(); room.size.h = fill();
             work.children.push(room);
         }
-        work.children.push(composer(&reader.compose, reader.focus == Focus::Compose, state.launching, head.is_some_and(|h| h.running)));
+        work.children.push(composer(&reader.compose, focus == Focus::Compose, state.launching, head.is_some_and(|h| h.running)));
         Some(work)
     }
 }
@@ -733,7 +735,7 @@ mod tests {
         let page = ui.laid.get(Key::from_text("reader")).unwrap().rect;
         assert!(ui.laid.get(find_key()).is_none() && ui.laid.get(actions_key()).is_some(), "narrow: ⋯, no field");
         chord(&mut ui, &mut cx, 'f', false);
-        assert_eq!(ui.reader.focus(), Focus::Search);
+        assert_eq!(ui.reader_holds(), Focus::Search);
         type_in(&mut ui, &mut cx, "ab");
         let field = ui.laid.get(find_key()).filter(|item| !item.culled).expect("the field shows while it has the keyboard").rect;
         assert!(field.right() <= page.right() && field.w >= 120, "the field takes the bar, inside the page: {field:?} in {page:?}");
@@ -741,7 +743,7 @@ mod tests {
         let typed = ui.laid.get(find_text_key()).expect("the field's text");
         assert!(typed.rect.w > 0, "the typed text is in the shown field: {:?} in {field:?}", typed.rect);
         press(&mut ui, &mut cx, 0xff1b, false);
-        assert_eq!(ui.reader.focus(), Focus::Text);
+        assert_eq!(ui.reader_holds(), Focus::Text);
         assert!(ui.laid.get(find_key()).is_none() && ui.laid.get(actions_key()).is_some(), "Esc: ⋯ again, as before Ctrl+F");
     }
     /// A page of 400 px keeps the first buttons and the session actions.
@@ -995,7 +997,7 @@ mod tests {
     fn the_search_field_edits_like_a_field_and_ctrl_f_selects_its_text() {
         let (mut ui, mut cx, _, _dir) = compose_rig("find");
         chord(&mut ui, &mut cx, 'f', false);
-        assert_eq!(ui.reader.focus(), Focus::Search);
+        assert_eq!(ui.reader_holds(), Focus::Search);
         type_in(&mut ui, &mut cx, "needlex");
         press(&mut ui, &mut cx, 0xff08, false);
         assert_eq!(ui.reader.query(), Some("needle"));
@@ -1037,11 +1039,11 @@ mod tests {
         // Ctrl+F again from the text selects the field's text; Esc empties it and gives the keyboard to the text.
         let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
         click(&mut ui, &mut cx, (f64::from(scroll.x + 40), f64::from(scroll.y + 40)));
-        assert_eq!(ui.reader.focus(), Focus::Text);
+        assert_eq!(ui.reader_holds(), Focus::Text);
         chord(&mut ui, &mut cx, 'f', false);
-        assert_eq!((ui.reader.focus(), ready_of(&ui).find.selected_text().as_deref()), (Focus::Search, Some("needleね")));
+        assert_eq!((ui.reader_holds(), ready_of(&ui).find.selected_text().as_deref()), (Focus::Search, Some("needleね")));
         press(&mut ui, &mut cx, 0xff1b, false);
-        assert_eq!((ui.reader.focus(), find_of(&ui).as_str(), ui.reader.query()), (Focus::Text, "", Some("")));
+        assert_eq!((ui.reader_holds(), find_of(&ui).as_str(), ui.reader.query()), (Focus::Text, "", Some("")));
         assert!(!cx.take_quit());
         assert_eq!(cx.take_ime(), Some(None), "let go");
     }

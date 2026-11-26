@@ -14,15 +14,21 @@ impl Ui {
     /// Ctrl+F, Esc and a press of the pointer. True when the event was taken.
     pub(in crate::ui) fn reader_key(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
         if !self.reader.is_open() { return false; }
-        let focus = self.reader.focus();
-        let (composing, searching) = (focus == Focus::Compose, focus == Focus::Search);
+        // The reader's parts (its text, its find field, its composer) take keys only while the reader holds the keyboard
+        // (`Holder::Reader`, `keyboard.rs`): typing in the search's results is not the composer's, and keys the window's
+        // walk or a list has are not the text's. Its chords (zoom, Ctrl+F, Ctrl+Shift+O) are the page's whoever holds it.
+        let held = self.reader_focus();
+        let (composing, searching) = (held == Some(Focus::Compose), held == Some(Focus::Search));
         let used = match ev {
             InputEvent::Key { keysym, unshifted, base, mods, text, pressed: true, .. } => {
                 let plain_ctrl = mods.ctrl && !mods.alt && !mods.logo;
                 if let Some(dir) = zoom_chord(&[*keysym, *unshifted, *base], *mods) { self.reader.zoom(dir); true }
-                else if plain_ctrl && !mods.shift && *unshifted == 0x66 { self.reader.focus_find() }
+                else if plain_ctrl && !mods.shift && *unshifted == 0x66 { self.reader_keys(Focus::Search); self.reader.find_select_all() }
                 // Ctrl+Shift+O (with Alt: open-path's menu); the key as typed or its Latin key in a layout that is not Latin.
                 else if mods.ctrl && mods.shift && !mods.logo && (*unshifted == 0x6f || *base == 0x6f) { self.reader_open_path(mods.alt); true }
+                else if held.is_none() { false }
+                // Esc in the composer gives the text the keyboard, the composer's text kept.
+                else if composing && *keysym == 0xff1b { self.reader_keys(Focus::Text) }
                 else if composing {
                     match self.reader.compose_key(*keysym, *unshifted, *mods, text.as_deref(), cx) {
                         Compose::Ignored => false,
@@ -39,7 +45,9 @@ impl Ui {
                 // Esc in the text lets its selection go first; the next Esc clears the search (below).
                 else if !searching && *keysym == 0xff1b && self.reader.ready_mut().is_some_and(Ready::unselect) { true }
                 else {
-                    let done = self.reader.key(*keysym, *unshifted, *mods, text.as_deref(), cx);
+                    let mut focus = held.unwrap_or_default();
+                    let done = self.reader.key(*keysym, *unshifted, *mods, text.as_deref(), &mut focus, cx);
+                    self.reader_keys(focus);
                     let m = TextMeasure::new(cx, &self.measures);
                     match done {
                         FindKey::Ignored => false,
@@ -55,7 +63,7 @@ impl Ui {
             }
             // Files dropped on the composer's box: it takes the keyboard and the files go in as a paste of copied files.
             InputEvent::Dropped { x, y, content: content @ Pasted::Files(_) } if self.over_composer(*x, *y) => {
-                self.reader.set_focus(Focus::Compose);
+                self.reader_keys(Focus::Compose);
                 self.reader.compose_paste(content);
                 true
             }
@@ -74,13 +82,13 @@ impl Ui {
                 // A press on the search field also puts its caret under the pointer (`FieldPointer`).
                 // A press on the composer puts its caret under the pointer, or selects (`ViewPointer`); it takes the keyboard
                 // without its caret going to the end (`reader_click` then finds the focus there).
-                let moved = if hit.contains(&find_key()) { self.reader.set_focus(Focus::Search) | self.reader_find_press(point, (*x, *y), cx) }
+                let moved = if hit.contains(&find_key()) { self.reader_keys(Focus::Search) | self.reader_find_press(point, (*x, *y), cx) }
                     else if hit.contains(&compose_field_key()) { self.reader_compose_press(point, (*x, *y), cx) }
-                    else if composing && !hit.contains(&compose_field_key()) && !hit.contains(&compose_send_key()) { self.reader.set_focus(Focus::Text) }
+                    else if composing && !hit.contains(&compose_field_key()) && !hit.contains(&compose_send_key()) { self.reader_keys(Focus::Text) }
                     else { false };
                 // A press on a paragraph gives the text the keyboard and begins a selection there.
                 let on_text = self.reader.ready().is_some_and(|r| r.frame.paras.iter().any(|p| hit.contains(&para_key(p.id))));
-                let moved = moved | (on_text && self.reader.set_focus(Focus::Text));
+                let moved = moved | (on_text && self.reader_keys(Focus::Text));
                 let shift = self.fields.shift();
                 let chose = on_text && self.reader_spot(point, cx).is_some_and(|spot| self.reader.text_press(spot, (*x, *y), cx.now(), shift));
                 if moved || chose { self.rebuild(cx); }
@@ -90,7 +98,7 @@ impl Ui {
             InputEvent::PointerButton { x, y, button: 0x111, pressed: true } if self.reader.ready().is_some() && !self.reader.dragging() => {
                 let point = self.point(*x, *y);
                 if !rustam_tree::hit(&self.laid, point).contains(&READER_SCROLL) { return false; }
-                self.reader.set_focus(Focus::Text);
+                self.reader_keys(Focus::Text);
                 let copy = self.reader.text_selection().is_some();
                 self.open_reader_menu(point, copy, cx);
                 return true;
@@ -128,7 +136,7 @@ impl Ui {
     }
     /// A click on the composer. `None` when the key is not its own.
     pub(in crate::ui) fn reader_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
-        if key == compose_field_key() { return Some(self.reader.set_focus(Focus::Compose)); }
+        if key == compose_field_key() { return Some(self.reader_keys(Focus::Compose)); }
         if key == compose_send_key() { return Some(self.reader_send(cx)); }
         if key == resume_key() {
             // The same act as the "Resume" item of the row's menu.
@@ -138,7 +146,11 @@ impl Ui {
         if key == refresh_key() { return Some(self.reader_refresh(false, cx)); }
         if key == previous_key() { return Some(self.reader.open_previous()); }
         if key == top_key() { return Some(self.reader.scroll_to_start()); }
-        if key == find_clear_key() { let m = TextMeasure::new(cx, &self.measures); return Some(self.reader.find_clear(&m, self.state.scale120)); }
+        if key == find_clear_key() {
+            let took = self.reader_keys(Focus::Search);
+            let m = TextMeasure::new(cx, &self.measures);
+            return Some(took | self.reader.find_clear(&m, self.state.scale120));
+        }
         if key == actions_key() { return Some(self.reader_actions()); }
         None
     }
@@ -221,7 +233,7 @@ impl Ui {
     /// The script's `compose-attach PATH`: the composer takes the keyboard and the file is pasted into it, as a paste of copied files.
     pub(in crate::ui) fn reader_attach(&mut self, path: PathBuf, cx: &mut Cx) -> bool {
         if !self.reader.is_open() { return false; }
-        self.reader.set_focus(Focus::Compose);
+        self.reader_keys(Focus::Compose);
         self.reader.compose_paste(&Pasted::Files(vec![path]));
         self.reader_wake(cx);
         true
@@ -324,8 +336,9 @@ impl Ui {
     fn reader_compose_press(&mut self, p: Point, at: (f64, f64), cx: &Cx) -> bool {
         let (scale, shift, now) = (self.state.scale120, self.fields.shift(), cx.now());
         let text = self.laid.get(compose_text_key()).map(|i| i.inner);
+        if !self.reader.is_open() { return false; }
+        self.give_keys(super::super::Holder::Reader(Focus::Compose));
         let Some(reader) = self.reader.open.as_mut() else { return false };
-        reader.focus = Focus::Compose;
         if let Some(t) = text { reader.compose.press((p.x - t.x, p.y - t.y), t.w, scale, (at, now, shift), |s: &str, st: &TextStyle| cx.measure_text(s, st)); }
         true
     }
@@ -395,13 +408,15 @@ impl Ui {
         (0, 0)
     }
     /// The script's `reader-copy`: Ctrl+C in the text.
-    pub(in crate::ui) fn reader_copy_script(&mut self, cx: &mut Cx) -> bool { self.reader.set_focus(Focus::Text); self.reader_copy(cx) }
+    pub(in crate::ui) fn reader_copy_script(&mut self, cx: &mut Cx) -> bool { self.reader_keys(Focus::Text); self.reader_copy(cx) }
+    /// The script's `compose TEXT`: the composer takes the keyboard and the text is typed at the caret.
+    pub(in crate::ui) fn reader_compose_type(&mut self, text: &str) -> bool { self.reader_keys(Focus::Compose); self.reader.compose_type(text) }
     /// Ctrl+Shift+O: the selected text of the composer (trimmed, `@` and quotes taken off) is opened with open-path, with its menu
     /// when `menu` (the old hub's `composer_chord` and `open_path_text`); without a selection in the composer that has the keyboard,
     /// the selection of the conversation. Nothing selected, or only blanks: nothing is started. True when open-path was asked.
     pub(in crate::ui) fn reader_open_path(&mut self, menu: bool) -> bool {
         // The composer's selection while it has the keyboard and a selection; else the selection of the conversation.
-        let own = if self.reader.focus() == Focus::Compose { self.reader.compose_selection() } else { None };
+        let own = if self.reader_focus() == Some(Focus::Compose) { self.reader.compose_selection() } else { None };
         let Some(selected) = own.or_else(|| self.reader.text_selection()) else { return false };
         let text = selected.trim().trim_start_matches('@').trim_matches('"').trim();
         if text.is_empty() { return false; }
@@ -428,9 +443,9 @@ impl Ui {
         if let Some(px) = super::caret::scroll(&self.root, &self.laid, find_text_key(), self.state.scale120, cx) && let Some(ready) = self.reader.ready_mut() { ready.find.set_scroll(px); }
         let free = self.dialog.is_none() && self.menu.is_none();
         // The caret's place in the field's text as laid out now (`caret::ime_area`): the composer's scrolled with its text.
-        let field = match (free, self.reader.open.as_ref()) {
-            (true, Some(reader)) if reader.focus == Focus::Compose => Some(compose_text_key()),
-            (true, Some(Reader { focus: Focus::Search, body: Body::Ready(_), .. })) => Some(find_text_key()),
+        let field = match (free, self.reader_focus(), self.reader.open.as_ref()) {
+            (true, Some(Focus::Compose), Some(_)) => Some(compose_text_key()),
+            (true, Some(Focus::Search), Some(Reader { body: Body::Ready(_), .. })) => Some(find_text_key()),
             _ => None,
         };
         match field.and_then(|key| super::caret::ime_area(&self.root, &self.laid, key, self.state.scale120, cx)) {
@@ -446,33 +461,89 @@ mod tests {
     use super::super::testing::*;
     use crate::ui::menu::{self, Rights};
 
+    /// The reader is one of the window's holders (`Holder::Reader`): its text, its search field and its composer have the
+    /// keyboard one at a time and never beside another place. A tab gives it up and gets it back at the part it had: shown
+    /// again (a click on its row, the row chosen from another tab), after a dialog. Tab from the project search with no
+    /// results goes on to the window's walk, as the old hub's GTK focus went on along its chain from the search entry: the
+    /// composer the reader had does not take it.
+    #[test]
+    fn the_reader_holds_the_keyboard_as_one_place_and_each_tab_gets_it_back_where_it_was() {
+        use crate::ui::{Holder, Keyboard, keyboard::tests::one_holder};
+        use crate::wl::input::{InputEvent, Modifiers};
+        let reader = |f| Keyboard::Has(Holder::Reader(f));
+        let (mut ui, mut cx) = rig();
+        ui.model.sessions.push(row(3, None, Some("/nowhere/b.jsonl")));
+        ui.rebuild(&mut cx);
+        open(&mut ui, &mut cx, transcript());
+        assert_eq!(one_holder(&ui), reader(Focus::Text), "the chosen reader takes the keyboard at its text");
+        into_composer(&mut ui, &mut cx);
+        type_in(&mut ui, &mut cx, "a");
+        assert_eq!(one_holder(&ui), reader(Focus::Compose), "a click on the composer");
+        let key = |ui: &mut Ui, cx: &mut Cx, keysym: u32, mods: Modifiers| for pressed in [true, false] {
+            ui.event(InputEvent::Key { raw: 9, keysym, unshifted: if (0x41..=0x5a).contains(&keysym) { keysym + 0x20 } else { keysym }, base: keysym, keypad: false, text: None, mods, pressed, repeat: false }, cx);
+        };
+        let ctrl_shift = Modifiers { ctrl: true, shift: true, ..Modifiers::default() };
+        key(&mut ui, &mut cx, 0x46, ctrl_shift);
+        assert_eq!(one_holder(&ui), Keyboard::Has(Holder::Search), "Ctrl+Shift+F: the project search");
+        type_in(&mut ui, &mut cx, "zzqq");
+        assert_eq!(ui.search.editor.text(), "zzqq", "a query nothing matches");
+        press(&mut ui, &mut cx, 0xff09, false);
+        assert_eq!(one_holder(&ui), Keyboard::Has(Holder::Window), "Tab with no results: the window's walk, not the composer");
+        type_in(&mut ui, &mut cx, "b");
+        assert_eq!(value(&ui), "a", "the walk's keys are not the composer's");
+        click_row(&mut ui, &mut cx, 1);
+        assert_eq!(one_holder(&ui), reader(Focus::Compose), "its row clicked again: the composer it had");
+        chord(&mut ui, &mut cx, 'f', false);
+        assert_eq!(one_holder(&ui), reader(Focus::Search), "Ctrl+F: the reader's search field");
+        ui.run_act(Act::Rename, Target::Session(1), &mut cx);
+        ui.sync_keys(&mut cx);
+        assert_eq!(one_holder(&ui), Keyboard::Dialog, "a dialog over it");
+        press(&mut ui, &mut cx, 0xff1b, false);
+        assert_eq!(one_holder(&ui), reader(Focus::Search), "the dialog closed: the search field again");
+        click_row(&mut ui, &mut cx, 3);
+        assert_eq!(one_holder(&ui), reader(Focus::Text), "another reader tab: its own text");
+        click_row(&mut ui, &mut cx, 2);
+        assert!(ui.reader_focus().is_none() && matches!(one_holder(&ui), Keyboard::Has(Holder::Terminal | Holder::Window)), "a terminal tab: no reader holds it");
+        click_row(&mut ui, &mut cx, 1);
+        assert_eq!(one_holder(&ui), reader(Focus::Search), "tab 1 again: the search field it had");
+        click_row(&mut ui, &mut cx, 3);
+        assert_eq!(one_holder(&ui), reader(Focus::Text), "tab 3 again: its text");
+        key(&mut ui, &mut cx, 0x46, ctrl_shift);
+        key(&mut ui, &mut cx, 0xfe20, ctrl_shift);
+        assert_eq!((ui.state.selected_session, one_holder(&ui)), (Some(2), Keyboard::Has(Holder::Terminal)), "Ctrl+Shift+Tab from the project search: the terminal tab (the ring's only row)");
+        // A row chosen from the search's results while the field has the keyboard: the reader takes it at its part.
+        key(&mut ui, &mut cx, 0x46, ctrl_shift);
+        ui.run_script(crate::ui::ScriptAction::SelectSession(0), &mut cx);
+        assert_eq!((ui.state.selected_session, one_holder(&ui)), (Some(1), reader(Focus::Search)), "the reader tab chosen by the owner takes it at its part");
+    }
+
     #[test]
     fn ctrl_f_escape_and_a_click_move_the_one_focus_and_the_fields_do_not_share_keys() {
         let (mut ui, mut cx, _, _dir) = compose_rig("focus");
         chord(&mut ui, &mut cx, 'f', false);
-        assert_eq!(ui.reader.focus(), Focus::Search);
+        assert_eq!(ui.reader_holds(), Focus::Search);
         type_in(&mut ui, &mut cx, "needle");
         assert_eq!((ui.reader.query(), value(&ui).as_str()), (Some("needle"), ""), "the keys went to the search");
         press(&mut ui, &mut cx, 0xff1b, false);
-        assert_eq!(ui.reader.focus(), Focus::Text);
+        assert_eq!(ui.reader_holds(), Focus::Text);
         into_composer(&mut ui, &mut cx);
         type_in(&mut ui, &mut cx, "abc");
         assert_eq!((ui.reader.query(), value(&ui).as_str()), (Some(""), "abc"), "the keys went to the composer, none to the search");
         press(&mut ui, &mut cx, 0xff1b, false);
-        assert_eq!((ui.reader.focus(), value(&ui).as_str()), (Focus::Text, "abc"), "Esc in the composer leaves the text in it");
+        assert_eq!((ui.reader_holds(), value(&ui).as_str()), (Focus::Text, "abc"), "Esc in the composer leaves the text in it");
         assert!(!cx.take_quit(), "and does not quit");
         assert_eq!(cx.take_ime(), Some(None), "the input method is let go");
         into_composer(&mut ui, &mut cx);
         chord(&mut ui, &mut cx, 'f', false);
-        assert_eq!(ui.reader.focus(), Focus::Search, "Ctrl+F from the composer");
+        assert_eq!(ui.reader_holds(), Focus::Search, "Ctrl+F from the composer");
         into_composer(&mut ui, &mut cx);
         let at = centre(&ui, find_key());
         click(&mut ui, &mut cx, at);
-        assert_eq!(ui.reader.focus(), Focus::Search, "a click on the search field");
+        assert_eq!(ui.reader_holds(), Focus::Search, "a click on the search field");
         into_composer(&mut ui, &mut cx);
         let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
         click(&mut ui, &mut cx, (f64::from(scroll.x + 40), f64::from(scroll.y + 40)));
-        assert_eq!(ui.reader.focus(), Focus::Text, "a click on the text");
+        assert_eq!(ui.reader_holds(), Focus::Text, "a click on the text");
         assert_eq!(value(&ui), "abc");
     }
     /// Esc in Find empties the field and gives the keyboard back to the text; the reader stays where it is. A guard of the
@@ -485,7 +556,7 @@ mod tests {
         let at = top(&ui);
         assert!(at.0 > 900, "the hit is shown: {at:?}");
         press(&mut ui, &mut cx, 0xff1b, false);
-        assert_eq!((ui.reader.focus(), ui.reader.query()), (Focus::Text, Some("")));
+        assert_eq!((ui.reader_holds(), ui.reader.query()), (Focus::Text, Some("")));
         assert_eq!(top(&ui), at, "Esc kept the place");
         assert_eq!(ui.state.tree.scroll.get(&READER_SCROLL).map(|o| i64::from(o.y)), Some(ready_of(&ui).pager.offset()), "the tree shows what the pager holds");
     }
@@ -506,7 +577,7 @@ mod tests {
         let at = top(&ui);
         let point = centre(&ui, find_clear_key());
         click(&mut ui, &mut cx, point);
-        assert_eq!((ui.reader.focus(), ui.reader.query()), (Focus::Search, Some("")), "emptied, the keyboard kept");
+        assert_eq!((ui.reader_holds(), ui.reader.query()), (Focus::Search, Some("")), "emptied, the keyboard kept");
         assert_eq!(top(&ui), at, "the reader stays where it was");
         assert!(ui.laid.get(find_clear_key()).is_none(), "the icon goes with the text");
         type_in(&mut ui, &mut cx, "needle");
@@ -554,7 +625,7 @@ mod tests {
         chord(&mut ui, &mut cx, 'f', false);
         press(&mut ui, &mut cx, 0xff56, false);
         press(&mut ui, &mut cx, 0xff57, false);
-        assert_eq!((offset(&ui), ui.reader.focus()), (0, Focus::Search), "in Find neither");
+        assert_eq!((offset(&ui), ui.reader_holds()), (0, Focus::Search), "in Find neither");
     }
     /// A key of the keypad with Num Lock off, pressed through the window's own entry (`Ui::event`).
     fn keypad(ui: &mut Ui, cx: &mut Cx, keysym: u32, shift: bool) {
@@ -585,7 +656,7 @@ mod tests {
         let (mut ui, mut cx, _, _dir) = compose_rig("find-enter");
         chord(&mut ui, &mut cx, 'f', false);
         type_in(&mut ui, &mut cx, "needle");
-        assert_eq!((ui.reader.focus(), ui.reader.query()), (Focus::Search, Some("needle")));
+        assert_eq!((ui.reader_holds(), ui.reader.query()), (Focus::Search, Some("needle")));
         let first = ui.reader.current_block();
         assert!(first.is_some());
         press(&mut ui, &mut cx, 0xff0d, false);
@@ -597,7 +668,7 @@ mod tests {
         assert_eq!(ui.reader.current_block(), second, "KP_Enter is Enter");
         keypad(&mut ui, &mut cx, 0xff8d, true);
         assert_eq!(ui.reader.current_block(), first, "Shift+KP_Enter is Shift+Enter");
-        assert_eq!(ui.reader.focus(), Focus::Search, "the keyboard stays in the field");
+        assert_eq!(ui.reader_holds(), Focus::Search, "the keyboard stays in the field");
     }
     #[test]
     fn escape_after_the_scripts_search_keeps_the_place_too() {

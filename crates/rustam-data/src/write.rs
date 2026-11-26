@@ -315,6 +315,17 @@ impl Registry {
         let read = settings_stamps(&self.places.paths.config);
         self.store = load(&self.places);
         self.read = read;
+        self.date_names();
+    }
+    /// The names of an older registry take their time once (`Store::date_untimed_names`), written as every write of the
+    /// registry is: under the lock, and only on a copy as new as the files. When another writer changed them since the
+    /// copy was read, nothing is written now: the next call reads the store again (`current`) and dates that copy.
+    fn date_names(&mut self) {
+        let config = self.places.paths.config.clone();
+        let Ok(_lock) = settings_lock(&config) else { return };
+        if settings_stamps(&config) != self.read { return; }
+        self.store.date_untimed_names();
+        self.read = settings_stamps(&config);
     }
     /// The copy is older than what it is about to be asked of: another writer changed the settings files since this
     /// copy read or wrote them, or `listed` (the projects of the window's own load, with their conversations) holds a
@@ -371,7 +382,9 @@ impl Registry {
         // difference too, and costs one more reading at the first call.
         let read = settings_stamps(&places.paths.config);
         let store = store::Store::load(places);
-        Ok(Registry { store, places: places.clone(), main_window: matches!(access, Access::Granted(Why::Owner)), read })
+        let mut registry = Registry { store, places: places.clone(), main_window: matches!(access, Access::Granted(Why::Owner)), read };
+        registry.date_names();
+        Ok(registry)
     }
 
     /// The right to delete is checked again at the call, before anything is looked up or touched, with the trash folder
@@ -547,6 +560,43 @@ mod tests {
         let on_disk = store::registry::load(&places.paths.config.join("projects.json"));
         assert_eq!(on_disk.projects[&a].title.as_deref(), Some("mine"));
         assert_eq!(on_disk.projects[&b].title.as_deref(), Some("theirs"), "the other window's change is still there");
+    }
+    /// p-crit3 B4: the names of an older registry are dated as every write is: a change another window made while this
+    /// registry read the store (seconds: every transcript) is kept, and the names are dated on the copy read after it.
+    #[test]
+    fn dating_the_names_of_an_older_registry_keeps_a_change_made_during_the_read() {
+        let root = temp("date-race");
+        let places = Places::under(&root);
+        fs::create_dir_all(&places.paths.config).unwrap();
+        fs::write(places.paths.config.join("config.toml"), "roots = []\nexclude = []\n").unwrap();
+        let file = places.paths.config.join("projects.json");
+        let b = { let dir = root.join("work").join("b"); fs::create_dir_all(&dir).unwrap(); fs::canonicalize(dir).unwrap() };
+        let granted = access(&places.paths, false);
+        Registry::open(&places, &granted).unwrap().register_project(&b).unwrap();
+        // An older registry: a name without its time.
+        let mut older = store::registry::load(&file);
+        older.session_names.insert("s-1".into(), "Mine".into());
+        older.session_named_at.clear();
+        store::registry::save(&file, &older).unwrap();
+        let mut mine = Registry::open(&places, &granted).unwrap();
+        assert!(store::registry::load(&file).session_named_at.contains_key("s-1"), "opened on the file as it is: dated");
+        store::registry::save(&file, &older).unwrap();
+        mine.reload_with(|places| {
+            let read_before = store::Store::load(places);
+            let mut other = Registry::open(places, &granted).unwrap();
+            other.set_title(&b, Some("theirs".into())).unwrap();
+            // (`other` dated the names as it opened: undone, so this registry's dating is what is seen.)
+            let mut undated = store::registry::load(&places.paths.config.join("projects.json"));
+            undated.session_named_at.clear();
+            store::registry::save(&places.paths.config.join("projects.json"), &undated).unwrap();
+            read_before
+        });
+        let on_disk = store::registry::load(&file);
+        assert_eq!(on_disk.projects[&b].title.as_deref(), Some("theirs"), "the other window's change is kept");
+        assert!(on_disk.session_named_at.is_empty(), "a copy older than the file dates nothing");
+        mine.set_title(&b, Some("mine".into())).unwrap();
+        let on_disk = store::registry::load(&file);
+        assert!(on_disk.session_named_at.contains_key("s-1") && on_disk.projects[&b].title.as_deref() == Some("mine"), "the next call reads the file again and dates it");
     }
     /// Setting the file aside needs the right to write, and never replaces a file that an earlier set-aside kept.
     #[test]

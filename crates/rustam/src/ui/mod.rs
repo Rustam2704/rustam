@@ -9,6 +9,8 @@ mod node_host;
 mod bar;
 mod caret;
 mod field_mouse;
+mod keyboard;
+pub(crate) use keyboard::{Holder, Keyboard};
 mod lines;
 #[cfg(test)]
 mod chrome_tests;
@@ -194,7 +196,8 @@ impl Ui {
         if moved { self.persist_tab(); }
         // The row of the open reader chosen again: back from the previous transcript, or the file read again.
         else if self.reader.row() == Some(id) { changed |= self.reader_refresh(true, cx); }
-        Some(Clicked { changed, by_owner: moved, refocus: has_terminal && self.state.selected_session == Some(id) })
+        // The shown row clicked again: its tab takes the keyboard (its terminal, or its reader at the part it remembers).
+        Some(Clicked { changed, by_owner: moved, refocus: (has_terminal || self.reader.row() == Some(id)) && self.state.selected_session == Some(id) })
     }
     fn click_background(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
         let id = self.model.background.iter().find(|b| background_key(b.id) == key).map(|b| b.id)?;
@@ -263,8 +266,10 @@ pub struct Ui {
     shelf: crate::term::Shelf,
     /// When the node asked to be woken (the loop has one exact-time slot, shared with the script).
     pane_due: Option<Instant>,
-    /// The keyboard goes to the terminal.
-    focus_term: bool,
+    /// Who inside the window has the keyboard: the one value, changed by `give_keys` (see `keyboard.rs`).
+    keys: Holder,
+    /// The holder the window was last laid out and its input method placed with (`sync_keys`).
+    keys_told: Holder,
     /// The pointer's way between the terminal and the tree: a held button's side, the node's fingers, whether the
     /// pointer was last the node's (the rules are `node_host::PointerRoute`'s, the same as in `--attach`).
     route: node_host::PointerRoute,
@@ -389,7 +394,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, focus_term: false, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -441,7 +446,7 @@ impl Ui {
         // The tab of the last run takes the keyboard as the old hub's selected page did (`select_page` → `focus_page`):
         // the owner types into it without a click. Nothing is taken from a field that holds the keyboard, and the
         // node still connects without `take`.
-        if restored == Some(false) && self.pane.is_some() && !self.search_keys() && self.dialog.is_none() { self.focus_term = true; }
+        if restored == Some(false) && self.keys == Holder::Window && self.dialog.is_none() { self.give_keys(Holder::Terminal); }
         // The row in the hand stays while the new lists (and the selection they follow) still have it.
         self.reorder_keep();
         self.rebuild(cx);
@@ -486,17 +491,26 @@ impl Ui {
     /// The node follows the selected row: a row with a terminal has exactly one node, any other row has none.
     /// A new node connects with `take` only when the owner chose the row.
     /// The reader follows the same row: a saved conversation has one, a row with a terminal or none has not.
+    /// A reader that opens takes the keyboard at the part its tab remembers when the owner chose its row, or when no place
+    /// holds it (the window's nodes, the terminal that went); a reader that goes gives it up and its tab remembers the part.
     fn sync_pane(&mut self, by_owner: bool) {
-        self.reader.sync(selected_reader(&self.model, &self.state));
+        let row_moves = self.reader.row() != selected_reader(&self.model, &self.state).map(|w| w.0);
+        if row_moves && self.reader_focus().is_some() { self.give_keys(Holder::Window); }
+        let opened = self.reader.sync(selected_reader(&self.model, &self.state)) && self.reader.is_open();
         // A kept reader tab whose row went from the model goes with it.
         let model = &self.model;
         self.reader.retain(|row| model.sessions.iter().any(|s| s.id == row));
+        self.sync_node(by_owner);
+        if opened && (by_owner || self.keys == Holder::Window) { self.tab_keys(); }
+    }
+    /// The node follows the selected row (`sync_pane`).
+    fn sync_node(&mut self, by_owner: bool) {
         // A held last screen (the session ended while it was shown) keeps its node; with the node it goes for good.
         let wanted = view::selected_screen(&self.model, &self.state).map(str::to_string);
         if self.pane.as_ref().map(|o| &o.session) == wanted.as_ref() { return; }
         self.state.held = None;
         if let Some(open) = self.pane.take() { self.shelf.put(&open.session, open.pane.leave()); }
-        self.pane_due = None; self.route.node_gone(); self.focus_term = false; self.pane_focus_told = false;
+        self.pane_due = None; self.route.node_gone(); self.keys_off_terminal(); self.pane_focus_told = false;
         let Some(session) = wanted else { return };
         let redo = self.redo_for(&session);
         crate::timing::mark(format_args!("pane {session}: made"));
@@ -508,9 +522,9 @@ impl Ui {
                 // The window's strip "Session ended" says that the program exited (`bar::with_ended_strip`).
                 pane.set_end_shown_outside(true);
                 if let Some(handle) = &self.handle { pane.give_loop(handle); }
-                self.focus_term = by_owner;
                 self.selected_live(&session);
                 self.pane = Some(Open { tree_id: stable_id(&session), session, pane, placed: None });
+                if by_owner { self.give_keys(Holder::Terminal); }
             }
             Err(error) => eprintln!("rustam: terminal {session}: {error}"),
         }
@@ -544,7 +558,7 @@ impl Ui {
         // The project column as shown: folded by the right panel (`ViewState::room`), its account bar is the rail's too.
         let projects_folded = self.state.shown_columns().0.folded;
         let chrome = view::Chrome { strip: Some(self.account.bar(projects_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button };
-        let mut tree = menu::wrap_lit(view_with(&self.model, &self.state, self.reader.node(&self.state, head.as_ref()).or_else(|| self.overview_node()), chrome), self.menu.as_ref());
+        let mut tree = menu::wrap_lit(view_with(&self.model, &self.state, self.reader.node(&self.state, head.as_ref(), self.reader_focus()).or_else(|| self.overview_node()), chrome), self.menu.as_ref());
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
         tree.children.extend(self.icon_branch());
@@ -742,7 +756,7 @@ impl Ui {
             }
         }
         self.sync_pane(by_owner);
-        if refocus && self.pane.is_some() { self.focus_term = true; }
+        if refocus { self.tab_keys(); }
         if changed { self.rebuild(cx) } else { (0, 0) }
     }
     /// The width the held divider's pointer asks for since the last application, applied now. True when the column changed.
@@ -775,14 +789,19 @@ impl Ui {
     /// leaves the work area too narrow nothing changes, and the rail's tooltip says why (`ViewState::rail_opens`).
     fn fold(&mut self, side: Side) {
         let shown = |state: &ViewState| { let (p, s) = state.shown_columns(); if side == Side::Projects { p } else { s } };
-        if shown(&self.state).folded && !self.column(side).folded {
-            self.ask_yield();
-            if shown(&self.state).folded && self.state.rail_opens(side) { self.state.kept_open = Some(side); }
-            return;
-        }
+        if shown(&self.state).folded && !self.column(side).folded { self.rail_asked_open(side); return; }
         // His own fold of the column he kept open forgets that.
         if self.state.kept_open == Some(side) { self.state.kept_open = None; }
         let column = self.column(side).toggled(); self.set_column(side, column); self.persist_columns();
+    }
+    /// A rail the view folded (`ViewState::room`) asked open by the owner (its «›», Ctrl+Shift+F for the project column):
+    /// a panel he asked for gives way first (`ask_yield`); a rail the window's room still folds opens at its least, and the
+    /// other column folds instead (`ViewState::kept_open`) while `ViewState::rail_opens` says there is room for it.
+    fn rail_asked_open(&mut self, side: Side) {
+        self.ask_yield();
+        let (p, s) = self.state.shown_columns();
+        let folded = if side == Side::Projects { p.folded } else { s.folded };
+        if folded && self.state.rail_opens(side) { self.state.kept_open = Some(side); }
     }
     /// F9: the project panel goes away or comes back.
     fn toggle_panel(&mut self) { self.state.projects_hidden = !self.state.projects_hidden; self.persist_columns(); }
@@ -791,7 +810,7 @@ impl Ui {
         self.owner_chose();
         if !self.select_session(id, cx) { return (0, 0); }
         self.persist_tab(); self.sync_pane(true);
-        if self.pane.is_some() { self.focus_term = true; }
+        self.give_keys(Holder::Terminal);
         self.rebuild(cx)
     }
     /// The tab of the rustam session `session` shown, wherever its row is (the "Show" of a toast about that session, as
@@ -803,7 +822,7 @@ impl Ui {
         if self.select_project(project, cx) { self.persist_project(); }
         if self.select_session(id, cx) { self.persist_tab(); }
         self.sync_pane(true);
-        if self.pane.is_some() { self.focus_term = true; }
+        self.give_keys(Holder::Terminal);
         self.rebuild(cx)
     }
     /// The next (`delta` 1) or previous (-1) row of the session column, round the ring.
@@ -909,24 +928,28 @@ impl Ui {
                 }
             } else if let Some(at) = self.swallowed.iter().position(|r| r == raw) { self.swallowed.remove(at); return; }
         }
-        if self.gallery_event(&ev, cx) { return; }
-        if self.overview_event(&ev, cx) { return; }
-        if self.ask_event(&ev, cx) { return; }
-        if self.search_event(&ev, cx) { return; }
-        if self.report_event(&ev, cx) { return; }
-        if self.reader_key(&ev, cx) { return; }
-        if self.bar_enter(&ev, cx) { return; }
-        let menu =self.menu.is_some() || self.dialog.is_some() || self.chrome_open() || self.icon_picker.is_open() || self.move_picker.is_open() || self.quick.is_open() || self.gallery.is_open();
+        // The window's places see nothing under a modal dialog: a press under its dimming takes the keyboard from none of
+        // them (the holder under the dialog has it again when it closes, `keyboard.rs`), as it chooses no row.
+        if self.dialog.is_none() {
+            if self.gallery_event(&ev, cx) { return; }
+            if self.overview_event(&ev, cx) { return; }
+            if self.ask_event(&ev, cx) { return; }
+            if self.search_event(&ev, cx) { return; }
+            if self.report_event(&ev, cx) { return; }
+            if self.reader_key(&ev, cx) { return; }
+            if self.bar_enter(&ev, cx) { return; }
+        }
+        let menu = !matches!(self.keyboard(), Keyboard::Has(_));
         // The pointer, the fingers and a drop go by the route's rules (the same as in `--attach`): inside the terminal's
         // rectangle, a held button on its side, a finger where it went down; a press decides where the keyboard goes.
         let inside = node_host::point_of(&ev).is_some_and(|(x, y)| self.in_term(x, y));
         let routed = self.route.route(&ev, inside, menu);
-        if let Some(focus) = routed.and_then(|r| r.focus) { self.focus_term = focus; }
+        match routed.and_then(|r| r.focus) { Some(true) => self.give_keys(Holder::Terminal), Some(false) => self.keys_off_terminal(), None => {} }
         let to_pane = match &ev {
-            // Window focus never comes here: `event` turns it into the node's focus through `sync_pane_focus`.
+            // Window focus never comes here: `event` turns it into the node's focus through `sync_keys`.
             InputEvent::KeyboardFocus(_) => false,
             InputEvent::Modifiers(_) => true,
-            InputEvent::Key { .. } | InputEvent::Pasted { .. } | InputEvent::Preedit { .. } | InputEvent::Commit(_) => self.focus_term,
+            InputEvent::Key { .. } | InputEvent::Pasted { .. } | InputEvent::Preedit { .. } | InputEvent::Commit(_) => self.term_keys(),
             _ => routed.is_some_and(|r| r.node),
         };
         if to_pane && self.pane.is_some() {
@@ -986,19 +1009,6 @@ impl Ui {
             node_host::bars_frame(&mut self.state.tree, &mut self.laid, self.state.scale120, cx);
         }
     }
-    /// The terminal has the keyboard only when the window has it AND the focus inside the window is in the terminal.
-    /// `Ui` owns the focus inside the window, so it tells the node the product of the two, and only when it changes:
-    /// the program then gets its focus-lost report and the input method is released when the owner clicks a list.
-    fn sync_pane_focus(&mut self, cx: &mut Cx) {
-        // The keyboard inside the window has one holder: whatever gave it to the terminal (a combination as Ctrl+Tab, a
-        // click in it, a chosen row, a new tab) took it from the search field and the list of its results, here where
-        // the terminal is handed it; their own keys come before the terminal's (`search_event`) and would keep the next key.
-        if self.focus_term && self.pane.is_some() && self.search_blur(cx) { self.rebuild(cx); }
-        let focused =self.win_focus && self.focus_term && self.pane.is_some() && self.dialog.is_none();
-        if focused == self.pane_focus_told { return; }
-        self.pane_focus_told = focused;
-        self.with_pane(cx, |pane, cx| pane.event(InputEvent::KeyboardFocus(focused), cx));
-    }
 }
 impl Content for Ui {
     fn accepts_drop(&self, x: f64, y: f64) -> bool { self.in_term(x, y) || self.over_composer(x, y) }
@@ -1019,13 +1029,13 @@ impl Content for Ui {
         if matches!(ev, InputEvent::PointerLeave) { self.route.let_go(); }
         if let InputEvent::KeyboardFocus(focused) = ev {
             self.win_focus = focused;
-            if !focused && (self.close_menu() | self.close_chrome() | self.icon_close(cx) | self.move_close(cx) | self.quick_close(cx) | self.end_edit(true, cx) | self.search_blur(cx)) { self.rebuild(cx); }
+            if !focused && (self.close_menu() | self.close_chrome() | self.icon_close(cx) | self.move_close(cx) | self.quick_close(cx) | self.end_edit(true, cx) | self.search_blur()) { self.rebuild(cx); }
         } else if let InputEvent::PasteAnswer { ticket, board, content } = ev {
             self.paste_answer(ticket, board, content, cx);
         } else { self.event_inner(ev, cx); }
         // What was asked to be pasted during the event and not by the node is the field's that has the keyboard.
         self.claim_field_pastes(cx);
-        self.sync_pane_focus(cx);
+        self.sync_keys(cx);
         self.ask_save_time(cx);
     }
     fn initial_size(&self) -> Option<Size> { self.saved_window_size().map(|(w, h)| Size { w, h }) }
@@ -1092,7 +1102,7 @@ impl Content for Ui {
         self.take_voice(cx);
         self.take_ask_pictures(cx);
         self.run_commands(cx);
-        self.sync_pane_focus(cx);
+        self.sync_keys(cx);
         self.with_pane(cx, |pane, cx| pane.wake(cx));
         self.dataless_row_follows_pane(cx);
         self.ask_save_time(cx);
@@ -1112,7 +1122,7 @@ impl Content for Ui {
         if let Some(action) = self.schedule.take_due(now) {
             let marked = self.run_step(action.clone(), cx);
             node_host::script_done(&action, marked);
-            self.sync_pane_focus(cx);
+            self.sync_keys(cx);
         }
         if node_host::node_due(&mut self.pane_due, now) { self.with_pane(cx, |pane, cx| pane.timer(now, cx)); }
         if self.toasts.expire(now) { self.rebuild(cx); }
@@ -1125,7 +1135,7 @@ impl Content for Ui {
         if self.save_timer(now) { self.rebuild(cx); }
         // a bar's fade out whose time came
         node_host::bars_frame(&mut self.state.tree, &mut self.laid, self.state.scale120, cx);
-        self.sync_pane_focus(cx);
+        self.sync_keys(cx);
         self.ask_save_time(cx);
     }
     fn dues(&self) -> crate::app::Dues { crate::app::Dues::Full(self.due()) }
@@ -1462,7 +1472,7 @@ mod tests {
         ui.run_script(ScriptAction::OpenSession(id), &mut cx);
         assert_eq!(view::selected_screen(&ui.model, &ui.state), Some("abc123def456"));
         assert_eq!(ui.pane.as_ref().map(|o| o.session.as_str()), Some("abc123def456"));
-        assert!(ui.focus_term, "opened as by the owner: the terminal has the keyboard");
+        assert!(ui.term_keys(), "opened as by the owner: the terminal has the keyboard");
         ui.run_script(ScriptAction::SelectSession(0), &mut cx);
         ui.run_script(ScriptAction::OpenSession("abc123def456".into()), &mut cx);
         assert_eq!(ui.model.sessions.len(), rows + 1, "one row for the session");
@@ -1768,7 +1778,7 @@ mod tests {
         assert_eq!(ui.state.selected_session, ring.last().copied(), "backwards from the first goes to the last");
         tap(&mut ui, &mut cx, 23, 0xff09, true, false);
         assert_eq!(ui.state.selected_session, Some(ring[0]), "forwards from the last goes to the first");
-        ui.focus_term = true;
+        ui.give_keys(crate::ui::Holder::Terminal);
         ui.event(key(4, 0x33, true, false, true), &mut cx);
         assert_eq!(ui.state.selected_session, Some(ring[2]));
         assert_eq!(ui.swallowed, vec![4], "the key is the window's, so is its release");
@@ -1879,7 +1889,7 @@ mod tests {
     #[test]
     fn ctrl_w_closes_the_selected_open_session_as_the_bar_does_and_nothing_else() {
         let (mut ui, mut cx, sent) = with_session();
-        ui.focus_term = true;
+        ui.give_keys(crate::ui::Holder::Terminal);
         ui.event(key(25, 0x77, true, false, true), &mut cx);
         assert!(matches!(sent.borrow().as_slice(), [rustam_proto::frame::Message::WhoIsAlive]), "the bar's close asks who is alive first");
         assert_eq!(ui.swallowed, vec![25], "the key is the window's, not the terminal's");
@@ -1905,7 +1915,7 @@ mod tests {
         ui.run_script(ScriptAction::Search("alpha".into()), &mut cx);
         tap(&mut ui, &mut cx, 9, 0xff1b, false, false);
         tap(&mut ui, &mut cx, 9, 0xff1b, false, false);
-        assert!(ui.search.editor.text().is_empty() && !ui.search.focused && !cx.take_quit());
+        assert!(ui.search.editor.text().is_empty() && !(ui.keys == crate::ui::Holder::Search) && !cx.take_quit());
         ui.run_script(ScriptAction::Menu(RowKind::Project, 0), &mut cx);
         assert!(ui.menu.is_some());
         tap(&mut ui, &mut cx, 9, 0xff1b, false, false);

@@ -13,7 +13,7 @@
 //!
 //! The window reads the store on a worker thread ([`Worker`]): its loop gets each session's reports as an event, never
 //! reads a file itself. The worker keeps what it read ([`Scanner`]): a change reads only the files that changed.
-use std::{collections::{BTreeMap, HashMap}, ffi::OsString, fs, io, path::{Path, PathBuf}, sync::mpsc, time::SystemTime};
+use std::{collections::{BTreeMap, HashMap}, ffi::OsString, fs, io, path::{Path, PathBuf}, sync::mpsc, time::{SystemTime, UNIX_EPOCH}};
 
 use calloop::{channel, LoopHandle};
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,29 @@ pub struct Origin {
     /// The window completed it (from the session's tab or its journal): what is missing now stays missing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checked: bool,
+    /// The rule the window completed it by (`ORIGIN_RULE`). Absent (0): the first rule, which gave an old report the
+    /// conversation its live tab ran at the time of the check (after a `/clear`, not the report's): a newer window
+    /// completes it again.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rule: u32,
+}
+
+/// The window's rule of completing an origin: the conversation is the one the session ran when it wrote the report (its
+/// journal's `claude-session` records not after the report's time); a live tab's is never taken for it.
+pub const ORIGIN_RULE: u32 = 2;
+
+impl Origin {
+    /// Completed by the current rule: nothing more to ask.
+    pub fn done(&self) -> bool { self.checked && self.rule >= ORIGIN_RULE }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool { *n == 0 }
+
+/// When a report was written: the milliseconds its id begins with (`files::write_new`).
+pub fn written(id: &str) -> Option<SystemTime> {
+    let millis: u64 = id.split('-').next()?.parse().ok()?;
+    Some(UNIX_EPOCH + std::time::Duration::from_millis(millis))
 }
 
 /// What `rustam-ctl report` takes and what a report's file holds.
@@ -377,7 +400,7 @@ mod tests {
         mark_read(&root, "s1", &ids[0]).unwrap();
         let (reports, _) = scan.session("s1");
         assert_eq!((reads() - before, reports[0].read), (0, true), "nothing changed but a mark: no file is read, the mark is seen");
-        let origin = Origin { session: "s1".into(), conversation: Some("c-1".into()), project: Some("/w/p".into()), checked: true };
+        let origin = Origin { session: "s1".into(), conversation: Some("c-1".into()), project: Some("/w/p".into()), checked: true, rule: ORIGIN_RULE };
         write_origin(&root, "s1", &ids[1], origin.clone()).unwrap();
         write_report(&root, "s1", &input(), at(2_000)).unwrap();
         let before = reads();

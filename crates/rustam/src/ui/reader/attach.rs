@@ -297,7 +297,7 @@ mod tests {
         ui.run_script(ScriptAction::SelectSession(13), &mut cx);
         ui.reader.paste_dir = Some(dir.to_path_buf());
         ui.pane.as_mut().expect("the sample's session 13 has a terminal").pane.record_live();
-        ui.focus_term = true;
+        ui.give_keys(crate::ui::Holder::Terminal);
         let inputs = |ui: &Ui| ui.pane.as_ref().unwrap().pane.recorded_inputs();
         let bytes = png(80, 40);
         ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Picture { mime: "image/png".into(), bytes: bytes.clone() } }, &mut cx);
@@ -424,7 +424,7 @@ mod tests {
         assert!(ui.accepts_drop(x, y));
         ui.event(InputEvent::Dropped { x, y, content: Pasted::Files(vec![file.clone(), "/tmp/c d.txt".into()]) }, &mut cx);
         ui.reader_wake(&mut cx);
-        assert_eq!((ui.reader.focus(), value(&ui)), (Focus::Compose, format!("@{} '/tmp/c d.txt' ", file.display())));
+        assert_eq!((ui.reader_holds(), value(&ui)), (Focus::Compose, format!("@{} '/tmp/c d.txt' ", file.display())));
         assert!(composer_spans(&ui).iter().any(|s| s.image.is_some()), "the picture has its thumbnail");
         let list = crate::ui::parse_script("compose-drop /tmp/x y.png").unwrap();
         assert!(matches!(&list[0], ScriptAction::ComposeDrop(p) if p == Path::new("/tmp/x y.png")));
@@ -551,7 +551,7 @@ mod tests {
         std::fs::write(&file, png(30, 60)).unwrap();
         let (mut ui, mut cx, _, _dir) = compose_rig("attach");
         ui.run_script(ScriptAction::ComposeAttach(file.clone()), &mut cx);
-        assert_eq!((ui.reader.focus(), value(&ui)), (Focus::Compose, format!("@{} ", file.display())));
+        assert_eq!((ui.reader_holds(), value(&ui)), (Focus::Compose, format!("@{} ", file.display())));
         assert_eq!(thumbs_of(&ui)[0].size, Some((18, 36)), "a box of 24×36, the picture inside it");
         assert!(composer_spans(&ui).iter().any(|s| s.image.is_some()), "the thumbnail is in the text");
     }

@@ -20,11 +20,11 @@ use super::Ui;
 pub(super) struct Holder {
     dialog: bool,
     popups: (bool, bool, bool, bool, bool),
-    editing: bool,
-    question: Option<super::ask::Spot>,
-    search: bool,
-    reader: Option<(u64, super::reader::Focus)>,
-    focus_term: bool,
+    /// The holder among the window's places (`keyboard.rs`): the overview's field, a place of the questions panel, the
+    /// search field or its results, the terminal, a part of the reader.
+    keys: super::Holder,
+    /// The row of the open reader (whose part the holder may be).
+    reader: Option<u64>,
     pane: Option<String>,
 }
 
@@ -56,11 +56,8 @@ impl Ui {
         Holder {
             dialog: self.dialog.is_some(),
             popups: (self.menu.is_some(), self.chrome_open(), self.icon_picker.is_open(), self.move_picker.is_open(), self.quick.is_open()),
-            editing: self.overview.editing(),
-            question: self.questions.focus,
-            search: self.search.focused,
-            reader: self.reader.row().map(|row| (row, self.reader.focus())),
-            focus_term: self.focus_term,
+            keys: self.keys,
+            reader: self.reader.row(),
             pane: self.pane.as_ref().map(|open| open.session.clone()),
         }
     }
@@ -152,7 +149,7 @@ mod tests {
         let log = sent.clone();
         ui.link.hooks.send = Some(Box::new(move |session, message| { log.borrow_mut().push((session.to_owned(), message)); Ok(()) }));
         ui.run_script(ScriptAction::SelectSession(13), &mut cx);
-        assert!(ui.pane.as_ref().is_some_and(|open| open.session == "sample-tab") && ui.focus_term);
+        assert!(ui.pane.as_ref().is_some_and(|open| open.session == "sample-tab") && ui.term_keys());
         (ui, cx, sent)
     }
     /// Ctrl+Shift+V pressed and released in the window.

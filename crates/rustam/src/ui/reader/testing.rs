@@ -22,7 +22,7 @@ pub(super) fn transcript() -> Transcript {
     }).collect();
     Transcript { blocks, previous: None, truncated: false, total_lines: 1000 }
 }
-fn row(id: u64, terminal: Option<&str>, path: Option<&str>) -> SessionRow {
+pub(super) fn row(id: u64, terminal: Option<&str>, path: Option<&str>) -> SessionRow {
     SessionRow { id, project_id: 0, name: format!("s{id}"), subtitle: String::new(), live: terminal.is_some(), status: Status::Idle, time: String::new(), terminal: terminal.map(str::to_string), card: None, own: None, claude: None, transcript: path.map(PathBuf::from), foreign_pid: None }
 }
 pub(super) fn rig() -> (Ui, Cx) {
@@ -72,7 +72,7 @@ pub(super) fn click(ui: &mut Ui, cx: &mut Cx, (x, y): (f64, f64)) {
     ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: true }, cx);
     ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed: false }, cx);
 }
-pub(super) fn into_composer(ui: &mut Ui, cx: &mut Cx) { let at = centre(ui, compose_field_key()); click(ui, cx, at); assert_eq!(ui.reader.focus(), Focus::Compose); }
+pub(super) fn into_composer(ui: &mut Ui, cx: &mut Cx) { let at = centre(ui, compose_field_key()); click(ui, cx, at); assert_eq!(ui.reader_holds(), Focus::Compose); }
 pub(super) fn type_in(ui: &mut Ui, cx: &mut Cx, text: &str) { for ev in text.chars().flat_map(key_events) { ui.event(ev, cx); } }
 pub(super) fn chord(ui: &mut Ui, cx: &mut Cx, ch: char, shift: bool) {
     let mods = crate::wl::input::Modifiers { ctrl: true, shift, ..Default::default() };

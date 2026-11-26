@@ -108,6 +108,27 @@ pub fn ended_key() -> Key { Key::from_text("session-ended") }
 /// The terminal with the strip "Session ended — Resume Close" over its bottom (the old hub's overlay: 12 px from the edges,
 /// over the last screen). It stands above the node's own status line (24 px) and leaves the scrollbar free.
 pub fn with_ended_strip(term: Node, can_resume: bool) -> Node {
+    let strip = ended_strip(can_resume);
+    let mut room = Node::new(ended_key().child_text("room"), Kind::Col);
+    room.size.w = fill(); room.size.h = fill();
+    room.style.padding = ENDED_ROOM;
+    let mut space = Node::new(ended_key().child_text("space"), Kind::Col);
+    space.size.w = fill(); space.size.h = fill();
+    // Cut at the edge of a work area narrower than its least (`ended_least`) rather than widening it (and the terminal
+    // under it) to the strip's buttons.
+    let mut strip_clip = Node::new(ended_key().child_text("clip"), Kind::Clip);
+    strip_clip.size.w = fill(); strip_clip.size.h = fixed(34.0);
+    strip_clip.children.push(strip);
+    room.children = vec![space, strip_clip];
+    let mut stack = Node::new(ended_key().child_text("stack"), Kind::Stack);
+    stack.size.w = fill(); stack.size.h = fill();
+    stack.children = vec![term, room];
+    stack
+}
+/// The room of the strip "Session ended" over the last screen: clear of the terminal's scroll bar and of its last row.
+const ENDED_ROOM: Edges = Edges { left: 12.0, top: 0.0, right: 12.0 + SCROLLBAR, bottom: 12.0 + 24.0 };
+/// The strip "Session ended — Resume | Close".
+fn ended_strip(can_resume: bool) -> Node {
     let mut strip = Node::new(ended_key(), Kind::Row);
     strip.size.w = fill(); strip.size.h = fixed(34.0);
     strip.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
@@ -122,20 +143,18 @@ pub fn with_ended_strip(term: Node, can_resume: bool) -> Node {
         b.size.w = fixed(80.0); b.size.h = fixed(26.0);
         strip.children.push(if tool == Tool::EndedResume && !can_resume { dimmed(b) } else { b });
     }
-    let mut room = Node::new(ended_key().child_text("room"), Kind::Col);
-    room.size.w = fill(); room.size.h = fill();
-    room.style.padding = Edges { left: 12.0, top: 0.0, right: 12.0 + SCROLLBAR, bottom: 12.0 + 24.0 };
-    let mut space = Node::new(ended_key().child_text("space"), Kind::Col);
-    space.size.w = fill(); space.size.h = fill();
-    // Cut at the edge of a narrow work area rather than widening it (and the terminal under it) to the strip's buttons.
-    let mut strip_clip = Node::new(ended_key().child_text("clip"), Kind::Clip);
-    strip_clip.size.w = fill(); strip_clip.size.h = fixed(34.0);
-    strip_clip.children.push(strip);
-    room.children = vec![space, strip_clip];
-    let mut stack = Node::new(ended_key().child_text("stack"), Kind::Stack);
-    stack.size.w = fill(); stack.size.h = fill();
-    stack.children = vec![term, room];
-    stack
+    strip
+}
+/// What the strip "Session ended" needs whole, with its room (`ENDED_ROOM`), as one row of its own content width.
+fn ended_least(can_resume: bool) -> Node {
+    let mut strip = ended_strip(can_resume);
+    strip.key = Key::from_text("ended-least-strip");
+    strip.size.w = AxisRule::new(SizeRule::Content);
+    let mut room = Node::new(Key::from_text("ended-least"), Kind::Row);
+    room.size.w = AxisRule::new(SizeRule::Content);
+    room.style.padding = Edges { top: 0.0, bottom: 0.0, ..ENDED_ROOM };
+    room.children.push(strip);
+    room
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -366,11 +385,33 @@ pub fn card_column(row: &SessionRow, card: Node, ask: Vec<Node>) -> Node {
     column
 }
 /// What the bar of a live session needs so that no button of it goes past the work area's edge, as one row of its own
-/// content width: the bar's padding, the name down to its first letter and "…", the buttons of the right panels (`ask`,
-/// which lead the icons and give way last) and the bar's own text buttons; the icons give way before them. The window lays
-/// it out to keep the work area at least this wide beside the right panel (`ViewState::bar_least`).
+/// content width: the bar's padding, the name down to its first three letters and "…", every button of it — those of the
+/// right panels (`ask`), the four icons and the bar's own text buttons — and, over an ended program's screen, the strip
+/// "Session ended" whole. The window lays it out to keep the work area at least this wide beside the right panel
+/// (`ViewState::bar_least`): the columns give way for it (`ViewState::room`), not the bar's buttons (p-crit3 B2).
 pub fn least_row(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>) -> Option<Node> {
     let own = row.own.as_ref()?;
+    let bar = least_bar(row, ask, bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)).collect());
+    Some(if super::view::ended(row) { with_least_strip(bar, row.claude.is_some()) } else { bar })
+}
+/// What the work area of an ended tab needs (`held_column`, `card_column`): its bar (the name, the right panels'
+/// buttons, the four icons) and, over a held last screen (`strip`: whether it can resume), the strip "Session ended"
+/// whole (p-crit3 B3).
+pub fn ended_least_row(row: &SessionRow, ask: Vec<Node>, strip: Option<bool>) -> Node {
+    let bar = least_bar(row, ask, Vec::new());
+    match strip { Some(can_resume) => with_least_strip(bar, can_resume), None => bar }
+}
+/// The widest of the bar's least and the ended strip's.
+fn with_least_strip(bar: Node, can_resume: bool) -> Node {
+    let mut both = Node::new(Key::from_text("work-least"), Kind::Col);
+    both.size.w = AxisRule::new(SizeRule::Content);
+    both.flex.align = Align::Start;
+    both.children = vec![bar, ended_least(can_resume)];
+    both
+}
+/// The bar's least row: its padding, the name's first three letters and "…", the right panels' buttons, the four icons
+/// and `buttons` after them, as the bar lays them out (`name_bar`).
+fn least_bar(row: &SessionRow, ask: Vec<Node>, buttons: Vec<Node>) -> Node {
     let mut bar = Node::new(Key::from_text("bar-least"), Kind::Row);
     bar.size.w = AxisRule::new(SizeRule::Content); bar.size.h = fixed(28.0);
     bar.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
@@ -379,8 +420,9 @@ pub fn least_row(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>) -> Opt
     let first: String = row.name.chars().take(3).chain(['…']).collect();
     bar.children.push(text(Key::from_text("bar-least-name"), first, MUTED, 12.0, false));
     bar.children.extend(ask);
-    bar.children.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)));
-    Some(bar)
+    bar.children.extend(Tool::ICONS.into_iter().map(|tool| tool_button(tool, row)));
+    bar.children.extend(buttons);
+    bar
 }
 /// The work area of a live rustam session: the bar (28 high), the list when shown, the terminal for the rest. `ask`: the
 /// button of the session's questions (`ask.rs`), right after the name, which gives way to it.
@@ -766,7 +808,7 @@ mod tests {
         click(&mut ui, &mut cx, Act::Close.key());
         answer(&mut ui, &mut cx, two());
         assert!(line_count(&ui) > 0);
-        ui.focus_term = false;
+        ui.keys_off_terminal();
         let esc = InputEvent::Key { raw: 0, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: crate::wl::input::Modifiers::default(), pressed: true, repeat: false };
         ui.event(esc, &mut cx);
         assert_eq!(line_count(&ui), 0);
@@ -836,7 +878,7 @@ mod tests {
         let mut row = own_row(ProgramState::Leftover);
         row.own.as_mut().unwrap().agents = 0;
         ui.model.sessions = vec![row];
-        let info = SessionInfo { program_state: Some(ProgramState::Leftover), stream_status: None, agents: Agents::default(), title: None, program: None, cwd: None, pid: None, claude_session_id: None };
+        let info = SessionInfo { program_state: Some(ProgramState::Leftover), stream_status: None, agents: Agents::default(), title: None, program: None, cwd: None, pid: None, claude_session_id: None, activity: None };
         ui.session_event(SessionEvent::Changed("s1".into(), info.clone()), &mut cx);
         assert_eq!(what(&log), ["who"], "the list was asked for without a click");
         ui.session_event(SessionEvent::Changed("s1".into(), info), &mut cx);

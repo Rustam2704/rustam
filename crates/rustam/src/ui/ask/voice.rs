@@ -203,7 +203,7 @@ impl Ui {
     pub(super) fn voice_event(&mut self, session: &str, ev: &InputEvent, cx: &mut Cx) -> bool {
         match ev {
             InputEvent::Key { keysym, mods, pressed, repeat, .. } if self.ask_keys() => {
-                let Some(spot) = self.questions.focus.filter(|s| s.is_field()) else { return false };
+                let Some(spot) = self.ask_spot().filter(|s| s.is_field()) else { return false };
                 if self.questions.voice.running.is_some() {
                     // The keys are the hold's until it ends: Space up finishes it, Esc discards it, nothing is typed over the preview.
                     match (*keysym, *pressed) {

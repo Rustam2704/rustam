@@ -1,7 +1,7 @@
 use crate::{
     Agents, Alive, ClipboardRequest, ClipboardStore, Colors, End, Focus, Hello, HookEvent,
     ClaudeSession, Paste, Pasted, ProgramState, Refused, Rejected, Resize, Role, StopProcess, Title, Welcome, osc7501::StreamStatus,
-    SnapshotWraps,
+    SnapshotWraps, Activity,
 };
 use std::io::{self, Write};
 
@@ -59,6 +59,9 @@ pub enum Message {
     /// Session → view: a text another client asked for (`rustam-ctl paste`) went to the program. The view shows the
     /// bottom of its terminal, as after a paste of its own. A view that does not know it skips it.
     TextPasted,
+    /// Session → observer: whether the program is known to be at work now, for a program that does not tell its own
+    /// status (`Activity`). A window that does not know it skips it.
+    Activity(Activity),
 }
 
 #[derive(Debug)]
@@ -149,6 +152,7 @@ impl Message {
                     | Self::CoreReset
                     | Self::ClaudeSession(_)
                     | Self::Pasted(_)
+                    | Self::Activity(_)
             ),
             Role::Event => matches!(self, Self::Accepted | Self::Rejected(_)),
         }
@@ -193,6 +197,7 @@ impl Message {
             Self::StopProcess(_) => 35,
             Self::SnapshotWraps(_) => 36,
             Self::TextPasted => 37,
+            Self::Activity(_) => 38,
         }
     }
 
@@ -229,13 +234,14 @@ impl Message {
             Paste,
             Pasted,
             StopProcess,
-            SnapshotWraps
+            SnapshotWraps,
+            Activity
         )
     }
 }
 
 fn known_type(kind: u16) -> bool {
-    (1..=37).contains(&kind)
+    (1..=38).contains(&kind)
 }
 
 fn decode(kind: u16, body: &[u8]) -> Result<Message, serde_json::Error> {
@@ -267,7 +273,7 @@ fn decode(kind: u16, body: &[u8]) -> Result<Message, serde_json::Error> {
         12 => ClipboardStore, 13 => ClipboardRequest, 19 => End, 21 => ProgramState,
         22 => Agents, 23 => Title, 25 => Alive, 26 => StreamStatus, 27 => HookEvent,
         29 => Rejected, 31 => Refused, 32 => ClaudeSession, 33 => Paste, 34 => Pasted, 35 => StopProcess,
-        36 => SnapshotWraps)
+        36 => SnapshotWraps, 38 => Activity)
 }
 
 pub fn write_frame(message: &Message, writer: &mut impl Write) -> Result<(), FrameError> {
@@ -408,7 +414,7 @@ mod tests {
                 claude_session_id: None,
                 agents: agents.clone(),
                 stream_status: Some(stream.clone()),
-                cols: Some(138),
+                activity: None, cols: Some(138),
                 rows: Some(53),
             }),
             Message::Snapshot(vec![1, 2]),
@@ -466,7 +472,53 @@ mod tests {
             Message::StopProcess(StopProcess { pid: 42 }),
             Message::SnapshotWraps(SnapshotWraps { lines: vec![0, 4] }),
             Message::TextPasted,
+            Message::Activity(Activity { working: true, command: None }),
+            Message::Activity(Activity { working: true, command: Some("sleep".into()) }),
+            Message::Welcome(Welcome {
+                proto: 1, id: None, program_pid: Some(5), program_name: Some("bash".into()), cwd: None, title: None,
+                state: Some(ProgramState::Running), claude_session_id: None, agents: Agents::default(), stream_status: None,
+                activity: Some(Activity { working: true, command: Some("sleep".into()) }), cols: None, rows: None,
+            }),
+            Message::Welcome(Welcome {
+                proto: 1, id: None, program_pid: Some(5), program_name: Some("bash".into()), cwd: None, title: None,
+                state: Some(ProgramState::Running), claude_session_id: None, agents: Agents::default(), stream_status: None,
+                activity: Some(Activity { working: false, command: None }), cols: None, rows: None,
+            }),
         ]
+    }
+
+    fn frame_of(kind: u16, body: &[u8]) -> Vec<u8> {
+        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+        frame.extend(kind.to_le_bytes());
+        frame.extend(body);
+        frame
+    }
+
+    /// The command name of a shell is an addition to `Activity` and `Welcome` (both JSON bodies): a session older than
+    /// it sends neither and reads as before; the welcome keeps `activity` a bool, so an older window still reads it and
+    /// skips `activity_command`.
+    #[test]
+    fn the_command_of_a_shell_is_an_optional_addition_older_peers_read_past() {
+        let old = FrameParser::default().push(&frame_of(38, br#"{"working":true}"#)).unwrap();
+        assert_eq!(old, vec![Message::Activity(Activity { working: true, command: None })]);
+        let old = FrameParser::default().push(&frame_of(8, br#"{"proto":1,"activity":false}"#)).unwrap();
+        let Message::Welcome(welcome) = &old[0] else { panic!() };
+        assert_eq!(welcome.activity, Some(Activity { working: false, command: None }));
+        let old = FrameParser::default().push(&frame_of(8, br#"{"proto":1}"#)).unwrap();
+        let Message::Welcome(welcome) = &old[0] else { panic!() };
+        assert_eq!(welcome.activity, None, "an older session, or Claude Code, tells no activity");
+        // What a newer session writes: the welcome's own keys, the bool an older window reads.
+        let welcome = Welcome {
+            proto: 1, id: None, program_pid: None, program_name: None, cwd: None, title: None, state: None, claude_session_id: None,
+            agents: Agents::default(), stream_status: None, activity: Some(Activity { working: true, command: Some("sleep".into()) }), cols: None, rows: None,
+        };
+        let json: serde_json::Value = serde_json::from_slice(&Message::Welcome(welcome.clone()).body().unwrap()).unwrap();
+        assert_eq!((json["activity"].clone(), json["activity_command"].clone()), (serde_json::json!(true), serde_json::json!("sleep")));
+        let none = Welcome { activity: None, ..welcome };
+        let json: serde_json::Value = serde_json::from_slice(&Message::Welcome(none).body().unwrap()).unwrap();
+        assert!(json.get("activity").is_none() && json.get("activity_command").is_none(), "{json}");
+        let json: serde_json::Value = serde_json::from_slice(&Message::Activity(Activity { working: false, command: None }).body().unwrap()).unwrap();
+        assert_eq!(json, serde_json::json!({"working": false}), "an older window reads the same message as before");
     }
 
     #[test]

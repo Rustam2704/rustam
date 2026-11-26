@@ -7,7 +7,7 @@
 //! - the right to write and the registry open for writing: the window's one owner, `Ui.registry` (`registry.rs`); this
 //!   page is one of its writers. With no right every control of the registry is dimmed and one line says why;
 //! - the field being edited (the title or the summary): `Ui.overview.edit`, one field. Its editor holds the text while
-//!   the field has the keyboard, so a new model does not touch it. The field is left (and saved) by Enter (title),
+//!   the field has the keyboard (`Ui::keys` is `Holder::Overview`, `keyboard.rs`), so a new model does not touch it. The field is left (and saved) by Enter (title),
 //!   a click elsewhere, another selection or the window losing the keyboard; Esc leaves the title as it was.
 //!   Saving is an event of leaving: nothing waits on a timer.
 //! - the summaries Claude is writing: `Ui.overview.summaries`, the one list of the folders whose generator runs. A folder
@@ -50,8 +50,9 @@ pub struct Edit { field: Field, project: PathBuf, editor: Editor, base: String, 
 
 #[derive(Default)]
 pub struct Overview { edit: Option<Edit>, pub summaries: Summaries }
+#[cfg(test)]
 impl Overview {
-    /// A field of the overview is being edited (it has the keyboard).
+    /// A field of the overview is being edited.
     pub(super) fn editing(&self) -> bool { self.edit.is_some() }
 }
 
@@ -435,12 +436,14 @@ impl Ui {
         editor.set_text(&shown);
         if field == Field::Title { editor.select_all(); } else { editor.move_caret(Move::TextEnd, false); }
         self.overview.edit = Some(Edit { field, project: dir, editor, base: shown, pointer: ViewPointer::default(), edge: None });
+        self.give_keys(super::Holder::Overview);
         true
     }
     /// Leave the field. With `save` its text goes to the registry, when it is a change worth writing: a title that is
     /// empty or the same, a summary that is the same, is not written.
     pub(super) fn end_edit(&mut self, save: bool, cx: &mut Cx) -> bool {
         let Some(edit) = self.overview.edit.take() else { return false };
+        if self.keys == super::Holder::Overview { self.give_keys(super::Holder::Window); }
         cx.ime(None);
         if !save { return true; }
         let text = edit.editor.text();
@@ -1082,6 +1085,24 @@ mod tests {
         r.ui.event(InputEvent::Key { raw: 1, keysym: 0x78, unshifted: 0x78, base: 0x78, keypad: false, text: Some("x".into()), mods: Modifiers::default(), pressed: true, repeat: false }, &mut r.cx);
         press(&mut r, 0xff0d, None);
         assert_eq!(r.ui.toasts.current(), Some(("Could not save the title: boom", true)));
+    }
+    /// The overview's field holds the keyboard while it is edited, as one holder among the window's places: Ctrl+Shift+F
+    /// gives it to the search field, and the field is left and saved by that move, in the same event.
+    #[test]
+    fn the_overviews_field_is_one_holder_and_a_combination_that_moves_the_keyboard_leaves_and_saves_it() {
+        use crate::ui::{Holder, Keyboard, keyboard::tests::one_holder};
+        let mut r = rig(true);
+        click(&mut r, title_key());
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Overview));
+        typed(&mut r, "Chord");
+        let mods = Modifiers { ctrl: true, shift: true, ..Modifiers::default() };
+        for pressed in [true, false] { r.ui.event(InputEvent::Key { raw: 6, keysym: 0x46, unshifted: 0x66, base: 0x66, keypad: false, text: None, mods, pressed, repeat: false }, &mut r.cx); }
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Search), "Ctrl+Shift+F: the search field");
+        assert_eq!(calls(&r), ["title /tmp/p Some(\"Chord\")"], "the title left by the move is saved");
+        click(&mut r, title_key());
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Overview), "a click on the title takes it from the search");
+        r.ui.event(InputEvent::KeyboardFocus(false), &mut r.cx);
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "the window lost the keyboard: the field is left");
     }
     #[test]
     fn the_title_saves_on_enter_and_on_leaving_and_not_on_escape_or_when_empty() {

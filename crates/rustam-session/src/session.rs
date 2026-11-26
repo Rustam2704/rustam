@@ -1,4 +1,5 @@
 use crate::{agents, cgroup::Job, core::{Action, Core}, pty::Pty, rules};
+use crate::activity::{Activity, Kind};
 use rustam_proto::{
     Agents, Alive, End, Focus, Hello, HookEvent, NegotiatedVersion, Process, ProgramState, Rejected,
     Refused, Resize, Role, Welcome, frame::Message, negotiate_version,
@@ -50,6 +51,8 @@ pub struct Session {
     agents: Agents,
     claude_session: Option<String>,
     rejected: HashSet<u32>,
+    /// Whether the program is at work, for one that does not tell its own status (`activity`).
+    pub activity: Activity,
 }
 
 pub struct HelloResult {
@@ -61,11 +64,13 @@ pub struct HelloResult {
 }
 impl Session {
     pub fn new(id: String, name: String, cwd: String, pid: u32, claude: bool) -> Self {
+        let activity = Activity::new(Kind::of(&name, claude));
         Self {
             id,
             name,
             cwd,
             pid,
+            activity,
             claude,
             state: ProgramState::Running,
             view: None,
@@ -89,6 +94,7 @@ impl Session {
             claude_session_id: self.claude_session.clone(),
             agents: self.agents.clone(),
             stream_status: core.status().cloned(),
+            activity: self.activity.now(),
             cols: Some(core.size().cols),
             rows: Some(core.size().rows),
         })

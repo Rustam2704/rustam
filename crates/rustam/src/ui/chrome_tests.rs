@@ -285,7 +285,7 @@ fn the_arcs_run_clockwise_from_the_top_in_the_colour_of_their_level() {
 #[test]
 fn esc_and_a_click_outside_close_the_window_and_no_key_reaches_the_terminal() {
     let (mut ui, mut cx) = rig();
-    ui.focus_term = true;
+    ui.give_keys(crate::ui::Holder::Terminal);
     click(&mut ui, &mut cx, usage::ring_key());
     assert!(ui.usage.open);
     let (ring, popup) = (ui.laid.get(usage::ring_key()).unwrap().rect, ui.laid.get(usage::popup_key()).unwrap().rect);

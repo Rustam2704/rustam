@@ -112,10 +112,9 @@ impl Waiting {
     fn shown(&self) -> &str { self.session.as_ref().map_or(self.ids[0].as_str(), |s| s.id.as_str()) }
     /// The row of the tab of this start, shown from the click until its session is `Added` (the old hub showed its
     /// page at once and started the process behind it): the launch name, working, in the start's project. Its second
-    /// line is the one its session's row will have (`data::program_words` of a running program), so nothing changes
-    /// under the name when the session comes up.
+    /// line says the start (`data::STARTING`): nothing runs yet, and what the program does comes with its session.
     fn row(&self) -> SessionRow {
-        SessionRow { id: stable_id(self.shown()), project_id: self.project_id, name: self.launch_name.clone(), subtitle: super::data::program_words(Some(&ProgramState::Running)), live: true, status: Status::Working,
+        SessionRow { id: stable_id(self.shown()), project_id: self.project_id, name: self.launch_name.clone(), subtitle: super::data::STARTING.into(), live: true, status: Status::Working,
             time: String::new(), terminal: Some(self.shown().to_owned()), card: None, own: None, transcript: None, claude: None, foreign_pid: None }
     }
 }
@@ -1307,7 +1306,7 @@ impl Ui {
                 // The conversation the session ran, as the session itself journaled it when it learned it: the reader of
                 // that conversation finds the session's reports by it (`report.rs`).
                 let known = record.as_ref().ok().and_then(Option::as_ref);
-                if self.reports.learn(id, known.and_then(|r| r.claude_session_id.clone()), known.and_then(|r| r.cwd.clone())) { out.changed = true; }
+                if self.reports.learn(id, known) { out.changed = true; }
                 if let Some(dead) = self.link.dead.iter_mut().find(|d| d.tab.session == *id && d.record.is_none()) {
                     dead.record = Some(record.clone());
                     let (conversation, can_resume) = (dead.resume_id(), dead.can_resume(&self.settings.claude_bin));
@@ -1423,7 +1422,7 @@ mod tests {
     fn names(ui: &Ui) -> Vec<String> { ui.model.sessions.iter().map(|s| s.name.clone()).collect() }
     fn welcome() -> Welcome {
         Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("claude".into()), cwd: Some(P.into()), title: None, state: None,
-            claude_session_id: None, agents: Agents::default(), stream_status: None, cols: None, rows: None }
+            claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None }
     }
     fn saved(path: &Path) -> WindowState { Store::open(path.to_path_buf()).0.state().clone() }
 
@@ -1443,9 +1442,9 @@ mod tests {
     fn the_live_tab_of_the_last_run_comes_back_with_the_keyboard() {
         let (ui, _, _, _state) = window("restore-keys", |w| { w.selected_tab.insert(P.into(), "t-live".into()); });
         assert_eq!(ui.state.selected_session, Some(stable_id("t-live")));
-        assert!(ui.pane.is_some() && ui.focus_term, "the returned terminal has the keyboard");
+        assert!(ui.pane.is_some() && ui.term_keys(), "the returned terminal has the keyboard");
         let (ui, _, _, _state) = window("restore-keys-reader", |w| { w.selected_tab.insert(P.into(), "t-read".into()); });
-        assert!(ui.pane.is_none() && !ui.focus_term, "a reader came back: no terminal, no keyboard for one");
+        assert!(ui.pane.is_none() && !ui.term_keys(), "a reader came back: no terminal, no keyboard for one");
     }
     /// The readers of dead tabs are open rows that say "Read-only"; dragging an open row moves the places of the tabs in
     /// the file (the other tabs' numbers are reused, nothing else changes), Ctrl+Tab follows, and a new model keeps it.
@@ -1657,15 +1656,15 @@ mod tests {
         ui.state.selected_session = Some(stable_id("a2"));
         close(&mut ui, &mut cx, "a2");
         assert_eq!(ui.state.selected_session, Some(stable_id("a3")), "the right one");
-        assert!(ui.pane.as_ref().is_some_and(|o| o.session == "a3") && ui.focus_term, "its terminal has the keyboard");
+        assert!(ui.pane.as_ref().is_some_and(|o| o.session == "a3") && ui.term_keys(), "its terminal has the keyboard");
         close(&mut ui, &mut cx, "a3");
         assert_eq!(ui.state.selected_session, Some(stable_id("a1")), "no right one: the left one");
         close(&mut ui, &mut cx, "a1");
         assert_eq!(ui.state.selected_session, None, "no tab left: the overview");
     }
     /// e2-live (25.11): a new tab was "claude · running" for its first seconds — the data's row of its session (no
-    /// transcript yet) was named by its program. It has its launch name, and the second line of a live tab, from the
-    /// frame of the click on.
+    /// transcript yet) was named by its program. It has its launch name from the frame of the click on; its second line
+    /// says "starting" until the session comes (lead w9-dot).
     #[test]
     fn a_new_tab_has_its_launch_name_before_its_transcript_comes() {
         let (mut ui, mut cx, starts, _path) = window("int3-new-name", |_| {});
@@ -1673,7 +1672,7 @@ mod tests {
         assert!(ui.launch_program(vec!["claude".into()], P.into(), stable_id(P), Some("p1-5".into()), None, None, false, None, &mut cx));
         assert_eq!(starts.borrow().len(), 1);
         let shown = ui.link.starting().expect("the start's tab").to_owned();
-        assert_eq!(row(&ui, &shown), Some(("p1-5".into(), "running".into())), "the frame of the click");
+        assert_eq!(row(&ui, &shown), Some(("p1-5".into(), "starting".into())), "the frame of the click: starting, not yet running");
         ui.session_news(None, vec![SessionEvent::Added("n1".into(), welcome())], &mut cx);
         let mut model = ui.model.clone();
         model.sessions.retain(|s| s.terminal.as_deref() != Some("n1"));
@@ -1829,7 +1828,7 @@ mod tests {
         ui.session_event(SessionEvent::Removed("x-other".into(), None), &mut cx);
         assert!(ui.state.held.is_none() && ui.link.dead_sessions().iter().all(|s| *s != "x-other"), "a session not shown here leaves nothing");
         let last = rustam_client::sessions::SessionInfo { program_state: None, stream_status: None, agents: Agents::default(), title: None,
-            program: Some("sh".into()), cwd: Some(P.into()), pid: Some(7), claude_session_id: None };
+            program: Some("sh".into()), cwd: Some(P.into()), pid: Some(7), claude_session_id: None, activity: None };
         model.sessions.retain(|s| s.terminal.as_deref() != Some("x-run"));
         ui.session_news(Some(model), vec![SessionEvent::Removed("x-run".into(), Some(last))], &mut cx);
         assert!(ui.state.held.as_ref().is_some_and(|h| h.session == "x-run" && !h.can_resume), "{:?}", ui.state.held.as_ref().map(|h| &h.session));
@@ -2013,7 +2012,7 @@ mod tests {
         // The card carries the last screen of the journal's record, and none when the record has none.
         let mut with = Dead { tab: dead.tab.clone(), record: None, ended: true, font_scale: 1.5 };
         assert!(with.card("claude").screen.is_none(), "no record yet");
-        let record = SessionRecord { id: "t-live".into(), started: None, program: None, cwd: None, launch_name: None, pid: None, claude_session_id: None, state: None, alive: None, ended: None, last_screen: Some(rustam_client::journal::LastScreen { cols: 80, rows: 24, bytes: b"boom".to_vec() }) };
+        let record = SessionRecord { id: "t-live".into(), started: None, program: None, cwd: None, launch_name: None, pid: None, claude_session_id: None, claude_sessions: Vec::new(), state: None, alive: None, ended: None, last_screen: Some(rustam_client::journal::LastScreen { cols: 80, rows: 24, bytes: b"boom".to_vec() }) };
         with.record = Some(Ok(Some(record.clone())));
         let named = with.card("claude").screen.expect("the card names the screen");
         assert_eq!((named.screen.cols, named.screen.rows, &named.screen.bytes[..]), (80, 24, &b"boom"[..]));
@@ -2124,7 +2123,8 @@ mod tests {
     }
     /// Owner's item 4 of 25.11 (the old hub showed the page at once and started the process behind it): after "New
     /// session" the frame of the click has the new tab, chosen, while nothing answered the start (here its folder trust
-    /// never comes, so systemd is not even asked): its row says "running" under its launch name after the last tab, and its node does not
+    /// never comes, so systemd is not even asked): its row says "starting" (not yet "running", lead w9-dot) under its
+    /// launch name after the last tab, and its node does not
     /// connect and says nothing over its empty grid.
     #[test]
     fn a_new_sessions_tab_is_chosen_in_the_frame_of_the_click_before_anything_answers_its_start() {
@@ -2135,13 +2135,13 @@ mod tests {
         assert!(starts.borrow().is_empty() && ui.link.is_waiting(), "nothing answered: no start was sent yet");
         let id = ui.link.starting().expect("the id of the first try").to_owned();
         let row = ui.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id.as_str())).expect("the tab's row is in the model").clone();
-        assert_eq!((row.subtitle.as_str(), row.status, ui.state.selected_session), ("running", Status::Working, Some(row.id)));
+        assert_eq!((row.subtitle.as_str(), row.status, ui.state.selected_session), ("starting", Status::Working, Some(row.id)));
         let at = ui.model.sessions.iter().position(|s| s.id == row.id).unwrap();
         // The last tab is the reader tab of place 3 (c-b); the rows that are no tabs come after it.
         assert_eq!((names(&ui)[at - 1].as_str(), names(&ui)[at + 1].as_str()), ("c-b", "c-z"), "after the last tab: {:?}", names(&ui));
         assert!(has_text(&ui.root, &row.name), "the frame of the click shows it");
         assert!(ui.pane.as_ref().is_some_and(|open| open.session == id && open.pane.is_held()), "its node waits for the session");
-        assert!(ui.focus_term, "chosen as by the owner: the keyboard goes to it");
+        assert!(ui.term_keys(), "chosen as by the owner: the keyboard goes to it");
     }
     /// New project with "Start a session" starts in a project the model does not hold yet: the owner's choice of the tab
     /// waits for the project, so the tab takes the keyboard when the project comes (it was made by the refresh as no one's).
@@ -2163,7 +2163,7 @@ mod tests {
         ui.apply_model(model, &mut cx);
         assert_eq!((ui.state.selected_project, ui.state.selected_session), (stable_id(Q), Some(stable_id("n1"))));
         assert!(ui.pane.as_ref().is_some_and(|open| open.session == "n1"), "its node is made");
-        assert!(ui.focus_term, "chosen by the owner: the keyboard goes to it");
+        assert!(ui.term_keys(), "chosen by the owner: the keyboard goes to it");
     }
     /// The start waits for a project that does not come (its registration failed, a folder outside the roots), and the
     /// owner goes on to another row: the wait ends there. A project that comes later takes nothing from him.

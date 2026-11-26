@@ -1065,7 +1065,7 @@ mod tests {
     #[test]
     fn keys_do_not_reach_the_terminal_while_a_menu_is_open() {
         let mut r = rig("keys");
-        r.ui.focus_term = true;
+        r.ui.give_keys(crate::ui::Holder::Terminal);
         open_at(&mut r, project_key(0), 100, 100);
         r.ui.event(letter(true), &mut r.cx); r.ui.event(letter(false), &mut r.cx);
         assert!(r.ui.menu.is_some() && r.ui.swallowed.is_empty(), "a key that is not the window's is taken by the menu");
@@ -1347,7 +1347,7 @@ mod tests {
     #[test]
     fn continue_from_each_place_opens_the_dialog_on_the_folder_and_pastes_the_text_when_the_session_is_up() {
         use rustam_proto::{Agents, Welcome};
-        let welcome = || Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("claude".into()), cwd: None, title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, cols: None, rows: None };
+        let welcome = || Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("claude".into()), cwd: None, title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None };
         for (name, place) in [("cont-open", 0), ("cont-saved", 1), ("cont-reader", 2)] {
             let (mut r, _) = conversations(name, false, false);
             let folder = TestDir::new("m4", name);
@@ -1515,7 +1515,7 @@ mod tests {
         let border = "─".repeat(40);
         let screen = format!("\x1b[2J\x1b[Houtput\r\n{border}\r\n\u{276F} \r\n{border}\r\n");
         ui.run_script(ScriptAction::TermText(screen), &mut cx);
-        ui.focus_term = true;
+        ui.give_keys(crate::ui::Holder::Terminal);
         let mods = Modifiers { ctrl: true, shift: true, ..Modifiers::default() };
         ui.event(InputEvent::Key { raw: 30, keysym: 0x41, unshifted: 0x61, base: 0x61, keypad: false, text: None, mods, pressed: true, repeat: false }, &mut cx);
         assert_eq!(toast_of_ui(&ui), Some(("The input box is empty".to_string(), false)));
