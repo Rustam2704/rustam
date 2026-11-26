@@ -1144,8 +1144,8 @@ mod tests {
         assert!(r.ui.laid.get(strip.child_number(1).child_text("plate")).is_some(), "the missing file shows its plate");
         click(&mut r, strip.child_number(1));
         assert_eq!(r.ui.gallery.position(), Some((1, 2)), "the viewer opens at the clicked picture");
-        assert_eq!(r.ui.laid.get(viewer_key()).map(|v| v.rect), Some(r.ui.viewer_area()), "over the work area");
-        assert_ne!(r.ui.viewer_area(), r.ui.work_rect(&r.ui.laid), "the terminal's column, not the whole window");
+        let window = rustam_tree::RectPx { x: 0, y: 0, w: r.ui.state.viewport.w, h: r.ui.state.viewport.h };
+        assert_eq!(r.ui.laid.get(viewer_key()).map(|v| v.rect), Some(window), "over the whole window, the Questions panel too");
         key(&mut r, 0xff53, None, Modifiers::default());
         assert_eq!(r.ui.gallery.position(), Some((1, 2)), "Right stops at the end");
         key(&mut r, 0xff51, None, Modifiers::default());

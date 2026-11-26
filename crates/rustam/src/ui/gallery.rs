@@ -1,5 +1,6 @@
-//! Pictures of a list of files, for any panel: a strip of thumbnails (`strip`) and the viewer over the work area
-//! (`Ui::gallery_open`): a dark backdrop, the picture fitted in it keeping its aspect and centred, "N / M  name" under it;
+//! Pictures of a list of files, for any panel: a strip of thumbnails (`strip`) and the viewer over the whole window, as a
+//! lightbox (`Ui::gallery_open`): a dark backdrop, the picture fitted inside its margins keeping its aspect and centred,
+//! "N / M  name" under it;
 //! Left and Right go to the neighbours of the list (stopping at its ends), Esc or a click anywhere closes it. It opens and
 //! closes at once (no animation).
 //!
@@ -31,6 +32,8 @@ pub const THUMB_H: f32 = 120.0;
 const GAP: f32 = 6.0;
 /// The height of the viewer's line "N / M  name" (logical points).
 const CAPTION: f32 = 32.0;
+/// The room between the window's edge and the viewer's picture (and its line), logical points.
+const MARGIN: f32 = 24.0;
 const PLATE: Color = Color { r: 0x1c, g: 0x22, b: 0x27, a: 255 };
 const BACKDROP: Color = Color { r: 0x08, g: 0x0a, b: 0x0c, a: 235 };
 const LIGHT: Color = Color { r: 0xe8, g: 0xec, b: 0xef, a: 255 };
@@ -102,9 +105,11 @@ pub fn fit(rect: RectPx, w: u32, h: u32) -> RectPx {
     let (fw, fh) = fit_in(i32::try_from(w).unwrap_or(i32::MAX), i32::try_from(h).unwrap_or(i32::MAX), (rect.w.max(1), rect.h.max(1)));
     RectPx { x: rect.x + (rect.w - fw) / 2, y: rect.y + (rect.h - fh) / 2, w: fw, h: fh }
 }
-/// The pixel box of the viewer's picture in the work area `work`: all of it but the line under the picture.
-pub fn viewer_px(work: RectPx, scale120: u32) -> (u32, u32) {
-    (work.w.max(0).unsigned_abs(), (work.h - logical_px(CAPTION, scale120)).max(0).unsigned_abs())
+/// The pixel box of the viewer's picture in the window's box `area`: all of it but the margins and the line under the
+/// picture.
+pub fn viewer_px(area: RectPx, scale120: u32) -> (u32, u32) {
+    let margin = logical_px(MARGIN, scale120);
+    ((area.w - 2 * margin).max(0).unsigned_abs(), (area.h - 2 * margin - logical_px(CAPTION, scale120)).max(0).unsigned_abs())
 }
 
 /// A picture asked for: the file and the pixel box it is fitted in.
@@ -207,19 +212,22 @@ impl Gallery {
             None => false,
         }
     }
-    /// The viewer over the work area `work` (a modal branch the size of it at its place).
+    /// The viewer over the window's box `work` (a modal branch the size of it at its place), the picture and its line inside
+    /// the margins.
     pub(super) fn branch(&self, work: RectPx, scale120: u32) -> Option<Node> {
         let v = self.viewer.as_ref()?;
         let pt = |px: i32| px as f32 * 120.0 / scale120.max(1) as f32;
         let mut n = Node::new(viewer_key(), Kind::Col);
         n.size.w = fixed(pt(work.w)); n.size.h = fixed(pt(work.h));
         n.flex.align = Align::Center;
+        n.style.padding = Edges { left: MARGIN, top: MARGIN, right: MARGIN, bottom: MARGIN };
         n.style.fill = Some(Fills { normal: BACKDROP, hover: None, pressed: None, disabled: None, selected: None });
         n.behave = Behave { click: true, cursor: Cursor::Arrow, ..Behave::default() };
         n.overlay = Some(Overlay { anchor: Anchor::Point(Point { x: work.x, y: work.y }), min_width_of_anchor: false, prefer: Side::Below, modal: true });
         let mut picture = Node::new(viewer_key().child_text("picture"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Raster(self.shown_id(viewer_id(v.at))), tint: None, round: false })));
-        // As wide as the work area: a child of a centring column is as wide as its content, which a picture has none of.
-        picture.size.w = fixed(pt(work.w)); picture.size.h = fixed((pt(work.h) - CAPTION).max(0.0));
+        // As wide as the box inside the margins: a child of a centring column is as wide as its content, which a picture
+        // has none of.
+        picture.size.w = fixed((pt(work.w) - 2.0 * MARGIN).max(0.0)); picture.size.h = fixed((pt(work.h) - 2.0 * MARGIN - CAPTION).max(0.0));
         n.children.push(picture);
         let path = &v.paths[v.at];
         let unread = if self.failed(viewer_id(v.at)) { " (could not be read)" } else { "" };
@@ -277,13 +285,10 @@ impl Ui {
         let px = viewer_px(self.viewer_area(), self.state.scale120);
         self.gallery.prepare(&thumbs, self.state.scale120, px);
     }
-    /// The viewer's branch over the work area of the last layout.
+    /// The viewer's branch over the whole window.
     pub(super) fn gallery_branch(&self) -> Option<Node> { self.gallery.branch(self.viewer_area(), self.state.scale120) }
-    /// The work area of the last layout the viewer covers: a terminal's column (its bar and the terminal), else the page
-    /// shown there (`work_rect`).
-    pub(super) fn viewer_area(&self) -> RectPx {
-        self.laid.get(Key::from_text("work-column")).map_or_else(|| self.work_rect(&self.laid), |i| i.rect)
-    }
+    /// What the viewer covers: the whole window, over all its parts, as a lightbox.
+    pub(super) fn viewer_area(&self) -> RectPx { RectPx { x: 0, y: 0, w: self.state.viewport.w, h: self.state.viewport.h } }
     /// The pictures made on the worker: the window is laid out again when one it shows came.
     pub(super) fn gallery_wake(&mut self, cx: &mut Cx) { if self.gallery.take() { self.rebuild(cx); } }
     /// The open viewer takes the keyboard: Left, Right, Esc; every other key is kept from what is under it.
@@ -334,19 +339,24 @@ pub(in crate::ui) mod tests {
     }
 
     #[test]
-    fn the_viewer_covers_the_work_area_and_fits_the_picture() {
+    fn the_viewer_covers_the_whole_window_and_fits_the_picture_inside_its_margins() {
         let mut r = rig("gallery-viewer");
         let (a, b) = (png(&r.scratch, "a.png", 400, 200), png(&r.scratch, "b.png", 50, 100));
         r.ui.gallery_open(vec![a, b], 0, &mut r.cx);
         let work = r.ui.viewer_area();
-        assert_eq!(r.ui.laid.get(viewer_key()).map(|v| v.rect), Some(work), "the viewer is the work area");
+        let window = RectPx { x: 0, y: 0, w: r.ui.state.viewport.w, h: r.ui.state.viewport.h };
+        assert_eq!(work, window, "the viewer's box is the whole window");
+        assert_eq!(r.ui.laid.get(viewer_key()).map(|v| v.rect), Some(window), "the viewer is laid over the whole window");
+        let last = r.ui.root.children.iter().rposition(|c| c.key == viewer_key());
+        assert!(last.is_some_and(|at| r.ui.root.children[at + 1..].iter().all(|c| c.overlay.is_some())), "only overlays come after it");
         let picture = r.ui.gallery.pixmap(viewer_id(0)).expect("the picture is made");
         let named = |r: &super::super::foreign::tests::Rig| r.ui.root.children.iter().find(|c| c.key == viewer_key()).and_then(|v| v.children.first()).and_then(|n| match &n.kind { Kind::Leaf(Leaf::Image(spec)) => Some(spec.source.clone()), _ => None });
         assert_eq!(named(&r), Some(ImageSource::Raster(viewer_id(0) | MADE)), "the node names its picture as made: the tree repaints it");
-        assert!(r.ui.laid.get(viewer_key().child_text("picture")).is_some_and(|p| p.rect.w == work.w), "the picture's box is the work area's width");
+        let margin = logical_px(MARGIN, r.ui.state.scale120);
+        assert!(r.ui.laid.get(viewer_key().child_text("picture")).is_some_and(|p| p.rect.w == work.w - 2 * margin && p.rect.x == margin && p.rect.y == margin), "the picture's box is the window inside its margins");
         let (bw, bh) = viewer_px(work, r.ui.state.scale120);
         assert!(picture.width() <= bw && picture.height() <= bh && (picture.width() == bw || picture.height() == bh), "fitted in the box");
-        assert_eq!(picture.width() * 200, picture.height() * 400, "the aspect is kept");
+        assert!((picture.width() * 200).abs_diff(picture.height() * 400) <= 400, "the aspect is kept, to a pixel: {}×{}", picture.width(), picture.height());
         r.ui.script_gallery(Step::Next, &mut r.cx);
         assert_eq!(named(&r), Some(ImageSource::Raster(viewer_id(1) | MADE)), "the next picture is another node's content");
         assert_eq!(fit(RectPx { x: 0, y: 0, w: 100, h: 100 }, 200, 100), RectPx { x: 0, y: 25, w: 100, h: 50 });
