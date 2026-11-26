@@ -726,7 +726,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
         term.size.w = fill(); term.size.h = fill();
         // A live rustam session has its bar over the terminal; a held last screen has the strip "Session ended" over it.
         root.children.push(match (selected_row(model, state), &state.held) {
-            (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, held.can_resume),
+            (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, held.can_resume, std::mem::take(&mut chrome.ask_button)),
             (Some(row), _) => bar::work_column(row, state.bars.get(id), term, std::mem::take(&mut chrome.ask_button)),
             (None, _) => term,
         });

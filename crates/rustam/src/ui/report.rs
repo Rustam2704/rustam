@@ -117,16 +117,6 @@ impl Reports {
         self.expanded.remove(id);
     }
     /// The session's unit is gone: its folder goes with what is in it.
-    fn forget(&mut self, session: &str) {
-        if let Some(root) = &self.root && let Err(e) = store::remove_session(root, session) { eprintln!("rustam: reports: remove {session}: {e}"); }
-        if let Some(list) = self.lists.remove(session) {
-            let ids: BTreeSet<String> = list.into_iter().map(|r| r.id).collect();
-            self.flipped.retain(|(id, _)| !ids.contains(id));
-            self.expanded.retain(|id| !ids.contains(id));
-        }
-        self.opened.remove(session);
-        self.archive.remove(session);
-    }
     fn section_open(&self, report: &Report, s: usize) -> bool {
         report.input.sections.get(s).is_some_and(|sec| sec.open) != self.flipped.contains(&(report.id.clone(), s))
     }
@@ -545,7 +535,18 @@ impl Ui {
         let (questions, ask_button) = self.ask_parts();
         let Some(session) = self.questions.shown_session() else { return (questions, ask_button.into_iter().collect()) };
         let reports = self.reports.showing.then(|| self.reports.panel(session, self.state.shown_ask(), &self.gallery));
+        // A tab whose program ended asks nothing any more: its bar has «Reports» alone, while it has reports.
+        if self.held_session() == Some(session) {
+            let has = !self.reports.list(session).is_empty();
+            return (reports, has.then(|| button(self.reports.unread(session), self.reports.showing)).into_iter().collect());
+        }
         (questions.or(reports), self.right_buttons(session, ask_button))
+    }
+    /// The session whose program ended while its tab holds its last screen: the selected row stands for it (`view::holds`).
+    pub(super) fn held_session(&self) -> Option<&str> {
+        let held = self.state.held.as_ref()?;
+        let row = self.model.sessions.iter().find(|s| Some(s.id) == self.state.selected_session && s.project_id == self.state.selected_project)?;
+        (row.terminal.is_none() && super::view::holds(&self.state, row)).then_some(held.session.as_str())
     }
     /// «Questions» and «Reports»: the first items of the bar's icon flow, each an item of its own, so in a bar too narrow
     /// for both «Reports» goes whole to the line the bar's clip does not show and «Questions» stays. (As one row of both,
@@ -597,12 +598,6 @@ impl Ui {
     /// The questions' button opens them: the reports close for the session.
     pub(super) fn report_close(&mut self, session: &str) { self.reports.opened.remove(session); }
     /// The session's unit went: its reports go with its folder.
-    pub(super) fn report_session_gone(&mut self, session: &str) { self.reports.forget(session); }
-    /// The live units at the start: the folders of the others go.
-    pub(super) fn report_live(&mut self, live: &[String]) {
-        let Some(root) = self.reports.root.clone() else { return };
-        for session in store::sessions(&root).into_iter().filter(|s| !live.contains(s)) { self.reports.forget(&session); }
-    }
     /// The selection of the panel's text (`read_select.rs`): the left button presses, drags and lets go on it (the tree
     /// still gets each, so a click without a move is a click on a link or a heading, and a drag lets the tree's press
     /// go); the right button opens the text's
@@ -891,6 +886,34 @@ mod tests {
         assert_eq!(r.ui.reports.select.selected(), None, "a click without a move takes the selection away");
         click(&mut r, report_key(&id).child_text("summary"));
         assert_eq!(r.ui.reports.select.selected().as_deref(), Some("."), "the second click selects the word (the place is the text's end in the rig)");
+    }
+
+    /// The reports live until «×»: the session's end and the window's next start (no live session) keep them, and the tab
+    /// that holds the ended session's last screen has «Reports» alone in its bar, with the panel.
+    #[test]
+    fn reports_outlive_their_session_and_its_ended_tab_shows_them() {
+        let (mut r, root, _) = window("report-held");
+        let id = report(&mut r, &root, "s1", &input("Kept"));
+        r.ui.sessions_up(Some(Vec::new()));
+        assert_eq!(store::read_reports(&root, "s1").0.len(), 1, "a start without the session keeps its reports");
+        let mut model = r.ui.model.clone();
+        // The row stands for the ended tab now: its card names the session.
+        if let Some(row) = model.sessions.iter_mut().find(|s| s.terminal.as_deref() == Some("s1")) {
+            row.terminal = None;
+            row.card = Some(super::super::model::Card { session: "s1".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: true, tip: String::new(), screen: None });
+        }
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.state.held = Some(super::super::view::Held { session: "s1".into(), conversation: None, can_resume: false });
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(r.ui.held_session(), Some("s1"), "the tab holds the ended session");
+        assert!(laid(&r, button_key()) && !laid(&r, super::super::ask::button_key()), "its bar has «Reports» alone");
+        assert!(laid(&r, panel_key()) && laid(&r, report_key(&id)), "and the panel with the report");
+        // (The held screen here is set by hand, without the session link that keeps it through the pointer's events: the
+        // panel's owner takes the «×» by its key.)
+        assert_eq!(r.ui.report_click(remove_key(&id), &mut r.cx), Some(true));
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(store::read_reports(&root, "s1").0.len(), 0, "«×» removes it");
+        assert!(!laid(&r, button_key()), "no reports left: no button on the ended tab");
     }
 
     /// Reports from a session of ANOTHER project: several at once are one toast that counts them, and its "Show", clicked

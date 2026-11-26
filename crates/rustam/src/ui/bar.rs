@@ -350,10 +350,10 @@ fn clipped(bar: Node) -> Node {
 /// The work area of a tab whose session ended while its last screen was shown (the screen is held, `ViewState::held`): the
 /// bar with the name of the row that stands for the tab now and the four icon buttons (the old hub keeps the bar), the last
 /// screen with the strip "Session ended" under it. The buttons follow the rules of that row.
-pub fn held_column(row: &SessionRow, term: Node, can_resume: bool) -> Node {
+pub fn held_column(row: &SessionRow, term: Node, can_resume: bool, ask: Vec<Node>) -> Node {
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children = vec![clipped(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, Vec::new())), with_ended_strip(term, can_resume)];
+    column.children = vec![clipped(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, ask)), with_ended_strip(term, can_resume)];
     column
 }
 /// What the bar of a live session needs so that no button of it goes past the work area's edge, as one row of its own
