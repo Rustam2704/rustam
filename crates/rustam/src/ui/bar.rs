@@ -361,7 +361,7 @@ pub fn held_column(row: &SessionRow, term: Node, can_resume: bool, ask: Vec<Node
 pub fn card_column(row: &SessionRow, card: Node) -> Node {
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children = vec![clipped(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, None)), card];
+    column.children = vec![clipped(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, Vec::new())), card];
     column
 }
 /// What the bar of a live session needs so that no button of it goes past the work area's edge, as one row of its own
