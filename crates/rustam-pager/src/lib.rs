@@ -287,6 +287,28 @@ impl Pager {
         self.forget_heights();
     }
 
+    /// A height known later than the paragraph was placed (it was laid out off the window's thread and had an estimate until
+    /// then) replaces the one it has. The text in the view does not move: the first paragraph whose top is in the view stays
+    /// where it is on the screen, so a paragraph that starts above the view grows or shrinks upwards (its end and what follows
+    /// stay), one that starts in the view or below it downwards.
+    pub fn refine(&mut self, index: usize, height: i32) {
+        if index >= self.items.len() {
+            return;
+        }
+        let above = self.y_of(index) < self.offset;
+        let delta = self.set_height(index, height);
+        // A kept place is settled by the next `window` from the heights as they are then.
+        if self.keep.is_some() {
+            return;
+        }
+        if above {
+            self.offset += delta;
+        }
+        if self.viewport > 0 {
+            self.clamp_offset(self.viewport);
+        }
+    }
+
     /// The first visible paragraph and its place on the screen (`y - offset`, at most zero).
     pub fn first_visible(&self) -> Option<(usize, i64)> {
         self.anchor()

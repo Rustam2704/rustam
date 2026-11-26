@@ -769,10 +769,19 @@ impl Ui {
     fn column(&self, side: Side) -> Column { match side { Side::Projects => self.state.projects_column(), Side::Sessions => self.state.sessions_column() } }
     fn set_column(&mut self, side: Side, column: Column) { match side { Side::Projects => self.state.set_projects_column(column), Side::Sessions => self.state.set_sessions_column(column) } }
     /// The «‹» / «›» button: the other state, the full width is kept.
-    /// On a rail the right panel folded (`ViewState::room`), «›» takes the column back: the panel gives way (`ask_yield`).
+    /// On a rail the view folded (`ViewState::room`) «›» is the owner's asking for the column: a panel he asked for gives
+    /// way first (`ask_yield`); a rail the window's room folded opens at its least, and what gives way next folds instead
+    /// (the other column, `ViewState::kept_open`). The view's alone: his widths and folds are not written. When even that
+    /// leaves the work area too narrow nothing changes, and the rail's tooltip says why (`ViewState::rail_opens`).
     fn fold(&mut self, side: Side) {
-        let shown = self.state.shown_columns();
-        if (if side == Side::Projects { shown.0 } else { shown.1 }).folded && !self.column(side).folded { self.ask_yield(); return; }
+        let shown = |state: &ViewState| { let (p, s) = state.shown_columns(); if side == Side::Projects { p } else { s } };
+        if shown(&self.state).folded && !self.column(side).folded {
+            self.ask_yield();
+            if shown(&self.state).folded && self.state.rail_opens(side) { self.state.kept_open = Some(side); }
+            return;
+        }
+        // His own fold of the column he kept open forgets that.
+        if self.state.kept_open == Some(side) { self.state.kept_open = None; }
         let column = self.column(side).toggled(); self.set_column(side, column); self.persist_columns();
     }
     /// F9: the project panel goes away or comes back.
@@ -863,6 +872,8 @@ impl Ui {
         if matches!(ev, InputEvent::PointerButton { .. } | InputEvent::Wheel { .. } | InputEvent::Key { .. }) { self.touch.stop_glide(); }
         // The left button in a one-line field (its caret, its selection) is seen before anything takes it (`field_mouse.rs`).
         if self.field_mouse_event(&ev, cx) { return; }
+        // Shift+F10 and the Menu key in a one-line field: its menu at the caret, as its right button (`field_mouse.rs`).
+        if self.field_menu_key(&ev, cx) { return; }
         // An open menu takes the keyboard whole (Esc closes it) and the pointer: nothing goes through it to the terminal
         // or to the window's own key combinations. A right button outside it closes it and goes on to open the next one.
         // An open dialog takes the keyboard and the input method whole, and the pointer too (see `dialog.rs`).
@@ -979,7 +990,11 @@ impl Ui {
     /// `Ui` owns the focus inside the window, so it tells the node the product of the two, and only when it changes:
     /// the program then gets its focus-lost report and the input method is released when the owner clicks a list.
     fn sync_pane_focus(&mut self, cx: &mut Cx) {
-        let focused = self.win_focus && self.focus_term && self.pane.is_some() && self.dialog.is_none();
+        // The keyboard inside the window has one holder: whatever gave it to the terminal (a combination as Ctrl+Tab, a
+        // click in it, a chosen row, a new tab) took it from the search field and the list of its results, here where
+        // the terminal is handed it; their own keys come before the terminal's (`search_event`) and would keep the next key.
+        if self.focus_term && self.pane.is_some() && self.search_blur(cx) { self.rebuild(cx); }
+        let focused =self.win_focus && self.focus_term && self.pane.is_some() && self.dialog.is_none();
         if focused == self.pane_focus_told { return; }
         self.pane_focus_told = focused;
         self.with_pane(cx, |pane, cx| pane.event(InputEvent::KeyboardFocus(focused), cx));

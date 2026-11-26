@@ -792,4 +792,36 @@ mod tests {
         plain(&mut r, 0xff09);
         assert!(!r.ui.search_keys(), "no results: Tab leaves the field for the window's walk");
     }
+    /// A combination that gave the terminal the keyboard (Ctrl+1..9, Ctrl+Tab) left it with the field and its list too:
+    /// their keys come first, so the next key went to the search. The keyboard has one holder: the terminal's takes it
+    /// from them.
+    #[test]
+    fn a_combination_that_gives_the_terminal_the_keyboard_takes_it_from_the_field_and_its_list() {
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        let mut r = rig(Model::sample());
+        r.ui.run_script(ScriptAction::SelectSession(14), &mut r.cx);
+        assert!(r.ui.pane.is_some(), "the sample's session 14 has a terminal");
+        let ring = crate::ui::view::session_ring(&r.ui.model, &r.ui.state);
+        assert!(ring.windows(2).any(|w| w == [13, 14]), "13 is before 14 in the ring: {ring:?}");
+        open(&mut r);
+        typed(&mut r, "ab");
+        // Ctrl+Shift+Tab: the row before, 13
+        key(&mut r, 0xfe20, None, Modifiers { shift: true, ..ctrl });
+        assert_eq!(r.ui.state.selected_session, Some(13));
+        assert!(r.ui.focus_term && !r.ui.search_keys(), "the terminal has the keyboard, the field not");
+        typed(&mut r, "x");
+        assert_eq!(r.ui.search.editor.text(), "ab", "the next key is not the field's");
+        // the list of the results gives it up the same way
+        open(&mut r);
+        typed(&mut r, "s");
+        plain(&mut r, 0xff09);
+        assert!(r.ui.search.list);
+        // Ctrl+Tab: the next row, 14
+        key(&mut r, 0xff09, None, ctrl);
+        assert_eq!(r.ui.state.selected_session, Some(14));
+        assert!(r.ui.focus_term && !r.ui.search_keys(), "the list gave the keyboard up to the terminal");
+        let cursor = r.ui.search.cursor;
+        plain(&mut r, 0xff54);
+        assert_eq!(r.ui.search.cursor, cursor, "Down is the terminal's, not the list's");
+    }
 }
