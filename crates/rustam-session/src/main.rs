@@ -1,3 +1,4 @@
+mod activity;
 mod agents;
 mod cgroup;
 mod conn;
@@ -179,6 +180,8 @@ enum Event {
     Grace,
     /// A process an observer asked to stop is gone (its pidfd became readable).
     Stopped(u32),
+    /// The time to look again whether the program is at work (`activity::Activity::deadline`).
+    Activity,
     /// The nearest time a closing connection runs out of the time it gets to take its queue (`conn::drain_round`).
     Drain,
 }
@@ -213,6 +216,9 @@ struct App {
     /// for (`drain_timer`).
     drain_token: Option<RegistrationToken>,
     drain_deadline: Option<std::time::Instant>,
+    /// The one-shot timer of the program's activity deadline, and the time it is armed for (`activity_timer`).
+    activity_token: Option<RegistrationToken>,
+    activity_deadline: Option<std::time::Instant>,
     clipboard_loads: std::collections::VecDeque<core::ClipboardFormatter>,
     term: File,
     /// The end is decided (`finish`): nothing new is started, every connection writes out its queue and closes.
@@ -364,6 +370,31 @@ impl App {
             }).map_err(|e| io::Error::other(format!("calloop: {}", e.error)))?);
         }
         Ok(())
+    }
+    /// The timer follows the activity's deadline; run after every round of events. Output only moves the deadline
+    /// later, so a timer armed for an earlier time stays (no new timer per chunk of a stream): its event looks, and
+    /// this arms the next one.
+    fn activity_timer(&mut self, handle: &calloop::LoopHandle<'_, App>) -> io::Result<()> {
+        let deadline = self.session.activity.deadline();
+        match (self.activity_deadline, deadline) {
+            (Some(armed), Some(next)) if armed <= next => return Ok(()),
+            (None, None) => return Ok(()),
+            _ => (),
+        }
+        if let Some(token) = self.activity_token.take() { handle.remove(token); }
+        self.activity_deadline = deadline;
+        if let Some(deadline) = deadline {
+            self.activity_token = Some(handle.insert_source(Timer::from_deadline(deadline), |_, _, app| {
+                app.pending.push(Event::Activity);
+                TimeoutAction::Drop
+            }).map_err(|e| io::Error::other(format!("calloop: {}", e.error)))?);
+        }
+        Ok(())
+    }
+    /// A change of the program's activity goes to every observer.
+    fn tell_activity(&mut self, working: Option<bool>) {
+        let Some(working) = working else { return };
+        for id in self.observers() { self.send(id, Message::Activity(rustam_proto::Activity { working })); }
     }
     /// The timer follows the nearest settle time of the waiting texts; run after every round of events.
     fn paste_timer(&mut self, handle: &calloop::LoopHandle<'_, App>) -> io::Result<()> {
@@ -578,7 +609,10 @@ impl App {
             return Ok(());
         }
         match message {
-            Message::Input(bytes) if self.session.view == Some(id) => self.pty.queue(bytes)?,
+            Message::Input(bytes) if self.session.view == Some(id) => {
+                self.session.activity.input(&bytes, std::time::Instant::now());
+                self.pty.queue(bytes)?;
+            }
             Message::Resize(size) if self.session.view == Some(id) => {
                 // The pty refuses a zero size or a pixel size past u16, as at Hello: that is this view's error, and
                 // the core never sees such a size.
@@ -713,12 +747,18 @@ impl App {
                 let open = self
                     .pty
                     .read_available(|bytes| chunks.push(bytes.to_vec()))?;
+                let wrote = !chunks.is_empty();
                 for chunk in chunks {
                     let (actions, output) = self.session.on_pty_bytes(&mut self.core, &chunk);
                     self.core_actions(actions)?;
                     if let Some((id, msg)) = output {
                         self.send(id, msg);
                     }
+                }
+                if wrote {
+                    let (master, shell) = (&self.pty.master, self.program.child.id());
+                    let change = self.session.activity.output(std::time::Instant::now(), || activity::command_runs(master, shell));
+                    self.tell_activity(change);
                 }
                 let mut actions = Vec::new();
                 self.pastes.screen_changed(&mut self.core, &mut actions, std::time::Instant::now());
@@ -748,9 +788,18 @@ impl App {
                     self.execute(actions, None)?;
                     let update = self.session.on_program_exit();
                     self.publish(update);
+                    let change = self.session.activity.ended();
+                    self.tell_activity(change);
                     let step = self.pastes.program_exited();
                     self.paste_step(step)?;
                 }
+            }
+            Event::Activity => {
+                self.activity_token = None;
+                self.activity_deadline = None;
+                let (master, shell) = (&self.pty.master, self.program.child.id());
+                let change = self.session.activity.due(std::time::Instant::now(), || activity::command_runs(master, shell));
+                self.tell_activity(change);
             }
             Event::Stopped(pid) => {
                 if let Some(token) = self.stop_tokens.remove(&pid) { self.to_remove.push(token); }
@@ -935,6 +984,8 @@ fn run(mut args: Args) -> io::Result<()> {
         grace_due: None,
         drain_token: None,
         drain_deadline: None,
+        activity_token: None,
+        activity_deadline: None,
         clipboard_loads: std::collections::VecDeque::new(),
         term,
         ended: false,
@@ -973,6 +1024,7 @@ fn run(mut args: Args) -> io::Result<()> {
         app.watch_stops(&handle)?;
         app.grace_timer(&handle)?;
         app.drain_timer(&handle)?;
+        app.activity_timer(&handle)?;
         for token in std::mem::take(&mut app.to_remove) {
             handle.remove(token);
         }

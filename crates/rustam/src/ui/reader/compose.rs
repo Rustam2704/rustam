@@ -275,7 +275,7 @@ mod tests {
     use rustam_proto::{Agents, Welcome};
 
     fn welcome() -> Welcome {
-        Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("claude".into()), cwd: Some("/tmp/p".into()), title: None, state: None, claude_session_id: Some("conv-1".into()), agents: Agents::default(), stream_status: None, cols: None, rows: None }
+        Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("claude".into()), cwd: Some("/tmp/p".into()), title: None, state: None, claude_session_id: Some("conv-1".into()), agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None }
     }
 
     #[test]
