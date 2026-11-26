@@ -34,16 +34,17 @@ fn clusters(s: &str) -> Vec<&str> {
 }
 
 /// One line of text drawn straight on a canvas (not a tree node), shortened by the rule of `layout`'s ellipsis: whole
-/// when it is `room` wide or less, else its longest start that fits with "…" after it, else "…" alone.
+/// when it is `room` wide or less, else its longest start that fits with "…" after it, else "…" alone. A longer start is
+/// never narrower, so the start is searched by halves, as `layout`'s ellipsis: the terminal's status strip measured its
+/// line once for each character it lost, on every frame it drew.
 pub(crate) fn shorten(text: &str, room: i32, mut width: impl FnMut(&str) -> i32) -> String {
     if width(text) <= room { return text.to_owned(); }
-    let mut c = clusters(text);
-    while !c.is_empty() {
-        c.pop();
-        let cut = c.concat().trim_end().to_owned() + "…";
-        if width(&cut) <= room { return cut; }
-    }
-    "…".into()
+    let c = clusters(text);
+    let cut = |k: usize| c[..k].concat().trim_end().to_owned() + "…";
+    // The whole text does not fit: the answer is the largest k < c.len() whose cut fits, if any (`hi`: none from it on).
+    let (mut lo, mut hi) = (0, c.len());
+    while lo < hi { let mid = (lo + hi) / 2; if width(&cut(mid)) <= room { lo = mid + 1; } else { hi = mid; } }
+    lo.checked_sub(1).map_or_else(|| "…".into(), cut)
 }
 
 pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: impl FnMut(&str, &TextStyle) -> Size) -> Lines {
@@ -301,24 +302,42 @@ pub fn text_key(spec: &TextSpec, width: Option<i32>, scale120: u32) -> u64 {
 /// while the texts asked since its last use are fewer than `GENERATION`. It was a queue of 1024 by first measure (26.11):
 /// a scroll of the project list brings new rows in, and their new texts pushed out the oldest ones, which are the ones every
 /// layout asks for (the window's own labels, measured first); the next layout measured those again, and pushed out more.
-#[derive(Default)]
-struct Kept { now: HashMap<u64, SizePx, Ids>, before: HashMap<u64, SizePx, Ids> }
+type Kept = Recent<u64, SizePx, GENERATION>;
 /// How many sizes one generation of `Kept` holds: more than every text one layout of a full window asks for (the owner's
 /// window at its project column asked for ~ 600 distinct texts per layout, 26.11).
 const GENERATION: usize = 4096;
-impl Kept {
-    fn get(&mut self, key: u64) -> Option<SizePx> {
-        if let Some(size) = self.now.get(&key) { return Some(*size); }
-        let size = self.before.remove(&key)?;
-        self.put(key, size);
-        Some(size)
+/// Values kept by their last use in two generations of `N`: a value asked for (`get`) or put is in the generation being
+/// filled (`now`); when that one is full it becomes the one before (`before`) and the one before goes. So a value stays
+/// while fewer than `N` others were used since its own last use, and at most `2 N` are kept. The caches of the window's
+/// texts (`Kept`, `LaidTexts`, `Fonts::runs`): a queue by first use, or a clear when full, threw out the texts every frame
+/// asks for (the window's own labels, met first) when new ones came, and the next frame made them again.
+pub(crate) struct Recent<K, V, const N: usize, S = Ids> { now: HashMap<K, V, S>, before: HashMap<K, V, S> }
+impl<K, V, const N: usize, S: Default> Default for Recent<K, V, N, S> {
+    fn default() -> Self { Self { now: HashMap::default(), before: HashMap::default() } }
+}
+impl<K: Hash + Eq, V, const N: usize, S: std::hash::BuildHasher + Default> Recent<K, V, N, S> {
+    /// The value kept for `key`, now the latest used.
+    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
+        if self.now.contains_key(key) { return self.now.get(key); }
+        let (key, value) = self.before.remove_entry(key)?;
+        Some(self.put(key, value))
     }
-    fn put(&mut self, key: u64, size: SizePx) {
-        if self.now.len() >= GENERATION { self.before = std::mem::take(&mut self.now); }
-        self.now.insert(key, size);
+    /// Keep `value` for `key` as the latest used.
+    pub(crate) fn put(&mut self, key: K, value: V) -> &V {
+        if self.now.len() >= N && !self.now.contains_key(&key) { self.before = std::mem::take(&mut self.now); }
+        self.before.remove(&key);
+        self.now.entry(key).insert_entry(value).into_mut()
     }
+    /// The value kept for `key`, now the latest used; made with `make` when none is kept.
+    pub(crate) fn get_or_put(&mut self, key: K, make: impl FnOnce() -> V) -> &V {
+        if self.now.contains_key(&key) { return &self.now[&key]; }
+        let value = self.before.remove(&key).unwrap_or_else(make);
+        self.put(key, value)
+    }
+    pub(crate) fn contains(&self, key: &K) -> bool { self.now.contains_key(key) || self.before.contains_key(key) }
+    pub(crate) fn clear(&mut self) { self.now.clear(); self.before.clear(); }
     #[cfg(test)]
-    fn len(&self) -> usize { self.now.len() + self.before.len() }
+    pub(crate) fn len(&self) -> usize { self.now.len() + self.before.len() }
 }
 
 /// Measurements remembered by (text, style, width, scale) (`text_key`) and kept by their last use (`Kept`); owned by the Ui
@@ -347,17 +366,18 @@ const HANDED_LIMIT: usize = 64;
 
 /// The texts as the painter laid them out (`layout`), by `text_key`, with the bottom of each piece's line: owned by the Ui
 /// so a paint reuses the layout of the paint before. A text that did not change is not laid out again (each of its words was
-/// shaped to measure it), and a piece outside the painted area is not drawn. Oldest entries leave first.
+/// shaped to measure it), and a piece outside the painted area is not drawn. Kept by their last use (`Recent`): a queue by
+/// first layout threw out the texts every paint draws (the window's own labels) as new rows came into view.
 #[derive(Default)]
-pub struct LaidTexts { laid: HashMap<u64, (Lines, Vec<i32>), Ids>, order: VecDeque<u64>, #[cfg(test)] made: u64, #[cfg(test)] pub misses: Vec<String>, #[cfg(test)] pub lay_ns: u128 }
-/// How many texts the painter keeps laid out: more than the leaves of one window's screen.
-const LAID_LIMIT: usize = 256;
+pub struct LaidTexts { laid: Recent<u64, (Lines, Vec<i32>), LAID_GENERATION>, #[cfg(test)] made: u64, #[cfg(test)] pub misses: Vec<String>, #[cfg(test)] pub lay_ns: u128 }
+/// How many texts one generation of the painter's layouts holds: more than the leaves of one window's screen.
+const LAID_GENERATION: usize = 256;
 impl LaidTexts {
     /// The layout of `spec` at `width` and `scale120` (made with `lay` when it is not kept), and the bottom of each piece's line.
     pub fn get(&mut self, spec: &TextSpec, width: Option<i32>, scale120: u32, lay: impl FnOnce() -> Lines) -> &(Lines, Vec<i32>) {
         let key = text_key(spec, width, scale120);
-        if !self.laid.contains_key(&key) {
-            if self.order.len() >= LAID_LIMIT && let Some(old) = self.order.pop_front() { self.laid.remove(&old); }
+        #[cfg(test)] let kept = self.laid.len();
+        self.laid.get_or_put(key, || {
             #[cfg(test)] let at = std::time::Instant::now();
             let lines = lay();
             let bottoms = line_bottoms(&lines);
@@ -366,12 +386,10 @@ impl LaidTexts {
                 self.lay_ns += at.elapsed().as_nanos();
                 let len: usize = spec.spans.iter().map(|s| s.text.len()).sum();
                 let head: String = spec.spans.iter().flat_map(|s| s.text.chars()).take(30).collect();
-                self.misses.push(format!("wrap {} w {width:?} len {len} spans {} kept {} {:?}", spec.wrap, spec.spans.len(), self.order.len(), head));
+                self.misses.push(format!("wrap {} w {width:?} len {len} spans {} kept {kept} {:?}", spec.wrap, spec.spans.len(), head));
             }
-            self.order.push_back(key);
-            self.laid.insert(key, (lines, bottoms));
-        }
-        &self.laid[&key]
+            (lines, bottoms)
+        })
     }
     /// How many layouts the painter has made (a text that was kept is not counted again).
     #[cfg(test)]
@@ -379,11 +397,9 @@ impl LaidTexts {
     /// Takes the layouts the measures made since the last paint (`MeasureCache::handed`): the paint draws them as they are.
     pub fn adopt(&mut self, cache: &MeasureCache) {
         for (key, lines) in cache.handed.borrow_mut().drain(..) {
-            if self.laid.contains_key(&key) { continue; }
-            if self.order.len() >= LAID_LIMIT && let Some(old) = self.order.pop_front() { self.laid.remove(&old); }
+            if self.laid.contains(&key) { continue; }
             let bottoms = line_bottoms(&lines);
-            self.order.push_back(key);
-            self.laid.insert(key, (lines, bottoms));
+            self.laid.put(key, (lines, bottoms));
         }
     }
 }
@@ -417,7 +433,8 @@ impl Measure for TextMeasure<'_> {
         let width = if spec.wrap { max_width_px } else { None };
         let key = text_key(spec, width, scale120);
         let cut = |size: SizePx| if spec.wrap { size } else { SizePx { w: size.w.min(max_width_px.map_or(i32::MAX, |w| w.max(0))), h: size.h } };
-        if let Some(size) = self.cache.inner.borrow_mut().get(key) { self.cache.count(None); return cut(size); }
+        let kept = self.cache.inner.borrow_mut().get(&key).copied();
+        if let Some(size) = kept { self.cache.count(None); return cut(size); }
         let began = crate::timing::on().then(std::time::Instant::now);
         let lines = layout(spec, width, scale120, |s, st| self.cx.measure_text(s, st));
         let took = began.map_or_else(Default::default, |at| at.elapsed());
@@ -513,6 +530,63 @@ mod tests {
         assert_eq!(shorten("Press Enter", 110, w), "Press Enter", "whole when it fits");
         assert_eq!(shorten("Press Enter", 70, w), "Press…", "the longest start with \"…\", no space before it");
         assert_eq!(shorten("Press Enter", 5, w), "…");
+    }
+    /// The strip's line is cut with a few measures (by halves), not one per character lost, and to the same text as the
+    /// loop that took off one character at a time, at every room.
+    #[test]
+    fn a_line_drawn_on_the_canvas_is_cut_with_a_few_measures_to_the_same_text() {
+        let line = "Disconnected: the session ended (exit 1). Press Enter to reconnect, or close the tab";
+        let w = |s: &str| s.chars().map(|c| if c == ' ' { 4 } else if c.is_uppercase() { 11 } else { 8 }).sum::<i32>();
+        let by_one = |room: i32| {
+            if w(line) <= room { return line.to_owned(); }
+            let mut c = clusters(line);
+            while !c.is_empty() {
+                c.pop();
+                let cut = c.concat().trim_end().to_owned() + "…";
+                if w(&cut) <= room { return cut; }
+            }
+            "…".to_owned()
+        };
+        for room in 0..=w(line) + 5 {
+            let mut measures = 0;
+            let cut = shorten(line, room, |s| { measures += 1; w(s) });
+            assert_eq!(cut, by_one(room), "room {room}");
+            assert!(measures <= 9, "room {room}: {measures} measures for {} characters", line.chars().count());
+        }
+    }
+    /// A value used again and again stays kept while others come and go; one not used while a generation of others was
+    /// goes; never more than two generations are kept.
+    #[test]
+    fn a_value_used_again_stays_kept_while_new_ones_come_and_go() {
+        let mut kept: Recent<u64, u64, 8> = Recent::default();
+        kept.put(0, 100);
+        kept.put(1, 101);
+        for i in 2..200 {
+            assert_eq!(kept.get(&0), Some(&100), "after {i}");
+            kept.put(i, i + 100);
+            assert!(kept.len() <= 16);
+        }
+        assert_eq!(kept.get(&1), None, "a value not used for long went");
+        assert_eq!(kept.get_or_put(0, || 7), &100, "kept: not made again");
+        assert_eq!(kept.get_or_put(1, || 7), &7);
+        kept.clear();
+        assert_eq!(kept.len(), 0);
+    }
+    /// The painter's layouts: a label drawn on every paint is not laid out again while the texts of new rows come into
+    /// view (by first layout, the 256th new text threw it out, and every paint after laid it out again).
+    #[test]
+    fn a_text_painted_on_every_frame_stays_laid_while_new_ones_come_and_go() {
+        let mut laid = LaidTexts::default();
+        let label = spec("Overview", false, true);
+        for frame in 0..100 {
+            laid.get(&label, Some(120), 120, || layout(&label, Some(120), 120, stub));
+            for i in 0..20 {
+                let row = spec(&format!("row {frame} {i}"), false, true);
+                laid.get(&row, Some(180), 120, || layout(&row, Some(180), 120, stub));
+            }
+        }
+        assert_eq!(laid.made(), 1 + 100 * 20, "the label was laid out once");
+        assert!(laid.laid.len() <= 2 * LAID_GENERATION);
     }
     #[test]
     fn ellipsis_fits_width_and_wrap_height_grows_when_narrower() {

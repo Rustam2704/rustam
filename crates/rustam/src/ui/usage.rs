@@ -598,6 +598,27 @@ mod tests {
         usage.slots[Source::Codex.index()].reading = true;
         assert_eq!(usage.footer_text(), "Refreshing…");
     }
+    /// The ring is a still picture whatever its reading does: a reading that goes, fails or brings the same week keeps
+    /// the leaf's image source (no change for the diff, no frame), and only a new week makes a new picture. The rig's
+    /// frames every 16 ms (2755 px) were the project column's bar fading out, not the ring.
+    #[test]
+    fn the_ring_asks_for_no_frame_while_its_reading_goes_fails_or_brings_the_same_week() {
+        let mut usage = Usage::default();
+        let now = Instant::now();
+        let empty = usage.ring_node();
+        let leaf = |node: &Node| node.children[0].kind.clone();
+        usage.slots[Source::Claude.index()].reading = true;
+        assert_eq!(leaf(&usage.ring_node()), leaf(&empty), "a reading that goes");
+        usage.finish(Source::Claude, Err("offline".into()), now);
+        assert_eq!(leaf(&usage.ring_node()), leaf(&empty), "a reading that failed: the state of no data, still");
+        let week = || Ok(vec![limit(CLAUDE_WEEK, "Week", 40.0, None)]);
+        usage.finish(Source::Claude, week(), now);
+        let read = usage.ring_node();
+        assert_ne!(leaf(&read), leaf(&empty), "a new week is a new picture");
+        usage.finish(Source::Claude, week(), now);
+        usage.finish(Source::Claude, Err("offline".into()), now);
+        assert_eq!(leaf(&usage.ring_node()), leaf(&read), "the same week, then a failure, keep the picture");
+    }
     fn limit(name: &str, short: &str, percent: f64, week_share: Option<f64>) -> Pool {
         Pool { name: name.into(), short: short.into(), used_percent: Some(percent), detail: "resets Thu 03:00".into(), resets_at: None, week_share }
     }

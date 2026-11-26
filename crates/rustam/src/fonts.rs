@@ -15,9 +15,10 @@
 //! drawn in the interface font, or the interface in `FALLBACK_UI`.
 
 use std::collections::{HashMap, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use crate::ui::text::{Fx, Ids, Recent};
 
 use crate::panel_render::text::{Raster, Run, TextEngine, TextStyle, fc};
 use tiny_skia::Pixmap;
@@ -73,12 +74,13 @@ pub struct Fonts {
     /// The runs shaped so far (`shape`), by text and the part of the style that shapes it. A layout measures every word of
     /// every text it wraps on every layout and every paint, and the paint shapes every piece it draws: a width the window
     /// changes (a divider dragged, the window resized) breaks the same words into other lines, and each word is shaped once,
-    /// not once per frame. Emptied when the engine is made again (other files may give a glyph another face) and when full.
-    /// It is the one cache of sizes too (`extent`: the run's width and height).
-    runs: HashMap<RunKey, Rc<Run>>,
+    /// not once per frame. Emptied when the engine is made again (other files may give a glyph another face); kept by last
+    /// use (`Recent`, two generations of `RUNS_GENERATION`): it was cleared whole when full, and the next frame shaped every
+    /// word of the screen again. It is the one cache of sizes too (`extent`: the run's width and height).
+    runs: Recent<RunKey, Rc<Run>, RUNS_GENERATION, FxBuild>,
     /// The pieces of text drawn lately, each on its picture (`drawn`), by `piece_key`; the oldest leave first. A frame of the
     /// reader draws a thousand words: shaped and drawn again on every frame they were most of its time (26.11).
-    pictures: HashMap<u64, Piece>,
+    pictures: HashMap<u64, Piece, Ids>,
     order: VecDeque<u64>,
     /// The bytes of the pictures kept.
     piece_bytes: usize,
@@ -118,8 +120,9 @@ impl Piece {
     fn bytes(&self) -> usize { self.pixels.len() + self.ink.len() * 8 }
 }
 /// The key of a drawn piece of text in a style (its family as the style names it; the colour and opacity draw it too).
+/// Made for every piece of every frame: with the text keys' hasher (`Fx`), not SipHash (p-perf, 26.11).
 fn piece_key(value: &str, style: &TextStyle) -> u64 {
-    let mut h = DefaultHasher::new();
+    let mut h = Fx::default();
     value.hash(&mut h);
     (&style.family, style.size_px.to_bits(), style.colour, style.tabular_figures, style.bold, style.dpr.to_bits(), style.opacity.to_bits()).hash(&mut h);
     h.finish()
@@ -129,8 +132,10 @@ fn piece_key(value: &str, style: &TextStyle) -> u64 {
 /// colour and the opacity do not).
 #[derive(PartialEq, Eq, Hash)]
 struct RunKey { text: Box<str>, family: Box<str>, size_bits: u32, bold: bool, tabular: bool, dpr_bits: u64 }
-/// The most runs `Fonts::shape` keeps.
-const RUNS_LIMIT: usize = 16_384;
+/// How many runs one generation of `Fonts::runs` holds (at most twice as many are kept).
+const RUNS_GENERATION: usize = 8192;
+/// The runs' map hashes its key (a text and a family) with the text keys' hasher: it is asked for every piece of every frame.
+type FxBuild = std::hash::BuildHasherDefault<Fx>;
 
 /// A face of a font file: its index in the file, its first family name (the engine's name of it) and whether it is bold
 /// (weight 700 or more, the engine's rule).
@@ -152,7 +157,7 @@ impl Fonts {
     /// The engine with the interface font `ui_family` (a family name; `None`: `FALLBACK_UI`) loaded.
     pub fn new(ui_family: Option<&str>) -> Result<Self, String> {
         let engine = TextEngine::new(&[]).map_err(|e| format!("text engine: {e}"))?;
-        let mut fonts = Self { engine, files: Vec::new(), ui: String::new(), found: HashMap::new(), runs: HashMap::new(), pictures: HashMap::new(), order: VecDeque::new(), piece_bytes: 0, piece_dpr: None, piece_limits: (PIECES_KEPT, PIECE_BYTES) };
+        let mut fonts = Self { engine, files: Vec::new(), ui: String::new(), found: HashMap::new(), runs: Recent::default(), pictures: HashMap::default(), order: VecDeque::new(), piece_bytes: 0, piece_dpr: None, piece_limits: (PIECES_KEPT, PIECE_BYTES) };
         let ui = ui_family.and_then(|family| fonts.find(family)).or_else(|| fonts.find(FALLBACK_UI)).ok_or("fontconfig found no interface font")?;
         fonts.ui = ui;
         Ok(fonts)
@@ -209,11 +214,8 @@ impl Fonts {
         self.resolve(&mut style);
         let key = RunKey { text: value.into(), family: style.family.as_str().into(), size_bits: style.size_px.to_bits(), bold: style.bold,
             tabular: style.tabular_figures, dpr_bits: style.dpr.to_bits() };
-        if let Some(run) = self.runs.get(&key) { return run.clone(); }
-        let run = Rc::new(self.engine.shape(value, &style));
-        if self.runs.len() >= RUNS_LIMIT { self.runs.clear(); }
-        self.runs.insert(key, run.clone());
-        run
+        let engine = &mut self.engine;
+        self.runs.get_or_put(key, || Rc::new(engine.shape(value, &style))).clone()
     }
     /// The width and height of one line of `value` in `style` (its `dpr` set by the caller), in logical pixels.
     pub fn extent(&mut self, value: &str, style: &TextStyle) -> (f64, f64) {
