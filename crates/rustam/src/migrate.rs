@@ -2,8 +2,8 @@
 //! main window. The old hub's files are only read; it stays a working program with its own data.
 //!
 //! The only sign that the move is due: `<config>/rustam` is not there and `<config>/claude-hub/projects.json` is. The
-//! steps, each safe to repeat: the window state file (made only when there is none), the cache index (made only when
-//! there is none; a failure is no error, the cache is rebuilt), and the settings, put together next to `<config>/rustam`
+//! steps, each safe to repeat: the window state file (made only when there is none) and the settings, put together next
+//! to `<config>/rustam`
 //! and renamed into it at once, which is the point where the move is done. A failure before it is returned, and the
 //! next start repeats the move from the beginning. (On a file system without a no-replace rename the settings go in
 //! place in two steps, and a complete copy left between them, `<config>/rustam.import-ready`, is the second sign that
@@ -111,8 +111,8 @@ pub fn run(dirs: &Dirs) -> io::Result<Outcome> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (0, 0, None),
         Err(e) => (0, 0, Some(format!("{} could not be read ({e})", state.display()))),
     };
-    // The cache is rebuilt from the transcripts when its index is missing: a failed copy only costs that rebuild.
-    let _ = import::import_cache_index(&dirs.old_cache, &dirs.new_cache);
+    // The old hub's cache index is not copied (RU-109): it is of the old hub's cache version, which the first scan
+    // throws away (`rustam_data::store::index`), and the scan makes rustam's own from the transcripts.
     Ok(match import::import_settings(&dirs.old_config, &dirs.new_config, dirs.home.as_deref())? {
         Settings::Imported { projects } => Outcome::Imported { projects, tabs, skipped_tabs, state_error },
         Settings::AlreadyThere => Outcome::AlreadyThere,
@@ -298,7 +298,8 @@ mod tests {
         expected["projects"]["/p/a"]["icon"] = format!("file:{}/x.jpg", d.new_config.join("icons").display()).into();
         let new: serde_json::Value = serde_json::from_slice(&fs::read(d.new_config.join("projects.json")).unwrap()).unwrap();
         assert_eq!(new, expected, "only the file badge moved; emoji, names and unknown fields as they were");
-        assert_eq!(fs::read_to_string(d.new_cache.join("index.json")).unwrap(), "{\"cached\":true}");
+        // RU-109: the old hub's cache index (its cache version, which rustam's first scan throws away) is not copied.
+        assert!(!d.new_cache.exists(), "nothing of the old hub's cache is copied by the move");
         let (store, err) = rustam_state::Store::open(d.window.clone());
         assert!(err.is_none(), "{err:?}");
         let s = store.state();
@@ -422,26 +423,16 @@ mod tests {
 
     /// A run that broke at any step is followed by a run that ends with the very tree an unbroken run gives, and the
     /// old hub's folders are not touched. The state a break leaves is made from the result of an unbroken run by taking
-    /// away what the steps after the break would have made (the three steps: window file, cache index, settings).
+    /// away what the steps after the break would have made (the two steps: window file, settings).
     #[test]
     fn a_run_after_a_break_at_any_step_ends_like_an_unbroken_one() {
         type Break = fn(&Dirs, &Path);
-        let breaks: [(&str, Break); 7] = [
+        let breaks: [(&str, Break); 5] = [
             ("nothing", |d, _| {
                 fs::remove_dir_all(&d.new_config).unwrap();
-                fs::remove_dir_all(&d.new_cache).unwrap();
                 fs::remove_dir_all(d.window.parent().unwrap()).unwrap();
             }),
-            ("window file only", |d, _| {
-                fs::remove_dir_all(&d.new_config).unwrap();
-                fs::remove_dir_all(&d.new_cache).unwrap();
-            }),
-            ("window and cache index", |d, _| fs::remove_dir_all(&d.new_config).unwrap()),
-            ("cache copy half made, no index", |d, _| {
-                fs::remove_dir_all(&d.new_config).unwrap();
-                fs::rename(d.new_cache.join("index.json"), d.new_cache.join("index.json.import")).unwrap();
-                fs::write(d.new_cache.join("index.json.import"), "{\"hal").unwrap();
-            }),
+            ("window file only", |d, _| fs::remove_dir_all(&d.new_config).unwrap()),
             ("settings half filled", |d, root| {
                 fs::remove_dir_all(&d.new_config).unwrap();
                 let left = root.join("config/rustam.import");

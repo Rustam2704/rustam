@@ -39,6 +39,7 @@ mod move_picker;
 mod header_menu;
 mod quick_ref;
 mod reader;
+mod read_select;
 mod registry;
 mod reorder;
 mod script;
@@ -428,6 +429,8 @@ impl Ui {
             // The home project, as the old hub at start: registered when missing, selected without a project of the last run.
             if first && let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) { self.start_home(&home, restored.is_some(), cx); }
         }
+        // The home folder that waited for a registry file that could not be read, once a load reads it again.
+        self.home_owed(cx);
         // The project the dialog just made, once the model holds it.
         self.resolve_new_project(cx);
         // A row that went from the model is no longer chosen, nor read; the page of a project that went is left (`reselect`).
@@ -578,9 +581,9 @@ impl Ui {
         work
     }
     fn rebuild(&mut self, cx: &mut Cx) -> (usize, u64) {
-        let began = crate::timing::on().then(Instant::now);
+        let began = crate::timing::on().then(|| (Instant::now(), crate::timing::cpu_ms()));
         let out = self.rebuild_now(cx);
-        if let Some(began) = began { crate::timing::mark(format_args!("rebuild {:.2} ms, marked {} px", began.elapsed().as_secs_f64() * 1000.0, out.1)); }
+        if let Some((began, cpu)) = began { crate::timing::mark(format_args!("rebuild {:.2} ms, cpu {:.2} ms, marked {} px", began.elapsed().as_secs_f64() * 1000.0, crate::timing::cpu_ms() - cpu, out.1)); }
         out
     }
     fn rebuild_now(&mut self, cx: &mut Cx) -> (usize, u64) {
@@ -829,11 +832,6 @@ impl Ui {
         self.tip_event(&ev, cx);
         // Any other input ends the glide of the finger on the lists.
         if matches!(ev, InputEvent::PointerButton { .. } | InputEvent::Wheel { .. } | InputEvent::Key { .. }) { self.touch.stop_glide(); }
-        // The end of a touchpad's scroll over the window's own scrolls: they glide on (`touch.rs`); the terminal has no glide.
-        if let InputEvent::WheelGlide { x, y, velocity } = ev {
-            if !self.in_term(x, y) && self.menu.is_none() && self.dialog.is_none() { self.wheel_glide((x, y), velocity, cx.now(), cx); }
-            return;
-        }
         // The left button in a one-line field (its caret, its selection) is seen before anything takes it (`field_mouse.rs`).
         if self.field_mouse_event(&ev, cx) { return; }
         // An open menu takes the keyboard whole (Esc closes it) and the pointer: nothing goes through it to the terminal
@@ -869,6 +867,7 @@ impl Ui {
         if self.overview_event(&ev, cx) { return; }
         if self.ask_event(&ev, cx) { return; }
         if self.search_event(&ev, cx) { return; }
+        if self.report_event(&ev, cx) { return; }
         if self.reader_key(&ev, cx) { return; }
         if self.bar_enter(&ev, cx) { return; }
         let menu =self.menu.is_some() || self.dialog.is_some() || self.chrome_open() || self.icon_picker.is_open() || self.move_picker.is_open() || self.quick.is_open() || self.gallery.is_open();

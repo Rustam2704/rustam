@@ -153,6 +153,7 @@ impl ViewState {
     ///    still show a name's first characters and "…" (`column_least`), or to the owner's own narrower width;
     /// 3. then the panel does not stand (`ask_stands`) and the columns give as without it, down to `FULL_MIN` last; the
     ///    work area still keeps what the bar needs, so the panel's buttons and their "new" dot stay seen.
+    ///
     /// A rail does not give.
     pub fn room(&self) -> Room { self.room_with(self.column_least) }
     /// The window is narrow enough that the columns give way or the open panel does not stand, whatever the columns'
@@ -638,7 +639,8 @@ pub struct Chrome {
     /// when there is one.
     pub card_screen: Option<super::card_screen::Shown>,
     /// The questions panel right of the shown terminal and its button over it (made by `ask.rs`), when there are questions.
-    pub ask: Option<Node>, pub ask_button: Option<Node>,
+    /// The buttons are items of the bar's icon flow each (Questions, Reports), so each gives way whole.
+    pub ask: Option<Node>, pub ask_button: Vec<Node>,
 }
 /// The tooltip of the session column's "+": the old hub's header button "New session" (`window.rs:117`), which this
 /// "+" stands in for (its own column "+" said only "New session", `workspace.rs:89`).
@@ -778,8 +780,8 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
         term.size.w = fill(); term.size.h = fill();
         // A live rustam session has its bar over the terminal; a held last screen has the strip "Session ended" over it.
         root.children.push(match (selected_row(model, state), &state.held) {
-            (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, held.can_resume),
-            (Some(row), _) => bar::work_column(row, state.bars.get(id), term, chrome.ask_button.take()),
+            (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, held.can_resume, std::mem::take(&mut chrome.ask_button)),
+            (Some(row), _) => bar::work_column(row, state.bars.get(id), term, std::mem::take(&mut chrome.ask_button)),
             (None, _) => term,
         });
         // The questions of the session, in a third column right of the work area.
@@ -1394,7 +1396,7 @@ pub(super) mod delegate_tests {
         assert_eq!(at(&mut state, 1400), (234.0, 173.0, WIDTH), "room for all: the owner's widths");
         assert_eq!(at(&mut state, 1100), (234.0, 173.0, WIDTH), "the work area above its least takes what is left");
         let (p, s, ask) = at(&mut state, 1000);
-        assert!((p, s) == (234.0, 173.0) && ask < WIDTH && ask >= MIN_WIDTH, "the panel gives first: {ask}");
+        assert!((p, s) == (234.0, 173.0) && (MIN_WIDTH..WIDTH).contains(&ask), "the panel gives first: {ask}");
         assert_eq!(at(&mut state, 900), (234.0, 161.0, MIN_WIDTH), "then the sessions column, the panel at its least");
         assert_eq!(at(&mut state, 760), (155.0, 100.0, MIN_WIDTH), "the sessions column stops at its readable least, then the projects");
         assert!(state.work_width_px() >= 250, "the work area keeps what its bar needs: {}", state.work_width_px());

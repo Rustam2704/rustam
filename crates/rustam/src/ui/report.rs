@@ -23,6 +23,9 @@ use rustam_data::report::{self as store, Report, ReportChange, ReportWatch, Sect
 use rustam_tree::{Align, AxisRule, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Stroke, Wrap};
 use super::Ui;
 use super::gallery::Gallery;
+use super::read_select::{Join, ReadSelect};
+use crate::app::Board;
+use crate::wl::input::InputEvent;
 use super::widgets::{ACCENT, CHOICE_BG, EDGE, HOVER, MUTED, PANEL_BG, PRESSED, SELECTED, TEXT, fill, fixed, icon_button, panel, text};
 use crate::app::Cx;
 use crate::wl::Win;
@@ -42,6 +45,8 @@ fn section_key(id: &str, s: usize) -> Key { report_key(id).child_number(s as u64
 pub fn heading_key(id: &str, s: usize) -> Key { section_key(id, s).child_text("heading") }
 pub fn images_key(id: &str, s: usize) -> Key { section_key(id, s).child_text("images") }
 fn archive_key() -> Key { Key::from_text("report-archive") }
+/// The line under the panel's head that leads to the «Archive» («N older reports ↓»).
+fn older_key() -> Key { Key::from_text("report-older") }
 /// The dot of the button while the session has a report the owner has not seen.
 pub fn dot_key() -> Key { button_key().child_text("dot") }
 
@@ -66,6 +71,8 @@ pub struct Reports {
     pub(super) showing: bool,
     /// The links of the last built panel by their keys.
     links: RefCell<HashMap<Key, String>>,
+    /// The selection of the panel's text (`read_select.rs`); the panel names its texts to it as it is made.
+    pub(super) select: ReadSelect,
     inbox: Rc<RefCell<Vec<ReportChange>>>,
     watch: Option<ReportWatch<'static, Win>>,
     opener: Option<Opener>,
@@ -112,16 +119,6 @@ impl Reports {
         self.expanded.remove(id);
     }
     /// The session's unit is gone: its folder goes with what is in it.
-    fn forget(&mut self, session: &str) {
-        if let Some(root) = &self.root && let Err(e) = store::remove_session(root, session) { eprintln!("rustam: reports: remove {session}: {e}"); }
-        if let Some(list) = self.lists.remove(session) {
-            let ids: BTreeSet<String> = list.into_iter().map(|r| r.id).collect();
-            self.flipped.retain(|(id, _)| !ids.contains(id));
-            self.expanded.retain(|id| !ids.contains(id));
-        }
-        self.opened.remove(session);
-        self.archive.remove(session);
-    }
     fn section_open(&self, report: &Report, s: usize) -> bool {
         report.input.sections.get(s).is_some_and(|sec| sec.open) != self.flipped.contains(&(report.id.clone(), s))
     }
@@ -209,7 +206,7 @@ impl Reports {
     fn rich(&self, key: Key, value: &str, color: rustam_tree::Color, size: f32) -> Node {
         // One line without links is the wrapped text itself: a row (a list item, a table's row) measures the height of
         // a wrapping text it holds directly at its width, not of one inside a column of its own.
-        if !value.contains('\n') && !pieces(value).iter().any(|p| matches!(p, Piece::Link(_))) { return wrapped(key, value, color, size, false); }
+        if !value.contains('\n') && !pieces(value).iter().any(|p| matches!(p, Piece::Link(_))) { return self.select.text(wrapped(key, value, color, size, false), Join::Line); }
         let mut col = Node::new(key, Kind::Col);
         col.size.w = fill(); col.flex.gap = 2.0;
         for (l, line) in value.lines().enumerate() {
@@ -217,7 +214,7 @@ impl Reports {
             let parts = pieces(line);
             if !parts.iter().any(|p| matches!(p, Piece::Link(_))) {
                 // An empty line keeps its height.
-                col.children.push(wrapped(line_key, if line.is_empty() { " " } else { line }, color, size, false));
+                col.children.push(self.select.text(wrapped(line_key, if line.is_empty() { " " } else { line }, color, size, false), Join::Line));
                 continue;
             }
             let mut flow = Node::new(line_key, Kind::Row);
@@ -231,7 +228,7 @@ impl Reports {
                         for word in words.split_inclusive(' ') {
                             let mut w = text(line_key.child_number(n), word, color, size, false);
                             w.size.w = content_w();
-                            flow.children.push(w);
+                            flow.children.push(self.select.text(w, Join::Nothing));
                             n += 1;
                         }
                     }
@@ -247,13 +244,14 @@ impl Reports {
                             node.style.underline = Some(Stroke { color: ACCENT, width: 1.0 });
                             node.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(format!("Open {target}")), ..Behave::default() };
                             node.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-                            node.children.push(text(part_key.child_text("text"), part, ACCENT, size, false));
+                            node.children.push(self.select.text(text(part_key.child_text("text"), part, ACCENT, size, false), Join::Nothing));
                             self.links.borrow_mut().insert(part_key, target.clone());
                             flow.children.push(node);
                         }
                     }
                 }
             }
+            self.select.join_last(Join::Line);
             col.children.push(flow);
         }
         // One line is its own node, for the same reason as above.
@@ -277,7 +275,9 @@ impl Reports {
                 // The cell is its text itself (a wrapping text inside a column of its own did not give the row its height).
                 let value = cells.get(c).map_or("", String::as_str);
                 let cell_key = row_key.child_number(c as u64);
-                let mut cell = if is_head { wrapped(cell_key, value, TEXT, 12.0, true) } else { self.rich(cell_key, value, TEXT, 12.0) };
+                let mut cell = if is_head { self.select.text(wrapped(cell_key, value, TEXT, 12.0, true), Join::Line) } else { self.rich(cell_key, value, TEXT, 12.0) };
+                // The cells of a row are copied apart by tabs, the rows by lines.
+                self.select.join_last(if c + 1 < columns { Join::Tab } else { Join::Line });
                 cell.size.w = fill();
                 cell.style.padding = Edges { left: 6.0, top: 4.0, right: 6.0, bottom: 4.0 };
                 cell.style.fill = plate(if is_head { SELECTED } else if r % 2 == 0 { CHOICE_BG } else { PANEL_BG });
@@ -302,7 +302,7 @@ impl Reports {
         let mut mark = text(heading_key(id, s).child_text("mark"), if open { "▾" } else { "▸" }, ACCENT, 13.0, false);
         mark.size.w = fixed(12.0);
         head.children.push(mark);
-        head.children.push(wrapped(heading_key(id, s).child_text("text"), section.heading.as_str(), TEXT, SIZE, true));
+        head.children.push(self.select.text(wrapped(heading_key(id, s).child_text("text"), section.heading.as_str(), TEXT, SIZE, true), Join::Line));
         node.children.push(head);
         if !open { return node; }
         let mut body = Node::new(section_key(id, s).child_text("body"), Kind::Col);
@@ -349,14 +349,14 @@ impl Reports {
             mark.size.w = fixed(12.0);
             title.children.push(mark);
         }
-        title.children.push(wrapped(title_key(id).child_text("text"), report.input.title.as_str(), ACCENT, 14.0, true));
+        title.children.push(self.select.text(wrapped(title_key(id).child_text("text"), report.input.title.as_str(), ACCENT, 14.0, true), Join::Line));
         top.children.push(title);
         let mut remove = icon_button(remove_key(id), "×");
         remove.size.w = fixed(28.0); remove.size.h = fixed(28.0); remove.flex.justify = Justify::Center;
         remove.behave.tooltip = Some("Remove this report".into());
         top.children.push(remove);
         node.children.push(top);
-        node.children.push(text(report_key(id).child_text("time"), when(id), MUTED, 11.0, false));
+        node.children.push(self.select.text(text(report_key(id).child_text("time"), when(id), MUTED, 11.0, false), Join::Line));
         if !unfolded { return node; }
         if let Some(summary) = report.input.summary.as_deref().filter(|s| !s.trim().is_empty()) { node.children.push(self.rich(report_key(id).child_text("summary"), summary, TEXT, SIZE)); }
         for (s, section) in report.input.sections.iter().enumerate() { node.children.push(self.section(report, s, section, gallery)); }
@@ -402,7 +402,23 @@ impl Reports {
         let mut scroll = Node::new(scroll_key(), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
         scroll.size.w = fill(); scroll.size.h = fill();
         scroll.children.push(content);
-        panel(panel_key(), Some(width), vec![head, scroll])
+        self.select.built();
+        let mut parts = vec![head];
+        // With older reports: a line under the head says how many and a click on it scrolls to their «Archive».
+        let older = list.len().saturating_sub(1);
+        if older > 0 {
+            let mut line = Node::new(older_key(), Kind::Row);
+            line.size.w = fill();
+            line.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
+            line.style.padding = Edges { left: PAD + 4.0, top: 0.0, right: PAD, bottom: 6.0 };
+            line.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+            line.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some("Go to the Archive".into()), ..Behave::default() };
+            let what = if older == 1 { "1 older report ↓".to_owned() } else { format!("{older} older reports ↓") };
+            line.children.push(text(older_key().child_text("text"), what, ACCENT, 12.0, false));
+            parts.push(line);
+        }
+        parts.push(scroll);
+        panel(panel_key(), Some(width), parts)
     }
 }
 
@@ -507,11 +523,16 @@ impl Ui {
         for (session, ids) in news.into_iter().filter(|(_, ids)| !ids.is_empty()) {
             self.reports.opened.insert(session.clone());
             if shown.as_deref() == Some(session.as_str()) { continue; }
-            let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str())).map(|r| (r.id, r.name.clone()));
-            let name = row.as_ref().map_or(session.clone(), |(_, n)| n.clone());
-            let title = self.reports.list(&session).iter().rev().find(|r| ids.contains(&r.id)).map(|r| r.input.title.clone()).unwrap_or_default();
-            let button = row.map(|(id, _)| super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui: &mut Ui, cx: &mut Cx| { ui.choose_session(id, cx); }) });
-            self.toast_button_with(format!("Report from {name}: {title}"), false, button, cx);
+            let name = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str())).map(|r| r.name.clone());
+            // The reports of the session not seen yet: one toast tells them all, and a later one takes its place.
+            let unseen: Vec<&Report> = self.reports.list(&session).iter().filter(|r| !r.read).collect();
+            let what = match unseen.as_slice() {
+                [one] => format!("Report from {}: {}", name.as_deref().unwrap_or(&session), one.input.title),
+                many => format!("{} reports from {}", many.len().max(ids.len()), name.as_deref().unwrap_or(&session)),
+            };
+            // The button names the session, not a row: the row is found when it is pressed, in whatever project it is.
+            let button = name.is_some().then(|| { let session = session.clone(); super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui: &mut Ui, cx: &mut Cx| { ui.show_terminal(&session, cx); }) } });
+            if self.toasts.push_topic(what, button, format!("report {session}"), cx.now()) { self.rebuild(cx); }
         }
         self.rebuild(cx);
     }
@@ -520,29 +541,38 @@ impl Ui {
         if self.questions.open_for(session) { Some(Right::Questions) } else if self.reports.open_for(session) { Some(Right::Reports) } else { None }
     }
     /// Before each layout, after the questions' own (`ask_prepare`): the reports panel stands when the questions do not,
-    /// and what it shows is read.
+    /// and what it shows is read once the window has room for it (`ask_prepare`).
     pub(super) fn report_prepare(&mut self, session: Option<&str>) {
         let right = session.and_then(|s| self.right_panel(s));
         self.reports.showing = right == Some(Right::Reports);
     }
     /// The panel and the buttons over the terminal (Questions and Reports side by side), for the view.
-    pub(super) fn right_parts(&self) -> (Option<Node>, Option<Node>) {
+    pub(super) fn right_parts(&self) -> (Option<Node>, Vec<Node>) {
         let (questions, ask_button) = self.ask_parts();
-        let Some(session) = self.questions.shown_session() else { return (questions, ask_button) };
+        let Some(session) = self.questions.shown_session() else { return (questions, ask_button.into_iter().collect()) };
         let reports = self.reports.showing.then(|| self.reports.panel(session, self.state.shown_ask(), &self.gallery));
-        let mut buttons = self.right_buttons(session, ask_button);
         // An open panel the window has no room for (`ViewState::ask_stands`): its buttons say so.
-        if self.state.ask_open && !self.state.ask_stands() { buttons.children = buttons.children.into_iter().map(super::view::without_room).collect(); }
-        (questions.or(reports), Some(buttons))
+        let no_room = self.state.ask_open && !self.state.ask_stands();
+        let room = |buttons: Vec<Node>| if no_room { buttons.into_iter().map(super::view::without_room).collect() } else { buttons };
+        // A tab whose program ended asks nothing any more: its bar has «Reports» alone, while it has reports.
+        if self.held_session() == Some(session) {
+            let has = !self.reports.list(session).is_empty();
+            return (reports, room(has.then(|| button(self.reports.unread(session), self.reports.showing)).into_iter().collect()));
+        }
+        (questions.or(reports), room(self.right_buttons(session, ask_button)))
     }
-    /// «Questions» and «Reports» side by side: one item of the bar's icon flow, the last to give way; a flow itself, so in
-    /// a bar too narrow for both «Reports» goes to the line the bar's clip does not show and «Questions» stays.
-    fn right_buttons(&self, session: &str, ask_button: Option<Node>) -> Node {
-        let mut buttons = Node::new(Key::from_text("right-buttons"), Kind::Row);
-        buttons.size.w = content_w();
-        buttons.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
-        buttons.children.extend(ask_button);
-        buttons.children.push(button(self.reports.unread(session), self.reports.showing));
+    /// The session whose program ended while its tab holds its last screen: the selected row stands for it (`view::holds`).
+    pub(super) fn held_session(&self) -> Option<&str> {
+        let held = self.state.held.as_ref()?;
+        let row = self.model.sessions.iter().find(|s| Some(s.id) == self.state.selected_session && s.project_id == self.state.selected_project)?;
+        (row.terminal.is_none() && super::view::holds(&self.state, row)).then_some(held.session.as_str())
+    }
+    /// «Questions» and «Reports»: the first items of the bar's icon flow, each an item of its own, so in a bar too narrow
+    /// for both «Reports» goes whole to the line the bar's clip does not show and «Questions» stays. (As one row of both,
+    /// the row was one item wider than the flow's line and the clip cut «Reports» to a sliver at its edge.)
+    fn right_buttons(&self, session: &str, ask_button: Option<Node>) -> Vec<Node> {
+        let mut buttons: Vec<Node> = ask_button.into_iter().collect();
+        buttons.push(button(self.reports.unread(session), self.reports.showing));
         buttons
     }
     /// While a right panel stands: the least the work area keeps beside it is what the bar over the terminal needs for
@@ -552,7 +582,7 @@ impl Ui {
         let Some(session) = session.filter(|_| self.state.ask_open) else { return };
         let Some(row) = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session)) else { return };
         let ask = super::ask::button(self.questions.count(session), self.questions.showing);
-        let Some(node) = super::bar::least_row(row, self.state.bars.get(session), Some(self.right_buttons(session, Some(ask)))) else { return };
+        let Some(node) = super::bar::least_row(row, self.state.bars.get(session), self.right_buttons(session, Some(ask))) else { return };
         let scale = self.state.scale120.max(1);
         // Measured again only when the bar's content or the scale changed (`ViewState::measured`).
         if self.state.measured.bar.as_ref().is_some_and(|(last, at)| *at == scale && *last == node) { return; }
@@ -590,17 +620,77 @@ impl Ui {
     /// The questions' button opens them: the reports close for the session.
     pub(super) fn report_close(&mut self, session: &str) { self.reports.opened.remove(session); }
     /// The session's unit went: its reports go with its folder.
-    pub(super) fn report_session_gone(&mut self, session: &str) { self.reports.forget(session); }
-    /// The live units at the start: the folders of the others go.
-    pub(super) fn report_live(&mut self, live: &[String]) {
-        let Some(root) = self.reports.root.clone() else { return };
-        for session in store::sessions(&root).into_iter().filter(|s| !live.contains(s)) { self.reports.forget(&session); }
+    /// The selection of the panel's text (`read_select.rs`): the left button presses, drags and lets go on it (the tree
+    /// still gets each, so a click without a move is a click on a link or a heading, and a drag lets the tree's press
+    /// go); the right button opens the text's
+    /// menu (Copy, Select All); Ctrl+C copies the selection while the keyboard is not in the terminal. True when taken.
+    pub(super) fn report_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        let Some(session) = self.questions.shown_session().map(str::to_owned) else { return false };
+        if self.right_panel(&session) != Some(Right::Reports) { return false; }
+        let scale = self.state.scale120;
+        match ev {
+            InputEvent::PointerButton { x, y, button, pressed: true } => {
+                let p = self.point(*x, *y);
+                if !rustam_tree::hit(&self.laid, p).contains(&panel_key()) { return false; }
+                self.focus_term = false;
+                match *button {
+                    0x110 => { if self.reports.select.press(&self.laid, p, (*x, *y), cx.now(), scale, cx) { self.rebuild(cx); } false }
+                    0x111 => { self.open_report_menu(p, cx); true }
+                    _ => false,
+                }
+            }
+            InputEvent::PointerMove { x, y } if self.reports.select.held() => {
+                let p = self.point(*x, *y);
+                // A press that drags the selection is no click any more: the tree lets its press go (a link or a heading
+                // under the release is not clicked).
+                if self.reports.select.drag_to(&self.laid, p, scale, cx) { self.state.tree.pressed = None; self.rebuild(cx); }
+                false
+            }
+            InputEvent::PointerButton { button: 0x110, pressed: false, .. } if self.reports.select.held() => {
+                let (changed, text) = self.reports.select.release();
+                if let Some(text) = text { cx.copy(Board::Primary, text); }
+                if changed { self.rebuild(cx); }
+                false
+            }
+            InputEvent::Key { unshifted: 0x63, mods, pressed: true, .. } if mods.ctrl && !mods.alt && !mods.logo && !self.focus_term => {
+                let Some(text) = self.reports.select.selected() else { return false };
+                cx.copy(Board::Clipboard, text);
+                true
+            }
+            _ => false,
+        }
     }
+    /// The menu of the panel's text at the device point `at`: Copy (dimmed without a selection), Select All.
+    fn open_report_menu(&mut self, at: rustam_tree::Point, cx: &mut Cx) {
+        let copy = self.reports.select.selected().is_some();
+        self.show_menu(super::menu::Menu { anchor: at, around: None, target: super::menu::Target::Report, items: vec![super::menu::item("Copy", super::menu::Act::ReportCopy, copy), super::menu::item("Select All", super::menu::Act::ReportSelectAll, true)], actions: false, sends: false, width: super::menu::WIDTH });
+        self.rebuild(cx);
+    }
+    /// An item of the text's menu.
+    pub(super) fn report_menu_act(&mut self, act: super::menu::Act, cx: &mut Cx) {
+        match act {
+            super::menu::Act::ReportCopy => { if let Some(text) = self.reports.select.selected() { cx.copy(Board::Clipboard, text); } }
+            super::menu::Act::ReportSelectAll if self.reports.select.select_all() => {
+                if let Some(text) = self.reports.select.selected() { cx.copy(Board::Primary, text); }
+                self.rebuild(cx);
+            }
+            _ => {}
+        }
+    }
+    /// Whether the text the panel's menu was opened on is still shown.
+    pub(super) fn report_menu_holds(&self) -> bool { self.questions.shown_session().is_some_and(|s| self.right_panel(s) == Some(Right::Reports)) }
     /// A click on the panel or its button. `None`: not the panel's key.
     pub(super) fn report_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         if key == button_key() || key == close_key() { return Some(self.report_toggle()); }
         if !self.reports.showing { return None; }
         let session = self.questions.shown_session()?.to_owned();
+        if key == older_key() || key == older_key().child_text("text") {
+            // The older reports unfold under their «Archive», laid out, and the band is brought to the panel's top.
+            self.reports.archive.insert(session);
+            self.rebuild(cx);
+            self.report_to_archive();
+            return Some(true);
+        }
         if key == archive_key() {
             if !self.reports.archive.remove(&session) { self.reports.archive.insert(session); }
             return Some(true);
@@ -624,6 +714,16 @@ impl Ui {
             }
         }
         None
+    }
+    /// The «N older reports ↓» line: the panel scrolls so the «Archive» band stands at its top (as far as the panel goes).
+    fn report_to_archive(&mut self) -> bool {
+        let (Some(view), Some(band)) = (self.laid.get(scroll_key()), self.laid.get(archive_key())) else { return false };
+        let offset = self.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default().y;
+        let most = view.content_size.map_or(i32::MAX, |c| (c.h - view.inner.h).max(0));
+        let wanted = (band.rect.y - view.inner.y + offset).clamp(0, most);
+        if wanted == offset { return false; }
+        self.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset { x: 0, y: wanted });
+        true
     }
     /// A step of `--script`.
     pub(super) fn script_report(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {
@@ -785,12 +885,133 @@ mod tests {
         let _ = id;
     }
 
+    /// The left button pressed on the report's time and dragged up over the panel's head selects from the title's start
+    /// to the time's end, the release puts it in the primary selection, Ctrl+C in the clipboard, the right button opens
+    /// Copy and Select All; a click without a move takes the selection away. (The rig's measure gives words no width, so
+    /// a place inside a text is its end and the drag is by whole texts.)
+    #[test]
+    fn a_drag_over_the_panels_text_selects_it_and_ctrl_c_and_the_menu_copy_it() {
+        use crate::app::{Board, Content};
+        use crate::wl::input::Modifiers;
+        let (mut r, root, _) = window("report-select");
+        let id = report(&mut r, &root, "s1", &input("Selected"));
+        let centre = |r: &Rig, key: Key| { let i = r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is laid")).inner; (f64::from(i.x + i.w / 2), f64::from(i.y + i.h / 2)) };
+        let (tx, ty) = centre(&r, report_key(&id).child_text("time"));
+        let head = r.ui.laid.get(Key::from_text("report-head")).unwrap().rect;
+        r.ui.event(InputEvent::PointerMove { x: tx, y: ty }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x: tx, y: ty, button: 0x110, pressed: true }, &mut r.cx);
+        let (hx, hy) = (tx, f64::from(head.y + 4));
+        r.ui.event(InputEvent::PointerMove { x: hx, y: hy }, &mut r.cx);
+        assert!(r.ui.state.tree.pressed.is_none(), "the drag lets the tree's press go: its release clicks nothing");
+        r.cx.take_copies();
+        r.ui.event(InputEvent::PointerButton { x: hx, y: hy, button: 0x110, pressed: false }, &mut r.cx);
+        let want = format!("Selected\n{}", when(&id));
+        assert_eq!(r.cx.take_copies(), vec![(Board::Primary, want.clone())], "the release gives the primary selection");
+        fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
+        let title = find(&r.ui.root, title_key(&id).child_text("text")).expect("the title's leaf");
+        assert!(matches!(&title.kind, Kind::Leaf(Leaf::Text(s)) if s.caret.and_then(|c| c.selection).is_some()), "the title is drawn selected");
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        for pressed in [true, false] {
+            r.ui.event(InputEvent::Key { raw: 46, keysym: 0x63, unshifted: 0x63, base: 0x63, keypad: false, text: None, mods: ctrl, pressed, repeat: false }, &mut r.cx);
+        }
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, want.clone())], "Ctrl+C copies it");
+        r.ui.event(InputEvent::PointerButton { x: tx, y: ty, button: 0x111, pressed: true }, &mut r.cx);
+        r.ui.event(InputEvent::PointerButton { x: tx, y: ty, button: 0x111, pressed: false }, &mut r.cx);
+        let items: Vec<(&str, bool)> = r.ui.menu.as_ref().map(|m| m.items.iter().map(|i| (i.label, i.act.is_some())).collect()).unwrap_or_default();
+        assert_eq!(items, [("Copy", true), ("Select All", true)], "the text's menu");
+        r.ui.run_script(super::super::script::ScriptAction::MenuItem(0), &mut r.cx);
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, want)], "Copy copies it");
+        click(&mut r, report_key(&id).child_text("summary"));
+        assert_eq!(r.ui.reports.select.selected(), None, "a click without a move takes the selection away");
+        click(&mut r, report_key(&id).child_text("summary"));
+        assert_eq!(r.ui.reports.select.selected().as_deref(), Some("."), "the second click selects the word (the place is the text's end in the rig)");
+    }
+
+    /// The reports live until «×»: the session's end and the window's next start (no live session) keep them, and the tab
+    /// that holds the ended session's last screen has «Reports» alone in its bar, with the panel.
+    #[test]
+    fn reports_outlive_their_session_and_its_ended_tab_shows_them() {
+        let (mut r, root, _) = window("report-held");
+        let id = report(&mut r, &root, "s1", &input("Kept"));
+        r.ui.sessions_up(Some(Vec::new()));
+        assert_eq!(store::read_reports(&root, "s1").0.len(), 1, "a start without the session keeps its reports");
+        let mut model = r.ui.model.clone();
+        // The row stands for the ended tab now: its card names the session.
+        if let Some(row) = model.sessions.iter_mut().find(|s| s.terminal.as_deref() == Some("s1")) {
+            row.terminal = None;
+            row.card = Some(super::super::model::Card { session: "s1".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: true, tip: String::new(), screen: None });
+        }
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.state.held = Some(super::super::view::Held { session: "s1".into(), conversation: None, can_resume: false });
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(r.ui.held_session(), Some("s1"), "the tab holds the ended session");
+        assert!(laid(&r, button_key()) && !laid(&r, super::super::ask::button_key()), "its bar has «Reports» alone");
+        assert!(laid(&r, panel_key()) && laid(&r, report_key(&id)), "and the panel with the report");
+        // (The held screen here is set by hand, without the session link that keeps it through the pointer's events: the
+        // panel's owner takes the «×» by its key.)
+        assert_eq!(r.ui.report_click(remove_key(&id), &mut r.cx), Some(true));
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(store::read_reports(&root, "s1").0.len(), 0, "«×» removes it");
+        assert!(!laid(&r, button_key()), "no reports left: no button on the ended tab");
+    }
+
+    /// With older reports, the line under the head counts them and a click on it brings the «Archive» to the panel's top.
+    #[test]
+    fn the_older_reports_line_counts_them_and_scrolls_to_the_archive() {
+        let (mut r, root, _) = window("report-older");
+        report(&mut r, &root, "s1", &input("One"));
+        assert!(!laid(&r, older_key()), "one report: no line");
+        report(&mut r, &root, "s1", &input("Two"));
+        report(&mut r, &root, "s1", &input("Three"));
+        r.ui.state.viewport.h = 300;
+        r.ui.rebuild(&mut r.cx);
+        fn words(node: &Node, key: Key) -> Option<String> { if node.key == key && let Kind::Leaf(Leaf::Text(s)) = &node.kind { return Some(s.spans.iter().map(|x| x.text.as_str()).collect()); } node.children.iter().find_map(|c| words(c, key)) }
+        assert_eq!(words(&r.ui.root, older_key().child_text("text")).as_deref(), Some("2 older reports ↓"));
+        let view = r.ui.laid.get(scroll_key()).unwrap().inner;
+        assert!(r.ui.laid.get(archive_key()).is_none_or(|i| i.culled || i.rect.y >= view.bottom()), "the Archive is below the panel's view");
+        click(&mut r, older_key());
+        let band = r.ui.laid.get(archive_key()).unwrap().rect;
+        // At the top, or as near it as the end of the content lets the panel go.
+        let laid_view = r.ui.laid.get(scroll_key()).unwrap();
+        let at_end = laid_view.content_size.is_some_and(|c| r.ui.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default().y >= c.h - view.h - 1);
+        assert!(band.y >= view.y && band.bottom() <= view.bottom() && (band.y <= view.y + 2 || at_end), "the Archive is brought up: {band:?} in {view:?}");
+        assert!(laid(&r, report_key(&r.ui.reports.nth("s1", 1).unwrap().id.clone())), "the older reports are unfolded under it");
+    }
+
+    /// Reports from a session of ANOTHER project: several at once are one toast that counts them, and its "Show", clicked
+    /// with the pointer, goes to that project and tab with the panel open.
+    #[test]
+    fn many_reports_of_a_session_in_another_project_are_one_toast_and_show_goes_there() {
+        use crate::app::Content;
+        use super::super::toast::toast_button_key;
+        use super::super::model::ProjectRow;
+        let (mut r, root, _) = window("report-show-other");
+        let mut model = r.ui.model.clone();
+        model.projects.push(ProjectRow { id: 1, name: "other".into(), ..model.projects[0].clone() });
+        model.sessions.push(SessionRow { id: 5, project_id: 1, name: "far".into(), terminal: Some("s5".into()), claude: None, ..model.sessions[0].clone() });
+        r.ui.apply_model(model, &mut r.cx);
+        assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (0, Some(1)));
+        report(&mut r, &root, "s5", &input("First"));
+        assert_eq!(r.ui.toasts.current().map(|(t, _)| t.to_owned()).as_deref(), Some("Report from far: First"));
+        report(&mut r, &root, "s5", &input("Second"));
+        let third = report(&mut r, &root, "s5", &input("Third"));
+        assert_eq!(r.ui.toasts.current().map(|(t, _)| t.to_owned()).as_deref(), Some("3 reports from far"), "one toast counts them");
+        assert_eq!(r.ui.toasts.waiting(), 0, "and none waits behind it");
+        r.ui.rebuild(&mut r.cx);
+        let button = r.ui.laid.get(toast_button_key()).expect("the button is laid out").rect;
+        r.ui.event(InputEvent::PointerMove { x: f64::from(button.x + button.w / 2), y: f64::from(button.y + button.h / 2) }, &mut r.cx);
+        click(&mut r, toast_button_key());
+        assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (1, Some(5)), "its project and its tab are shown");
+        assert!(laid(&r, panel_key()) && laid(&r, report_key(&third)), "the panel stands with its newest report");
+    }
+
     #[test]
     fn beside_the_panel_the_work_area_keeps_what_the_bar_needs_for_its_buttons() {
         let (mut r, root, _) = window("report-least");
         report(&mut r, &root, "s1", &input("Wide"));
         let measured = r.ui.state.bar_least;
-        let buttons = r.ui.laid.get(Key::from_text("right-buttons")).unwrap().rect.w as f32 * 120.0 / r.ui.state.scale120 as f32;
+        let (ask, rep) = (r.ui.laid.get(super::super::ask::button_key()).unwrap().rect, r.ui.laid.get(button_key()).unwrap().rect);
+        let buttons = (rep.x + rep.w - ask.x) as f32 * 120.0 / r.ui.state.scale120 as f32;
         assert!(measured > buttons + 16.0, "the bar's padding, the name's letter, both buttons and Close: {measured} > {buttons}");
         for w in [1400, 1000, 760] {
             r.ui.state.viewport.w = w;

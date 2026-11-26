@@ -99,47 +99,69 @@ pub fn parse_codex(bytes: &[u8], now: DateTime<Local>) -> Result<Vec<Pool>, Stri
     Err("Codex rate limits missing".into())
 }
 
-/// The rows of `agy -p /usage`, read at `now`.
+/// The rows of `agy -p /usage --output-format json`, read at `now` (RU-105: the groups and buckets of the answer's
+/// `command.data`, not the text table it prints for a person). The shape, of 26.11.2026:
+/// `{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"name":"Weekly Limit Remaining",
+/// "window":"weekly","remaining_fraction":1,"reset_time":"…Z"}, …]}, …]}}}`. agy leaves out a field whose value is
+/// zero or empty (its `omitempty`): a bucket without `remaining_fraction` has nothing left, one without that and without
+/// `reset_time` too is the one its text table calls "disabled".
 pub fn parse_agy(bytes: &[u8], account: &str, now: DateTime<Local>) -> Result<Vec<Pool>, String> {
-    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
-    let mut buckets: Vec<String> = Vec::new();
-    // (bucket index, 0 = 5h / 1 = week / 2 = other, pool): the popover wants 5h first, then the week row, per bucket.
+    let answer: Value = serde_json::from_slice(bytes).map_err(|e| format!("Antigravity usage is no JSON: {e}"))?;
+    let groups = answer.pointer("/command/data/groups").and_then(Value::as_array).ok_or("Antigravity usage groups missing")?;
+    // (group index, 0 = 5h / 1 = week / 2 = other, pool): the popover wants 5h first, then the week row, per group.
     let mut rows: Vec<(usize, u8, Pool)> = Vec::new();
-    for line in text.lines() {
-        let fields: Vec<_> = line.split('\t').collect();
-        if fields.len() < 3 { continue; }
-        // a number is what is LEFT only where the row says so ("… Limit Remaining"); "Gemini 4 Argon Weekly Limit 0%"
-        // (16.11.2026) does not say whether it is used or left, and is shown as printed, without a bar
-        let says_remaining = fields[1].contains("Remaining");
-        let remaining = fields[2].trim().trim_end_matches('%').parse::<f64>().ok().filter(|_| says_remaining);
-        // A reset time that is not ahead of the reading is none: agy prints 1970-01-01, the unset time, for a window it
-        // has no time for (the main account's "Claude and GPT models", 25.11.2026), and it read as "02:00".
-        let resets = fields.get(3).and_then(|s| reset_at(&Value::String((*s).to_owned()))).filter(|at| *at > now);
-        // Nothing used: no window runs and there is no reset to wait for. agy then prints the time of the reading plus
-        // the window, which moves on with every reading (both accounts, 16.11 and 25.11.2026).
-        let unused = remaining == Some(100.0);
-        let resets = resets.filter(|_| !unused);
-        let detail = if fields[2].trim() == "disabled" { "disabled".to_owned() }
-            else if !says_remaining { format!("{} (agy does not say: used or left)", fields[2].trim()) }
-            else if unused { "not used since the window reset".to_owned() }
-            else { resets.map_or_else(|| "agy gives no reset time".to_owned(), reset_words) };
-        let window = fields[1].trim_end_matches(" Remaining");
-        let bucket = fields[0].trim();
-        // "Gemini Models" is the bucket of the ordinary Gemini models; a bucket of one model ("Gemini 4 Argon") is
-        // named by the model, or the two would both read "Gemini Week"
-        let bucket_short = if bucket == "Gemini Models" { "Gemini".to_owned() }
-            else if let Some(model) = bucket.strip_prefix("Gemini ") { trim_label(model.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' '), 14) }
-            else if bucket.starts_with("Claude and GPT") { "Claude+GPT".to_owned() }
-            else { trim_label(bucket, 14) };
-        let (window_short, rank) = if window.contains("Five Hour") { ("5h", 0) } else if window.contains("Week") { ("Week", 1) } else { ("", 2) };
-        let short = if window_short.is_empty() { trim_label(&format!("{bucket_short} {window}"), 14) } else { format!("{bucket_short} {window_short}") };
-        let index = buckets.iter().position(|b| b == bucket).unwrap_or_else(|| { buckets.push(bucket.to_owned()); buckets.len() - 1 });
-        let name = format!("Antigravity {account} — {bucket} · {window}");
-        rows.push((index, rank, pool(name, short, remaining.map(|n| 100.0 - n), detail, resets)));
+    for (index, group) in groups.iter().enumerate() {
+        let bucket = group.get("name").and_then(Value::as_str).unwrap_or_default().trim();
+        for item in group.get("buckets").and_then(Value::as_array).into_iter().flatten() {
+            let (rank, pool) = agy_row(bucket, item, account, now);
+            rows.push((index, rank, pool));
+        }
     }
     rows.sort_by_key(|(index, rank, _)| (*index, *rank));
     let out: Vec<Pool> = rows.into_iter().map(|(_, _, p)| p).collect();
     if out.is_empty() { Err("Antigravity usage rows missing".into()) } else { Ok(out) }
+}
+/// One bucket `item` of the group `bucket` of `parse_agy`: its place in the group (0 = 5h, 1 = week, 2 = other) and
+/// its pool.
+fn agy_row(bucket: &str, item: &Value, account: &str, now: DateTime<Local>) -> (u8, Pool) {
+    let label = item.get("name").and_then(Value::as_str).unwrap_or_default().trim();
+    let fraction = item.get("remaining_fraction").and_then(percent);
+    let reset = item.get("reset_time").filter(|v| v.as_str().is_some_and(|s| !s.is_empty()));
+    let disabled = fraction.is_none() && reset.is_none();
+    let left = (!disabled).then(|| fraction.unwrap_or(0.0) * 100.0);
+    // a number is what is LEFT only where the bucket says so ("… Limit Remaining"); "Gemini 4 Argon Weekly Limit 0%"
+    // (16.11.2026) does not say whether it is used or left, and is shown as given, without a bar
+    let says_remaining = label.contains("Remaining");
+    let remaining = left.filter(|_| says_remaining);
+    // A reset time that is not ahead of the reading is none: agy gives 1970-01-01, the unset time, for a window it has
+    // no time for (the main account's "Claude and GPT models", 25.11 and 26.11.2026), and it read as "02:00".
+    let resets = reset.and_then(reset_at).filter(|at| *at > now);
+    // Nothing used: no window runs and there is no reset to wait for. agy then gives the time of the reading plus the
+    // window, which moves on with every reading (both accounts, 16.11, 25.11 and 26.11.2026).
+    let unused = remaining == Some(100.0);
+    let resets = resets.filter(|_| !unused);
+    let detail = if disabled { "disabled".to_owned() }
+        else if !says_remaining { format!("{}% (agy does not say: used or left)", left.unwrap_or(0.0).round()) }
+        else if unused { "not used since the window reset".to_owned() }
+        else { resets.map_or_else(|| "agy gives no reset time".to_owned(), reset_words) };
+    let window = label.trim_end_matches(" Remaining");
+    // "Gemini Models" is the bucket of the ordinary Gemini models; a bucket of one model ("Gemini 4 Argon") is named by
+    // the model, or the two would both read "Gemini Week"
+    let bucket_short = if bucket == "Gemini Models" { "Gemini".to_owned() }
+        else if let Some(model) = bucket.strip_prefix("Gemini ") { trim_label(model.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ' '), 14) }
+        else if bucket.starts_with("Claude and GPT") { "Claude+GPT".to_owned() }
+        else { trim_label(bucket, 14) };
+    // The window as agy names it ("5h", "weekly"); a bucket without it by its name, as the text table was read.
+    let (window_short, rank) = match item.get("window").and_then(Value::as_str) {
+        Some("5h") => ("5h", 0),
+        Some("weekly") => ("Week", 1),
+        _ if window.contains("Five Hour") => ("5h", 0),
+        _ if window.contains("Week") => ("Week", 1),
+        _ => ("", 2),
+    };
+    let short = if window_short.is_empty() { trim_label(&format!("{bucket_short} {window}"), 14) } else { format!("{bucket_short} {window_short}") };
+    let name = format!("Antigravity {account} — {bucket} · {window}");
+    (rank, pool(name, short, remaining.map(|n| 100.0 - n), detail, resets))
 }
 
 pub fn parse_flow(bytes: &[u8], account: &str) -> Result<Vec<Pool>, String> {
@@ -271,7 +293,7 @@ pub fn fetch_agy(account: &str) -> Result<Vec<Pool>, String> {
     // Setting HOME here alone once answered with the MAIN account under "second" and cost the second account its
     // login (15.–16.11.2026, setup register P250).
     let mut cmd = Command::new("agy-as");
-    cmd.args([account, "-p", "/usage"]);
+    cmd.args([account, "-p", "/usage", "--output-format", "json"]);
     // a sign-in prompt waits 60 s; it is recognised after 20
     parse_agy(&command(cmd, Duration::from_secs(20))?, account, Local::now())
 }
@@ -304,20 +326,25 @@ mod tests {
         assert_eq!((p[1].used_percent, p[1].week_share), (Some(24.0), Some(12.0)));
     }
     #[test] fn a_bucket_of_one_gemini_model_is_named_by_the_model() {
-        // `agy -p /usage` of 16.11.2026
-        let text = "Gemini Models\tWeekly Limit Remaining\t46%\t2026-11-22T00:11:09Z\nGemini Models\tFive Hour Limit Remaining\t100%\t2026-11-16T06:39:43Z\nClaude and GPT models\tWeekly Limit Remaining\t3%\t2026-11-22T00:03:23Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t2026-11-16T06:39:43Z\nGemini 4 Argon\tGemini 4 Argon Weekly Limit\t0%\t2026-11-22T00:11:04Z\n";
+        // `agy -p /usage` of 16.11.2026 (its text table: "Gemini 4 Argon\tGemini 4 Argon Weekly Limit\t0%\t…"), as the
+        // JSON answer gives it: a zero left out (`omitempty`)
+        let json = agy_json(&[
+            ("Gemini Models", &[("Weekly Limit Remaining", "weekly", Some(0.46), Some("2026-11-22T00:11:09Z")), ("Five Hour Limit Remaining", "5h", Some(1.0), Some("2026-11-16T06:39:43Z"))]),
+            ("Claude and GPT models", &[("Weekly Limit Remaining", "weekly", Some(0.03), Some("2026-11-22T00:03:23Z")), ("Five Hour Limit Remaining", "5h", Some(1.0), Some("2026-11-16T06:39:43Z"))]),
+            ("Gemini 4 Argon", &[("Gemini 4 Argon Weekly Limit", "weekly", None, Some("2026-11-22T00:11:04Z"))]),
+        ]);
         let read = DateTime::parse_from_rfc3339("2026-11-16T01:39:43Z").unwrap().with_timezone(&Local);
-        let p = parse_agy(text.as_bytes(), "main", read).unwrap();
+        let p = parse_agy(&json, "main", read).unwrap();
         assert_eq!(shorts(&p), ["Gemini 5h", "Gemini Week", "Claude+GPT 5h", "Claude+GPT Week", "Argon Week"]);
         assert_eq!(p[3].used_percent, Some(97.0));
         assert_eq!((p[4].used_percent, p[4].detail.as_str()), (None, "0% (agy does not say: used or left)"));
         assert!(p[3].resets_at.is_some() && p[4].resets_at.is_some(), "a window in use keeps its reset time");
     }
     #[test] fn an_unused_window_and_the_unset_time_of_1970_have_no_reset_time() {
-        // `agy-as main|second -p /usage` of 25.11.2026: nothing used since the reset of 22.11; main prints 1970-01-01 for
-        // its "Claude and GPT models", second the time of the reading plus the window
-        let read = DateTime::parse_from_rfc3339("2026-11-25T21:33:40Z").unwrap().with_timezone(&Local);
-        for (account, bytes) in [("main", include_bytes!("../../tests/fixtures/usage/agy-main-2026-11-25.txt").as_slice()), ("second", include_bytes!("../../tests/fixtures/usage/agy-second-2026-11-25.txt").as_slice())] {
+        // `agy-as main|second -p /usage --output-format json` of 26.11.2026: nothing used since the reset; main gives
+        // 1970-01-01 for its "Claude and GPT models", second the time of the reading plus the window
+        let read = DateTime::parse_from_rfc3339("2026-11-26T01:22:40Z").unwrap().with_timezone(&Local);
+        for (account, bytes) in [("main", include_bytes!("../../tests/fixtures/usage/agy-main-2026-11-26.json").as_slice()), ("second", include_bytes!("../../tests/fixtures/usage/agy-second-2026-11-26.json").as_slice())] {
             let p = parse_agy(bytes, account, read).unwrap();
             assert_eq!(shorts(&p), ["Gemini 5h", "Gemini Week", "Claude+GPT 5h", "Claude+GPT Week"]);
             for pool in &p {
@@ -325,7 +352,7 @@ mod tests {
             }
         }
         // a window in use whose reset time agy does not give: no time, and the row says so
-        let p = parse_agy(b"Claude and GPT models\tWeekly Limit Remaining\t40%\t1970-01-01T00:00:00Z\n", "main", read).unwrap();
+        let p = parse_agy(&agy_json(&[("Claude and GPT models", &[("Weekly Limit Remaining", "weekly", Some(0.4), Some("1970-01-01T00:00:00Z"))])]), "main", read).unwrap();
         assert_eq!((p[0].used_percent, p[0].resets_at, p[0].detail.as_str()), (Some(60.0), None, "agy gives no reset time"));
     }
     #[test] fn codex_fixture() {
@@ -338,14 +365,39 @@ mod tests {
         let later = parse_codex(fixture, p.iter().filter_map(|pool| pool.resets_at).max().unwrap()).unwrap();
         assert!(later.iter().all(|pool| pool.used_percent == Some(0.0) && pool.resets_at.is_none()), "{later:?}");
     }
-    #[test] fn agy_fixture() {
-        for (account, bytes) in [("second", include_bytes!("../../tests/fixtures/usage/agy-second.txt").as_slice()), ("main", include_bytes!("../../tests/fixtures/usage/agy-main.txt").as_slice())] {
-            let read = DateTime::parse_from_rfc3339("2026-11-02T12:00:00Z").unwrap().with_timezone(&Local);
-            let p=parse_agy(bytes,account,read).unwrap(); assert_eq!(p.len(),4); assert!(p[0].used_percent.is_some());
-            assert_eq!(shorts(&p), ["Gemini 5h", "Gemini Week", "Claude+GPT 5h", "Claude+GPT Week"]);
-            assert_eq!(p[2].used_percent, None); assert_eq!(p[2].detail, "disabled");
-            assert!(p[1].resets_at.is_some());
-        }
+    /// A bucket as the JSON answer of `agy -p /usage --output-format json` gives it: (name, window, left, reset time),
+    /// a missing value left out as agy's `omitempty` leaves it.
+    type AgyBucket<'a> = (&'a str, &'a str, Option<f64>, Option<&'a str>);
+    fn agy_json(groups: &[(&str, &[AgyBucket])]) -> Vec<u8> {
+        let groups: Vec<Value> = groups.iter().map(|(name, buckets)| serde_json::json!({
+            "name": name,
+            "buckets": buckets.iter().map(|(label, window, left, reset)| {
+                let mut b = serde_json::json!({"name": label, "window": window});
+                if let Some(left) = left { b["remaining_fraction"] = (*left).into(); }
+                if let Some(reset) = reset { b["reset_time"] = (*reset).into(); }
+                b
+            }).collect::<Vec<_>>(),
+        })).collect();
+        serde_json::to_vec(&serde_json::json!({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": groups}}})).unwrap()
+    }
+    /// RU-105: the limits are read from the groups and buckets of the JSON answer, not from the text table agy prints
+    /// for a person. The text table of 02.11.2026 (`Gemini Models 82% / 97%`, `Claude and GPT models 0%`, its five
+    /// hours "disabled") as the JSON gives it: nothing left is a bucket without `remaining_fraction`, and "disabled" one
+    /// without a reset time too. The text table itself is no answer.
+    #[test] fn agy_limits_are_read_from_the_json_answer() {
+        let json = agy_json(&[
+            ("Gemini Models", &[("Weekly Limit Remaining", "weekly", Some(0.82), Some("2026-11-07T16:22:47Z")), ("Five Hour Limit Remaining", "5h", Some(0.97), Some("2026-11-02T17:55:52Z"))]),
+            ("Claude and GPT models", &[("Weekly Limit Remaining", "weekly", None, Some("2026-11-07T16:24:42Z")), ("Five Hour Limit Remaining", "5h", None, None)]),
+        ]);
+        let read = DateTime::parse_from_rfc3339("2026-11-02T12:00:00Z").unwrap().with_timezone(&Local);
+        let p = parse_agy(&json, "second", read).unwrap();
+        assert_eq!(shorts(&p), ["Gemini 5h", "Gemini Week", "Claude+GPT 5h", "Claude+GPT Week"]);
+        assert_eq!(p.iter().map(|pool| pool.used_percent.map(f64::round)).collect::<Vec<_>>(), [Some(3.0), Some(18.0), None, Some(100.0)]);
+        assert_eq!((p[2].detail.as_str(), p[2].resets_at), ("disabled", None));
+        assert!(p[1].resets_at.is_some() && p[3].resets_at.is_some());
+        assert_eq!(p[0].name, "Antigravity second — Gemini Models · Five Hour Limit");
+        let text = "Gemini Models\tWeekly Limit Remaining\t82%\t2026-11-07T16:22:47Z\n";
+        assert!(parse_agy(text.as_bytes(), "second", read).is_err(), "the text table is not read");
     }
     #[test] fn flow_fixture() {
         for (account, bytes) in [("second", include_bytes!("../../tests/fixtures/usage/flow-second.json").as_slice()), ("main", include_bytes!("../../tests/fixtures/usage/flow-main.json").as_slice())] {
