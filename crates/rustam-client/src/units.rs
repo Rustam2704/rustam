@@ -14,6 +14,10 @@ pub struct UnitInfo { pub id: String, pub unit: String, pub description: String,
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnitEvent { Appeared(String), Gone(String), JobDone { job: u32, id: String, ok: bool },
+    /// The manager begins a reload (`daemon-reload`, `Reloading(true)`): it unloads every unit and loads it again, saying
+    /// `UnitRemoved` and `UnitNew` of units that run on all the while. Until the list read at the reload's end
+    /// (`Listed`), those are no news of a session's end or start (p-ovw: the chosen tab fell to the overview).
+    Reloading,
     /// Units can no longer be heard come and go: the manager left the bus (the connection stays open; the closing of the
     /// connection itself is `BusNews::Closed`).
     Lost(String),
@@ -49,6 +53,7 @@ fn signal_event(message: &zbus::Message) -> Option<UnitEvent> {
             .and_then(|(unit, _)| names::id_from_session_unit(&unit).map(|id| UnitEvent::Appeared(id.into()))),
         Some("UnitRemoved") => message.body().deserialize::<(String, OwnedObjectPath)>().ok()
             .and_then(|(unit, _)| names::id_from_session_unit(&unit).map(|id| UnitEvent::Gone(id.into()))),
+        Some("Reloading") => message.body().deserialize::<bool>().ok().filter(|begins| *begins).map(|_| UnitEvent::Reloading),
         Some("JobRemoved") => message.body().deserialize::<(u32, OwnedObjectPath, String, String)>().ok()
             .and_then(|(job, _, unit, result)| names::id_from_session_unit(&unit).map(|id| UnitEvent::JobDone { job, id: id.into(), ok: result == "done" })),
         _ => None,
@@ -57,11 +62,15 @@ fn signal_event(message: &zbus::Message) -> Option<UnitEvent> {
 /// The manager's signals as unit events, until the stream ends (only with the bus connection). `send` answers `false`
 /// once the window's loop is gone: then `None`. Otherwise whether the manager said anything over this connection — a
 /// signal of any member is a successful exchange (a start or a stop made over it brings its own signals too).
-fn forward_signals(signals: impl IntoIterator<Item = zbus::Message>, mut send: impl FnMut(UnitEvent) -> bool) -> Option<bool> {
+/// The end of a reload (`Reloading(false)`) is told as the list of units read then (`relist`): what the reload really
+/// ended or started is in it, and the window compares it (`UnitEvent::Listed`).
+fn forward_signals(signals: impl IntoIterator<Item = zbus::Message>, mut relist: impl FnMut() -> Result<Vec<UnitInfo>, String>, mut send: impl FnMut(UnitEvent) -> bool) -> Option<bool> {
     let mut exchanged = false;
     for message in signals {
         exchanged = true;
-        if let Some(event) = signal_event(&message) && !send(event) { return None; }
+        let reloaded = message.header().member().is_some_and(|m| m.as_str() == "Reloading") && message.body().deserialize::<bool>().is_ok_and(|begins| !begins);
+        let event = if reloaded { Some(UnitEvent::Listed(relist())) } else { signal_event(&message) };
+        if let Some(event) = event && !send(event) { return None; }
     }
     Some(exchanged)
 }
@@ -72,7 +81,9 @@ fn forward_signals(signals: impl IntoIterator<Item = zbus::Message>, mut send: i
 pub enum BusNews<C = Connection> { Opened(Result<(C, Vec<UnitInfo>), String>), Closed { reason: String, reopening: bool }, Unit(UnitEvent) }
 /// One opening of the bus: its connection, the first list of units, the manager's signals (they end with the
 /// connection), and the watch of the manager's name, started once the opening is told.
-struct Opened<C, S, W> { connection: C, units: Vec<UnitInfo>, signals: S, watch: W }
+/// The list of units read again over an opening's connection (at the end of a reload).
+type Relist = Box<dyn FnMut() -> Result<Vec<UnitInfo>, String>>;
+struct Opened<C, S, W> { connection: C, units: Vec<UnitInfo>, signals: S, watch: W, relist: Relist }
 /// The bus reader. It owns the window's connection to the session bus: it opens it (connect, subscribe, list), tells
 /// it, then follows the manager's signals. When the connection closes (the signals end) that is `Closed`, and the
 /// connection is opened again once, as the return of the manager's name is listed once — when it earned it: the first
@@ -87,10 +98,10 @@ where S: IntoIterator<Item = zbus::Message>, W: FnOnce() {
     let mut earned = initial;
     loop {
         let opened = match open() { Ok(opened) => opened, Err(why) => { send(BusNews::Opened(Err(why))); return; } };
-        let Opened { connection, units, signals, watch } = opened;
+        let Opened { connection, units, signals, watch, relist } = opened;
         if !send(BusNews::Opened(Ok((connection, units)))) { return; }
         watch();
-        let Some(exchanged) = forward_signals(signals, |event| send(BusNews::Unit(event))) else { return };
+        let Some(exchanged) = forward_signals(signals, relist, |event| send(BusNews::Unit(event))) else { return };
         let reopening = earned || exchanged;
         if !send(BusNews::Closed { reason: BUS_CLOSED.into(), reopening }) || !reopening { return; }
         earned = false;
@@ -115,7 +126,8 @@ fn open_bus(news: channel::Sender<BusNews>, stop: &Stop) -> Result<Opened<Connec
     let relist_on = connection.clone();
     // The owner reader ends with its connection (its stream ends silently: the signal reader says `Lost`).
     let watch = move || { thread::spawn(move || watch_owner(owners, || relist(&relist_on), |event| news.send(BusNews::Unit(event)).is_ok())); };
-    Ok(Opened { connection, units, signals, watch })
+    let reload_on = connection.clone();
+    Ok(Opened { connection, units, signals, watch, relist: Box::new(move || relist(&reload_on)) })
 }
 /// The owner of `org.freedesktop.systemd1` changes: no owner is `Lost`; a new owner is one `relist` (`Listed`), one per
 /// change, with no retry of its own.
@@ -244,7 +256,7 @@ mod tests {
         let exec: Vec<(String, Vec<String>, bool)> = exec.1.try_clone().unwrap().try_into().unwrap();
         assert_eq!(exec, vec![(command[0].clone(), command, false)]);
     }
-    /// A signal of the manager (`UnitNew` of a session unit, or `Reloading` of no unit).
+    /// A signal of the manager (`UnitNew` of a session unit, or `UnitFilesChanged` of no unit).
     fn signal(member: &str, unit: Option<&str>) -> zbus::Message {
         let builder = zbus::Message::signal(PATH, IFACE, member).unwrap();
         match unit {
@@ -255,11 +267,11 @@ mod tests {
     #[test]
     fn the_end_of_the_signal_stream_says_whether_the_manager_spoke() {
         let mut events = Vec::new();
-        assert_eq!(forward_signals(Vec::new(), |event| { events.push(event); true }), Some(false), "nothing heard");
+        assert_eq!(forward_signals(Vec::new(), || Ok(Vec::new()), |event| { events.push(event); true }), Some(false), "nothing heard");
         assert!(events.is_empty(), "the end itself is the reader's news (`Closed`), not a unit's");
-        assert_eq!(forward_signals(vec![signal("Reloading", None)], |event| { events.push(event); true }), Some(true),
+        assert_eq!(forward_signals(vec![signal("UnitFilesChanged", None)], || Ok(Vec::new()), |event| { events.push(event); true }), Some(true),
             "a signal of no session unit is an exchange too");
-        assert_eq!(forward_signals(vec![signal("UnitNew", Some("rustam-s-abc123def456.service"))], |_| false), None, "the loop is gone");
+        assert_eq!(forward_signals(vec![signal("UnitNew", Some("rustam-s-abc123def456.service"))], || Ok(Vec::new()), |_| false), None, "the loop is gone");
     }
     /// A news item of the bus reader, its connection a number.
     fn told(news: BusNews<u32>) -> Result<(u32, usize), String> {
@@ -274,31 +286,31 @@ mod tests {
     fn a_closed_bus_connection_is_news_and_is_opened_again_once_with_its_list() {
         let unit = UnitInfo { id: "a".into(), unit: "rustam-session-a.service".into(), description: String::new(), active_state: "active".into() };
         // The manager speaks over the second connection: its close earns one more opening, which cannot reach the bus.
-        let mut tries = vec![Err("no bus".to_owned()), Ok((2, vec![signal("Reloading", None)])), Ok((1, Vec::new()))];
+        let mut tries = vec![Err("no bus".to_owned()), Ok((2, vec![signal("UnitFilesChanged", None)])), Ok((1, Vec::new()))];
         let watched = std::cell::Cell::new(0);
         let mut news = Vec::new();
-        follow_bus(true, || tries.pop().unwrap().map(|(connection, signals)| Opened { connection, units: vec![unit.clone()], signals, watch: || watched.set(watched.get() + 1) }),
+        follow_bus(true, || tries.pop().unwrap().map(|(connection, signals)| Opened { connection, units: vec![unit.clone()], signals, watch: || watched.set(watched.get() + 1), relist: Box::new(|| Ok(Vec::new())) }),
             |item| { news.push(told(item)); true });
         assert_eq!(news, vec![Ok((1, 1)), closed(true), Ok((2, 1)), closed(true), Err("no bus".to_owned())],
             "opened; closed; opened again with its list; closed; the bus is not there: told, and no more tries");
         assert_eq!(watched.get(), 2, "the manager's name is watched on each open connection");
         // The window's loop is gone: the reader stops at the first news it cannot hand over, and opens no more.
         let mut opens = 0;
-        follow_bus(true, || { opens += 1; Ok(Opened { connection: 0u32, units: Vec::new(), signals: Vec::new(), watch: || {} }) }, |_| false);
+        follow_bus(true, || { opens += 1; Ok(Opened { connection: 0u32, units: Vec::new(), signals: Vec::new(), watch: || {}, relist: Box::new(|| Ok(Vec::new())) }) }, |_| false);
         assert_eq!(opens, 1);
     }
     #[test]
     fn a_bus_that_takes_the_connection_and_drops_it_is_opened_again_once_not_in_a_circle() {
         // Every opening succeeds and its connection closes at once, nothing heard over it.
         let (mut opens, mut news) = (0, Vec::new());
-        follow_bus(true, || { opens += 1; Ok(Opened { connection: opens, units: Vec::new(), signals: Vec::new(), watch: || {} }) },
+        follow_bus(true, || { opens += 1; Ok(Opened { connection: opens, units: Vec::new(), signals: Vec::new(), watch: || {}, relist: Box::new(|| Ok(Vec::new())) }) },
             |item| { news.push(told(item)); news.len() < 100 });
         assert_eq!(news, vec![Ok((1, 0)), closed(true), Ok((2, 0)), closed(false)],
             "the first connection's close is reopened once; the reopened one closed with nothing heard: the reader ends");
         assert_eq!(opens, 2);
         // A reader the window starts again (its next call) opens once, and ends at the same kind of close.
         let (mut opens, mut news) = (0, Vec::new());
-        follow_bus(false, || { opens += 1; Ok(Opened { connection: opens, units: Vec::new(), signals: Vec::new(), watch: || {} }) },
+        follow_bus(false, || { opens += 1; Ok(Opened { connection: opens, units: Vec::new(), signals: Vec::new(), watch: || {}, relist: Box::new(|| Ok(Vec::new())) }) },
             |item| { news.push(told(item)); news.len() < 100 });
         assert_eq!((opens, news), (1, vec![Ok((1, 0)), closed(false)]));
     }
