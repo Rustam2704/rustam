@@ -309,7 +309,7 @@ impl Host {
             _ => (None, None, false, None),
         };
         let ready = match &reader.body { Body::Ready(r) => Some(&**r), _ => None };
-        let controls = Controls { find, counter, tools, searching: reader.focus == Focus::Search, previous: ready.is_some_and(|r| r.previous.is_some()), resumable: head.is_some_and(|h| h.resumable), ready: ready.is_some(),
+        let controls = Controls { find, counter, tools, searching: reader.focus == Focus::Search, previous: ready.is_some_and(|r| r.previous.is_some()), resumable: head.is_some_and(|h| h.resumable), ready: ready.is_some(), buttons: head.map_or_else(Vec::new, |h| h.buttons.clone()),
             narrow: state.work_width_px() < rustam_tree::logical_px(NARROW_BAR, state.scale120) };
         let mut work = panel(Key::from_text("reader"), None, vec![]);
         if let Some(head) = head { work.children.push(header(head, ready)); }
@@ -358,7 +358,8 @@ fn message(line: &str) -> Node {
 }
 /// What the bar shows: the search, and which buttons work now.
 /// `narrow`: the work area is narrower than `NARROW_BAR`.
-struct Controls<'a> { find: Option<&'a Editor>, counter: Option<String>, tools: bool, searching: bool, previous: bool, resumable: bool, ready: bool, narrow: bool }
+/// `buttons`: «Reports» of the session that ran the conversation, after the flow of buttons that give way.
+struct Controls<'a> { find: Option<&'a Editor>, counter: Option<String>, tools: bool, searching: bool, previous: bool, resumable: bool, ready: bool, narrow: bool, buttons: Vec<Node> }
 /// The title of the conversation and the line under it: where it ran, the day it ended, how many messages the owner and Claude wrote.
 fn header(head: &Head, ready: Option<&Ready>) -> Node {
     let mut n = Node::new(Key::from_text("reader-head"), Kind::Col);
@@ -421,6 +422,7 @@ fn bar(c: &Controls) -> Node {
     lead_clip.size.h = fixed(32.0);
     lead_clip.children.push(lead);
     n.children.push(lead_clip);
+    n.children.extend(c.buttons.iter().cloned());
     // The old hub's session actions are a menu button with the theme's `view-more-symbolic` alone (`transcript_page.rs:41`).
     let actions = icon(button(actions_key(), "⋯", 32.0, false, true), "view-more-symbolic", "Session actions");
     // A narrow page keeps ⋯ instead of the search; while the search has the keyboard (Ctrl+F) the field takes the whole
@@ -557,7 +559,7 @@ mod tests {
     #[test]
     fn the_head_of_a_named_conversation_keeps_its_title_on_the_second_line() {
         let line = |claude_title: Option<&str>| {
-            let head = Head { title: "p1-2".into(), claude_title: claude_title.map(str::to_owned), cwd: "/tmp/p".into(), resumable: true, running: false };
+            let head = Head { title: "p1-2".into(), claude_title: claude_title.map(str::to_owned), cwd: "/tmp/p".into(), resumable: true, running: false, buttons: Vec::new() };
             let n = header(&head, None);
             let texts: Vec<String> = n.children.iter().filter_map(|c| match &c.kind { Kind::Leaf(Leaf::Text(spec)) => Some(spec.spans.iter().map(|s| s.text.as_str()).collect()), _ => None }).collect();
             texts
