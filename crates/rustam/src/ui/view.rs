@@ -74,13 +74,16 @@ pub struct ViewState {
     pub asks: std::collections::BTreeMap<String, usize>,
     pub ask_width: f32,
     pub ask_open: bool,
+    /// The least the work area keeps beside the right panel: what the bar over the shown terminal needs for its buttons
+    /// (`bar::least_row`), measured before every layout while the panel stands (`Ui::right_least`).
+    pub bar_least: f32,
 }
 /// A session whose unit is gone while the window's terminal node still shows its last screen. Set when the session of
 /// the node is `Removed`, cleared when the node goes (another row is chosen): from then on the tab is its card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, bar_least: 0.0 } }
 }
 impl ViewState {
     pub fn projects_column(&self) -> Column { Column { width: self.project_width, folded: self.project_folded } }
@@ -106,9 +109,9 @@ impl ViewState {
     }
     /// The questions panel with its divider, as shown (0 without it).
     fn ask_part(&self) -> f32 { if self.ask_open { self.shown_ask() + DIVIDER } else { 0.0 } }
-    /// The least the work area keeps: `MIN_WORK`, and beside the questions panel what the bar over the terminal needs
-    /// (`ask::WORK_LEAST`), so the panel never pushes the bar's buttons past the window's edge.
-    fn work_least(&self) -> f32 { if self.ask_open { super::ask::WORK_LEAST.max(MIN_WORK) } else { MIN_WORK } }
+    /// The least the work area keeps: `MIN_WORK`, and beside the right panel what the bar over the terminal needs
+    /// (`bar_least`), so the panel never pushes the bar's buttons past the window's edge.
+    fn work_least(&self) -> f32 { if self.ask_open { self.bar_least.max(MIN_WORK) } else { MIN_WORK } }
     /// The questions panel's width on the screen: its full width while the two columns as the owner left them and the
     /// work area's least leave room for it; else it gives first, down to `MIN_WIDTH`, and the columns give after it
     /// (`shown_columns`); below that the panel is as wide as the columns at their least leave, so the work area keeps

@@ -39,9 +39,6 @@ mod voice;
 /// The panel's width when the owner has not set one (logical points), and the least it is made.
 pub const WIDTH: f32 = 380.0;
 pub const MIN_WIDTH: f32 = 240.0;
-/// The least the work area keeps beside the panel: the bar over the terminal with its name, the questions' button and its
-/// own buttons (a narrower work area pushed them, and the panel after them, past the window's edge).
-pub const WORK_LEAST: f32 = 440.0;
 const PAD: f32 = 10.0;
 const CARD_PAD: f32 = 10.0;
 const SIZE: f32 = 13.0;
@@ -169,9 +166,13 @@ pub struct Questions {
     voice: voice::Voice,
     /// Pictures pasted into the fields, being saved.
     pictures: picture::Pictures,
+    /// The panel stands right of the terminal at this layout (`Ui::ask_prepare`); else the reports may stand there.
+    pub(super) showing: bool,
 }
 impl Questions {
     pub fn set_root(&mut self, root: Option<PathBuf>) { self.root = root; }
+    /// The session whose terminal the work area showed at the last layout: the one the right panel is for.
+    pub(super) fn shown_session(&self) -> Option<&str> { self.shown.as_deref() }
     /// Read the session's sets again: the ones already shown keep the owner's answers, new ones come with their drafts,
     /// gone ones go. The ids of the new ones.
     fn reread(&mut self, session: &str) -> Vec<String> {
@@ -319,6 +320,21 @@ impl Questions {
     fn field_in(&self, session: &str, hits: &[Key]) -> Option<Spot> {
         let answer = self.list(session).iter().enumerate().find_map(|(k, s)| (0..s.cards.len()).find(|q| hits.contains(&field_key(&s.set.id, *q))).map(|q| Spot::Field(k, q)));
         answer.or_else(|| self.own_cards(session).iter().find(|c| hits.contains(&own_field_key(c.n))).map(|c| Spot::Own(c.n)))
+    }
+    /// The node of a place: what is scrolled into view when the place takes the keyboard.
+    fn spot_key(&self, session: &str, spot: Spot) -> Option<Key> {
+        let id = |k: usize| self.list(session).get(k).map(|s| s.set.id.clone());
+        Some(match spot {
+            Spot::Details(k, q) => details_key(&id(k)?, q),
+            Spot::Choice(k, q, o) => option_key(&id(k)?, q, o),
+            Spot::Field(k, q) => field_key(&id(k)?, q),
+            Spot::Send(k) => send_key(&id(k)?),
+            Spot::Dismiss(k) => dismiss_key(&id(k)?),
+            Spot::Own(n) => own_field_key(n),
+            Spot::OwnRemove(n) => own_remove_key(n),
+            Spot::OwnAdd => own_add_key(),
+            Spot::OwnSend => own_send_key(),
+        })
     }
     /// What a key of the panel stands for.
     fn spot_of(&self, session: &str, key: Key) -> Option<Spot> {
@@ -581,7 +597,7 @@ impl Ui {
     /// Where the sets are (`<state>/rustam/ask`, from `main`); without it the window has no questions.
     pub fn set_ask_root(&mut self, root: Option<PathBuf>) { self.questions.set_root(root); }
     /// The panel has the keyboard: a place of it is chosen and nothing else holds the keys.
-    pub(super) fn ask_keys(&self) -> bool { self.questions.focus.is_some() && !self.focus_term && self.state.ask_open && self.dialog.is_none() && !self.search.focused }
+    pub(super) fn ask_keys(&self) -> bool { self.questions.focus.is_some() && !self.focus_term && self.questions.showing && self.dialog.is_none() && !self.search.focused }
     /// Join the loop: the root is made, watched, and read once.
     pub(super) fn ask_attach(&mut self, handle: &LoopHandle<'static, Win>) {
         self.questions.voice.attach(handle);
@@ -631,8 +647,13 @@ impl Ui {
             self.questions.focus = None;
             self.questions.shown = session.clone();
         }
-        self.state.ask_open = session.as_deref().is_some_and(|s| self.questions.open_for(s));
-        let Some(session) = session.filter(|_| self.state.ask_open) else { return };
+        let open = session.as_deref().is_some_and(|s| self.questions.open_for(s));
+        self.questions.showing = open;
+        // The reports stand in the same place when the questions do not (`report.rs`).
+        self.report_prepare(session.as_deref());
+        self.state.ask_open = open || self.reports.showing;
+        self.right_least(session.as_deref(), cx);
+        let Some(session) = session.filter(|_| open) else { return };
         self.questions.own_mut(&session);
         let scale = self.state.scale120;
         let inner = self.state.shown_ask() - 2.0 * PAD - 2.0 * CARD_PAD - 2.0 * super::lines::PAD_X;
@@ -650,7 +671,7 @@ impl Ui {
     pub(super) fn ask_parts(&self) -> (Option<Node>, Option<Node>) {
         let Some(session) = self.questions.shown.as_deref() else { return (None, None) };
         let count = self.questions.count(session);
-        let open = self.state.ask_open;
+        let open = self.questions.showing;
         let focus = self.questions.focus.filter(|_| self.ask_keys());
         (open.then(|| self.questions.panel(session, self.state.shown_ask(), focus)), Some(button(count, open)))
     }
@@ -681,8 +702,22 @@ impl Ui {
         let was_open = self.questions.open_for(&session);
         self.questions.toggle(&session);
         if was_open { self.ask_to_terminal(); return true; }
+        // Opened, the questions take the place of the reports.
+        self.report_close(&session);
         if self.questions.count(&session) == 0 && self.questions.own_mut(&session).cards.is_empty() { self.own_add(cx); }
         true
+    }
+    /// The reports' button opens them: the questions close for the session's sets as with their own button.
+    pub(super) fn ask_close_for_reports(&mut self, session: &str) {
+        if !self.questions.open_for(session) { return; }
+        self.questions.toggle(session);
+        if self.questions.shown.as_deref() == Some(session) { self.ask_to_terminal(); }
+    }
+    /// A test's set came: the watch's word for it.
+    #[cfg(test)]
+    pub(super) fn questions_changed(&mut self, session: &str, cx: &mut Cx) {
+        self.questions.inbox.borrow_mut().push(AskChange::Session(session.into()));
+        self.take_questions(cx);
     }
     /// «+»: a new empty card at the end of the owner's own ones takes the keyboard and is scrolled into view.
     fn own_add(&mut self, cx: &mut Cx) {
@@ -696,6 +731,18 @@ impl Ui {
         let end = self.laid.get(own_key().child_text("buttons")).map_or(card.rect.y + card.rect.h, |b| b.rect.y + b.rect.h);
         let top = card.rect.y - view.inner.y + offset;
         let wanted = super::view::in_view(offset, view.inner.h, top, end - view.inner.y + offset);
+        if wanted == offset { return; }
+        self.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset { x: 0, y: wanted });
+        self.rebuild(cx);
+    }
+    /// Tab moved the keyboard: the panel scrolls so that the place which has it is in view (the least scroll that shows it).
+    fn ask_scroll_to_focus(&mut self, cx: &mut Cx) {
+        let (Some(session), Some(spot)) = (self.questions.shown.clone(), self.questions.focus) else { return };
+        let Some(key) = self.questions.spot_key(&session, spot) else { return };
+        let (Some(view), Some(item)) = (self.laid.get(scroll_key()), self.laid.get(key)) else { return };
+        let offset = self.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default().y;
+        let top = item.rect.y - view.inner.y + offset;
+        let wanted = super::view::in_view(offset, view.inner.h, top, top + item.rect.h);
         if wanted == offset { return; }
         self.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset { x: 0, y: wanted });
         self.rebuild(cx);
@@ -832,6 +879,7 @@ impl Ui {
     pub(super) fn ask_flush(&mut self) { self.questions.save_all(); }
     /// A click on the panel or its button. `None`: not the panel's key.
     pub(super) fn ask_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        if let Some(done) = self.report_click(key, cx) { return Some(done); }
         if key == button_key() || key == close_key() { return Some(self.ask_toggle(cx)); }
         let session = self.questions.shown.clone()?;
         let spot = self.questions.spot_of(&session, key)?;
@@ -856,7 +904,7 @@ impl Ui {
     /// The panel's own input: the left button in a field (its caret, its selection), the keys and the text of the place
     /// with the keyboard. A press elsewhere in the window takes the keyboard from the panel. True when it was taken.
     pub(super) fn ask_event(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
-        let Some(session) = self.questions.shown.clone().filter(|_| self.state.ask_open) else { return false };
+        let Some(session) = self.questions.shown.clone().filter(|_| self.questions.showing) else { return false };
         let held = self.questions.focus.filter(|spot| self.questions.field(&session, *spot).is_some_and(|f| f.pointer.held()));
         if self.voice_event(&session, ev, cx) { return true; }
         match ev {
@@ -906,6 +954,7 @@ impl Ui {
                         let next = (at + if back { -1 } else { 1 }).rem_euclid(spots.len().max(1) as i64) as usize;
                         self.ask_focus(spots.get(next).copied());
                         self.rebuild(cx);
+                        self.ask_scroll_to_focus(cx);
                         return true;
                     }
                     0xff1b => { self.ask_to_terminal(); self.rebuild(cx); return true; }
@@ -1150,6 +1199,27 @@ mod tests {
     }
 
     #[test]
+    fn tab_scrolls_the_panel_to_the_place_that_takes_the_keyboard() {
+        let (mut r, root, _) = window("ask-tab-scroll");
+        let many = Input { title: None, questions: (0..14).map(|i| q(&format!("Question {i}?"), &["Yes", "No"], false)).collect() };
+        let id = ask(&mut r, &root, "s1", &many);
+        click(&mut r, field_key(&id, 0));
+        let inside = |r: &Rig, key: Key| {
+            let (view, item) = (r.ui.laid.get(scroll_key()).unwrap().inner, r.ui.laid.get(key).unwrap().rect);
+            item.y >= view.y && item.y + item.h <= view.y + view.h
+        };
+        // Down to the last question's field: each place Tab gives the keyboard to is in view.
+        for _ in 0..(13 * 3) {
+            key(&mut r, 0xff09, None, Modifiers::default());
+            let spot = r.ui.questions.focus.unwrap();
+            let k = r.ui.questions.spot_key("s1", spot).unwrap();
+            assert!(inside(&r, k), "{spot:?} is in view");
+        }
+        assert_eq!(r.ui.questions.focus, Some(Spot::Field(0, 13)));
+        assert!(r.ui.state.tree.scroll.get(&scroll_key()).is_some_and(|o| o.y > 0), "the panel scrolled");
+    }
+
+    #[test]
     fn the_input_method_shows_its_text_at_the_caret_in_the_middle_of_a_field_and_puts_the_result_there() {
         let (mut r, root, _) = window("ask-ime");
         let id = ask(&mut r, &root, "s1", &input());
@@ -1195,7 +1265,8 @@ mod tests {
 
     #[test]
     fn the_panel_gives_way_before_the_work_area_goes_under_its_least() {
-        let mut state = ViewState { ask_open: true, ask_width: WIDTH, ..ViewState::default() };
+        const WORK_LEAST: f32 = 440.0;
+        let mut state = ViewState { ask_open: true, ask_width: WIDTH, bar_least: WORK_LEAST, ..ViewState::default() };
         assert_eq!(state.shown_ask(), WIDTH, "a wide window: the whole width");
         state.viewport.w = 1150;
         let work = |s: &ViewState| s.work_width_px() as f32;
