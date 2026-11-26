@@ -472,8 +472,11 @@ impl<'a> Canvas<'a> {
         let (fill, stroke) = (canvas_px(fill), canvas_px(stroke));
         let width = self.target.w as usize;
         let data = &mut *self.target.data;
+        // The edge of each row is worked out pixel by pixel from both ends until the first pixel wholly inside the fill;
+        // the pixels between those two are inside too (along a row the distance to the shape only falls, then only
+        // rises), and a pixel wholly inside takes the fill as `fill_rect` lays it.
         for y in r.y0..r.y1 {
-            for x in r.x0..r.x1 {
+            let mut lay = |x: i32| {
                 let (inside, line) = round_cover(rect, radius, stroke_width, x, y);
                 let i = (y as usize * width + x as usize) * 4;
                 if inside > 0.0 {
@@ -482,7 +485,20 @@ impl<'a> Canvas<'a> {
                 if line > 0.0 {
                     blend(&mut data[i..i + 4], covered(stroke, line));
                 }
+                inside == 1.0 && line == 0.0
+            };
+            let mut x0 = r.x0;
+            while x0 < r.x1 && !lay(x0) {
+                x0 += 1;
             }
+            if x0 == r.x1 {
+                continue;
+            }
+            let mut x1 = r.x1 - 1;
+            while x1 > x0 && !lay(x1) {
+                x1 -= 1;
+            }
+            fill_rows(data, width, Rect::new(x0 + 1, y, x1, y + 1), fill);
         }
     }
     /// Put a premultiplied R, G, B, A picture (rows of `src_width` pixels) at `dst`, inside the clip, in the canvas's
@@ -499,30 +515,25 @@ impl<'a> Canvas<'a> {
         let mut style = style.clone();
         style.dpr = self.scale120 as f64 / 120.0;
         // The picture of the piece is the engine's, kept from the frames before (`Fonts::drawn`).
-        let Some(pixmap) = self.text.drawn(value, &style) else {
+        let Some(piece) = self.text.drawn(value, &style) else {
             return;
         };
-        let (w, h) = (pixmap.width(), pixmap.height());
-        let r = Rect::new(x, y, x + w as i32, y + h as i32).intersect(self.clip);
+        let r = Rect::new(x, y, x + piece.width as i32, y + piece.height as i32).intersect(self.clip);
         if r.empty() {
             return;
         }
-        let stride = self.target.w as usize;
-        let data = &mut *self.target.data;
+        // Row by row, only the inked span of each row inside the clip: the piece is kept in the canvas's order.
+        let (stride, piece_stride) = (self.target.w as usize * 4, piece.width as usize * 4);
         for py in r.y0..r.y1 {
-            for px in r.x0..r.x1 {
-                let si = (((py - y) as usize * w as usize) + (px - x) as usize) * 4;
-                let di = (py as usize * stride + px as usize) * 4;
-                let s = &pixmap.data()[si..si + 4];
-                let src = canvas_px([s[0], s[1], s[2], s[3]]);
-                let inv = 255 - src[3] as u16;
-                for c in 0..3 {
-                    data[di + c] =
-                        (src[c] as u16 + (data[di + c] as u16 * inv + 127) / 255).min(255) as u8;
-                }
-                data[di + 3] =
-                    (src[3] as u16 + (data[di + 3] as u16 * inv + 127) / 255).min(255) as u8;
+            let row = (py - y) as usize;
+            let (start, end) = piece.ink[row];
+            let (x0, x1) = (r.x0.max(x + start as i32), r.x1.min(x + end as i32));
+            if x0 >= x1 {
+                continue;
             }
+            let src = row * piece_stride + (x0 - x) as usize * 4..row * piece_stride + (x1 - x) as usize * 4;
+            let dst = py as usize * stride + x0 as usize * 4..py as usize * stride + x1 as usize * 4;
+            over_row(&mut self.target.data[dst], &piece.pixels[src]);
         }
     }
 }
@@ -633,6 +644,23 @@ fn round_cover(rect: Rect, radius: u32, stroke_width: f32, x: i32, y: i32) -> (f
 }
 fn covered([r, g, b, a]: [u8; 4], share: f32) -> [u8; 4] {
     [r, g, b, (f32::from(a) * share).round() as u8]
+}
+/// Lay a row of premultiplied pixels over a row of the canvas, both in the canvas's order: `src + dst × (255 − α) / 255`
+/// per byte, rounded. A clear pixel (all zero) leaves the canvas as it is and an opaque one replaces it — the sum gives
+/// exactly that, so both are taken without the arithmetic.
+fn over_row(dst: &mut [u8], src: &[u8]) {
+    for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.as_chunks::<4>().0) {
+        match s[3] {
+            0 => {}
+            255 => *d = *s,
+            a => {
+                let inv = 255 - u16::from(a);
+                for c in 0..4 {
+                    d[c] = (u16::from(s[c]) + (u16::from(d[c]) * inv + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
 }
 fn blend(dst: &mut [u8], src: [u8; 4]) {
     let a = src[3] as u16;
@@ -936,20 +964,40 @@ mod tests {
     fn a_coloured_glyph_and_an_emoji_land_as_the_rgba_blend_with_red_and_blue_swapped() {
         let Ok(mut fonts) = Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
         let style = text::TextStyle { family: "DejaVu Sans".into(), size_px: 18.0, colour: [230, 60, 20, 255], tabular_figures: false, bold: false, dpr: 1.0, opacity: 1.0 };
-        let value = "Ab\u{1F600}";
-        let (cw, ch) = (60usize, 30usize);
+        let glyphs = lands_as_the_rgba_blend(&mut fonts, "Ab\u{1F600}", &style, None);
+        assert!(glyphs.data().as_chunks::<4>().0.iter().any(|p| p[3] > 0 && p[0] != p[2]), "the glyphs have colour");
+    }
+    /// The kept pieces are laid row by row over their inked spans (`over_row`): bold monospace text in a translucent
+    /// colour over a selection's ground, small text cut by a clip through its middle, and text in a dimmed row land on the
+    /// same bytes as the pixel-by-pixel blend of the engine's picture — the first time and again from the kept piece.
+    #[test]
+    fn kept_pieces_land_on_the_same_bytes_as_the_pixel_blend() {
+        let Ok(mut fonts) = Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let mono = text::TextStyle { family: "DejaVu Sans Mono".into(), size_px: 15.0, colour: [255, 255, 255, 200], tabular_figures: false, bold: true, dpr: 1.0, opacity: 1.0 };
+        lands_as_the_rgba_blend(&mut fonts, "fn main() { x }", &mono, None);
+        let small = text::TextStyle { family: "DejaVu Sans".into(), size_px: 11.0, colour: [40, 200, 120, 255], tabular_figures: true, bold: false, dpr: 1.0, opacity: 1.0 };
+        lands_as_the_rgba_blend(&mut fonts, "12:34 · Session", &small, Some(Rect::new(9, 6, 40, 11)));
+        let dimmed = text::TextStyle { opacity: 0.45, ..small.clone() };
+        lands_as_the_rgba_blend(&mut fonts, "12:34 · Session", &dimmed, None);
+    }
+    /// Draw `value` in `style` at (3, 2) of a coloured canvas, inside `clip` (else the whole canvas), twice (made, then
+    /// kept); each time every pixel must be the R, G, B, A blend of the engine's picture with red and blue swapped.
+    /// Returns the engine's picture.
+    fn lands_as_the_rgba_blend(fonts: &mut Fonts, value: &str, style: &text::TextStyle, clip: Option<Rect>) -> Pixmap {
+        let (cw, ch) = (180usize, 30usize);
         let (x, y) = (3, 2);
+        let clip = clip.unwrap_or(Rect::full(Size { w: cw as u32, h: ch as u32 }));
         // the glyph picture as `draw_text` makes it at scale 1
-        let run = fonts.shape(value, &style);
+        let run = fonts.shape(value, style);
         let (w, h) = ((run.width.ceil() as u32 + 2) as usize, (run.height.ceil() as u32 + 2) as usize);
         let mut glyphs = Pixmap::new(w as u32, h as u32).unwrap();
-        fonts.draw(&mut glyphs, &run, &style);
+        fonts.draw(&mut glyphs, &run, style);
         let g = glyphs.data();
-        assert!(g.as_chunks::<4>().0.iter().any(|p| p[3] > 0 && p[0] != p[2]), "the glyphs have colour");
-        let (mut old, mut data) = coloured_background(cw, ch);
+        let (mut old, background) = coloured_background(cw, ch);
         // the R, G, B, A blend, as the canvas did it before it kept B, G, R, A
         for py in 0..h.min(ch - y) {
             for px in 0..w.min(cw - x) {
+                if !(clip.x0..clip.x1).contains(&((px + x) as i32)) || !(clip.y0..clip.y1).contains(&((py + y) as i32)) { continue; }
                 let (si, di) = ((py * w + px) * 4, ((py + y) * cw + px + x) * 4);
                 let inv = 255 - u16::from(g[si + 3]);
                 for c in 0..4 {
@@ -957,8 +1005,15 @@ mod tests {
                 }
             }
         }
-        Canvas::new(Target { data: &mut data, w: cw as u32, h: ch as u32 }, &mut fonts, 120).draw_text(x as i32, y as i32, value, &style);
-        assert!(data == swapped(&old), "the text's bytes are the R, G, B, A ones with red and blue swapped");
+        for pass in ["made", "kept"] {
+            let mut data = background.clone();
+            let mut canvas = Canvas::new(Target { data: &mut data, w: cw as u32, h: ch as u32 }, fonts, 120);
+            canvas.clip(clip);
+            canvas.draw_text(x as i32, y as i32, value, style);
+            assert!(data == swapped(&old), "{value:?} ({pass}): the text's bytes are the R, G, B, A ones with red and blue swapped");
+            assert!(data != background, "{value:?}: something was drawn");
+        }
+        glyphs
     }
     /// A translucent fill and a rounded rectangle with a stroke over a coloured background: the bytes a canvas of R, G,
     /// B, A got from `blend`, with red and blue swapped.
@@ -988,5 +1043,33 @@ mod tests {
         canvas.fill_rect(r, fill);
         canvas.rounded_rect(rr, 4, round, stroke, 1.5);
         assert!(data == swapped(&old), "the fills' bytes are the R, G, B, A ones with red and blue swapped");
+    }
+    /// A rounded rectangle fills the inside of each row at once (`fill_rows`) and works out only its edges pixel by
+    /// pixel: the bytes are those of the pixel-by-pixel blend for any radius, stroke, colour and clip.
+    #[test]
+    fn a_rounded_rectangle_lands_on_the_bytes_of_the_pixel_by_pixel_blend() {
+        let (cw, ch) = (64usize, 40usize);
+        let Ok(mut fonts) = Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let shapes = [Rect::new(2, 2, 60, 38), Rect::new(-5, 10, 30, 30), Rect::new(10, 5, 13, 35), Rect::new(20, 20, 21, 21)];
+        let clips = [Rect::full(Size { w: cw as u32, h: ch as u32 }), Rect::new(7, 4, 41, 23)];
+        for shape in shapes { for radius in [0, 1, 4, 12, 40] { for stroke_width in [0.0, 1.0, 1.2, 3.0] { for clip in clips {
+            for (fill, stroke) in [([200u8, 30, 90, 255], [10u8, 120, 240, 255]), ([60, 40, 20, 128], [0, 0, 0, 0]), ([0, 0, 0, 0], [250, 250, 250, 90])] {
+                let (_, mut want) = coloured_background(cw, ch);
+                let mut got = want.clone();
+                let r = shape.intersect(clip);
+                for y in r.y0..r.y1 {
+                    for x in r.x0..r.x1 {
+                        let (inside, line) = round_cover(shape, radius, stroke_width, x, y);
+                        let i = (y as usize * cw + x as usize) * 4;
+                        if inside > 0.0 { blend(&mut want[i..i + 4], covered(canvas_px(fill), inside)); }
+                        if line > 0.0 { blend(&mut want[i..i + 4], covered(canvas_px(stroke), line)); }
+                    }
+                }
+                let mut canvas = Canvas::new(Target { data: &mut got, w: cw as u32, h: ch as u32 }, &mut fonts, 120);
+                canvas.clip(clip);
+                canvas.rounded_rect(shape, radius, fill, stroke, stroke_width);
+                assert!(got == want, "{shape:?} radius {radius} stroke {stroke_width} clip {clip:?} {fill:?}/{stroke:?}");
+            }
+        } } } }
     }
 }
