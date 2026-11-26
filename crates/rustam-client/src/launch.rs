@@ -82,6 +82,11 @@ fn shell_prefix_env(work_bin: &Path) -> Result<(String, String), String> {
     let path = work_bin.to_str().ok_or("rustam-work path is not UTF-8")?;
     Ok((names::SHELL_PREFIX_ENV.into(), path.into()))
 }
+/// A file that can be run: without it every command of the session would end with 127 (critic p-mem-crit2 C1).
+fn runnable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
 fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv) -> Result<Vec<(String, PropValue)>, String> {
     let inherited_env = &inherited.utf8[..];
     if request.program.is_empty() { return Err("empty program".into()); }
@@ -97,7 +102,11 @@ fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv) -> Result
         let mut env = env;
         // Claude Code runs every Bash command as `<prefix> '<command>'`: `rustam-work` puts it under the memory budget, the
         // agent itself stays outside it.
-        env.push(shell_prefix_env(&crate::sibling_binary("rustam-work")?)?);
+        // A rustam-work that is not there (an install that missed it) gives no prefix: the commands then run in the session's
+        // own group, outside the budget, instead of failing one by one.
+        let work = crate::sibling_binary("rustam-work")?;
+        if runnable(&work) { env.push(shell_prefix_env(&work)?); }
+        else { eprintln!("rustam: {} is not there: the commands of this session are not under the memory budget", work.display()); }
         (argv, env)
     } else { (request.program.clone(), Vec::new()) };
     let session_bin = crate::sibling_binary("rustam-session")?;
@@ -352,6 +361,18 @@ mod tests {
         let env = environment(&properties);
         let claude: Vec<&String> = env.iter().filter(|entry| entry.starts_with("CLAUDE")).collect();
         assert_eq!(claude, vec!["CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1"], "{env:?}");
+    }
+    #[test]
+    fn only_a_file_that_can_be_run_is_a_prefix() {
+        let dir = rustam_testdir::TestDir::new("launch", "runnable");
+        let file = dir.join("rustam-work");
+        std::fs::write(&file, "#!/bin/sh\n").unwrap();
+        assert!(!runnable(&file), "not executable");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(runnable(&file));
+        assert!(!runnable(&dir.join("missing")));
+        assert!(!runnable(&dir), "a directory is not a program");
     }
     #[test]
     fn a_claude_session_gets_the_work_prefix_and_a_non_claude_one_lives_in_the_work_slice() {

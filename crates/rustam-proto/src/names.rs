@@ -111,8 +111,45 @@ pub fn parse_env_hex(arg: &str) -> Result<(std::ffi::OsString, std::ffi::OsStrin
     Ok((std::ffi::OsString::from_vec(name), std::ffi::OsString::from_vec(value)))
 }
 
+/// The command a Claude Code Bash call runs, out of the string Claude Code hands its shell prefix (`rustam-work`): it wraps
+/// the command as `source <snapshot> … && eval '<command>' < /dev/null && pwd -P >| <file>` (Claude Code 2.1.322, seen
+/// live 26.11), so the shell word after the first ` && eval ` is the command. A string of any other form (a hook, the
+/// status line, a later Claude Code) is shown as it is.
+pub fn shown_command(text: &str) -> String {
+    let Some(at) = text.find(" && eval ") else { return text.to_owned() };
+    let mut chars = text[at + " && eval ".len()..].chars().peekable();
+    let mut word = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => word.extend(chars.by_ref().take_while(|&c| c != '\'')),
+            '"' => while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' if matches!(chars.peek(), Some('"' | '\\' | '$' | '`')) => word.extend(chars.next()),
+                    c => word.push(c),
+                }
+            },
+            '\\' => word.extend(chars.next()),
+            c if c.is_whitespace() => break,
+            c => word.push(c),
+        }
+    }
+    if word.is_empty() { text.to_owned() } else { word }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_command_inside_claude_codes_wrapper_is_shown() {
+        // The exact string Claude Code 2.1.322 gave its prefix for `echo "it's" 'a b' | tr a-z A-Z && printf '%s\n' $HOME`.
+        let given = r#"source /h/.claude/shell-snapshots/snapshot-bash-1-x.sh 2>/dev/null || true && { shopt -u extglob || setopt NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_EQUALS; } >/dev/null 2>&1 || true && { \builtin unalias -- 'which'; \builtin unset -f -- 'which'; } >/dev/null 2>&1 || true && eval 'echo "it'"'"'s" '"'"'a b'"'"' | tr a-z A-Z && printf '"'"'%s\n'"'"' $HOME' < /dev/null && pwd -P >| /tmp/claude-21c0-cwd"#;
+        assert_eq!(shown_command(given), r#"echo "it's" 'a b' | tr a-z A-Z && printf '%s\n' $HOME"#);
+        assert_eq!(shown_command("x && eval 'cargo build' < /dev/null"), "cargo build");
+        assert_eq!(shown_command(r#"x && eval "a \"b\" \q" y"#), r#"a "b" \q"#);
+        // Anything else is itself: a hook, the status line, an empty eval.
+        assert_eq!(shown_command("/home/u/.claude/statusline.sh"), "/home/u/.claude/statusline.sh");
+        assert_eq!(shown_command("a && eval  b"), "a && eval  b");
+    }
     use super::*;
     #[test]
     fn env_hex_round_trips_bytes_that_are_not_utf8() {

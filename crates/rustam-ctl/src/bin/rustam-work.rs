@@ -16,6 +16,8 @@ const PATH: &str = "/org/freedesktop/systemd1";
 const IFACE: &str = "org.freedesktop.systemd1.Manager";
 const SLICE_ENV: &str = "RUSTAM_WORK_SLICE";
 const BIND_ENV: &str = "RUSTAM_WORK_BIND";
+/// How long a stopped command may take before SIGKILL.
+const STOP_TIMEOUT_USEC: u64 = 5_000_000;
 
 /// What the scope of one command is made of.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,7 +33,8 @@ fn plan(command: &str, pid: u32, var: impl Fn(&str) -> Option<String>) -> Result
         None => names::session_unit(&session).ok_or_else(|| format!("{} is not a session id: {session:?}", names::SESSION_ENV))?,
     };
     let slice = var(SLICE_ENV).filter(|slice| !slice.is_empty()).unwrap_or_else(|| names::WORK_SLICE.into());
-    Ok(Plan { scope, slice, bind, description: command.chars().take(120).collect() })
+    // The scope says what the command is, not Claude Code's wrapper around it (`names::shown_command`).
+    Ok(Plan { scope, slice, bind, description: names::shown_command(command).chars().take(120).collect() })
 }
 
 /// The properties of `StartTransientUnit` for the scope that holds `pid`.
@@ -43,6 +46,8 @@ fn properties(plan: &Plan, pid: u32) -> Vec<(String, Value<'static>)> {
         ("BindsTo".into(), Value::new(vec![plan.bind.clone()])),
         ("After".into(), Value::new(vec![plan.bind.clone()])),
         ("CollectMode".into(), Value::new("inactive-or-failed")),
+        // A command that ignores SIGTERM is killed after 5 s, not 90: the session's own stop waits for its scopes (`After=`).
+        ("TimeoutStopUSec".into(), Value::new(STOP_TIMEOUT_USEC)),
     ]
 }
 
@@ -97,9 +102,11 @@ mod tests {
             bind: "rustam-s-abc123def456.service".into(), description: "cargo build".into() });
         let props = properties(&plan, 4242);
         let names: Vec<&str> = props.iter().map(|(name, _)| name.as_str()).collect();
-        assert_eq!(names, ["PIDs", "Slice", "Description", "BindsTo", "After", "CollectMode"]);
+        assert_eq!(names, ["PIDs", "Slice", "Description", "BindsTo", "After", "CollectMode", "TimeoutStopUSec"]);
         let signature = |name: &str| props.iter().find(|(key, _)| key == name).unwrap().1.value_signature().to_string();
-        assert_eq!((signature("PIDs").as_str(), signature("BindsTo").as_str(), signature("Slice").as_str()), ("au", "as", "s"));
+        assert_eq!((signature("PIDs").as_str(), signature("BindsTo").as_str(), signature("Slice").as_str(), signature("TimeoutStopUSec").as_str()), ("au", "as", "s", "t"));
+        let wrapped = super::plan("source /s.sh 2>/dev/null || true && eval 'cargo test -p x' < /dev/null && pwd -P >| /tmp/c", 1, env(&[("RUSTAM_SESSION", "abc123def456")])).unwrap();
+        assert_eq!(wrapped.description, "cargo test -p x", "the description is the command, not Claude Code's wrapper");
     }
     #[test]
     fn the_description_is_the_first_120_characters_and_the_test_overrides_win() {
