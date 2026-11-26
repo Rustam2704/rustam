@@ -960,7 +960,7 @@ mod tests {
         report(&mut r, &root, "s1", &input("Three"));
         r.ui.state.viewport.h = 300;
         r.ui.rebuild(&mut r.cx);
-        fn words(node: &Node, key: Key) -> Option<String> { if node.key == key { if let Kind::Leaf(Leaf::Text(s)) = &node.kind { return Some(s.spans.iter().map(|x| x.text.as_str()).collect()); } } node.children.iter().find_map(|c| words(c, key)) }
+        fn words(node: &Node, key: Key) -> Option<String> { if node.key == key && let Kind::Leaf(Leaf::Text(s)) = &node.kind { return Some(s.spans.iter().map(|x| x.text.as_str()).collect()); } node.children.iter().find_map(|c| words(c, key)) }
         assert_eq!(words(&r.ui.root, older_key().child_text("text")).as_deref(), Some("2 older reports ↓"));
         let view = r.ui.laid.get(scroll_key()).unwrap().inner;
         assert!(r.ui.laid.get(archive_key()).is_none_or(|i| i.culled || i.rect.y >= view.bottom()), "the Archive is below the panel's view");
