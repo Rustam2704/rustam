@@ -486,7 +486,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         // The name alone is shown only when the row cuts it (lead's decision B2): a whole name needs no tooltip.
         if !model.titles.contains_key(&s.id) { item.behave.tooltip_when_cut = Some(session_key(s.id).child_text("title")); }
         let (h, shaped) = with_time(session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H), &s.time);
-        let shaped = (h, super::memory::with_row_mark(shaped, s.terminal.as_deref().and_then(|id| state.memory.row_total(id))));
+        let shaped = (h, super::memory::with_row_mark(shaped, s.terminal.as_deref().and_then(|id| state.memory.row_mark(id))));
         (shaped.0, super::ask::with_row_badge(shaped.1, asks_of(state, s)))
     };
     // "Open" is there always, with nothing under it too, as "Sessions" below (the old hub's `workspace.rs:402` puts its

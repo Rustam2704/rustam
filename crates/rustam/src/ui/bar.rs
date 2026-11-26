@@ -711,12 +711,12 @@ mod tests {
         click(&mut ui, &mut cx, Do::Dismiss.key());
         assert!(!strip_shown(&ui), "dismissed");
     }
-    /// A held child is the work at its budget even far below it; only the window that owns the budget offers a Raise.
+    /// A held child at the budget shows the strip; only the window that owns the budget offers a Raise.
     #[test]
     fn a_held_child_shows_the_strip_and_only_the_owner_of_the_budget_raises() {
         let (mut ui, mut cx, _, _) = live(ProgramState::Running);
         owns_budget(&mut ui);
-        let held = Budget { current: 5 << 30, held: 1, ..at_limit() };
+        let held = Budget { held: 1, ..at_limit() };
         tell(&mut ui, &mut cx, held);
         assert!(strip_shown(&ui) && ui.laid.get(Do::Raise.key()).is_some());
         click(&mut ui, &mut cx, Do::List.key());

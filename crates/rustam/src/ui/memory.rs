@@ -67,8 +67,13 @@ impl Memories {
     /// The work is at its budget: a child is held, or the usage is within a twentieth of B.
     pub fn at_limit(&self) -> bool {
         let Some(b) = self.last else { return false };
-        b.held > 0 || match self.budget { Some(limit) => b.current >= limit - limit / 20, None => b.at_limit() }
+        // Only the usage says "reached": a hold left after the work shrank (the kernel tells no fall) is said as a hold, not as
+        // the budget reached (critic 4 B3).
+        match self.budget { Some(limit) => b.current >= limit - limit / 20, None => b.at_limit() }
     }
+    /// Something of the heavy work is held or frozen (by the brake, before the fence, or by the owner): it is seen while it
+    /// lasts, whatever the usage (critic 4 A1).
+    pub fn busy(&self) -> bool { self.last.is_some_and(|b| b.held > 0 || b.frozen > 0) }
     /// B, the fence and whether this window may raise: told by the window at its start and whenever the settings change.
     /// True when what is shown changed.
     pub fn set_budget(&mut self, budget: Option<u64>, fence: Option<u64>, can_raise: bool) -> bool {
@@ -89,12 +94,12 @@ impl Memories {
     /// Forget the asking; true when there was one.
     pub fn disarm(&mut self) -> bool { self.armed.take().is_some() }
     /// The strip is there: the work is at the budget, or the kernel killed something since the window looked.
-    pub fn shows_strip(&self) -> bool { self.at_limit() || self.kills() > 0 }
+    pub fn shows_strip(&self) -> bool { self.at_limit() || self.busy() || self.kills() > 0 }
     pub fn open(&self) -> bool { self.open }
     fn close(&mut self) { self.open = false; self.armed = None; }
     pub fn consumers(&self) -> &[Consumer] { &self.consumers }
     /// The consumers are read (the window asks when the list is open or the work is at the budget; else it keeps none).
-    pub fn wants_consumers(&self) -> bool { self.open || self.at_limit() }
+    pub fn wants_consumers(&self) -> bool { self.open || self.at_limit() || self.busy() }
     pub fn raising(&self) -> bool { self.raising }
     pub fn set_raising(&mut self, on: bool) -> bool { std::mem::replace(&mut self.raising, on) != on }
     /// Keep a reading; true when what is shown of it changed. The first one is where the kills are counted from
@@ -136,10 +141,15 @@ impl Memories {
     }
     /// What the sessions' rows show: the memory the heavy work of `session` holds, while the work is at the budget.
     pub fn row_total(&self, session: &str) -> Option<u64> {
-        if !self.at_limit() { return None; }
+        if !self.at_limit() && !self.busy() { return None; }
         let mut mine = self.consumers.iter().filter(|c| c.session.as_deref() == Some(session)).peekable();
         mine.peek()?;
         Some(mine.map(|c| c.current).sum())
+    }
+    /// `row_total` with whether something of the session is paused: what the row's mark shows.
+    pub fn row_mark(&self, session: &str) -> Option<(u64, bool)> {
+        let total = self.row_total(session)?;
+        Some((total, self.consumers.iter().any(|c| c.session.as_deref() == Some(session) && c.frozen)))
     }
     /// The strip with its list (when open), at the top of the work column. `name`: a session's name by its id.
     pub fn panel(&self, name: impl Fn(&str) -> Option<String>) -> Option<Node> { panel(self, &name) }
@@ -181,6 +191,13 @@ pub fn words(m: &Memories) -> Option<String> {
         }
         return Some(format!("{line} — the largest commands are slowed, the rest are not"));
     }
+    if m.busy() {
+        let limit = m.limit().map(|limit| format!(" of {} GB", gb(limit))).unwrap_or_default();
+        let mut line = format!("rustam memory: {}{limit}", gb(b.current));
+        if b.held > 0 { line.push_str(&format!(" · {}", held_words(b.held))); }
+        if b.frozen > 0 { line.push_str(&format!(" · {} paused", b.frozen)); }
+        return Some(format!("{line} — Resume or Stop under What uses it"));
+    }
     let kills = m.kills();
     if kills == 0 { return None; }
     let line = match m.limit() { Some(limit) => format!("rustam memory: {} of {} GB", gb(b.current), gb(limit)), None => format!("rustam memory: {} GB", gb(b.current)) };
@@ -188,11 +205,13 @@ pub fn words(m: &Memories) -> Option<String> {
 }
 const AMBER: rustam_tree::Color = rustam_tree::Color { r: 240, g: 176, b: 64, a: 255 };
 /// The row with its mark in place of its time: `▲ 3.2 GB`.
-pub fn with_row_mark(mut row: Node, total: Option<u64>) -> Node {
-    let Some(total) = total else { return row };
+pub fn with_row_mark(mut row: Node, total: Option<(u64, bool)>) -> Node {
+    let Some((total, paused)) = total else { return row };
     let time = row.key.child_text("time");
     row.children.retain(|c| c.key != time);
-    let mut mark = text(row.key.child_text("memory"), format!("▲ {} GB", gb(total)), AMBER, 11.0, false);
+    // `‖` when something of the session is paused (by the owner or before the fence), `▲` when it is only held or at the budget.
+    let mark_text = if paused { format!("‖ {} GB", gb(total)) } else { format!("▲ {} GB", gb(total)) };
+    let mut mark = text(row.key.child_text("memory"), mark_text, AMBER, 11.0, false);
     mark.size.w = AxisRule::new(SizeRule::Content);
     row.children.push(mark);
     row
@@ -578,8 +597,11 @@ mod tests {
         assert!(m.at_limit());
         assert_eq!(words(&m).unwrap(), "Memory budget reached: 21.0 of 20.0 GB · 2 commands held — the largest commands are slowed, the rest are not");
         let one = owner(Budget { held: 1, ..at(5.0, 25.0) }, 20.0, 28.0);
-        assert!(one.at_limit(), "a child held is the work at its budget, whatever the usage");
-        assert!(words(&one).unwrap().contains("5.0 of 20.0 GB · 1 command held —"), "{:?}", words(&one));
+        assert!(!one.at_limit() && one.shows_strip(), "a hold left below the budget is shown as a hold, not as the budget reached");
+        assert_eq!(words(&one).unwrap(), "rustam memory: 5.0 of 20.0 GB · 1 command held — Resume or Stop under What uses it");
+        let paused = owner(Budget { frozen: 1, ..at(3.0, 25.0) }, 20.0, 28.0);
+        assert!(paused.shows_strip() && paused.wants_consumers(), "a pause is seen while it lasts (critic 4 A1)");
+        assert_eq!(words(&paused).unwrap(), "rustam memory: 3.0 of 20.0 GB · 1 paused — Resume or Stop under What uses it");
         assert!(!owner(at(18.9, 25.0), 20.0, 28.0).at_limit(), "under B - B/20 and none held: not at the budget");
         assert!(owner(at(19.0, 25.0), 20.0, 28.0).at_limit(), "within a twentieth of B");
         assert!(!owner(at(24.1, 25.0), 30.0, 32.0).at_limit(), "B, not the slice's high, is the budget");
