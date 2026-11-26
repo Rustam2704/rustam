@@ -37,21 +37,17 @@ struct Kept { compose: Composer, focus: Focus, shown: PathBuf, held: Option<Held
 struct Reads { running: bool, waiting: Option<(u64, PathBuf)> }
 /// A job for the reader's worker thread.
 type Job = Box<dyn FnOnce() + Send>;
-/// A layout the worker made (`lines`, and the size of the text laid with no width; none when it has no font engine of its
-/// own) for what was asked.
-pub(super) struct Laid { pub(super) ask: Ask, pub(super) lines: Option<(text::Lines, rustam_tree::SizePx)> }
+/// A layout the worker made (`lines`; none when it has no font engine of its own) for what was asked.
+pub(super) struct Laid { pub(super) ask: Ask, pub(super) lines: Option<text::Lines> }
 /// The layout of `spec` at `width` and `scale` with the worker thread's own font engine, made with the window's interface font
-/// `ui` at its first use (`dpr`: the scale the window's engine measures at); none when the engine cannot be made. With it the
-/// size of the text laid out with no width: the tree asks for that too (the natural width of the reader's page, `intrinsic`
-/// with no width, goes down to each paragraph), and on the loop it was the text's whole layout again.
-fn lay_off_loop(spec: &TextSpec, width: i32, scale: u32, (ui, dpr): (&str, u32)) -> Option<(text::Lines, rustam_tree::SizePx)> {
+/// `ui` at its first use (`dpr`: the scale the window's engine measures at); none when the engine cannot be made. Only at the
+/// page's width: the tree does not ask a paragraph, which fills its room, its size with no width (`rustam_tree` `intrinsic`).
+fn lay_off_loop(spec: &TextSpec, width: i32, scale: u32, (ui, dpr): (&str, u32)) -> Option<text::Lines> {
     thread_local! { static OWN: RefCell<Option<(String, Option<crate::fonts::Fonts>)>> = const { RefCell::new(None) }; }
     OWN.with_borrow_mut(|own| {
         if own.as_ref().is_none_or(|(name, _)| name != ui) { *own = Some((ui.to_owned(), crate::fonts::Fonts::new(Some(ui)).ok())); }
         let fonts = own.as_mut()?.1.as_mut()?;
-        let lines = text::layout(spec, Some(width), scale, |s, st| crate::app::measure_text(fonts, s, st, dpr));
-        let natural = text::layout(spec, None, scale, |s, st| crate::app::measure_text(fonts, s, st, dpr)).size;
-        Some((lines, natural))
+        Some(text::layout(spec, Some(width), scale, |s, st| crate::app::measure_text(fonts, s, st, dpr)))
     })
 }
 
@@ -372,14 +368,10 @@ impl Host {
         loop {
             let done = self.laid.borrow_mut().pop_front();
             let Some(Laid { ask, lines }) = done else { break };
-            // A worker without a font engine of its own: laid out here, as it was before (the tree measures it with no width itself).
-            let (lines, natural) = match lines {
-                Some((lines, natural)) => (lines, Some(natural)),
-                None => (text::layout(&ask.spec, Some(ask.width), ask.scale, |s, st| cx.measure_text(s, st)), None),
-            };
+            // A worker without a font engine of its own: laid out here, as it was before.
+            let lines = lines.unwrap_or_else(|| text::layout(&ask.spec, Some(ask.width), ask.scale, |s, st| cx.measure_text(s, st)));
             let height = lines.size.h;
             cache.put(ask.key, lines, true);
-            if let Some(natural) = natural { cache.put_size(text::text_key(&ask.spec, None, ask.scale), natural); }
             if let Some(ready) = self.ready_mut() { changed |= ready.laid(ask.id, ask.key, height); }
         }
         loop {
