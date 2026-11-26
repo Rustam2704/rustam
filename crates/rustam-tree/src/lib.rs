@@ -838,9 +838,11 @@ impl Context<'_> {
             hover_paints: false,
             pressed_paints: false,
             cut: match &node.kind {
+                // With no width a text is not cut: its own size there is its whole width, the size the leaf is sized by (one
+                // measure for every width of a text that does not wrap). Before, a copy of its spans without the ellipsis was
+                // made and measured at every place: one more text, cloned and measured, per label per layout.
                 Kind::Leaf(Leaf::Text(spec)) if spec.ellipsis && !spec.wrap => {
-                    let whole = TextSpec { spans: spec.spans.clone(), wrap: false, ellipsis: false, selectable: false, caret: None };
-                    self.measure.text(&whole, None, self.scale120).w > inner.w
+                    self.measure.text(spec, None, self.scale120).w > inner.w
                 }
                 _ => false,
             },
