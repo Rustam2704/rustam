@@ -107,6 +107,7 @@ fn buttons(s: &MemState, raising: bool, lost: bool) -> Vec<(Do, String, bool)> {
     if s.oom_kills > 0 { return vec![(Do::Processes, "Processes".into(), raising || lost)]; }
     Vec::new()
 }
+/// Height of the strip: its words' line and its buttons' line with the padding.
 const STRIP_H: f32 = 58.0;
 fn strip(id: &str, s: &MemState, raising: bool, lost: bool) -> Option<Node> {
     let words = words(s)?;
@@ -117,8 +118,10 @@ fn strip(id: &str, s: &MemState, raising: bool, lost: bool) -> Option<Node> {
     let warm = !s.frozen;
     strip.style.fill = Some(Fills { normal: if warm { rgba(42, 31, 12) } else { rgba(14, 32, 46) }, hover: None, pressed: None, disabled: None, selected: None });
     strip.style.padding = Edges { left: 10.0, top: 5.0, right: 10.0, bottom: 6.0 };
-    let mut line = text(Key::from_text("memory-words"), words, if warm { AMBER } else { TEXT }, 12.0, true);
+    // A narrow work area cuts the line with "…" (the text node has no wrapping); the whole sentence is its tooltip.
+    let mut line = text(Key::from_text("memory-words"), words.clone(), if warm { AMBER } else { TEXT }, 12.0, true);
     line.size.h = fixed(18.0);
+    line.behave.tooltip = Some(words);
     let mut row = Node::new(Key::from_text("memory-buttons"), Kind::Row);
     row.size.w = fill(); row.size.h = fixed(24.0);
     row.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
