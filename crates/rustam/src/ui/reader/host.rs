@@ -37,6 +37,23 @@ struct Kept { compose: Composer, focus: Focus, shown: PathBuf, held: Option<Held
 struct Reads { running: bool, waiting: Option<(u64, PathBuf)> }
 /// A job for the reader's worker thread.
 type Job = Box<dyn FnOnce() + Send>;
+/// A layout the worker made (`lines`, and the size of the text laid with no width; none when it has no font engine of its
+/// own) for what was asked.
+pub(super) struct Laid { pub(super) ask: Ask, pub(super) lines: Option<(text::Lines, rustam_tree::SizePx)> }
+/// The layout of `spec` at `width` and `scale` with the worker thread's own font engine, made with the window's interface font
+/// `ui` at its first use (`dpr`: the scale the window's engine measures at); none when the engine cannot be made. With it the
+/// size of the text laid out with no width: the tree asks for that too (the natural width of the reader's page, `intrinsic`
+/// with no width, goes down to each paragraph), and on the loop it was the text's whole layout again.
+fn lay_off_loop(spec: &TextSpec, width: i32, scale: u32, (ui, dpr): (&str, u32)) -> Option<(text::Lines, rustam_tree::SizePx)> {
+    thread_local! { static OWN: RefCell<Option<(String, Option<crate::fonts::Fonts>)>> = const { RefCell::new(None) }; }
+    OWN.with_borrow_mut(|own| {
+        if own.as_ref().is_none_or(|(name, _)| name != ui) { *own = Some((ui.to_owned(), crate::fonts::Fonts::new(Some(ui)).ok())); }
+        let fonts = own.as_mut()?.1.as_mut()?;
+        let lines = text::layout(spec, Some(width), scale, |s, st| crate::app::measure_text(fonts, s, st, dpr));
+        let natural = text::layout(spec, None, scale, |s, st| crate::app::measure_text(fonts, s, st, dpr)).size;
+        Some((lines, natural))
+    })
+}
 
 pub(super) struct Reader {
     row: u64,
@@ -98,6 +115,9 @@ pub struct Host {
     /// The composer's work done on workers (pictures saved, thumbnails made) for a row, as the readings come.
     work: Rc<RefCell<VecDeque<(u64, Work)>>>,
     work_tx: Option<channel::Sender<(u64, Work)>>,
+    /// The layouts of long paragraphs made on the worker, as they come (`Ready::laid` takes them).
+    pub(super) laid: Rc<RefCell<VecDeque<Laid>>>,
+    laid_tx: Option<channel::Sender<Laid>>,
     /// What the work has to tell the owner (the old hub's toasts); `Ui::reader_wake` shows it.
     pub(super) errors: Vec<String>,
     /// The id of the next thumbnail, one count for the window.
@@ -131,6 +151,12 @@ impl Host {
             Ok(_) => self.work_tx = Some(tx),
             Err(error) => eprintln!("rustam: reader work channel: {error}"),
         }
+        let (tx, rx) = channel::channel();
+        let laid = self.laid.clone();
+        match handle.insert_source(rx, move |event, _, _| { if let channel::Event::Msg(done) = event { laid.borrow_mut().push_back(done); } }) {
+            Ok(_) => self.laid_tx = Some(tx),
+            Err(error) => eprintln!("rustam: reader layout channel: {error}"),
+        }
         // The reader's one worker: the jobs one after another (a hundred pictures dropped at once are decoded one by one, not on
         // a hundred threads). A job that panics takes only itself; the thread ends when the window drops its end of the queue.
         let (jobs, queue) = std::sync::mpsc::channel::<Job>();
@@ -149,6 +175,29 @@ impl Host {
             (Some(jobs), Some(tx)) => { let _ = jobs.send(Box::new(move || { let _ = tx.send((row, job())); })); }
             _ => self.work.borrow_mut().push_back((row, job())),
         }
+    }
+    /// The layouts the last layout of the reader asked for go to the worker, each answer coming through the layout channel
+    /// (`setup`: the window engine's interface font and scale, `Cx::measure_setup`). Without a loop (a test, a window not
+    /// attached yet) each is made at once and waits for `take`.
+    fn lay(&self, asks: Vec<Ask>, setup: (String, u32)) {
+        for ask in asks {
+            let setup = setup.clone();
+            let job = move || { let lines = lay_off_loop(&ask.spec, ask.width, ask.scale, (&setup.0, setup.1)); Laid { ask, lines } };
+            match (self.jobs.as_ref(), self.laid_tx.clone()) {
+                (Some(jobs), Some(tx)) => { let _ = jobs.send(Box::new(move || { let _ = tx.send(job()); })); }
+                _ => self.laid.borrow_mut().push_back(job()),
+            }
+        }
+    }
+    /// The bench's worker without a loop: the reader's worker thread and the layout channel, whose end the bench reads.
+    #[cfg(test)]
+    pub(super) fn bench_worker(&mut self) -> channel::Channel<Laid> {
+        let (jobs, queue) = std::sync::mpsc::channel::<Job>();
+        std::thread::spawn(move || { for job in queue { job(); } });
+        self.jobs = Some(jobs);
+        let (tx, rx) = channel::channel();
+        self.laid_tx = Some(tx);
+        rx
     }
     /// The composer of `row`: the open reader's, or a kept tab's.
     fn composer_of<'a>(open: &'a mut Option<Reader>, kept: &'a mut HashMap<u64, Kept>, row: u64) -> Option<&'a mut Composer> {
@@ -316,9 +365,23 @@ impl Host {
         self.zoom = next;
         true
     }
-    /// Take the finished readings from the loop; true when the screen changes.
-    pub fn take(&mut self) -> bool {
+    /// Take the finished readings and layouts from the loop; true when the screen changes. A layout goes into the measure cache
+    /// (its size, and its lines for the painter) and its paragraph gets its height.
+    pub fn take(&mut self, cx: &Cx, cache: &MeasureCache) -> bool {
         let mut changed = false;
+        loop {
+            let done = self.laid.borrow_mut().pop_front();
+            let Some(Laid { ask, lines }) = done else { break };
+            // A worker without a font engine of its own: laid out here, as it was before (the tree measures it with no width itself).
+            let (lines, natural) = match lines {
+                Some((lines, natural)) => (lines, Some(natural)),
+                None => (text::layout(&ask.spec, Some(ask.width), ask.scale, |s, st| cx.measure_text(s, st)), None),
+            };
+            let height = lines.size.h;
+            cache.put(ask.key, lines, true);
+            if let Some(natural) = natural { cache.put_size(text::text_key(&ask.spec, None, ask.scale), natural); }
+            if let Some(ready) = self.ready_mut() { changed |= ready.laid(ask.id, ask.key, height); }
+        }
         loop {
             let done = self.inbox.borrow_mut().pop_front();
             let Some((ask, result)) = done else { break };
@@ -346,7 +409,10 @@ impl Host {
         let Some(reader) = self.open.as_mut() else { return };
         reader.compose.zoom = zoom;
         let composer = reader.compose.fit(state, &TextMeasure::new(cx, cache));
-        if let Body::Ready(ready) = &mut reader.body { ready.prepare(state, cx, cache, composer, (zoom, self.pt, &self.family)); }
+        let Body::Ready(ready) = &mut reader.body else { return };
+        ready.prepare(state, cx, cache, composer, (zoom, self.pt, &self.family));
+        let asks = std::mem::take(&mut ready.asks);
+        if let Some(setup) = cx.measure_setup().filter(|_| !asks.is_empty()) { self.lay(asks, setup); }
     }
     pub fn is_open(&self) -> bool { self.open.is_some() }
     pub fn focus(&self) -> Focus { self.open.as_ref().map_or(Focus::Text, |r| r.focus) }

@@ -88,6 +88,9 @@ pub struct ViewState {
     /// "…" (`rustam_tree::least_width` of its rows), measured when a narrow window makes the columns give way
     /// (`Ui::column_least`); 0 until then, read as `FULL_MIN`.
     pub column_least: [f32; 2],
+    /// The column the owner opened by its «›» from a rail the view folded for room (`Ui::fold`): it stays open at its
+    /// least and the other column folds before it (`room`). The view's, in memory only; his own fold of it forgets it.
+    pub kept_open: Option<super::Side>,
     /// What `bar_least` and `column_least` were measured from: the one cache of both, so a layout that changes none of it
     /// (a wheel step, a blink) measures nothing.
     pub measured: Measured,
@@ -108,7 +111,7 @@ pub struct Room {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, column_least: [0.0; 2], measured: Measured::default() } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, column_least: [0.0; 2], kept_open: None, measured: Measured::default() } }
 }
 impl ViewState {
     pub fn projects_column(&self) -> Column { Column { width: self.project_width, folded: self.project_folded } }
@@ -163,17 +166,26 @@ impl ViewState {
     ///    The folds are the view's, not the owner's: closed, or with room again, the columns are back at his widths;
     /// 4. else the panel does not stand (`ask_stands`) and the columns give as without it: to their readable least, then
     ///    the project column folds, then the session column, until the work area keeps what its bar needs, so the bar's
-    ///    buttons and the "new" dot stay seen with the panel open or closed.
+    ///    buttons and the "new" dot stay seen with the panel open or closed. A column the owner opened by its «›»
+    ///    (`kept_open`) stays at its least while the other column folds first; it folds last when even that is not enough.
     ///
     /// A rail does not give.
-    pub fn room(&self) -> Room { self.room_with(self.column_least) }
+    pub fn room(&self) -> Room { self.room_with(self.column_least, self.kept_open) }
+    /// The «›» of a rail opens it: a rail of the owner's own, or one a panel he asked for folded (the panel gives way,
+    /// `Ui::ask_yield`), or one the window's room folded when, kept open at its least, the other column's fold makes room
+    /// for the work area's least (`kept_open`). False: the window is too narrow for it, and its tooltip says so.
+    pub fn rail_opens(&self, side: super::Side) -> bool {
+        let pick = |room: Room| if side == super::Side::Projects { room.projects } else { room.sessions };
+        let owner = if side == super::Side::Projects { self.projects_column() } else { self.sessions_column() };
+        owner.folded || self.ask_insist || !pick(self.room_with(self.column_least, Some(side))).folded
+    }
     /// The window is narrow enough that the columns give way or the open panel does not stand, whatever the columns'
     /// least widths are (`room` with the narrowest): only then are those measured (`Ui::column_least`).
     pub fn squeezed(&self) -> bool {
-        let room = self.room_with([0.0; 2]);
+        let room = self.room_with([0.0; 2], self.kept_open);
         room.projects != self.projects_column() || room.sessions != self.sessions_column() || self.ask_open && room.ask <= 0.0
     }
-    fn room_with(&self, column_least: [f32; 2]) -> Room {
+    fn room_with(&self, column_least: [f32; 2], kept_open: Option<super::Side>) -> Room {
         let (projects, sessions) = (self.projects_column(), self.sessions_column());
         let dividers = if self.projects_hidden { DIVIDER } else { 2.0 * DIVIDER };
         let readable = column_least.map(|least| least.max(FULL_MIN));
@@ -187,7 +199,7 @@ impl ViewState {
                 if short <= 0.0 { return Room { projects: p, sessions: s, ask: super::ask::MIN_WIDTH }; }
                 if !self.ask_insist { break; }
                 // The next step for a panel the owner asked for; each starts again from the owner's widths.
-                match self.fold_next(folded) {
+                match self.fold_next(folded, None) {
                     Some(next) => folded = next,
                     None => {
                         // Both rails and still short: the panel at its least, the work area below its bar's, to `MIN_WORK`.
@@ -204,7 +216,8 @@ impl ViewState {
             let (p, s) = folded;
             let columns = s.shown() + if self.projects_hidden { 0.0 } else { p.shown() };
             let (p, s, short) = self.give(p, s, columns - (self.logical_width() - dividers - self.work_least()), readable);
-            match self.fold_next(folded).filter(|_| short > 0.0) {
+            // A column the owner opened by its «›» folds last: the other first, then it too only when that was not enough.
+            match self.fold_next(folded, kept_open).or_else(|| self.fold_next(folded, None)).filter(|_| short > 0.0) {
                 Some(next) => folded = next,
                 None => return Room { projects: p, sessions: s, ask: 0.0 },
             }
@@ -212,9 +225,10 @@ impl ViewState {
     }
     /// The view's next fold when the columns at their least are not enough: the project column (when shown) to its rail,
     /// then the session column; `None` when both are rails. The owner's widths are kept: each fold is tried from them.
-    fn fold_next(&self, (projects, sessions): (Column, Column)) -> Option<(Column, Column)> {
-        if !self.projects_hidden && !projects.folded { Some((Column { folded: true, ..projects }, sessions)) }
-        else if !sessions.folded { Some((projects, Column { folded: true, ..sessions })) }
+    /// `keep`: a column not folded here.
+    fn fold_next(&self, (projects, sessions): (Column, Column), keep: Option<super::Side>) -> Option<(Column, Column)> {
+        if !self.projects_hidden && !projects.folded && keep != Some(super::Side::Projects) { Some((Column { folded: true, ..projects }, sessions)) }
+        else if !sessions.folded && keep != Some(super::Side::Sessions) { Some((projects, Column { folded: true, ..sessions })) }
         else { None }
     }
     /// The columns narrowed by `excess` in their order of giving way (sessions, then projects), each down to its `least`
@@ -728,7 +742,10 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let mut project_top = Node::new(Key::from_text("project-top"), Kind::Row);
     project_top.size.w = fill(); project_top.size.h = fixed(TOP_H); project_top.flex.align = Align::Center; project_top.flex.gap = HEAD_SPACING;
     project_top.style.padding = Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 };
-    project_top.children.push(fold_button("fold-projects", if projects_folded { "›" } else { "‹" }, if projects_folded { "Show project list" } else { "Hide project list" }));
+    // A rail whose «›» cannot open it now (`ViewState::rail_opens`) says why in its tooltip.
+    let unfold_tip = |side: super::Side, show: &'static str, narrow: &'static str| if state.rail_opens(side) { show } else { narrow };
+    let project_tip = if projects_folded { unfold_tip(super::Side::Projects, "Show project list", "The window is too narrow to show the project list") } else { "Hide project list" };
+    project_top.children.push(fold_button("fold-projects", if projects_folded { "›" } else { "‹" }, project_tip));
     if !projects_folded {
         project_top.children.push(plus_button("new-project", "New project (Ctrl+Shift+N)"));
         // The field is made by its owner (`search.rs`); the label alone stands in where there is none.
@@ -787,7 +804,8 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let mut session_top = Node::new(Key::from_text("session-top"), Kind::Row);
     session_top.size.w = fill(); session_top.size.h = fixed(TOP_H); session_top.flex.align = Align::Center;
     session_top.style.padding = Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 };
-    session_top.children.push(fold_button("fold-sessions", if sessions_folded { "›" } else { "‹" }, if sessions_folded { "Show session list" } else { "Hide session list" }));
+    let session_tip = if sessions_folded { unfold_tip(super::Side::Sessions, "Show session list", "The window is too narrow to show the session list") } else { "Hide session list" };
+    session_top.children.push(fold_button("fold-sessions", if sessions_folded { "›" } else { "‹" }, session_tip));
     if !sessions_folded {
         session_top.children.push(head_gap("session-top-gap"));
         let plus = plus_button("new-session", NEW_SESSION_TIP);
@@ -1525,6 +1543,39 @@ pub(super) mod delegate_tests {
         assert!(state.squeezed());
         state.viewport.w = 1400;
         assert!(!state.squeezed(), "a wide window measures nothing");
+    }
+    /// The lead's decision (26.11, w7-misc3): «›» on a rail the window's room folded did nothing. It is the owner's
+    /// asking: the column opens at its least and the other column folds instead; when even that leaves the work area
+    /// too narrow, nothing changes and the rail's tooltip says why.
+    #[test]
+    fn the_unfold_of_a_rail_the_room_folded_keeps_it_open_and_folds_the_other_column() {
+        use super::super::Side;
+        let mut state = ViewState { project_width: 400.0, session_width: 300.0, column_least: [300.0, 300.0], viewport: SizePx { w: 640, h: 700 }, ..ViewState::default() };
+        let room = state.room();
+        assert!(room.projects.folded && !room.sessions.folded, "the room folded the projects: {room:?}");
+        assert!(state.rail_opens(Side::Projects));
+        state.kept_open = Some(Side::Projects);
+        let room = state.room();
+        assert!(!room.projects.folded && room.projects.width >= 300.0 && room.sessions.folded, "kept open at its least, the sessions fold: {room:?}");
+        assert!(state.work_width_px() >= MIN_WORK as i32, "{}", state.work_width_px());
+        assert_eq!((state.projects_column(), state.sessions_column()), (Column { width: 400.0, folded: false }, Column { width: 300.0, folded: false }), "the owner's columns never changed");
+        // a column too wide at its least for any room: the «›» cannot open it and says why
+        state.kept_open = None;
+        state.column_least = [500.0, 300.0];
+        assert!(state.room().projects.folded && !state.rail_opens(Side::Projects));
+        let tip = |state: &ViewState| {
+            let tree = view_with(&Model::sample(), state, None, Chrome::default());
+            fn find(n: &Node, k: Key) -> Option<String> { if n.key == k { return n.behave.tooltip.clone(); } n.children.iter().find_map(|c| find(c, k)) }
+            find(&tree, Key::from_text("fold-projects")).expect("the rail's «›»")
+        };
+        assert_eq!(tip(&state), "The window is too narrow to show the project list");
+        // kept open, a window that narrows further folds it too, last
+        state.kept_open = Some(Side::Projects);
+        let room = state.room();
+        assert!(room.projects.folded && room.sessions.folded, "{room:?}");
+        state.column_least = [300.0, 300.0];
+        state.kept_open = None;
+        assert_eq!(tip(&state), "Show project list");
     }
     /// w104: the heads' two buttons as the old hub's: the toggle 40 px with its glyph in the middle, the "+" 34 px (an
     /// Adwaita image button), 6 px between them (`gtk::Box` spacing 6) and, in the project head, before the search field

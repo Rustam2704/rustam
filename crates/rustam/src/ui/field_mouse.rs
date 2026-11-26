@@ -137,6 +137,24 @@ impl Ui {
             _ => false,
         }
     }
+    /// The one-line field that has the keyboard now: an open dialog's (only its own: nothing under a dialog has the keys),
+    /// else a chooser's field, the overview's title while it is edited, the search of the project column.
+    fn keyboard_field(&mut self) -> Option<FieldId> {
+        if let Some(dialog) = &self.dialog { return dialog.ime_field().map(FieldId::Dialog); }
+        [FieldId::Quick, FieldId::Move, FieldId::IconSearch, FieldId::IconCustom, FieldId::Title, FieldId::Search].into_iter()
+            .find(|f| self.field_editor(*f).is_some_and(|(_, focused)| focused))
+    }
+    /// Shift+F10 and the Menu key open the menu of the field that has the keyboard at its caret, as GtkText's
+    /// `popup-menu` keys open its context menu under the insertion point. True when one opened (the key is taken).
+    pub(super) fn field_menu_key(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
+        let InputEvent::Key { keysym, mods, pressed: true, .. } = ev else { return false };
+        let plain = !mods.ctrl && !mods.alt && !mods.logo;
+        if !(plain && (*keysym == 0xff67 && !mods.shift || *keysym == 0xffc7 && mods.shift)) || self.menu.is_some() { return false; }
+        let Some(f) = self.keyboard_field() else { return false };
+        let Some(area) = super::caret::ime_area(&self.root, &self.laid, f.text_key(), self.state.scale120, cx) else { return false };
+        let r = area.rect;
+        self.open_field_menu(f, Point { x: r.x0, y: r.y1 }, cx)
+    }
     /// The menu of the field `f` at the device point `at`: GtkText's Cut, Copy, Paste, Delete and Select All (its "Insert
     /// Emoji" has no chooser here). Cut, Copy and Delete are dimmed without a selection, Select All in an empty field.
     fn open_field_menu(&mut self, f: FieldId, at: Point, cx: &mut Cx) -> bool {
@@ -276,6 +294,34 @@ mod tests {
         assert!(ui.search.focused && ui.menu.as_ref().is_some_and(|m| m.target == Target::Field), "the search field took the keyboard and has the menu");
         ui.run_act(Act::FieldCopy, Target::Field, &mut cx);
         assert_eq!(cx.take_copies(), vec![(Board::Clipboard, "project".to_owned())], "Copy");
+    }
+    /// The field menu opened by the right button only. As GtkText's `popup-menu` keys: Shift+F10 and the Menu key open the
+    /// menu of the field that has the keyboard under its caret; without a field with the keyboard they are not the window's.
+    #[test]
+    fn shift_f10_and_the_menu_key_open_the_menu_of_the_field_with_the_keyboard_at_its_caret() {
+        use super::super::menu::Target;
+        let Some((mut ui, mut cx)) = rig() else { return };
+        let press = |ui: &mut Ui, cx: &mut Cx, keysym: u32, shift: bool| {
+            let mods = Modifiers { shift, ..Modifiers::default() };
+            for pressed in [true, false] { ui.event(InputEvent::Key { raw: 70, keysym, unshifted: keysym, base: keysym, keypad: false, text: None, mods, pressed, repeat: false }, cx); }
+        };
+        press(&mut ui, &mut cx, 0xff67, false);
+        assert!(ui.menu.is_none(), "no field has the keyboard: the Menu key opens nothing");
+        dialog(&mut ui, &mut cx);
+        let caret = place_of(&mut ui, &mut cx, FieldId::Dialog(1), 5, 5);
+        press(&mut ui, &mut cx, 0xffc7, true);
+        let menu = ui.menu.clone().expect("Shift+F10 opened the field's menu");
+        assert_eq!(menu.target, Target::Field);
+        assert_eq!(f64::from(menu.anchor.x), caret.0, "at the caret's place");
+        assert!(ui.dialog.is_some(), "over the dialog");
+        ui.close_menu();
+        press(&mut ui, &mut cx, 0xffc7, false);
+        assert!(ui.menu.is_none(), "F10 alone is not the menu's key");
+        ui.close_dialog(&mut cx);
+        run(&mut ui, &mut cx, "search project");
+        press(&mut ui, &mut cx, 0xff67, false);
+        assert!(ui.search.focused && ui.menu.as_ref().is_some_and(|m| m.target == Target::Field), "the Menu key in the search field: its menu");
+        assert_eq!(ui.search.editor.text(), "project", "the key typed nothing");
     }
     /// A click in the middle of a word of a dialog field without the keyboard puts the caret there (not at the end, not with the
     /// text selected) and gives the field the keyboard; two clicks select the word, three the whole text, and each selection
