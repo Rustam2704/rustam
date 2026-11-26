@@ -857,6 +857,8 @@ impl Ui {
         let ev = latin_for_window(ev);
         // The tooltip sees every input first and takes none (see `tooltip.rs`).
         self.tip_event(&ev, cx);
+        // A press elsewhere takes the Reports panel's selection away, before any part takes the press (`report.rs`).
+        self.report_select_elsewhere(&ev, cx);
         // Any other input ends the glide of the finger on the lists.
         if matches!(ev, InputEvent::PointerButton { .. } | InputEvent::Wheel { .. } | InputEvent::Key { .. }) { self.touch.stop_glide(); }
         // The left button in a one-line field (its caret, its selection) is seen before anything takes it (`field_mouse.rs`).

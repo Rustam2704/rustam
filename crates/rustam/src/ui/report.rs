@@ -712,6 +712,25 @@ impl Ui {
             _ => false,
         }
     }
+    /// One selection in the window, at the part the last press went to: a press of a pointer button outside the panel, or
+    /// a key other than Ctrl+C and the modifiers (the panel takes no other key, so it went to another part), takes the
+    /// panel's selection away; Ctrl+C then copies what that part selected. Its own text menu (Copy, Select All) is the
+    /// panel's. Seen before any part of the window takes the input (`Ui::event`); takes nothing.
+    pub(super) fn report_select_elsewhere(&mut self, ev: &InputEvent, cx: &mut Cx) {
+        if self.menu.as_ref().is_some_and(|m| m.target == super::menu::Target::Report) { return; }
+        let elsewhere = match ev {
+            InputEvent::PointerButton { x, y, pressed: true, .. } => {
+                !(self.reports.showing && rustam_tree::hit(&self.laid, self.point(*x, *y)).contains(&panel_key()))
+            }
+            InputEvent::Key { keysym, unshifted, mods, pressed: true, .. } => {
+                let modifier = matches!(keysym, 0xffe1..=0xffee | 0xfe01..=0xfe0f);
+                let copy = *unshifted == 0x63 && mods.ctrl && !mods.alt && !mods.logo;
+                !modifier && !copy
+            }
+            _ => false,
+        };
+        if elsewhere && self.reports.select.clear() { self.rebuild(cx); }
+    }
     /// The menu of the panel's text at the device point `at`: Copy (dimmed without a selection), Select All.
     fn open_report_menu(&mut self, at: rustam_tree::Point, cx: &mut Cx) {
         let copy = self.reports.select.selected().is_some();
@@ -1169,6 +1188,55 @@ mod tests {
         assert!(laid(&r, Key::from_text("reader")) && !laid(&r, button_key()) && !laid(&r, panel_key()), "another conversation has none");
         r.ui.choose_session(7, &mut r.cx);
         assert_eq!(asked.borrow().iter().filter(|s| *s == "gone-1").count(), 1, "the journal is asked once per session");
+    }
+    /// One selection in the window (hour-crit-04 B1): text selected in the panel, then a press in the reader beside it
+    /// (where the owner selects next) or a key that goes to it (Ctrl+A selects its conversation): Ctrl+C no longer copies
+    /// the report's text, the panel lets it go and draws none. Ctrl+C itself and Ctrl alone keep it.
+    #[test]
+    fn a_press_in_the_reader_after_a_selection_in_the_panel_gives_ctrl_c_to_the_reader() {
+        use crate::app::{Board, Content};
+        use crate::wl::input::Modifiers;
+        let (mut r, root, _) = window("report-one-selection");
+        report(&mut r, &root, "gone-1", &input("Selected first"));
+        r.ui.link.hooks.journal = Box::new(|session| Ok(Some(rustam_client::journal::SessionRecord { id: session.into(), started: None, program: None, cwd: None,
+            launch_name: None, pid: None, claude_session_id: Some("c-read".into()), state: None, alive: None, ended: None, last_screen: None })));
+        let mut model = r.ui.model.clone();
+        model.sessions.push(SessionRow { id: 7, name: "saved".into(), terminal: None, live: false, card: None, own: None, claude: Some("c-read".into()),
+            transcript: Some(PathBuf::from("/nowhere/c-read.jsonl")), ..model.sessions[0].clone() });
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.choose_session(7, &mut r.cx);
+        assert!(laid(&r, Key::from_text("reader")) && laid(&r, panel_key()), "the reader with the panel beside it");
+        let centre = |r: &Rig, key: Key| { let i = r.ui.laid.get(key).unwrap().inner; (f64::from(i.x + i.w / 2), f64::from(i.y + i.h / 2)) };
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        let key = |r: &mut Rig, letter: u32| for pressed in [true, false] {
+            r.ui.event(InputEvent::Key { raw: 30, keysym: letter, unshifted: letter, base: letter, keypad: false, text: None, mods: ctrl, pressed, repeat: false }, &mut r.cx);
+        };
+        let press = |r: &mut Rig, (x, y): (f64, f64)| for pressed in [true, false] {
+            r.ui.event(InputEvent::PointerButton { x, y, button: 0x110, pressed }, &mut r.cx);
+        };
+        let select = |r: &mut Rig| { assert!(r.ui.reports.select.select_all()); r.ui.rebuild(&mut r.cx); r.cx.take_copies(); };
+        let report_copied = |r: &mut Rig| r.cx.take_copies().iter().any(|(b, t)| *b == Board::Clipboard && t.contains("Selected first"));
+
+        select(&mut r);
+        key(&mut r, 0x63);
+        assert!(report_copied(&mut r), "Ctrl+C right after the selection copies the report's text");
+        assert!(r.ui.reports.select.selected().is_some(), "and keeps it");
+        let at = centre(&r, Key::from_text("reader"));
+        press(&mut r, at);
+        assert_eq!(r.ui.reports.select.selected(), None, "a press in the reader takes the panel's selection away");
+        key(&mut r, 0x63);
+        assert!(!report_copied(&mut r), "Ctrl+C after it is the reader's, not the report's");
+
+        select(&mut r);
+        key(&mut r, 0x61);
+        assert_eq!(r.ui.reports.select.selected(), None, "a key that goes to another part (Ctrl+A in the reader) takes it away too");
+        key(&mut r, 0x63);
+        assert!(!report_copied(&mut r));
+
+        select(&mut r);
+        r.ui.event(InputEvent::Key { raw: 37, keysym: 0xffe3, unshifted: 0xffe3, base: 0xffe3, keypad: false, text: None, mods: Modifiers::default(), pressed: true, repeat: false }, &mut r.cx);
+        key(&mut r, 0x63);
+        assert!(report_copied(&mut r), "Ctrl alone keeps the selection");
     }
     /// A measure with width (the rig's gives text none): 7 px a character, 15 px a line, a wrapping text broken at the
     /// width it is given.
