@@ -710,7 +710,7 @@ impl Ui {
         let Some(session) = selected_card(&self.model, &self.state).map(|c| c.session.clone()) else { return false };
         self.drop_dead(&session, cx)
     }
-    fn drop_dead(&mut self, session: &str, cx: &mut Cx) -> bool {
+    pub(super) fn drop_dead(&mut self, session: &str, cx: &mut Cx) -> bool {
         self.write(|w| w.remove_tab(session));
         self.link.dead.retain(|d| d.tab.session != session);
         if self.state.held.as_ref().is_some_and(|h| h.session == session) { self.state.held = None; }

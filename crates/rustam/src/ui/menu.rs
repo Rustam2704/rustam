@@ -162,10 +162,10 @@ fn registry_item(label: &'static str, act: Act, works: bool, writable: bool, unr
 fn rename_item(unreadable: bool) -> Item { registry_item("Rename…", Act::Rename, !unreadable, !unreadable, unreadable) }
 /// `reader`: the row is a reader tab (`Model::readers`); `unreadable`: as `project_items`.
 fn session_items(s: &SessionRow, reader: bool, rights: Rights, unreadable: bool) -> Option<Vec<Item>> {
-    if s.card.is_some() { return None; }
-    Some(if s.terminal.is_some() {
+    // A dead tab's card is a tab whose program ended: its menu is the tab's, and its "Close" lets the tab go (as "Discard").
+    Some(if s.terminal.is_some() || s.card.is_some() {
         vec![
-            item("Close", Act::Close, s.own.is_some()),
+            item("Close", Act::Close, s.own.is_some() || s.card.is_some()),
             item("Copy reference", Act::CopyReference, s.claude.is_some()),
             item("Continue in new session…", Act::ContinueNew, s.claude.is_some()),
             rename_item(unreadable),
@@ -509,9 +509,12 @@ impl Ui {
                 self.open_dialog(Dialog::prompt("Rename session", "Name", &name, "Rename", DialogAct::Rename(Target::Session(id))), cx);
             }
             (Act::Close, Target::Session(id)) => {
-                let terminal = self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.terminal.clone());
-                // A running tab is asked to close; a reader tab closes (`launch.rs`).
-                if let Some(terminal) = terminal { self.bar_do_on(&terminal, bar::Act::Close, cx); } else { self.close_reader(id, cx); }
+                let row = self.model.sessions.iter().find(|s| s.id == id);
+                let (terminal, card) = (row.and_then(|s| s.terminal.clone()), row.and_then(|s| s.card.as_ref().map(|c| c.session.clone())));
+                // A running tab is asked to close; a dead tab's card goes as by its "Discard"; a reader tab closes (`launch.rs`).
+                if let Some(terminal) = terminal { self.bar_do_on(&terminal, bar::Act::Close, cx); }
+                else if let Some(session) = card { self.drop_dead(&session, cx); }
+                else { self.close_reader(id, cx); }
             }
             (Act::Resume, Target::Session(id)) => {
                 let Some((project_id, conversation)) = self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.claude.clone().map(|c| (s.project_id, c))) else { return };

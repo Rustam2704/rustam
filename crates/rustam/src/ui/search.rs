@@ -298,12 +298,22 @@ impl Ui {
         self.search_pick(at, pick, cx);
         true
     }
-    /// The highlighted row one step on (`delta` is 1 or -1); the list scrolls to show it.
+    /// How many results a page of the list holds: the list's height over the height of the highlighted (or first) row.
+    fn search_page(&self) -> i32 {
+        let picks = self.search_picks();
+        let Some(view) = self.laid.get(SEARCH_SCROLL).map(|item| item.rect.h) else { return 1 };
+        if picks.is_empty() { return 1; }
+        let (top, bottom) = row_span(&picks, self.search.cursor.unwrap_or(0).min(picks.len() - 1));
+        let row = logical_px(bottom - top, self.state.scale120).max(1);
+        (view / row).max(1) as i32
+    }
+    /// The highlighted row `delta` rows on (1 or -1, or a page); the walk stops at the ends; the list scrolls to show it.
     fn search_step(&mut self, delta: i32) {
         let picks = self.search_picks();
         if picks.is_empty() { return; }
         let last = picks.len() as i32 - 1;
-        let next = match self.search.cursor { None => if delta > 0 { 0 } else { last }, Some(i) => (i as i32 + delta).clamp(0, last) } as usize;
+        // with none highlighted the walk starts just before the first row (down) or just after the last (up)
+        let next = match self.search.cursor { None => if delta > 0 { delta - 1 } else { last + delta + 1 }, Some(i) => i as i32 + delta }.clamp(0, last) as usize;
         self.search.cursor = Some(next);
         let Some(view) = self.laid.get(SEARCH_SCROLL).map(|item| item.rect.h) else { return };
         let scale = self.state.scale120;
@@ -337,6 +347,12 @@ impl Ui {
                 0xff0d | 0xff8d => { let at = self.search.cursor.unwrap_or(0); self.search_enter(at, cx); }
                 0xff52 => self.search_step(-1),
                 0xff54 => self.search_step(1),
+                // Page Up / Page Down walk the results a page at a time, as GtkListBox does with its rows.
+                0xff55 => self.search_step(-self.search_page()),
+                0xff56 => self.search_step(self.search_page()),
+                // Tab and Shift+Tab take the keyboard out of the field, as from the old hub's GtkSearchEntry; the window
+                // walks its focus on from there.
+                0xff09 | 0xfe20 => { self.search_blur(cx); return false; }
                 _ => if !edit_key(&mut self.search.editor, *keysym, *unshifted, *mods, text.as_deref(), false, cx) { return false; },
             },
             InputEvent::Pasted { content: Pasted::Text(t), .. } => self.search.editor.insert(first_line(t)),
@@ -370,7 +386,7 @@ impl Ui {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use crate::app::{Content, Size};
+    use crate::app::{Board, Content, Size};
     use crate::ui::model::Model;
     use crate::ui::view::project_key;
     use crate::ui::{ScriptAction, UiStats, parse_script};
@@ -630,5 +646,49 @@ mod tests {
         assert!(!r.ui.search.focused);
         click(&mut r, field_key());
         assert!(r.ui.search.focused);
+    }
+    /// RU-109 (9), keys of the old hub's GtkSearchEntry and its GtkListBox of results: Tab and Shift+Tab take the keyboard
+    /// out of the field (it kept every key after them); Page Up / Page Down walk the results a page at a time; Ctrl+C /
+    /// Ctrl+Insert copy the field's selection, Ctrl+X / Shift+Delete cut it (they did nothing; Shift+Delete deleted).
+    #[test]
+    fn tab_leaves_the_field_pages_walk_the_results_and_the_selection_copies_and_cuts() {
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        let shift = Modifiers { shift: true, ..Modifiers::default() };
+        let mut r = rig(Model::sample());
+        open(&mut r);
+        typed(&mut r, "s");
+        let n = picks(&r.ui.model, "s").len();
+        let page = r.ui.search_page() as usize;
+        assert!(page > 1 && n > page + 1, "a list longer than a page: {n} rows, {page} a page");
+        plain(&mut r, 0xff56);
+        assert_eq!(r.ui.search.cursor, Some(page - 1), "Page Down from nothing: the last row of the first page");
+        plain(&mut r, 0xff55);
+        assert_eq!(r.ui.search.cursor, Some(0), "Page Up: back a page");
+        plain(&mut r, 0xff55);
+        assert_eq!(r.ui.search.cursor, Some(0), "the start stops it");
+        for _ in 0..n { plain(&mut r, 0xff56); }
+        assert_eq!(r.ui.search.cursor, Some(n - 1), "the end stops it");
+        // copy and cut
+        r.ui.search_set("project 3");
+        key(&mut r, 0x61, None, ctrl);
+        key(&mut r, 0x63, None, ctrl);
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "project 3".to_owned())], "Ctrl+C");
+        key(&mut r, 0xff63, None, ctrl);
+        assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, "project 3".to_owned())], "Ctrl+Insert");
+        assert_eq!(r.ui.search.editor.text(), "project 3");
+        key(&mut r, 0x78, None, ctrl);
+        assert_eq!((r.cx.take_copies(), r.ui.search.editor.text()), (vec![(Board::Clipboard, "project 3".to_owned())], String::new()), "Ctrl+X");
+        typed(&mut r, "abc");
+        key(&mut r, 0xff51, None, shift);
+        key(&mut r, 0xffff, None, shift);
+        assert_eq!((r.cx.take_copies(), r.ui.search.editor.text()), (vec![(Board::Clipboard, "c".to_owned())], "ab".to_owned()), "Shift+Delete");
+        // Tab: the field gives the keyboard up, and the next key is not the field's
+        plain(&mut r, 0xff09);
+        assert!(!r.ui.search.focused, "Tab took the keyboard out of the field");
+        typed(&mut r, "x");
+        assert_eq!(r.ui.search.editor.text(), "ab");
+        open(&mut r);
+        key(&mut r, 0xfe20, None, shift);
+        assert!(!r.ui.search.focused, "Shift+Tab too");
     }
 }

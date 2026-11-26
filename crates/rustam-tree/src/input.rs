@@ -194,6 +194,17 @@ pub(crate) fn hover_in(laid: &Laid, state: &TreeState) -> Option<Key> {
         _ => state.hover,
     }
 }
+/// The rest of what a layout puts under a still pointer, beside the hover (`hover_in`): the pointer's shape and the tooltip,
+/// as a move to the same point would find them (`outcome_at`), with that point. `None` when the tree has no point of the
+/// pointer, while a drag or a held thumb has it, and over a terminal (which shapes its own pointer).
+pub fn still_pointer(laid: &Laid, state: &TreeState) -> Option<(Point, Outcome)> {
+    let point = state.pointer.filter(|_| state.capture.is_none() && state.bar_drag.is_none())?;
+    let chain = hit(laid, point);
+    if chain.first().and_then(|k| laid.get(*k)).is_some_and(|i| i.kind_tag == KindTag::Term) {
+        return None;
+    }
+    Some((point, state.outcome_at(laid, &chain)))
+}
 impl TreeState {
     /// The scroll node whose thumb the pointer holds.
     pub fn held_bar(&self) -> Option<Key> {
