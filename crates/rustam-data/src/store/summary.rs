@@ -1,8 +1,8 @@
 use crate::sys::proc;
 use std::{io, path::Path, process::Command, time::Duration};
 
-/// The old hub's prompt: the default of `prompt_summary` of config.toml (the window's settings, "Prompts"), and what
-/// the index knows the transcripts of the old hub's summary runs by.
+/// The old hub's prompt: the default of `prompt_summary` of config.toml (the window's settings, "Prompts"). A summary
+/// run is known by how `run` starts it, not by this text (`index::parse_session`).
 pub const PROMPT: &str = "In at most 3 sentences and 60 words, say what this project is, its current state and where the resume point is. Use README.md, CLAUDE.md, RESUME.md, NEXT.md and the newest work/*/RESUME.md if present (work/*/RESUME.md is the usual resume point). Plain text, no markdown, no preamble.";
 
 fn run(binary: &str, prompt: &str, path: &Path, model: bool) -> Result<String, String> {
