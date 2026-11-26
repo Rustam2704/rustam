@@ -19,6 +19,8 @@ pub fn style(span: &Span, opacity: f32) -> TextStyle {
         opacity: opacity as f64 }
 }
 
+/// A laid piece: its place, the style of its span (`span`, whose own text is left empty: a piece is a word, and a copy of the
+/// whole span's text in each word of a paragraph of a megabyte copied it once per word, 26.11) and its text.
 #[derive(Clone)]
 pub struct Piece { pub x: i32, pub y: i32, pub span: Span, pub text: String }
 /// `caret`: where the text's caret stands, when it has one: the left edge of its line, its top and its height, device pixels
@@ -53,6 +55,9 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
     for (i, span) in spec.spans.iter().enumerate() {
         firsts.push(pieces.len());
         here!(i, 0);
+        // The span's style without its text: what each of its pieces carries.
+        let span = &Span { text: String::new(), color: span.color, size: span.size, weight: span.weight, italic: span.italic, image: span.image.clone(), family: span.family.clone() };
+        let text = spec.spans[i].text.as_str();
         // A picture in the text (the reader's thumbnails): a piece of its own size with no text; it goes to the next line
         // when it does not fit, and the line is as high as its highest piece. `PICTURE_GAP` follows it (the old hub's
         // thumbnail had `margin_end(4)`).
@@ -65,7 +70,7 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
         }
         let st = style(span, 1.0);
         let empty_h = measure("Mg", &st).h as i32;
-        let tokens: Vec<&str> = if spec.wrap { span.text.split_inclusive(char::is_whitespace).collect() } else { vec![span.text.as_str()] };
+        let tokens: Vec<&str> = if spec.wrap { text.split_inclusive(char::is_whitespace).collect() } else { vec![text] };
         let mut b = 0;
         for token in tokens {
             for part in token.split_inclusive('\n') {
@@ -85,7 +90,7 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
                 b += part.len();
             }
         }
-        here!(i, span.text.len());
+        here!(i, text.len());
     }
     here!(spec.spans.len(), 0);
     firsts.push(pieces.len());
@@ -287,6 +292,16 @@ mod tests {
         assert_eq!(lines.size.h, 52);
         let plain = layout(&spec("ab\ncd", true, false), Some(1000), 120, stub);
         assert_eq!(plain.pieces.iter().map(|p| p.y).collect::<Vec<_>>(), [0, 16], "a line without a picture is as it was");
+    }
+    /// The pieces of a wrapped paragraph carry the style of their span, not a copy of the span's whole text: a paragraph of
+    /// N words copied its text N times (a pasted file of a megabyte stopped the reader for a third of a second as it came in).
+    #[test]
+    fn a_laid_piece_carries_its_spans_style_and_not_its_text() {
+        let long = "word ".repeat(2000);
+        let lines = layout(&spec(&long, true, false), Some(400), 120, stub);
+        assert!(lines.pieces.len() >= 2000);
+        assert!(lines.pieces.iter().all(|p| p.span.text.is_empty() && p.span.size == 13.0), "each piece keeps the style only");
+        assert_eq!(lines.pieces.iter().map(|p| p.text.as_str()).collect::<String>(), long);
     }
     #[test]
     fn ellipsis_preserves_graphemes_and_wraps_words() {
