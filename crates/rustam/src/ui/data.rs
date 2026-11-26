@@ -359,7 +359,8 @@ impl World {
                 pinned: p.pinned,
                 archived: p.archived,
                 status: loudest.get(&i).copied().unwrap_or(Status::Gone),
-                time: p.last_activity.map(|t| ago(now, t)).unwrap_or_default(),
+                // written once the rustam sessions under it are known (below)
+                time: String::new(),
                 icon: p.icon.clone(),
             });
             let row = |s: &SessionMeta, owner: Option<&str>| {
@@ -382,10 +383,18 @@ impl World {
             };
             let (open, closed): (Vec<_>, Vec<_>) = p.sessions.iter().filter(|s| !lent.contains_key(s.id.as_str())).partition(|s| live_by_id.contains_key(s.id.as_str()));
             // The rows of rustam sessions come first, in the order of their ids.
+            let mut running = None;
             for (rid, info) in &self.rustam {
                 if let Some(meta) = info.claude_session_id.as_deref().filter(|c| lent.get(c) == Some(&rid.as_str())).and_then(|c| p.sessions.iter().find(|s| s.id == c)) { sessions.push(row(meta, Some(rid))); }
                 else if let Some((_, _, info)) = own.iter().find(|(pi, oid, _)| *pi == i && *oid == rid) { sessions.push(own_row(rid, info, id, self.changed_ago(rid, now))); }
+                else { continue; }
+                running = running.max(self.changed.get(rid).copied());
             }
+            // The time of the row is when the project was last worked in, as the old hub's `recency` counts it for the
+            // Recent section (and `project_order` here): its files and conversations, else the moment it was opened or
+            // created, and no older than a rustam session under it (it may not have written a line yet; the load counts
+            // only the sessions running when it began).
+            if let Some(project) = projects.last_mut() { project.time = p.last_activity.or(p.last_opened).max(running).map(|t| ago(now, t)).unwrap_or_default(); }
             sessions.extend(open.into_iter().chain(closed).map(|s| row(s, None)));
             // A row that works or waits speaks for its project too, whoever told it (a tab of rustam that Claude Code's
             // list does not hold yet, a session that is not Claude Code's): the dot of the project never says less than a row under it.
@@ -1224,6 +1233,21 @@ mod ui_tests {
         m.sessions.iter().filter(|s| s.project_id == id).cloned().collect()
     }
 
+    #[test]
+    fn a_project_without_activity_has_the_time_it_was_opened_or_of_a_rustam_session_under_it() {
+        let time = |w: &World| w.model(now()).projects.iter().find(|p| p.path.ends_with("old")).unwrap().time.clone();
+        let l = loaded(Vec::new(), None);
+        assert!(l.projects[2].last_activity.is_none() && l.projects[2].sessions.is_empty());
+        let mut w = World::default(); w.replace(l);
+        assert_eq!(time(&w), "", "never worked in nor opened: no time, as the old hub");
+        let mut l = loaded(Vec::new(), None);
+        l.projects[2].last_opened = Some(at(5));
+        w.replace(l);
+        assert_eq!(time(&w), "7h", "opened or created at 5: the moment its place in Recent counts");
+        w.session_event_at(SessionEvent::Added("r1".into(), welcome("/w/old", None, Some("T"), Some(ProgramState::Running))), at(10));
+        assert_eq!(time(&w), "2h", "a rustam session started there at 10, before any load counted it");
+        assert_eq!(w.model(now()).projects.iter().find(|p| p.path.ends_with("plain")).unwrap().time, "6h", "a project with conversations keeps their time");
+    }
     #[test]
     fn a_session_in_a_project_folder_gets_a_row_at_the_start_of_its_column() {
         let mut w = world(vec![]);
