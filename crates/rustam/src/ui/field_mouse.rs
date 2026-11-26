@@ -149,6 +149,18 @@ impl Ui {
         self.rebuild(cx);
         true
     }
+    /// The script's `field-menu`: the right button in the middle of the text of the search field (`None`) or of the dialog's
+    /// field `k`, through the window's pointer path.
+    pub(super) fn script_field_menu(&mut self, k: Option<usize>, cx: &mut Cx) -> (usize, u64) {
+        let f = k.map_or(FieldId::Search, FieldId::Dialog);
+        let Some(r) = self.laid.get(f.text_key()).map(|i| i.rect) else { return (0, 0) };
+        let scale = f64::from(self.state.scale120) / 120.0;
+        let (x, y) = (f64::from(r.x + r.w / 2) / scale, f64::from(r.y + r.h / 2) / scale);
+        for ev in [InputEvent::PointerMove { x, y }, InputEvent::PointerButton { x, y, button: 0x111, pressed: true }, InputEvent::PointerButton { x, y, button: 0x111, pressed: false }] {
+            crate::app::Content::event(self, ev, cx);
+        }
+        self.rebuild(cx)
+    }
     /// An item of a field's menu: the key it stands for (Ctrl+X, Ctrl+C, Ctrl+V, Delete, Ctrl+A) is given to the field
     /// that has the keyboard, through the window's own way of a key, so each field edits, copies and asks for the
     /// clipboard by its one path (`overview::edit_key`) and says it changed as on a typed key.
