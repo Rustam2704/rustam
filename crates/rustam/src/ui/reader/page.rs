@@ -46,10 +46,12 @@ pub(super) fn spec_of(block: &Block, size: f32, family: Option<&Arc<str>>) -> (T
 const CHOSEN: Color = Color { r: 38, g: 79, b: 120, a: 255 };
 
 /// One paragraph in the tree: its text, its height, the boxes of the hits and of the selection under its text.
-pub(super) struct Para { pub(super) id: u64, pub(super) spec: TextSpec, height: i32, boxes: Vec<Box4>, chosen: Vec<(i32, i32, i32, i32)> }
-/// What is in the tree now: the paragraphs of the window and the room before and after them.
+/// `body_at`: where the text begins in the spec's joined string (`spec_of`).
+pub(super) struct Para { pub(super) id: u64, pub(super) spec: TextSpec, body_at: usize, height: i32, boxes: Vec<Box4>, chosen: Vec<(i32, i32, i32, i32)> }
+/// What is in the tree now: the paragraphs of the window and the room before and after them. `texts`: the `Ready::texts` its
+/// paragraphs' specs were made for; the next layout takes the spec of a paragraph still in the window from here.
 #[derive(Default)]
-pub(super) struct Frame { scale: u32, first_y: i64, total: i64, pub(super) paras: Vec<Para> }
+pub(super) struct Frame { scale: u32, first_y: i64, total: i64, texts: u64, pub(super) paras: Vec<Para> }
 
 /// Where the next layout puts the view of a conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,10 +129,16 @@ pub(super) struct Ready {
     /// How many paragraphs the layouts have measured (the pager asks for the heights it does not have).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) measured: u64,
+    /// Which texts the paragraphs have: one more each time the blocks are read again or the font's size or family changes. A spec
+    /// made for other texts is not taken again.
+    texts: u64,
+    /// How many paragraph specs the layouts have made (`spec_of`, its text cloned).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) specs_made: u64,
 }
 impl Ready {
     pub(super) fn new(t: Transcript, zoom: f32, (pt, family): (f64, Option<Arc<str>>)) -> Self {
-        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), find_pointer: FieldPointer::default(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, place: Place::End, frame: Frame::default(), previous: t.previous, zoom, measured: 0 };
+        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), find_pointer: FieldPointer::default(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, place: Place::End, frame: Frame::default(), previous: t.previous, zoom, measured: 0, texts: 1, specs_made: 0 };
         ready.reshow();
         ready
     }
@@ -145,6 +153,7 @@ impl Ready {
             if !same { self.chosen = None; self.drag = None; }
         }
         self.blocks = t.blocks; self.truncated = t.truncated; self.total_lines = t.total_lines; self.previous = t.previous;
+        self.texts += 1;
         self.reshow();
         if at_end { self.pager.scroll_to_end(self.viewport); }
     }
@@ -231,6 +240,7 @@ impl Ready {
             // A text of another size or font has other heights at the same width: the pager forgets them and keeps the first visible
             // paragraph.
             self.zoom = zoom; self.pt = pt; self.family.clone_from(family);
+            self.texts += 1;
             self.pager.forget_heights();
         }
         let size = self.size();
@@ -242,8 +252,21 @@ impl Ready {
         let place = std::mem::replace(&mut self.place, Place::Kept);
         put(&mut self.pager, &self.shown, place, viewport, scale);
         let m = TextMeasure::new(cx, cache);
+        // The spec of each paragraph is made once while it stays in the window: the one of the frame before, or the one made to
+        // measure it. Before, every layout cloned the text of each paragraph of the window (a pasted file of a megabyte
+        // included) to make its spec again.
+        let mut kept: HashMap<u64, (TextSpec, usize)> = if self.frame.texts == self.texts {
+            std::mem::take(&mut self.frame.paras).into_iter().map(|p| (p.id, (p.spec, p.body_at))).collect()
+        } else { HashMap::new() };
+        let mut made: HashMap<u64, (TextSpec, usize)> = HashMap::new();
         let (blocks, mut asked, family) = (&self.blocks, 0u64, self.family.as_ref());
-        let mut measure = |item: &Item, w: i32| { asked += 1; m.text(&spec_of(&blocks[item.id as usize], size, family).0, Some(w), scale).h };
+        let mut measure = |item: &Item, w: i32| {
+            asked += 1;
+            let spec = spec_of(&blocks[item.id as usize], size, family);
+            let h = m.text(&spec.0, Some(w), scale).h;
+            made.insert(item.id, spec);
+            h
+        };
         let mut window = self.pager.window(viewport, px(MARGIN, scale), &mut measure);
         // A paragraph put at its place by estimated heights is put there again once the paragraphs around it are measured.
         if matches!(place, Place::At { .. }) {
@@ -251,13 +274,17 @@ impl Ready {
             window = self.pager.window(viewport, px(MARGIN, scale), &mut measure);
         }
         self.measured += asked;
+        self.specs_made += asked;
         state.tree.scroll.insert(READER_SCROLL, Offset { x: 0, y: i32::try_from(window.offset).unwrap_or(i32::MAX) });
         let current = self.pager.current_hit();
         let chosen = self.ordered();
         let paras = window.items.iter().map(|p| {
             let item = self.pager.item(p.index);
             let block = item.id as usize;
-            let (spec, body_at) = spec_of(&self.blocks[block], size, self.family.as_ref());
+            let (spec, body_at) = kept.remove(&item.id).or_else(|| made.remove(&item.id)).unwrap_or_else(|| {
+                self.specs_made += 1;
+                spec_of(&self.blocks[block], size, self.family.as_ref())
+            });
             let hits = self.pager.hits_in(p.index);
             let first = self.pager.hits().partition_point(|h| h.item < p.index);
             let boxes = if hits.is_empty() { Vec::new() } else { hit_boxes(&spec, body_at, (width, scale), cx, hits, (first, current)) };
@@ -267,9 +294,9 @@ impl Ready {
                 (if a.block == block { a.at.min(len) } else { 0 }, if b.block == block { b.at.min(len) } else { len })
             }).filter(|(from, to)| to > from);
             let chosen = range.map(|r| range_boxes(&spec, (width, scale), cx, &[r]).into_iter().map(|(_, x, y, w, h)| (x, y, w, h)).collect()).unwrap_or_default();
-            Para { id: item.id, spec, height: p.height, boxes, chosen }
+            Para { id: item.id, spec, body_at, height: p.height, boxes, chosen }
         }).collect();
-        self.frame = Frame { scale, first_y: window.items.first().map_or(0, |p| p.y), total: window.total, paras };
+        self.frame = Frame { scale, first_y: window.items.first().map_or(0, |p| p.y), total: window.total, texts: self.texts, paras };
     }
 }
 
@@ -915,15 +942,20 @@ mod tests {
     #[ignore = "a measure, run by hand on a big conversation"]
     fn scroll_bench() {
         let Some(path) = std::env::var_os("RUSTAM_SCROLL_BENCH") else { return };
-        let Ok(mut fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { return };
+        let Ok(fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { return };
         let t = transcript::read(Path::new(&path), LIMIT).unwrap();
-        let (mut ui, mut cx) = rig();
+        // One font engine for the measure and the paint, as the window has (`wl/window.rs`): a rig's `Cx` without one measures
+        // every text empty, so the reader's heights were 0 and the painter made every layout itself.
+        let fonts = Rc::new(RefCell::new(fonts));
+        let (mut ui, _) = rig();
+        let mut cx = Cx::with_text(fonts.clone(), 120, Instant::now());
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         open(&mut ui, &mut cx, t);
         let bounds = Rect::new(0, 0, 1405, 942);
         let mut frame = vec![0u8; 1405 * 942 * 4];
         let marks = cx.take_marks(bounds);
-        ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts, 120), &marks);
-        let (mut events, mut paints, mut areas) = (Vec::new(), Vec::new(), Vec::new());
+        ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts.borrow_mut(), 120), &marks);
+        let (mut events, mut paints, mut areas, mut specs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for _ in 0..50 {
             let measured = ready_of(&ui).measured;
             let at = Instant::now();
@@ -940,13 +972,23 @@ mod tests {
                 for y in rows { let (to, from) = (y as usize * stride, (y - dy) as usize * stride); frame.copy_within(from + a..from + b, to + a); }
             }
             let made = ui.painted.made();
-            ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts, 120), &marks);
+            ui.painted.misses.clear(); ui.painted.lay_ns = 0;
+            ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts.borrow_mut(), 120), &marks);
             paints.push(at.elapsed().as_secs_f64() * 1000.0);
+            // What a step spends on the paragraphs' texts themselves: the spec of each paragraph of the window (its text cloned)
+            // and its key (its text hashed), once each.
+            let at = Instant::now();
+            let r = ready_of(&ui);
+            for p in &r.frame.paras { let (s, _) = spec_of(&r.blocks[p.id as usize], r.size(), r.family.as_ref()); std::hint::black_box(crate::ui::text::text_key(&s, Some(r.width), 120)); }
+            specs.push(at.elapsed().as_secs_f64() * 1000.0);
             // A step over a frame's time: what it laid out and measured, and the text it brought in.
             if events.last().unwrap() + paints.last().unwrap() > 16.0 {
                 let bytes: usize = ready_of(&ui).frame.paras.iter().map(|p| p.spec.spans.iter().map(|s| s.text.len()).sum::<usize>()).sum();
                 eprintln!("scroll-bench slow step {}: event {:.1} ms, paint {:.1} ms, painter layouts {}, measured {}, marked {} px, text in view {bytes} B",
                     events.len(), events.last().unwrap(), paints.last().unwrap(), ui.painted.made() - made, ready_of(&ui).measured - measured, areas.last().unwrap());
+                eprintln!("scroll-bench   painter layout time {:.1} ms; misses: {:#?}", ui.painted.lay_ns as f64 / 1e6, ui.painted.misses);
+            } else if !ui.painted.misses.is_empty() {
+                eprintln!("scroll-bench step {}: painter layouts {} ({:.1} ms)", events.len(), ui.painted.misses.len(), ui.painted.lay_ns as f64 / 1e6);
             }
         }
         let sum: Vec<f64> = events.iter().zip(&paints).map(|(a, b)| a + b).collect();
@@ -954,6 +996,7 @@ mod tests {
         report("event+layout", &events);
         report("paint", &paints);
         report("step", &sum);
+        report("specs and keys of the window", &specs);
         eprintln!("scroll-bench marked area per step: {:?}", &areas[..5]);
         eprintln!("scroll-bench measured paragraphs: {}", ready_of(&ui).measured);
     }
@@ -1071,6 +1114,32 @@ mod tests {
         }
         assert!(!ready_of(&ui).pager.at_end(ready_of(&ui).viewport), "it scrolled");
         assert_eq!((ui.painted.made(), ready_of(&ui).measured), (made, measured), "nothing laid out or measured again");
+    }
+    /// A wheel step makes the spec of no paragraph that stays in the window (each spec clones the paragraph's text): only a
+    /// paragraph measured for the first time gets one. The same file read again with another text gives its paragraph the new text.
+    #[test]
+    fn a_paragraph_gets_its_spec_once_while_it_stays_in_the_window_and_a_new_text_a_new_one() {
+        let Ok(fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let (mut ui, _) = rig();
+        let mut cx = Cx::with_text(Rc::new(RefCell::new(fonts)), 120, Instant::now());
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        open(&mut ui, &mut cx, transcript());
+        let mut t = transcript();
+        let last = t.blocks.len() - 1;
+        t.blocks[last].text = "a new text".into();
+        ui.reader.ready_mut().unwrap().update(t);
+        ui.rebuild(&mut cx);
+        let para = ready_of(&ui).frame.paras.iter().find(|p| p.id == last as u64).expect("the last paragraph in the window");
+        assert_eq!(para.spec.spans.last().unwrap().text, "a new text");
+        let mut kept = 0;
+        for _ in 0..4 {
+            let (specs, measured) = (ready_of(&ui).specs_made, ready_of(&ui).measured);
+            wheel(&mut ui, &mut cx, -1.0);
+            let (specs, measured) = (ready_of(&ui).specs_made - specs, ready_of(&ui).measured - measured);
+            assert_eq!(specs, measured, "a spec for each paragraph measured, none for a paragraph kept");
+            kept += ready_of(&ui).frame.paras.len() as u64 - measured;
+        }
+        assert!(kept > 0, "the steps kept paragraphs in the window");
     }
     /// The paragraphs the reader measured for their heights are painted with the layouts made for the measure: the paint
     /// takes them (`LaidTexts::adopt`) under the same key, and lays out none of them again (each paragraph coming into the view
