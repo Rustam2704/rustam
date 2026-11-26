@@ -567,12 +567,28 @@ mod tests {
         let (client, peer) = UnixStream::pair().unwrap();
         let (hub, events, _) = rig(&loop_.handle(), vec![client]);
         hub.unit_event(up("a"));
-        hang_up(peer);
-        assert!(hub.send("a", Message::WhoIsAlive).is_err());
+        assert!(hub.send("a", Message::Input(vec![0; crate::conn::MAX_QUEUED])).is_err(), "the connection gave the session up");
         assert!(hub.live_ids().is_empty(), "a session whose connection broke can be attached again");
         assert!(events.borrow().is_empty(), "not told from inside the call (the caller may be the event handler)");
         loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
         assert!(matches!(&events.borrow()[..], [SessionEvent::Disconnected { id, ending: false, reason }] if id == "a" && !reason.is_empty()), "{:?}", events.borrow());
+        drop(peer);
+    }
+    /// A session that hung up is not a failed send: the message goes nowhere and the end is told once, by the
+    /// connection's reader, after what the session said before it went.
+    #[test]
+    fn a_send_to_a_session_that_hung_up_leaves_the_news_to_the_reader() {
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let (hub, events, _) = rig(&loop_.handle(), vec![client]);
+        hub.unit_event(up("a"));
+        peer.write_all(&encode_frame(&Message::Closing).unwrap()).unwrap();
+        hang_up(peer);
+        assert!(hub.send("a", Message::WhoIsAlive).is_ok());
+        assert!(events.borrow().is_empty());
+        loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
+        assert!(matches!(&events.borrow()[..], [SessionEvent::Disconnected { id, ending: true, .. }] if id == "a"), "{:?}", events.borrow());
+        assert!(hub.live_ids().is_empty());
     }
     type Calls = Rc<RefCell<Vec<Call>>>;
     /// The calls of the hub are kept, not run: the test answers them when it likes (`Hub::answer`).
