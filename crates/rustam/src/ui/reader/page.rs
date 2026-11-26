@@ -924,10 +924,10 @@ mod tests {
             ui.resize(Size { w: 1405, h }, 120, &mut cx);
             // the wheel's move of the reader's scroll in the tree, by the window's step; the pager takes the offset from there
             // (`Host::scrolled`) and anchors it again to what it measured, which is the pager's own
-            let step = ui.wheel_step.px(&ui.settings.look, 120, None);
             let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
             let ev = InputEvent::Wheel { x: f64::from(scroll.x + 60), y: f64::from(scroll.y + 60), horizontal_steps: 0.0, vertical_steps: -1.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 };
-            let out = crate::ui::node_host::tree_pointer(&mut ui.state.tree, &ui.laid, &ev, 120, std::time::Duration::ZERO, || step).unwrap();
+            let (wheel_step, look) = (&mut ui.wheel_step, &ui.settings.look);
+            let out = crate::ui::node_host::tree_pointer(&mut ui.state.tree, &ui.laid, &ev, 120, std::time::Duration::ZERO, |steps, pixels| wheel_step.delta(look, 120, None, steps, pixels)).unwrap();
             let moved = out.actions.iter().find_map(|a| match a { rustam_tree::Action::Scrolled(key, d) if *key == READER_SCROLL => Some(i64::from(d.y)), _ => None });
             assert_eq!(moved, Some(-terminal), "{h}: the terminal's step is {terminal}");
         }

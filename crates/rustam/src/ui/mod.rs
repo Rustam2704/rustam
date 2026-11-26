@@ -869,7 +869,7 @@ impl Ui {
         // The events whose outcome the tree computes at the pointer's place, and so names its shape (the leave: the
         // gestures held were let go in `event`, the tree forgets its hover and capture).
         let (wheel_step, look, pane) = (&mut self.wheel_step, &self.settings.look, self.pane.as_ref().map(|open| &open.pane));
-        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), || wheel_step.px(look, self.state.scale120, pane)) {
+        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), |steps, pixels| wheel_step.delta(look, self.state.scale120, pane, steps, pixels)) {
             self.set_cursor(out.cursor, cx);
             let scrolled = out.changed && matches!(ev, InputEvent::Wheel { .. });
             self.apply(out, cx);

@@ -198,7 +198,7 @@ impl Attached {
         // The tree names the pointer's shape over its own nodes (a menu item, a toast: the arrow), as in `Ui`: without
         // it the text bar of the terminal's last move stayed over the menu.
         let (wheel_step, pane) = (&mut self.wheel_step, &self.pane);
-        if let Some(out) = node_host::tree_pointer(&mut self.tree, &self.laid, &ev, self.scale120, cx.now().saturating_duration_since(self.started), || wheel_step.px(pane.look(), self.scale120, Some(pane))) {
+        if let Some(out) = node_host::tree_pointer(&mut self.tree, &self.laid, &ev, self.scale120, cx.now().saturating_duration_since(self.started), |steps, pixels| wheel_step.delta(pane.look(), self.scale120, Some(pane), steps, pixels)) {
             cx.cursor(out.cursor);
             self.apply(out, cx);
             self.bars_pointer(&ev, cx);

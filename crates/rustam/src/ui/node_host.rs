@@ -235,9 +235,9 @@ pub(super) fn point_of(ev: &InputEvent) -> Option<(f64, f64)> {
 
 /// The tree's outcome of an event of the pointer that is not the node's, at the event's point: a move, the leave (the
 /// tree forgets its hover and capture), the left and the right button (`since`: the time since the window started, for
-/// the double click), the wheel (`step`: the device px of its step, `WheelStep`, asked only for a wheel's event). `None` for
-/// any other event; an outcome here names the pointer's shape.
-pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, scale120: u32, since: Duration, step: impl FnOnce() -> f64) -> Option<Outcome> {
+/// the double click), the wheel (`wheel`: its steps and pixels in the tree's device px, `WheelStep::delta`). `None` for any
+/// other event; an outcome here names the pointer's shape.
+pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, scale120: u32, since: Duration, wheel: impl FnOnce((f64, f64), (f64, f64)) -> (i32, i32)) -> Option<Outcome> {
     Some(match *ev {
         InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => tree.pointer_move(laid, device_point(x, y, scale120)),
         InputEvent::PointerLeave => tree.pointer_leave(laid),
@@ -245,7 +245,7 @@ pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, s
             tree.button(laid, pressed, device_point(x, y, scale120), if button == LEFT { Button::Primary } else { Button::Secondary }, since)
         }
         InputEvent::Wheel { x, y, horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels } => {
-            let (dx, dy) = wheel_delta((horizontal_steps, vertical_steps), (horizontal_pixels, vertical_pixels), step());
+            let (dx, dy) = wheel((horizontal_steps, vertical_steps), (horizontal_pixels, vertical_pixels));
             tree.wheel(laid, device_point(x, y, scale120), dx, dy)
         }
         _ => return None,
@@ -283,9 +283,19 @@ pub(super) fn device_point(x: f64, y: f64, scale120: u32) -> Point {
 /// word 26.11, "everywhere as in the terminal" (it was GTK's `pow(page, 2/3)`, so a short panel went slower than a tall
 /// one). The row's height is the node's when it has that font (`Pane::row_px`), else the font's own (`term::glyphs_at`),
 /// found again only when the look or the scale changed.
+///
+/// It keeps what a move left under a whole pixel (`rest`, as the terminal keeps its fraction of a step, `Pane::wheel`): a
+/// touchpad's slow moves are fractions of a pixel, and each one rounded alone moved the list by none or by one pixel
+/// whatever it was, so a slow move stuttered and lost its way.
 #[derive(Default)]
-pub(super) struct WheelStep { made: Option<(Look, u32, f64)> }
+pub(super) struct WheelStep { made: Option<(Look, u32, f64)>, rest: (f64, f64) }
 impl WheelStep {
+    /// The tree's whole device px for the wheel's `steps` and a touchpad's `pixels` (`wheel_delta`), the fractions of
+    /// earlier moves added.
+    pub(super) fn delta(&mut self, look: &Look, scale120: u32, pane: Option<&Pane>, steps: (f64, f64), pixels: (f64, f64)) -> (i32, i32) {
+        let step = self.px(look, scale120, pane);
+        wheel_delta(steps, pixels, step, &mut self.rest)
+    }
     pub(super) fn px(&mut self, look: &Look, scale120: u32, pane: Option<&Pane>) -> f64 {
         if let Some((made, at, px)) = &self.made && made == look && *at == scale120 { return *px; }
         let row = pane.and_then(|p| p.row_px(look, scale120))
@@ -297,10 +307,16 @@ impl WheelStep {
     }
 }
 /// The wheel's move in the tree's device pixels for a wheel step of `step` device px (`WheelStep`): a wheel's detents
-/// times it, a touchpad's surface px as steps of `TOUCHPAD_PX_PER_STEP` px, as the terminal takes them.
-pub(super) fn wheel_delta((horizontal_steps, vertical_steps): (f64, f64), (horizontal_pixels, vertical_pixels): (f64, f64), step: f64) -> (i32, i32) {
-    let axis = |steps: f64, pixels: f64| (if pixels != 0.0 { pixels / TOUCHPAD_PX_PER_STEP } else { steps } * step).round() as i32;
-    (axis(horizontal_steps, horizontal_pixels), axis(vertical_steps, vertical_pixels))
+/// times it, a touchpad's surface px as steps of `TOUCHPAD_PX_PER_STEP` px, as the terminal takes them. What is left under a
+/// whole pixel stays in `rest` for the next move.
+pub(super) fn wheel_delta((horizontal_steps, vertical_steps): (f64, f64), (horizontal_pixels, vertical_pixels): (f64, f64), step: f64, rest: &mut (f64, f64)) -> (i32, i32) {
+    let axis = |steps: f64, pixels: f64, rest: &mut f64| {
+        let exact = if pixels != 0.0 { pixels / TOUCHPAD_PX_PER_STEP } else { steps } * step + *rest;
+        let whole = exact.trunc();
+        *rest = exact - whole;
+        whole as i32
+    };
+    (axis(horizontal_steps, horizontal_pixels, &mut rest.0), axis(vertical_steps, vertical_pixels, &mut rest.1))
 }
 /// A touchpad's speed (surface px per second) as the speed of the scroll it moves, points per second: the steps it makes
 /// (`TOUCHPAD_PX_PER_STEP` px a step) times the wheel's step (`step` device px) at the scale.
@@ -432,11 +448,19 @@ mod tests {
     #[test]
     fn points_and_wheel_steps_in_the_trees_pixels() {
         assert_eq!(device_point(10.5, 3.9, 180), Point { x: 15, y: 5 });
-        assert_eq!(wheel_delta((0.0, 1.5), (0.0, 0.0), 51.0), (0, 77));
-        assert_eq!(wheel_delta((2.0, -1.0), (0.0, 0.0), 51.0), (102, -51));
+        let mut rest = (0.0, 0.0);
+        assert_eq!(wheel_delta((0.0, 1.5), (0.0, 0.0), 51.0, &mut rest), (0, 76));
+        assert_eq!(wheel_delta((2.0, -1.0), (0.0, 0.0), 51.0, &mut rest), (102, -50), "the half pixel left goes on");
         // a touchpad's 3 surface px are a fifth of a step, as the terminal takes them
-        assert_eq!(wheel_delta((0.0, 0.2), (0.0, 3.0), 51.0), (0, 10));
-        assert_eq!(wheel_delta((0.0, 0.0), (-6.0, 3.0), 51.0), (-20, 10));
+        let mut rest = (0.0, 0.0);
+        assert_eq!(wheel_delta((0.0, 0.2), (0.0, 3.0), 51.0, &mut rest), (0, 10));
+        assert_eq!(wheel_delta((0.0, 0.0), (-6.0, 3.0), 51.0, &mut rest), (-20, 10));
+        // a slow move: twenty moves of 0.1 surface px are 0.34 px each, 6.8 px in all, none of it lost (rounded alone each
+        // was none)
+        let mut rest = (0.0, 0.0);
+        let moved: i32 = (0..20).map(|_| wheel_delta((0.0, 0.0), (0.0, 0.1), 51.0, &mut rest).1).sum();
+        assert_eq!(moved, 6);
+        assert!((rest.1 - 0.8).abs() < 1e-9, "{rest:?}");
         // 1500 surface px/s are 100 steps a second: 5100 device px, at the scale 1.5 3400 points
         assert!((touchpad_points(1500.0, 51.0, 180) - 3400.0).abs() < 1e-9);
     }
