@@ -227,9 +227,8 @@ impl Fx {
 }
 impl Hasher for Fx {
     fn write(&mut self, bytes: &[u8]) {
-        let mut words = bytes.chunks_exact(8);
-        for word in &mut words { self.add(u64::from_le_bytes([word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7]])); }
-        let rest = words.remainder();
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words { self.add(u64::from_le_bytes(*word)); }
         if !rest.is_empty() { let mut last = [0_u8; 8]; last[..rest.len()].copy_from_slice(rest); self.add(u64::from_le_bytes(last)); }
     }
     fn write_u8(&mut self, n: u8) { self.add(u64::from(n)); }
