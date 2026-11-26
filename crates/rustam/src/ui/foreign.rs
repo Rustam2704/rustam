@@ -73,7 +73,7 @@ pub(super) mod tests {
     pub(in crate::ui) struct Rig { pub ui: Ui, pub cx: Cx, pub started: Log<SessionRequest>, pub focused: Log<Vec<u32>>, pub spawned: Log<(String, Vec<String>)>, pub trusted: std::sync::Arc<std::sync::atomic::AtomicU32>, pub dir: std::path::PathBuf, pub scratch: TestDir }
     fn row(id: u64, terminal: Option<&str>, pid: Option<u32>, transcript: bool) -> SessionRow {
         SessionRow { id, project_id: 0, name: format!("s{id}"), subtitle: String::new(), live: true, status: Status::Idle, time: String::new(), terminal: terminal.map(str::to_string), card: None,
-            own: terminal.map(|_| OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 }), transcript: transcript.then(|| std::path::PathBuf::from("/nonexistent/t.jsonl")), claude: Some(format!("c{id}")), foreign_pid: pid }
+            own: terminal.map(|_| OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0, shell: None }), transcript: transcript.then(|| std::path::PathBuf::from("/nonexistent/t.jsonl")), claude: Some(format!("c{id}")), foreign_pid: pid }
     }
     pub(in crate::ui) fn rig(name: &str) -> Rig {
         let base = TestDir::new("t42", name);

@@ -1590,7 +1590,7 @@ mod tests {
         let mut model = ui.model.clone();
         model.sessions.retain(|s| s.card.is_none());
         let row = model.sessions.iter_mut().find(|s| s.terminal.as_deref() == Some("t-live")).unwrap();
-        row.own = Some(super::super::model::OwnState { state: Some(ProgramState::Exited { code: Some(0), signal: None }), agents: 0, tasks: 0 });
+        row.own = Some(super::super::model::OwnState { state: Some(ProgramState::Exited { code: Some(0), signal: None }), agents: 0, tasks: 0, shell: None });
         ui.apply_model(model, &mut cx);
         ui.state.selected_session = Some(stable_id("t-live"));
         ui.rebuild(&mut cx);
@@ -1695,7 +1695,7 @@ mod tests {
         let mut model = ui.model.clone();
         model.sessions.retain(|s| s.terminal.as_deref() != Some("n1"));
         model.sessions.push(SessionRow { name: "claude".into(), subtitle: "running".into(), claude: None,
-            own: Some(super::super::model::OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 }), ..live_row("n1", "") });
+            own: Some(super::super::model::OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0, shell: None }), ..live_row("n1", "") });
         ui.apply_model(model, &mut cx);
         assert_eq!(row(&ui, "n1"), Some(("p1-5".into(), "running".into())), "the session is up, its transcript not yet");
     }
@@ -1711,7 +1711,7 @@ mod tests {
         let mut model = ui.model.clone();
         let live = model.sessions.iter_mut().find(|s| s.terminal.as_deref() == Some("t-live")).unwrap();
         live.transcript = Some(file.clone());
-        live.own = Some(super::super::model::OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 });
+        live.own = Some(super::super::model::OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0, shell: None });
         ui.apply_model(model, &mut cx);
         ui.state.selected_session = Some(stable_id("t-live"));
         ui.rebuild(&mut cx);
@@ -1893,7 +1893,7 @@ mod tests {
         let (mut ui, mut cx, _, path) = window("ctl-run-ended", |_| {});
         let mut model = ui.model.clone();
         model.sessions.retain(|s| s.card.is_none());
-        model.sessions.push(SessionRow { own: Some(OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 }), claude: None, ..live_row("x-run", "") });
+        model.sessions.push(SessionRow { own: Some(OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0, shell: None }), claude: None, ..live_row("x-run", "") });
         ui.apply_model(model.clone(), &mut cx);
         ui.state.selected_session = Some(stable_id("x-run"));
         ui.sync_pane(true);

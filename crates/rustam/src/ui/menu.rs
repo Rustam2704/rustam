@@ -689,7 +689,7 @@ mod tests {
     }
     fn session(id: u64, terminal: Option<&str>, claude: Option<&str>) -> SessionRow {
         SessionRow { id, project_id: 0, name: format!("s{id}"), subtitle: String::new(), live: terminal.is_some(), status: Status::Idle, time: String::new(), terminal: terminal.map(str::to_string), card: None,
-            own: terminal.map(|_| OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 }), transcript: None, claude: claude.map(str::to_string), foreign_pid: None }
+            own: terminal.map(|_| OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0, shell: None }), transcript: None, claude: claude.map(str::to_string), foreign_pid: None }
     }
     /// `_state`: the folder of the window's state file, removed with the rig (the last field, so it goes after the window).
     struct Rig { ui: Ui, cx: Cx, sent: Sent, started: Started, spawned: Spawned, _state: TestDir }

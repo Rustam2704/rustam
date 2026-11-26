@@ -47,9 +47,11 @@ pub struct SessionRow {
     pub foreign_pid: Option<u32>,
 }
 
-/// The state of a rustam session's program and how many agents and background tasks it has.
+/// The state of a rustam session's program and how many agents and background tasks it has; for a shell, what its
+/// session sees of its terminal (`shell`: at the prompt, or the command that holds it), so the bar above the terminal and
+/// the row say the same words (`data::own_words`, p-crit4 B2).
 #[derive(Clone, Debug, PartialEq)]
-pub struct OwnState { pub state: Option<rustam_proto::ProgramState>, pub agents: usize, pub tasks: usize }
+pub struct OwnState { pub state: Option<rustam_proto::ProgramState>, pub agents: usize, pub tasks: usize, pub shell: Option<rustam_proto::Activity> }
 
 /// What the work area shows for a dead tab: the lines are final text, the buttons act on `session`.
 #[derive(Clone, Debug, PartialEq)]
@@ -184,7 +186,7 @@ impl Model {
         // program ended while its session keeps the screen (the "Session ended" strip, the stop mark) and a dormant one
         // that came back without a session (its card, the ring).
         // The running one has the sample's transcript, so its "Read transcript" opens a reader tab.
-        let own = |state| Some(OwnState { state: Some(state), agents: 0, tasks: 0 });
+        let own = |state| Some(OwnState { state: Some(state), agents: 0, tasks: 0, shell: None });
         sessions.push(SessionRow { id: 13, project_id: 0, name: "Sample tab".into(), subtitle: super::data::program_words(Some(&rustam_proto::ProgramState::Running)), live: true, status: Status::Idle, time: String::new(), terminal: Some("sample-tab".into()), card: None, own: own(rustam_proto::ProgramState::Running), claude: Some("sample-conversation-13".into()), transcript: Some(super::reader::sample_path()), foreign_pid: None });
         sessions.push(SessionRow { id: 14, project_id: 0, name: "Ended tab".into(), subtitle: super::data::ENDED.into(), live: true, status: Status::Gone, time: String::new(), terminal: Some("sample-ended".into()), card: None, own: own(rustam_proto::ProgramState::Exited { code: Some(0), signal: None }), claude: Some("sample-conversation-14".into()), transcript: None, foreign_pid: None });
         let card = Card { session: "sample-dormant".into(), title: "Dormant tab".into(), lines: vec!["program: claude".into(), "folder: ~/work/project-1".into(), "no records in the journal".into()], can_resume: false, no_id: true, ended: false, tip: "~/work/project-1".into(),

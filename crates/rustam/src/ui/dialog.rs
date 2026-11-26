@@ -683,7 +683,7 @@ mod tests {
     fn rig() -> (Ui, Cx) {
         let project = ProjectRow { id: 0, name: "p".into(), path: "/p".into(), dir: "/tmp/p".into(), subtitle: String::new(), summary: String::new(), key_files: Vec::new(), pinned: false, archived: false, status: Status::Idle, time: String::new(), icon: None };
         let row = |id: u64, terminal: Option<&str>, claude: Option<&str>| SessionRow { id, project_id: 0, name: format!("s{id}"), subtitle: String::new(), live: terminal.is_some(), status: Status::Idle, time: String::new(), terminal: terminal.map(str::to_string), card: None,
-            own: terminal.map(|_| OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0 }), transcript: None, claude: claude.map(str::to_string), foreign_pid: None };
+            own: terminal.map(|_| OwnState { state: Some(ProgramState::Running), agents: 0, tasks: 0, shell: None }), transcript: None, claude: claude.map(str::to_string), foreign_pid: None };
         let model = Model { projects: vec![project], sessions: vec![row(1, Some("s1"), None), row(2, None, Some("conv-2"))], ..Model::default() };
         let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
         let mut cx = Cx::default();
