@@ -546,7 +546,9 @@ impl Ui {
                 if self.model.sessions.iter().find(|s| s.id == id).is_some_and(|s| s.terminal.is_none()) && !self.transcript_available(id, cx) { return; }
                 self.owner_chose();
                 if self.read_live(id, cx) || self.read_held(id) { return; }
-                if self.select_session(id, cx) { self.persist_tab(); self.sync_pane(true); }
+                // A saved conversation opens as its reader tab (`read_saved`, the old hub's `open_transcript`).
+                let opened = self.read_saved(id);
+                if self.select_session(id, cx) || opened { self.persist_tab(); self.sync_pane(true); }
             }
             (Act::Attach, Target::Background(id)) => { self.attach_background(id, cx); }
             (Act::GenerateSummaries, Target::Window) => { self.generate_summaries(cx); }

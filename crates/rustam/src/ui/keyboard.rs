@@ -74,6 +74,19 @@ impl Ui {
         // the one focused widget): another holder takes the ring away; Tab shows it again (`TreeState::focus_visible`).
         if to != Holder::Window { self.state.tree.focus_visible = false; }
     }
+    /// Tab or Shift+Tab that the holder let go (the search field, the list of its results, the overview's field): the
+    /// window's walk takes the keyboard and goes on from the holder's node, as GTK's focus chain goes on from the focused
+    /// entry. The other holders keep what they had.
+    pub(super) fn walk_keys(&mut self) {
+        let from = match self.keys {
+            Holder::Search | Holder::Results => Some(self.search_walk_from()),
+            Holder::Overview => self.overview_field(),
+            Holder::Window | Holder::Terminal | Holder::Reader(_) | Holder::Questions(_) => None,
+        };
+        let Some(from) = from else { return };
+        self.state.tree.focus = Some(from);
+        self.give_keys(Holder::Window);
+    }
     /// The reader's part that has the keyboard, when the open reader holds it.
     pub(super) fn reader_focus(&self) -> Option<Focus> { if let Holder::Reader(focus) = self.keys { Some(focus) } else { None } }
     /// The reader's part `to` takes the keyboard (a click on it, Ctrl+F, Esc, a key that moves it). True when that is a change.
@@ -288,6 +301,70 @@ pub(super) mod tests {
         key(&mut r, 0xff09, Modifiers { shift: true, ..Modifiers::default() });
         assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window));
         assert_eq!(ringed(&r.ui).len(), 1, "Shift+Tab out of the field: the ring where the walk went");
+    }
+    /// The search field is a stop of the window's walk, as GTK's entry is: the walk that reaches it gives it the keyboard
+    /// (its frame is libadwaita's focus outline, no ring of the walk), and Tab or Shift+Tab out of it goes on from it.
+    #[test]
+    fn the_walk_goes_into_the_search_field_and_on_from_it() {
+        let field = crate::ui::search::field_key();
+        let mut r = rig();
+        click(&mut r, project_key(0));
+        for _ in 0..100 {
+            if one_holder(&r.ui) == Keyboard::Has(Holder::Search) { break; }
+            key(&mut r, 0xfe20, Modifiers { shift: true, ..Modifiers::default() });
+        }
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Search), "Shift+Tab from the rows reaches the field");
+        assert_eq!(r.ui.state.tree.focus, Some(field));
+        assert!(ringed(&r.ui).is_empty(), "the field has the keyboard: its own frame, no ring");
+        assert_eq!(crate::ui::search::field_node(&r.ui.search, r.ui.keys == Holder::Search).style.stroke, Some(crate::ui::widgets::FOCUS_RING), "libadwaita's entry:focus-within outline");
+        plain(&mut r, 0x61);
+        assert_eq!(r.ui.search.query(), "a", "typing goes into it");
+        plain(&mut r, 0xff08);
+        // Tab (no results with no query): the walk takes the keyboard and steps on from the field, not from anywhere else.
+        plain(&mut r, 0xff09);
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window));
+        let next = r.ui.state.tree.focus.expect("a stop");
+        assert_ne!(next, field);
+        assert_eq!(ringed(&r.ui), [next], "the ring on the stop after the field");
+        key(&mut r, 0xfe20, Modifiers { shift: true, ..Modifiers::default() });
+        assert_eq!((one_holder(&r.ui), r.ui.state.tree.focus), (Keyboard::Has(Holder::Search), Some(field)), "Shift+Tab: back into the field");
+        key(&mut r, 0xfe20, Modifiers { shift: true, ..Modifiers::default() });
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "Shift+Tab out of it");
+        let before = r.ui.state.tree.focus.expect("a stop");
+        assert_ne!(before, field);
+        plain(&mut r, 0xff09);
+        assert_eq!((one_holder(&r.ui), r.ui.state.tree.focus), (Keyboard::Has(Holder::Search), Some(field)), "and Tab into it again");
+    }
+    /// Enter and Space on the node the walk shows the focus on do what a click on it does, as GTK's `activate` keys of a
+    /// GtkListBoxRow and a GtkButton; a focus a click took the ring from (not shown) is not activated.
+    #[test]
+    fn enter_and_space_on_the_focus_of_the_walk_click_it() {
+        let selected = |r: &Rig, id: u64| r.ui.laid.get(project_key(id)).is_some_and(|i| i.behave.selected);
+        let mut r = rig();
+        click(&mut r, project_key(0));
+        assert!(selected(&r, 0));
+        while r.ui.state.tree.focus != Some(project_key(1)) { plain(&mut r, 0xff09); }
+        assert!(!selected(&r, 1), "the walk only moves the focus");
+        plain(&mut r, 0xff0d);
+        assert!(selected(&r, 1) && !selected(&r, 0), "Enter: the focused row is chosen, as a click on it");
+        // Space on the next row; the focus is still shown on it.
+        click(&mut r, project_key(0));
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "the click on the row");
+        plain(&mut r, 0xff09);
+        while r.ui.state.tree.focus != Some(project_key(1)) { plain(&mut r, 0xff09); }
+        plain(&mut r, 0x20);
+        assert!(selected(&r, 1), "Space: the same");
+        // A click takes the ring away: Enter does not activate the focus no one sees.
+        click(&mut r, project_key(0));
+        assert!(ringed(&r.ui).is_empty() && r.ui.state.tree.focus.is_some());
+        plain(&mut r, 0xff0d);
+        assert!(selected(&r, 0) && !selected(&r, 1), "no ring: Enter clicks nothing");
+        // With a modifier it is not an activation (Shift+Enter, Ctrl+Space belong to others).
+        plain(&mut r, 0xff09);
+        let focus = r.ui.state.tree.focus.expect("a stop");
+        key(&mut r, 0xff0d, Modifiers { shift: true, ..Modifiers::default() });
+        assert_eq!(r.ui.state.tree.focus, Some(focus));
+        assert!(ringed(&r.ui) == [focus], "Shift+Enter: nothing clicked, the ring stays");
     }
     /// A dialog takes the keyboard whole while it is open and the terminal node is told it has none; closed (Esc), the
     /// holder under it has it again. Opened from the search field, the field has it again after the dialog.

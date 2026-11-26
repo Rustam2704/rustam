@@ -191,8 +191,10 @@ impl Ui {
     fn click_session(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
         let (id, has_terminal) = self.model.sessions.iter().find(|s| session_key(s.id) == key).map(|s| (s.id, s.terminal.is_some()))?;
         self.owner_chose();
+        // A saved conversation opens as its reader tab, as the old hub's history row (`read_saved`).
+        let opened = self.read_saved(id);
         let moved = self.select_session(id, cx);
-        let mut changed = moved;
+        let mut changed = moved || opened;
         if moved { self.persist_tab(); }
         // The row of the open reader chosen again: back from the previous transcript, or the file read again.
         else if self.reader.row() == Some(id) { changed |= self.reader_refresh(true, cx); }
@@ -992,11 +994,17 @@ impl Ui {
             // A finger of the terminal is the node's; any other is the window's own (`touch.rs`).
             InputEvent::Touch { .. } if to_pane => Outcome::default(),
             InputEvent::Touch { id, phase, x, y, time_ms } => { self.finger_event(touch::Sample { id, phase, x, y, time_ms }, cx.now(), cx); return; }
-            InputEvent::Key { keysym, pressed: true, .. } => {
+            InputEvent::Key { keysym, mods, pressed: true, repeat, .. } => {
                 // Escape folds the open list first, then clears a query that is there. It never quits (the old hub's Esc
                 // does not close it either; Ctrl+Q does).
                 if keysym == 0xff1b && (self.bar_fold() || self.search_clear()) { self.rebuild(cx); }
-                self.state.tree.key(&self.laid, match keysym { 0xff09 => KeyInput::Tab, 0xfe20 => KeyInput::BackTab, 0xff1b => KeyInput::Escape, _ => KeyInput::Other(keysym) })
+                // Enter and Space with no modifier are GTK's `activate` keys: the node with the walk's focus is clicked
+                // (once a press: a held key does not click it again and again).
+                let plain = !(mods.shift || mods.ctrl || mods.alt || mods.logo);
+                let activate = plain && matches!(keysym, 0x20 | 0xff80 | 0xff0d | 0xfe34 | 0xff8d);
+                if activate && repeat { return; }
+                if matches!(keysym, 0xff09 | 0xfe20) { self.walk_keys(); }
+                self.state.tree.key(&self.laid, match keysym { 0xff09 => KeyInput::Tab, 0xfe20 => KeyInput::BackTab, 0xff1b => KeyInput::Escape, _ if activate => KeyInput::Activate, _ => KeyInput::Other(keysym) })
             }
             _ => Outcome::default(),
         };

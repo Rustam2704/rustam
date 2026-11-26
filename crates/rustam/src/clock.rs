@@ -121,7 +121,10 @@ mod tests {
         if let Some(before) = mono.checked_sub(Duration::from_secs(10)) { assert_eq!(tie.boot_of(before), Duration::from_secs(990)); }
     }
 
-    /// The real timer: set 20 ms ahead it fires, set to nothing it does not, a time gone fires at once.
+    /// The real timer: set ahead it does not fire before its time and fires at it, set to nothing it does not, a time gone
+    /// fires at once. Nothing here depends on how fast the machine is: "not before" is looked at on a time a minute ahead
+    /// (a loaded machine took more than 20 ms between the arm and the look, and the timer had rightly fired), "at its time"
+    /// is the clock read after the fire, which is never before the time set.
     #[test]
     fn the_wake_timer_fires_at_its_time() {
         let wake = Wake::new().unwrap();
@@ -131,9 +134,12 @@ mod tests {
             // SAFETY: one valid pollfd.
             unsafe { libc::poll(&raw mut poll, 1, ms) == 1 }
         };
-        wake.arm(Some(now() + Duration::from_millis(20))).unwrap();
+        wake.arm(Some(now() + Duration::from_secs(60))).unwrap();
         assert!(!readable(0), "not before its time");
+        let at = now() + Duration::from_millis(20);
+        wake.arm(Some(at)).unwrap();
         assert!(readable(2000), "at its time");
+        assert!(now() >= at, "and not before it");
         Wake::clear(&fd);
         assert!(!readable(0), "cleared");
         wake.arm(None).unwrap();
