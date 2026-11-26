@@ -491,6 +491,33 @@ pub fn clamp_scroll(offset: Offset, content: SizePx, viewport: SizePx, axis: Scr
     Offset { x, y }
 }
 
+/// The node `key` comes into view in the nearest vertical scroll holding it: that scroll's offset in `offsets` moves the
+/// least that shows the node whole (its top when it is taller than the view), as a GTK scrolled window follows the
+/// focused child. Only the offset changes; the caller lays out again. `true`: it moved.
+pub fn reveal(laid: &Laid, offsets: &mut ScrollOffsets, key: Key) -> bool {
+    let Some(&at) = laid.index.get(&key) else { return false };
+    let target = laid.items[at].rect;
+    let mut parent = laid.items[at].parent;
+    while let Some(p) = parent {
+        let item = &laid.items[p];
+        let scrolled = match (item.kind_tag, item.scroll_spec, item.content_size, item.scroll_viewport) {
+            (KindTag::Scroll, Some(spec), Some(content), Some(viewport)) if !matches!(spec.axis, ScrollAxis::Horizontal) && !spec.external => Some((spec, content, viewport)),
+            _ => None,
+        };
+        if let Some((spec, content, viewport)) = scrolled {
+            let view = item.inner;
+            let now = offsets.get(&item.key).copied().unwrap_or_default();
+            let shift = if target.y < view.y || target.h > view.h { target.y - view.y } else if target.y + target.h > view.y + view.h { target.y + target.h - (view.y + view.h) } else { 0 };
+            let wanted = clamp_scroll(Offset { x: now.x, y: now.y + shift }, content, viewport, spec.axis);
+            if wanted == now { return false; }
+            offsets.insert(item.key, wanted);
+            return true;
+        }
+        parent = item.parent;
+    }
+    false
+}
+
 /// Includes one row of overscan at each edge; builders can use it before creating nodes.
 pub fn visible_range(count: usize, row_h: i32, offset: i32, viewport: i32) -> Range<usize> {
     if row_h <= 0 || count == 0 || viewport <= 0 {

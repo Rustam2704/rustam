@@ -204,6 +204,14 @@ impl Dialog {
             _ => false,
         }
     }
+    /// The node of the settings page that has the keyboard (a prompt's field or a button of the page), for its scroll to
+    /// bring it into view (`Ui::dialog_reveal`); `None` in the other dialogs, which do not scroll, and on the page's
+    /// question or restore chooser.
+    pub fn focused_node(&self) -> Option<Key> {
+        let Dialog::Settings(page) = self else { return None };
+        if page.asking.is_some() || page.listing.is_some() || page.list_busy { return None; }
+        Some(page.field_focus().map_or_else(|| button_key(page.focus), field_n_key))
+    }
     /// A key press (the dialog takes every key: Esc cancels, Enter presses the focused button, Tab walks the buttons).
     pub fn key(&mut self, keysym: u32, unshifted: u32, mods: Modifiers, text: Option<&str>, cx: &mut Cx) -> Reaction {
         // A prompt of the settings is a text of lines: Enter, Up and Down are its own; Esc and Tab stay the dialog's.
@@ -606,6 +614,7 @@ impl Ui {
     pub(super) fn dialog_event(&mut self, ev: &crate::wl::input::InputEvent, cx: &mut Cx) -> bool {
         use crate::wl::input::InputEvent;
         if self.dialog.is_none() { return false; }
+        let before = self.dialog.as_ref().and_then(Dialog::focused_node);
         let reaction = match ev {
             InputEvent::Key { raw, keysym, unshifted, mods, text, pressed, .. } => {
                 // The release of a key the dialog took must not reach the terminal when the dialog is gone by then.
@@ -620,7 +629,15 @@ impl Ui {
             _ => return false,
         };
         if let Some(reaction) = reaction { self.dialog_reacted(reaction, cx); }
+        self.dialog_reveal(before, cx);
         true
+    }
+    /// The keyboard moved to another node of a scrolled dialog (Tab, a script's step): the dialog's scroll brings that
+    /// node into view (`rustam_tree::reveal`), as a GTK scrolled window follows its focused child, and the window is laid
+    /// out again. Only on the move: the owner's own scrolling afterwards is left as it is.
+    pub(super) fn dialog_reveal(&mut self, before: Option<Key>, cx: &mut Cx) {
+        let Some(now) = self.dialog.as_ref().and_then(Dialog::focused_node).filter(|now| Some(*now) != before) else { return };
+        if rustam_tree::reveal(&self.laid, &mut self.state.tree.scroll, now) { self.rebuild(cx); }
     }
     /// After every layout: the field with the keyboard keeps the scroll its text is drawn with (`caret::scroll`), so the next
     /// layout moves the text from where it is on screen; the input method is asked to stand at the caret of the same layout
