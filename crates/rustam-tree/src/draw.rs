@@ -27,7 +27,7 @@ fn node_at<'a>(root: &'a Node, path: &[usize]) -> Option<&'a Node> {
     Some(node)
 }
 
-fn chosen_fill(node: &Node, state: &TreeState) -> Option<Color> {
+fn chosen_fill(node: &Node, state: &TreeState, hover: Option<Key>) -> Option<Color> {
     let fills = node.style.fill.as_ref()?;
     Some(if node.behave.disabled {
         fills.disabled.unwrap_or(fills.normal)
@@ -35,7 +35,7 @@ fn chosen_fill(node: &Node, state: &TreeState) -> Option<Color> {
         fills.pressed.unwrap_or(fills.normal)
     } else if node.behave.selected {
         fills.selected.unwrap_or(fills.normal)
-    } else if state.hover == Some(node.key) {
+    } else if hover == Some(node.key) {
         fills.hover.unwrap_or(fills.normal)
     } else {
         fills.normal
@@ -58,7 +58,7 @@ pub fn resolve(laid: &mut Laid, root: &Node, state: &TreeState) {
         let Some(node) = node_at(root, &item.node) else {
             continue;
         };
-        item.fill = chosen_fill(node, state);
+        item.fill = chosen_fill(node, state, state.hover);
         item.opacity = node.style.opacity;
         item.behave = node.behave.clone();
         item.overlay = node.overlay;
@@ -90,39 +90,7 @@ pub fn resolve(laid: &mut Laid, root: &Node, state: &TreeState) {
         } else {
             None
         };
-        let mut hasher = DefaultHasher::new();
-        (item.kind_tag as u8).hash(&mut hasher);
-        item.fill.map(|c| [c.r, c.g, c.b, c.a]).hash(&mut hasher);
-        node.style.radius.to_bits().hash(&mut hasher);
-        node.style.opacity.to_bits().hash(&mut hasher);
-        item.round_clip.map(f32::to_bits).hash(&mut hasher);
-        (item.clip.x, item.clip.y, item.clip.w, item.clip.h).hash(&mut hasher);
-        item.dim.map(|c| [c.r, c.g, c.b, c.a]).hash(&mut hasher);
-        if let Some(stroke) = node.style.stroke {
-            [
-                stroke.color.r,
-                stroke.color.g,
-                stroke.color.b,
-                stroke.color.a,
-            ]
-            .hash(&mut hasher);
-            stroke.width.to_bits().hash(&mut hasher);
-        }
-        if let Some(line) = node.style.underline {
-            [line.color.r, line.color.g, line.color.b, line.color.a].hash(&mut hasher);
-            line.width.to_bits().hash(&mut hasher);
-        }
-        // The leaf's Debug representation covers nested text spans and image sources.
-        match &node.kind {
-            Kind::Leaf(Leaf::Anim(spec)) => {
-                spec.asset.hash(&mut hasher);
-                spec.running.hash(&mut hasher);
-            }
-            Kind::Leaf(Leaf::Term(spec)) => spec.id.hash(&mut hasher),
-            Kind::Leaf(leaf) => format!("{leaf:?}").hash(&mut hasher),
-            _ => {}
-        }
-        item.paint_hash = hasher.finish();
+        item.paint_hash = paint_hash(item, node);
     }
     if let Some(index) = state
         .overlays
@@ -151,6 +119,52 @@ pub fn resolve(laid: &mut Laid, root: &Node, state: &TreeState) {
             }
         }
     }
+    // The hover is what lies under the pointer in this layout, not in the last one the pointer moved over: a node that came
+    // under a still pointer (a toast, a menu, the row a wheel step brought, a button of a rebuilt bar) is lit at once.
+    laid.hover = crate::input::hover_in(laid, state);
+    if laid.hover != state.hover {
+        for key in [state.hover, laid.hover].into_iter().flatten() {
+            let Some(index) = laid.index.get(&key).copied() else { continue };
+            let Some(node) = node_at(root, &laid.items[index].node) else { continue };
+            let item = &mut laid.items[index];
+            if matches!(item.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb) {
+                continue;
+            }
+            item.fill = chosen_fill(node, state, laid.hover);
+            item.paint_hash = paint_hash(item, node);
+        }
+    }
+}
+
+/// What the item draws, as one number: a layout that keeps it keeps the item's pixels (`diff`).
+fn paint_hash(item: &Item, node: &Node) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (item.kind_tag as u8).hash(&mut hasher);
+    item.fill.map(|c| [c.r, c.g, c.b, c.a]).hash(&mut hasher);
+    node.style.radius.to_bits().hash(&mut hasher);
+    node.style.opacity.to_bits().hash(&mut hasher);
+    item.round_clip.map(f32::to_bits).hash(&mut hasher);
+    (item.clip.x, item.clip.y, item.clip.w, item.clip.h).hash(&mut hasher);
+    item.dim.map(|c| [c.r, c.g, c.b, c.a]).hash(&mut hasher);
+    if let Some(stroke) = node.style.stroke {
+        [stroke.color.r, stroke.color.g, stroke.color.b, stroke.color.a].hash(&mut hasher);
+        stroke.width.to_bits().hash(&mut hasher);
+    }
+    if let Some(line) = node.style.underline {
+        [line.color.r, line.color.g, line.color.b, line.color.a].hash(&mut hasher);
+        line.width.to_bits().hash(&mut hasher);
+    }
+    // The leaf's Debug representation covers nested text spans and image sources.
+    match &node.kind {
+        Kind::Leaf(Leaf::Anim(spec)) => {
+            spec.asset.hash(&mut hasher);
+            spec.running.hash(&mut hasher);
+        }
+        Kind::Leaf(Leaf::Term(spec)) => spec.id.hash(&mut hasher),
+        Kind::Leaf(leaf) => format!("{leaf:?}").hash(&mut hasher),
+        _ => {}
+    }
+    hasher.finish()
 }
 
 fn visible(item: &Item) -> RectPx {
