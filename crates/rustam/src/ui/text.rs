@@ -209,9 +209,13 @@ pub fn text_key(spec: &TextSpec, width: Option<i32>, scale120: u32) -> u64 {
 }
 
 /// Measurements remembered by (text, style, width, scale) (`text_key`); owned by the Ui so it
-/// outlives single layouts. Oldest entries leave first once the limit is reached.
+/// outlives single layouts. Oldest entries leave first once the limit is reached. `handed`: the layouts of wrapped texts made to
+/// measure them, by `text_key`, for the painter to take (`LaidTexts::adopt`): a paragraph of the reader coming into the view was
+/// laid out twice on the loop thread, once for its height and once for its paint (each of its words placed again).
 #[derive(Default)]
-pub struct MeasureCache { inner: RefCell<(HashMap<u64, SizePx>, VecDeque<u64>)> }
+pub struct MeasureCache { inner: RefCell<(HashMap<u64, SizePx>, VecDeque<u64>)>, handed: RefCell<VecDeque<(u64, Lines)>> }
+/// How many measured layouts wait for the painter: more than the paragraphs one layout of the reader measures.
+const HANDED_LIMIT: usize = 64;
 
 /// The texts as the painter laid them out (`layout`), by `text_key`, with the bottom of each piece's line: owned by the Ui
 /// so a paint reuses the layout of the paint before. A text that did not change is not laid out again (each of its words was
@@ -237,6 +241,16 @@ impl LaidTexts {
     /// How many layouts the painter has made (a text that was kept is not counted again).
     #[cfg(test)]
     pub fn made(&self) -> u64 { self.made }
+    /// Takes the layouts the measures made since the last paint (`MeasureCache::handed`): the paint draws them as they are.
+    pub fn adopt(&mut self, cache: &MeasureCache) {
+        for (key, lines) in cache.handed.borrow_mut().drain(..) {
+            if self.laid.contains_key(&key) { continue; }
+            if self.order.len() >= LAID_LIMIT && let Some(old) = self.order.pop_front() { self.laid.remove(&old); }
+            let bottoms = line_bottoms(&lines);
+            self.order.push_back(key);
+            self.laid.insert(key, (lines, bottoms));
+        }
+    }
 }
 /// The bottom of each piece's line, device pixels inside the text: the top of the next line, the text's height for the last.
 fn line_bottoms(lines: &Lines) -> Vec<i32> {
@@ -264,7 +278,13 @@ impl Measure for TextMeasure<'_> {
         if !self.cx.can_measure() { return layout(spec, max_width_px, scale120, |s, st| self.cx.measure_text(s, st)).size; }
         let key = text_key(spec, max_width_px, scale120);
         if let Some(size) = self.cache.inner.borrow().0.get(&key) { return *size; }
-        let measured = layout(spec, max_width_px, scale120, |s, st| self.cx.measure_text(s, st)).size;
+        let lines = layout(spec, max_width_px, scale120, |s, st| self.cx.measure_text(s, st));
+        let measured = lines.size;
+        if spec.wrap {
+            let mut handed = self.cache.handed.borrow_mut();
+            if handed.len() >= HANDED_LIMIT { handed.pop_front(); }
+            handed.push_back((key, lines));
+        }
         let mut cache = self.cache.inner.borrow_mut();
         if cache.1.len() >= CACHE_LIMIT && let Some(old) = cache.1.pop_front() { cache.0.remove(&old); }
         cache.1.push_back(key); cache.0.insert(key, measured);
@@ -390,5 +410,24 @@ mod tests {
         assert_eq!(cache.len(), 2);
         for i in 0..CACHE_LIMIT + 50 { m.text(&spec(&format!("t{i}"), false, true), Some(100), 120); }
         assert!(cache.len() <= CACHE_LIMIT);
+    }
+    /// A wrapped text laid out to measure it is painted with that layout: the painter takes it and lays out nothing again (a
+    /// reader's paragraph coming into the view was laid out twice on the loop thread).
+    #[test]
+    fn a_text_measured_is_painted_as_laid_for_the_measure() {
+        use std::{cell::RefCell, path::Path, rc::Rc};
+        if !Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let cx = Cx::with_text(Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, std::time::Instant::now());
+        let cache = MeasureCache::default();
+        let long = spec(&"many words of a long paragraph ".repeat(200), true, false);
+        let size = TextMeasure::new(&cx, &cache).text(&long, Some(400), 120);
+        let mut laid = LaidTexts::default();
+        laid.adopt(&cache);
+        let (lines, _) = laid.get(&long, Some(400), 120, || panic!("the measured text is laid out again"));
+        assert_eq!((lines.size, laid.made()), (size, 0));
+        // Handed over once: the measure keeps no layout for a second paint, and what waits stays bounded.
+        assert!(cache.handed.borrow().is_empty());
+        for i in 0..HANDED_LIMIT + 10 { TextMeasure::new(&cx, &cache).text(&spec(&format!("w{i} x"), true, false), Some(400), 120); }
+        assert_eq!(cache.handed.borrow().len(), HANDED_LIMIT);
     }
 }

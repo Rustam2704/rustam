@@ -1044,6 +1044,8 @@ impl Content for Ui {
     fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]) {
         let rects: Vec<RectPx> = damage.iter().copied().map(tree_rect).collect();
         let pane = self.pane.as_mut().map(|open| (open.tree_id, &mut open.pane));
+        // The texts the layout laid out to measure them are drawn as laid, not laid out again.
+        self.painted.adopt(&self.measures);
         let mut painter = CanvasPainter::new(canvas, &mut self.players, pane, Some(&mut self.usage.picture)).with_icons(&mut self.icons).with_thumbs(self.reader.thumbs()).with_card_screen(self.card_screen.pixmap()).with_laid(&mut self.painted);
         paint(&self.laid, &self.root, &rects, &mut painter);
     }

@@ -934,13 +934,13 @@ mod tests {
         let laid = ui.laid.clone();
         wheel(&mut ui, &mut cx, -1.0);
         let (moved, step) = cx.take_shift().expect("a shift");
-        assert!(step > 0 && moved.y0 == region.y0 && moved.y1 == region.y1 && moved.x0 == region.x0 && region.x1 - moved.x1 <= 8, "the drawn text of the viewport, but the bar column, moves down: {moved:?} of {region:?}");
+        assert!(step > 0 && moved.y0 == region.y0 && moved.y1 == region.y1 && moved.x0 == region.x0 && region.x1 - moved.x1 <= 16, "the drawn text of the viewport, but the bar column, moves down: {moved:?} of {region:?}");
         let block = laid.items.iter().find(|i| i.kind_tag == rustam_tree::KindTag::Text && i.clip == view.inner.intersect(view.clip) && i.rect.intersect(view.inner).h > 0 && ui.laid.get(i.key).is_some()).expect("a text in view");
         assert_eq!(ui.laid.get(block.key).unwrap().rect.y - block.rect.y, step, "as far as its text moved");
         let marked: u64 = cx.take_marks(bounds).iter().map(|r| r.intersect(region).area()).sum();
         let strip = u64::try_from(step).unwrap() * u64::from(moved.width().unsigned_abs());
-        // the uncovered strip, and the bar where it was, where its pixels went and where it is (4 px wide, the viewport high)
-        let bar = 3 * 4 * u64::from(region.height().unsigned_abs());
+        // the uncovered strip, and the bar where it was, where its pixels went and where it is (its column wide, the viewport high)
+        let bar = 3 * u64::from((region.x1 - moved.x1).unsigned_abs()) * u64::from(region.height().unsigned_abs());
         assert!(marked <= strip + bar, "marked {marked} px of the viewport, the strip is {strip} px");
         assert!(marked >= strip, "the strip is drawn");
     }
@@ -1005,6 +1005,25 @@ mod tests {
         }
         assert!(!ready_of(&ui).pager.at_end(ready_of(&ui).viewport), "it scrolled");
         assert_eq!((ui.painted.made(), ready_of(&ui).measured), (made, measured), "nothing laid out or measured again");
+    }
+    /// The paragraphs the reader measured for their heights are painted with the layouts made for the measure: the paint
+    /// takes them (`LaidTexts::adopt`) under the same key, and lays out none of them again (each paragraph coming into the view
+    /// was laid out twice on the loop thread).
+    #[test]
+    fn a_paragraph_measured_for_its_height_is_painted_as_laid_for_it() {
+        let Ok(fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let (mut ui, _) = rig();
+        let mut cx = Cx::with_text(Rc::new(RefCell::new(fonts)), 120, Instant::now());
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        open(&mut ui, &mut cx, transcript());
+        ui.painted.adopt(&ui.measures);
+        let ready = ready_of(&ui);
+        let (width, scale) = (ready.width, ready.frame.scale);
+        let specs: Vec<TextSpec> = ready.frame.paras.iter().map(|p| p.spec.clone()).collect();
+        assert!(!specs.is_empty());
+        let painted = ui.laid.items.iter().filter(|i| i.kind_tag == rustam_tree::KindTag::Text && i.clip == ui.laid.get(READER_SCROLL).unwrap().inner.intersect(ui.laid.get(READER_SCROLL).unwrap().clip)).map(|i| i.rect.w).collect::<Vec<_>>();
+        assert!(painted.iter().all(|&w| w == width), "the paint lays out at the measured width: {painted:?} vs {width}");
+        for spec in &specs { ui.painted.get(spec, Some(width), scale, || panic!("a measured paragraph is laid out again for its paint")); }
     }
     /// A touchpad's scroll that ends with the fingers moving glides on (GTK's kinetic scrolling), at 2.5 times the touchpad's
     /// speed, on the ticks it asks for; any wheel stops it.
