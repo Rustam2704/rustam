@@ -311,31 +311,47 @@ const GENERATION: usize = 4096;
 /// while fewer than `N` others were used since its own last use, and at most `2 N` are kept. The caches of the window's
 /// texts (`Kept`, `LaidTexts`, `Fonts::runs`): a queue by first use, or a clear when full, threw out the texts every frame
 /// asks for (the window's own labels, met first) when new ones came, and the next frame made them again.
-pub(crate) struct Recent<K, V, const N: usize, S = Ids> { now: HashMap<K, V, S>, before: HashMap<K, V, S> }
+/// A value may have a weight (`put_weighed`: the bytes of a drawn piece, `Fonts::pictures`): a generation is also full when
+/// its weights would pass `most` (`weighed`), so at most `2 most` are kept (and the one value heavier than that alone).
+pub(crate) struct Recent<K, V, const N: usize, S = Ids> { now: HashMap<K, (V, usize), S>, before: HashMap<K, (V, usize), S>, weights: (usize, usize), most: usize }
 impl<K, V, const N: usize, S: Default> Default for Recent<K, V, N, S> {
-    fn default() -> Self { Self { now: HashMap::default(), before: HashMap::default() } }
+    fn default() -> Self { Self { now: HashMap::default(), before: HashMap::default(), weights: (0, 0), most: usize::MAX } }
 }
 impl<K: Hash + Eq, V, const N: usize, S: std::hash::BuildHasher + Default> Recent<K, V, N, S> {
+    /// Values with weights: a generation holds `N` values and at most `most` of weight.
+    pub(crate) fn weighed(most: usize) -> Self { Self { most, ..Self::default() } }
     /// The value kept for `key`, now the latest used.
     pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
-        if self.now.contains_key(key) { return self.now.get(key); }
-        let (key, value) = self.before.remove_entry(key)?;
-        Some(self.put(key, value))
+        if self.now.contains_key(key) { return self.now.get(key).map(|(v, _)| v); }
+        let (key, (value, weight)) = self.before.remove_entry(key)?;
+        self.weights.1 -= weight;
+        Some(self.put_weighed(key, value, weight))
     }
     /// Keep `value` for `key` as the latest used.
-    pub(crate) fn put(&mut self, key: K, value: V) -> &V {
-        if self.now.len() >= N && !self.now.contains_key(&key) { self.before = std::mem::take(&mut self.now); }
-        self.before.remove(&key);
-        self.now.entry(key).insert_entry(value).into_mut()
+    pub(crate) fn put(&mut self, key: K, value: V) -> &V { self.put_weighed(key, value, 0) }
+    /// Keep `value` of weight `weight` for `key` as the latest used.
+    pub(crate) fn put_weighed(&mut self, key: K, value: V, weight: usize) -> &V {
+        if !self.now.contains_key(&key) && !self.now.is_empty() && (self.now.len() >= N || self.weights.0.saturating_add(weight) > self.most) {
+            self.before = std::mem::take(&mut self.now);
+            self.weights = (0, self.weights.0);
+        }
+        if let Some((_, gone)) = self.before.remove(&key) { self.weights.1 -= gone; }
+        if let Some((_, old)) = self.now.get(&key) { self.weights.0 -= old; }
+        self.weights.0 += weight;
+        &self.now.entry(key).insert_entry((value, weight)).into_mut().0
     }
     /// The value kept for `key`, now the latest used; made with `make` when none is kept.
     pub(crate) fn get_or_put(&mut self, key: K, make: impl FnOnce() -> V) -> &V {
-        if self.now.contains_key(&key) { return &self.now[&key]; }
-        let value = self.before.remove(&key).unwrap_or_else(make);
-        self.put(key, value)
+        if self.now.contains_key(&key) { return &self.now[&key].0; }
+        let (value, weight) = self.before.remove(&key).unwrap_or_else(|| (make(), 0));
+        self.weights.1 -= weight;
+        self.put_weighed(key, value, weight)
     }
     pub(crate) fn contains(&self, key: &K) -> bool { self.now.contains_key(key) || self.before.contains_key(key) }
-    pub(crate) fn clear(&mut self) { self.now.clear(); self.before.clear(); }
+    pub(crate) fn clear(&mut self) { self.now.clear(); self.before.clear(); self.weights = (0, 0); }
+    /// The weight of the values kept.
+    #[cfg(test)]
+    pub(crate) fn weight(&self) -> usize { self.weights.0 + self.weights.1 }
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize { self.now.len() + self.before.len() }
 }
