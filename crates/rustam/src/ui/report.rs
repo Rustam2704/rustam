@@ -52,6 +52,9 @@ fn closed_key() -> Key { Key::from_text("report-closed") }
 /// The dot of the button while the session has a report the owner has not seen.
 pub fn dot_key() -> Key { button_key().child_text("dot") }
 
+/// What the journal says of a session: the Claude Code conversation it ran and the folder it ran in.
+type Journaled = (Option<String>, Option<String>);
+
 /// Opens a link's target; the window's spawns `xdg-open`.
 type Opener = Box<dyn FnMut(&str)>;
 
@@ -80,7 +83,7 @@ pub struct Reports {
     /// What the journal says of a session whose reports lack their origin (the conversation it ran, the folder it ran
     /// in): asked once per session; `None` while the answer is awaited. Only for reports written before they carried
     /// their origin, while the journal still has the session.
-    journal: HashMap<String, Option<(Option<String>, Option<String>)>>,
+    journal: HashMap<String, Option<Journaled>>,
     /// The reports whose completed origin was sent to the worker this run (each is sent once).
     completing: BTreeSet<(String, String)>,
     /// The sessions with a report whose origin the window has not completed yet.
