@@ -68,10 +68,11 @@ pub struct Reports {
     lists: BTreeMap<String, Vec<Report>>,
     /// The sessions the panel is open for.
     opened: BTreeSet<String>,
-    /// (report id, section) whose fold is the other way than its `open`.
-    flipped: BTreeSet<(String, usize)>,
-    /// The archived reports the owner unfolded.
-    expanded: BTreeSet<String>,
+    /// (session, report id, section) whose fold is the other way than its `open`: by the session and the id, as the
+    /// reports are, so two sessions' reports of the same millisecond do not share it.
+    flipped: BTreeSet<(String, String, usize)>,
+    /// The archived reports the owner unfolded (session, report id).
+    expanded: BTreeSet<(String, String)>,
     /// The sessions whose «Archive» is unfolded.
     archive: BTreeSet<String>,
     /// The sessions whose band «From closed tabs» is unfolded.
@@ -117,8 +118,8 @@ impl Reports {
         if self.list(&session) == fresh.as_slice() { return None; }
         let news: Vec<String> = if start { Vec::new() } else { fresh.iter().filter(|r| !old.contains_key(&r.id)).map(|r| r.id.clone()).collect() };
         let ids: BTreeSet<&str> = fresh.iter().map(|r| r.id.as_str()).collect();
-        self.flipped.retain(|(id, _)| ids.contains(id.as_str()) || !old.contains_key(id));
-        self.expanded.retain(|id| ids.contains(id.as_str()) || !old.contains_key(id));
+        self.flipped.retain(|(s, id, _)| *s != session || ids.contains(id.as_str()) || !old.contains_key(id));
+        self.expanded.retain(|(s, id)| *s != session || ids.contains(id.as_str()) || !old.contains_key(id));
         if fresh.iter().any(|r| !r.input.origin.as_ref().is_some_and(Origin::done)) { self.unchecked.insert(session.clone()); } else { self.unchecked.remove(&session); }
         if fresh.is_empty() { self.lists.remove(&session); } else { self.lists.insert(session, fresh); }
         Some(news)
@@ -168,15 +169,15 @@ impl Reports {
     fn remove(&mut self, session: &str, id: &str) {
         self.job(Job::Remove(session.to_owned(), id.to_owned()));
         if let Some(list) = self.lists.get_mut(session) { list.retain(|r| r.id != id); if list.is_empty() { self.lists.remove(session); } }
-        self.flipped.retain(|(r, _)| r != id);
-        self.expanded.remove(id);
+        self.flipped.retain(|(s, r, _)| s != session || r != id);
+        self.expanded.remove(&(session.to_owned(), id.to_owned()));
     }
     /// The session's unit is gone: its folder goes with what is in it.
     fn section_open(&self, report: &Report, s: usize) -> bool {
-        report.input.sections.get(s).is_some_and(|sec| sec.open) != self.flipped.contains(&(report.id.clone(), s))
+        report.input.sections.get(s).is_some_and(|sec| sec.open) != self.flipped.contains(&(report.session.clone(), report.id.clone(), s))
     }
-    fn flip(&mut self, id: &str, s: usize) {
-        let key = (id.to_owned(), s);
+    fn flip(&mut self, session: &str, id: &str, s: usize) {
+        let key = (session.to_owned(), id.to_owned(), s);
         if !self.flipped.remove(&key) { self.flipped.insert(key); }
     }
     /// The report at place `r` of the panel (0: the newest).
@@ -184,7 +185,7 @@ impl Reports {
     /// A report is in the archive: any but the newest.
     fn archived(&self, session: &str, id: &str) -> bool { self.list(session).last().is_some_and(|r| r.id != id) }
     /// A report's sections show: the newest always, an archived one while unfolded.
-    fn unfolded(&self, session: &str, id: &str) -> bool { !self.archived(session, id) || self.expanded.contains(id) }
+    fn unfolded(&self, session: &str, id: &str) -> bool { !self.archived(session, id) || self.expanded.contains(&(session.to_owned(), id.to_owned())) }
     fn open_link(&mut self, target: &str) {
         if let Some(opener) = self.opener.as_mut() { opener(target); return; }
         let target = expand_home(target);
@@ -775,7 +776,7 @@ impl Ui {
         let archive = r.archive.contains(session);
         let closed = if r.closed_open.contains(session) { self.closed_reports(session) } else { Vec::new() };
         r.list(session).iter()
-            .filter(|x| !r.archived(session, &x.id) || archive && r.expanded.contains(&x.id))
+            .filter(|x| !r.archived(session, &x.id) || archive && r.expanded.contains(&(x.session.clone(), x.id.clone())))
             .chain(closed.into_iter().filter(|x| r.unfolded(&x.session, &x.id)))
             .flat_map(|x| x.input.sections.iter().enumerate().filter(|(s, _)| r.section_open(x, *s)).flat_map(|(_, sec)| sec.images.iter().map(PathBuf::from)))
             .collect()
@@ -904,11 +905,12 @@ impl Ui {
         for (session, id, sections) in &reports {
             if key == remove_key(id) { self.reports.remove(session, id); return Some(true); }
             if key == title_key(id) && self.reports.archived(session, id) {
-                if !self.reports.expanded.remove(id) { self.reports.expanded.insert(id.clone()); }
+                let key = (session.clone(), id.clone());
+                if !self.reports.expanded.remove(&key) { self.reports.expanded.insert(key); }
                 return Some(true);
             }
             for s in 0..*sections {
-                if key == heading_key(id, s) { self.reports.flip(id, s); return Some(true); }
+                if key == heading_key(id, s) { self.reports.flip(session, id, s); return Some(true); }
                 let images = self.reports.list(session).iter().find(|r| &r.id == id).and_then(|r| r.input.sections.get(s)).map(|sec| sec.images.clone()).unwrap_or_default();
                 if let Some(i) = super::gallery::hit(images_key(id, s), key, images.len()) {
                     self.gallery_open(images.into_iter().map(PathBuf::from).collect(), i, cx);
@@ -945,7 +947,7 @@ impl Ui {
                 self.take_reports(cx);
                 true
             }
-            Step::Section(r, s) => match id_at(self, r) { Some(id) => { self.reports.flip(&id, s); true } None => false },
+            Step::Section(r, s) => match id_at(self, r) { Some(id) => { self.reports.flip(&session, &id, s); true } None => false },
             Step::Archive => self.report_click(archive_key(), cx).unwrap_or(false),
             Step::Unfold(r) => match id_at(self, r) { Some(id) => self.report_click(title_key(&id), cx).unwrap_or(false), None => false },
             Step::Remove(r) => match id_at(self, r) { Some(id) => { self.reports.remove(&session, &id); true } None => false },
@@ -1000,6 +1002,26 @@ mod tests {
         id
     }
     fn laid(r: &Rig, key: Key) -> bool { r.ui.laid.get(key).is_some() }
+    /// w11-glyphs: two sessions' reports with the same id (written in the same millisecond) each keep their own fold of
+    /// a section and their own unfolding in the archive, and «×» of one leaves the other's: the folds are kept by session
+    /// and id, as the reports are.
+    #[test]
+    fn two_sessions_reports_of_one_id_keep_their_own_folds() {
+        let mut reports = Reports::default();
+        let of = |session: &str, id: &str| Report { session: session.into(), id: id.into(), input: input("Same"), read: true };
+        for s in ["s1", "s4"] { reports.lists.insert(s.into(), vec![of(s, "1000"), of(s, "2000")]); }
+        reports.flip("s1", "2000", 0);
+        assert!(!reports.section_open(&of("s1", "2000"), 0), "the flipped section folds");
+        assert!(reports.section_open(&of("s4", "2000"), 0), "the other session's report of that id keeps its own");
+        assert!(reports.archived("s1", "1000") && !reports.unfolded("s1", "1000") && !reports.unfolded("s4", "1000"));
+        reports.expanded.insert(("s1".into(), "1000".into()));
+        assert!(reports.unfolded("s1", "1000") && !reports.unfolded("s4", "1000"), "unfolded in the archive of its own session only");
+        reports.flip("s4", "2000", 1);
+        reports.remove("s1", "2000");
+        assert!(reports.section_open(&of("s4", "2000"), 1) != input("Same").sections[1].open, "«×» of s1's report keeps s4's fold");
+        reports.remove("s1", "1000");
+        assert_eq!(reports.expanded.len(), 0);
+    }
     /// A journal that has a record of each named session, with the conversations it learned at their times; the
     /// sessions it was asked of.
     fn journal(r: &mut Rig, known: Vec<(&'static str, Vec<(SystemTime, &'static str)>)>) -> Opened {
