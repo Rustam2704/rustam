@@ -542,7 +542,7 @@ impl Ui {
         // The reader of a conversation whose session has reports: «Reports» stands in the reader's own bar.
         let head = self.reader_head().map(|mut head| { if self.reader_session().is_some() { head.buttons = std::mem::take(&mut ask_button); } head });
         let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button };
-        let mut tree = menu::wrap(view_with(&self.model, &self.state, self.reader.node(&self.state, head.as_ref()).or_else(|| self.overview_node()), chrome), self.menu.as_ref(), &self.state.tree.scroll, self.state.viewport, self.state.scale120);
+        let mut tree = menu::wrap_lit(view_with(&self.model, &self.state, self.reader.node(&self.state, head.as_ref()).or_else(|| self.overview_node()), chrome), self.menu.as_ref());
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
         tree.children.extend(self.icon_branch());
@@ -561,6 +561,8 @@ impl Ui {
         // "Empty the hub trash?" over the settings page (the old hub's `AlertDialog` over its Settings dialog).
         tree.children.extend(self.dialog.as_ref().and_then(|d| settings_dialog::question_branch(d, self.state.viewport, self.state.scale120)));
         tree.children.extend(over);
+        // The open menu over every other popup and over a dialog (a field's menu opens on a dialog's field).
+        tree.children.extend(self.menu.as_ref().map(|m| menu::over(m, &self.state.tree.scroll, self.state.viewport, self.state.scale120)));
         // The tooltip over everything.
         tree.children.extend(self.tip.branch(self.state.scale120));
         tree
@@ -845,6 +847,12 @@ impl Ui {
         // An open menu takes the keyboard whole (Esc closes it) and the pointer: nothing goes through it to the terminal
         // or to the window's own key combinations. A right button outside it closes it and goes on to open the next one.
         // An open dialog takes the keyboard and the input method whole, and the pointer too (see `dialog.rs`).
+        // A field's menu over a dialog is over it: it takes the input before the dialog (Esc closes the menu, not the dialog).
+        if self.dialog.is_some() && self.menu.is_some() {
+            let gate = node_host::open_menu_input(&mut self.menu, &mut self.state.tree, &self.laid, &ev, self.state.scale120);
+            if gate.changed { self.rebuild(cx); }
+            if gate.taken { return; }
+        }
         if self.dialog_event(&ev, cx) { return; }
         // A window combination goes through an open popup (a menu, the account and usage popups, the icon, move and quick
         // reference choosers), as the old hub's application accelerators went through its GTK popovers: they are children
