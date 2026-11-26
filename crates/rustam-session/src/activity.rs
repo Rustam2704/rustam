@@ -1,35 +1,44 @@
 //! Whether the program is at work now, for a program that does not tell its own status (owner 26.11, TASK.md 39:
-//! the blue of work only while work is known to go on; at rest a session reads as waiting for the owner).
+//! the blue of work only while work is known to go on; at rest a session reads as waiting for the owner), and, for a
+//! shell, which command holds its terminal.
 //!
-//! - A shell works while the terminal runs a command: the terminal's foreground process group is not the shell's own.
-//!   The session looks at it when something happens on the terminal — output, and once `LINE_SETTLE` after a line the
-//!   owner sent (a command that writes nothing starts after its line was echoed). A shell takes the terminal back
-//!   before it writes its prompt, so the prompt's output finds it at rest. The name of the command that holds the
-//!   terminal (its group leader's `comm`) goes with the work, so the window can say what runs.
-//! - Claude Code tells its own status (its hooks and OSC 7501): nothing is said for it.
-//! - Any other program works while it writes output, and rests once it has been quiet for `QUIET`: one deadline, moved
-//!   by later output when it comes due.
+//! The work (the dot, lead's decision w10-dot2) is the same for every program but Claude Code:
+//! - output is work, and a quiet spell of `QUIET` is rest: one deadline, moved by later output when it comes due. So a
+//!   loop of short commands that write stays at work, and a program that waits for input (`cat`, `less`, `ssh`, a REPL)
+//!   rests once it has drawn itself. A command that writes nothing (`sleep 60`) reads as at rest: the accepted cost.
+//! - the echo of the owner's own typing is not work: output that comes within `ECHO` of the owner's input and is no
+//!   longer than the input can echo (`echo_room`).
+//! - a shell's OSC 133 marks are taken at their word: `C` (the command starts) is work; `D` (it ended), `A` and `B` (the
+//!   prompt) are rest at once, and what the shell writes until the next `C` is its prompt and line editing, not work.
+//! - Claude Code tells its own status (its hooks and OSC 7501): nothing is said for it. Codex's OSC 7501 is read first
+//!   by the window.
 //!
-//! A program that tells its status itself (OSC 7501, Codex) is taken at its word by the window, which reads that first.
+//! The command a shell runs (its second line, w9-fix) is the terminal's foreground process group, named by its leader:
+//! looked at `LINE_SETTLE` after a line the owner sent (a command that writes nothing takes the terminal after its line
+//! was echoed) and whenever the work starts or ends, so the name changes with the work, not with every chunk of output.
+//! The name and the dot may differ on purpose: "running cat" beside a dot at rest is `cat` waiting for input.
 use std::time::{Duration, Instant};
 
-/// How long a program that tells nothing must be quiet to read as at rest.
+/// How long a program must be quiet to read as at rest.
 pub const QUIET: Duration = Duration::from_secs(2);
-/// How long after a line sent to a shell its command has had to take the terminal: the one look that finds a
-/// command which writes nothing.
+/// How long after the owner's input its echo is expected.
+pub const ECHO: Duration = Duration::from_millis(500);
+/// How long after a line sent to a shell its command has had to take the terminal: the one look that names a command
+/// which writes nothing.
 pub const LINE_SETTLE: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// The foreground process group tells.
+    /// The foreground process group names its command.
     Shell,
     /// The program tells its own status: the session says nothing.
     Claude,
-    /// The output tells.
+    /// Any other program.
     Output,
 }
 impl Kind {
-    /// The kind of the program by its name (the file name of the command) and the launch's `--claude`.
+    /// The kind of the program by its name (the file name of the command) and the launch's `--claude`: only to leave
+    /// Claude Code to its own status and to name a shell's command; the work is the same for the rest.
     pub fn of(program_name: &str, claude: bool) -> Self {
         let name = program_name.strip_prefix('-').unwrap_or(program_name);
         if claude || name == "claude" { Self::Claude } else if rustam_proto::is_shell(name) { Self::Shell } else { Self::Output }
@@ -48,34 +57,78 @@ pub enum Holder {
     Forked(String),
 }
 
+/// A shell's OSC 133 mark: where its command starts, or where its prompt is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark { Command, Prompt }
+/// The marks in the output, also one cut between two reads.
+#[derive(Debug, Default)]
+struct Marks { carry: Vec<u8> }
+impl Marks {
+    const LEAD: &[u8] = b"\x1b]133;";
+    /// The last mark in `bytes` (with what was left of the read before).
+    fn last(&mut self, bytes: &[u8]) -> Option<Mark> {
+        let mut seen = std::mem::take(&mut self.carry);
+        seen.extend_from_slice(bytes);
+        let mark = seen.windows(Self::LEAD.len() + 1).rev().find(|w| w.starts_with(Self::LEAD)).and_then(|w| match w[Self::LEAD.len()] {
+            b'C' => Some(Mark::Command),
+            b'A' | b'B' | b'D' => Some(Mark::Prompt),
+            _ => None,
+        });
+        // Shorter than a whole mark: no mark is read twice.
+        self.carry = seen[seen.len().saturating_sub(Self::LEAD.len())..].to_vec();
+        mark
+    }
+}
+
 #[derive(Debug)]
 pub struct Activity {
     kind: Kind,
     working: bool,
-    /// The command that holds a shell's terminal while it works.
-    command: Option<String>,
-    /// The last output of an `Output` program.
+    /// The last output that was work, while the work goes on.
     last_output: Option<Instant>,
+    /// How many more bytes of output can be the echo of the owner's input, and until when.
+    echo: usize,
+    echo_until: Option<Instant>,
+    marks: Marks,
+    /// The shell said its prompt is up (OSC 133) and no command started since.
+    at_prompt: bool,
+    /// The command that holds a shell's terminal, by name when known (`None` inside: no name).
+    held: Option<Option<String>>,
     /// The one look at a shell's terminal asked for after a line, or after a fork of the shell was found.
     look_at: Option<Instant>,
+    /// The look is due.
+    look_due: bool,
     /// A fork of the shell has had its one more look since the last line: the name it still has is its own.
     fork_looked: bool,
+    /// What the observers were last told.
+    told: rustam_proto::Activity,
 }
 impl Activity {
-    pub fn new(kind: Kind) -> Self { Self { kind, working: false, command: None, last_output: None, look_at: None, fork_looked: false } }
+    pub fn new(kind: Kind) -> Self {
+        Self { kind, working: false, last_output: None, echo: 0, echo_until: None, marks: Marks::default(), at_prompt: false,
+            held: None, look_at: None, look_due: false, fork_looked: false, told: rustam_proto::Activity { working: false, command: None } }
+    }
     /// What the window is told in `Welcome`: `None` for a program that tells its own status.
-    pub fn now(&self) -> Option<rustam_proto::Activity> { (self.kind != Kind::Claude).then(|| self.told()) }
-    /// Output came at `now`; `holder` tells who holds the terminal (asked only for a shell). The new state when it
-    /// changed.
-    pub fn output(&mut self, now: Instant, holder: impl FnOnce() -> Holder) -> Option<rustam_proto::Activity> {
-        match self.kind {
-            Kind::Claude => None,
-            Kind::Shell => self.held(holder(), now),
-            Kind::Output => { self.last_output = Some(now); self.set(true, None) }
+    pub fn now(&self) -> Option<rustam_proto::Activity> { (self.kind != Kind::Claude).then(|| self.told.clone()) }
+    /// Whether a command holds a shell's terminal (as last looked at).
+    pub fn holds(&self) -> bool { self.held.is_some() }
+    /// The program wrote `bytes` at `now`. What changed is told by `news`.
+    pub fn output(&mut self, bytes: &[u8], now: Instant) {
+        if self.kind == Kind::Claude || bytes.is_empty() { return; }
+        match self.marks.last(bytes) {
+            Some(Mark::Command) => { self.at_prompt = false; self.work(now); }
+            Some(Mark::Prompt) => { self.at_prompt = true; self.rest(); }
+            None if self.at_prompt => (),
+            None if self.echo_until.is_some_and(|t| now <= t) && bytes.len() <= self.echo => self.echo -= bytes.len(),
+            None => { self.echo = 0; self.work(now); }
         }
     }
-    /// The owner sent `bytes` to the program at `now`: a line to a shell asks for one look `LINE_SETTLE` later.
+    /// The owner (or a paste asked of the session) sent `bytes` to the program at `now`: room for its echo, and for a
+    /// line to a shell one look `LINE_SETTLE` later.
     pub fn input(&mut self, bytes: &[u8], now: Instant) {
+        if self.kind == Kind::Claude { return; }
+        self.echo = if self.echo_until.is_some_and(|t| now <= t) { self.echo } else { 0 } + echo_room(bytes);
+        self.echo_until = Some(now + ECHO);
         if self.kind == Kind::Shell && bytes.iter().any(|b| matches!(b, b'\r' | b'\n')) {
             self.look_at = Some(now + LINE_SETTLE);
             self.fork_looked = false;
@@ -83,52 +136,56 @@ impl Activity {
     }
     /// The time the session must look again, if any.
     pub fn deadline(&self) -> Option<Instant> {
-        match self.kind {
-            Kind::Claude => None,
-            Kind::Shell => self.look_at,
-            Kind::Output => self.last_output.filter(|_| self.working).map(|t| t + QUIET),
-        }
+        let quiet = self.last_output.filter(|_| self.working).map(|t| t + QUIET);
+        match (quiet, self.look_at) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) }
     }
-    /// The deadline came at `now`. The new state when it changed.
-    pub fn due(&mut self, now: Instant, holder: impl FnOnce() -> Holder) -> Option<rustam_proto::Activity> {
-        match self.kind {
-            Kind::Claude => None,
-            Kind::Shell => {
-                if self.look_at.is_some_and(|t| t <= now) { self.look_at = None; self.held(holder(), now) } else { None }
-            }
-            Kind::Output => {
-                if self.last_output.is_some_and(|t| t + QUIET <= now) { self.set(false, None) } else { None }
-            }
+    /// The deadline came at `now`. What changed is told by `news`.
+    pub fn due(&mut self, now: Instant) {
+        if self.look_at.is_some_and(|t| t <= now) { self.look_at = None; self.look_due = true; }
+        if self.last_output.is_some_and(|t| t + QUIET <= now) { self.rest(); }
+    }
+    /// What the observers have to hear after the output, input or deadline just taken: the new state when it changed.
+    /// A shell's terminal is looked at (`holder`) when a look is due or the work started or ended.
+    pub fn news(&mut self, now: Instant, holder: impl FnOnce() -> Holder) -> Option<rustam_proto::Activity> {
+        if self.kind == Kind::Claude { return None; }
+        if self.kind == Kind::Shell && (std::mem::take(&mut self.look_due) || self.working != self.told.working) {
+            self.look(holder(), now);
         }
+        let now_told = rustam_proto::Activity { working: self.working, command: self.held.clone().flatten() };
+        (now_told != self.told).then(|| { self.told = now_told.clone(); now_told })
     }
     /// The program ended: nothing works any more.
     pub fn ended(&mut self) -> Option<rustam_proto::Activity> {
         self.look_at = None;
-        if self.kind == Kind::Claude { None } else { self.set(false, None) }
+        self.look_due = false;
+        self.held = None;
+        self.rest();
+        self.news(Instant::now(), || Holder::Shell)
     }
-    /// A look at `now` found `holder`. A fork of the shell has not started its program yet, and a command that writes
-    /// nothing brings no later look: it is work without a name, and one more look `LINE_SETTLE` later reads the name of
-    /// the program it started — or the shell's own once more, for a shell run inside the shell.
-    fn held(&mut self, holder: Holder, now: Instant) -> Option<rustam_proto::Activity> {
-        match holder {
-            Holder::Shell => self.set(false, None),
-            Holder::Command(name) => self.set(true, name),
-            Holder::Forked(name) if self.fork_looked => self.set(true, Some(name)),
+    fn work(&mut self, now: Instant) { self.working = true; self.last_output = Some(now); }
+    fn rest(&mut self) { self.working = false; self.last_output = None; }
+    /// A look at `now` found `holder`. A fork of the shell has not started its program yet: it holds the terminal
+    /// without a name, and one more look `LINE_SETTLE` later reads the name of the program it started — or the shell's
+    /// own once more, for a shell run inside the shell.
+    fn look(&mut self, holder: Holder, now: Instant) {
+        self.held = match holder {
+            Holder::Shell => None,
+            Holder::Command(name) => Some(name),
+            Holder::Forked(name) if self.fork_looked => Some(Some(name)),
             Holder::Forked(_) => {
                 self.fork_looked = true;
                 self.look_at = Some(self.look_at.map_or(now + LINE_SETTLE, |t| t.min(now + LINE_SETTLE)));
-                self.set(true, None)
+                Some(None)
             }
-        }
+        };
     }
-    /// A change of the work or of the command that does it is news; the same state again is not.
-    fn set(&mut self, working: bool, command: Option<String>) -> Option<rustam_proto::Activity> {
-        if (self.working, &self.command) == (working, &command) { return None; }
-        self.working = working;
-        self.command = command;
-        Some(self.told())
-    }
-    fn told(&self) -> rustam_proto::Activity { rustam_proto::Activity { working: self.working, command: self.command.clone() } }
+}
+
+/// How many bytes of output the echo of `input` can take: a character echoes as itself; a control byte as `^X`, an
+/// erase as `\b \b` (canonical mode), or the line editor's redraw of as much; the end of a line as CR LF, or as the line
+/// editor's end of it (bash: bracketed paste off, `ESC [?2004l CR CR LF`).
+fn echo_room(input: &[u8]) -> usize {
+    input.iter().map(|b| match b { b'\r' | b'\n' => 16, 0..0x20 | 0x7f => 3, _ => 1 }).sum()
 }
 
 /// Who holds the terminal of `master`: a command when its foreground process group is not the one of `shell`, which
@@ -158,11 +215,11 @@ fn comm(pid: u32) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn working(command: Option<&str>) -> Option<rustam_proto::Activity> {
-        Some(rustam_proto::Activity { working: true, command: command.map(String::from) })
+    fn told(working: bool, command: Option<&str>) -> Option<rustam_proto::Activity> {
+        Some(rustam_proto::Activity { working, command: command.map(String::from) })
     }
-    const AT_REST: Option<rustam_proto::Activity> = Some(rustam_proto::Activity { working: false, command: None });
     fn command(name: &str) -> Holder { Holder::Command(Some(name.into())) }
+    const MS: Duration = Duration::from_millis(1);
 
     #[test]
     fn the_kind_comes_from_the_programs_name() {
@@ -175,39 +232,84 @@ mod tests {
         assert_eq!(Kind::of("htop", false), Kind::Output);
     }
 
+    /// hour-crit-05 A1: a command that waits for input (`cat`) is named but rests; the echo of the owner's typing is not
+    /// work; its output is, until a quiet spell.
     #[test]
-    fn a_shell_works_while_a_command_holds_the_terminal_and_rests_at_its_prompt() {
+    fn a_shell_names_its_command_and_works_only_while_output_comes() {
         let t = Instant::now();
         let mut a = Activity::new(Kind::Shell);
-        assert_eq!(a.now(), AT_REST, "a fresh shell is at rest");
-        // The prompt and the owner's typing at it: the shell holds the terminal.
-        assert_eq!(a.output(t, || Holder::Shell), None);
-        // `sleep 5` + Enter: its echo comes before the command takes the terminal, and the command writes nothing.
-        a.input(b"sleep 5\r", t);
-        assert_eq!(a.output(t, || Holder::Shell), None, "the echo of the line");
-        assert_eq!(a.deadline(), Some(t + LINE_SETTLE), "one look after the line");
-        assert_eq!(a.due(t + LINE_SETTLE / 2, || command("sleep")), None, "not before its time");
-        assert_eq!(a.due(t + LINE_SETTLE, || command("sleep")), working(Some("sleep")), "the silent command is found");
-        assert_eq!(a.deadline(), None, "and nothing more is looked at");
-        assert_eq!(a.now(), working(Some("sleep")));
-        // The command ends: the shell takes the terminal back and writes its prompt.
-        assert_eq!(a.output(t + Duration::from_secs(5), || Holder::Shell), AT_REST);
-        assert_eq!(a.now(), AT_REST);
-        // A command that writes is found by its output.
-        assert_eq!(a.output(t + Duration::from_secs(6), || command("make")), working(Some("make")));
-        assert_eq!(a.ended(), AT_REST, "the end of the program ends the work");
+        assert_eq!(a.now(), told(false, None), "a fresh shell is at rest");
+        // The prompt: output, work for a moment; the shell holds its terminal.
+        a.output(b"$ ", t);
+        assert_eq!(a.news(t, || Holder::Shell), told(true, None));
+        a.due(t + QUIET);
+        assert_eq!(a.news(t + QUIET, || Holder::Shell), told(false, None), "the quiet spell is rest");
+        let t = t + QUIET;
+        // `cat` + Enter, typed: the echo is not work.
+        for (i, key) in b"cat\r".iter().enumerate() {
+            let at = t + MS * (i as u32 * 50);
+            a.input(&[*key], at);
+            a.output(if *key == b'\r' { b"\r\n" } else { std::slice::from_ref(key) }, at + MS);
+            assert_eq!(a.news(at + MS, || unreachable!("no look before the line")), None, "the echo of {:?}", *key as char);
+        }
+        let line = t + MS * 150;
+        assert_eq!(a.deadline(), Some(line + LINE_SETTLE), "one look after the line");
+        a.due(line + LINE_SETTLE);
+        assert_eq!(a.news(line + LINE_SETTLE, || command("cat")), told(false, Some("cat")), "named, at rest: it waits for input");
+        assert_eq!(a.deadline(), None, "nothing to wait for while cat waits");
+        // A line typed into cat: its echo is not work, output past the echo's room is.
+        let t = line + Duration::from_secs(10);
+        a.input(b"hi\r", t);
+        a.output(b"hi\r\n", t + MS);
+        assert_eq!(a.news(t + MS, || unreachable!()), None, "the echo");
+        a.output(b"a reply longer than what the line can echo\r\n", t + MS * 2);
+        assert_eq!(a.news(t + MS * 2, || command("cat")), told(true, Some("cat")), "its output is work");
+        a.due(t + MS * 2 + QUIET);
+        assert_eq!(a.news(t + MS * 2 + QUIET, || command("cat")), told(false, Some("cat")));
+        // Late output, past the echo's time, is work even when short.
+        a.input(b"x", t + Duration::from_secs(5));
+        a.output(b"x", t + Duration::from_secs(5) + ECHO + MS);
+        assert_eq!(a.news(t + Duration::from_secs(5), || command("cat")), told(true, Some("cat")));
+    }
+
+    /// hour-crit-05 A2: output that keeps coming keeps the work on: one change in, one change out.
+    #[test]
+    fn a_loop_of_short_commands_is_one_spell_of_work() {
+        let t = Instant::now();
+        let mut a = Activity::new(Kind::Shell);
+        a.input(b"for i in 1 2 3; do echo x; sleep 0.01; done\r", t);
+        a.output(b"for i in 1 2 3; do echo x; sleep 0.01; done\r\n", t);
+        let mut changes: Vec<_> = a.news(t, || unreachable!("the echo of the line")).into_iter().collect();
+        for i in 0..300u32 {
+            let at = t + MS * (20 * i);
+            if a.deadline().is_some_and(|d| d <= at) { a.due(at); }
+            a.output(b"x\r\n", at);
+            // The holder flips between the shell and each command of the loop: only a start or an end looks at it.
+            changes.extend(a.news(at, || if i % 2 == 0 { command("echo") } else { Holder::Shell }));
+        }
+        let end = t + MS * (20 * 300) + QUIET;
+        a.due(end);
+        changes.extend(a.news(end, || Holder::Shell));
+        assert_eq!(changes, [told(true, Some("echo")).unwrap(), told(false, None).unwrap()], "6 s of a loop: two changes");
     }
 
     #[test]
-    fn the_command_named_follows_the_one_that_holds_the_terminal() {
+    fn the_shells_marks_start_and_end_the_work_at_once() {
         let t = Instant::now();
         let mut a = Activity::new(Kind::Shell);
-        assert_eq!(a.output(t, || command("make")), working(Some("make")));
-        assert_eq!(a.output(t, || command("make")), None, "the same command again is no news");
-        // `make` hands the terminal to another group (a job of its own): the work goes on, its name changes.
-        assert_eq!(a.output(t, || command("cc")), working(Some("cc")));
-        assert_eq!(a.output(t, || Holder::Command(None)), working(None), "a command whose leader is gone");
-        assert_eq!(a.output(t, || Holder::Shell), AT_REST);
+        a.output(b"\x1b]133;A\x07$ \x1b]133;B\x07", t);
+        assert_eq!(a.news(t, || Holder::Shell), None, "the prompt is rest");
+        // Line editing at the marked prompt (a completion list, a redraw) is not work.
+        a.output(b"\x1b[2K\rlong redraw of the line with completions", t + Duration::from_secs(3));
+        assert_eq!(a.news(t, || Holder::Shell), None);
+        // The command starts (the mark cut between two reads) and writes; it ends: rest at once, not after a quiet spell.
+        a.output(b"\r\n\x1b]1", t + Duration::from_secs(4));
+        a.output(b"33;C\x07", t + Duration::from_secs(4));
+        assert_eq!(a.news(t, || command("make")), told(true, Some("make")));
+        a.output(b"cc -o x x.c\r\n", t + Duration::from_secs(5));
+        a.output(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ", t + Duration::from_secs(5));
+        assert_eq!(a.news(t, || Holder::Shell), told(false, None), "its end is rest at once");
+        assert_eq!(a.deadline(), None);
     }
 
     #[test]
@@ -215,18 +317,26 @@ mod tests {
         let t = Instant::now();
         let mut a = Activity::new(Kind::Shell);
         a.input(b"sleep 5\r", t);
-        // The echo of the line finds the fork before its `exec`: work, no name yet, and one more look.
-        assert_eq!(a.output(t, || Holder::Forked("sh".into())), working(None));
-        assert_eq!(a.deadline(), Some(t + LINE_SETTLE));
-        assert_eq!(a.due(t + LINE_SETTLE, || command("sleep")), working(Some("sleep")), "the program it started");
+        a.due(t + LINE_SETTLE);
+        // The look finds the fork before its `exec`: held, no name yet, and one more look.
+        assert_eq!(a.news(t + LINE_SETTLE, || Holder::Forked("sh".into())), None, "no name yet, the dot is at rest");
+        assert!(a.holds());
+        assert_eq!(a.deadline(), Some(t + LINE_SETTLE * 2));
+        a.due(t + LINE_SETTLE * 2);
+        assert_eq!(a.news(t + LINE_SETTLE * 2, || command("sleep")), told(false, Some("sleep")), "the program it started; silent, at rest");
         assert_eq!(a.deadline(), None, "and nothing more is looked at");
         // A shell run inside the shell keeps the shell's name after its one more look.
+        let t = t + Duration::from_secs(10);
         a.input(b"sh\r", t);
-        assert_eq!(a.output(t, || Holder::Forked("sh".into())), working(None));
-        assert_eq!(a.due(t + LINE_SETTLE, || Holder::Forked("sh".into())), working(Some("sh")));
+        a.due(t + LINE_SETTLE);
+        assert_eq!(a.news(t + LINE_SETTLE, || Holder::Forked("sh".into())), told(false, None));
+        a.due(t + LINE_SETTLE * 2);
+        assert_eq!(a.news(t + LINE_SETTLE * 2, || Holder::Forked("sh".into())), told(false, Some("sh")));
         assert_eq!(a.deadline(), None);
-        assert_eq!(a.output(t, || Holder::Forked("sh".into())), None, "no news, no more looks");
-        assert_eq!(a.deadline(), None);
+        // Back at the outer prompt: the next look says the shell holds its terminal.
+        a.output(b"$ ", t + Duration::from_secs(1));
+        assert_eq!(a.news(t, || Holder::Shell), told(true, None));
+        assert!(!a.holds());
     }
 
     #[test]
@@ -245,16 +355,23 @@ mod tests {
         let t = Instant::now();
         let mut a = Activity::new(Kind::Output);
         assert_eq!(a.deadline(), None, "nothing to wait for at rest");
-        assert_eq!(a.output(t, || unreachable!()), working(None));
+        a.output(b"drawing", t);
+        assert_eq!(a.news(t, || unreachable!()), told(true, None));
         assert_eq!(a.deadline(), Some(t + QUIET));
-        assert_eq!(a.output(t + Duration::from_secs(1), || unreachable!()), None);
+        a.output(b"more", t + Duration::from_secs(1));
+        assert_eq!(a.news(t, || unreachable!()), None);
         // The deadline armed for the first output comes: the later output keeps the work on and moves the deadline.
-        assert_eq!(a.due(t + QUIET, || unreachable!()), None);
+        a.due(t + QUIET);
+        assert_eq!(a.news(t + QUIET, || unreachable!()), None);
         assert_eq!(a.deadline(), Some(t + Duration::from_secs(1) + QUIET));
-        assert_eq!(a.due(t + Duration::from_secs(1) + QUIET, || unreachable!()), AT_REST);
+        a.due(t + Duration::from_secs(1) + QUIET);
+        assert_eq!(a.news(t, || unreachable!()), told(false, None));
         assert_eq!(a.deadline(), None, "at rest nothing more is looked at");
         a.input(b"q\r", t);
         assert_eq!(a.deadline(), None, "input alone is not work");
+        a.output(b"q\r\n", t + MS);
+        assert_eq!(a.news(t, || unreachable!()), None, "nor its echo");
+        assert_eq!(a.ended(), None, "at rest already");
     }
 
     #[test]
@@ -262,9 +379,9 @@ mod tests {
         let t = Instant::now();
         let mut a = Activity::new(Kind::Claude);
         assert_eq!(a.now(), None);
-        assert_eq!(a.output(t, || command("x")), None);
+        a.output(b"x", t);
         a.input(b"\r", t);
-        assert_eq!((a.deadline(), a.due(t + QUIET, || command("x")), a.ended()), (None, None, None));
+        assert_eq!((a.deadline(), a.news(t, || command("x")), a.ended()), (None, None, None));
     }
 
     #[test]

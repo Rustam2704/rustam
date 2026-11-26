@@ -111,18 +111,20 @@ impl Reports {
         if let Some(local) = &self.local { local.borrow_mut().run(job, &mut |read| self.inbox.borrow_mut().push(read)); }
     }
     /// A session's reports as the worker read them; the ids of the new ones (none for a read of the window's start). A
-    /// report never becomes unread: the window's mark stands over a read made before the worker wrote it.
-    fn apply(&mut self, read: store::Read) -> Vec<String> {
+    /// report never becomes unread: the window's mark stands over a read made before the worker wrote it. `None` when the
+    /// read changed nothing the window holds (an empty folder, another session's same reports): nothing to lay out.
+    fn apply(&mut self, read: store::Read) -> Option<Vec<String>> {
         let store::Read { session, reports: mut fresh, start } = read;
         let old: BTreeMap<String, bool> = self.list(&session).iter().map(|r| (r.id.clone(), r.read)).collect();
         for r in &mut fresh { r.read |= old.get(&r.id).copied().unwrap_or(false); }
+        if self.list(&session) == fresh.as_slice() { return None; }
         let news: Vec<String> = if start { Vec::new() } else { fresh.iter().filter(|r| !old.contains_key(&r.id)).map(|r| r.id.clone()).collect() };
         let ids: BTreeSet<&str> = fresh.iter().map(|r| r.id.as_str()).collect();
         self.flipped.retain(|(id, _)| ids.contains(id.as_str()) || !old.contains_key(id));
         self.expanded.retain(|id| ids.contains(id.as_str()) || !old.contains_key(id));
         if fresh.iter().any(|r| !r.input.origin.as_ref().is_some_and(Origin::done)) { self.unchecked.insert(session.clone()); } else { self.unchecked.remove(&session); }
         if fresh.is_empty() { self.lists.remove(&session); } else { self.lists.insert(session, fresh); }
-        news
+        Some(news)
     }
     fn list(&self, session: &str) -> &[Report] { self.lists.get(session).map_or(&[], Vec::as_slice) }
     /// The journal's answer for a session: the conversation it ran and the folder it ran in. True when it is news.
@@ -599,7 +601,9 @@ impl Ui {
         let reads = std::mem::take(&mut *self.reports.inbox.borrow_mut());
         if reads.is_empty() { return; }
         let mut news = Vec::new();
-        for read in reads { let session = read.session.clone(); let n = self.reports.apply(read); news.push((session, n)); }
+        for read in reads { let session = read.session.clone(); if let Some(n) = self.reports.apply(read) { news.push((session, n)); } }
+        // Reads that changed nothing (the start's empty folders, a folder read again as it was) lay nothing out.
+        if news.is_empty() { return; }
         self.report_origins();
         let shown = super::view::selected_terminal(&self.model, &self.state).map(str::to_owned);
         for (session, ids) in news.into_iter().filter(|(_, ids)| !ids.is_empty()) {
@@ -1042,6 +1046,26 @@ mod tests {
         // One for another session: a toast, and that session's button has the dot.
         report(&mut r, &root, "s4", &input("Shell report"));
         assert!(r.ui.reports.unread("s4") && !r.ui.reports.unread("s1"));
+    }
+
+    /// hour-crit-05 C2: every read of a folder laid the window out again, an empty one and one read again as it was (at
+    /// the start one layout per session folder). A read that changes nothing the window holds lays nothing out.
+    #[test]
+    fn a_read_that_changes_nothing_lays_nothing_out() {
+        let (mut r, root, _) = window("report-same");
+        let rebuilds = |r: &Rig| r.ui.stats.rebuilds.load(std::sync::atomic::Ordering::Relaxed);
+        let before = rebuilds(&r);
+        r.ui.reports.job(Job::Session("s4".into()));
+        r.ui.take_reports(&mut r.cx);
+        assert_eq!(rebuilds(&r), before, "an empty folder");
+        let id = report(&mut r, &root, "s1", &input("Night"));
+        assert!(laid(&r, report_key(&id)));
+        let before = rebuilds(&r);
+        r.ui.reports.job(Job::Session("s1".into()));
+        r.ui.take_reports(&mut r.cx);
+        assert_eq!(rebuilds(&r), before, "the same report read again");
+        report(&mut r, &root, "s1", &input("Morning"));
+        assert!(rebuilds(&r) > before, "a new report is laid out");
     }
 
     /// In a window too narrow for the panel a new report's panel gives way (its button keeps the dot, not muted); a click

@@ -389,7 +389,8 @@ impl Ui {
         rustam_data::load::Places { paths, data: root.join("data/rustam"), home: Some(root.to_path_buf()), claude_json: root.join(".claude.json"), user_cache: Some(root.join("cache")), user_data: Some(root.join("data")), ..rustam_data::load::Places::under(root) }
     }
     fn with_places_at(places: Arc<rustam_data::load::Places>, model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>, now: Instant) -> Self {
-        let state = ViewState::default();
+        let mut state = ViewState::default();
+        state.tree.focus_ring = Some(widgets::FOCUS_RING);
         let mut link = launch::Link::default();
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
@@ -619,6 +620,7 @@ impl Ui {
         laps.lap("reader");
         self.card_screen.prepare(view::selected_card(&self.model, &self.state), &self.settings.look, self.state.scale120);
         self.ask_prepare(cx);
+        self.search_prepare();
         self.gallery_prepare();
         {
             let measure = TextMeasure::new(cx, &self.measures);

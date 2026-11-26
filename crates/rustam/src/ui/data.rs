@@ -200,10 +200,12 @@ pub const AT_THE_PROMPT: &str = "at the prompt";
 fn shell_words(info: &SessionInfo) -> Option<String> {
     if info.program_state != Some(ProgramState::Running) || !info.program.as_deref().is_some_and(rustam_proto::is_shell) { return None; }
     let activity = info.activity.as_ref()?;
+    // The name follows who holds the terminal, the work follows the output (w10-dot2): "running cat" with no work is
+    // cat waiting for input.
     Some(match (activity.working, &activity.command) {
-        (false, _) => AT_THE_PROMPT.into(),
-        (true, Some(command)) => format!("{RUNNING} {command}"),
+        (_, Some(command)) => format!("{RUNNING} {command}"),
         (true, None) => RUNNING.into(),
+        (false, None) => AT_THE_PROMPT.into(),
     })
 }
 /// The second line of a tab that is starting, until its session comes (`launch.rs` `Waiting::row`).
@@ -1579,6 +1581,16 @@ mod ui_tests {
         assert_eq!(row(&w, "sh1").subtitle, RUNNING, "a command whose name is not known");
         change(&mut w, "sh1", &mut info, Message::Activity(rest().unwrap()));
         assert_eq!((row(&w, "sh1").status, row(&w, "sh1").subtitle), (Status::Done, AT_THE_PROMPT.to_string()), "the prompt again");
+        // w10-dot2: the name follows who holds the terminal, the dot the output — `cat` waiting for input rests.
+        change(&mut w, "sh1", &mut info, Message::Activity(Activity { working: false, command: Some("cat".into()) }));
+        assert_eq!((row(&w, "sh1").status, row(&w, "sh1").subtitle.as_str()), (Status::Done, "running cat"), "a command waiting for input");
+        // hour-crit-05 B3: `claude` run by hand in the shell said "idle" and left; the session clears its word when the
+        // shell has its terminal back, and the shell's own work shows again.
+        change(&mut w, "sh1", &mut info, Message::StreamStatus(StreamStatus { state: StreamState::Idle, ..working() }));
+        change(&mut w, "sh1", &mut info, Message::Activity(busy(Some("make")).unwrap()));
+        assert_eq!(row(&w, "sh1").status, Status::Done, "the word of a program is taken while it stands");
+        change(&mut w, "sh1", &mut info, Message::StreamStatus(StreamStatus { state: StreamState::Clear, ..working() }));
+        assert_eq!(row(&w, "sh1").status, Status::Working, "cleared, the shell's work shows");
         // A session that comes up while its command runs says so in its welcome, with the command's name.
         added(&mut w, "sh2", Welcome { activity: busy(Some("make")), ..start.clone() });
         assert_eq!((row(&w, "sh2").status, row(&w, "sh2").subtitle.as_str()), (Status::Working, "running make"));

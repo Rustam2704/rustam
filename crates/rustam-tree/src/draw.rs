@@ -59,6 +59,12 @@ pub fn resolve(laid: &mut Laid, root: &Node, state: &TreeState) {
             continue;
         };
         item.fill = chosen_fill(node, state, state.hover);
+        item.ring = state.focus_ring.filter(|_| state.focus_visible && state.focus == Some(node.key)).map(|stroke| {
+            // libadwaita draws the ring of a widget filled with the accent (`button.suggested-action`, `row.button.
+            // suggested-action`: `outline-offset: 1px`) outside it, as on the accent the accent's ring would not show.
+            let on_accent = item.fill.is_some_and(|f| (f.r, f.g, f.b) == (stroke.color.r, stroke.color.g, stroke.color.b));
+            Ring { stroke, outset: if on_accent { stroke.width.ceil() as i32 + 1 } else { 0 } }
+        });
         item.opacity = node.style.opacity;
         item.behave = node.behave.clone();
         item.overlay = node.overlay;
@@ -146,6 +152,11 @@ fn paint_hash(item: &Item, node: &Node) -> u64 {
     item.round_clip.map(f32::to_bits).hash(&mut hasher);
     (item.clip.x, item.clip.y, item.clip.w, item.clip.h).hash(&mut hasher);
     item.dim.map(|c| [c.r, c.g, c.b, c.a]).hash(&mut hasher);
+    if let Some(Ring { stroke, outset }) = item.ring {
+        [stroke.color.r, stroke.color.g, stroke.color.b, stroke.color.a].hash(&mut hasher);
+        stroke.width.to_bits().hash(&mut hasher);
+        outset.hash(&mut hasher);
+    }
     if let Some(stroke) = node.style.stroke {
         [stroke.color.r, stroke.color.g, stroke.color.b, stroke.color.a].hash(&mut hasher);
         stroke.width.to_bits().hash(&mut hasher);
@@ -169,6 +180,17 @@ fn paint_hash(item: &Item, node: &Node) -> u64 {
 
 fn visible(item: &Item) -> RectPx {
     item.rect.intersect(item.clip)
+}
+/// What the item draws: its visible box, and the ring of its focus when that stands out of its edge (with the line's
+/// width, which the canvas centres on the ring's rectangle).
+fn drawn(item: &Item) -> RectPx {
+    match item.ring {
+        Some(Ring { stroke, outset }) if outset > 0 => {
+            let d = outset + stroke.width.ceil() as i32;
+            RectPx { x: item.rect.x - d, y: item.rect.y - d, w: item.rect.w + 2 * d, h: item.rect.h + 2 * d }.intersect(item.clip)
+        }
+        _ => visible(item),
+    }
 }
 fn area(r: RectPx) -> i64 {
     i64::from(r.w.max(0)) * i64::from(r.h.max(0))
@@ -239,12 +261,12 @@ pub fn diff(old: &Laid, new: &Laid) -> Vec<RectPx> {
                 || b.clip != item.clip
                 || b.paint_hash != item.paint_hash
         }) {
-            let r = visible(item);
+            let r = drawn(item);
             if area(r) > 0 {
                 rects.push(r);
             }
             if let Some(b) = other {
-                let r = visible(b);
+                let r = drawn(b);
                 if area(r) > 0 {
                     rects.push(r);
                 }
@@ -449,7 +471,7 @@ pub fn paint(laid: &Laid, root: &Node, damage: &[RectPx], painter: &mut dyn Pain
             let seen = match bar {
                 Some(Some(b)) => b.area().intersect(item.clip).intersect(dirty),
                 Some(None) => continue,
-                None => visible(item).intersect(dirty),
+                None => drawn(item).intersect(dirty),
             };
             if area(seen) == 0 {
                 continue;
@@ -494,6 +516,13 @@ pub fn paint(laid: &Laid, root: &Node, damage: &[RectPx], painter: &mut dyn Pain
                 if let Some(node) = node_at(root, &item.node) {
                     if let Some(stroke) = &node.style.stroke {
                         painter.stroke(item.rect, stroke, node.style.radius, opacity);
+                    }
+                    // The shown focus: at the node's edge with its rounding, as libadwaita's outline at an offset of
+                    // minus its width.
+                    if let Some(Ring { stroke, outset }) = &item.ring {
+                        let (r, o) = (item.rect, *outset);
+                        let around = RectPx { x: r.x - o, y: r.y - o, w: r.w + 2 * o, h: r.h + 2 * o };
+                        painter.stroke(around, stroke, node.style.radius + if o > 0 { o as f32 } else { 0.0 }, opacity);
                     }
                     if let Some(line) = &node.style.underline {
                         painter.underline(item.rect, line, opacity);

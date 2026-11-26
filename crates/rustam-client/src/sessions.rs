@@ -17,8 +17,10 @@ pub struct SessionInfo {
 /// without an `id`, each subagent's with `id=<agent id>`. A session started before 26.11 still hands every line on
 /// (the last of them in its welcome too), so the window takes only the main turn's; the subagents are the agent set's.
 fn main_turn(status: &StreamStatus) -> bool { status.id.is_none() }
+/// A main turn's status that tells something: `clear` tells nothing.
+fn told(status: &StreamStatus) -> bool { main_turn(status) && status.state != rustam_proto::osc7501::StreamState::Clear }
 impl From<&Welcome> for SessionInfo {
-    fn from(w: &Welcome) -> Self { Self { program_state: w.state.clone(), stream_status: w.stream_status.clone().filter(main_turn), agents: w.agents.clone(),
+    fn from(w: &Welcome) -> Self { Self { program_state: w.state.clone(), stream_status: w.stream_status.clone().filter(told), agents: w.agents.clone(),
         title: w.title.clone(), program: w.program_name.clone(), cwd: w.cwd.clone(), pid: w.program_pid,
         claude_session_id: w.claude_session_id.clone(), activity: w.activity.clone() } }
 }
@@ -26,7 +28,9 @@ impl SessionInfo {
     pub fn apply(&mut self, message: &Message) -> bool {
         match message {
             Message::ProgramState(s) => self.program_state = Some(s.clone()),
-            Message::StreamStatus(s) if main_turn(s) => self.stream_status = Some(s.clone()),
+            // `clear` takes the status back: nothing is told (also the session's own word once the program that told
+            // is gone from its shell's terminal, hour-crit-05 B3).
+            Message::StreamStatus(s) if main_turn(s) => self.stream_status = told(s).then(|| s.clone()),
             Message::Agents(a) => self.agents = a.clone(),
             Message::Title(t) => self.title = Some(t.title.clone()),
             Message::Alive(a) => self.agents = a.agents.clone(),
@@ -567,12 +571,28 @@ mod tests {
         let (client, peer) = UnixStream::pair().unwrap();
         let (hub, events, _) = rig(&loop_.handle(), vec![client]);
         hub.unit_event(up("a"));
-        hang_up(peer);
-        assert!(hub.send("a", Message::WhoIsAlive).is_err());
+        assert!(hub.send("a", Message::Input(vec![0; crate::conn::MAX_QUEUED])).is_err(), "the connection gave the session up");
         assert!(hub.live_ids().is_empty(), "a session whose connection broke can be attached again");
         assert!(events.borrow().is_empty(), "not told from inside the call (the caller may be the event handler)");
         loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
         assert!(matches!(&events.borrow()[..], [SessionEvent::Disconnected { id, ending: false, reason }] if id == "a" && !reason.is_empty()), "{:?}", events.borrow());
+        drop(peer);
+    }
+    /// A session that hung up is not a failed send: the message goes nowhere and the end is told once, by the
+    /// connection's reader, after what the session said before it went.
+    #[test]
+    fn a_send_to_a_session_that_hung_up_leaves_the_news_to_the_reader() {
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let (hub, events, _) = rig(&loop_.handle(), vec![client]);
+        hub.unit_event(up("a"));
+        peer.write_all(&encode_frame(&Message::Closing).unwrap()).unwrap();
+        hang_up(peer);
+        assert!(hub.send("a", Message::WhoIsAlive).is_ok());
+        assert!(events.borrow().is_empty());
+        loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
+        assert!(matches!(&events.borrow()[..], [SessionEvent::Disconnected { id, ending: true, .. }] if id == "a"), "{:?}", events.borrow());
+        assert!(hub.live_ids().is_empty());
     }
     type Calls = Rc<RefCell<Vec<Call>>>;
     /// The calls of the hub are kept, not run: the test answers them when it likes (`Hub::answer`).

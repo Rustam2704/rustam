@@ -9,9 +9,15 @@ pub enum ConnEvent { Message(Message), PeerNewer(u32), Closed(String) }
 #[derive(Debug, Clone)]
 pub struct ViewHello { pub size: Resize, pub colors: BTreeMap<String, String>, pub focused: bool }
 type EventCallback<'l> = Rc<RefCell<Box<dyn FnMut(ConnEvent) + 'l>>>;
-struct Outgoing { frames: VecDeque<Vec<u8>>, offset: usize, bytes: usize }
+/// `gone`: the peer takes no more bytes (a write found it closed). That is not this side's verdict on the connection:
+/// what the peer sent before it went is still to be read, and the reader tells the end once, after it
+/// (`ConnEvent::Closed`). The queue is dropped and later messages go nowhere.
+struct Outgoing { frames: VecDeque<Vec<u8>>, offset: usize, bytes: usize, gone: bool }
+/// A write error that says the peer closed its end, not that this side failed.
+fn peer_gone(e: &io::Error) -> bool { matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) }
 impl Outgoing {
-    fn new() -> Self { Self { frames: VecDeque::new(), offset: 0, bytes: 0 } }
+    fn new() -> Self { Self { frames: VecDeque::new(), offset: 0, bytes: 0, gone: false } }
+    fn give_up(&mut self) { self.frames.clear(); self.offset = 0; self.bytes = 0; self.gone = true; }
     fn push(&mut self, frame: Vec<u8>) -> Result<(), String> {
         if self.bytes + frame.len() > MAX_QUEUED { return Err("session output queue is full".into()); }
         self.bytes += frame.len(); self.frames.push_back(frame); Ok(())
@@ -88,7 +94,10 @@ impl<'l, D: 'l> Conn<'l, D> {
         }).map_err(|e| e.to_string())?;
         Ok(Self { handle: handle.clone(), read_token, write_token: Rc::new(RefCell::new(None)), stream, outgoing, on_event: callback })
     }
+    /// The error: this side gave the connection up (the queue is full, a write failed for a reason of its own); the reader
+    /// is stopped and the caller tells it. A peer that closed its end is no error here: its end comes from the reader.
     pub fn send(&mut self, message: Message) -> Result<(), String> {
+        if self.outgoing.borrow().gone { return Ok(()); }
         let frame = encode_frame(&message).map_err(|e| format!("frame write: {e:?}"))?;
         let queued = self.outgoing.borrow_mut().push(frame);
         // A failed send is reported by its result only: the handler may be the caller.
@@ -98,6 +107,11 @@ impl<'l, D: 'l> Conn<'l, D> {
             return Err(e);
         }
         let flushed = self.outgoing.borrow_mut().flush(&self.stream.borrow());
+        if let Err(e) = &flushed && peer_gone(e) {
+            self.outgoing.borrow_mut().give_up();
+            if let Some(token) = self.write_token.borrow_mut().take() { self.handle.remove(token); }
+            return Ok(());
+        }
         if let Err(e) = flushed {
             let reason = e.to_string();
             self.handle.remove(self.read_token);
@@ -114,6 +128,7 @@ impl<'l, D: 'l> Conn<'l, D> {
                 match flushed {
                     Ok(true) => { write_token.borrow_mut().take(); Ok(PostAction::Remove) },
                     Ok(false) => Ok(PostAction::Continue),
+                    Err(e) if peer_gone(&e) => { outgoing.borrow_mut().give_up(); write_token.borrow_mut().take(); Ok(PostAction::Remove) }
                     Err(e) => { (callback.borrow_mut())(ConnEvent::Closed(e.to_string())); write_token.borrow_mut().take(); Ok(PostAction::Remove) }
                 }
             }).map_err(|e| e.to_string())?;
@@ -171,5 +186,24 @@ mod tests {
         peer.shutdown(std::net::Shutdown::Both).unwrap();
         loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
         assert!(events.borrow().iter().filter(|e| matches!(e, ConnEvent::Closed(_))).count() == 1);
+    }
+    /// A session ends: it says so and closes its socket. A write of this side that comes before those words are read
+    /// (a resize, a focus) finds the socket closed: it is no news of its own, and what the session said is read and
+    /// comes first, then the end, once.
+    #[test]
+    fn a_write_to_a_peer_that_closed_leaves_the_end_to_the_reader() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let received = events.clone();
+        let mut conn = Conn::from_stream(&loop_.handle(), client, move |e| received.borrow_mut().push(e)).unwrap();
+        peer.write_all(&encode_frame(&Message::Closing).unwrap()).unwrap();
+        peer.shutdown(std::net::Shutdown::Both).unwrap();
+        assert_eq!(conn.send(Message::Focus(rustam_proto::Focus { focused: false })), Ok(()), "the closed peer is not this side's failure");
+        assert_eq!(conn.send(Message::Bell), Ok(()), "later messages go nowhere");
+        assert!(events.borrow().is_empty(), "nothing told from inside the call");
+        loop_.dispatch(Some(Duration::from_millis(20)), &mut ()).unwrap();
+        let events = events.borrow();
+        assert!(matches!(&events[..], [ConnEvent::Message(Message::Closing), ConnEvent::Closed(_)]), "{events:?}");
     }
 }

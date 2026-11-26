@@ -674,7 +674,11 @@ impl Pane {
     fn on_conn(&mut self, event: ConnEvent, cx: &mut Cx) {
         match event {
             ConnEvent::PeerNewer(_) => self.apply(Ev::PeerNewer, cx),
-            ConnEvent::Closed(reason) => self.apply(Ev::Closed(reason), cx),
+            // The socket is closed: nothing more is written to it.
+            ConnEvent::Closed(reason) => {
+                self.sink = Sink::Off;
+                self.apply(Ev::Closed(reason), cx);
+            }
             ConnEvent::Message(message) => self.on_message(message, cx),
         }
     }
@@ -746,7 +750,11 @@ impl Pane {
             Message::Refused(r) => self.apply(Ev::Refused(r.reason), cx),
             Message::Evicted => self.apply(Ev::Evicted, cx),
             Message::TooSlow => self.apply(Ev::TooSlow, cx),
-            Message::Closing => self.apply(Ev::Closing, cx),
+            // The session's last words: it takes nothing more, so the node writes nothing more to it (a resize, a focus).
+            Message::Closing => {
+                self.sink = Sink::Off;
+                self.apply(Ev::Closing, cx);
+            }
             _ => {}
         }
     }
