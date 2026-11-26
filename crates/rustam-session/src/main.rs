@@ -241,11 +241,19 @@ fn register<'l, F: AsFd + 'l>(
 
 impl App {
     fn send(&mut self, id: u64, message: Message) {
-        let keep = self
-            .conns
-            .peers
-            .get_mut(&id)
-            .is_some_and(|conn| conn.enqueue(message).unwrap_or(false));
+        let mut told_too_slow = false;
+        let keep = self.conns.peers.get_mut(&id).is_some_and(|conn| {
+            let was_closing = conn.closing;
+            let keep = conn.enqueue(message).unwrap_or(false);
+            // `enqueue` begins to close a connection only when it queues `TooSlow`.
+            told_too_slow = !was_closing && conn.closing;
+            keep
+        });
+        if told_too_slow {
+            // The moment a client fell behind is the session's to tell: the client learns it only at the end of its
+            // queue.
+            self.journal.record("too-slow", "A client fell behind the live stream by more than the limit", &[]);
+        }
         if !keep {
             self.disconnect(id);
         }

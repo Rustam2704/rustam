@@ -840,56 +840,56 @@ fn fifo(path: &Path) -> fs::File {
     fs::OpenOptions::new().read(true).write(true).open(path).unwrap()
 }
 
-/// Blocks until `file` has something to read, at most a minute.
-fn wait_readable(file: &fs::File, what: &str) {
-    use std::os::fd::AsRawFd;
-    let mut poll = libc::pollfd { fd: file.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    // SAFETY: one valid pollfd, alive for the call.
-    let ready = unsafe { libc::poll(&mut poll, 1, 60_000) };
-    assert_eq!(ready, 1, "{what} did not come in time");
-}
-
-/// Whether a record of `event` has reached the receiver by now (reads what is queued, does not wait).
-fn has_record(journal: &std::os::unix::net::UnixDatagram, event: &str) -> bool {
+/// The events of the records that have reached the receiver since the last call (reads what is queued, does not wait).
+fn new_records(journal: &std::os::unix::net::UnixDatagram) -> Vec<String> {
     journal.set_nonblocking(true).unwrap();
     let mut buffer = vec![0u8; 65536];
-    let mut found = false;
+    let mut events = Vec::new();
     while let Ok(size) = journal.recv(&mut buffer) {
-        found |= String::from_utf8_lossy(&buffer[..size]).contains(&format!("RUSTAM_EVENT={event}\n"));
+        let record = String::from_utf8_lossy(&buffer[..size]).into_owned();
+        events.extend(record.lines().find_map(|l| l.strip_prefix("RUSTAM_EVENT=")).map(str::to_owned));
     }
-    found
+    events
 }
 
 /// A client that falls behind the live stream by more than the limit is told `TooSlow`, and gets nothing after it: the
 /// end does not turn that into a bare close.
 ///
-/// The order is set by events, not by the speed of the machine: the view reads nothing until the program has written
-/// all of its 5 MB (more than the 4 MiB limit and the socket buffer: `TooSlow` is decided by then) and says so on a FIFO;
-/// then the program is let go, and the view takes its queue a little at a time — so it keeps progressing and its queue
-/// is not empty — until the end is recorded, and the rest after it. A view that took its whole queue before the program
-/// ended would be gone with no view left, and the session would rightly wait for the next view for ever.
+/// The order is set by events, not by the speed of the machine: the program begins its 5 MB (more than the 4 MiB limit
+/// and the socket buffer) once the view has its snapshot, so all of it is live stream; the view reads nothing until the
+/// session records that it told the view `TooSlow`, then takes its queue a little at a time — so it keeps progressing
+/// and its queue is not empty — until the end is recorded, and the rest after it. A view that took its whole queue
+/// before the program ended would be gone with no view left, and the session would rightly wait for the next view for
+/// ever.
 #[test]
 fn a_reader_over_the_limit_is_still_told_too_slow() {
     let dir = TempDir::new("qf7-slow30");
     let journal = journal_receiver(&dir.path().join("journal"));
-    let (ready_path, go_path) = (dir.path().join("ready"), dir.path().join("go"));
-    let (ready, mut go) = (fifo(&ready_path), fifo(&go_path));
+    let go_path = dir.path().join("go");
+    let mut go = fifo(&go_path);
     let script = format!(
-        "yes abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ | head -c 5000000; echo; echo TAILMARK; \
-         echo > '{}'; read _ < '{}'; exit 3",
-        ready_path.display(), go_path.display());
+        "read _ < '{}'; yes abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ | head -c 5000000; echo; \
+         echo TAILMARK; exit 3",
+        go_path.display());
     let mut session = spawn_session(&dir, "f1f1f1f1f1f1", "80", "100", &["sh", "-c", &script]);
     let mut stream = connect(&dir);
     stream.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
-    wait_readable(&ready, "the program's word that it has written everything");
-    go.write_all(b"\n").unwrap();
     stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
     let mut parser = FrameParser::default();
     let mut received = Vec::new();
     let mut buf = vec![0u8; 32 * 1024];
-    let mut ended = false;
+    while !received.iter().any(|m| matches!(m, Message::SnapshotEnd)) {
+        let size = stream.read(&mut buf).expect("no snapshot in time");
+        assert!(size > 0, "the session closed before the snapshot");
+        received.extend(parser.push(&buf[..size]).unwrap());
+    }
+    go.write_all(b"\n").unwrap();
+    wait_for_record(&journal, "too-slow", "");
+    let mut events = Vec::new();
+    let released = std::time::Instant::now();
     loop {
-        ended = ended || has_record(&journal, "end");
+        events.extend(new_records(&journal));
+        let ended = events.iter().any(|e| e == "end");
         let size = stream.read(&mut buf).expect("the session neither sent nor closed in time");
         if size == 0 {
             break;
@@ -899,12 +899,14 @@ fn a_reader_over_the_limit_is_still_told_too_slow() {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
-    assert!(ended, "the view's queue ran out before the end: the test did not test the end");
     let output: Vec<u8> = received.iter().filter_map(|m| match m { Message::Output(b) => Some(b.as_slice()), _ => None })
         .flatten().copied().collect();
     let tail = output.windows(8).any(|w| w == b"TAILMARK");
     let too_slow = matches!(received.last(), Some(Message::TooSlow));
-    assert!(too_slow && !tail, "output {} tail {tail} last {:?}", output.len(), received.last());
+    let seen = format!("output {} tail {tail} too_slow {too_slow}, {:?} after the release, records {events:?}",
+        output.len(), released.elapsed());
+    assert!(events.iter().any(|e| e == "end"), "the view's queue ran out before the end: {seen}");
+    assert!(too_slow && !tail, "{seen}");
     session.wait();
 }
 
