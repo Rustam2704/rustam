@@ -141,10 +141,12 @@ impl Ui {
     }
 
     /// A touchpad's scroll ended at `at` with `velocity` (surface px per second, the wheel's sign): the scroll under it glides
-    /// on as after a finger's lift, from GTK's speed of it (the touchpad's times `TOUCHPAD_FACTOR`, gtkscrolledwindow.c's
-    /// `scroll_controller_decelerate`). The glide is the one of the fingers: one owner, one tick at a time, none at rest.
+    /// on as after a finger's lift (gtkscrolledwindow.c's `scroll_controller_decelerate`), from the speed the touchpad moved
+    /// it at (its steps times the wheel's step, `node_host::touchpad_points`). The glide is the one of the fingers: one
+    /// owner, one tick at a time, none at rest.
     pub(super) fn wheel_glide(&mut self, at: (f64, f64), velocity: f64, now: Instant, cx: &mut Cx) {
-        let Some(fling) = Fling::start(velocity * super::node_host::TOUCHPAD_FACTOR, now) else { return };
+        let step = self.wheel_step.px(&self.settings.look, self.state.scale120, self.pane.as_ref().map(|open| &open.pane));
+        let Some(fling) = Fling::start(super::node_host::touchpad_points(velocity, step, self.state.scale120), now) else { return };
         let glide = Glide { fling, at, applied: 0.0 };
         self.touch.glide = Some(glide);
         self.touch.rest = 0.0;
@@ -357,6 +359,106 @@ mod tests {
         assert!(moved > 200, "it went on after the lift: {moved}");
         // the dots of the sample model ask for their own ticks too; the glide adds at most one per pixel and the end
         assert!(ticks <= 2 * moved, "{ticks} ticks for {moved} pixels");
+    }
+    /// One detent of the wheel moves the project column as far as it moves the terminal (three rows of its font), in a
+    /// short column and in a tall one; a touchpad's 15 surface px are one step of it. Before: GTK's `pow(page, 2/3)` of
+    /// the column's height (89 px at 942, 45 at 300) and 2.5 px for a touchpad's px.
+    #[test]
+    fn a_wheel_step_is_the_terminals_in_a_short_and_a_tall_column() {
+        let Some(row) = crate::term::glyphs_at(&crate::term::Look::default(), 120, 1.0).ok().map(|g| g.metrics().cell_h) else { return };
+        let terminal = 3 * i32::try_from(row).unwrap();
+        let mut heights = Vec::new();
+        for h in [942, 300] {
+            let (mut ui, mut cx) = fresh();
+            ui.resize(Size { w: 1405, h }, 120, &mut cx);
+            let l = ui.laid.get(PROJECT_SCROLL).unwrap().rect;
+            heights.push(l.h);
+            let (x, y) = (f64::from(l.x + 20), f64::from(l.y + l.h / 2));
+            ui.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: 1.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, &mut cx);
+            assert_eq!(offset(&ui), terminal, "a column {} px high", l.h);
+            ui.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: 1.0, horizontal_pixels: 0.0, vertical_pixels: 15.0 }, &mut cx);
+            assert_eq!(offset(&ui), 2 * terminal, "a touchpad's 15 px are a step, a column {} px high", l.h);
+        }
+        assert!(heights[0] > 800 && heights[1] < 300, "{heights:?}");
+    }
+    /// A measure of the project column's scroll (the sample's 40 projects, 1405×942): the time of the window's handling of
+    /// each event (event, rebuild, layout) and of the painting of what it marked, for 40 wheel detents down, then a
+    /// touchpad's swipe of 60 moves of 4 px and its glide to the end, tick by tick. The median and the worst are printed.
+    /// At the scale 1 with the sample's icons, at 1 with an emoji on every project, at 1.5 with them.
+    #[test]
+    #[ignore = "a measure, run by hand in release"]
+    fn project_scroll_bench() {
+        for (scale120, emoji) in [(120, false), (120, true), (180, true)] { project_bench(scale120, emoji); }
+    }
+    fn project_bench(scale120: u32, emoji: bool) {
+        eprintln!("project-bench scale {scale120}, an emoji on every project: {emoji}");
+        let Ok(mut fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { return };
+        let mut model = Model::sample();
+        if emoji { for p in &mut model.projects { p.icon = Some("emoji:🦊".into()); } }
+        let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
+        let mut cx = Cx::default();
+        ui.resize(Size { w: 1405, h: 942 }, scale120, &mut cx);
+        let (w, h) = ((1405 * scale120 / 120) as usize, (942 * scale120 / 120) as usize);
+        let bounds = crate::app::Rect::new(0, 0, w as i32, h as i32);
+        let mut frame = vec![0u8; w * h * 4];
+        let mut paint = |ui: &mut Ui, cx: &mut Cx| -> f64 {
+            let marks = cx.take_marks(bounds);
+            let at = Instant::now();
+            ui.draw(&mut crate::app::Canvas::new(crate::app::Target { data: &mut frame, w: w as u32, h: h as u32 }, &mut fonts, scale120), &marks);
+            at.elapsed().as_secs_f64() * 1000.0
+        };
+        paint(&mut ui, &mut cx);
+        let (x, y) = spot(&ui);
+        let report = |name: &str, v: &[f64]| { let mut s = v.to_vec(); s.sort_by(f64::total_cmp); if s.is_empty() { return; } eprintln!("project-bench {name}: n {}, median {:.2} ms, worst {:.2} ms", s.len(), s[s.len() / 2], s[s.len() - 1]); };
+        type Paint<'a> = dyn FnMut(&mut Ui, &mut Cx) -> f64 + 'a;
+        fn run(ui: &mut Ui, cx: &mut Cx, ev: InputEvent, paint: &mut Paint<'_>, events: &mut Vec<f64>, paints: &mut Vec<f64>, moves: &mut Vec<i32>) {
+            let before = offset(ui);
+            let at = Instant::now();
+            ui.event(ev, cx);
+            events.push(at.elapsed().as_secs_f64() * 1000.0);
+            paints.push(paint(ui, cx));
+            moves.push(offset(ui) - before);
+        }
+        let (mut events, mut paints, mut moves) = (Vec::new(), Vec::new(), Vec::new());
+        // ten detents down, ten up, twice: inside the list, so every one moves it
+        for i in 0..40 {
+            let steps = if (i / 10) % 2 == 0 { 1.0 } else { -1.0 };
+            run(&mut ui, &mut cx, InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: steps, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, &mut paint, &mut events, &mut paints, &mut moves);
+        }
+        report("wheel event", &events);
+        report("wheel paint", &paints);
+        eprintln!("project-bench wheel moves (px): {:?}", &moves[..8]);
+        wheel(&mut ui, &mut cx, -100_000);
+        paint(&mut ui, &mut cx);
+        let (mut events, mut paints, mut moves) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..60 {
+            run(&mut ui, &mut cx, InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: 4.0 / 15.0, horizontal_pixels: 0.0, vertical_pixels: 4.0 }, &mut paint, &mut events, &mut paints, &mut moves);
+        }
+        report("touchpad event", &events);
+        report("touchpad paint", &paints);
+        eprintln!("project-bench touchpad moves (px): {:?}", &moves[..8]);
+        let t0 = Instant::now();
+        cx.set_now(t0);
+        let _ = cx.take_deadline();
+        ui.event(InputEvent::WheelGlide { x, y, velocity: 1500.0 }, &mut cx);
+        let (mut ticks, mut paints, mut moves, mut gaps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut last = t0;
+        while let Some(due) = cx.take_deadline() {
+            if ui.touch.glide.is_none() || ticks.len() > 5000 { break; }
+            cx.set_now(due);
+            gaps.push(due.saturating_duration_since(last).as_secs_f64() * 1000.0);
+            last = due;
+            let before = offset(&ui);
+            let at = Instant::now();
+            ui.touch_tick(due, &mut cx);
+            ticks.push(at.elapsed().as_secs_f64() * 1000.0);
+            paints.push(paint(&mut ui, &mut cx));
+            moves.push(offset(&ui) - before);
+        }
+        report("glide tick", &ticks);
+        report("glide paint", &paints);
+        report("glide gap between asked ticks", &gaps);
+        eprintln!("project-bench glide: {} ticks, {} px, first moves {:?}", ticks.len(), moves.iter().sum::<i32>(), &moves[..moves.len().min(8)]);
     }
     #[test]
     fn the_end_of_the_list_stops_the_glide() {

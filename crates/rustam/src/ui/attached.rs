@@ -57,6 +57,8 @@ pub struct Attached {
     /// The pointer's way between the node and the menu: a held button's side, the node's fingers, whether the pointer
     /// was last the node's (`node_host::PointerRoute`, as in `Ui`).
     route: PointerRoute,
+    /// The wheel's step of the menu: the node's own (`node_host::WheelStep`, as in `Ui`).
+    wheel_step: node_host::WheelStep,
     /// The rectangle and the scale the node was last given.
     placed: Option<(Rect, u32)>,
     /// The saving of the pictures pasted into the node, off the window's loop: the same owner as `Ui`'s
@@ -72,7 +74,7 @@ impl Attached {
         let mut s = Self {
             pane, tree_id: super::data::stable_id(session), tree: TreeState::default(), viewport: SizePx::default(), scale120: 120,
             root: Node::new(TERM_VIEW, Kind::Col), laid: Laid::default(), measures: MeasureCache::default(), players: Players::new(now, render_stats),
-            menu: None, toasts: Toasts::default(), pane_due: None, schedule: Schedule::new(script), started: now, route: PointerRoute::default(), placed: None,
+            menu: None, toasts: Toasts::default(), pane_due: None, schedule: Schedule::new(script), started: now, route: PointerRoute::default(), wheel_step: node_host::WheelStep::default(), placed: None,
             pictures: Default::default(), paste_dir: super::reader::paste_dir(),
         };
         s.root = s.compose();
@@ -195,7 +197,8 @@ impl Attached {
         // Over an open menu: its items' hover and press, the wheel moves its items (the same steps as `Ui`'s).
         // The tree names the pointer's shape over its own nodes (a menu item, a toast: the arrow), as in `Ui`: without
         // it the text bar of the terminal's last move stayed over the menu.
-        if let Some(out) = node_host::tree_pointer(&mut self.tree, &self.laid, &ev, self.scale120, cx.now().saturating_duration_since(self.started), (rustam_tree::Key::from_text("no-floor"), 0)) {
+        let (wheel_step, pane) = (&mut self.wheel_step, &self.pane);
+        if let Some(out) = node_host::tree_pointer(&mut self.tree, &self.laid, &ev, self.scale120, cx.now().saturating_duration_since(self.started), |steps, pixels| wheel_step.delta(pane.look(), self.scale120, Some(pane), steps, pixels)) {
             cx.cursor(out.cursor);
             self.apply(out, cx);
             self.bars_pointer(&ev, cx);

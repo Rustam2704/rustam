@@ -1576,7 +1576,7 @@ fn wheel_steps(value120: i32, discrete: i32, absolute: f64) -> f64 {
     } else if discrete != 0 {
         f64::from(discrete)
     } else {
-        absolute / 15.0
+        absolute / super::input::TOUCHPAD_PX_PER_STEP
     }
 }
 impl Win {

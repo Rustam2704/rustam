@@ -12,7 +12,7 @@
 //!   3 px at 4 px from the edge to 8 px at 8 px from it, and lays a trough of `currentColor` 10 % under it.
 //! - Colours (`currentColor` is the dark window's white): the slider 20 %, 40 % under the pointer, 60 % held; a 1 px
 //!   outline of `--scrollbar-outline-color` (rgb(0 0 12 / 95 %)) at 35 %, 60 % over. Ends 9 px from the node's edges, the
-//!   slider at least 40 px long, fully rounded.
+//!   slider at least 160 px long (four times GTK's 40, the owner's word 26.11), fully rounded.
 //!
 //! The transitions are times, not stored frames: a look is a function of the time (`Ramp::value`), and the window takes
 //! frames only while one runs (`Bars::tick_due`). An idle window gets none.
@@ -36,7 +36,9 @@ const WIDE_MARGIN: f32 = 8.0;
 const WIDE_WIDTH: f32 = 8.0;
 /// Along the axis: the trough's margin at both ends, the shortest slider.
 pub(crate) const END_MARGIN: f32 = 9.0;
-pub(crate) const MIN_LEN: f32 = 40.0;
+/// Four times GTK's 40 px (the owner's word 26.11: easy to take with the pointer). The thumb's travel (the lane less the
+/// thumb) stands for the whole scroll (`TreeState::offset_at_thumb`), so a long content goes further for a pixel of it.
+pub(crate) const MIN_LEN: f32 = 160.0;
 /// `INDICATOR_CLOSE_DISTANCE`, `INDICATOR_FAR_DISTANCE`.
 const NEAR: f32 = 5.0;
 const FAR: f32 = 10.0;
@@ -298,6 +300,10 @@ mod tests {
     use super::*;
 
     fn tree(rows: usize) -> Node {
+        tree_of(rows, 100.0)
+    }
+    /// `rows` rows of 20 px in a scroll `height` px high.
+    fn tree_of(rows: usize, height: f32) -> Node {
         let mut list = Node::new(Key::from_text("list"), Kind::Col);
         for i in 0..rows {
             let mut row = Node::new(Key::from_number(i as u64), Kind::Row);
@@ -306,7 +312,7 @@ mod tests {
         }
         let mut scroll = Node::new(Key::from_text("scroll"), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: true }));
         scroll.size.w = AxisRule { rule: SizeRule::Fixed(200.0), min: None, max: None };
-        scroll.size.h = AxisRule { rule: SizeRule::Fixed(100.0), min: None, max: None };
+        scroll.size.h = AxisRule { rule: SizeRule::Fixed(height), min: None, max: None };
         scroll.children.push(list);
         let mut root = Node::new(Key::from_text("root"), Kind::Col);
         root.children.push(scroll);
@@ -378,7 +384,7 @@ mod tests {
         bars_frame(&mut state, &mut laid, 120, t0);
         let thin = laid.get(scroll_key().service(2)).unwrap().rect;
         assert_eq!((thin.x, thin.w), (200 - 11, 11), "the thin widget: 4 + 3 + 4");
-        assert_eq!((thin.y, thin.h), (9, 40), "9 px from the end, at least 40 px");
+        assert_eq!((thin.y, thin.h), (9, 82), "9 px from the end; the trough of 82 is shorter than the shortest thumb, 160 px");
         // a move far from the edge shows it, thin
         assert!(!state.bars_pointer(&laid, Some(Point { x: 50, y: 50 }), 120, t0));
         // 16 px from the edge (the widget's 11 + 5): over
@@ -401,6 +407,36 @@ mod tests {
 
     #[test]
     fn dragging_the_thumb_scrolls_and_keeps_the_bar_wide() {
+        // 100 rows (2000 px) in a view of 300: the lane is 300 − 2 × 9 = 282 px, the thumb its shortest, 160 px (four times
+        // GTK's 40, the owner's word 26.11), so the travel is 122 px for the scroll's range of 1700 px
+        let root = tree_of(100, 300.0);
+        let mut state = TreeState::default();
+        let t0 = Instant::now();
+        let mut laid = lay(&root, &state);
+        bars_frame(&mut state, &mut laid, 120, t0);
+        state.bars_pointer(&laid, Some(Point { x: 195, y: 20 }), 120, t0);
+        let laid = lay(&root, &state);
+        let (track, thumb) = (laid.get(scroll_key().service(1)).unwrap().rect, laid.get(scroll_key().service(2)).unwrap().rect);
+        assert_eq!((track.h, thumb.h), (282, 160));
+        state.button(&laid, true, Point { x: 195, y: thumb.y + 5 }, Button::Primary, Duration::ZERO);
+        assert_eq!(state.held_bar(), Some(scroll_key()));
+        // half the travel is half the range: a long content goes further for a pixel of the pointer
+        let out = state.pointer_move(&laid, Point { x: 100, y: thumb.y + 5 + 61 });
+        assert!(out.changed);
+        assert_eq!(state.scroll[&scroll_key()].y, 850);
+        // the end of the travel is the end of the content, and the thumb stands at the end of the lane under the pointer
+        state.pointer_move(&laid, Point { x: 100, y: thumb.y + 5 + 122 });
+        assert_eq!(state.scroll[&scroll_key()].y, 1700);
+        let moved = lay(&root, &state).get(scroll_key().service(2)).unwrap().rect;
+        assert_eq!((moved.y, moved.bottom()), (thumb.y + 122, track.bottom()));
+        // the pointer far from the bar: held, it stays wide
+        assert!(!state.bars_pointer(&laid, Some(Point { x: 100, y: 60 }), 120, t0));
+        assert!(state.bars.is_over(scroll_key()));
+    }
+    /// A lane shorter than the shortest thumb: the thumb is the whole lane, and its drag moves nothing (no travel, never a
+    /// negative one).
+    #[test]
+    fn a_lane_shorter_than_the_shortest_thumb_is_all_thumb() {
         let root = tree(20);
         let mut state = TreeState::default();
         let t0 = Instant::now();
@@ -408,15 +444,12 @@ mod tests {
         bars_frame(&mut state, &mut laid, 120, t0);
         state.bars_pointer(&laid, Some(Point { x: 195, y: 20 }), 120, t0);
         let laid = lay(&root, &state);
-        let thumb = laid.get(scroll_key().service(2)).unwrap().rect;
+        let (track, thumb) = (laid.get(scroll_key().service(1)).unwrap().rect, laid.get(scroll_key().service(2)).unwrap().rect);
+        assert_eq!((thumb.y, thumb.h), (track.y, track.h));
+        assert_eq!(track.h, 82);
         state.button(&laid, true, Point { x: 195, y: thumb.y + 5 }, Button::Primary, Duration::ZERO);
-        assert_eq!(state.held_bar(), Some(scroll_key()));
-        // the travel is 82 − 40 = 42 px for 300 px of content: 21 px down is half
-        let out = state.pointer_move(&laid, Point { x: 100, y: thumb.y + 5 + 21 });
-        assert!(out.changed);
-        assert_eq!(state.scroll[&scroll_key()].y, 150);
-        // the pointer far from the bar: held, it stays wide
-        assert!(!state.bars_pointer(&laid, Some(Point { x: 100, y: 60 }), 120, t0));
-        assert!(state.bars.is_over(scroll_key()));
+        let out = state.pointer_move(&laid, Point { x: 100, y: thumb.y + 40 });
+        assert!(!out.changed);
+        assert_eq!(state.scroll.get(&scroll_key()).map_or(0, |o| o.y), 0);
     }
 }

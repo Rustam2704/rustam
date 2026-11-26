@@ -8,6 +8,10 @@ pub struct Modifiers {
     pub num_lock: bool,
 }
 
+/// A touchpad's surface px for one wheel step: the compositor's `absolute` of a detent (15), as GTK and VTE take a
+/// scroll without detents.
+pub const TOUCHPAD_PX_PER_STEP: f64 = 15.0;
+
 #[derive(Clone, Debug)]
 pub enum InputEvent {
     KeyboardFocus(bool),
@@ -38,6 +42,9 @@ pub enum InputEvent {
         button: u32,
         pressed: bool,
     },
+    /// The wheel or a touchpad's scroll. Steps: a wheel's detents, or a touchpad's surface px over `TOUCHPAD_PX_PER_STEP`
+    /// (`wl::window::wheel_steps`); pixels: a touchpad's own surface px, none for a wheel. Every scroll of the window goes as
+    /// far for them as the terminal (its rows, `ui::node_host::WheelStep`).
     Wheel {
         x: f64,
         y: f64,

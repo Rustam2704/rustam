@@ -414,7 +414,8 @@ impl Ui {
                 self.apply(out, cx)
             }
             ScriptAction::Wheel(x, y, dy) => {
-                self.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: 0.0, horizontal_pixels: 0.0, vertical_pixels: dy }, cx);
+                // a touchpad's move: its steps as the window makes them (`wl::window::wheel_steps`)
+                self.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: dy / crate::wl::input::TOUCHPAD_PX_PER_STEP, horizontal_pixels: 0.0, vertical_pixels: dy }, cx);
                 (0, 0)
             }
             ScriptAction::Hover(x, y) => { let p = self.point(f64::from(x), f64::from(y)); self.tip_moved(p, cx); let out = self.state.tree.pointer_move(&self.laid, p); self.set_cursor(out.cursor, cx); self.apply(out, cx) }
