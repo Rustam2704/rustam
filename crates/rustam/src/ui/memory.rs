@@ -153,14 +153,14 @@ impl Memories {
 #[derive(PartialEq)]
 struct Face { current: u64, limit: Option<u64>, swap: u64, swap_max: Option<u64>, stall: u32, kills: u64, held: u32, at_limit: bool, strip: bool, raise: Option<u64> }
 
-/// `1 heavy command held` / `3 heavy commands held`.
-fn held_words(n: u32) -> String { if n == 1 { "1 heavy command held".into() } else { format!("{n} heavy commands held") } }
+/// `1 command held` / `3 commands held`.
+fn held_words(n: u32) -> String { if n == 1 { "1 command held".into() } else { format!("{n} commands held") } }
 /// The words of the strip; `None` when there is no strip. The first line is the facts (the budget B, never the slice's own
 /// limit); what they mean follows after " — " and rides the buttons' line. The kills are the Dismiss button's.
 pub fn words(m: &Memories) -> Option<String> {
     let b = m.last()?;
     if m.at_limit() {
-        let mut line = match m.limit() { Some(limit) => format!("rustam memory budget reached: {} of {} GB", gb(b.current), gb(limit)), None => format!("rustam memory budget reached: {} GB", gb(b.current)) };
+        let mut line = match m.limit() { Some(limit) => format!("Memory budget reached: {} of {} GB", gb(b.current), gb(limit)), None => format!("Memory budget reached: {} GB", gb(b.current)) };
         // who is held comes right after the budget: a narrow area cuts the end of the line, and this is what changed
         if b.held > 0 { line.push_str(&format!(" · {}", held_words(b.held))); }
         if b.swap > 0 {
@@ -210,12 +210,13 @@ fn buttons(m: &Memories) -> Vec<(Do, String, bool)> {
     match m.kills() { 0 => {} 1 => out.push((Do::Dismiss, "Dismiss 1 kill".into(), false)), n => out.push((Do::Dismiss, format!("Dismiss {n} kills"), false)) }
     out
 }
-/// The words of a consumer's line: session · command · memory · swap · paused · held at its cap.
+/// The words of a consumer's line: held at its cap · session · command · memory · swap · paused.
 pub fn consumer_words(c: &Consumer, session: &str) -> String {
-    let mut line = format!("{session} · {} · {} GB", c.command, gb(c.current));
+    // A held one says so first: a narrow list cuts the end of the line, never the hold (critic 3 C3).
+    let held = c.cap.map(|cap| format!("held at {} GB · ", gb(cap))).unwrap_or_default();
+    let mut line = format!("{held}{session} · {} · {} GB", c.command, gb(c.current));
     if c.swap > 0 { line.push_str(&format!(" · swap {} GB", gb(c.swap))); }
     if c.frozen { line.push_str(" · paused"); }
-    if let Some(cap) = c.cap { line.push_str(&format!(" · held at {} GB", gb(cap))); }
     line
 }
 /// A whole Codex or shell session (a service unit): its Stop asks first.
@@ -535,8 +536,8 @@ mod tests {
     fn the_words_of_the_strip() {
         assert_eq!(words(&mem(at(5.0, 24.5), 0)), None, "far from the budget: no strip");
         let limit = Budget { swap: (3.0 * GB) as u64, swap_max: Some((28.4 * GB) as u64), stall_pct: 40.0, ..at(24.1, 24.5) };
-        assert_eq!(words(&mem(limit, 0)).unwrap(), "rustam memory budget reached: 24.1 of 24.5 GB · swap 3.0 of 28.4 GB · slowed 40% — the largest commands are slowed, the rest are not");
-        assert_eq!(words(&mem(at(24.1, 24.5), 0)).unwrap(), "rustam memory budget reached: 24.1 of 24.5 GB — the largest commands are slowed, the rest are not", "no swap and no slowing: neither is said");
+        assert_eq!(words(&mem(limit, 0)).unwrap(), "Memory budget reached: 24.1 of 24.5 GB · swap 3.0 of 28.4 GB · slowed 40% — the largest commands are slowed, the rest are not");
+        assert_eq!(words(&mem(at(24.1, 24.5), 0)).unwrap(), "Memory budget reached: 24.1 of 24.5 GB — the largest commands are slowed, the rest are not", "no swap and no slowing: neither is said");
         assert_eq!(words(&mem(at(24.1, 24.5), 1)).unwrap(), words(&mem(at(24.1, 24.5), 0)).unwrap(), "the kills are the Dismiss button's, not the first line's");
         assert_eq!(words(&mem(at(1.0, 24.5), 2)).unwrap(), "rustam memory: 1.0 of 24.5 GB — the kernel stopped 2 heavy processes");
         assert_eq!(words(&mem(at(1.0, 24.5), 1)).unwrap(), "rustam memory: 1.0 of 24.5 GB — the kernel stopped 1 heavy process");
@@ -547,15 +548,15 @@ mod tests {
         let held = Budget { held: 2, ..at(21.0, 25.0) };
         let m = owner(held, 20.0, 28.0);
         assert!(m.at_limit());
-        assert_eq!(words(&m).unwrap(), "rustam memory budget reached: 21.0 of 20.0 GB · 2 heavy commands held — the largest commands are slowed, the rest are not");
+        assert_eq!(words(&m).unwrap(), "Memory budget reached: 21.0 of 20.0 GB · 2 commands held — the largest commands are slowed, the rest are not");
         let one = owner(Budget { held: 1, ..at(5.0, 25.0) }, 20.0, 28.0);
         assert!(one.at_limit(), "a child held is the work at its budget, whatever the usage");
-        assert!(words(&one).unwrap().contains("5.0 of 20.0 GB · 1 heavy command held —"), "{:?}", words(&one));
+        assert!(words(&one).unwrap().contains("5.0 of 20.0 GB · 1 command held —"), "{:?}", words(&one));
         assert!(!owner(at(18.9, 25.0), 20.0, 28.0).at_limit(), "under B - B/20 and none held: not at the budget");
         assert!(owner(at(19.0, 25.0), 20.0, 28.0).at_limit(), "within a twentieth of B");
         assert!(!owner(at(24.1, 25.0), 30.0, 32.0).at_limit(), "B, not the slice's high, is the budget");
         assert!(mem(at(24.1, 24.5), 0).at_limit(), "no B known: the reading's high");
-        assert_eq!(held_words(1), "1 heavy command held");
+        assert_eq!(held_words(1), "1 command held");
     }
     #[test]
     fn the_raise_is_the_budget_and_a_quarter_to_half_a_gb_and_always_more() {
@@ -649,7 +650,7 @@ mod tests {
         assert_eq!(consumer_words(&c, "Fix build"), "Fix build · cargo test · 3.2 GB · swap 1.1 GB · paused");
         assert_eq!(consumer_words(&consumer("a", "s1", 3.2), "x"), "x · cargo test · 3.2 GB");
         let held = Consumer { cap: Some((9.0 * GB) as u64), ..consumer("a", "s1", 11.2) };
-        assert_eq!(consumer_words(&held, "x"), "x · cargo test · 11.2 GB · held at 9.0 GB");
+        assert_eq!(consumer_words(&held, "x"), "held at 9.0 GB · x · cargo test · 11.2 GB");
     }
     #[test]
     fn the_sample_holds_its_largest_first() {

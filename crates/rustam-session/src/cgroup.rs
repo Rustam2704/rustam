@@ -340,12 +340,13 @@ impl Job {
         let Some(path) = &self.path else {
             return Ok(false);
         };
-        // The scopes as they are now, not as the last drained event left them: the program's exit decides with this
-        // (`job_empty`) before the loop has drained a scope that was just made.
-        self.reconcile(&mut self.lock());
+        // `job/` first, then the scopes as they are now (not as the last drained event left them): a command that moves from
+        // `job/` into its scope is either still in `job/` when it is read, or its scope was made before the move and the
+        // scan after sees it (critic 3 C5).
         if read_populated(path)? {
             return Ok(true);
         }
+        self.reconcile(&mut self.lock());
         for dir in self.scope_dirs() {
             match read_populated(&dir) {
                 Ok(true) => return Ok(true),
@@ -362,10 +363,9 @@ impl Job {
         let Some(path) = &self.path else {
             return Ok(Vec::new());
         };
-        // The scopes as they are now, not as the last drained event left them: the program's exit decides with this
-        // (`job_empty`) before the loop has drained a scope that was just made.
-        self.reconcile(&mut self.lock());
+        // `job/` first, then the scopes as they are now: a command moving into its scope is seen in one or the other.
         let mut all = read_procs(path)?;
+        self.reconcile(&mut self.lock());
         for dir in self.scope_dirs() {
             match read_procs(&dir) {
                 Ok(pids) => all.extend(pids),

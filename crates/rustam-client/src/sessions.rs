@@ -945,14 +945,14 @@ mod tests {
         watch.unwatch();
         watch.watch(slice.path()).unwrap();
         let held = |calls: &[Call]| calls.iter().filter_map(|c| match c { Call::Hold(_, hold) => Some(hold.clone()), _ => None }).collect::<Vec<_>>();
-        assert_eq!(held(&calls.borrow()), vec![Hold { slice_high: 1100 * mib, caps: vec![("rustam-w-abc123def456-7.scope".into(), 950 * mib - 40 * mib)] }]);
+        assert_eq!(held(&calls.borrow()), vec![Hold { slice_high: 1050 * mib, caps: vec![("rustam-w-abc123def456-7.scope".into(), 950 * mib - 40 * mib)], release: Vec::new() }]);
         // No second hold while the first is on its way, whatever the slice says meanwhile.
         std::fs::write(slice.join("memory.current"), format!("{}\n", 1001 * mib)).unwrap();
         watch.refresh();
         assert_eq!(held(&calls.borrow()).len(), 1);
         // The answer (here: the brake in place, as the files now say) reads the slice again and nothing is left to do.
         std::fs::write(slice.join("rustam-w-abc123def456-7.scope/memory.high"), format!("{}\n", 910 * mib)).unwrap();
-        std::fs::write(slice.join("memory.high"), format!("{}\n", 1100 * mib)).unwrap();
+        std::fs::write(slice.join("memory.high"), format!("{}\n", 1050 * mib)).unwrap();
         hub.reply(Reply::Held(Ok(())));
         assert!(!hub.state.borrow().holding);
         assert_eq!(held(&calls.borrow()).len(), 1, "{:?}", calls.borrow());

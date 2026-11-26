@@ -143,6 +143,16 @@ pub(crate) fn hold_on(connection: &Connection, slice_cgroup: &Path, hold: &crate
             note(set_properties(&manager, unit, vec![("MemoryHigh".into(), PropValue::Bytes(*level))]).map_err(|e| format!("{unit}: {e}")));
         }
     }
+    // Let go: the child's own brake back to `max` (`infinity` over the bus).
+    for unit in &hold.release {
+        if unit.is_empty() || unit.contains('/') || unit.starts_with('.') { note(Err(format!("{unit:?} is not a unit of the work slice"))); continue; }
+        if unit.ends_with(".service") {
+            let file = slice_cgroup.join(unit).join("job").join("memory.high");
+            note(fs::write(&file, "max").map_err(|e| format!("{}: {e}", file.display())));
+        } else {
+            note(set_properties(&manager, unit, vec![("MemoryHigh".into(), PropValue::Bytes(u64::MAX))]).map_err(|e| format!("{unit}: {e}")));
+        }
+    }
     match slice_cgroup.file_name().and_then(|name| name.to_str()) {
         Some(slice) => note(set_properties(&manager, slice, vec![("MemoryHigh".into(), PropValue::Bytes(hold.slice_high))]).map_err(|e| format!("{slice}: {e}"))),
         None => note(Err(format!("{} names no slice", slice_cgroup.display()))),
