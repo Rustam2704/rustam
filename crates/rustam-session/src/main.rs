@@ -392,9 +392,9 @@ impl App {
         Ok(())
     }
     /// A change of the program's activity goes to every observer.
-    fn tell_activity(&mut self, working: Option<bool>) {
-        let Some(working) = working else { return };
-        for id in self.observers() { self.send(id, Message::Activity(rustam_proto::Activity { working })); }
+    fn tell_activity(&mut self, change: Option<rustam_proto::Activity>) {
+        let Some(activity) = change else { return };
+        for id in self.observers() { self.send(id, Message::Activity(activity.clone())); }
     }
     /// The timer follows the nearest settle time of the waiting texts; run after every round of events.
     fn paste_timer(&mut self, handle: &calloop::LoopHandle<'_, App>) -> io::Result<()> {
@@ -757,7 +757,7 @@ impl App {
                 }
                 if wrote {
                     let (master, shell) = (&self.pty.master, self.program.child.id());
-                    let change = self.session.activity.output(std::time::Instant::now(), || activity::command_runs(master, shell));
+                    let change = self.session.activity.output(std::time::Instant::now(), || activity::holder(master, shell));
                     self.tell_activity(change);
                 }
                 let mut actions = Vec::new();
@@ -798,7 +798,7 @@ impl App {
                 self.activity_token = None;
                 self.activity_deadline = None;
                 let (master, shell) = (&self.pty.master, self.program.child.id());
-                let change = self.session.activity.due(std::time::Instant::now(), || activity::command_runs(master, shell));
+                let change = self.session.activity.due(std::time::Instant::now(), || activity::holder(master, shell));
                 self.tell_activity(change);
             }
             Event::Stopped(pid) => {

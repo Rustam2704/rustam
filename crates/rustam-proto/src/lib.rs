@@ -83,10 +83,11 @@ pub struct Welcome {
     pub agents: Agents,
     #[serde(default)]
     pub stream_status: Option<osc7501::StreamStatus>,
-    /// Whether the program is at work now (`Activity`), for a program that does not tell its own status; absent from a
-    /// session older than this field and for Claude Code, which tells its own.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub activity: Option<bool>,
+    /// Whether the program is at work now and, for a shell, the command that holds its terminal (`Activity`), for a
+    /// program that does not tell its own status; absent from a session older than this field and for Claude Code,
+    /// which tells its own. On the wire two keys of the welcome itself (`welcome_activity`).
+    #[serde(flatten, with = "welcome_activity")]
+    pub activity: Option<Activity>,
     /// Size of the session's screen in cells; absent from a session older than this field.
     #[serde(default)]
     pub cols: Option<u16>,
@@ -290,9 +291,41 @@ pub struct Pasted {
 /// own status: a shell runs a command (the terminal's foreground process group is not the shell's), another program
 /// is writing output (until it has been quiet for a while). Sent when it changes; the window takes a status the
 /// program tells itself (OSC 7501) before it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activity {
     pub working: bool,
+    /// The name of the command that holds a shell's terminal while it works (`/proc/<group>/comm`); `None` for any
+    /// other program, at the prompt, when the name is unknown, and from a session older than this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+/// How `Welcome` carries its `Activity`: as the welcome's own keys `activity` (the bool, read by every window since it
+/// came) and `activity_command` (an older window skips it), never as a nested object an older window could not read.
+mod welcome_activity {
+    use super::Activity;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Wire {
+        #[serde(rename = "activity")]
+        working: bool,
+        #[serde(rename = "activity_command", default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+    }
+    pub fn serialize<S: Serializer>(activity: &Option<Activity>, serializer: S) -> Result<S::Ok, S::Error> {
+        activity.as_ref().map(|a| Wire { working: a.working, command: a.command.clone() }).serialize(serializer)
+    }
+    /// A welcome without `activity` (an older session, Claude Code) reads `None`.
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Activity>, D::Error> {
+        Ok(Option::<Wire>::deserialize(deserializer)?.map(|w| Activity { working: w.working, command: w.command }))
+    }
+}
+/// The shells whose prompt is the rest of a session: a program of this name works while a command holds its terminal
+/// (the session) and says so in its row (the window). `program_name` is the file name of the command; a login shell's
+/// leading `-` is taken off.
+pub fn is_shell(program_name: &str) -> bool {
+    const SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "oksh", "yash", "tcsh", "csh", "nu", "elvish", "xonsh"];
+    SHELLS.contains(&program_name.strip_prefix('-').unwrap_or(program_name))
 }
 /// Rows of the shown screen (0 is the top row) whose last cell wraps into the next row (`Message::SnapshotWraps`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
