@@ -58,7 +58,9 @@ fn lay_off_loop(spec: &TextSpec, width: i32, scale: u32, (ui, dpr): (&str, u32))
 pub(super) struct Reader {
     row: u64,
     pub(super) body: Body,
-    pub(super) focus: Focus,
+    /// The tab's memory of its keyboard: the part (text, search field, composer) that had it when the reader last gave it up.
+    /// While the reader has the keyboard, `Ui::keys` says where (`Holder::Reader`); this is read only when it takes it again.
+    last: Focus,
     pub(super) compose: Composer,
     /// The row's own file, and the file the body shows (or, while it loads, will show first): another file after "Previous transcript".
     origin: PathBuf,
@@ -241,7 +243,7 @@ impl Host {
     /// reader changed.
     pub fn sync(&mut self, want: Option<(u64, &Path)>) -> bool {
         if self.open.as_ref().map(|r| r.row) == want.map(|w| w.0) { return false; }
-        if let Some(Reader { row, body, focus, compose, shown, held, .. }) = self.open.take() {
+        if let Some(Reader { row, body, last: focus, compose, shown, held, .. }) = self.open.take() {
             let held = match body { Body::Ready(ready) => Some(ready.held()), Body::Loading => held, Body::Failed(_) => None };
             self.kept.insert(row, Kept { compose, focus, shown, held });
         }
@@ -250,7 +252,7 @@ impl Host {
             Some(k) => (k.compose, k.focus, k.shown, k.held),
             None => (Composer::new(), Focus::Text, path.to_path_buf(), None),
         };
-        self.open = Some(Reader { row, body: Body::Loading, focus, compose, origin: path.to_path_buf(), shown: shown.clone(), stamp: None, reading: None, held });
+        self.open = Some(Reader { row, body: Body::Loading, last: focus, compose, origin: path.to_path_buf(), shown: shown.clone(), stamp: None, reading: None, held });
         self.request(shown);
         true
     }
@@ -415,18 +417,16 @@ impl Host {
         if let Some(setup) = cx.measure_setup().filter(|_| !asks.is_empty()) { self.lay(asks, setup); }
     }
     pub fn is_open(&self) -> bool { self.open.is_some() }
-    pub fn focus(&self) -> Focus { self.open.as_ref().map_or(Focus::Text, |r| r.focus) }
-    /// The keyboard goes to `to`. True when that is a change. Going to the composer from elsewhere puts the caret at the end.
-    pub fn set_focus(&mut self, to: Focus) -> bool {
-        let Some(reader) = self.open.as_mut().filter(|r| r.focus != to) else { return false };
-        reader.focus = to;
-        if to == Focus::Compose { reader.compose.editor.move_caret(Move::TextEnd, false); }
-        true
-    }
-    /// Ctrl+F: the search field takes the keyboard and its text is selected (as a GTK entry does when it takes the focus).
-    pub fn focus_find(&mut self) -> bool {
+    /// Where the open reader's keyboard goes when it takes it again: the part that had it when it last gave it up (its tab's
+    /// memory, kept with the tab while its row is not shown).
+    pub fn remembered(&self) -> Focus { self.open.as_ref().map_or(Focus::Text, |r| r.last) }
+    /// The open reader gave the keyboard up from `focus` (`Ui::give_keys`): its tab remembers it.
+    pub fn remember(&mut self, focus: Focus) { if let Some(reader) = self.open.as_mut() { reader.last = focus; } }
+    /// The composer takes the keyboard from another place: its caret goes to the end.
+    pub fn compose_entered(&mut self) { if let Some(reader) = self.open.as_mut() { reader.compose.editor.move_caret(Move::TextEnd, false); } }
+    /// Ctrl+F: the search field's text is selected (as a GTK entry's is when it takes the focus). False with no reader open.
+    pub fn find_select_all(&mut self) -> bool {
         let Some(reader) = self.open.as_mut() else { return false };
-        reader.focus = Focus::Search;
         if let Body::Ready(ready) = &mut reader.body { ready.find.select_all(); }
         true
     }
@@ -448,17 +448,16 @@ impl Host {
         let Some(reader) = self.open.as_mut() else { return };
         reader.compose.top = state.tree.scroll.get(&compose_scroll_key()).map_or(0, |o| o.y);
     }
-    /// One key press for the composer.
+    /// One key press for the composer, which has the keyboard (`Holder::Reader`); Esc is the window's (it gives the text the keyboard).
     pub fn compose_key(&mut self, keysym: u32, unshifted: u32, mods: Modifiers, typed: Option<&str>, cx: &mut Cx) -> Compose {
-        let Some(reader) = self.open.as_mut().filter(|r| r.focus == Focus::Compose) else { return Compose::Ignored };
-        if keysym == 0xff1b { reader.focus = Focus::Text; return Compose::Edited; }
+        let Some(reader) = self.open.as_mut() else { return Compose::Ignored };
         reader.compose.key(keysym, unshifted, mods, typed, cx)
     }
     /// The board's answer to a paste: text at the caret; picture files as `@path` with a thumbnail, other files as quoted paths
     /// (each followed by a blank, as the old hub pastes them); a picture is saved on a worker and its `@path` comes with the answer.
     pub fn compose_paste(&mut self, content: &Pasted) {
         let dir = self.paste_folder();
-        let Some(reader) = self.open.as_mut().filter(|r| r.focus == Focus::Compose) else { return };
+        let Some(reader) = self.open.as_mut() else { return };
         let row = reader.row;
         let jobs = match content {
             Pasted::Text(t) => { let t = reader.compose.without_anchors(&t.replace("\r\n", "\n")); reader.compose.editor.insert(&t); Vec::new() }
@@ -484,19 +483,19 @@ impl Host {
     /// The pictures saved for terminals since the last take: (session, its file or the toast text).
     pub fn take_terminal_pictures(&mut self) -> Vec<TermSaved> { self.terminal_pictures.take() }
     pub fn compose_preedit(&mut self, text: &str, cursor: Option<(usize, usize)>) -> bool {
-        let Some(reader) = self.open.as_mut().filter(|r| r.focus == Focus::Compose) else { return false };
+        let Some(reader) = self.open.as_mut() else { return false };
         if text.is_empty() { reader.compose.editor.clear_preedit(); } else { reader.compose.editor.set_preedit(text, cursor.map(|c| c.0)); }
         true
     }
     pub fn compose_commit(&mut self, text: &str) -> bool {
-        let Some(reader) = self.open.as_mut().filter(|r| r.focus == Focus::Compose) else { return false };
+        let Some(reader) = self.open.as_mut() else { return false };
         reader.compose.editor.commit_preedit(text); true
     }
-    /// The script's `compose TEXT`: the composer takes the keyboard and the text is typed at the caret.
+    /// The script's `compose TEXT` (the window gives the composer the keyboard first, `Ui::reader_compose_type`): the text is
+    /// typed at the caret.
     pub fn compose_type(&mut self, text: &str) -> bool {
-        if self.open.is_none() { return false; }
-        self.set_focus(Focus::Compose);
-        if let Some(reader) = self.open.as_mut() { reader.compose.editor.insert(text); }
+        let Some(reader) = self.open.as_mut() else { return false };
+        reader.compose.editor.insert(text);
         true
     }
     /// The text to send, when there is some.
@@ -535,8 +534,9 @@ impl Host {
     /// the dialog's field and the composer: arrows, Home/End, Backspace/Delete with Ctrl by words, Ctrl+A/C/X/V, Ctrl+Z/Y, Shift+Insert);
     /// a character typed in the text goes into the field and gives it the keyboard; Enter / Shift+Enter go to the next / previous hit,
     /// Esc gives the keyboard back to the text and empties the field. A change of the field's text searches again. True when taken.
-    pub fn key(&mut self, keysym: u32, unshifted: u32, mods: Modifiers, typed: Option<&str>, cx: &mut Cx) -> FindKey {
-        let Some(Reader { body: Body::Ready(ready), focus, .. }) = self.open.as_mut().filter(|r| r.focus != Focus::Compose) else { return FindKey::Ignored };
+    /// `focus` is the reader's part that has the keyboard (the text or the search field, `Holder::Reader`); the key moves it.
+    pub fn key(&mut self, keysym: u32, unshifted: u32, mods: Modifiers, typed: Option<&str>, focus: &mut Focus, cx: &mut Cx) -> FindKey {
+        let Some(Reader { body: Body::Ready(ready), .. }) = self.open.as_mut().filter(|_| *focus != Focus::Compose) else { return FindKey::Ignored };
         let (ctrl, shift, searching) = (mods.ctrl, mods.shift, *focus == Focus::Search);
         let typed: Option<String> = typed.map(|t| t.chars().filter(|c| !c.is_control()).collect()).filter(|t: &String| !t.is_empty());
         let e = &mut ready.find;
@@ -570,11 +570,10 @@ impl Host {
         }
         FindKey::Edited
     }
-    /// The field's clear icon: the field is emptied and keeps the keyboard (a GTK search entry's icon leaves the focus in
-    /// it), the search with it; the reader stays where it is. True when something changed.
+    /// The field's clear icon: the field is emptied (the window gives it the keyboard, as a GTK search entry's icon leaves the
+    /// focus in it), the search with it; the reader stays where it is. True when something changed.
     pub fn find_clear(&mut self, m: &dyn Measure, scale: u32) -> bool {
-        let Some(Reader { body: Body::Ready(ready), focus, .. }) = self.open.as_mut() else { return false };
-        *focus = Focus::Search;
+        let Some(Reader { body: Body::Ready(ready), .. }) = self.open.as_mut() else { return false };
         ready.find.set_text("");
         ready.sync_query(m, scale);
         true

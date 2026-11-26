@@ -244,7 +244,7 @@ mod tests {
         ui.event(InputEvent::PointerMove { x: field.0, y: field.1 }, &mut cx);
         ui.event(InputEvent::PointerButton { x: field.0, y: field.1, button: 0x110, pressed: true }, &mut cx);
         ui.event(InputEvent::PointerButton { x: field.0, y: field.1, button: 0x110, pressed: false }, &mut cx);
-        assert_eq!(ui.reader.focus(), Focus::Search);
+        assert_eq!(ui.reader_holds(), Focus::Search);
         ui.reader.ready_mut().unwrap().find.set_text(&"a long query ".repeat(40));
         ui.rebuild(&mut cx);
         let inner = ui.laid.get(find_text_key()).unwrap().inner;
@@ -292,7 +292,7 @@ mod tests {
         let field = centre(&ui, find_key());
         ui.event(InputEvent::PointerMove { x: field.0, y: field.1 }, &mut cx);
         ui.event(InputEvent::PointerButton { x: field.0, y: field.1, button: 0x110, pressed: true }, &mut cx);
-        assert_eq!(ui.reader.focus(), Focus::Search);
+        assert_eq!(ui.reader_holds(), Focus::Search);
         assert!(ready_of(&ui).find_pointer.held());
         ui.event(InputEvent::PointerButton { x: field.0, y: field.1, button: 0x110, pressed: false }, &mut cx);
         assert!(!ready_of(&ui).find_pointer.held());
