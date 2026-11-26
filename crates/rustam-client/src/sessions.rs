@@ -159,7 +159,7 @@ enum Held { Unit(UnitEvent), Listed(UnitInfo) }
 /// A start sent and not answered yet: its ticket, the ids of its tries, what its units said meanwhile.
 struct Starting { ticket: Ticket, ids: [String; 3], held: Vec<Held> }
 fn unit_id(event: &UnitEvent) -> Option<&str> {
-    match event { UnitEvent::Appeared(id) | UnitEvent::Gone(id) | UnitEvent::JobDone { id, .. } => Some(id), UnitEvent::Lost(_) | UnitEvent::Listed(_) => None }
+    match event { UnitEvent::Appeared(id) | UnitEvent::Gone(id) | UnitEvent::JobDone { id, .. } => Some(id), UnitEvent::Lost(_) | UnitEvent::Listed(_) | UnitEvent::Reloading => None }
 }
 /// How the window opens an observer connection to a session (a test hands out its own streams).
 type Connect<'l, D> = Rc<dyn Fn(&LoopHandle<'l, D>, &str, Box<dyn FnMut(ConnEvent) + 'l>) -> Result<Conn<'l, D>, String> + 'l>;
@@ -167,6 +167,9 @@ struct State<'l, D> {
     handle: LoopHandle<'l, D>, connect: Connect<'l, D>, conns: HashMap<String, Conn<'l, D>>, info: HashMap<String, SessionInfo>,
     /// The sessions that said `Closing` on their open connection.
     closing: HashSet<String>,
+    /// The manager reloads (`UnitEvent::Reloading`) and its list of units has not been read since: units seen to go or
+    /// come meanwhile are its reload, not sessions that ended or started.
+    reloading: bool,
     /// The starts sent and not answered (`Sessions::start`); the news of their units waits in them for the answer.
     starting: Vec<Starting>,
     /// The sessions this window started (systemd answered) that are not attached yet: a list of units without one of
@@ -264,7 +267,7 @@ impl<D> Clone for Hub<'_, D> { fn clone(&self) -> Self { Self { state: self.stat
 impl<'l, D: 'l> Hub<'l, D> {
     fn new(handle: &LoopHandle<'l, D>, connect: Connect<'l, D>, on_event: impl FnMut(SessionEvent) + 'l) -> Self {
         let state = State { handle: handle.clone(), connect, conns: HashMap::new(), info: HashMap::new(), closing: HashSet::new(),
-            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, budget: None, governor: None, holding: false, hold_failed: None, fence_paused: HashSet::new(), spared: HashSet::new(), stopping: HashSet::new(), sizes: HashMap::new(), fence_dir: None, told_paused: None };
+            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, budget: None, governor: None, holding: false, hold_failed: None, fence_paused: HashSet::new(), spared: HashSet::new(), stopping: HashSet::new(), sizes: HashMap::new(), fence_dir: None, told_paused: None, reloading: false };
         Self { state: Rc::new(RefCell::new(state)), emit: Rc::new(RefCell::new(Box::new(on_event))) }
     }
     fn emit(&self, event: SessionEvent) { (self.emit.borrow_mut())(event); }
@@ -506,6 +509,11 @@ impl<'l, D: 'l> Hub<'l, D> {
         attach(&self.state, &self.emit, unit.id, expect);
     }
     fn unit_event(&self, event: UnitEvent) {
+        // A reload unloads and loads every unit again: its `UnitRemoved` and `UnitNew` are no news of a session (the
+        // sessions run on); the list read at its end (`Listed`) tells what it really changed.
+        if matches!(event, UnitEvent::Reloading) { self.state.borrow_mut().reloading = true; return; }
+        if self.state.borrow().reloading && matches!(event, UnitEvent::Appeared(_) | UnitEvent::Gone(_)) { return; }
+        if matches!(event, UnitEvent::Listed(_)) { self.state.borrow_mut().reloading = false; }
         if let Some(id) = unit_id(&event) && self.hold(id, || Held::Unit(event.clone())) { return; }
         if let UnitEvent::JobDone { id, ok: false, .. } = &event { self.state.borrow_mut().launched.remove(id); }
         match event {
@@ -514,6 +522,8 @@ impl<'l, D: 'l> Hub<'l, D> {
             UnitEvent::Gone(id) => self.remove(id),
             UnitEvent::JobDone { job, ok: false, .. } => self.emit(SessionEvent::StartFailed(job)),
             // The manager left the bus: the calls to it wait for nothing (they are answered `AWAY`) until its name returns.
+            // Taken above: a reload's news waits for its list.
+            UnitEvent::Reloading => {}
             UnitEvent::Lost(reason) => {
                 { let mut state = self.state.borrow_mut(); if let Bus::Open(run) = &state.bus { state.bus = Bus::Away(run.clone()); } }
                 self.emit(SessionEvent::UnitsLost(reason));
@@ -857,6 +867,23 @@ mod tests {
     }
     fn first_id(calls: &Calls) -> String {
         match calls.borrow().first() { Some(Call::Start(_, ids, _)) => ids[0].clone(), other => panic!("{other:?}") }
+    }
+    /// p-ovw (live rig, 26.11): `systemctl --user daemon-reload` made the manager say `UnitRemoved` and `UnitNew` of every
+    /// session unit while the sessions ran on; the window took it for their end, and the chosen tab fell to the overview.
+    /// A reload's going and coming of units is no news: the list read at its end is compared, and a unit gone after the
+    /// reload is told as before.
+    #[test]
+    fn a_reload_of_the_manager_ends_no_session() {
+        let loop_ = EventLoop::<()>::try_new().unwrap();
+        let (hub, events, _) = rig(&loop_.handle(), Vec::new());
+        hub.unit_event(UnitEvent::Reloading);
+        hub.unit_event(UnitEvent::Gone("x".into()));
+        hub.unit_event(UnitEvent::Appeared("x".into()));
+        assert!(events.borrow().is_empty(), "{:?}", events.borrow());
+        hub.unit_event(UnitEvent::Listed(Ok(vec![unit("x", "active")])));
+        assert!(!events.borrow().iter().any(|e| matches!(e, SessionEvent::Removed(..))), "{:?}", events.borrow());
+        hub.unit_event(UnitEvent::Gone("x".into()));
+        assert!(matches!(events.borrow().last(), Some(SessionEvent::Removed(gone, _)) if gone == "x"), "after the reload a unit that goes is told");
     }
     #[test]
     fn a_start_does_not_wait_its_answer_is_an_event_and_its_units_news_comes_after_it() {

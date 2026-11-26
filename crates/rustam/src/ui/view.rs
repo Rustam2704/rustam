@@ -408,10 +408,12 @@ pub fn sessions_header_key() -> Key { Key::from_text("sessions-header") }
 /// is open stands with them), the saved conversations, and the saved delegates' runs.
 pub(super) fn column_groups<'a>(model: &'a Model, state: &ViewState) -> (Vec<&'a SessionRow>, Vec<&'a SessionRow>, Vec<&'a SessionRow>) {
     let mine = model.sessions.iter().filter(|s| s.project_id == state.selected_project);
-    let (open, closed): (Vec<_>, Vec<_>) = mine.partition(|s| s.live);
+    let (open, closed): (Vec<_>, Vec<_>) = mine.partition(|s| is_open(s));
     let (delegates, saved) = closed.into_iter().partition(|s| model.delegates.contains(&s.id));
     (open, saved, delegates)
 }
+/// A row of the column's "Open" group: a tab (a running session, a dead tab's card, a reader tab).
+pub(super) fn is_open(row: &SessionRow) -> bool { row.live }
 /// The fold row of the delegates' runs in the session column.
 pub fn delegates_key() -> Key { Key::from_text("delegates") }
 /// A row of text alone that is clicked: the fold "Delegate runs (N)" and a delegate's run in the search (a flat button
