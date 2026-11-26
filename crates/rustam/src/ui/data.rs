@@ -171,7 +171,20 @@ pub fn session_dot(turn: Option<Status>, agents: &rustam_proto::Agents) -> Optio
         turn => turn,
     }
 }
-fn rustam_dot(info: &SessionInfo) -> Option<Status> { session_dot(info.stream_status.as_ref().map(stream_to_status), &info.agents) }
+fn rustam_dot(info: &SessionInfo) -> Option<Status> {
+    let turn = info.stream_status.as_ref().map(stream_to_status).or_else(|| waits_for_first_prompt(info).then_some(Status::Done));
+    session_dot(turn, &info.agents)
+}
+/// What the second line of a fresh Claude Code session says while it waits for its first prompt.
+pub const FIRST_PROMPT: &str = "waiting for a prompt";
+/// A running Claude Code that has told no turn yet waits for the owner, as one whose turn is over does (lead's decision
+/// B1, w7-livefix): Claude Code writes its stream status when a turn starts, so before the first prompt there is none,
+/// and "nothing known" must not read as working (owner 26.11, TASK.md 39: blue is a turn or background work). Claude
+/// Code is known by its session id (its hooks tell it at the start) or by the program's name.
+fn waits_for_first_prompt(info: &SessionInfo) -> bool {
+    info.stream_status.is_none() && info.program_state == Some(ProgramState::Running)
+        && (info.claude_session_id.is_some() || info.program.as_deref() == Some("claude"))
+}
 /// The one word of a row whose program ended (the old hub's "Session ended" of the strip, in a subtitle).
 pub const ENDED: &str = "ended";
 /// What the program of a rustam session is doing, in words.
@@ -453,7 +466,8 @@ fn own_row(id: &str, info: &SessionInfo, project_id: u64, time: String) -> Sessi
         (None, Some(ProgramState::Exited { .. })) => Status::Gone,
         _ => Status::Idle,
     };
-    SessionRow { id: stable_id(id), project_id, name, subtitle: with_marks(None, info), live: true, status, time, terminal: Some(id.to_string()), card: None, own: Some(own_state(info)), transcript: None, claude: None, foreign_pid: None }
+    let subtitle = with_marks(waits_for_first_prompt(info).then(|| FIRST_PROMPT.to_string()), info);
+    SessionRow { id: stable_id(id), project_id, name, subtitle, live: true, status, time, terminal: Some(id.to_string()), card: None, own: Some(own_state(info)), transcript: None, claude: None, foreign_pid: None }
 }
 fn own_state(info: &SessionInfo) -> OwnState { OwnState { state: info.program_state.clone(), agents: info.agents.by_id.len(), tasks: info.agents.tasks.len() } }
 /// The second line of a rustam session's row: its state (the words of the program; with the transcript's text the state
@@ -1460,6 +1474,30 @@ mod ui_tests {
         assert_eq!(session_dot(None, &Agents::default()), None);
         assert_eq!(session_dot(Some(Status::Idle), &busy), Some(Status::Working));
         assert_eq!(session_dot(Some(Status::Idle), &Agents::default()), Some(Status::Idle));
+    }
+    /// w7-livefix B1 (live w6, p2-1 blue and "running" for 40 s at its prompt): a fresh Claude Code has told no turn
+    /// before its first prompt; it waits for the owner as one whose turn is over does, not blue. Its first turn's line
+    /// makes it work. Another program (a shell) with nothing told stays as it was.
+    #[test]
+    fn a_fresh_claude_code_waits_for_its_first_prompt_and_is_not_working() {
+        use rustam_proto::frame::Message;
+        let line = |state: StreamState| Message::StreamStatus(StreamStatus { state, app: Some("claude-code".into()), ..working() });
+        for (claude, program) in [(Some("a2"), "sh"), (None, "claude")] {
+            let mut w = world(vec![]);
+            let start = Welcome { program_name: Some(program.into()), ..welcome("/w/pinned", claude, None, Some(ProgramState::Running)) };
+            added(&mut w, "r1", start.clone());
+            let row = |w: &World| w.model(now()).sessions.into_iter().find(|s| s.id == stable_id("r1")).unwrap();
+            assert_eq!(row(&w).status, Status::Done, "waits for the owner ({claude:?}, {program})");
+            if claude.is_none() { assert_eq!(row(&w).subtitle, FIRST_PROMPT, "not \"running\""); }
+            let mut info = SessionInfo::from(&start);
+            info.apply(&line(StreamState::Working));
+            w.session_event(SessionEvent::Changed("r1".into(), info));
+            assert_eq!(row(&w).status, Status::Working, "the first turn works ({claude:?})");
+        }
+        let mut w = world(vec![]);
+        added(&mut w, "s1", welcome("/w/pinned", None, None, Some(ProgramState::Running)));
+        let shell = w.model(now()).sessions.into_iter().find(|s| s.id == stable_id("s1")).unwrap();
+        assert_eq!((shell.status, shell.subtitle.as_str()), (Status::Idle, "running"), "a shell tells no turns");
     }
     #[test]
     fn removed_takes_the_row_and_the_terminal_away() {
