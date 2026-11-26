@@ -1347,6 +1347,31 @@ mod tests {
         assert!(r.ui.term_keys(), "the keyboard is the terminal's again");
     }
 
+    /// The panel's places, the terminal and the window's nodes hand the keyboard over with exactly one of them holding it:
+    /// a click in a field, Tab, Esc, a click in the terminal, a click on a list, the panel's button closing it.
+    #[test]
+    fn the_panel_and_the_terminal_hand_the_keyboard_over_with_exactly_one_holding_it() {
+        use crate::ui::{Holder, Keyboard, keyboard::tests::one_holder};
+        let (mut r, root, _) = window("ask-one-holder");
+        let id = ask(&mut r, &root, "s1", &input());
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Terminal), "the chosen row's terminal");
+        click(&mut r, field_key(&id, 0));
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Questions(Spot::Field(0, 0))), "a click in a field");
+        key(&mut r, 0xff09, None, Modifiers::default());
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Questions(Spot::Choice(0, 1, 0))), "Tab walks the panel");
+        key(&mut r, 0xff1b, None, Modifiers::default());
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Terminal), "Esc: the terminal");
+        click(&mut r, field_key(&id, 0));
+        click(&mut r, crate::ui::view::TERM_VIEW);
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Terminal), "a click in the terminal takes it from the field");
+        click(&mut r, field_key(&id, 0));
+        click(&mut r, crate::ui::view::project_key(0));
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "a click on the project list: the window's nodes");
+        click(&mut r, field_key(&id, 0));
+        click(&mut r, button_key());
+        assert!(r.ui.laid.get(panel_key()).is_none(), "the button closed the panel");
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Terminal), "closed, the keyboard is the terminal's");
+    }
     #[test]
     fn keys_walk_the_panel_mark_with_space_send_with_ctrl_enter_and_esc_gives_the_terminal_back() {
         let (mut r, root, sent) = window("ask-keys");

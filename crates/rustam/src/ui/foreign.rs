@@ -138,7 +138,7 @@ pub(super) mod tests {
         let mut r = rig("card");
         click(&mut r, session_key(2));
         assert!(card_shown(&r) && r.ui.laid.get(Key::from_text(FOREIGN_SHOW)).is_some() && r.ui.laid.get(Key::from_text(FOREIGN_MONITOR)).is_some() && r.ui.laid.get(Key::from_text(FOREIGN_READ)).is_some());
-        assert!(r.ui.reader.node(&r.ui.state, None).is_none(), "the reader is not open: the card is");
+        assert!(r.ui.reader.node(&r.ui.state, None, true).is_none(), "the reader is not open: the card is");
         click(&mut r, session_key(1));
         assert!(!card_shown(&r), "a rustam session has its terminal, not the card");
         click(&mut r, session_key(3));
@@ -175,7 +175,7 @@ pub(super) mod tests {
         let mut r = rig("read");
         click(&mut r, session_key(2));
         click(&mut r, Key::from_text(FOREIGN_READ));
-        assert!(!card_shown(&r) && r.ui.reader.node(&r.ui.state, None).is_some(), "the reader took the work area");
+        assert!(!card_shown(&r) && r.ui.reader.node(&r.ui.state, None, true).is_some(), "the reader took the work area");
         click(&mut r, session_key(3));
         click(&mut r, session_key(2));
         assert!(card_shown(&r), "the card is what a chosen row shows first");

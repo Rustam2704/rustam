@@ -789,6 +789,19 @@ mod tests {
     /// their keys come first, so the next key went to the search. The keyboard has one holder: the terminal's takes it
     /// from them.
     #[test]
+    fn ctrl_shift_f_on_a_rail_the_windows_room_folded_opens_it_as_its_unfold_does() {
+        use crate::ui::Side;
+        let mut r = rig(Model::sample());
+        let state = &mut r.ui.state;
+        (state.project_width, state.session_width, state.column_least) = (400.0, 300.0, [300.0, 300.0]);
+        state.viewport = crate::ui::SizePx { w: 640, h: 700 };
+        assert!(r.ui.state.room().projects.folded && r.ui.state.rail_opens(Side::Projects), "the room folded the projects");
+        r.ui.search_open(&mut r.cx);
+        assert_eq!(r.ui.state.kept_open, Some(Side::Projects), "kept open as «›» keeps it");
+        assert!(!r.ui.state.room().projects.folded, "the project column is shown for the search");
+        assert_eq!(r.ui.keys, crate::ui::Holder::Search);
+    }
+    #[test]
     fn a_combination_that_gives_the_terminal_the_keyboard_takes_it_from_the_field_and_its_list() {
         let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
         let mut r = rig(Model::sample());

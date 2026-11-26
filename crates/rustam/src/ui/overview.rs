@@ -1086,6 +1086,24 @@ mod tests {
         press(&mut r, 0xff0d, None);
         assert_eq!(r.ui.toasts.current(), Some(("Could not save the title: boom", true)));
     }
+    /// The overview's field holds the keyboard while it is edited, as one holder among the window's places: Ctrl+Shift+F
+    /// gives it to the search field, and the field is left and saved by that move, in the same event.
+    #[test]
+    fn the_overviews_field_is_one_holder_and_a_combination_that_moves_the_keyboard_leaves_and_saves_it() {
+        use crate::ui::{Holder, Keyboard, keyboard::tests::one_holder};
+        let mut r = rig(true);
+        click(&mut r, title_key());
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Overview));
+        typed(&mut r, "Chord");
+        let mods = Modifiers { ctrl: true, shift: true, ..Modifiers::default() };
+        for pressed in [true, false] { r.ui.event(InputEvent::Key { raw: 6, keysym: 0x46, unshifted: 0x66, base: 0x66, keypad: false, text: None, mods, pressed, repeat: false }, &mut r.cx); }
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Search), "Ctrl+Shift+F: the search field");
+        assert_eq!(calls(&r), ["title /tmp/p Some(\"Chord\")"], "the title left by the move is saved");
+        click(&mut r, title_key());
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Overview), "a click on the title takes it from the search");
+        r.ui.event(InputEvent::KeyboardFocus(false), &mut r.cx);
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "the window lost the keyboard: the field is left");
+    }
     #[test]
     fn the_title_saves_on_enter_and_on_leaving_and_not_on_escape_or_when_empty() {
         let mut r = rig(true);
