@@ -279,13 +279,23 @@ impl Ui {
             .is_some_and(|program| tab_runs_claude(&program, &self.settings.claude_bin));
         claude && self.plugin_there()
     }
-    /// Whether the input-redo plugin is in the hub's data folder: the last launch's answer (`take_trusts`), else asked of
-    /// the hook once (the first node of a Claude tab before any launch).
+    /// Whether the input-redo plugin is in the hub's data folder: the last launch's answer (`take_trusts`), else the
+    /// answer of its own check. The check compares and writes files, so it is asked of the trust's worker (the first node
+    /// of a Claude tab before any launch) and the node is told when it answers (`take_plugin`); until then: not there.
     fn plugin_there(&mut self) -> bool {
         if let Some(there) = self.link.plugin_there { return there; }
-        let there = (self.link.hooks.plugin)().is_some();
-        self.link.plugin_there = Some(there);
-        there
+        self.link.trusts.ask_plugin(self.link.hooks.plugin.clone());
+        // Without the loop (tests, a window whose channel did not come up) the answer is in already.
+        if let Some(plugin) = self.link.trusts.take_plugin() { self.link.plugin_there = Some(plugin.is_some()); }
+        self.link.plugin_there.unwrap_or(false)
+    }
+    /// The answer of the plugin's own check: the node of a Claude tab shown meanwhile takes the redo key now.
+    pub(super) fn take_plugin(&mut self, cx: &mut Cx) {
+        let Some(plugin) = self.link.trusts.take_plugin() else { return };
+        self.link.plugin_there = Some(plugin.is_some());
+        let Some(session) = self.pane.as_ref().map(|open| open.session.clone()) else { return };
+        let redo = self.redo_for(&session);
+        self.with_pane(cx, |pane, _| pane.set_redo(redo));
     }
     /// Open the window's state file (live mode only): the sections come back folded as they were left.
     pub fn open_state(&mut self, path: PathBuf) {
@@ -2182,5 +2192,29 @@ mod tests {
         assert_ne!(*seen.lock().unwrap(), Some(std::thread::current().id()), "checked by the worker");
         assert!(seen.lock().unwrap().is_some());
         assert_eq!(starts.borrow()[0].plugin_dirs, [PathBuf::from("/p")]);
+    }
+    /// The node of a Claude tab shown before any start (the window's first frames) does not check the plugin's files on
+    /// the window's thread: the trust's worker checks them once, and the node takes the redo key when it answers.
+    #[test]
+    fn the_node_of_a_claude_tab_before_any_start_gets_the_plugin_from_the_worker() {
+        let (mut ui, mut cx, _starts, _path) = window("p-perf-plugin", |w| { w.selected_tab.insert(P.into(), "t-live".into()); });
+        let mut loop_ = calloop::EventLoop::<()>::try_new().unwrap();
+        ui.link.trusts.attach(&loop_.handle());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let on = seen.clone();
+        ui.link.hooks.plugin = Arc::new(move || { on.lock().unwrap().push(std::thread::current().id()); Some(PathBuf::from("/p")) });
+        // the node is made again as at the start: nothing checked yet
+        ui.link.plugin_there = None;
+        if let Some(open) = ui.pane.as_mut() { open.pane.set_redo(false); }
+        assert!(ui.pane.as_ref().is_some_and(|open| open.session == "t-live"), "the live Claude tab is shown");
+        assert!(!ui.redo_for("t-live") && !ui.redo_for("t-live"), "not known yet: no redo key meanwhile");
+        loop_.dispatch(Some(Duration::from_secs(10)), &mut ()).unwrap();
+        ui.take_plugin(&mut cx);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "checked once: {seen:?}");
+        assert_ne!(seen[0], std::thread::current().id(), "checked by the worker");
+        assert_eq!(ui.link.plugin_there, Some(true));
+        assert!(ui.pane.as_ref().is_some_and(|open| open.pane.redo()), "the shown node takes the redo key with the answer");
+        assert!(ui.redo_for("t-live"));
     }
 }

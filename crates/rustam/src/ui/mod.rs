@@ -993,6 +993,7 @@ impl Content for Ui {
         self.take_summaries(cx);
         self.take_stops(cx);
         self.take_trusts(cx);
+        self.take_plugin(cx);
         self.session_news(model, events, cx);
         self.take_registry(cx);
         self.take_questions(cx);
