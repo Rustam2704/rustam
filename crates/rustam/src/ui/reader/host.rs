@@ -156,7 +156,9 @@ impl Host {
         // The reader's one worker: the jobs one after another (a hundred pictures dropped at once are decoded one by one, not on
         // a hundred threads). A job that panics takes only itself; the thread ends when the window drops its end of the queue.
         let (jobs, queue) = std::sync::mpsc::channel::<Job>();
-        std::thread::spawn(move || { for job in queue { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)); } });
+        // Named: the timing journal says which thread a slow measure was on (`app::measure_text`). A thread that cannot start
+        // panics, as `thread::spawn` did.
+        std::thread::Builder::new().name("rustam-reader".into()).spawn(move || { for job in queue { let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)); } }).expect("the reader's worker thread");
         // Old pasted pictures go when the window starts (the old hub's `prune_paste_cache`), as the worker's first job.
         let dir = self.paste_folder();
         let _ = jobs.send(Box::new(move || prune_pastes(&dir, SystemTime::now())));
@@ -189,7 +191,7 @@ impl Host {
     #[cfg(test)]
     pub(super) fn bench_worker(&mut self) -> channel::Channel<Laid> {
         let (jobs, queue) = std::sync::mpsc::channel::<Job>();
-        std::thread::spawn(move || { for job in queue { job(); } });
+        std::thread::Builder::new().name("rustam-reader".into()).spawn(move || { for job in queue { job(); } }).expect("the bench's worker thread");
         self.jobs = Some(jobs);
         let (tx, rx) = channel::channel();
         self.laid_tx = Some(tx);
