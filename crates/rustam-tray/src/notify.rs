@@ -12,7 +12,7 @@
 use std::{
     collections::HashMap,
     sync::mpsc::{self, Receiver, Sender},
-    thread::JoinHandle,
+    path::PathBuf,
 };
 
 use calloop::{
@@ -44,10 +44,11 @@ enum Signal {
     Closed(u32),
 }
 
-/// The notifications of the hub on the session bus. Dropping it closes every notification it still has.
+/// The notifications of the hub on the session bus. Dropping it closes every notification it still has — the worker does
+/// it after the notifier is gone, nobody waits for it (a server that does not answer never holds the window's close). What
+/// a window could not close (it was killed, it fell) is in its ledger, and the next notifier with the same ledger closes it.
 pub struct Notifier {
     queue: Sender<Msg>,
-    worker: Option<JoinHandle<()>>,
     /// Takes the channel source out of the loop.
     unhook: Option<Box<dyn FnOnce()>>,
 }
@@ -62,6 +63,7 @@ impl Notifier {
         app_name: &str,
         desktop_entry: &str,
         address: Option<&str>,
+        ledger: Option<PathBuf>,
         mut on_show: impl FnMut(String, Option<String>) + 'static,
     ) -> Result<Notifier, String> {
         let builder = match address {
@@ -103,13 +105,14 @@ impl Notifier {
             keys: HashMap::new(),
             tokens: HashMap::new(),
             failing: false,
+            ledger,
         };
-        let worker = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("notify: worker".into())
             .spawn(move || worker.run(&inbox))
             .map_err(|e| e.to_string())?;
         let handle = handle.clone();
-        Ok(Notifier { queue, worker: Some(worker), unhook: Some(Box::new(move || handle.remove(source))) })
+        Ok(Notifier { queue, unhook: Some(Box::new(move || handle.remove(source))) })
     }
 
     /// Post the notification of `key` (a session id), or update it when it has one.
@@ -126,9 +129,6 @@ impl Notifier {
 impl Drop for Notifier {
     fn drop(&mut self) {
         let _ = self.queue.send(Msg::Quit);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
         if let Some(unhook) = self.unhook.take() {
             unhook();
         }
@@ -170,19 +170,30 @@ struct Worker {
     tokens: HashMap<u32, String>,
     /// The last call failed and was reported; a success clears it, so a missing server is one line, not a stream.
     failing: bool,
+    /// The file that holds the server's ids of the notifications open now, one per line: written with every change of
+    /// `ids`, read and closed at the start of the next worker with the same file (a window that was killed left them).
+    ledger: Option<PathBuf>,
 }
 
 impl Worker {
     fn run(mut self, inbox: &Receiver<Msg>) {
+        // What an earlier window left open goes first.
+        let left: Vec<u32> = self.ledger.as_ref().and_then(|f| std::fs::read_to_string(f).ok())
+            .map(|text| text.lines().filter_map(|l| l.trim().parse().ok()).collect()).unwrap_or_default();
+        for id in left {
+            self.close_id(id);
+        }
+        self.write_ledger();
         while let Ok(msg) = inbox.recv() {
             match msg {
-                Msg::Show { key, summary, body } => self.show(key, &summary, &body),
+                Msg::Show { key, summary, body } => { self.show(key, &summary, &body); self.write_ledger(); }
                 Msg::Close { key } => {
                     if let Some(id) = self.forget_key(&key) {
                         self.close_id(id);
                     }
+                    self.write_ledger();
                 }
-                Msg::Signal(signal) => self.signal(signal),
+                Msg::Signal(signal) => { self.signal(signal); self.write_ledger(); }
                 Msg::Quit => break,
             }
         }
@@ -190,6 +201,7 @@ impl Worker {
         for id in open {
             self.close_id(id);
         }
+        self.write_ledger();
         // The socket goes now, not when the last clone of the connection does (the signal thread holds one).
         let _ = self.connection.clone().close();
     }
@@ -232,6 +244,14 @@ impl Worker {
             }
             self.ids.insert(key.clone(), id);
             self.keys.insert(id, key);
+        }
+    }
+
+    fn write_ledger(&self) {
+        let Some(file) = &self.ledger else { return };
+        let text: String = self.ids.values().map(|id| format!("{id}\n")).collect();
+        if let Err(error) = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(file, text)) {
+            eprintln!("rustam: notify: {}: {error}", file.display());
         }
     }
 
@@ -417,7 +437,7 @@ mod tests {
             let event_loop = EventLoop::<()>::try_new().unwrap();
             let shown = Shown::default();
             let log = shown.clone();
-            let notifier = Notifier::new(&event_loop.handle(), "rustam", "rustam", Some(&bus.address), move |key, token| {
+            let notifier = Notifier::new(&event_loop.handle(), "rustam", "rustam", Some(&bus.address), None, move |key, token| {
                 log.borrow_mut().push((key, token));
             }).unwrap();
             Rig { bus, fake, event_loop, shown, notifier: Some(notifier) }
@@ -539,9 +559,33 @@ mod tests {
     fn no_notification_service_is_a_failed_call_not_a_panic() {
         let bus = PrivateBus::start("notify-none");
         let event_loop = EventLoop::<()>::try_new().unwrap();
-        let notifier = Notifier::new(&event_loop.handle(), "rustam", "rustam", Some(&bus.address), |_, _| {}).unwrap();
+        let notifier = Notifier::new(&event_loop.handle(), "rustam", "rustam", Some(&bus.address), None, |_, _| {}).unwrap();
         notifier.show("s1", "A", "x");
         notifier.close("s1");
         drop(notifier);
+    }
+
+    /// A window that was killed leaves its notification open; the next window with the same ledger closes it first.
+    #[test]
+    fn what_a_killed_window_left_open_is_closed_by_the_next_one() {
+        let bus = PrivateBus::start("notify-ledger");
+        let fake = Fake::start(&bus.address);
+        let event_loop = EventLoop::<()>::try_new().unwrap();
+        let ledger = std::env::temp_dir().join(format!("rustam-notify-ledger-{}", std::process::id()));
+        let _ = std::fs::remove_file(&ledger);
+        let first = Notifier::new(&event_loop.handle(), "rustam", "rustam", Some(&bus.address), Some(ledger.clone()), |_, _| {}).unwrap();
+        first.show("s1", "A", "x");
+        fake.log.wait_for(1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(&ledger).unwrap_or_default().trim() != "101" {
+            assert!(Instant::now() < deadline, "the ledger holds the open id");
+            std::thread::yield_now();
+        }
+        // Killed: no drop, nothing closed.
+        std::mem::forget(first);
+        let second = Notifier::new(&event_loop.handle(), "rustam", "rustam", Some(&bus.address), Some(ledger.clone()), |_, _| {}).unwrap();
+        assert_eq!(fake.log.wait_for(2)[1], Call::Close(101));
+        drop(second);
+        let _ = std::fs::remove_file(&ledger);
     }
 }

@@ -734,11 +734,7 @@ fn head_gap(key: &str) -> Node {
     n
 }
 /// The window; `reader` is the work area of the open reader (made by `reader.rs` for the selected saved conversation).
-/// The window: its columns, with the red strip over them while a session asks for permission (`permission.rs`).
-pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, chrome: Chrome) -> Node {
-    super::permission::with_strip(columns(model, state, reader, chrome), model)
-}
-fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: Chrome) -> Node {
+pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: Chrome) -> Node {
     let mut root = Node::new(Key::from_text("root"), Kind::Row);
     root.size.w = fill(); root.size.h = fill();
     root.style.fill = Some(Fills { normal: BG, hover: None, pressed: None, disabled: None, selected: None });

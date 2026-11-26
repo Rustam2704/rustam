@@ -323,8 +323,10 @@ impl Win {
         self.rebuild_if_needed(now)?;
         let mut cx = Cx::with_text(self.text.clone(), self.scale120, now);
         self.content.wake(&mut cx);
-        // Whether the window is in front, once per change of the compositor's word (`configure`).
-        if self.configured && self.front_told != Some(self.states.activated) {
+        // Whether the window is in front, once per change of the compositor's word (`configure`). Nothing is told before
+        // the window was first activated: the first configure of a new window says "not activated" before the activation
+        // comes (critic p-perm-crit B2: a notification flashed at every start while a session waited).
+        if self.configured && (self.states.activated || self.front_told.is_some()) && self.front_told != Some(self.states.activated) {
             self.front_told = Some(self.states.activated);
             self.content.front(self.states.activated);
         }

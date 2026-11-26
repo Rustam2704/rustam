@@ -20,8 +20,11 @@ use super::text::rgba;
 use super::widgets::{fill, fixed, text};
 use crate::app::Cx;
 
-/// The height of the strip over the window.
-pub const STRIP_H: f32 = 36.0;
+/// The height of the strip: it lies over the top of the window — the heads of the columns and the bar over the terminal —
+/// and takes no room from anything (critic p-perm-crit B1: a strip that pushed the columns down changed the terminal's size,
+/// two SIGWINCH for the program the owner works in, and moved every button under the pointer). As high as the bar over the
+/// terminal, so the terminal's rows are never under it.
+pub const STRIP_H: f32 = 28.0;
 const RED: Color = Color { r: 196, g: 30, b: 36, a: 255 };
 const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 };
 /// The ground of a row whose session asks: red, darker than the strip, so its name stays readable.
@@ -34,9 +37,14 @@ pub fn show_key() -> Key { strip_key().child_text("show") }
 pub fn oldest(model: &Model) -> Option<(&str, &PermissionAsk)> {
     model.permission.iter().min_by_key(|(_, ask)| ask.order).map(|(id, ask)| (id.as_str(), ask))
 }
-/// The name of the session `id` as its row shows it; the id itself when no row holds it.
-fn name_of<'a>(model: &'a Model, id: &'a str) -> &'a str {
-    model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)).map_or(id, |s| s.name.as_str())
+/// Who asks, in words: the session's name as its row shows it, in quotes (a row named by its program's title — "Kill zzq
+/// process" — must not read as a sentence about a process), and its project; the id itself when no row holds it.
+fn name_of(model: &Model, id: &str) -> String {
+    let Some(row) = model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)) else { return format!("«{id}»") };
+    match model.projects.iter().find(|p| p.id == row.project_id) {
+        Some(project) => format!("«{}» in {}", row.name, project.name),
+        None => format!("«{}»", row.name),
+    }
 }
 /// The words of the strip: the session that waits longest and what it asks; with more, how many more.
 pub fn words(model: &Model) -> Option<(String, Option<String>)> {
@@ -53,7 +61,7 @@ pub fn strip(model: &Model) -> Option<Node> {
     n.flex = Flex { gap: 10.0, align: Align::Center, ..Flex::default() };
     n.style.padding = Edges { left: 12.0, top: 0.0, right: 8.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: RED, hover: None, pressed: None, disabled: None, selected: None });
-    let mut sign = text(strip_key().child_text("sign"), "⚠", WHITE, 16.0, false);
+    let mut sign = text(strip_key().child_text("sign"), "⚠", WHITE, 15.0, false);
     sign.size.w = AxisRule::new(SizeRule::Content);
     n.children.push(sign);
     // One line: a narrow window cuts the command with "…"; the whole of it is the tooltip.
@@ -67,7 +75,7 @@ pub fn strip(model: &Model) -> Option<Node> {
         n.children.push(count);
     }
     let mut show = super::widgets::text_button(show_key(), "Show");
-    show.size.w = AxisRule::new(SizeRule::Content); show.size.h = fixed(26.0);
+    show.size.w = AxisRule::new(SizeRule::Content); show.size.h = fixed(22.0);
     show.flex.justify = Justify::Center;
     show.style.padding = Edges { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 };
     show.style.fill = Some(Fills { normal: WHITE, hover: Some(rgba(255, 225, 225)), pressed: Some(rgba(240, 200, 200)), disabled: None, selected: None });
@@ -78,13 +86,12 @@ pub fn strip(model: &Model) -> Option<Node> {
     n.children.push(show);
     Some(n)
 }
-/// The window's columns with the strip over them, while any session asks.
-pub fn with_strip(columns: Node, model: &Model) -> Node {
-    let Some(strip) = strip(model) else { return columns };
-    let mut window = Node::new(Key::from_text("permission-window"), Kind::Col);
-    window.size.w = fill(); window.size.h = fill();
-    window.children = vec![strip, columns];
-    window
+/// The strip as a branch over the window's top edge, the window's width, while any session asks.
+pub fn branch(model: &Model, viewport_w_px: i32, scale120: u32) -> Option<Node> {
+    let mut n = strip(model)?;
+    n.size.w = fixed(viewport_w_px as f32 * 120.0 / scale120.max(1) as f32);
+    n.overlay = Some(rustam_tree::Overlay { anchor: rustam_tree::Anchor::Point(rustam_tree::Point { x: 0, y: 0 }), min_width_of_anchor: false, prefer: rustam_tree::Side::Below, modal: false });
+    Some(n)
 }
 
 /// The row of a session that asks: a red ground and a red "!" before its right column (the list), at its end (the rail).
@@ -129,8 +136,8 @@ pub struct Alerts {
     sink: Option<Sink>,
     /// The asks told, posted or seen, by session: their place.
     told: BTreeMap<String, u64>,
-    /// The ones of them on the desktop now.
-    posted: BTreeMap<String, u64>,
+    /// The ones of them on the desktop now, with the request they say.
+    posted: BTreeMap<String, (u64, String)>,
     /// The window is in front (the compositor's `activated`); `true` until the compositor says otherwise.
     front: Option<bool>,
 }
@@ -162,14 +169,16 @@ impl Alerts {
         let front = self.front();
         let Some(sink) = &self.sink else { return };
         self.told.retain(|id, order| model.permission.get(id).is_some_and(|a| a.order == *order));
-        let gone: Vec<String> = self.posted.iter().filter(|(id, order)| front || model.permission.get(*id).is_none_or(|a| a.order != **order)).map(|(id, _)| id.clone()).collect();
+        let gone: Vec<String> = self.posted.iter().filter(|(id, (order, _))| front || model.permission.get(*id).is_none_or(|a| a.order != *order)).map(|(id, _)| id.clone()).collect();
         for id in gone { sink.close(&id); self.posted.remove(&id); }
         for (id, ask) in &model.permission {
-            if self.told.get(id) == Some(&ask.order) { continue; }
+            // The same prompt asks for another command (critic C1): its notification says the new one, in its place.
+            let changed = self.posted.get(id).is_some_and(|(order, what)| *order == ask.order && *what != ask.what);
+            if self.told.get(id) == Some(&ask.order) && !changed { continue; }
             self.told.insert(id.clone(), ask.order);
             if front { continue; }
             sink.show(id, &format!("{} asks permission", name_of(model, id)), &ask.what);
-            self.posted.insert(id.clone(), ask.order);
+            self.posted.insert(id.clone(), (ask.order, ask.what.clone()));
         }
     }
 }
@@ -191,7 +200,16 @@ impl Ui {
     pub(super) fn start_alerts(&mut self, handle: &calloop::LoopHandle<'static, crate::wl::Win>) {
         if !self.alerts_wanted { return; }
         let shows = std::rc::Rc::clone(&self.alert_shows);
-        match rustam_tray::notify::Notifier::new(handle, "rustam", "rustam", None, move |id, token| shows.borrow_mut().push((id, token))) {
+        // The ids this window's notifications have on the desktop, in the runtime folder (gone with the login, as the
+        // server's ids are), one file per window's data: a window that was killed leaves its notification there, the next
+        // one closes it (critic C2).
+        let ledger = std::env::var_os("XDG_RUNTIME_DIR").map(|run| {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            self.places.paths.cache.hash(&mut hasher);
+            std::path::PathBuf::from(run).join("rustam").join(format!("notifications-{:016x}", hasher.finish()))
+        });
+        match rustam_tray::notify::Notifier::new(handle, "rustam", "rustam", None, ledger, move |id, token| shows.borrow_mut().push((id, token))) {
             Ok(n) => { self.alerts.sink = Some(Sink::Bus(n)); self.alerts.sync(&self.model); }
             Err(error) => eprintln!("rustam: notifications: {error}"),
         }
@@ -260,7 +278,7 @@ mod tests {
         let mut r = window("perm-strip");
         assert!(!laid(&r, strip_key()), "no ask: no strip");
         step(&mut r, "perm-ask s4 approve Bash: kill $(pgrep zzq)");
-        assert_eq!(strip_words(&r).as_deref(), Some("second asks permission: kill $(pgrep zzq)"));
+        assert_eq!(strip_words(&r).as_deref(), Some("«second» in p asks permission: kill $(pgrep zzq)"));
         assert!(laid(&r, strip_key()) && laid(&r, show_key()), "the strip and its «Show» are laid out");
         let strip = r.ui.laid.get(strip_key()).unwrap().rect;
         assert_eq!((strip.x, strip.y), (0, 0), "the strip is the window's head");
@@ -268,7 +286,7 @@ mod tests {
         assert!(!laid(&r, session_key(1).child_text("permission")), "the other row has none");
         // A second session asks: the one that asked first stays named, with the count of the rest.
         step(&mut r, "perm-ask s1 approve Write: /etc/hosts");
-        assert_eq!(strip_words(&r).as_deref(), Some("second asks permission: kill $(pgrep zzq) | +1 more waiting"));
+        assert_eq!(strip_words(&r).as_deref(), Some("«second» in p asks permission: kill $(pgrep zzq) | +1 more waiting"));
         // «Show» goes to the one that waits longest, its terminal takes the keyboard.
         click(&mut r, session_key(1));
         assert_eq!(r.ui.state.selected_session, Some(1));
@@ -276,10 +294,42 @@ mod tests {
         assert_eq!(r.ui.state.selected_session, Some(4), "Show goes to the oldest ask");
         // Its prompt is answered: the other one is named now; the last one answered, everything goes.
         step(&mut r, "perm-clear s4");
-        assert_eq!(strip_words(&r).as_deref(), Some("s1 asks permission: Write: /etc/hosts"));
+        assert_eq!(strip_words(&r).as_deref(), Some("«s1» in p asks permission: Write: /etc/hosts"));
         assert!(!laid(&r, session_key(4).child_text("permission")));
         step(&mut r, "perm-clear s1");
         assert!(!laid(&r, strip_key()) && r.ui.model.permission.is_empty(), "no ask: no strip");
+    }
+
+    /// Critic p-perm-crit B1: the strip lies over the window and moves nothing — the shown terminal keeps its size (no
+    /// SIGWINCH for the program the owner works in) and the columns keep their places.
+    #[test]
+    fn the_strip_takes_no_room_from_the_terminal_or_the_columns() {
+        let mut r = window("perm-room");
+        click(&mut r, session_key(1));
+        let rects = |r: &Rig| [super::super::view::TERM_VIEW, Key::from_text("sessions-panel"), Key::from_text("projects-panel")].map(|k| r.ui.laid.get(k).map(|n| n.rect));
+        let before = rects(&r);
+        assert!(before[0].is_some(), "the terminal is shown");
+        step(&mut r, "perm-ask s4 approve Bash: ls");
+        assert!(laid(&r, strip_key()));
+        assert_eq!(rects(&r), before, "an ask moves nothing");
+        let strip = r.ui.laid.get(strip_key()).unwrap().rect;
+        assert_eq!((strip.x, strip.y, strip.w), (0, 0, r.ui.state.viewport.w), "the strip spans the window's top edge");
+        step(&mut r, "perm-clear s4");
+        assert_eq!(rects(&r), before);
+    }
+
+    /// Critic C1: the same prompt asks for another command: the notification says the new one.
+    #[test]
+    fn a_new_command_of_the_same_prompt_updates_its_notification() {
+        let mut r = window("perm-c1");
+        let log = r.ui.record_alerts();
+        r.ui.alerts_front(false);
+        step(&mut r, "perm-ask s4 approve Bash: ls");
+        let mut next = r.ui.model.clone();
+        next.permission.get_mut("s4").unwrap().what = "rm -r x".into();
+        r.ui.apply_model(next, &mut r.cx);
+        assert_eq!(log.borrow().last().map(String::as_str), Some("show s4: «second» in p asks permission — rm -r x"));
+        assert_eq!(log.borrow().len(), 2);
     }
 
     /// The desktop is told only of the asks that came while the window was not in front, and each notification goes when
@@ -290,7 +340,7 @@ mod tests {
         let log = r.ui.record_alerts();
         r.ui.alerts_front(false);
         step(&mut r, "perm-ask s4 approve Bash: kill $(pgrep zzq)");
-        assert_eq!(log.borrow().as_slice(), ["show s4: second asks permission — kill $(pgrep zzq)"]);
+        assert_eq!(log.borrow().as_slice(), ["show s4: «second» in p asks permission — kill $(pgrep zzq)"]);
         step(&mut r, "perm-clear s4");
         assert_eq!(log.borrow().last().map(String::as_str), Some("close s4"), "the ask went: its notification goes");
         step(&mut r, "perm-ask s1 approve Bash: ls");
