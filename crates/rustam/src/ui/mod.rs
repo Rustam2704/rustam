@@ -559,9 +559,9 @@ impl Ui {
         work
     }
     fn rebuild(&mut self, cx: &mut Cx) -> (usize, u64) {
-        let began = crate::timing::on().then(Instant::now);
+        let began = crate::timing::on().then(|| (Instant::now(), crate::timing::cpu_ms()));
         let out = self.rebuild_now(cx);
-        if let Some(began) = began { crate::timing::mark(format_args!("rebuild {:.2} ms, marked {} px", began.elapsed().as_secs_f64() * 1000.0, out.1)); }
+        if let Some((began, cpu)) = began { crate::timing::mark(format_args!("rebuild {:.2} ms, cpu {:.2} ms, marked {} px", began.elapsed().as_secs_f64() * 1000.0, crate::timing::cpu_ms() - cpu, out.1)); }
         out
     }
     fn rebuild_now(&mut self, cx: &mut Cx) -> (usize, u64) {

@@ -932,6 +932,36 @@ mod tests {
             assert_eq!(moved, Some(-terminal), "{h}: the terminal's step is {terminal}");
         }
     }
+    /// What the eye sees of a detent: the paragraph at the top of the reader moves down the screen by the terminal's step,
+    /// once the detent's frame is painted (the pager measures the paragraphs it brings in and keeps the one on screen in
+    /// place), whatever the pager's offset does underneath.
+    #[test]
+    fn a_detent_moves_what_is_on_screen_by_the_step() {
+        let Ok(mut fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let Some(terminal) = crate::term::glyphs_at(&ui.settings.look, 120, 1.0).ok().map(|g| 3 * i64::from(g.metrics().cell_h)) else { return };
+        let mut frame = vec![0u8; 1405 * 942 * 4];
+        let mut paint = |ui: &mut Ui, cx: &mut Cx| {
+            let marks = cx.take_marks(Rect::new(0, 0, 1405, 942));
+            ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts, 120), &marks);
+        };
+        paint(&mut ui, &mut cx);
+        let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
+        let (x, y) = (f64::from(scroll.x + 60), f64::from(scroll.y + 60));
+        for n in 0..4 {
+            let pager = &ready_of(&ui).pager;
+            let (item, _) = pager.first_visible().unwrap();
+            let before = pager.y_of(item) - pager.offset();
+            let offset = pager.offset();
+            ui.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: -1.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, &mut cx);
+            paint(&mut ui, &mut cx);
+            let pager = &ready_of(&ui).pager;
+            let after = pager.y_of(item) - pager.offset();
+            eprintln!("detent {n}: item {item} on screen {before} -> {after}, offset {offset} -> {}", pager.offset());
+            assert_eq!(after - before, terminal, "detent {n}: the paragraph on screen moved by the step");
+        }
+    }
     /// A scroll that brings no paragraph in lays out and measures none again: the painter keeps the layout of each text
     /// (`LaidTexts`) and the pager its heights. Before: every paint laid out every paragraph of the window, word by word.
     #[test]

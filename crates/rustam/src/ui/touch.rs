@@ -400,7 +400,10 @@ mod tests {
         let mut model = Model::sample();
         if emoji { for p in &mut model.projects { p.icon = Some("emoji:🦊".into()); } }
         let mut ui = Ui::new(model, Arc::new(UiStats::default()), Arc::default(), Vec::new());
-        let mut cx = Cx::default();
+        // the window's own pass measures text with the font engine; without it (`Cx::default`) every text measures empty,
+        // nothing is measured and the bench left out the measure of the rows a scroll brings in
+        let Ok(engine) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { return };
+        let mut cx = Cx::with_text(std::rc::Rc::new(std::cell::RefCell::new(engine)), scale120, Instant::now());
         ui.resize(Size { w: 1405, h: 942 }, scale120, &mut cx);
         let (w, h) = ((1405 * scale120 / 120) as usize, (942 * scale120 / 120) as usize);
         let bounds = crate::app::Rect::new(0, 0, w as i32, h as i32);
