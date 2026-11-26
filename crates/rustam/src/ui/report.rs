@@ -97,7 +97,7 @@ impl Reports {
     pub fn unread(&self, session: &str) -> bool { self.list(session).iter().any(|r| !r.read) }
     pub fn open_for(&self, session: &str) -> bool { self.opened.contains(session) }
     /// The panel showed the session's reports: each is marked read, in memory and on disk.
-    fn mark_read(&mut self, session: &str) {
+    pub(super) fn mark_read(&mut self, session: &str) {
         let root = self.root.clone();
         for report in self.lists.get_mut(session).into_iter().flatten().filter(|r| !r.read) {
             report.read = true;
@@ -524,14 +524,16 @@ impl Ui {
     pub(super) fn report_prepare(&mut self, session: Option<&str>) {
         let right = session.and_then(|s| self.right_panel(s));
         self.reports.showing = right == Some(Right::Reports);
-        if let Some(s) = session.filter(|_| self.reports.showing) { self.reports.mark_read(s); }
     }
     /// The panel and the buttons over the terminal (Questions and Reports side by side), for the view.
     pub(super) fn right_parts(&self) -> (Option<Node>, Option<Node>) {
         let (questions, ask_button) = self.ask_parts();
         let Some(session) = self.questions.shown_session() else { return (questions, ask_button) };
         let reports = self.reports.showing.then(|| self.reports.panel(session, self.state.shown_ask(), &self.gallery));
-        (questions.or(reports), Some(self.right_buttons(session, ask_button)))
+        let mut buttons = self.right_buttons(session, ask_button);
+        // An open panel the window has no room for (`ViewState::ask_stands`): its buttons say so.
+        if self.state.ask_open && !self.state.ask_stands() { buttons.children = buttons.children.into_iter().map(super::view::without_room).collect(); }
+        (questions.or(reports), Some(buttons))
     }
     /// «Questions» and «Reports» side by side: one item of the bar's icon flow, the last to give way; a flow itself, so in
     /// a bar too narrow for both «Reports» goes to the line the bar's clip does not show and «Questions» stays.
@@ -545,13 +547,16 @@ impl Ui {
     }
     /// While a right panel stands: the least the work area keeps beside it is what the bar over the terminal needs for
     /// its buttons, laid out from the same nodes the bar is made of (`bar::least_row`), so a longer label or another
-    /// button moves it with them.
+    /// button moves it with them; a layout that changes none of it measures nothing.
     pub(super) fn right_least(&mut self, session: Option<&str>, cx: &mut Cx) {
         let Some(session) = session.filter(|_| self.state.ask_open) else { return };
         let Some(row) = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session)) else { return };
         let ask = super::ask::button(self.questions.count(session), self.questions.showing);
         let Some(node) = super::bar::least_row(row, self.state.bars.get(session), Some(self.right_buttons(session, Some(ask)))) else { return };
         let scale = self.state.scale120.max(1);
+        // Measured again only when the bar's content or the scale changed (`ViewState::measured`).
+        if self.state.measured.bar.as_ref().is_some_and(|(last, at)| *at == scale && *last == node) { return; }
+        self.state.measured.bar = Some((node.clone(), scale));
         let measure = super::text::TextMeasure::new(cx, &self.measures);
         // The root of a layout takes the window's size: the row is laid out as the child of one, at its own width.
         let key = node.key;

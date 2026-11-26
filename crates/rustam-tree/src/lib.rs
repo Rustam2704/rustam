@@ -546,6 +546,15 @@ pub fn layout(
     laid
 }
 
+/// The least width of a node in device pixels, as the layout gives it (`Context::min_width`): what a row needs so that
+/// none of its texts is shorter than its first characters and "…". The window asks it of a column's rows to know how
+/// far the column may give way.
+pub fn least_width(node: &Node, scale120: u32, measure: &dyn Measure) -> i32 {
+    let scroll = ScrollOffsets::new();
+    let ctx = Context { scale120, measure, scroll: &scroll, bars: None, window: RectPx::default(), laid: Laid::default() };
+    ctx.min_width(node)
+}
+
 fn place_all(
     root: &Node,
     window: SizePx,

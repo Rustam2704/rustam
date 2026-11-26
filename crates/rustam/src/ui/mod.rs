@@ -15,6 +15,7 @@ mod chrome_tests;
 #[cfg(test)]
 mod stamp_tests;
 mod columns;
+mod least;
 mod icons;
 mod import_gate;
 mod theme_icons;
@@ -1759,7 +1760,11 @@ mod tests {
         ui.open_state(path.to_path_buf());
         ui.resize(Size { w: 640, h: 400 }, 120, &mut cx);
         ui.rebuild(&mut cx);
-        assert_eq!((width_of(&ui, "projects-panel"), width_of(&ui, "sessions-panel")), (368, 62), "sessions down to 62 first, then projects");
+        // The sessions column gives first, down to the least at which its rows still read (`ViewState::room`), then the
+        // projects column.
+        let least = ui.state.column_least[1].max(columns::FULL_MIN);
+        assert!(least > columns::FULL_MIN && least < 300.0, "measured from the rows: {least}");
+        assert_eq!((width_of(&ui, "projects-panel"), width_of(&ui, "sessions-panel")), (430 - least as i32, least as i32), "sessions down to their least first, then projects");
         assert!(width_of(&ui, "work-panel") >= 200, "the work area keeps its share: {}", width_of(&ui, "work-panel"));
         assert_eq!(ui.state.work_width_px(), width_of(&ui, "work-panel"), "the readers' width is the laid one");
         assert_eq!((ui.state.project_width, ui.state.session_width), (400.0, 300.0), "the saved widths are not touched");

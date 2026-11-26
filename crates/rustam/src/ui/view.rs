@@ -75,15 +75,33 @@ pub struct ViewState {
     pub ask_width: f32,
     pub ask_open: bool,
     /// The least the work area keeps beside the right panel: what the bar over the shown terminal needs for its buttons
-    /// (`bar::least_row`), measured before every layout while the panel stands (`Ui::right_least`).
+    /// (`bar::least_row`), measured while the panel is open when the bar's content or the scale changes (`Ui::right_least`).
     pub bar_least: f32,
+    /// The least width of each column (projects, sessions) at which every row still shows its name's first characters and
+    /// "…" (`rustam_tree::least_width` of its rows), measured when a narrow window makes the columns give way
+    /// (`Ui::column_least`); 0 until then, read as `FULL_MIN`.
+    pub column_least: [f32; 2],
+    /// What `bar_least` and `column_least` were measured from: the one cache of both, so a layout that changes none of it
+    /// (a wheel step, a blink) measures nothing.
+    pub measured: Measured,
+}
+/// The nodes and the scale the window's least widths were last measured from (`ViewState::measured`).
+#[derive(Default)]
+pub struct Measured { pub bar: Option<(Node, u32)>, pub columns: Option<(Vec<Node>, Vec<Node>, u32)> }
+/// What the window gives the two columns and the right panel (`ViewState::room`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Room {
+    pub projects: Column,
+    pub sessions: Column,
+    /// The right panel's width; 0 when it does not stand.
+    pub ask: f32,
 }
 /// A session whose unit is gone while the window's terminal node still shows its last screen. Set when the session of
 /// the node is `Removed`, cleared when the node goes (another row is chosen): from then on the tab is its card.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, bar_least: 0.0 } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, bar_least: 0.0, column_least: [0.0; 2], measured: Measured::default() } }
 }
 impl ViewState {
     pub fn projects_column(&self) -> Column { Column { width: self.project_width, folded: self.project_folded } }
@@ -95,10 +113,10 @@ impl ViewState {
     /// The work area's width in device pixels: what the two columns and their dividers leave of the window, each rounded as the layout rounds it.
     pub fn work_width_px(&self) -> i32 {
         let px = |logical: f32| rustam_tree::logical_px(logical, self.scale120);
-        let (projects, sessions) = self.shown_columns();
-        let projects = if self.projects_hidden { 0 } else { px(projects.shown()) + px(DIVIDER) };
-        let ask = if self.ask_open { px(self.shown_ask()) + px(DIVIDER) } else { 0 };
-        (self.viewport.w - projects - px(sessions.shown()) - px(DIVIDER) - ask).max(0)
+        let room = self.room();
+        let projects = if self.projects_hidden { 0 } else { px(room.projects.shown()) + px(DIVIDER) };
+        let ask = if room.ask > 0.0 { px(room.ask) + px(DIVIDER) } else { 0 };
+        (self.viewport.w - projects - px(room.sessions.shown()) - px(DIVIDER) - ask).max(0)
     }
     /// The widest `own` may be: what the other visible column (as shown) and the dividers leave, less the work area's share.
     pub fn widest(&self, projects: bool) -> f32 {
@@ -108,47 +126,80 @@ impl ViewState {
         self.logical_width() - other - dividers - self.work_least() - self.ask_part()
     }
     /// The questions panel with its divider, as shown (0 without it).
-    fn ask_part(&self) -> f32 { if self.ask_open { self.shown_ask() + DIVIDER } else { 0.0 } }
+    fn ask_part(&self) -> f32 { if self.ask_stands() { self.shown_ask() + DIVIDER } else { 0.0 } }
     /// The least the work area keeps: `MIN_WORK`, and beside the right panel what the bar over the terminal needs
     /// (`bar_least`), so the panel never pushes the bar's buttons past the window's edge.
-    fn work_least(&self) -> f32 { if self.ask_open { self.bar_least.max(MIN_WORK) } else { MIN_WORK } }
-    /// The questions panel's width on the screen: its full width while the two columns as the owner left them and the
-    /// work area's least leave room for it; else it gives first, down to `MIN_WIDTH`, and the columns give after it
-    /// (`shown_columns`); below that the panel is as wide as the columns at their least leave, so the work area keeps
-    /// `MIN_WORK` in any window.
-    pub fn shown_ask(&self) -> f32 {
-        if !self.ask_open { return 0.0; }
-        let (projects, sessions) = (self.projects_column(), self.sessions_column());
-        let least = |c: Column| if c.folded { c.shown() } else { FULL_MIN };
-        let (p_shown, p_least, dividers) = if self.projects_hidden { (0.0, 0.0, 2.0 * DIVIDER) } else { (projects.shown(), least(projects), 3.0 * DIVIDER) };
-        let room = |columns: f32| self.logical_width() - dividers - self.work_least() - columns;
-        let with_columns = room(p_shown + sessions.shown());
-        let width = if with_columns >= super::ask::MIN_WIDTH { self.ask_width.min(with_columns) } else { super::ask::MIN_WIDTH.min(room(p_least + least(sessions))) };
-        width.max(0.0)
-    }
+    fn work_least(&self) -> f32 { if self.ask_stands() { self.bar_least.max(MIN_WORK) } else { MIN_WORK } }
+    /// The right panel's width on the screen (0 when it does not stand): `room`.
+    pub fn shown_ask(&self) -> f32 { self.room().ask }
+    /// The right panel is open and the window has room for it (`room`). Open without room, it does not stand, its
+    /// buttons stay in the bar, and it stands again when the window has room: the owner's open or closed is not changed.
+    pub fn ask_stands(&self) -> bool { self.room().ask > 0.0 }
     /// The widest the panel may be dragged: what the columns as shown and the dividers leave, less the work area's least.
     pub fn widest_ask(&self) -> f32 {
         let (projects, sessions) = self.shown_columns();
         let (p, dividers) = if self.projects_hidden { (0.0, 2.0 * DIVIDER) } else { (projects.shown(), 3.0 * DIVIDER) };
         self.logical_width() - dividers - self.work_least() - p - sessions.shown()
     }
-    /// The two columns (projects, sessions) as the window shows them — the one place this is derived. The saved widths
-    /// (`project_width`, `session_width`: the owner's wish, written to the state file) are narrowed so the work area
-    /// keeps `MIN_WORK` in the window as it is now, as a dragged divider is held (`widest`); they are not changed, and
-    /// come back whole when the window is wide again. The sessions column, next to the work area, gives first, then the
-    /// projects column; a full column never goes below `FULL_MIN`, a rail does not give.
-    pub fn shown_columns(&self) -> (Column, Column) {
-        let (mut projects, mut sessions) = (self.projects_column(), self.sessions_column());
-        let (projects_shown, dividers) = if self.projects_hidden { (0.0, DIVIDER) } else { (projects.shown(), 2.0 * DIVIDER) };
-        let mut excess = projects_shown + sessions.shown() + self.ask_part() - (self.logical_width() - dividers - self.work_least());
-        for (column, visible) in [(&mut sessions, true), (&mut projects, !self.projects_hidden)] {
+    /// The two columns (projects, sessions) as the window shows them (`room`).
+    pub fn shown_columns(&self) -> (Column, Column) { let room = self.room(); (room.projects, room.sessions) }
+    /// The columns and the right panel as the window shows them — the one place this is derived, by one order of giving
+    /// way when the window is narrow. The saved widths (`project_width`, `session_width`, `ask_width`: the owner's, from his
+    /// drags, in the state file) are not changed and come back whole when the window is wide again. The work area takes
+    /// what is left, never less than its least (`work_least`). When that is not enough:
+    /// 1. the right panel gives first, down to `ask::MIN_WIDTH`;
+    /// 2. then the columns, the sessions column (next to the work area) first, each down to the least at which its rows
+    ///    still show a name's first characters and "…" (`column_least`), or to the owner's own narrower width;
+    /// 3. then the panel does not stand (`ask_stands`) and the columns give as without it, down to `FULL_MIN` last.
+    /// A rail does not give.
+    pub fn room(&self) -> Room { self.room_with(self.column_least) }
+    /// The window is narrow enough that the columns give way or the open panel does not stand, whatever the columns'
+    /// least widths are (`room` with the narrowest): only then are those measured (`Ui::column_least`).
+    pub fn squeezed(&self) -> bool {
+        let room = self.room_with([0.0; 2]);
+        room.projects != self.projects_column() || room.sessions != self.sessions_column() || self.ask_open && room.ask <= 0.0
+    }
+    fn room_with(&self, column_least: [f32; 2]) -> Room {
+        let (projects, sessions) = (self.projects_column(), self.sessions_column());
+        let dividers = if self.projects_hidden { DIVIDER } else { 2.0 * DIVIDER };
+        let columns = sessions.shown() + if self.projects_hidden { 0.0 } else { projects.shown() };
+        let readable = column_least.map(|least| least.max(FULL_MIN));
+        if self.ask_open {
+            let left = self.logical_width() - dividers - DIVIDER - self.bar_least.max(MIN_WORK) - columns;
+            if left >= super::ask::MIN_WIDTH { return Room { projects, sessions, ask: self.ask_width.min(left) }; }
+            let (projects, sessions, short) = self.give(projects, sessions, super::ask::MIN_WIDTH - left, readable);
+            if short <= 0.0 { return Room { projects, sessions, ask: super::ask::MIN_WIDTH }; }
+        }
+        let excess = columns - (self.logical_width() - dividers - MIN_WORK);
+        let (projects, sessions, short) = self.give(projects, sessions, excess, readable);
+        let (projects, sessions, _) = self.give(projects, sessions, short, [FULL_MIN; 2]);
+        Room { projects, sessions, ask: 0.0 }
+    }
+    /// The columns narrowed by `excess` in their order of giving way (sessions, then projects), each down to its `least`
+    /// (projects, sessions) or its own narrower width, and what is still short.
+    fn give(&self, mut projects: Column, mut sessions: Column, mut excess: f32, least: [f32; 2]) -> (Column, Column, f32) {
+        for (column, visible, least) in [(&mut sessions, true, least[1]), (&mut projects, !self.projects_hidden, least[0])] {
             if excess <= 0.0 || column.folded || !visible { continue; }
-            let give = (column.width - FULL_MIN).clamp(0.0, excess);
+            let give = (column.width - least).clamp(0.0, excess);
             column.width -= give;
             excess -= give;
         }
-        (projects, sessions)
+        (projects, sessions, excess)
     }
+}
+/// The rows of the two full columns (projects, sessions), measured for the least widths the columns give way to
+/// (`Ui::column_least`).
+pub(super) fn column_rows(model: &Model, state: &ViewState) -> (Vec<Node>, Vec<Node>) {
+    let lane = super::reorder::Lane::default();
+    let rows = |entries: Vec<(f32, Node)>| entries.into_iter().map(|(_, n)| n).collect();
+    (rows(project_entries(model, state, &lane, false)), rows(session_entries(model, state, &lane)))
+}
+/// A button of the right panel while the window has no room for the panel (`ViewState::ask_stands`): it stays in the bar
+/// with its label muted and its "new" dot, does nothing, and its tooltip says how to bring the panel back.
+pub(super) fn without_room(button: Node) -> Node {
+    let mut button = dimmed(button);
+    button.behave.tooltip = Some("No room for the panel: widen the window or narrow a column".into());
+    button
 }
 /// A button that does nothing for now: not clickable, its label muted.
 pub(super) fn dimmed(mut button: Node) -> Node {
@@ -1328,6 +1379,48 @@ pub(super) mod delegate_tests {
         r.ui.run_script(ScriptAction::DragDivider(crate::ui::Side::Projects, 200.0), &mut r.cx);
         let plus = r.ui.laid.get(Key::from_text("new-project")).unwrap();
         assert_eq!(plus.clip.intersect(plus.rect), plus.rect, "at a usual width nothing of the head is cut");
+    }
+    /// B3 of the critic 26.11: a narrow window gives way in one order — the right panel to its least, then the columns
+    /// (sessions first) to the least at which their names still read, then the panel does not stand — and the owner's
+    /// widths come back whole when the window is wide again.
+    #[test]
+    fn a_narrow_window_gives_way_panel_first_then_the_columns_to_their_readable_least_then_the_panel_goes() {
+        use super::super::ask::{MIN_WIDTH, WIDTH};
+        let mut state = ViewState { ask_open: true, ask_width: WIDTH, bar_least: 250.0, column_least: [120.0, 100.0], ..ViewState::default() };
+        let owner = (state.projects_column(), state.sessions_column());
+        let at = |state: &mut ViewState, w: i32| { state.viewport.w = w; let room = state.room(); (room.projects.width, room.sessions.width, room.ask) };
+        assert_eq!(at(&mut state, 1400), (234.0, 173.0, WIDTH), "room for all: the owner's widths");
+        assert_eq!(at(&mut state, 1100), (234.0, 173.0, WIDTH), "the work area above its least takes what is left");
+        let (p, s, ask) = at(&mut state, 1000);
+        assert!((p, s) == (234.0, 173.0) && ask < WIDTH && ask >= MIN_WIDTH, "the panel gives first: {ask}");
+        assert_eq!(at(&mut state, 900), (234.0, 161.0, MIN_WIDTH), "then the sessions column, the panel at its least");
+        assert_eq!(at(&mut state, 760), (155.0, 100.0, MIN_WIDTH), "the sessions column stops at its readable least, then the projects");
+        assert!(state.work_width_px() >= 250, "the work area keeps what its bar needs: {}", state.work_width_px());
+        assert_eq!(at(&mut state, 700), (234.0, 173.0, 0.0), "the columns at their least leave no room: the panel goes, the columns are whole");
+        assert!(!state.ask_stands() && state.ask_open, "not standing is not the owner's close");
+        assert!(state.work_width_px() >= MIN_WORK as i32);
+        assert_eq!(at(&mut state, 1400), (234.0, 173.0, WIDTH), "wide again: everything as the owner left it");
+        assert_eq!((state.projects_column(), state.sessions_column()), owner, "the saved widths never changed");
+        // A column the owner narrowed below its readable least keeps his width: it neither grows nor gives.
+        state.session_width = 80.0;
+        assert_eq!(at(&mut state, 760).1, 80.0);
+        // A rail does not give.
+        state.session_width = 173.0; state.session_folded = true;
+        assert_eq!(at(&mut state, 760).1, 173.0);
+        assert_eq!(state.shown_columns().1.shown(), super::super::columns::RAIL);
+    }
+    /// Without the right panel the columns give to their readable least first and to `FULL_MIN` only after.
+    #[test]
+    fn without_the_panel_the_columns_give_to_their_readable_least_before_the_narrowest() {
+        let mut state = ViewState { project_width: 400.0, session_width: 300.0, column_least: [120.0, 100.0], viewport: SizePx { w: 640, h: 700 }, ..ViewState::default() };
+        let room = state.room();
+        assert_eq!((room.projects.width, room.sessions.width, room.ask), (330.0, 100.0, 0.0));
+        state.column_least = [300.0, 300.0];
+        let room = state.room();
+        assert_eq!((room.projects.width, room.sessions.width), (300.0, 130.0), "the readable least is not enough: down to FULL_MIN, sessions first");
+        assert!(state.squeezed());
+        state.viewport.w = 1400;
+        assert!(!state.squeezed(), "a wide window measures nothing");
     }
     /// w104: the heads' two buttons as the old hub's: the toggle 40 px with its glyph in the middle, the "+" 34 px (an
     /// Adwaita image button), 6 px between them (`gtk::Box` spacing 6) and, in the project head, before the search field
