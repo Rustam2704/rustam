@@ -428,4 +428,29 @@ mod tests {
         println!("states told: {}; last: {:?}", told.borrow().len(), told.borrow().last().unwrap());
         drop(unit);
     }
+    #[test]
+    #[ignore = "starts a transient unit on the user's systemd (pmem-dbus-<pid>, a sleep); sets its limits over the bus"]
+    fn the_limits_of_a_live_unit_are_read_and_set_over_the_bus() {
+        use std::process::Command;
+        struct Unit(String);
+        impl Drop for Unit {
+            fn drop(&mut self) { let _ = Command::new("systemctl").args(["--user", "stop", &self.0]).status(); }
+        }
+        let unit = Unit(format!("pmem-dbus-{}.service", std::process::id()));
+        let started = Command::new("systemd-run").args(["--user", "--collect", &format!("--unit={}", unit.0), "sleep", "60"]).output().unwrap();
+        assert!(started.status.success(), "systemd-run: {}", String::from_utf8_lossy(&started.stderr));
+        let connection = crate::units::connection().unwrap();
+        let manager = crate::units::proxy(&connection).unwrap();
+        assert_eq!(memory_high(&connection, &manager, &unit.0), Ok(u64::MAX), "a unit started without a limit has none");
+        assert!(Replace::Unlimited.matches(u64::MAX));
+        let limits = MemoryLimits { session_high: 200 << 20, session_swap: 100 << 20, all_high: 0, all_max: 0, all_swap: 0 };
+        set_properties(&manager, &unit.0, session_properties(&limits)).unwrap();
+        assert_eq!(memory_high(&connection, &manager, &unit.0), Ok(200 << 20));
+        let out = Command::new("systemctl").args(["--user", "show", "-p", "ControlGroup", "--value", &unit.0]).output().unwrap();
+        let cgroup = Path::new("/sys/fs/cgroup").join(String::from_utf8(out.stdout).unwrap().trim().trim_start_matches('/'));
+        let state = read(&cgroup).unwrap();
+        println!("after SetUnitProperties: {state:?}");
+        assert_eq!((state.high, state.swap_max), (Some(200 << 20), Some(100 << 20)));
+        drop(unit);
+    }
 }
