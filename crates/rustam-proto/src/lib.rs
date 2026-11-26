@@ -83,6 +83,10 @@ pub struct Welcome {
     pub agents: Agents,
     #[serde(default)]
     pub stream_status: Option<osc7501::StreamStatus>,
+    /// Whether the program is at work now (`Activity`), for a program that does not tell its own status; absent from a
+    /// session older than this field and for Claude Code, which tells its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<bool>,
     /// Size of the session's screen in cells; absent from a session older than this field.
     #[serde(default)]
     pub cols: Option<u16>,
@@ -282,6 +286,14 @@ pub struct Pasted {
     pub refused: Option<String>,
 }
 
+/// Session → observer: whether the program is at work now, as the session sees it for a program that does not tell its
+/// own status: a shell runs a command (the terminal's foreground process group is not the shell's), another program
+/// is writing output (until it has been quiet for a while). Sent when it changes; the window takes a status the
+/// program tells itself (OSC 7501) before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Activity {
+    pub working: bool,
+}
 /// Rows of the shown screen (0 is the top row) whose last cell wraps into the next row (`Message::SnapshotWraps`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotWraps {
