@@ -441,7 +441,7 @@ impl Ui {
         // The tab of the last run takes the keyboard as the old hub's selected page did (`select_page` → `focus_page`):
         // the owner types into it without a click. Nothing is taken from a field that holds the keyboard, and the
         // node still connects without `take`.
-        if restored == Some(false) && self.pane.is_some() && !self.search.focused && self.dialog.is_none() { self.focus_term = true; }
+        if restored == Some(false) && self.pane.is_some() && !self.search_keys() && self.dialog.is_none() { self.focus_term = true; }
         // The row in the hand stays while the new lists (and the selection they follow) still have it.
         self.reorder_keep();
         self.rebuild(cx);

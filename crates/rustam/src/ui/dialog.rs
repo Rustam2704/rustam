@@ -10,7 +10,7 @@
 //!   text layout places them, and with the keyboard it scrolls the text to the caret (`Caret::scroll`). The editor keeps
 //!   that scroll as laid out, and the input method stands at the caret of the same layout (`Ui::dialog_ime`);
 //! - the answer: the dialog only says what the owner chose (`Reaction`); `Ui` closes it and runs the act (`run_dialog`).
-use rustam_edit::{Editor, Move};
+use rustam_edit::Editor;
 use rustam_tree::{Align, Anchor, AxisRule, Behave, Color, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, Overlay, Point, ScrollAxis, ScrollSpec, Side, SizePx, SizeRule, Span, Stroke, TextSpec, logical_px};
 use super::Ui;
 use super::overview::edit_spans_with;
@@ -18,7 +18,7 @@ use super::menu::Target;
 use super::new_session::{Field, Form, Program};
 use super::text::rgba;
 use super::widgets::{ACCENT, MUTED, TEXT, fill, fixed, text};
-use crate::app::{Board, Cx};
+use crate::app::Cx;
 use crate::wl::input::Modifiers;
 
 pub const WIDTH: f32 = 420.0;
@@ -260,28 +260,12 @@ impl Dialog {
             form.program = next;
             return Reaction::Stay(true);
         }
+        // A one-line field: the keys of every field of the window (`edit_key`), copy and cut among them. Enter was the
+        // dialog's above, so the editor never takes it as a new line.
         let Some(editor) = self.editor_mut(false) else { return Reaction::Stay(false) };
-        let (ctrl, shift) = (mods.ctrl, mods.shift);
-        match keysym {
-            0xff08 => if ctrl { editor.delete_word_left() } else { editor.backspace() },
-            0xffff => if ctrl { editor.delete_word_right() } else { editor.delete() },
-            0xff51 => editor.move_caret(if ctrl { Move::WordLeft } else { Move::Left }, shift),
-            0xff53 => editor.move_caret(if ctrl { Move::WordRight } else { Move::Right }, shift),
-            0xff50 | 0xff52 => editor.move_caret(Move::LineStart, shift),
-            0xff57 | 0xff54 => editor.move_caret(Move::LineEnd, shift),
-            0xff63 if shift => cx.paste(Board::Clipboard),
-            _ if ctrl && unshifted == 0x61 => editor.select_all(),
-            _ if ctrl && unshifted == 0x7a => { if shift { editor.redo(); } else { editor.undo(); } }
-            _ if ctrl && unshifted == 0x79 => { editor.redo(); }
-            _ if ctrl && unshifted == 0x76 => cx.paste(Board::Clipboard),
-            _ if ctrl || mods.alt || mods.logo => return Reaction::Stay(false),
-            _ => {
-                let typed: String = text.unwrap_or("").chars().filter(|c| !c.is_control()).collect();
-                if typed.is_empty() { return Reaction::Stay(false); }
-                editor.insert(&typed);
-            }
-        }
-        self.edited();
+        let before = editor.text();
+        if !super::overview::edit_key(editor, keysym, unshifted, mods, text, false, cx) { return Reaction::Stay(false); }
+        if editor.text() != before { self.edited(); }
         Reaction::Stay(true)
     }
     /// The answer to `Cx::paste`: only the first line goes into the field.
@@ -664,7 +648,7 @@ impl Ui {
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use crate::app::{Content, Cx, Pasted, Rect, Size};
+    use crate::app::{Board, Content, Cx, Pasted, Rect, Size};
     use crate::ui::model::{Model, OwnState, ProjectRow, SessionRow, Status};
     use crate::ui::menu::{Act, menu_key};
     use crate::ui::view::{project_key, session_key};
@@ -821,6 +805,39 @@ mod tests {
         pad(&mut r, 0xff96);
         typed(&mut r, "z");
         assert_eq!(field_text(&r), "syz1", "KP_End then KP_Left");
+    }
+    /// The dialog's fields had their own key match without copy or cut (Ctrl+C did nothing, Shift+Delete deleted): they
+    /// take the keys of every field of the window (`edit_key`), as the old hub's GtkText does.
+    #[test]
+    fn the_fields_of_a_dialog_copy_cut_and_paste_by_the_keys_of_every_field() {
+        let mut r = rig();
+        rename_prompt(&mut r);
+        let k = |r: &mut (Ui, Cx), keysym: u32, ctrl: bool, shift: bool| r.0.event(key(keysym, None, Modifiers { ctrl, shift, ..Modifiers::default() }), &mut r.1);
+        assert_eq!(field_text(&r), "s1");
+        ctrl(&mut r, 'c', false);
+        assert_eq!(r.1.take_copies(), vec![(Board::Clipboard, "s1".to_owned())], "Ctrl+C copies the selection");
+        k(&mut r, 0xff63, true, false);
+        assert_eq!(r.1.take_copies(), vec![(Board::Clipboard, "s1".to_owned())], "Ctrl+Insert");
+        ctrl(&mut r, 'x', false);
+        assert_eq!((r.1.take_copies(), field_text(&r)), (vec![(Board::Clipboard, "s1".to_owned())], String::new()), "Ctrl+X cuts");
+        typed(&mut r, "abc");
+        k(&mut r, 0xff51, false, true);
+        k(&mut r, 0xffff, false, true);
+        assert_eq!((r.1.take_copies(), field_text(&r)), (vec![(Board::Clipboard, "c".to_owned())], "ab".to_owned()), "Shift+Delete cuts");
+        k(&mut r, 0xff63, false, true);
+        ctrl(&mut r, 'v', false);
+        assert_eq!(r.1.take_pastes(), vec![Board::Clipboard, Board::Clipboard], "Shift+Insert and Ctrl+V ask the board");
+        // the form of a new session: its fields are edited the same way, and an edit keeps the form in step
+        r.0.close_dialog(&mut r.1);
+        r.0.run_script(ScriptAction::NewDialog, &mut r.1);
+        let Some(Dialog::Form(form)) = &r.0.dialog else { panic!("the form") };
+        let focus = form.focus;
+        assert!(focus < 2, "a field has the keyboard");
+        ctrl(&mut r, 'a', false);
+        ctrl(&mut r, 'x', false);
+        let Some(Dialog::Form(form)) = &r.0.dialog else { panic!("the form") };
+        assert!(form.fields[focus].editor.text().is_empty(), "Ctrl+X cut the form's field");
+        assert_eq!(r.1.take_copies().len(), 1);
     }
     #[test]
     fn a_paste_takes_the_first_line_and_the_input_method_goes_into_the_field() {
