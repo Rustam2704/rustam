@@ -320,15 +320,17 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
 fn first_line(text: &str) -> &str { text.split(['\r', '\n']).next().unwrap_or("") }
 
 impl Ui {
-    /// "Icon…" of the project `id`: the chooser opens under its row, the search field has the keyboard. Nothing opens
-    /// for a project whose folder is not known. True when it opened.
-    pub(super) fn icon_open(&mut self, id: u64, cx: &mut Cx) -> bool { self.icon_open_for(id, false, cx) }
+    /// "Icon…" of the project `id`: the chooser opens under the row its menu was opened on (`row`: the project's first row
+    /// or its second one under "All projects"; `None` or a row not laid out: its first row), the search field has the
+    /// keyboard. Nothing opens for a project whose folder is not known. True when it opened.
+    pub(super) fn icon_open(&mut self, id: u64, row: Option<Key>, cx: &mut Cx) -> bool { self.icon_open_for(id, row, false, cx) }
     /// `look`: the script's `icon-open` on data that may not be written (the sample's projects have no folder): the
     /// chooser opens to be looked at; every choice is refused by the registry's owner with its reason.
-    fn icon_open_for(&mut self, id: u64, look: bool, cx: &mut Cx) -> bool {
+    fn icon_open_for(&mut self, id: u64, row: Option<Key>, look: bool, cx: &mut Cx) -> bool {
         let look = look && !self.registry_writable();
         let Some(dir) = self.model.projects.iter().find(|p| p.id == id).map(|p| p.dir.clone()).filter(|d| look || !d.as_os_str().is_empty()) else { return false };
-        let at = self.laid.get(project_key(id)).map_or(Point { x: self.state.viewport.w / 4, y: self.state.viewport.h / 8 }, |row| Point { x: row.rect.x, y: row.rect.y + row.rect.h });
+        let row = row.filter(|&key| super::view::project_of_key(&self.model, key).is_some_and(|(of, _)| of == id) && self.laid.get(key).is_some()).unwrap_or(project_key(id));
+        let at = self.laid.get(row).map_or(Point { x: self.state.viewport.w / 4, y: self.state.viewport.h / 8 }, |row| Point { x: row.rect.x, y: row.rect.y + row.rect.h });
         self.close_menu();
         self.end_edit(true, cx);
         self.search_blur(cx);
@@ -474,7 +476,7 @@ impl Ui {
     /// The script's steps.
     pub(super) fn script_icon(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {
         let changed = match step {
-            Step::Open(n) => match self.model.projects.get(n).map(|p| p.id) { Some(id) => self.icon_open_for(id, true, cx), None => false },
+            Step::Open(n) => match self.model.projects.get(n).map(|p| p.id) { Some(id) => self.icon_open_for(id, None, true, cx), None => false },
             Step::Close => self.icon_close(cx),
             Step::File(path) => {
                 // The request it waits for is answered by it; with none, the open chooser's project.
@@ -576,6 +578,26 @@ mod tests {
         assert_eq!(r.ui.icon_picker.open.as_ref().unwrap().search.text(), "zz");
         r.ui.event(InputEvent::Key { raw: 4, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, &mut r.cx);
         assert!(!open(&r) && !r.cx.take_quit());
+    }
+    /// RU-109 (3): a pinned project stands twice; Icon… from its row under "All projects" opens the chooser by that row,
+    /// not by its first one.
+    #[test]
+    fn icon_from_the_second_row_opens_the_chooser_by_that_row() {
+        let (mut r, _, _) = writable("icon-second-row");
+        r.ui.model.projects.truncate(3);
+        for (i, p) in r.ui.model.projects.iter_mut().enumerate() { p.pinned = i == 0; }
+        r.ui.rebuild(&mut r.cx);
+        let id = r.ui.model.projects[0].id;
+        let second = super::super::view::project_all_key(id);
+        let (first_row, row) = (r.ui.laid.get(project_key(id)).expect("the first row").rect, r.ui.laid.get(second).expect("the row under All projects").rect);
+        assert!(row.y > first_row.y + first_row.h, "two rows apart: {first_row:?} {row:?}");
+        assert!(r.ui.open_menu(second, Point { x: row.x + 10, y: row.y + 10 }));
+        r.ui.rebuild(&mut r.cx);
+        run(&mut r, "menu-item 6");
+        assert!(open(&r), "Icon… opened the chooser");
+        let popup = r.ui.laid.get(popup_key()).expect("the chooser is laid out").rect;
+        assert!(popup.y >= row.y + row.h - 1 || popup.y + popup.h <= row.y + 1, "by the row the menu was opened on: {popup:?} {row:?}");
+        assert!(popup.y + popup.h <= first_row.y || popup.y >= row.y, "not by the first row: {popup:?} {first_row:?}");
     }
     #[test]
     fn the_search_narrows_the_grid_by_the_old_rule() {
