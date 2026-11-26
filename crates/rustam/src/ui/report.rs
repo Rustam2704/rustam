@@ -728,14 +728,16 @@ impl Ui {
     /// The least the work area keeps, the right panel open or not, is what the bar over the shown live terminal needs for
     /// its buttons, laid out from the same nodes the bar is made of (`bar::least_row`), so a longer label or another
     /// button moves it with them; a layout that changes none of it measures nothing. The open reader's bar is measured the
-    /// same way from its own nodes (`reader::bar_least_row`: Resume, «Reports», ⋯). Neither shown: 0.
+    /// same way from its own nodes (`reader::bar_least_row`: Resume, «Reports», ⋯), and an ended tab's from its bar and
+    /// its strip «Session ended» (`bar::ended_least_row`). None shown: 0.
     pub(super) fn right_least(&mut self, session: Option<&str>, cx: &mut Cx) {
         let row = session.and_then(|s| self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(s)));
         let node = row.zip(session).and_then(|(row, session)| {
             let ask = super::ask::button(self.questions.count(session), self.questions.showing);
             super::bar::least_row(row, self.state.bars.get(session), self.right_buttons(session, Some(ask)))
-        }).or_else(|| self.reader.row().map(|_| super::reader::bar_least_row(self.reader_session().map(|s| self.held_buttons(s)).unwrap_or_default())));
-        // No bar of a live session or of a reader (none shown, a held last screen): the work area keeps its plain least, not
+        }).or_else(|| self.ended_least())
+            .or_else(|| self.reader.row().map(|_| super::reader::bar_least_row(self.reader_session().map(|s| self.held_buttons(s)).unwrap_or_default())));
+        // No bar of a live session, an ended tab or a reader (none shown): the work area keeps its plain least, not
         // the bar measured for what was shown before; that one is measured afresh when it is shown again.
         let Some(node) = node else {
             self.state.bar_least = 0.0;
@@ -754,6 +756,16 @@ impl Ui {
         root.children.push(node);
         let laid = rustam_tree::layout(&root, rustam_tree::SizePx { w: 100_000, h: 100 }, scale, &measure, &self.state.tree.scroll);
         if let Some(item) = laid.get(key) { self.state.bar_least = (item.rect.w as f32 * 120.0 / scale as f32).ceil(); }
+    }
+    /// The least of the work area of an ended tab: its held last screen (bar and strip «Session ended») or its card (bar),
+    /// as the view shows them (`view.rs`: a screen before the reader, the reader before the card).
+    fn ended_least(&self) -> Option<Node> {
+        let row = self.model.sessions.iter().find(|s| Some(s.id) == self.state.selected_session && s.project_id == self.state.selected_project)?;
+        if row.terminal.is_some() { return None; }
+        let held = self.state.held.as_ref().filter(|_| super::view::holds(&self.state, row));
+        if held.is_none() && (self.reader.row().is_some() || row.card.is_none()) { return None; }
+        let session = held.map(|h| h.session.as_str()).or_else(|| row.card.as_ref().map(|c| c.session.as_str()))?;
+        Some(super::bar::ended_least_row(row, self.held_buttons(session), held.map(|h| h.can_resume)))
     }
     /// The pictures the panel shows now (the unfolded sections of the shown reports), for the gallery's prepare.
     pub(super) fn report_images(&self) -> Vec<PathBuf> {
@@ -1505,7 +1517,50 @@ mod tests {
             let divider = r.ui.laid.get(super::super::ask::divider_key()).expect("the panel stands").rect;
             let reports = r.ui.laid.get(button_key()).expect("the Reports button stands").rect;
             assert!(reports.x + reports.w <= divider.x, "at {w}: the button {reports:?} stays left of the panel {divider:?}");
-            assert!(r.ui.state.work_width_px() as f32 * 120.0 / r.ui.state.scale120 as f32 >= measured - 1.0, "at {w}");
+            // (Measured again as the bar changes: the button loses its dot once the panel shows the report.)
+            let least = r.ui.state.bar_least;
+            assert!(least >= measured - 16.0 && r.ui.state.work_width_px() as f32 * 120.0 / r.ui.state.scale120 as f32 >= least - 1.0, "at {w}: {least}");
+        }
+    }
+
+    /// p-crit3 B2, B3: with the right panel open and the owner's wide columns, the bar over the terminal keeps its name
+    /// (at least its first letters and "…") and all four icons, and the strip «Session ended» of an ended tab its Close:
+    /// the columns give way for them, not the bar's buttons.
+    #[test]
+    fn beside_the_panel_the_bar_keeps_every_icon_and_the_ended_strip_its_close() {
+        use super::super::bar::Tool;
+        let (mut r, root, _) = window("report-least-icons");
+        report(&mut r, &root, "s1", &input("Wide"));
+        let right_of = |r: &Rig, key: Key| r.ui.laid.get(key).map(|i| i.rect);
+        let shown = |r: &mut Rig, w: i32| {
+            (r.ui.state.project_width, r.ui.state.session_width) = (420.0, 380.0);
+            r.ui.state.viewport.w = w;
+            r.ui.rebuild(&mut r.cx);
+            right_of(r, super::super::ask::divider_key()).expect("the panel stands")
+        };
+        for w in [1500, 1100] {
+            let divider = shown(&mut r, w);
+            let first = right_of(&r, Tool::ICONS[0].key()).expect("the first icon");
+            for tool in Tool::ICONS {
+                let icon = right_of(&r, tool.key()).expect("each icon is laid out");
+                assert!(icon.y == first.y && icon.x + icon.w <= divider.x, "at {w}: {tool:?} {icon:?} shows on the bar's line, left of the panel {divider:?}");
+            }
+            // (The tests' text measure gives text no width: the name's letters are seen on the rig, `shots/w9-fix-*`.)
+            assert!(laid(&r, Key::from_text("bar-name")) && r.ui.state.work_width_px() as f32 * 120.0 / r.ui.state.scale120 as f32 >= r.ui.state.bar_least - 1.0, "at {w}: the work area keeps the bar's least");
+        }
+        // The tab's session ended and its last screen is held: the strip «Session ended — Resume | Close» stands whole.
+        let mut model = r.ui.model.clone();
+        if let Some(row) = model.sessions.iter_mut().find(|s| s.terminal.as_deref() == Some("s1")) {
+            row.terminal = None;
+            row.card = Some(super::super::model::Card { session: "s1".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: true, tip: String::new(), screen: None });
+        }
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.state.held = Some(super::super::view::Held { session: "s1".into(), conversation: None, can_resume: false });
+        for w in [1500, 1100] {
+            let divider = shown(&mut r, w);
+            let close = right_of(&r, Tool::EndedClose.key()).expect("the strip's Close");
+            assert!(close.w > 0 && close.x + close.w <= divider.x, "at {w}: Close {close:?} whole, left of the panel {divider:?}");
+            for tool in Tool::ICONS { assert!(right_of(&r, tool.key()).is_some_and(|i| i.x + i.w <= divider.x), "at {w}: the ended bar's {tool:?}"); }
         }
     }
 
