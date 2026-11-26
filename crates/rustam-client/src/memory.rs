@@ -226,7 +226,10 @@ mod tests {
         use std::{process::{Command, Stdio}, time::{Duration, Instant}};
         struct Units;
         impl Drop for Units {
-            fn drop(&mut self) { let _ = Command::new("systemctl").args(["--user", "stop", "pmem2t-eater.scope", "pmem2t-work.slice", "pmem2t.slice"]).status(); }
+            fn drop(&mut self) {
+                // One by one: a scope that ended already would fail a stop of all of them together.
+                for unit in ["pmem2t-eater.scope", "pmem2t-work.slice", "pmem2t.slice"] { let _ = Command::new("systemctl").args(["--user", "stop", unit]).stderr(Stdio::null()).status(); }
+            }
         }
         let _units = Units;
         let small = || {
@@ -267,6 +270,83 @@ mod tests {
             crate::budget::read_budget(&cgroup).unwrap().high).is_none(), "once in place, nothing is left to do");
         let _ = eater.kill();
         let _ = eater.wait();
+    }
+    /// Critic 3's three cases on a live slice of its own (budget 200 MB, fence 300, swap 150): a held eater that shrinks is let
+    /// go and the slice goes back to the budget; an idle shell that kept a cap is let go with it; then a new eater growing past
+    /// the budget is told by the slice's event (inotify, no timer) and held. Run with `--ignored`.
+    #[test]
+    #[ignore = "starts a transient slice and scopes on the user's systemd (pmem2r-*); about 0.5 GB of memory"]
+    fn a_live_hold_is_let_go_when_its_child_shrinks_and_a_new_grower_is_seen_by_an_event() {
+        use std::{cell::RefCell, process::{Child, Command}, rc::Rc, time::{Duration, Instant}};
+        struct Units(Vec<Child>);
+        impl Drop for Units {
+            fn drop(&mut self) {
+                for child in &mut self.0 { let _ = child.kill(); let _ = child.wait(); }
+                // One by one: a scope that ended already would fail a stop of all of them together.
+                for unit in ["pmem2r-eater.scope", "pmem2r-shell.scope", "pmem2r-grower.scope", "pmem2r-work.slice", "pmem2r.slice"] {
+                    let _ = Command::new("systemctl").args(["--user", "stop", unit]).stderr(std::process::Stdio::null()).status();
+                }
+            }
+        }
+        let mut units = Units(Vec::new());
+        let mib = 1u64 << 20;
+        let connection = crate::units::connection().unwrap();
+        let limits = MemoryLimits { session_high: 0, session_swap: 0, all_high: 200 * mib, all_max: 300 * mib, all_swap: 150 * mib };
+        let rule = crate::budget::Rule { budget: limits.all_high, fence: limits.all_max };
+        let cgroup = slice_on(&connection, "pmem2r-work.slice", Some(&limits)).unwrap();
+        let scope = |name: &str, code: &str| Command::new("systemd-run").args(["--user", "--quiet", "--scope", &format!("--unit={name}"), "--slice=pmem2r-work.slice", "python3", "-c", code]).spawn().unwrap();
+        let read = || crate::budget::read_budget(&cgroup).unwrap();
+        let cap = |unit: &str| parse_limit(&fs::read_to_string(cgroup.join(unit).join("memory.high")).unwrap()).flatten();
+        let decide = || {
+            let list = crate::budget::consumers(&cgroup);
+            let change = crate::budget::changes(&crate::budget::hold(rule, &list), &list, read().high);
+            if let Some(change) = &change { hold_on(&connection, &cgroup, change).unwrap(); }
+            change
+        };
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() { assert!(start.elapsed() < Duration::from_secs(60), "{what}: {:?}", read()); std::thread::sleep(Duration::from_millis(100)); }
+        };
+        // 1. An eater of 230 MB: past the target (190), it is held; an idle shell gets a cap as if it was held before.
+        let ready = std::env::temp_dir().join(format!("pmem2r-ready-{}", std::process::id()));
+        let _ = fs::remove_file(&ready);
+        let eater = format!("import signal,time\na=bytearray(230<<20)\nfor i in range(0,len(a),4096): a[i]=1\ndef drop(*_):\n  global a\n  a=None\nsignal.signal(signal.SIGUSR1,drop)\nopen({:?},'w').close()\nwhile True: time.sleep(1)", ready.display().to_string());
+        units.0.push(scope("pmem2r-eater", &eater));
+        units.0.push(scope("pmem2r-shell", "import time\nwhile True: time.sleep(1)"));
+        wait_for("the eater fills the slice", &|| ready.exists() && read().current >= 190 * mib && cgroup.join("pmem2r-shell.scope").is_dir());
+        let _ = fs::remove_file(&ready);
+        Command::new("systemctl").args(["--user", "set-property", "--runtime", "pmem2r-shell.scope", "MemoryHigh=100M"]).status().unwrap();
+        let first = decide().expect("the eater is held");
+        println!("held: {first:?}; slice {:?}", read());
+        assert!(cap("pmem2r-eater.scope").is_some(), "the eater has its own brake");
+        assert!(first.release.contains(&"pmem2r-shell.scope".to_string()), "the idle shell (1 MB under a 100 MB cap) is let go at once");
+        assert_eq!(cap("pmem2r-shell.scope"), None);
+        // 2. The eater drops its memory: it is let go, and the slice is the sensor at the budget again.
+        let eater_pid: u32 = fs::read_to_string(cgroup.join("pmem2r-eater.scope/cgroup.procs")).unwrap().lines().next().unwrap().trim().parse().unwrap();
+        Command::new("kill").args(["-USR1", &eater_pid.to_string()]).status().unwrap();
+        wait_for("the eater shrinks", &|| read().current < 100 * mib);
+        let second = decide().unwrap_or_else(|| panic!("the eater is let go: {:?} {:?}", read(), crate::budget::consumers(&cgroup)));
+        println!("let go: {second:?}; slice {:?}", read());
+        assert_eq!((cap("pmem2r-eater.scope"), read().high, read().held), (None, Some(200 * mib), 0));
+        assert!(decide().is_none(), "nothing more to do: no flapping");
+        // 3. A new grower: the slice's high at the budget tells it by an event of the watch.
+        let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let told: Rc<RefCell<Vec<crate::budget::Budget>>> = Rc::default();
+        let sink = told.clone();
+        let watch = crate::budget::BudgetWatch::new(&event_loop.handle(), move |b| sink.borrow_mut().push(b)).unwrap();
+        watch.watch(&cgroup).unwrap();
+        let events_before = read().high_events;
+        let start = Instant::now();
+        units.0.push(scope("pmem2r-grower", "import time\na=bytearray(260<<20)\nfor i in range(0,len(a),4096): a[i]=1\nwhile True: time.sleep(1)"));
+        while !told.borrow().iter().any(|b| b.high_events > events_before) {
+            assert!(start.elapsed() < Duration::from_secs(30), "no event for the grower: {:?}", read());
+            event_loop.dispatch(Some(Duration::from_secs(1)), &mut ()).unwrap();
+        }
+        println!("the grower was told by an event after {:?}", start.elapsed());
+        let third = decide().expect("the grower is held");
+        println!("held: {third:?}");
+        assert!(third.caps.iter().any(|(unit, _)| unit == "pmem2r-grower.scope"));
+        assert!(!third.caps.iter().any(|(unit, _)| unit == "pmem2r-eater.scope"), "the shrunk eater is not held again");
     }
     #[test]
     fn the_slice_gets_the_budget_the_swap_and_the_fence() {
