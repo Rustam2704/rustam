@@ -35,8 +35,10 @@ use super::account::pipe;
 use super::text::rgba;
 use super::widgets::{MUTED, TEXT, fill, fixed, text, vscroll};
 
-/// The image of the ring in the tree.
+/// The image of the ring in the tree: its low 32 bits; the high ones are the picture's generation (`Picture::source`).
 pub const RING_ASSET: u64 = 0x5249_4e47;
+/// Whether `source` names the ring's picture, of any generation.
+pub fn is_ring(source: &ImageSource) -> bool { matches!(source, ImageSource::Raster(id) if id & 0xffff_ffff == RING_ASSET) }
 /// The scrolling list of the window of limits.
 pub const USAGE_SCROLL: Key = Key(105);
 const BUTTON: f32 = 28.0;
@@ -181,15 +183,22 @@ fn render(arcs: &[Arc], px: u32) -> Option<Pixmap> {
 pub struct Picture {
     arcs: Vec<Arc>,
     pixmap: Option<Pixmap>,
+    /// Counts the changes of the arcs. The ring's leaf names it in its image source (`source`), so new arcs are a change
+    /// of the tree that the diff of the next rebuild marks: the leaf's pixels come from here, not from the tree, and
+    /// without it the screen kept the old ring until something else (the hover of the button) repainted its rectangle.
+    generation: u32,
     /// How many times the picture was made.
     pub renders: usize,
 }
 impl Picture {
-    /// New arcs; the picture is dropped only when they differ. True when they did.
+    /// New arcs; the picture is dropped only when they differ, and then it is a new picture (a new `source`). True when
+    /// they did.
     pub fn set(&mut self, arcs: Vec<Arc>) -> bool {
         if self.arcs == arcs { return false; }
-        self.arcs = arcs; self.pixmap = None; true
+        self.arcs = arcs; self.pixmap = None; self.generation = self.generation.wrapping_add(1); true
     }
+    /// The image source of the ring's leaf: the ring's asset id with the generation of these arcs.
+    pub fn source(&self) -> ImageSource { ImageSource::Raster(RING_ASSET | u64::from(self.generation) << 32) }
     /// The picture at `px` pixels a side, made again only when there is none of that size.
     pub fn pixmap(&mut self, px: u32) -> Option<&Pixmap> {
         if self.pixmap.as_ref().is_none_or(|p| p.width() != px) {
@@ -347,6 +356,13 @@ impl Usage {
         if source == Source::Claude { self.picture.set(arcs_of(&self.slots[0].pools)); }
         true
     }
+    /// The script's stand-in for a Claude reading (`usage-reading <percent>`): the week at `percent`, sent through the
+    /// channel the workers answer by, so it comes to the window as a real reading does (`Ui::wake`).
+    pub fn play_reading(&self, percent: f64) {
+        let Some(tx) = &self.tx else { return };
+        let week = Pool { name: CLAUDE_WEEK.into(), short: "Week".into(), used_percent: Some(percent), detail: String::new(), resets_at: None, week_share: None };
+        let _ = tx.send((Source::Claude, Ok(vec![week])));
+    }
     /// Take the finished readings from the loop; true when the screen changes.
     pub fn take(&mut self, now: Instant) -> bool {
         let mut changed = false;
@@ -378,7 +394,7 @@ impl Usage {
         button.style.radius = BUTTON / 2.0;
         button.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(super::widgets::HOVER), pressed: Some(super::widgets::PRESSED), disabled: None, selected: None });
         button.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(self.tooltip()), ..Behave::default() };
-        let mut ring = Node::new(ring_key().child_text("ring"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Raster(RING_ASSET), tint: None, round: false })));
+        let mut ring = Node::new(ring_key().child_text("ring"), Kind::Leaf(Leaf::Image(ImageSpec { source: self.picture.source(), tint: None, round: false })));
         ring.size.w = fixed(RING); ring.size.h = fixed(RING);
         button.children.push(ring);
         button

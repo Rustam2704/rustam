@@ -224,6 +224,49 @@ fn the_ring_is_made_again_only_when_the_data_changes() {
     ui.usage.picture.pixmap(56);
     assert_eq!(ui.usage.picture.renders, 4, "another size on the screen");
 }
+/// RU-107 (the owner, 26.11: "the limit is sometimes grey and is updated only on hover"): a Claude reading that comes
+/// with the pointer away from the ring (the first one at the start, the 5-minute one, the one of the window of limits)
+/// marks the ring's rectangle in the rebuild that takes it, and the frame of those marks draws the ring from the new
+/// arcs. Before, the leaf named the same asset whatever the arcs, the diff saw no change and nothing was marked.
+#[test]
+fn a_ring_reading_without_hover_marks_the_ring_and_its_frame_draws_the_new_arcs() {
+    #[derive(Default)]
+    struct Images(Vec<(rustam_tree::RectPx, rustam_tree::ImageSource)>);
+    impl rustam_tree::Painter for Images {
+        fn push_clip(&mut self, _: rustam_tree::RectPx, _: Option<f32>) {}
+        fn pop_clip(&mut self) {}
+        fn fill(&mut self, _: rustam_tree::RectPx, _: rustam_tree::Color, _: f32, _: f32) {}
+        fn stroke(&mut self, _: rustam_tree::RectPx, _: &rustam_tree::Stroke, _: f32, _: f32) {}
+        fn text(&mut self, _: rustam_tree::RectPx, _: &rustam_tree::TextSpec, _: f32) {}
+        fn image(&mut self, rect: rustam_tree::RectPx, spec: &rustam_tree::ImageSpec, _: f32) { self.0.push((rect, spec.source.clone())); }
+        fn anim(&mut self, _: rustam_tree::RectPx, _: &rustam_tree::AnimSpec, _: Key, _: f32) {}
+        fn term(&mut self, _: rustam_tree::RectPx, _: &rustam_tree::TermSpec, _: rustam_tree::RectPx) {}
+    }
+    let (mut ui, mut cx) = rig();
+    let bounds = crate::app::Rect::new(0, 0, 1405, 942);
+    let ring = ui.laid.get(usage::ring_key().child_text("ring")).expect("the ring is laid out").rect;
+    let red = |ui: &mut Ui| {
+        let pixmap = ui.usage.picture.pixmap(ring.w as u32).unwrap();
+        pixmap.pixels().iter().filter(|p| (p.red(), p.green(), p.blue(), p.alpha()) == (229, 72, 77, 255)).count()
+    };
+    assert_eq!(red(&mut ui), 0, "no reading yet: the track alone");
+    cx.take_marks(bounds);
+    let week = |n: f64| vec![pool(CLAUDE_WEEK, "Week", n, None)];
+    for (n, percent) in [(1, 77.0), (2, 90.0)] {
+        // what `Ui::wake` does with the reading the worker sent: `Usage::take` (here `finish`), then a rebuild
+        assert!(ui.usage.finish(Source::Claude, Ok(week(percent)), cx.now()));
+        ui.rebuild(&mut cx);
+        assert_ne!(ui.state.tree.hover, Some(usage::ring_key()), "the pointer is not on the ring");
+        let marks = cx.take_marks(bounds);
+        let marked = marks.iter().any(|m| m.intersect(super::painter::app_rect(ring)) == super::painter::app_rect(ring));
+        assert!(marked, "reading {n}: the ring's rectangle {ring:?} is marked ({marks:?})");
+        let mut images = Images::default();
+        let damage: Vec<_> = marks.into_iter().map(super::painter::tree_rect).collect();
+        rustam_tree::paint(&ui.laid, &ui.root, &damage, &mut images);
+        assert!(images.0.iter().any(|(rect, source)| *rect == ring && usage::is_ring(source) && *source == ui.usage.picture.source()), "reading {n}: the frame draws the ring of this reading");
+        assert!(red(&mut ui) > 20, "reading {n}: the picture it draws has the red arc of the week");
+    }
+}
 #[test]
 fn the_arcs_run_clockwise_from_the_top_in_the_colour_of_their_level() {
     let pools = [pool(CLAUDE_WEEK, "Week", 60.0, None), pool("Claude — Fable", "Fable", 70.0, Some(20.0))];
@@ -311,6 +354,7 @@ fn the_script_words_open_and_close_the_windows() {
 fn refresh_reads_every_source_even_fresh_ones_once_at_a_time_and_a_failure_keeps_the_numbers() {
     use chrono::{Local, TimeZone};
     assert!(matches!(parse_script("usage-refresh").unwrap()[..], [ScriptAction::UsageRefresh]));
+    assert!(matches!(parse_script("usage-reading 30").unwrap()[..], [ScriptAction::UsageReading(30)]));
     let (mut ui, mut cx) = rig();
     let t0 = Instant::now();
     ui.usage.set_clock(t0, Local.with_ymd_and_hms(2026, 11, 18, 14, 5, 0).unwrap());
