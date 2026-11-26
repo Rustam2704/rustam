@@ -366,7 +366,8 @@ pub fn least_row(row: &SessionRow, entry: Option<&Entry>, ask: Option<Node>) -> 
     bar.size.w = AxisRule::new(SizeRule::Content); bar.size.h = fixed(28.0);
     bar.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
     bar.style.padding = Edges { left: 10.0, top: 3.0, right: 6.0, bottom: 3.0 };
-    let first: String = row.name.chars().next().into_iter().chain(['…']).collect();
+    // The name keeps its first three letters and "…" in a narrow bar (as the live bar shows it).
+    let first: String = row.name.chars().take(3).chain(['…']).collect();
     bar.children.push(text(Key::from_text("bar-least-name"), first, MUTED, 12.0, false));
     bar.children.extend(ask);
     bar.children.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)));
