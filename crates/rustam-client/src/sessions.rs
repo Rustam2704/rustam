@@ -80,7 +80,14 @@ pub enum SessionEvent { Added(String, Welcome), Changed(String, SessionInfo), Be
     /// (`budget::BudgetWatch`, told by inotify on the slice's `memory.events` and after this window's own actions).
     Budget(Budget),
     /// The answer to `Sessions::set_budget`: whether the slice was given its budget and started. A fresh `Budget` follows.
-    BudgetSet(Result<(), String>) }
+    BudgetSet(Result<(), String>),
+    /// The children the main window has paused before the fence now (`budget::to_pause`), told whenever the set changes: a
+    /// pause, its lift (the pressure went, the owner's Resume or Stop), a child gone, and once after a start that found marks
+    /// of an earlier window. The window's one desktop notification per pause follows it (`rustam-tray::notify`).
+    FencePaused(Vec<PausedChild>) }
+/// A child paused before the fence, as `SessionEvent::FencePaused` names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PausedChild { pub unit: String, pub session: Option<String>, pub command: String }
 /// The number of a start asked with `Sessions::start`, given back with its answer (`SessionEvent::Started`).
 pub type Ticket = u64;
 /// A blocking call of the window, made on a worker thread (`Sessions` runs each on a thread of its own).
@@ -92,13 +99,11 @@ pub enum Call { Start(Ticket, [String; 3], Box<SessionRequest>), Stop(String), J
     /// Stop a unit by its name (a heavy command's scope, a whole session's unit).
     StopUnit(String),
     /// Put the targeted brake in place on the work slice at this cgroup (`budget::hold`; `memory::hold_on`).
-    Hold(PathBuf, Hold),
-    /// A desktop notification (`org.freedesktop.Notifications`): summary, body.
-    Notify(String, String) }
+    Hold(PathBuf, Hold) }
 /// What a call answers on the worker: an event of the window, or where the work slice's cgroup is (the loop starts following
 /// it; only the bus knows the path).
 #[derive(Debug, Clone)]
-enum Reply { Event(Box<SessionEvent>), Slice { asked: bool, cgroup: Result<PathBuf, String> }, Held(Result<(), String>), Notified(Result<(), String>) }
+enum Reply { Event(Box<SessionEvent>), Slice { asked: bool, cgroup: Result<PathBuf, String> }, Held(Result<(), String>) }
 impl Call {
     /// The call itself, on the window's bus connection; its answer is what the window gets.
     fn run(self, connection: &Connection) -> Reply {
@@ -110,7 +115,6 @@ impl Call {
             Call::Focus(pids) => SessionEvent::Focused(crate::focus::activate_window_on(&pids, Some(connection))),
             Call::Budget(limits) => return Reply::Slice { asked: limits.is_some(), cgroup: crate::memory::work_slice_on(connection, limits.as_ref()) },
             Call::Hold(cgroup, hold) => return Reply::Held(crate::memory::hold_on(connection, &cgroup, &hold)),
-            Call::Notify(summary, body) => return Reply::Notified(crate::memory::notify_on(connection, &summary, &body)),
         }))
     }
     /// The answer a call gets when it cannot be made (its worker panicked, the bus could not be reached): an error, so
@@ -123,7 +127,6 @@ impl Call {
             Call::Focus(_) => SessionEvent::Focused(Err(why.into())),
             Call::Budget(limits) => return Reply::Slice { asked: limits.is_some(), cgroup: Err(why.into()) },
             Call::Hold(..) => return Reply::Held(Err(why.into())),
-            Call::Notify(..) => return Reply::Notified(Err(why.into())),
         }))
     }
     /// Whether the call is made to the systemd manager (a start, a stop): it cannot be while the manager is off the bus.
@@ -196,6 +199,8 @@ struct State<'l, D> {
     /// Where the marks of the pauses before the fence are kept (`$XDG_RUNTIME_DIR/rustam/fence/<unit>`: `paused` or `spared`),
     /// so that a window that starts again sees and lifts them; `None` in a test hub.
     fence_dir: Option<PathBuf>,
+    /// The children paused before the fence as last told (`SessionEvent::FencePaused`); `None` before the first telling.
+    told_paused: Option<Vec<PausedChild>>,
 }
 /// The handler lives apart from the state: it is called with the state released, so it may call `Sessions::get`.
 type Emit<'l> = Rc<RefCell<Box<dyn FnMut(SessionEvent) + 'l>>>;
@@ -259,7 +264,7 @@ impl<D> Clone for Hub<'_, D> { fn clone(&self) -> Self { Self { state: self.stat
 impl<'l, D: 'l> Hub<'l, D> {
     fn new(handle: &LoopHandle<'l, D>, connect: Connect<'l, D>, on_event: impl FnMut(SessionEvent) + 'l) -> Self {
         let state = State { handle: handle.clone(), connect, conns: HashMap::new(), info: HashMap::new(), closing: HashSet::new(),
-            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, budget: None, governor: None, holding: false, hold_failed: None, fence_paused: HashSet::new(), spared: HashSet::new(), stopping: HashSet::new(), sizes: HashMap::new(), fence_dir: None };
+            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, budget: None, governor: None, holding: false, hold_failed: None, fence_paused: HashSet::new(), spared: HashSet::new(), stopping: HashSet::new(), sizes: HashMap::new(), fence_dir: None, told_paused: None };
         Self { state: Rc::new(RefCell::new(state)), emit: Rc::new(RefCell::new(Box::new(on_event))) }
     }
     fn emit(&self, event: SessionEvent) { (self.emit.borrow_mut())(event); }
@@ -291,13 +296,11 @@ impl<'l, D: 'l> Hub<'l, D> {
             let _ = match mark { Some(mark) => fs::create_dir_all(dir).and_then(|()| fs::write(&file, mark)), None => fs::remove_file(&file).or(Ok(())) };
         }
     }
-    /// Freeze `unit` because rustam's memory is almost full, say so on the desktop, and read the slice again (the freeze is
+    /// Freeze `unit` because rustam's memory is almost full and read the slice again (the freeze is
     /// no event of `memory.events`).
-    fn pause_before_fence(&self, cgroup: &std::path::Path, unit: &str, list: &[Consumer]) {
+    fn pause_before_fence(&self, cgroup: &std::path::Path, unit: &str) {
         if let Err(why) = crate::budget::pause_unit(cgroup, unit, true) { eprintln!("rustam: {unit} could not be paused before the fence: {why}"); return; }
         self.set_mark(unit, Some("paused"));
-        let command = list.iter().find(|c| c.unit == unit).map_or(unit, |c| c.command.as_str());
-        self.call(Call::Notify(format!("rustam paused: {command}"), "rustam memory is almost full. Resume lets it run on to the fence, where the kernel stops it; Stop ends it.".into()));
         let (watch, handle) = { let state = self.state.borrow(); (state.budget.clone(), state.handle.clone()) };
         if let Some(watch) = watch { handle.insert_idle(move |_| watch.refresh()); }
     }
@@ -314,7 +317,7 @@ impl<'l, D: 'l> Hub<'l, D> {
         };
         let list = self.marked(crate::budget::consumers(&cgroup));
         let before = std::mem::replace(&mut self.state.borrow_mut().sizes, list.iter().map(|c| (c.unit.clone(), c.current)).collect());
-        if let Some(unit) = crate::budget::to_pause(rule, budget, &list, &before) { self.pause_before_fence(&cgroup, &unit, &list); }
+        if let Some(unit) = crate::budget::to_pause(rule, budget, &list, &before) { self.pause_before_fence(&cgroup, &unit); }
         // The pressure has gone: this window's own pauses are lifted and the spared ones may be paused again later.
         for unit in crate::budget::to_unpause(rule, budget, &list) {
             if let Err(why) = crate::budget::pause_unit(&cgroup, &unit, false) { eprintln!("rustam: {unit} could not be resumed: {why}"); continue; }
@@ -323,9 +326,33 @@ impl<'l, D: 'l> Hub<'l, D> {
         if budget.current < rule.budget - rule.budget / 5 {
             for c in list.iter().filter(|c| c.fence == crate::budget::Fence::Spared) { self.set_mark(&c.unit, None); }
         }
+        self.tell_paused(&list);
         let Some(change) = crate::budget::changes(&crate::budget::hold(rule, &list), &list, budget.high) else { return };
         self.state.borrow_mut().holding = true;
         self.call(Call::Hold(cgroup, change));
+    }
+    /// Tell the window which children are paused before the fence now, if that changed: the marks of this window (the main
+    /// one, the only one that pauses) over the children `list` has. Only the main window tells (one notification per pause).
+    fn tell_paused(&self, list: &[Consumer]) {
+        let paused = {
+            let mut state = self.state.borrow_mut();
+            if state.governor.is_none() { return; }
+            let mut paused: Vec<PausedChild> = list.iter().filter(|c| state.fence_paused.contains(&c.unit))
+                .map(|c| PausedChild { unit: c.unit.clone(), session: c.session.clone(), command: c.command.clone() }).collect();
+            paused.sort_by(|a, b| a.unit.cmp(&b.unit));
+            if state.told_paused.as_ref() == Some(&paused) { return; }
+            state.told_paused = Some(paused.clone());
+            paused
+        };
+        self.emit(SessionEvent::FencePaused(paused));
+    }
+    /// `tell_paused` over the children as they are now, once the loop is back (the caller may be the event handler itself).
+    fn tell_paused_soon(&self) {
+        let hub = self.clone();
+        self.state.borrow().handle.insert_idle(move |_| {
+            let cgroup = hub.state.borrow().budget.as_ref().and_then(|watch| watch.cgroup());
+            if let Some(cgroup) = cgroup { hub.tell_paused(&hub.marked(crate::budget::consumers(&cgroup))); }
+        });
     }
     /// Send a blocking call off, or keep it while the bus connection is being opened (`Bus::Opening`; a call made while
     /// it is `Down` asks for a new bus reader and is kept so). The error: why it cannot be made now (the manager is
@@ -426,7 +453,6 @@ impl<'l, D: 'l> Hub<'l, D> {
     fn reply(&self, reply: Reply) {
         match reply {
             Reply::Event(event) => self.answer(*event),
-            Reply::Notified(result) => if let Err(why) = result { eprintln!("rustam: the desktop notification was not shown: {why}"); },
             Reply::Held(result) => {
                 let watch = {
                     let mut state = self.state.borrow_mut();
@@ -619,7 +645,7 @@ impl<'l, D: 'l> Sessions<'l, D> {
         let cgroup = watch.cgroup().ok_or("the memory budget is not watched")?;
         crate::budget::pause_unit(&cgroup, unit, on)?;
         // The owner resumes a child paused before the fence: it runs on to the fence and is not paused again (no loop).
-        if !on && self.hub.state.borrow().fence_paused.contains(unit) { self.hub.set_mark(unit, Some("spared")); }
+        if !on && self.hub.state.borrow().fence_paused.contains(unit) { self.hub.set_mark(unit, Some("spared")); self.hub.tell_paused_soon(); }
         // Read once the loop is back: the caller may be the event handler itself.
         self.handle.insert_idle(move |_| watch.refresh());
         Ok(())
@@ -633,6 +659,7 @@ impl<'l, D: 'l> Sessions<'l, D> {
         self.hub.set_mark(unit, None);
         self.hub.state.borrow_mut().stopping.insert(unit.to_owned());
         if let Some(cgroup) = cgroup { let _ = crate::budget::pause_unit(&cgroup, unit, false); }
+        self.hub.tell_paused_soon();
         self.hub.call(Call::StopUnit(unit.to_owned()));
     }
     /// Read what the journal holds of a session, without waiting: the answer is `SessionEvent::Journal`.
@@ -732,6 +759,29 @@ mod tests {
     /// calls exec — the window's end then sees no end of stream and its writes still succeed. `shutdown` ends the
     /// socket itself, whoever else holds a descriptor of it.
     fn hang_up(peer: UnixStream) { peer.shutdown(std::net::Shutdown::Both).unwrap(); }
+    /// The main window tells the children it paused before the fence when the set changes, and only then (one notification
+    /// per pause follows it); a window that does not govern tells nothing.
+    #[test]
+    fn the_children_paused_before_the_fence_are_told_when_they_change() {
+        let loop_ = EventLoop::<()>::try_new().unwrap();
+        let (hub, events, _) = rig(&loop_.handle(), Vec::new());
+        let child = |unit: &str| Consumer { unit: unit.into(), session: Some("s".into()), command: "cargo test".into(), current: 1, swap: 0, frozen: true, cap: None, fence: crate::budget::Fence::None };
+        let list = vec![child("a.scope"), child("b.scope")];
+        hub.set_mark("a.scope", Some("paused"));
+        hub.tell_paused(&list);
+        assert!(events.borrow().is_empty(), "only the governing window tells");
+        hub.state.borrow_mut().governor = Some(Rule { budget: 100, fence: 200 });
+        hub.tell_paused(&list);
+        hub.tell_paused(&list);
+        let told = |e: &SessionEvent| match e { SessionEvent::FencePaused(p) => p.iter().map(|p| p.unit.clone()).collect::<Vec<_>>(), other => panic!("{other:?}") };
+        assert_eq!(events.borrow().iter().map(told).collect::<Vec<_>>(), [vec!["a.scope".to_owned()]], "told once");
+        hub.set_mark("a.scope", Some("spared"));
+        hub.tell_paused(&list);
+        hub.set_mark("b.scope", Some("paused"));
+        hub.tell_paused(&list[..1]);
+        assert_eq!(events.borrow().iter().map(told).collect::<Vec<_>>().last(), Some(&Vec::new()), "resumed, and b is gone from the slice");
+        assert_eq!(events.borrow().len(), 2);
+    }
     #[test]
     fn a_unit_that_is_up_and_cannot_be_connected_to_is_news() {
         let loop_ = EventLoop::<()>::try_new().unwrap();

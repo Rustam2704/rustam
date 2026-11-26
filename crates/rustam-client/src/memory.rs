@@ -160,14 +160,6 @@ pub(crate) fn hold_on(connection: &Connection, slice_cgroup: &Path, hold: &crate
     first.map_or(Ok(()), Err)
 }
 
-/// A desktop notification through `org.freedesktop.Notifications` on the session bus (the window's connection).
-pub(crate) fn notify_on(connection: &Connection, summary: &str, body: &str) -> Result<(), String> {
-    let actions: Vec<&str> = Vec::new();
-    let hints: std::collections::HashMap<&str, zbus::zvariant::Value<'_>> = std::collections::HashMap::new();
-    connection.call_method(Some("org.freedesktop.Notifications"), "/org/freedesktop/Notifications", Some("org.freedesktop.Notifications"), "Notify",
-        &("rustam", 0u32, "dialog-warning", summary, body, actions, hints, -1i32)).map(|_| ()).map_err(|e| e.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

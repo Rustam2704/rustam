@@ -140,7 +140,14 @@ pub struct Alerts {
     posted: BTreeMap<String, (u64, String)>,
     /// The window is in front (the compositor's `activated`); `true` until the compositor says otherwise.
     front: Option<bool>,
+    /// The children paused before the fence, as the sessions last told (`SessionEvent::FencePaused`, the main window's
+    /// governor owns them): one notification each, keyed `fence:<unit>`, posted whether the window is in front or not (a
+    /// pause stops work the owner may be waiting for) and closed when the pause goes — lifted by the governor once the
+    /// pressure went, the owner's Resume or Stop, the child gone.
+    paused: Vec<rustam_client::sessions::PausedChild>,
 }
+/// The notification key of a child paused before the fence.
+fn fence_key(unit: &str) -> String { format!("fence:{unit}") }
 enum Sink {
     Bus(rustam_tray::notify::Notifier),
     #[cfg(test)]
@@ -164,6 +171,18 @@ impl Sink {
 }
 impl Alerts {
     fn front(&self) -> bool { self.front.unwrap_or(true) }
+    /// The children paused before the fence are these now: the desktop follows (`model` names their sessions).
+    fn sync_paused(&mut self, now: Vec<rustam_client::sessions::PausedChild>, model: &Model) {
+        let before = std::mem::replace(&mut self.paused, now);
+        let Some(sink) = &self.sink else { return };
+        for gone in before.iter().filter(|b| !self.paused.iter().any(|p| p.unit == b.unit)) { sink.close(&fence_key(&gone.unit)); }
+        for child in self.paused.iter().filter(|p| !before.contains(p)) { Self::post_paused(sink, child, model); }
+    }
+    fn post_paused(sink: &Sink, child: &rustam_client::sessions::PausedChild, model: &Model) {
+        let whose = child.session.as_deref().map(|id| format!(" in {}", name_of(model, id))).unwrap_or_default();
+        sink.show(&fence_key(&child.unit), &format!("rustam paused{whose}: {}", child.command),
+            "rustam memory is almost full. Resume lets it run on to the fence, where the kernel stops it; Stop ends it.");
+    }
     /// Make the desktop say what the model says now.
     fn sync(&mut self, model: &Model) {
         let front = self.front();
@@ -210,15 +229,27 @@ impl Ui {
             std::path::PathBuf::from(run).join("rustam").join(format!("notifications-{:016x}", hasher.finish()))
         });
         match rustam_tray::notify::Notifier::new(handle, "rustam", "rustam", None, ledger, move |id, token| shows.borrow_mut().push((id, token))) {
-            Ok(n) => { self.alerts.sink = Some(Sink::Bus(n)); self.alerts.sync(&self.model); }
+            Ok(n) => {
+                self.alerts.sink = Some(Sink::Bus(n));
+                self.alerts.sync(&self.model);
+                let paused = std::mem::take(&mut self.alerts.paused);
+                self.alerts.sync_paused(paused, &self.model);
+            }
             Err(error) => eprintln!("rustam: notifications: {error}"),
         }
     }
-    /// "Show" of a notification: the session's terminal, the window raised with the token the desktop gave.
+    /// The sessions told which children are paused before the fence now.
+    pub(super) fn fence_paused(&mut self, now: Vec<rustam_client::sessions::PausedChild>) { self.alerts.sync_paused(now, &self.model); }
+    /// "Show" of a notification: the session's terminal (of a pause before the fence: the session the child is of, where the
+    /// memory strip says Resume and Stop), the window raised with the token the desktop gave.
     pub(super) fn take_alert_shows(&mut self, cx: &mut Cx) {
         let shows: Vec<_> = self.alert_shows.borrow_mut().drain(..).collect();
-        for (id, token) in shows {
+        for (key, token) in shows {
             if token.is_some() { self.activation = token; }
+            let id = match key.strip_prefix("fence:") {
+                Some(unit) => match self.alerts.paused.iter().find(|p| p.unit == unit).and_then(|p| p.session.clone()) { Some(id) => id, None => continue },
+                None => key,
+            };
             self.show_terminal(&id, cx);
         }
     }
@@ -353,6 +384,31 @@ mod tests {
         step(&mut r, "perm-ask s1 approve Bash: ls");
         assert_eq!(log.borrow().len(), 6, "show s4, close s4; nothing for an ask that came in front");
         // A tray of the window counts the asks as waiting for the owner already (`Status::Blocked` of the row).
+    }
+
+    /// One desktop notification per pause before the fence (critic 4 C1): posted when the governor pauses a child, in front
+    /// or not; the same set told again posts nothing; closed when the pause goes; "Show" goes to the child's session.
+    #[test]
+    fn one_notification_per_pause_before_the_fence_closed_when_the_pause_goes() {
+        use rustam_client::sessions::{PausedChild, SessionEvent};
+        let mut r = window("perm-fence");
+        let log = r.ui.record_alerts();
+        let child = |unit: &str, session: &str| PausedChild { unit: unit.into(), session: Some(session.into()), command: "cargo test".into() };
+        let words = "rustam memory is almost full. Resume lets it run on to the fence, where the kernel stops it; Stop ends it.";
+        r.ui.session_event(SessionEvent::FencePaused(vec![child("u4", "s4")]), &mut r.cx);
+        assert_eq!(log.borrow().as_slice(), [format!("show fence:u4: rustam paused in «second» in p: cargo test — {words}")]);
+        r.ui.session_event(SessionEvent::FencePaused(vec![child("u4", "s4")]), &mut r.cx);
+        assert_eq!(log.borrow().len(), 1, "the same pause is not posted again");
+        r.ui.session_event(SessionEvent::FencePaused(vec![child("u4", "s4"), child("u1", "s1")]), &mut r.cx);
+        assert_eq!(log.borrow().len(), 2, "a second pause: its own notification");
+        r.ui.alert_shows.borrow_mut().push(("fence:u4".into(), None));
+        r.ui.take_alert_shows(&mut r.cx);
+        assert_eq!(r.ui.selected_tab_session().as_deref(), Some("s4"), "Show goes to the paused child's session");
+        r.ui.session_event(SessionEvent::FencePaused(vec![child("u1", "s1")]), &mut r.cx);
+        assert_eq!(log.borrow().last().map(String::as_str), Some("close fence:u4"), "lifted, resumed or stopped: its notification goes");
+        r.ui.session_event(SessionEvent::FencePaused(Vec::new()), &mut r.cx);
+        assert_eq!(log.borrow().last().map(String::as_str), Some("close fence:u1"));
+        assert_eq!(log.borrow().len(), 4);
     }
 
     #[test]

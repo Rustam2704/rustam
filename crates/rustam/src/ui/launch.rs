@@ -502,7 +502,7 @@ impl Ui {
     }
     /// The tab that the selected row stands for: its terminal's session, the dead session of its card, or the dead tab
     /// (the first by place) whose conversation the selected reader reads.
-    fn selected_tab_session(&self) -> Option<String> {
+    pub(super) fn selected_tab_session(&self) -> Option<String> {
         if let Some(session) = selected_terminal(&self.model, &self.state).map(str::to_string).or_else(|| selected_card(&self.model, &self.state).map(|c| c.session.clone())) { return Some(session); }
         let id = self.state.selected_session?;
         let row = self.model.sessions.iter().find(|s| s.id == id && s.project_id == self.state.selected_project)?;
@@ -1266,6 +1266,8 @@ impl Ui {
             }
             // The work slice's reading: the strip, the list and the rows' marks change when what they show did.
             SessionEvent::Budget(budget) => out.changed |= self.memory_told(*budget, None),
+            // The children paused before the fence: one desktop notification each, closed when the pause goes.
+            SessionEvent::FencePaused(paused) => self.fence_paused(paused.clone()),
             // The row goes away with the model; a tab of the file becomes a dead one, with what the journal knows of it.
             SessionEvent::Alive(id, alive) => { out.changed = true; if let Some(why) = self.bar_alive(id, alive.clone()) { out.toast = Some(why); } }
             SessionEvent::Removed(id, last) => {
