@@ -70,7 +70,7 @@ pub struct Attached {
 
 impl Attached {
     pub fn new(pane: Pane, session: &str, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>) -> Self {
-        let now = Instant::now();
+        let now = crate::clock::now();
         let mut s = Self {
             pane, tree_id: super::data::stable_id(session), tree: TreeState::default(), viewport: SizePx::default(), scale120: 120,
             root: Node::new(TERM_VIEW, Kind::Col), laid: Laid::default(), measures: MeasureCache::default(), players: Players::new(now, render_stats),

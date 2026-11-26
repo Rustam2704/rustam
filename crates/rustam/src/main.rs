@@ -1,5 +1,6 @@
 mod app;
 mod anim;
+mod clock;
 mod demo;
 mod fonts;
 mod kinetic;
@@ -207,7 +208,7 @@ fn import_phase(places: &Arc<rustam_data::load::Places>, state: &Path, token: &O
             // move worked (the main window serves the commands), an error when it did not (see `ImportGuard`).
             let inbox: ui::Inbox = Rc::new(RefCell::new(Vec::new()));
             let handover = Handover::new();
-            let mut cx = Cx::new(std::time::Instant::now());
+            let mut cx = Cx::new(clock::now());
             let mut ui = Ui::with_places(places.clone(), Model::default(),Arc::new(UiStats::default()), render_stats.clone(), std::mem::take(script));
             ui.set_inbox(inbox.clone());
             ui.import_gate(migrate::Gate::new(dirs, &e, end.clone()), &mut cx);
@@ -287,7 +288,7 @@ fn start() -> Result<(), Box<dyn Error>> {
     let places = Arc::new(rustam_data::load::Places::from_env());
     let render_stats = Arc::new(RenderStats::default());
     // The start's own pass: `initial` and `attach` of the content share this "now" (the window applies what they asked).
-    let mut cx = Cx::new(std::time::Instant::now());
+    let mut cx = Cx::new(clock::now());
     let ui_stats = Arc::new(UiStats::default());
     let term_stats = term::Stats::default();
     let mut before: wl::BeforeWindow = Box::new(|_| Ok(Some(Box::new(()) as wl::Guard)));

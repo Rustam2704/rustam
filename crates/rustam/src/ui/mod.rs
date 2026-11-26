@@ -354,7 +354,7 @@ impl Ui {
     /// A window that has the folders of the program in `places` (built once, in `main`): the one value every part of the
     /// window takes its folders from.
     pub fn with_places(places: Arc<rustam_data::load::Places>, model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>) -> Self {
-        Self::with_places_at(places, model, stats, render_stats, script, Instant::now())
+        Self::with_places_at(places, model, stats, render_stats, script, crate::clock::now())
     }
     /// A test window: its folders are under a root that does not exist, so no test reads or writes the owner's folders.
     #[cfg(test)]
