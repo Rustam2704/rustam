@@ -174,6 +174,11 @@ pub fn words(m: &Memories) -> Option<String> {
             match b.swap_max { Some(max) => line.push_str(&format!(" · swap {} of {} GB", gb(b.swap), gb(max))), None => line.push_str(&format!(" · swap {} GB", gb(b.swap))) }
         }
         if b.stall_pct >= 1.0 { line.push_str(&format!(" · slowed {}%", b.stall_pct.round())); }
+        // A child the owner resumed after its pause before the fence: what comes next is said, not left to be found out.
+        if let Some(c) = m.consumers.iter().find(|c| c.fence == Fence::Spared) {
+            let fence = m.fence.map(|f| format!(" ({} GB)", gb(f))).unwrap_or_default();
+            return Some(format!("{line} — {} runs on to the fence{fence}: there the kernel stops it", c.command));
+        }
         return Some(format!("{line} — the largest commands are slowed, the rest are not"));
     }
     let kills = m.kills();
@@ -688,6 +693,7 @@ mod tests {
         // Resumed (not frozen any more): back to the budget's words, no fence buttons.
         m.set_consumers(vec![Consumer { cap: Some((19.0 * GB) as u64), fence: Fence::Spared, ..consumer("u", "s1", 20.0) }]);
         assert!(words(&m).unwrap().starts_with("Memory budget reached"));
+        assert!(words(&m).unwrap().ends_with("— cargo test runs on to the fence (27.6 GB): there the kernel stops it"), "{:?}", words(&m));
         assert!(!buttons(&m).iter().any(|(act, _, _)| *act == Do::FenceResume));
     }
     #[test]
