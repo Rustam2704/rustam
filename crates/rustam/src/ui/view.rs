@@ -1,4 +1,4 @@
-use rustam_tree::{Align, Behave, Edges, Fills, Flex, ImageSource, ImageSpec, Justify, Key, Kind, Leaf, Node, Offset, ScrollAxis, ScrollSpec, SizePx, TermSpec, TreeState};
+use rustam_tree::{Align, Behave, Edges, Fills, Flex, ImageSpec, Justify, Key, Kind, Leaf, Node, Offset, ScrollAxis, ScrollSpec, SizePx, TermSpec, TreeState};
 use super::bar::{self, Bars};
 use super::model::{Card, Model, SessionRow, Status, split_sections};
 use super::text::rgba;
@@ -523,7 +523,7 @@ pub const DROP_TAB: &str = "drop-tab";
 /// "Read transcript" (the reader of the row's transcript, when there is one) and "Discard".
 /// Under the buttons, the last screen of the program (`screen`: the picture's size in device pixels, when the card has one and
 /// it was made): its caption and the picture at its size, scaled down to the card's width when wider; the card then scrolls.
-pub(super) fn dead_card(card: &Card, row: &SessionRow, screen: Option<(u32, u32)>, state: &ViewState) -> Node {
+pub(super) fn dead_card(card: &Card, row: &SessionRow, screen: Option<&super::card_screen::Shown>, state: &ViewState) -> Node {
     let mut work_panel = panel(Key::from_text("dead-card"), None, Vec::new());
     work_panel.style.fill.as_mut().unwrap().normal = rgba(9, 13, 17);
     work_panel.style.padding = Edges { left: 26.0, top: 26.0, right: 26.0, bottom: 0.0 };
@@ -544,14 +544,14 @@ pub(super) fn dead_card(card: &Card, row: &SessionRow, screen: Option<(u32, u32)
     if row.transcript.is_none() { read.behave.tooltip = Some("No transcript was found for this tab".into()); }
     work.children.push(if row.transcript.is_some() { read } else { dimmed(read) });
     work.children.push(text_button(Key::from_text(DROP_TAB), "Discard"));
-    let Some((w, h)) = screen else { work_panel.children = body.children; return work_panel };
+    let Some(super::card_screen::Shown { w, h, source }) = screen.cloned() else { work_panel.children = body.children; return work_panel };
     body.children.push(text(Key::from_text("dead-screen-caption"), "Last screen", MUTED, 13.0, true));
     // The room the picture has: the work area less the card's padding and the frame's (device pixels).
     let px = |logical: f32| rustam_tree::logical_px(logical, state.scale120);
     let room = (state.work_width_px() - px(2.0 * 26.0) - px(2.0 * 9.0)).max(1) as u32;
     let (w, h) = super::card_screen::fit(w, h, room);
     let logical = |device: u32| device as f32 * 120.0 / state.scale120.max(1) as f32;
-    let mut picture = Node::new(Key::from_text("dead-screen"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Raster(super::card_screen::SCREEN_ASSET), tint: None, round: false })));
+    let mut picture = Node::new(Key::from_text("dead-screen"), Kind::Leaf(Leaf::Image(ImageSpec { source, tint: None, round: false })));
     picture.size.w = fixed(logical(w)); picture.size.h = fixed(logical(h));
     // The terminal's own ground, a 1 px border and 8 px of padding.
     let mut frame = Node::new(Key::from_text("dead-screen-frame"), Kind::Col);
@@ -578,8 +578,9 @@ pub struct Chrome {
     pub search_field: Option<Node>, pub search_rows: Option<Vec<(f32, Node)>>,
     /// Which pinned and open rows may be dragged and where the line of a drag shows (made by `reorder.rs`).
     pub reorder: super::reorder::Lanes,
-    /// The size in device pixels of the picture of the shown card's last screen (`card_screen.rs`), when there is one.
-    pub card_screen: Option<(u32, u32)>,
+    /// The size in device pixels and the image source of the picture of the shown card's last screen (`card_screen.rs`),
+    /// when there is one.
+    pub card_screen: Option<super::card_screen::Shown>,
     /// The questions panel right of the shown terminal and its button over it (made by `ask.rs`), when there are questions.
     pub ask: Option<Node>, pub ask_button: Option<Node>,
 }
@@ -733,7 +734,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
         return root;
     }
     if let Some(node) = reader { root.children.push(node); return root; }
-    if let Some((card, row)) = selected_row(model, state).and_then(|row| row.card.as_ref().map(|c| (c, row))) { root.children.push(dead_card(card, row, chrome.card_screen, state)); return root; }
+    if let Some((card, row)) = selected_row(model, state).and_then(|row| row.card.as_ref().map(|c| (c, row))) { root.children.push(dead_card(card, row, chrome.card_screen.as_ref(), state)); return root; }
     if let Some((row, pid)) = selected_foreign(model, state).and_then(|row| row.foreign_pid.map(|pid| (row, pid))) { root.children.push(foreign_card(row, pid)); return root; }
     let selected = model.projects.iter().find(|p| p.id == state.selected_project);
     let mut work = panel(Key::from_text("work-panel"), None, Vec::new());
@@ -755,6 +756,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
 #[cfg(test)]
 pub(super) mod delegate_tests {
     use super::*;
+    use rustam_tree::ImageSource;
     use std::sync::Arc;
     use crate::app::{Content, Cx, Rect, Size};
     use crate::ui::{ScriptAction, Ui, UiStats, parse_script};
