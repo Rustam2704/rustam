@@ -1305,8 +1305,8 @@ impl Ui {
             SessionEvent::Journal(id, record) => {
                 // The conversation the session ran, as the session itself journaled it when it learned it: the reader of
                 // that conversation finds the session's reports by it (`report.rs`).
-                let conversation = record.as_ref().ok().and_then(Option::as_ref).and_then(|r| r.claude_session_id.clone());
-                if self.reports.learn(id, conversation) { out.changed = true; }
+                let known = record.as_ref().ok().and_then(Option::as_ref);
+                if self.reports.learn(id, known.and_then(|r| r.claude_session_id.clone()), known.and_then(|r| r.cwd.clone())) { out.changed = true; }
                 if let Some(dead) = self.link.dead.iter_mut().find(|d| d.tab.session == *id && d.record.is_none()) {
                     dead.record = Some(record.clone());
                     let (conversation, can_resume) = (dead.resume_id(), dead.can_resume(&self.settings.claude_bin));
