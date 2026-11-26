@@ -42,11 +42,14 @@ pub(crate) fn new_inotify() -> io::Result<OwnedFd> {
     // SAFETY: the descriptor is new and nothing else owns it.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
-pub(crate) fn add_watch(fd: &OwnedFd, path: &Path) -> io::Result<i32> {
+/// Watch a file for writes (`IN_MODIFY`).
+pub(crate) fn add_watch(fd: &OwnedFd, path: &Path) -> io::Result<i32> { add_watch_mask(fd, path, libc::IN_MODIFY) }
+/// Watch `path` for the events in `mask` (`IN_*`).
+pub(crate) fn add_watch_mask(fd: &OwnedFd, path: &Path, mask: u32) -> io::Result<i32> {
     use std::os::unix::ffi::OsStrExt;
     let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
     // SAFETY: `fd` is a live inotify descriptor and `name` a nul-terminated path that outlives the call.
-    let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), name.as_ptr(), libc::IN_MODIFY) };
+    let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), name.as_ptr(), mask) };
     if wd < 0 { Err(io::Error::last_os_error()) } else { Ok(wd) }
 }
 pub(crate) fn remove_watch(fd: &OwnedFd, wd: i32) {

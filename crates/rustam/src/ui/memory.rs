@@ -276,7 +276,7 @@ pub fn process_suffix((rss, swap): (u64, u64)) -> String {
 pub fn stand_consumers(ids: &[String]) -> Vec<Consumer> {
     let gib = |tenths: u64| tenths * (1u64 << 30) / 10;
     let session = |i: usize| ids.get(i).or(ids.first()).cloned();
-    let one = |unit: String, i: usize, command: &str, current: u64, swap: u64| Consumer { unit, session: session(i), command: command.into(), current: gib(current), swap: gib(swap), frozen: false };
+    let one = |unit: String, i: usize, command: &str, current: u64, swap: u64| Consumer { unit, session: session(i), command: command.into(), current: gib(current), swap: gib(swap), frozen: false, cap: None };
     vec![
         one("rustam-w-sample0000001-4101.scope".into(), 0, "cargo build --release -p rustam", 112, 11),
         one("rustam-s-sample0000002.service".into(), 1, "codex --model gpt-5", 66, 0),
@@ -432,7 +432,7 @@ mod tests {
     use super::*;
 
     fn at(current: f64, high: f64) -> Budget { Budget { current: (current * GB) as u64, high: Some((high * GB) as u64), ..Budget::default() } }
-    fn consumer(unit: &str, session: &str, current: f64) -> Consumer { Consumer { unit: unit.into(), session: Some(session.into()), command: "cargo test".into(), current: (current * GB) as u64, swap: 0, frozen: false } }
+    fn consumer(unit: &str, session: &str, current: f64) -> Consumer { Consumer { unit: unit.into(), session: Some(session.into()), command: "cargo test".into(), current: (current * GB) as u64, swap: 0, frozen: false, cap: None } }
 
     #[test]
     fn the_words_of_the_strip() {

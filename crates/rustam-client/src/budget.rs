@@ -3,7 +3,7 @@
 //! files say how much of the budget is used (`Budget`) and by whom (`Consumer`). Over `MemoryHigh` the heavy work is slowed
 //! down, never killed; the agents (the Claude Code sessions' own units) are outside the slice and never slowed.
 //! The slice is followed by inotify on its `memory.events`: one descriptor on the window's loop, no timers.
-use crate::memory::{add_watch, drain, invalid, new_inotify, parse_events, parse_limit, parse_number, parse_pressure, remove_watch};
+use crate::memory::{add_watch, add_watch_mask, drain, invalid, new_inotify, parse_events, parse_limit, parse_number, parse_pressure, remove_watch};
 use calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use rustam_proto::names;
 use std::{cell::{Cell, RefCell}, collections::VecDeque, fs, io, os::fd::OwnedFd, path::{Path, PathBuf}, rc::Rc};
@@ -11,7 +11,8 @@ use std::{cell::{Cell, RefCell}, collections::VecDeque, fs, io, os::fd::OwnedFd,
 /// One reading of the work slice. `current` and `swap` are what all heavy work uses now; `high` is the budget (`None`:
 /// none), `swap_max` the swap it may use; `high_events` counts how many times the work was slowed for passing `high`,
 /// `oom_kills` the heavy processes the kernel killed at the fence (`MemoryMax`), both since the slice started;
-/// `stall_pct` is the share of the last 10 seconds in which some heavy task stalled for memory (`some avg10`).
+/// `stall_pct` is the share of the last 10 seconds in which some heavy task stalled for memory (`some avg10`); `children` is
+/// how many children `consumers` lists, so a command that starts or ends is always a new reading.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Budget {
     pub current: u64,
@@ -21,6 +22,7 @@ pub struct Budget {
     pub high_events: u64,
     pub oom_kills: u64,
     pub stall_pct: f32,
+    pub children: u32,
 }
 impl Budget {
     /// The heavy work is within a twentieth of the budget (or past it).
@@ -41,6 +43,8 @@ pub struct Consumer {
     pub current: u64,
     pub swap: u64,
     pub frozen: bool,
+    /// The child's own brake: `memory.high` of its program's group (`None`: `max`, none set).
+    pub cap: Option<u64>,
 }
 
 impl Budget {
@@ -61,6 +65,7 @@ impl Budget {
             swap_max: optional("memory.swap.max")?.and_then(|text| parse_limit(&text)).flatten(),
             high_events, oom_kills,
             stall_pct: optional("memory.pressure")?.and_then(|text| parse_pressure(&text)).unwrap_or(0.0),
+            children: u32::try_from(child_dirs(cgroup).len()).unwrap_or(u32::MAX),
         })
     }
 }
@@ -92,20 +97,79 @@ fn consumer(dir: &Path, unit: String) -> Consumer {
     let number = |name: &str| fs::read_to_string(dir.join(name)).ok().and_then(|text| parse_number(&text)).unwrap_or(0);
     let group = program_group(dir);
     let command = pids(&group).into_iter().find_map(|pid| fs::read(format!("/proc/{pid}/cmdline")).ok()).map(|raw| parse_cmdline(&raw)).filter(|text| !text.is_empty()).unwrap_or_else(|| unit.clone());
+    let cap = fs::read_to_string(group.join("memory.high")).ok().and_then(|text| parse_limit(&text)).flatten();
     Consumer { session: names::session_of_work_unit(&unit).map(str::to_owned), command, current: number("memory.current"), swap: number("memory.swap.current"),
-        frozen: fs::read_to_string(group.join("cgroup.freeze")).is_ok_and(|text| text.trim() == "1"), unit }
+        frozen: fs::read_to_string(group.join("cgroup.freeze")).is_ok_and(|text| text.trim() == "1"), cap, unit }
 }
-/// The children of the slice, largest first (memory plus swap). A group that goes away while it is read is not listed.
-pub fn consumers(slice_cgroup: &Path) -> Vec<Consumer> {
+/// The children of the slice that count as consumers: directories `*.scope` and `*.service` with a `memory.current`, as
+/// `(unit, directory)`. A group that goes away while the slice is read is not listed.
+fn child_dirs(slice_cgroup: &Path) -> Vec<(String, PathBuf)> {
     let Ok(entries) = fs::read_dir(slice_cgroup) else { return Vec::new() };
-    let mut list: Vec<Consumer> = entries.filter_map(Result::ok).filter_map(|entry| {
+    entries.filter_map(Result::ok).filter_map(|entry| {
         let unit = entry.file_name().into_string().ok()?;
         (unit.ends_with(".scope") || unit.ends_with(".service")).then_some(())?;
         let dir = entry.path();
-        dir.join("memory.current").exists().then(|| consumer(&dir, unit))
-    }).collect();
+        dir.join("memory.current").exists().then_some((unit, dir))
+    }).collect()
+}
+/// The children of the slice, largest first (memory plus swap).
+pub fn consumers(slice_cgroup: &Path) -> Vec<Consumer> {
+    let mut list: Vec<Consumer> = child_dirs(slice_cgroup).into_iter().map(|(unit, dir)| consumer(&dir, unit)).collect();
     list.sort_by_key(|c| std::cmp::Reverse(c.current + c.swap));
     list
+}
+
+// --- the targeted brake --------------------------------------------------------------------------------------------------
+
+/// What the budget is: `budget` (`MemoryHigh` of the slice, where heavy work is to be held) and `fence` (`MemoryMax`, never
+/// to be raised past).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rule { pub budget: u64, pub fence: u64 }
+/// Who is held at what level: `slice_high` is what the slice's own `MemoryHigh` is to be, `caps` the `memory.high` of each
+/// held child by unit name. No caps: nobody is held and the slice's own high is the sensor.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Hold { pub slice_high: u64, pub caps: Vec<(String, u64)> }
+
+/// The decision. Below a twentieth short of the budget (`target`) and with no child held, nobody is held and the slice keeps
+/// the budget as its high. Otherwise the memory (`target`) is shared by max-min water filling: a child that is held already
+/// stays held until it ends and wants without end, the others want what they use now; the level `L` solves
+/// `held·L + Σ_free min(current, L) = target` and is never below a twentieth of the budget (the floor). Each held child and
+/// each free child above `L` gets `L` as its own `memory.high`; the rest are not held, so the small commands are not slowed.
+/// The slice's high is put a tenth above what is used (at least above the budget, at most at the fence), so the slice itself
+/// does not slow the small ones; reaching it again is the next event.
+pub fn hold(rule: Rule, list: &[Consumer]) -> Hold {
+    let room = rule.budget / 10;
+    let floor = rule.budget / 20;
+    let target = rule.budget - floor;
+    let total: u64 = list.iter().map(|c| c.current).sum();
+    if total < target && list.iter().all(|c| c.cap.is_none()) { return Hold { slice_high: rule.budget, caps: Vec::new() }; }
+    let slice_high = rule.fence.min(rule.budget.max(total).saturating_add(room));
+    let capped = list.iter().filter(|c| c.cap.is_some()).count() as u64;
+    let mut free: Vec<u64> = list.iter().filter(|c| c.cap.is_none()).map(|c| c.current).collect();
+    free.sort_unstable();
+    let mut unsettled = capped + free.len() as u64;
+    let mut left = target;
+    for current in free {
+        if current > left / unsettled { break; }
+        left -= current;
+        unsettled -= 1;
+    }
+    let level = left.checked_div(unsettled).map_or(u64::MAX, |level| level.max(floor));
+    let caps = list.iter().filter(|c| c.cap.is_some() || c.current > level).map(|c| (c.unit.clone(), level)).collect();
+    Hold { slice_high, caps }
+}
+
+/// What of `want` is not so yet, or `None` when nothing is: a child (of `list`) whose cap is none or differs from the wanted
+/// one by more than the tolerance — 16 MiB or a hundredth of its present cap, the larger — and the slice's high likewise
+/// against `slice_high_now`. The result holds only the caps to set; its `slice_high` is always the wanted one (setting it
+/// again is no change). Children not in `want.caps` are left alone: a cap is never removed, it goes with its scope.
+pub fn changes(want: &Hold, list: &[Consumer], slice_high_now: Option<u64>) -> Option<Hold> {
+    const SLACK: u64 = 16 << 20;
+    let differs = |now: Option<u64>, wanted: u64| now.is_none_or(|now| now.abs_diff(wanted) > SLACK.max(now / 100));
+    let caps: Vec<(String, u64)> = want.caps.iter()
+        .filter(|(unit, level)| list.iter().find(|c| c.unit == *unit).is_some_and(|c| differs(c.cap, *level)))
+        .cloned().collect();
+    (!caps.is_empty() || differs(slice_high_now, want.slice_high)).then_some(Hold { slice_high: want.slice_high, caps })
 }
 /// Freeze (`on`) or thaw one child of the slice: its processes and all their children stop where they are (`cgroup.freeze`,
 /// no privilege needed for the user's own units). A session's unit is frozen at its program (`job/`), never at
@@ -120,7 +184,8 @@ pub fn pause_unit(slice_cgroup: &Path, unit: &str, on: bool) -> Result<(), Strin
 
 // --- the watch -------------------------------------------------------------------------------------------------------
 
-struct Inner { fd: Rc<OwnedFd>, cgroup: Option<PathBuf>, wd: Option<i32>, last: Option<Budget> }
+/// `wd` watches the slice's `memory.events`, `dir_wd` the slice's directory (a child created or removed).
+struct Inner { fd: Rc<OwnedFd>, cgroup: Option<PathBuf>, wd: Option<i32>, dir_wd: Option<i32>, last: Option<Budget> }
 /// The state shared by the handle and the loop's callback. Readings are queued and told with `inner` released, one at a time,
 /// so a report's handler may call `watch`, `unwatch` and `refresh` (their reports come after it).
 struct Shared<'l> { inner: RefCell<Inner>, sink: RefCell<Box<dyn FnMut(Budget) + 'l>>, queue: RefCell<VecDeque<Budget>>, telling: Cell<bool> }
@@ -150,8 +215,10 @@ impl Shared<'_> {
         let events = drain(&fd)?;
         {
             let mut inner = self.inner.borrow_mut();
-            // The watch ended (its file went with the slice's cgroup): it is not followed any more.
-            if events.iter().any(|(wd, mask)| mask & libc::IN_IGNORED != 0 && Some(*wd) == inner.wd) { inner.wd = None; }
+            // A watch ended (its file or directory went with the slice's cgroup): it is not followed any more.
+            let ended = |wd: Option<i32>| events.iter().any(|(event, mask)| mask & libc::IN_IGNORED != 0 && Some(*event) == wd);
+            if ended(inner.wd) { inner.wd = None; }
+            if ended(inner.dir_wd) { inner.dir_wd = None; }
         }
         if !events.is_empty() { self.read(); }
         self.tell();
@@ -159,27 +226,32 @@ impl Shared<'_> {
     }
 }
 
-/// The budget followed by events: one inotify descriptor on the window's loop, one watched file (`memory.events` of the
-/// slice). A reading is told (`report`) only when it differs from the last. Nothing here reads on a timer.
+/// The budget followed by events: one inotify descriptor on the window's loop, two watches (`memory.events` of the slice, and
+/// the slice's directory for children that appear or go away). A reading is told (`report`) only when it differs from the last. Nothing here reads on a timer.
 pub struct BudgetWatch<'l, D> { shared: Rc<Shared<'l>>, handle: LoopHandle<'l, D>, token: RegistrationToken }
 impl<'l, D: 'l> BudgetWatch<'l, D> {
     /// `report` gets each reading on the window's loop.
     pub fn new(handle: &LoopHandle<'l, D>, report: impl FnMut(Budget) + 'l) -> Result<Self, String> {
         let fd = Rc::new(new_inotify().map_err(|e| e.to_string())?);
-        let shared = Rc::new(Shared { inner: RefCell::new(Inner { fd: fd.clone(), cgroup: None, wd: None, last: None }),
+        let shared = Rc::new(Shared { inner: RefCell::new(Inner { fd: fd.clone(), cgroup: None, wd: None, dir_wd: None, last: None }),
             sink: RefCell::new(Box::new(report)), queue: RefCell::default(), telling: Cell::new(false) });
         let on_ready = shared.clone();
         let token = handle.insert_source(Generic::new(fd, Interest::READ, Mode::Level), move |_, _, _| on_ready.ready().map(|()| PostAction::Continue))
             .map_err(|e| e.to_string())?;
         Ok(Self { shared, handle: handle.clone(), token })
     }
-    /// Follow the slice at `cgroup`: watch its `memory.events`, read it once and tell it. Watching again moves it (and tells
-    /// the first reading again).
+    /// Follow the slice at `cgroup`: watch its `memory.events` and its directory (a child created or removed), read it once
+    /// and tell it. Watching again moves it (and tells the first reading again).
     pub fn watch(&self, cgroup: &Path) -> io::Result<()> {
         self.unwatch();
         {
             let mut inner = self.shared.inner.borrow_mut();
-            inner.wd = Some(add_watch(&inner.fd, &cgroup.join("memory.events"))?);
+            let wd = add_watch(&inner.fd, &cgroup.join("memory.events"))?;
+            match add_watch_mask(&inner.fd, cgroup, libc::IN_CREATE | libc::IN_DELETE | libc::IN_ONLYDIR) {
+                Ok(dir_wd) => inner.dir_wd = Some(dir_wd),
+                Err(e) => { remove_watch(&inner.fd, wd); return Err(e); }
+            }
+            inner.wd = Some(wd);
             inner.cgroup = Some(cgroup.to_owned());
         }
         self.shared.read();
@@ -190,6 +262,7 @@ impl<'l, D: 'l> BudgetWatch<'l, D> {
     pub fn unwatch(&self) {
         let mut inner = self.shared.inner.borrow_mut();
         if let Some(wd) = inner.wd.take() { remove_watch(&inner.fd, wd); }
+        if let Some(wd) = inner.dir_wd.take() { remove_watch(&inner.fd, wd); }
         inner.cgroup = None;
         inner.last = None;
     }
@@ -225,7 +298,7 @@ mod tests {
         assert!(read_budget(dir).is_err());
         write(dir, &[("memory.current", "1000\n"), ("memory.high", "2000\n"), ("memory.swap.current", "5\n"), ("memory.swap.max", "64\n"),
             ("memory.events", "low 0\nhigh 3\nmax 0\noom 1\noom_kill 1\n"), ("memory.pressure", "some avg10=1.50 avg60=0 avg300=0 total=0\n")]);
-        assert_eq!(read_budget(dir).unwrap(), Budget { current: 1000, high: Some(2000), swap: 5, swap_max: Some(64), high_events: 3, oom_kills: 1, stall_pct: 1.5 });
+        assert_eq!(read_budget(dir).unwrap(), Budget { current: 1000, high: Some(2000), swap: 5, swap_max: Some(64), high_events: 3, oom_kills: 1, stall_pct: 1.5, children: 0 });
         write(dir, &[("memory.high", "max\n")]);
         fs::remove_file(dir.join("memory.pressure")).unwrap();
         let budget = read_budget(dir).unwrap();
@@ -248,9 +321,9 @@ mod tests {
         let me = std::process::id().to_string();
         // A command's scope (its process is this test), a whole session with its program in `job/`, a frozen empty scope, a
         // directory that is no unit, a unit that is half gone.
-        write(&slice.join("rustam-w-abc123def456-77.scope"), &[("memory.current", "100\n"), ("memory.swap.current", "10\n"), ("cgroup.freeze", "0\n"), ("cgroup.procs", &format!("{me}\n"))]);
+        write(&slice.join("rustam-w-abc123def456-77.scope"), &[("memory.current", "100\n"), ("memory.swap.current", "10\n"), ("cgroup.freeze", "0\n"), ("cgroup.procs", &format!("{me}\n")), ("memory.high", "max\n")]);
         write(&slice.join("rustam-s-aaaaaaaaaaaa.service"), &[("memory.current", "5000\n"), ("memory.swap.current", "0\n")]);
-        write(&slice.join("rustam-s-aaaaaaaaaaaa.service/job"), &[("cgroup.freeze", "1\n"), ("cgroup.procs", "4294967294\n")]);
+        write(&slice.join("rustam-s-aaaaaaaaaaaa.service/job"), &[("cgroup.freeze", "1\n"), ("cgroup.procs", "4294967294\n"), ("memory.high", "4000\n")]);
         write(&slice.join("rustam-w-zzzzzzzzzzzz-9.scope"), &[("memory.current", "50\n"), ("cgroup.freeze", "1\n"), ("cgroup.procs", "")]);
         write(&slice.join("other.d"), &[("memory.current", "9\n")]);
         fs::create_dir_all(slice.join("rustam-w-gone00000000-1.scope")).unwrap();
@@ -258,7 +331,8 @@ mod tests {
         let units: Vec<&str> = list.iter().map(|c| c.unit.as_str()).collect();
         assert_eq!(units, vec!["rustam-s-aaaaaaaaaaaa.service", "rustam-w-abc123def456-77.scope", "rustam-w-zzzzzzzzzzzz-9.scope"]);
         assert_eq!(list[0], Consumer { unit: "rustam-s-aaaaaaaaaaaa.service".into(), session: Some("aaaaaaaaaaaa".into()),
-            command: "rustam-s-aaaaaaaaaaaa.service".into(), current: 5000, swap: 0, frozen: true });
+            command: "rustam-s-aaaaaaaaaaaa.service".into(), current: 5000, swap: 0, frozen: true, cap: Some(4000) });
+        assert_eq!(list[1].cap, None, "`max` is no cap");
         assert_eq!((list[1].session.as_deref(), list[1].current, list[1].swap, list[1].frozen), (Some("abc123def456"), 100, 10, false));
         assert_eq!(list[1].command, parse_cmdline(&fs::read(format!("/proc/{me}/cmdline")).unwrap()));
         assert_eq!((list[2].session.as_deref(), list[2].command.as_str(), list[2].frozen), (Some("zzzzzzzzzzzz"), "rustam-w-zzzzzzzzzzzz-9.scope", true));
@@ -312,5 +386,96 @@ mod tests {
         // Watching again tells the first reading again.
         watch.watch(dir).unwrap();
         assert_eq!(told.borrow().len(), 3);
+        // A child that comes is a new reading, and so is one that goes: the slice's directory is watched too.
+        let child = dir.join("rustam-w-abc123def456-5.scope");
+        write(&child, &[("memory.current", "5\n")]);
+        loop_.dispatch(Some(std::time::Duration::from_secs(2)), &mut ()).unwrap();
+        assert_eq!(told.borrow().len(), 4, "a new child is told");
+        assert_eq!(told.borrow()[3].children, 1);
+        fs::remove_dir_all(&child).unwrap();
+        loop_.dispatch(Some(std::time::Duration::from_secs(2)), &mut ()).unwrap();
+        assert_eq!(told.borrow().len(), 5, "a child that ended is told");
+        assert_eq!(told.borrow()[4].children, 0);
+        watch.unwatch();
+        write(&child, &[("memory.current", "5\n")]);
+        loop_.dispatch(Some(std::time::Duration::ZERO), &mut ()).unwrap();
+        assert_eq!(told.borrow().len(), 5, "an unwatched slice says nothing");
+    }
+
+    const GIB: u64 = 1 << 30;
+    const RULE: Rule = Rule { budget: 24 * GIB, fence: 28 * GIB };
+    fn child(unit: &str, current: u64, cap: Option<u64>) -> Consumer {
+        Consumer { unit: unit.into(), session: None, command: unit.into(), current, swap: 0, frozen: false, cap }
+    }
+    fn target() -> u64 { RULE.budget - RULE.budget / 20 }
+
+    #[test]
+    fn under_the_target_and_with_nobody_held_nothing_is_held() {
+        let list = [child("big", 20 * GIB, None), child("small", GIB, None)];
+        assert_eq!(hold(RULE, &list), Hold { slice_high: RULE.budget, caps: Vec::new() });
+        assert_eq!(hold(RULE, &[]), Hold { slice_high: RULE.budget, caps: Vec::new() });
+    }
+    #[test]
+    fn one_hog_is_held_at_the_target_less_the_small_ones() {
+        let small = [GIB / 10, GIB / 5, GIB / 2];
+        let mut list = vec![child("hog", 23 * GIB, None)];
+        for (i, current) in small.into_iter().enumerate() { list.push(child(&format!("small{i}"), current, None)); }
+        let total: u64 = list.iter().map(|c| c.current).sum();
+        assert_eq!(hold(RULE, &list), Hold { slice_high: total.max(RULE.budget) + RULE.budget / 10, caps: vec![("hog".into(), target() - small.iter().sum::<u64>())] });
+    }
+    #[test]
+    fn two_equal_hogs_get_the_same_level() {
+        let list = [child("a", 15 * GIB, None), child("b", 15 * GIB, None), child("tiny", GIB / 10, None)];
+        let held = hold(RULE, &list);
+        let level = (target() - GIB / 10) / 2;
+        assert_eq!(held.caps, vec![("a".to_string(), level), ("b".to_string(), level)]);
+    }
+    #[test]
+    fn a_held_child_keeps_a_cap_that_follows_the_room_after_a_sibling_ends() {
+        // `b` ended; `a` is held still (at its old level) and is now alone: its level is raised to the whole target.
+        let list = [child("a", 8 * GIB, Some(11 * GIB))];
+        assert_eq!(hold(RULE, &list), Hold { slice_high: RULE.budget + RULE.budget / 10, caps: vec![("a".into(), target())] });
+        // Held ones want without end: a held child of 1 GiB takes its share beside a free hog.
+        let list = [child("a", GIB, Some(4 * GIB)), child("hog", 30 * GIB, None)];
+        assert_eq!(hold(RULE, &list).caps, vec![("a".to_string(), target() / 2), ("hog".to_string(), target() / 2)]);
+    }
+    #[test]
+    fn the_floor_protects_a_small_child_and_holds_the_rest_no_lower() {
+        let rule = Rule { budget: 10 * GIB, fence: 12 * GIB };
+        let floor = rule.budget / 20;
+        // Twenty held children share (target - 0.4 GiB) / 20 < floor: they sit at the floor; the 0.4 GiB child is never held.
+        let mut list: Vec<Consumer> = (0..20).map(|i| child(&format!("held{i}"), GIB, Some(2 * GIB))).collect();
+        list.push(child("small", GIB / 2 - 1, None));
+        list.push(child("mid", GIB, None));
+        let held = hold(rule, &list);
+        assert_eq!(held.caps.len(), 21);
+        assert!(held.caps.iter().all(|(unit, level)| *level == floor && unit != "small"));
+        assert!(held.caps.iter().any(|(unit, _)| unit == "mid"), "a child above the floor is held at it");
+    }
+    #[test]
+    fn the_fence_clamps_the_slice_high() {
+        let list = [child("hog", 40 * GIB, None)];
+        assert_eq!(hold(RULE, &list).slice_high, RULE.fence);
+        let list = [child("hog", 25 * GIB, None)];
+        assert_eq!(hold(RULE, &list).slice_high, 25 * GIB + RULE.budget / 10);
+    }
+    #[test]
+    fn changes_ignore_a_difference_within_the_tolerance() {
+        let mib = 1 << 20;
+        // Under 1.6 GiB the tolerance is the 16 MiB; above it a hundredth of the present value (10 GiB: about 102 MiB).
+        let want = |level| Hold { slice_high: GIB, caps: vec![("a".into(), level)] };
+        let list = [child("a", 20 * GIB, Some(GIB))];
+        assert_eq!(changes(&want(GIB + 15 * mib), &list, Some(GIB)), None);
+        assert_eq!(changes(&want(GIB - 15 * mib), &list, Some(GIB)), None);
+        assert_eq!(changes(&want(GIB + 17 * mib), &list, Some(GIB)), Some(Hold { slice_high: GIB, caps: vec![("a".into(), GIB + 17 * mib)] }));
+        let big = [child("a", 20 * GIB, Some(10 * GIB))];
+        assert_eq!(changes(&Hold { slice_high: GIB, caps: vec![("a".into(), 10 * GIB + 50 * mib)] }, &big, Some(GIB)), None);
+        // The slice's high likewise; a child with no cap is always to be set; a child that is gone is left alone.
+        assert_eq!(changes(&want(GIB), &list, Some(GIB + 15 * mib)), None);
+        assert_eq!(changes(&want(GIB), &list, Some(GIB + 17 * mib)), Some(Hold { slice_high: GIB, caps: Vec::new() }));
+        assert_eq!(changes(&want(GIB), &list, None), Some(Hold { slice_high: GIB, caps: Vec::new() }));
+        let free = [child("a", 20 * GIB, None), child("b", GIB, Some(GIB))];
+        assert_eq!(changes(&want(GIB), &free, Some(GIB)).map(|h| h.caps.len()), Some(1));
+        assert_eq!(changes(&want(GIB), &[], Some(GIB)), None);
     }
 }
