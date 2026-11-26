@@ -396,10 +396,14 @@ fn bar(c: &Controls) -> Node {
     n.children.push(lead_clip);
     // The old hub's session actions are a menu button with the theme's `view-more-symbolic` alone (`transcript_page.rs:41`).
     let actions = icon(button(actions_key(), "⋯", 32.0, false, true), "view-more-symbolic", "Session actions");
-    if c.narrow {
+    // A narrow page keeps ⋯ instead of the search; while the search has the keyboard (Ctrl+F) the field takes the whole
+    // bar (Resume, the buttons and ⋯ give way: beside them it would be too narrow to show a letter), so the keys are typed
+    // where they show. Esc gives the bar back as it was.
+    if c.narrow && !searching {
         n.children.push(actions);
         return n;
     }
+    if c.narrow { n.children.clear(); }
     let mut field = Node::new(find_key(), Kind::Row);
     field.size.w = fill(); field.size.h = fixed(32.0);
     field.flex.align = Align::Center;
@@ -432,6 +436,7 @@ fn bar(c: &Controls) -> Node {
         field.children.push(clear);
     }
     n.children.push(field);
+    if c.narrow { return n; }
     // The counter's room is kept while there is no query: the first typed letter does not narrow the field under the
     // caret. Wide enough for "1082 of 1090" (a long conversation's counts).
     let mut count = match counter {
@@ -577,6 +582,30 @@ mod tests {
         assert!(ui.laid.get(find_key()).is_none() && ui.laid.get(Key::from_text("reader-count-clip")).is_none(), "no search field and no counter");
         let actions = ui.laid.get(actions_key()).filter(|item| !item.culled).expect("the session actions stay").rect;
         assert!(actions.right() <= page.right(), "⋯ inside the page: {actions:?} in {page:?}");
+    }
+    /// RU-112 (5): Ctrl+F in a narrow page brings the hidden search field in place of ⋯ with the keyboard in it, the typed
+    /// text shows in it; Esc gives the place back to ⋯.
+    #[test]
+    fn ctrl_f_in_a_narrow_page_shows_the_field_in_place_of_the_actions_and_esc_takes_it_back() {
+        use crate::ui::Side;
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        ui.run_script(ScriptAction::DragDivider(Side::Projects, 800.0), &mut cx);
+        ui.run_script(ScriptAction::DragDivider(Side::Sessions, 800.0), &mut cx);
+        assert!(ui.state.work_width_px() <= 260, "a narrow page");
+        let page = ui.laid.get(Key::from_text("reader")).unwrap().rect;
+        assert!(ui.laid.get(find_key()).is_none() && ui.laid.get(actions_key()).is_some(), "narrow: ⋯, no field");
+        chord(&mut ui, &mut cx, 'f', false);
+        assert_eq!(ui.reader.focus(), Focus::Search);
+        type_in(&mut ui, &mut cx, "ab");
+        let field = ui.laid.get(find_key()).filter(|item| !item.culled).expect("the field shows while it has the keyboard").rect;
+        assert!(field.right() <= page.right() && field.w >= 120, "the field takes the bar, inside the page: {field:?} in {page:?}");
+        assert!(ui.laid.get(actions_key()).is_none() && ui.laid.get(resume_key()).is_none(), "in place of ⋯ and Resume");
+        let typed = ui.laid.get(find_text_key()).expect("the field's text");
+        assert!(typed.rect.w > 0, "the typed text is in the shown field: {:?} in {field:?}", typed.rect);
+        press(&mut ui, &mut cx, 0xff1b, false);
+        assert_eq!(ui.reader.focus(), Focus::Text);
+        assert!(ui.laid.get(find_key()).is_none() && ui.laid.get(actions_key()).is_some(), "Esc: ⋯ again, as before Ctrl+F");
     }
     /// A page of 400 px keeps the first buttons and the session actions.
     #[test]
