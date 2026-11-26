@@ -173,12 +173,41 @@ pub fn session_dot(turn: Option<Status>, agents: &rustam_proto::Agents) -> Optio
         turn => turn,
     }
 }
-fn rustam_dot(info: &SessionInfo) -> Option<Status> {
-    let turn = if waits_for_first_prompt(info) { Some(Status::Done) } else { info.stream_status.as_ref().map(stream_to_status) };
-    session_dot(turn, &info.agents)
+fn rustam_dot(info: &SessionInfo) -> Option<Status> { session_dot(program_turn(info), &info.agents) }
+/// The work of a running program, one rule for every program (lead's decision w9-dot, owner 26.11, TASK.md 39: blue
+/// only while work is known to go on): what the program tells itself (OSC 7501: Claude Code, Codex) when it says it
+/// works or waits for the owner; else what the session sees (`SessionInfo::activity`: a shell's command holds the
+/// terminal, another program writes output). Anything else — a turn over, a program at its prompt, at rest, or a
+/// session too old to tell — reads Done, as one that waits for the owner. A program that is not running keeps what
+/// it told.
+fn program_turn(info: &SessionInfo) -> Option<Status> {
+    let told = info.stream_status.as_ref().map(stream_to_status);
+    if info.program_state != Some(ProgramState::Running) { return told; }
+    match told {
+        Some(Status::Working | Status::Blocked) => told,
+        None if info.activity.as_ref().is_some_and(|a| a.working) => Some(Status::Working),
+        _ => Some(Status::Done),
+    }
 }
 /// What the second line of a fresh Claude Code session says while it waits for its first prompt.
 pub const FIRST_PROMPT: &str = "waiting for a prompt";
+/// What the second line of a running program says when nothing more is known; a shell's command follows it by name.
+pub const RUNNING: &str = "running";
+/// What the second line of a shell says while the shell holds its terminal.
+pub const AT_THE_PROMPT: &str = "at the prompt";
+/// The words of a running shell, as its session sees the terminal: at its prompt, or running its command (by name when
+/// it is known). `None` for any other program and from a session too old to tell.
+fn shell_words(info: &SessionInfo) -> Option<String> {
+    if info.program_state != Some(ProgramState::Running) || !info.program.as_deref().is_some_and(rustam_proto::is_shell) { return None; }
+    let activity = info.activity.as_ref()?;
+    Some(match (activity.working, &activity.command) {
+        (false, _) => AT_THE_PROMPT.into(),
+        (true, Some(command)) => format!("{RUNNING} {command}"),
+        (true, None) => RUNNING.into(),
+    })
+}
+/// The second line of a tab that is starting, until its session comes (`launch.rs` `Waiting::row`).
+pub const STARTING: &str = "starting";
 /// A running Claude Code at rest — no stream status, or one that says no turn runs, waits or is done (its "idle" at the
 /// start) — waits for the owner, as one whose turn is over does (lead's decision B1, w7-livefix): neither must read as
 /// the blue of work (owner 26.11, TASK.md 39: blue is a turn or background work). Claude Code is known by its session id
@@ -193,7 +222,7 @@ pub const ENDED: &str = "ended";
 /// What the program of a rustam session is doing, in words.
 pub fn program_words(state: Option<&ProgramState>) -> String {
     match state {
-        Some(ProgramState::Running) => "running".into(),
+        Some(ProgramState::Running) => RUNNING.into(),
         Some(ProgramState::CloseRequested) => "asked to close".into(),
         Some(ProgramState::Leftover) => "processes left".into(),
         Some(ProgramState::Exited { code: Some(code), .. }) => format!("exited with code {code}"),
@@ -479,7 +508,7 @@ fn own_state(info: &SessionInfo) -> OwnState { OwnState { state: info.program_st
 fn with_marks(text: Option<String>, info: &SessionInfo) -> String {
     let mut parts: Vec<String> = Vec::new();
     match text {
-        None => parts.push(program_words(info.program_state.as_ref())),
+        None => parts.push(shell_words(info).unwrap_or_else(|| program_words(info.program_state.as_ref()))),
         Some(text) => {
             if info.program_state.as_ref().is_some_and(|s| *s != ProgramState::Running) { parts.push(program_words(info.program_state.as_ref())); }
             if !text.is_empty() { parts.push(text); }
@@ -1162,7 +1191,7 @@ mod registry_tests {
         let (mut data, _receiver, _root) = data();
         data.world.replace(super::tests::loaded(Vec::new(), None));
         let welcome = |cwd: &str| rustam_proto::Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("sh".into()), cwd: Some(cwd.into()), title: None, state: None,
-            claude_session_id: None, agents: rustam_proto::Agents::default(), stream_status: None, cols: None, rows: None };
+            claude_session_id: None, agents: rustam_proto::Agents::default(), stream_status: None, activity: None, cols: None, rows: None };
         data.inbox.borrow_mut().push_back(Inbound::Session(Box::new(SessionEvent::Added("inside".into(), welcome("/w/plain/sub")))));
         data.pump();
         assert_eq!(loads(&data), 0, "a session in a known project asks for no load");
@@ -1341,7 +1370,7 @@ mod ui_tests {
 
     fn welcome(cwd: &str, claude: Option<&str>, title: Option<&str>, state: Option<ProgramState>) -> Welcome {
         Welcome { proto: 1, id: None, program_pid: Some(7), program_name: Some("sh".into()), cwd: Some(cwd.into()), title: title.map(String::from), state,
-            claude_session_id: claude.map(String::from), agents: Agents::default(), stream_status: None, cols: None, rows: None }
+            claude_session_id: claude.map(String::from), agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None }
     }
     fn working() -> StreamStatus {
         StreamStatus { state: StreamState::Working, kind: None, app: None, id: None, progress: None, title: None, msg: None, extra: Default::default() }
@@ -1523,7 +1552,62 @@ mod ui_tests {
         let mut w = world(vec![]);
         added(&mut w, "s1", welcome("/w/pinned", None, None, Some(ProgramState::Running)));
         let shell = w.model(now()).sessions.into_iter().find(|s| s.id == stable_id("s1")).unwrap();
-        assert_eq!((shell.status, shell.subtitle.as_str()), (Status::Idle, "running"), "a shell tells no turns");
+        assert_eq!((shell.status, shell.subtitle.as_str()), (Status::Done, "running"), "a shell of an older session tells nothing: at rest, not blue");
+    }
+    /// Lead w9-dot (owner 26.11, TASK.md 39: blue is work): one rule of the dot for every program of a session. A shell
+    /// works while its command runs and waits at its prompt; Codex is what it tells; a program that tells nothing works
+    /// while the session sees its output; at rest each one waits for the owner, never the blue disc of Idle.
+    #[test]
+    fn every_program_is_blue_only_while_its_work_is_known_and_waits_for_the_owner_at_rest() {
+        use rustam_proto::{Activity, frame::Message};
+        let row = |w: &World, id: &str| w.model(now()).sessions.into_iter().find(|s| s.id == stable_id(id)).unwrap();
+        let change = |w: &mut World, id: &str, info: &mut SessionInfo, message: Message| {
+            info.apply(&message);
+            w.session_event(SessionEvent::Changed(id.into(), info.clone()));
+        };
+        let mut w = world(vec![]);
+        // A shell of a new session: at its prompt, `sleep 5`, the prompt again.
+        let rest = || Some(Activity { working: false, command: None });
+        let busy = |command: Option<&str>| Some(Activity { working: true, command: command.map(String::from) });
+        let start = Welcome { activity: rest(), ..welcome("/w/pinned", None, None, Some(ProgramState::Running)) };
+        added(&mut w, "sh1", start.clone());
+        assert_eq!((row(&w, "sh1").status, row(&w, "sh1").subtitle), (Status::Done, AT_THE_PROMPT.to_string()), "at the prompt");
+        let mut info = SessionInfo::from(&start);
+        change(&mut w, "sh1", &mut info, Message::Activity(busy(Some("sleep")).unwrap()));
+        assert_eq!((row(&w, "sh1").status, row(&w, "sh1").subtitle.as_str()), (Status::Working, "running sleep"), "a command runs");
+        change(&mut w, "sh1", &mut info, Message::Activity(busy(None).unwrap()));
+        assert_eq!(row(&w, "sh1").subtitle, RUNNING, "a command whose name is not known");
+        change(&mut w, "sh1", &mut info, Message::Activity(rest().unwrap()));
+        assert_eq!((row(&w, "sh1").status, row(&w, "sh1").subtitle), (Status::Done, AT_THE_PROMPT.to_string()), "the prompt again");
+        // A session that comes up while its command runs says so in its welcome, with the command's name.
+        added(&mut w, "sh2", Welcome { activity: busy(Some("make")), ..start.clone() });
+        assert_eq!((row(&w, "sh2").status, row(&w, "sh2").subtitle.as_str()), (Status::Working, "running make"));
+        // A login shell is a shell too.
+        added(&mut w, "sh3", Welcome { program_name: Some("-bash".into()), activity: rest(), ..start.clone() });
+        assert_eq!(row(&w, "sh3").subtitle, AT_THE_PROMPT);
+        // Codex tells its own status: working, idle; its word comes before the output the session sees.
+        let codex = |state: StreamState| Message::StreamStatus(StreamStatus { state, app: Some("codex".into()), ..working() });
+        let start = Welcome { program_name: Some("codex".into()), activity: rest(), ..welcome("/w/pinned", None, None, Some(ProgramState::Running)) };
+        added(&mut w, "cx", start.clone());
+        assert_eq!(row(&w, "cx").status, Status::Done, "Codex before its first word");
+        let mut info = SessionInfo::from(&start);
+        change(&mut w, "cx", &mut info, codex(StreamState::Working));
+        assert_eq!(row(&w, "cx").status, Status::Working);
+        change(&mut w, "cx", &mut info, codex(StreamState::Idle));
+        change(&mut w, "cx", &mut info, Message::Activity(busy(None).unwrap()));
+        assert_eq!(row(&w, "cx").status, Status::Done, "idle Codex waits for the owner, whatever it writes");
+        change(&mut w, "cx", &mut info, codex(StreamState::Blocked));
+        assert_eq!(row(&w, "cx").status, Status::Blocked);
+        // A program that tells nothing: its output is work, its quiet is rest.
+        let start = Welcome { program_name: Some("htop".into()), activity: busy(None), ..welcome("/w/pinned", None, None, Some(ProgramState::Running)) };
+        added(&mut w, "u1", start.clone());
+        assert_eq!((row(&w, "u1").status, row(&w, "u1").subtitle.as_str()), (Status::Working, "running"), "it writes; not a shell: the words of before");
+        let mut info = SessionInfo::from(&start);
+        change(&mut w, "u1", &mut info, Message::Activity(rest().unwrap()));
+        assert_eq!((row(&w, "u1").status, row(&w, "u1").subtitle.as_str()), (Status::Done, "running"), "quiet, and never \"at the prompt\"");
+        // An ended program is not at rest: it is gone, whatever was seen last.
+        change(&mut w, "u1", &mut info, Message::ProgramState(ProgramState::Exited { code: Some(0), signal: None }));
+        assert_eq!(row(&w, "u1").status, Status::Gone);
     }
     #[test]
     fn removed_takes_the_row_and_the_terminal_away() {
@@ -1905,7 +1989,7 @@ mod ui_tests {
     fn row_of(ui: &Ui, id: u64) -> Option<&crate::ui::model::SessionRow> { ui.model.sessions.iter().find(|s| s.id == id) }
     fn record(claude: Option<&str>, ended: Option<&str>, code: Option<i32>, alive: &[&str]) -> SessionRecord {
         SessionRecord { id: "n1".into(), started: Some(SystemTime::UNIX_EPOCH + StdDuration::from_secs(1000)), program: Some("claude".into()), cwd: None, launch_name: None, pid: Some(5),
-            claude_session_id: claude.map(String::from),
+            claude_session_id: claude.map(String::from), claude_sessions: claude.map(|c| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(1000), c.to_owned())).into_iter().collect(),
             state: code.map(|c| ProgramState::Exited { code: Some(c), signal: None }),
             alive: (!alive.is_empty()).then(|| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(1500), Alive { time: "t".into(), processes: alive.iter().map(|n| Process { pid: 9, comm: (*n).into(), detached: false, ..Default::default() }).collect(), agents: Agents::default() })),
             ended: ended.map(|r| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(2000), r.to_string())),

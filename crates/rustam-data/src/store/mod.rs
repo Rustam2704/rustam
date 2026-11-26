@@ -146,14 +146,14 @@ impl Store {
     pub fn assemble(places: &Places, scanned: Scanned) -> Self {
         let config_dir = &places.paths.config;
         let registry_path = config_dir.join("projects.json");
-        let mut store = Self { places: places.clone(), config: scanned.config, registry: scanned.registry, projects: scanned.projects, live: Vec::new(), bg: Vec::new(), registry_path, catalog_path: config_dir.join("PROJECTS.md") };
-        store.date_untimed_names();
-        store
+        Self { places: places.clone(), config: scanned.config, registry: scanned.registry, projects: scanned.projects, live: Vec::new(), bg: Vec::new(), registry_path, catalog_path: config_dir.join("PROJECTS.md") }
     }
     /// A hub name of a registry written before names had a time (`session_named_at`, 26.11) takes, once, the time the
     /// store first read it, written to the registry: from then on the owner's last action wins (`Naming::given`), so a
     /// `/rename` in Claude Code after that shows; without a time the hub's name won over every later `/rename`.
-    fn date_untimed_names(&mut self) {
+    /// A write of the registry like any other: called by `write::Registry` under its lock, on a copy as new as the file
+    /// (p-crit3 B4), never by a bare load.
+    pub(crate) fn date_untimed_names(&mut self) {
         if self.writable().is_err() { return; }
         let registry = &mut self.registry;
         let untimed: Vec<String> = registry.session_names.keys().filter(|id| !registry.session_named_at.contains_key(*id)).cloned().collect();
@@ -871,8 +871,10 @@ pub(crate) mod tests {
         places.paths.config = config;
         // a scan that finds nothing (the transcript folders unreadable, here: not scanned at all) takes no name away
         let first_read = Utc::now().timestamp_millis();
-        let empty = Store::assemble(&places, Scanned::of(&places, vec![]));
+        let mut empty = Store::assemble(&places, Scanned::of(&places, vec![]));
         assert_eq!(empty.registry.session_names.len(), 2);
+        assert!(registry::load(&reg_path).session_named_at.is_empty(), "a bare load writes nothing (the registry dates, `write.rs`)");
+        empty.date_untimed_names();
         // w7-livefix 6: the names of an older registry (no time) take the time of this first read, written once
         let dated = registry::load(&reg_path).session_named_at;
         assert!(dated.len() == 2 && dated.values().all(|&at| at >= first_read && at <= Utc::now().timestamp_millis()), "{dated:?}");

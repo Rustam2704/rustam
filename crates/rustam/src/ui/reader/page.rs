@@ -1348,9 +1348,15 @@ mod tests {
         assert!(r.pager.y_of(index(r, 25)) < r.pager.offset(), "the long paragraph starts above the view");
         let cached = ui.measures.len();
         ui.reader_wake(&mut cx);
-        assert_eq!(ui.measures.len(), cached + 2, "the worker's two sizes (at the width, and with none, as the tree asks), nothing measured on the loop");
+        assert_eq!(ui.measures.len(), cached + 1, "the worker's size at the page's width, nothing measured on the loop");
         let r = ready_of(&ui);
         assert!(r.pending.is_empty());
+        // The tree lays every paragraph out at the page's width only: none is asked its one-line size with no width (that was
+        // the text's whole layout again on the loop, 14 ms on a long one).
+        for p in &r.frame.paras {
+            assert!(ui.measures.size_of(crate::ui::text::text_key(&p.spec, None, r.frame.scale)).is_none(), "block {} measured with no width", p.id);
+            assert!(ui.measures.size_of(crate::ui::text::text_key(&p.spec, Some(r.width), r.frame.scale)).is_some());
+        }
         let long = para_of(&ui, 25);
         assert!(!long.preview && long.spec.spans.last().unwrap().text.len() == full, "the whole text");
         eprintln!("estimated {estimated} px, laid {} px", long.height);

@@ -24,6 +24,9 @@ pub struct SessionRecord {
     pub pid: Option<u32>,
     /// The last id from `claude-session` records.
     pub claude_session_id: Option<String>,
+    /// Every `claude-session` record in time order: when the session learned each conversation it ran (a `/clear` or a
+    /// new `claude` in the same tab is a new one), so what it ran at a given time can be told (`conversation_at`).
+    pub claude_sessions: Vec<(SystemTime, String)>,
     /// The last `state` record that parsed.
     pub state: Option<rustam_proto::ProgramState>,
     /// The last process list and the time of its record.
@@ -74,12 +77,17 @@ impl SessionRecord {
             launch_name: None,
             pid: None,
             claude_session_id: None,
+            claude_sessions: Vec::new(),
             state: None,
             alive: None,
             ended: None,
             last_screen: None,
         }
     }
+
+    /// The conversation the session ran at `time`: the last one it learned not after it; `None` when it had learned
+    /// none by then (it ran no Claude Code yet).
+    pub fn conversation_at(&self, time: SystemTime) -> Option<&str> { conversation_at(&self.claude_sessions, time) }
 
     fn apply(&mut self, time: SystemTime, fields: &BTreeMap<String, String>) {
         let Some(event) = fields.get("RUSTAM_EVENT") else {
@@ -104,6 +112,7 @@ impl SessionRecord {
             "claude-session" => {
                 if let Some(v) = fields.get("RUSTAM_CLAUDE_SESSION").filter(|v| !v.is_empty()) {
                     self.claude_session_id = Some(v.clone());
+                    self.claude_sessions.push((time, v.clone()));
                 }
             }
             "state" => {
@@ -132,6 +141,11 @@ impl SessionRecord {
             _ => {}
         }
     }
+}
+
+/// Of the conversations a session learned (`SessionRecord::claude_sessions`, in time order), the one it ran at `time`.
+pub fn conversation_at(learned: &[(SystemTime, String)], time: SystemTime) -> Option<&str> {
+    learned.iter().rev().find(|(at, _)| *at <= time).map(|(_, id)| id.as_str())
 }
 
 /// Builds a record from the journal entries of ONE session in time order.
@@ -383,6 +397,8 @@ mod tests {
         assert_eq!(r.launch_name.as_deref(), Some("work"));
         assert_eq!(r.pid, Some(42));
         assert_eq!(r.claude_session_id.as_deref(), Some("c-2"));
+        assert_eq!(r.claude_sessions, vec![(at(11), "c-1".to_string()), (at(12), "c-2".to_string())]);
+        assert_eq!((r.conversation_at(at(10)), r.conversation_at(at(11)), r.conversation_at(at(12)), r.conversation_at(at(20))), (None, Some("c-1"), Some("c-2"), Some("c-2")));
         assert_eq!(r.state, Some(ProgramState::Running));
         let (t, alive) = r.alive.unwrap();
         assert_eq!(t, at(14));

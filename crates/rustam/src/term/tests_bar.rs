@@ -39,7 +39,7 @@ fn live(cols: u32, rows: u32, gap: i32) -> (Pane, Cx) {
         claude_session_id: None,
         agents: Agents::default(),
         stream_status: None,
-        cols: None,
+        activity: None, cols: None,
         rows: None,
     };
     for m in [Message::Welcome(welcome), Message::SnapshotEnd] {

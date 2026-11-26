@@ -37,7 +37,7 @@ fn welcome() -> Message {
         claude_session_id: None,
         agents: Agents::default(),
         stream_status: None,
-        cols: None,
+        activity: None, cols: None,
         rows: None,
     })
 }
