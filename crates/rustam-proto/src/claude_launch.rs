@@ -15,7 +15,7 @@ pub struct ClaudeLaunch<'a> {
     pub prompt: Option<&'a str>,
 }
 
-/// The inherited CLAUDE* removal belongs to `unit::session_properties`.
+/// The inherited CLAUDE* removal belongs to the launch's reading of its environment (`names::claude_env`).
 pub fn claude_command(input: ClaudeLaunch<'_>) -> (Vec<String>, Vec<(String, String)>) {
     let mut argv = vec!["claude".to_string()];
     argv.extend(
