@@ -977,7 +977,11 @@ impl Ui {
     /// `Ui` owns the focus inside the window, so it tells the node the product of the two, and only when it changes:
     /// the program then gets its focus-lost report and the input method is released when the owner clicks a list.
     fn sync_pane_focus(&mut self, cx: &mut Cx) {
-        let focused = self.win_focus && self.focus_term && self.pane.is_some() && self.dialog.is_none();
+        // The keyboard inside the window has one holder: whatever gave it to the terminal (a combination as Ctrl+Tab, a
+        // click in it, a chosen row, a new tab) took it from the search field and the list of its results, here where
+        // the terminal is handed it; their own keys come before the terminal's (`search_event`) and would keep the next key.
+        if self.focus_term && self.pane.is_some() && self.search_blur(cx) { self.rebuild(cx); }
+        let focused =self.win_focus && self.focus_term && self.pane.is_some() && self.dialog.is_none();
         if focused == self.pane_focus_told { return; }
         self.pane_focus_told = focused;
         self.with_pane(cx, |pane, cx| pane.event(InputEvent::KeyboardFocus(focused), cx));
