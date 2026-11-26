@@ -630,7 +630,9 @@ impl Pane {
     /// The earliest of the node's terms, `None` when it waits for none (a released trough, a lifted finger). A window
     /// that hosts the node reads it after every call, so a term the node dropped is dropped from the window's slot too.
     pub fn due(&self) -> Option<Instant> {
-        [self.core.sync_deadline(), self.touch_due(), self.bar_repeat_due()].into_iter().flatten().min()
+        // The terminal core keeps its synchronized update by `Instant` itself: told in the window's clock.
+        let sync = self.core.sync_deadline().map(crate::clock::of_monotonic);
+        [sync, self.touch_due(), self.bar_repeat_due()].into_iter().flatten().min()
     }
 
     /// The earliest of the node's frame ticks, `None` when it waits for none: a taken frame waits for its tick, and a

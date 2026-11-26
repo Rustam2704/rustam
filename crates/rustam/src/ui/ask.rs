@@ -668,7 +668,7 @@ impl Ui {
             let name = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str())).map(|r| r.name.clone());
             let what = if count == 1 { "1 question".to_owned() } else { format!("{count} questions") };
             // The button names the session, not a row: the row is found when it is pressed, in whatever project it is.
-            let button = name.is_some().then(|| { let session = session.clone(); super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui: &mut Ui, cx: &mut Cx| { ui.show_terminal(&session, cx); }) } });
+            let button = name.is_some().then(|| { let session = session.clone(); super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui: &mut Ui, cx: &mut Cx| { ui.show_panel(&session, cx); }) } });
             let name = name.unwrap_or_else(|| session.clone());
             self.toast_button_with(format!("{what} from {name}"), false, button, cx);
         }
@@ -691,6 +691,11 @@ impl Ui {
         // The reports stand in the same place when the questions do not (`report.rs`).
         self.report_prepare(session.as_deref());
         self.state.ask_open = open || self.reports.showing;
+        // The owner's own asking for a panel holds while that session's panel is open: closed by whatever way, it is
+        // forgotten, so a panel that opens by itself later gives way as before (`ViewState::room`).
+        let insisted = std::mem::take(&mut self.state.ask_insisted);
+        self.state.ask_insisted = insisted.into_iter().filter(|s| self.right_panel(s).is_some()).collect();
+        self.state.ask_insist = self.state.ask_open && session.as_deref().is_some_and(|s| self.state.ask_insisted.contains(s));
         self.right_least(session.as_deref(), cx);
         self.column_least(cx);
         // An open panel stands only where the window has room for it (`ViewState::room`); without room it is not shown
@@ -746,12 +751,31 @@ impl Ui {
     fn ask_toggle(&mut self, cx: &mut Cx) -> bool {
         let Some(session) = self.questions.shown.clone() else { return false };
         let was_open = self.questions.open_for(&session);
+        // Open where the window had no room for it (it opened by itself): the click is the owner's asking, it stands.
+        if was_open && !self.questions.showing { self.ask_insist(&session); return true; }
         self.questions.toggle(&session);
         if was_open { self.ask_to_terminal(); return true; }
         // Opened, the questions take the place of the reports.
         self.report_close(&session);
+        self.ask_insist(&session);
         if self.questions.count(&session) == 0 && self.questions.own_mut(&session).cards.is_empty() { self.own_add(cx); }
         true
+    }
+    /// The owner asked for the session's right panel himself: it stands in any window (`ViewState::room`).
+    pub(super) fn ask_insist(&mut self, session: &str) {
+        self.state.ask_insisted.insert(session.to_owned());
+        if self.questions.shown.as_deref() == Some(session) { self.state.ask_insist = true; }
+    }
+    /// The owner takes back a column the right panel folded (its «›», a drag, the search): his asking for the shown
+    /// session's panel is forgotten, and the panel gives way as one that opened by itself.
+    pub(super) fn ask_yield(&mut self) {
+        if let Some(session) = self.questions.shown.as_deref() { self.state.ask_insisted.remove(session); }
+        self.state.ask_insist = false;
+    }
+    /// «Show» of a toast about a session's questions or reports: its tab, and its panel standing as asked for by the owner.
+    pub(super) fn show_panel(&mut self, session: &str, cx: &mut Cx) -> (usize, u64) {
+        if self.right_panel(session).is_some() { self.state.ask_insisted.insert(session.to_owned()); }
+        self.show_terminal(session, cx)
     }
     /// The reports' button opens them: the questions close for the session's sets as with their own button.
     pub(super) fn ask_close_for_reports(&mut self, session: &str) {
@@ -1434,7 +1458,7 @@ mod tests {
         assert!(r.ui.laid.get(divider_key()).is_none() && r.ui.laid.get(panel_key()).is_none(), "the panel does not stand");
         assert!(r.ui.state.ask_open && r.ui.questions.open_for("s1"), "the owner's open is kept");
         let button = r.ui.laid.get(button_key()).expect("the button stays in the bar");
-        assert!(button.behave.disabled && button.behave.tooltip.as_deref().is_some_and(|t| t.starts_with("No room")), "{:?}", button.behave);
+        assert!(!button.behave.disabled && button.behave.click, "the button is not muted: a click on it makes the panel stand: {:?}", button.behave);
         assert!(r.ui.state.column_least[1] > 0.0, "a narrow window measured the columns' least");
         assert!(r.ui.state.work_width_px() >= 500, "the bar keeps its buttons and their dot: {}", r.ui.state.work_width_px());
         let least = r.ui.state.column_least;
@@ -1451,6 +1475,82 @@ mod tests {
         r.ui.state.scale120 = 240;
         r.ui.rebuild(&mut r.cx);
         assert_ne!(r.ui.state.bar_least, 500.0, "measured at the new scale");
+    }
+
+    /// The rig measures text narrower than the window's font (its bar needs 86 px where the live one needs 280): the
+    /// columns' least is set as wide as leaves the panel no room at 760 and 640 beside the work area's own least, as the
+    /// live window's bar does. The rows are not measured again while they stay the same (`ViewState::measured`).
+    fn live_least(r: &mut Rig) {
+        r.ui.rebuild(&mut r.cx);
+        r.ui.state.column_least = [180.0, 140.0];
+        r.ui.rebuild(&mut r.cx);
+    }
+    fn rail(r: &Rig, key: &str) -> bool {
+        r.ui.laid.get(Key::from_text(key)).expect("the column is laid out").rect.w == rustam_tree::logical_px(super::super::columns::RAIL, r.ui.state.scale120)
+    }
+
+    /// The lead's decision (26.11, w5-cols2): the owner's click of «Questions» opens the panel in any window. At 760 and
+    /// 640 the panel that opened by itself gives way; the click makes it stand, the project column folding to its rail, the
+    /// owner's own columns unchanged; closed, the columns come back at his widths.
+    #[test]
+    fn a_click_of_the_button_makes_the_panel_stand_in_a_narrow_window_the_columns_folding_for_it_and_back_when_closed() {
+        for w in [760, 640] {
+            let (mut r, root, _) = window(&format!("ask-insist-{w}"));
+            r.ui.state.viewport.w = w;
+            let id = ask(&mut r, &root, "s1", &input());
+            live_least(&mut r);
+            let owner = (r.ui.state.projects_column(), r.ui.state.sessions_column());
+            assert!(r.ui.laid.get(panel_key()).is_none() && !rail(&r, "projects-panel"), "{w}: opened by itself, the panel gives way and nothing folds");
+            click(&mut r, button_key());
+            assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(field_key(&id, 0)).is_some(), "{w}: clicked, the panel stands with the set");
+            assert!(rail(&r, "projects-panel"), "{w}: the project column folded for it");
+            assert!(r.ui.state.shown_ask() >= MIN_WIDTH, "{w}: {}", r.ui.state.shown_ask());
+            assert!(r.ui.state.work_width_px() >= crate::ui::columns::MIN_WORK as i32 - 1, "{w}: {}", r.ui.state.work_width_px());
+            assert_eq!((r.ui.state.projects_column(), r.ui.state.sessions_column()), owner, "{w}: the owner's columns are not changed");
+            click(&mut r, button_key());
+            assert!(r.ui.laid.get(panel_key()).is_none(), "{w}: closed");
+            assert!(!rail(&r, "projects-panel") && !rail(&r, "sessions-panel"), "{w}: the columns came back");
+            assert_eq!(r.ui.state.shown_columns(), owner, "{w}: at the owner's widths");
+            assert!(r.ui.state.ask_insisted.is_empty(), "the asking went with the panel");
+        }
+    }
+
+    /// «›» on a rail the panel folded takes the column back: the panel gives way as one that opened by itself, its button
+    /// stays and a click makes it stand again.
+    #[test]
+    fn the_fold_button_on_a_rail_the_panel_folded_takes_the_column_back() {
+        let (mut r, root, _) = window("ask-insist-fold");
+        r.ui.state.viewport.w = 760;
+        ask(&mut r, &root, "s1", &input());
+        live_least(&mut r);
+        click(&mut r, button_key());
+        assert!(r.ui.laid.get(panel_key()).is_some() && rail(&r, "projects-panel"));
+        click(&mut r, Key::from_text("fold-projects"));
+        assert!(r.ui.laid.get(panel_key()).is_none() && !rail(&r, "projects-panel"), "the column is back, the panel gave way");
+        assert!(!r.ui.state.project_folded && r.ui.questions.open_for("s1"), "neither the owner's column nor the panel's open changed");
+        click(&mut r, button_key());
+        assert!(r.ui.laid.get(panel_key()).is_some() && rail(&r, "projects-panel"), "asked again, it stands");
+    }
+
+    /// «Show» of a toast in a narrow window: the tab, and its panel standing with the set. The selection changes the rows,
+    /// so the rig's own least widths stand: its 560 is the squeeze the live window has at 640.
+    #[test]
+    fn show_on_a_toast_in_a_narrow_window_makes_the_panel_stand_with_the_set() {
+        use super::super::toast::toast_button_key;
+        let (mut r, root, _) = window("ask-insist-show");
+        r.ui.state.viewport.w = 560;
+        r.ui.rebuild(&mut r.cx);
+        let id = ask(&mut r, &root, "s4", &Input { title: None, questions: vec![q("Go?", &[], false)] });
+        assert_eq!(toast(&mut r).as_deref(), Some("1 question from shell"));
+        r.ui.rebuild(&mut r.cx);
+        click(&mut r, toast_button_key());
+        assert_eq!(r.ui.state.selected_session, Some(4), "its tab is shown");
+        assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(field_key(&id, 0)).is_some(), "the panel stands with the set");
+        assert!(rail(&r, "projects-panel"), "the project column folded for it");
+        // Without the owner's asking the same window gives the panel no room: a set that opens by itself gives way.
+        r.ui.state.ask_insisted.clear();
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(panel_key()).is_none() && !rail(&r, "projects-panel"), "opened by itself, it gives way");
     }
 
     #[test]
@@ -1671,17 +1771,24 @@ mod tests {
         space(&mut r, true, false);
         space(&mut r, true, true);
         let track = r.ui.laid.get(line.child_text("track")).map(|i| i.rect).expect("the line stands under the text while the key is held");
-        assert!(r.ui.laid.get(line.child_text("level")).is_none(), "silence: the line is empty");
+        assert_eq!(r.ui.laid.get(line.child_text("level")).map(|i| i.rect.w), Some(0), "silence: the line is empty");
+        let laid_out = r.ui.stats.counts().1;
         said(&mut r, rustam_voice::Event::Level(0.5));
         let level = r.ui.laid.get(line.child_text("level")).map(|i| i.rect).expect("sound fills the line");
         assert!((level.w - track.w / 2).abs() <= 1, "half the level, half the line: {level:?} of {track:?}");
+        // a new level is drawn without a new layout of the window, only the line is marked, and where a layout would put it
+        assert_eq!(r.ui.stats.counts().1, laid_out, "the level moved in the laid tree, nothing was laid out");
+        let parts = |r: &Rig| ["level", "rest"].map(|k| r.ui.laid.get(line.child_text(k)).map(|i| (i.rect, i.inner)));
+        let moved = parts(&r);
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(parts(&r), moved, "the same rectangles as the window's layout");
         let field = r.ui.laid.get(field_key(&id, 2)).map(|i| i.rect).unwrap();
         assert!(track.y + track.h <= field.y + field.h && track.y >= field.y + field.h - 8, "along the bottom edge, inside the field: {track:?} {field:?}");
         assert_eq!(Some(field), before, "the field keeps its place and size");
         assert_eq!(r.ui.laid.get(send_key(&id)).map(|i| i.rect), send, "and what is under it does not move");
         said(&mut r, rustam_voice::Event::Level(1.0));
         assert_eq!(r.ui.laid.get(line.child_text("level")).map(|i| i.rect.w), Some(track.w), "full");
-        assert!(r.ui.laid.get(line.child_text("rest")).is_none());
+        assert_eq!(r.ui.laid.get(line.child_text("rest")).map(|i| i.rect.w), Some(0));
         space(&mut r, false, false);
         assert!(r.ui.laid.get(line).is_none(), "released: the line goes while the service finishes");
         said(&mut r, rustam_voice::Event::Level(0.7));

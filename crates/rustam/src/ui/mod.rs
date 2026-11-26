@@ -354,7 +354,7 @@ impl Ui {
     /// A window that has the folders of the program in `places` (built once, in `main`): the one value every part of the
     /// window takes its folders from.
     pub fn with_places(places: Arc<rustam_data::load::Places>, model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>) -> Self {
-        Self::with_places_at(places, model, stats, render_stats, script, Instant::now())
+        Self::with_places_at(places, model, stats, render_stats, script, crate::clock::now())
     }
     /// A test window: its folders are under a root that does not exist, so no test reads or writes the owner's folders.
     #[cfg(test)]
@@ -541,7 +541,9 @@ impl Ui {
         let (ask, mut ask_button) = self.right_parts();
         // The reader of a conversation whose session has reports: «Reports» stands in the reader's own bar.
         let head = self.reader_head().map(|mut head| { if self.reader_session().is_some() { head.buttons = std::mem::take(&mut ask_button); } head });
-        let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button };
+        // The project column as shown: folded by the right panel (`ViewState::room`), its account bar is the rail's too.
+        let projects_folded = self.state.shown_columns().0.folded;
+        let chrome = view::Chrome { strip: Some(self.account.bar(projects_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button };
         let mut tree = menu::wrap_lit(view_with(&self.model, &self.state, self.reader.node(&self.state, head.as_ref()).or_else(|| self.overview_node()), chrome), self.menu.as_ref());
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
@@ -551,7 +553,7 @@ impl Ui {
         // The picture viewer over the work area (`gallery.rs`).
         tree.children.extend(self.gallery_branch());
         tree.children.extend(self.usage.popup(self.state.tree.scroll.get(&usage::USAGE_SCROLL).copied().unwrap_or_default().y, self.state.scale120));
-        tree.children.extend(self.account.menu_branch(&self.header_items(), self.state.project_folded));
+        tree.children.extend(self.account.menu_branch(&self.header_items(), projects_folded));
         // The settings page has the toast over it (the old hub said the trash's result on the Settings dialog itself); a
         // branch painted after the modal one takes the pointer, so a click closes that toast as anywhere else.
         let toast = self.toasts.branch(work, self.state.scale120);
@@ -585,9 +587,13 @@ impl Ui {
         work
     }
     fn rebuild(&mut self, cx: &mut Cx) -> (usize, u64) {
-        let began = crate::timing::on().then(|| (Instant::now(), crate::timing::cpu_ms()));
+        let began = crate::timing::on().then(|| (Instant::now(), crate::timing::cpu_ms(), self.measures.take_counts()));
         let out = self.rebuild_now(cx);
-        if let Some((began, cpu)) = began { crate::timing::mark(format_args!("rebuild {:.2} ms, cpu {:.2} ms, marked {} px", began.elapsed().as_secs_f64() * 1000.0, crate::timing::cpu_ms() - cpu, out.1)); }
+        if let Some((began, cpu, _)) = began {
+            // The texts the rebuild measured: asked, not kept (laid out to be measured) and the time of those layouts.
+            let m = self.measures.take_counts();
+            crate::timing::mark(format_args!("rebuild {:.2} ms, cpu {:.2} ms, marked {} px, measures {} missed {} in {:.2} ms", began.elapsed().as_secs_f64() * 1000.0, crate::timing::cpu_ms() - cpu, out.1, m.asked, m.missed, m.missed_ns as f64 / 1e6));
+        }
         out
     }
     fn rebuild_now(&mut self, cx: &mut Cx) -> (usize, u64) {
@@ -746,6 +752,12 @@ impl Ui {
         let drag = *drag;
         let dx = (x - drag.down_x) as f32 * 120.0 / self.state.scale120 as f32;
         let column = drag.start.dragged(dx, self.state.widest(drag.side == Side::Projects));
+        // A rail the right panel folded (`ViewState::room`): dragged open, the owner takes the column back and the panel
+        // gives way as one that opened by itself (`ask_yield`); dragged less, nothing changes (the owner's own stays open).
+        if drag.start.folded && !self.column(drag.side).folded {
+            if column.folded { return false; }
+            self.ask_yield();
+        }
         if column == self.column(drag.side) { return false; }
         self.set_column(drag.side, column);
         true
@@ -757,7 +769,12 @@ impl Ui {
     fn column(&self, side: Side) -> Column { match side { Side::Projects => self.state.projects_column(), Side::Sessions => self.state.sessions_column() } }
     fn set_column(&mut self, side: Side, column: Column) { match side { Side::Projects => self.state.set_projects_column(column), Side::Sessions => self.state.set_sessions_column(column) } }
     /// The «‹» / «›» button: the other state, the full width is kept.
-    fn fold(&mut self, side: Side) { let column = self.column(side).toggled(); self.set_column(side, column); self.persist_columns(); }
+    /// On a rail the right panel folded (`ViewState::room`), «›» takes the column back: the panel gives way (`ask_yield`).
+    fn fold(&mut self, side: Side) {
+        let shown = self.state.shown_columns();
+        if (if side == Side::Projects { shown.0 } else { shown.1 }).folded && !self.column(side).folded { self.ask_yield(); return; }
+        let column = self.column(side).toggled(); self.set_column(side, column); self.persist_columns();
+    }
     /// F9: the project panel goes away or comes back.
     fn toggle_panel(&mut self) { self.state.projects_hidden = !self.state.projects_hidden; self.persist_columns(); }
     /// A row of the session column chosen by the owner (a click, Ctrl+Tab, Ctrl+1..9): the same steps as the click.
@@ -920,7 +937,7 @@ impl Ui {
         // The events whose outcome the tree computes at the pointer's place, and so names its shape (the leave: the
         // gestures held were let go in `event`, the tree forgets its hover and capture).
         let (wheel_step, look, pane) = (&mut self.wheel_step, &self.settings.look, self.pane.as_ref().map(|open| &open.pane));
-        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), |steps, pixels| wheel_step.delta(look, self.state.scale120, pane, steps, pixels)) {
+        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), |scroll, steps, pixels| wheel_step.delta(scroll, look, self.state.scale120, pane, steps, pixels)) {
             self.set_cursor(out.cursor, cx);
             let scrolled = out.changed && matches!(ev, InputEvent::Wheel { .. });
             self.apply(out, cx);

@@ -314,7 +314,7 @@ impl Win {
     /// One pass after a wake-up of the loop. The clock is read once here: the resize, the wake-up, the events, the time
     /// that came and the frame tick of this pass all get the same "now" (`Cx::now`, and the `now` of `timer`/`tick`).
     fn process(&mut self) -> Result<(), Box<dyn Error>> {
-        let now = Instant::now();
+        let now = crate::clock::now();
         self.rebuild_if_needed(now)?;
         let mut cx = Cx::with_text(self.text.clone(), self.scale120, now);
         self.content.wake(&mut cx);
@@ -825,10 +825,14 @@ mod wake_tests {
         let bounds = Rect::new(0, 0, 1000, 800);
         let unsent = vec![Rect::new(10, 10, 50, 30), Rect::new(600, 500, 700, 520)];
         assert_eq!(keep_damage(Vec::new(), unsent.clone(), bounds), unsent);
-        let kept = keep_damage(vec![Rect::new(40, 20, 90, 40)], unsent, bounds);
-        assert_eq!(kept.len(), 2);
-        assert!(kept.contains(&Rect::new(10, 10, 90, 40)), "{kept:?}");
-        assert!(kept.contains(&Rect::new(600, 500, 700, 520)), "{kept:?}");
+        let pending = Rect::new(40, 20, 90, 40);
+        let kept = keep_damage(vec![pending], unsent.clone(), bounds);
+        // every pixel of both is kept once (two overlapping marks whose box is much more than the two are not merged)
+        let area: u64 = kept.iter().map(|r| r.area()).sum();
+        assert_eq!(area, unsent[0].area() + unsent[1].area() + pending.area() - pending.intersect(unsent[0]).area(), "{kept:?}");
+        for m in [unsent[0], unsent[1], pending] {
+            assert_eq!(kept.iter().map(|r| r.intersect(m).area()).sum::<u64>(), m.area(), "{m:?} in {kept:?}");
+        }
     }
 }
 
@@ -991,6 +995,13 @@ pub fn run(
     // window starts does not keep it: the standard library clears the mask in the child.
     handle.insert_source(Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP])?, |_, _, win: &mut Win| win.exit = true)
         .map_err(|e| e.error)?;
+    // The wait for the next due time (`crate::clock::Wake`): a timer of CLOCK_BOOTTIME, which counts the machine's sleep
+    // as the loop's own timeout does not. Its firing only wakes the loop; `process` reads the clock and takes what is due.
+    let wake = crate::clock::Wake::new()?;
+    handle.insert_source(calloop::generic::Generic::new(wake.source()?, calloop::Interest::READ, calloop::Mode::Level), |_, fd, _: &mut Win| {
+        crate::clock::Wake::clear(fd.as_ref());
+        Ok(calloop::PostAction::Continue)
+    }).map_err(|e| e.error)?;
     let Some(guard) = before_window(&handle)? else {
         return Ok(Stats::default());
     };
@@ -1092,15 +1103,16 @@ pub fn run(
     let loop_handle = win.loop_handle.clone();
     win.content.attach(&loop_handle, &mut initial);
     win.apply_cx(&mut initial);
-    let exit_at = exit_after.map(|d| Instant::now() + d);
+    let exit_at = exit_after.map(|d| crate::clock::now() + d);
     let outcome = (|| -> Result<(), Box<dyn Error>> {
         while !win.exit {
-            let now = Instant::now();
+            let now = crate::clock::now();
             if exit_at.is_some_and(|t| now >= t) {
                 break;
             }
-            let deadline = next_wake(win.clock.deadline(), win.timer, exit_at);
-            event_loop.dispatch(deadline.map(|d| d.saturating_duration_since(now)), &mut win)?;
+            // The loop waits for an event or the wake timer, with no timeout of its own.
+            wake.arm(next_wake(win.clock.deadline(), win.timer, exit_at))?;
+            event_loop.dispatch(None, &mut win)?;
             if let Some(e) = win.error.take() {
                 return Err(e.into());
             }

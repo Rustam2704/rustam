@@ -70,7 +70,7 @@ pub struct Attached {
 
 impl Attached {
     pub fn new(pane: Pane, session: &str, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>) -> Self {
-        let now = Instant::now();
+        let now = crate::clock::now();
         let mut s = Self {
             pane, tree_id: super::data::stable_id(session), tree: TreeState::default(), viewport: SizePx::default(), scale120: 120,
             root: Node::new(TERM_VIEW, Kind::Col), laid: Laid::default(), measures: MeasureCache::default(), players: Players::new(now, render_stats),
@@ -198,7 +198,7 @@ impl Attached {
         // The tree names the pointer's shape over its own nodes (a menu item, a toast: the arrow), as in `Ui`: without
         // it the text bar of the terminal's last move stayed over the menu.
         let (wheel_step, pane) = (&mut self.wheel_step, &self.pane);
-        if let Some(out) = node_host::tree_pointer(&mut self.tree, &self.laid, &ev, self.scale120, cx.now().saturating_duration_since(self.started), |steps, pixels| wheel_step.delta(pane.look(), self.scale120, Some(pane), steps, pixels)) {
+        if let Some(out) = node_host::tree_pointer(&mut self.tree, &self.laid, &ev, self.scale120, cx.now().saturating_duration_since(self.started), |scroll, steps, pixels| wheel_step.delta(scroll, pane.look(), self.scale120, Some(pane), steps, pixels)) {
             cx.cursor(out.cursor);
             self.apply(out, cx);
             self.bars_pointer(&ev, cx);
