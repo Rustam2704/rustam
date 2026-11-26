@@ -452,7 +452,11 @@ impl<'l, D: 'l> Sessions<'l, D> {
             Conn::observer(handle, id, on_event));
         let hub = Hub::new(handle, connect, on_event);
         let told = hub.clone();
-        hub.state.borrow_mut().mem = Some(Rc::new(MemWatch::new(handle, move |id, state| told.emit(SessionEvent::Memory(id, state)))?));
+        // Without the watch (no inotify descriptor to be had) the sessions run on; their memory is just not seen.
+        match MemWatch::new(handle, move |id, state| told.emit(SessionEvent::Memory(id, state))) {
+            Ok(watch) => hub.state.borrow_mut().mem = Some(Rc::new(watch)),
+            Err(why) => eprintln!("rustam: the memory of sessions is not watched: {why}"),
+        }
         // Nothing waits for the bus here: the bus reader opens it on its thread and its news comes as `BusNews::Opened`
         // (`SessionEvent::UnitsReady`); the calls asked before that are kept until then.
         hub.state.borrow_mut().bus = Bus::Opening { first: true, queued: Vec::new() };

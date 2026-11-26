@@ -386,7 +386,8 @@ mod tests {
             fn drop(&mut self) { let _ = Command::new("systemctl").args(["--user", "stop", &self.0]).status(); }
         }
         let unit = Unit(format!("pmem-b1-{}.service", std::process::id()));
-        let script = "mkdir job && echo $$ > job/cgroup.procs && exec python3 -c \
+        // systemd reads a `$` of a command line as its own (`$$` is one literal `$`): each `$` of the shell's is doubled.
+        let script = "cg=/sys/fs/cgroup$$(sed 's/^0:://' /proc/self/cgroup) && mkdir $$cg/job && echo $$$$ > $$cg/job/cgroup.procs && exec python3 -c \
             'import time; b = bytearray(b\"x\") * (280 << 20); print(len(b), flush=True); time.sleep(120)'";
         // The unit's own cgroup, as `systemd-run` says: `--property=Delegate=yes` lets its program make `job`.
         let cgroup_of = |unit: &str| -> Option<PathBuf> {
@@ -396,7 +397,7 @@ mod tests {
             (!path.is_empty()).then(|| Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
         };
         let started = Command::new("systemd-run").args(["--user", "--collect", &format!("--unit={}", unit.0), "-p", "MemoryHigh=150M", "-p", "MemorySwapMax=50M", "-p", "Delegate=yes",
-            "-p", "WorkingDirectory=~", "sh", "-c", script]).output().unwrap();
+            "-p", "WorkingDirectory=/tmp", "sh", "-c", script]).output().unwrap();
         assert!(started.status.success(), "systemd-run: {}", String::from_utf8_lossy(&started.stderr));
         let cgroup = cgroup_of(&unit.0).expect("the unit has a cgroup");
         // The program makes `job` as its first act: wait for it with the loop's own time, not a sleep.
