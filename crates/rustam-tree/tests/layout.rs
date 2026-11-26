@@ -626,3 +626,25 @@ fn performance_1000_rows() {
     eprintln!("1000 rows best: {} us", best.as_micros());
     assert!(best.as_micros() < 2000);
 }
+
+/// w7-livefix B2: a row whose tooltip only repeats its name (`Behave::tooltip_when_cut`) has it while the name is cut
+/// ("…") and none while the whole name fits; a row without the gate keeps its tooltip either way.
+#[test]
+fn a_tooltip_of_the_name_shows_only_while_the_name_is_cut() {
+    let row = |chars: usize, gated: bool| {
+        let mut row = fixed(node(1, Kind::Row), 100.0, 20.0);
+        let mut name = text_node(2, chars, false, true);
+        name.size.w = AxisRule::new(SizeRule::Fill(1));
+        row.children.push(name);
+        row.behave = Behave { hover: true, tooltip: Some("the name".into()), tooltip_when_cut: gated.then(|| key(2)), ..Behave::default() };
+        row
+    };
+    let at = Point { x: 50, y: 10 };
+    let short = layout_at(&row(5, true), 100, 20);
+    assert!(!short.get(key(2)).unwrap().cut);
+    assert_eq!(tooltip_at(&short, at), None, "the whole name: no tooltip");
+    let long = layout_at(&row(30, true), 100, 20);
+    assert!(long.get(key(2)).unwrap().cut);
+    assert_eq!(tooltip_at(&long, at), Some((key(1), "the name".into())), "a cut name: its tooltip");
+    assert_eq!(tooltip_at(&layout_at(&row(5, false), 100, 20), at), Some((key(1), "the name".into())), "no gate: as before");
+}

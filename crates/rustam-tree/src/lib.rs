@@ -248,6 +248,9 @@ pub struct Behave {
     /// The node and everything in it take no pointer: the search for the node under the pointer looks through them to
     /// what lies below (a tooltip's plate over the window must not hold the pointer that comes onto it).
     pub no_pointer: bool,
+    /// The tooltip is shown only while this text leaf of the node is cut ("…", `Item::cut`): a tooltip that repeats the
+    /// row's own name says nothing while the whole name is on screen (lead's decision B2, 26.11).
+    pub tooltip_when_cut: Option<Key>,
 }
 
 pub type AssetId = u64;
@@ -448,6 +451,8 @@ pub struct Item {
     pub dim: Option<Color>,
     pub hover_paints: bool,
     pub pressed_paints: bool,
+    /// A text leaf that ellipsizes and is wider than its content box: it is drawn cut, with "…".
+    pub cut: bool,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Laid {
@@ -826,6 +831,13 @@ impl Context<'_> {
             dim: None,
             hover_paints: false,
             pressed_paints: false,
+            cut: match &node.kind {
+                Kind::Leaf(Leaf::Text(spec)) if spec.ellipsis && !spec.wrap => {
+                    let whole = TextSpec { spans: spec.spans.clone(), wrap: false, ellipsis: false, selectable: false, caret: None };
+                    self.measure.text(&whole, None, self.scale120).w > inner.w
+                }
+                _ => false,
+            },
         });
         let child_clip = if matches!(node.kind, Kind::Clip | Kind::Scroll(_)) {
             clip.intersect(rect)
@@ -1428,6 +1440,7 @@ impl Context<'_> {
                     dim: None,
                     hover_paints: tag == KindTag::ScrollThumb,
                     pressed_paints: false,
+                    cut: false,
                 });
             }
         }

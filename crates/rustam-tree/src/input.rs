@@ -162,11 +162,12 @@ pub fn hit(laid: &Laid, point: Point) -> Vec<Key> {
 }
 /// The tooltip of the chain under the pointer: the nearest node that has one. A disabled node takes no hover, press or
 /// focus, but says what it is (and why it does nothing), as any node does.
+/// A tooltip that only repeats a text of its node (`Behave::tooltip_when_cut`) says nothing while that text is whole: the
+/// node has none then, and the nodes around it do not lend theirs.
 fn tooltip_of(laid: &Laid, chain: &[Key]) -> Option<(Key, String)> {
-    chain
-        .iter()
-        .filter_map(|key| laid.get(*key))
-        .find_map(|i| i.behave.tooltip.as_ref().map(|s| (i.key, s.clone())))
+    let item = chain.iter().filter_map(|key| laid.get(*key)).find(|i| i.behave.tooltip.is_some())?;
+    let shown = item.behave.tooltip_when_cut.is_none_or(|text| laid.get(text).is_some_and(|t| t.cut));
+    item.behave.tooltip.as_ref().filter(|_| shown).map(|s| (item.key, s.clone()))
 }
 /// The tooltip at a point (what `Outcome::tooltip` of a pointer event there says), for a window that reads the pointer
 /// before the tree's own handling of it.

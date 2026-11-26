@@ -308,6 +308,7 @@ fn project_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
             let mut row = project_row(key, p, selected);
             // The old hub's tooltip of a project row is its name (`sidebar.rs:669`): the row cuts a long name.
             row.behave.tooltip = Some(p.name.clone());
+            row.behave.tooltip_when_cut = Some(key.child_text("title"));
             // Only the pinned rows are dragged (to reorder them); the line shows where a drop would put the row.
             if section == 0 && lane.drags(p.id) { row.behave.drag = true; row = lane.look(p.id, row); }
             let line = lane.line.filter(|slot| section == 0 && slot.row == p.id);
@@ -466,6 +467,8 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         // The old hub's tooltip of a session row is its first line (`workspace.rs:498`); a mark's tip takes its place below.
         // A row shown by a name keeps Claude Code's title on the tooltip's second line (`Model::titles`).
         item.behave.tooltip = Some(match model.titles.get(&s.id) { Some(title) => format!("{}\n{title}", s.name), None => s.name.clone() });
+        // The name alone is shown only when the row cuts it (lead's decision B2): a whole name needs no tooltip.
+        if !model.titles.contains_key(&s.id) { item.behave.tooltip_when_cut = Some(session_key(s.id).child_text("title")); }
         let (h, shaped) = with_time(session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H), &s.time);
         (h, super::ask::with_row_badge(shaped, asks_of(state, s)))
     };
