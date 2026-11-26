@@ -580,9 +580,9 @@ impl Ui {
         work
     }
     fn rebuild(&mut self, cx: &mut Cx) -> (usize, u64) {
-        let began = crate::timing::on().then(Instant::now);
+        let began = crate::timing::on().then(|| (Instant::now(), crate::timing::cpu_ms()));
         let out = self.rebuild_now(cx);
-        if let Some(began) = began { crate::timing::mark(format_args!("rebuild {:.2} ms, marked {} px", began.elapsed().as_secs_f64() * 1000.0, out.1)); }
+        if let Some((began, cpu)) = began { crate::timing::mark(format_args!("rebuild {:.2} ms, cpu {:.2} ms, marked {} px", began.elapsed().as_secs_f64() * 1000.0, crate::timing::cpu_ms() - cpu, out.1)); }
         out
     }
     fn rebuild_now(&mut self, cx: &mut Cx) -> (usize, u64) {
@@ -831,11 +831,6 @@ impl Ui {
         self.tip_event(&ev, cx);
         // Any other input ends the glide of the finger on the lists.
         if matches!(ev, InputEvent::PointerButton { .. } | InputEvent::Wheel { .. } | InputEvent::Key { .. }) { self.touch.stop_glide(); }
-        // The end of a touchpad's scroll over the window's own scrolls: they glide on (`touch.rs`); the terminal has no glide.
-        if let InputEvent::WheelGlide { x, y, velocity } = ev {
-            if !self.in_term(x, y) && self.menu.is_none() && self.dialog.is_none() { self.wheel_glide((x, y), velocity, cx.now(), cx); }
-            return;
-        }
         // The left button in a one-line field (its caret, its selection) is seen before anything takes it (`field_mouse.rs`).
         if self.field_mouse_event(&ev, cx) { return; }
         // An open menu takes the keyboard whole (Esc closes it) and the pointer: nothing goes through it to the terminal

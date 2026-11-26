@@ -160,9 +160,6 @@ pub struct Win {
     pub(super) text_input: TextInput,
     /// The last answer given to the compositor for the drag in progress (`None`: not answered yet).
     drag_answer: Option<bool>,
-    /// The touchpad's scroll going on: the path of its vertical moves (surface px) and their speed (`InputEvent::WheelGlide`
-    /// at its stop). Begun again at every stop.
-    swipe: (f64, crate::kinetic::Tracker),
     mods: InputMods,
     layouts: super::keys::Layouts,
     events: Vec<InputEvent>,
@@ -380,12 +377,12 @@ impl Win {
         };
         let Frame { target, index: idx, damage: rects, shown, present_bytes, stale_outside_bytes } = frame;
         self.moved = None;
-        let began = crate::timing::on().then(Instant::now);
+        let began = crate::timing::on().then(|| (Instant::now(), crate::timing::cpu_ms()));
         let mut text = self.text.borrow_mut();
         self.content.draw(&mut Canvas::new(target, &mut text, self.scale120), &rects);
         drop(text);
-        if let Some(began) = began {
-            crate::timing::mark(format_args!("draw {:.2} ms, {} px", began.elapsed().as_secs_f64() * 1000.0, rects.iter().map(|r| r.area()).sum::<u64>()));
+        if let Some((began, cpu)) = began {
+            crate::timing::mark(format_args!("draw {:.2} ms, cpu {:.2} ms, {} px", began.elapsed().as_secs_f64() * 1000.0, crate::timing::cpu_ms() - cpu, rects.iter().map(|r| r.area()).sum::<u64>()));
         }
         self.stats.present_bytes += present_bytes;
         self.stats.stale_outside_bytes += stale_outside_bytes;
@@ -1068,7 +1065,6 @@ pub fn run(
         clipboard,
         text_input: TextInput::bind(&globals, &qh),
         drag_answer: None,
-        swipe: (0.0, crate::kinetic::Tracker::new()),
         mods: InputMods::default(),
         layouts: super::keys::Layouts::default(),
         events: Vec::new(),
@@ -1503,7 +1499,6 @@ impl PointerHandler for Win {
                     })
                 }
                 PointerEventKind::Axis {
-                    time,
                     horizontal,
                     vertical,
                     ..
@@ -1527,18 +1522,7 @@ impl PointerHandler for Win {
                         horizontal_pixels: pixels(&horizontal),
                         vertical_pixels: pixels(&vertical),
                     });
-                    let moved = pixels(&vertical);
-                    if moved != 0.0 {
-                        self.swipe.0 += moved;
-                        self.swipe.1.push(time, self.swipe.0);
-                    }
-                    if vertical.stop {
-                        let velocity = self.swipe.1.velocity(time);
-                        self.swipe = (0.0, crate::kinetic::Tracker::new());
-                        if velocity != 0.0 {
-                            self.events.push(InputEvent::WheelGlide { x, y, velocity });
-                        }
-                    }
+                    // The fingers' lift (`axis_stop`) ends the scroll there, as in the terminal: nothing glides on.
                 }
             }
         }

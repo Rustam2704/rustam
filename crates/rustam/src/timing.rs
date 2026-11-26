@@ -32,6 +32,16 @@ impl Laps {
     }
 }
 
+/// The time this thread has run on a processor, milliseconds (`CLOCK_THREAD_CPUTIME_ID`). Against the wall time of a
+/// piece of work it tells the work from the wait: a frame that took long on the wall but little here waited for a
+/// processor (a busy machine), not for its own work.
+pub fn cpu_ms() -> f64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid, writable timespec for the call's duration.
+    if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut ts) } != 0 { return 0.0; }
+    ts.tv_sec as f64 * 1000.0 + ts.tv_nsec as f64 / 1_000_000.0
+}
+
 /// One line of the journal, when it is on.
 pub fn mark(what: std::fmt::Arguments<'_>) {
     let (start, on) = clock();
