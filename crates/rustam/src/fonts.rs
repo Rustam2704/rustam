@@ -85,7 +85,78 @@ pub struct Fonts {
     pictures: Recent<u64, Piece, PIECES_GENERATION, Ids>,
     /// The device pixel ratio the kept pictures were drawn at: a new scale draws every piece anew, so the old ones go.
     piece_dpr: Option<u64>,
+    /// How each face that drew a text with a control character in it shows the controls (`Signs`), by its file and index:
+    /// read from the face's own character map the first time.
+    signs: HashMap<(PathBuf, i32), Rc<Signs>, FxBuild>,
 }
+
+/// The control characters: C0 (U+0000–U+001F), DEL and C1 (U+0080–U+009F), each a slot of `Signs`.
+const CONTROLS: usize = 65;
+fn control_slot(ch: char) -> Option<usize> {
+    match ch as u32 { n @ 0..=0x1f => Some(n as usize), 0x7f => Some(32), n @ 0x80..=0x9f => Some(33 + (n - 0x80) as usize), _ => None }
+}
+fn control_of(slot: usize) -> char {
+    match slot { 0..=31 => char::from(slot as u8), 32 => '\u{7f}', _ => char::from(0x80 + (slot - 33) as u8) }
+}
+/// What a face shows a control character as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sign {
+    /// The character itself: the face has a glyph of it (a carriage return in most monospace faces), or it is a tab (the
+    /// shaper's tab stop).
+    Own,
+    /// Nothing: a line feed the face has no glyph of (it draws nothing either way).
+    Gone,
+    /// A sign of the face: its Control Picture (U+2400 + n, ␡ for DEL), else its U+FFFD "�".
+    Char(char),
+    /// `^` and the character's caret letter (`^L`), when the face has neither: plain ASCII.
+    Caret(char),
+}
+/// The signs of the control characters in one face. Text from a tool's output carries them (a form feed, an end of
+/// transmission, an escape): handed to the engine, each one the face lacks is a fontconfig fallback sort on the window's
+/// loop the first time (4–5 ms each; w10-json) and is drawn as a box or nothing. The old hub's Pango draws such a
+/// character as a sign of its own (a hex box) without asking fontconfig for a font; here each is a sign the face has.
+struct Signs([Sign; CONTROLS]);
+impl Signs {
+    fn of(has: impl Fn(char) -> bool) -> Self {
+        Self(std::array::from_fn(|slot| {
+            let ch = control_of(slot);
+            if ch == '\t' || has(ch) { return Sign::Own; }
+            if ch == '\n' { return Sign::Gone; }
+            let picture = match slot { 0..=31 => char::from_u32(0x2400 + slot as u32), 32 => Some('\u{2421}'), _ => None };
+            match picture.filter(|&p| has(p)).or_else(|| Some('\u{fffd}').filter(|&r| has(r))) {
+                Some(sign) => Sign::Char(sign),
+                None if slot <= 32 => Sign::Caret(if slot == 32 { '?' } else { char::from(0x40 + slot as u8) }),
+                None => Sign::Char('?'),
+            }
+        }))
+    }
+    /// The signs of the face `path`, `index` from its character map (no map read: every control is left as it is).
+    fn of_face(path: &Path, index: i32) -> Self {
+        use cosmic_text::skrifa::{FontRef, MetadataProvider};
+        let data = std::fs::read(path).unwrap_or_default();
+        match FontRef::from_index(&data, u32::try_from(index).unwrap_or(0)) {
+            Ok(font) => { let map = font.charmap(); Self::of(|c| map.map(c).is_some()) }
+            Err(_) => Self([Sign::Own; CONTROLS]),
+        }
+    }
+    /// `value` as the engine is given it: each control character replaced by its sign; `None`: no control changes.
+    fn shown(&self, value: &str) -> Option<String> {
+        let sign = |c: char| control_slot(c).map_or(Sign::Own, |s| self.0[s]);
+        if value.chars().all(|c| sign(c) == Sign::Own) { return None; }
+        let mut out = String::with_capacity(value.len() + 8);
+        for c in value.chars() {
+            match sign(c) {
+                Sign::Own => out.push(c),
+                Sign::Gone => {}
+                Sign::Char(s) => out.push(s),
+                Sign::Caret(s) => { out.push('^'); out.push(s); }
+            }
+        }
+        Some(out)
+    }
+}
+/// Whether `value` may carry a control character (a C1 one is a two-byte UTF-8 sequence led by 0xC2).
+fn may_carry_controls(value: &str) -> bool { value.bytes().any(|b| b < 0x20 || b == 0x7f || b == 0xc2) }
 /// How many drawn pieces one generation of `Fonts::pictures` holds (two are kept): more than the words of a screen.
 const PIECES_GENERATION: usize = 2048;
 /// The most bytes of drawn pieces one generation holds (two are kept; a screen of long lines at scale 2 is a few megabytes).
@@ -154,7 +225,7 @@ impl Fonts {
     /// The engine with the interface font `ui_family` (a family name; `None`: `FALLBACK_UI`) loaded.
     pub fn new(ui_family: Option<&str>) -> Result<Self, String> {
         let engine = TextEngine::new(&[]).map_err(|e| format!("text engine: {e}"))?;
-        let mut fonts = Self { engine, files: Vec::new(), ui: String::new(), found: HashMap::default(), runs: Recent::default(), pictures: Recent::weighed(PIECE_BYTES), piece_dpr: None };
+        let mut fonts = Self { engine, files: Vec::new(), ui: String::new(), found: HashMap::default(), runs: Recent::default(), pictures: Recent::weighed(PIECE_BYTES), piece_dpr: None, signs: HashMap::default() };
         let ui = ui_family.and_then(|family| fonts.find(family)).or_else(|| fonts.find(FALLBACK_UI)).ok_or("fontconfig found no interface font")?;
         fonts.ui = ui;
         Ok(fonts)
@@ -210,8 +281,19 @@ impl Fonts {
         self.resolve(&mut style);
         let key = RunKey { text: value.into(), family: style.family.as_str().into(), size_bits: style.size_px.to_bits(), bold: style.bold,
             tabular: style.tabular_figures, dpr_bits: style.dpr.to_bits() };
-        let engine = &mut self.engine;
-        self.runs.get_or_put(key, || Rc::new(engine.shape(value, &style))).clone()
+        if let Some(run) = self.runs.get(&key) { return run.clone(); }
+        // A control character is shaped as the face's sign of it (`Signs`), never looked up in another font.
+        let shown = if may_carry_controls(value) { self.signs_of(&style).and_then(|signs| signs.shown(value)) } else { None };
+        let run = Rc::new(self.engine.shape(shown.as_deref().unwrap_or(value), &style));
+        self.runs.put(key, run).clone()
+    }
+    /// The signs of the control characters in the face the engine draws `style` (resolved) with.
+    fn signs_of(&mut self, style: &TextStyle) -> Option<Rc<Signs>> {
+        let face = self.engine.face_for(style)?;
+        if let Some(signs) = self.signs.get(&face) { return Some(signs.clone()); }
+        let signs = Rc::new(Signs::of_face(&face.0, face.1));
+        self.signs.insert(face, signs.clone());
+        Some(signs)
     }
     /// Whether `value` in `style` (its `dpr` set by the caller) is shaped already (`runs`).
     #[cfg(test)]
@@ -477,5 +559,62 @@ mod tests {
             fonts.draw(&mut pixmap, &run, &style);
             assert!(run.width > 0.0 && pixmap.data().chunks(4).any(|p| p[3] > 0), "{sign} in {ui}");
         }
+    }
+
+    /// Ten different control characters of a tool's output (a form feed, an end of transmission, an escape, DEL, a C1
+    /// next line…) are shaped as signs the face itself has: the engine is given no character its face lacks (each such one
+    /// was a fontconfig fallback sort on the loop, 4–5 ms the first time, w10-json), loads no font for them, and each
+    /// stands as a sign one cell wide in the monospace (DEL was drawn as nothing, from a font it had to look up). In a face
+    /// without Control Pictures (DejaVu Sans) a control is its "�". A line feed the face has no glyph of is dropped (it drew
+    /// nothing), a tab is the shaper's tab stop, as before.
+    #[test]
+    fn control_characters_are_shaped_as_signs_of_the_face_with_no_font_looked_up() {
+        if !fonts_present() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let mut fonts = Fonts::new(Some("DejaVu Sans")).unwrap();
+        let mono = TextStyle { family: "monospace".into(), size_px: 14.0, ..style_of(UI, false) };
+        let cell = fonts.shape("M", &mono).width;
+        let families = fonts.engine.families().len();
+        let controls = "\u{0}\u{4}\u{7}\u{8}\u{b}\u{c}\u{e}\u{1b}\u{7f}\u{85}";
+        let run = fonts.shape(controls, &mono);
+        assert_eq!(fonts.engine.families().len(), families, "no font loaded for a control");
+        assert!((run.width - 10.0 * cell).abs() < 0.5, "ten signs of a cell each: {} for a cell of {cell}", run.width);
+        let mut resolved = mono.clone();
+        fonts.resolve(&mut resolved);
+        let face = fonts.engine.face_for(&resolved).unwrap();
+        let data = std::fs::read(&face.0).unwrap();
+        use cosmic_text::skrifa::MetadataProvider;
+        let map = cosmic_text::skrifa::FontRef::from_index(&data, face.1 as u32).unwrap().charmap();
+        let given = fonts.signs_of(&resolved).unwrap().shown(controls).unwrap();
+        assert!(given.chars().all(|c| map.map(c).is_some()), "every character given to the engine is the face's own: {given:?}");
+        if map.map('\u{240c}').is_some() { assert!(given.starts_with('\u{2400}') && given.contains('\u{240c}') && given.contains('\u{2421}'), "{given:?}"); }
+        let mut ui = style_of(UI, false);
+        fonts.resolve(&mut ui);
+        let ui_face = fonts.engine.face_for(&ui).unwrap();
+        if ui_face.0.to_string_lossy().contains("DejaVuSans.ttf") {
+            assert_eq!(fonts.signs_of(&ui).unwrap().shown("a\u{c}b").as_deref(), Some("a\u{fffd}b"), "DejaVu Sans has no Control Pictures");
+        }
+        assert_eq!(fonts.shape("a\n", &mono).width, fonts.shape("a", &mono).width, "a line feed draws nothing");
+        assert_eq!(fonts.signs_of(&resolved).unwrap().shown("a\tb"), None, "a tab is left to the shaper");
+        assert_eq!(fonts.signs_of(&resolved).unwrap().shown("plain text"), None);
+    }
+
+    /// The look of the signs (`RUSTAM_SHOT=<png>`): a line of tool output with ten controls in the reader's monospace.
+    #[test]
+    #[ignore]
+    fn controls_shot() {
+        let Some(path) = std::env::var_os("RUSTAM_SHOT") else { return };
+        let mut fonts = Fonts::new(Some("DejaVu Sans")).unwrap();
+        let lines = ["monospace: \u{1b}[2mCompacted\u{1b}[0m page\u{c}end\u{4} nul\u{0} bel\u{7} bs\u{8} vt\u{b} so\u{e} del\u{7f} nel\u{85}",
+            "DejaVu Sans: page\u{c}end\u{4} esc\u{1b} del\u{7f} nel\u{85}"];
+        let mut canvas = Pixmap::new(900, 70).unwrap();
+        canvas.fill(tiny_skia::Color::from_rgba8(30, 30, 30, 255));
+        for (i, line) in lines.iter().enumerate() {
+            let style = TextStyle { family: if i == 0 { "monospace".into() } else { UI.into() }, size_px: 14.666667, colour: [216, 216, 216, 255], ..style_of(UI, false) };
+            let run = fonts.shape(line, &style);
+            let mut piece = Pixmap::new(run.width.ceil() as u32 + 4, run.height.ceil() as u32 + 4).unwrap();
+            fonts.draw(&mut piece, &run, &style);
+            canvas.draw_pixmap(10, 10 + 28 * i as i32, piece.as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+        }
+        canvas.save_png(path).unwrap();
     }
 }
