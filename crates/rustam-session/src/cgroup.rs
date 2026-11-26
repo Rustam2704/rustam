@@ -333,6 +333,9 @@ impl Job {
         let Some(path) = &self.path else {
             return Ok(false);
         };
+        // The scopes as they are now, not as the last drained event left them: the program's exit decides with this
+        // (`job_empty`) before the loop has drained a scope that was just made.
+        self.reconcile(&mut self.lock());
         if read_populated(path)? {
             return Ok(true);
         }
@@ -352,6 +355,9 @@ impl Job {
         let Some(path) = &self.path else {
             return Ok(Vec::new());
         };
+        // The scopes as they are now, not as the last drained event left them: the program's exit decides with this
+        // (`job_empty`) before the loop has drained a scope that was just made.
+        self.reconcile(&mut self.lock());
         let mut all = read_procs(path)?;
         for dir in self.scope_dirs() {
             match read_procs(&dir) {
