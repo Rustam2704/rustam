@@ -552,3 +552,29 @@ fn another_placing_of_the_view_takes_the_kept_place_away() {
     win(&mut p, 400, 100);
     assert_eq!(p.offset(), 0, "the scroll to the top was not undone by the old place");
 }
+
+/// A height that comes late (a paragraph laid out off the window's thread, placed by an estimate until then) moves no text in
+/// the view: a paragraph that starts above the view keeps its end and what follows in place, one that starts in the view keeps
+/// its top and what is before it.
+#[test]
+fn a_height_refined_later_moves_no_text_in_the_view() {
+    let mut p = pager(200);
+    win(&mut p, 400, 100);
+    p.scroll_by(5_000, 400);
+    let (w, _) = win(&mut p, 400, 100);
+    let shown: Vec<usize> = w.items.iter().map(|it| it.index).collect();
+    let screen = |p: &Pager, i: usize| p.y_of(i) - p.offset();
+    let (top, at) = p.first_visible().unwrap();
+    assert!(at < 0, "the view begins inside paragraph {top}");
+    // The paragraph that starts above the view is 300 px taller: its end and the paragraph after it stay on the screen.
+    let after = screen(&p, top + 1);
+    let end = screen(&p, top) + i64::from(p.heights[top].unwrap());
+    p.refine(top, p.heights[top].unwrap() + 300);
+    assert_eq!(screen(&p, top + 1), after);
+    assert_eq!(screen(&p, top) + i64::from(p.heights[top].unwrap()), end);
+    // One in the view is 200 px taller: what is before it stays, what follows it goes down.
+    let inside = shown[shown.len() / 2];
+    let (first, below) = (screen(&p, top + 1), screen(&p, inside + 1));
+    p.refine(inside, p.heights[inside].unwrap() + 200);
+    assert_eq!((screen(&p, top + 1), screen(&p, inside + 1)), (first, below + 200));
+}
