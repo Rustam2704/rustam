@@ -451,6 +451,8 @@ pub struct Item {
     pub dim: Option<Color>,
     pub hover_paints: bool,
     pub pressed_paints: bool,
+    /// The ring of the focus the keyboard walk put here (`TreeState::focus_visible`): drawn over the item's fill, at its edge.
+    pub ring: Option<Stroke>,
     /// A text leaf that ellipsizes and is wider than its content box: it is drawn cut, with "…".
     pub cut: bool,
 }
@@ -837,6 +839,7 @@ impl Context<'_> {
             dim: None,
             hover_paints: false,
             pressed_paints: false,
+            ring: None,
             cut: match &node.kind {
                 Kind::Leaf(Leaf::Text(spec)) if spec.ellipsis && !spec.wrap => {
                     let whole = TextSpec { spans: spec.spans.clone(), wrap: false, ellipsis: false, selectable: false, caret: None };
@@ -1448,6 +1451,7 @@ impl Context<'_> {
                     dim: None,
                     hover_paints: tag == KindTag::ScrollThumb,
                     pressed_paints: false,
+                    ring: None,
                     cut: false,
                 });
             }

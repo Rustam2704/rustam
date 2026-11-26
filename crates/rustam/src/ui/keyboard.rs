@@ -70,6 +70,9 @@ impl Ui {
         // The reader that gives the keyboard up remembers where it had it, for its tab.
         if let (Holder::Reader(focus), false) = (from, matches!(to, Holder::Reader(_))) { self.reader.remember(focus); }
         self.keys = to;
+        // The focus the window's walk shows is the keyboard's place only while the walk holds it (GTK draws the ring of
+        // the one focused widget): another holder takes the ring away; Tab shows it again (`TreeState::focus_visible`).
+        if to != Holder::Window { self.state.tree.focus_visible = false; }
     }
     /// The reader's part that has the keyboard, when the open reader holds it.
     pub(super) fn reader_focus(&self) -> Option<Focus> { if let Holder::Reader(focus) = self.keys { Some(focus) } else { None } }
@@ -210,6 +213,54 @@ pub(super) mod tests {
         assert_eq!(r.ui.state.selected_session, Some(13));
         assert_eq!(one_holder(&r.ui), TERMINAL, "Ctrl+Shift+Tab from the field: the row before, its terminal");
         assert!(!r.cx.take_quit());
+    }
+    /// The nodes drawn with the ring of the shown focus (`Item::ring`).
+    fn ringed(ui: &Ui) -> Vec<Key> { ui.laid.items.iter().filter(|i| i.ring.is_some()).map(|i| i.key).collect() }
+    /// The focus the window's walk moved is drawn as GTK's `:focus-visible`: Tab puts the ring (libadwaita's 2 px outline
+    /// of the accent at half opacity) on the one node with the focus — a row of a list, a button of the bar — and a
+    /// press of the pointer, or another holder of the keyboard, takes it away; Tab shows it again.
+    #[test]
+    fn the_walk_of_tab_shows_its_focus_as_a_ring_that_a_click_takes_away() {
+        let mut r = rig();
+        assert!(ringed(&r.ui).is_empty(), "no ring at the start");
+        click(&mut r, project_key(0));
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window));
+        assert!(ringed(&r.ui).is_empty(), "a click on a row: no ring, as GTK after a click");
+        plain(&mut r, 0xff09);
+        let focus = r.ui.state.tree.focus.expect("Tab moved the focus");
+        assert_eq!(ringed(&r.ui), [focus], "Tab: the ring on the focused node alone");
+        let ring = r.ui.laid.get(focus).and_then(|i| i.ring).expect("its ring");
+        assert_eq!((ring.width, ring.color.a), (2.0, 128), "libadwaita's outline: 2 px, the accent at 50 %");
+        click(&mut r, project_key(0));
+        assert!(ringed(&r.ui).is_empty(), "a click takes the ring away");
+        // The walk goes on over the rows to the bar's buttons; each step rings only its node.
+        use super::super::bar::Tool;
+        let tool = [Tool::Rename, Tool::Read, Tool::ShowLocation, Tool::CopyReference].into_iter().map(Tool::key)
+            .find(|k| r.ui.laid.get(*k).is_some_and(|i| !i.behave.disabled)).expect("a working button of the bar");
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            plain(&mut r, 0xff09);
+            let at = r.ui.state.tree.focus.expect("a stop");
+            assert_eq!(ringed(&r.ui), [at], "one ring a step");
+            seen.push(at);
+            if at == tool { break; }
+        }
+        assert_eq!(seen.last(), Some(&tool), "the bar's button is a stop of the walk, as a GtkButton");
+        assert!(seen.iter().any(|k| r.ui.model.sessions.iter().any(|s| crate::ui::view::session_key(s.id) == *k)), "and so is a row of the session list");
+        // Another holder takes the ring: the terminal clicked, Ctrl+Shift+F to the search field.
+        click(&mut r, TERM_VIEW);
+        assert_eq!(one_holder(&r.ui), TERMINAL);
+        assert!(ringed(&r.ui).is_empty(), "the terminal has the keyboard: no ring");
+        click(&mut r, project_key(0));
+        plain(&mut r, 0xff09);
+        assert_eq!(ringed(&r.ui).len(), 1);
+        key(&mut r, 0x46, Modifiers { shift: true, ..ctrl() });
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Search));
+        assert!(ringed(&r.ui).is_empty(), "the search field has the keyboard: its own frame, no ring");
+        // Tab out of the empty field: the walk has the keyboard and shows where.
+        key(&mut r, 0xff09, Modifiers { shift: true, ..Modifiers::default() });
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window));
+        assert_eq!(ringed(&r.ui).len(), 1, "Shift+Tab out of the field: the ring where the walk went");
     }
     /// A dialog takes the keyboard whole while it is open and the terminal node is told it has none; closed (Esc), the
     /// holder under it has it again. Opened from the search field, the field has it again after the dialog.

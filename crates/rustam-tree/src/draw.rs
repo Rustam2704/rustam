@@ -59,6 +59,7 @@ pub fn resolve(laid: &mut Laid, root: &Node, state: &TreeState) {
             continue;
         };
         item.fill = chosen_fill(node, state, state.hover);
+        item.ring = state.focus_ring.filter(|_| state.focus_visible && state.focus == Some(node.key));
         item.opacity = node.style.opacity;
         item.behave = node.behave.clone();
         item.overlay = node.overlay;
@@ -146,6 +147,10 @@ fn paint_hash(item: &Item, node: &Node) -> u64 {
     item.round_clip.map(f32::to_bits).hash(&mut hasher);
     (item.clip.x, item.clip.y, item.clip.w, item.clip.h).hash(&mut hasher);
     item.dim.map(|c| [c.r, c.g, c.b, c.a]).hash(&mut hasher);
+    if let Some(ring) = item.ring {
+        [ring.color.r, ring.color.g, ring.color.b, ring.color.a].hash(&mut hasher);
+        ring.width.to_bits().hash(&mut hasher);
+    }
     if let Some(stroke) = node.style.stroke {
         [stroke.color.r, stroke.color.g, stroke.color.b, stroke.color.a].hash(&mut hasher);
         stroke.width.to_bits().hash(&mut hasher);
@@ -494,6 +499,11 @@ pub fn paint(laid: &Laid, root: &Node, damage: &[RectPx], painter: &mut dyn Pain
                 if let Some(node) = node_at(root, &item.node) {
                     if let Some(stroke) = &node.style.stroke {
                         painter.stroke(item.rect, stroke, node.style.radius, opacity);
+                    }
+                    // The shown focus: at the node's edge with its rounding, as libadwaita's outline at an offset of
+                    // minus its width.
+                    if let Some(ring) = &item.ring {
+                        painter.stroke(item.rect, ring, node.style.radius, opacity);
                     }
                     if let Some(line) = &node.style.underline {
                         painter.underline(item.rect, line, opacity);

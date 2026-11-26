@@ -6,6 +6,10 @@ pub const BG: Color = Color { r: 0, g: 0, b: 0, a: 255 };
 pub const PANEL_BG: Color = Color { r: 14, g: 17, b: 20, a: 255 };
 /// The accent of the old hub (`style.css`: selected row, suggested button, usage bar: `#1ba7e9`).
 pub const ACCENT: Color = Color { r: 0x1b, g: 0xa7, b: 0xe9, a: 255 };
+/// The ring of the focus the keyboard walk shows (libadwaita's `:focus-visible` of a row, a button, an entry: an outline
+/// `2px`, `color-mix(in srgb, var(--accent-color) 50%, transparent)`, offset `-2px`, so inside the node's edge): the
+/// accent at half its opacity.
+pub const FOCUS_RING: Stroke = Stroke { color: Color { a: 128, ..ACCENT }, width: 2.0 };
 /// The text of the old hub's window (`style.css`: `window { color: #d8d8d8 }`).
 pub const TEXT: Color = Color { r: 0xd8, g: 0xd8, b: 0xd8, a: 255 };
 /// The dimmed text of the old hub (`style.css`: `.dim-label`, `.section-title { color: #8a8a8a }`).
@@ -80,7 +84,8 @@ pub fn icon_button(key: Key, label: &str) -> Node {
     n.flex.align = Align::Center;
     n.style.radius = 6.0;
     n.style.fill = Some(Fills { normal: CLEAR, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(label.into()), ..Behave::default() };
+    // A button is a stop of the keyboard walk, as a GtkButton is focusable (a dimmed one is passed over).
+    n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tab_stop: true, tooltip: Some(label.into()), ..Behave::default() };
     n.children.push(text(key.child_text("label"), label, TEXT, 13.0, false)); n
 }
 /// A labelled button for the work area (the icon button is a 40 px square).

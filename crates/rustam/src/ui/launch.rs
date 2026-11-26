@@ -1701,6 +1701,33 @@ mod tests {
     }
     fn node(n: &rustam_tree::Node, key: rustam_tree::Key) -> Option<&rustam_tree::Node> { if n.key == key { Some(n) } else { n.children.iter().find_map(|c| node(c, key)) } }
     fn readers(w: &WindowState) -> Vec<(String, u32)> { w.tabs.iter().filter(|t| t.kind == TabKind::Reader && t.claude_session_id.as_deref() == Some("c-live")).map(|t| (t.session.clone(), t.position)).collect() }
+    /// Ctrl+Tab and Ctrl+Shift+Tab go round every tab of the project, as the old hub's `cycle` round its TabView pages
+    /// (`sessions.rs:1212`, `entries_for` lists the reader pages with the terminals): a reader tab is a stop, with
+    /// "Sessions" folded, and the reader takes the keyboard there as a terminal does on its tab.
+    #[test]
+    fn ctrl_tab_goes_round_the_reader_tabs_with_the_terminals() {
+        use super::super::bar::Tool;
+        let (mut ui, mut cx, ..) = reading_window("w11-ring");
+        ui.run_script(super::super::ScriptAction::BarTool(Tool::Read), &mut cx);
+        let reader = stable_id(&reader_session("c-live"));
+        assert!(!ui.state.sessions_open, "the saved conversations are folded");
+        let ring = super::super::view::session_ring(&ui.model, &ui.state);
+        assert!(ring.contains(&reader) && ring.contains(&stable_id("t-live")), "the reader tab is in the ring with the terminals: {ring:?}");
+        let tab = |ui: &mut Ui, cx: &mut Cx, shift: bool| {
+            let mods = crate::wl::input::Modifiers { ctrl: true, shift, ..crate::wl::input::Modifiers::default() };
+            let keysym = if shift { 0xfe20 } else { 0xff09 };
+            for pressed in [true, false] { ui.event(crate::wl::input::InputEvent::Key { raw: 23, keysym, unshifted: keysym, base: keysym, keypad: false, text: None, mods, pressed, repeat: false }, cx); }
+        };
+        ui.state.selected_session = Some(stable_id("t-live"));
+        ui.rebuild(&mut cx);
+        let mut walked = Vec::new();
+        for _ in 0..ring.len() { tab(&mut ui, &mut cx, false); walked.push(ui.state.selected_session.unwrap()); }
+        assert!(walked.contains(&reader), "Ctrl+Tab came to the reader tab: {walked:?}");
+        assert_eq!(walked.last(), Some(&stable_id("t-live")), "and round to where it began");
+        while ui.state.selected_session != Some(reader) { tab(&mut ui, &mut cx, true); }
+        assert_eq!(super::super::view::selected_reader(&ui.model, &ui.state).map(|(id, _)| id), Some(reader), "Ctrl+Shift+Tab: the reader shows");
+        ui.reader_holds();
+    }
     #[test]
     fn read_transcript_of_a_running_tab_opens_one_reader_tab_that_comes_back_at_the_start_and_close_and_ctrl_w_remove_it() {
         use super::super::bar::Tool;
