@@ -386,6 +386,7 @@ mod tests {
             "import time\nb=[]\nfor _ in range(75):\n  a=bytearray(8<<20)\n  for i in range(0,len(a),4096): a[i]=1\n  b.append(a); time.sleep(0.05)\nwhile True: time.sleep(1)"]).spawn().unwrap());
         let start = Instant::now();
         let mut paused = None;
+        let mut sizes = std::collections::HashMap::new();
         while paused.is_none() {
             assert!(start.elapsed() < Duration::from_secs(90), "never paused: {:?}", crate::budget::read_budget(&cgroup));
             event_loop.dispatch(Some(Duration::from_secs(1)), &mut ()).unwrap();
@@ -393,7 +394,8 @@ mod tests {
             let Some(budget) = readings.last() else { continue };
             assert_eq!(budget.oom_kills, 0, "killed at the fence: {budget:?}");
             let list = crate::budget::consumers(&cgroup);
-            if let Some(unit) = crate::budget::to_pause(rule, budget, &list) {
+            let before = std::mem::replace(&mut sizes, list.iter().map(|c| (c.unit.clone(), c.current)).collect());
+            if let Some(unit) = crate::budget::to_pause(rule, budget, &list, &before) {
                 crate::budget::pause_unit(&cgroup, &unit, true).unwrap();
                 println!("paused {unit} after {:?} at {budget:?}", start.elapsed());
                 paused = Some(unit);

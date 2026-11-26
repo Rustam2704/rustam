@@ -32,7 +32,9 @@ impl Budget {
     /// Two readings that mean the same: memory and swap within the same 16 MiB, the same limits, kills, children, holds and
     /// whole percent of stall (`high_events` is not part of it: it moves at every throttled allocation).
     pub fn same_view(&self, other: &Self) -> bool {
-        let key = |b: &Self| (b.current >> 24, b.swap >> 24, b.high, b.swap_max, b.oom_kills, b.children, b.held, b.frozen, b.stall_pct.round() as u32);
+        // The swap share all but full is a meaning of its own: the pause before the fence decides on it (critic 4 C3).
+        let key = |b: &Self| (b.current >> 24, b.swap >> 24, b.high, b.swap_max, b.oom_kills, b.children, b.held, b.frozen, b.stall_pct.round() as u32,
+            b.swap_max.is_some_and(|max| b.swap >= max - max / 20));
         key(self) == key(other)
     }
     /// The heavy work is within a twentieth of the budget (or past it).
@@ -40,9 +42,10 @@ impl Budget {
 }
 
 /// The pause before the fence (`to_pause`): the window froze the child because rustam's memory is almost full
-/// (`Paused`), or the owner resumed it after that and it runs on to the fence (`Spared`: it is not paused again).
+/// (`Paused`), or the owner resumed it after that and it runs on to the fence (`Spared`: it is not paused again until the
+/// pressure has gone), or its stop is on its way (`Stopping`: never paused again).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Fence { #[default] None, Paused, Spared }
+pub enum Fence { #[default] None, Paused, Spared, Stopping }
 
 /// One child of the work slice: a heavy command of a Claude Code session (`rustam-w-<id>-<pid>.scope`) or a whole Codex or
 /// shell session (`rustam-s-<id>.service`).
@@ -213,14 +216,25 @@ pub fn changes(want: &Hold, list: &[Consumer], slice_high_now: Option<u64>) -> O
 /// where the kernel kills it (critic 3 B2: +1 MB/s, killed after 33 s). So the largest held child that is not frozen and not
 /// spared by the owner is frozen when the heavy work has used half the way from the budget to the fence, or earlier, when
 /// the swap share is within a twentieth of full and that child is at or over its cap (its pages can no longer go anywhere).
-pub fn to_pause(rule: Rule, budget: &Budget, list: &[Consumer]) -> Option<String> {
-    let mut held: Vec<&Consumer> = list.iter().filter(|c| c.cap.is_some() && !c.frozen && c.fence == Fence::None).collect();
-    held.sort_by_key(|c| std::cmp::Reverse(c.current));
+///
+/// Only a child that grew since the last reading (`before`: what each used then) is paused — the one that grew most, one
+/// per decision: a held child that stands still above its cap (it allocates nothing) is not what pushes toward the fence
+/// (critic 4 B1).
+pub fn to_pause(rule: Rule, budget: &Budget, list: &[Consumer], before: &std::collections::HashMap<String, u64>) -> Option<String> {
     let halfway = rule.budget + (rule.fence.saturating_sub(rule.budget)) / 2;
-    if budget.current >= halfway { return held.first().map(|c| c.unit.clone()); }
     let swap_full = budget.swap_max.is_some_and(|max| budget.swap >= max - max / 20);
-    if !swap_full { return None; }
-    held.into_iter().find(|c| c.cap.is_some_and(|cap| c.current >= cap)).map(|c| c.unit.clone())
+    if budget.current < halfway && !swap_full { return None; }
+    let grew = |c: &Consumer| before.get(&c.unit).map_or(0, |was| c.current.saturating_sub(*was));
+    list.iter()
+        .filter(|c| c.cap.is_some() && !c.frozen && c.fence == Fence::None && grew(c) > 0)
+        .filter(|c| budget.current >= halfway || c.cap.is_some_and(|cap| c.current >= cap))
+        .max_by_key(|c| grew(c)).map(|c| c.unit.clone())
+}
+/// The pauses before the fence the window lifts itself (it put them, it takes them back; the owner's own Pause is his):
+/// all of them once the heavy work is under four fifths of the budget — the pressure has gone.
+pub fn to_unpause(rule: Rule, budget: &Budget, list: &[Consumer]) -> Vec<String> {
+    if budget.current >= rule.budget - rule.budget / 5 { return Vec::new(); }
+    list.iter().filter(|c| c.fence == Fence::Paused).map(|c| c.unit.clone()).collect()
 }
 
 /// Freeze (`on`) or thaw one child of the slice: its processes and all their children stop where they are (`cgroup.freeze`,
@@ -528,21 +542,26 @@ mod tests {
         assert!(held.caps.iter().any(|(unit, _)| unit == "mid"), "a child above the floor is held at it");
     }
     #[test]
-    fn the_largest_held_child_is_paused_halfway_to_the_fence_or_when_the_swap_is_full() {
+    fn the_child_that_grows_is_paused_halfway_to_the_fence_or_when_the_swap_is_full() {
         let at = |current: u64, swap: u64| Budget { current, swap, swap_max: Some(4 * GIB), ..Budget::default() };
-        let list = [child("small", GIB, None), child("hog", 20 * GIB, Some(19 * GIB)), child("other", 4 * GIB, Some(5 * GIB))];
+        let list = [child("small", GIB, None), child("still", 20 * GIB, Some(19 * GIB)), child("grower", 6 * GIB, Some(5 * GIB))];
+        let before: std::collections::HashMap<String, u64> = [("still".into(), 20 * GIB), ("grower".into(), 5 * GIB), ("small".into(), 0)].into();
         // Halfway from 24 to 28 GiB is 26: under it with swap to spare nothing is paused.
-        assert_eq!(to_pause(RULE, &at(25 * GIB, GIB), &list), None);
-        assert_eq!(to_pause(RULE, &at(26 * GIB, GIB), &list).as_deref(), Some("hog"));
-        // The swap share full: the held child over its cap is paused, one under its cap is not.
-        assert_eq!(to_pause(RULE, &at(25 * GIB, 4 * GIB - GIB / 40), &list).as_deref(), Some("hog"));
-        assert_eq!(to_pause(RULE, &at(25 * GIB, 4 * GIB), &[child("other", 4 * GIB, Some(5 * GIB))]), None);
-        // A frozen one, or one the owner resumed (spared), is never paused again; the next held one is.
-        let frozen = [Consumer { frozen: true, ..child("hog", 20 * GIB, Some(19 * GIB)) }, child("other", 6 * GIB, Some(5 * GIB))];
-        assert_eq!(to_pause(RULE, &at(26 * GIB, GIB), &frozen).as_deref(), Some("other"));
-        let spared = [Consumer { fence: Fence::Spared, ..child("hog", 20 * GIB, Some(19 * GIB)) }];
-        assert_eq!(to_pause(RULE, &at(27 * GIB, 4 * GIB), &spared), None);
-        assert_eq!(to_pause(RULE, &at(27 * GIB, 4 * GIB), &[child("free", 27 * GIB, None)]), None, "only a held child is paused");
+        assert_eq!(to_pause(RULE, &at(25 * GIB, GIB), &list, &before), None);
+        // The one that grew, not the largest one standing still over its cap (critic 4 B1); a free one never.
+        assert_eq!(to_pause(RULE, &at(26 * GIB, GIB), &list, &before).as_deref(), Some("grower"));
+        assert_eq!(to_pause(RULE, &at(25 * GIB, 4 * GIB - GIB / 40), &list, &before).as_deref(), Some("grower"));
+        assert_eq!(to_pause(RULE, &at(27 * GIB, 4 * GIB), &list, &[("grower".to_string(), 6 * GIB)].into()), None, "nobody grows: nobody is paused");
+        // A frozen, spared or stopping one is never paused.
+        for fence in [Fence::Spared, Fence::Stopping, Fence::Paused] {
+            assert_eq!(to_pause(RULE, &at(27 * GIB, 4 * GIB), &[Consumer { fence, ..child("grower", 6 * GIB, Some(5 * GIB)) }], &before), None);
+        }
+    }
+    #[test]
+    fn the_window_lifts_its_own_pauses_when_the_pressure_has_gone() {
+        let list = [Consumer { frozen: true, fence: Fence::Paused, ..child("a", 5 * GIB, None) }, Consumer { frozen: true, ..child("owner", GIB, None) }];
+        assert_eq!(to_unpause(RULE, &Budget { current: 19 * GIB, ..Budget::default() }, &list), vec!["a".to_string()], "the owner's pause stays");
+        assert!(to_unpause(RULE, &Budget { current: 20 * GIB, ..Budget::default() }, &list).is_empty(), "four fifths of 24 GiB is 19.2");
     }
     #[test]
     fn the_fence_clamps_the_slice_high() {

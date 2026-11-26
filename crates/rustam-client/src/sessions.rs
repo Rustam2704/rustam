@@ -1,3 +1,4 @@
+use std::fs;
 use crate::{budget::{Budget, BudgetWatch, Consumer, Hold, Rule}, conn::{Conn, ConnEvent}, journal::SessionRecord, launch::{PendingSession, SessionRequest, StartError}, units::{BusNews, UnitEvent, UnitInfo, UnitSource}};
 use calloop::{channel, LoopHandle, RegistrationToken};
 use rustam_proto::{unit::MemoryLimits, frame::Message, osc7501::StreamStatus, Agents, Alive, Pasted, ProgramState, Welcome};
@@ -188,6 +189,13 @@ struct State<'l, D> {
     /// on to the fence and are not paused again). Kept for the children that are still there.
     fence_paused: HashSet<String>,
     spared: HashSet<String>,
+    /// The children whose stop this window sent: never paused again (critic 4 B2).
+    stopping: HashSet<String>,
+    /// What each child used at the last decision: the pause goes to the one that grows (critic 4 B1).
+    sizes: HashMap<String, u64>,
+    /// Where the marks of the pauses before the fence are kept (`$XDG_RUNTIME_DIR/rustam/fence/<unit>`: `paused` or `spared`),
+    /// so that a window that starts again sees and lifts them; `None` in a test hub.
+    fence_dir: Option<PathBuf>,
 }
 /// The handler lives apart from the state: it is called with the state released, so it may call `Sessions::get`.
 type Emit<'l> = Rc<RefCell<Box<dyn FnMut(SessionEvent) + 'l>>>;
@@ -251,7 +259,7 @@ impl<D> Clone for Hub<'_, D> { fn clone(&self) -> Self { Self { state: self.stat
 impl<'l, D: 'l> Hub<'l, D> {
     fn new(handle: &LoopHandle<'l, D>, connect: Connect<'l, D>, on_event: impl FnMut(SessionEvent) + 'l) -> Self {
         let state = State { handle: handle.clone(), connect, conns: HashMap::new(), info: HashMap::new(), closing: HashSet::new(),
-            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, budget: None, governor: None, holding: false, hold_failed: None, fence_paused: HashSet::new(), spared: HashSet::new() };
+            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, budget: None, governor: None, holding: false, hold_failed: None, fence_paused: HashSet::new(), spared: HashSet::new(), stopping: HashSet::new(), sizes: HashMap::new(), fence_dir: None };
         Self { state: Rc::new(RefCell::new(state)), emit: Rc::new(RefCell::new(Box::new(on_event))) }
     }
     fn emit(&self, event: SessionEvent) { (self.emit.borrow_mut())(event); }
@@ -261,16 +269,33 @@ impl<'l, D: 'l> Hub<'l, D> {
         let mut state = self.state.borrow_mut();
         state.fence_paused.retain(|unit| list.iter().any(|c| &c.unit == unit));
         state.spared.retain(|unit| list.iter().any(|c| &c.unit == unit));
+        state.stopping.retain(|unit| list.iter().any(|c| &c.unit == unit));
+        if let Some(dir) = &state.fence_dir && let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if !list.iter().any(|c| *c.unit == *entry.file_name()) { let _ = fs::remove_file(entry.path()); }
+            }
+        }
         for c in &mut list {
-            c.fence = if state.spared.contains(&c.unit) { crate::budget::Fence::Spared } else if state.fence_paused.contains(&c.unit) && c.frozen { crate::budget::Fence::Paused } else { crate::budget::Fence::None };
+            c.fence = if state.stopping.contains(&c.unit) { crate::budget::Fence::Stopping } else if state.spared.contains(&c.unit) { crate::budget::Fence::Spared } else if state.fence_paused.contains(&c.unit) && c.frozen { crate::budget::Fence::Paused } else { crate::budget::Fence::None };
         }
         list
+    }
+    /// Mark `unit` (`Some("paused")`, `Some("spared")`) or take its mark away, in memory and in the marks' folder.
+    fn set_mark(&self, unit: &str, mark: Option<&str>) {
+        let mut state = self.state.borrow_mut();
+        state.fence_paused.remove(unit);
+        state.spared.remove(unit);
+        match mark { Some("paused") => { state.fence_paused.insert(unit.to_owned()); } Some(_) => { state.spared.insert(unit.to_owned()); } None => {} }
+        if let Some(dir) = &state.fence_dir {
+            let file = dir.join(unit);
+            let _ = match mark { Some(mark) => fs::create_dir_all(dir).and_then(|()| fs::write(&file, mark)), None => fs::remove_file(&file).or(Ok(())) };
+        }
     }
     /// Freeze `unit` because rustam's memory is almost full, say so on the desktop, and read the slice again (the freeze is
     /// no event of `memory.events`).
     fn pause_before_fence(&self, cgroup: &std::path::Path, unit: &str, list: &[Consumer]) {
         if let Err(why) = crate::budget::pause_unit(cgroup, unit, true) { eprintln!("rustam: {unit} could not be paused before the fence: {why}"); return; }
-        self.state.borrow_mut().fence_paused.insert(unit.to_owned());
+        self.set_mark(unit, Some("paused"));
         let command = list.iter().find(|c| c.unit == unit).map_or(unit, |c| c.command.as_str());
         self.call(Call::Notify(format!("rustam paused: {command}"), "rustam memory is almost full. Resume lets it run on to the fence, where the kernel stops it; Stop ends it.".into()));
         let (watch, handle) = { let state = self.state.borrow(); (state.budget.clone(), state.handle.clone()) };
@@ -288,7 +313,16 @@ impl<'l, D: 'l> Hub<'l, D> {
             (rule, cgroup)
         };
         let list = self.marked(crate::budget::consumers(&cgroup));
-        if let Some(unit) = crate::budget::to_pause(rule, budget, &list) { self.pause_before_fence(&cgroup, &unit, &list); }
+        let before = std::mem::replace(&mut self.state.borrow_mut().sizes, list.iter().map(|c| (c.unit.clone(), c.current)).collect());
+        if let Some(unit) = crate::budget::to_pause(rule, budget, &list, &before) { self.pause_before_fence(&cgroup, &unit, &list); }
+        // The pressure has gone: this window's own pauses are lifted and the spared ones may be paused again later.
+        for unit in crate::budget::to_unpause(rule, budget, &list) {
+            if let Err(why) = crate::budget::pause_unit(&cgroup, &unit, false) { eprintln!("rustam: {unit} could not be resumed: {why}"); continue; }
+            self.set_mark(&unit, None);
+        }
+        if budget.current < rule.budget - rule.budget / 5 {
+            for c in list.iter().filter(|c| c.fence == crate::budget::Fence::Spared) { self.set_mark(&c.unit, None); }
+        }
         let Some(change) = crate::budget::changes(&crate::budget::hold(rule, &list), &list, budget.high) else { return };
         self.state.borrow_mut().holding = true;
         self.call(Call::Hold(cgroup, change));
@@ -528,6 +562,15 @@ impl<'l, D: 'l> Sessions<'l, D> {
         // Nothing waits for the bus here: the bus reader opens it on its thread and its news comes as `BusNews::Opened`
         // (`SessionEvent::UnitsReady`); the calls asked before that are kept until then.
         hub.state.borrow_mut().bus = Bus::Opening { first: true, queued: Vec::new() };
+        // The marks of the pauses before the fence, as an earlier window left them.
+        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(|run| PathBuf::from(run).join("rustam/fence")) {
+            let mut state = hub.state.borrow_mut();
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let Ok(unit) = entry.file_name().into_string() else { continue };
+                match fs::read_to_string(entry.path()).as_deref() { Ok("paused") => { state.fence_paused.insert(unit); } Ok("spared") => { state.spared.insert(unit); } _ => {} }
+            }
+            state.fence_dir = Some(dir);
+        }
         let (sender, receiver) = channel::channel();
         let units_hub = hub.clone();
         let units = UnitSource::new(handle, move |news| match news {
@@ -576,10 +619,7 @@ impl<'l, D: 'l> Sessions<'l, D> {
         let cgroup = watch.cgroup().ok_or("the memory budget is not watched")?;
         crate::budget::pause_unit(&cgroup, unit, on)?;
         // The owner resumes a child paused before the fence: it runs on to the fence and is not paused again (no loop).
-        if !on {
-            let mut state = self.hub.state.borrow_mut();
-            if state.fence_paused.remove(unit) { state.spared.insert(unit.to_owned()); }
-        }
+        if !on && self.hub.state.borrow().fence_paused.contains(unit) { self.hub.set_mark(unit, Some("spared")); }
         // Read once the loop is back: the caller may be the event handler itself.
         self.handle.insert_idle(move |_| watch.refresh());
         Ok(())
@@ -589,6 +629,9 @@ impl<'l, D: 'l> Sessions<'l, D> {
     /// unit's whole stop timeout holding its memory (p-mem-crit2 B5).
     pub fn stop_unit_named(&self, unit: &str) {
         let cgroup = self.hub.state.borrow().budget.as_ref().and_then(|watch| watch.cgroup());
+        // Stopping: never paused again, whatever it was (critic 4 B2).
+        self.hub.set_mark(unit, None);
+        self.hub.state.borrow_mut().stopping.insert(unit.to_owned());
         if let Some(cgroup) = cgroup { let _ = crate::budget::pause_unit(&cgroup, unit, false); }
         self.hub.call(Call::StopUnit(unit.to_owned()));
     }
