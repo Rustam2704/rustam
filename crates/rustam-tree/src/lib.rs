@@ -114,6 +114,12 @@ pub struct Stroke {
     pub color: Color,
     pub width: f32,
 }
+/// The ring of the shown focus on a node: its line, and how far out of the node's edge it stands (0: at the edge, inside).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ring {
+    pub stroke: Stroke,
+    pub outset: i32,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fills {
     pub normal: Color,
@@ -451,6 +457,8 @@ pub struct Item {
     pub dim: Option<Color>,
     pub hover_paints: bool,
     pub pressed_paints: bool,
+    /// The ring of the focus the keyboard walk put here (`TreeState::focus_visible`): drawn over the item's fill.
+    pub ring: Option<Ring>,
     /// A text leaf that ellipsizes and is wider than its content box: it is drawn cut, with "…".
     pub cut: bool,
 }
@@ -843,6 +851,7 @@ impl Context<'_> {
             dim: None,
             hover_paints: false,
             pressed_paints: false,
+            ring: None,
             cut: match &node.kind {
                 // With no width a text is not cut: its own size there is its whole width, the size the leaf is sized by (one
                 // measure for every width of a text that does not wrap). Before, a copy of its spans without the ellipsis was
@@ -1457,6 +1466,7 @@ impl Context<'_> {
                     dim: None,
                     hover_paints: tag == KindTag::ScrollThumb,
                     pressed_paints: false,
+                    ring: None,
                     cut: false,
                 });
             }

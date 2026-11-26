@@ -51,6 +51,11 @@ pub struct TreeState {
     pub hover: Option<Key>,
     pub pressed: Option<Key>,
     pub focus: Option<Key>,
+    /// The focus is shown (GTK's `:focus-visible`): the keyboard walk (Tab, Shift+Tab) moved it; a press of a pointer
+    /// button hides it again, and so does the owner of the keyboard when the walk loses it.
+    pub focus_visible: bool,
+    /// How the shown focus is drawn on its node; none: it is not drawn.
+    pub focus_ring: Option<Stroke>,
     pub capture: Option<Key>,
     pub overlays: Vec<OverlayId>,
     pub focus_fallback: Option<Key>,
@@ -382,6 +387,10 @@ impl TreeState {
         let chain = hit(laid, point);
         let mut out = self.outcome_at(laid, &chain);
         if pressed {
+            // A press of the pointer hides the focus the keyboard walk showed (GTK's `:focus-visible` goes on a click).
+            if std::mem::take(&mut self.focus_visible) {
+                out.changed = true;
+            }
             if chain.is_empty() {
                 if let Some(id) = self
                     .overlays
@@ -558,6 +567,7 @@ impl TreeState {
             (None, false) => 0,
         };
         self.focus = Some(stops[next]);
+        self.focus_visible = true;
         out.changed = true;
         out
     }
