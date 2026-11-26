@@ -115,6 +115,8 @@ pub struct Stats {
 #[derive(Clone, Copy, Default)]
 struct States {
     suspended: bool,
+    /// The window is the one in front (xdg-toplevel `activated`): what the content hears by `Content::front`.
+    activated: bool,
     maximized: bool,
     fullscreen: bool,
 }
@@ -122,6 +124,7 @@ impl States {
     fn from_flags(f: WindowState) -> Self {
         Self {
             suspended: f.contains(WindowState::SUSPENDED),
+            activated: f.contains(WindowState::ACTIVATED),
             maximized: f.contains(WindowState::MAXIMIZED),
             fullscreen: f.contains(WindowState::FULLSCREEN),
         }
@@ -166,6 +169,8 @@ pub struct Win {
     logical: Size,
     scale120: u32,
     states: States,
+    /// What the content was last told of `States::activated` (`None`: nothing yet).
+    front_told: Option<bool>,
     activation: Option<ActivationState>,
     configured: bool,
     rebuild: bool,
@@ -318,6 +323,13 @@ impl Win {
         self.rebuild_if_needed(now)?;
         let mut cx = Cx::with_text(self.text.clone(), self.scale120, now);
         self.content.wake(&mut cx);
+        // Whether the window is in front, once per change of the compositor's word (`configure`). Nothing is told before
+        // the window was first activated: the first configure of a new window says "not activated" before the activation
+        // comes (critic p-perm-crit B2: a notification flashed at every start while a session waited).
+        if self.configured && (self.states.activated || self.front_told.is_some()) && self.front_told != Some(self.states.activated) {
+            self.front_told = Some(self.states.activated);
+            self.content.front(self.states.activated);
+        }
         self.flush_events(&mut cx);
         if self.timer.is_some_and(|at| at <= now) {
             self.timer = None;
@@ -1084,6 +1096,7 @@ pub fn run(
         logical: start_size,
         scale120: 120,
         states: States::default(),
+        front_told: None,
         activation,
         configured: false,
         rebuild: true,

@@ -9,6 +9,7 @@
 pub mod glow;
 pub mod icon;
 pub mod item;
+pub mod notify;
 
 use std::{cell::RefCell, path::PathBuf, rc::{Rc, Weak}, time::Instant};
 
@@ -20,6 +21,7 @@ use calloop::{
 
 pub use glow::{Glow, Motion};
 pub use icon::{AppState, Picture, strongest};
+pub use notify::Notifier;
 
 use glow::until_change;
 use icon::{APP_ID, Painter, SIDE};

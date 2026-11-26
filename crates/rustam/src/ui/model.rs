@@ -89,6 +89,13 @@ impl ScreenRef {
     pub fn with_font_scale(self, font_scale: f64) -> Self { Self { font_scale, ..self } }
 }
 
+/// A rustam session's program waits for the owner to allow a tool: Claude Code says so itself, `state=blocked:kind=permission`
+/// of its OSC 7501 with the request in `msg` ("approve Bash: kill …"), and says the next state the moment the prompt is gone —
+/// allowed, refused or Esc (seen live 26.11, `work/2026-11-26-permission/reports/p-perm.md`). `what` is the request in words,
+/// `order` the place of the ask among those of this window's life: a lower one began to wait earlier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionAsk { pub what: String, pub order: u64 }
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BgRow {
     pub id: u64,
@@ -127,6 +134,9 @@ pub struct Model {
     /// Claude Code's title of each row that is shown by a name (`SessionMeta::titled`), by the row's id: the row's
     /// tooltip and the reader's head show it under the name.
     pub titles: HashMap<u64, String>,
+    /// The rustam sessions whose program waits for the owner to allow a tool, by session id (`data::permission_ask`): the
+    /// red strip over the window, the red mark of their rows, the desktop notification (`permission.rs`).
+    pub permission: std::collections::BTreeMap<String, PermissionAsk>,
 }
 
 pub const RECENT: usize = 8;

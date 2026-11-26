@@ -228,6 +228,8 @@ pub trait Content {
     /// The window's logical size, told before `resize` while the window is neither maximized nor fullscreen (the size the
     /// owner can leave it at).
     fn floating_size(&mut self, _logical: Size, _cx: &mut Cx) {}
+    /// Whether the window is the one in front (the compositor's `activated`), told once per change.
+    fn front(&mut self, _front: bool) {}
     /// The window is closing (its loop has ended): the last chance to write what the content keeps.
     fn close(&mut self) {}
 }

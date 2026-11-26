@@ -356,7 +356,7 @@ fn session_rail_entries(model: &Model, state: &ViewState) -> Vec<(f32, Node)> {
     let place = |key: Key, h: f32| { let mut n = Node::new(key, Kind::Row); n.size.w = fill(); n.size.h = fixed(h); (h, n) };
     let tall = |mut n: Node| { n.size.h = fixed(SESSION_ROW_H); (SESSION_ROW_H, n) };
     let mut out = vec![place(Key::from_text("overview"), OVERVIEW_ROW_H)];
-    let letters = |s: &SessionRow| tall(super::ask::with_row_badge(rail_letters(session_key(s.id), &s.name, s.status, state.selected_session == Some(s.id)), asks_of(state, s)));
+    let letters = |s: &SessionRow| tall(super::permission::with_row_mark(super::ask::with_row_badge(rail_letters(session_key(s.id), &s.name, s.status, state.selected_session == Some(s.id)), asks_of(state, s)), super::permission::asks(model, s.terminal.as_deref())));
     let (open, saved, delegates) = column_groups(model, state);
     out.push((HEAD_H, open_band()));
     out.extend(open.into_iter().map(letters));
@@ -487,7 +487,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         if !model.titles.contains_key(&s.id) { item.behave.tooltip_when_cut = Some(session_key(s.id).child_text("title")); }
         let (h, shaped) = with_time(session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H), &s.time);
         let shaped = (h, super::memory::with_row_mark(shaped, s.terminal.as_deref().and_then(|id| state.memory.row_mark(id))));
-        (shaped.0, super::ask::with_row_badge(shaped.1, asks_of(state, s)))
+        (shaped.0, super::permission::with_row_mark(super::ask::with_row_badge(shaped.1, asks_of(state, s)), super::permission::asks(model, s.terminal.as_deref())))
     };
     // "Open" is there always, with nothing under it too, as "Sessions" below (the old hub's `workspace.rs:402` puts its
     // band before it looks at the tabs).
