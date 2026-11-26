@@ -70,7 +70,9 @@ pub enum Refresh {
 /// What the header of the reader says of its row (made by `Ui::reader_head` from the model).
 /// `running`: a tab of this window runs the conversation now (the message goes into that session's input box).
 pub struct Head { pub(super) title: String, /// Claude Code's title of a conversation shown by a name: the first part of the line under the name.
-    pub(super) claude_title: Option<String>, pub(super) cwd: String, pub(super) resumable: bool, pub(super) running: bool }
+    pub(super) claude_title: Option<String>, pub(super) cwd: String, pub(super) resumable: bool, pub(super) running: bool,
+    /// «Reports» of the session that ran the conversation, while it has reports (`report.rs`): it stands in the bar.
+    pub(in crate::ui) buttons: Vec<rustam_tree::Node> }
 
 /// The reader of the window: at most one conversation open, the reader tabs not shown, and the way its reading comes to the loop.
 #[derive(Default)]
