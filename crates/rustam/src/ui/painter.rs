@@ -6,7 +6,7 @@ use rustam_tree::{AnimSpec, Color, ImageSource, ImageSpec, Key, Painter, RectPx,
 use super::icons::{Cache as Icons, Picture as IconPicture};
 use super::reader::Thumbs;
 use super::text::{LaidTexts, layout, rgba};
-use super::usage::{Picture, RING_ASSET};
+use super::usage::{Picture, is_ring};
 
 pub fn app_rect(r: RectPx) -> Rect { Rect::new(r.x, r.y, r.right(), r.bottom()) }
 pub fn tree_rect(r: Rect) -> RectPx { RectPx { x: r.x0, y: r.y0, w: r.width(), h: r.height() } }
@@ -158,7 +158,7 @@ impl Painter for CanvasPainter<'_, '_> {
     }
     fn image(&mut self, rect: RectPx, spec: &ImageSpec, opacity: f32) {
         let clip = self.clip().intersect(app_rect(rect));
-        if spec.source == ImageSource::Raster(RING_ASSET) {
+        if is_ring(&spec.source) {
             // The ring is a picture made from the data (see `usage.rs`); it is blended pixel by pixel, centred in its leaf.
             let side = rect.w.min(rect.h).max(1);
             let Some(pixmap) = self.ring.as_mut().and_then(|ring| ring.pixmap(side as u32)) else { return };
