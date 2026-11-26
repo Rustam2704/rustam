@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use calloop::LoopHandle;
-use rustam_data::report::{self as store, Report, ReportChange, ReportWatch, Section};
+use rustam_data::report::{self as store, Job, Origin, Report, ReportChange, ReportWatch, Scanner, Section, Worker};
 use rustam_tree::{Align, AxisRule, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Stroke, Wrap};
 use super::Ui;
 use super::gallery::Gallery;
@@ -73,63 +73,80 @@ pub struct Reports {
     links: RefCell<HashMap<Key, String>>,
     /// The selection of the panel's text (`read_select.rs`); the panel names its texts to it as it is made.
     pub(super) select: ReadSelect,
-    /// The Claude Code conversation each session with reports ran, as its journal says (the session writes the record
-    /// `claude-session` once, when it learns the id): asked once per session while a reader is open; `None` while the
-    /// answer is awaited or when the journal has none.
-    conversations: HashMap<String, Option<String>>,
-    inbox: Rc<RefCell<Vec<ReportChange>>>,
+    /// What the journal says of a session whose reports lack their origin (the conversation it ran, the folder it ran
+    /// in): asked once per session; `None` while the answer is awaited. Only for reports written before they carried
+    /// their origin, while the journal still has the session.
+    journal: HashMap<String, Option<(Option<String>, Option<String>)>>,
+    /// The reports whose completed origin was sent to the worker this run (each is sent once).
+    completing: BTreeSet<(String, String)>,
+    /// The sessions with a report whose origin the window has not completed yet.
+    unchecked: BTreeSet<String>,
+    /// The reads the worker gave back since the loop last took them.
+    inbox: Rc<RefCell<Vec<store::Read>>>,
+    /// The store's worker (`report_attach`): it reads, marks, removes and writes origins off the window's loop.
+    worker: Option<Worker>,
+    /// Without a worker (the window not attached to a loop: tests, the sample) the same jobs are done in place.
+    local: Option<RefCell<Scanner>>,
     watch: Option<ReportWatch<'static, Win>>,
     opener: Option<Opener>,
 }
 
 impl Reports {
-    pub fn set_root(&mut self, root: Option<PathBuf>) { self.root = root; }
-    /// Read the session's reports again; the ids of the new ones.
-    fn reread(&mut self, session: &str) -> Vec<String> {
-        let Some(root) = self.root.clone() else { return Vec::new() };
-        let (fresh, bad) = store::read_reports(&root, session);
-        for line in bad { eprintln!("rustam: reports: skipped {line}"); }
-        let old: BTreeSet<String> = self.list(session).iter().map(|r| r.id.clone()).collect();
-        let news: Vec<String> = fresh.iter().filter(|r| !old.contains(&r.id)).map(|r| r.id.clone()).collect();
+    pub fn set_root(&mut self, root: Option<PathBuf>) { self.local = root.clone().map(|r| RefCell::new(Scanner::new(r))); self.root = root; }
+    /// A job for the store: to the worker, or done in place without one.
+    fn job(&self, job: Job) {
+        if let Some(worker) = &self.worker { worker.send(job); return; }
+        if let Some(local) = &self.local { local.borrow_mut().run(job, &mut |read| self.inbox.borrow_mut().push(read)); }
+    }
+    /// A session's reports as the worker read them; the ids of the new ones (none for a read of the window's start). A
+    /// report never becomes unread: the window's mark stands over a read made before the worker wrote it.
+    fn apply(&mut self, read: store::Read) -> Vec<String> {
+        let store::Read { session, reports: mut fresh, start } = read;
+        let old: BTreeMap<String, bool> = self.list(&session).iter().map(|r| (r.id.clone(), r.read)).collect();
+        for r in &mut fresh { r.read |= old.get(&r.id).copied().unwrap_or(false); }
+        let news: Vec<String> = if start { Vec::new() } else { fresh.iter().filter(|r| !old.contains_key(&r.id)).map(|r| r.id.clone()).collect() };
         let ids: BTreeSet<&str> = fresh.iter().map(|r| r.id.as_str()).collect();
-        self.flipped.retain(|(id, _)| ids.contains(id.as_str()) || !old.contains(id));
-        self.expanded.retain(|id| ids.contains(id.as_str()) || !old.contains(id));
-        if fresh.is_empty() { self.lists.remove(session); } else { self.lists.insert(session.to_owned(), fresh); }
+        self.flipped.retain(|(id, _)| ids.contains(id.as_str()) || !old.contains_key(id));
+        self.expanded.retain(|id| ids.contains(id.as_str()) || !old.contains_key(id));
+        if fresh.iter().any(|r| !r.input.origin.as_ref().is_some_and(|o| o.checked)) { self.unchecked.insert(session.clone()); } else { self.unchecked.remove(&session); }
+        if fresh.is_empty() { self.lists.remove(&session); } else { self.lists.insert(session, fresh); }
         news
     }
-    fn reread_all(&mut self) -> Vec<(String, Vec<String>)> {
-        let Some(root) = self.root.clone() else { return Vec::new() };
-        let mut names: BTreeSet<String> = store::sessions(&root).into_iter().collect();
-        names.extend(self.lists.keys().cloned());
-        names.into_iter().map(|s| { let news = self.reread(&s); (s, news) }).collect()
-    }
     fn list(&self, session: &str) -> &[Report] { self.lists.get(session).map_or(&[], Vec::as_slice) }
-    /// The journal's answer for a session: the conversation it ran. True when it is news.
-    pub(super) fn learn(&mut self, session: &str, conversation: Option<String>) -> bool {
-        let known = self.conversations.get(session);
-        if conversation.is_none() && known.is_some() || known == Some(&conversation) { return false; }
-        self.conversations.insert(session.to_owned(), conversation);
+    /// The journal's answer for a session: the conversation it ran and the folder it ran in. True when it is news.
+    pub(super) fn learn(&mut self, session: &str, conversation: Option<String>, cwd: Option<String>) -> bool {
+        if !self.journal.contains_key(session) && !self.lists.contains_key(session) { return false; }
+        let answer = Some((conversation, cwd));
+        if self.journal.get(session) == Some(&answer) { return false; }
+        self.journal.insert(session.to_owned(), answer);
         true
+    }
+    /// The conversation a report was written in: its origin's, else the journal's for its session.
+    fn conversation_of<'a>(&'a self, report: &'a Report) -> Option<&'a str> {
+        report.input.origin.as_ref().and_then(|o| o.conversation.as_deref())
+            .or_else(|| self.journal.get(&report.session).and_then(|j| j.as_ref()).and_then(|(c, _)| c.as_deref()))
     }
     /// The session with reports that ran `conversation`; of several, the one with the newest report.
     fn of_conversation(&self, conversation: &str) -> Option<&str> {
-        self.lists.iter().filter(|(s, _)| self.conversations.get(*s).is_some_and(|c| c.as_deref() == Some(conversation)))
+        self.lists.iter().filter(|(_, list)| list.iter().any(|r| self.conversation_of(r) == Some(conversation)))
             .max_by(|a, b| a.1.last().map(|r| &r.id).cmp(&b.1.last().map(|r| &r.id))).map(|(s, _)| s.as_str())
     }
     /// The session has a report the owner has not seen.
     pub fn unread(&self, session: &str) -> bool { self.list(session).iter().any(|r| !r.read) }
     pub fn open_for(&self, session: &str) -> bool { self.opened.contains(session) }
     /// The panel showed the session's reports: each is marked read, in memory and on disk.
+    /// The marks are written by the worker: the window does not wait for the disk.
     pub(super) fn mark_read(&mut self, session: &str) {
-        let root = self.root.clone();
+        let mut ids = Vec::new();
         for report in self.lists.get_mut(session).into_iter().flatten().filter(|r| !r.read) {
             report.read = true;
-            if let Some(root) = &root && let Err(e) = store::mark_read(root, session, &report.id) { eprintln!("rustam: reports: mark {session}/{}: {e}", report.id); }
+            ids.push(report.id.clone());
         }
+        if !ids.is_empty() { self.job(Job::Mark(session.to_owned(), ids)); }
     }
-    /// «×» of a report: it goes with its files.
+    /// «×» of a report: it goes with its files (removed by the worker).
     fn remove(&mut self, session: &str, id: &str) {
-        if let Some(root) = &self.root && let Err(e) = store::remove_report(root, session, id) { eprintln!("rustam: reports: remove {session}/{id}: {e}"); }
+        self.job(Job::Remove(session.to_owned(), id.to_owned()));
         if let Some(list) = self.lists.get_mut(session) { list.retain(|r| r.id != id); if list.is_empty() { self.lists.remove(session); } }
         self.flipped.retain(|(r, _)| r != id);
         self.expanded.remove(id);
@@ -520,29 +537,34 @@ pub(super) enum Right { Questions, Reports }
 impl Ui {
     /// Where the reports are (`<state>/rustam/report`, from `main`); without it the window has no reports.
     pub fn set_report_root(&mut self, root: Option<PathBuf>) { self.reports.set_root(root); }
-    /// Join the loop: the root is made, watched, and read once.
+    /// Join the loop: the root is made and watched, the store's worker starts and reads it once. Every read after this is
+    /// the worker's (the watch's changes go to it straight): the window's loop only takes what it read
+    /// (`take_reports`).
     pub(super) fn report_attach(&mut self, handle: &LoopHandle<'static, Win>) {
         let Some(root) = self.reports.root.clone() else { return };
         if let Err(e) = std::fs::create_dir_all(&root) { eprintln!("rustam: reports: {}: {e}", root.display()); return; }
         let inbox = self.reports.inbox.clone();
-        match ReportWatch::new(handle, &root, move |change| inbox.borrow_mut().push(change)) {
+        let worker = match Worker::spawn(handle, root.clone(), move |read| inbox.borrow_mut().push(read)) {
+            Ok(worker) => worker,
+            Err(e) => { eprintln!("rustam: reports: worker: {e}"); return; }
+        };
+        let jobs = worker.sender();
+        match ReportWatch::new(handle, &root, move |change| { let _ = jobs.send(match change { ReportChange::Session(s) => Job::Session(s), ReportChange::All => Job::All }); }) {
             Ok(watch) => self.reports.watch = Some(watch),
             Err(e) => eprintln!("rustam: reports: watch: {e}"),
         }
-        self.reports.reread_all();
+        worker.send(Job::Start);
+        self.reports.worker = Some(worker);
+        self.reports.local = None;
     }
     /// What the watch said since the loop last woke: the sessions named are read again; a new report opens the panel of
     /// its session (the questions stay over it while they are open), and one for another session says so in a toast.
     pub(super) fn take_reports(&mut self, cx: &mut Cx) {
-        let changes = std::mem::take(&mut *self.reports.inbox.borrow_mut());
-        if changes.is_empty() { return; }
+        let reads = std::mem::take(&mut *self.reports.inbox.borrow_mut());
+        if reads.is_empty() { return; }
         let mut news = Vec::new();
-        for change in changes {
-            match change {
-                ReportChange::Session(s) => { let n = self.reports.reread(&s); news.push((s, n)); }
-                ReportChange::All => news.extend(self.reports.reread_all()),
-            }
-        }
+        for read in reads { let session = read.session.clone(); let n = self.reports.apply(read); news.push((session, n)); }
+        self.report_origins();
         let shown = super::view::selected_terminal(&self.model, &self.state).map(str::to_owned);
         for (session, ids) in news.into_iter().filter(|(_, ids)| !ids.is_empty()) {
             self.reports.opened.insert(session.clone());
@@ -599,14 +621,39 @@ impl Ui {
         let conversation = self.model.sessions.iter().find(|s| s.id == row)?.claude.as_deref()?;
         self.reports.of_conversation(conversation)
     }
-    /// While a reader is open: the journal is asked once for each session with reports which conversation it ran (by the
-    /// client's worker; the answer comes as `SessionEvent::Journal` and `Reports::learn` keeps it).
-    pub(super) fn report_links(&mut self) {
-        if self.reader.row().is_none() { return; }
-        let unknown: Vec<String> = self.reports.lists.keys().filter(|s| !self.reports.conversations.contains_key(*s)).cloned().collect();
-        for session in unknown {
-            self.reports.conversations.insert(session.clone(), None);
-            self.read_journal(&session);
+    /// Before each layout: the origin of each report that lacks it is completed once and written into its file by the
+    /// worker (the report store is its own index). From the session's live tab: its conversation and its project's
+    /// folder; from its journal (asked once, by the client's worker; the answer comes as `SessionEvent::Journal` and
+    /// `Reports::learn` keeps it) when the tab is gone: the conversation it ran and the folder it ran in. A journal with
+    /// nothing of the session leaves the missing fields missing; the origin is checked all the same, never asked again.
+    pub(super) fn report_links(&mut self) { self.report_origins(); }
+    fn report_origins(&mut self) {
+        if self.reports.unchecked.is_empty() { return; }
+        let sessions: Vec<String> = self.reports.unchecked.iter().cloned().collect();
+        for session in sessions {
+            let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str()));
+            let from_tab = row.map(|row| (row.claude.clone(), self.model.projects.iter().find(|p| p.id == row.project_id).map(|p| p.dir.to_string_lossy().into_owned())));
+            let known = match from_tab {
+                Some(known) => known,
+                None => match self.reports.journal.get(&session) {
+                    Some(Some(answer)) => answer.clone(),
+                    Some(None) => continue,
+                    None => { self.reports.journal.insert(session.clone(), None); self.read_journal(&session); continue; }
+                },
+            };
+            let todo: Vec<(String, Origin)> = self.reports.list(&session).iter()
+                .filter(|r| !r.input.origin.as_ref().is_some_and(|o| o.checked) && !self.reports.completing.contains(&(session.clone(), r.id.clone())))
+                .map(|r| {
+                    let had = r.input.origin.clone().unwrap_or_default();
+                    (r.id.clone(), Origin { session: session.clone(), conversation: had.conversation.or_else(|| known.0.clone()), project: had.project.or_else(|| known.1.clone()), checked: true })
+                }).collect();
+            for (id, origin) in todo {
+                // In memory at once (the reader and «From closed tabs» go by it); on disk by the worker.
+                if let Some(r) = self.reports.lists.get_mut(&session).and_then(|l| l.iter_mut().find(|r| r.id == id)) { r.input.origin = Some(origin.clone()); }
+                self.reports.completing.insert((session.clone(), id.clone()));
+                self.reports.job(Job::Origin(session.clone(), id, origin));
+            }
+            self.reports.unchecked.remove(&session);
         }
     }
     /// «Questions» and «Reports»: the first items of the bar's icon flow, each an item of its own, so in a bar too narrow
@@ -809,7 +856,7 @@ impl Ui {
                     Err(e) => { eprintln!("rustam: script: report-show {}: {e}", path.display()); return (0, 0); }
                 };
                 if let Err(e) = store::write_report(&root, &session, &input, std::time::SystemTime::now()) { eprintln!("rustam: script: report-show: {e}"); return (0, 0); }
-                self.reports.inbox.borrow_mut().push(ReportChange::Session(session.clone()));
+                self.reports.job(Job::Session(session.clone()));
                 self.take_reports(cx);
                 true
             }
@@ -840,7 +887,7 @@ mod tests {
 
     type Opened = Rc<RefCell<Vec<String>>>;
     fn section(heading: &str, open: bool) -> Section { Section { heading: heading.into(), open, text: Some("See https://example.org/a, and /tmp/x.log.".into()), list: vec!["one ~/notes.txt".into(), "two".into()], table: Some(Table { head: vec!["Name".into(), "Value".into()], rows: vec![vec!["a".into(), "1".into()], vec!["b".into(), "/etc/hosts".into()]] }), images: Vec::new() } }
-    fn input(title: &str) -> Input { Input { title: title.into(), summary: Some("All done.".into()), sections: vec![section("Open part", true), section("Folded part", false)] } }
+    fn input(title: &str) -> Input { Input { title: title.into(), summary: Some("All done.".into()), sections: vec![section("Open part", true), section("Folded part", false)], origin: None } }
     /// The rig's window with report and ask roots of its own, session 1 ("s1") shown, "s4" (a shell) in the column, and
     /// the links it opens recorded.
     fn window(name: &str) -> (Rig, PathBuf, Opened) {
@@ -861,7 +908,7 @@ mod tests {
     }
     fn report(r: &mut Rig, root: &std::path::Path, session: &str, input: &Input) -> String {
         let id = store::write_report(root, session, input, SystemTime::now()).unwrap();
-        r.ui.reports.inbox.borrow_mut().push(ReportChange::Session(session.into()));
+        r.ui.reports.job(Job::Session(session.into()));
         r.ui.take_reports(&mut r.cx);
         id
     }
@@ -1164,7 +1211,6 @@ mod tests {
     #[test]
     fn the_reader_of_a_conversation_shows_the_reports_of_the_session_that_ran_it() {
         let (mut r, root, _) = window("report-reader");
-        let id = report(&mut r, &root, "gone-1", &input("From a closed tab"));
         let asked: Opened = Opened::default();
         let log = asked.clone();
         r.ui.link.hooks.journal = Box::new(move |session| {
@@ -1172,6 +1218,11 @@ mod tests {
             Ok(Some(rustam_client::journal::SessionRecord { id: session.into(), started: None, program: None, cwd: None, launch_name: None, pid: None,
                 claude_session_id: (session == "gone-1").then(|| "c-read".to_owned()), state: None, alive: None, ended: None, last_screen: None }))
         });
+        // An old report, without its origin: the window asks the journal once and writes what it says into the report.
+        let id = report(&mut r, &root, "gone-1", &input("From a closed tab"));
+        r.ui.report_links();
+        let origin = store::read_reports(&root, "gone-1").0[0].input.origin.clone();
+        assert_eq!(origin, Some(Origin { session: "gone-1".into(), conversation: Some("c-read".into()), project: None, checked: true }), "the link is in the report now");
         let mut model = r.ui.model.clone();
         let saved = |id: u64, conversation: &str| SessionRow { id, name: format!("saved {id}"), terminal: None, live: false, card: None, own: None,
             claude: Some(conversation.into()), transcript: Some(PathBuf::from(format!("/nowhere/{conversation}.jsonl"))), ..model.sessions[0].clone() };
@@ -1197,9 +1248,9 @@ mod tests {
         use crate::app::{Board, Content};
         use crate::wl::input::Modifiers;
         let (mut r, root, _) = window("report-one-selection");
-        report(&mut r, &root, "gone-1", &input("Selected first"));
         r.ui.link.hooks.journal = Box::new(|session| Ok(Some(rustam_client::journal::SessionRecord { id: session.into(), started: None, program: None, cwd: None,
             launch_name: None, pid: None, claude_session_id: Some("c-read".into()), state: None, alive: None, ended: None, last_screen: None })));
+        report(&mut r, &root, "gone-1", &input("Selected first"));
         let mut model = r.ui.model.clone();
         model.sessions.push(SessionRow { id: 7, name: "saved".into(), terminal: None, live: false, card: None, own: None, claude: Some("c-read".into()),
             transcript: Some(PathBuf::from("/nowhere/c-read.jsonl")), ..model.sessions[0].clone() });

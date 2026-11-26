@@ -5,9 +5,17 @@
 //! [`Input`]), `<session>/<id>.read` the empty mark of a report the owner has read. Files are written to a dotfile in
 //! the same folder and renamed into place, so a reader sees a whole file or none, and dotfiles are never reports.
 //! The same title sent again is a new report: the folder is the history.
-use std::{ffi::OsString, fs, io, path::{Path, PathBuf}, time::SystemTime};
+//!
+//! A report carries where it came from ([`Origin`]): the rustam session and the Claude Code conversation that wrote it,
+//! and the project the session ran in. `rustam-ctl report` writes what its caller knows; the window completes the rest
+//! once, from the session's tab or its journal, and marks it `checked`. So the store is its own index: who wrote a report
+//! is read from the report, not from the systemd journal, which rotates.
+//!
+//! The window reads the store on a worker thread ([`Worker`]): its loop gets each session's reports as an event, never
+//! reads a file itself. The worker keeps what it read ([`Scanner`]): a change reads only the files that changed.
+use std::{collections::{BTreeMap, HashMap}, ffi::OsString, fs, io, path::{Path, PathBuf}, sync::mpsc, time::SystemTime};
 
-use calloop::LoopHandle;
+use calloop::{channel, LoopHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -39,6 +47,23 @@ pub struct Section {
     pub images: Vec<String>,
 }
 
+/// Where a report came from. Every field but the session may be missing: a report written before there was an origin
+/// has none at all, a session without Claude Code has no conversation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    /// The rustam session that wrote it (its folder's name).
+    pub session: String,
+    /// The Claude Code conversation (`CLAUDE_CODE_SESSION_ID` of the caller), when it was one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<String>,
+    /// The folder of the project the session ran in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The window completed it (from the session's tab or its journal): what is missing now stays missing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checked: bool,
+}
+
 /// What `rustam-ctl report` takes and what a report's file holds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Input {
@@ -47,6 +72,8 @@ pub struct Input {
     pub summary: Option<String>,
     #[serde(default)]
     pub sections: Vec<Section>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,7 +102,11 @@ pub fn parse_input(bytes: &[u8]) -> Result<Input, String> {
         Some(v) => serde_json::from_value::<Vec<Value>>(v).map_err(|e| format!("\"sections\": {e}"))?,
     };
     let sections = sections.into_iter().enumerate().map(|(i, v)| section(i + 1, v)).collect::<Result<Vec<_>, _>>()?;
-    Ok(Input { title, summary, sections })
+    let origin = match map.remove("origin") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value::<Origin>(v).map_err(|e| format!("\"origin\": {e}"))?),
+    };
+    Ok(Input { title, summary, sections, origin })
 }
 
 fn section(n: usize, value: Value) -> Result<Section, String> {
@@ -123,29 +154,150 @@ pub fn write_report(root: &Path, session: &str, input: &Input, now: SystemTime) 
 }
 
 /// The reports of a session sorted by id, and a line `"<path>: <reason>"` for each file that is not a valid report.
-pub fn read_reports(root: &Path, session: &str) -> (Vec<Report>, Vec<String>) {
-    let (mut reports, mut log) = (Vec::new(), Vec::new());
-    let Ok(dir) = session_dir(root, session) else { return (reports, log) };
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return (reports, log),
-        Err(e) => { log.push(format!("{}: {e}", dir.display())); return (reports, log); }
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(id) = name.to_str().and_then(report_id) else { continue };
-        let path = entry.path();
-        match fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| parse_input(&bytes)) {
-            Ok(input) => {
-                let read = dir.join(format!("{id}{READ}")).exists();
-                reports.push(Report { session: session.into(), id: id.into(), input, read });
-            }
-            Err(reason) => log.push(format!("{}: {reason}", path.display())),
+pub fn read_reports(root: &Path, session: &str) -> (Vec<Report>, Vec<String>) { Scanner::new(root.to_path_buf()).session(session) }
+
+/// What tells a report file changed: its length and its modification time.
+type Stamp = (u64, Option<SystemTime>);
+
+/// The reader of the store that keeps what it read: each report file with its stamp, so the next read of a session reads
+/// only the files that are new or changed (an origin written into a report, a report rewritten) and lists the folder
+/// for the rest.
+pub struct Scanner { root: PathBuf, known: HashMap<String, BTreeMap<String, (Stamp, Input)>>, #[cfg(test)] pub reads: usize }
+
+impl Scanner {
+    pub fn new(root: PathBuf) -> Self { Self { root, known: HashMap::new(), #[cfg(test)] reads: 0 } }
+    /// The session's reports now, sorted by id, and a line `"<path>: <reason>"` for each file that is not a valid report.
+    pub fn session(&mut self, session: &str) -> (Vec<Report>, Vec<String>) {
+        let (mut reports, mut log) = (Vec::new(), Vec::new());
+        let Ok(dir) = session_dir(&self.root, session) else { return (reports, log) };
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => { self.known.remove(session); return (reports, log); }
+            Err(e) => { log.push(format!("{}: {e}", dir.display())); return (reports, log); }
+        };
+        let mut files: Vec<(String, Stamp)> = Vec::new();
+        let mut marks: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some(id) = name.strip_suffix(READ).filter(|id| !name.starts_with('.') && valid_session(id)) { marks.insert(id.to_owned()); continue; }
+            let Some(id) = report_id(name) else { continue };
+            let stamp = entry.metadata().map(|m| (m.len(), m.modified().ok())).unwrap_or((0, None));
+            files.push((id.to_owned(), stamp));
+        }
+        let old = self.known.remove(session).unwrap_or_default();
+        let mut now = BTreeMap::new();
+        for (id, stamp) in files {
+            let input = match old.get(&id) {
+                Some((was, input)) if *was == stamp => input.clone(),
+                _ => {
+                    #[cfg(test)] { self.reads += 1; }
+                    let path = dir.join(format!("{id}.json"));
+                    match fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| parse_input(&bytes)) {
+                        Ok(input) => input,
+                        Err(reason) => { log.push(format!("{}: {reason}", path.display())); continue; }
+                    }
+                }
+            };
+            now.insert(id, (stamp, input));
+        }
+        for (id, (_, input)) in &now {
+            reports.push(Report { session: session.into(), id: id.clone(), input: input.clone(), read: marks.contains(id) });
+        }
+        if !now.is_empty() { self.known.insert(session.to_owned(), now); }
+        log.sort();
+        (reports, log)
+    }
+    /// The sessions with a folder under the root and the ones read before (a folder that went has no reports now).
+    pub fn sessions(&self) -> Vec<String> {
+        let mut names: std::collections::BTreeSet<String> = sessions(&self.root).into_iter().collect();
+        names.extend(self.known.keys().cloned());
+        names.into_iter().collect()
+    }
+    /// Does a job; each session read is told to `out`.
+    pub fn run(&mut self, job: Job, out: &mut impl FnMut(Read)) {
+        let start = matches!(job, Job::Start);
+        match job {
+            Job::Start | Job::All => for session in self.sessions() { self.tell(&session, start, out); },
+            Job::Session(session) => self.tell(&session, false, out),
+            Job::Mark(session, ids) => for id in ids {
+                if let Err(e) = mark_read(&self.root, &session, &id) { eprintln!("rustam: reports: mark {session}/{id}: {e}"); }
+            },
+            Job::Remove(session, id) => if let Err(e) = remove_report(&self.root, &session, &id) { eprintln!("rustam: reports: remove {session}/{id}: {e}"); },
+            Job::Origin(session, id, origin) => if let Err(e) = write_origin(&self.root, &session, &id, origin) { eprintln!("rustam: reports: origin {session}/{id}: {e}"); },
         }
     }
-    reports.sort_by(|a, b| a.id.cmp(&b.id));
-    log.sort();
-    (reports, log)
+    fn tell(&mut self, session: &str, start: bool, out: &mut impl FnMut(Read)) {
+        let (reports, bad) = self.session(session);
+        for line in bad { eprintln!("rustam: reports: skipped {line}"); }
+        out(Read { session: session.to_owned(), reports, start });
+    }
+}
+
+/// What the window asks of the store's worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Job {
+    /// The window's start: every session is read.
+    Start,
+    /// Anything may have changed (the watch's queue overflowed, the root went): every session is read.
+    All,
+    /// The session's folder changed: it is read (only its changed files).
+    Session(String),
+    /// The owner saw these reports of the session.
+    Mark(String, Vec<String>),
+    /// The owner's «×» on a report.
+    Remove(String, String),
+    /// The window completed a report's origin.
+    Origin(String, String, Origin),
+}
+
+/// A session's reports as the worker read them; `start`: read at the window's start (not news).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Read { pub session: String, pub reports: Vec<Report>, pub start: bool }
+
+/// The store's worker: a thread that does the window's jobs one at a time, in their order, and gives each read back to
+/// the window's loop as an event.
+pub struct Worker { jobs: mpsc::Sender<Job> }
+
+impl Worker {
+    pub fn spawn<'l, D: 'l>(handle: &LoopHandle<'l, D>, root: PathBuf, mut on_read: impl FnMut(Read) + 'l) -> io::Result<Self> {
+        let (jobs, inbox) = mpsc::channel::<Job>();
+        let (sender, reads) = channel::channel::<Read>();
+        handle.insert_source(reads, move |event, _, _| if let channel::Event::Msg(read) = event { on_read(read) })
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        std::thread::Builder::new().name("reports".into()).spawn(move || {
+            let mut scanner = Scanner::new(root);
+            // The window gone, its end of the channel goes: the thread ends with the last job.
+            for job in inbox { scanner.run(job, &mut |read| { let _ = sender.send(read); }); }
+        })?;
+        Ok(Self { jobs })
+    }
+    pub fn send(&self, job: Job) { let _ = self.jobs.send(job); }
+    /// A sender for the watch's callback.
+    pub fn sender(&self) -> mpsc::Sender<Job> { self.jobs.clone() }
+}
+
+/// Writes the origin into the report's file (in its place, whole: a temp dotfile renamed over it). A report gone is not
+/// an error.
+pub fn write_origin(root: &Path, session: &str, id: &str, origin: Origin) -> io::Result<()> {
+    let dir = session_dir(root, session)?;
+    let id = checked_id(id)?;
+    let path = dir.join(format!("{id}.json"));
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut input = parse_input(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if input.origin.as_ref() == Some(&origin) { return Ok(()); }
+    input.origin = Some(origin);
+    let mut bytes = serde_json::to_vec_pretty(&input).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    let temp = dir.join(format!(".{id}.origin"));
+    write_synced(&temp, &bytes, false)?;
+    if let Err(e) = fs::rename(&temp, &path) { let _ = fs::remove_file(&temp); return Err(e); }
+    sync_dir(&dir);
+    Ok(())
 }
 
 /// Marks a report as read by the owner: an empty `<id>.read` next to it. Marking it again changes nothing.
@@ -193,7 +345,7 @@ mod tests {
     fn text(heading: &str, text: &str) -> Section {
         Section { heading: heading.into(), open: false, text: Some(text.into()), list: Vec::new(), table: None, images: Vec::new() }
     }
-    fn input() -> Input { Input { title: "Night run".into(), summary: None, sections: vec![text("What", "done")] } }
+    fn input() -> Input { Input { title: "Night run".into(), summary: None, sections: vec![text("What", "done")], origin: None } }
     fn at(millis: u64) -> SystemTime { UNIX_EPOCH + Duration::from_millis(millis) }
     fn names(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
@@ -216,7 +368,7 @@ mod tests {
             table: Some(Table { head: vec!["k".into(), "v".into()], rows: vec![vec!["1".into(), "2".into()], vec!["3".into(), "4".into()]] }),
             images: vec!["/tmp/shot.png".into()] });
         assert_eq!(parsed.sections[1].table.as_ref().unwrap().rows.len(), 2, "rows of unequal length without a head");
-        assert_eq!(parse_input(br#"{"title": "Only"}"#).unwrap(), Input { title: "Only".into(), summary: None, sections: Vec::new() });
+        assert_eq!(parse_input(br#"{"title": "Only"}"#).unwrap(), Input { title: "Only".into(), summary: None, sections: Vec::new(), origin: None });
         let bytes = serde_json::to_vec(&parsed).unwrap();
         assert_eq!(parse_input(&bytes).unwrap(), parsed, "what is written is read back");
     }
