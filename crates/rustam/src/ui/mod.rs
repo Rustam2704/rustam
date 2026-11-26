@@ -516,8 +516,10 @@ impl Ui {
         let (Some(_), Some(item)) = (&self.pane, self.laid.get(TERM_VIEW)) else { return false };
         let (r, p) = (item.rect, self.point(x, y));
         let inside = |r: RectPx| p.x >= r.x && p.x < r.right() && p.y >= r.y && p.y < r.bottom();
-        // The strip "Session ended" over the terminal's bottom takes the pointer for its buttons.
-        inside(r) && !self.laid.get(bar::ended_key()).is_some_and(|strip| inside(strip.rect))
+        // What is painted over the terminal takes the pointer for its buttons: the strip "Session ended" over its bottom,
+        // and the toast, which stands over the bottom of the work area — the terminal's own place when a tab is shown.
+        let over = [bar::ended_key(), toast::toast_key()];
+        inside(r) && !over.into_iter().any(|key| self.laid.get(key).is_some_and(|item| inside(item.rect)))
     }
     /// The tree of the window: the model's view, and over it the open menu, the toast and the dialog (in that order).
     /// `work` is the area the toast is centred over, ending above a reader composer when shown.
@@ -547,10 +549,11 @@ impl Ui {
         tree.children.extend(self.tip.branch(self.state.scale120));
         tree
     }
-    /// The work area of the last layout: the panel of the page shown there (an overview's or a terminal's "work-panel",
-    /// a conversation's "reader"); the whole window before there is one.
+    /// The work area of the last layout: the node of the page shown there — an overview's "work-panel", a conversation's
+    /// "reader", a tab's "work-column" (its bar over its terminal, or the strip "Session ended" under it), a bare terminal,
+    /// a dormant tab's or a foreign conversation's card; the whole window before there is one.
     fn work_rect(&self, laid: &Laid) -> RectPx {
-        ["work-panel", "reader"].into_iter().find_map(|panel| laid.get(Key::from_text(panel)))
+        ["work-panel", "reader", "work-column", "dead-card", "foreign-card"].into_iter().map(Key::from_text).chain([TERM_VIEW]).find_map(|page| laid.get(page))
             .map_or(RectPx { x: 0, y: 0, w: self.state.viewport.w, h: self.state.viewport.h }, |i| i.rect)
     }
     /// The composer is part of the work panel; its laid top edge is the toast's lower boundary on reader pages.
@@ -732,6 +735,18 @@ impl Ui {
         self.owner_chose();
         if !self.select_session(id, cx) { return (0, 0); }
         self.persist_tab(); self.sync_pane(true);
+        if self.pane.is_some() { self.focus_term = true; }
+        self.rebuild(cx)
+    }
+    /// The tab of the rustam session `session` shown, wherever its row is (the "Show" of a toast about that session, as
+    /// the questions it asked): its project is chosen first, then its row, as the owner's own choice (the terminal takes
+    /// the keyboard). `choose_session` alone stays in the shown project's column. Nothing when no row has that terminal.
+    pub(super) fn show_terminal(&mut self, session: &str, cx: &mut Cx) -> (usize, u64) {
+        let Some((project, id)) = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session)).map(|r| (r.project_id, r.id)) else { return (0, 0) };
+        self.owner_chose();
+        if self.select_project(project, cx) { self.persist_project(); }
+        if self.select_session(id, cx) { self.persist_tab(); }
+        self.sync_pane(true);
         if self.pane.is_some() { self.focus_term = true; }
         self.rebuild(cx)
     }
