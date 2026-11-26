@@ -690,7 +690,14 @@ impl Ui {
         self.report_prepare(session.as_deref());
         self.state.ask_open = open || self.reports.showing;
         self.right_least(session.as_deref(), cx);
-        let Some(session) = session.filter(|_| open) else { return };
+        self.column_least(cx);
+        // An open panel stands only where the window has room for it (`ViewState::room`); without room it is not shown
+        // and its reports are not read, the owner's open kept, so it stands again when the window is wide enough.
+        let stands = self.state.ask_stands();
+        self.questions.showing = open && stands;
+        self.reports.showing &= stands;
+        if let Some(s) = session.as_deref().filter(|_| self.reports.showing) { self.reports.mark_read(s); }
+        let Some(session) = session.filter(|_| open && stands) else { return };
         self.questions.own_mut(&session);
         let scale = self.state.scale120;
         let inner = self.state.shown_ask() - 2.0 * PAD - 2.0 * CARD_PAD - 2.0 * super::lines::PAD_X;
@@ -1402,9 +1409,46 @@ mod tests {
         assert_eq!(state.shown_ask(), MIN_WIDTH, "the panel at its least, the columns give");
         assert!(work(&state) >= WORK_LEAST - 1.0, "narrower: the columns give too ({})", work(&state));
         state.viewport.w = 650;
-        assert!(work(&state) >= WORK_LEAST - 1.0, "narrower still: the panel gives below its least ({})", work(&state));
+        assert!(!state.ask_stands(), "narrower still: no room for the panel at its least, it does not stand");
+        assert!(state.ask_open, "the owner's open is kept");
+        assert!(work(&state) >= crate::ui::columns::MIN_WORK - 1.0, "the work area keeps its least without the panel ({})", work(&state));
         state.ask_open = false;
         assert_eq!(state.shown_ask(), 0.0);
+    }
+
+    #[test]
+    fn without_room_the_open_panel_does_not_stand_its_buttons_stay_and_it_comes_back_and_nothing_is_measured_twice() {
+        let (mut r, root, _) = window("ask-no-room");
+        ask(&mut r, &root, "s1", &input());
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(divider_key()).is_some(), "a wide window: the panel stands");
+        // The bar's least is measured once: a layout that changes nothing of the bar does not measure it again.
+        r.ui.state.bar_least = 500.0;
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(r.ui.state.bar_least, 500.0, "not measured again");
+        // At 760 the columns at their least and the work area at 500 leave no room for the panel at its least.
+        r.ui.state.viewport.w = 760;
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(divider_key()).is_none() && r.ui.laid.get(panel_key()).is_none(), "the panel does not stand");
+        assert!(r.ui.state.ask_open && r.ui.questions.open_for("s1"), "the owner's open is kept");
+        let button = r.ui.laid.get(button_key()).expect("the button stays in the bar");
+        assert!(button.behave.disabled && button.behave.tooltip.as_deref().is_some_and(|t| t.starts_with("No room")), "{:?}", button.behave);
+        assert!(r.ui.state.column_least[1] > 0.0, "a narrow window measured the columns' least");
+        assert!(r.ui.state.work_width_px() >= 500, "the bar keeps its buttons and their dot: {}", r.ui.state.work_width_px());
+        let least = r.ui.state.column_least;
+        r.ui.state.column_least = [999.0, 999.0];
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(r.ui.state.column_least, [999.0, 999.0], "the same rows are not measured again");
+        r.ui.state.column_least = least;
+        // Wide again: the panel stands at the owner's width, the columns at theirs.
+        r.ui.state.viewport.w = 1405;
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(divider_key()).is_some(), "the panel comes back");
+        assert_eq!(r.ui.state.shown_ask(), WIDTH);
+        // Another scale changes the bar: it is measured again.
+        r.ui.state.scale120 = 240;
+        r.ui.rebuild(&mut r.cx);
+        assert_ne!(r.ui.state.bar_least, 500.0, "measured at the new scale");
     }
 
     #[test]
