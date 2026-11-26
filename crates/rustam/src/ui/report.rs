@@ -531,7 +531,7 @@ impl Ui {
                 many => format!("{} reports from {}", many.len().max(ids.len()), name.as_deref().unwrap_or(&session)),
             };
             // The button names the session, not a row: the row is found when it is pressed, in whatever project it is.
-            let button = name.is_some().then(|| { let session = session.clone(); super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui: &mut Ui, cx: &mut Cx| { ui.show_terminal(&session, cx); }) } });
+            let button = name.is_some().then(|| { let session = session.clone(); super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui: &mut Ui, cx: &mut Cx| { ui.show_panel(&session, cx); }) } });
             if self.toasts.push_topic(what, button, format!("report {session}"), cx.now()) { self.rebuild(cx); }
         }
         self.rebuild(cx);
@@ -551,15 +551,13 @@ impl Ui {
         let (questions, ask_button) = self.ask_parts();
         let Some(session) = self.questions.shown_session() else { return (questions, ask_button.into_iter().collect()) };
         let reports = self.reports.showing.then(|| self.reports.panel(session, self.state.shown_ask(), &self.gallery));
-        // An open panel the window has no room for (`ViewState::ask_stands`): its buttons say so.
-        let no_room = self.state.ask_open && !self.state.ask_stands();
-        let room = |buttons: Vec<Node>| if no_room { buttons.into_iter().map(super::view::without_room).collect() } else { buttons };
-        // A tab whose program ended asks nothing any more: its bar has «Reports» alone, while it has reports.
+        // A tab whose program ended asks nothing any more: its bar has «Reports» alone, while it has reports. An open panel
+        // the window had no room for keeps its buttons as they are: a click on one is the owner's asking, and it stands.
         if self.held_session() == Some(session) {
             let has = !self.reports.list(session).is_empty();
-            return (reports, room(has.then(|| button(self.reports.unread(session), self.reports.showing)).into_iter().collect()));
+            return (reports, has.then(|| button(self.reports.unread(session), self.reports.showing)).into_iter().collect());
         }
-        (questions.or(reports), room(self.right_buttons(session, ask_button)))
+        (questions.or(reports), self.right_buttons(session, ask_button))
     }
     /// The session whose program ended while its tab holds its last screen: the selected row stands for it (`view::holds`).
     pub(super) fn held_session(&self) -> Option<&str> {
@@ -612,7 +610,9 @@ impl Ui {
         if self.reports.showing {
             self.reports.opened.remove(&session);
         } else {
+            // Opened, or open where the window had no room for it: the click is the owner's asking, it stands.
             self.ask_close_for_reports(&session);
+            self.ask_insist(&session);
             self.reports.opened.insert(session);
         }
         true
