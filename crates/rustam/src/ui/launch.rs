@@ -258,6 +258,8 @@ impl Link {
     }
     #[cfg(test)]
     pub fn dead_sessions(&self) -> Vec<&str> { self.dead.iter().map(|d| d.tab.session.as_str()).collect() }
+    /// The conversation the dead tab `session` ran (its journal's last, else the file's): what its card's "Rename…" names.
+    pub(super) fn dead_conversation(&self, session: &str) -> Option<String> { self.dead.iter().find(|d| d.tab.session == session).and_then(Dead::resume_id) }
 }
 /// The stored row of a conversation in a project, when the store has its transcript: what the reader of the work area reads.
 fn reader_row<'a>(model: &'a Model, project_id: u64, conversation: &str) -> Option<&'a SessionRow> {
@@ -396,8 +398,9 @@ impl Ui {
             // The card of a tab whose program ended is named as its conversation, by the one rule (a "Rename…" of it, a
             // `/rename` in Claude Code), else by the name the tab was started with.
             let name = self.data.as_ref().map_or_else(|| dead.tab.launch_name.clone(), |data| data.tab_name(conversation.as_deref(), &dead.tab.launch_name));
+            let card = Card { title: name.clone(), ..dead.card(&self.settings.claude_bin) };
             model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name, subtitle: super::data::ENDED.into(),
-                live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(dead.card(&self.settings.claude_bin)), own: None, transcript: None, claude: None, foreign_pid: None });
+                live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(card), own: None, transcript: None, claude: None, foreign_pid: None });
         }
         self.order_tabs(model);
     }

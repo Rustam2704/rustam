@@ -63,7 +63,12 @@ pub fn reference_in(projects: &[Project], subject: Subject<'_>) -> Result<String
 
 impl Ui {
     /// The conversation id of a row of the session column (an open session knows it once Claude Code has told it).
-    pub(super) fn conversation_of(&self, id: u64) -> Option<String> { self.model.sessions.iter().find(|s| s.id == id).and_then(|s| s.claude.clone()) }
+    /// The conversation of the row `id`: its own, else, for the card of a tab whose program ended, the conversation that
+    /// tab ran (its "Rename…" names that conversation; its card shows the name, `Link::inject_dead`).
+    pub(super) fn conversation_of(&self, id: u64) -> Option<String> {
+        let row = self.model.sessions.iter().find(|s| s.id == id)?;
+        row.claude.clone().or_else(|| row.card.as_ref().and_then(|card| self.link.dead_conversation(&card.session)))
+    }
     /// The reference of `subject`: a window with data takes it from its loaded list (the rows of the window are made from
     /// that same list, so every row it is asked for is there); a window without data (a test) asks its hook.
     fn reference_for(&mut self, subject: Subject<'_>) -> Result<String, String> {

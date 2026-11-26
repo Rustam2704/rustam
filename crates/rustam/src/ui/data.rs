@@ -1894,10 +1894,14 @@ mod ui_tests {
         assert_eq!(name(&ui, "d1").as_deref(), Some("pinned-r4"), "(c) never named: the tab's name");
         assert_eq!(name(&ui, "a2").as_deref(), Some("rustam-10"), "(d) the ended tab's conversation: the tab's name, not \"title a2\"");
         assert!(ui.model.index.find("rustam-10").sessions.iter().any(|&(id, _)| id == stable_id("a2")), "(d) and the search finds it by it");
-        ui.data.as_mut().unwrap().named("c-9", "Owner card", Utc::now().timestamp_millis());
-        let model = ui.data.as_ref().unwrap().model_now();
-        ui.apply_model(model, &mut cx);
+        // "Rename…" of the card names the conversation its tab ran; the card's row and its head show it
+        let log = super::super::registry::tests::Log::default();
+        let sink_log = log.clone();
+        ui.registry = crate::ui::registry::Gate::granted(Box::new(move || Ok(Box::new(crate::ui::registry::tests::SendRec { log: sink_log.clone(), behind: Arc::default() }))));
+        ui.rename_conversation(crate::ui::menu::Target::Session(stable_id("d1")), "Owner card".into(), &mut cx);
         assert_eq!(name(&ui, "d1").as_deref(), Some("Owner card"), "(c) the card shows the name \"Rename…\" gave its conversation");
+        assert_eq!(row_of(&ui, stable_id("d1")).and_then(|r| r.card.as_ref().map(|c| c.title.clone())).as_deref(), Some("Owner card"), "(c) and its head");
+        assert_eq!(ui.data.as_ref().unwrap().hub_name("c-9").map(|(n, _)| n), Some("Owner card"), "written for the conversation of the tab");
     }
     #[test]
     fn a_tab_without_a_live_session_at_the_start_is_a_dead_row_with_a_card() {
