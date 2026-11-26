@@ -14,9 +14,9 @@ pub enum PropValue {
 
 const MIB: u64 = 1 << 20;
 
-/// The memory limits of the sessions, in bytes: what one session may use before it is throttled (`MemoryHigh`) and may
-/// push to swap (`MemorySwapMax`), and what all sessions together may (`app-rustam.slice`). Throttling, not killing: only
-/// the slice has a `MemoryMax`, as the last wall.
+/// The memory limits of the sessions, in bytes: what one session's program group (`job/`) may use before it is throttled
+/// (`memory.high`) and may push to swap (`memory.swap.max`), and what all sessions together may (`app-rustam.slice`).
+/// Throttling, not killing: only the slice has a `MemoryMax`, as the last wall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryLimits { pub session_high: u64, pub session_swap: u64, pub all_high: u64, pub all_max: u64, pub all_swap: u64 }
 impl MemoryLimits {
@@ -61,7 +61,6 @@ pub struct SessionUnit<'a> {
     pub inherited_env: &'a [(String, String)],
     /// Executable path followed by its arguments.
     pub command: &'a [String],
-    pub memory: &'a MemoryLimits,
 }
 
 pub fn session_properties(input: SessionUnit<'_>) -> Option<Vec<(String, PropValue)>> {
@@ -87,13 +86,11 @@ pub fn session_properties(input: SessionUnit<'_>) -> Option<Vec<(String, PropVal
         .into_iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
-    use PropValue::{Bool, Bytes, Micros, String as S, Strings};
+    use PropValue::{Bool, Micros, String as S, Strings};
     Some(vec![
         ("Type".into(), S("notify".into())),
         ("Slice".into(), S(names::SESSIONS_SLICE.into())),
         ("MemoryAccounting".into(), Bool(true)),
-        ("MemoryHigh".into(), Bytes(input.memory.session_high)),
-        ("MemorySwapMax".into(), Bytes(input.memory.session_swap)),
         ("Delegate".into(), Bool(true)),
         ("DelegateSubgroup".into(), S("main".into())),
         ("OOMPolicy".into(), S("continue".into())),
@@ -124,7 +121,6 @@ mod tests {
                 "--id".into(),
                 "abc123def456".into(),
             ],
-            memory: &MemoryLimits::for_machine(16 << 30, 8 << 30),
         })
         .unwrap();
         let get = |key| &props.iter().find(|(name, _)| name == key).unwrap().1;
@@ -136,9 +132,9 @@ mod tests {
         assert_eq!(get("TimeoutStopUSec"), &PropValue::Micros(5_000_000));
         assert_eq!(get("Slice"), &PropValue::String("app-rustam.slice".into()));
         assert_eq!(get("MemoryAccounting"), &PropValue::Bool(true));
-        assert_eq!(get("MemoryHigh"), &PropValue::Bytes(8 << 30));
-        assert_eq!(get("MemorySwapMax"), &PropValue::Bytes(2 << 30));
-        assert!(props.iter().all(|(name, _)| name != "MemoryMax"), "a session is throttled, not killed");
+        // The unit itself is never limited: the limit is its program group's (`job/`), set by the window, so the
+        // session process in `main/` stays quick while its program is throttled.
+        assert!(props.iter().all(|(name, _)| !name.starts_with("Memory") || name == "MemoryAccounting"), "{props:?}");
     }
     #[test]
     fn limits_of_a_machine() {

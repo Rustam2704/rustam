@@ -88,7 +88,8 @@ pub type Ticket = u64;
 /// A blocking call of the window, made on a worker thread (`Sessions` runs each on a thread of its own).
 #[derive(Debug, Clone)]
 pub enum Call { Start(Ticket, [String; 3], Box<SessionRequest>), Stop(String), Journal(String), Focus(Vec<u32>),
-    Limits(Vec<String>, MemoryLimits, Replace), SessionHigh(String, u64) }
+    /// The slice's limits; the sessions' own were set already on the loop (their results ride along to the answer).
+    Limits(MemoryLimits, Vec<(String, Result<(), String>)>) }
 impl Call {
     /// The call itself, on the window's bus connection; its answer is the event the window gets.
     fn run(self, connection: &Connection) -> SessionEvent {
@@ -97,8 +98,7 @@ impl Call {
             Call::Stop(id) => { let result = crate::units::stop_on(connection, &id); SessionEvent::Stopped(id, result) }
             Call::Journal(id) => { let result = crate::journal::read_session(&id); SessionEvent::Journal(id, result) }
             Call::Focus(pids) => SessionEvent::Focused(crate::focus::activate_window_on(&pids, Some(connection))),
-            Call::Limits(ids, limits, replace) => SessionEvent::LimitsSet(crate::memory::set_limits_on(connection, &ids, &limits, replace)),
-            Call::SessionHigh(id, bytes) => { let result = crate::memory::set_session_high_on(connection, &id, bytes); SessionEvent::HighSet(id, result) }
+            Call::Limits(limits, sessions) => SessionEvent::LimitsSet(crate::memory::set_slice_limits_on(connection, &limits).map(|()| sessions)),
         }
     }
     /// The answer a call gets when it cannot be made (its worker panicked, the bus could not be reached): an error, so
@@ -110,12 +110,11 @@ impl Call {
             Call::Journal(id) => SessionEvent::Journal(id, Err(why.into())),
             Call::Focus(_) => SessionEvent::Focused(Err(why.into())),
             Call::Limits(..) => SessionEvent::LimitsSet(Err(why.into())),
-            Call::SessionHigh(id, _) => SessionEvent::HighSet(id, Err(why.into())),
         }
     }
     /// Whether the call is made to the systemd manager (a start, a stop): it cannot be while the manager is off the bus.
     /// The journal is read from its files and a window is brought forward by its compositor: those go on meanwhile.
-    fn needs_manager(&self) -> bool { matches!(self, Call::Start(..) | Call::Stop(_) | Call::Limits(..) | Call::SessionHigh(..)) }
+    fn needs_manager(&self) -> bool { matches!(self, Call::Start(..) | Call::Stop(_) | Call::Limits(..)) }
 }
 /// How a call is sent off (a worker thread; a test keeps the calls and answers them when it likes).
 type Run<'l> = Rc<dyn Fn(Call) + 'l>;
@@ -165,6 +164,11 @@ struct State<'l, D> {
     /// The memory watch of the sessions' units (`Sessions` makes it; a hub of a test has none). Reads happen only on its
     /// inotify events and on a session's own news (`Hub::watch_memory`, `Hub::refresh_memory`).
     mem: Option<Rc<MemWatch<'l, D>>>,
+    /// The limits the main window asked for (`Sessions::set_limits`): a session seen later without a limit of its own
+    /// gets them when its watch starts (`watch_memory`). `None` in any other window: it limits nothing.
+    limits: Option<MemoryLimits>,
+    /// Sessions whose memory could not be followed: said once in the log, not at each of their news.
+    unwatched: HashSet<String>,
 }
 /// The handler lives apart from the state: it is called with the state released, so it may call `Sessions::get`.
 type Emit<'l> = Rc<RefCell<Box<dyn FnMut(SessionEvent) + 'l>>>;
@@ -185,9 +189,16 @@ fn watch_memory<'l, D: 'l>(state: &Rc<RefCell<State<'l, D>>>, id: &str, pid: Opt
     let Some(mem) = state.borrow().mem.clone() else { return };
     let cgroup = pid.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok())
         .and_then(|text| rustam_proto::unit::cgroup_of_unit(&text, &rustam_proto::names::session_unit(id)?));
-    match cgroup {
-        Some(cgroup) => { if let Err(e) = mem.watch(id, &cgroup) { eprintln!("rustam: memory of {id} is not watched: {e}"); } }
-        None => mem.unwatch(id),
+    let Some(cgroup) = cgroup else { mem.unwatch(id); return };
+    // A session without a limit of its own takes the main window's (a new one, one of `rustam-ctl run`, one started
+    // before there were limits); one the owner raised keeps its own.
+    if let Some(limits) = state.borrow().limits && crate::memory::job_high(&cgroup).is_none()
+        && let Err(e) = crate::memory::job_limits(&cgroup, limits.session_high, limits.session_swap) {
+        eprintln!("rustam: memory limit of {id} not set: {e}");
+    }
+    match mem.watch(id, &cgroup) {
+        Ok(()) => { state.borrow_mut().unwatched.remove(id); }
+        Err(e) => if state.borrow_mut().unwatched.insert(id.to_owned()) { eprintln!("rustam: memory of {id} is not watched: {e}"); },
     }
 }
 /// Open the observer connection of `id` unless there is one; the error is the caller's to report.
@@ -249,7 +260,7 @@ impl<D> Clone for Hub<'_, D> { fn clone(&self) -> Self { Self { state: self.stat
 impl<'l, D: 'l> Hub<'l, D> {
     fn new(handle: &LoopHandle<'l, D>, connect: Connect<'l, D>, on_event: impl FnMut(SessionEvent) + 'l) -> Self {
         let state = State { handle: handle.clone(), connect, conns: HashMap::new(), info: HashMap::new(), closing: HashSet::new(),
-            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, mem: None };
+            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, mem: None, limits: None, unwatched: HashSet::new() };
         Self { state: Rc::new(RefCell::new(state)), emit: Rc::new(RefCell::new(Box::new(on_event))) }
     }
     fn emit(&self, event: SessionEvent) { (self.emit.borrow_mut())(event); }
@@ -481,17 +492,48 @@ impl<'l, D: 'l> Sessions<'l, D> {
     pub fn start(&self, request: SessionRequest, ids: [String; 3]) -> Result<Ticket, StartError> { self.hub.start_as(request, ids) }
     /// Stop the unit of a session, without waiting: the answer is `SessionEvent::Stopped`.
     pub fn stop(&self, id: &str) { self.hub.call(Call::Stop(id.to_owned())); }
-    /// Set the memory limits of the sessions slice and, of the sessions in `ids`, those whose `MemoryHigh` `replace` names
-    /// (`MemoryHigh` and `MemorySwapMax`), without waiting: the answer is `SessionEvent::LimitsSet`.
-    pub fn set_limits(&self, ids: Vec<String>, limits: MemoryLimits, replace: Replace) { self.hub.call(Call::Limits(ids, limits, replace)); }
-    /// Set one session's `MemoryHigh`, without waiting: the answer is `SessionEvent::HighSet`.
-    pub fn set_session_high(&self, id: &str, bytes: u64) { self.hub.call(Call::SessionHigh(id.to_owned(), bytes)); }
+    /// Take `limits` as the sessions' limits (only the main window does): each session in `ids` whose program group's limit
+    /// `replace` names is held to them now (`memory::job_limits`: `job/`, never `rustam-session`'s `main/`), a session
+    /// seen later without a limit gets them when its watch starts, and the slice of all sessions gets its part over the
+    /// bus. The answer is `SessionEvent::LimitsSet` (the slice's result with each session's); the new readings come as
+    /// `SessionEvent::Memory`, read once the loop is back (a limit set is no event of the cgroup's).
+    pub fn set_limits(&self, ids: Vec<String>, limits: MemoryLimits, replace: Replace) {
+        let mem = { let mut state = self.hub.state.borrow_mut(); state.limits = Some(limits); state.mem.clone() };
+        let mut results = Vec::new();
+        if let Some(mem) = &mem {
+            for id in ids {
+                let Some(cgroup) = mem.cgroup(&id) else { continue };
+                if !replace.matches(crate::memory::job_high(&cgroup)) { continue; }
+                let result = crate::memory::job_limits(&cgroup, limits.session_high, limits.session_swap).map_err(|e| format!("{}: {e}", cgroup.display()));
+                results.push((id, result));
+            }
+            let read: Vec<String> = results.iter().filter(|(_, r)| r.is_ok()).map(|(id, _)| id.clone()).collect();
+            let mem = mem.clone();
+            self.handle.insert_idle(move |_| for id in read { mem.refresh(&id); });
+        }
+        self.hub.call(Call::Limits(limits, results));
+    }
+    /// Hold one session's program group to `bytes` now (`job/memory.high`). The answer, `SessionEvent::HighSet`, comes once
+    /// the loop is back, after the new reading (`SessionEvent::Memory`).
+    pub fn set_session_high(&self, id: &str, bytes: u64) {
+        let mem = self.hub.state.borrow().mem.clone();
+        let result = mem.as_ref().ok_or_else(|| "memory is not watched".to_string())
+            .and_then(|mem| mem.cgroup(id).ok_or_else(|| format!("no cgroup known for session {id}")))
+            .and_then(|cgroup| crate::memory::job_high_set(&cgroup, bytes).map_err(|e| format!("{}: {e}", cgroup.display())));
+        let (hub, id) = (self.hub.clone(), id.to_owned());
+        self.handle.insert_idle(move |_| {
+            if let (Some(mem), Ok(())) = (&mem, &result) { mem.refresh(&id); }
+            hub.emit(SessionEvent::HighSet(id, result));
+        });
+    }
     /// Freeze (`on`) or thaw the program of a session (its `job` group). Its news comes as `SessionEvent::Memory` (`frozen`).
     pub fn pause(&self, id: &str, on: bool) -> Result<(), String> {
         let mem = self.hub.state.borrow().mem.clone().ok_or("memory is not watched")?;
         let cgroup = mem.cgroup(id).ok_or_else(|| format!("no cgroup known for session {id}"))?;
         crate::memory::freeze(&cgroup, on).map_err(|e| format!("{}: {e}", cgroup.display()))?;
-        mem.refresh(id);
+        // Read once the loop is back: the caller may be the event handler itself.
+        let id = id.to_owned();
+        self.handle.insert_idle(move |_| mem.refresh(&id));
         Ok(())
     }
     /// The last reading of a session's memory.
@@ -664,7 +706,7 @@ mod tests {
     }
     fn request() -> SessionRequest {
         SessionRequest { program: vec!["bash".into()], project_dir: "/tmp".into(), launch_name: "t".into(), cols: 80, rows: 24, cell_w: 8, cell_h: 16,
-            colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, rename: false, prompt: None, fullscreen: false, claude: false, memory: rustam_proto::unit::MemoryLimits::for_machine(16 << 30, 8 << 30) }
+            colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, rename: false, prompt: None, fullscreen: false, claude: false }
     }
     fn first_id(calls: &Calls) -> String {
         match calls.borrow().first() { Some(Call::Start(_, ids, _)) => ids[0].clone(), other => panic!("{other:?}") }
@@ -830,15 +872,13 @@ mod tests {
         let (hub, events, _) = rig(&loop_.handle(), Vec::new());
         let calls = keep_calls(&hub);
         let limits = MemoryLimits::for_machine(16 << 30, 8 << 30);
-        hub.call(Call::SessionHigh("a".into(), 1 << 30));
-        hub.call(Call::Limits(vec!["a".into()], limits, Replace::Unlimited));
-        assert!(matches!(&calls.borrow()[..], [Call::SessionHigh(a, _), Call::Limits(ids, ..)] if a == "a" && ids == &["a".to_string()]));
+        hub.call(Call::Limits(limits, vec![("a".into(), Ok(()))]));
+        assert!(matches!(&calls.borrow()[..], [Call::Limits(_, done)] if done == &[("a".to_string(), Ok(()))]));
         hub.unit_event(UnitEvent::Lost("bus".into()));
-        hub.call(Call::SessionHigh("a".into(), 1 << 30));
-        hub.call(Call::Limits(Vec::new(), limits, Replace::Equal(5)));
-        assert_eq!(calls.borrow().len(), 2, "neither goes while the manager is away");
+        hub.call(Call::Limits(limits, Vec::new()));
+        assert_eq!(calls.borrow().len(), 1, "the slice's call does not go while the manager is away");
         loop_.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
-        assert!(matches!(&events.borrow()[1..], [SessionEvent::HighSet(a, Err(why)), SessionEvent::LimitsSet(Err(why2))] if a == "a" && why == AWAY && why2 == AWAY), "{:?}", events.borrow());
+        assert!(matches!(&events.borrow()[1..], [SessionEvent::LimitsSet(Err(why))] if why == AWAY), "{:?}", events.borrow());
     }
     #[test]
     fn while_the_manager_is_off_the_bus_its_calls_get_a_plain_answer_from_the_loop() {

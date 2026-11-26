@@ -228,12 +228,11 @@ mod tests {
         let inherited_env = vec![("PATH".into(), "/bin".into()), ("CLAUDE_SECRET".into(), "strip".into())];
         let props = rustam_proto::unit::session_properties(rustam_proto::unit::SessionUnit {
             id: "abc123def456", project_dir: "/tmp", launch_name: "test", inherited_env: &inherited_env, command: &command,
-            memory: &rustam_proto::unit::MemoryLimits::for_machine(16 << 30, 8 << 30),
         }).unwrap();
         let converted = dbus_properties(props).unwrap();
         let signatures: Vec<_> = converted.iter().map(|(name, value)| (name.as_str(), value.value_signature().to_string())).collect();
-        assert_eq!(signatures, vec![("Type", "s".into()), ("Slice", "s".into()), ("MemoryAccounting", "b".into()), ("MemoryHigh", "t".into()),
-            ("MemorySwapMax", "t".into()), ("Delegate", "b".into()), ("DelegateSubgroup", "s".into()),
+        assert_eq!(signatures, vec![("Type", "s".into()), ("Slice", "s".into()), ("MemoryAccounting", "b".into()),
+            ("Delegate", "b".into()), ("DelegateSubgroup", "s".into()),
             ("OOMPolicy", "s".into()), ("KillMode", "s".into()), ("TimeoutStopUSec", "t".into()),
             ("RuntimeDirectory", "as".into()), ("CollectMode", "s".into()), ("Restart", "s".into()),
             ("WorkingDirectory", "s".into()), ("Description", "s".into()), ("Environment", "as".into()), ("ExecStart", "a(sasb)".into())]);

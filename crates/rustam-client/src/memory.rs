@@ -4,10 +4,12 @@
 use calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction, RegistrationToken};
 use rustam_proto::{names, unit::{MemoryLimits, PropValue}};
 use std::{cell::{Cell, RefCell}, collections::{HashMap, VecDeque}, fs, io, os::fd::{AsRawFd, FromRawFd, OwnedFd}, path::{Path, PathBuf}, rc::Rc};
-use zbus::{blocking::{proxy::Builder, Connection, Proxy}, proxy::CacheProperties, zvariant::{OwnedObjectPath, OwnedValue}};
+use zbus::{blocking::{Connection, Proxy}, zvariant::OwnedValue};
 
-/// One reading of a unit's memory. The files are the unit's own (`<unit cgroup>/memory.*`: the session process and the
-/// program's `job` group together), except `frozen`, which is the program's group's (`job/cgroup.freeze`).
+/// One reading of a session's memory. The limit is the program's group's (`job/`: the program and all its children —
+/// `rustam-session` in `main/` is never held by it), so `current`, `high`, `swap`, `swap_max` and `stall_pct` are `job`'s
+/// once the unit gives its children the memory controller (`job_limits`); before that (a unit nobody limited yet) they are
+/// the unit's. The counters are the unit's `memory.events`, which counts its children's events too.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct MemState {
     pub current: u64,
@@ -61,21 +63,28 @@ impl MemState {
     /// Read the unit's files. `memory.current` must be there (a unit without memory accounting is an error); a file the
     /// kernel does not give (`memory.pressure` without PSI) reads as nothing.
     pub fn read(cgroup: &Path) -> io::Result<Self> {
-        let file = |name: &str| fs::read_to_string(cgroup.join(name));
+        let unit = |name: &str| fs::read_to_string(cgroup.join(name));
+        // `job`'s own files exist only once the unit hands the memory controller down (`job_limits`).
+        let held = if cgroup.join("job/memory.high").exists() { cgroup.join("job") } else { cgroup.to_owned() };
+        let file = |name: &str| fs::read_to_string(held.join(name));
         let optional = |name: &str| match file(name) {
             Ok(text) => Ok(Some(text)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         };
         let current = file("memory.current")?;
-        let (high_events, max_events, oom_kills) = optional("memory.events")?.map_or((0, 0, 0), |text| parse_events(&text));
+        let (high_events, max_events, oom_kills) = match unit("memory.events") {
+            Ok(text) => parse_events(&text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (0, 0, 0),
+            Err(e) => return Err(e),
+        };
         Ok(Self {
             current: parse_number(&current).ok_or_else(|| invalid("memory.current", &current))?,
             high: optional("memory.high")?.and_then(|text| parse_limit(&text)).flatten(),
             swap: optional("memory.swap.current")?.and_then(|text| parse_number(&text)).unwrap_or(0),
             swap_max: optional("memory.swap.max")?.and_then(|text| parse_limit(&text)).flatten(),
             high_events, max_events, oom_kills,
-            frozen: optional("job/cgroup.freeze")?.is_some_and(|text| text.trim() == "1"),
+            frozen: match unit("job/cgroup.freeze") { Ok(text) => text.trim() == "1", Err(e) if e.kind() == io::ErrorKind::NotFound => false, Err(e) => return Err(e) },
             stall_pct: optional("memory.pressure")?.and_then(|text| parse_pressure(&text)).unwrap_or(0.0),
         })
     }
@@ -235,13 +244,40 @@ impl<D> Drop for MemWatch<'_, D> { fn drop(&mut self) { self.handle.remove(self.
 /// Which sessions' limits a change of the common limits takes along.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Replace {
-    /// Those with no `MemoryHigh` (infinity): sessions that were started before there were limits.
+    /// Those with no limit (`job/memory.high` is `max`, or the unit has not handed the memory controller down yet):
+    /// sessions that were started before there were limits, and every session when the window first sees it.
     Unlimited,
-    /// Those whose `MemoryHigh` is this value: sessions that still have the limit the settings gave them before.
+    /// Those whose limit is this value: sessions that still have the limit the settings gave them before.
     Equal(u64),
 }
 impl Replace {
-    pub fn matches(self, high: u64) -> bool { match self { Self::Unlimited => high == u64::MAX, Self::Equal(value) => high == value } }
+    /// Whether a session whose limit is `high` (`None`: none) is taken along.
+    pub fn matches(self, high: Option<u64>) -> bool { match self { Self::Unlimited => high.is_none(), Self::Equal(value) => high == Some(value) } }
+}
+
+/// The limit of a session's program group (`job/memory.high`); `None` when it has none.
+pub fn job_high(cgroup: &Path) -> Option<u64> { parse_limit(&fs::read_to_string(cgroup.join("job/memory.high")).ok()?).flatten() }
+/// A limit as the kernel takes it: bytes, or `max` for none.
+fn limit_text(bytes: u64) -> String { if bytes == u64::MAX { "max".into() } else { bytes.to_string() } }
+/// Hand the memory controller down to the unit's children (`+memory` in its `cgroup.subtree_control`), once: then
+/// `job/` and `main/` have limits of their own. The unit is delegated (`Delegate=yes`), so its owner, the user, may.
+fn hand_memory_down(cgroup: &Path) -> io::Result<()> {
+    let control = cgroup.join("cgroup.subtree_control");
+    if fs::read_to_string(&control)?.split_whitespace().any(|c| c == "memory") { return Ok(()); }
+    fs::write(&control, "+memory")
+}
+/// Hold the session's program group (`job/`: the program and all its children) to `high` and `swap` (`u64::MAX`: no
+/// limit). `main/` (`rustam-session`, the terminal the owner acts through) is never limited. Later groups under `job/`
+/// (the agent apart from its commands) would sit inside this limit.
+pub fn job_limits(cgroup: &Path, high: u64, swap: u64) -> io::Result<()> {
+    hand_memory_down(cgroup)?;
+    fs::write(cgroup.join("job/memory.swap.max"), limit_text(swap))?;
+    fs::write(cgroup.join("job/memory.high"), limit_text(high))
+}
+/// Hold one session's program group to `high`, its swap left as it is.
+pub fn job_high_set(cgroup: &Path, high: u64) -> io::Result<()> {
+    hand_memory_down(cgroup)?;
+    fs::write(cgroup.join("job/memory.high"), limit_text(high))
 }
 
 /// What the slice of all sessions is given (`app-rustam.slice`).
@@ -249,41 +285,16 @@ pub fn slice_properties(limits: &MemoryLimits) -> Vec<(String, PropValue)> {
     vec![("MemoryHigh".into(), PropValue::Bytes(limits.all_high)), ("MemoryMax".into(), PropValue::Bytes(limits.all_max)),
         ("MemorySwapMax".into(), PropValue::Bytes(limits.all_swap))]
 }
-/// What one session's unit is given by a change of the limits.
-pub fn session_properties(limits: &MemoryLimits) -> Vec<(String, PropValue)> {
-    vec![("MemoryHigh".into(), PropValue::Bytes(limits.session_high)), ("MemorySwapMax".into(), PropValue::Bytes(limits.session_swap))]
-}
 fn set_properties(manager: &Proxy<'_>, unit: &str, properties: Vec<(String, PropValue)>) -> Result<(), String> {
     let properties: Vec<(String, OwnedValue)> = crate::units::dbus_properties(properties)?;
     manager.call::<_, _, ()>("SetUnitProperties", &(unit, true, properties)).map_err(|e| e.to_string())
 }
-/// `MemoryHigh` of a loaded unit (`u64::MAX` is infinity).
-fn memory_high(connection: &Connection, manager: &Proxy<'_>, unit: &str) -> Result<u64, String> {
-    let path: OwnedObjectPath = manager.call("GetUnit", &(unit,)).map_err(|e| e.to_string())?;
-    let service = Builder::<Proxy>::new(connection).destination(crate::units::BUS).and_then(|b| b.path(path)).and_then(|b| b.interface("org.freedesktop.systemd1.Service"))
-        .and_then(|b| b.cache_properties(CacheProperties::No).build()).map_err(|e| e.to_string())?;
-    service.get_property::<u64>("MemoryHigh").map_err(|e| e.to_string())
-}
-/// The answer of `set_limits_on`: each session asked with its own result; the error is the slice's.
+/// The answer to a change of the limits: each session it was asked of with its own result; the error is the slice's.
 pub type LimitsResult = Result<Vec<(String, Result<(), String>)>, String>;
-/// Set the limits of the sessions slice, and of each session in `ids` whose `MemoryHigh` is the one `replace` names
-/// (`MemoryHigh` and `MemorySwapMax` both, at once, `runtime`: they are not kept past the unit). The slice failing is
-/// the error; a session's own failure is its entry in the list (a unit that is gone, one that is not loaded). Blocking:
-/// a worker thread's, on the window's bus connection.
-pub fn set_limits_on(connection: &Connection, ids: &[String], limits: &MemoryLimits, replace: Replace) -> LimitsResult {
-    let manager = crate::units::proxy(connection)?;
-    set_properties(&manager, names::SESSIONS_SLICE, slice_properties(limits)).map_err(|e| format!("{}: {e}", names::SESSIONS_SLICE))?;
-    Ok(ids.iter().map(|id| {
-        let result = names::session_unit(id).ok_or_else(|| format!("invalid session id: {id}")).and_then(|unit| {
-            if replace.matches(memory_high(connection, &manager, &unit)?) { set_properties(&manager, &unit, session_properties(limits)) } else { Ok(()) }
-        });
-        (id.clone(), result)
-    }).collect())
-}
-/// Set one session's `MemoryHigh` now (`runtime`). Blocking, as `set_limits_on`.
-pub fn set_session_high_on(connection: &Connection, id: &str, bytes: u64) -> Result<(), String> {
-    let unit = names::session_unit(id).ok_or_else(|| format!("invalid session id: {id}"))?;
-    set_properties(&crate::units::proxy(connection)?, &unit, vec![("MemoryHigh".into(), PropValue::Bytes(bytes))])
+/// Set the limits of the sessions slice (`runtime`: until the next boot; the main window sets them at each start).
+/// Blocking: a worker thread's, on the window's bus connection.
+pub fn set_slice_limits_on(connection: &Connection, limits: &MemoryLimits) -> Result<(), String> {
+    set_properties(&crate::units::proxy(connection)?, names::SESSIONS_SLICE, slice_properties(limits)).map_err(|e| format!("{}: {e}", names::SESSIONS_SLICE))
 }
 
 #[cfg(test)]
@@ -370,9 +381,8 @@ mod tests {
         let signatures = |props: Vec<(String, PropValue)>| crate::units::dbus_properties(props).unwrap().iter()
             .map(|(name, value)| (name.clone(), value.value_signature().to_string())).collect::<Vec<_>>();
         assert_eq!(signatures(slice_properties(&limits)), vec![("MemoryHigh".into(), "t".into()), ("MemoryMax".into(), "t".into()), ("MemorySwapMax".into(), "t".into())]);
-        assert_eq!(signatures(session_properties(&limits)), vec![("MemoryHigh".into(), "t".into()), ("MemorySwapMax".into(), "t".into())]);
-        assert!(Replace::Unlimited.matches(u64::MAX) && !Replace::Unlimited.matches(5));
-        assert!(Replace::Equal(5).matches(5) && !Replace::Equal(5).matches(u64::MAX));
+        assert!(Replace::Unlimited.matches(None) && !Replace::Unlimited.matches(Some(5)));
+        assert!(Replace::Equal(5).matches(Some(5)) && !Replace::Equal(5).matches(None));
     }
 
     /// A real unit of this test's own (`pmem-b1-*`, never a session's): its program is moved into a `job` group, passes its
@@ -387,7 +397,10 @@ mod tests {
         }
         let unit = Unit(format!("pmem-b1-{}.service", std::process::id()));
         // systemd reads a `$` of a command line as its own (`$$` is one literal `$`): each `$` of the shell's is doubled.
-        let script = "cg=/sys/fs/cgroup$$(sed 's/^0:://' /proc/self/cgroup) && mkdir $$cg/job && echo $$$$ > $$cg/job/cgroup.procs && exec python3 -c \
+        // The program moves itself into `job`, then waits for the limit before it takes its memory (an allocation made
+        // before the limit is no throttling). systemd reads a `$` of a command line as its own: each is doubled.
+        let script = "cg=/sys/fs/cgroup$$(sed 's/^0:://' /proc/self/cgroup) && mkdir $$cg/job && echo $$$$ > $$cg/job/cgroup.procs && \
+            until [ -e $$cg/job/memory.high ] && [ $$(cat $$cg/job/memory.high) != max ]; do sleep 0.1; done && exec python3 -c \
             'import time; b = bytearray(b\"x\") * (280 << 20); print(len(b), flush=True); time.sleep(120)'";
         // The unit's own cgroup, as `systemd-run` says: `--property=Delegate=yes` lets its program make `job`.
         let cgroup_of = |unit: &str| -> Option<PathBuf> {
@@ -396,13 +409,18 @@ mod tests {
             let path = path.trim();
             (!path.is_empty()).then(|| Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')))
         };
-        let started = Command::new("systemd-run").args(["--user", "--collect", &format!("--unit={}", unit.0), "-p", "MemoryHigh=150M", "-p", "MemorySwapMax=50M", "-p", "Delegate=yes",
+        let started = Command::new("systemd-run").args(["--user", "--collect", &format!("--unit={}", unit.0), "-p", "Delegate=yes",
             "-p", "WorkingDirectory=/tmp", "sh", "-c", script]).output().unwrap();
         assert!(started.status.success(), "systemd-run: {}", String::from_utf8_lossy(&started.stderr));
         let cgroup = cgroup_of(&unit.0).expect("the unit has a cgroup");
         // The program makes `job` as its first act: wait for it with the loop's own time, not a sleep.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while !cgroup.join("job/cgroup.events").exists() { assert!(std::time::Instant::now() < deadline, "no job group in {}", cgroup.display()); std::thread::yield_now(); }
+        // …and is in it (the unit's own group must hold no process before it hands a controller down, as a session's
+        // `rustam-session` sits in `main/`).
+        while fs::read_to_string(cgroup.join("job/cgroup.procs")).map_or(true, |procs| procs.trim().is_empty()) { assert!(std::time::Instant::now() < deadline, "no job group in {}", cgroup.display()); std::thread::yield_now(); }
+        // The limit is the program group's: `job/`, as the window sets it (the unit itself stays unlimited).
+        job_limits(&cgroup, 150 << 20, 50 << 20).unwrap();
+        assert_eq!(fs::read_to_string(cgroup.join("memory.high")).unwrap().trim(), "max", "the unit itself is not held");
         let mut loop_ = calloop::EventLoop::<()>::try_new().unwrap();
         let told: Rc<RefCell<Vec<MemState>>> = Rc::default();
         let sink = told.clone();
@@ -429,28 +447,26 @@ mod tests {
         drop(unit);
     }
     #[test]
-    #[ignore = "starts a transient unit on the user's systemd (pmem-dbus-<pid>, a sleep); sets its limits over the bus"]
-    fn the_limits_of_a_live_unit_are_read_and_set_over_the_bus() {
+    #[ignore = "starts a transient unit on the user's systemd (pmem-dbus-<pid>, a sleep); sets limits over the bus"]
+    fn the_slices_limits_go_over_the_bus_as_systemd_takes_them() {
         use std::process::Command;
         struct Unit(String);
         impl Drop for Unit {
             fn drop(&mut self) { let _ = Command::new("systemctl").args(["--user", "stop", &self.0]).status(); }
         }
+        // The slice's three properties, set on a unit of the test's own (the call is the same for a slice).
         let unit = Unit(format!("pmem-dbus-{}.service", std::process::id()));
         let started = Command::new("systemd-run").args(["--user", "--collect", &format!("--unit={}", unit.0), "sleep", "60"]).output().unwrap();
         assert!(started.status.success(), "systemd-run: {}", String::from_utf8_lossy(&started.stderr));
         let connection = crate::units::connection().unwrap();
-        let manager = crate::units::proxy(&connection).unwrap();
-        assert_eq!(memory_high(&connection, &manager, &unit.0), Ok(u64::MAX), "a unit started without a limit has none");
-        assert!(Replace::Unlimited.matches(u64::MAX));
-        let limits = MemoryLimits { session_high: 200 << 20, session_swap: 100 << 20, all_high: 0, all_max: 0, all_swap: 0 };
-        set_properties(&manager, &unit.0, session_properties(&limits)).unwrap();
-        assert_eq!(memory_high(&connection, &manager, &unit.0), Ok(200 << 20));
+        let limits = MemoryLimits { session_high: 0, session_swap: 0, all_high: 200 << 20, all_max: 300 << 20, all_swap: 100 << 20 };
+        set_properties(&crate::units::proxy(&connection).unwrap(), &unit.0, slice_properties(&limits)).unwrap();
         let out = Command::new("systemctl").args(["--user", "show", "-p", "ControlGroup", "--value", &unit.0]).output().unwrap();
         let cgroup = Path::new("/sys/fs/cgroup").join(String::from_utf8(out.stdout).unwrap().trim().trim_start_matches('/'));
         let state = read(&cgroup).unwrap();
         println!("after SetUnitProperties: {state:?}");
         assert_eq!((state.high, state.swap_max), (Some(200 << 20), Some(100 << 20)));
+        assert_eq!(fs::read_to_string(cgroup.join("memory.max")).unwrap().trim(), (300u64 << 20).to_string());
         drop(unit);
     }
 }

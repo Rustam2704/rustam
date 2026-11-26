@@ -1044,8 +1044,7 @@ impl Ui {
         let plugin_dirs = Vec::new();
         let fullscreen = is_claude && self.settings.fullscreen;
         let request = SessionRequest { program: program.clone(), project_dir: dir.clone(), launch_name: launch_name.clone(), cols, rows, cell_w, cell_h,
-            colors: crate::term::palette::hello_colors(), plugin_dirs, fullscreen, resume: resume.clone(), fork, rename, prompt, claude: is_claude,
-            memory: self.settings.memory };
+            colors: crate::term::palette::hello_colors(), plugin_dirs, fullscreen, resume: resume.clone(), fork, rename, prompt, claude: is_claude };
         // The ticket comes with the start (`send_start`); until then it is 0, which no answer has.
         let from = (self.state.selected_project, self.state.selected_session);
         self.link.waiting = Some(Waiting { ticket: 0, ids, from, session: None, dir: dir.clone(), launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind, paste: None, reader: None });
