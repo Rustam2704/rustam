@@ -357,11 +357,12 @@ pub fn held_column(row: &SessionRow, term: Node, can_resume: bool, ask: Vec<Node
     column
 }
 /// The work area of a dead tab's card: the bar of a tab whose program ended over it (the name and the four icon buttons,
-/// as over a held last screen), so that its acts — "Rename…" among them — are reached as on any tab.
-pub fn card_column(row: &SessionRow, card: Node) -> Node {
+/// as over a held last screen), so that its acts — "Rename…" among them — are reached as on any tab. `ask`: the buttons of
+/// the right panels an ended tab has (`Ui::right_parts`).
+pub fn card_column(row: &SessionRow, card: Node, ask: Vec<Node>) -> Node {
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children = vec![clipped(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, Vec::new())), card];
+    column.children = vec![clipped(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, ask)), card];
     column
 }
 /// What the bar of a live session needs so that no button of it goes past the work area's edge, as one row of its own
@@ -986,9 +987,16 @@ mod tests {
         assert!(!disabled(&ui, Tool::Rename.key()));
         click(&mut ui, &mut cx, Tool::Rename.key());
         assert!(matches!(&ui.dialog, Some(crate::ui::dialog::Dialog::Prompt { .. })), "Rename… opened its prompt");
-        ui.close_dialog(&mut cx);
-        // the right button on the row (its entry, `open_menu`): the tab's menu
-        assert!(ui.open_menu(session_key(9), rustam_tree::Point { x: 10, y: 10 }));
+        // Esc closes the prompt as the owner does (`dialog_event` lays the window out again). `close_dialog` alone leaves
+        // the last layout with the modal dialog in it, which shuts off every node under it: the row's centre hit nothing.
+        ui.event(InputEvent::Key { raw: 9, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, &mut cx);
+        assert!(ui.dialog.is_none() && ui.laid.modal_top.is_none(), "the prompt and its modal layer are gone");
+        // the right button at the row's centre: the tab's menu
+        let r = ui.laid.get(session_key(9)).expect("the card's row").rect;
+        let (x, y) = (f64::from(r.x + r.w / 2), f64::from(r.y + r.h / 2));
+        ui.event(InputEvent::PointerMove { x, y }, &mut cx);
+        ui.event(InputEvent::PointerButton { x, y, button: 0x111, pressed: true }, &mut cx);
+        ui.event(InputEvent::PointerButton { x, y, button: 0x111, pressed: false }, &mut cx);
         let menu = ui.menu.clone().expect("the row's menu");
         assert_eq!(menu.target, Target::Session(9));
         let labels: Vec<&str> = menu.items.iter().map(|i| i.label).collect();

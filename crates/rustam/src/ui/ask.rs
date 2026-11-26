@@ -624,7 +624,7 @@ impl Ui {
     /// The session whose terminal the work area shows live: the one the panel is for.
     /// The rustam session shown: a live tab's, or the one whose program ended and whose last screen the tab holds (its
     /// reports stay; `report.rs`).
-    fn ask_session(&self) -> Option<String> { super::view::selected_terminal(&self.model, &self.state).or_else(|| self.held_session()).map(str::to_owned) }
+    fn ask_session(&self) -> Option<String> { super::view::selected_terminal(&self.model, &self.state).or_else(|| self.ended_session()).map(str::to_owned) }
     /// The pictures of the questions the open panel shows (thumbnails under each `short`), for the gallery's prepare.
     pub(super) fn ask_images(&self) -> Vec<PathBuf> {
         let Some(session) = self.questions.shown.as_deref().filter(|_| self.state.ask_open) else { return Vec::new() };

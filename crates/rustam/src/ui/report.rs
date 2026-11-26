@@ -555,17 +555,19 @@ impl Ui {
         let no_room = self.state.ask_open && !self.state.ask_stands();
         let room = |buttons: Vec<Node>| if no_room { buttons.into_iter().map(super::view::without_room).collect() } else { buttons };
         // A tab whose program ended asks nothing any more: its bar has «Reports» alone, while it has reports.
-        if self.held_session() == Some(session) {
+        if self.ended_session() == Some(session) {
             let has = !self.reports.list(session).is_empty();
             return (reports, room(has.then(|| button(self.reports.unread(session), self.reports.showing)).into_iter().collect()));
         }
         (questions.or(reports), room(self.right_buttons(session, ask_button)))
     }
-    /// The session whose program ended while its tab holds its last screen: the selected row stands for it (`view::holds`).
-    pub(super) fn held_session(&self) -> Option<&str> {
-        let held = self.state.held.as_ref()?;
+    /// The session of an ended tab the selected row stands for: the one whose last screen the tab holds (`view::holds`),
+    /// or, with no screen held, the one its card names (a tab without a record of its conversation shows the card).
+    pub(super) fn ended_session(&self) -> Option<&str> {
         let row = self.model.sessions.iter().find(|s| Some(s.id) == self.state.selected_session && s.project_id == self.state.selected_project)?;
-        (row.terminal.is_none() && super::view::holds(&self.state, row)).then_some(held.session.as_str())
+        if row.terminal.is_some() { return None; }
+        if let Some(held) = self.state.held.as_ref().filter(|_| super::view::holds(&self.state, row)) { return Some(held.session.as_str()); }
+        row.card.as_ref().map(|card| card.session.as_str())
     }
     /// «Questions» and «Reports»: the first items of the bar's icon flow, each an item of its own, so in a bar too narrow
     /// for both «Reports» goes whole to the line the bar's clip does not show and «Questions» stays. (As one row of both,
@@ -944,7 +946,7 @@ mod tests {
         r.ui.apply_model(model, &mut r.cx);
         r.ui.state.held = Some(super::super::view::Held { session: "s1".into(), conversation: None, can_resume: false });
         r.ui.rebuild(&mut r.cx);
-        assert_eq!(r.ui.held_session(), Some("s1"), "the tab holds the ended session");
+        assert_eq!(r.ui.ended_session(), Some("s1"), "the tab holds the ended session");
         assert!(laid(&r, button_key()) && !laid(&r, super::super::ask::button_key()), "its bar has «Reports» alone");
         assert!(laid(&r, panel_key()) && laid(&r, report_key(&id)), "and the panel with the report");
         // (The held screen here is set by hand, without the session link that keeps it through the pointer's events: the
@@ -953,6 +955,35 @@ mod tests {
         r.ui.rebuild(&mut r.cx);
         assert_eq!(store::read_reports(&root, "s1").0.len(), 0, "«×» removes it");
         assert!(!laid(&r, button_key()), "no reports left: no button on the ended tab");
+    }
+    /// A tab without a record of its conversation shows its card, with an ended tab's bar over it: that bar has «Reports»
+    /// too while the card's session has reports (it had none), and the button opens their panel beside the card.
+    #[test]
+    fn the_card_of_an_ended_tab_has_reports_in_its_bar_as_the_ended_tab_does() {
+        let (mut r, root, _) = window("report-card");
+        let id = report(&mut r, &root, "s1", &input("Kept"));
+        r.ui.sessions_up(Some(Vec::new()));
+        let mut model = r.ui.model.clone();
+        if let Some(row) = model.sessions.iter_mut().find(|s| s.terminal.as_deref() == Some("s1")) {
+            row.terminal = None;
+            row.own = None;
+            row.card = Some(super::super::model::Card { session: "s1".into(), title: "t".into(), lines: vec![], can_resume: false, no_id: true, ended: true, tip: String::new(), screen: None });
+        }
+        r.ui.apply_model(model, &mut r.cx);
+        r.ui.state.held = None;
+        r.ui.rebuild(&mut r.cx);
+        assert!(laid(&r, Key::from_text("dead-card")), "the card is shown");
+        assert_eq!(r.ui.ended_session(), Some("s1"), "the card stands for the ended session");
+        assert!(laid(&r, Key::from_text("bar-name")) && laid(&r, button_key()) && !laid(&r, super::super::ask::button_key()), "its bar has «Reports» alone");
+        // The panel opened for the session when the report came stays open beside the card; the button folds it and opens it.
+        assert!(laid(&r, panel_key()) && laid(&r, report_key(&id)), "the panel with the report beside the card");
+        click(&mut r, button_key());
+        assert!(!laid(&r, panel_key()), "the button folds the panel");
+        click(&mut r, button_key());
+        assert!(laid(&r, panel_key()) && laid(&r, report_key(&id)), "and opens it again");
+        assert_eq!(r.ui.report_click(remove_key(&id), &mut r.cx), Some(true));
+        r.ui.rebuild(&mut r.cx);
+        assert!(!laid(&r, button_key()), "no reports left: no button over the card");
     }
 
     /// With older reports, the line under the head counts them and a click on it brings the «Archive» to the panel's top.
