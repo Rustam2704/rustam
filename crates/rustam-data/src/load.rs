@@ -88,6 +88,9 @@ pub struct Loaded {
     pub session_names: std::collections::BTreeMap<String, String>,
     /// When the hub gave each of `session_names` (the registry's `session_named_at`, milliseconds since the epoch).
     pub session_named_at: std::collections::BTreeMap<String, i64>,
+    /// The number of registry writes of this process when the load began, before it read the registry
+    /// (`registry::writes`, as `Scanned::overtaken`): a name this process wrote at a later number is not in this load.
+    pub registry_writes: u64,
     /// The counters of the names of new sessions (the registry's `session_counter` of each record), by the record's
     /// canonical folder: what the next name is counted from (`store::next_session_name`). Empty with `session_names`.
     pub session_counters: std::collections::BTreeMap<PathBuf, u64>,
@@ -108,6 +111,7 @@ pub fn load_with(paths: &Paths, write_cache: bool, running: &[projects::LiveFold
     let places = Places { paths: paths.clone(), ..Places::from_env() };
     let config = if config_path.exists() { projects::load_config(&config_path, places.home.as_deref()) } else { projects::Config::default() };
     let registry_path = paths.config.join("projects.json");
+    let registry_writes = store::registry::writes();
     // The bytes read once are the registry: both the current form and the older map of projects are accepted.
     let (registry, registry_unreadable) = match fs::read(&registry_path) {
         Ok(bytes) => match serde_json::from_slice::<registry::Registry>(&bytes) {
@@ -129,7 +133,7 @@ pub fn load_with(paths: &Paths, write_cache: bool, running: &[projects::LiveFold
     let projects = projects::discover_with_live(&config, sessions, &folders, &registry, &places);
     let session_counters = registry.projects.iter().map(|(path, record)| (path.clone(), record.session_counter)).collect();
     let saved_names = store::saved_names(&projects, &registry.session_names);
-    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_named_at: registry.session_named_at, session_counters, saved_names }
+    Loaded { config, projects, live, registry_unreadable, session_names: registry.session_names, session_named_at: registry.session_named_at, registry_writes, session_counters, saved_names }
 }
 
 /// The folder of the input-redo plugin when it is already in the hub's data folder (`store::mods::input_redo` writes

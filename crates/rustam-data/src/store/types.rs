@@ -84,7 +84,8 @@ pub struct LiveSession {
     pub cwd: PathBuf,
     pub name: Option<String>,
     /// When the program took `name` (milliseconds since the epoch): at its start for `claude --name`, later for its
-    /// `/rename`. `None` from an older Claude Code.
+    /// `/rename`. `None` from an older Claude Code, and for a value that cannot be read (the record still counts).
+    #[serde(deserialize_with = "super::timestamp::deserialize_lenient_millis")]
     pub name_since: Option<i64>,
     pub status: String,
     pub kind: String,

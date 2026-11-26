@@ -878,6 +878,16 @@ pub(crate) mod tests {
         assert_eq!((with.name.as_deref(), with.name_since), (Some("rustam-11"), Some(1795641488881)));
         let without: LiveSession = serde_json::from_str(r#"{"pid":7,"sessionId":"s","cwd":"/w","name":"x","status":"idle","kind":"interactive","startedAt":1795641488808}"#).unwrap();
         assert_eq!(without.name_since, None);
+        // A value that cannot be read is no time, and the record is still read: `read_live` lists the session.
+        for bad in [r#""soon""#, "{}", "[1]", "true", "1.5", "null"] {
+            let s: LiveSession = serde_json::from_str(&format!(r#"{{"pid":7,"sessionId":"s","cwd":"/w","name":"x","nameSince":{bad},"status":"idle"}}"#)).unwrap_or_else(|e| panic!("{bad}: {e}"));
+            assert_eq!((s.name.as_deref(), s.name_since), (Some("x"), None), "{bad}");
+        }
+        let dir = crate::test_dir::TestDir::new("store", "live-bad-name-since");
+        fs::create_dir_all(&*dir).unwrap();
+        let pid = std::process::id();
+        fs::write(dir.join(format!("{pid}.json")), format!(r#"{{"pid":{pid},"sessionId":"bad-since","cwd":"/w","name":"x","nameSince":"soon","status":"idle","startedAt":1}}"#)).unwrap();
+        assert_eq!(read_live(&dir).iter().map(|s| s.session_id.as_str()).collect::<Vec<_>>(), ["bad-since"]);
     }
 }
 

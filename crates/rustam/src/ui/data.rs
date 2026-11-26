@@ -110,8 +110,10 @@ fn second_line(meta: &SessionMeta, name: &str) -> String {
     if title.is_empty() || meta.title == meta.id || clip(&meta.title, 80) == name { clip(&meta.last_text, 120) } else { title }
 }
 
-type LiveKey = (String, u32, String, Option<String>, bool);
-fn live_key(l: &LiveSession) -> LiveKey { (l.session_id.clone(), l.pid, l.status.clone(), l.name.clone(), l.agents) }
+/// What of a live record the rows show: a change of any of it is a change of the model (`name_since` decides whether
+/// the program's name or the hub's is shown, `session_name`).
+type LiveKey = (String, u32, String, Option<String>, Option<i64>, bool);
+fn live_key(l: &LiveSession) -> LiveKey { (l.session_id.clone(), l.pid, l.status.clone(), l.name.clone(), l.name_since, l.agents) }
 
 pub struct RecordsOutcome { pub changed: bool, pub unknown: bool }
 
@@ -144,6 +146,10 @@ pub struct World {
     session_names: BTreeMap<String, String>,
     /// When the hub gave each of `session_names` (the registry's `session_named_at`).
     session_named_at: BTreeMap<String, i64>,
+    /// The names this window wrote ("Rename…": name, time, and the registry's write number once it was written), until
+    /// a load that began after a later write brings them from the file: a load that began before the write does not
+    /// take them back.
+    written_names: BTreeMap<String, (String, i64, u64)>,
     /// The counters of the names of new sessions of the last load (the registry's `session_counter`, by canonical
     /// folder): a start written to the registry comes back with the next load (`store::next_session_name`).
     session_counters: BTreeMap<PathBuf, u64>,
@@ -231,6 +237,14 @@ impl World {
         self.live = live;
         self.session_names = l.session_names;
         self.session_named_at = l.session_named_at;
+        // A name written after this load began is newer than what the load read: it stays until a later load has it.
+        // The number goes up before the file is written (`registry::save`), so a load that began at the very number
+        // of the write may still have read the file before it: only a load that began after a later write is sure.
+        self.written_names.retain(|_, &mut (_, _, written)| written >= l.registry_writes);
+        for (id, (name, at, _)) in &self.written_names {
+            self.session_names.insert(id.clone(), name.clone());
+            self.session_named_at.insert(id.clone(), *at);
+        }
         self.session_counters = l.session_counters;
         self.saved_names = l.saved_names;
         self.generation += 1;
@@ -240,12 +254,14 @@ impl World {
     pub fn projects(&self) -> &[Project] { &self.projects }
     /// The hub's names of conversations of the last load.
     pub fn session_names(&self) -> &BTreeMap<String, String> { &self.session_names }
-    /// The name `name` the window has just written to the registry for the conversation `id` ("Rename…"), at `at`: the
-    /// copy holds what the registry holds now, so every place the model feeds shows it in the frame of the rename;
-    /// the next load brings the same name from the file.
-    pub fn named(&mut self, id: &str, name: &str, at: i64) {
+    /// The name `name` the window has just written to the registry for the conversation `id` ("Rename…"), at `at`, as
+    /// the registry's write number `written` (`registry::writes` after the write): the copy holds what the registry
+    /// holds now, so every place the model feeds shows it in the frame of the rename; a load that began before the
+    /// write keeps it (`replace`), a later one brings the same name from the file.
+    pub fn named(&mut self, id: &str, name: &str, at: i64, written: u64) {
         self.session_names.insert(id.to_owned(), name.to_owned());
         self.session_named_at.insert(id.to_owned(), at);
+        self.written_names.insert(id.to_owned(), (name.to_owned(), at, written));
     }
     /// The counters of the names of new sessions of the last load.
     pub fn session_counters(&self) -> &BTreeMap<PathBuf, u64> { &self.session_counters }
@@ -489,7 +505,7 @@ impl Data {
     /// The hub's names of conversations of the last load.
     pub fn session_names(&self) -> &BTreeMap<String, String> { self.world.session_names() }
     /// A name the window has just written to the registry (`World::named`).
-    pub fn named(&mut self, id: &str, name: &str, at: i64) { self.world.named(id, name, at); }
+    pub fn named(&mut self, id: &str, name: &str, at: i64) { self.world.named(id, name, at, rustam_data::store::registry::writes()); }
     pub fn session_counters(&self) -> &BTreeMap<PathBuf, u64> { self.world.session_counters() }
     pub fn saved_names(&self) -> &[(PathBuf, String)] { self.world.saved_names() }
     /// The live sessions of the last load.
@@ -686,7 +702,7 @@ mod tests {
                 project("/w/plain", false, false, vec![meta("b1", "/w/plain", 6)]),
                 project("/w/old", false, true, vec![]),
             ],
-            live, registry_unreadable: note.map(String::from), session_names: Default::default(), session_named_at: Default::default(), session_counters: Default::default(), saved_names: Default::default(),
+            live, registry_unreadable: note.map(String::from), session_names: Default::default(), session_named_at: Default::default(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default(),
         }
     }
     pub(super) fn world(live: Vec<LiveSession>) -> World { let mut w = World::default(); w.replace(loaded(live, None)); w }
@@ -880,6 +896,41 @@ mod tests {
         assert!(!out.changed && !out.unknown);
         assert_eq!(w.model(at(NOW)), before);
     }
+    /// o-rename C1: a running Claude Code that renames itself (`/rename`) under the same name it had (only `nameSince`
+    /// moves) is a change: its name may now go before the hub's.
+    #[test]
+    fn a_new_name_since_is_a_change_of_the_records() {
+        let since = |ms: i64| { let mut s = live("a2", 1, "idle", "/w/pinned"); (s.name, s.name_since) = (Some("pinned-8".into()), Some(ms)); s };
+        let mut l = loaded(vec![since(1)], None);
+        l.session_names.insert("a2".into(), "Owner".into());
+        l.session_named_at.insert("a2".into(), 5);
+        let mut w = World::default(); w.replace(l);
+        let name = |w: &World| w.model(at(NOW)).sessions.iter().find(|s| s.claude.as_deref() == Some("a2")).unwrap().name.clone();
+        assert_eq!(name(&w), "Owner");
+        assert!(!w.records(vec![since(1)]).changed, "the same record");
+        assert!(w.records(vec![since(9)]).changed, "only its nameSince moved");
+        assert_eq!(name(&w), "pinned-8");
+    }
+    /// o-rename B1: a load that began before "Rename…" wrote the registry read the old name; it does not take the new
+    /// one back (the row would show the old name for a whole load). A load that began after a later write is the
+    /// file's word again, whatever it says.
+    #[test]
+    fn a_load_that_began_before_a_rename_keeps_the_new_name() {
+        let shown = |w: &World| w.model(at(NOW)).sessions.iter().find(|s| s.claude.as_deref() == Some("a1")).unwrap().name.clone();
+        let read_at = |writes: u64, name: Option<&str>| { let mut l = loaded(Vec::new(), None); l.registry_writes = writes; if let Some(n) = name { l.session_names.insert("a1".into(), n.into()); } l };
+        let mut w = World::default();
+        w.replace(read_at(3, Some("Old")));
+        w.named("a1", "New", 100, 4);
+        assert_eq!(shown(&w), "New");
+        w.replace(read_at(3, Some("Old")));
+        assert_eq!(shown(&w), "New", "the load began before the write");
+        w.replace(read_at(4, Some("New")));
+        assert_eq!(shown(&w), "New", "a load that began at the write's own number may have read the file before it");
+        w.replace(read_at(5, Some("Elsewhere")));
+        assert_eq!(shown(&w), "Elsewhere", "a load after a later write: the file's name");
+        w.replace(read_at(3, None));
+        assert_eq!(shown(&w), "title a1", "the written name is not kept past the load that had it");
+    }
     #[test]
     fn unknown_session_asks_for_a_load_once_per_status() {
         let mut w = world(vec![]);
@@ -964,7 +1015,7 @@ mod registry_tests {
         data.sender = Some(sender);
         (data, receiver, root)
     }
-    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), session_counters: Default::default(), saved_names: Default::default() })))); }
+    fn finished(data: &Data) { data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: Vec::new(), registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default() })))); }
     fn loads(data: &Data) -> u64 { data.stats.loads.load(Ordering::Relaxed) }
 
     #[test]
@@ -1031,7 +1082,7 @@ mod registry_tests {
         assert!(data.world.live().iter().any(|l| l.session_id == "a1" && l.agents), "the read's tasks are the world's");
         assert_eq!((data.live_read.running, data.live_read.pending), (true, false), "the waiting read started");
         // A load reads the records only: the tasks stay the last read's until the next one.
-        data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: vec![super::tests::live("a1", 7, "idle", "/w")], registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), session_counters: Default::default(), saved_names: Default::default() }))));
+        data.inbox.borrow_mut().push_back(Inbound::Loaded(Box::new(Ok(Loaded { config: Default::default(), projects: Vec::new(), live: vec![super::tests::live("a1", 7, "idle", "/w")], registry_unreadable: None, session_names: Default::default(), session_named_at: Default::default(), registry_writes: 0, session_counters: Default::default(), saved_names: Default::default() }))));
         data.pump();
         assert!(data.world.live().iter().any(|l| l.session_id == "a1" && l.agents));
     }
