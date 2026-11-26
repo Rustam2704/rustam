@@ -181,7 +181,7 @@ impl Alerts {
     fn post_paused(sink: &Sink, child: &rustam_client::sessions::PausedChild, model: &Model) {
         let whose = child.session.as_deref().map(|id| format!(" in {}", name_of(model, id))).unwrap_or_default();
         sink.show(&fence_key(&child.unit), &format!("rustam paused{whose}: {}", child.command),
-            "rustam memory is almost full. Resume lets it run on to the fence, where the kernel stops it; Stop ends it.");
+            "rustam memory is almost full. Resume lets it grow until the kernel kills it at the memory limit; Stop ends it now.");
     }
     /// Make the desktop say what the model says now.
     fn sync(&mut self, model: &Model) {
@@ -394,7 +394,7 @@ mod tests {
         let mut r = window("perm-fence");
         let log = r.ui.record_alerts();
         let child = |unit: &str, session: &str| PausedChild { unit: unit.into(), session: Some(session.into()), command: "cargo test".into() };
-        let words = "rustam memory is almost full. Resume lets it run on to the fence, where the kernel stops it; Stop ends it.";
+        let words = "rustam memory is almost full. Resume lets it grow until the kernel kills it at the memory limit; Stop ends it now.";
         r.ui.session_event(SessionEvent::FencePaused(vec![child("u4", "s4")]), &mut r.cx);
         assert_eq!(log.borrow().as_slice(), [format!("show fence:u4: rustam paused in «second» in p: cargo test — {words}")]);
         r.ui.session_event(SessionEvent::FencePaused(vec![child("u4", "s4")]), &mut r.cx);

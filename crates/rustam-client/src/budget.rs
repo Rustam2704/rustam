@@ -174,7 +174,10 @@ pub fn hold(rule: Rule, list: &[Consumer]) -> Hold {
     let target = rule.budget - floor;
     let calm = rule.budget - rule.budget / 5;
     let total: u64 = list.iter().map(|c| c.current).sum();
-    let pressing = |c: &Consumer| c.cap.is_some_and(|cap| c.current >= cap / 2);
+    // A child on its way out (`Stopping`) is never held: its brake was lifted for the stop, a cap given back would put it to
+    // sleep in its SIGTERM handler until the stop's timeout kills it (critic p-int3 B1); it counts as free with what it uses.
+    let stopping = |c: &Consumer| c.fence == Fence::Stopping;
+    let pressing = |c: &Consumer| !stopping(c) && c.cap.is_some_and(|cap| c.current >= cap / 2);
     let held_now = || list.iter().filter(|c| c.cap.is_some()).map(|c| c.unit.clone());
     if total < calm || (total < target && !list.iter().any(pressing)) {
         return Hold { slice_high: rule.budget, caps: Vec::new(), release: held_now().collect() };
@@ -190,7 +193,7 @@ pub fn hold(rule: Rule, list: &[Consumer]) -> Hold {
         unsettled -= 1;
     }
     let level = left.checked_div(unsettled).map_or(u64::MAX, |level| level.max(floor));
-    let caps: Vec<(String, u64)> = list.iter().filter(|c| pressing(c) || c.current > level).map(|c| (c.unit.clone(), level)).collect();
+    let caps: Vec<(String, u64)> = list.iter().filter(|c| !stopping(c) && (pressing(c) || c.current > level)).map(|c| (c.unit.clone(), level)).collect();
     let release = held_now().filter(|unit| !caps.iter().any(|(held, _)| held == unit)).collect();
     let slice_high = if caps.is_empty() { rule.budget } else { rule.fence.min(rule.budget.max(total).saturating_add(floor)) };
     Hold { slice_high, caps, release }
@@ -527,6 +530,17 @@ mod tests {
         let list = [child("idle", GIB / 100, Some(11 * GIB)), child("hog", 30 * GIB, None)];
         let held = hold(RULE, &list);
         assert_eq!((held.caps, held.release), (vec![("hog".to_string(), target() - GIB / 100)], vec!["idle".to_string()]));
+    }
+    #[test]
+    fn a_child_being_stopped_is_never_held() {
+        // The stop lifted its cap; the next reading must not give it back while its SIGTERM handler runs (critic p-int3 B1).
+        let list = [Consumer { fence: Fence::Stopping, ..child("going", 30 * GIB, None) }, child("hog", 20 * GIB, None)];
+        let held = hold(RULE, &list);
+        assert!(held.caps.iter().all(|(unit, _)| unit != "going"), "{held:?}");
+        assert!(held.caps.iter().any(|(unit, _)| unit == "hog"), "the others are still held: {held:?}");
+        // One that still had a cap when its stop began is let go.
+        let list = [Consumer { fence: Fence::Stopping, ..child("going", 30 * GIB, Some(10 * GIB)) }, child("hog", 20 * GIB, None)];
+        assert!(hold(RULE, &list).release.contains(&"going".to_string()));
     }
     #[test]
     fn the_floor_protects_a_small_child_and_holds_the_rest_no_lower() {
