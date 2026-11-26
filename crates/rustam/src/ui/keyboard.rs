@@ -230,7 +230,14 @@ pub(super) mod tests {
         let focus = r.ui.state.tree.focus.expect("Tab moved the focus");
         assert_eq!(ringed(&r.ui), [focus], "Tab: the ring on the focused node alone");
         let ring = r.ui.laid.get(focus).and_then(|i| i.ring).expect("its ring");
-        assert_eq!((ring.width, ring.color.a), (2.0, 128), "libadwaita's outline: 2 px, the accent at 50 %");
+        assert_eq!((ring.stroke.width, ring.stroke.color.a, ring.outset), (2.0, 128, 0), "libadwaita's outline: 2 px, the accent at 50 %, inside the edge");
+        // The chosen project's row is filled with the accent: its ring stands 1 px out of it, as libadwaita's on a
+        // suggested-action button; the next row's is inside its edge.
+        while r.ui.state.tree.focus != Some(project_key(0)) { plain(&mut r, 0xff09); }
+        assert_eq!(r.ui.laid.get(project_key(0)).and_then(|i| i.ring).map(|ring| ring.outset), Some(3), "out of the accent");
+        plain(&mut r, 0xff09);
+        assert_eq!(r.ui.state.tree.focus, Some(project_key(1)));
+        assert_eq!(r.ui.laid.get(project_key(1)).and_then(|i| i.ring).map(|ring| ring.outset), Some(0), "inside a plain row");
         click(&mut r, project_key(0));
         assert!(ringed(&r.ui).is_empty(), "a click takes the ring away");
         // The walk goes on over the rows to the bar's buttons; each step rings only its node.

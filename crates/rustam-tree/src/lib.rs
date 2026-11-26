@@ -114,6 +114,12 @@ pub struct Stroke {
     pub color: Color,
     pub width: f32,
 }
+/// The ring of the shown focus on a node: its line, and how far out of the node's edge it stands (0: at the edge, inside).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ring {
+    pub stroke: Stroke,
+    pub outset: i32,
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fills {
     pub normal: Color,
@@ -451,8 +457,8 @@ pub struct Item {
     pub dim: Option<Color>,
     pub hover_paints: bool,
     pub pressed_paints: bool,
-    /// The ring of the focus the keyboard walk put here (`TreeState::focus_visible`): drawn over the item's fill, at its edge.
-    pub ring: Option<Stroke>,
+    /// The ring of the focus the keyboard walk put here (`TreeState::focus_visible`): drawn over the item's fill.
+    pub ring: Option<Ring>,
     /// A text leaf that ellipsizes and is wider than its content box: it is drawn cut, with "…".
     pub cut: bool,
 }
