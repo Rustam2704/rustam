@@ -70,6 +70,17 @@ fn estimate(spec: &TextSpec, width: i32, cx: &Cx) -> i32 {
     lines += run.div_ceil(per_line).max(1) as i64;
     i32::try_from(lines * i64::from(line_h)).unwrap_or(i32::MAX)
 }
+/// The text engine loads a face the first time a text asks for it, on the window's loop: a family and size its own
+/// (a fontconfig query and a FreeType face: 3-4 ms for the reader's monospace, 3 ms for its bold) and a font for a sign the
+/// family lacks (a fontconfig sort: 2-5 ms for the tool call's "⚙"). Loaded by the first paragraph of each style that came
+/// into the view, they were a step of 7 ms when a tool call scrolled in (26.11). Here each role's label and text style asks
+/// for them once, with the signs the reader's own lines carry (`label_of`, the transcript's "⚙ name — " of a tool call).
+fn load_faces(size: f32, family: Option<&Arc<str>>, cx: &Cx) {
+    for role in [Role::User, Role::Assistant, Role::Tool, Role::ToolResult, Role::System, Role::Summary, Role::Output] {
+        let block = Block { role, time: None, text: "⚙ Mg · — 0123456789".into() };
+        for span in &spec_of(&block, size, family).0.spans { cx.measure_text(&span.text, &text::style(span, 1.0)); }
+    }
+}
 /// The start of a long paragraph's text (`PREVIEW` bytes, cut after a blank), what it shows until its layout comes: its first
 /// lines are the lines of the whole text.
 fn preview_of(spec: &TextSpec) -> TextSpec {
@@ -182,10 +193,12 @@ pub(super) struct Ready {
     pub(super) pending: HashMap<u64, u64>,
     /// The layouts the last `prepare` asked for, for the host to give to the worker.
     pub(super) asks: Vec<Ask>,
+    /// The size, family and scale whose faces are loaded (`load_faces`).
+    faces: Option<(u32, Option<Arc<str>>, u32)>,
 }
 impl Ready {
     pub(super) fn new(t: Transcript, zoom: f32, (pt, family): (f64, Option<Arc<str>>)) -> Self {
-        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), find_pointer: FieldPointer::default(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, place: Place::End, frame: Frame::default(), previous: t.previous, zoom, measured: 0, texts: 1, specs_made: 0, pending: HashMap::new(), asks: Vec::new() };
+        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), find_pointer: FieldPointer::default(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, place: Place::End, frame: Frame::default(), previous: t.previous, zoom, measured: 0, texts: 1, specs_made: 0, pending: HashMap::new(), asks: Vec::new(), faces: None };
         ready.reshow();
         ready
     }
@@ -306,6 +319,10 @@ impl Ready {
             self.pending.clear();
         }
         let size = self.size();
+        // The faces of the reader's styles are loaded when they are set (the reader opened, another size, font or scale), not
+        // by the first paragraph of each style that comes into the view while it scrolls.
+        let faces = Some((size.to_bits(), self.family.clone(), scale));
+        if cx.can_measure() && self.faces != faces { load_faces(size, self.family.as_ref(), cx); self.faces = faces; }
         let width = (state.work_width_px() - 2 * px(PAD, scale)).max(1);
         // The heights are forgotten at another scale, size, family or width: a layout on its way is for the heights that went.
         if width != self.width || self.frame.scale != scale { self.pending.clear(); }
@@ -1067,6 +1084,8 @@ mod tests {
         for _ in 0..steps {
             let measured = ready_of(&ui).measured;
             let old = ui.laid.clone();
+            // The journal's lines (`RUSTAM_TIMING`) of each step come after its mark.
+            crate::timing::mark(format_args!("scroll-bench step {}", events.len() + 1));
             let at = Instant::now();
             wheel(&mut ui, &mut cx, -1.0);
             events.push(at.elapsed().as_secs_f64() * 1000.0);
@@ -1176,6 +1195,27 @@ mod tests {
         let bar = 3 * u64::from((region.x1 - moved.x1).unsigned_abs()) * u64::from(region.height().unsigned_abs());
         assert!(marked <= strip + bar, "marked {marked} px of the viewport, the strip is {strip} px");
         assert!(marked >= strip, "the strip is drawn");
+    }
+    /// The faces of the reader's styles are loaded when a conversation opens, not by the first paragraph of each style that
+    /// scrolls in: a conversation of one message of the user has the tool call's text with its "⚙" and Claude's bold label
+    /// shaped already (`load_faces`; 7 ms on the loop at the first tool call scrolled in, 26.11).
+    #[test]
+    fn the_faces_of_the_readers_styles_are_loaded_when_it_opens() {
+        let Ok(fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let fonts = Rc::new(RefCell::new(fonts));
+        let (mut ui, _) = rig();
+        let mut cx = Cx::with_text(fonts.clone(), 120, Instant::now());
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        open(&mut ui, &mut cx, Transcript { blocks: vec![Block { role: Role::User, time: None, text: "hello".into() }], previous: None, truncated: false, total_lines: 1 });
+        let r = ready_of(&ui);
+        for role in [Role::Tool, Role::Assistant] {
+            let spec = spec_of(&Block { role, time: None, text: "⚙ Mg · — 0123456789".into() }, r.size(), r.family.as_ref()).0;
+            for span in &spec.spans {
+                let mut style = text::style(span, 1.0);
+                style.dpr = 1.0;
+                assert!(fonts.borrow_mut().shaped(&span.text, &style), "{role:?} {:?} {}", span.text, span.weight);
+            }
+        }
     }
     /// The first layout of the longest paragraphs of a real conversation, as the reader's first measure of a paragraph coming
     /// into the view makes it on the loop thread (each word shaped once): `RUSTAM_SCROLL_BENCH=<transcript.jsonl> cargo test
