@@ -578,11 +578,14 @@ impl Ui {
         // A tab whose program ended (its held screen or its card) asks nothing any more: its bar has «Reports» alone, while
         // it has reports; so has the reader of the conversation a session with reports ran. An open panel the window had no
         // room for keeps its buttons as they are: a click on one is the owner's asking, and it stands.
-        if self.ended_session() == Some(session) || self.reader_session() == Some(session) {
-            let has = !self.reports.list(session).is_empty();
-            return (reports, has.then(|| button(self.reports.unread(session), self.reports.showing)).into_iter().collect());
-        }
+        if self.ended_session() == Some(session) || self.reader_session() == Some(session) { return (reports, self.held_buttons(session)); }
         (questions.or(reports), self.right_buttons(session, ask_button))
+    }
+    /// The bar's buttons of a session that asks nothing any more (an ended tab, the reader of its conversation):
+    /// «Reports» alone, while it has reports.
+    fn held_buttons(&self, session: &str) -> Vec<Node> {
+        let has = !self.reports.list(session).is_empty();
+        has.then(|| button(self.reports.unread(session), self.reports.showing)).into_iter().collect()
     }
     /// The session of an ended tab the selected row stands for: the one whose last screen the tab holds (`view::holds`),
     /// or, with no screen held, the one its card names (a tab without a record of its conversation shows the card).
@@ -619,15 +622,16 @@ impl Ui {
     }
     /// The least the work area keeps, the right panel open or not, is what the bar over the shown live terminal needs for
     /// its buttons, laid out from the same nodes the bar is made of (`bar::least_row`), so a longer label or another
-    /// button moves it with them; a layout that changes none of it measures nothing. No live session's bar shown: 0.
+    /// button moves it with them; a layout that changes none of it measures nothing. The open reader's bar is measured the
+    /// same way from its own nodes (`reader::bar_least_row`: Resume, «Reports», ⋯). Neither shown: 0.
     pub(super) fn right_least(&mut self, session: Option<&str>, cx: &mut Cx) {
         let row = session.and_then(|s| self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(s)));
         let node = row.zip(session).and_then(|(row, session)| {
             let ask = super::ask::button(self.questions.count(session), self.questions.showing);
             super::bar::least_row(row, self.state.bars.get(session), self.right_buttons(session, Some(ask)))
-        });
-        // No live session's bar (none shown, a reader, a held last screen): the work area keeps its plain least, not the
-        // bar measured for the terminal shown before; that one is measured afresh when it is shown again.
+        }).or_else(|| self.reader.row().map(|_| super::reader::bar_least_row(self.reader_session().map(|s| self.held_buttons(s)).unwrap_or_default())));
+        // No bar of a live session or of a reader (none shown, a held last screen): the work area keeps its plain least, not
+        // the bar measured for what was shown before; that one is measured afresh when it is shown again.
         let Some(node) = node else {
             self.state.bar_least = 0.0;
             self.state.measured.bar = None;
@@ -1164,9 +1168,15 @@ mod tests {
         r.ui.choose_session(7, &mut r.cx);
         assert!(laid(&r, Key::from_text("reader")), "the reader shows the conversation");
         assert!(laid(&r, button_key()) && laid(&r, panel_key()) && laid(&r, title_key(&id)), "its session's reports stand beside it");
-        assert_eq!(r.ui.state.bar_least, 0.0, "beside a reader the work area keeps its plain least, not the last terminal's bar");
+        // Beside a reader the work area keeps what the reader's own bar needs (Resume, «Reports», ⋯), measured from its
+        // nodes, not the last terminal's bar nor the plain `MIN_WORK`.
+        let with_reports = r.ui.state.bar_least;
+        let reports_w = r.ui.laid.get(button_key()).expect("«Reports» laid").rect.w as f32;
+        assert!(with_reports != 500.0 && with_reports >= 72.0 + 32.0 + reports_w, "the reader's bar is measured: {with_reports}");
         r.ui.choose_session(8, &mut r.cx);
         assert!(laid(&r, Key::from_text("reader")) && !laid(&r, button_key()) && !laid(&r, panel_key()), "another conversation has none");
+        let without = r.ui.state.bar_least;
+        assert!(without >= 72.0 + 32.0 && without < with_reports, "without «Reports» its bar needs less: {without} < {with_reports}");
         r.ui.choose_session(7, &mut r.cx);
         assert_eq!(asked.borrow().iter().filter(|s| *s == "gone-1").count(), 1, "the journal is asked once per session");
     }
