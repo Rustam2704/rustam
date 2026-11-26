@@ -587,6 +587,9 @@ impl TreeState {
         self.focus = Some(stops[next]);
         self.focus_visible = true;
         out.changed = true;
+        if laid.get(stops[next]).is_some_and(|item| item.behave.takes_keys) {
+            out.actions.push(Action::Click(stops[next]));
+        }
         out
     }
 }

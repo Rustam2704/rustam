@@ -251,6 +251,9 @@ pub struct Behave {
     pub cursor: Cursor,
     pub modal: bool,
     pub tab_stop: bool,
+    /// A text field: the keyboard walk that reaches it (a `tab_stop`) clicks it, so it takes the keyboard as a click on it
+    /// gives it, as GTK's focus that goes into an entry is the entry's keyboard (`Action::Click`, `TreeState::focus_step`).
+    pub takes_keys: bool,
     /// The node and everything in it take no pointer: the search for the node under the pointer looks through them to
     /// what lies below (a tooltip's plate over the window must not hold the pointer that comes onto it).
     pub no_pointer: bool,

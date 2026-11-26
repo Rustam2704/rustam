@@ -1000,6 +1000,7 @@ impl Ui {
                 let plain = !(mods.shift || mods.ctrl || mods.alt || mods.logo);
                 let activate = plain && matches!(keysym, 0x20 | 0xff80 | 0xff0d | 0xfe34 | 0xff8d);
                 if activate && repeat { return; }
+                if matches!(keysym, 0xff09 | 0xfe20) { self.walk_keys(); }
                 self.state.tree.key(&self.laid, match keysym { 0xff09 => KeyInput::Tab, 0xfe20 => KeyInput::BackTab, 0xff1b => KeyInput::Escape, _ if activate => KeyInput::Activate, _ => KeyInput::Other(keysym) })
             }
             _ => Outcome::default(),

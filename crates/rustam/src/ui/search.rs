@@ -10,7 +10,7 @@
 //!   the results is made through the same steps as a click on a row of the lists.
 use std::collections::HashMap;
 use rustam_edit::Editor;
-use rustam_tree::{Align, Color, Edges, Fills, Key, Kind, Leaf, Node, Offset, Span, Stroke, TextSpec, logical_px};
+use rustam_tree::{Align, Color, Edges, Fills, Key, Kind, Leaf, Node, Offset, Span, TextSpec, logical_px};
 use super::overview::{edit_key, edit_spans_with};
 use super::columns::Column;
 use super::model::{Model, ProjectRow, SessionRow};
@@ -179,8 +179,12 @@ pub fn field_node(search: &Search, focused: bool) -> Node {
     n.style.radius = 5.0;
     n.style.padding = Edges { left: 7.0, top: 0.0, right: 7.0, bottom: 0.0 };
     n.style.fill = Some(Fills { normal: rgba(23, 27, 31), hover: Some(rgba(28, 33, 38)), pressed: None, disabled: None, selected: None });
-    if focused { n.style.stroke = Some(Stroke { color: ACCENT, width: 1.0 }); }
+    // With the keyboard, libadwaita's `entry:focus-within` outline (the old hub's style.css has no rule of its own for its
+    // GtkSearchEntry): 2 px, the accent at 50 %, inside the edge — the ring of the window's walk (`FOCUS_RING`).
+    if focused { n.style.stroke = Some(super::widgets::FOCUS_RING); }
     n.behave.click = true; n.behave.hover = true; n.behave.cursor = rustam_tree::Cursor::Text;
+    // A stop of the window's Tab walk that takes the keyboard when the walk reaches it, as GTK's focus goes into an entry.
+    n.behave.tab_stop = true; n.behave.takes_keys = true;
     // The hint stays while the field is empty, with the keyboard or without it (GTK 4's entry hides it only for text or
     // an input method's preview); with the keyboard the caret stands before it.
     let (spans, caret) = if search.editor.text().is_empty() && search.editor.preedit().is_none() {
@@ -244,6 +248,11 @@ impl Ui {
     }
     /// The field or the list of its results has the keyboard.
     pub(super) fn search_keys(&self) -> bool { matches!(self.keys, Holder::Search | Holder::Results) }
+    /// The node the window's walk goes on from when it takes the keyboard from the search (`Ui::walk_keys`): the field, or,
+    /// from the list of its results, the list's last row, so that Tab leaves the list as GTK's focus leaves a GtkListBox.
+    pub(super) fn search_walk_from(&self) -> Key {
+        if self.keys == Holder::Results && let Some(last) = self.search_picks().last() { last.key() } else { field_key() }
+    }
     /// Tab in the field: the keyboard goes to the list of the results, as GTK's focus goes from the old hub's search entry
     /// to the list box whose rows the results are; its highlighted row (the first when none is) is shown. False when there
     /// are no results to go to (the keyboard then leaves the field for the window's walk).
@@ -375,7 +384,8 @@ impl Ui {
                 // Tab takes the keyboard to the list of the results, as from the old hub's GtkSearchEntry to its list box;
                 // with no results, and on Shift+Tab, it leaves the field and the window walks its focus on from there.
                 0xff09 if !mods.shift && self.search_to_list() => {}
-                0xff09 | 0xfe20 => { self.search_blur(); return false; }
+                // The window's walk takes the keyboard from the field and goes on from it (`Ui::walk_keys`).
+                0xff09 | 0xfe20 => return false,
                 _ => if !edit_key(&mut self.search.editor, *keysym, *unshifted, *mods, text.as_deref(), false, cx) { return false; },
             },
             InputEvent::Pasted { content: Pasted::Text(t), .. } => self.search.editor.insert(first_line(t)),
@@ -407,7 +417,7 @@ impl Ui {
                     0xff0d | 0xff8d | 0x20 => { let at = self.search.cursor.unwrap_or(0); self.search_enter(at, cx); }
                     0xff1b | 0xfe20 => self.search_list_back(),
                     0xff09 if mods.shift => self.search_list_back(),
-                    0xff09 => { self.give_keys(Holder::Window); return false; }
+                    0xff09 => return false,
                     _ => return false,
                 }
             }

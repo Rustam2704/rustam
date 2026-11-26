@@ -719,6 +719,19 @@ fn activate_clicks_the_shown_focus_only() {
     assert!(state.key(&a, KeyInput::Activate).actions.is_empty(), "a dimmed node");
 }
 #[test]
+fn the_walk_that_reaches_a_field_clicks_it() {
+    let mut root = list(2);
+    for child in &mut root.children {
+        child.behave.click = true;
+        child.behave.tab_stop = true;
+    }
+    root.children[1].behave.takes_keys = true;
+    let a = laid(&root);
+    let mut state = TreeState::default();
+    assert!(state.focus_next(&a).actions.is_empty(), "a plain stop is only focused");
+    assert_eq!(state.focus_next(&a).actions, vec![Action::Click(Key::from_number(1))], "a field takes the keyboard");
+}
+#[test]
 fn key_route_bubbles_and_double_click_uses_supplied_time() {
     let mut root = list(1);
     root.children[0].behave.click = true;

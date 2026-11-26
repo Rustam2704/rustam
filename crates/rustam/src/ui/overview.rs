@@ -256,8 +256,14 @@ fn framed(key: Key, (spans, caret): (Vec<Span>, Option<Caret>), wrap: bool, focu
     n.style.radius = 6.0;
     n.style.padding = Edges { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0 };
     n.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
-    n.style.stroke = Some(Stroke { color: if focused { ACCENT } else { super::widgets::EDGE }, width: if focused { 2.0 } else { 1.0 } });
+    // The title being edited is the old hub's GtkEntry: with the keyboard, libadwaita's `entry:focus-within` outline (2 px,
+    // the accent at 50 %, inside the edge — `FOCUS_RING`). The summary's frame keeps its own accent edge.
+    let edge = match (focused, wrap) { (true, false) => super::widgets::FOCUS_RING, (true, true) => Stroke { color: ACCENT, width: 2.0 }, (false, _) => Stroke { color: super::widgets::EDGE, width: 1.0 } };
+    n.style.stroke = Some(edge);
     n.behave.click = enabled && !focused; n.behave.hover = n.behave.click;
+    // A stop of the window's Tab walk that takes the keyboard when the walk reaches it (the old hub's entry and text view
+    // are focusable): the walk goes into the field and, from it, on.
+    n.behave.tab_stop = enabled; n.behave.takes_keys = enabled && !focused;
     // the old hub's entry (the title being edited) and text view (the summary): the text bar, editable or not
     n.behave.cursor = rustam_tree::Cursor::Text;
     let mut body = Node::new(key.child_text("text"), Kind::Leaf(Leaf::Text(TextSpec { spans, wrap, ellipsis: !wrap, caret, ..TextSpec::default() })));
@@ -477,6 +483,8 @@ impl Ui {
         cx.ime(Some(area));
     }
     /// A click on a control of the page. `None` when the key is not the page's.
+    /// The node of the field being edited (the window's walk goes on from it, `Ui::walk_keys`).
+    pub(super) fn overview_field(&self) -> Option<Key> { self.overview.edit.as_ref().map(|e| field_key(e.field)) }
     pub(super) fn overview_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
         let id = self.state.selected_project;
         if key == title_key() || key == summary_key() {
@@ -639,6 +647,9 @@ impl Ui {
                     // Esc: the title goes back to what it was; the summary is left as typed.
                     0xff1b => { self.end_edit(multiline, cx); }
                     0xff0d | 0xff8d if !multiline => { self.end_edit(true, cx); }
+                    // Tab and Shift+Tab are the window's walk: it takes the keyboard from the field and goes on from it
+                    // (`Ui::walk_keys`); the field left is saved where the event ends (`sync_keys`).
+                    0xff09 | 0xfe20 => return false,
                     _ => {
                         let Some(edit) = self.overview.edit.as_mut() else { return false };
                         if !edit_key(&mut edit.editor, *keysym, *unshifted, *mods, text.as_deref(), multiline, cx) { return false; }
