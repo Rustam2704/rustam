@@ -302,6 +302,10 @@ impl MeasureCache {
             if handed.len() >= HANDED_LIMIT { handed.pop_front(); }
             handed.push_back((key, lines));
         }
+        self.put_size(key, measured);
+    }
+    /// The size of the text of key `key`, measured here or on a worker.
+    pub fn put_size(&self, key: u64, measured: SizePx) {
         let mut cache = self.inner.borrow_mut();
         if cache.0.contains_key(&key) { return; }
         if cache.1.len() >= CACHE_LIMIT && let Some(old) = cache.1.pop_front() { cache.0.remove(&old); }

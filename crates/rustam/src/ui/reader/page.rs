@@ -1105,12 +1105,28 @@ mod tests {
             // The layouts the step asked of the worker come: their landing (the wake, its layout and its paint) is a frame of its own.
             while land(&mut ui) {
                 let at = Instant::now();
+                let worker = ui.reader.laid.borrow().iter().all(|l| l.lines.is_some());
+                let asked: Vec<(u64, u64, i32)> = ui.reader.laid.borrow().iter().map(|l| (l.ask.id, l.ask.key, l.ask.width)).collect();
+                let cached = ui.measures.len();
                 ui.reader_wake(&mut cx);
+                let woke = at.elapsed().as_secs_f64() * 1000.0;
+                let r = ready_of(&ui);
+                let now: Vec<(u64, u64, bool)> = asked.iter().filter_map(|&(id, _, _)| r.frame.paras.iter().find(|p| p.id == id).map(|p| (id, crate::ui::text::text_key(&p.spec, Some(r.width), r.frame.scale), p.preview))).collect();
+                if woke > 8.0 {
+                    eprintln!("scroll-bench landing: asked {asked:?}, width {}, now {now:?}, cache {cached} -> {}", r.width, ui.measures.len());
+                    for &(id, _, _) in &asked {
+                        let Some(p) = r.frame.paras.iter().find(|p| p.id == id) else { continue };
+                        let widths: Vec<Option<i32>> = std::iter::once(None).chain((0..3000).map(Some)).filter(|&w| ui.measures.size_of(crate::ui::text::text_key(&p.spec, w, r.frame.scale)).is_some()).collect();
+                        eprintln!("scroll-bench landing: block {id} measured at widths {widths:?}");
+                    }
+                }
                 cx.take_shift();
                 let marks = cx.take_marks(bounds);
+                let made = ui.painted.made();
                 ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts.borrow_mut(), 120), &marks);
                 landings.push(at.elapsed().as_secs_f64() * 1000.0);
-                if *landings.last().unwrap() > 16.0 { eprintln!("scroll-bench slow landing after step {}: {:.1} ms", events.len(), landings.last().unwrap()); }
+                let area: i64 = marks.iter().map(|r| i64::from(r.x1 - r.x0) * i64::from(r.y1 - r.y0)).sum();
+                if *landings.last().unwrap() > 16.0 { eprintln!("scroll-bench slow landing after step {}: {:.1} ms (wake {woke:.1} ms, laid by the worker {worker}, painter layouts {}, marked {area} px)", events.len(), landings.last().unwrap(), ui.painted.made() - made); }
             }
         }
         let mut sum: Vec<f64> = events.iter().zip(&paints).map(|(a, b)| a + b).collect();
@@ -1317,7 +1333,9 @@ mod tests {
         let screen = |ui: &Ui| { let r = ready_of(ui); (26..30).map(|id| r.pager.y_of(index(r, id)) - r.pager.offset()).collect::<Vec<_>>() };
         let before = screen(&ui);
         assert!(r.pager.y_of(index(r, 25)) < r.pager.offset(), "the long paragraph starts above the view");
+        let cached = ui.measures.len();
         ui.reader_wake(&mut cx);
+        assert_eq!(ui.measures.len(), cached + 2, "the worker's two sizes (at the width, and with none, as the tree asks), nothing measured on the loop");
         let r = ready_of(&ui);
         assert!(r.pending.is_empty());
         let long = para_of(&ui, 25);
