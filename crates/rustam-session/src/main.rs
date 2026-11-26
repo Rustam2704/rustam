@@ -947,7 +947,7 @@ fn run(mut args: Args) -> io::Result<()> {
         args.env.extend(taken);
     }
     let term = term_fd()?;
-    let job = cgroup::Job::create(args.no_cgroup)?;
+    let job = cgroup::Job::create(args.no_cgroup, &args.id)?;
     let pty = pty::Pty::open(args.size.clone())?;
     let program =
         program::Program::start(&args.command, &args.env, &pty.slave, &pty.master, job.path.as_deref())?;
