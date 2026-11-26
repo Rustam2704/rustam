@@ -434,10 +434,11 @@ impl Ui {
     }
     /// A new model: the home folder that waited for a registry file that could not be read is registered once a load
     /// reads it again (the model no longer says it is unreadable). While the registry is on a worker it keeps waiting for
-    /// it there (`take_registry`).
+    /// it there (`take_registry`). Registered this late, it is not selected: the owner works in the window by then (the
+    /// rig showed his selected project left for Home after "Set aside…").
     pub(super) fn home_owed(&mut self, cx: &mut Cx) {
         if self.registry_unreadable() || self.registry.reading() { return; }
-        if let Some((home, restored)) = self.registry.home.take() { self.start_home(&home, restored, cx); }
+        if let Some((home, _)) = self.registry.home.take() { self.start_home(&home, true, cx); }
     }
     /// The answer of the home folder's registration: just registered, it is selected when the model that holds it comes
     /// from the watch (`new_project.want`), unless the owner has picked another project since it was asked.
@@ -766,6 +767,7 @@ pub(in crate::ui) mod tests {
         assert!(r.ui.registry.reading(), "the registration went to the worker");
         slow.back(&mut r);
         assert_eq!(*slow.log.lock().unwrap(), [format!("home {}", home.display())], "registered without a new start");
+        assert!(r.ui.new_project.want.is_none(), "registered this late, it does not take the selection");
         let mut again = r.ui.model.clone();
         again.note = Some("another load".into());
         r.ui.apply_model(again, &mut r.cx);
