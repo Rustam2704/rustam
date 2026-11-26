@@ -13,6 +13,9 @@ pub enum KeyInput {
     Tab,
     BackTab,
     Escape,
+    /// Enter or Space: GTK's `activate` keys of a GtkButton and a GtkListBoxRow (`space`, `KP_Space`, `Return`,
+    /// `ISO_Enter`, `KP_Enter`).
+    Activate,
     Other(u32),
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -516,6 +519,21 @@ impl TreeState {
                     .or_else(|| top_modal(laid).map(|i| laid.items[i].key))
                 {
                     out.actions.push(Action::DismissOverlay(id));
+                }
+                out
+            }
+            // The node the walk shows the focus on is clicked, as a press and a release of the pointer on it would click it
+            // (a GtkButton is pressed, a GtkListBoxRow activated). A focus that is not shown (a click took the ring away), a
+            // node that takes no click, a dimmed one or one under a modal branch: nothing.
+            KeyInput::Activate => {
+                let mut out = Outcome::default();
+                let modal = top_modal(laid);
+                let shown = self.focus.filter(|_| self.focus_visible);
+                if let Some(i) = shown.and_then(|key| laid.index.get(&key).copied()) {
+                    let item = &laid.items[i];
+                    if item.behave.click && !item.behave.disabled && modal.is_none_or(|m| descendant(laid, i, m)) {
+                        out.actions.push(Action::Click(item.key));
+                    }
                 }
                 out
             }

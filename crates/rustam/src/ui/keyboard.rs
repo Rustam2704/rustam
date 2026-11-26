@@ -289,6 +289,37 @@ pub(super) mod tests {
         assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window));
         assert_eq!(ringed(&r.ui).len(), 1, "Shift+Tab out of the field: the ring where the walk went");
     }
+    /// Enter and Space on the node the walk shows the focus on do what a click on it does, as GTK's `activate` keys of a
+    /// GtkListBoxRow and a GtkButton; a focus a click took the ring from (not shown) is not activated.
+    #[test]
+    fn enter_and_space_on_the_focus_of_the_walk_click_it() {
+        let selected = |r: &Rig, id: u64| r.ui.laid.get(project_key(id)).is_some_and(|i| i.behave.selected);
+        let mut r = rig();
+        click(&mut r, project_key(0));
+        assert!(selected(&r, 0));
+        while r.ui.state.tree.focus != Some(project_key(1)) { plain(&mut r, 0xff09); }
+        assert!(!selected(&r, 1), "the walk only moves the focus");
+        plain(&mut r, 0xff0d);
+        assert!(selected(&r, 1) && !selected(&r, 0), "Enter: the focused row is chosen, as a click on it");
+        // Space on the next row; the focus is still shown on it.
+        click(&mut r, project_key(0));
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Window), "the click on the row");
+        plain(&mut r, 0xff09);
+        while r.ui.state.tree.focus != Some(project_key(1)) { plain(&mut r, 0xff09); }
+        plain(&mut r, 0x20);
+        assert!(selected(&r, 1), "Space: the same");
+        // A click takes the ring away: Enter does not activate the focus no one sees.
+        click(&mut r, project_key(0));
+        assert!(ringed(&r.ui).is_empty() && r.ui.state.tree.focus.is_some());
+        plain(&mut r, 0xff0d);
+        assert!(selected(&r, 0) && !selected(&r, 1), "no ring: Enter clicks nothing");
+        // With a modifier it is not an activation (Shift+Enter, Ctrl+Space belong to others).
+        plain(&mut r, 0xff09);
+        let focus = r.ui.state.tree.focus.expect("a stop");
+        key(&mut r, 0xff0d, Modifiers { shift: true, ..Modifiers::default() });
+        assert_eq!(r.ui.state.tree.focus, Some(focus));
+        assert!(ringed(&r.ui) == [focus], "Shift+Enter: nothing clicked, the ring stays");
+    }
     /// A dialog takes the keyboard whole while it is open and the terminal node is told it has none; closed (Esc), the
     /// holder under it has it again. Opened from the search field, the field has it again after the dialog.
     #[test]
