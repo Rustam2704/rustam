@@ -1432,7 +1432,7 @@ mod tests {
         let button = r.ui.laid.get(button_key()).expect("the button stays in the bar");
         assert!(button.behave.disabled && button.behave.tooltip.as_deref().is_some_and(|t| t.starts_with("No room")), "{:?}", button.behave);
         assert!(r.ui.state.column_least[1] > 0.0, "a narrow window measured the columns' least");
-        assert_eq!(r.ui.state.shown_columns(), (r.ui.state.projects_column(), r.ui.state.sessions_column()), "without the panel the columns are the owner's");
+        assert!(r.ui.state.work_width_px() >= 500, "the bar keeps its buttons and their dot: {}", r.ui.state.work_width_px());
         let least = r.ui.state.column_least;
         r.ui.state.column_least = [999.0, 999.0];
         r.ui.rebuild(&mut r.cx);

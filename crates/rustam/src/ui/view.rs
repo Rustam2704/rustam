@@ -129,7 +129,8 @@ impl ViewState {
     fn ask_part(&self) -> f32 { if self.ask_stands() { self.shown_ask() + DIVIDER } else { 0.0 } }
     /// The least the work area keeps: `MIN_WORK`, and beside the right panel what the bar over the terminal needs
     /// (`bar_least`), so the panel never pushes the bar's buttons past the window's edge.
-    fn work_least(&self) -> f32 { if self.ask_stands() { self.bar_least.max(MIN_WORK) } else { MIN_WORK } }
+    /// An open panel without room keeps it too: its buttons stay in the bar with their "new" dot.
+    fn work_least(&self) -> f32 { if self.ask_open { self.bar_least.max(MIN_WORK) } else { MIN_WORK } }
     /// The right panel's width on the screen (0 when it does not stand): `room`.
     pub fn shown_ask(&self) -> f32 { self.room().ask }
     /// The right panel is open and the window has room for it (`room`). Open without room, it does not stand, its
@@ -150,7 +151,8 @@ impl ViewState {
     /// 1. the right panel gives first, down to `ask::MIN_WIDTH`;
     /// 2. then the columns, the sessions column (next to the work area) first, each down to the least at which its rows
     ///    still show a name's first characters and "…" (`column_least`), or to the owner's own narrower width;
-    /// 3. then the panel does not stand (`ask_stands`) and the columns give as without it, down to `FULL_MIN` last.
+    /// 3. then the panel does not stand (`ask_stands`) and the columns give as without it, down to `FULL_MIN` last; the
+    ///    work area still keeps what the bar needs, so the panel's buttons and their "new" dot stay seen.
     /// A rail does not give.
     pub fn room(&self) -> Room { self.room_with(self.column_least) }
     /// The window is narrow enough that the columns give way or the open panel does not stand, whatever the columns'
@@ -165,12 +167,12 @@ impl ViewState {
         let columns = sessions.shown() + if self.projects_hidden { 0.0 } else { projects.shown() };
         let readable = column_least.map(|least| least.max(FULL_MIN));
         if self.ask_open {
-            let left = self.logical_width() - dividers - DIVIDER - self.bar_least.max(MIN_WORK) - columns;
+            let left = self.logical_width() - dividers - DIVIDER - self.work_least() - columns;
             if left >= super::ask::MIN_WIDTH { return Room { projects, sessions, ask: self.ask_width.min(left) }; }
             let (projects, sessions, short) = self.give(projects, sessions, super::ask::MIN_WIDTH - left, readable);
             if short <= 0.0 { return Room { projects, sessions, ask: super::ask::MIN_WIDTH }; }
         }
-        let excess = columns - (self.logical_width() - dividers - MIN_WORK);
+        let excess = columns - (self.logical_width() - dividers - self.work_least());
         let (projects, sessions, short) = self.give(projects, sessions, excess, readable);
         let (projects, sessions, _) = self.give(projects, sessions, short, [FULL_MIN; 2]);
         Room { projects, sessions, ask: 0.0 }

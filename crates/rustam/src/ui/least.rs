@@ -16,6 +16,7 @@ impl Ui {
         let measure = TextMeasure::new(cx, &self.measures);
         let least = |rows: &[rustam_tree::Node]| rows.iter().map(|n| rustam_tree::least_width(n, scale, &measure)).max().unwrap_or(0) as f32 * 120.0 / scale as f32;
         self.state.column_least = [least(&projects).ceil(), least(&sessions).ceil()];
+        if crate::timing::on() { crate::timing::mark(format_args!("column least {:?}, bar least {}", self.state.column_least, self.state.bar_least)); }
         self.state.measured.columns = Some((projects, sessions, scale));
     }
 }
