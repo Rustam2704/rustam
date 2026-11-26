@@ -769,10 +769,19 @@ impl Ui {
     fn column(&self, side: Side) -> Column { match side { Side::Projects => self.state.projects_column(), Side::Sessions => self.state.sessions_column() } }
     fn set_column(&mut self, side: Side, column: Column) { match side { Side::Projects => self.state.set_projects_column(column), Side::Sessions => self.state.set_sessions_column(column) } }
     /// The «‹» / «›» button: the other state, the full width is kept.
-    /// On a rail the right panel folded (`ViewState::room`), «›» takes the column back: the panel gives way (`ask_yield`).
+    /// On a rail the view folded (`ViewState::room`) «›» is the owner's asking for the column: a panel he asked for gives
+    /// way first (`ask_yield`); a rail the window's room folded opens at its least, and what gives way next folds instead
+    /// (the other column, `ViewState::kept_open`). The view's alone: his widths and folds are not written. When even that
+    /// leaves the work area too narrow nothing changes, and the rail's tooltip says why (`ViewState::rail_opens`).
     fn fold(&mut self, side: Side) {
-        let shown = self.state.shown_columns();
-        if (if side == Side::Projects { shown.0 } else { shown.1 }).folded && !self.column(side).folded { self.ask_yield(); return; }
+        let shown = |state: &ViewState| { let (p, s) = state.shown_columns(); if side == Side::Projects { p } else { s } };
+        if shown(&self.state).folded && !self.column(side).folded {
+            self.ask_yield();
+            if shown(&self.state).folded && self.state.rail_opens(side) { self.state.kept_open = Some(side); }
+            return;
+        }
+        // His own fold of the column he kept open forgets that.
+        if self.state.kept_open == Some(side) { self.state.kept_open = None; }
         let column = self.column(side).toggled(); self.set_column(side, column); self.persist_columns();
     }
     /// F9: the project panel goes away or comes back.
