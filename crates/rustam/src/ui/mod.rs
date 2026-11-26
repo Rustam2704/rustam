@@ -609,6 +609,7 @@ impl Ui {
         laps.lap("reader");
         self.card_screen.prepare(view::selected_card(&self.model, &self.state), &self.settings.look, self.state.scale120);
         self.ask_prepare(cx);
+        self.search_prepare();
         self.gallery_prepare();
         {
             let measure = TextMeasure::new(cx, &self.measures);
