@@ -70,6 +70,9 @@ pub const CURSOR_FG: [u8; 3] = rgb(0x0C0C0C);
 /// Selected text: the old hub's `set_color_highlight_foreground` / `set_color_highlight`.
 pub const SELECTION_FG: [u8; 3] = rgb(0x0C0C0C);
 pub const SELECTION_BG: [u8; 3] = rgb(0xF3F3F3);
+/// The input box highlighted by Ctrl+Shift+A: #F3F3F3 at 28 % laid over the box's rows, the text under it keeping its
+/// colours (old hub `terminal.rs:154`, `cr.set_source_rgba(0.953, 0.953, 0.953, 0.28)`; 0.28 × 255 = 71).
+pub const BOX_HIGHLIGHT: [u8; 4] = [0xF3, 0xF3, 0xF3, 71];
 pub const ANSI: [[u8; 3]; 16] = [
     rgb(0x000000),
     rgb(0xB21227),
