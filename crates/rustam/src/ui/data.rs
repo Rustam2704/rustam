@@ -754,7 +754,8 @@ impl Data {
                     if let SessionEvent::Added(id, _) = &*event && self.world.homeless(id) { self.start_load(); }
                     if matches!(*event, SessionEvent::Added(..) | SessionEvent::Changed(..) | SessionEvent::Removed(..) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..)
                         | SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack | SessionEvent::UnitsReady(_)
-                        | SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_)) { self.events.push(*event); }
+                        | SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_)
+                        | SessionEvent::LimitsSet(_) | SessionEvent::Memory(..) | SessionEvent::HighSet(..)) { self.events.push(*event); }
                 }
                 // A task file of an idle session changed: whether its tasks still run is read again.
                 Inbound::Watch(Event::Tasks(_)) => { self.stats.tasks.fetch_add(1, Ordering::Relaxed); self.start_live(); }

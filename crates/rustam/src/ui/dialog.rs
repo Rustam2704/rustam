@@ -221,7 +221,10 @@ impl Dialog {
     pub fn key(&mut self, keysym: u32, unshifted: u32, mods: Modifiers, text: Option<&str>, cx: &mut Cx) -> Reaction {
         // A prompt of the settings is a text of lines: Enter, Up and Down are its own; Esc and Tab stay the dialog's.
         if let Dialog::Settings(page) = self && let Some(k) = page.field_focus() && !matches!(keysym, 0xff1b | 0xff09 | 0xfe20) {
-            return Reaction::Stay(super::overview::edit_key(&mut page.prompts.0[k], keysym, unshifted, mods, text, true, cx));
+            // a number of GB is one line: Enter does nothing there (the value is kept when the page closes)
+            let prompt = k < super::settings_dialog::MEMORY_AT;
+            if !prompt && matches!(keysym, 0xff0d | 0xff8d) { return Reaction::Stay(false); }
+            return Reaction::Stay(super::overview::edit_key(&mut page.prompts.0[k], keysym, unshifted, mods, text, prompt, cx));
         }
         match keysym {
             // Esc on the question of the settings page answers Cancel: the page stays.
@@ -281,7 +284,12 @@ impl Dialog {
     /// The answer to `Cx::paste`: only the first line goes into the field.
     pub fn paste(&mut self, content: &str) -> bool {
         // a prompt of the settings takes every line
-        if let Dialog::Settings(page) = self && let Some(k) = page.field_focus() { page.prompts.0[k].insert(content); return !content.is_empty(); }
+        if let Dialog::Settings(page) = self && let Some(k) = page.field_focus() {
+            // a memory field is one line: only the first of the pasted ones
+            let content = if k < super::settings_dialog::MEMORY_AT { content } else { first_line(content) };
+            page.prompts.0[k].insert(content);
+            return !content.is_empty();
+        }
         let Some(editor) = self.editor_mut(false) else { return false };
         let line = first_line(content);
         if line.is_empty() { return false; }
@@ -571,7 +579,11 @@ impl Ui {
         let Some(dialog) = self.dialog.take() else { return false };
         if dialog.has_field() { cx.ime(None); }
         // the settings page keeps what its prompts say when it closes (Close, Esc)
-        if let Dialog::Settings(page) = &dialog { self.keep_prompts(page.prompts.texts(), cx); }
+        if let Dialog::Settings(page) = &dialog {
+            let (prompts, memory) = page.prompts.split();
+            self.keep_prompts(prompts, cx);
+            self.keep_memory(memory, page.memory_opened.clone(), cx);
+        }
         true
     }
     /// What a key or a click did: the dialog stays, or it closes and its act runs.

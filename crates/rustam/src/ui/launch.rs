@@ -1045,8 +1045,7 @@ impl Ui {
         let fullscreen = is_claude && self.settings.fullscreen;
         let request = SessionRequest { program: program.clone(), project_dir: dir.clone(), launch_name: launch_name.clone(), cols, rows, cell_w, cell_h,
             colors: crate::term::palette::hello_colors(), plugin_dirs, fullscreen, resume: resume.clone(), fork, rename, prompt, claude: is_claude,
-            // B2: the limits come from Settings; until then the machine's own.
-            memory: rustam_proto::unit::MemoryLimits::from_meminfo() };
+            memory: self.settings.memory };
         // The ticket comes with the start (`send_start`); until then it is 0, which no answer has.
         let from = (self.state.selected_project, self.state.selected_session);
         self.link.waiting = Some(Waiting { ticket: 0, ids, from, session: None, dir: dir.clone(), launch_name, project_id, program, resume: resume.filter(|_| !fork), replaces, kind, paste: None, reader: None });
@@ -1255,6 +1254,20 @@ impl Ui {
                 let before = self.link.dead.len();
                 self.sessions_up(result.as_ref().ok().cloned());
                 out.changed |= self.link.dead.len() != before;
+                // Sessions that run already (started before there were limits, or under the owner's earlier ones): the ones
+                // with no limit get the settings' (one the owner raised keeps its own).
+                if let Ok(ids) = result { self.apply_limits(Some(ids.clone()), rustam_client::memory::Replace::Unlimited); }
+            }
+            // The answer to a change of the limits: a unit's failure is a line of the log; only when none took it, it is said.
+            SessionEvent::LimitsSet(result) => {
+                let (failed, total) = match result {
+                    Err(why) => { eprintln!("rustam: memory limits: {why}"); (1, 1) }
+                    Ok(list) => {
+                        for (id, one) in list { if let Err(why) = one { eprintln!("rustam: memory limits: {id}: {why}"); } }
+                        (list.iter().filter(|(_, one)| one.is_err()).count(), list.len())
+                    }
+                };
+                if failed > 0 && failed == total { out.toast = Some("Could not set the memory limits of the sessions".to_owned()); }
             }
             // The row goes away with the model; a tab of the file becomes a dead one, with what the journal knows of it.
             SessionEvent::Alive(id, alive) => { out.changed = true; if let Some(why) = self.bar_alive(id, alive.clone()) { out.toast = Some(why); } }
@@ -1350,8 +1363,7 @@ impl Ui {
                     out.changed = true;
                 }
             }
-            // The answer to a change of the common limits is the Settings page's (B2b).
-            SessionEvent::Bell(_) | SessionEvent::NewerPeer(_) | SessionEvent::Pasted(..) | SessionEvent::LimitsSet(_) => {}
+            SessionEvent::Bell(_) | SessionEvent::NewerPeer(_) | SessionEvent::Pasted(..) => {}
         }
         out
     }
