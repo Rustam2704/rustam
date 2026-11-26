@@ -298,7 +298,7 @@ mod tests {
         type_in(&mut ui, &mut cx, "s");
         assert_eq!((value(&ui).as_str(), ui.search.editor.text().as_str()), ("a", "s"), "the letter is the field's, not the composer's");
         into_composer(&mut ui, &mut cx);
-        assert_eq!(one_holder(&ui), Keyboard::Has(Holder::Window), "a click on the composer: the reader's page has it");
+        assert_eq!(one_holder(&ui), Keyboard::Has(Holder::Reader(Focus::Compose)), "a click on the composer: it holds the keyboard");
         type_in(&mut ui, &mut cx, "b");
         // (the test's clock stands still: the second click is a double click, the word "a" is selected and replaced)
         assert_eq!(value(&ui), "b", "the letter is the composer's again");
@@ -308,7 +308,7 @@ mod tests {
     fn the_composer_shows_its_hint_and_a_click_gives_it_the_keyboard() {
         let (mut ui, mut cx, _, _dir) = compose_rig("hint");
         assert!(has_text(&ui.root, "Message — sending resumes this session") && has_text(&ui.root, "Send"));
-        assert_eq!(ui.reader.focus(), Focus::Text);
+        assert_eq!(ui.reader_holds(), Focus::Text);
         into_composer(&mut ui, &mut cx);
         assert!(matches!(cx.take_ime(), Some(Some(_))), "the input method stands at the caret");
         type_in(&mut ui, &mut cx, "x");
@@ -539,7 +539,7 @@ mod tests {
         assert!(matches!(&list[0], ScriptAction::Compose(t) if t == "two words\nnext") && matches!(list[1], ScriptAction::ComposeSend));
         let (mut ui, mut cx, started, _dir) = compose_rig("script");
         ui.run_script(ScriptAction::Compose("hi".into()), &mut cx);
-        assert_eq!((ui.reader.focus(), value(&ui).as_str()), (Focus::Compose, "hi"));
+        assert_eq!((ui.reader_holds(), value(&ui).as_str()), (Focus::Compose, "hi"));
         ui.run_script(ScriptAction::ComposeSend, &mut cx);
         assert_eq!(started.borrow().len(), 1);
     }
@@ -593,12 +593,12 @@ mod tests {
         open(&mut ui, &mut cx, transcript());
         ui.run_script(ScriptAction::Compose("hi there".into()), &mut cx);
         ui.reader.open.as_mut().unwrap().compose.editor.set_caret(Pos::START, false);
-        ui.reader.set_focus(Focus::Text);
+        ui.reader_keys(Focus::Text);
         ui.rebuild(&mut cx);
         let held = |ui: &Ui| ui.reader.open.as_ref().unwrap().compose.pointer.held();
         assert!(matches!(crate::ui::parse_script("compose-press 0,4;compose-move 3,4;compose-release 3,4").unwrap().as_slice(), [ScriptAction::ComposePointer(crate::ui::PointerStep::Press, 0.0, 4.0), ScriptAction::ComposePointer(crate::ui::PointerStep::Move, 3.0, 4.0), ScriptAction::ComposePointer(crate::ui::PointerStep::Release, 3.0, 4.0)]));
         ui.run_script(ScriptAction::ComposePointer(crate::ui::PointerStep::Press, -1.0, 4.0), &mut cx);
-        assert_eq!(ui.reader.focus(), Focus::Compose);
+        assert_eq!(ui.reader_holds(), Focus::Compose);
         assert!(held(&ui));
         assert_eq!(ui.reader.open.as_ref().unwrap().compose.editor.caret(), Pos::START, "before the text: its start, not the end");
         ui.run_script(ScriptAction::ComposePointer(crate::ui::PointerStep::Release, -1.0, 4.0), &mut cx);

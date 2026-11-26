@@ -21,9 +21,10 @@ pub(super) struct Holder {
     dialog: bool,
     popups: (bool, bool, bool, bool, bool),
     /// The holder among the window's places (`keyboard.rs`): the overview's field, a place of the questions panel, the
-    /// search field or its results, the terminal.
+    /// search field or its results, the terminal, a part of the reader.
     keys: super::Holder,
-    reader: Option<(u64, super::reader::Focus)>,
+    /// The row of the open reader (whose part the holder may be).
+    reader: Option<u64>,
     pane: Option<String>,
 }
 
@@ -56,7 +57,7 @@ impl Ui {
             dialog: self.dialog.is_some(),
             popups: (self.menu.is_some(), self.chrome_open(), self.icon_picker.is_open(), self.move_picker.is_open(), self.quick.is_open()),
             keys: self.keys,
-            reader: self.reader.row().map(|row| (row, self.reader.focus())),
+            reader: self.reader.row(),
             pane: self.pane.as_ref().map(|open| open.session.clone()),
         }
     }

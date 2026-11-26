@@ -196,7 +196,8 @@ impl Ui {
         if moved { self.persist_tab(); }
         // The row of the open reader chosen again: back from the previous transcript, or the file read again.
         else if self.reader.row() == Some(id) { changed |= self.reader_refresh(true, cx); }
-        Some(Clicked { changed, by_owner: moved, refocus: has_terminal && self.state.selected_session == Some(id) })
+        // The shown row clicked again: its tab takes the keyboard (its terminal, or its reader at the part it remembers).
+        Some(Clicked { changed, by_owner: moved, refocus: (has_terminal || self.reader.row() == Some(id)) && self.state.selected_session == Some(id) })
     }
     fn click_background(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
         let id = self.model.background.iter().find(|b| background_key(b.id) == key).map(|b| b.id)?;
@@ -490,11 +491,20 @@ impl Ui {
     /// The node follows the selected row: a row with a terminal has exactly one node, any other row has none.
     /// A new node connects with `take` only when the owner chose the row.
     /// The reader follows the same row: a saved conversation has one, a row with a terminal or none has not.
+    /// A reader that opens takes the keyboard at the part its tab remembers when the owner chose its row, or when no place
+    /// holds it (the window's nodes, the terminal that went); a reader that goes gives it up and its tab remembers the part.
     fn sync_pane(&mut self, by_owner: bool) {
-        self.reader.sync(selected_reader(&self.model, &self.state));
+        let row_moves = self.reader.row() != selected_reader(&self.model, &self.state).map(|w| w.0);
+        if row_moves && self.reader_focus().is_some() { self.give_keys(Holder::Window); }
+        let opened = self.reader.sync(selected_reader(&self.model, &self.state)) && self.reader.is_open();
         // A kept reader tab whose row went from the model goes with it.
         let model = &self.model;
         self.reader.retain(|row| model.sessions.iter().any(|s| s.id == row));
+        self.sync_node(by_owner);
+        if opened && (by_owner || self.keys == Holder::Window) { self.tab_keys(); }
+    }
+    /// The node follows the selected row (`sync_pane`).
+    fn sync_node(&mut self, by_owner: bool) {
         // A held last screen (the session ended while it was shown) keeps its node; with the node it goes for good.
         let wanted = view::selected_screen(&self.model, &self.state).map(str::to_string);
         if self.pane.as_ref().map(|o| &o.session) == wanted.as_ref() { return; }
@@ -548,7 +558,7 @@ impl Ui {
         // The project column as shown: folded by the right panel (`ViewState::room`), its account bar is the rail's too.
         let projects_folded = self.state.shown_columns().0.folded;
         let chrome = view::Chrome { strip: Some(self.account.bar(projects_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button };
-        let mut tree = menu::wrap_lit(view_with(&self.model, &self.state, self.reader.node(&self.state, head.as_ref(), self.keys == Holder::Window).or_else(|| self.overview_node()), chrome), self.menu.as_ref());
+        let mut tree = menu::wrap_lit(view_with(&self.model, &self.state, self.reader.node(&self.state, head.as_ref(), self.reader_focus()).or_else(|| self.overview_node()), chrome), self.menu.as_ref());
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
         tree.children.extend(self.icon_branch());
@@ -747,7 +757,7 @@ impl Ui {
             }
         }
         self.sync_pane(by_owner);
-        if refocus { self.give_keys(Holder::Terminal); }
+        if refocus { self.tab_keys(); }
         if changed { self.rebuild(cx) } else { (0, 0) }
     }
     /// The width the held divider's pointer asks for since the last application, applied now. True when the column changed.

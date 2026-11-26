@@ -1,10 +1,12 @@
 //! Who inside the window has the keyboard: one value, `Ui::keys`, changed by one function, `Ui::give_keys`.
 //!
 //! Who owns what:
-//! - the holder among the window's own places (the terminal, the search field, the list of its results, a place of the
-//!   questions panel, the overview page's field, or none of them — the window's own nodes): `Ui::keys`, a `Holder`.
-//!   Every "does X have the keyboard" of those places is read from it (`term_keys`, `search_keys`, `ask_keys`, the
-//!   search field's frame and caret, the panel's highlighted place); none of them keeps a flag of its own;
+//! - the holder among the window's own places (the terminal, a part of the reader — its text, its search field, its
+//!   composer —, the search field, the list of its results, a place of the questions panel, the overview page's field, or
+//!   none of them — the window's own nodes): `Ui::keys`, a `Holder`. Every "does X have the keyboard" of those places is
+//!   read from it (`term_keys`, `reader_focus`, `search_keys`, `ask_keys`, the fields' frames and carets, the panel's
+//!   highlighted place); none of them keeps a flag of its own. The reader's tab remembers the part it had when it gave the
+//!   keyboard up (`reader::Host::remember`); that memory is read only when the tab takes the keyboard again (`tab_keys`);
 //! - the layers that take the keyboard whole while they are open: a dialog (`Ui::dialog`) and a menu or popup (`Ui::menu`,
 //!   the account and usage popups, the icon, move and quick reference choosers, the gallery). Their being open is their
 //!   own state; under them the holder stays as it was and has the keyboard again when they close (`Ui::keyboard`);
@@ -17,18 +19,22 @@
 //! keyboard exactly while `keys` is `Holder::Overview`.
 use super::Ui;
 use super::ask::Spot;
+use super::reader::Focus;
 use crate::app::{Content, Cx};
 use crate::wl::input::InputEvent;
 
 /// The holder of the keyboard among the window's own places.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Holder {
-    /// None of the places below: the window's own nodes (the tree's focus walk by Tab, a press on a list, the reports'
-    /// text). Typing goes nowhere.
+    /// None of the places below: the window's own nodes (the tree's focus walk by Tab through the lists' rows, a press on a
+    /// list, the reports' text). Typing goes nowhere.
     #[default]
     Window,
     /// The terminal node of the shown session. Only while there is one: without a node the holder is `Window`.
     Terminal,
+    /// A part of the open reader: its text, its search field or its composer. Only while a reader is open. The part it had
+    /// when it gave the keyboard up is its tab's memory (`reader::Host::remembered`): the tab shown again takes it there.
+    Reader(Focus),
     /// The search field over the project column.
     Search,
     /// The list of the search's results (Tab from the field, as GTK's focus went from the old hub's GtkSearchEntry to its
@@ -56,11 +62,31 @@ impl Ui {
     /// given it only while there is a node; without one the holder stays as it is.
     pub(super) fn give_keys(&mut self, to: Holder) {
         if to == Holder::Terminal && self.pane.is_none() { return; }
+        if matches!(to, Holder::Reader(_)) && !self.reader.is_open() { return; }
         let from = self.keys;
         if from == to { return; }
         // The questions panel's own exit and entry (`ask.rs`).
         if let Holder::Questions(spot) = from { self.ask_left(spot); } else if matches!(to, Holder::Questions(_)) { self.ask_entered(); }
+        // The reader that gives the keyboard up remembers where it had it, for its tab.
+        if let (Holder::Reader(focus), false) = (from, matches!(to, Holder::Reader(_))) { self.reader.remember(focus); }
         self.keys = to;
+    }
+    /// The reader's part that has the keyboard, when the open reader holds it.
+    pub(super) fn reader_focus(&self) -> Option<Focus> { if let Holder::Reader(focus) = self.keys { Some(focus) } else { None } }
+    /// The reader's part `to` takes the keyboard (a click on it, Ctrl+F, Esc, a key that moves it). True when that is a change.
+    /// The composer taken from another place has its caret at the end; a press in it puts the caret under the pointer after.
+    pub(super) fn reader_keys(&mut self, to: Focus) -> bool {
+        let before = self.keys;
+        self.give_keys(Holder::Reader(to));
+        if self.keys == before { return false; }
+        if to == Focus::Compose { self.reader.compose_entered(); }
+        true
+    }
+    /// The shown tab takes the keyboard, as the old hub's selected page did (`focus_page` → `focus_target`): its terminal, or
+    /// the open reader at the part its tab remembers. A reader that has it keeps its part.
+    pub(super) fn tab_keys(&mut self) {
+        if self.pane.is_some() { self.give_keys(Holder::Terminal); }
+        else if self.reader_focus().is_none() { let to = self.reader.remembered(); self.give_keys(Holder::Reader(to)); }
     }
     /// The terminal loses the keyboard to the window's own nodes (a press outside it); any other holder keeps it.
     pub(super) fn keys_off_terminal(&mut self) {
@@ -112,16 +138,24 @@ pub(super) mod tests {
     /// search field, its results, the questions panel, the overview's field. The terminal node was told it has the
     /// keyboard exactly when it takes the next key; the search field is drawn with the keyboard exactly when it has it.
     pub(in crate::ui) fn one_holder(ui: &Ui) -> Keyboard {
-        let places = [("terminal", ui.term_keys()), ("search", ui.keys == Holder::Search), ("results", ui.keys == Holder::Results), ("questions", ui.ask_keys()), ("overview", ui.overview.editing())];
+        let places = [("terminal", ui.term_keys()), ("reader", ui.reader_focus().is_some()), ("search", ui.keys == Holder::Search), ("results", ui.keys == Holder::Results), ("questions", ui.ask_keys()), ("overview", ui.overview.editing())];
         let holding: Vec<_> = places.iter().filter(|(_, has)| *has).map(|(name, _)| *name).collect();
         assert!(holding.len() <= 1, "more than one place has the keyboard: {holding:?}");
         assert_eq!(ui.overview.editing(), ui.keys == Holder::Overview, "the overview's field is edited exactly while it holds the keyboard");
         assert!(ui.keys != Holder::Terminal || ui.pane.is_some(), "the terminal holds the keyboard only with a node");
+        assert!(ui.reader_focus().is_none() || ui.reader.is_open(), "a part of the reader holds the keyboard only with a reader open");
         let keyboard = ui.keyboard();
         assert_eq!(ui.pane_focus_told, ui.win_focus && keyboard == Keyboard::Has(Holder::Terminal), "the node's focus follows the holder");
         let framed = ui.laid.get(crate::ui::search::field_key()).is_some() && crate::ui::search::field_node(&ui.search, ui.keys == Holder::Search).style.stroke.is_some();
         assert_eq!(framed, ui.keys == Holder::Search, "the search field's frame follows the holder");
         keyboard
+    }
+    impl Ui {
+        /// The reader's part that has the keyboard; the reader must hold it (one place at a time: `one_holder`).
+        pub(in crate::ui) fn reader_holds(&self) -> Focus {
+            one_holder(self);
+            self.reader_focus().unwrap_or_else(|| panic!("the reader does not hold the keyboard: {:?}", self.keys))
+        }
     }
     struct Rig { ui: Ui, cx: Cx }
     fn rig() -> Rig {
