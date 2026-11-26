@@ -27,7 +27,7 @@ fn main() -> Result<(), String> {
         // a run outside the window, like `rustam-ctl run`: the file name decides
         let claude = launch::is_claude(&program[0]);
         let pending = launch::start_session_nowait(SessionRequest { program, project_dir, launch_name,
-            cols: 138, rows: 53, cell_w: 10, cell_h: 20, colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, rename: false, prompt: None, fullscreen: false, claude })
+            cols: 138, rows: 53, cell_w: 10, cell_h: 20, colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, rename: false, prompt: None, fullscreen: false, claude, memory: rustam_proto::unit::MemoryLimits::from_meminfo() })
             .map_err(|e| e.to_string())?;
         println!("start id={} job={}", pending.id, pending.job);
     }

@@ -257,7 +257,9 @@ impl World {
             SessionEvent::UnitsReady(Err(error)) => { self.sessions_failed(&error); true }
             SessionEvent::UnitsReady(Ok(_)) => false,
             // The answers to the window's own calls (`launch.rs` `absorb`).
-            SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_) => false,
+            SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_)
+            // B2: the memory news is the window's to show; this piece only carries it.
+            | SessionEvent::Memory(..) | SessionEvent::LimitsSet(_) | SessionEvent::HighSet(..) => false,
         }
     }
     /// Keep the session's new state; its time of change moves when it is new, renamed or its program changed state (as

@@ -4,6 +4,7 @@ pub mod conn;
 pub mod focus;
 pub mod journal;
 pub mod launch;
+pub mod memory;
 pub mod plugin;
 pub mod portal;
 pub mod sessions;

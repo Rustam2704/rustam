@@ -1,6 +1,6 @@
-use crate::{conn::{Conn, ConnEvent}, journal::SessionRecord, launch::{PendingSession, SessionRequest, StartError}, units::{BusNews, UnitEvent, UnitInfo, UnitSource}};
+use crate::{memory::{LimitsResult, MemState, MemWatch, Replace}, conn::{Conn, ConnEvent}, journal::SessionRecord, launch::{PendingSession, SessionRequest, StartError}, units::{BusNews, UnitEvent, UnitInfo, UnitSource}};
 use calloop::{channel, LoopHandle, RegistrationToken};
-use rustam_proto::{frame::Message, osc7501::StreamStatus, Agents, Alive, Pasted, ProgramState, Welcome};
+use rustam_proto::{unit::MemoryLimits, frame::Message, osc7501::StreamStatus, Agents, Alive, Pasted, ProgramState, Welcome};
 use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc};
 use zbus::blocking::Connection;
 
@@ -74,12 +74,21 @@ pub enum SessionEvent { Added(String, Welcome), Changed(String, SessionInfo), Be
     /// What the journal holds of this session (`Sessions::journal`).
     Journal(String, Result<Option<SessionRecord>, String>),
     /// The answer to `Sessions::focus`.
-    Focused(Result<(), String>) }
+    Focused(Result<(), String>),
+    /// The memory of a session's unit changed (or was read for the first time): the reading (`memory::MemWatch`, told by
+    /// inotify on the unit's cgroup files and by the session's own news).
+    Memory(String, MemState),
+    /// The answer to `Sessions::set_limits`: for each session asked, whether its limits were set (one that did not match
+    /// `Replace` is `Ok` and untouched); the error is the common slice's, and then nothing was set.
+    LimitsSet(LimitsResult),
+    /// The answer to `Sessions::set_session_high` of this session.
+    HighSet(String, Result<(), String>) }
 /// The number of a start asked with `Sessions::start`, given back with its answer (`SessionEvent::Started`).
 pub type Ticket = u64;
 /// A blocking call of the window, made on a worker thread (`Sessions` runs each on a thread of its own).
 #[derive(Debug, Clone)]
-pub enum Call { Start(Ticket, [String; 3], Box<SessionRequest>), Stop(String), Journal(String), Focus(Vec<u32>) }
+pub enum Call { Start(Ticket, [String; 3], Box<SessionRequest>), Stop(String), Journal(String), Focus(Vec<u32>),
+    Limits(Vec<String>, MemoryLimits, Replace), SessionHigh(String, u64) }
 impl Call {
     /// The call itself, on the window's bus connection; its answer is the event the window gets.
     fn run(self, connection: &Connection) -> SessionEvent {
@@ -88,6 +97,8 @@ impl Call {
             Call::Stop(id) => { let result = crate::units::stop_on(connection, &id); SessionEvent::Stopped(id, result) }
             Call::Journal(id) => { let result = crate::journal::read_session(&id); SessionEvent::Journal(id, result) }
             Call::Focus(pids) => SessionEvent::Focused(crate::focus::activate_window_on(&pids, Some(connection))),
+            Call::Limits(ids, limits, replace) => SessionEvent::LimitsSet(crate::memory::set_limits_on(connection, &ids, &limits, replace)),
+            Call::SessionHigh(id, bytes) => { let result = crate::memory::set_session_high_on(connection, &id, bytes); SessionEvent::HighSet(id, result) }
         }
     }
     /// The answer a call gets when it cannot be made (its worker panicked, the bus could not be reached): an error, so
@@ -98,11 +109,13 @@ impl Call {
             Call::Stop(id) => SessionEvent::Stopped(id, Err(why.into())),
             Call::Journal(id) => SessionEvent::Journal(id, Err(why.into())),
             Call::Focus(_) => SessionEvent::Focused(Err(why.into())),
+            Call::Limits(..) => SessionEvent::LimitsSet(Err(why.into())),
+            Call::SessionHigh(id, _) => SessionEvent::HighSet(id, Err(why.into())),
         }
     }
     /// Whether the call is made to the systemd manager (a start, a stop): it cannot be while the manager is off the bus.
     /// The journal is read from its files and a window is brought forward by its compositor: those go on meanwhile.
-    fn needs_manager(&self) -> bool { matches!(self, Call::Start(..) | Call::Stop(_)) }
+    fn needs_manager(&self) -> bool { matches!(self, Call::Start(..) | Call::Stop(_) | Call::Limits(..) | Call::SessionHigh(..)) }
 }
 /// How a call is sent off (a worker thread; a test keeps the calls and answers them when it likes).
 type Run<'l> = Rc<dyn Fn(Call) + 'l>;
@@ -149,6 +162,9 @@ struct State<'l, D> {
     /// Starts a new bus reader (`UnitSource::restarter`) when a call is made while the bus is `Down`; `None` in a hub
     /// without one (a call then gets `NOT_CONNECTED`).
     restart: Option<Rc<dyn Fn() + 'l>>,
+    /// The memory watch of the sessions' units (`Sessions` makes it; a hub of a test has none). Reads happen only on its
+    /// inotify events and on a session's own news (`Hub::watch_memory`, `Hub::refresh_memory`).
+    mem: Option<Rc<MemWatch<'l, D>>>,
 }
 /// The handler lives apart from the state: it is called with the state released, so it may call `Sessions::get`.
 type Emit<'l> = Rc<RefCell<Box<dyn FnMut(SessionEvent) + 'l>>>;
@@ -160,6 +176,18 @@ fn attach<'l, D: 'l>(state: &Rc<RefCell<State<'l, D>>>, emit: &Emit<'l>, id: Str
     if let Err(reason) = connect(state, emit, &id) && expect == Expect::Up {
         state.borrow_mut().launched.remove(&id);
         (emit.borrow_mut())(SessionEvent::ConnectFailed(id, reason));
+    }
+}
+/// Follow the memory of the session `id` whose program is `pid`: the cgroup of the unit is the one the program is in
+/// (`/proc/<pid>/cgroup`, which must name this session's unit — a reused pid is not followed). Nothing is followed in
+/// a hub with no memory watch, for a session with no program, or for one whose cgroup cannot be read.
+fn watch_memory<'l, D: 'l>(state: &Rc<RefCell<State<'l, D>>>, id: &str, pid: Option<u32>) {
+    let Some(mem) = state.borrow().mem.clone() else { return };
+    let cgroup = pid.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok())
+        .and_then(|text| rustam_proto::unit::cgroup_of_unit(&text, &rustam_proto::names::session_unit(id)?));
+    match cgroup {
+        Some(cgroup) => { if let Err(e) = mem.watch(id, &cgroup) { eprintln!("rustam: memory of {id} is not watched: {e}"); } }
+        None => mem.unwatch(id),
     }
 }
 /// Open the observer connection of `id` unless there is one; the error is the caller's to report.
@@ -176,6 +204,7 @@ fn connect<'l, D: 'l>(state: &Rc<RefCell<State<'l, D>>>, emit: &Emit<'l>, id: &s
         let outs: Vec<SessionEvent> = match event {
             ConnEvent::Message(Message::Welcome(w)) => {
                 { let mut state = state_event.borrow_mut(); state.launched.remove(&event_id); state.info.insert(event_id.clone(), SessionInfo::from(&w)); }
+                watch_memory(&state_event, &event_id, w.program_pid);
                 vec![SessionEvent::Added(event_id.clone(), w)]
             }
             ConnEvent::Message(Message::Bell) => vec![SessionEvent::Bell(event_id.clone())],
@@ -189,6 +218,14 @@ fn connect<'l, D: 'l>(state: &Rc<RefCell<State<'l, D>>>, emit: &Emit<'l>, id: &s
                     Message::Alive(alive) => outs.push(SessionEvent::Alive(event_id.clone(), alive)),
                     Message::Pasted(answer) => outs.push(SessionEvent::Pasted(event_id.clone(), answer)),
                     _ => {}
+                }
+                // The session's own news: its memory is read once for it (told only when it differs).
+                let (mem, news) = (state.mem.clone(), changed || outs.iter().any(|out| matches!(out, SessionEvent::Alive(..))));
+                let pid = state.info.get(&event_id).and_then(|info| info.pid);
+                drop(state);
+                if let (Some(mem), true) = (mem, news) {
+                    // A program that got its pid after the welcome is followed from now on; one that is followed is read.
+                    if mem.cgroup(&event_id).is_none() { watch_memory(&state_event, &event_id, pid); } else { mem.refresh(&event_id); }
                 }
                 outs
             }
@@ -212,7 +249,7 @@ impl<D> Clone for Hub<'_, D> { fn clone(&self) -> Self { Self { state: self.stat
 impl<'l, D: 'l> Hub<'l, D> {
     fn new(handle: &LoopHandle<'l, D>, connect: Connect<'l, D>, on_event: impl FnMut(SessionEvent) + 'l) -> Self {
         let state = State { handle: handle.clone(), connect, conns: HashMap::new(), info: HashMap::new(), closing: HashSet::new(),
-            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None };
+            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, mem: None };
         Self { state: Rc::new(RefCell::new(state)), emit: Rc::new(RefCell::new(Box::new(on_event))) }
     }
     fn emit(&self, event: SessionEvent) { (self.emit.borrow_mut())(event); }
@@ -362,7 +399,7 @@ impl<'l, D: 'l> Hub<'l, D> {
         }
     }
     fn remove(&self, id: String) {
-        let last = { let mut state = self.state.borrow_mut(); state.conns.remove(&id); state.closing.remove(&id); state.launched.remove(&id); state.info.remove(&id) };
+        let last = { let mut state = self.state.borrow_mut(); if let Some(mem) = &state.mem { mem.unwatch(&id); } state.conns.remove(&id); state.closing.remove(&id); state.launched.remove(&id); state.info.remove(&id) };
         self.emit(SessionEvent::Removed(id, last));
     }
     /// The list of units is the truth: a session known here (attached, or started by this window and not attached yet)
@@ -414,6 +451,8 @@ impl<'l, D: 'l> Sessions<'l, D> {
         let connect: Connect<'l, D> = Rc::new(|handle: &LoopHandle<'l, D>, id: &str, on_event: Box<dyn FnMut(ConnEvent) + 'l>|
             Conn::observer(handle, id, on_event));
         let hub = Hub::new(handle, connect, on_event);
+        let told = hub.clone();
+        hub.state.borrow_mut().mem = Some(Rc::new(MemWatch::new(handle, move |id, state| told.emit(SessionEvent::Memory(id, state)))?));
         // Nothing waits for the bus here: the bus reader opens it on its thread and its news comes as `BusNews::Opened`
         // (`SessionEvent::UnitsReady`); the calls asked before that are kept until then.
         hub.state.borrow_mut().bus = Bus::Opening { first: true, queued: Vec::new() };
@@ -438,6 +477,21 @@ impl<'l, D: 'l> Sessions<'l, D> {
     pub fn start(&self, request: SessionRequest, ids: [String; 3]) -> Result<Ticket, StartError> { self.hub.start_as(request, ids) }
     /// Stop the unit of a session, without waiting: the answer is `SessionEvent::Stopped`.
     pub fn stop(&self, id: &str) { self.hub.call(Call::Stop(id.to_owned())); }
+    /// Set the memory limits of the sessions slice and, of the sessions in `ids`, those whose `MemoryHigh` `replace` names
+    /// (`MemoryHigh` and `MemorySwapMax`), without waiting: the answer is `SessionEvent::LimitsSet`.
+    pub fn set_limits(&self, ids: Vec<String>, limits: MemoryLimits, replace: Replace) { self.hub.call(Call::Limits(ids, limits, replace)); }
+    /// Set one session's `MemoryHigh`, without waiting: the answer is `SessionEvent::HighSet`.
+    pub fn set_session_high(&self, id: &str, bytes: u64) { self.hub.call(Call::SessionHigh(id.to_owned(), bytes)); }
+    /// Freeze (`on`) or thaw the program of a session (its `job` group). Its news comes as `SessionEvent::Memory` (`frozen`).
+    pub fn pause(&self, id: &str, on: bool) -> Result<(), String> {
+        let mem = self.hub.state.borrow().mem.clone().ok_or("memory is not watched")?;
+        let cgroup = mem.cgroup(id).ok_or_else(|| format!("no cgroup known for session {id}"))?;
+        crate::memory::freeze(&cgroup, on).map_err(|e| format!("{}: {e}", cgroup.display()))?;
+        mem.refresh(id);
+        Ok(())
+    }
+    /// The last reading of a session's memory.
+    pub fn memory(&self, id: &str) -> Option<MemState> { self.hub.state.borrow().mem.as_ref()?.state(id) }
     /// Read what the journal holds of a session, without waiting: the answer is `SessionEvent::Journal`.
     pub fn journal(&self, id: &str) { self.hub.call(Call::Journal(id.to_owned())); }
     /// Bring the window of a foreign terminal forward (`focus::activate_window_for`), without waiting: `SessionEvent::Focused`.
@@ -452,7 +506,9 @@ impl<'l, D: 'l> Sessions<'l, D> {
     /// The sessions the window is connected to as an observer right now (units that are still starting are not there yet).
     pub fn live_ids(&self) -> Vec<String> { self.hub.live_ids() }
 }
-impl<D> Drop for Sessions<'_, D> { fn drop(&mut self) { self.handle.remove(self.answers); } }
+impl<D> Drop for Sessions<'_, D> {
+    fn drop(&mut self) { self.handle.remove(self.answers); self.hub.state.borrow_mut().mem = None; }
+}
 
 #[cfg(test)]
 mod tests {
@@ -604,7 +660,7 @@ mod tests {
     }
     fn request() -> SessionRequest {
         SessionRequest { program: vec!["bash".into()], project_dir: "/tmp".into(), launch_name: "t".into(), cols: 80, rows: 24, cell_w: 8, cell_h: 16,
-            colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, rename: false, prompt: None, fullscreen: false, claude: false }
+            colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, rename: false, prompt: None, fullscreen: false, claude: false, memory: rustam_proto::unit::MemoryLimits::for_machine(16 << 30, 8 << 30) }
     }
     fn first_id(calls: &Calls) -> String {
         match calls.borrow().first() { Some(Call::Start(_, ids, _)) => ids[0].clone(), other => panic!("{other:?}") }
@@ -763,6 +819,22 @@ mod tests {
         hub.opened(Ok((run, Vec::new())));
         assert!(matches!(&events.borrow()[..], [SessionEvent::UnitsBack]), "{:?}", events.borrow());
         assert!(matches!(&calls.borrow()[..], [Call::Start(t, ..), Call::Journal(j)] if *t == ticket && j == "j"), "{:?}", calls.borrow());
+    }
+    #[test]
+    fn the_limit_calls_go_to_the_manager_and_are_answered_when_it_is_away() {
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let (hub, events, _) = rig(&loop_.handle(), Vec::new());
+        let calls = keep_calls(&hub);
+        let limits = MemoryLimits::for_machine(16 << 30, 8 << 30);
+        hub.call(Call::SessionHigh("a".into(), 1 << 30));
+        hub.call(Call::Limits(vec!["a".into()], limits, Replace::Unlimited));
+        assert!(matches!(&calls.borrow()[..], [Call::SessionHigh(a, _), Call::Limits(ids, ..)] if a == "a" && ids == &["a".to_string()]));
+        hub.unit_event(UnitEvent::Lost("bus".into()));
+        hub.call(Call::SessionHigh("a".into(), 1 << 30));
+        hub.call(Call::Limits(Vec::new(), limits, Replace::Equal(5)));
+        assert_eq!(calls.borrow().len(), 2, "neither goes while the manager is away");
+        loop_.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
+        assert!(matches!(&events.borrow()[1..], [SessionEvent::HighSet(a, Err(why)), SessionEvent::LimitsSet(Err(why2))] if a == "a" && why == AWAY && why2 == AWAY), "{:?}", events.borrow());
     }
     #[test]
     fn while_the_manager_is_off_the_bus_its_calls_get_a_plain_answer_from_the_loop() {

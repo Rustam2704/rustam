@@ -22,6 +22,8 @@ pub struct SessionRequest {
     /// started for it, and its session takes the plugin's events. Said by whoever starts it: the window — the program is
     /// `claude_bin` of its settings, under any file name; `rustam-ctl run` — the file is called `claude` (`is_claude`).
     pub claude: bool,
+    /// The memory limits the session's unit starts with (`MemoryHigh`, `MemorySwapMax`).
+    pub memory: rustam_proto::unit::MemoryLimits,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartError { Message(String), NameTaken, JobFailed }
@@ -103,7 +105,7 @@ fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv) -> Result
     command.push("--".into());
     command.extend(program);
     let mut properties = session_properties(SessionUnit { id, project_dir: project, launch_name: &request.launch_name,
-        inherited_env, command: &command }).ok_or("invalid session properties")?;
+        inherited_env, command: &command, memory: &request.memory }).ok_or("invalid session properties")?;
     add_environment(&mut properties, &extra_env)?;
     Ok(properties)
 }
@@ -301,7 +303,7 @@ mod tests {
     fn bad() -> OsString { OsString::from_vec(b"a\xffb".to_vec()) }
     fn request(claude: bool) -> SessionRequest {
         SessionRequest { program: vec!["bash".into()], project_dir: "/tmp".into(), launch_name: "test".into(), cols: 80, rows: 24, cell_w: 8, cell_h: 16,
-            colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, rename: false, prompt: None, fullscreen: false, claude }
+            colors: Default::default(), plugin_dirs: Vec::new(), resume: None, fork: false, rename: false, prompt: None, fullscreen: false, claude, memory: rustam_proto::unit::MemoryLimits::for_machine(16 << 30, 8 << 30) }
     }
     fn environment(properties: &[(String, PropValue)]) -> Vec<String> {
         match properties.iter().find(|(name, _)| name == "Environment") { Some((_, PropValue::Strings(env))) => env.clone(), other => panic!("Environment: {other:?}") }
