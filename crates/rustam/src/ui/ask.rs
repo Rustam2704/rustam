@@ -1079,6 +1079,9 @@ mod tests {
         let button = r.ui.laid.get(toast_button_key()).expect("the button is laid out").rect;
         let term = r.ui.laid.get(super::super::TERM_VIEW).expect("the tab's terminal is shown").rect;
         assert!(term.x <= button.x && term.right() >= button.right() && term.y <= button.y && term.bottom() >= button.bottom(), "the toast is over the terminal: {button:?} in {term:?}");
+        // Centred over the tab's page (its bar and terminal), not over the whole window.
+        let (plate, page) = (r.ui.laid.get(super::super::toast::toast_key()).unwrap().rect, r.ui.laid.get(Key::from_text("work-column")).expect("the tab's page").rect);
+        assert!(((plate.x + plate.w / 2) - (page.x + page.w / 2)).abs() <= 2, "{plate:?} centred over {page:?}");
         r.ui.event(InputEvent::PointerMove { x: f64::from(button.x + button.w / 2), y: f64::from(button.y + button.h / 2) }, &mut r.cx);
         assert_eq!(r.ui.state.tree.hover, Some(toast_button_key()), "the button lights up under the pointer");
         click(&mut r, toast_button_key());

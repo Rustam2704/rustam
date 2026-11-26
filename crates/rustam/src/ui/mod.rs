@@ -546,10 +546,11 @@ impl Ui {
         tree.children.extend(self.tip.branch(self.state.scale120));
         tree
     }
-    /// The work area of the last layout: the panel of the page shown there (an overview's or a terminal's "work-panel",
-    /// a conversation's "reader"); the whole window before there is one.
+    /// The work area of the last layout: the node of the page shown there — an overview's "work-panel", a conversation's
+    /// "reader", a tab's "work-column" (its bar over its terminal, or the strip "Session ended" under it), a bare terminal,
+    /// a dormant tab's or a foreign conversation's card; the whole window before there is one.
     fn work_rect(&self, laid: &Laid) -> RectPx {
-        ["work-panel", "reader"].into_iter().find_map(|panel| laid.get(Key::from_text(panel)))
+        ["work-panel", "reader", "work-column", "dead-card", "foreign-card"].into_iter().map(Key::from_text).chain([TERM_VIEW]).find_map(|page| laid.get(page))
             .map_or(RectPx { x: 0, y: 0, w: self.state.viewport.w, h: self.state.viewport.h }, |i| i.rect)
     }
     /// The composer is part of the work panel; its laid top edge is the toast's lower boundary on reader pages.
