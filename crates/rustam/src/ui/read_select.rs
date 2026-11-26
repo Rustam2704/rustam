@@ -34,6 +34,9 @@ fn full_of(spec: &TextSpec) -> String { spec.spans.iter().map(|s| s.text.as_str(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) struct End { pub key: Key, pub at: usize }
 
+/// The left button held since a press on a text: the part the press selected, whether by words, whether it moved.
+type Held = ((End, End), bool, bool);
+
 #[derive(Default)]
 pub(in crate::ui) struct ReadSelect {
     /// The texts of the last build, in reading order, and the place of each key in it.
@@ -44,7 +47,7 @@ pub(in crate::ui) struct ReadSelect {
     /// The selection: where it began and where it runs to (in any order).
     chosen: Cell<Option<(End, End)>>,
     /// The left button held since a press on a text: the part the press selected, by words or not, whether it moved.
-    drag: Cell<Option<((End, End), bool, bool)>>,
+    drag: Cell<Option<Held>>,
     /// The last press (time, logical point, key), to tell the second click.
     clicks: Option<(Instant, (f64, f64), Key)>,
 }

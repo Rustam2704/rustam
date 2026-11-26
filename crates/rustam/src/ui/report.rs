@@ -648,11 +648,9 @@ impl Ui {
     pub(super) fn report_menu_act(&mut self, act: super::menu::Act, cx: &mut Cx) {
         match act {
             super::menu::Act::ReportCopy => { if let Some(text) = self.reports.select.selected() { cx.copy(Board::Clipboard, text); } }
-            super::menu::Act::ReportSelectAll => {
-                if self.reports.select.select_all() {
-                    if let Some(text) = self.reports.select.selected() { cx.copy(Board::Primary, text); }
-                    self.rebuild(cx);
-                }
+            super::menu::Act::ReportSelectAll if self.reports.select.select_all() => {
+                if let Some(text) = self.reports.select.selected() { cx.copy(Board::Primary, text); }
+                self.rebuild(cx);
             }
             _ => {}
         }
