@@ -74,6 +74,12 @@ pub struct ViewState {
     pub asks: std::collections::BTreeMap<String, usize>,
     pub ask_width: f32,
     pub ask_open: bool,
+    /// The sessions whose right panel the owner asked for himself (a click of «Questions» or «Reports», «Show» of a toast):
+    /// for them the panel stands in any window, the columns folding for it (`room`). Each is forgotten when its panel
+    /// closes, whatever closed it (`Ui::ask_prepare`), or when the owner takes a folded column back (`Ui::ask_yield`).
+    pub ask_insisted: std::collections::BTreeSet<String>,
+    /// The shown session's open panel is one the owner asked for (`ask_insisted`): made before every layout.
+    pub ask_insist: bool,
     /// The least the work area keeps beside the right panel: what the bar over the shown terminal needs for its buttons
     /// (`bar::least_row`), measured while the panel is open when the bar's content or the scale changes (`Ui::right_least`).
     pub bar_least: f32,
@@ -101,7 +107,7 @@ pub struct Room {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held { pub session: String, pub conversation: Option<String>, pub can_resume: bool }
 impl Default for ViewState {
-    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, bar_least: 0.0, column_least: [0.0; 2], measured: Measured::default() } }
+    fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, column_least: [0.0; 2], measured: Measured::default() } }
 }
 impl ViewState {
     pub fn projects_column(&self) -> Column { Column { width: self.project_width, folded: self.project_folded } }
@@ -151,7 +157,10 @@ impl ViewState {
     /// 1. the right panel gives first, down to `ask::MIN_WIDTH`;
     /// 2. then the columns, the sessions column (next to the work area) first, each down to the least at which its rows
     ///    still show a name's first characters and "…" (`column_least`), or to the owner's own narrower width;
-    /// 3. then the panel does not stand (`ask_stands`) and the columns give as without it, down to `FULL_MIN` last; the
+    /// 3. a panel the owner asked for himself (`ask_insist`) still stands: the project column folds to its rail, then the
+    ///    session column, then the work area goes down to `MIN_WORK`, each step taken only when the last was not enough.
+    ///    The folds are the view's, not the owner's: closed, or with room again, the columns are back at his widths;
+    /// 4. else the panel does not stand (`ask_stands`) and the columns give as without it, down to `FULL_MIN` last; the
     ///    work area still keeps what the bar needs, so the panel's buttons and their "new" dot stay seen.
     ///
     /// A rail does not give.
@@ -168,10 +177,23 @@ impl ViewState {
         let columns = sessions.shown() + if self.projects_hidden { 0.0 } else { projects.shown() };
         let readable = column_least.map(|least| least.max(FULL_MIN));
         if self.ask_open {
-            let left = self.logical_width() - dividers - DIVIDER - self.work_least() - columns;
-            if left >= super::ask::MIN_WIDTH { return Room { projects, sessions, ask: self.ask_width.min(left) }; }
-            let (projects, sessions, short) = self.give(projects, sessions, super::ask::MIN_WIDTH - left, readable);
-            if short <= 0.0 { return Room { projects, sessions, ask: super::ask::MIN_WIDTH }; }
+            let mut folded = (projects, sessions);
+            loop {
+                let (p, s) = folded;
+                let left = self.logical_width() - dividers - DIVIDER - self.work_least() - s.shown() - if self.projects_hidden { 0.0 } else { p.shown() };
+                if left >= super::ask::MIN_WIDTH { return Room { projects: p, sessions: s, ask: self.ask_width.min(left) }; }
+                let (p, s, short) = self.give(p, s, super::ask::MIN_WIDTH - left, readable);
+                if short <= 0.0 { return Room { projects: p, sessions: s, ask: super::ask::MIN_WIDTH }; }
+                if !self.ask_insist { break; }
+                // The next step for a panel the owner asked for; each starts again from the owner's widths.
+                if !self.projects_hidden && !folded.0.folded { folded.0.folded = true; }
+                else if !folded.1.folded { folded.1.folded = true; }
+                else {
+                    // Both rails and still short: the panel at its least, the work area below its bar's, to `MIN_WORK`.
+                    let most = left + self.work_least() - MIN_WORK;
+                    return Room { projects: folded.0, sessions: folded.1, ask: super::ask::MIN_WIDTH.min(most.max(0.0)) };
+                }
+            }
         }
         let excess = columns - (self.logical_width() - dividers - self.work_least());
         let (projects, sessions, short) = self.give(projects, sessions, excess, readable);
@@ -196,13 +218,6 @@ pub(super) fn column_rows(model: &Model, state: &ViewState) -> (Vec<Node>, Vec<N
     let lane = super::reorder::Lane::default();
     let rows = |entries: Vec<(f32, Node)>| entries.into_iter().map(|(_, n)| n).collect();
     (rows(project_entries(model, state, &lane, false)), rows(session_entries(model, state, &lane)))
-}
-/// A button of the right panel while the window has no room for the panel (`ViewState::ask_stands`): it stays in the bar
-/// with its label muted and its "new" dot, does nothing, and its tooltip says how to bring the panel back.
-pub(super) fn without_room(button: Node) -> Node {
-    let mut button = dimmed(button);
-    button.behave.tooltip = Some("No room for the panel: widen the window or narrow a column".into());
-    button
 }
 /// A button that does nothing for now: not clickable, its label muted.
 pub(super) fn dimmed(mut button: Node) -> Node {
@@ -473,9 +488,10 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
 pub(super) fn row_span(model: &Model, state: &ViewState, key: Key) -> Option<(Key, i32, i32)> {
     fn holds(node: &Node, key: Key) -> bool { node.key == key || node.children.iter().any(|c| holds(c, key)) }
     let lane = super::reorder::Lane::default();
+    let (projects, sessions) = state.shown_columns();
     let lists = [
-        (PROJECT_SCROLL, if state.project_folded { project_rail_entries(model, state) } else { section_entries(model, state, &lane) }),
-        (SESSION_SCROLL, if state.session_folded { session_rail_entries(model, state) } else { session_entries(model, state, &lane) }),
+        (PROJECT_SCROLL, if projects.folded { project_rail_entries(model, state) } else { section_entries(model, state, &lane) }),
+        (SESSION_SCROLL, if sessions.folded { session_rail_entries(model, state) } else { session_entries(model, state, &lane) }),
     ];
     for (list, entries) in lists {
         let mut top = 0;
@@ -686,11 +702,14 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     root.size.w = fill(); root.size.h = fill();
     root.style.fill = Some(Fills { normal: BG, hover: None, pressed: None, disabled: None, selected: None });
     let scale = state.scale120;
+    // The columns as the window shows them: a column the right panel folded (`ViewState::room`) is a rail as the owner's.
+    let (shown_projects, shown_sessions) = state.shown_columns();
+    let (projects_folded, sessions_folded) = (shown_projects.folded, shown_sessions.folded);
     let mut project_top = Node::new(Key::from_text("project-top"), Kind::Row);
     project_top.size.w = fill(); project_top.size.h = fixed(TOP_H); project_top.flex.align = Align::Center; project_top.flex.gap = HEAD_SPACING;
     project_top.style.padding = Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 };
-    project_top.children.push(fold_button("fold-projects", if state.project_folded { "›" } else { "‹" }, if state.project_folded { "Show project list" } else { "Hide project list" }));
-    if !state.project_folded {
+    project_top.children.push(fold_button("fold-projects", if projects_folded { "›" } else { "‹" }, if projects_folded { "Show project list" } else { "Hide project list" }));
+    if !projects_folded {
         project_top.children.push(plus_button("new-project", "New project (Ctrl+Shift+N)"));
         // The field is made by its owner (`search.rs`); the label alone stands in where there is none.
         project_top.children.push(chrome.search_field.take().unwrap_or_else(|| {
@@ -700,7 +719,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
             search
         }));
     }
-    let list_key = if chrome.search_rows.is_some() && !state.project_folded { SEARCH_SCROLL } else { PROJECT_SCROLL };
+    let list_key = if chrome.search_rows.is_some() && !projects_folded { SEARCH_SCROLL } else { PROJECT_SCROLL };
     let project_offset = state.tree.scroll.get(&list_key).copied().unwrap_or(Offset::default()).y;
     // The old hub's `Clip` around the project column's top row (`sidebar.rs:206`), as for the sessions' head below.
     let mut project_head = Node::new(Key::from_text("project-top-clip"), Kind::Clip);
@@ -712,7 +731,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     // The note lies under the list, above the account bar: the list starts under the head in both views, so a note that
     // only the full column has moves no row when the column folds.
     let mut under_list = Vec::new();
-    if !note.is_empty() && !state.project_folded {
+    if !note.is_empty() && !projects_folded {
         // Wrapped to the panel's width and as high as its lines: the layout measures the text in the width of the column
         // (a wrapped text of a column is as high as its content). The whole text is the tooltip too.
         let mut line = text(Key::from_text("registry-note"), note.clone(), rgba(240, 138, 60), 11.0, false);
@@ -733,30 +752,30 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     // it, so without the note's height it is never too small.
     let project_height = (state.viewport.h - rustam_tree::logical_px(head + strip_height, scale)).max(0);
     // With a query the results take the place of the sections; the rail ignores the query.
-    let project_entries = if state.project_folded { project_rail_entries(model, state) } else { chrome.search_rows.take().unwrap_or_else(|| section_entries(model, state, &chrome.reorder.pinned)) };
+    let project_entries = if projects_folded { project_rail_entries(model, state) } else { chrome.search_rows.take().unwrap_or_else(|| section_entries(model, state, &chrome.reorder.pinned)) };
     let mut project_list = vscroll(list_key, project_entries, project_offset, project_height, scale);
     // The old hub's rail scrolls without a bar (`sidebar.rs:227`, `PolicyType::External`): a bar would lie over its badges.
-    if state.project_folded && let Kind::Scroll(spec) = &mut project_list.kind { spec.bar = false; }
+    if projects_folded && let Kind::Scroll(spec) = &mut project_list.kind { spec.bar = false; }
     project_children.push(project_list);
     project_children.extend(under_list);
     project_children.extend(chrome.strip);
     if !state.projects_hidden {
-        root.children.push(panel(Key::from_text("projects-panel"), Some(state.shown_columns().0.shown()), project_children));
+        root.children.push(panel(Key::from_text("projects-panel"), Some(shown_projects.shown()), project_children));
         root.children.push(divider(Key::from_text("project-divider")));
     }
 
     let mut session_top = Node::new(Key::from_text("session-top"), Kind::Row);
     session_top.size.w = fill(); session_top.size.h = fixed(TOP_H); session_top.flex.align = Align::Center;
     session_top.style.padding = Edges { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 };
-    session_top.children.push(fold_button("fold-sessions", if state.session_folded { "›" } else { "‹" }, if state.session_folded { "Show session list" } else { "Hide session list" }));
-    if !state.session_folded {
+    session_top.children.push(fold_button("fold-sessions", if sessions_folded { "›" } else { "‹" }, if sessions_folded { "Show session list" } else { "Hide session list" }));
+    if !sessions_folded {
         session_top.children.push(head_gap("session-top-gap"));
         let plus = plus_button("new-session", NEW_SESSION_TIP);
         session_top.children.push(if state.launching { dimmed(plus) } else { plus });
         session_top.children.push(text(Key::from_text("sessions-label"), "Sessions", MUTED, 11.0, true));
         session_top.children.extend(chrome.ring);
     }
-    let session_entries = if state.session_folded { session_rail_entries(model, state) } else { session_entries(model, state, &chrome.reorder.open) };
+    let session_entries = if sessions_folded { session_rail_entries(model, state) } else { session_entries(model, state, &chrome.reorder.open) };
     let session_offset = state.tree.scroll.get(&SESSION_SCROLL).copied().unwrap_or_default().y;
     let session_height = (state.viewport.h - rustam_tree::logical_px(TOP_H, scale)).max(0);
     // The old hub's `Clip` around its top row (`workspace.rs:104`, `clip.rs`): the head asks the column for no width, keeps
@@ -768,8 +787,8 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let mut session_list = vscroll(SESSION_SCROLL, session_entries, session_offset, session_height, scale);
     // The old hub's session rail scrolls without a bar too (`workspace.rs:130`, `PolicyType::External`): a bar would lie
     // over its section pictures and its status dots.
-    if state.session_folded && let Kind::Scroll(spec) = &mut session_list.kind { spec.bar = false; }
-    let mut sessions_panel = panel(Key::from_text("sessions-panel"), Some(state.shown_columns().1.shown()), vec![session_head, session_list]);
+    if sessions_folded && let Kind::Scroll(spec) = &mut session_list.kind { spec.bar = false; }
+    let mut sessions_panel = panel(Key::from_text("sessions-panel"), Some(shown_sessions.shown()), vec![session_head, session_list]);
     if let Some(fills) = &mut sessions_panel.style.fill { fills.normal = SESSION_GROUND; }
     root.children.push(sessions_panel);
     root.children.push(divider(Key::from_text("session-divider")));
@@ -1420,6 +1439,31 @@ pub(super) mod delegate_tests {
         state.session_width = 173.0; state.session_folded = true;
         assert_eq!(at(&mut state, 760).1, 173.0);
         assert_eq!(state.shown_columns().1.shown(), super::super::columns::RAIL);
+    }
+    /// A panel the owner asked for (`ask_insist`) stands in any window: after the columns at their readable least the
+    /// project column folds, then the session column, then the work area goes to `MIN_WORK`; the owner's columns are
+    /// never changed, and without his asking the panel gives way as before.
+    #[test]
+    fn a_panel_the_owner_asked_for_stands_the_project_column_folding_then_the_sessions_then_the_work_area() {
+        use super::super::ask::MIN_WIDTH;
+        use super::super::columns::RAIL;
+        let mut state = ViewState { ask_open: true, ask_insist: true, bar_least: 280.0, column_least: [146.0, 128.0], ..ViewState::default() };
+        let owner = (state.projects_column(), state.sessions_column());
+        let at = |state: &mut ViewState, w: i32| { state.viewport.w = w; let r = state.room(); (r.projects.folded, r.sessions.folded, r.sessions.width, r.ask) };
+        assert_eq!(at(&mut state, 900), (false, false, 131.0, MIN_WIDTH), "the columns give first: {:?}", state.room());
+        assert_eq!(at(&mut state, 760), (true, false, 173.0, MIN_WIDTH), "then the project column folds; the sessions are whole again");
+        assert_eq!(at(&mut state, 640), (true, true, 173.0, 241.0), "then the session column folds too");
+        assert!(state.work_width_px() >= 280, "the work area keeps its bar: {}", state.work_width_px());
+        state.bar_least = 400.0;
+        assert_eq!(at(&mut state, 640).3, MIN_WIDTH, "a longer bar: the work area goes to its least last");
+        assert!(state.work_width_px() >= MIN_WORK as i32, "{}", state.work_width_px());
+        assert_eq!(state.shown_columns().0.shown(), RAIL);
+        state.bar_least = 280.0;
+        state.ask_insist = false;
+        assert_eq!(at(&mut state, 760), (false, false, 173.0, 0.0), "opened by itself: the panel gives way, nothing folds");
+        state.ask_insist = true;
+        assert_eq!(at(&mut state, 1400), (false, false, 173.0, super::super::ask::WIDTH), "wide: the owner's widths");
+        assert_eq!((state.projects_column(), state.sessions_column()), owner, "the owner's columns never changed");
     }
     /// Without the right panel the columns give to their readable least first and to `FULL_MIN` only after.
     #[test]

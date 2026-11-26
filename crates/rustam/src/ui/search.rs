@@ -226,6 +226,8 @@ impl Ui {
     pub(super) fn search_open(&mut self, cx: &mut Cx) {
         self.end_edit(true, cx);
         if self.state.projects_hidden { self.state.projects_hidden = false; self.persist_columns(); }
+        // A rail the right panel folded (`ViewState::room`) is taken back from it (`ask_yield`).
+        if self.state.shown_columns().0.folded && !self.state.project_folded { self.ask_yield(); }
         if self.state.project_folded { let column = Column { folded: false, ..self.state.projects_column() }; self.state.set_projects_column(column); self.persist_columns(); }
         self.search.focused = true;
         self.focus_term = false;
