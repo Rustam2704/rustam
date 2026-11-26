@@ -554,7 +554,7 @@ impl Ui {
                 many => format!("{} reports from {}", many.len().max(ids.len()), name.as_deref().unwrap_or(&session)),
             };
             // The button names the session, not a row: the row is found when it is pressed, in whatever project it is.
-            let button = name.is_some().then(|| { let session = session.clone(); super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui: &mut Ui, cx: &mut Cx| { ui.show_terminal(&session, cx); }) } });
+            let button = name.is_some().then(|| { let session = session.clone(); super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui: &mut Ui, cx: &mut Cx| { ui.show_panel(&session, cx); }) } });
             if self.toasts.push_topic(what, button, format!("report {session}"), cx.now()) { self.rebuild(cx); }
         }
         self.rebuild(cx);
@@ -574,16 +574,14 @@ impl Ui {
         let (questions, ask_button) = self.ask_parts();
         let Some(session) = self.questions.shown_session() else { return (questions, ask_button.into_iter().collect()) };
         let reports = self.reports.showing.then(|| self.reports.panel(session, self.state.shown_ask(), &self.gallery));
-        // An open panel the window has no room for (`ViewState::ask_stands`): its buttons say so.
-        let no_room = self.state.ask_open && !self.state.ask_stands();
-        let room = |buttons: Vec<Node>| if no_room { buttons.into_iter().map(super::view::without_room).collect() } else { buttons };
         // A tab whose program ended asks nothing any more: its bar has «Reports» alone, while it has reports; so has the
-        // reader of the conversation a session with reports ran.
+        // reader of the conversation a session with reports ran. An open panel the window had no room for keeps its
+        // buttons as they are: a click on one is the owner's asking, and it stands.
         if self.held_session() == Some(session) || self.reader_session() == Some(session) {
             let has = !self.reports.list(session).is_empty();
-            return (reports, room(has.then(|| button(self.reports.unread(session), self.reports.showing)).into_iter().collect()));
+            return (reports, has.then(|| button(self.reports.unread(session), self.reports.showing)).into_iter().collect());
         }
-        (questions.or(reports), room(self.right_buttons(session, ask_button)))
+        (questions.or(reports), self.right_buttons(session, ask_button))
     }
     /// The session whose program ended while its tab holds its last screen: the selected row stands for it (`view::holds`).
     pub(super) fn held_session(&self) -> Option<&str> {
@@ -661,7 +659,9 @@ impl Ui {
         if self.reports.showing {
             self.reports.opened.remove(&session);
         } else {
+            // Opened, or open where the window had no room for it: the click is the owner's asking, it stands.
             self.ask_close_for_reports(&session);
+            self.ask_insist(&session);
             self.reports.opened.insert(session);
         }
         true
@@ -869,6 +869,26 @@ mod tests {
         // One for another session: a toast, and that session's button has the dot.
         report(&mut r, &root, "s4", &input("Shell report"));
         assert!(r.ui.reports.unread("s4") && !r.ui.reports.unread("s1"));
+    }
+
+    /// In a window too narrow for the panel a new report's panel gives way (its button keeps the dot, not muted); a click
+    /// of «Reports» makes it stand, the columns folding for it, and marks the report read. (The rig measures text narrower
+    /// than the window's font: its 560 is the squeeze the live window has at 640.)
+    #[test]
+    fn a_click_of_reports_in_a_narrow_window_makes_the_panel_stand_the_columns_folding() {
+        let (mut r, root, _) = window("report-insist");
+        r.ui.state.viewport.w = 560;
+        let id = report(&mut r, &root, "s1", &input("Night"));
+        r.ui.rebuild(&mut r.cx);
+        assert!(!laid(&r, panel_key()) && laid(&r, dot_key()) && r.ui.reports.unread("s1"), "opened by itself: it gives way, the dot stays");
+        let button = r.ui.laid.get(button_key()).expect("the button stays in the bar");
+        assert!(!button.behave.disabled && button.behave.click, "not muted: {:?}", button.behave);
+        click(&mut r, button_key());
+        assert!(laid(&r, panel_key()) && laid(&r, report_key(&id)), "clicked: the panel stands with the report");
+        assert!(r.ui.state.shown_columns().0.folded && !r.ui.state.project_folded, "the project column folded for it, not the owner's");
+        assert!(!r.ui.reports.unread("s1"), "shown: read");
+        click(&mut r, button_key());
+        assert!(!laid(&r, panel_key()) && !r.ui.state.shown_columns().0.folded, "closed: the columns are back");
     }
 
     #[test]
