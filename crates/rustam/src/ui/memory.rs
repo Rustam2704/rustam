@@ -169,7 +169,8 @@ struct Face { current: u64, limit: Option<u64>, swap: u64, swap_max: Option<u64>
 fn held_words(n: u32) -> String { if n == 1 { "1 command held".into() } else { format!("{n} commands held") } }
 /// The words of the strip; `None` when there is no strip. The first line is the facts (the budget B, never the slice's own
 /// limit); what they mean follows after " — " and rides the buttons' line. The kills are the Dismiss button's.
-pub fn words(m: &Memories) -> Option<String> { words_named(m, &|_| None) }
+#[cfg(test)]
+fn words(m: &Memories) -> Option<String> { words_named(m, &|_| None) }
 /// `words`, the session of a child paused before the fence named by `name` (its id when `name` does not know it).
 fn words_named(m: &Memories, name: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let b = m.last()?;
