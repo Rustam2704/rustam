@@ -187,13 +187,22 @@ fn panel(m: &Memories, name: &dyn Fn(&str) -> Option<String>) -> Option<Node> {
     strip.style.fill = Some(Fills { normal: rgba(42, 31, 12), hover: None, pressed: None, disabled: None, selected: None });
     strip.style.padding = Edges { left: 10.0, top: 5.0, right: 10.0, bottom: 6.0 };
     // A narrow work area cuts the line with "…" (the text node has no wrapping); the whole sentence is its tooltip.
-    let mut line = text(Key::from_text("memory-words"), words.clone(), AMBER, 12.0, true);
+    // The facts take the first line; what they mean ("heavy commands are throttled, agents are not") rides the buttons' line,
+    // so a narrow area cuts the meaning, never the facts.
+    let (head, tail) = words.split_once(" — ").map_or((words.as_str(), None), |(head, tail)| (head, Some(tail)));
+    let mut line = text(Key::from_text("memory-words"), head, AMBER, 12.0, true);
     line.size.h = fixed(18.0);
-    line.behave.tooltip = Some(words);
+    line.behave.tooltip = Some(words.clone());
     let mut row = Node::new(Key::from_text("memory-buttons"), Kind::Row);
     row.size.w = fill(); row.size.h = fixed(24.0);
     row.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
     row.children = buttons(m).into_iter().map(|(act, label, dim)| button(act, &label, dim)).collect();
+    if let Some(tail) = tail {
+        let mut meaning = text(Key::from_text("memory-meaning"), tail, rgba(190, 150, 80), 12.0, true);
+        meaning.size.w = fill(); meaning.size.h = fixed(18.0);
+        meaning.behave.tooltip = Some(words);
+        row.children.push(meaning);
+    }
     strip.children = vec![line, row];
     let mut column = Node::new(Key::from_text("memory-column"), Kind::Col);
     column.size.w = fill();
