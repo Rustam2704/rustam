@@ -8,6 +8,11 @@
 //!   rests once it has drawn itself. A command that writes nothing (`sleep 60`) reads as at rest: the accepted cost.
 //! - the echo of the owner's own typing is not work: output that comes within `ECHO` of the owner's input and is no
 //!   longer than the input can echo (`echo_room`).
+//! - a shell's own output while it holds its terminal in its line editor (its foreground process group is the shell's
+//!   and the terminal is out of canonical mode, as readline, zle and fish's reader set it; looked at once per read) is
+//!   its prompt, line editing and completion lists: not work. Work is the output of a command that holds the terminal,
+//!   or of the shell running a command line (a loop, a builtin: the terminal is back in canonical mode). Lead's decision
+//!   w12-dot3: bash's prompt with its bracketed-paste codes is longer than any echo room.
 //! - a shell's OSC 133 marks are taken at their word: `C` (the command starts) is work; `D` (it ended), `A` and `B` (the
 //!   prompt) are rest at once, and what the shell writes until the next `C` is its prompt and line editing, not work.
 //! - Claude Code tells its own status (its hooks and OSC 7501): nothing is said for it. Codex's OSC 7501 is read first
@@ -112,13 +117,27 @@ impl Activity {
     pub fn now(&self) -> Option<rustam_proto::Activity> { (self.kind != Kind::Claude).then(|| self.told.clone()) }
     /// Whether a command holds a shell's terminal (as last looked at).
     pub fn holds(&self) -> bool { self.held.is_some() }
-    /// The program wrote `bytes` at `now`. What changed is told by `news`.
-    pub fn output(&mut self, bytes: &[u8], now: Instant) {
+    /// Whether the session has to tell `output` who holds the terminal: only for a shell.
+    pub fn is_shell(&self) -> bool { self.kind == Kind::Shell }
+    /// The program wrote `bytes` at `now`; `shell_edits`: a shell held its own terminal in its line editor when the
+    /// output was read (`line_editor`, looked at once per read; always `false` for a program that is not a shell). What
+    /// changed is told by `news`.
+    pub fn output(&mut self, bytes: &[u8], now: Instant, shell_edits: bool) {
         if self.kind == Kind::Claude || bytes.is_empty() { return; }
         match self.marks.last(bytes) {
             Some(Mark::Command) => { self.at_prompt = false; self.work(now); }
             Some(Mark::Prompt) => { self.at_prompt = true; self.rest(); }
             None if self.at_prompt => (),
+            // The shell's own output in its line editor is its prompt, its line editing and its completion lists: not
+            // work (p-crit4 B3). A quiet spell still ends a command's work, so a loop does not blink.
+            // A command that held the terminal at rest (`cat` waiting, then Ctrl+D) has given it back: one look names
+            // no command at once (a command at work is looked at when its work ends).
+            // The echo of the owner's typing at the prompt uses its room as well, so the room does not cover a command's
+            // first output.
+            None if shell_edits => {
+                self.echo = self.echo.saturating_sub(bytes.len());
+                if !self.working && self.held.is_some() { self.look_due = true; }
+            }
             None if self.echo_until.is_some_and(|t| now <= t) && bytes.len() <= self.echo => self.echo -= bytes.len(),
             None => { self.echo = 0; self.work(now); }
         }
@@ -196,6 +215,20 @@ pub fn holder(master: &impl std::os::fd::AsRawFd, shell: u32) -> Holder {
     let group = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
     holder_of(u32::try_from(group).ok().filter(|g| *g > 0), shell, comm)
 }
+/// Whether the shell holds the terminal of `master` in its line editor: the shell's own group is in the foreground and
+/// the terminal is out of canonical mode (readline, zle and fish's reader read key by key; the shell running a command
+/// line, a builtin or a loop, has it back in canonical mode). The terminal's mode of a pseudo-terminal's master is its
+/// slave's (the kernel's `tty_mode_ioctl`).
+pub fn line_editor(master: &impl std::os::fd::AsRawFd, shell: u32) -> bool {
+    holder(master, shell) == Holder::Shell && !canonical(master)
+}
+/// Whether the terminal of `master` is in canonical mode (a terminal that cannot be read counts as canonical).
+fn canonical(master: &impl std::os::fd::AsRawFd) -> bool {
+    // SAFETY: tcgetattr only fills the termios given, of a descriptor the session owns.
+    let mut termios = unsafe { std::mem::zeroed::<libc::termios>() };
+    let read = unsafe { libc::tcgetattr(master.as_raw_fd(), &raw mut termios) };
+    read != 0 || termios.c_lflag & libc::ICANON != 0
+}
 /// `holder` over the terminal's foreground group (`None`: there is none) and a lookup of a process's name.
 fn holder_of(group: Option<u32>, shell: u32, name: impl Fn(u32) -> Option<String>) -> Holder {
     match group {
@@ -214,6 +247,7 @@ fn comm(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
 
     fn told(working: bool, command: Option<&str>) -> Option<rustam_proto::Activity> {
         Some(rustam_proto::Activity { working, command: command.map(String::from) })
@@ -239,17 +273,15 @@ mod tests {
         let t = Instant::now();
         let mut a = Activity::new(Kind::Shell);
         assert_eq!(a.now(), told(false, None), "a fresh shell is at rest");
-        // The prompt: output, work for a moment; the shell holds its terminal.
-        a.output(b"$ ", t);
-        assert_eq!(a.news(t, || Holder::Shell), told(true, None));
-        a.due(t + QUIET);
-        assert_eq!(a.news(t + QUIET, || Holder::Shell), told(false, None), "the quiet spell is rest");
-        let t = t + QUIET;
+        // The prompt, written while the shell holds its terminal: not work.
+        a.output(b"$ ", t, true);
+        assert_eq!(a.news(t, || unreachable!("nothing to look at")), None, "the prompt is rest");
+        assert_eq!(a.deadline(), None);
         // `cat` + Enter, typed: the echo is not work.
         for (i, key) in b"cat\r".iter().enumerate() {
             let at = t + MS * (i as u32 * 50);
             a.input(&[*key], at);
-            a.output(if *key == b'\r' { b"\r\n" } else { std::slice::from_ref(key) }, at + MS);
+            a.output(if *key == b'\r' { b"\r\n" } else { std::slice::from_ref(key) }, at + MS, true);
             assert_eq!(a.news(at + MS, || unreachable!("no look before the line")), None, "the echo of {:?}", *key as char);
         }
         let line = t + MS * 150;
@@ -260,15 +292,15 @@ mod tests {
         // A line typed into cat: its echo is not work, output past the echo's room is.
         let t = line + Duration::from_secs(10);
         a.input(b"hi\r", t);
-        a.output(b"hi\r\n", t + MS);
+        a.output(b"hi\r\n", t + MS, false);
         assert_eq!(a.news(t + MS, || unreachable!()), None, "the echo");
-        a.output(b"a reply longer than what the line can echo\r\n", t + MS * 2);
+        a.output(b"a reply longer than what the line can echo\r\n", t + MS * 2, false);
         assert_eq!(a.news(t + MS * 2, || command("cat")), told(true, Some("cat")), "its output is work");
         a.due(t + MS * 2 + QUIET);
         assert_eq!(a.news(t + MS * 2 + QUIET, || command("cat")), told(false, Some("cat")));
         // Late output, past the echo's time, is work even when short.
         a.input(b"x", t + Duration::from_secs(5));
-        a.output(b"x", t + Duration::from_secs(5) + ECHO + MS);
+        a.output(b"x", t + Duration::from_secs(5) + ECHO + MS, false);
         assert_eq!(a.news(t + Duration::from_secs(5), || command("cat")), told(true, Some("cat")));
     }
 
@@ -278,12 +310,12 @@ mod tests {
         let t = Instant::now();
         let mut a = Activity::new(Kind::Shell);
         a.input(b"for i in 1 2 3; do echo x; sleep 0.01; done\r", t);
-        a.output(b"for i in 1 2 3; do echo x; sleep 0.01; done\r\n", t);
+        a.output(b"for i in 1 2 3; do echo x; sleep 0.01; done\r\n", t, true);
         let mut changes: Vec<_> = a.news(t, || unreachable!("the echo of the line")).into_iter().collect();
         for i in 0..300u32 {
             let at = t + MS * (20 * i);
             if a.deadline().is_some_and(|d| d <= at) { a.due(at); }
-            a.output(b"x\r\n", at);
+            a.output(b"x\r\n", at, false);
             // The holder flips between the shell and each command of the loop: only a start or an end looks at it.
             changes.extend(a.news(at, || if i % 2 == 0 { command("echo") } else { Holder::Shell }));
         }
@@ -297,17 +329,17 @@ mod tests {
     fn the_shells_marks_start_and_end_the_work_at_once() {
         let t = Instant::now();
         let mut a = Activity::new(Kind::Shell);
-        a.output(b"\x1b]133;A\x07$ \x1b]133;B\x07", t);
+        a.output(b"\x1b]133;A\x07$ \x1b]133;B\x07", t, true);
         assert_eq!(a.news(t, || Holder::Shell), None, "the prompt is rest");
         // Line editing at the marked prompt (a completion list, a redraw) is not work.
-        a.output(b"\x1b[2K\rlong redraw of the line with completions", t + Duration::from_secs(3));
+        a.output(b"\x1b[2K\rlong redraw of the line with completions", t + Duration::from_secs(3), true);
         assert_eq!(a.news(t, || Holder::Shell), None);
         // The command starts (the mark cut between two reads) and writes; it ends: rest at once, not after a quiet spell.
-        a.output(b"\r\n\x1b]1", t + Duration::from_secs(4));
-        a.output(b"33;C\x07", t + Duration::from_secs(4));
+        a.output(b"\r\n\x1b]1", t + Duration::from_secs(4), false);
+        a.output(b"33;C\x07", t + Duration::from_secs(4), false);
         assert_eq!(a.news(t, || command("make")), told(true, Some("make")));
-        a.output(b"cc -o x x.c\r\n", t + Duration::from_secs(5));
-        a.output(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ", t + Duration::from_secs(5));
+        a.output(b"cc -o x x.c\r\n", t + Duration::from_secs(5), false);
+        a.output(b"\x1b]133;D;0\x07\x1b]133;A\x07$ ", t + Duration::from_secs(5), true);
         assert_eq!(a.news(t, || Holder::Shell), told(false, None), "its end is rest at once");
         assert_eq!(a.deadline(), None);
     }
@@ -333,10 +365,47 @@ mod tests {
         a.due(t + LINE_SETTLE * 2);
         assert_eq!(a.news(t + LINE_SETTLE * 2, || Holder::Forked("sh".into())), told(false, Some("sh")));
         assert_eq!(a.deadline(), None);
-        // Back at the outer prompt: the next look says the shell holds its terminal.
-        a.output(b"$ ", t + Duration::from_secs(1));
-        assert_eq!(a.news(t, || Holder::Shell), told(true, None));
+        // Back at the outer prompt: the shell holds its terminal again, one look says so at once; the prompt is not work.
+        a.output(b"$ ", t + Duration::from_secs(1), true);
+        assert_eq!(a.news(t, || Holder::Shell), told(false, None));
         assert!(!a.holds());
+    }
+
+    /// p-crit4 B3: bash's prompt after a command (with its bracketed-paste codes, longer than any echo room) is written
+    /// while the shell holds its terminal: not one frame of work, after a command that wrote or one that waited (`cat` +
+    /// Ctrl+D), and the command's name goes at once.
+    #[test]
+    fn the_prompt_after_a_command_is_not_work() {
+        const PROMPT: &[u8] = b"\x1b[?2004h\x1b]0;user@host:~\x07[user@host ~]$ ";
+        let t = Instant::now();
+        let mut a = Activity::new(Kind::Shell);
+        let mut frames = Vec::new();
+        // `ls` + Enter: the echo, then its listing and the prompt read in one pass once the shell has the terminal back.
+        a.input(b"ls\r", t);
+        a.output(b"ls\r\n\x1b[?2004l\r", t + MS, true);
+        frames.extend(a.news(t + MS, || unreachable!()));
+        a.due(t + LINE_SETTLE);
+        frames.extend(a.news(t + LINE_SETTLE, || Holder::Shell));
+        a.output(&[b"Cargo.toml  crates  target\r\n".as_slice(), PROMPT].concat(), t + LINE_SETTLE + MS, true);
+        frames.extend(a.news(t + LINE_SETTLE + MS, || unreachable!("the shell holds: no look")));
+        assert_eq!(frames, [], "no frame at all");
+        assert_eq!(a.deadline(), None);
+        // `cat` waits (at rest), Ctrl+D: the prompt is no work, and "running cat" goes at once.
+        let t = t + Duration::from_secs(5);
+        a.input(b"cat\r", t);
+        a.output(b"cat\r\n\x1b[?2004l\r", t + MS, true);
+        a.due(t + LINE_SETTLE);
+        assert_eq!(a.news(t + LINE_SETTLE, || command("cat")), told(false, Some("cat")), "cat waits: at rest");
+        a.input(b"\x04", t + Duration::from_secs(1));
+        a.output(PROMPT, t + Duration::from_secs(1) + MS, true);
+        assert_eq!(a.news(t + Duration::from_secs(1) + MS, || Holder::Shell), told(false, None), "at the prompt, no work frame");
+        // Typing and Tab completion at the prompt: the shell's redraws are not work.
+        a.input(b"\t", t + Duration::from_secs(9));
+        a.output(b"\x07\r\nCargo.toml  crates/  target/\r\n[user@host ~]$ ca", t + Duration::from_secs(9) + ECHO * 2, true);
+        assert_eq!(a.news(t + Duration::from_secs(10), || unreachable!()), None);
+        // A command's output read while it holds the terminal is work.
+        a.output(b"x\r\n", t + Duration::from_secs(11), false);
+        assert_eq!(a.news(t + Duration::from_secs(11), || command("yes")), told(true, Some("yes")));
     }
 
     #[test]
@@ -355,10 +424,10 @@ mod tests {
         let t = Instant::now();
         let mut a = Activity::new(Kind::Output);
         assert_eq!(a.deadline(), None, "nothing to wait for at rest");
-        a.output(b"drawing", t);
+        a.output(b"drawing", t, false);
         assert_eq!(a.news(t, || unreachable!()), told(true, None));
         assert_eq!(a.deadline(), Some(t + QUIET));
-        a.output(b"more", t + Duration::from_secs(1));
+        a.output(b"more", t + Duration::from_secs(1), false);
         assert_eq!(a.news(t, || unreachable!()), None);
         // The deadline armed for the first output comes: the later output keeps the work on and moves the deadline.
         a.due(t + QUIET);
@@ -369,7 +438,7 @@ mod tests {
         assert_eq!(a.deadline(), None, "at rest nothing more is looked at");
         a.input(b"q\r", t);
         assert_eq!(a.deadline(), None, "input alone is not work");
-        a.output(b"q\r\n", t + MS);
+        a.output(b"q\r\n", t + MS, false);
         assert_eq!(a.news(t, || unreachable!()), None, "nor its echo");
         assert_eq!(a.ended(), None, "at rest already");
     }
@@ -379,7 +448,7 @@ mod tests {
         let t = Instant::now();
         let mut a = Activity::new(Kind::Claude);
         assert_eq!(a.now(), None);
-        a.output(b"x", t);
+        a.output(b"x", t, false);
         a.input(b"\r", t);
         assert_eq!((a.deadline(), a.news(t, || command("x")), a.ended()), (None, None, None));
     }
@@ -389,5 +458,20 @@ mod tests {
         let pty = crate::pty::Pty::open(rustam_proto::Resize { cols: 20, rows: 5, cell_w: 8, cell_h: 16 }).unwrap();
         // No process has the terminal as its controlling one: no foreground group, no command.
         assert_eq!(holder(&pty.master, std::process::id()), Holder::Shell);
+    }
+
+    /// A line editor takes the terminal out of canonical mode: then, and only then, the shell's own output is not work.
+    #[test]
+    fn the_line_editor_is_the_shell_holding_a_terminal_out_of_canonical_mode() {
+        let pty = crate::pty::Pty::open(rustam_proto::Resize { cols: 20, rows: 5, cell_w: 8, cell_h: 16 }).unwrap();
+        assert!(!line_editor(&pty.master, std::process::id()), "a fresh terminal is canonical: a shell running a command line");
+        // SAFETY: tcgetattr and tcsetattr on the test's own terminal.
+        unsafe {
+            let mut termios = std::mem::zeroed::<libc::termios>();
+            assert_eq!(libc::tcgetattr(pty.master.as_raw_fd(), &raw mut termios), 0);
+            termios.c_lflag &= !libc::ICANON;
+            assert_eq!(libc::tcsetattr(pty.master.as_raw_fd(), libc::TCSANOW, &raw const termios), 0);
+        }
+        assert!(line_editor(&pty.master, std::process::id()), "key by key, the shell's own group: its line editor");
     }
 }

@@ -763,8 +763,11 @@ impl App {
                     .pty
                     .read_available(|bytes| chunks.push(bytes.to_vec()))?;
                 let wrote = !chunks.is_empty();
+                // Whether a shell holds its terminal in its line editor, once per read: the shell's own output there (its
+                // prompt, line editing) is not work, a command's is.
+                let shell_edits = wrote && self.session.activity.is_shell() && activity::line_editor(&self.pty.master, self.program.child.id());
                 for chunk in chunks {
-                    self.session.activity.output(&chunk, std::time::Instant::now());
+                    self.session.activity.output(&chunk, std::time::Instant::now(), shell_edits);
                     let (actions, output) = self.session.on_pty_bytes(&mut self.core, &chunk);
                     self.core_actions(actions)?;
                     if let Some((id, msg)) = output {

@@ -998,10 +998,10 @@ impl Watch {
             before.push(a);
         }
     }
-    /// A shell's first prompt is output, work for a quiet spell: wait until it is at rest after it.
+    /// A shell's first prompt is its own output, not work (w12-dot3): no frame comes for it. A welcome at work (output
+    /// read before the shell had its terminal) is waited out.
     fn settle(&mut self, welcome: &rustam_proto::Activity) {
-        if !welcome.working { self.until(|a| a.working); }
-        self.until(|a| !a.working);
+        if welcome.working { self.until(|a| !a.working); }
     }
 }
 fn shell_session(dir: &TempDir, id: &str) -> (Session, UnixStream, Watch) {
@@ -1026,8 +1026,8 @@ fn a_shell_names_its_command_and_works_only_while_it_writes() {
     assert!(before.iter().all(|a| !a.working), "the echo of the line is not work: {before:?}");
     // cat waits: the next news is the end of it, when the owner ends its input — the shell's prompt, then rest.
     view.write_all(&encode_frame(&Message::Input(b"\x04".to_vec())).unwrap()).unwrap();
-    assert_eq!(watch.next(), rustam_proto::Activity { working: true, command: None }, "the prompt after cat");
-    assert_eq!(watch.next(), rustam_proto::Activity { working: false, command: None }, "then rest");
+    // p-crit4 B3: the prompt bash writes after it is not work: "at the prompt" at once, no frame of work.
+    assert_eq!(watch.next(), rustam_proto::Activity { working: false, command: None }, "the prompt after cat");
     // `yes | head -c 1M`: a stream of output is work, one spell of it.
     type_line(&mut view, "yes | head -c 1000000");
     let frames = watch.frames;
@@ -1051,6 +1051,29 @@ fn a_loop_of_short_commands_does_not_blink() {
     eprintln!("loop: {count} activity frames: {spell:?}");
     assert!(spell.iter().all(|a| a.working), "no rest inside the loop: {spell:?}");
     assert!(count <= 4, "the loop blinks: {count} frames");
+    assert!((1..=2).contains(&spell.len()), "one or two frames of work: {spell:?}");
+    type_line(&mut view, "exit");
+    session.wait();
+}
+
+/// p-crit4 B3 (lead w12-dot3): the prompt bash writes after a command (with its bracketed-paste codes, longer than any
+/// echo room) is the shell's own output in its line editor: not one frame of work, before or after `cat` waits.
+#[test]
+fn the_prompt_after_a_command_is_not_work() {
+    let dir = TempDir::new("w12-dot3-prompt");
+    let _journal = journal_receiver(&dir.path().join("journal"));
+    let (mut session, mut view, mut watch) = shell_session(&dir, "w12d000000a1");
+    // Typed as the owner types, a line at a time at the prompt: a line typed ahead is read by readline at once, and its
+    // prompt and echo come after the terminal is back in canonical mode (the shell runs it): that is not this case. The
+    // pause only paces the input; nothing is asserted on time.
+    for line in ["/bin/true", "cd /", "/bin/true", "cat"] {
+        std::thread::sleep(Duration::from_millis(300));
+        type_line(&mut view, line);
+    }
+    let before = watch.until(|a| a.command.as_deref() == Some("cat"));
+    assert!(before.iter().all(|a| !a.working), "three prompts and the echo of four lines, no work: {before:?}");
+    view.write_all(&encode_frame(&Message::Input(b"\x04".to_vec())).unwrap()).unwrap();
+    assert_eq!(watch.next(), rustam_proto::Activity { working: false, command: None }, "the prompt after cat: no work");
     type_line(&mut view, "exit");
     session.wait();
 }
