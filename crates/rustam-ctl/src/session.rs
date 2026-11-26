@@ -71,7 +71,7 @@ pub fn paste(id: &str, text: &str) -> Result<i32, String> {
     paste_in(&runtime()?, id, text)
 }
 fn paste_in(runtime: &std::path::Path, id: &str, text: &str) -> Result<i32, String> {
-    let ask = Message::Paste(rustam_proto::Paste { id: 1, text: text.to_owned(), wait: false });
+    let ask = Message::Paste(rustam_proto::Paste { id: 1, text: text.to_owned(), wait: false, terminal: false });
     let response = blocking::request_until_in(runtime, id, ask, Duration::from_secs(5), |message| matches!(message, Message::Pasted(_) | Message::Closing));
     let response = match answered(id, response)? { Ok(message) => message, Err(code) => return Ok(code) };
     match response {
