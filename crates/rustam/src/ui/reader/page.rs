@@ -944,6 +944,25 @@ mod tests {
         assert!(marked <= strip + bar, "marked {marked} px of the viewport, the strip is {strip} px");
         assert!(marked >= strip, "the strip is drawn");
     }
+    /// The first layout of the longest paragraphs of a real conversation, as the reader's first measure of a paragraph coming
+    /// into the view makes it on the loop thread (each word shaped once): `RUSTAM_SCROLL_BENCH=<transcript.jsonl> cargo test
+    /// --release long_paragraph_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measure, run by hand on a big conversation"]
+    fn long_paragraph_bench() {
+        let Some(path) = std::env::var_os("RUSTAM_SCROLL_BENCH") else { return };
+        let Ok(fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { return };
+        let t = transcript::read(Path::new(&path), LIMIT).unwrap();
+        let cx = Cx::with_text(Rc::new(RefCell::new(fonts)), 120, Instant::now());
+        let mut blocks: Vec<&Block> = t.blocks.iter().collect();
+        blocks.sort_by_key(|b| std::cmp::Reverse(b.text.len()));
+        for block in blocks.iter().take(8) {
+            let (spec, _) = spec_of(block, text_px(11.0, 1.0), None);
+            let at = Instant::now();
+            let lines = crate::ui::text::layout(&spec, Some(1300), 120, |s, st| cx.measure_text(s, st));
+            eprintln!("long-paragraph: {} bytes, {} pieces, {} px high, {:.2} ms", block.text.len(), lines.pieces.len(), lines.size.h, at.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
     /// A detent of the wheel (steps, no pixels) moves the reader as far as GTK's step of its page (`pow(page, 2/3)`, the old
     /// hub's `GtkScrolledWindow`) and never less than the terminal's step (three of its rows at the same font), on a tall page
     /// and on a short one. Before: the compositor's 15 px of a detent were taken for pixels.
