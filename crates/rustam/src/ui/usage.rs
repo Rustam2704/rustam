@@ -16,6 +16,9 @@
 //!   hub) — or "Not updated yet";
 //! - the sections: only the sources that have answered have one (a source being read for the first time has none, the
 //!   footer says "Refreshing…"); before any has answered the window says "Open to load usage", as the old hub's `render`;
+//! - the reset column of the open window: written for one wall-clock time (`labels_at`) taken when the window opens, a
+//!   reading comes, or the one moment a label of a shown limit reads otherwise (`label_due`, a weekday turning into
+//!   `HH:MM`) comes through the loop's exact-time slot; nothing ticks between them, and a closed window holds no time;
 //! - the ring: `Picture` keeps the arcs made from Claude's week and the picture made from them. The picture is made
 //!   again only when the arcs (or the size on the screen) change;
 //! - the sample window (`--sample`) has made-up limits (Claude's week with Fable's part, two of Antigravity) and reads
@@ -227,6 +230,11 @@ pub struct Usage {
     /// When the ring reads Claude again (the old hub's 5-minute timer); `None` on the sample window.
     /// An exception named by the owner (the usage-ring-refresh card, 19.11).
     ring_due: Option<Instant>,
+    /// The wall-clock time the reset column of the open window is written for (`stamp_labels`); `None` while closed.
+    labels_at: Option<DateTime<Local>>,
+    /// While the window is open: the next moment the reset column of a shown limit reads otherwise (a weekday turns into
+    /// `HH:MM`, `store::reset_label_changes`), the earliest of them; `None` when no label will change or the window is closed.
+    label_due: Option<Instant>,
     /// The readings asked for, for the tests (the worker is not started without a loop).
     #[cfg(test)]
     pub asked: Vec<Source>,
@@ -262,6 +270,7 @@ impl Usage {
     pub fn go_live(&mut self, places: std::sync::Arc<rustam_data::load::Places>) {
         self.places = Some(places);
         self.slots = Default::default(); self.live = true; self.open = false; self.updated = None; self.ring_due = None;
+        (self.labels_at, self.label_due) = (None, None);
         self.picture.set(Vec::new());
     }
     /// The window starts: the ring's re-read is set for 5 minutes on (the old hub's timer starts with its button). The
@@ -269,8 +278,26 @@ impl Usage {
     pub fn arm(&mut self, now: Instant) {
         self.ring_due = self.live.then_some(now + RING_EVERY);
     }
-    /// The ring's time, for the loop's slot.
-    pub fn due(&self) -> Option<Instant> { self.ring_due }
+    /// The ring's time and, while the window is open, the time its reset column changes, for the loop's slot.
+    pub fn due(&self) -> Option<Instant> { [self.ring_due, self.label_due].into_iter().flatten().min() }
+    /// The reset column is written for the wall clock at `now`, and the next moment one of its labels reads otherwise is
+    /// taken from the limits shown (rows with a number: an "off" row has no reset column). Called whenever what the window
+    /// shows changes (it opens, closes, a reading comes) and when that moment comes.
+    fn stamp_labels(&mut self, now: Instant) {
+        if !self.open { (self.labels_at, self.label_due) = (None, None); return; }
+        let wall = self.wall(now);
+        self.labels_at = Some(wall);
+        let shown = Source::ALL.into_iter().filter(|source| !source.one_line()).map(|source| &self.slots[source.index()]).filter(|slot| slot.answered).flat_map(|slot| &slot.pools);
+        let change = shown.filter(|pool| pool.used_percent.is_some()).filter_map(|pool| store::reset_label_changes(pool.resets_at?, wall)).min();
+        self.label_due = change.map(|at| now + (at - wall).to_std().unwrap_or_default());
+    }
+    /// The loop's exact time came: when it is the reset column's, the labels are written again for it. True when the
+    /// screen changes.
+    pub fn label_timer(&mut self, now: Instant) -> bool {
+        if !self.label_due.is_some_and(|due| due <= now) { return false; }
+        self.stamp_labels(now);
+        true
+    }
     /// The loop's exact time came: when it is the ring's, Claude is read (unless its reading still goes: the tick and
     /// "Refresh" do not stack, as in the old hub) and the time is set again. True when the screen changes.
     pub fn ring_timer(&mut self, now: Instant) -> bool {
@@ -323,9 +350,14 @@ impl Usage {
         if self.open { return false; }
         self.open = true;
         for source in Source::ALL { if self.wanted(source, now) { self.request(source); } }
+        self.stamp_labels(now);
         true
     }
-    pub fn close(&mut self) -> bool { std::mem::take(&mut self.open) }
+    pub fn close(&mut self) -> bool {
+        let was = std::mem::take(&mut self.open);
+        (self.labels_at, self.label_due) = (None, None);
+        was
+    }
     /// The "Refresh" button: every source is read again whatever the age of its reading. While any reading is still
     /// going the click does nothing (one refresh at a time, as in the old hub). True when the screen changed.
     pub fn refresh(&mut self) -> bool {
@@ -354,6 +386,7 @@ impl Usage {
         slot.reading = false; slot.answered = true;
         match result { Ok(pools) => { slot.pools = pools; slot.error = None; slot.at = Some(now); } Err(error) => slot.error = Some(error) }
         if source == Source::Claude { self.picture.set(arcs_of(&self.slots[0].pools)); }
+        self.stamp_labels(now);
         true
     }
     /// The script's stand-in for a Claude reading (`usage-reading <percent>`): the week at `percent`, sent through the
@@ -411,7 +444,8 @@ impl Usage {
     /// The row of `pool`, one of `pools` (the limits of its source): Claude's week is drawn as the ring, the part of it
     /// one model took first, in the light colour of that model's own level (`model_level`), then a gap and the rest in the
     /// week's colour; the model's own row is drawn in the same light colour, the legend of that part.
-    fn row(key: Key, pool: &Pool, pools: &[Pool]) -> (f32, Node) {
+    /// `wall`: the wall-clock time the reset column is written for.
+    fn row(key: Key, pool: &Pool, pools: &[Pool], wall: DateTime<Local>) -> (f32, Node) {
         let mut row = Node::new(key, Kind::Row);
         row.size.w = fill(); row.size.h = fixed(24.0);
         row.flex = Flex { gap: 8.0, align: Align::Center, ..Flex::default() };
@@ -459,7 +493,7 @@ impl Usage {
         percent.size.w = fixed(40.0);
         row.children.push(percent);
         // The reset column is the time of the reset (`HH:MM` within a day, else the day), as the old hub's `pool_row`.
-        let reset = pool.resets_at.map(|at| store::reset_label(at, Local::now())).unwrap_or_default();
+        let reset = pool.resets_at.map(|at| store::reset_label(at, wall)).unwrap_or_default();
         row.children.push(text(key.child_text("detail"), reset, MUTED, 11.0, true));
         (24.0, row)
     }
@@ -486,7 +520,8 @@ impl Usage {
                 head.behave.tooltip = Some(tooltip(pool));
             }
             out.push((26.0, head));
-            if !source.one_line() { for (i, pool) in slot.pools.iter().enumerate() { out.push(Self::row(key.child_number(i as u64), pool, &slot.pools)); } }
+            let wall = self.labels_at.unwrap_or_else(Local::now);
+            if !source.one_line() { for (i, pool) in slot.pools.iter().enumerate() { out.push(Self::row(key.child_number(i as u64), pool, &slot.pools, wall)); } }
             let note = key.child_text("note");
             if let Some(error) = &slot.error {
                 let line = if slot.pools.is_empty() { error.clone() } else { format!("Not updated — the last read failed: {error}") };
@@ -567,13 +602,13 @@ mod tests {
     fn the_week_bar_shows_fables_part_in_the_light_colour_of_its_own_level_and_the_rest_in_the_weeks() {
         let pools = [limit(CLAUDE_WEEK, "Week", 67.0, None), limit("Claude — Fable week", "Fable", 82.0, Some(41.0))];
         let key = Key::from_text("week");
-        let (_, week) = Usage::row(key, &pools[0], &pools);
+        let (_, week) = Usage::row(key, &pools[0], &pools, Local::now());
         assert_eq!(parts(&week, key), [("model", 41.0, light(82.0)), ("fill", 24.0, colour(67.0))], "Fable's 41 of the week light red (82% of its own limit), the other 26 yellow less the gap");
         assert_eq!((colour(82.0), colour(67.0)), (rgba(229, 72, 77), rgba(232, 197, 71)));
         assert_eq!(light(82.0), rgba(240, 154, 157), "red lightened 45% towards white");
         let line = "Week 67% · Fable 82% of its limit (41% of the week)";
         assert_eq!(week.behave.tooltip.as_deref(), Some(format!("{CLAUDE_WEEK}\n{line}\nresets Thu 03:00 · 33% remaining").as_str()));
-        let (_, fable) = Usage::row(key, &pools[1], &pools);
+        let (_, fable) = Usage::row(key, &pools[1], &pools, Local::now());
         assert_eq!(parts(&fable, key), [("fill", 82.0, light(82.0))], "Fable's own row: its own limit, one bar in the light colour of its part of the week (the legend)");
         assert!(fable.behave.tooltip.as_deref().is_some_and(|t| t.contains(line)));
         let mut usage = Usage::default();
@@ -597,7 +632,7 @@ mod tests {
             usage.slots[0].pools = pools.clone();
             assert_eq!(usage.tooltip(), "Claude\nWeek 40%\nresets Thu 03:00", "no 5-hour words in the ring's tooltip");
             let key = Key::from_text("week");
-            let (_, row) = Usage::row(key, pools.last().unwrap(), &pools);
+            let (_, row) = Usage::row(key, pools.last().unwrap(), &pools, Local::now());
             assert_eq!(parts(&row, key), [("fill", 40.0, colour(40.0))]);
         }
         assert!(arcs_of(&[limit("Claude — 5 hours", "5h", 90.0, None)]).is_empty(), "a 5-hour window alone draws no ring");
@@ -615,7 +650,7 @@ mod tests {
         // widest short name, shaped at the row's 12 px, is not wider than the column. DejaVu Sans is wider than the usual
         // interface fonts, so a name that fits it fits them.
         let pool = Pool { name: "Claude+GPT week".into(), short: "Claude+GPT Week".into(), used_percent: Some(10.0), detail: String::new(), resets_at: None, week_share: None };
-        let (_, row) = Usage::row(Key::from_text("pool"), &pool, &[]);
+        let (_, row) = Usage::row(Key::from_text("pool"), &pool, &[], Local::now());
         let short = row.children.iter().find(|c| c.key == Key::from_text("pool").child_text("short")).unwrap();
         assert_eq!(short.size.w.rule, rustam_tree::SizeRule::Fixed(SHORT));
         if !std::path::Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
