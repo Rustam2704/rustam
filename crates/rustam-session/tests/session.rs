@@ -1082,3 +1082,25 @@ fn a_program_that_tells_nothing_rests_after_its_output_stops() {
     drop(session.0.kill());
     session.wait();
 }
+
+/// hour-crit-05 B3: a program run by hand in a shell tells its status (OSC 7501) and ends; once the shell has its
+/// terminal back, the session clears that word, so the window reads the shell's own work again.
+#[test]
+fn the_status_of_a_command_ends_when_its_shell_has_the_terminal_back() {
+    let dir = TempDir::new("w10-dot2-b3");
+    let _journal = journal_receiver(&dir.path().join("journal"));
+    let (mut session, mut view, mut watch) = shell_session(&dir, "w10d000000c3");
+    type_line(&mut view, r"/usr/bin/printf '\033]7501;state=idle:app=claude-code\007'; /bin/sleep 1");
+    let mut buffer = [0u8; 4096];
+    let mut states = Vec::new();
+    while !states.contains(&rustam_proto::osc7501::StreamState::Clear) {
+        let size = watch.stream.read(&mut buffer).expect("no clear in time");
+        assert!(size > 0, "socket closed");
+        for message in watch.parser.push(&buffer[..size]).unwrap() {
+            if let Message::StreamStatus(s) = message { states.push(s.state); }
+        }
+    }
+    assert_eq!(states, [rustam_proto::osc7501::StreamState::Idle, rustam_proto::osc7501::StreamState::Clear], "told, then cleared when the shell had its terminal back");
+    type_line(&mut view, "exit");
+    session.wait();
+}

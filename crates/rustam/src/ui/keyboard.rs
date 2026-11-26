@@ -159,6 +159,18 @@ pub(super) mod tests {
     }
     const TERMINAL: Keyboard = Keyboard::Has(Holder::Terminal);
 
+    /// hour-crit-05 B5: the field that takes the keyboard from the terminal keeps the input method — the terminal lets it
+    /// go before the layout places it at the field's caret, not after.
+    #[test]
+    fn the_field_that_takes_the_keyboard_from_the_terminal_keeps_the_input_method() {
+        let mut r = rig();
+        assert_eq!(one_holder(&r.ui), TERMINAL);
+        r.cx.take_ime();
+        key(&mut r, 0x46, Modifiers { shift: true, ..ctrl() });
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Search), "Ctrl+Shift+F");
+        assert!(matches!(r.cx.take_ime(), Some(Some(_))), "the input method stands at the search field's caret");
+    }
+
     /// Every way the keyboard moves between the terminal, the search field, its results and the window's own nodes leaves
     /// exactly one of them with it: Ctrl+Shift+F, Tab, Shift+Tab, Esc, Ctrl+Tab, a click in the terminal, a click on a list.
     #[test]
