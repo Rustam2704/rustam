@@ -78,11 +78,45 @@ pub struct Fonts {
     runs: HashMap<RunKey, Rc<Run>>,
     /// The pieces of text drawn lately, each on its picture (`drawn`), by `piece_key`; the oldest leave first. A frame of the
     /// reader draws a thousand words: shaped and drawn again on every frame they were most of its time (26.11).
-    pictures: HashMap<u64, tiny_skia::Pixmap>,
+    pictures: HashMap<u64, Piece>,
     order: VecDeque<u64>,
+    /// The bytes of the pictures kept.
+    piece_bytes: usize,
+    /// The device pixel ratio the kept pictures were drawn at: a new scale draws every piece anew, so the old ones go.
+    piece_dpr: Option<u64>,
+    /// The most pieces and the most bytes kept: `PIECES_KEPT` and `PIECE_BYTES` (a test makes them small).
+    piece_limits: (usize, usize),
 }
 /// How many drawn pieces `Fonts` keeps: more than the words of a screen.
 const PIECES_KEPT: usize = 4096;
+/// The most bytes of drawn pieces `Fonts` keeps (a screen of long lines at scale 2 is a few megabytes).
+const PIECE_BYTES: usize = 48 << 20;
+
+/// A piece of text drawn on a picture of its own (`Fonts::drawn`), kept in the canvas's byte order (premultiplied B, G,
+/// R, A: `app::canvas_px`) so a frame lays it with plain row copies and blends; `ink` is, for each row, the span of
+/// pixels with any coverage (`start..end`; empty for a row with none), the only part of the row a frame touches.
+pub struct Piece { pub width: u32, pub height: u32, pub pixels: Vec<u8>, pub ink: Vec<(u32, u32)> }
+impl Piece {
+    /// The engine's picture (premultiplied R, G, B, A) in the canvas's order, with the ink of each row.
+    fn of(pixmap: &Pixmap) -> Self {
+        let (width, height) = (pixmap.width(), pixmap.height());
+        let mut pixels = vec![0; pixmap.data().len()];
+        let row_bytes = width as usize * 4;
+        let mut ink = Vec::with_capacity(height as usize);
+        for (src, dst) in pixmap.data().chunks_exact(row_bytes).zip(pixels.chunks_exact_mut(row_bytes)) {
+            crate::app::rgba_row_to_canvas(dst, src);
+            // premultiplied: a pixel of alpha 0 is all zero and laying it changes nothing
+            let alpha = |p: &[u8; 4]| p[3] != 0;
+            let px = src.as_chunks::<4>().0;
+            ink.push(match (px.iter().position(alpha), px.iter().rposition(alpha)) {
+                (Some(start), Some(last)) => (start as u32, last as u32 + 1),
+                _ => (0, 0),
+            });
+        }
+        Self { width, height, pixels, ink }
+    }
+    fn bytes(&self) -> usize { self.pixels.len() + self.ink.len() * 8 }
+}
 /// The key of a drawn piece of text in a style (its family as the style names it; the colour and opacity draw it too).
 fn piece_key(value: &str, style: &TextStyle) -> u64 {
     let mut h = DefaultHasher::new();
@@ -118,7 +152,7 @@ impl Fonts {
     /// The engine with the interface font `ui_family` (a family name; `None`: `FALLBACK_UI`) loaded.
     pub fn new(ui_family: Option<&str>) -> Result<Self, String> {
         let engine = TextEngine::new(&[]).map_err(|e| format!("text engine: {e}"))?;
-        let mut fonts = Self { engine, files: Vec::new(), ui: String::new(), found: HashMap::new(), runs: HashMap::new(), pictures: HashMap::new(), order: VecDeque::new() };
+        let mut fonts = Self { engine, files: Vec::new(), ui: String::new(), found: HashMap::new(), runs: HashMap::new(), pictures: HashMap::new(), order: VecDeque::new(), piece_bytes: 0, piece_dpr: None, piece_limits: (PIECES_KEPT, PIECE_BYTES) };
         let ui = ui_family.and_then(|family| fonts.find(family)).or_else(|| fonts.find(FALLBACK_UI)).ok_or("fontconfig found no interface font")?;
         fonts.ui = ui;
         Ok(fonts)
@@ -158,7 +192,7 @@ impl Fonts {
         }
         if let Some(engine) = candidate {
             // Another engine may draw a style with another face: what the old one drew and measured goes.
-            self.pictures.clear(); self.order.clear(); self.runs.clear();
+            self.forget_pieces(); self.runs.clear();
             self.engine = engine;
             self.files = files;
         }
@@ -188,7 +222,11 @@ impl Fonts {
     }
     /// `value` in `style` (`dpr` set by the caller) drawn on a picture of its own, its run's size (device px, ceiled) and 2 px
     /// more each way, with the run's top-left at the picture's corner; kept for the next frames. `None`: no picture can be made.
-    pub fn drawn(&mut self, value: &str, style: &TextStyle) -> Option<&tiny_skia::Pixmap> {
+    /// The colour stays in the key: the engine draws a colour glyph (an emoji) in its own colours and blends overlapping
+    /// glyphs in the style's colour, so a coverage mask tinted at the canvas would not give the same bytes.
+    pub fn drawn(&mut self, value: &str, style: &TextStyle) -> Option<&Piece> {
+        let dpr = style.dpr.to_bits();
+        if self.piece_dpr != Some(dpr) { self.forget_pieces(); self.piece_dpr = Some(dpr); }
         let key = piece_key(value, style);
         if !self.pictures.contains_key(&key) {
             let run = self.shape(value, style);
@@ -196,11 +234,20 @@ impl Fonts {
             let h = (run.height * style.dpr).ceil() as u32 + 2;
             let mut pixmap = tiny_skia::Pixmap::new(w.max(1), h.max(1))?;
             self.draw(&mut pixmap, &run, style);
-            if self.order.len() >= PIECES_KEPT && let Some(old) = self.order.pop_front() { self.pictures.remove(&old); }
+            let piece = Piece::of(&pixmap);
+            let (most, most_bytes) = self.piece_limits;
+            while (self.order.len() >= most || self.piece_bytes + piece.bytes() > most_bytes) && let Some(old) = self.order.pop_front() {
+                if let Some(gone) = self.pictures.remove(&old) { self.piece_bytes -= gone.bytes(); }
+            }
             self.order.push_back(key);
-            self.pictures.insert(key, pixmap);
+            self.piece_bytes += piece.bytes();
+            self.pictures.insert(key, piece);
         }
         self.pictures.get(&key)
+    }
+    /// Let every drawn piece go (another engine or another scale draws them otherwise).
+    fn forget_pieces(&mut self) {
+        self.pictures.clear(); self.order.clear(); self.piece_bytes = 0;
     }
     /// Draw a run shaped by `shape` with its top-left at the corner of `pixmap`.
     pub fn draw(&mut self, pixmap: &mut Pixmap, run: &Run, style: &TextStyle) {
@@ -280,6 +327,47 @@ mod tests {
         assert_eq!(fonts.runs.len(), 1, "one run for one text and one shaping style");
         let bigger = fonts.extent("conversation", &TextStyle { size_px: 26.0, ..style.clone() });
         assert!(bigger.0 > shaped.width && fonts.runs.len() == 2);
+    }
+
+    /// A drawn piece is kept: the same text and style draw nothing new, another colour is a piece of its own; a new
+    /// scale lets the old pieces go, and so does an engine made again for a new family; the kept pieces stay within their
+    /// count and their bytes, the oldest leaving first.
+    #[test]
+    fn drawn_pieces_are_kept_by_text_style_and_scale_within_their_limits() {
+        let mut fonts = Fonts::new(Some("DejaVu Sans")).unwrap();
+        let style = TextStyle { family: UI.into(), size_px: 13.0, colour: [200, 100, 50, 255], tabular_figures: false, bold: false, dpr: 1.0, opacity: 1.0 };
+        let first = fonts.drawn("conversation", &style).map(|p| p.pixels.as_ptr()).unwrap();
+        assert_eq!(fonts.drawn("conversation", &style).map(|p| p.pixels.as_ptr()), Some(first), "kept, not drawn again");
+        fonts.drawn("conversation", &TextStyle { colour: [1, 2, 3, 255], ..style.clone() }).unwrap();
+        assert_eq!((fonts.pictures.len(), fonts.order.len()), (2, 2));
+        assert_eq!(fonts.piece_bytes, fonts.pictures.values().map(Piece::bytes).sum::<usize>());
+        let piece = fonts.drawn("conversation", &style).unwrap();
+        assert!(piece.ink.iter().any(|&(start, end)| start < end) && piece.ink.len() == piece.height as usize);
+        // another scale
+        let double = TextStyle { dpr: 2.0, ..style.clone() };
+        let wide = fonts.drawn("conversation", &double).unwrap().width;
+        assert_eq!(fonts.pictures.len(), 1, "the pieces of the old scale went");
+        let narrow = fonts.drawn("conversation", &style).unwrap().width;
+        assert!(wide > narrow + 10, "{wide} at scale 2, {narrow} at 1");
+        assert_eq!(fonts.pictures.len(), 1, "and back");
+        // an engine made again for a family it lacked
+        if fonts_present() {
+            fonts.drawn("conversation", &style).unwrap();
+            assert!(fonts.find("DejaVu Sans Mono").is_some());
+            assert!(fonts.pictures.is_empty() && fonts.piece_bytes == 0, "a new engine draws anew");
+        }
+        // the limits: three pieces, then bytes for two pieces of this size
+        let mut fonts = Fonts::new(Some("DejaVu Sans")).unwrap();
+        fonts.piece_limits = (3, usize::MAX);
+        for word in ["one", "two", "three", "four"] { fonts.drawn(word, &style).unwrap(); }
+        assert_eq!(fonts.pictures.len(), 3);
+        assert!(!fonts.pictures.contains_key(&piece_key("one", &style)), "the oldest left first");
+        let size = fonts.drawn("four", &style).unwrap().bytes();
+        fonts.piece_limits = (100, size * 2 + size / 2);
+        for word in ["aaaa", "bbbb", "cccc"] { fonts.drawn(word, &style).unwrap(); }
+        assert!(fonts.piece_bytes <= size * 2 + size / 2, "{} bytes kept", fonts.piece_bytes);
+        assert!(fonts.pictures.contains_key(&piece_key("cccc", &style)));
+        assert_eq!(fonts.piece_bytes, fonts.pictures.values().map(Piece::bytes).sum::<usize>());
     }
 
     #[test]
