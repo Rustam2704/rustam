@@ -656,9 +656,18 @@ fn keep_damage(pending: Vec<Rect>, unsent: Vec<Rect>, bounds: Rect) -> Vec<Rect>
 
 /// The size of a window the owner has not sized yet: the old hub's `default_width(1100)` / `default_height(740)`.
 const DEFAULT_SIZE: Size = Size { w: 1100, h: 740 };
+/// The smallest window (logical points); `ui/launch.rs` `MIN_WINDOW` keeps a saved size at least this.
+const MIN_SIZE: (u32, u32) = (640, 400);
 /// The size the window starts with: the one the owner left (the content keeps it), else the default; the compositor may still
 /// choose another.
 fn start_size(saved: Option<Size>) -> Size { saved.unwrap_or(DEFAULT_SIZE) }
+/// The start size within the compositor's suggested bounds (`xdg_toplevel.configure_bounds`: the room of the output the
+/// window will stand on), never below the window's minimum; a bound of 0 says nothing about its side.
+fn fit_bounds(start: Size, bounds: Option<(u32, u32)>) -> Size {
+    let Some((bw, bh)) = bounds else { return start };
+    let fit = |side: u32, bound: u32, least: u32| if bound == 0 { side } else { side.min(bound.max(least)) };
+    Size { w: fit(start.w, bw, MIN_SIZE.0), h: fit(start.h, bh, MIN_SIZE.1) }
+}
 
 /// The window's icon: the one picture the tray draws too (`rustam-tray/assets/app-icon-96.png`).
 const ICON_PNG: &[u8] = rustam_tray::icon::ICON_PNG;
@@ -698,6 +707,15 @@ mod start_tests {
     fn the_default_size_is_the_old_hubs_and_the_saved_one_wins() {
         assert_eq!(start_size(None), Size { w: 1100, h: 740 });
         assert_eq!(start_size(Some(Size { w: 1405, h: 942 })), Size { w: 1405, h: 942 });
+    }
+    #[test]
+    fn the_start_size_fits_the_compositors_bounds() {
+        let start = Size { w: 1100, h: 740 };
+        assert_eq!(fit_bounds(start, Some((900, 668))), Size { w: 900, h: 668 }, "a 900 px screen: the window is no wider");
+        assert_eq!(fit_bounds(start, Some((1920, 1050))), start, "room enough: the start size stays");
+        assert_eq!(fit_bounds(start, Some((0, 0))), start, "0 tells nothing");
+        assert_eq!(fit_bounds(start, None), start, "no bounds from an older compositor");
+        assert_eq!(fit_bounds(start, Some((500, 300))), Size { w: 640, h: 400 }, "never below the window's minimum");
     }
     #[test]
     fn the_icon_is_the_old_hubs_picture_in_shm_byte_order() {
@@ -977,7 +995,7 @@ pub fn run(
     let window = xdg.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title("rustam");
     window.set_app_id("rustam");
-    window.set_min_size(Some((640, 400)));
+    window.set_min_size(Some(MIN_SIZE));
     window.set_max_size(None);
     let alpha = set_opacity(&globals, &qh, window.wl_surface());
     window.commit();
@@ -1179,9 +1197,12 @@ impl WindowHandler for Win {
         _: u32,
     ) {
         let states = States::from_flags(c.state);
+        // The first size the window picks itself fits the room the compositor offers (GTK does the same with its
+        // default size): a start size wider than the screen would leave the window's right part past its edge.
+        let own = if self.configured { self.logical } else { fit_bounds(self.logical, c.suggested_bounds) };
         let size = Size {
-            w: c.new_size.0.map_or(self.logical.w, |v| v.get()),
-            h: c.new_size.1.map_or(self.logical.h, |v| v.get()),
+            w: c.new_size.0.map_or(own.w, |v| v.get()),
+            h: c.new_size.1.map_or(own.h, |v| v.get()),
         };
         if size != self.logical {
             self.logical = size;
