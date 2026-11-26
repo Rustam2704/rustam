@@ -282,7 +282,8 @@ impl Host {
             _ => (None, None, false, None),
         };
         let ready = match &reader.body { Body::Ready(r) => Some(&**r), _ => None };
-        let controls = Controls { find, counter, tools, searching: reader.focus == Focus::Search, previous: ready.is_some_and(|r| r.previous.is_some()), resumable: head.is_some_and(|h| h.resumable), ready: ready.is_some() };
+        let controls = Controls { find, counter, tools, searching: reader.focus == Focus::Search, previous: ready.is_some_and(|r| r.previous.is_some()), resumable: head.is_some_and(|h| h.resumable), ready: ready.is_some(),
+            narrow: state.work_width_px() < rustam_tree::logical_px(NARROW_BAR, state.scale120) };
         let mut work = panel(Key::from_text("reader"), None, vec![]);
         if let Some(head) = head { work.children.push(header(head, ready)); }
         // The old hub's `Clip` around a row of buttons (`clip.rs`, as the columns' heads here): the bar asks the page for
@@ -329,7 +330,8 @@ fn message(line: &str) -> Node {
     n
 }
 /// What the bar shows: the search, and which buttons work now.
-struct Controls<'a> { find: Option<&'a Editor>, counter: Option<String>, tools: bool, searching: bool, previous: bool, resumable: bool, ready: bool }
+/// `narrow`: the work area is narrower than `NARROW_BAR`.
+struct Controls<'a> { find: Option<&'a Editor>, counter: Option<String>, tools: bool, searching: bool, previous: bool, resumable: bool, ready: bool, narrow: bool }
 /// The title of the conversation and the line under it: where it ran, the day it ended, how many messages the owner and Claude wrote.
 fn header(head: &Head, ready: Option<&Ready>) -> Node {
     let mut n = Node::new(Key::from_text("reader-head"), Kind::Col);
@@ -361,6 +363,9 @@ fn button(key: Key, label: &'static str, width: f32, selected: bool, works: bool
 }
 /// The width of the search's counter ("1082 of 1090" at 12 px, and its room while there is no query).
 const COUNT_W: f32 = 100.0;
+/// A work area narrower than this (logical px) shows no search field and no counter in the reader's bar: Resume and the
+/// session actions (⋯) keep the room (the search field has a least width, so a clip cannot give it up before ⋯).
+const NARROW_BAR: f32 = 300.0;
 fn bar(c: &Controls) -> Node {
     let mut n = Node::new(Key::from_text("reader-bar"), Kind::Row);
     n.size.w = fill(); n.size.h = fixed(BAR);
@@ -389,6 +394,12 @@ fn bar(c: &Controls) -> Node {
     lead_clip.size.h = fixed(32.0);
     lead_clip.children.push(lead);
     n.children.push(lead_clip);
+    // The old hub's session actions are a menu button with the theme's `view-more-symbolic` alone (`transcript_page.rs:41`).
+    let actions = icon(button(actions_key(), "⋯", 32.0, false, true), "view-more-symbolic", "Session actions");
+    if c.narrow {
+        n.children.push(actions);
+        return n;
+    }
     let mut field = Node::new(find_key(), Kind::Row);
     field.size.w = fill(); field.size.h = fixed(32.0);
     field.flex.align = Align::Center;
@@ -432,8 +443,7 @@ fn bar(c: &Controls) -> Node {
     let mut count_clip = Node::new(Key::from_text("reader-count-clip"), Kind::Clip);
     count_clip.children.push(count);
     n.children.push(count_clip);
-    // The old hub's session actions are a menu button with the theme's `view-more-symbolic` alone (`transcript_page.rs:41`).
-    n.children.push(icon(button(actions_key(), "⋯", 32.0, false, true), "view-more-symbolic", "Session actions"));
+    n.children.push(actions);
     n
 }
 /// The scrolling text: the room before, the paragraphs of the window (each with its boxes under the text), the room after.
@@ -560,11 +570,13 @@ mod tests {
             let r = ui.laid.get(Key::from_text(key)).unwrap().rect;
             assert!(r.right() <= page.right(), "{key} ends inside the page, shortened with \"…\": {r:?} in {page:?}");
         }
-        // The buttons before the search give way from the last (at 200 px the search, its counter and the actions are
-        // wider than the page and are cut at its edge; at 400 px they stay whole, the test below).
+        // Below `NARROW_BAR` the search field and its counter are not in the bar, so Resume and the session actions (⋯)
+        // stay whole inside the page (at 400 px the search stays, the test below).
         let shown = |ui: &Ui, key: Key| ui.laid.get(key).is_some_and(|item| !item.culled);
         assert!(shown(&ui, resume_key()), "Resume stays");
-        assert!(!shown(&ui, top_key()), "the beginning button gives way first");
+        assert!(ui.laid.get(find_key()).is_none() && ui.laid.get(Key::from_text("reader-count-clip")).is_none(), "no search field and no counter");
+        let actions = ui.laid.get(actions_key()).filter(|item| !item.culled).expect("the session actions stay").rect;
+        assert!(actions.right() <= page.right(), "⋯ inside the page: {actions:?} in {page:?}");
     }
     /// A page of 400 px keeps the first buttons and the session actions.
     #[test]
