@@ -221,7 +221,7 @@ const HANDED_LIMIT: usize = 64;
 /// so a paint reuses the layout of the paint before. A text that did not change is not laid out again (each of its words was
 /// shaped to measure it), and a piece outside the painted area is not drawn. Oldest entries leave first.
 #[derive(Default)]
-pub struct LaidTexts { laid: HashMap<u64, (Lines, Vec<i32>)>, order: VecDeque<u64>, #[cfg(test)] made: u64 }
+pub struct LaidTexts { laid: HashMap<u64, (Lines, Vec<i32>)>, order: VecDeque<u64>, #[cfg(test)] made: u64, #[cfg(test)] pub misses: Vec<String>, #[cfg(test)] pub lay_ns: u128 }
 /// How many texts the painter keeps laid out: more than the leaves of one window's screen.
 const LAID_LIMIT: usize = 256;
 impl LaidTexts {
@@ -230,9 +230,16 @@ impl LaidTexts {
         let key = text_key(spec, width, scale120);
         if !self.laid.contains_key(&key) {
             if self.order.len() >= LAID_LIMIT && let Some(old) = self.order.pop_front() { self.laid.remove(&old); }
+            #[cfg(test)] let at = std::time::Instant::now();
             let lines = lay();
             let bottoms = line_bottoms(&lines);
-            #[cfg(test)] { self.made += 1; }
+            #[cfg(test)] {
+                self.made += 1;
+                self.lay_ns += at.elapsed().as_nanos();
+                let len: usize = spec.spans.iter().map(|s| s.text.len()).sum();
+                let head: String = spec.spans.iter().flat_map(|s| s.text.chars()).take(30).collect();
+                self.misses.push(format!("wrap {} w {width:?} len {len} spans {} kept {} {:?}", spec.wrap, spec.spans.len(), self.order.len(), head));
+            }
             self.order.push_back(key);
             self.laid.insert(key, (lines, bottoms));
         }
