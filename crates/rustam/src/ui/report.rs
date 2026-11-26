@@ -527,20 +527,18 @@ impl Ui {
         if let Some(s) = session.filter(|_| self.reports.showing) { self.reports.mark_read(s); }
     }
     /// The panel and the buttons over the terminal (Questions and Reports side by side), for the view.
-    pub(super) fn right_parts(&self) -> (Option<Node>, Option<Node>) {
+    pub(super) fn right_parts(&self) -> (Option<Node>, Vec<Node>) {
         let (questions, ask_button) = self.ask_parts();
-        let Some(session) = self.questions.shown_session() else { return (questions, ask_button) };
+        let Some(session) = self.questions.shown_session() else { return (questions, ask_button.into_iter().collect()) };
         let reports = self.reports.showing.then(|| self.reports.panel(session, self.state.shown_ask(), &self.gallery));
-        (questions.or(reports), Some(self.right_buttons(session, ask_button)))
+        (questions.or(reports), self.right_buttons(session, ask_button))
     }
-    /// «Questions» and «Reports» side by side: one item of the bar's icon flow, the last to give way; a flow itself, so in
-    /// a bar too narrow for both «Reports» goes to the line the bar's clip does not show and «Questions» stays.
-    fn right_buttons(&self, session: &str, ask_button: Option<Node>) -> Node {
-        let mut buttons = Node::new(Key::from_text("right-buttons"), Kind::Row);
-        buttons.size.w = content_w();
-        buttons.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
-        buttons.children.extend(ask_button);
-        buttons.children.push(button(self.reports.unread(session), self.reports.showing));
+    /// «Questions» and «Reports»: the first items of the bar's icon flow, each an item of its own, so in a bar too narrow
+    /// for both «Reports» goes whole to the line the bar's clip does not show and «Questions» stays. (As one row of both,
+    /// the row was one item wider than the flow's line and the clip cut «Reports» to a sliver at its edge.)
+    fn right_buttons(&self, session: &str, ask_button: Option<Node>) -> Vec<Node> {
+        let mut buttons: Vec<Node> = ask_button.into_iter().collect();
+        buttons.push(button(self.reports.unread(session), self.reports.showing));
         buttons
     }
     /// While a right panel stands: the least the work area keeps beside it is what the bar over the terminal needs for
@@ -550,7 +548,7 @@ impl Ui {
         let Some(session) = session.filter(|_| self.state.ask_open) else { return };
         let Some(row) = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session)) else { return };
         let ask = super::ask::button(self.questions.count(session), self.questions.showing);
-        let Some(node) = super::bar::least_row(row, self.state.bars.get(session), Some(self.right_buttons(session, Some(ask)))) else { return };
+        let Some(node) = super::bar::least_row(row, self.state.bars.get(session), self.right_buttons(session, Some(ask))) else { return };
         let scale = self.state.scale120.max(1);
         let measure = super::text::TextMeasure::new(cx, &self.measures);
         // The root of a layout takes the window's size: the row is laid out as the child of one, at its own width.
@@ -785,7 +783,8 @@ mod tests {
         let (mut r, root, _) = window("report-least");
         report(&mut r, &root, "s1", &input("Wide"));
         let measured = r.ui.state.bar_least;
-        let buttons = r.ui.laid.get(Key::from_text("right-buttons")).unwrap().rect.w as f32 * 120.0 / r.ui.state.scale120 as f32;
+        let (ask, rep) = (r.ui.laid.get(super::super::ask::button_key()).unwrap().rect, r.ui.laid.get(button_key()).unwrap().rect);
+        let buttons = (rep.x + rep.w - ask.x) as f32 * 120.0 / r.ui.state.scale120 as f32;
         assert!(measured > buttons + 16.0, "the bar's padding, the name's letter, both buttons and Close: {measured} > {buttons}");
         for w in [1400, 1000, 760] {
             r.ui.state.viewport.w = w;
