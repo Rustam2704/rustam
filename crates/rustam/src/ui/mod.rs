@@ -393,6 +393,7 @@ impl Ui {
     fn with_places_at(places: Arc<rustam_data::load::Places>, model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>, now: Instant) -> Self {
         let mut state = ViewState::default();
         state.tree.focus_ring = Some(widgets::FOCUS_RING);
+        state.tree.focus_ring_on_accent = Some(widgets::FOCUS_RING_ON_ACCENT);
         let mut link = launch::Link::default();
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());

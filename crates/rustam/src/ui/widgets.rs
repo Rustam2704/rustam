@@ -10,6 +10,10 @@ pub const ACCENT: Color = Color { r: 0x1b, g: 0xa7, b: 0xe9, a: 255 };
 /// `2px`, `color-mix(in srgb, var(--accent-color) 50%, transparent)`, offset `-2px`, so inside the node's edge): the
 /// accent at half its opacity.
 pub const FOCUS_RING: Stroke = Stroke { color: Color { a: 128, ..ACCENT }, width: 2.0 };
+/// The ring on a node filled with the accent (the chosen project's row): libadwaita's ring on a coloured ground (its OSD
+/// `$osd_focus_ring_color`, white), inside the edge, at 85 % so it reads on the light accent (p-crit4 C1: the accent's
+/// half-opaque ring 1 px out of the fill was hardly seen on the dark column).
+pub const FOCUS_RING_ON_ACCENT: Stroke = Stroke { color: Color { r: 255, g: 255, b: 255, a: 217 }, width: 2.0 };
 /// The text of the old hub's window (`style.css`: `window { color: #d8d8d8 }`).
 pub const TEXT: Color = Color { r: 0xd8, g: 0xd8, b: 0xd8, a: 255 };
 /// The dimmed text of the old hub (`style.css`: `.dim-label`, `.section-title { color: #8a8a8a }`).

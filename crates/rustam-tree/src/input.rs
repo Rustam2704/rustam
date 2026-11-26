@@ -59,6 +59,9 @@ pub struct TreeState {
     pub focus_visible: bool,
     /// How the shown focus is drawn on its node; none: it is not drawn.
     pub focus_ring: Option<Stroke>,
+    /// The ring on a node filled with the ring's own colour (the accent), drawn inside its edge; none: `focus_ring`
+    /// stands out of the node's edge there instead.
+    pub focus_ring_on_accent: Option<Stroke>,
     pub capture: Option<Key>,
     pub overlays: Vec<OverlayId>,
     pub focus_fallback: Option<Key>,

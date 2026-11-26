@@ -60,10 +60,14 @@ pub fn resolve(laid: &mut Laid, root: &Node, state: &TreeState) {
         };
         item.fill = chosen_fill(node, state, state.hover);
         item.ring = state.focus_ring.filter(|_| state.focus_visible && state.focus == Some(node.key)).map(|stroke| {
-            // libadwaita draws the ring of a widget filled with the accent (`button.suggested-action`, `row.button.
-            // suggested-action`: `outline-offset: 1px`) outside it, as on the accent the accent's ring would not show.
+            // On a node filled with the accent the accent's ring would not show: libadwaita rings what stands on a
+            // coloured ground with a light colour (its OSD ring, white) inside the edge, where no clip of a column cuts
+            // it (`focus_ring_on_accent`); without one, the ring stands out of the edge (`outline-offset: 1px`).
             let on_accent = item.fill.is_some_and(|f| (f.r, f.g, f.b) == (stroke.color.r, stroke.color.g, stroke.color.b));
-            Ring { stroke, outset: if on_accent { stroke.width.ceil() as i32 + 1 } else { 0 } }
+            match state.focus_ring_on_accent.filter(|_| on_accent) {
+                Some(light) => Ring { stroke: light, outset: 0 },
+                None => Ring { stroke, outset: if on_accent { stroke.width.ceil() as i32 + 1 } else { 0 } },
+            }
         });
         item.opacity = node.style.opacity;
         item.behave = node.behave.clone();

@@ -264,10 +264,11 @@ pub(super) mod tests {
         assert_eq!(ringed(&r.ui), [focus], "Tab: the ring on the focused node alone");
         let ring = r.ui.laid.get(focus).and_then(|i| i.ring).expect("its ring");
         assert_eq!((ring.stroke.width, ring.stroke.color.a, ring.outset), (2.0, 128, 0), "libadwaita's outline: 2 px, the accent at 50 %, inside the edge");
-        // The chosen project's row is filled with the accent: its ring stands 1 px out of it, as libadwaita's on a
-        // suggested-action button; the next row's is inside its edge.
+        // The chosen project's row is filled with the accent: its ring is libadwaita's light one on a coloured ground,
+        // inside its edge (p-crit4 C1); the next row's is the accent's, inside its edge.
         while r.ui.state.tree.focus != Some(project_key(0)) { plain(&mut r, 0xff09); }
-        assert_eq!(r.ui.laid.get(project_key(0)).and_then(|i| i.ring).map(|ring| ring.outset), Some(3), "out of the accent");
+        let on_accent = r.ui.laid.get(project_key(0)).and_then(|i| i.ring).expect("the chosen row's ring");
+        assert_eq!((on_accent.stroke, on_accent.outset), (crate::ui::widgets::FOCUS_RING_ON_ACCENT, 0), "light, inside the accent");
         plain(&mut r, 0xff09);
         assert_eq!(r.ui.state.tree.focus, Some(project_key(1)));
         assert_eq!(r.ui.laid.get(project_key(1)).and_then(|i| i.ring).map(|ring| ring.outset), Some(0), "inside a plain row");
