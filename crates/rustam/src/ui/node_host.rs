@@ -19,11 +19,11 @@
 //! it by reference (`Overlays` is a window's own fields lent for one call), or the window owns one of the type
 //! (`PointerRoute`).
 use std::time::{Duration, Instant};
-use rustam_tree::{Button, Color, Key, Laid, Outcome, Point, SizePx, TreeState, diff};
+use rustam_tree::{Button, Color, Key, Laid, Outcome, Point, TreeState, diff};
 use crate::anim::Players;
 use crate::app::{Cx, Dues};
-use crate::term::{Ask, Pane};
-use crate::wl::input::{InputEvent, TouchPhase};
+use crate::term::{Ask, Look, Pane};
+use crate::wl::input::{InputEvent, TOUCHPAD_PX_PER_STEP, TouchPhase};
 use super::menu::{self, Act, Menu, Target};
 use super::painter::app_rect;
 use super::toast::{self, Toasts};
@@ -235,9 +235,9 @@ pub(super) fn point_of(ev: &InputEvent) -> Option<(f64, f64)> {
 
 /// The tree's outcome of an event of the pointer that is not the node's, at the event's point: a move, the leave (the
 /// tree forgets its hover and capture), the left and the right button (`since`: the time since the window started, for
-/// the double click), the wheel (`floor`: the scroll whose wheel step goes at least so many device px). `None` for any other
-/// event; an outcome here names the pointer's shape.
-pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, scale120: u32, since: Duration, floor: (Key, i32)) -> Option<Outcome> {
+/// the double click), the wheel (`step`: the device px of its step, `WheelStep`, asked only for a wheel's event). `None` for
+/// any other event; an outcome here names the pointer's shape.
+pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, scale120: u32, since: Duration, step: impl FnOnce() -> f64) -> Option<Outcome> {
     Some(match *ev {
         InputEvent::PointerEnter { x, y } | InputEvent::PointerMove { x, y } => tree.pointer_move(laid, device_point(x, y, scale120)),
         InputEvent::PointerLeave => tree.pointer_leave(laid),
@@ -245,8 +245,8 @@ pub(super) fn tree_pointer(tree: &mut TreeState, laid: &Laid, ev: &InputEvent, s
             tree.button(laid, pressed, device_point(x, y, scale120), if button == LEFT { Button::Primary } else { Button::Secondary }, since)
         }
         InputEvent::Wheel { x, y, horizontal_steps, vertical_steps, horizontal_pixels, vertical_pixels } => {
-            let least = |key: Key| if key == floor.0 { floor.1 } else { 0 };
-            tree.wheel_with(laid, device_point(x, y, scale120), |key, viewport| wheel_delta((horizontal_steps, vertical_steps), (horizontal_pixels, vertical_pixels), viewport, scale120, least(key)))
+            let (dx, dy) = wheel_delta((horizontal_steps, vertical_steps), (horizontal_pixels, vertical_pixels), step());
+            tree.wheel(laid, device_point(x, y, scale120), dx, dy)
         }
         _ => return None,
     })
@@ -277,23 +277,35 @@ pub(super) fn device_point(x: f64, y: f64, scale120: u32) -> Point {
     Point { x: (x * s).floor() as i32, y: (y * s).floor() as i32 }
 }
 
-/// GTK's factor of a touchpad's move (`MAGIC_SCROLL_FACTOR` of gtkscrolledwindow.c, GTK 4.24): a scrolled window moves 2.5
-/// of the surface pixels the touchpad gives (`GDK_SCROLL_UNIT_SURFACE`), and its glide starts at 2.5 times their speed.
-pub(super) const TOUCHPAD_FACTOR: f64 = 2.5;
-/// How far one wheel step moves a scroll whose viewport is `page` device px high (or wide): GTK's step of a wheel detent,
-/// `pow(page_size, 2/3)` of the logical page (`get_wheel_detent_scroll_step`, gtkscrolledwindow.c), in device px, and never
-/// less than `floor` device px.
-pub(super) fn wheel_step(page: i32, scale120: u32, floor: i32) -> f64 {
-    let s = f64::from(scale120.max(1)) / 120.0;
-    ((f64::from(page.max(0)) / s).powf(2.0 / 3.0) * s).max(f64::from(floor))
+/// The one step of the wheel of every scroll of the window (the lists, the panels, the reader, the menus, Settings), device
+/// px: as far as the terminal moves for it, `HISTORY_LINES_PER_STEP` rows of the terminal's font (the owner's `Look`, a
+/// tab's own zoom aside) at the window's scale (`term::wheel_step_px`). The same for a scroll of any height: the owner's
+/// word 26.11, "everywhere as in the terminal" (it was GTK's `pow(page, 2/3)`, so a short panel went slower than a tall
+/// one). The row's height is the node's when it has that font (`Pane::row_px`), else the font's own (`term::glyphs_at`),
+/// found again only when the look or the scale changed.
+#[derive(Default)]
+pub(super) struct WheelStep { made: Option<(Look, u32, f64)> }
+impl WheelStep {
+    pub(super) fn px(&mut self, look: &Look, scale120: u32, pane: Option<&Pane>) -> f64 {
+        if let Some((made, at, px)) = &self.made && made == look && *at == scale120 { return *px; }
+        let row = pane.and_then(|p| p.row_px(look, scale120))
+            .or_else(|| crate::term::glyphs_at(look, scale120, 1.0).ok().map(|g| g.metrics().cell_h))
+            .unwrap_or_else(|| crate::term::palette::font_px(look.pt, scale120).ceil() as u32);
+        let px = crate::term::wheel_step_px(row);
+        self.made = Some((look.clone(), scale120, px));
+        px
+    }
 }
-/// The wheel's move in the tree's device pixels in a scroll with `viewport` (device px): a touchpad's own pixels (logical,
-/// the compositor's surface units) times GTK's factor; a wheel's steps (the window gives no pixels for them) times the step of
-/// that scroll (`wheel_step`, at least `floor`).
-pub(super) fn wheel_delta((horizontal_steps, vertical_steps): (f64, f64), (horizontal_pixels, vertical_pixels): (f64, f64), viewport: SizePx, scale120: u32, floor: i32) -> (i32, i32) {
-    let s = f64::from(scale120) / 120.0;
-    let axis = |steps: f64, pixels: f64, page: i32| (if pixels != 0.0 { pixels * TOUCHPAD_FACTOR * s } else { steps * wheel_step(page, scale120, floor) }).round() as i32;
-    (axis(horizontal_steps, horizontal_pixels, viewport.w), axis(vertical_steps, vertical_pixels, viewport.h))
+/// The wheel's move in the tree's device pixels for a wheel step of `step` device px (`WheelStep`): a wheel's detents
+/// times it, a touchpad's surface px as steps of `TOUCHPAD_PX_PER_STEP` px, as the terminal takes them.
+pub(super) fn wheel_delta((horizontal_steps, vertical_steps): (f64, f64), (horizontal_pixels, vertical_pixels): (f64, f64), step: f64) -> (i32, i32) {
+    let axis = |steps: f64, pixels: f64| (if pixels != 0.0 { pixels / TOUCHPAD_PX_PER_STEP } else { steps } * step).round() as i32;
+    (axis(horizontal_steps, horizontal_pixels), axis(vertical_steps, vertical_pixels))
+}
+/// A touchpad's speed (surface px per second) as the speed of the scroll it moves, points per second: the steps it makes
+/// (`TOUCHPAD_PX_PER_STEP` px a step) times the wheel's step (`step` device px) at the scale.
+pub(super) fn touchpad_points(velocity: f64, step: f64, scale120: u32) -> f64 {
+    velocity / TOUCHPAD_PX_PER_STEP * step * 120.0 / f64::from(scale120.max(1))
 }
 
 /// The new layout `next` against the one on screen `old`: what moved is marked to be drawn again. Returns the number of
@@ -420,11 +432,27 @@ mod tests {
     #[test]
     fn points_and_wheel_steps_in_the_trees_pixels() {
         assert_eq!(device_point(10.5, 3.9, 180), Point { x: 15, y: 5 });
-        let page = SizePx { w: 1000, h: 729 };
-        // GTK's step of a detent: 729^(2/3) = 80.99… logical px; at the scale 1.5 the logical page is 486, 486^(2/3) = 61.8, 92.7 device px
-        assert_eq!(wheel_delta((0.0, 1.5), (0.0, 0.0), page, 120, 0), (0, 121));
-        assert_eq!(wheel_delta((0.0, -1.0), (0.0, 0.0), page, 180, 0), (0, -93));
-        assert_eq!(wheel_delta((0.0, 1.0), (0.0, 0.0), page, 120, 200), (0, 200), "never less than the floor");
-        assert_eq!(wheel_delta((2.0, 1.0), (7.0, -3.0), page, 120, 0), (18, -8), "the touchpad's own pixels come first, times 2.5");
+        assert_eq!(wheel_delta((0.0, 1.5), (0.0, 0.0), 51.0), (0, 77));
+        assert_eq!(wheel_delta((2.0, -1.0), (0.0, 0.0), 51.0), (102, -51));
+        // a touchpad's 3 surface px are a fifth of a step, as the terminal takes them
+        assert_eq!(wheel_delta((0.0, 0.2), (0.0, 3.0), 51.0), (0, 10));
+        assert_eq!(wheel_delta((0.0, 0.0), (-6.0, 3.0), 51.0), (-20, 10));
+        // 1500 surface px/s are 100 steps a second: 5100 device px, at the scale 1.5 3400 points
+        assert!((touchpad_points(1500.0, 51.0, 180) - 3400.0).abs() < 1e-9);
+    }
+    /// The wheel's step is the terminal's, three rows of its font, at every scale; it is the node's own row when the node has
+    /// that font, and it is found again when the scale changes.
+    #[test]
+    fn the_wheels_step_is_three_rows_of_the_terminal() {
+        let look = Look::default();
+        let Ok(glyphs) = crate::term::glyphs_at(&look, 120, 1.0) else { eprintln!("skipped: no font"); return };
+        let mut step = WheelStep::default();
+        assert_eq!(step.px(&look, 120, None), 3.0 * f64::from(glyphs.metrics().cell_h));
+        let big = crate::term::glyphs_at(&look, 180, 1.0).unwrap().metrics().cell_h;
+        assert_eq!(step.px(&look, 180, None), 3.0 * f64::from(big));
+        let pane = Pane::with_look("p".into(), false, crate::term::Stats::default(), look.clone()).unwrap();
+        assert_eq!(pane.row_px(&look, 120), Some(glyphs.metrics().cell_h));
+        assert_eq!(pane.row_px(&look, 180), None, "the node's font is at another scale");
+        assert_eq!(WheelStep::default().px(&look, 120, Some(&pane)), 3.0 * f64::from(glyphs.metrics().cell_h));
     }
 }

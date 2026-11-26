@@ -913,24 +913,23 @@ mod tests {
         eprintln!("scroll-bench marked area per step: {:?}", &areas[..5]);
         eprintln!("scroll-bench measured paragraphs: {}", ready_of(&ui).measured);
     }
-    /// A detent of the wheel (steps, no pixels) moves the reader as far as GTK's step of its page (`pow(page, 2/3)`, the old
-    /// hub's `GtkScrolledWindow`) and never less than the terminal's step (three of its rows at the same font), on a tall page
-    /// and on a short one. Before: the compositor's 15 px of a detent were taken for pixels.
+    /// A detent of the wheel (steps, no pixels) moves the reader as far as the terminal's step (three of its rows at its
+    /// font), on a tall page and on a short one. Before: GTK's `pow(page, 2/3)`, so a short page went slower.
     #[test]
-    fn a_wheel_step_goes_as_far_as_gtks_and_never_less_than_the_terminals() {
+    fn a_wheel_step_goes_as_far_as_the_terminals_on_any_page() {
         let (mut ui, mut cx) = rig();
         open(&mut ui, &mut cx, transcript());
-        let terminal = crate::term::glyphs_at(&ui.settings.look, 120, 1.0).ok().map(|g| 3 * i64::from(g.metrics().cell_h));
+        let Some(terminal) = crate::term::glyphs_at(&ui.settings.look, 120, 1.0).ok().map(|g| 3 * i64::from(g.metrics().cell_h)) else { return };
         for h in [942, 420] {
             ui.resize(Size { w: 1405, h }, 120, &mut cx);
-            let before = ready_of(&ui).pager.offset();
-            wheel(&mut ui, &mut cx, -1.0);
-            let step = before - ready_of(&ui).pager.offset();
-            let page = ui.laid.get(READER_SCROLL).unwrap().rect.h;
-            let gtk = crate::ui::node_host::wheel_step(page, 120, 0).round() as i64;
-            assert!(step >= gtk, "{h}: a step of {step} px, GTK's {gtk}");
-            assert!(step >= i64::from(ui.reader.wheel_floor(120)), "{h}: a step of {step} px is three lines of the text at least");
-            if let Some(terminal) = terminal { assert!(step >= terminal, "{h}: a step of {step} px, the terminal's {terminal}"); }
+            // the wheel's move of the reader's scroll in the tree, by the window's step; the pager takes the offset from there
+            // (`Host::scrolled`) and anchors it again to what it measured, which is the pager's own
+            let step = ui.wheel_step.px(&ui.settings.look, 120, None);
+            let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
+            let ev = InputEvent::Wheel { x: f64::from(scroll.x + 60), y: f64::from(scroll.y + 60), horizontal_steps: 0.0, vertical_steps: -1.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 };
+            let out = crate::ui::node_host::tree_pointer(&mut ui.state.tree, &ui.laid, &ev, 120, std::time::Duration::ZERO, || step).unwrap();
+            let moved = out.actions.iter().find_map(|a| match a { rustam_tree::Action::Scrolled(key, d) if *key == READER_SCROLL => Some(i64::from(d.y)), _ => None });
+            assert_eq!(moved, Some(-terminal), "{h}: the terminal's step is {terminal}");
         }
     }
     /// A scroll that brings no paragraph in lays out and measures none again: the painter keeps the layout of each text

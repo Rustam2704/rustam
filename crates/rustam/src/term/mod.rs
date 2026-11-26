@@ -40,6 +40,7 @@ use crate::wl::input::{InputEvent, Modifiers};
 use crate::wl::keys::key_event;
 use image::{Image, Preedit};
 use input::{WheelPlan, button_index, cell_at, wheel_plan};
+pub use input::wheel_step_px;
 pub use state::{Ev, PaneState, enter_action, next, status_text};
 pub use behave::{Ask, MenuAct, PICTURE_UNREADABLE, files_path_text, picture_path_text};
 pub use touch::LONG_PRESS;
@@ -276,6 +277,13 @@ impl Pane {
     /// The font scale the tab has now (the chords' factor of the base size, 1 at start): what an ended tab's card draws its
     /// last screen with.
     pub fn font_scale(&self) -> f64 { self.font_scale }
+    /// The height of a row, device px, when this node's font is `look`'s at `scale120` and not zoomed: what a new node of
+    /// that look would be made with (`glyphs_at`). `None` for another font.
+    /// The font and history the node was made with.
+    pub fn look(&self) -> &Look { &self.look }
+    pub fn row_px(&self, look: &Look, scale120: u32) -> Option<u32> {
+        (self.look == *look && self.scale120 == scale120 && self.font_scale == 1.0).then(|| self.glyphs.metrics().cell_h)
+    }
     /// `take`: connect with the "take the view" flag. The connection itself starts when the window gives
     /// the node its loop (`attach`) and its first size.
     pub fn new(id: String, take: bool, stats: Stats) -> Result<Self, String> {
