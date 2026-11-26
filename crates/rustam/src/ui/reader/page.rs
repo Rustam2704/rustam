@@ -285,7 +285,14 @@ impl Host {
         let controls = Controls { find, counter, tools, searching: reader.focus == Focus::Search, previous: ready.is_some_and(|r| r.previous.is_some()), resumable: head.is_some_and(|h| h.resumable), ready: ready.is_some() };
         let mut work = panel(Key::from_text("reader"), None, vec![]);
         if let Some(head) = head { work.children.push(header(head, ready)); }
-        work.children.push(bar(&controls));
+        // The old hub's `Clip` around a row of buttons (`clip.rs`, as the columns' heads here): the bar asks the page for
+        // no width and is cut at its edge. Without it the page was as wide as the buttons (about 500 px) in a narrower
+        // work area, while the pager measured the paragraphs at the work area's width: the lines ran past the edge and
+        // the paragraphs, as tall as at the narrow width, left an empty hole under the text.
+        let mut clipped = Node::new(Key::from_text("reader-bar-clip"), Kind::Clip);
+        clipped.size.w = fill(); clipped.size.h = fixed(BAR);
+        clipped.children.push(bar(&controls));
+        work.children.push(clipped);
         work.style.fill.as_mut()?.normal = rgba(9, 13, 17);
         if let Some(note) = note {
             let mut line = text_node(Key::from_text("reader-note"), note, MUTED, 11.0, true);
@@ -372,6 +379,16 @@ fn bar(c: &Controls) -> Node {
     if c.previous { n.children.push(icon(button(previous_key(), "←", 32.0, false, true), "go-previous-symbolic", "Previous transcript")); }
     n.children.push(button(Key::from_text(READER_TOOLS), "Tool output", 112.0, c.tools, true));
     n.children.push(icon(button(top_key(), "⤒", 32.0, false, c.ready), "go-top-symbolic", "Scroll to the beginning"));
+    // The buttons between Resume and the search are a flow one line high in a clip (as the terminal bar's icons, `bar.rs`):
+    // in a narrow page they give way from the last (the beginning, Tool output, previous, refresh), and Resume, the search,
+    // its counter and the session actions stay in the bar while they fit.
+    let mut lead = Node::new(Key::from_text("reader-bar-lead"), Kind::Row);
+    lead.flex = Flex { gap: 8.0, align: Align::Start, wrap: Some(rustam_tree::Wrap { cell_w: 0.0, columns: 0, own_widths: true }), ..Flex::default() };
+    lead.children = n.children.split_off(1);
+    let mut lead_clip = Node::new(Key::from_text("reader-bar-lead-clip"), Kind::Clip);
+    lead_clip.size.h = fixed(32.0);
+    lead_clip.children.push(lead);
+    n.children.push(lead_clip);
     let mut field = Node::new(find_key(), Kind::Row);
     field.size.w = fill(); field.size.h = fixed(32.0);
     field.flex.align = Align::Center;
@@ -411,7 +428,10 @@ fn bar(c: &Controls) -> Node {
         None => Node::new(Key::from_text("reader-count-room"), Kind::Row),
     };
     count.size.w = fixed(COUNT_W);
-    n.children.push(count);
+    // In a clip: a narrow page gives up the counter's room (after the buttons before the search) before the session actions.
+    let mut count_clip = Node::new(Key::from_text("reader-count-clip"), Kind::Clip);
+    count_clip.children.push(count);
+    n.children.push(count_clip);
     // The old hub's session actions are a menu button with the theme's `view-more-symbolic` alone (`transcript_page.rs:41`).
     n.children.push(icon(button(actions_key(), "⋯", 32.0, false, true), "view-more-symbolic", "Session actions"));
     n
@@ -515,6 +535,50 @@ mod tests {
         let text = ui.laid.get(Key::from_text("para").child_number(*ui.reader.paragraphs().last().unwrap()).child_text("text")).unwrap().rect;
         assert_eq!(text.w, ui.reader.ready().unwrap().width, "the width the pager measured is the width the text gets");
         assert!(paragraph.w >= text.w);
+    }
+    /// A narrow work area (the critic's 26.11: about 200 px): the reader is as wide as the work area, so its text wraps in
+    /// the width the pager measured its heights at (laid wider, the lines ran past the edge and the paragraphs, as tall as
+    /// at the narrow width, left an empty hole under the text). The bar of buttons is cut at the edge instead of widening
+    /// the page.
+    #[test]
+    fn in_a_narrow_work_area_the_text_wraps_in_the_width_it_was_measured_at() {
+        use crate::ui::Side;
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        ui.run_script(ScriptAction::DragDivider(Side::Projects, 800.0), &mut cx);
+        ui.run_script(ScriptAction::DragDivider(Side::Sessions, 800.0), &mut cx);
+        let work = ui.state.work_width_px();
+        assert!(work <= 260, "a narrow work area: {work} px");
+        let page = ui.laid.get(Key::from_text("reader")).unwrap().rect;
+        assert_eq!(page.w, work, "the reader is as wide as the work area");
+        assert!(page.right() <= ui.state.viewport.w);
+        let last = *ui.reader.paragraphs().last().unwrap();
+        let text = ui.laid.get(Key::from_text("para").child_number(last).child_text("text")).unwrap().rect;
+        assert_eq!(text.w, ui.reader.ready().unwrap().width, "the width the pager measured is the width the text gets");
+        assert!(text.right() <= page.right());
+        for key in ["reader-title", "reader-subtitle"] {
+            let r = ui.laid.get(Key::from_text(key)).unwrap().rect;
+            assert!(r.right() <= page.right(), "{key} ends inside the page, shortened with \"…\": {r:?} in {page:?}");
+        }
+        // The buttons before the search give way from the last (at 200 px the search, its counter and the actions are
+        // wider than the page and are cut at its edge; at 400 px they stay whole, the test below).
+        let shown = |ui: &Ui, key: Key| ui.laid.get(key).is_some_and(|item| !item.culled);
+        assert!(shown(&ui, resume_key()), "Resume stays");
+        assert!(!shown(&ui, top_key()), "the beginning button gives way first");
+    }
+    /// A page of 400 px keeps the first buttons and the session actions.
+    #[test]
+    fn a_middle_page_keeps_the_first_buttons_and_the_session_actions() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let narrower = u32::try_from(ui.state.work_width_px() - 400).unwrap();
+        ui.resize(Size { w: 1405 - narrower, h: 942 }, 120, &mut cx);
+        let page = ui.laid.get(Key::from_text("reader")).unwrap().rect;
+        assert!((380..=420).contains(&page.w), "{page:?}");
+        let shown = |key: Key| ui.laid.get(key).is_some_and(|item| !item.culled);
+        assert!(shown(resume_key()) && shown(actions_key()));
+        let actions = ui.laid.get(actions_key()).unwrap().rect;
+        assert!(actions.right() <= page.right());
     }
     #[test]
     fn the_wheel_changes_the_visible_paragraphs() {

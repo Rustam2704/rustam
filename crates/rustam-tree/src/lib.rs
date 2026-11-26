@@ -1166,6 +1166,9 @@ impl Context<'_> {
     fn shrinkable(node: &Node) -> bool {
         match &node.kind {
             Kind::Leaf(Leaf::Text(text)) => text.wrap || text.ellipsis,
+            // A clip is the old hub's `Clip` (`clip.rs`): it asks for its child's width and needs none (`min_width`), so a
+            // row short of room narrows it and it cuts its child at its edge.
+            Kind::Clip => true,
             _ => node.children.iter().any(Self::shrinkable),
         }
     }
