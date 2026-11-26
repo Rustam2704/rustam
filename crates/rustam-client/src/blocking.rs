@@ -114,6 +114,7 @@ mod tests {
     #[test]
     fn a_request_the_session_does_not_read_fails_in_time() {
         use std::io::Write;
+        use std::os::fd::AsRawFd;
         let runtime = env::temp_dir().join(format!("rustam-s1term-blocking-{}", std::process::id()));
         let path = names::socket_path(&runtime, "abc123def456").unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -128,9 +129,17 @@ mod tests {
             // Holds the connection open and reads nothing more until the caller has given up.
             let _ = wait.recv();
         });
-        let big = Message::Paste(rustam_proto::Paste { id: 1, text: "x".repeat(8 * 1024 * 1024), wait: false, terminal: false });
+        // The caller's socket keeps the least send buffer the kernel allows (a few KiB), so a request of 256 KiB is far
+        // bigger than what the socket takes without a reader, and its encoding costs nothing next to the timeout. (With
+        // the default buffer it took 8 MiB, and its JSON encoding in a debug build under load outgrew the bound.)
+        let stream = UnixStream::connect(&path).unwrap();
+        let least: libc::c_int = 1;
+        // SAFETY: a valid socket descriptor, a pointer to a live c_int and its size.
+        let set = unsafe { libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_SNDBUF, (&raw const least).cast(), size_of::<libc::c_int>() as libc::socklen_t) };
+        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+        let big = Message::Paste(rustam_proto::Paste { id: 1, text: "x".repeat(256 * 1024), wait: false, terminal: false });
         let started = Instant::now();
-        let error = request_until_in(&runtime, "abc123def456", big, Duration::from_millis(300), |_| true).unwrap_err();
+        let error = request_on(Ok(stream), big, Duration::from_millis(300), |_| true).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
         assert!(matches!(&error, RequestError::Failed(text) if text.contains("did not take the request")), "{error:?}");
         drop(done);
