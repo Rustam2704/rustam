@@ -142,6 +142,39 @@ fn messages_move_the_state() {
     assert!(matches!(p.state, PaneState::Ended(_)));
 }
 
+/// w10-broken (live rig after `exit` in a `sh` tab): the session said the program exited and that it is closing, and
+/// closed its socket; before the node sorted those words out, the window laid itself out for the strip "Session
+/// ended" and the node told the session its new grid. That write found the socket closed and was taken for a broken
+/// connection: "Disconnected: Broken pipe (os error 32)" stood under the strip. The end is the session's to tell: the
+/// node shows the end, says nothing of a disconnection, and writes nothing more to the socket.
+#[test]
+fn a_write_to_a_session_that_ended_and_closed_is_no_disconnection() {
+    use std::io::Write;
+    let event_loop = calloop::EventLoop::<'static, Win>::try_new().unwrap();
+    let (mut p, mut cx) = pane();
+    go_live(&mut p, &mut cx);
+    let (client, mut session) = std::os::unix::net::UnixStream::pair().unwrap();
+    let inbox = p.inbox.clone();
+    let generation = p.generation;
+    let conn = Conn::from_stream(&event_loop.handle(), client, move |event| inbox.borrow_mut().push_back((generation, event))).unwrap();
+    p.sink = Sink::Conn(conn);
+    let exited = ProgramState::Exited { code: Some(0), signal: None };
+    for message in [Message::ProgramState(exited.clone()), Message::Closing] {
+        session.write_all(&rustam_proto::frame::encode_frame(&message).unwrap()).unwrap();
+        push(&p, message);
+    }
+    // Not a drop: a process forked by a test beside this one holds a copy of the descriptor until its exec.
+    session.shutdown(std::net::Shutdown::Both).unwrap();
+    let r = p.rect;
+    p.set_rect(Rect::new(r.x0, r.y0, r.x1, r.y1 - 2 * p.glyphs.metrics().cell_h as i32), 120, &mut cx);
+    assert!(p.sink.connected(), "the write found the socket closed and decided nothing");
+    p.wake(&mut cx);
+    assert_eq!(p.state, PaneState::Ended(exited));
+    assert!(!p.sink.connected(), "after the session's last words nothing more is written to it");
+    p.set_end_shown_outside(true);
+    assert_eq!(status_text(&p.state, true), None, "no line under the strip \"Session ended\"");
+}
+
 /// The session rebuilds its core after a panic, sends `CoreReset` and a `winch`, and the program's redraw comes as
 /// plain `Output`: no snapshot follows. The view empties its own core and stays live.
 #[test]
