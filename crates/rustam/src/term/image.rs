@@ -507,6 +507,106 @@ mod tests {
         assert!(p("абв", Some((2, 2))).cells(0, 10).iter().all(|c| !c.marked));
     }
 
+    /// The picture of `core` as it is now, every row painted afresh, at any size.
+    fn repainted_at(core: &TermCore, glyphs: &mut Glyphs, focused: bool) -> Vec<u8> {
+        let (cols, rows) = core.size();
+        let mut image = Image::new(cols, rows, glyphs.metrics());
+        let frame = Frame { rows: (0..rows).collect(), full: true, shift_bottom: rows, ..Frame::default() };
+        image.apply(core, &frame, glyphs, focused, &Stats::default());
+        image.in_order()
+    }
+
+    /// The rows of the picture that differ from a full repaint.
+    fn stale_rows(image: &Image, core: &TermCore, glyphs: &mut Glyphs, focused: bool) -> Vec<u16> {
+        let fresh = repainted_at(core, glyphs, focused);
+        let rb = image.row_bytes();
+        image.in_order().chunks(rb).zip(fresh.chunks(rb)).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| i as u16).collect()
+    }
+
+    /// 400 numbered lines and a footer like Claude Code's below them, the cursor on the footer's row 15.
+    fn numbered_lines(cols: u16, rows: u16) -> TermCore {
+        let mut core = TermCore::new(cols, rows, 1000, palette::palette());
+        let body: String = (1..=400).map(|i| format!("\x1b[34m{i}\x1b[m\r\n")).collect();
+        core.feed(body.as_bytes());
+        core.feed(b"\r\n* Worked for 4s\r\n\r\n------ p1-4 -\r\n> \r\n------\r\n  >> bypass permissions on\x1b[5A\x1b[3G");
+        core
+    }
+
+    /// Takes a frame, applies it as the pane does and checks the picture against a fresh one.
+    fn frame_matches(core: &mut TermCore, image: &mut Image, glyphs: &mut Glyphs, focused: bool, log: &[String]) -> Frame {
+        let frame = core.take_frame();
+        image.apply(core, &frame, glyphs, focused, &Stats::default());
+        let stale = stale_rows(image, core, glyphs, focused);
+        assert!(stale.is_empty(), "stale rows {stale:?} after {log:#?}, last frame {frame:?}");
+        frame
+    }
+
+    /// A block cursor drawn hollow while the window had no focus, the view scrolled and the focus back before the frame:
+    /// the row with the hollow cursor matched the cursor's new row and was moved there by the shift, so the focused window
+    /// showed a hollow cursor (the pane drew the cursor row at the focus change outside a frame; the core never knew).
+    #[test]
+    fn a_focus_change_between_a_scroll_and_its_frame_draws_the_cursor_row_again() {
+        let mut g = glyphs();
+        let mut core = numbered_lines(30, 21);
+        let mut image = Image::new(30, 21, g.metrics());
+        frame_matches(&mut core, &mut image, &mut g, false, &[]);
+        assert_eq!(core.cursor().map(|c| c.row), Some(15));
+        core.scroll(5);
+        core.set_focused(true);
+        let frame = frame_matches(&mut core, &mut image, &mut g, true, &["scroll 5, focus".into()]);
+        assert_eq!(frame.shift, -5, "{frame:?}");
+        assert!(frame.rows.contains(&20), "the cursor's row is drawn, not carried: {frame:?}");
+    }
+
+    /// Steps of the view as a touchpad makes them (several between frames, either way), output, cursor-row repaints and
+    /// focus changes between them, on a narrow and a wide grid: after every frame the picture equals a full repaint.
+    #[test]
+    fn scroll_steps_between_frames_leave_no_stale_rows() {
+        let mut g = glyphs();
+        for &(cols, rows) in &[(30u16, 21u16), (80, 21)] {
+            for seed in 0..30u64 {
+                let mut core = numbered_lines(cols, rows);
+                let mut image = Image::new(cols, rows, g.metrics());
+                let mut focused = false;
+                let mut log = Vec::new();
+                frame_matches(&mut core, &mut image, &mut g, focused, &log);
+                let mut s = seed;
+                for _ in 0..60 {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let r = (s >> 33) as u32;
+                    match r % 6 {
+                        0 | 1 => {
+                            let k = (r / 6 % 10) as i32 + 1;
+                            let k = if (r / 60).is_multiple_of(3) { -k } else { k };
+                            core.scroll(k);
+                            log.push(format!("scroll {k}"));
+                        }
+                        2 => {
+                            log.push("frame".into());
+                            frame_matches(&mut core, &mut image, &mut g, focused, &log);
+                        }
+                        3 => {
+                            if let Some((row, _)) = core.cursor_cell() {
+                                image.apply(&core, &Frame { rows: vec![row], ..Frame::default() }, &mut g, focused, &Stats::default());
+                                core.row_repainted(row);
+                                log.push(format!("cursor row {row}"));
+                            }
+                        }
+                        4 => {
+                            focused = !focused;
+                            core.set_focused(focused);
+                            log.push(format!("focus {focused}"));
+                        }
+                        _ => {
+                            core.feed(b"\x1b7\x1b[16;1H\x1b[2K* Worked for 5s\x1b8");
+                            log.push("output".into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The colours seen in the cell (`row`, `col`) of the picture.
     fn cell_colors(image: &Image, row: u16, col: u16) -> std::collections::HashSet<[u8; 3]> {
         let pixels = image.in_order();

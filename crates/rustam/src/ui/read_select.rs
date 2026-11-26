@@ -145,6 +145,13 @@ impl ReadSelect {
     }
     /// Whether the left button is held since a press on a text.
     pub(in crate::ui) fn held(&self) -> bool { self.drag.get().is_some() }
+    /// The selection goes (another part of the window took the pointer or the keyboard). True when one was shown.
+    pub(in crate::ui) fn clear(&mut self) -> bool {
+        let had = self.ordered().is_some();
+        self.drag.set(None);
+        self.chosen.set(None);
+        had
+    }
     /// Every text shown is selected. False when there is none.
     pub(in crate::ui) fn select_all(&mut self) -> bool {
         let shown = self.shown.borrow();

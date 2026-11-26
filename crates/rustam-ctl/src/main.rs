@@ -203,7 +203,13 @@ fn report_command(source: &str, session: Option<String>, env: &impl Fn(&str) -> 
     input: &mut impl std::io::Read, out: &mut impl std::io::Write, now: std::time::SystemTime) -> Result<i32, String> {
     let session = match target_session("report", session, env) { Ok(session) => session, Err(text) => return session::say(exit::USAGE, &text) };
     let bytes = read_source("report", source, input)?;
-    let parsed = report::parse_input(&bytes).map_err(|e| format!("report: {e}"))?;
+    let mut parsed = report::parse_input(&bytes).map_err(|e| format!("report: {e}"))?;
+    // Where it came from is the command's word, not the input's: the session, and the Claude Code conversation of the
+    // caller when the report is for the caller's own session (Claude Code gives each command it runs
+    // `CLAUDE_CODE_SESSION_ID`). The window completes the project.
+    let own = env("RUSTAM_SESSION").is_some_and(|s| s.to_str() == Some(session.as_str()));
+    let conversation = env("CLAUDE_CODE_SESSION_ID").and_then(|c| c.into_string().ok()).filter(|c| own && !c.trim().is_empty());
+    parsed.origin = Some(report::Origin { session: session.clone(), conversation, project: None, checked: false });
     let root = report::report_root(env).map_err(|e| format!("report: {e}"))?;
     let id = report::write_report(&root, &session, &parsed, now).map_err(|e| format!("report: {}: {e}", root.join(&session).display()))?;
     print_id(&id, out)?;
@@ -412,11 +418,12 @@ mod tests {
             move |key: &str| match key {
                 "XDG_STATE_HOME" => Some(state.clone().into_os_string()),
                 "RUSTAM_SESSION" => session.map(Into::into),
+                "CLAUDE_CODE_SESSION_ID" => Some("conv-1".into()),
                 _ => None,
             }
         };
         let now = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_000);
-        let json = br#"{"title": "Night", "sections": [{"heading": "Done", "list": ["a", "b"]}]}"#;
+        let json = br#"{"title": "Night", "sections": [{"heading": "Done", "list": ["a", "b"]}], "origin": {"session": "forged", "conversation": "x"}}"#;
         let mut out = Vec::new();
         assert_eq!(report_command("-", None, &env(Some("sess1")), &mut &json[..], &mut out, now), Ok(0));
         assert_eq!(out, b"1700000000000-000\n");
@@ -426,6 +433,8 @@ mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!((reports[0].id.as_str(), reports[0].input.title.as_str(), reports[0].input.sections[0].list.len(), reports[0].read),
             ("1700000000000-000", "Night", 2, false));
+        assert_eq!(reports[0].input.origin, Some(report::Origin { session: "sess1".into(), conversation: Some("conv-1".into()), project: None, checked: false }),
+            "the file says which session and which Claude Code conversation wrote it, whatever the input said");
         let mut out = Vec::new();
         assert_eq!(report_command("-", None, &env(Some("sess1")), &mut &json[..], &mut out, now), Ok(0));
         assert_eq!(out, b"1700000000000-001\n");
@@ -434,6 +443,8 @@ mod tests {
         std::fs::write(&file, json).unwrap();
         assert_eq!(report_command(file.to_str().unwrap(), Some("other".into()), &env(Some("sess1")), &mut &b""[..], &mut Vec::new(), now), Ok(0));
         assert_eq!(report::read_reports(&root, "other").0.len(), 1, "--session wins over RUSTAM_SESSION");
+        assert_eq!(report::read_reports(&root, "other").0[0].input.origin.as_ref().map(|o| (o.session.as_str(), o.conversation.clone())), Some(("other", None)),
+            "a report for another session does not carry the caller's conversation");
         assert_eq!(report::read_reports(&root, "sess1").0.len(), 2);
         assert_eq!(report_command("-", None, &env(None), &mut &json[..], &mut Vec::new(), now), Ok(exit::USAGE), "no session is a usage error");
         assert_eq!(report_command("-", None, &env(Some("sess1")), &mut &br#"{"title": "t", "sections": [{"heading": "h"}]}"#[..], &mut Vec::new(), now),

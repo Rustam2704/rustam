@@ -146,7 +146,25 @@ impl Store {
     pub fn assemble(places: &Places, scanned: Scanned) -> Self {
         let config_dir = &places.paths.config;
         let registry_path = config_dir.join("projects.json");
-        Self { places: places.clone(), config: scanned.config, registry: scanned.registry, projects: scanned.projects, live: Vec::new(), bg: Vec::new(), registry_path, catalog_path: config_dir.join("PROJECTS.md") }
+        let mut store = Self { places: places.clone(), config: scanned.config, registry: scanned.registry, projects: scanned.projects, live: Vec::new(), bg: Vec::new(), registry_path, catalog_path: config_dir.join("PROJECTS.md") };
+        store.date_untimed_names();
+        store
+    }
+    /// A hub name of a registry written before names had a time (`session_named_at`, 26.11) takes, once, the time the
+    /// store first read it, written to the registry: from then on the owner's last action wins (`Naming::given`), so a
+    /// `/rename` in Claude Code after that shows; without a time the hub's name won over every later `/rename`.
+    fn date_untimed_names(&mut self) {
+        if self.writable().is_err() { return; }
+        let registry = &mut self.registry;
+        let untimed: Vec<String> = registry.session_names.keys().filter(|id| !registry.session_named_at.contains_key(*id)).cloned().collect();
+        if untimed.is_empty() { return; }
+        let now = Utc::now().timestamp_millis();
+        for id in &untimed { registry.session_named_at.insert(id.clone(), now); }
+        if let Err(error) = registry::save(&self.registry_path, &self.registry) {
+            // not on disk: not in memory either, the next read dates them
+            for id in &untimed { self.registry.session_named_at.remove(id); }
+            eprintln!("date session names: {error}");
+        }
     }
     pub fn refresh_live(&mut self) {
         let mut fresh = read_live(&sessions_dir(&self.places));
@@ -852,25 +870,33 @@ pub(crate) mod tests {
         let mut places = places(&dir);
         places.paths.config = config;
         // a scan that finds nothing (the transcript folders unreadable, here: not scanned at all) takes no name away
+        let first_read = Utc::now().timestamp_millis();
         let empty = Store::assemble(&places, Scanned::of(&places, vec![]));
         assert_eq!(empty.registry.session_names.len(), 2);
+        // w7-livefix 6: the names of an older registry (no time) take the time of this first read, written once
+        let dated = registry::load(&reg_path).session_named_at;
+        assert!(dated.len() == 2 && dated.values().all(|&at| at >= first_read && at <= Utc::now().timestamp_millis()), "{dated:?}");
         for _ in 0..3 { assert_eq!(Store::load(&places).registry.session_names.len(), 2); }
         assert_eq!(registry::load(&reg_path).session_names.len(), 2);
-        // o-rename: a name the hub gives keeps when it was given; an older registry's name has no time
+        assert_eq!(registry::load(&reg_path).session_named_at, dated, "dated once: later reads keep the first time");
+        // o-rename: a name the hub gives keeps when it was given
         let mut store = Store::load(&places);
         let before = Utc::now().timestamp_millis();
         store.set_session_name("kept-id", "Renamed".into()).unwrap();
         let named = registry::load(&reg_path);
         assert_eq!(named.session_names.get("kept-id").map(String::as_str), Some("Renamed"));
         assert!(named.session_named_at.get("kept-id").is_some_and(|&at| at >= before && at <= Utc::now().timestamp_millis()));
-        assert_eq!(named.session_named_at.get("gone-id"), None);
+        assert_eq!(named.session_named_at.get("gone-id"), dated.get("gone-id"));
+        // a `/rename` in Claude Code after the first read wins over the dated name of the older registry
+        let older = Naming { hub: Some(("Its transcript is not on disk", dated.get("gone-id").copied())), program: Some(("cc-name", Some(dated["gone-id"] + 1))), ..Naming::default() };
+        assert_eq!(older.given(), Some("cc-name"));
         // the hub deletes a named session: its name goes in the same call, the other stays
         let session = index::scan(&claude.join("projects"), &dir.join("cache/index.json")).0.into_iter().find(|s| s.id == "kept-id").expect("the transcript is scanned");
         let trashed = store.delete_session(&session, true).unwrap();
         assert!(trashed.join("kept-id.jsonl").exists());
         assert_eq!(store.session_name("kept-id"), None);
         assert_eq!(registry::load(&reg_path).session_names.keys().collect::<Vec<_>>(), ["gone-id"]);
-        assert!(registry::load(&reg_path).session_named_at.is_empty(), "the time of the name went with it");
+        assert_eq!(registry::load(&reg_path).session_named_at.keys().collect::<Vec<_>>(), ["gone-id"], "the time of the name went with it");
     }
     /// o-rename: the session file of a running Claude Code says when it took its name (`nameSince`: at the start for
     /// `--name`, later for `/rename`); an older file without it reads as no time.

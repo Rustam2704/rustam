@@ -311,6 +311,7 @@ pub fn with_mark(mut row: Node, mark: Mark, tip: &str) -> Node {
     // Centred across the column, as the dot of `row_item` is.
     if let Some(right) = row.children.iter_mut().find(|c| c.key == key.child_text("right")) { right.flex.align = Align::Center; right.children = vec![node]; }
     row.behave.tooltip = Some(tip.to_string());
+    row.behave.tooltip_when_cut = None;
     row
 }
 

@@ -186,6 +186,9 @@ struct Screen {
     shown_colors: Colors,
     /// The window draws something of its own on the cursor's cell (`set_caret_drawn`).
     caret_drawn: bool,
+    /// The window has the keyboard focus (`set_focused`): the window draws a block cursor hollow without it, so the
+    /// cursor row's fingerprint holds it.
+    focused: bool,
     full: bool,
 }
 
@@ -221,6 +224,7 @@ impl Screen {
             shown: Vec::new(),
             shown_colors: Colors::default(),
             caret_drawn: false,
+            focused: false,
             full: true,
         }
     }
@@ -368,6 +372,13 @@ impl Screen {
     /// with `row_repainted`.
     pub fn set_caret_drawn(&mut self, drawn: bool) {
         self.caret_drawn = drawn;
+    }
+
+    /// The window got or lost the keyboard focus. The cursor's look depends on it (a block is drawn hollow without the
+    /// focus), so it is part of the cursor row's fingerprint: the next frame draws the cursor row again, and a row the
+    /// picture drew under the other focus never stands in for it after a shift.
+    pub fn set_focused(&mut self, focused: bool) {
+        self.focused = focused;
     }
 
     pub fn cursor(&self) -> Option<Cursor> {
@@ -564,6 +575,7 @@ impl Screen {
             hasher.write_u32(2 << 16 | u32::from(c.col));
             hasher.write_u8(c.shape as u8);
             hasher.write_u8(u8::from(c.wide));
+            hasher.write_u8(u8::from(self.focused));
         }
         Fingerprint {
             hash: hasher.finish(),
@@ -1073,6 +1085,10 @@ impl TermCore {
     /// See `Screen::set_caret_drawn`; not the term's: no guard.
     pub fn set_caret_drawn(&mut self, drawn: bool) {
         self.screen.get_mut().set_caret_drawn(drawn);
+    }
+    /// See `Screen::set_focused`; not the term's: no guard.
+    pub fn set_focused(&mut self, focused: bool) {
+        self.screen.get_mut().set_focused(focused);
     }
     pub fn cursor(&self) -> Option<Cursor> {
         self.read(Screen::cursor)
