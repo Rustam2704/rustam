@@ -120,7 +120,7 @@ fn the_bar_follows_the_history_and_the_view_of_the_core() {
     assert!(n > 0);
     assert_eq!((p.bar.history, p.bar.offset), (n, 0));
     let thumb = scrollbar::thumb(strip, p.bar, 120).unwrap();
-    let len = ((lane.1 - lane.0) as usize * 5 / (n + 5)).max(8) as i32;
+    let len = ((lane.1 - lane.0) as usize * 5 / (n + 5)).max(32) as i32;
     assert_eq!((thumb.y0, thumb.y1), (lane.1 - len, lane.1), "at the bottom, screen / (history + screen) long");
     p.scroll_view(3);
     settle(&mut p, &mut cx);
