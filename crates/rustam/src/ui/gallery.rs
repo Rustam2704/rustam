@@ -100,10 +100,15 @@ pub fn hit(strip: Key, clicked: Key, count: usize) -> Option<usize> {
         clicked == k || clicked == k.child_text("picture") || clicked == k.child_text("plate")
     })
 }
-/// `rect` narrowed to a picture of `w`×`h` fitted in it keeping its aspect, centred.
+/// `rect` narrowed to a picture of `w`×`h` fitted in it keeping its aspect, centred; a picture smaller than `rect` keeps
+/// its own size (never past 100 %: a small picture blown up reads soft, the critic's C7 26.11).
 pub fn fit(rect: RectPx, w: u32, h: u32) -> RectPx {
-    let (fw, fh) = fit_in(i32::try_from(w).unwrap_or(i32::MAX), i32::try_from(h).unwrap_or(i32::MAX), (rect.w.max(1), rect.h.max(1)));
+    let (fw, fh) = fit_down(i32::try_from(w).unwrap_or(i32::MAX), i32::try_from(h).unwrap_or(i32::MAX), (rect.w.max(1), rect.h.max(1)));
     RectPx { x: rect.x + (rect.w - fw) / 2, y: rect.y + (rect.h - fh) / 2, w: fw, h: fh }
+}
+/// A picture of `w`×`h` in a box: fitted keeping its aspect when it is bigger than the box, else its own size.
+fn fit_down(w: i32, h: i32, (bw, bh): (i32, i32)) -> (i32, i32) {
+    if w > 0 && h > 0 && w <= bw && h <= bh { (w, h) } else { fit_in(w, h, (bw, bh)) }
 }
 /// The pixel box of the viewer's picture in the window's box `area`: all of it but the margins and the line under the
 /// picture.
@@ -123,7 +128,7 @@ fn make((path, (w, h)): &Want) -> Option<Pixmap> {
     if !thumbable(path) { return None; }
     let bytes = std::fs::read(path).ok()?;
     let (sw, sh, rgba) = super::icons::decode_picture(&bytes)?;
-    let (dw, dh) = fit_in(i32::try_from(sw).ok()?, i32::try_from(sh).ok()?, (i32::try_from(*w).ok()?, i32::try_from(*h).ok()?));
+    let (dw, dh) = fit_down(i32::try_from(sw).ok()?, i32::try_from(sh).ok()?, (i32::try_from(*w).ok()?, i32::try_from(*h).ok()?));
     shrink(sw, sh, &rgba, dw.unsigned_abs(), dh.unsigned_abs())
 }
 
@@ -341,7 +346,8 @@ pub(in crate::ui) mod tests {
     #[test]
     fn the_viewer_covers_the_whole_window_and_fits_the_picture_inside_its_margins() {
         let mut r = rig("gallery-viewer");
-        let (a, b) = (png(&r.scratch, "a.png", 400, 200), png(&r.scratch, "b.png", 50, 100));
+        // A picture bigger than any window, and a small one.
+        let (a, b) = (png(&r.scratch, "a.png", 3000, 1500), png(&r.scratch, "b.png", 50, 100));
         r.ui.gallery_open(vec![a, b], 0, &mut r.cx);
         let work = r.ui.viewer_area();
         let window = RectPx { x: 0, y: 0, w: r.ui.state.viewport.w, h: r.ui.state.viewport.h };
@@ -356,10 +362,13 @@ pub(in crate::ui) mod tests {
         assert!(r.ui.laid.get(viewer_key().child_text("picture")).is_some_and(|p| p.rect.w == work.w - 2 * margin && p.rect.x == margin && p.rect.y == margin), "the picture's box is the window inside its margins");
         let (bw, bh) = viewer_px(work, r.ui.state.scale120);
         assert!(picture.width() <= bw && picture.height() <= bh && (picture.width() == bw || picture.height() == bh), "fitted in the box");
-        assert!((picture.width() * 200).abs_diff(picture.height() * 400) <= 400, "the aspect is kept, to a pixel: {}×{}", picture.width(), picture.height());
+        assert!((picture.width() * 1500).abs_diff(picture.height() * 3000) <= 3000, "the aspect is kept, to a pixel: {}×{}", picture.width(), picture.height());
         r.ui.script_gallery(Step::Next, &mut r.cx);
         assert_eq!(named(&r), Some(ImageSource::Raster(viewer_id(1) | MADE)), "the next picture is another node's content");
+        let small = r.ui.gallery.pixmap(viewer_id(1)).expect("the small picture is made");
+        assert_eq!((small.width(), small.height()), (50, 100), "a picture smaller than the box keeps its own size (100 %)");
         assert_eq!(fit(RectPx { x: 0, y: 0, w: 100, h: 100 }, 200, 100), RectPx { x: 0, y: 25, w: 100, h: 50 });
+        assert_eq!(fit(RectPx { x: 0, y: 0, w: 100, h: 100 }, 50, 40), RectPx { x: 25, y: 30, w: 50, h: 40 }, "centred, not blown up");
     }
 
     #[test]
