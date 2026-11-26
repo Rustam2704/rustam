@@ -123,7 +123,7 @@ mod tests {
             archived: false, last_activity: Some(stamp), last_opened: None,
             key_files: vec!["/tmp/example/work/new/RESUME.md".into()],
             sessions: vec![SessionMeta { id: "abc".into(), path: "/tmp/abc.jsonl".into(), cwd: "/tmp/example".into(),
-                title: "Latest".into(), name: String::new(), first_prompt: String::new(), last_text: "Done".into(), last_activity: stamp,
+                title: "Latest".into(), name: String::new(), renamed_at: None, first_prompt: String::new(), last_text: "Done".into(), last_activity: stamp,
                 started: stamp, git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false }] }
     }
     #[test]

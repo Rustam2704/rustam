@@ -17,7 +17,7 @@
 //!   Their rows and cards are made from this list (`inject_dead`) every time the model is shown, so the model that
 //!   comes from the data never has to know about them. A dead tab whose conversation the store has (its transcript
 //!   file was found) gets no card: the stored row of that conversation stands for it and opens the reader.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -46,7 +46,18 @@ const MIN_WINDOW: [u32; 2] = [640, 400];
 
 /// The calls to the outside world, replaceable in tests.
 pub struct Hooks { pub plugin: PluginFn, pub start: StartFn, pub journal: JournalFn, pub send: Option<SendFn>, pub stop: StopFn, pub spawn: SpawnFn, pub reference: super::conversation::ReferenceFn, pub focus: FocusFn, pub pick: super::picker::PickFn, pub continued: super::conversation::ContinueFn,
-    pub reconnect: Option<ReconnectFn> }
+    pub reconnect: Option<ReconnectFn>, pub rename_live: RenameLiveFn }
+/// Give a running Claude Code a new name over its messaging socket (`rustam_data::peer`): the socket, the folder of its
+/// session records (its key file), its pid and the name. The window's own copy has the name already; Claude Code takes
+/// it in its session file, transcript, `/status` and `--resume` list. On a worker: a failure is written to the log, and
+/// the name still reaches Claude Code with the next "Resume" (`--name`).
+pub type RenameLiveFn = Box<dyn FnMut(PathBuf, PathBuf, u32, String)>;
+fn rename_live_on_worker(socket: PathBuf, sessions: PathBuf, pid: u32, name: String) {
+    std::thread::spawn(move || {
+        let key = rustam_data::peer::key_for(&sessions, pid);
+        if let Err(error) = rustam_data::peer::rename_live(&socket, key.as_deref(), &name) { eprintln!("rustam: rename of the running Claude Code {pid}: {error}"); }
+    });
+}
 /// Attach this window's observer to a session once more (one try); `None` uses the window's own session connections (`Data`).
 pub type ReconnectFn = Box<dyn FnMut(&str) -> Result<(), String>>;
 /// Bring the window of a foreign terminal forward: takes the process and its ancestors (the terminal is one of them).
@@ -78,6 +89,7 @@ impl Default for Hooks {
             focus: Box::new(rustam_client::focus::activate_window_for),
             pick: Box::new(super::picker::portal_pick),
             reconnect: None,
+            rename_live: Box::new(rename_live_on_worker),
             spawn: Box::new(|handle, command| match handle { Some(handle) => rustam_data::sys::proc::spawn_detached(handle, command), None => Err(io::Error::other("the window is not attached to its loop")) }) }
     }
 }
@@ -381,7 +393,10 @@ impl Ui {
                     time: String::new(), terminal: None, card: None, own: None, transcript: live.transcript.clone(), claude: Some(c.to_string()), foreign_pid: None });
                 if let Some(reader) = reader { model.readers.insert(reader.id); model.sessions.push(reader); continue; }
             }
-            model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name: dead.tab.launch_name.clone(), subtitle: super::data::ENDED.into(),
+            // The card of a tab whose program ended is named as its conversation, by the one rule (a "Rename…" of it, a
+            // `/rename` in Claude Code), else by the name the tab was started with.
+            let name = self.data.as_ref().map_or_else(|| dead.tab.launch_name.clone(), |data| data.tab_name(conversation.as_deref(), &dead.tab.launch_name));
+            model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name, subtitle: super::data::ENDED.into(),
                 live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(dead.card(&self.settings.claude_bin)), own: None, transcript: None, claude: None, foreign_pid: None });
         }
         self.order_tabs(model);
@@ -489,11 +504,23 @@ impl Ui {
         let attached = |session: &str| self.link.store.as_ref().is_some_and(|s| s.state().tabs.iter().any(|t| t.session == session && t.kind == TabKind::Attach && attached_job(&t.program) == Some(job)));
         self.model.sessions.iter().filter(|r| !super::view::ended(r)).filter_map(|r| r.terminal.as_deref()).find(|t| attached(t)).map(str::to_string)
     }
-    /// The dead list changed without a new model: the shown one gets the new rows.
+    /// The dead list changed without a new model: the shown one gets the new rows (a model made again, when the names
+    /// of the tabs changed with it: the rows of their conversations are named by them, `sync_tab_names`).
     pub fn reinject_dead(&mut self) {
-        let mut model = std::mem::take(&mut self.model);
+        let mut model = match (self.sync_tab_names(), self.data.as_ref()) {
+            (true, Some(data)) if !self.model.loading => data.model_now(),
+            _ => std::mem::take(&mut self.model),
+        };
         self.inject_dead(&mut model);
         self.model = model;
+    }
+    /// The data's copy of the names the tabs of the file were started with, by their conversations
+    /// (`World::set_tab_names`): whether it changed. A conversation in several tabs takes the name of the last.
+    pub(super) fn sync_tab_names(&mut self) -> bool {
+        let names: BTreeMap<String, String> = self.link.store.as_ref().map(|s| s.state().tabs.iter()
+            .filter(|t| !t.launch_name.trim().is_empty())
+            .filter_map(|t| t.claude_session_id.clone().map(|c| (c, t.launch_name.clone()))).collect()).unwrap_or_default();
+        self.data.as_mut().is_some_and(|data| data.set_tab_names(names))
     }
     /// What the last command from another launch could not do (cleared by the next command).
     pub(super) fn set_command_note(&mut self, note: Option<String>) { self.link.notes.command = note; self.refresh_note(); }
@@ -963,12 +990,12 @@ impl Ui {
         self.link.notes.launch = None;
         // Claude Code is the program of the settings (`claude_bin`), whatever its file is called.
         let is_claude = program.first().is_some_and(|p| *p == self.settings.claude_bin);
-        // A resumed conversation is started by the name the hub knows it by, over the name its dead tab was started by
-        // ("Rename…" over the transcript of a dead tab, then "Resume"), and Claude Code is given that name (`rename`),
-        // else its own older name comes back with it. A new session, a branch and a conversation without a hub name take
+        // A resumed conversation is started by the name the owner gave it last (`Data::given_name`: "Rename…" here, or a
+        // `/rename` in Claude Code after it), over the name its dead tab was started by, and Claude Code is given that
+        // name (`rename`), else its own older name comes back with it. A new session, a branch and a conversation never named take
         // the given name or the folder's next one. Counted, not spent: the folder's counter goes on only when a new
         // session is up (`record_started`).
-        let known = resume.as_deref().filter(|_| !fork).and_then(|id| self.data.as_ref()?.session_names().get(id).cloned());
+        let known = resume.as_deref().filter(|_| !fork).and_then(|id| self.data.as_ref()?.given_name(id));
         let rename = known.is_some();
         let launch_name = known.or(launch_name).unwrap_or_else(|| self.next_launch_name(&dir));
         let kind = if fork { TabKind::Fork } else if resume.is_some() { TabKind::Resume } else if program.get(1).is_some_and(|a| a == "attach") { TabKind::Attach } else { TabKind::New };
