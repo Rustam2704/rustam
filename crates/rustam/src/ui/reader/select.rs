@@ -63,7 +63,7 @@ pub(in crate::ui) fn spot_in(full: &str, lines: &text::Lines, measure: impl Fn(&
     starts[last] + lines.pieces[last].text.len()
 }
 /// The word of `full` at the byte `at` (the boundaries of words as Unicode gives them; a run of blanks is a word of its own).
-pub(super) fn word_at(full: &str, at: usize) -> (usize, usize) {
+pub(in crate::ui) fn word_at(full: &str, at: usize) -> (usize, usize) {
     let mut found = (full.len(), full.len());
     for (start, word) in full.split_word_bound_indices() {
         found = (start, start + word.len());
@@ -125,9 +125,9 @@ pub(in crate::ui) const EDGE_STEP: Interval = Interval::from_millis(16);
 /// The last press on the text, to tell the second click from the first.
 pub(super) struct Clicks { at: Instant, block: usize, point: (f64, f64) }
 /// Clicks closer in time than this, on the same place, are one double click (the terminal's value).
-pub(super) const MULTI_CLICK: Interval = Interval::from_millis(400);
+pub(in crate::ui) const MULTI_CLICK: Interval = Interval::from_millis(400);
 /// ... and closer than this, logical points.
-pub(super) const CLICK_SLOP: f64 = 4.0;
+pub(in crate::ui) const CLICK_SLOP: f64 = 4.0;
 
 impl Ready {
     /// The selection in reading order, when it is not empty.

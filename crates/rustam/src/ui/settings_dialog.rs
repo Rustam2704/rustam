@@ -370,7 +370,8 @@ impl super::Ui {
         let prompts = Prompts::from_config(&config);
         if prompts == self.settings.prompts { return; }
         self.settings.prompts = prompts;
-        if self.data.is_none() || !self.registry_writable() { return; }
+        // config.toml, not the registry: a registry file that cannot be read does not stop it (the gate's reasons do).
+        if self.data.is_none() || self.registry.why_off().is_some() { return; }
         let path = self.places.paths.config.join("config.toml");
         if let Err(why) = rustam_data::store::projects::save_prompts(&path, &summary, &continue_new) { self.toast_error(format!("Could not save the prompts: {why}"), cx); }
     }

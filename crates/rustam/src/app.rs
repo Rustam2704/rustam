@@ -647,7 +647,12 @@ fn copy_rows(data: &mut [u8], stride: usize, clip: Rect, dst: Rect, src: &[u8], 
 fn measure_text(engine: &mut Fonts, value: &str, style: &text::TextStyle, scale120: u32) -> Size {
     let mut style = style.clone();
     style.dpr = scale120 as f64 / 120.0;
+    let began = crate::timing::on().then(crate::timing::cpu_ms);
     let (width, height) = engine.extent(value, &style);
+    // The journal names a text whose measure alone takes a share of a frame (a face loaded for it, a fallback looked up).
+    if let Some(began) = began && crate::timing::cpu_ms() - began > 1.0 {
+        crate::timing::mark(format_args!("measure cpu {:.2} ms: {:?}", crate::timing::cpu_ms() - began, value.chars().take(24).collect::<String>()));
+    }
     Size { w: (width * style.dpr).ceil() as u32, h: (height * style.dpr).ceil() as u32 }
 }
 /// How far the centre of pixel (`x`, `y`) lies outside the rectangle `r` with corners of `radius` (negative: inside),

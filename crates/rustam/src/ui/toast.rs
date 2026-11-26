@@ -47,8 +47,9 @@ pub type ToastAction = Box<dyn FnOnce(&mut super::Ui, &mut crate::app::Cx)>;
 /// The button of a toast: its caption and its action (the old hub's `set_button_label` and `connect_button_clicked`).
 pub struct ToastButton { pub label: String, pub action: ToastAction }
 
-/// `progress`: a step of a long run (the batch of summaries, "2/7 … /path"): the next step replaces it.
-struct Entry { text: String, error: bool, button: Option<ToastButton>, progress: bool }
+/// `progress`: a step of a long run (the batch of summaries, "2/7 … /path"): the next step replaces it. `topic`: what
+/// the toast tells about (the reports of one session): a newer toast of the same topic takes its place, shown or waiting.
+struct Entry { text: String, error: bool, button: Option<ToastButton>, progress: bool, topic: Option<String> }
 impl Entry {
     /// How long it stays once shown.
     fn life(&self) -> Duration { if self.error || self.button.is_some() { ERROR } else { PLAIN } }
@@ -77,12 +78,17 @@ impl Toasts {
     /// A new toast, with a button or without: shown at once when nothing is shown, otherwise it waits. True when the
     /// screen or the shown toast's time changed.
     pub fn push_with(&mut self, text: impl Into<String>, error: bool, button: Option<ToastButton>, now: Instant) -> bool {
-        self.add(Entry { text: text.into(), error, button, progress: false }, now)
+        self.add(Entry { text: text.into(), error, button, progress: false, topic: None }, now)
+    }
+    /// A toast about `topic`: it takes the place of the one about the same topic, on screen (its time starts again) or in
+    /// the queue, so many news of one kind are one toast that says how many. True as `push_with`.
+    pub fn push_topic(&mut self, text: impl Into<String>, button: Option<ToastButton>, topic: String, now: Instant) -> bool {
+        self.add(Entry { text: text.into(), error: false, button, progress: false, topic: Some(topic) }, now)
     }
     /// A step of a long run: it replaces the step before it — on screen when that one is shown and nothing waits,
     /// otherwise in the queue (it goes to the back, after what the run said since). True as `push_with`.
     pub fn push_progress(&mut self, text: impl Into<String>, now: Instant) -> bool {
-        self.add(Entry { text: text.into(), error: false, button: None, progress: true }, now)
+        self.add(Entry { text: text.into(), error: false, button: None, progress: true, topic: None }, now)
     }
     /// The one way into the queue. A message equal to one that waits is not queued again; equal to the shown one, it
     /// starts the shown one's time again (or, when others wait, is dropped). The queue keeps at most `WAITING`.
@@ -94,6 +100,13 @@ impl Toasts {
                 return true;
             }
             self.queue.retain(|e| !e.progress);
+        }
+        if let Some(topic) = entry.topic.clone() {
+            if let Some(shown) = self.shown.as_mut().filter(|s| s.entry.topic.as_ref() == Some(&topic)) {
+                *shown = Shown::new(entry, now);
+                return true;
+            }
+            if let Some(waiting) = self.queue.iter_mut().find(|e| e.topic.as_ref() == Some(&topic)) { *waiting = entry; return false; }
         }
         if self.queue.iter().any(|e| e.same(&entry)) { return false; }
         if let Some(shown) = self.shown.as_mut().filter(|s| s.entry.same(&entry)) {

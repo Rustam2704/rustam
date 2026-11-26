@@ -354,17 +354,13 @@ pub fn carry_trash_and_usage(
     Ok(Some(Carried { trash_entries, usage }))
 }
 
-/// Copies the old hub's cache index `old_cache/index.json` to `new_cache/index.json` when rustam has none yet: a
-/// temporary copy hard-linked to the name, which never replaces a file. Returns whether it was copied. The temporary
-/// copy has one fixed name (`index.json.import`) and the caller holds [`lock`], so a copy found at the start is the
-/// leftover of an import that died (between the copy and its removal): it is removed first, so that a repeated run
-/// leaves the same files as one that was not interrupted.
-pub fn import_cache_index(old_cache: &Path, new_cache: &Path) -> io::Result<bool> {
-    copy_when_missing(old_cache, new_cache, "index.json")
-}
-
-/// `old_dir/name` copied to `new_dir/name` when rustam has no such file yet, the way [`import_cache_index`] copies the
-/// index (that function's comment holds for any `name`).
+/// Copies the old hub's file `old_dir/name` to `new_dir/name` when rustam has none yet: a temporary copy hard-linked to
+/// the name, which never replaces a file. Returns whether it was copied. The temporary copy has one fixed name
+/// (`<name>.import`) and the caller holds [`lock`], so a copy found at the start is the leftover of an import that died
+/// (between the copy and its removal): it is removed first, so that a repeated run leaves the same files as one that
+/// was not interrupted.
+/// The old hub's cache index is not copied this way (RU-109): it is written in the old hub's cache version (2), which
+/// rustam's first scan throws away (`store::index::CACHE_VERSION`), so the copy cost a read and a write for nothing.
 fn copy_when_missing(old_dir: &Path, new_dir: &Path, name: &str) -> io::Result<bool> {
     let target = new_dir.join(name);
     let tmp = with_suffix(&target, ".import");
@@ -406,15 +402,15 @@ mod cache_folder_tests {
         let d = TestDir::new("import", "no-old-index");
         let (old, new) = (d.join("cache/claude-hub"), d.join("cache/rustam"));
         fs::create_dir_all(&old).unwrap();
-        assert!(!import_cache_index(&old, &new).unwrap());
+        assert!(!copy_when_missing(&old, &new, "index.json").unwrap());
         assert!(!new.exists(), "nothing to put in it: no folder");
         // an index that cannot be copied (a folder in its place is no file) makes nothing either
         fs::create_dir(old.join("index.json")).unwrap();
-        assert!(!import_cache_index(&old, &new).unwrap());
+        assert!(!copy_when_missing(&old, &new, "index.json").unwrap());
         assert!(!new.exists());
         fs::remove_dir(old.join("index.json")).unwrap();
         fs::write(old.join("index.json"), b"{}").unwrap();
-        assert!(import_cache_index(&old, &new).unwrap());
+        assert!(copy_when_missing(&old, &new, "index.json").unwrap());
         assert_eq!(fs::read_dir(&new).unwrap().count(), 1, "the index alone, no temporary copy");
     }
 }
@@ -738,11 +734,11 @@ mod tests {
         fs::write(old.join("index.json"), "old").unwrap();
         fs::create_dir_all(&new).unwrap();
         fs::write(new.join("index.json.import"), "half").unwrap();
-        assert!(import_cache_index(&old, &new).unwrap());
+        assert!(copy_when_missing(&old, &new, "index.json").unwrap());
         assert_eq!(listing_of(&new), ["index.json"]);
         // A break after the link, before the removal: the name is there, the copy too.
         fs::write(new.join("index.json.import"), "old").unwrap();
-        assert!(!import_cache_index(&old, &new).unwrap());
+        assert!(!copy_when_missing(&old, &new, "index.json").unwrap());
         assert_eq!(listing_of(&new), ["index.json"]);
     }
 
@@ -782,12 +778,12 @@ mod tests {
         let (old, new) = (d.join("old"), d.join("new"));
         fs::create_dir_all(&old).unwrap();
         fs::write(old.join("index.json"), "old").unwrap();
-        assert!(import_cache_index(&old, &new).unwrap());
+        assert!(copy_when_missing(&old, &new, "index.json").unwrap());
         assert_eq!(fs::read_to_string(new.join("index.json")).unwrap(), "old");
         fs::write(new.join("index.json"), "own").unwrap();
-        assert!(!import_cache_index(&old, &new).unwrap());
+        assert!(!copy_when_missing(&old, &new, "index.json").unwrap());
         assert_eq!(fs::read_to_string(new.join("index.json")).unwrap(), "own");
         assert_eq!(fs::read_dir(&new).unwrap().count(), 1, "no temporary copy is left");
-        assert!(!import_cache_index(&d.join("none"), &d.join("new2")).unwrap(), "no old index: nothing to copy");
+        assert!(!copy_when_missing(&d.join("none"), &d.join("new2"), "index.json").unwrap(), "no old index: nothing to copy");
     }
 }

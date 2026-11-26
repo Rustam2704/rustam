@@ -318,11 +318,6 @@ pub(super) fn wheel_delta((horizontal_steps, vertical_steps): (f64, f64), (horiz
     };
     (axis(horizontal_steps, horizontal_pixels, &mut rest.0), axis(vertical_steps, vertical_pixels, &mut rest.1))
 }
-/// A touchpad's speed (surface px per second) as the speed of the scroll it moves, points per second: the steps it makes
-/// (`TOUCHPAD_PX_PER_STEP` px a step) times the wheel's step (`step` device px) at the scale.
-pub(super) fn touchpad_points(velocity: f64, step: f64, scale120: u32) -> f64 {
-    velocity / TOUCHPAD_PX_PER_STEP * step * 120.0 / f64::from(scale120.max(1))
-}
 
 /// The new layout `next` against the one on screen `old`: what moved is marked to be drawn again. Returns the number of
 /// marks and their area (device pixels). A scroll that only moved its content shifts the pixels already drawn
@@ -463,8 +458,6 @@ mod tests {
         let moved: i32 = (0..20).map(|_| wheel_delta((0.0, 0.0), (0.0, 0.1), 51.0, &mut rest).1).sum();
         assert_eq!(moved, 6);
         assert!((rest.1 - 0.8).abs() < 1e-9, "{rest:?}");
-        // 1500 surface px/s are 100 steps a second: 5100 device px, at the scale 1.5 3400 points
-        assert!((touchpad_points(1500.0, 51.0, 180) - 3400.0).abs() < 1e-9);
     }
     /// The wheel's step is the terminal's, three rows of its font, at every scale; it is the node's own row when the node has
     /// that font, and it is found again when the scale changes.

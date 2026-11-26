@@ -622,7 +622,9 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
 
 impl Ui {
     /// The session whose terminal the work area shows live: the one the panel is for.
-    fn ask_session(&self) -> Option<String> { super::view::selected_terminal(&self.model, &self.state).map(str::to_owned) }
+    /// The rustam session shown: a live tab's, or the one whose program ended and whose last screen the tab holds (its
+    /// reports stay; `report.rs`).
+    fn ask_session(&self) -> Option<String> { super::view::selected_terminal(&self.model, &self.state).or_else(|| self.held_session()).map(str::to_owned) }
     /// The pictures of the questions the open panel shows (thumbnails under each `short`), for the gallery's prepare.
     pub(super) fn ask_images(&self) -> Vec<PathBuf> {
         let Some(session) = self.questions.shown.as_deref().filter(|_| self.state.ask_open) else { return Vec::new() };
@@ -1170,8 +1172,8 @@ mod tests {
         assert!(r.ui.laid.get(strip.child_number(1).child_text("plate")).is_some(), "the missing file shows its plate");
         click(&mut r, strip.child_number(1));
         assert_eq!(r.ui.gallery.position(), Some((1, 2)), "the viewer opens at the clicked picture");
-        assert_eq!(r.ui.laid.get(viewer_key()).map(|v| v.rect), Some(r.ui.viewer_area()), "over the work area");
-        assert_eq!(Some(r.ui.viewer_area()), r.ui.laid.get(Key::from_text("work-column")).map(|c| c.rect), "the terminal's column, not the whole window");
+        let window = rustam_tree::RectPx { x: 0, y: 0, w: r.ui.state.viewport.w, h: r.ui.state.viewport.h };
+        assert_eq!(r.ui.laid.get(viewer_key()).map(|v| v.rect), Some(window), "over the whole window, the Questions panel too");
         key(&mut r, 0xff53, None, Modifiers::default());
         assert_eq!(r.ui.gallery.position(), Some((1, 2)), "Right stops at the end");
         key(&mut r, 0xff51, None, Modifiers::default());

@@ -409,7 +409,7 @@ impl Ui {
     /// The page for the work area: the selected project, when the Overview row is the selected one.
     pub(super) fn overview_node(&self) -> Option<Node> {
         if self.state.selected_session.is_some() { return None; }
-        self.model.projects.iter().find(|p| p.id == self.state.selected_project).map(|p| page(p, &self.overview, self.registry.why_off(), self.registry.why_delete_off()))
+        self.model.projects.iter().find(|p| p.id == self.state.selected_project).map(|p| page(p, &self.overview, self.why_registry_off(), self.registry.why_delete_off()))
     }
     fn selected_row(&self) -> Option<&ProjectRow> { self.model.projects.iter().find(|p| p.id == self.state.selected_project) }
     /// Pin or unpin project `id` (the menu's item and the page's button).

@@ -317,7 +317,7 @@ fn bar_words(state: Option<&ProgramState>, lost: Option<&str>) -> String {
 }
 /// The bar of a tab (28 high): the row's name with what its program does, then the questions button when there is one and
 /// the four icon buttons.
-fn name_bar(row: &SessionRow, state: Option<&ProgramState>, lost: Option<&str>, ask: Option<Node>) -> Node {
+fn name_bar(row: &SessionRow, state: Option<&ProgramState>, lost: Option<&str>, ask: Vec<Node>) -> Node {
     let mut bar = Node::new(Key::from_text("bar"), Kind::Row);
     bar.size.w = fill(); bar.size.h = fixed(28.0);
     bar.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
@@ -350,10 +350,10 @@ fn clipped(bar: Node) -> Node {
 /// The work area of a tab whose session ended while its last screen was shown (the screen is held, `ViewState::held`): the
 /// bar with the name of the row that stands for the tab now and the four icon buttons (the old hub keeps the bar), the last
 /// screen with the strip "Session ended" under it. The buttons follow the rules of that row.
-pub fn held_column(row: &SessionRow, term: Node, can_resume: bool) -> Node {
+pub fn held_column(row: &SessionRow, term: Node, can_resume: bool, ask: Vec<Node>) -> Node {
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children = vec![clipped(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, None)), with_ended_strip(term, can_resume)];
+    column.children = vec![clipped(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, ask)), with_ended_strip(term, can_resume)];
     column
 }
 /// The work area of a dead tab's card: the bar of a tab whose program ended over it (the name and the four icon buttons,
@@ -368,7 +368,7 @@ pub fn card_column(row: &SessionRow, card: Node) -> Node {
 /// content width: the bar's padding, the name down to its first letter and "…", the buttons of the right panels (`ask`,
 /// which lead the icons and give way last) and the bar's own text buttons; the icons give way before them. The window lays
 /// it out to keep the work area at least this wide beside the right panel (`ViewState::bar_least`).
-pub fn least_row(row: &SessionRow, entry: Option<&Entry>, ask: Option<Node>) -> Option<Node> {
+pub fn least_row(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>) -> Option<Node> {
     let own = row.own.as_ref()?;
     let mut bar = Node::new(Key::from_text("bar-least"), Kind::Row);
     bar.size.w = AxisRule::new(SizeRule::Content); bar.size.h = fixed(28.0);
@@ -383,7 +383,7 @@ pub fn least_row(row: &SessionRow, entry: Option<&Entry>, ask: Option<Node>) -> 
 }
 /// The work area of a live rustam session: the bar (28 high), the list when shown, the terminal for the rest. `ask`: the
 /// button of the session's questions (`ask.rs`), right after the name, which gives way to it.
-pub fn work_column(row: &SessionRow, entry: Option<&Entry>, term: Node, ask: Option<Node>) -> Node {
+pub fn work_column(row: &SessionRow, entry: Option<&Entry>, term: Node, ask: Vec<Node>) -> Node {
     let Some(own) = &row.own else { return term };
     let mut bar = name_bar(row, own.state.as_ref(), entry.and_then(|e| e.lost.as_deref()), ask);
     bar.children.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)));
@@ -663,7 +663,7 @@ mod tests {
             let mut term = Node::new(crate::ui::view::TERM_VIEW, Kind::Leaf(Leaf::Term(TermSpec { id: 1 })));
             term.size.w = fill(); term.size.h = fill();
             let ask = text_button(Key::from_text("ask-button"), "Questions");
-            let column = work_column(&own_row(ProgramState::Running), None, term, Some(ask));
+            let column = work_column(&own_row(ProgramState::Running), None, term, vec![ask, crate::ui::report::button(false, false)]);
             rustam_tree::layout(&column, SizePx { w: width, h: 300 }, 120, &Letters, &ScrollOffsets::new())
         };
         let shown = |laid: &rustam_tree::Laid, key: Key| laid.get(key).is_some_and(|item| !item.culled);
@@ -685,6 +685,11 @@ mod tests {
                 assert!(close.right() <= width, "{width} px: Close stays in the bar while there is room for it");
             }
             if !now.is_empty() { assert!(shown(&laid, Key::from_text("ask-button")), "{width} px: the questions button gives way after the icons"); }
+            // «Reports» is whole in the bar's clip or not shown at all, and gives way before «Questions».
+            let clip = laid.get(Key::from_text("bar-icons-clip")).unwrap().rect;
+            let reports = laid.get(crate::ui::report::button_key()).unwrap();
+            if !reports.culled { assert!(reports.rect.right() <= clip.right() && reports.rect.y >= clip.y && reports.rect.bottom() <= clip.bottom(), "{width} px: «Reports» {:?} is whole inside the clip {clip:?}", reports.rect); }
+            if shown(&laid, crate::ui::report::button_key()) { assert!(shown(&laid, Key::from_text("ask-button")), "{width} px: «Questions» stays while «Reports» does"); }
             if now.len() < Tool::ICONS.len() {
                 assert_eq!(name.w, 4 * 7, "{width} px: the icons give way only once the name is down to three letters and \"…\"");
             }

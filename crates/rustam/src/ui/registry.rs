@@ -180,6 +180,9 @@ const HOME_FAILED: &str = "Could not register the home folder";
 const COUNT_FAILED: &str = "Could not save the session counter";
 /// The start of the message when the unreadable registry could not be set aside.
 const ASIDE_FAILED: &str = "Could not set the registry aside";
+/// Why the writers of the registry are dimmed while its file cannot be read (`Ui::why_registry_off`): the store refuses
+/// every write until the file is set aside (the note under the projects offers it) or fixed.
+pub(super) const UNREADABLE_OFF: &str = "projects.json cannot be read: nothing is saved until it is set aside (Set aside… under the projects)";
 
 /// The right to write to the registry and the registry once it is open.
 /// `icons`: the folder the chosen badge pictures are copied to (`icons` of the settings folder, rustam's
@@ -373,7 +376,14 @@ impl Gate {
 
 impl Ui {
     /// Whether the registry may be written (the controls are dimmed when it may not).
-    pub(super) fn registry_writable(&self) -> bool { self.registry.why_off().is_none() }
+    pub(super) fn registry_writable(&self) -> bool { self.why_registry_off().is_none() }
+    /// Why the registry's records may not be written now, or `None` when they may: the gate's reason (no right, or the
+    /// registry away on a worker, `Gate::why_off`), else a registry file the last load could not read (the store refuses
+    /// every write then; before, the writers stayed lit and their click was the store's refusal as a red toast). The
+    /// moves and deletes of transcripts do not need the registry and keep the gate's own reasons.
+    pub(super) fn why_registry_off(&self) -> Option<&str> {
+        self.registry.why_off().or_else(|| self.registry_unreadable().then_some(UNREADABLE_OFF))
+    }
     /// The last load found the registry file unreadable (`Model::registry_unreadable`, shown as the note with "Set
     /// aside…"): the store refuses every write until the file is fixed or set aside, so the window's own writes (the
     /// home folder at start, the counter of names) are not made.
@@ -400,14 +410,16 @@ impl Ui {
     /// other write; its answer is `home_registered`.
     /// A registry file that could not be read is not written (the store refuses it, `registry_unreadable`): the folder is
     /// not asked for, so the refusal does not come back as a message over the note that already says the file is
-    /// unreadable and offers "Set aside…".
+    /// unreadable and offers "Set aside…". It waits in the gate as for a registry on a worker, and is registered when a
+    /// load reads the registry again (`home_owed`: after "Set aside…", or a file fixed by hand), not at the next start.
     pub(super) fn start_home(&mut self, home: &Path, restored: bool, cx: &mut Cx) {
         let listed = self.model.projects.iter().find(|p| p.dir == home).map(|p| p.id);
         if listed.is_none() && self.registry.reading() { self.registry.home = Some((home.to_path_buf(), restored)); return; }
         match listed {
             Some(_) if restored => {}
             Some(id) => { self.reselect(cx, |s| s.project = id); }
-            None if !self.registry_writable() || self.registry_unreadable() => {}
+            None if !self.registry.may_write() => {}
+            None if self.registry_unreadable() => self.registry.home = Some((home.to_path_buf(), restored)),
             None => {
                 let (dir, select) = (home.to_path_buf(), (!restored).then_some(self.state.selected_project));
                 let call = move |sink: &mut dyn Sink| { let result = sink.touch_opened(&dir).map_err(|e| e.to_string()); Done::Homed { dir, select, result } };
@@ -419,6 +431,14 @@ impl Ui {
                 }
             }
         }
+    }
+    /// A new model: the home folder that waited for a registry file that could not be read is registered once a load
+    /// reads it again (the model no longer says it is unreadable). While the registry is on a worker it keeps waiting for
+    /// it there (`take_registry`). Registered this late, it is not selected: the owner works in the window by then (the
+    /// rig showed his selected project left for Home after "Set aside…").
+    pub(super) fn home_owed(&mut self, cx: &mut Cx) {
+        if self.registry_unreadable() || self.registry.reading() { return; }
+        if let Some((home, _)) = self.registry.home.take() { self.start_home(&home, true, cx); }
     }
     /// The answer of the home folder's registration: just registered, it is selected when the model that holds it comes
     /// from the watch (`new_project.want`), unless the owner has picked another project since it was asked.
@@ -487,11 +507,13 @@ impl Ui {
         if let Some(data) = self.data.as_mut() { data.transcripts_changed(); }
     }
     /// Why renaming a conversation is refused now, or `None` when the name may be written. While the registry is on a
-    /// worker it is the reason every writer gives (`READING`, said as `registry_write` says it); otherwise this window
-    /// does not own the registry.
+    /// worker it is the reason every writer gives (`READING`, said as `registry_write` says it); with the right, the
+    /// registry file cannot be read (`UNREADABLE_OFF`); otherwise this window does not own the registry.
     pub(super) fn rename_off(&self) -> Option<String> {
         if self.registry_writable() { return None; }
-        Some(if self.registry.reading() { format!("Could not save the name: {READING}") } else { RENAME_OFF.to_owned() })
+        Some(if self.registry.reading() { format!("Could not save the name: {READING}") }
+            else if self.registry.may_write() { format!("Could not save the name: {UNREADABLE_OFF}") }
+            else { RENAME_OFF.to_owned() })
     }
     /// The registry's events, at every wake of the loop: a new load of the window's data is compared with the copy once
     /// (read again on a worker when the copy is older); what the workers sent back is taken: the registry is the
@@ -668,11 +690,88 @@ pub(in crate::ui) mod tests {
         assert!(!r.ui.toasts.is_shown(), "no message over the note: {:?}", r.ui.toasts.current());
         r.ui.rebuild(&mut r.cx);
         assert!(r.ui.laid.get(rustam_tree::Key::from_text(super::super::view::REGISTRY_ASIDE)).is_some(), "the note with its way out stays");
-        // The file set aside (the next load reads it fine): the counter is written again.
+        // The file set aside (the next load reads it fine): the counter is written again, and the home folder that waited
+        // for a readable registry is registered when the registry is back from that write.
         r.ui.model.registry_unreadable = None;
         r.ui.record_started(r.dir.join("work"), "work-3".into(), &mut r.cx);
         slow.back(&mut r);
-        assert_eq!(*slow.log.lock().unwrap(), [format!("count {} work-3", r.dir.join("work").display())]);
+        slow.back(&mut r);
+        assert_eq!(*slow.log.lock().unwrap(), [format!("count {} work-3", r.dir.join("work").display()), format!("home {}", home.display())]);
+    }
+    /// p-misc 6: while the registry file cannot be read, the writers of the registry are dimmed and say why (the menu's
+    /// Pin, Archive, Icon… and a session's Rename…, the page's Pin and Archive with the reason under them, "New project")
+    /// and write nothing; before, they were lit and their click was the store's refusal as a red toast. What does not
+    /// need the registry stays: the menu's Open folder, the prompts of Settings.
+    #[test]
+    fn an_unreadable_registry_dims_its_writers_with_the_reason() {
+        let mut r = rig("w3data-unreadable-dim");
+        let (mut gate, slow) = slow_gate();
+        gate.start();
+        r.ui.registry = gate;
+        slow.release.send(()).unwrap();
+        slow.back(&mut r);
+        assert!(r.ui.registry_writable() && r.ui.why_registry_off().is_none(), "a readable registry is written");
+        r.ui.model.registry_unreadable = Some("key must be a string at line 1 column 3".into());
+        assert_eq!(r.ui.why_registry_off(), Some(UNREADABLE_OFF));
+        assert!(!r.ui.registry_writable());
+        run(&mut r, "menu project 0");
+        let items = r.ui.menu.as_ref().expect("the menu opened").items.clone();
+        let of = |label: &str| items.iter().find(|i| i.label == label || i.shown.as_deref() == Some(label)).cloned().unwrap_or_else(|| panic!("{label}"));
+        let pin = of(if r.ui.model.projects[0].pinned { "Unpin" } else { "Pin" });
+        let archive = of(if r.ui.model.projects[0].archived { "Unarchive" } else { "Archive" });
+        for it in [&pin, &archive, &of("Icon…")] { assert_eq!((it.act, it.why), (None, Some(UNREADABLE_OFF)), "{}", it.label); }
+        assert!(of("Open folder").act.is_some(), "what needs no registry stays");
+        run(&mut r, "menu-close");
+        let session = r.ui.model.sessions.iter().find(|s| s.card.is_none()).map(|s| s.id).expect("a session row");
+        let rename = super::super::menu::items_of(&r.ui.model, super::super::menu::Target::Session(session), super::super::menu::Rights { write: false, delete: true }).unwrap().into_iter().find(|i| i.label == "Rename…").unwrap();
+        assert_eq!((rename.act, rename.why), (None, Some(UNREADABLE_OFF)));
+        assert_eq!(r.ui.rename_off(), Some(format!("Could not save the name: {UNREADABLE_OFF}")));
+        // The page: Pin and Archive dimmed, the reason under them; a click writes nothing and shows no message.
+        let id = r.ui.model.projects[0].id;
+        r.ui.reselect(&mut r.cx, |s| { s.project = id; s.session = None; });
+        r.ui.rebuild(&mut r.cx);
+        for key in [super::super::overview::pin_key(), super::super::overview::archive_key()] {
+            assert!(r.ui.laid.get(key).is_some_and(|i| i.behave.disabled), "dimmed on the page");
+        }
+        assert!(r.ui.laid.get(super::super::overview::off_key()).is_some(), "the reason is said on the page");
+        r.ui.toggle_pinned(id, &mut r.cx);
+        r.ui.toggle_archived(id, &mut r.cx);
+        assert!(slow.log.lock().unwrap().is_empty() && !r.ui.toasts.is_shown(), "nothing written, no refusal: {:?}", r.ui.toasts.current());
+        // The file read again: the writers light up.
+        r.ui.model.registry_unreadable = None;
+        assert!(r.ui.registry_writable());
+    }
+    /// p-misc 6: the home folder that could not be registered at start because the registry file could not be read is
+    /// registered as soon as a load reads the registry again ("Set aside…" done), not at the next start.
+    #[test]
+    fn the_home_folder_is_registered_once_the_unreadable_registry_is_set_aside() {
+        let mut r = rig("w3data-home-aside");
+        let (mut gate, slow) = slow_gate();
+        gate.start();
+        r.ui.registry = gate;
+        slow.release.send(()).unwrap();
+        slow.back(&mut r);
+        r.ui.model.registry_unreadable = Some("key must be a string at line 1 column 3".into());
+        let home = r.dir.join("home-aside");
+        r.ui.start_home(&home, false, &mut r.cx);
+        assert!(slow.log.lock().unwrap().is_empty() && !r.ui.toasts.is_shown(), "nothing asked of the store while unreadable");
+        // Another load that still cannot read it changes nothing.
+        let mut still = r.ui.model.clone();
+        still.registry_unreadable = Some("another fault".into());
+        r.ui.apply_model(still, &mut r.cx);
+        assert!(slow.log.lock().unwrap().is_empty());
+        // The file set aside: the next load reads the registry, and the home folder goes to the registry's worker now.
+        let mut read = r.ui.model.clone();
+        read.registry_unreadable = None;
+        r.ui.apply_model(read, &mut r.cx);
+        assert!(r.ui.registry.reading(), "the registration went to the worker");
+        slow.back(&mut r);
+        assert_eq!(*slow.log.lock().unwrap(), [format!("home {}", home.display())], "registered without a new start");
+        assert!(r.ui.new_project.want.is_none(), "registered this late, it does not take the selection");
+        let mut again = r.ui.model.clone();
+        again.note = Some("another load".into());
+        r.ui.apply_model(again, &mut r.cx);
+        assert!(!r.ui.registry.reading() && slow.log.lock().unwrap().len() == 1, "once");
     }
     /// The first start: the registry is not opened yet when the home folder is asked for (nothing has started it), and the
     /// call itself sends it to its worker. That is no failure: no message, and the folder is registered when it is back.

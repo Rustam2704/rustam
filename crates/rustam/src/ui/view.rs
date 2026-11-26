@@ -585,7 +585,8 @@ pub struct Chrome {
     /// when there is one.
     pub card_screen: Option<super::card_screen::Shown>,
     /// The questions panel right of the shown terminal and its button over it (made by `ask.rs`), when there are questions.
-    pub ask: Option<Node>, pub ask_button: Option<Node>,
+    /// The buttons are items of the bar's icon flow each (Questions, Reports), so each gives way whole.
+    pub ask: Option<Node>, pub ask_button: Vec<Node>,
 }
 /// The tooltip of the session column's "+": the old hub's header button "New session" (`window.rs:117`), which this
 /// "+" stands in for (its own column "+" said only "New session", `workspace.rs:89`).
@@ -725,8 +726,8 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
         term.size.w = fill(); term.size.h = fill();
         // A live rustam session has its bar over the terminal; a held last screen has the strip "Session ended" over it.
         root.children.push(match (selected_row(model, state), &state.held) {
-            (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, held.can_resume),
-            (Some(row), _) => bar::work_column(row, state.bars.get(id), term, chrome.ask_button.take()),
+            (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, held.can_resume, std::mem::take(&mut chrome.ask_button)),
+            (Some(row), _) => bar::work_column(row, state.bars.get(id), term, std::mem::take(&mut chrome.ask_button)),
             (None, _) => term,
         });
         // The questions of the session, in a third column right of the work area.

@@ -329,7 +329,8 @@ impl Ui {
     /// The window began to watch the sessions: `live` are those it is connected to (`None`: it cannot watch, nothing is judged dead).
     pub fn sessions_up(&mut self, live: Option<Vec<String>>) {
         // The questions of sessions that are not running any more go with their folders.
-        if let Some(live) = &live { self.ask_live(live); self.report_live(live); }
+        // (Reports stay: they live until the owner removes them with «×».)
+        if let Some(live) = &live { self.ask_live(live); }
         self.link.live_at_start = live;
         self.check_dead_at_start();
     }
@@ -1238,7 +1239,6 @@ impl Ui {
                 let by_owner = self.state.bars.closed_by_owner(id);
                 self.state.bars.forget(id);
                 self.ask_session_gone(id);
-                self.report_session_gone(id);
                 // The owner closed it from this window: its tab goes with it, as a closed reader tab goes. No last screen
                 // and no card stay; its conversation is in the column's saved ones, read only when the owner picks it.
                 if by_owner {
