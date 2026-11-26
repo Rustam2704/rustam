@@ -1,7 +1,7 @@
-use crate::{memory::{LimitsResult, MemState, MemWatch, Replace}, conn::{Conn, ConnEvent}, journal::SessionRecord, launch::{PendingSession, SessionRequest, StartError}, units::{BusNews, UnitEvent, UnitInfo, UnitSource}};
+use crate::{budget::{Budget, BudgetWatch, Consumer}, conn::{Conn, ConnEvent}, journal::SessionRecord, launch::{PendingSession, SessionRequest, StartError}, units::{BusNews, UnitEvent, UnitInfo, UnitSource}};
 use calloop::{channel, LoopHandle, RegistrationToken};
 use rustam_proto::{unit::MemoryLimits, frame::Message, osc7501::StreamStatus, Agents, Alive, Pasted, ProgramState, Welcome};
-use std::{cell::RefCell, collections::{HashMap, HashSet}, rc::Rc};
+use std::{cell::RefCell, collections::{HashMap, HashSet}, path::PathBuf, rc::Rc};
 use zbus::blocking::Connection;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,52 +69,57 @@ pub enum SessionEvent { Added(String, Welcome), Changed(String, SessionInfo), Be
     /// systemd's answer to a start asked with `Sessions::start` (its ticket). What its unit did before the answer came
     /// (`StartFailed` of its job, `Removed`, `ConnectFailed`, the attach) is told after it, never before.
     Started(Ticket, Result<PendingSession, StartError>),
-    /// The answer to `Sessions::stop` of this session.
+    /// The answer to `Sessions::stop` of this session, or to `Sessions::stop_unit_named` (the unit's name).
     Stopped(String, Result<(), String>),
     /// What the journal holds of this session (`Sessions::journal`).
     Journal(String, Result<Option<SessionRecord>, String>),
     /// The answer to `Sessions::focus`.
     Focused(Result<(), String>),
-    /// The memory of a session's unit changed (or was read for the first time): the reading (`memory::MemWatch`, told by
-    /// inotify on the unit's cgroup files and by the session's own news).
-    Memory(String, MemState),
-    /// The answer to `Sessions::set_limits`: for each session asked, whether its limits were set (one that did not match
-    /// `Replace` is `Ok` and untouched); the error is the common slice's, and then nothing was set.
-    LimitsSet(LimitsResult),
-    /// The answer to `Sessions::set_session_high` of this session.
-    HighSet(String, Result<(), String>) }
+    /// The work slice's reading changed (or was read for the first time): the budget of all heavy work of all sessions
+    /// (`budget::BudgetWatch`, told by inotify on the slice's `memory.events` and after this window's own actions).
+    Budget(Budget),
+    /// The answer to `Sessions::set_budget`: whether the slice was given its budget and started. A fresh `Budget` follows.
+    BudgetSet(Result<(), String>) }
 /// The number of a start asked with `Sessions::start`, given back with its answer (`SessionEvent::Started`).
 pub type Ticket = u64;
 /// A blocking call of the window, made on a worker thread (`Sessions` runs each on a thread of its own).
 #[derive(Debug, Clone)]
 pub enum Call { Start(Ticket, [String; 3], Box<SessionRequest>), Stop(String), Journal(String), Focus(Vec<u32>),
-    /// The slice's limits; the sessions' own were set already on the loop (their results ride along to the answer).
-    Limits(MemoryLimits, Vec<(String, Result<(), String>)>) }
+    /// The work slice: `Some` gives it its budget and starts it, `None` only looks whether it is there; either way the
+    /// answer says where its cgroup is.
+    Budget(Option<MemoryLimits>),
+    /// Stop a unit by its name (a heavy command's scope, a whole session's unit).
+    StopUnit(String) }
+/// What a call answers on the worker: an event of the window, or where the work slice's cgroup is (the loop starts following
+/// it; only the bus knows the path).
+#[derive(Debug, Clone)]
+enum Reply { Event(Box<SessionEvent>), Slice { asked: bool, cgroup: Result<PathBuf, String> } }
 impl Call {
-    /// The call itself, on the window's bus connection; its answer is the event the window gets.
-    fn run(self, connection: &Connection) -> SessionEvent {
-        match self {
+    /// The call itself, on the window's bus connection; its answer is what the window gets.
+    fn run(self, connection: &Connection) -> Reply {
+        Reply::Event(Box::new(match self {
             Call::Start(ticket, ids, request) => SessionEvent::Started(ticket, crate::launch::start_on(connection, &request, &ids)),
             Call::Stop(id) => { let result = crate::units::stop_on(connection, &id); SessionEvent::Stopped(id, result) }
+            Call::StopUnit(unit) => { let result = crate::units::stop_unit_on(connection, &unit); SessionEvent::Stopped(unit, result) }
             Call::Journal(id) => { let result = crate::journal::read_session(&id); SessionEvent::Journal(id, result) }
             Call::Focus(pids) => SessionEvent::Focused(crate::focus::activate_window_on(&pids, Some(connection))),
-            Call::Limits(limits, sessions) => SessionEvent::LimitsSet(crate::memory::set_slice_limits_on(connection, &limits).map(|()| sessions)),
-        }
+            Call::Budget(limits) => return Reply::Slice { asked: limits.is_some(), cgroup: crate::memory::work_slice_on(connection, limits.as_ref()) },
+        }))
     }
     /// The answer a call gets when it cannot be made (its worker panicked, the bus could not be reached): an error, so
-    /// nothing waits for it forever.
-    fn failed(self, why: &str) -> SessionEvent {
-        match self {
+    /// nothing waits for it forever. A look for the slice that fails says nothing (the slice is not there to follow).
+    fn failed(self, why: &str) -> Reply {
+        Reply::Event(Box::new(match self {
             Call::Start(ticket, ..) => SessionEvent::Started(ticket, Err(why.into())),
-            Call::Stop(id) => SessionEvent::Stopped(id, Err(why.into())),
+            Call::Stop(id) | Call::StopUnit(id) => SessionEvent::Stopped(id, Err(why.into())),
             Call::Journal(id) => SessionEvent::Journal(id, Err(why.into())),
             Call::Focus(_) => SessionEvent::Focused(Err(why.into())),
-            Call::Limits(..) => SessionEvent::LimitsSet(Err(why.into())),
-        }
+            Call::Budget(limits) => return Reply::Slice { asked: limits.is_some(), cgroup: Err(why.into()) },
+        }))
     }
     /// Whether the call is made to the systemd manager (a start, a stop): it cannot be while the manager is off the bus.
     /// The journal is read from its files and a window is brought forward by its compositor: those go on meanwhile.
-    fn needs_manager(&self) -> bool { matches!(self, Call::Start(..) | Call::Stop(_) | Call::Limits(..)) }
+    fn needs_manager(&self) -> bool { matches!(self, Call::Start(..) | Call::Stop(_) | Call::StopUnit(_) | Call::Budget(_)) }
 }
 /// How a call is sent off (a worker thread; a test keeps the calls and answers them when it likes).
 type Run<'l> = Rc<dyn Fn(Call) + 'l>;
@@ -161,14 +166,9 @@ struct State<'l, D> {
     /// Starts a new bus reader (`UnitSource::restarter`) when a call is made while the bus is `Down`; `None` in a hub
     /// without one (a call then gets `NOT_CONNECTED`).
     restart: Option<Rc<dyn Fn() + 'l>>,
-    /// The memory watch of the sessions' units (`Sessions` makes it; a hub of a test has none). Reads happen only on its
-    /// inotify events and on a session's own news (`Hub::watch_memory`, `Hub::refresh_memory`).
-    mem: Option<Rc<MemWatch<'l, D>>>,
-    /// The limits the main window asked for (`Sessions::set_limits`): a session seen later without a limit of its own
-    /// gets them when its watch starts (`watch_memory`). `None` in any other window: it limits nothing.
-    limits: Option<MemoryLimits>,
-    /// Sessions whose memory could not be followed: said once in the log, not at each of their news.
-    unwatched: HashSet<String>,
+    /// The watch of the work slice's budget (`Sessions` makes it; a hub of a test has none). Reads happen only on its
+    /// inotify events and after this window's own actions on the slice.
+    budget: Option<Rc<BudgetWatch<'l, D>>>,
 }
 /// The handler lives apart from the state: it is called with the state released, so it may call `Sessions::get`.
 type Emit<'l> = Rc<RefCell<Box<dyn FnMut(SessionEvent) + 'l>>>;
@@ -180,25 +180,6 @@ fn attach<'l, D: 'l>(state: &Rc<RefCell<State<'l, D>>>, emit: &Emit<'l>, id: Str
     if let Err(reason) = connect(state, emit, &id) && expect == Expect::Up {
         state.borrow_mut().launched.remove(&id);
         (emit.borrow_mut())(SessionEvent::ConnectFailed(id, reason));
-    }
-}
-/// Follow the memory of the session `id` whose program is `pid`: the cgroup of the unit is the one the program is in
-/// (`/proc/<pid>/cgroup`, which must name this session's unit — a reused pid is not followed). Nothing is followed in
-/// a hub with no memory watch, for a session with no program, or for one whose cgroup cannot be read.
-fn watch_memory<'l, D: 'l>(state: &Rc<RefCell<State<'l, D>>>, id: &str, pid: Option<u32>) {
-    let Some(mem) = state.borrow().mem.clone() else { return };
-    let cgroup = pid.and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok())
-        .and_then(|text| rustam_proto::unit::cgroup_of_unit(&text, &rustam_proto::names::session_unit(id)?));
-    let Some(cgroup) = cgroup else { mem.unwatch(id); return };
-    // A session without a limit of its own takes the main window's (a new one, one of `rustam-ctl run`, one started
-    // before there were limits); one the owner raised keeps its own.
-    if let Some(limits) = state.borrow().limits && crate::memory::job_high(&cgroup).is_none()
-        && let Err(e) = crate::memory::job_limits(&cgroup, limits.session_high, limits.session_swap) {
-        eprintln!("rustam: memory limit of {id} not set: {e}");
-    }
-    match mem.watch(id, &cgroup) {
-        Ok(()) => { state.borrow_mut().unwatched.remove(id); }
-        Err(e) => if state.borrow_mut().unwatched.insert(id.to_owned()) { eprintln!("rustam: memory of {id} is not watched: {e}"); },
     }
 }
 /// Open the observer connection of `id` unless there is one; the error is the caller's to report.
@@ -215,7 +196,6 @@ fn connect<'l, D: 'l>(state: &Rc<RefCell<State<'l, D>>>, emit: &Emit<'l>, id: &s
         let outs: Vec<SessionEvent> = match event {
             ConnEvent::Message(Message::Welcome(w)) => {
                 { let mut state = state_event.borrow_mut(); state.launched.remove(&event_id); state.info.insert(event_id.clone(), SessionInfo::from(&w)); }
-                watch_memory(&state_event, &event_id, w.program_pid);
                 vec![SessionEvent::Added(event_id.clone(), w)]
             }
             ConnEvent::Message(Message::Bell) => vec![SessionEvent::Bell(event_id.clone())],
@@ -229,14 +209,6 @@ fn connect<'l, D: 'l>(state: &Rc<RefCell<State<'l, D>>>, emit: &Emit<'l>, id: &s
                     Message::Alive(alive) => outs.push(SessionEvent::Alive(event_id.clone(), alive)),
                     Message::Pasted(answer) => outs.push(SessionEvent::Pasted(event_id.clone(), answer)),
                     _ => {}
-                }
-                // The session's own news: its memory is read once for it (told only when it differs).
-                let (mem, news) = (state.mem.clone(), changed || outs.iter().any(|out| matches!(out, SessionEvent::Alive(..))));
-                let pid = state.info.get(&event_id).and_then(|info| info.pid);
-                drop(state);
-                if let (Some(mem), true) = (mem, news) {
-                    // A program that got its pid after the welcome is followed from now on; one that is followed is read.
-                    if mem.cgroup(&event_id).is_none() { watch_memory(&state_event, &event_id, pid); } else { mem.refresh(&event_id); }
                 }
                 outs
             }
@@ -260,7 +232,7 @@ impl<D> Clone for Hub<'_, D> { fn clone(&self) -> Self { Self { state: self.stat
 impl<'l, D: 'l> Hub<'l, D> {
     fn new(handle: &LoopHandle<'l, D>, connect: Connect<'l, D>, on_event: impl FnMut(SessionEvent) + 'l) -> Self {
         let state = State { handle: handle.clone(), connect, conns: HashMap::new(), info: HashMap::new(), closing: HashSet::new(),
-            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, mem: None, limits: None, unwatched: HashSet::new() };
+            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, budget: None };
         Self { state: Rc::new(RefCell::new(state)), emit: Rc::new(RefCell::new(Box::new(on_event))) }
     }
     fn emit(&self, event: SessionEvent) { (self.emit.borrow_mut())(event); }
@@ -299,7 +271,7 @@ impl<'l, D: 'l> Hub<'l, D> {
     fn call(&self, call: Call) {
         if let Err(why) = self.run(call.clone()) {
             let hub = self.clone();
-            self.state.borrow().handle.insert_idle(move |_| hub.answer(call.failed(why)));
+            self.state.borrow().handle.insert_idle(move |_| hub.reply(call.failed(why)));
         }
     }
     /// The bus reader opened the window's bus connection (`run` sends the calls over it), with its first list of units,
@@ -327,12 +299,12 @@ impl<'l, D: 'l> Hub<'l, D> {
                 }
             }
             Err(reason) if first => {
-                for call in queued { self.answer(call.failed(&reason)); }
+                for call in queued { self.reply(call.failed(&reason)); }
                 self.emit(SessionEvent::UnitsReady(Err(reason)));
             }
             Err(reason) => {
                 let why = format!("the systemd bus could not be reconnected: {reason}");
-                for call in queued { self.answer(call.failed(&why)); }
+                for call in queued { self.reply(call.failed(&why)); }
                 self.emit(SessionEvent::UnitsLost(reason));
             }
         }
@@ -356,6 +328,20 @@ impl<'l, D: 'l> Hub<'l, D> {
         let Err(why) = self.run(Call::Start(ticket, ids, Box::new(request))) else { return Ok(ticket) };
         self.state.borrow_mut().starting.retain(|s| s.ticket != ticket);
         Err(StartError::from(why))
+    }
+    /// What a call answered. The work slice's cgroup (a budget set, or the slice looked for): the answer to the set first,
+    /// then the slice is followed, which tells its first reading as `Budget`. A look for the slice that found none says
+    /// nothing (there is nothing to follow yet).
+    fn reply(&self, reply: Reply) {
+        match reply {
+            Reply::Event(event) => self.answer(*event),
+            Reply::Slice { asked, cgroup } => {
+                match &cgroup { Ok(_) if asked => self.emit(SessionEvent::BudgetSet(Ok(()))), Err(why) if asked => self.emit(SessionEvent::BudgetSet(Err(why.clone()))), _ => {} }
+                let Ok(cgroup) = cgroup else { return };
+                let Some(watch) = self.state.borrow().budget.clone() else { return };
+                if let Err(e) = watch.watch(&cgroup) { eprintln!("rustam: the memory budget at {} is not watched: {e}", cgroup.display()); }
+            }
+        }
     }
     /// The answer of a call. A start's: the ticket's news first, then what its unit said meanwhile, in its order.
     fn answer(&self, event: SessionEvent) {
@@ -410,7 +396,7 @@ impl<'l, D: 'l> Hub<'l, D> {
         }
     }
     fn remove(&self, id: String) {
-        let last = { let mut state = self.state.borrow_mut(); if let Some(mem) = &state.mem { mem.unwatch(&id); } state.conns.remove(&id); state.closing.remove(&id); state.launched.remove(&id); state.info.remove(&id) };
+        let last = { let mut state = self.state.borrow_mut(); state.conns.remove(&id); state.closing.remove(&id); state.launched.remove(&id); state.info.remove(&id) };
         self.emit(SessionEvent::Removed(id, last));
     }
     /// The list of units is the truth: a session known here (attached, or started by this window and not attached yet)
@@ -447,7 +433,7 @@ impl<'l, D: 'l> Hub<'l, D> {
     fn live_ids(&self) -> Vec<String> { self.state.borrow().conns.keys().cloned().collect() }
 }
 /// Each call on a thread of its own, on the window's bus connection; its answer comes back through the loop's channel.
-fn worker_run<'l>(connection: Connection, answers: channel::Sender<SessionEvent>) -> Run<'l> {
+fn worker_run<'l>(connection: Connection, answers: channel::Sender<Reply>) -> Run<'l> {
     Rc::new(move |call: Call| {
         let (connection, answers) = (connection.clone(), answers.clone());
         std::thread::spawn(move || {
@@ -463,10 +449,10 @@ impl<'l, D: 'l> Sessions<'l, D> {
             Conn::observer(handle, id, on_event));
         let hub = Hub::new(handle, connect, on_event);
         let told = hub.clone();
-        // Without the watch (no inotify descriptor to be had) the sessions run on; their memory is just not seen.
-        match MemWatch::new(handle, move |id, state| told.emit(SessionEvent::Memory(id, state))) {
-            Ok(watch) => hub.state.borrow_mut().mem = Some(Rc::new(watch)),
-            Err(why) => eprintln!("rustam: the memory of sessions is not watched: {why}"),
+        // Without the watch (no inotify descriptor to be had) the sessions run on; the budget is just not seen.
+        match BudgetWatch::new(handle, move |budget| told.emit(SessionEvent::Budget(budget))) {
+            Ok(watch) => hub.state.borrow_mut().budget = Some(Rc::new(watch)),
+            Err(why) => eprintln!("rustam: the memory budget is not watched: {why}"),
         }
         // Nothing waits for the bus here: the bus reader opens it on its thread and its news comes as `BusNews::Opened`
         // (`SessionEvent::UnitsReady`); the calls asked before that are kept until then.
@@ -482,7 +468,7 @@ impl<'l, D: 'l> Sessions<'l, D> {
         let restart = units.restarter();
         hub.state.borrow_mut().restart = Some(Rc::new(restart));
         let answers_hub = hub.clone();
-        let answers = handle.insert_source(receiver, move |event, _, _| { if let channel::Event::Msg(answer) = event { answers_hub.answer(answer); } })
+        let answers = handle.insert_source(receiver, move |event, _, _| { if let channel::Event::Msg(answer) = event { answers_hub.reply(answer); } })
             .map_err(|e| e.to_string())?;
         Ok(Self { hub, handle: handle.clone(), answers, _units: units })
     }
@@ -492,52 +478,35 @@ impl<'l, D: 'l> Sessions<'l, D> {
     pub fn start(&self, request: SessionRequest, ids: [String; 3]) -> Result<Ticket, StartError> { self.hub.start_as(request, ids) }
     /// Stop the unit of a session, without waiting: the answer is `SessionEvent::Stopped`.
     pub fn stop(&self, id: &str) { self.hub.call(Call::Stop(id.to_owned())); }
-    /// Take `limits` as the sessions' limits (only the main window does): each session in `ids` whose program group's limit
-    /// `replace` names is held to them now (`memory::job_limits`: `job/`, never `rustam-session`'s `main/`), a session
-    /// seen later without a limit gets them when its watch starts, and the slice of all sessions gets its part over the
-    /// bus. The answer is `SessionEvent::LimitsSet` (the slice's result with each session's); the new readings come as
-    /// `SessionEvent::Memory`, read once the loop is back (a limit set is no event of the cgroup's).
-    pub fn set_limits(&self, ids: Vec<String>, limits: MemoryLimits, replace: Replace) {
-        let mem = { let mut state = self.hub.state.borrow_mut(); state.limits = Some(limits); state.mem.clone() };
-        let mut results = Vec::new();
-        if let Some(mem) = &mem {
-            for id in ids {
-                let Some(cgroup) = mem.cgroup(&id) else { continue };
-                if !replace.matches(crate::memory::job_high(&cgroup)) { continue; }
-                let result = crate::memory::job_limits(&cgroup, limits.session_high, limits.session_swap).map_err(|e| format!("{}: {e}", cgroup.display()));
-                results.push((id, result));
-            }
-            let read: Vec<String> = results.iter().filter(|(_, r)| r.is_ok()).map(|(id, _)| id.clone()).collect();
-            let mem = mem.clone();
-            self.handle.insert_idle(move |_| for id in read { mem.refresh(&id); });
-        }
-        self.hub.call(Call::Limits(limits, results));
+    /// Take `limits` as the budget of all heavy work of all sessions (only the main window does, at `UnitsReady` and when the
+    /// owner changes it in Settings): the work slice gets `MemoryHigh` (`all_high`, the budget), `MemorySwapMax` and
+    /// `MemoryMax` (the fence) over the bus and is started, so its cgroup exists; then it is followed. The answer is
+    /// `SessionEvent::BudgetSet`, then a fresh `SessionEvent::Budget`. Nothing is held per session any more.
+    pub fn set_budget(&self, limits: MemoryLimits) { self.hub.call(Call::Budget(Some(limits))); }
+    /// Follow the work slice if it is there already (any other window): no limits are set. The first reading comes as
+    /// `SessionEvent::Budget`; a slice that is not there says nothing.
+    pub fn watch_budget(&self) { self.hub.call(Call::Budget(None)); }
+    /// The last reading of the budget; `None` while the slice is not followed.
+    pub fn budget(&self) -> Option<Budget> { self.hub.state.borrow().budget.as_ref()?.state() }
+    /// What the heavy work is made of right now, largest first (read now: the window asks when the owner opens the list
+    /// and on each `Budget` while it is open). Empty while the slice is not followed.
+    pub fn consumers(&self) -> Vec<Consumer> {
+        let cgroup = self.hub.state.borrow().budget.as_ref().and_then(|watch| watch.cgroup());
+        cgroup.map(|cgroup| crate::budget::consumers(&cgroup)).unwrap_or_default()
     }
-    /// Hold one session's program group to `bytes` now (`job/memory.high`). The answer, `SessionEvent::HighSet`, comes once
-    /// the loop is back, after the new reading (`SessionEvent::Memory`).
-    pub fn set_session_high(&self, id: &str, bytes: u64) {
-        let mem = self.hub.state.borrow().mem.clone();
-        let result = mem.as_ref().ok_or_else(|| "memory is not watched".to_string())
-            .and_then(|mem| mem.cgroup(id).ok_or_else(|| format!("no cgroup known for session {id}")))
-            .and_then(|cgroup| crate::memory::job_high_set(&cgroup, bytes).map_err(|e| format!("{}: {e}", cgroup.display())));
-        let (hub, id) = (self.hub.clone(), id.to_owned());
-        self.handle.insert_idle(move |_| {
-            if let (Some(mem), Ok(())) = (&mem, &result) { mem.refresh(&id); }
-            hub.emit(SessionEvent::HighSet(id, result));
-        });
-    }
-    /// Freeze (`on`) or thaw the program of a session (its `job` group). Its news comes as `SessionEvent::Memory` (`frozen`).
-    pub fn pause(&self, id: &str, on: bool) -> Result<(), String> {
-        let mem = self.hub.state.borrow().mem.clone().ok_or("memory is not watched")?;
-        let cgroup = mem.cgroup(id).ok_or_else(|| format!("no cgroup known for session {id}"))?;
-        crate::memory::freeze(&cgroup, on).map_err(|e| format!("{}: {e}", cgroup.display()))?;
+    /// Freeze (`on`) or thaw one child of the work slice, by the unit name `consumers()` gave (a whole session is frozen at
+    /// its program, never at `rustam-session`). The budget is read once the loop is back, but `Budget` does not carry the
+    /// freeze: the caller reads `consumers()` again.
+    pub fn pause_unit(&self, unit: &str, on: bool) -> Result<(), String> {
+        let watch = self.hub.state.borrow().budget.clone().ok_or("the memory budget is not watched")?;
+        let cgroup = watch.cgroup().ok_or("the memory budget is not watched")?;
+        crate::budget::pause_unit(&cgroup, unit, on)?;
         // Read once the loop is back: the caller may be the event handler itself.
-        let id = id.to_owned();
-        self.handle.insert_idle(move |_| mem.refresh(&id));
+        self.handle.insert_idle(move |_| watch.refresh());
         Ok(())
     }
-    /// The last reading of a session's memory.
-    pub fn memory(&self, id: &str) -> Option<MemState> { self.hub.state.borrow().mem.as_ref()?.state(id) }
+    /// Stop a unit of the work slice by its name, without waiting: the answer is `SessionEvent::Stopped(unit, result)`.
+    pub fn stop_unit_named(&self, unit: &str) { self.hub.call(Call::StopUnit(unit.to_owned())); }
     /// Read what the journal holds of a session, without waiting: the answer is `SessionEvent::Journal`.
     pub fn journal(&self, id: &str) { self.hub.call(Call::Journal(id.to_owned())); }
     /// Bring the window of a foreign terminal forward (`focus::activate_window_for`), without waiting: `SessionEvent::Focused`.
@@ -553,7 +522,7 @@ impl<'l, D: 'l> Sessions<'l, D> {
     pub fn live_ids(&self) -> Vec<String> { self.hub.live_ids() }
 }
 impl<D> Drop for Sessions<'_, D> {
-    fn drop(&mut self) { self.handle.remove(self.answers); self.hub.state.borrow_mut().mem = None; }
+    fn drop(&mut self) { self.handle.remove(self.answers); self.hub.state.borrow_mut().budget = None; }
 }
 
 #[cfg(test)]
@@ -867,18 +836,42 @@ mod tests {
         assert!(matches!(&calls.borrow()[..], [Call::Start(t, ..), Call::Journal(j)] if *t == ticket && j == "j"), "{:?}", calls.borrow());
     }
     #[test]
-    fn the_limit_calls_go_to_the_manager_and_are_answered_when_it_is_away() {
+    fn the_budget_calls_go_to_the_manager_and_are_answered_when_it_is_away() {
         let mut loop_ = EventLoop::<()>::try_new().unwrap();
         let (hub, events, _) = rig(&loop_.handle(), Vec::new());
         let calls = keep_calls(&hub);
         let limits = MemoryLimits::for_machine(16 << 30, 8 << 30);
-        hub.call(Call::Limits(limits, vec![("a".into(), Ok(()))]));
-        assert!(matches!(&calls.borrow()[..], [Call::Limits(_, done)] if done == &[("a".to_string(), Ok(()))]));
+        hub.call(Call::Budget(Some(limits)));
+        hub.call(Call::StopUnit("rustam-w-aaaaaaaaaaaa-1.scope".into()));
+        assert!(matches!(&calls.borrow()[..], [Call::Budget(Some(_)), Call::StopUnit(unit)] if unit == "rustam-w-aaaaaaaaaaaa-1.scope"));
         hub.unit_event(UnitEvent::Lost("bus".into()));
-        hub.call(Call::Limits(limits, Vec::new()));
-        assert_eq!(calls.borrow().len(), 1, "the slice's call does not go while the manager is away");
+        hub.call(Call::Budget(Some(limits)));
+        hub.call(Call::Budget(None));
+        hub.call(Call::StopUnit("rustam-w-aaaaaaaaaaaa-1.scope".into()));
+        assert_eq!(calls.borrow().len(), 2, "the slice's calls do not go while the manager is away");
         loop_.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
-        assert!(matches!(&events.borrow()[1..], [SessionEvent::LimitsSet(Err(why))] if why == AWAY), "{:?}", events.borrow());
+        // The set is answered with the error, the stop with its unit's name; the look for the slice says nothing.
+        assert!(matches!(&events.borrow()[1..], [SessionEvent::BudgetSet(Err(why)), SessionEvent::Stopped(unit, Err(stop))]
+            if why == AWAY && unit == "rustam-w-aaaaaaaaaaaa-1.scope" && stop == AWAY), "{:?}", events.borrow());
+    }
+    #[test]
+    fn a_slice_found_is_followed_after_the_answer_to_its_set_and_a_failed_look_is_silent() {
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let (hub, events, _) = rig(&loop_.handle(), Vec::new());
+        let slice = rustam_testdir::TestDir::new("sessions", "budget-slice");
+        std::fs::write(slice.join("memory.current"), "10\n").unwrap();
+        std::fs::write(slice.join("memory.events"), "high 0\n").unwrap();
+        let sink = events.clone();
+        let watch = BudgetWatch::new(&loop_.handle(), move |budget| sink.borrow_mut().push(SessionEvent::Budget(budget))).unwrap();
+        hub.state.borrow_mut().budget = Some(Rc::new(watch));
+        hub.reply(Reply::Slice { asked: false, cgroup: Err("not there".into()) });
+        assert!(events.borrow().is_empty(), "a look that found nothing says nothing");
+        hub.reply(Reply::Slice { asked: true, cgroup: Err("no bus".into()) });
+        assert!(matches!(&events.borrow()[..], [SessionEvent::BudgetSet(Err(why))] if why == "no bus"), "{:?}", events.borrow());
+        events.borrow_mut().clear();
+        hub.reply(Reply::Slice { asked: true, cgroup: Ok(slice.path().to_owned()) });
+        assert!(matches!(&events.borrow()[..], [SessionEvent::BudgetSet(Ok(())), SessionEvent::Budget(b)] if b.current == 10), "{:?}", events.borrow());
+        loop_.dispatch(Some(Duration::ZERO), &mut ()).unwrap();
     }
     #[test]
     fn while_the_manager_is_off_the_bus_its_calls_get_a_plain_answer_from_the_loop() {

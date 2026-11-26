@@ -7,7 +7,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const BINARIES: [&str; 3] = ["rustam-session", "rustam-ctl", "rustam"];
+const BINARIES: [&str; 4] = ["rustam-session", "rustam-ctl", "rustam-work", "rustam"];
 const ICON_SIZES: [u32; 8] = [16, 24, 32, 48, 64, 128, 256, 512];
 const USAGE: &str = "usage: xtask install [--prefix <dir>]\n\n\
     install   build rustam, rustam-ctl and rustam-session in release mode and install them\n\
@@ -278,12 +278,12 @@ mod tests {
         let tmp = Tmp::new("fresh");
         let l = fixture(&tmp);
         let steps = install_files(&l).unwrap();
-        assert_eq!(steps.len(), 12);
+        assert_eq!(steps.len(), 13);
         assert!(steps.iter().all(|s| s.status == Status::Installed));
         // The window's binary is renamed after the other two, the icons and the launcher entry after the binaries.
         let order: Vec<PathBuf> = steps.iter().map(|s| s.path.clone()).collect();
-        assert_eq!(order[..3], [l.bin.join("rustam-session"), l.bin.join("rustam-ctl"), l.bin.join("rustam")]);
-        assert!(order[3..].iter().all(|path| path.starts_with(&l.data)));
+        assert_eq!(order[..4], [l.bin.join("rustam-session"), l.bin.join("rustam-ctl"), l.bin.join("rustam-work"), l.bin.join("rustam")]);
+        assert!(order[4..].iter().all(|path| path.starts_with(&l.data)));
         for name in BINARIES {
             assert_eq!(mode(&l.bin.join(name)), 0o755);
         }

@@ -1742,6 +1742,7 @@ dependencies = [
  "rustam-testdir",
  "rustix",
  "serde_json",
+ "zbus",
 ]
 
 [[package]]

@@ -2,6 +2,13 @@ use std::path::{Path, PathBuf};
 
 /// The slice every session unit lives in (`Slice=` of its properties); systemd nests it under `app.slice` by its name.
 pub const SESSIONS_SLICE: &str = "app-rustam.slice";
+/// The slice of ALL heavy work of all sessions (the commands of Claude Code sessions, whole Codex/shell sessions): it carries
+/// the one memory budget of rustam (`MemoryHigh`, swap, the fence `MemoryMax`).
+pub const WORK_SLICE: &str = "app-rustam-work.slice";
+/// The prefix of a heavy command's scope: `rustam-w-<session id>-<pid>.scope`.
+pub const WORK_SCOPE_PREFIX: &str = "rustam-w-";
+/// What Claude Code runs before each Bash command (`CLAUDE_CODE_SHELL_PREFIX`).
+pub const SHELL_PREFIX_ENV: &str = "CLAUDE_CODE_SHELL_PREFIX";
 pub const SESSION_UNIT_GLOB: &str = "rustam-s-*.service";
 pub const CLAUDE_DAEMON_UNIT: &str = "rustam-claude-daemon.service";
 pub const SESSION_ENV: &str = "RUSTAM_SESSION";
@@ -41,6 +48,23 @@ pub fn session_unit(id: &str) -> Option<String> {
 pub fn id_from_session_unit(name: &str) -> Option<&str> {
     let id = name.strip_prefix("rustam-s-")?.strip_suffix(".service")?;
     valid_id(id).then_some(id)
+}
+
+/// A label of a session in a scope's name: lowercase letters and digits, at most 32 (a session's own id is 12; tests use
+/// shorter ones). The name must stay one unit-name word, with no `-` of its own.
+fn work_label(id: &str) -> bool { (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) }
+/// The scope of one heavy command of session `id` run by process `pid` (`rustam-work`).
+pub fn work_scope(id: &str, pid: u32) -> Option<String> {
+    work_label(id).then(|| format!("{WORK_SCOPE_PREFIX}{id}-{pid}.scope"))
+}
+
+/// The session a unit of the work slice belongs to: a command's scope `rustam-w-<id>-<pid>.scope` or a whole session's
+/// unit `rustam-s-<id>.service`.
+pub fn session_of_work_unit(name: &str) -> Option<&str> {
+    if let Some(id) = id_from_session_unit(name) { return Some(id); }
+    let rest = name.strip_prefix(WORK_SCOPE_PREFIX)?.strip_suffix(".scope")?;
+    let (id, pid) = rest.split_once('-')?;
+    (work_label(id) && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then_some(id)
 }
 
 pub fn runtime_directory(id: &str) -> Option<String> {
@@ -101,6 +125,21 @@ mod tests {
         for bad in ["", "41", "=41", "4g=41", "41=4", "41=0g", "3d=41", "00=41", "41=00"] {
             assert!(parse_env_hex(bad).is_err(), "{bad:?} was accepted");
         }
+    }
+    #[test]
+    fn work_scopes_name_their_session() {
+        let id = "abc123def456";
+        let scope = work_scope(id, 4242).unwrap();
+        assert_eq!(scope, "rustam-w-abc123def456-4242.scope");
+        assert_eq!(session_of_work_unit(&scope), Some(id));
+        assert_eq!(session_of_work_unit(&session_unit(id).unwrap()), Some(id));
+        for bad in ["rustam-w-abc123def456-.scope", "rustam-w-abc123def456-x1.scope", "rustam-w-BAD-1.scope", "rustam-w-abc123def456-1.service", "other.scope"] {
+            assert_eq!(session_of_work_unit(bad), None, "{bad}");
+        }
+        assert_eq!(work_scope("BAD", 1), None);
+        assert_eq!(work_scope("a-b", 1), None);
+        assert_eq!(work_scope("test", 5).as_deref(), Some("rustam-w-test-5.scope"));
+        assert_eq!(session_of_work_unit("rustam-w-test-5.scope"), Some("test"));
     }
     #[test]
     fn unit_and_socket() {

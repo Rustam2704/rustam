@@ -145,7 +145,11 @@ pub fn stop_session(id: &str) -> Result<(), String> { stop_on(&connection()?, id
 /// `stop_session` on this connection (the window's one, `Sessions`); blocking, so it runs on a worker thread there.
 pub(crate) fn stop_on(connection: &Connection, id: &str) -> Result<(), String> {
     let unit = names::session_unit(id).ok_or_else(|| format!("invalid session id: {id}"))?;
-    let _job: OwnedObjectPath = proxy(connection)?.call("StopUnit", &(unit.as_str(), "replace")).map_err(|e| e.to_string())?;
+    stop_unit_on(connection, &unit)
+}
+/// Stop any unit by its name (`StopUnit(unit, "replace")`): a heavy command's scope, a whole session's unit.
+pub(crate) fn stop_unit_on(connection: &Connection, unit: &str) -> Result<(), String> {
+    let _job: OwnedObjectPath = proxy(connection)?.call("StopUnit", &(unit, "replace")).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -227,7 +231,7 @@ mod tests {
         let command = vec!["/usr/bin/rustam-session".into(), "--id".into(), "abc123def456".into()];
         let inherited_env = vec![("PATH".into(), "/bin".into()), ("CLAUDE_SECRET".into(), "strip".into())];
         let props = rustam_proto::unit::session_properties(rustam_proto::unit::SessionUnit {
-            id: "abc123def456", project_dir: "/tmp", launch_name: "test", inherited_env: &inherited_env, command: &command,
+            id: "abc123def456", project_dir: "/tmp", launch_name: "test", inherited_env: &inherited_env, command: &command, heavy: false,
         }).unwrap();
         let converted = dbus_properties(props).unwrap();
         let signatures: Vec<_> = converted.iter().map(|(name, value)| (name.as_str(), value.value_signature().to_string())).collect();

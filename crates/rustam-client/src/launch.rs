@@ -77,6 +77,11 @@ pub fn add_environment(properties: &mut [(String, PropValue)], extra: &[(String,
     }
     Ok(())
 }
+/// `CLAUDE_CODE_SHELL_PREFIX=<path of rustam-work>` for a Claude Code session (the path must be UTF-8: it is a D-Bus string).
+fn shell_prefix_env(work_bin: &Path) -> Result<(String, String), String> {
+    let path = work_bin.to_str().ok_or("rustam-work path is not UTF-8")?;
+    Ok((names::SHELL_PREFIX_ENV.into(), path.into()))
+}
 fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv) -> Result<Vec<(String, PropValue)>, String> {
     let inherited_env = &inherited.utf8[..];
     if request.program.is_empty() { return Err("empty program".into()); }
@@ -89,6 +94,10 @@ fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv) -> Result
         let (mut argv, env) = claude_command(ClaudeLaunch { name: &request.launch_name, plugin_dirs: &plugin_dirs, fullscreen: request.fullscreen, resume: request.resume.as_deref(), fork: request.fork, rename: request.rename, prompt: request.prompt.as_deref() });
         argv[0] = request.program[0].clone();
         argv.extend(request.program.iter().skip(1).cloned());
+        let mut env = env;
+        // Claude Code runs every Bash command as `<prefix> '<command>'`: `rustam-work` puts it under the memory budget, the
+        // agent itself stays outside it.
+        env.push(shell_prefix_env(&crate::sibling_binary("rustam-work")?)?);
         (argv, env)
     } else { (request.program.clone(), Vec::new()) };
     let session_bin = crate::sibling_binary("rustam-session")?;
@@ -102,8 +111,9 @@ fn prepared(request: &SessionRequest, id: &str, inherited: &LaunchEnv) -> Result
     if !inherited.raw.is_empty() { command.push("--env-file".into()); }
     command.push("--".into());
     command.extend(program);
+    // A program that is not Claude Code (Codex, a shell) is heavy work whole: its unit is in the work slice.
     let mut properties = session_properties(SessionUnit { id, project_dir: project, launch_name: &request.launch_name,
-        inherited_env, command: &command }).ok_or("invalid session properties")?;
+        inherited_env, command: &command, heavy: !request.claude }).ok_or("invalid session properties")?;
     add_environment(&mut properties, &extra_env)?;
     Ok(properties)
 }
@@ -342,6 +352,18 @@ mod tests {
         let env = environment(&properties);
         let claude: Vec<&String> = env.iter().filter(|entry| entry.starts_with("CLAUDE")).collect();
         assert_eq!(claude, vec!["CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1"], "{env:?}");
+    }
+    #[test]
+    fn a_claude_session_gets_the_work_prefix_and_a_non_claude_one_lives_in_the_work_slice() {
+        let (key, value) = shell_prefix_env(Path::new("/opt/rustam/bin/rustam-work")).unwrap();
+        assert_eq!((key.as_str(), value.as_str()), ("CLAUDE_CODE_SHELL_PREFIX", "/opt/rustam/bin/rustam-work"));
+        // It survives the cleaning of the launcher's own CLAUDE* variables: it is added after it, as the launch's own.
+        let mut properties = prepared(&request(false), "abc123def456", &unit_env(vec![("CLAUDE_CODE_SHELL_PREFIX".into(), "/x".into())])).unwrap();
+        assert!(!environment(&properties).iter().any(|e| e.starts_with("CLAUDE")), "inherited ones are dropped");
+        add_environment(&mut properties, &[(key, value)]).unwrap();
+        assert!(environment(&properties).contains(&"CLAUDE_CODE_SHELL_PREFIX=/opt/rustam/bin/rustam-work".to_owned()));
+        let slice = |properties: &[(String, PropValue)]| properties.iter().find(|(name, _)| name == "Slice").map(|(_, v)| v.clone());
+        assert_eq!(slice(&properties), Some(PropValue::String(names::WORK_SLICE.into())), "a program that is not claude is heavy whole");
     }
     #[test]
     fn a_variable_that_is_not_utf8_goes_to_the_session_as_bytes() {

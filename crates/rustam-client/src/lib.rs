@@ -1,5 +1,6 @@
 //! Shared session launch, discovery, and socket clients.
 pub mod blocking;
+pub mod budget;
 pub mod conn;
 pub mod focus;
 pub mod journal;

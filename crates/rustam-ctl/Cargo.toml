@@ -8,6 +8,7 @@ rustam-proto = { path = "../rustam-proto" }
 rustam-client = { path = "../rustam-client" }
 rustam-data = { path = "../rustam-data" }
 libc = { workspace = true }
+zbus = { workspace = true }
 serde_json = { workspace = true }
 rustix = { workspace = true, features = ["event", "termios"] }
 [dev-dependencies]

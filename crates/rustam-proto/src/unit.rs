@@ -61,6 +61,9 @@ pub struct SessionUnit<'a> {
     pub inherited_env: &'a [(String, String)],
     /// Executable path followed by its arguments.
     pub command: &'a [String],
+    /// The whole session is heavy work (Codex, a shell): its unit lives in the work slice, under the memory budget.
+    /// A Claude Code session is not: it stays in the sessions slice, and only its commands are heavy (`rustam-work`).
+    pub heavy: bool,
 }
 
 pub fn session_properties(input: SessionUnit<'_>) -> Option<Vec<(String, PropValue)>> {
@@ -89,7 +92,7 @@ pub fn session_properties(input: SessionUnit<'_>) -> Option<Vec<(String, PropVal
     use PropValue::{Bool, Micros, String as S, Strings};
     Some(vec![
         ("Type".into(), S("notify".into())),
-        ("Slice".into(), S(names::SESSIONS_SLICE.into())),
+        ("Slice".into(), S(if input.heavy { names::WORK_SLICE } else { names::SESSIONS_SLICE }.into())),
         ("MemoryAccounting".into(), Bool(true)),
         ("Delegate".into(), Bool(true)),
         ("DelegateSubgroup".into(), S("main".into())),
@@ -121,6 +124,7 @@ mod tests {
                 "--id".into(),
                 "abc123def456".into(),
             ],
+            heavy: false,
         })
         .unwrap();
         let get = |key| &props.iter().find(|(name, _)| name == key).unwrap().1;
@@ -135,6 +139,16 @@ mod tests {
         // The unit itself is never limited: the limit is its program group's (`job/`), set by the window, so the
         // session process in `main/` stays quick while its program is throttled.
         assert!(props.iter().all(|(name, _)| !name.starts_with("Memory") || name == "MemoryAccounting"), "{props:?}");
+    }
+    #[test]
+    fn a_heavy_session_lives_in_the_work_slice_and_a_claude_one_does_not() {
+        let slice = |heavy| {
+            let props = session_properties(SessionUnit { id: "abc123def456", project_dir: "/p", launch_name: "n", inherited_env: &[],
+                command: &["/bin/x".into()], heavy }).unwrap();
+            props.into_iter().find(|(name, _)| name == "Slice").unwrap().1
+        };
+        assert_eq!(slice(true), PropValue::String("app-rustam-work.slice".into()));
+        assert_eq!(slice(false), PropValue::String("app-rustam.slice".into()));
     }
     #[test]
     fn limits_of_a_machine() {
