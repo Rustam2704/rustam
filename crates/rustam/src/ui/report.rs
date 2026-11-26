@@ -38,12 +38,15 @@ pub fn panel_key() -> Key { Key::from_text("report-panel") }
 pub fn button_key() -> Key { Key::from_text("report-button") }
 pub fn scroll_key() -> Key { Key::from_text("report-scroll") }
 fn close_key() -> Key { Key::from_text("report-close") }
-fn report_key(id: &str) -> Key { Key::from_text("report").child_text(id) }
-fn title_key(id: &str) -> Key { report_key(id).child_text("title") }
-fn remove_key(id: &str) -> Key { report_key(id).child_text("remove") }
-fn section_key(id: &str, s: usize) -> Key { report_key(id).child_number(s as u64) }
-pub fn heading_key(id: &str, s: usize) -> Key { section_key(id, s).child_text("heading") }
-pub fn images_key(id: &str, s: usize) -> Key { section_key(id, s).child_text("images") }
+/// A report's key is its session's and its id's: an id is unique in its session only (`<millisecond>-<nnn>`, numbered in
+/// the session's folder), and a panel shows the reports of several sessions (its own and «From closed tabs»): two
+/// written in the same millisecond by two sessions were one key, and a click on one was taken for the other.
+fn report_key(session: &str, id: &str) -> Key { Key::from_text("report").child_text(session).child_text(id) }
+fn title_key(session: &str, id: &str) -> Key { report_key(session, id).child_text("title") }
+fn remove_key(session: &str, id: &str) -> Key { report_key(session, id).child_text("remove") }
+fn section_key(session: &str, id: &str, s: usize) -> Key { report_key(session, id).child_number(s as u64) }
+pub fn heading_key(session: &str, id: &str, s: usize) -> Key { section_key(session, id, s).child_text("heading") }
+pub fn images_key(session: &str, id: &str, s: usize) -> Key { section_key(session, id, s).child_text("images") }
 fn archive_key() -> Key { Key::from_text("report-archive") }
 /// The line under the panel's head that leads to the «Archive» («N older reports ↓»).
 fn older_key() -> Key { Key::from_text("report-older") }
@@ -346,51 +349,51 @@ impl Reports {
         grid
     }
     fn section(&self, report: &Report, s: usize, section: &Section, gallery: &Gallery) -> Node {
-        let id = &report.id;
+        let (key_session, id) = (report.session.as_str(), &report.id);
         let open = self.section_open(report, s);
-        let mut node = Node::new(section_key(id, s), Kind::Col);
+        let mut node = Node::new(section_key(key_session, id, s), Kind::Col);
         node.size.w = fill(); node.flex.gap = 6.0;
-        let mut head = Node::new(heading_key(id, s), Kind::Row);
+        let mut head = Node::new(heading_key(key_session, id, s), Kind::Row);
         head.size.w = fill();
         head.flex = Flex { gap: 6.0, align: Align::Start, ..Flex::default() };
         head.style.padding = Edges { left: 4.0, top: 3.0, right: 4.0, bottom: 3.0 };
         head.style.radius = 4.0;
         head.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
         head.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { "Fold" } else { "Unfold" }.into()), ..Behave::default() };
-        let mut mark = text(heading_key(id, s).child_text("mark"), if open { "▾" } else { "▸" }, ACCENT, 13.0, false);
+        let mut mark = text(heading_key(key_session, id, s).child_text("mark"), if open { "▾" } else { "▸" }, ACCENT, 13.0, false);
         mark.size.w = fixed(12.0);
         head.children.push(mark);
-        head.children.push(self.select.text(wrapped(heading_key(id, s).child_text("text"), section.heading.as_str(), TEXT, SIZE, true), Join::Line));
+        head.children.push(self.select.text(wrapped(heading_key(key_session, id, s).child_text("text"), section.heading.as_str(), TEXT, SIZE, true), Join::Line));
         node.children.push(head);
         if !open { return node; }
-        let mut body = Node::new(section_key(id, s).child_text("body"), Kind::Col);
+        let mut body = Node::new(section_key(key_session, id, s).child_text("body"), Kind::Col);
         body.size.w = fill(); body.flex.gap = 6.0;
         body.style.padding = Edges { left: 18.0, top: 0.0, right: 0.0, bottom: 2.0 };
-        if let Some(t) = section.text.as_deref().filter(|t| !t.trim().is_empty()) { body.children.push(self.rich(section_key(id, s).child_text("text"), t, TEXT, SIZE)); }
+        if let Some(t) = section.text.as_deref().filter(|t| !t.trim().is_empty()) { body.children.push(self.rich(section_key(key_session, id, s).child_text("text"), t, TEXT, SIZE)); }
         if !section.list.is_empty() {
-            let mut list = Node::new(section_key(id, s).child_text("list"), Kind::Col);
+            let mut list = Node::new(section_key(key_session, id, s).child_text("list"), Kind::Col);
             list.size.w = fill(); list.flex.gap = 3.0;
             for (i, item) in section.list.iter().enumerate() {
                 // The bullet leads the item's text (a row of a bullet and a wrapping text did not grow with its lines).
-                let item_key = section_key(id, s).child_text("list").child_number(i as u64);
+                let item_key = section_key(key_session, id, s).child_text("list").child_number(i as u64);
                 list.children.push(self.rich(item_key, &format!("• {item}"), TEXT, SIZE));
             }
             body.children.push(list);
         }
-        if let Some(table) = section.table.as_ref().filter(|t| !t.head.is_empty() || !t.rows.is_empty()) { body.children.push(self.table(section_key(id, s).child_text("table"), table)); }
+        if let Some(table) = section.table.as_ref().filter(|t| !t.head.is_empty() || !t.rows.is_empty()) { body.children.push(self.table(section_key(key_session, id, s).child_text("table"), table)); }
         if !section.images.is_empty() {
             let paths: Vec<PathBuf> = section.images.iter().map(PathBuf::from).collect();
-            body.children.push(super::gallery::strip(images_key(id, s), &paths, gallery));
+            body.children.push(super::gallery::strip(images_key(key_session, id, s), &paths, gallery));
         }
         node.children.push(body);
         node
     }
     /// One report: its title with «×», its time, its summary and its sections (an archived one only while unfolded).
     fn card(&self, session: &str, report: &Report, gallery: &Gallery) -> Node {
-        let id = &report.id;
+        let (key_session, id) = (report.session.as_str(), &report.id);
         let unfolded = self.unfolded(session, id);
         let archived = self.archived(session, id);
-        let mut node = Node::new(report_key(id), Kind::Col);
+        let mut node = Node::new(report_key(key_session, id), Kind::Col);
         node.size.w = fill(); node.flex.gap = 6.0;
         node.style.padding = Edges { left: CARD_PAD, top: CARD_PAD, right: CARD_PAD, bottom: CARD_PAD };
         node.style.radius = 6.0;
@@ -398,25 +401,25 @@ impl Reports {
         // The title's row holds its wrapping text and «×» directly: a row measures the height of a wrapping text that is
         // its own child at its width, so a title of several lines in a narrow panel pushes the time down (as a row inside
         // a row it was one line high and the time stood over its second line).
-        let mut title = Node::new(title_key(id), Kind::Row);
+        let mut title = Node::new(title_key(key_session, id), Kind::Row);
         title.size.w = fill(); title.flex = Flex { gap: 6.0, align: Align::Start, ..Flex::default() };
         if archived {
             title.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if unfolded { "Fold" } else { "Unfold" }.into()), ..Behave::default() };
             title.style.radius = 4.0;
             title.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-            let mut mark = text(title_key(id).child_text("mark"), if unfolded { "▾" } else { "▸" }, ACCENT, 14.0, false);
+            let mut mark = text(title_key(key_session, id).child_text("mark"), if unfolded { "▾" } else { "▸" }, ACCENT, 14.0, false);
             mark.size.w = fixed(12.0);
             title.children.push(mark);
         }
-        title.children.push(self.select.text(wrapped(title_key(id).child_text("text"), report.input.title.as_str(), ACCENT, 14.0, true), Join::Line));
-        let mut remove = icon_button(remove_key(id), "×");
+        title.children.push(self.select.text(wrapped(title_key(key_session, id).child_text("text"), report.input.title.as_str(), ACCENT, 14.0, true), Join::Line));
+        let mut remove = icon_button(remove_key(key_session, id), "×");
         remove.size.w = fixed(28.0); remove.size.h = fixed(28.0); remove.flex.justify = Justify::Center;
         remove.behave.tooltip = Some("Remove this report".into());
         title.children.push(remove);
         node.children.push(title);
-        node.children.push(self.select.text(text(report_key(id).child_text("time"), when(id), MUTED, 11.0, false), Join::Line));
+        node.children.push(self.select.text(text(report_key(key_session, id).child_text("time"), when(id), MUTED, 11.0, false), Join::Line));
         if !unfolded { return node; }
-        if let Some(summary) = report.input.summary.as_deref().filter(|s| !s.trim().is_empty()) { node.children.push(self.rich(report_key(id).child_text("summary"), summary, TEXT, SIZE)); }
+        if let Some(summary) = report.input.summary.as_deref().filter(|s| !s.trim().is_empty()) { node.children.push(self.rich(report_key(key_session, id).child_text("summary"), summary, TEXT, SIZE)); }
         for (s, section) in report.input.sections.iter().enumerate() { node.children.push(self.section(report, s, section, gallery)); }
         node
     }
@@ -901,15 +904,15 @@ impl Ui {
             reports.extend(self.closed_reports(&session).iter().map(|r| (r.session.clone(), r.id.clone(), r.input.sections.len())));
         }
         for (session, id, sections) in &reports {
-            if key == remove_key(id) { self.reports.remove(session, id); return Some(true); }
-            if key == title_key(id) && self.reports.archived(session, id) {
+            if key == remove_key(session, id) { self.reports.remove(session, id); return Some(true); }
+            if key == title_key(session, id) && self.reports.archived(session, id) {
                 if !self.reports.expanded.remove(id) { self.reports.expanded.insert(id.clone()); }
                 return Some(true);
             }
             for s in 0..*sections {
-                if key == heading_key(id, s) { self.reports.flip(id, s); return Some(true); }
+                if key == heading_key(session, id, s) { self.reports.flip(id, s); return Some(true); }
                 let images = self.reports.list(session).iter().find(|r| &r.id == id).and_then(|r| r.input.sections.get(s)).map(|sec| sec.images.clone()).unwrap_or_default();
-                if let Some(i) = super::gallery::hit(images_key(id, s), key, images.len()) {
+                if let Some(i) = super::gallery::hit(images_key(session, id, s), key, images.len()) {
                     self.gallery_open(images.into_iter().map(PathBuf::from).collect(), i, cx);
                     return Some(true);
                 }
@@ -946,7 +949,7 @@ impl Ui {
             }
             Step::Section(r, s) => match id_at(self, r) { Some(id) => { self.reports.flip(&id, s); true } None => false },
             Step::Archive => self.report_click(archive_key(), cx).unwrap_or(false),
-            Step::Unfold(r) => match id_at(self, r) { Some(id) => self.report_click(title_key(&id), cx).unwrap_or(false), None => false },
+            Step::Unfold(r) => match id_at(self, r) { Some(id) => self.report_click(title_key(&session, &id), cx).unwrap_or(false), None => false },
             Step::Remove(r) => match id_at(self, r) { Some(id) => { self.reports.remove(&session, &id); true } None => false },
             Step::Image(r, s, i) => {
                 let images = self.reports.nth(&session, r).and_then(|x| x.input.sections.get(s)).map(|sec| sec.images.clone()).unwrap_or_default();
@@ -992,8 +995,9 @@ mod tests {
         click(&mut r, session_key(1));
         (r, root, opened)
     }
-    fn report(r: &mut Rig, root: &std::path::Path, session: &str, input: &Input) -> String {
-        let id = store::write_report(root, session, input, SystemTime::now()).unwrap();
+    fn report(r: &mut Rig, root: &std::path::Path, session: &str, input: &Input) -> String { report_at(r, root, session, input, SystemTime::now()) }
+    fn report_at(r: &mut Rig, root: &std::path::Path, session: &str, input: &Input, at: SystemTime) -> String {
+        let id = store::write_report(root, session, input, at).unwrap();
         r.ui.reports.job(Job::Session(session.into()));
         r.ui.take_reports(&mut r.cx);
         id
@@ -1030,9 +1034,9 @@ mod tests {
         assert!(!laid(&r, dot_key()));
         let id = report(&mut r, &root, "s1", &input("Night"));
         assert!(laid(&r, panel_key()), "a new report opens the panel");
-        assert!(laid(&r, heading_key(&id, 0)) && laid(&r, heading_key(&id, 1)));
-        assert!(laid(&r, section_key(&id, 0).child_text("table")), "the open section shows its table");
-        assert!(!laid(&r, section_key(&id, 1).child_text("body")), "the folded one only its heading");
+        assert!(laid(&r, heading_key("s1", &id, 0)) && laid(&r, heading_key("s1", &id, 1)));
+        assert!(laid(&r, section_key("s1", &id, 0).child_text("table")), "the open section shows its table");
+        assert!(!laid(&r, section_key("s1", &id, 1).child_text("body")), "the folded one only its heading");
         assert!(store::read_reports(&root, "s1").0[0].read, "shown: read on disk");
         assert!(!laid(&r, dot_key()), "read: no dot");
         // One for another session: a toast, and that session's button has the dot.
@@ -1053,7 +1057,7 @@ mod tests {
         let button = r.ui.laid.get(button_key()).expect("the button stays in the bar");
         assert!(!button.behave.disabled && button.behave.click, "not muted: {:?}", button.behave);
         click(&mut r, button_key());
-        assert!(laid(&r, panel_key()) && laid(&r, report_key(&id)), "clicked: the panel stands with the report");
+        assert!(laid(&r, panel_key()) && laid(&r, report_key("s1", &id)), "clicked: the panel stands with the report");
         assert!(r.ui.state.shown_columns().0.folded && !r.ui.state.project_folded, "the project column folded for it, not the owner's");
         assert!(!r.ui.reports.unread("s1"), "shown: read");
         click(&mut r, button_key());
@@ -1128,18 +1132,18 @@ mod tests {
         let old = report(&mut r, &root, "s1", &input("Old"));
         let new = report(&mut r, &root, "s1", &input("Old"));
         assert_ne!(old, new, "the same title again is a new report");
-        click(&mut r, heading_key(&new, 1));
-        assert!(laid(&r, section_key(&new, 1).child_text("body")), "a click unfolds");
-        click(&mut r, heading_key(&new, 0));
-        assert!(!laid(&r, section_key(&new, 0).child_text("body")), "and folds");
-        assert!(laid(&r, archive_key()) && !laid(&r, report_key(&old)), "the older one is in the folded archive");
+        click(&mut r, heading_key("s1", &new, 1));
+        assert!(laid(&r, section_key("s1", &new, 1).child_text("body")), "a click unfolds");
+        click(&mut r, heading_key("s1", &new, 0));
+        assert!(!laid(&r, section_key("s1", &new, 0).child_text("body")), "and folds");
+        assert!(laid(&r, archive_key()) && !laid(&r, report_key("s1", &old)), "the older one is in the folded archive");
         click(&mut r, archive_key());
-        assert!(laid(&r, title_key(&old)) && !laid(&r, heading_key(&old, 0)), "the archive lists it folded");
-        click(&mut r, title_key(&old));
-        assert!(laid(&r, heading_key(&old, 0)));
-        click(&mut r, remove_key(&new));
+        assert!(laid(&r, title_key("s1", &old)) && !laid(&r, heading_key("s1", &old, 0)), "the archive lists it folded");
+        click(&mut r, title_key("s1", &old));
+        assert!(laid(&r, heading_key("s1", &old, 0)));
+        click(&mut r, remove_key("s1", &new));
         assert_eq!(store::read_reports(&root, "s1").0.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), [old.as_str()], "its files went");
-        assert!(laid(&r, report_key(&old)) && !laid(&r, archive_key()), "the older one is the newest now");
+        assert!(laid(&r, report_key("s1", &old)) && !laid(&r, archive_key()), "the older one is the newest now");
     }
 
     #[test]
@@ -1168,7 +1172,7 @@ mod tests {
         let (mut r, root, _) = window("report-select");
         let id = report(&mut r, &root, "s1", &input("Selected"));
         let centre = |r: &Rig, key: Key| { let i = r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} is laid")).inner; (f64::from(i.x + i.w / 2), f64::from(i.y + i.h / 2)) };
-        let (tx, ty) = centre(&r, report_key(&id).child_text("time"));
+        let (tx, ty) = centre(&r, report_key("s1", &id).child_text("time"));
         let head = r.ui.laid.get(Key::from_text("report-head")).unwrap().rect;
         r.ui.event(InputEvent::PointerMove { x: tx, y: ty }, &mut r.cx);
         r.ui.event(InputEvent::PointerButton { x: tx, y: ty, button: 0x110, pressed: true }, &mut r.cx);
@@ -1180,7 +1184,7 @@ mod tests {
         let want = format!("Selected\n{}", when(&id));
         assert_eq!(r.cx.take_copies(), vec![(Board::Primary, want.clone())], "the release gives the primary selection");
         fn find(node: &Node, key: Key) -> Option<&Node> { if node.key == key { Some(node) } else { node.children.iter().find_map(|c| find(c, key)) } }
-        let title = find(&r.ui.root, title_key(&id).child_text("text")).expect("the title's leaf");
+        let title = find(&r.ui.root, title_key("s1", &id).child_text("text")).expect("the title's leaf");
         assert!(matches!(&title.kind, Kind::Leaf(Leaf::Text(s)) if s.caret.and_then(|c| c.selection).is_some()), "the title is drawn selected");
         let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
         for pressed in [true, false] {
@@ -1193,9 +1197,9 @@ mod tests {
         assert_eq!(items, [("Copy", true), ("Select All", true)], "the text's menu");
         r.ui.run_script(super::super::script::ScriptAction::MenuItem(0), &mut r.cx);
         assert_eq!(r.cx.take_copies(), vec![(Board::Clipboard, want)], "Copy copies it");
-        click(&mut r, report_key(&id).child_text("summary"));
+        click(&mut r, report_key("s1", &id).child_text("summary"));
         assert_eq!(r.ui.reports.select.selected(), None, "a click without a move takes the selection away");
-        click(&mut r, report_key(&id).child_text("summary"));
+        click(&mut r, report_key("s1", &id).child_text("summary"));
         assert_eq!(r.ui.reports.select.selected().as_deref(), Some("."), "the second click selects the word (the place is the text's end in the rig)");
     }
 
@@ -1218,10 +1222,10 @@ mod tests {
         r.ui.rebuild(&mut r.cx);
         assert_eq!(r.ui.ended_session(), Some("s1"), "the tab holds the ended session");
         assert!(laid(&r, button_key()) && !laid(&r, super::super::ask::button_key()), "its bar has «Reports» alone");
-        assert!(laid(&r, panel_key()) && laid(&r, report_key(&id)), "and the panel with the report");
+        assert!(laid(&r, panel_key()) && laid(&r, report_key("s1", &id)), "and the panel with the report");
         // (The held screen here is set by hand, without the session link that keeps it through the pointer's events: the
         // panel's owner takes the «×» by its key.)
-        assert_eq!(r.ui.report_click(remove_key(&id), &mut r.cx), Some(true));
+        assert_eq!(r.ui.report_click(remove_key("s1", &id), &mut r.cx), Some(true));
         r.ui.rebuild(&mut r.cx);
         assert_eq!(store::read_reports(&root, "s1").0.len(), 0, "«×» removes it");
         assert!(!laid(&r, button_key()), "no reports left: no button on the ended tab");
@@ -1246,12 +1250,12 @@ mod tests {
         assert_eq!(r.ui.ended_session(), Some("s1"), "the card stands for the ended session");
         assert!(laid(&r, Key::from_text("bar-name")) && laid(&r, button_key()) && !laid(&r, super::super::ask::button_key()), "its bar has «Reports» alone");
         // The panel opened for the session when the report came stays open beside the card; the button folds it and opens it.
-        assert!(laid(&r, panel_key()) && laid(&r, report_key(&id)), "the panel with the report beside the card");
+        assert!(laid(&r, panel_key()) && laid(&r, report_key("s1", &id)), "the panel with the report beside the card");
         click(&mut r, button_key());
         assert!(!laid(&r, panel_key()), "the button folds the panel");
         click(&mut r, button_key());
-        assert!(laid(&r, panel_key()) && laid(&r, report_key(&id)), "and opens it again");
-        assert_eq!(r.ui.report_click(remove_key(&id), &mut r.cx), Some(true));
+        assert!(laid(&r, panel_key()) && laid(&r, report_key("s1", &id)), "and opens it again");
+        assert_eq!(r.ui.report_click(remove_key("s1", &id), &mut r.cx), Some(true));
         r.ui.rebuild(&mut r.cx);
         assert!(!laid(&r, button_key()), "no reports left: no button over the card");
     }
@@ -1276,7 +1280,7 @@ mod tests {
         let laid_view = r.ui.laid.get(scroll_key()).unwrap();
         let at_end = laid_view.content_size.is_some_and(|c| r.ui.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default().y >= c.h - view.h - 1);
         assert!(band.y >= view.y && band.bottom() <= view.bottom() && (band.y <= view.y + 2 || at_end), "the Archive is brought up: {band:?} in {view:?}");
-        assert!(laid(&r, report_key(&r.ui.reports.nth("s1", 1).unwrap().id.clone())), "the older reports are unfolded under it");
+        assert!(laid(&r, report_key("s1", &r.ui.reports.nth("s1", 1).unwrap().id.clone())), "the older reports are unfolded under it");
     }
 
     /// Reports from a session of ANOTHER project: several at once are one toast that counts them, and its "Show", clicked
@@ -1303,7 +1307,7 @@ mod tests {
         r.ui.event(InputEvent::PointerMove { x: f64::from(button.x + button.w / 2), y: f64::from(button.y + button.h / 2) }, &mut r.cx);
         click(&mut r, toast_button_key());
         assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (1, Some(5)), "its project and its tab are shown");
-        assert!(laid(&r, panel_key()) && laid(&r, report_key(&third)), "the panel stands with its newest report");
+        assert!(laid(&r, panel_key()) && laid(&r, report_key("s5", &third)), "the panel stands with its newest report");
     }
 
     /// The reports of a session whose tab is closed stay under its id; the reader of the conversation it ran shows them,
@@ -1333,7 +1337,7 @@ mod tests {
         r.ui.state.bar_least = 500.0;
         r.ui.choose_session(7, &mut r.cx);
         assert!(laid(&r, Key::from_text("reader")), "the reader shows the conversation");
-        assert!(laid(&r, button_key()) && laid(&r, panel_key()) && laid(&r, title_key(&id)), "its session's reports stand beside it");
+        assert!(laid(&r, button_key()) && laid(&r, panel_key()) && laid(&r, title_key("gone-1", &id)), "its session's reports stand beside it");
         // Beside a reader the work area keeps what the reader's own bar needs (Resume, «Reports», ⋯), measured from its
         // nodes, not the last terminal's bar nor the plain `MIN_WORK`.
         let with_reports = r.ui.state.bar_least;
@@ -1358,8 +1362,12 @@ mod tests {
         model.sessions.extend([tab(9, "s9", None), tab(10, "s10", Some("c-10"))]);
         r.ui.apply_model(model, &mut r.cx);
         journal(&mut r, vec![("s9", Vec::new()), ("s10", vec![(std::time::UNIX_EPOCH, "c-10")])]);
-        let shell = report(&mut r, &root, "s9", &input("From a shell"));
-        let claude = report(&mut r, &root, "s10", &input("From Claude Code"));
+        // Both written in the same millisecond: the same id in two sessions (it failed now and then when the two writes
+        // fell into one millisecond: the two reports were one key in the panel).
+        let now = SystemTime::now();
+        let shell = report_at(&mut r, &root, "s9", &input("From a shell"), now);
+        let claude = report_at(&mut r, &root, "s10", &input("From Claude Code"), now);
+        assert_eq!(shell, claude, "one id in two sessions");
         r.ui.report_links();
         let dir = r.ui.model.projects.iter().find(|p| p.id == r.ui.model.sessions[0].project_id).unwrap().dir.to_string_lossy().into_owned();
         let origin = store::read_reports(&root, "s9").0[0].input.origin.clone();
@@ -1372,11 +1380,11 @@ mod tests {
         r.ui.choose_session(4, &mut r.cx);
         if !laid(&r, panel_key()) { assert_eq!(r.ui.report_click(button_key(), &mut r.cx), Some(true)); r.ui.rebuild(&mut r.cx); }
         assert!(laid(&r, panel_key()) && laid(&r, closed_key()), "the shell tab of the same project has the band");
-        assert!(!laid(&r, title_key(&shell)), "folded");
+        assert!(!laid(&r, title_key("s9", &shell)), "folded");
         assert_eq!(r.ui.report_click(closed_key(), &mut r.cx), Some(true));
         r.ui.rebuild(&mut r.cx);
-        assert!(laid(&r, title_key(&shell)) && !laid(&r, title_key(&claude)), "unfolded: the shell's report, not Claude Code's");
-        assert_eq!(r.ui.report_click(remove_key(&shell), &mut r.cx), Some(true));
+        assert!(laid(&r, title_key("s9", &shell)) && !laid(&r, title_key("s10", &claude)), "unfolded: the shell's report, not Claude Code's");
+        assert_eq!(r.ui.report_click(remove_key("s9", &shell), &mut r.cx), Some(true));
         r.ui.rebuild(&mut r.cx);
         assert!(store::read_reports(&root, "s9").0.is_empty() && !laid(&r, closed_key()), "«×» removes it, by its own session");
     }
@@ -1490,11 +1498,11 @@ mod tests {
             top.children.push(panel);
             let laid = rustam_tree::layout(&top, rustam_tree::SizePx { w: width as i32, h: 4000 }, 120, &Wide, &Default::default());
             let rect = |key: Key| laid.get(key).unwrap_or_else(|| panic!("{key:?} laid at {width}")).rect;
-            let (title, time) = (rect(title_key(&id).child_text("text")), rect(report_key(&id).child_text("time")));
+            let (title, time) = (rect(title_key("s1", &id).child_text("text")), rect(report_key("s1", &id).child_text("time")));
             assert!(title.h > 15, "at {width}: the title wraps ({title:?})");
             assert!(time.y >= title.y + title.h, "at {width}: the time {time:?} is under the title {title:?}");
             let edge = rect(panel_key());
-            let table = section_key(&id, 0).child_text("table");
+            let table = section_key("s1", &id, 0).child_text("table");
             let at = laid.index[&table];
             let under = |mut i: usize| loop { if i == at { break true; } match laid.items[i].parent { Some(p) => i = p, None => break false } };
             let inside: Vec<_> = laid.items.iter().enumerate().filter(|(n, i)| under(*n) && i.rect.w > 0).map(|(_, i)| i)
