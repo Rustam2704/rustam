@@ -209,7 +209,7 @@ fn report_command(source: &str, session: Option<String>, env: &impl Fn(&str) -> 
     // `CLAUDE_CODE_SESSION_ID`). The window completes the project.
     let own = env("RUSTAM_SESSION").is_some_and(|s| s.to_str() == Some(session.as_str()));
     let conversation = env("CLAUDE_CODE_SESSION_ID").and_then(|c| c.into_string().ok()).filter(|c| own && !c.trim().is_empty());
-    parsed.origin = Some(report::Origin { session: session.clone(), conversation, project: None, checked: false });
+    parsed.origin = Some(report::Origin { session: session.clone(), conversation, project: None, checked: false, rule: 0 });
     let root = report::report_root(env).map_err(|e| format!("report: {e}"))?;
     let id = report::write_report(&root, &session, &parsed, now).map_err(|e| format!("report: {}: {e}", root.join(&session).display()))?;
     print_id(&id, out)?;
@@ -433,7 +433,7 @@ mod tests {
         assert_eq!(reports.len(), 1);
         assert_eq!((reports[0].id.as_str(), reports[0].input.title.as_str(), reports[0].input.sections[0].list.len(), reports[0].read),
             ("1700000000000-000", "Night", 2, false));
-        assert_eq!(reports[0].input.origin, Some(report::Origin { session: "sess1".into(), conversation: Some("conv-1".into()), project: None, checked: false }),
+        assert_eq!(reports[0].input.origin, Some(report::Origin { session: "sess1".into(), conversation: Some("conv-1".into()), project: None, checked: false, rule: 0 }),
             "the file says which session and which Claude Code conversation wrote it, whatever the input said");
         let mut out = Vec::new();
         assert_eq!(report_command("-", None, &env(Some("sess1")), &mut &json[..], &mut out, now), Ok(0));

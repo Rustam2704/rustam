@@ -1967,7 +1967,7 @@ mod ui_tests {
     fn row_of(ui: &Ui, id: u64) -> Option<&crate::ui::model::SessionRow> { ui.model.sessions.iter().find(|s| s.id == id) }
     fn record(claude: Option<&str>, ended: Option<&str>, code: Option<i32>, alive: &[&str]) -> SessionRecord {
         SessionRecord { id: "n1".into(), started: Some(SystemTime::UNIX_EPOCH + StdDuration::from_secs(1000)), program: Some("claude".into()), cwd: None, launch_name: None, pid: Some(5),
-            claude_session_id: claude.map(String::from),
+            claude_session_id: claude.map(String::from), claude_sessions: claude.map(|c| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(1000), c.to_owned())).into_iter().collect(),
             state: code.map(|c| ProgramState::Exited { code: Some(c), signal: None }),
             alive: (!alive.is_empty()).then(|| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(1500), Alive { time: "t".into(), processes: alive.iter().map(|n| Process { pid: 9, comm: (*n).into(), detached: false, ..Default::default() }).collect(), agents: Agents::default() })),
             ended: ended.map(|r| (SystemTime::UNIX_EPOCH + StdDuration::from_secs(2000), r.to_string())),

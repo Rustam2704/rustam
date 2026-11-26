@@ -1306,7 +1306,7 @@ impl Ui {
                 // The conversation the session ran, as the session itself journaled it when it learned it: the reader of
                 // that conversation finds the session's reports by it (`report.rs`).
                 let known = record.as_ref().ok().and_then(Option::as_ref);
-                if self.reports.learn(id, known.and_then(|r| r.claude_session_id.clone()), known.and_then(|r| r.cwd.clone())) { out.changed = true; }
+                if self.reports.learn(id, known) { out.changed = true; }
                 if let Some(dead) = self.link.dead.iter_mut().find(|d| d.tab.session == *id && d.record.is_none()) {
                     dead.record = Some(record.clone());
                     let (conversation, can_resume) = (dead.resume_id(), dead.can_resume(&self.settings.claude_bin));
@@ -2012,7 +2012,7 @@ mod tests {
         // The card carries the last screen of the journal's record, and none when the record has none.
         let mut with = Dead { tab: dead.tab.clone(), record: None, ended: true, font_scale: 1.5 };
         assert!(with.card("claude").screen.is_none(), "no record yet");
-        let record = SessionRecord { id: "t-live".into(), started: None, program: None, cwd: None, launch_name: None, pid: None, claude_session_id: None, state: None, alive: None, ended: None, last_screen: Some(rustam_client::journal::LastScreen { cols: 80, rows: 24, bytes: b"boom".to_vec() }) };
+        let record = SessionRecord { id: "t-live".into(), started: None, program: None, cwd: None, launch_name: None, pid: None, claude_session_id: None, claude_sessions: Vec::new(), state: None, alive: None, ended: None, last_screen: Some(rustam_client::journal::LastScreen { cols: 80, rows: 24, bytes: b"boom".to_vec() }) };
         with.record = Some(Ok(Some(record.clone())));
         let named = with.card("claude").screen.expect("the card names the screen");
         assert_eq!((named.screen.cols, named.screen.rows, &named.screen.bytes[..]), (80, 24, &b"boom"[..]));
