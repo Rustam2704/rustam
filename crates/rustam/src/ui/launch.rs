@@ -17,7 +17,7 @@
 //!   Their rows and cards are made from this list (`inject_dead`) every time the model is shown, so the model that
 //!   comes from the data never has to know about them. A dead tab whose conversation the store has (its transcript
 //!   file was found) gets no card: the stored row of that conversation stands for it and opens the reader.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -46,7 +46,18 @@ const MIN_WINDOW: [u32; 2] = [640, 400];
 
 /// The calls to the outside world, replaceable in tests.
 pub struct Hooks { pub plugin: PluginFn, pub start: StartFn, pub journal: JournalFn, pub send: Option<SendFn>, pub stop: StopFn, pub spawn: SpawnFn, pub reference: super::conversation::ReferenceFn, pub focus: FocusFn, pub pick: super::picker::PickFn, pub continued: super::conversation::ContinueFn,
-    pub reconnect: Option<ReconnectFn> }
+    pub reconnect: Option<ReconnectFn>, pub rename_live: RenameLiveFn }
+/// Give a running Claude Code a new name over its messaging socket (`rustam_data::peer`): the socket, the folder of its
+/// session records (its key file), its pid and the name. The window's own copy has the name already; Claude Code takes
+/// it in its session file, transcript, `/status` and `--resume` list. On a worker: a failure is written to the log, and
+/// the name still reaches Claude Code with the next "Resume" (`--name`).
+pub type RenameLiveFn = Box<dyn FnMut(PathBuf, PathBuf, u32, String)>;
+fn rename_live_on_worker(socket: PathBuf, sessions: PathBuf, pid: u32, name: String) {
+    std::thread::spawn(move || {
+        let key = rustam_data::peer::key_for(&sessions, pid);
+        if let Err(error) = rustam_data::peer::rename_live(&socket, key.as_deref(), &name) { eprintln!("rustam: rename of the running Claude Code {pid}: {error}"); }
+    });
+}
 /// Attach this window's observer to a session once more (one try); `None` uses the window's own session connections (`Data`).
 pub type ReconnectFn = Box<dyn FnMut(&str) -> Result<(), String>>;
 /// Bring the window of a foreign terminal forward: takes the process and its ancestors (the terminal is one of them).
@@ -78,6 +89,7 @@ impl Default for Hooks {
             focus: Box::new(rustam_client::focus::activate_window_for),
             pick: Box::new(super::picker::portal_pick),
             reconnect: None,
+            rename_live: Box::new(rename_live_on_worker),
             spawn: Box::new(|handle, command| match handle { Some(handle) => rustam_data::sys::proc::spawn_detached(handle, command), None => Err(io::Error::other("the window is not attached to its loop")) }) }
     }
 }
@@ -246,6 +258,8 @@ impl Link {
     }
     #[cfg(test)]
     pub fn dead_sessions(&self) -> Vec<&str> { self.dead.iter().map(|d| d.tab.session.as_str()).collect() }
+    /// The conversation the dead tab `session` ran (its journal's last, else the file's): what its card's "Rename…" names.
+    pub(super) fn dead_conversation(&self, session: &str) -> Option<String> { self.dead.iter().find(|d| d.tab.session == session).and_then(Dead::resume_id) }
 }
 /// The stored row of a conversation in a project, when the store has its transcript: what the reader of the work area reads.
 fn reader_row<'a>(model: &'a Model, project_id: u64, conversation: &str) -> Option<&'a SessionRow> {
@@ -279,13 +293,23 @@ impl Ui {
             .is_some_and(|program| tab_runs_claude(&program, &self.settings.claude_bin));
         claude && self.plugin_there()
     }
-    /// Whether the input-redo plugin is in the hub's data folder: the last launch's answer (`take_trusts`), else asked of
-    /// the hook once (the first node of a Claude tab before any launch).
+    /// Whether the input-redo plugin is in the hub's data folder: the last launch's answer (`take_trusts`), else the
+    /// answer of its own check. The check compares and writes files, so it is asked of the trust's worker (the first node
+    /// of a Claude tab before any launch) and the node is told when it answers (`take_plugin`); until then: not there.
     fn plugin_there(&mut self) -> bool {
         if let Some(there) = self.link.plugin_there { return there; }
-        let there = (self.link.hooks.plugin)().is_some();
-        self.link.plugin_there = Some(there);
-        there
+        self.link.trusts.ask_plugin(self.link.hooks.plugin.clone());
+        // Without the loop (tests, a window whose channel did not come up) the answer is in already.
+        if let Some(plugin) = self.link.trusts.take_plugin() { self.link.plugin_there = Some(plugin.is_some()); }
+        self.link.plugin_there.unwrap_or(false)
+    }
+    /// The answer of the plugin's own check: the node of a Claude tab shown meanwhile takes the redo key now.
+    pub(super) fn take_plugin(&mut self, cx: &mut Cx) {
+        let Some(plugin) = self.link.trusts.take_plugin() else { return };
+        self.link.plugin_there = Some(plugin.is_some());
+        let Some(session) = self.pane.as_ref().map(|open| open.session.clone()) else { return };
+        let redo = self.redo_for(&session);
+        self.with_pane(cx, |pane, _| pane.set_redo(redo));
     }
     /// Open the window's state file (live mode only): the sections come back folded as they were left.
     pub fn open_state(&mut self, path: PathBuf) {
@@ -381,8 +405,12 @@ impl Ui {
                     time: String::new(), terminal: None, card: None, own: None, transcript: live.transcript.clone(), claude: Some(c.to_string()), foreign_pid: None });
                 if let Some(reader) = reader { model.readers.insert(reader.id); model.sessions.push(reader); continue; }
             }
-            model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name: dead.tab.launch_name.clone(), subtitle: super::data::ENDED.into(),
-                live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(dead.card(&self.settings.claude_bin)), own: None, transcript: None, claude: None, foreign_pid: None });
+            // The card of a tab whose program ended is named as its conversation, by the one rule (a "Rename…" of it, a
+            // `/rename` in Claude Code), else by the name the tab was started with.
+            let name = self.data.as_ref().map_or_else(|| dead.tab.launch_name.clone(), |data| data.tab_name(conversation.as_deref(), &dead.tab.launch_name));
+            let card = Card { title: name.clone(), ..dead.card(&self.settings.claude_bin) };
+            model.sessions.push(SessionRow { id: stable_id(&dead.tab.session), project_id: project.id, name, subtitle: super::data::ENDED.into(),
+                live: true, status: Status::Gone, time: String::new(), terminal: None, card: Some(card), own: None, transcript: None, claude: None, foreign_pid: None });
         }
         self.order_tabs(model);
     }
@@ -489,11 +517,23 @@ impl Ui {
         let attached = |session: &str| self.link.store.as_ref().is_some_and(|s| s.state().tabs.iter().any(|t| t.session == session && t.kind == TabKind::Attach && attached_job(&t.program) == Some(job)));
         self.model.sessions.iter().filter(|r| !super::view::ended(r)).filter_map(|r| r.terminal.as_deref()).find(|t| attached(t)).map(str::to_string)
     }
-    /// The dead list changed without a new model: the shown one gets the new rows.
+    /// The dead list changed without a new model: the shown one gets the new rows (a model made again, when the names
+    /// of the tabs changed with it: the rows of their conversations are named by them, `sync_tab_names`).
     pub fn reinject_dead(&mut self) {
-        let mut model = std::mem::take(&mut self.model);
+        let mut model = match (self.sync_tab_names(), self.data.as_ref()) {
+            (true, Some(data)) if !self.model.loading => data.model_now(),
+            _ => std::mem::take(&mut self.model),
+        };
         self.inject_dead(&mut model);
         self.model = model;
+    }
+    /// The data's copy of the names the tabs of the file were started with, by their conversations
+    /// (`World::set_tab_names`): whether it changed. A conversation in several tabs takes the name of the last.
+    pub(super) fn sync_tab_names(&mut self) -> bool {
+        let names: BTreeMap<String, String> = self.link.store.as_ref().map(|s| s.state().tabs.iter()
+            .filter(|t| !t.launch_name.trim().is_empty())
+            .filter_map(|t| t.claude_session_id.clone().map(|c| (c, t.launch_name.clone()))).collect()).unwrap_or_default();
+        self.data.as_mut().is_some_and(|data| data.set_tab_names(names))
     }
     /// What the last command from another launch could not do (cleared by the next command).
     pub(super) fn set_command_note(&mut self, note: Option<String>) { self.link.notes.command = note; self.refresh_note(); }
@@ -963,12 +1003,12 @@ impl Ui {
         self.link.notes.launch = None;
         // Claude Code is the program of the settings (`claude_bin`), whatever its file is called.
         let is_claude = program.first().is_some_and(|p| *p == self.settings.claude_bin);
-        // A resumed conversation is started by the name the hub knows it by, over the name its dead tab was started by
-        // ("Rename…" over the transcript of a dead tab, then "Resume"), and Claude Code is given that name (`rename`),
-        // else its own older name comes back with it. A new session, a branch and a conversation without a hub name take
+        // A resumed conversation is started by the name the owner gave it last (`Data::given_name`: "Rename…" here, or a
+        // `/rename` in Claude Code after it), over the name its dead tab was started by, and Claude Code is given that
+        // name (`rename`), else its own older name comes back with it. A new session, a branch and a conversation never named take
         // the given name or the folder's next one. Counted, not spent: the folder's counter goes on only when a new
         // session is up (`record_started`).
-        let known = resume.as_deref().filter(|_| !fork).and_then(|id| self.data.as_ref()?.session_names().get(id).cloned());
+        let known = resume.as_deref().filter(|_| !fork).and_then(|id| self.data.as_ref()?.given_name(id));
         let rename = known.is_some();
         let launch_name = known.or(launch_name).unwrap_or_else(|| self.next_launch_name(&dir));
         let kind = if fork { TabKind::Fork } else if resume.is_some() { TabKind::Resume } else if program.get(1).is_some_and(|a| a == "attach") { TabKind::Attach } else { TabKind::New };
@@ -2183,5 +2223,29 @@ mod tests {
         assert_ne!(*seen.lock().unwrap(), Some(std::thread::current().id()), "checked by the worker");
         assert!(seen.lock().unwrap().is_some());
         assert_eq!(starts.borrow()[0].plugin_dirs, [PathBuf::from("/p")]);
+    }
+    /// The node of a Claude tab shown before any start (the window's first frames) does not check the plugin's files on
+    /// the window's thread: the trust's worker checks them once, and the node takes the redo key when it answers.
+    #[test]
+    fn the_node_of_a_claude_tab_before_any_start_gets_the_plugin_from_the_worker() {
+        let (mut ui, mut cx, _starts, _path) = window("p-perf-plugin", |w| { w.selected_tab.insert(P.into(), "t-live".into()); });
+        let mut loop_ = calloop::EventLoop::<()>::try_new().unwrap();
+        ui.link.trusts.attach(&loop_.handle());
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let on = seen.clone();
+        ui.link.hooks.plugin = Arc::new(move || { on.lock().unwrap().push(std::thread::current().id()); Some(PathBuf::from("/p")) });
+        // the node is made again as at the start: nothing checked yet
+        ui.link.plugin_there = None;
+        if let Some(open) = ui.pane.as_mut() { open.pane.set_redo(false); }
+        assert!(ui.pane.as_ref().is_some_and(|open| open.session == "t-live"), "the live Claude tab is shown");
+        assert!(!ui.redo_for("t-live") && !ui.redo_for("t-live"), "not known yet: no redo key meanwhile");
+        loop_.dispatch(Some(Duration::from_secs(10)), &mut ()).unwrap();
+        ui.take_plugin(&mut cx);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "checked once: {seen:?}");
+        assert_ne!(seen[0], std::thread::current().id(), "checked by the worker");
+        assert_eq!(ui.link.plugin_there, Some(true));
+        assert!(ui.pane.as_ref().is_some_and(|open| open.pane.redo()), "the shown node takes the redo key with the answer");
+        assert!(ui.redo_for("t-live"));
     }
 }

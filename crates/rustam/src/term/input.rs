@@ -7,6 +7,12 @@ use crate::app::Rect;
 /// Lines of history for one wheel step.
 pub const HISTORY_LINES_PER_STEP: i32 = 3;
 
+/// How far one wheel step moves the history, device px, for rows `cell_h` device px high: the window's every other scroll
+/// moves as far for a step (`ui::node_host::WheelStep`).
+pub fn wheel_step_px(cell_h: u32) -> f64 {
+    f64::from(HISTORY_LINES_PER_STEP) * f64::from(cell_h.max(1))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WheelPlan {
     /// The program asked for the mouse: report each step.

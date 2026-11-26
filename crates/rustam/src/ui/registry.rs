@@ -374,6 +374,10 @@ impl Gate {
 impl Ui {
     /// Whether the registry may be written (the controls are dimmed when it may not).
     pub(super) fn registry_writable(&self) -> bool { self.registry.why_off().is_none() }
+    /// The last load found the registry file unreadable (`Model::registry_unreadable`, shown as the note with "Set
+    /// aside…"): the store refuses every write until the file is fixed or set aside, so the window's own writes (the
+    /// home folder at start, the counter of names) are not made.
+    fn registry_unreadable(&self) -> bool { self.model.registry_unreadable.is_some() }
     /// A call of the registry; an error is shown as a message "Could not save the {what}: …".
     pub(super) fn registry_write(&mut self, what: &str, cx: &mut Cx, call: impl FnOnce(&mut dyn Sink) -> io::Result<()>) -> bool {
         self.registry_call(&format!("Could not save the {what}"), cx, call)
@@ -394,13 +398,16 @@ impl Ui {
     /// While the registry is on a worker, the home folder waits for it (`take_registry` does this again then). The
     /// registration reads the store for a folder it does not list, so it is a call on the registry's worker, as every
     /// other write; its answer is `home_registered`.
+    /// A registry file that could not be read is not written (the store refuses it, `registry_unreadable`): the folder is
+    /// not asked for, so the refusal does not come back as a message over the note that already says the file is
+    /// unreadable and offers "Set aside…".
     pub(super) fn start_home(&mut self, home: &Path, restored: bool, cx: &mut Cx) {
         let listed = self.model.projects.iter().find(|p| p.dir == home).map(|p| p.id);
         if listed.is_none() && self.registry.reading() { self.registry.home = Some((home.to_path_buf(), restored)); return; }
         match listed {
             Some(_) if restored => {}
             Some(id) => { self.reselect(cx, |s| s.project = id); }
-            None if !self.registry_writable() => {}
+            None if !self.registry_writable() || self.registry_unreadable() => {}
             None => {
                 let (dir, select) = (home.to_path_buf(), (!restored).then_some(self.state.selected_project));
                 let call = move |sink: &mut dyn Sink| { let result = sink.touch_opened(&dir).map_err(|e| e.to_string()); Done::Homed { dir, select, result } };
@@ -426,9 +433,10 @@ impl Ui {
     /// names in the registry goes on, as the old hub's `record_started_name` after a start. The write is a call on the
     /// registry's worker like every other; the changed file brings the new counter back with the window's next load.
     /// While the registry is away the start waits in the gate and is written when it is back (`take_registry`). A
-    /// window without the right to write names its sessions by the same rule and writes nothing.
+    /// window without the right to write names its sessions by the same rule and writes nothing; so does a window whose
+    /// registry file could not be read (the store refuses the write, and the note already says why).
     pub(super) fn record_started(&mut self, cwd: PathBuf, name: String, cx: &mut Cx) {
-        if !self.registry.may_write() { return; }
+        if !self.registry.may_write() || self.registry_unreadable() { return; }
         let (dir, named) = (cwd.clone(), name.clone());
         let call = move |sink: &mut dyn Sink| Done::Counted { result: sink.record_started_name(&dir, &named).map_err(|e| e.to_string()) };
         match self.registry.run_call(call) {
@@ -637,6 +645,34 @@ pub(in crate::ui) mod tests {
         assert!(!r.ui.registry.reading());
         assert_eq!(*slow.log.lock().unwrap(), [format!("home {}", home.display())], "registered by the worker");
         assert_eq!(r.ui.new_project.want.as_ref().map(|w| (w.dir.clone(), w.from)), Some((home, selected)), "selected when its model comes");
+    }
+    /// RU-109: with a registry file that could not be read, the note says so and offers "Set aside…"; the window's own
+    /// writes (the home folder at start, the counter of a started session's name) are not sent to the store, which
+    /// refuses them ("projects.json cannot be read …; nothing is written"), so no message of that refusal comes over the
+    /// note. Before, the home folder's registration went and its refusal was a red toast saying the same as the note.
+    #[test]
+    fn an_unreadable_registry_is_told_by_the_note_alone_and_the_window_writes_nothing_of_its_own() {
+        let mut r = rig("ru109-unreadable");
+        let (mut gate, slow) = slow_gate();
+        gate.start();
+        r.ui.registry = gate;
+        r.ui.model.registry_unreadable = Some("key must be a string at line 1 column 3".into());
+        r.ui.model.note = Some("Could not read the registry: key must be a string at line 1 column 3".into());
+        let home = r.dir.join("home-ru109");
+        r.ui.start_home(&home, false, &mut r.cx);
+        slow.release.send(()).unwrap();
+        slow.back(&mut r);
+        assert!(!r.ui.registry.reading(), "nothing went to the worker after the opening");
+        r.ui.record_started(r.dir.join("work"), "work-2".into(), &mut r.cx);
+        assert!(slow.log.lock().unwrap().is_empty(), "no write was asked of the store: {:?}", slow.log.lock().unwrap());
+        assert!(!r.ui.toasts.is_shown(), "no message over the note: {:?}", r.ui.toasts.current());
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(rustam_tree::Key::from_text(super::super::view::REGISTRY_ASIDE)).is_some(), "the note with its way out stays");
+        // The file set aside (the next load reads it fine): the counter is written again.
+        r.ui.model.registry_unreadable = None;
+        r.ui.record_started(r.dir.join("work"), "work-3".into(), &mut r.cx);
+        slow.back(&mut r);
+        assert_eq!(*slow.log.lock().unwrap(), [format!("count {} work-3", r.dir.join("work").display())]);
     }
     /// The first start: the registry is not opened yet when the home folder is asked for (nothing has started it), and the
     /// call itself sends it to its worker. That is no failure: no message, and the folder is registered when it is back.

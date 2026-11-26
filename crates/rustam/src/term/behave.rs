@@ -647,6 +647,10 @@ impl Pane {
     pub fn set_redo(&mut self, redo: bool) {
         self.redo = redo;
     }
+    #[cfg(test)]
+    pub fn redo(&self) -> bool {
+        self.redo
+    }
 
     // ---- mouse ----
 

@@ -11,9 +11,13 @@ pub type Work = Arc<dyn Fn(&Path) -> io::Result<bool> + Send + Sync>;
 /// input-redo plugin when it is there (checked and written by the same worker: `launch::plugin_hook`).
 pub struct Answer { pub number: u64, pub dir: PathBuf, pub result: io::Result<bool>, pub plugin: Option<PathBuf> }
 /// The owner of the trust writes on their way: the channel their answers come back by, and those not taken yet.
-pub struct Trusts { inbox: Rc<RefCell<VecDeque<Answer>>>, tx: Option<channel::Sender<Answer>>, pub work: Work }
+/// The same worker answers the input-redo plugin's own check (`ask_plugin`: the node of a Claude tab shown before any
+/// start), on a channel of its own; `plugin_asked`: a check is on its way (it is asked once until it answers).
+pub struct Trusts { inbox: Rc<RefCell<VecDeque<Answer>>>, tx: Option<channel::Sender<Answer>>, pub work: Work,
+    plugin_inbox: Rc<RefCell<VecDeque<Option<PathBuf>>>>, plugin_tx: Option<channel::Sender<Option<PathBuf>>>, plugin_asked: bool }
 impl Default for Trusts {
-    fn default() -> Self { Self { inbox: Rc::default(), tx: None, work: Arc::new(|_| Err(io::Error::other("the window has no folders for the trust"))) } }
+    fn default() -> Self { Self { inbox: Rc::default(), tx: None, work: Arc::new(|_| Err(io::Error::other("the window has no folders for the trust"))),
+        plugin_inbox: Rc::default(), plugin_tx: None, plugin_asked: false } }
 }
 /// The window's work: the trust is written in the `claude_json` of its folders.
 #[cfg(not(test))]
@@ -30,6 +34,30 @@ impl Trusts {
             Ok(_) => self.tx = Some(tx),
             Err(error) => eprintln!("rustam: trust channel: {error}"),
         }
+        let (tx, rx) = channel::channel();
+        let inbox = self.plugin_inbox.clone();
+        match handle.insert_source(rx, move |event, _, _| { if let channel::Event::Msg(answer) = event { inbox.borrow_mut().push_back(answer); } }) {
+            Ok(_) => self.plugin_tx = Some(tx),
+            Err(error) => eprintln!("rustam: plugin channel: {error}"),
+        }
+    }
+    /// Check (and, for a window that may write, write) the input-redo plugin's files on a worker; the answer comes as
+    /// `take_plugin`. Asked once until it answers. Before the window joins its loop (tests) it is checked now and its
+    /// answer waits in the inbox all the same.
+    pub fn ask_plugin(&mut self, plugin: super::launch::PluginFn) {
+        if self.plugin_asked { return; }
+        self.plugin_asked = true;
+        let check = move || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plugin())).unwrap_or(None);
+        match self.plugin_tx.clone() {
+            Some(tx) => { std::thread::spawn(move || { let _ = tx.send(check()); }); }
+            None => self.plugin_inbox.borrow_mut().push_back(check()),
+        }
+    }
+    /// The answer of the plugin's check that came: its folder when it is there.
+    pub fn take_plugin(&mut self) -> Option<Option<PathBuf>> {
+        let answer = self.plugin_inbox.borrow_mut().pop_front()?;
+        self.plugin_asked = false;
+        Some(answer)
     }
     /// Write the trust of `dir`; its answer comes as `take`. With the loop the write is on a worker thread; before the
     /// window joins its loop (tests) it is written now and its answer waits in the inbox all the same, for the loop's

@@ -454,6 +454,48 @@ fn the_reset_column_is_the_time_of_the_reset_and_a_sections_line_stands_under_it
     assert!(line.y > title.y);
 }
 #[test]
+fn the_open_window_rewrites_a_reset_label_at_the_exact_moment_it_reads_otherwise() {
+    let (mut ui, mut cx) = rig();
+    let t0 = Instant::now();
+    let wall = chrono::Local::now();
+    ui.usage.set_clock(t0, wall);
+    let mut week = pool(CLAUDE_WEEK, "Week", 40.0, None);
+    // a day and ten minutes away: the weekday now, `HH:MM` from ten minutes on
+    let at = wall + chrono::Duration::hours(24) + chrono::Duration::minutes(10);
+    week.resets_at = Some(at);
+    ui.usage.finish(Source::Claude, Ok(vec![week]), t0);
+    assert!(ui.usage.due().is_none(), "a closed window holds no time");
+    assert!(ui.usage.open_window(t0));
+    ui.rebuild(&mut cx);
+    let (day, time) = (at.format("%a").to_string(), at.format("%H:%M").to_string());
+    assert!(has(&ui, &day) && !has(&ui, &time), "{:?}", shown(&ui));
+    let due = t0 + Duration::from_secs(600) + Duration::from_nanos(1);
+    assert_eq!((ui.usage.due(), ui.due()), (Some(due), Some(due)), "the one exact moment, handed to the loop's slot");
+    ui.timer(due - Duration::from_nanos(1), &mut cx);
+    assert!(has(&ui, &day), "nothing before its time");
+    ui.timer(due, &mut cx);
+    assert!(has(&ui, &time) && !has(&ui, &day), "the label changed while the window is open: {:?}", shown(&ui));
+    // RU-105 (2): the next moment is the reset itself; when it passes the window reads Claude again instead of keeping
+    // a reset that is over.
+    let reset = t0 + Duration::from_secs(24 * 3600 + 600);
+    assert_eq!(ui.usage.due(), Some(reset), "the reset is the next exact moment");
+    let asked = ui.usage.asked.len();
+    ui.timer(reset - Duration::from_nanos(1), &mut cx);
+    assert_eq!(ui.usage.asked.len(), asked, "nothing read before the reset");
+    ui.timer(reset, &mut cx);
+    assert_eq!(ui.usage.asked[asked..], [Source::Claude], "the reset passed: Claude is read again at once");
+    ui.usage.finish(Source::Claude, Ok(vec![pool(CLAUDE_WEEK, "Week", 0.0, None)]), reset);
+    assert!(ui.usage.due().is_none_or(|due| due > reset), "a passed reset asks no time again");
+    ui.usage.close();
+    let mut week = pool(CLAUDE_WEEK, "Week", 40.0, None);
+    week.resets_at = Some(at);
+    ui.usage.finish(Source::Claude, Ok(vec![week]), t0);
+    ui.usage.open_window(t0);
+    assert_eq!(ui.usage.due(), Some(due), "opened again: the time is taken from what is shown");
+    ui.usage.close();
+    assert!(ui.usage.due().is_none());
+}
+#[test]
 fn the_ring_reads_claude_every_five_minutes_on_one_time_of_its_own() {
     let (mut ui, mut cx) = rig();
     let five = Duration::from_secs(300);

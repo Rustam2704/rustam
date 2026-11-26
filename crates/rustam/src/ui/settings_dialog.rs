@@ -357,7 +357,9 @@ impl super::Ui {
     /// The script's `settings-prompt N`: the page (opened when it is not) with the keyboard in the field of prompt `N`.
     pub(super) fn script_settings_prompt(&mut self, k: usize, cx: &mut crate::app::Cx) {
         if !matches!(self.dialog, Some(Dialog::Settings(_))) { self.open_settings(cx); }
+        let before = self.dialog.as_ref().and_then(Dialog::focused_node);
         if let Some(dialog) = self.dialog.as_mut() && dialog.focus_field(k) { self.rebuild(cx); }
+        self.dialog_reveal(before, cx);
     }
     /// The page closed with `texts` in its prompt fields (in `Prompt::ALL` order): the settings take them, and a window
     /// that reads the hub's data and may change it writes them into its `config.toml` (`save_prompts`: only their keys).
@@ -491,6 +493,38 @@ mod tests {
         let mut cx = Cx::default();
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         (ui, cx)
+    }
+    /// RU-109 (8): in a low window the Prompts fields are below the page's view; Tab (and the script's `settings-prompt`)
+    /// giving one the keyboard scrolls the page so the field stands whole in view.
+    #[test]
+    fn a_prompt_field_that_takes_the_keyboard_comes_into_the_pages_view() {
+        use crate::ui::dialog::{field_n_key, scroll_key};
+        let (mut ui, mut cx) = rig(None);
+        ui.resize(Size { w: 1405, h: 400 }, 120, &mut cx);
+        ui.open_settings(&mut cx);
+        let view = |ui: &Ui| ui.laid.get(scroll_key()).unwrap().inner;
+        let whole = |ui: &Ui, key: Key| { let (r, v) = (ui.laid.get(key).unwrap().rect, view(ui)); r.y >= v.y && r.y + r.h <= v.y + v.h };
+        let last = Prompt::ALL.len() - 1;
+        assert!(!whole(&ui, field_n_key(last)), "the last prompt is below the view at first: {:?} in {:?}", ui.laid.get(field_n_key(last)).unwrap().rect, view(&ui));
+        let tab = |ui: &mut Ui, cx: &mut Cx, raw: u32| ui.event(InputEvent::Key { raw, keysym: 0xff09, unshifted: 0xff09, base: 0xff09, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false }, cx);
+        let mut raw = 30;
+        while !matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.field_focus() == Some(last)) {
+            raw += 1;
+            assert!(raw < 60, "Tab reaches the last prompt");
+            tab(&mut ui, &mut cx, raw);
+        }
+        assert!(whole(&ui, field_n_key(last)), "Tab into the field brought it into view");
+        // The owner scrolls back up: the field keeps the keyboard and the page stays where he left it.
+        ui.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset::default());
+        ui.rebuild(&mut cx);
+        ui.event(InputEvent::Key { raw: 70, keysym: 'a' as u32, unshifted: 'a' as u32, base: 'a' as u32, keypad: false, text: Some("a".into()), mods: Default::default(), pressed: true, repeat: false }, &mut cx);
+        assert_eq!(ui.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default().y, 0, "only a move of the keyboard scrolls");
+        // The script's step does the same.
+        ui.run_script(parse_script("settings-prompt 0").unwrap().remove(0), &mut cx);
+        ui.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset::default());
+        ui.rebuild(&mut cx);
+        ui.run_script(parse_script(&format!("settings-prompt {last}")).unwrap().remove(0), &mut cx);
+        assert!(whole(&ui, field_n_key(last)), "settings-prompt brings its field into view");
     }
     /// The page is a dialog window of the old hub's: it stands in the middle of the window (it stood on the window's bottom
     /// edge: placed below a point at 3/10 of the height, it did not fit there and was pushed up to the edge); in a low

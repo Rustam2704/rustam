@@ -396,10 +396,14 @@ fn bar(c: &Controls) -> Node {
     n.children.push(lead_clip);
     // The old hub's session actions are a menu button with the theme's `view-more-symbolic` alone (`transcript_page.rs:41`).
     let actions = icon(button(actions_key(), "⋯", 32.0, false, true), "view-more-symbolic", "Session actions");
-    if c.narrow {
+    // A narrow page keeps ⋯ instead of the search; while the search has the keyboard (Ctrl+F) the field takes the whole
+    // bar (Resume, the buttons and ⋯ give way: beside them it would be too narrow to show a letter), so the keys are typed
+    // where they show. Esc gives the bar back as it was.
+    if c.narrow && !searching {
         n.children.push(actions);
         return n;
     }
+    if c.narrow { n.children.clear(); }
     let mut field = Node::new(find_key(), Kind::Row);
     field.size.w = fill(); field.size.h = fixed(32.0);
     field.flex.align = Align::Center;
@@ -432,6 +436,7 @@ fn bar(c: &Controls) -> Node {
         field.children.push(clear);
     }
     n.children.push(field);
+    if c.narrow { return n; }
     // The counter's room is kept while there is no query: the first typed letter does not narrow the field under the
     // caret. Wide enough for "1082 of 1090" (a long conversation's counts).
     let mut count = match counter {
@@ -577,6 +582,30 @@ mod tests {
         assert!(ui.laid.get(find_key()).is_none() && ui.laid.get(Key::from_text("reader-count-clip")).is_none(), "no search field and no counter");
         let actions = ui.laid.get(actions_key()).filter(|item| !item.culled).expect("the session actions stay").rect;
         assert!(actions.right() <= page.right(), "⋯ inside the page: {actions:?} in {page:?}");
+    }
+    /// RU-112 (5): Ctrl+F in a narrow page brings the hidden search field in place of ⋯ with the keyboard in it, the typed
+    /// text shows in it; Esc gives the place back to ⋯.
+    #[test]
+    fn ctrl_f_in_a_narrow_page_shows_the_field_in_place_of_the_actions_and_esc_takes_it_back() {
+        use crate::ui::Side;
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        ui.run_script(ScriptAction::DragDivider(Side::Projects, 800.0), &mut cx);
+        ui.run_script(ScriptAction::DragDivider(Side::Sessions, 800.0), &mut cx);
+        assert!(ui.state.work_width_px() <= 260, "a narrow page");
+        let page = ui.laid.get(Key::from_text("reader")).unwrap().rect;
+        assert!(ui.laid.get(find_key()).is_none() && ui.laid.get(actions_key()).is_some(), "narrow: ⋯, no field");
+        chord(&mut ui, &mut cx, 'f', false);
+        assert_eq!(ui.reader.focus(), Focus::Search);
+        type_in(&mut ui, &mut cx, "ab");
+        let field = ui.laid.get(find_key()).filter(|item| !item.culled).expect("the field shows while it has the keyboard").rect;
+        assert!(field.right() <= page.right() && field.w >= 120, "the field takes the bar, inside the page: {field:?} in {page:?}");
+        assert!(ui.laid.get(actions_key()).is_none() && ui.laid.get(resume_key()).is_none(), "in place of ⋯ and Resume");
+        let typed = ui.laid.get(find_text_key()).expect("the field's text");
+        assert!(typed.rect.w > 0, "the typed text is in the shown field: {:?} in {field:?}", typed.rect);
+        press(&mut ui, &mut cx, 0xff1b, false);
+        assert_eq!(ui.reader.focus(), Focus::Text);
+        assert!(ui.laid.get(find_key()).is_none() && ui.laid.get(actions_key()).is_some(), "Esc: ⋯ again, as before Ctrl+F");
     }
     /// A page of 400 px keeps the first buttons and the session actions.
     #[test]
@@ -896,14 +925,29 @@ mod tests {
         ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts, 120), &marks);
         let (mut events, mut paints, mut areas) = (Vec::new(), Vec::new(), Vec::new());
         for _ in 0..50 {
+            let measured = ready_of(&ui).measured;
             let at = Instant::now();
             wheel(&mut ui, &mut cx, -1.0);
             events.push(at.elapsed().as_secs_f64() * 1000.0);
+            let shift = cx.take_shift();
             let marks = cx.take_marks(bounds);
             areas.push(marks.iter().map(|r| i64::from(r.x1 - r.x0) * i64::from(r.y1 - r.y0)).sum::<i64>());
             let at = Instant::now();
+            // The window's move of the drawn pixels (`present::shift_rows`), then the marks.
+            if let Some((r, dy)) = shift {
+                let (stride, a, b) = (1405 * 4, r.x0 as usize * 4, r.x1 as usize * 4);
+                let rows: Vec<i32> = if dy > 0 { (r.y0 + dy..r.y1).rev().collect() } else { (r.y0..r.y1 + dy).collect() };
+                for y in rows { let (to, from) = (y as usize * stride, (y - dy) as usize * stride); frame.copy_within(from + a..from + b, to + a); }
+            }
+            let made = ui.painted.made();
             ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts, 120), &marks);
             paints.push(at.elapsed().as_secs_f64() * 1000.0);
+            // A step over a frame's time: what it laid out and measured, and the text it brought in.
+            if events.last().unwrap() + paints.last().unwrap() > 16.0 {
+                let bytes: usize = ready_of(&ui).frame.paras.iter().map(|p| p.spec.spans.iter().map(|s| s.text.len()).sum::<usize>()).sum();
+                eprintln!("scroll-bench slow step {}: event {:.1} ms, paint {:.1} ms, painter layouts {}, measured {}, marked {} px, text in view {bytes} B",
+                    events.len(), events.last().unwrap(), paints.last().unwrap(), ui.painted.made() - made, ready_of(&ui).measured - measured, areas.last().unwrap());
+            }
         }
         let sum: Vec<f64> = events.iter().zip(&paints).map(|(a, b)| a + b).collect();
         let report = |name: &str, v: &[f64]| { let mut s = v.to_vec(); s.sort_by(f64::total_cmp); eprintln!("scroll-bench {name}: median {:.2} ms, worst {:.2} ms", s[s.len() / 2], s[s.len() - 1]); };
@@ -913,24 +957,66 @@ mod tests {
         eprintln!("scroll-bench marked area per step: {:?}", &areas[..5]);
         eprintln!("scroll-bench measured paragraphs: {}", ready_of(&ui).measured);
     }
-    /// A detent of the wheel (steps, no pixels) moves the reader as far as GTK's step of its page (`pow(page, 2/3)`, the old
-    /// hub's `GtkScrolledWindow`) and never less than the terminal's step (three of its rows at the same font), on a tall page
-    /// and on a short one. Before: the compositor's 15 px of a detent were taken for pixels.
+    /// A wheel step that only moves the reader's text shifts the pixels already drawn in its viewport, and marks only the
+    /// strip the move uncovers and the bar (before: the whole reader, ≈780 000 px, was drawn again at every step).
     #[test]
-    fn a_wheel_step_goes_as_far_as_gtks_and_never_less_than_the_terminals() {
+    fn a_scroll_step_shifts_the_drawn_text_and_marks_only_the_uncovered_strip() {
         let (mut ui, mut cx) = rig();
         open(&mut ui, &mut cx, transcript());
-        let terminal = crate::term::glyphs_at(&ui.settings.look, 120, 1.0).ok().map(|g| 3 * i64::from(g.metrics().cell_h));
+        let bounds = Rect::new(0, 0, 1405, 942);
+        cx.take_shift();
+        cx.take_marks(bounds);
+        let view = ui.laid.get(READER_SCROLL).unwrap().clone();
+        let region = crate::ui::painter::app_rect(view.inner.intersect(view.clip));
+        let laid = ui.laid.clone();
+        wheel(&mut ui, &mut cx, -1.0);
+        let (moved, step) = cx.take_shift().expect("a shift");
+        assert!(step > 0 && moved.y0 == region.y0 && moved.y1 == region.y1 && moved.x0 == region.x0 && region.x1 - moved.x1 <= 16, "the drawn text of the viewport, but the bar column, moves down: {moved:?} of {region:?}");
+        let block = laid.items.iter().find(|i| i.kind_tag == rustam_tree::KindTag::Text && i.clip == view.inner.intersect(view.clip) && i.rect.intersect(view.inner).h > 0 && ui.laid.get(i.key).is_some()).expect("a text in view");
+        assert_eq!(ui.laid.get(block.key).unwrap().rect.y - block.rect.y, step, "as far as its text moved");
+        let marked: u64 = cx.take_marks(bounds).iter().map(|r| r.intersect(region).area()).sum();
+        let strip = u64::try_from(step).unwrap() * u64::from(moved.width().unsigned_abs());
+        // the uncovered strip, and the bar where it was, where its pixels went and where it is (its column wide, the viewport high)
+        let bar = 3 * u64::from((region.x1 - moved.x1).unsigned_abs()) * u64::from(region.height().unsigned_abs());
+        assert!(marked <= strip + bar, "marked {marked} px of the viewport, the strip is {strip} px");
+        assert!(marked >= strip, "the strip is drawn");
+    }
+    /// The first layout of the longest paragraphs of a real conversation, as the reader's first measure of a paragraph coming
+    /// into the view makes it on the loop thread (each word shaped once): `RUSTAM_SCROLL_BENCH=<transcript.jsonl> cargo test
+    /// --release long_paragraph_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measure, run by hand on a big conversation"]
+    fn long_paragraph_bench() {
+        let Some(path) = std::env::var_os("RUSTAM_SCROLL_BENCH") else { return };
+        let Ok(fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { return };
+        let t = transcript::read(Path::new(&path), LIMIT).unwrap();
+        let cx = Cx::with_text(Rc::new(RefCell::new(fonts)), 120, Instant::now());
+        let mut blocks: Vec<&Block> = t.blocks.iter().collect();
+        blocks.sort_by_key(|b| std::cmp::Reverse(b.text.len()));
+        for block in blocks.iter().take(8) {
+            let (spec, _) = spec_of(block, text_px(11.0, 1.0), None);
+            let at = Instant::now();
+            let lines = crate::ui::text::layout(&spec, Some(1300), 120, |s, st| cx.measure_text(s, st));
+            eprintln!("long-paragraph: {} bytes, {} pieces, {} px high, {:.2} ms", block.text.len(), lines.pieces.len(), lines.size.h, at.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    /// A detent of the wheel (steps, no pixels) moves the reader as far as the terminal's step (three of its rows at its
+    /// font), on a tall page and on a short one. Before: GTK's `pow(page, 2/3)`, so a short page went slower.
+    #[test]
+    fn a_wheel_step_goes_as_far_as_the_terminals_on_any_page() {
+        let (mut ui, mut cx) = rig();
+        open(&mut ui, &mut cx, transcript());
+        let Some(terminal) = crate::term::glyphs_at(&ui.settings.look, 120, 1.0).ok().map(|g| 3 * i64::from(g.metrics().cell_h)) else { return };
         for h in [942, 420] {
             ui.resize(Size { w: 1405, h }, 120, &mut cx);
-            let before = ready_of(&ui).pager.offset();
-            wheel(&mut ui, &mut cx, -1.0);
-            let step = before - ready_of(&ui).pager.offset();
-            let page = ui.laid.get(READER_SCROLL).unwrap().rect.h;
-            let gtk = crate::ui::node_host::wheel_step(page, 120, 0).round() as i64;
-            assert!(step >= gtk, "{h}: a step of {step} px, GTK's {gtk}");
-            assert!(step >= i64::from(ui.reader.wheel_floor(120)), "{h}: a step of {step} px is three lines of the text at least");
-            if let Some(terminal) = terminal { assert!(step >= terminal, "{h}: a step of {step} px, the terminal's {terminal}"); }
+            // the wheel's move of the reader's scroll in the tree, by the window's step; the pager takes the offset from there
+            // (`Host::scrolled`) and anchors it again to what it measured, which is the pager's own
+            let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
+            let ev = InputEvent::Wheel { x: f64::from(scroll.x + 60), y: f64::from(scroll.y + 60), horizontal_steps: 0.0, vertical_steps: -1.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 };
+            let (wheel_step, look) = (&mut ui.wheel_step, &ui.settings.look);
+            let out = crate::ui::node_host::tree_pointer(&mut ui.state.tree, &ui.laid, &ev, 120, std::time::Duration::ZERO, |steps, pixels| wheel_step.delta(look, 120, None, steps, pixels)).unwrap();
+            let moved = out.actions.iter().find_map(|a| match a { rustam_tree::Action::Scrolled(key, d) if *key == READER_SCROLL => Some(i64::from(d.y)), _ => None });
+            assert_eq!(moved, Some(-terminal), "{h}: the terminal's step is {terminal}");
         }
     }
     /// A scroll that brings no paragraph in lays out and measures none again: the painter keeps the layout of each text
@@ -955,6 +1041,25 @@ mod tests {
         }
         assert!(!ready_of(&ui).pager.at_end(ready_of(&ui).viewport), "it scrolled");
         assert_eq!((ui.painted.made(), ready_of(&ui).measured), (made, measured), "nothing laid out or measured again");
+    }
+    /// The paragraphs the reader measured for their heights are painted with the layouts made for the measure: the paint
+    /// takes them (`LaidTexts::adopt`) under the same key, and lays out none of them again (each paragraph coming into the view
+    /// was laid out twice on the loop thread).
+    #[test]
+    fn a_paragraph_measured_for_its_height_is_painted_as_laid_for_it() {
+        let Ok(fonts) = crate::fonts::Fonts::new(Some("DejaVu Sans")) else { eprintln!("skipped: no fonts"); return };
+        let (mut ui, _) = rig();
+        let mut cx = Cx::with_text(Rc::new(RefCell::new(fonts)), 120, Instant::now());
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        open(&mut ui, &mut cx, transcript());
+        ui.painted.adopt(&ui.measures);
+        let ready = ready_of(&ui);
+        let (width, scale) = (ready.width, ready.frame.scale);
+        let specs: Vec<TextSpec> = ready.frame.paras.iter().map(|p| p.spec.clone()).collect();
+        assert!(!specs.is_empty());
+        let painted = ui.laid.items.iter().filter(|i| i.kind_tag == rustam_tree::KindTag::Text && i.clip == ui.laid.get(READER_SCROLL).unwrap().inner.intersect(ui.laid.get(READER_SCROLL).unwrap().clip)).map(|i| i.rect.w).collect::<Vec<_>>();
+        assert!(painted.iter().all(|&w| w == width), "the paint lays out at the measured width: {painted:?} vs {width}");
+        for spec in &specs { ui.painted.get(spec, Some(width), scale, || panic!("a measured paragraph is laid out again for its paint")); }
     }
     /// A touchpad's scroll that ends with the fingers moving glides on (GTK's kinetic scrolling), at 2.5 times the touchpad's
     /// speed, on the ticks it asks for; any wheel stops it.

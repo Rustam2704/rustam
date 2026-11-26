@@ -103,6 +103,8 @@ pub struct Stats {
     /// The passes in which the exact-time slot came (`Content::timer` was called).
     pub timers: u64,
     pub damage_pixels: u64,
+    /// The pixels the content drew (the damage less what a shift of drawn pixels made right, `Cx::shift`).
+    pub painted_pixels: u64,
     /// Bytes copied into the shm buffers from the one shown (`present::Frame::present_bytes`).
     pub present_bytes: u64,
     /// The most shm buffers one chain made (`present::Chain::buffers`).
@@ -173,6 +175,9 @@ pub struct Win {
     /// Damage not yet committed, kept merged and bounded (`app::merge_damage`): it waits while the window is suspended
     /// or a commit waits for its frame signal.
     pending: Vec<Rect>,
+    /// The pixels of a region move a distance in the next commit's buffer before its damage is drawn (`Cx::shift`), the
+    /// shifts of the passes since the last commit added up; `pending` holds what the move drags along stale.
+    moved: Option<(Rect, i32)>,
     /// Also the owner of "a commit waits for its frame signal" (`Clock::awaiting_frame`).
     clock: Clock,
     timer: Option<Instant>,
@@ -223,10 +228,16 @@ impl Win {
         self.apply_cx(&mut cx);
         self.pending.clear();
         self.pending.push(self.bounds());
+        self.moved = None;
         self.rebuild = false;
         Ok(())
     }
     fn apply_cx(&mut self, cx: &mut Cx) {
+        if let Some((region, dy)) = cx.take_shift() {
+            let (pending, moved) = shift_pending(std::mem::take(&mut self.pending), self.moved, region, dy, self.bounds());
+            self.pending = pending;
+            self.moved = moved;
+        }
         let marks = cx.take_marks(self.bounds());
         if !marks.is_empty() {
             let pending = std::mem::take(&mut self.pending);
@@ -355,7 +366,7 @@ impl Win {
         let chain = self.chain.as_mut().ok_or("missing window picture")?;
         // The chain hands out a free buffer, caught up from the one shown for what it lacks outside the damage; the
         // content draws the damage straight into it, and Wayland receives the same rectangles.
-        let frame = match chain.begin(&self.shm, &rects) {
+        let frame = match chain.begin(&self.shm, &rects, self.moved) {
             Ok(frame) => frame,
             Err(e) => {
                 // No buffer this time (all held by the compositor, or none could be made): nothing is drawn, the
@@ -367,7 +378,8 @@ impl Win {
                 return Ok(());
             }
         };
-        let Frame { target, index: idx, damage: rects, present_bytes, stale_outside_bytes } = frame;
+        let Frame { target, index: idx, damage: rects, shown, present_bytes, stale_outside_bytes } = frame;
+        self.moved = None;
         let began = crate::timing::on().then(Instant::now);
         let mut text = self.text.borrow_mut();
         self.content.draw(&mut Canvas::new(target, &mut text, self.scale120), &rects);
@@ -387,13 +399,14 @@ impl Win {
         chain.buffer(idx).buffer()
             .attach_to(surface)
             .map_err(|e| format!("SHM attach: {e}"))?;
-        for r in &rects {
+        self.stats.painted_pixels += rects.iter().map(|r| r.area()).sum::<u64>();
+        for r in &shown {
             surface.damage_buffer(r.x0, r.y0, r.width(), r.height());
             self.stats.damage_pixels += r.area();
         }
         surface.frame(&self.qh, FrameCallbackData(surface.clone()));
         self.window.commit();
-        chain.finish(idx, &rects);
+        chain.finish(idx, &shown);
         self.stats.buffers = self.stats.buffers.max(chain.buffers() as u64);
         self.clock.on_commit();
         self.stats.commits += 1;
@@ -649,6 +662,26 @@ fn timer_slot(slot: Option<Instant>, dues: crate::app::Dues, asked: Option<Insta
     }
 }
 
+/// A pass shifted the pixels of `region` by `dy` (`Cx::shift`) before the next commit, which may already carry a shift
+/// (`moved`): what is pending is stale in the buffer and the move drags it, so it is pending where it lands too. Shifts of
+/// one region add up; a second region, or a move as far as the region is high, draws the regions whole instead.
+fn shift_pending(pending: Vec<Rect>, moved: Option<(Rect, i32)>, region: Rect, dy: i32, bounds: Rect) -> (Vec<Rect>, Option<(Rect, i32)>) {
+    let carried: Vec<Rect> = pending.iter().map(|p| p.intersect(region).down(dy).intersect(region)).filter(|r| !r.empty()).collect();
+    let total = match moved {
+        None => Some(dy),
+        Some((was, d)) if was == region => Some(d + dy),
+        Some(_) => None,
+    };
+    match total.filter(|t| t.abs() < region.height()) {
+        Some(0) => (crate::app::merge_damage(pending.into_iter().chain(carried), bounds), None),
+        Some(t) => (crate::app::merge_damage(pending.into_iter().chain(carried), bounds), Some((region, t))),
+        None => {
+            let whole = moved.map(|(r, _)| r).into_iter().chain([region]);
+            (crate::app::merge_damage(pending.into_iter().chain(whole), bounds), None)
+        }
+    }
+}
+
 /// A commit that found no buffer: its damage joins what is pending, so none of it is lost (the window stays open).
 fn keep_damage(pending: Vec<Rect>, unsent: Vec<Rect>, bounds: Rect) -> Vec<Rect> {
     crate::app::merge_damage(unsent.into_iter().chain(pending), bounds)
@@ -656,9 +689,18 @@ fn keep_damage(pending: Vec<Rect>, unsent: Vec<Rect>, bounds: Rect) -> Vec<Rect>
 
 /// The size of a window the owner has not sized yet: the old hub's `default_width(1100)` / `default_height(740)`.
 const DEFAULT_SIZE: Size = Size { w: 1100, h: 740 };
+/// The smallest window (logical points); `ui/launch.rs` `MIN_WINDOW` keeps a saved size at least this.
+const MIN_SIZE: (u32, u32) = (640, 400);
 /// The size the window starts with: the one the owner left (the content keeps it), else the default; the compositor may still
 /// choose another.
 fn start_size(saved: Option<Size>) -> Size { saved.unwrap_or(DEFAULT_SIZE) }
+/// The start size within the compositor's suggested bounds (`xdg_toplevel.configure_bounds`: the room of the output the
+/// window will stand on), never below the window's minimum; a bound of 0 says nothing about its side.
+fn fit_bounds(start: Size, bounds: Option<(u32, u32)>) -> Size {
+    let Some((bw, bh)) = bounds else { return start };
+    let fit = |side: u32, bound: u32, least: u32| if bound == 0 { side } else { side.min(bound.max(least)) };
+    Size { w: fit(start.w, bw, MIN_SIZE.0), h: fit(start.h, bh, MIN_SIZE.1) }
+}
 
 /// The window's icon: the one picture the tray draws too (`rustam-tray/assets/app-icon-96.png`).
 const ICON_PNG: &[u8] = rustam_tray::icon::ICON_PNG;
@@ -698,6 +740,15 @@ mod start_tests {
     fn the_default_size_is_the_old_hubs_and_the_saved_one_wins() {
         assert_eq!(start_size(None), Size { w: 1100, h: 740 });
         assert_eq!(start_size(Some(Size { w: 1405, h: 942 })), Size { w: 1405, h: 942 });
+    }
+    #[test]
+    fn the_start_size_fits_the_compositors_bounds() {
+        let start = Size { w: 1100, h: 740 };
+        assert_eq!(fit_bounds(start, Some((900, 668))), Size { w: 900, h: 668 }, "a 900 px screen: the window is no wider");
+        assert_eq!(fit_bounds(start, Some((1920, 1050))), start, "room enough: the start size stays");
+        assert_eq!(fit_bounds(start, Some((0, 0))), start, "0 tells nothing");
+        assert_eq!(fit_bounds(start, None), start, "no bounds from an older compositor");
+        assert_eq!(fit_bounds(start, Some((500, 300))), Size { w: 640, h: 400 }, "never below the window's minimum");
     }
     #[test]
     fn the_icon_is_the_old_hubs_picture_in_shm_byte_order() {
@@ -977,7 +1028,7 @@ pub fn run(
     let window = xdg.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title("rustam");
     window.set_app_id("rustam");
-    window.set_min_size(Some((640, 400)));
+    window.set_min_size(Some(MIN_SIZE));
     window.set_max_size(None);
     let alpha = set_opacity(&globals, &qh, window.wl_surface());
     window.commit();
@@ -1028,6 +1079,7 @@ pub fn run(
         configured: false,
         rebuild: true,
         pending: Vec::new(),
+        moved: None,
         clock: Clock::default(),
         timer: None,
         content,
@@ -1179,9 +1231,12 @@ impl WindowHandler for Win {
         _: u32,
     ) {
         let states = States::from_flags(c.state);
+        // The first size the window picks itself fits the room the compositor offers (GTK does the same with its
+        // default size): a start size wider than the screen would leave the window's right part past its edge.
+        let own = if self.configured { self.logical } else { fit_bounds(self.logical, c.suggested_bounds) };
         let size = Size {
-            w: c.new_size.0.map_or(self.logical.w, |v| v.get()),
-            h: c.new_size.1.map_or(self.logical.h, |v| v.get()),
+            w: c.new_size.0.map_or(own.w, |v| v.get()),
+            h: c.new_size.1.map_or(own.h, |v| v.get()),
         };
         if size != self.logical {
             self.logical = size;
@@ -1555,7 +1610,7 @@ fn wheel_steps(value120: i32, discrete: i32, absolute: f64) -> f64 {
     } else if discrete != 0 {
         f64::from(discrete)
     } else {
-        absolute / 15.0
+        absolute / super::input::TOUCHPAD_PX_PER_STEP
     }
 }
 impl Win {

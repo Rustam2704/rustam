@@ -384,6 +384,8 @@ mod tests {
     /// answer of systemd and a name that is no session id are left.
     #[test]
     fn the_file_of_a_launch_cut_short_is_reset_and_nothing_else() {
+        // The locks this test lets go must be free when it looks: no other test's child may hold a copy of them.
+        let _no_spawn = crate::testbus::no_spawn();
         let root_dir = rustam_testdir::TestDir::new("launch", "env-reset");
         let root: &Path = &root_dir;
         let raw = [(OsString::from("BAD"), bad())];
@@ -415,7 +417,10 @@ mod tests {
     /// Stops the transient unit of a live test by its exact name when the test ends, also by a panic.
     struct StopUnit(String);
     impl Drop for StopUnit {
-        fn drop(&mut self) { let _ = std::process::Command::new("systemctl").args(["--user", "stop", &self.0]).status(); }
+        fn drop(&mut self) {
+            let _spawn = crate::testbus::no_spawn();
+            let _ = std::process::Command::new("systemctl").args(["--user", "stop", &self.0]).status();
+        }
     }
     /// Live, on the user's systemd: a unit started by the window's own path (`attempt`: the file in the session's
     /// directory, then the unit that declares that directory as its `RuntimeDirectory=`) hands the program a variable

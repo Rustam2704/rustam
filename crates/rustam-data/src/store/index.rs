@@ -10,7 +10,8 @@ const COUNT_LIMIT: u64 = 4 * 1024 * 1024;
 
 /// Raised when `parse_session` records something new: entries written by an older version do not have it.
 /// 5: `SessionMeta::name` (the `custom-title` name) apart from `title`; version 4 wrote that name into `title`.
-const CACHE_VERSION: u32 = 5;
+/// 6: `SessionMeta::renamed_at` (when the owner renamed the conversation in Claude Code).
+const CACHE_VERSION: u32 = 6;
 #[derive(Default, Serialize, Deserialize)]
 struct Cache { #[serde(default)] version: u32, entries: HashMap<PathBuf, Entry> }
 #[derive(Serialize, Deserialize)]
@@ -124,6 +125,15 @@ struct ParseState {
     /// Claude Code's `/rename`): Claude Code keeps it in `custom-title` records. Kept apart from the generated title
     /// (`SessionMeta::name`), as the old hub kept its name apart from `meta.title`.
     custom: String,
+    /// The last change of the name seen (`SessionMeta::renamed_at`): the name it changed to and the time of the last
+    /// record before it in the same read window. A change in the gap between the head and the tail of a big transcript
+    /// is seen at the tail's first record of the new name: its time is the latest the change can have (Claude Code
+    /// writes the name again every few dozen records, so a change is seldom far before it); with no record that has a
+    /// time before it in the window, the change has none. The windows overlap in a small transcript: a window starts
+    /// over from its own records.
+    renamed: Option<(String, Option<i64>)>,
+    /// Of the window being read: its last name (`custom-title`) and the time of its last record that has one.
+    window_custom: Option<String>, window_time: Option<i64>,
     started: Option<DateTime<Utc>>, activity: Option<DateTime<Utc>>,
     branch: Option<String>, count: i32,
     /// Records of a `claude -p` run / of a claude in a terminal were seen (`entrypoint`).
@@ -150,11 +160,18 @@ fn absorb(state: &mut ParseState, item: &Value, first_window: bool, count: bool)
     if let Some(t) = item.get("timestamp").and_then(super::timestamp::parse) {
         if first_window && state.started.is_none() { state.started = Some(t); }
         state.activity = Some(state.activity.map_or(t, |a| a.max(t)));
+        state.window_time = Some(t.timestamp_millis());
     }
     match item.get("entrypoint").and_then(Value::as_str) { Some("sdk-cli") => state.sdk = true, Some("cli") => state.cli = true, _ => {} }
     let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
     if kind == "ai-title" { if let Some(t) = item.get("aiTitle").and_then(Value::as_str) { state.title = compact(t, 200); } }
-    if let Some(t) = custom_title(item, kind) { state.custom = t; }
+    if let Some(t) = custom_title(item, kind) {
+        // The name before this record: this window's last, else the one an earlier window ended with.
+        let before = state.window_custom.as_deref().or_else(|| Some(state.custom.as_str()).filter(|c| !c.is_empty()));
+        if before.is_some_and(|before| before != t) { state.renamed = Some((t.clone(), state.window_time)); }
+        state.window_custom = Some(t.clone());
+        state.custom = t;
+    }
     if !matches!(kind, "user" | "assistant") || item.get("isMeta").and_then(Value::as_bool) == Some(true) { return; }
     let text = text_of(item, kind);
     if text.trim().is_empty() { return; }
@@ -175,6 +192,7 @@ fn said(item: &Value, kind: &str, text: &str) -> Option<String> {
 }
 fn read_first(path: &Path, state: &mut ParseState) -> io::Result<()> {
     let file = File::open(path)?;
+    (state.window_custom, state.window_time) = (None, None);
     let mut reader = BufReader::new(file.take(COUNT_LIMIT));
     let mut line = Vec::new();
     let mut total = 0u64;
@@ -198,6 +216,7 @@ fn read_window(path: &Path, start: u64, limit: u64, skip_partial: bool, state: &
         before[0] != b'\n'
     } else { false };
     file.seek(SeekFrom::Start(start))?;
+    (state.window_custom, state.window_time) = (None, None);
     let mut reader = BufReader::new(file.take(limit));
     let mut line = Vec::new();
     if partial { reader.read_until(b'\n', &mut line)?; }
@@ -232,7 +251,8 @@ pub fn parse_session(path: &Path) -> io::Result<SessionMeta> {
         || first.starts_with("You are an analyst delegate")
         || first.starts_with(&summary_prefix);
     let title = if !state.title.is_empty() { state.title } else if !first.is_empty() { compact(&first, 80) } else { id.clone() };
-    Ok(SessionMeta { id, path: path.to_path_buf(), cwd: state.cwd.unwrap_or_default(), title, name: state.custom, first_prompt: first, last_text: state.last, last_activity: activity, started, git_branch: state.branch, msg_count: state.count, bytes: size, is_delegate: delegate, headless: state.sdk && !state.cli })
+    let renamed_at = state.renamed.filter(|(to, _)| *to == state.custom).and_then(|(_, at)| at);
+    Ok(SessionMeta { id, path: path.to_path_buf(), cwd: state.cwd.unwrap_or_default(), title, name: state.custom, renamed_at, first_prompt: first, last_text: state.last, last_activity: activity, started, git_branch: state.branch, msg_count: state.count, bytes: size, is_delegate: delegate, headless: state.sdk && !state.cli })
 }
 
 /// Read the generated title from the tail of a transcript without loading the whole file.
@@ -277,17 +297,44 @@ mod tests {
         assert_eq!(meta.title, "Single word reply", "the generated title is kept apart, not replaced by the name");
         assert_eq!(meta.first_prompt, "Reply with the single word: two", "the first request stays what it was");
         assert_eq!(ai_title(&path).as_deref(), Some("Single word reply"), "the live session's title poll is the title, not the name");
-        assert_eq!(meta.shown_name(Some("Mine")), "Mine", "the hub's own name of the conversation goes first");
+        assert_eq!(meta.shown_name(Some(("Mine", None))), "Mine", "the hub's own name of the conversation goes first");
+        assert_eq!(meta.renamed_at, None, "the name of the start, written again, is no rename");
         // `/rename` later in the conversation: the last name wins; a blank name is no name
         fs::write(&path, [name("p1-2"), turn("user", "hello"), name("renamed"), name("  ")].concat()).unwrap();
         let meta = parse_session(&path).unwrap();
         assert_eq!((meta.name.as_str(), meta.title.as_str()), ("renamed", "hello"));
+        let hello_at = Utc.with_ymd_and_hms(2026, 11, 25, 23, 38, 0).unwrap().timestamp_millis();
+        assert_eq!(meta.renamed_at, Some(hello_at), "renamed after the turn before it");
         // without a name the generated title and then the first request are the title, as before
         fs::write(&path, [turn("user", "hello"), ai].concat()).unwrap();
         let meta = parse_session(&path).unwrap();
         assert_eq!((meta.name.as_str(), meta.title.as_str(), meta.shown_name(None)), ("", "Single word reply", "Single word reply"));
         fs::write(&path, turn("user", "hello")).unwrap();
         assert_eq!(parse_session(&path).unwrap().title, "hello");
+    }
+
+    /// p-names: the time of a rename in a big transcript, of which the head and the tail are read: a `/rename` in the
+    /// tail has the time of the turn before it, also when the name before it is only in the head; one in the gap between
+    /// the windows has the time of the turn before the tail's first record of the new name (the latest it can have).
+    #[test]
+    fn a_rename_has_the_time_of_the_turn_before_it_when_a_read_window_holds_it() {
+        let dir = crate::test_dir::TestDir::new("index", "renamed-at");
+        let path = dir.join("big.jsonl");
+        let name = |n: &str| format!("{{\"type\":\"custom-title\",\"customTitle\":\"{n}\",\"sessionId\":\"x\"}}\n");
+        let turn = |at: &str| format!("{{\"cwd\":\"/tmp\",\"type\":\"user\",\"timestamp\":\"{at}\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}]}}}}\n", "x".repeat(2000));
+        let pad = |n: usize, at: &str| (0..n).map(|_| turn(at)).collect::<String>();
+        let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap().timestamp_millis();
+        // in the tail window
+        fs::write(&path, [name("p-1"), pad(400, "2026-11-26T01:00:00Z"), turn("2026-11-26T02:00:00Z"), name("mine"), name("mine")].concat()).unwrap();
+        let meta = parse_session(&path).unwrap();
+        assert_eq!((meta.name.as_str(), meta.renamed_at), ("mine", Some(at("2026-11-26T02:00:00Z"))));
+        // in the gap between the head and the tail
+        fs::write(&path, [name("p-1"), pad(200, "2026-11-26T01:00:00Z"), name("mine"), pad(300, "2026-11-26T02:00:00Z"), name("mine"), turn("2026-11-26T03:00:00Z")].concat()).unwrap();
+        let meta = parse_session(&path).unwrap();
+        assert_eq!((meta.name.as_str(), meta.renamed_at), ("mine", Some(at("2026-11-26T02:00:00Z"))));
+        // the same name written again in the tail is no rename
+        fs::write(&path, [name("mine"), pad(400, "2026-11-26T01:00:00Z"), name("mine"), turn("2026-11-26T03:00:00Z"), name("mine")].concat()).unwrap();
+        assert_eq!(parse_session(&path).unwrap().renamed_at, None);
     }
 
     #[test]

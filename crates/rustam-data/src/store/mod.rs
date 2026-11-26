@@ -13,7 +13,7 @@ pub mod trust;
 pub mod usage;
 
 pub use projects::Config;
-pub use types::{BgSession, LiveSession, Project, SessionMeta, Source};
+pub use types::{BgSession, LiveSession, Naming, Project, SessionMeta, Source};
 
 use chrono::Utc;
 use std::{collections::BTreeMap, fs, io::{self, Write}, path::{Path, PathBuf}, process::Command, time::{Duration, Instant}};
@@ -361,11 +361,11 @@ impl Store {
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "project not found"))?.sessions.clone();
         let bg_ids = self.running_bg_ids();
         for s in &sessions {
-            sessions_fs::validate(&self.places, s, &bg_ids).map_err(|e| io::Error::other(format!("Session \"{}\": {e}", s.shown_name(self.session_name(&s.id)))))?;
+            sessions_fs::validate(&self.places, s, &bg_ids).map_err(|e| io::Error::other(format!("Session \"{}\": {e}", s.shown_name(self.hub_name(&s.id)))))?;
         }
         if path.exists() { trash_folder(&path)?; }
         for s in &sessions {
-            let name = s.shown_name(self.session_name(&s.id)).to_owned();
+            let name = s.shown_name(self.hub_name(&s.id)).to_owned();
             self.delete_session(s, false).map_err(|e| io::Error::other(format!("Session \"{name}\": {e}")))?;
         }
         self.forget_project(&path)?;
@@ -402,6 +402,8 @@ impl Store {
         Ok(trashed)
     }
     pub fn session_name(&self, id: &str) -> Option<&str> { self.registry.session_names.get(id).map(String::as_str) }
+    /// The hub's name of the conversation `id` and when it was given (`Naming::hub`).
+    pub fn hub_name(&self, id: &str) -> Option<(&str, Option<i64>)> { self.session_name(id).map(|n| (n, self.registry.session_named_at.get(id).copied())) }
     pub fn set_session_name(&mut self, id: &str, name: String) -> io::Result<()> {
         self.writable()?;
         self.registry.session_names.insert(id.to_owned(), name);
@@ -728,7 +730,7 @@ pub(crate) mod tests {
         fs::create_dir_all(&x).unwrap();
         fs::create_dir_all(&y).unwrap();
         let (x, y) = (fs::canonicalize(&x).unwrap(), fs::canonicalize(&y).unwrap());
-        let conversation = |id: &str, cwd: &Path, title: &str| SessionMeta { id: id.into(), path: PathBuf::new(), cwd: cwd.to_path_buf(), title: title.into(), name: String::new(), first_prompt: String::new(), last_text: String::new(),
+        let conversation = |id: &str, cwd: &Path, title: &str| SessionMeta { id: id.into(), path: PathBuf::new(), cwd: cwd.to_path_buf(), title: title.into(), name: String::new(), renamed_at: None, first_prompt: String::new(), last_text: String::new(),
             last_activity: chrono::Utc::now(), started: chrono::Utc::now(), git_branch: None, msg_count: 1, bytes: 1, is_delegate: false, headless: false };
         let project = |dir: &Path, sessions: Vec<SessionMeta>| Project { path: dir.to_path_buf(), name: String::new(), source: Source::Roots, summary: String::new(), title: None, icon: None,
             tags: Vec::new(), pinned: false, pin_order: None, archived: false, last_activity: None, last_opened: None, key_files: Vec::new(), sessions };

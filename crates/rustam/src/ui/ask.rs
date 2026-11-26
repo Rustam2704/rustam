@@ -650,10 +650,11 @@ impl Ui {
         for (session, ids) in news.into_iter().filter(|(_, ids)| !ids.is_empty()) {
             if shown.as_deref() == Some(session.as_str()) { continue; }
             let count: usize = self.questions.list(&session).iter().filter(|s| ids.contains(&s.set.id)).map(|s| s.set.questions.len()).sum();
-            let row = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str())).map(|r| (r.id, r.name.clone()));
-            let name = row.as_ref().map_or(session.clone(), |(_, n)| n.clone());
+            let name = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session.as_str())).map(|r| r.name.clone());
             let what = if count == 1 { "1 question".to_owned() } else { format!("{count} questions") };
-            let button = row.map(|(id, _)| super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui: &mut Ui, cx: &mut Cx| { ui.choose_session(id, cx); }) });
+            // The button names the session, not a row: the row is found when it is pressed, in whatever project it is.
+            let button = name.is_some().then(|| { let session = session.clone(); super::toast::ToastButton { label: "Show".into(), action: Box::new(move |ui: &mut Ui, cx: &mut Cx| { ui.show_terminal(&session, cx); }) } });
+            let name = name.unwrap_or_else(|| session.clone());
             self.toast_button_with(format!("{what} from {name}"), false, button, cx);
         }
         self.rebuild(cx);
@@ -1175,6 +1176,36 @@ mod tests {
         assert!(r.ui.toast_button(&mut r.cx));
         assert_eq!(r.ui.state.selected_session, Some(4));
         assert!(r.ui.laid.get(panel_key()).is_some());
+    }
+    /// The owner's case (26.11): the set comes from a session of ANOTHER project than the shown one. Its toast's "Show",
+    /// clicked with the pointer as in the live window, goes to that project and that tab, and the panel stands with the set.
+    #[test]
+    fn show_on_the_toast_of_a_session_in_another_project_goes_to_its_project_and_tab_with_the_panel_open() {
+        use super::super::toast::toast_button_key;
+        use super::super::model::ProjectRow;
+        let (mut r, root, _) = window("ask-show-other");
+        let mut model = r.ui.model.clone();
+        model.projects.push(ProjectRow { id: 1, name: "other".into(), ..model.projects[0].clone() });
+        model.sessions.push(SessionRow { id: 5, project_id: 1, name: "far".into(), terminal: Some("s5".into()), claude: None, ..model.sessions[0].clone() });
+        r.ui.apply_model(model, &mut r.cx);
+        assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (0, Some(1)));
+        let id = ask(&mut r, &root, "s5", &Input { title: None, questions: vec![q("Go?", &[], false)] });
+        assert_eq!(toast(&mut r).as_deref(), Some("1 question from far"));
+        r.ui.rebuild(&mut r.cx);
+        // The toast stands over the shown tab's terminal: the pointer on its button is the button's, not the terminal's.
+        let button = r.ui.laid.get(toast_button_key()).expect("the button is laid out").rect;
+        let term = r.ui.laid.get(super::super::TERM_VIEW).expect("the tab's terminal is shown").rect;
+        assert!(term.x <= button.x && term.right() >= button.right() && term.y <= button.y && term.bottom() >= button.bottom(), "the toast is over the terminal: {button:?} in {term:?}");
+        // Centred over the tab's page (its bar and terminal), not over the whole window.
+        let (plate, page) = (r.ui.laid.get(super::super::toast::toast_key()).unwrap().rect, r.ui.laid.get(Key::from_text("work-column")).expect("the tab's page").rect);
+        assert!(((plate.x + plate.w / 2) - (page.x + page.w / 2)).abs() <= 2, "{plate:?} centred over {page:?}");
+        r.ui.event(InputEvent::PointerMove { x: f64::from(button.x + button.w / 2), y: f64::from(button.y + button.h / 2) }, &mut r.cx);
+        assert_eq!(r.ui.state.tree.hover, Some(toast_button_key()), "the button lights up under the pointer");
+        click(&mut r, toast_button_key());
+        assert_ne!(r.ui.toasts.current().map(|(t, _)| t), Some("1 question from far"), "the toast went");
+        assert_eq!((r.ui.state.selected_project, r.ui.state.selected_session), (1, Some(5)), "its project and its tab are shown");
+        assert!(r.ui.laid.get(session_key(5)).is_some(), "its row is in the column");
+        assert!(r.ui.laid.get(panel_key()).is_some() && r.ui.laid.get(field_key(&id, 0)).is_some(), "the panel stands with the set");
     }
 
     #[test]

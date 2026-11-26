@@ -2,11 +2,19 @@
 //! record once per (session and stream, terminal font, scale) while that card is the shown one, and dropped when it is
 //! not. The painter blends it into the node that names `SCREEN_ASSET` (`painter.rs`).
 
+use rustam_tree::ImageSource;
 use super::model::Card;
 use crate::term::Look;
 
-/// The image of the last screen in the tree.
+/// The image of the last screen in the tree: its low 32 bits; the high ones are the picture's generation
+/// (`CardScreen::shown`).
 pub const SCREEN_ASSET: u64 = 0x4c53_4352;
+/// Whether `source` names the card's picture of the last screen, of any generation.
+pub fn is_screen(source: &ImageSource) -> bool { matches!(source, ImageSource::Raster(id) if id & 0xffff_ffff == SCREEN_ASSET) }
+
+/// What the card's picture node is made from: the picture's size in device pixels and the image source naming it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shown { pub w: u32, pub h: u32, pub source: ImageSource }
 
 /// What the picture was made for: the card's screen and the terminal's look at the window's scale.
 #[derive(Clone, PartialEq)]
@@ -22,6 +30,11 @@ enum Outcome {
 #[derive(Default)]
 pub struct CardScreen {
     made: Option<(Made, Outcome)>,
+    /// Counts the pictures made. The picture node names it in its image source (`shown`), so another picture (another
+    /// card, a new record of the screen, another font or scale) is a change of the tree that the diff of the next rebuild
+    /// marks: the node's pixels come from here, not from the tree, and without it a picture of the same size left the old
+    /// one on the screen until something else repainted its rectangle.
+    generation: u32,
     /// How many times a picture was tried to be made, failed tries included (the tests count them).
     pub renders: u32,
 }
@@ -42,9 +55,15 @@ impl CardScreen {
         }).map_or(Outcome::Failed, Outcome::Picture);
         self.made = Some((key, outcome));
         self.renders += 1;
+        self.generation = self.generation.wrapping_add(1);
     }
     /// The picture's size in device pixels.
     pub fn size(&self) -> Option<(u32, u32)> { self.pixmap().map(|p| (p.width(), p.height())) }
+    /// The picture's size and the image source of this picture (the asset id with its generation), when there is one.
+    pub fn shown(&self) -> Option<Shown> {
+        let (w, h) = self.size()?;
+        Some(Shown { w, h, source: ImageSource::Raster(SCREEN_ASSET | u64::from(self.generation) << 32) })
+    }
     pub fn pixmap(&self) -> Option<&tiny_skia::Pixmap> {
         match &self.made {
             Some((_, Outcome::Picture(p))) => Some(p),
@@ -91,22 +110,61 @@ mod tests {
         use super::super::{view::dead_card, widgets::fixed};
         let with = card(b"hi");
         let row = row_with(with.clone());
-        let node = dead_card(&with, &row, Some((640, 384)), &state(1400));
+        let shown = Shown { w: 640, h: 384, source: ImageSource::Raster(SCREEN_ASSET) };
+        let node = dead_card(&with, &row, Some(&shown), &state(1400));
         assert!(find(&node, "dead-screen-caption").is_some());
         let picture = find(&node, "dead-screen").expect("the picture node");
         assert!(picture.size.w == fixed(640.0) && picture.size.h == fixed(384.0), "natural size");
         assert!(find(&node, "dead-scroll").is_some(), "the card scrolls");
         // Narrow room: scaled down to the width the card has, aspect kept.
-        let narrow = dead_card(&with, &row, Some((640, 384)), &state(700));
+        let narrow = dead_card(&with, &row, Some(&shown), &state(700));
         let picture = find(&narrow, "dead-screen").unwrap();
         let room = state(700).work_width_px() as f32 - 52.0 - 18.0;
         assert!(picture.size.w == fixed(room) && picture.size.h == fixed((384.0 * room / 640.0).round()), "scaled to the room");
         // No screen on the card, or no picture made: as before.
         let bare = Card { screen: None, ..with.clone() };
-        for node in [dead_card(&bare, &row, Some((640, 384)), &state(1400)), dead_card(&with, &row, None, &state(1400))] {
+        for node in [dead_card(&bare, &row, Some(&shown), &state(1400)), dead_card(&with, &row, None, &state(1400))] {
             assert!(find(&node, "dead-screen-caption").is_none() && find(&node, "dead-screen").is_none() && find(&node, "dead-scroll").is_none());
             assert!(find(&node, "resume-tab").is_some());
         }
+    }
+
+    /// RU-112: another picture of the same size in the shown card (another record of the screen; another card is the same)
+    /// changes the picture node, and the diff of the layouts marks the picture's rectangle. Before, the node named the
+    /// same asset whatever the pixels, the diff saw no change and the old picture stayed on the screen.
+    #[test]
+    fn another_picture_of_the_same_size_changes_the_node_and_the_diff_marks_its_rectangle() {
+        use super::super::view::dead_card;
+        struct Letters;
+        impl rustam_tree::Measure for Letters {
+            fn text(&self, spec: &rustam_tree::TextSpec, max: Option<i32>, scale120: u32) -> rustam_tree::SizePx {
+                super::super::text::layout(spec, max, scale120, |s, _| crate::app::Size { w: s.chars().count() as u32 * 8, h: 16 }).size
+            }
+            fn image(&self, _: &rustam_tree::ImageSpec, _: u32) -> rustam_tree::SizePx { rustam_tree::SizePx::default() }
+        }
+        let (look, mut held) = (Look::default(), CardScreen::default());
+        let (first, second) = (card(b"hi"), card(b"other"));
+        let row = row_with(first.clone());
+        let laid_with = |shown: &Shown| {
+            let node = dead_card(&first, &row, Some(shown), &state(1400));
+            let laid = rustam_tree::layout(&node, rustam_tree::SizePx { w: 1400, h: 900 }, 120, &Letters, &rustam_tree::ScrollOffsets::new());
+            (node, laid)
+        };
+        held.prepare(Some(&first), &look, 120);
+        let before = held.shown().expect("the first picture");
+        held.prepare(Some(&second), &look, 120);
+        let after = held.shown().expect("the second picture");
+        assert_eq!((before.w, before.h), (after.w, after.h), "the same size: only the pixels differ");
+        assert!(is_screen(&before.source) && is_screen(&after.source), "both name the card's picture");
+        assert_ne!(before.source, after.source, "a new picture is a new source");
+        let ((old_node, old_laid), (new_node, new_laid)) = (laid_with(&before), laid_with(&after));
+        assert_ne!(find(&old_node, "dead-screen"), find(&new_node, "dead-screen"), "the picture node changed");
+        let rect = new_laid.get(rustam_tree::Key::from_text("dead-screen")).expect("the picture is laid out").rect;
+        let marks = rustam_tree::diff(&old_laid, &new_laid);
+        assert!(marks.iter().any(|m| m.x <= rect.x && m.y <= rect.y && m.right() >= rect.right() && m.bottom() >= rect.bottom()), "the picture's rectangle {rect:?} is marked ({marks:?})");
+        // The same picture kept: the same source, nothing to mark.
+        held.prepare(Some(&second), &look, 120);
+        assert_eq!(held.shown(), Some(after));
     }
 
     #[test]

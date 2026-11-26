@@ -269,6 +269,8 @@ pub struct Ui {
     route: node_host::PointerRoute,
     /// The finger outside the terminal, its glide and the time of the long touch (see `touch.rs`).
     touch: touch::Touch,
+    /// The wheel's step of every scroll of the window: the terminal's (`node_host::WheelStep`).
+    wheel_step: node_host::WheelStep,
     /// The state file, the launch of a session from "+" and the tab to return to (see `launch.rs`).
     link: launch::Link,
     /// Requests from the instance transport (filled by its source in the loop, taken in `wake`), and the commands
@@ -386,7 +388,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, focus_term: false, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, focus_term: false, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -409,6 +411,9 @@ impl Ui {
     }
     /// Show a new model: rebuild only when it differs from the shown one.
     pub fn apply_model(&mut self, mut next: Model, cx: &mut Cx) -> bool {
+        // The rows of the tabs' conversations are named by the tabs (`sync_tab_names`): a model made before their names
+        // changed is made again.
+        if self.sync_tab_names() && !next.loading && let Some(data) = &self.data { next = data.model_now(); }
         self.inject_dead(&mut next);
         if next == self.model { return false; }
         let first = self.model.loading && !next.loading;
@@ -520,8 +525,10 @@ impl Ui {
         let (Some(_), Some(item)) = (&self.pane, self.laid.get(TERM_VIEW)) else { return false };
         let (r, p) = (item.rect, self.point(x, y));
         let inside = |r: RectPx| p.x >= r.x && p.x < r.right() && p.y >= r.y && p.y < r.bottom();
-        // The strip "Session ended" over the terminal's bottom takes the pointer for its buttons.
-        inside(r) && !self.laid.get(bar::ended_key()).is_some_and(|strip| inside(strip.rect))
+        // What is painted over the terminal takes the pointer for its buttons: the strip "Session ended" over its bottom,
+        // and the toast, which stands over the bottom of the work area — the terminal's own place when a tab is shown.
+        let over = [bar::ended_key(), toast::toast_key()];
+        inside(r) && !over.into_iter().any(|key| self.laid.get(key).is_some_and(|item| inside(item.rect)))
     }
     /// The tree of the window: the model's view, and over it the open menu, the toast and the dialog (in that order).
     /// `work` is the area the toast is centred over, ending above a reader composer when shown.
@@ -529,7 +536,7 @@ impl Ui {
         if self.import.is_some() { return self.compose_import_gate(); }
         let (search_field, search_rows) = self.search_parts();
         let (ask, ask_button) = self.right_parts();
-        let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.size(), ask, ask_button };
+        let chrome = view::Chrome { strip: Some(self.account.bar(self.state.project_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button };
         let mut tree = menu::wrap(view_with(&self.model, &self.state, self.reader.node(&self.state, self.reader_head().as_ref()).or_else(|| self.overview_node()), chrome), self.menu.as_ref(), &self.state.tree.scroll, self.state.viewport, self.state.scale120);
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
@@ -553,10 +560,11 @@ impl Ui {
         tree.children.extend(self.tip.branch(self.state.scale120));
         tree
     }
-    /// The work area of the last layout: the panel of the page shown there (an overview's or a terminal's "work-panel",
-    /// a conversation's "reader"); the whole window before there is one.
+    /// The work area of the last layout: the node of the page shown there — an overview's "work-panel", a conversation's
+    /// "reader", a tab's "work-column" (its bar over its terminal, or the strip "Session ended" under it), a bare terminal,
+    /// a dormant tab's or a foreign conversation's card; the whole window before there is one.
     fn work_rect(&self, laid: &Laid) -> RectPx {
-        ["work-panel", "reader"].into_iter().find_map(|panel| laid.get(Key::from_text(panel)))
+        ["work-panel", "reader", "work-column", "dead-card", "foreign-card"].into_iter().map(Key::from_text).chain([TERM_VIEW]).find_map(|page| laid.get(page))
             .map_or(RectPx { x: 0, y: 0, w: self.state.viewport.w, h: self.state.viewport.h }, |i| i.rect)
     }
     /// The composer is part of the work panel; its laid top edge is the toast's lower boundary on reader pages.
@@ -743,6 +751,18 @@ impl Ui {
         if self.pane.is_some() { self.focus_term = true; }
         self.rebuild(cx)
     }
+    /// The tab of the rustam session `session` shown, wherever its row is (the "Show" of a toast about that session, as
+    /// the questions it asked): its project is chosen first, then its row, as the owner's own choice (the terminal takes
+    /// the keyboard). `choose_session` alone stays in the shown project's column. Nothing when no row has that terminal.
+    pub(super) fn show_terminal(&mut self, session: &str, cx: &mut Cx) -> (usize, u64) {
+        let Some((project, id)) = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session)).map(|r| (r.project_id, r.id)) else { return (0, 0) };
+        self.owner_chose();
+        if self.select_project(project, cx) { self.persist_project(); }
+        if self.select_session(id, cx) { self.persist_tab(); }
+        self.sync_pane(true);
+        if self.pane.is_some() { self.focus_term = true; }
+        self.rebuild(cx)
+    }
     /// The next (`delta` 1) or previous (-1) row of the session column, round the ring.
     fn step_session(&mut self, delta: i32, cx: &mut Cx) -> (usize, u64) {
         let ring = view::session_ring(&self.model, &self.state);
@@ -879,7 +899,8 @@ impl Ui {
         if routed.is_some_and(|r| r.left) { self.with_pane(cx, |pane, cx| pane.event(InputEvent::PointerLeave, cx)); }
         // The events whose outcome the tree computes at the pointer's place, and so names its shape (the leave: the
         // gestures held were let go in `event`, the tree forgets its hover and capture).
-        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), (READER_SCROLL, self.reader.wheel_floor(self.state.scale120))) {
+        let (wheel_step, look, pane) = (&mut self.wheel_step, &self.settings.look, self.pane.as_ref().map(|open| &open.pane));
+        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), |steps, pixels| wheel_step.delta(look, self.state.scale120, pane, steps, pixels)) {
             self.set_cursor(out.cursor, cx);
             let scrolled = out.changed && matches!(ev, InputEvent::Wheel { .. });
             self.apply(out, cx);
@@ -1009,6 +1030,7 @@ impl Content for Ui {
         self.take_summaries(cx);
         self.take_stops(cx);
         self.take_trusts(cx);
+        self.take_plugin(cx);
         self.session_news(model, events, cx);
         self.take_registry(cx);
         self.take_questions(cx);
@@ -1043,6 +1065,7 @@ impl Content for Ui {
         self.touch_timer(now, cx);
         if self.tip.expire(now, &self.laid) { self.rebuild(cx); }
         if self.usage.ring_timer(now) { self.rebuild(cx); }
+        if self.usage.label_timer(now) { self.rebuild(cx); }
         self.reader_edge(now, cx);
         self.overview_edge(now, cx);
         if self.save_timer(now) { self.rebuild(cx); }
@@ -1061,6 +1084,8 @@ impl Content for Ui {
     fn draw(&mut self, canvas: &mut Canvas<'_>, damage: &[Rect]) {
         let rects: Vec<RectPx> = damage.iter().copied().map(tree_rect).collect();
         let pane = self.pane.as_mut().map(|open| (open.tree_id, &mut open.pane));
+        // The texts the layout laid out to measure them are drawn as laid, not laid out again.
+        self.painted.adopt(&self.measures);
         let mut painter = CanvasPainter::new(canvas, &mut self.players, pane, Some(&mut self.usage.picture)).with_icons(&mut self.icons).with_thumbs(self.reader.thumbs()).with_card_screen(self.card_screen.pixmap()).with_gallery(&self.gallery).with_laid(&mut self.painted);
         paint(&self.laid, &self.root, &rects, &mut painter);
     }

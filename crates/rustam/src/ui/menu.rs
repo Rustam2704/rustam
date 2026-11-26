@@ -454,12 +454,17 @@ impl Ui {
     /// its act runs; a dimmed item does nothing, or says why in a toast (`node_host::Overlays::click`). True when
     /// something changed.
     pub(super) fn overlay_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        // The node the menu was opened from, read before the choice closes the menu: an act that stands by its row
+        // (Icon…) stands by this one, which may be the project's second row under "All projects".
+        let from = self.menu.as_ref().and_then(|m| m.around).map(|(key, _)| key);
         match self.overlays().click(key, cx.now())? {
             super::node_host::Picked::Changed(changed) => Some(changed),
-            super::node_host::Picked::Chosen(act, target) => { self.run_act(act, target, cx); Some(true) }
+            super::node_host::Picked::Chosen(act, target) => { self.run_act_from(act, target, from, cx); Some(true) }
         }
     }
-    pub(super) fn run_act(&mut self, act: Act, target: Target, cx: &mut Cx) {
+    pub(super) fn run_act(&mut self, act: Act, target: Target, cx: &mut Cx) { self.run_act_from(act, target, None, cx) }
+    /// `run_act` of a menu opened from the node `from` (`Menu::around`).
+    fn run_act_from(&mut self, act: Act, target: Target, from: Option<Key>, cx: &mut Cx) {
         match (act, target) {
             (Act::Pin, Target::Project(id)) => self.toggle_pinned(id, cx),
             (Act::Archive, Target::Project(id)) => self.toggle_archived(id, cx),
@@ -477,7 +482,7 @@ impl Ui {
                 }
             }
             (Act::NewProjectHere, Target::Project(id)) => { self.open_new_project_here(id, cx); }
-            (Act::Icon, Target::Project(id)) => { self.icon_open(id, cx); }
+            (Act::Icon, Target::Project(id)) => { self.icon_open(id, from, cx); }
             (Act::CopyReference, Target::Project(_) | Target::Session(_)) => self.copy_reference(target, cx),
             (Act::SendReference, Target::Session(_)) => self.send_reference(target, cx),
             (Act::SendTo(row), Target::Project(id)) => self.send_project_to(id, row, cx),

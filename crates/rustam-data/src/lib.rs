@@ -10,6 +10,7 @@ mod item_watch;
 pub mod report;
 pub mod import;
 pub mod load;
+pub mod peer;
 pub mod restore;
 pub mod trash;
 pub mod watch;

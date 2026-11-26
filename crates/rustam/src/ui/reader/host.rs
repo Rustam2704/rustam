@@ -449,10 +449,6 @@ impl Host {
     pub fn compose_sending(&self) -> Option<bool> { self.open.as_ref().map(|r| r.compose.sending) }
     #[cfg(test)]
     pub fn compose_height(&self) -> Option<f32> { self.open.as_ref().map(|r| r.compose.box_h) }
-    /// The least a wheel step moves the reader, device px: three lines of its text, so a step goes at least as far as the
-    /// terminal's (three of its rows, `HISTORY_LINES_PER_STEP`) at the same font; GTK's step (`node_host::wheel_step`) is more on a
-    /// page taller than about 500 px.
-    pub fn wheel_floor(&self, scale120: u32) -> i32 { px(3.0 * LINE * text_px(self.pt, self.zoom.0), scale120.max(1)) }
     /// The wheel turned the tree's scroll: the pager takes the new offset.
     pub fn scrolled(&mut self, state: &ViewState) {
         let Some(ready) = self.ready_mut() else { return };

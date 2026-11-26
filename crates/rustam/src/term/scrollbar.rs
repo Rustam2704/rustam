@@ -18,8 +18,9 @@ const GAP: u32 = 3;
 const SLIDER: u32 = 8;
 const WIDTH: u32 = LINE + GAP + SLIDER + GAP;
 const RADIUS: u32 = 4;
-/// The shortest slider, logical px (the slider's `min-height`).
-const MIN_LEN: u32 = 8;
+/// The shortest slider, logical px: four times the theme's `min-height` of 8 (the owner's word 26.11: easy to take with
+/// the pointer). The travel (lane − length) stands for the whole history (`drag_offset`).
+const MIN_LEN: u32 = 32;
 const TROUGH: [u8; 4] = [0x00, 0x00, 0x00, 255];
 const LINE_COLOUR: [u8; 4] = [0x1f, 0x1f, 0x1f, 255];
 const SLIDER_COLOUR: [u8; 4] = [0x3a, 0x40, 0x48, 255];
@@ -355,6 +356,22 @@ mod tests {
         // lane: x from 1 + 3, 8 wide; y from 3 to 203
         assert_eq!(thumb(strip, view(0, 0, 24), 120), Some(Rect::new(304, 3, 312, 203)));
         assert_eq!(thumb(strip, view(76, 0, 24), 120), Some(Rect::new(304, 155, 312, 203)));
+    }
+
+    /// A long history: the slider is its shortest, 32 px (four times the theme's 8, the owner's word 26.11), and its whole
+    /// travel is the whole history — a pixel of the pointer goes further the longer the history, and the end of the
+    /// travel is its end. A lane shorter than that: the slider is the lane, and a drag moves nothing.
+    #[test]
+    fn the_shortest_slider_is_32_px_and_its_travel_is_the_whole_history() {
+        let strip = strip(Rect::new(0, 0, 315, 206), 120);
+        let long = view(10_000, 0, 24);
+        assert_eq!(thumb(strip, long, 120), Some(Rect::new(304, 171, 312, 203)));
+        // the lane is 200, the travel 168: 84 px up from the bottom is half the history, 168 all of it
+        assert_eq!(drag_offset(strip, long, 120, 0, 180.0, 180.0 - 84.0), 5_000);
+        assert_eq!(drag_offset(strip, long, 120, 0, 180.0, 180.0 - 168.0), 10_000);
+        let short = super::strip(Rect::new(0, 0, 315, 30), 120);
+        assert_eq!(thumb(short, long, 120).map(|t| t.height()), Some(24), "the whole lane of 30 − 2 × 3");
+        assert_eq!(drag_offset(short, long, 120, 7, 10.0, 0.0), 7);
     }
 
     #[test]
