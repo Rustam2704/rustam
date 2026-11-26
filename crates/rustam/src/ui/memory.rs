@@ -169,12 +169,16 @@ struct Face { current: u64, limit: Option<u64>, swap: u64, swap_max: Option<u64>
 fn held_words(n: u32) -> String { if n == 1 { "1 command held".into() } else { format!("{n} commands held") } }
 /// The words of the strip; `None` when there is no strip. The first line is the facts (the budget B, never the slice's own
 /// limit); what they mean follows after " — " and rides the buttons' line. The kills are the Dismiss button's.
-pub fn words(m: &Memories) -> Option<String> {
+pub fn words(m: &Memories) -> Option<String> { words_named(m, &|_| None) }
+/// `words`, the session of a child paused before the fence named by `name` (its id when `name` does not know it).
+fn words_named(m: &Memories, name: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     let b = m.last()?;
-    // Paused before the fence: said first and plainly, with what each button does.
+    // Paused before the fence: said first and plainly — whose, why, then the command (a narrow strip cuts the command, never
+    // the why); what Resume does (the one not plain from its name) leads the second line (critic 4 C4).
     if let Some((_, c)) = m.fence_paused() {
-        let fence = m.fence.map(|f| format!(" (fence {} GB)", gb(f))).unwrap_or_default();
-        return Some(format!("{} paused: rustam memory is almost full{fence} — Resume runs it on to the fence, where the kernel stops it; Stop ends it", c.command));
+        let whose = c.session.as_deref().map(|id| format!("«{}» ", name(id).unwrap_or_else(|| id.to_owned()))).unwrap_or_default();
+        let fence = m.fence.map(|f| format!(" at {} GB", gb(f))).unwrap_or_default();
+        return Some(format!("{whose}paused: rustam memory almost full · {} — Resume lets it grow until the kernel kills it{fence}; Stop ends it", c.command));
     }
     if m.at_limit() {
         let mut line = match m.limit() { Some(limit) => format!("Memory budget reached: {} of {} GB", gb(b.current), gb(limit)), None => format!("Memory budget reached: {} GB", gb(b.current)) };
@@ -263,6 +267,9 @@ const LIST_MAX: usize = 8;
 const LINE_H: f32 = 26.0;
 /// Height of the strip: its words' line and its buttons' line with the padding.
 const STRIP_H: f32 = 58.0;
+/// The strip of a pause before the fence: what Resume does has a line of its own over the buttons, so a narrow window
+/// still reads it (critic 4 C4: beside the buttons it was cut at "Resume runs it on to …" on 640 px).
+const FENCE_STRIP_H: f32 = 80.0;
 
 fn button(act: Do, label: &str, dim: bool) -> Node {
     let mut b = text_button(act.key(), label);
@@ -271,9 +278,11 @@ fn button(act: Do, label: &str, dim: bool) -> Node {
     if dim { dimmed(b) } else { b }
 }
 fn panel(m: &Memories, name: &dyn Fn(&str) -> Option<String>) -> Option<Node> {
-    let words = words(m)?;
+    let words = words_named(m, name)?;
+    let fence = m.fence_paused().is_some();
+    let strip_h = if fence { FENCE_STRIP_H } else { STRIP_H };
     let mut strip = Node::new(Key::from_text("memory-strip"), Kind::Col);
-    strip.size.w = fill(); strip.size.h = fixed(STRIP_H);
+    strip.size.w = fill(); strip.size.h = fixed(strip_h);
     strip.flex = Flex { gap: 4.0, ..Flex::default() };
     strip.style.fill = Some(Fills { normal: rgba(42, 31, 12), hover: None, pressed: None, disabled: None, selected: None });
     strip.style.padding = Edges { left: 10.0, top: 5.0, right: 10.0, bottom: 6.0 };
@@ -288,16 +297,17 @@ fn panel(m: &Memories, name: &dyn Fn(&str) -> Option<String>) -> Option<Node> {
     row.size.w = fill(); row.size.h = fixed(24.0);
     row.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
     row.children = buttons(m).into_iter().map(|(act, label, dim)| button(act, &label, dim)).collect();
+    strip.children = vec![line];
     if let Some(tail) = tail {
         let mut meaning = text(Key::from_text("memory-meaning"), tail, rgba(190, 150, 80), 12.0, true);
         meaning.size.w = fill(); meaning.size.h = fixed(18.0);
         meaning.behave.tooltip = Some(words);
-        row.children.push(meaning);
+        if fence { strip.children.push(meaning); } else { row.children.push(meaning); }
     }
-    strip.children = vec![line, row];
+    strip.children.push(row);
     let mut column = Node::new(Key::from_text("memory-column"), Kind::Col);
     column.size.w = fill();
-    let mut height = STRIP_H;
+    let mut height = strip_h;
     column.children.push(strip);
     if m.open() {
         let list = list(m, name);
@@ -709,7 +719,8 @@ mod tests {
     fn a_child_paused_before_the_fence_is_said_plainly_with_resume_and_stop_first() {
         let mut m = owner(Budget { current: (26.0 * GB) as u64, held: 1, frozen: 1, ..Budget::default() }, 24.5, 27.6);
         m.set_consumers(vec![Consumer { cap: Some((19.0 * GB) as u64), frozen: true, fence: Fence::Paused, ..consumer("u", "s1", 20.0) }]);
-        assert_eq!(words(&m).unwrap(), "cargo test paused: rustam memory is almost full (fence 27.6 GB) — Resume runs it on to the fence, where the kernel stops it; Stop ends it");
+        assert_eq!(words(&m).unwrap(), "«s1» paused: rustam memory almost full · cargo test — Resume lets it grow until the kernel kills it at 27.6 GB; Stop ends it");
+        assert!(words_named(&m, &|id| (id == "s1").then(|| "Fix build".to_owned())).unwrap().starts_with("«Fix build» paused: rustam memory almost full · cargo test — "), "the session by its name");
         let acts: Vec<Do> = buttons(&m).into_iter().map(|(act, _, _)| act).collect();
         assert_eq!(&acts[..2], &[Do::FenceResume, Do::FenceStop]);
         // Resumed (not frozen any more): back to the budget's words, no fence buttons.
