@@ -160,6 +160,14 @@ pub(crate) fn hold_on(connection: &Connection, slice_cgroup: &Path, hold: &crate
     first.map_or(Ok(()), Err)
 }
 
+/// A desktop notification through `org.freedesktop.Notifications` on the session bus (the window's connection).
+pub(crate) fn notify_on(connection: &Connection, summary: &str, body: &str) -> Result<(), String> {
+    let actions: Vec<&str> = Vec::new();
+    let hints: std::collections::HashMap<&str, zbus::zvariant::Value<'_>> = std::collections::HashMap::new();
+    connection.call_method(Some("org.freedesktop.Notifications"), "/org/freedesktop/Notifications", Some("org.freedesktop.Notifications"), "Notify",
+        &("rustam", 0u32, "dialog-warning", summary, body, actions, hints, -1i32)).map(|_| ()).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +355,63 @@ mod tests {
         println!("held: {third:?}");
         assert!(third.caps.iter().any(|(unit, _)| unit == "pmem2r-grower.scope"));
         assert!(!third.caps.iter().any(|(unit, _)| unit == "pmem2r-eater.scope"), "the shrunk eater is not held again");
+    }
+    /// The pause before the fence on a live slice of its own (budget 200 MB, fence 300, swap share 50 MB): an eater that keeps
+    /// growing is held, its swap share runs out, and — as the window does on each reading told by the watch — it is frozen
+    /// before the fence instead of being killed at it; a small command of the slice still runs at once. Run with `--ignored`.
+    #[test]
+    #[ignore = "starts a transient slice and scopes on the user's systemd (pmem2f-*); about 0.4 GB of memory"]
+    fn a_live_eater_that_outgrows_its_hold_is_paused_before_the_fence_not_killed() {
+        use std::{cell::RefCell, process::{Child, Command, Stdio}, rc::Rc, time::{Duration, Instant}};
+        struct Units(Vec<Child>);
+        impl Drop for Units {
+            fn drop(&mut self) {
+                for child in &mut self.0 { let _ = child.kill(); let _ = child.wait(); }
+                for unit in ["pmem2f-eater.scope", "pmem2f-work.slice", "pmem2f.slice"] { let _ = Command::new("systemctl").args(["--user", "stop", unit]).stderr(Stdio::null()).status(); }
+            }
+        }
+        let mut units = Units(Vec::new());
+        let mib = 1u64 << 20;
+        let connection = crate::units::connection().unwrap();
+        let limits = MemoryLimits { session_high: 0, session_swap: 0, all_high: 200 * mib, all_max: 300 * mib, all_swap: 50 * mib };
+        let rule = crate::budget::Rule { budget: limits.all_high, fence: limits.all_max };
+        let cgroup = slice_on(&connection, "pmem2f-work.slice", Some(&limits)).unwrap();
+        let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let told: Rc<RefCell<Vec<crate::budget::Budget>>> = Rc::default();
+        let sink = told.clone();
+        let watch = crate::budget::BudgetWatch::new(&event_loop.handle(), move |b| sink.borrow_mut().push(b)).unwrap();
+        watch.watch(&cgroup).unwrap();
+        // Grows by 8 MB every 50 ms up to 600 MB: past the budget, the swap share and the fence if nothing stops it.
+        units.0.push(Command::new("systemd-run").args(["--user", "--quiet", "--scope", "--unit=pmem2f-eater", "--slice=pmem2f-work.slice", "python3", "-c",
+            "import time\nb=[]\nfor _ in range(75):\n  a=bytearray(8<<20)\n  for i in range(0,len(a),4096): a[i]=1\n  b.append(a); time.sleep(0.05)\nwhile True: time.sleep(1)"]).spawn().unwrap());
+        let start = Instant::now();
+        let mut paused = None;
+        while paused.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(90), "never paused: {:?}", crate::budget::read_budget(&cgroup));
+            event_loop.dispatch(Some(Duration::from_secs(1)), &mut ()).unwrap();
+            let readings: Vec<_> = told.borrow_mut().drain(..).collect();
+            let Some(budget) = readings.last() else { continue };
+            assert_eq!(budget.oom_kills, 0, "killed at the fence: {budget:?}");
+            let list = crate::budget::consumers(&cgroup);
+            if let Some(unit) = crate::budget::to_pause(rule, budget, &list) {
+                crate::budget::pause_unit(&cgroup, &unit, true).unwrap();
+                println!("paused {unit} after {:?} at {budget:?}", start.elapsed());
+                paused = Some(unit);
+            } else if let Some(change) = crate::budget::changes(&crate::budget::hold(rule, &list), &list, budget.high) {
+                hold_on(&connection, &cgroup, &change).unwrap();
+                println!("{:?} hold {change:?} at {budget:?}", start.elapsed());
+            }
+        }
+        // Frozen, not killed, for a while; the small ones of the slice are quick.
+        std::thread::sleep(Duration::from_secs(3));
+        let after = crate::budget::read_budget(&cgroup).unwrap();
+        println!("3 s later: {after:?}");
+        assert_eq!((after.oom_kills, after.frozen), (0, 1), "frozen and alive");
+        assert_eq!(fs::read_to_string(cgroup.join("pmem2f-eater.scope/cgroup.events")).unwrap().lines().find(|l| l.starts_with("frozen")), Some("frozen 1"));
+        let at = Instant::now();
+        let ok = Command::new("timeout").args(["60", "systemd-run", "--user", "--quiet", "--scope", "--slice=pmem2f-work.slice", "git", "--version"]).stdout(Stdio::null()).stderr(Stdio::null()).status().unwrap().success();
+        println!("a small command of the slice beside the paused eater: {:?}", at.elapsed());
+        assert!(ok && at.elapsed() < Duration::from_millis(1500));
     }
     #[test]
     fn the_slice_gets_the_budget_the_swap_and_the_fence() {

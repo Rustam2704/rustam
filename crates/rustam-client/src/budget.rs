@@ -25,17 +25,24 @@ pub struct Budget {
     pub children: u32,
     /// How many children are held now (have a `memory.high` of their own: `hold`).
     pub held: u32,
+    /// How many children are frozen now (paused by the owner or before the fence).
+    pub frozen: u32,
 }
 impl Budget {
     /// Two readings that mean the same: memory and swap within the same 16 MiB, the same limits, kills, children, holds and
     /// whole percent of stall (`high_events` is not part of it: it moves at every throttled allocation).
     pub fn same_view(&self, other: &Self) -> bool {
-        let key = |b: &Self| (b.current >> 24, b.swap >> 24, b.high, b.swap_max, b.oom_kills, b.children, b.held, b.stall_pct.round() as u32);
+        let key = |b: &Self| (b.current >> 24, b.swap >> 24, b.high, b.swap_max, b.oom_kills, b.children, b.held, b.frozen, b.stall_pct.round() as u32);
         key(self) == key(other)
     }
     /// The heavy work is within a twentieth of the budget (or past it).
     pub fn at_limit(&self) -> bool { self.high.is_some_and(|high| self.current >= high - high / 20) }
 }
+
+/// The pause before the fence (`to_pause`): the window froze the child because rustam's memory is almost full
+/// (`Paused`), or the owner resumed it after that and it runs on to the fence (`Spared`: it is not paused again).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Fence { #[default] None, Paused, Spared }
 
 /// One child of the work slice: a heavy command of a Claude Code session (`rustam-w-<id>-<pid>.scope`) or a whole Codex or
 /// shell session (`rustam-s-<id>.service`).
@@ -53,6 +60,8 @@ pub struct Consumer {
     pub frozen: bool,
     /// The child's own brake: `memory.high` of its program's group (`None`: `max`, none set).
     pub cap: Option<u64>,
+    /// What the main window's pause before the fence did to it (`Sessions::consumers` says; the files cannot).
+    pub fence: Fence,
 }
 
 impl Budget {
@@ -76,6 +85,7 @@ impl Budget {
             stall_pct: optional("memory.pressure")?.and_then(|text| parse_pressure(&text)).unwrap_or(0.0),
             children: u32::try_from(children.len()).unwrap_or(u32::MAX),
             held: u32::try_from(children.iter().filter(|(_, dir)| cap_of(&program_group(dir)).is_some()).count()).unwrap_or(u32::MAX),
+            frozen: u32::try_from(children.iter().filter(|(_, dir)| fs::read_to_string(program_group(dir).join("cgroup.freeze")).is_ok_and(|t| t.trim() == "1")).count()).unwrap_or(u32::MAX),
         })
     }
 }
@@ -112,7 +122,7 @@ fn consumer(dir: &Path, unit: String) -> Consumer {
     let command = pids(&group).into_iter().find_map(|pid| fs::read(format!("/proc/{pid}/cmdline")).ok()).map(|raw| parse_cmdline(&raw)).filter(|text| !text.is_empty()).unwrap_or_else(|| unit.clone());
     let cap = cap_of(&group);
     Consumer { session: names::session_of_work_unit(&unit).map(str::to_owned), command, current: number("memory.current"), swap: number("memory.swap.current"),
-        frozen: fs::read_to_string(group.join("cgroup.freeze")).is_ok_and(|text| text.trim() == "1"), cap, unit }
+        frozen: fs::read_to_string(group.join("cgroup.freeze")).is_ok_and(|text| text.trim() == "1"), cap, fence: Fence::None, unit }
 }
 /// The children of the slice that count as consumers: directories `*.scope` and `*.service` with a `memory.current`, as
 /// `(unit, directory)`. A group that goes away while the slice is read is not listed.
@@ -198,6 +208,21 @@ pub fn changes(want: &Hold, list: &[Consumer], slice_high_now: Option<u64>) -> O
     let release: Vec<String> = want.release.iter().filter(|unit| list.iter().any(|c| c.unit == **unit && c.cap.is_some())).cloned().collect();
     (!caps.is_empty() || !release.is_empty() || slice_differs).then_some(Hold { slice_high: want.slice_high, caps, release })
 }
+/// The pause before the fence: which held child to freeze now, if any. The brake cannot hold a child that has nowhere to
+/// put its pages: once the slice's share of swap is used up, a held child creeps past its cap toward the fence (`MemoryMax`),
+/// where the kernel kills it (critic 3 B2: +1 MB/s, killed after 33 s). So the largest held child that is not frozen and not
+/// spared by the owner is frozen when the heavy work has used half the way from the budget to the fence, or earlier, when
+/// the swap share is within a twentieth of full and that child is at or over its cap (its pages can no longer go anywhere).
+pub fn to_pause(rule: Rule, budget: &Budget, list: &[Consumer]) -> Option<String> {
+    let mut held: Vec<&Consumer> = list.iter().filter(|c| c.cap.is_some() && !c.frozen && c.fence == Fence::None).collect();
+    held.sort_by_key(|c| std::cmp::Reverse(c.current));
+    let halfway = rule.budget + (rule.fence.saturating_sub(rule.budget)) / 2;
+    if budget.current >= halfway { return held.first().map(|c| c.unit.clone()); }
+    let swap_full = budget.swap_max.is_some_and(|max| budget.swap >= max - max / 20);
+    if !swap_full { return None; }
+    held.into_iter().find(|c| c.cap.is_some_and(|cap| c.current >= cap)).map(|c| c.unit.clone())
+}
+
 /// Freeze (`on`) or thaw one child of the slice: its processes and all their children stop where they are (`cgroup.freeze`,
 /// no privilege needed for the user's own units). A session's unit is frozen at its program (`job/`), never at
 /// `rustam-session`. `unit` must be a direct child of the slice.
@@ -327,7 +352,7 @@ mod tests {
         assert!(read_budget(dir).is_err());
         write(dir, &[("memory.current", "1000\n"), ("memory.high", "2000\n"), ("memory.swap.current", "5\n"), ("memory.swap.max", "64\n"),
             ("memory.events", "low 0\nhigh 3\nmax 0\noom 1\noom_kill 1\n"), ("memory.pressure", "some avg10=1.50 avg60=0 avg300=0 total=0\n")]);
-        assert_eq!(read_budget(dir).unwrap(), Budget { current: 1000, high: Some(2000), swap: 5, swap_max: Some(64), high_events: 3, oom_kills: 1, stall_pct: 1.5, children: 0, held: 0 });
+        assert_eq!(read_budget(dir).unwrap(), Budget { current: 1000, high: Some(2000), swap: 5, swap_max: Some(64), high_events: 3, oom_kills: 1, stall_pct: 1.5, children: 0, held: 0, frozen: 0 });
         write(dir, &[("memory.high", "max\n")]);
         fs::remove_file(dir.join("memory.pressure")).unwrap();
         let budget = read_budget(dir).unwrap();
@@ -361,7 +386,7 @@ mod tests {
         let units: Vec<&str> = list.iter().map(|c| c.unit.as_str()).collect();
         assert_eq!(units, vec!["rustam-s-aaaaaaaaaaaa.service", "rustam-w-abc123def456-77.scope", "rustam-w-zzzzzzzzzzzz-9.scope"]);
         assert_eq!(list[0], Consumer { unit: "rustam-s-aaaaaaaaaaaa.service".into(), session: Some("aaaaaaaaaaaa".into()),
-            command: "rustam-s-aaaaaaaaaaaa.service".into(), current: 5000, swap: 0, frozen: true, cap: Some(4000) });
+            command: "rustam-s-aaaaaaaaaaaa.service".into(), current: 5000, swap: 0, frozen: true, cap: Some(4000), fence: Fence::None });
         assert_eq!(list[1].cap, None, "`max` is no cap");
         assert_eq!((list[1].session.as_deref(), list[1].current, list[1].swap, list[1].frozen), (Some("abc123def456"), 100, 10, false));
         assert_eq!(list[1].command, parse_cmdline(&fs::read(format!("/proc/{me}/cmdline")).unwrap()));
@@ -440,7 +465,7 @@ mod tests {
     const GIB: u64 = 1 << 30;
     const RULE: Rule = Rule { budget: 24 * GIB, fence: 28 * GIB };
     fn child(unit: &str, current: u64, cap: Option<u64>) -> Consumer {
-        Consumer { unit: unit.into(), session: None, command: unit.into(), current, swap: 0, frozen: false, cap }
+        Consumer { unit: unit.into(), session: None, command: unit.into(), current, swap: 0, frozen: false, cap, fence: Fence::None }
     }
     fn target() -> u64 { RULE.budget - RULE.budget / 20 }
 
@@ -501,6 +526,23 @@ mod tests {
         assert_eq!(held.caps.len(), 21);
         assert!(held.caps.iter().all(|(unit, level)| *level == floor && unit != "small"));
         assert!(held.caps.iter().any(|(unit, _)| unit == "mid"), "a child above the floor is held at it");
+    }
+    #[test]
+    fn the_largest_held_child_is_paused_halfway_to_the_fence_or_when_the_swap_is_full() {
+        let at = |current: u64, swap: u64| Budget { current, swap, swap_max: Some(4 * GIB), ..Budget::default() };
+        let list = [child("small", GIB, None), child("hog", 20 * GIB, Some(19 * GIB)), child("other", 4 * GIB, Some(5 * GIB))];
+        // Halfway from 24 to 28 GiB is 26: under it with swap to spare nothing is paused.
+        assert_eq!(to_pause(RULE, &at(25 * GIB, GIB), &list), None);
+        assert_eq!(to_pause(RULE, &at(26 * GIB, GIB), &list).as_deref(), Some("hog"));
+        // The swap share full: the held child over its cap is paused, one under its cap is not.
+        assert_eq!(to_pause(RULE, &at(25 * GIB, 4 * GIB - GIB / 40), &list).as_deref(), Some("hog"));
+        assert_eq!(to_pause(RULE, &at(25 * GIB, 4 * GIB), &[child("other", 4 * GIB, Some(5 * GIB))]), None);
+        // A frozen one, or one the owner resumed (spared), is never paused again; the next held one is.
+        let frozen = [Consumer { frozen: true, ..child("hog", 20 * GIB, Some(19 * GIB)) }, child("other", 6 * GIB, Some(5 * GIB))];
+        assert_eq!(to_pause(RULE, &at(26 * GIB, GIB), &frozen).as_deref(), Some("other"));
+        let spared = [Consumer { fence: Fence::Spared, ..child("hog", 20 * GIB, Some(19 * GIB)) }];
+        assert_eq!(to_pause(RULE, &at(27 * GIB, 4 * GIB), &spared), None);
+        assert_eq!(to_pause(RULE, &at(27 * GIB, 4 * GIB), &[child("free", 27 * GIB, None)]), None, "only a held child is paused");
     }
     #[test]
     fn the_fence_clamps_the_slice_high() {

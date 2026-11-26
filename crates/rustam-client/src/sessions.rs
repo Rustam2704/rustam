@@ -91,11 +91,13 @@ pub enum Call { Start(Ticket, [String; 3], Box<SessionRequest>), Stop(String), J
     /// Stop a unit by its name (a heavy command's scope, a whole session's unit).
     StopUnit(String),
     /// Put the targeted brake in place on the work slice at this cgroup (`budget::hold`; `memory::hold_on`).
-    Hold(PathBuf, Hold) }
+    Hold(PathBuf, Hold),
+    /// A desktop notification (`org.freedesktop.Notifications`): summary, body.
+    Notify(String, String) }
 /// What a call answers on the worker: an event of the window, or where the work slice's cgroup is (the loop starts following
 /// it; only the bus knows the path).
 #[derive(Debug, Clone)]
-enum Reply { Event(Box<SessionEvent>), Slice { asked: bool, cgroup: Result<PathBuf, String> }, Held(Result<(), String>) }
+enum Reply { Event(Box<SessionEvent>), Slice { asked: bool, cgroup: Result<PathBuf, String> }, Held(Result<(), String>), Notified(Result<(), String>) }
 impl Call {
     /// The call itself, on the window's bus connection; its answer is what the window gets.
     fn run(self, connection: &Connection) -> Reply {
@@ -107,6 +109,7 @@ impl Call {
             Call::Focus(pids) => SessionEvent::Focused(crate::focus::activate_window_on(&pids, Some(connection))),
             Call::Budget(limits) => return Reply::Slice { asked: limits.is_some(), cgroup: crate::memory::work_slice_on(connection, limits.as_ref()) },
             Call::Hold(cgroup, hold) => return Reply::Held(crate::memory::hold_on(connection, &cgroup, &hold)),
+            Call::Notify(summary, body) => return Reply::Notified(crate::memory::notify_on(connection, &summary, &body)),
         }))
     }
     /// The answer a call gets when it cannot be made (its worker panicked, the bus could not be reached): an error, so
@@ -119,6 +122,7 @@ impl Call {
             Call::Focus(_) => SessionEvent::Focused(Err(why.into())),
             Call::Budget(limits) => return Reply::Slice { asked: limits.is_some(), cgroup: Err(why.into()) },
             Call::Hold(..) => return Reply::Held(Err(why.into())),
+            Call::Notify(..) => return Reply::Notified(Err(why.into())),
         }))
     }
     /// Whether the call is made to the systemd manager (a start, a stop): it cannot be while the manager is off the bus.
@@ -180,6 +184,10 @@ struct State<'l, D> {
     holding: bool,
     /// The last failure of a hold, told once in the journal (not again on each reading while it lasts).
     hold_failed: Option<String>,
+    /// The children this window froze before the fence (`budget::to_pause`), and those the owner resumed after it (they run
+    /// on to the fence and are not paused again). Kept for the children that are still there.
+    fence_paused: HashSet<String>,
+    spared: HashSet<String>,
 }
 /// The handler lives apart from the state: it is called with the state released, so it may call `Sessions::get`.
 type Emit<'l> = Rc<RefCell<Box<dyn FnMut(SessionEvent) + 'l>>>;
@@ -243,10 +251,31 @@ impl<D> Clone for Hub<'_, D> { fn clone(&self) -> Self { Self { state: self.stat
 impl<'l, D: 'l> Hub<'l, D> {
     fn new(handle: &LoopHandle<'l, D>, connect: Connect<'l, D>, on_event: impl FnMut(SessionEvent) + 'l) -> Self {
         let state = State { handle: handle.clone(), connect, conns: HashMap::new(), info: HashMap::new(), closing: HashSet::new(),
-            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, budget: None, governor: None, holding: false, hold_failed: None };
+            starting: Vec::new(), launched: HashSet::new(), next_ticket: 0, bus: Bus::Down, restart: None, budget: None, governor: None, holding: false, hold_failed: None, fence_paused: HashSet::new(), spared: HashSet::new() };
         Self { state: Rc::new(RefCell::new(state)), emit: Rc::new(RefCell::new(Box::new(on_event))) }
     }
     fn emit(&self, event: SessionEvent) { (self.emit.borrow_mut())(event); }
+    /// The children as `consumers` reads them, with what the pause before the fence did to each; the marks of children that
+    /// are gone are dropped.
+    fn marked(&self, mut list: Vec<Consumer>) -> Vec<Consumer> {
+        let mut state = self.state.borrow_mut();
+        state.fence_paused.retain(|unit| list.iter().any(|c| &c.unit == unit));
+        state.spared.retain(|unit| list.iter().any(|c| &c.unit == unit));
+        for c in &mut list {
+            c.fence = if state.spared.contains(&c.unit) { crate::budget::Fence::Spared } else if state.fence_paused.contains(&c.unit) && c.frozen { crate::budget::Fence::Paused } else { crate::budget::Fence::None };
+        }
+        list
+    }
+    /// Freeze `unit` because rustam's memory is almost full, say so on the desktop, and read the slice again (the freeze is
+    /// no event of `memory.events`).
+    fn pause_before_fence(&self, cgroup: &std::path::Path, unit: &str, list: &[Consumer]) {
+        if let Err(why) = crate::budget::pause_unit(cgroup, unit, true) { eprintln!("rustam: {unit} could not be paused before the fence: {why}"); return; }
+        self.state.borrow_mut().fence_paused.insert(unit.to_owned());
+        let command = list.iter().find(|c| c.unit == unit).map_or(unit, |c| c.command.as_str());
+        self.call(Call::Notify(format!("rustam paused: {command}"), "rustam memory is almost full. Resume lets it run on to the fence, where the kernel stops it; Stop ends it.".into()));
+        let (watch, handle) = { let state = self.state.borrow(); (state.budget.clone(), state.handle.clone()) };
+        if let Some(watch) = watch { handle.insert_idle(move |_| watch.refresh()); }
+    }
     /// The targeted brake (main window only): on a reading of the slice, decide who is held (`budget::hold` over the
     /// children as they are now) and put in place what is not so yet (`budget::changes`). One hold at a time; its answer
     /// reads the slice again. The decision is made from the cgroup files each time, so a window that starts again takes the
@@ -258,7 +287,8 @@ impl<'l, D: 'l> Hub<'l, D> {
             let Some(cgroup) = state.budget.as_ref().and_then(|watch| watch.cgroup()) else { return };
             (rule, cgroup)
         };
-        let list = crate::budget::consumers(&cgroup);
+        let list = self.marked(crate::budget::consumers(&cgroup));
+        if let Some(unit) = crate::budget::to_pause(rule, budget, &list) { self.pause_before_fence(&cgroup, &unit, &list); }
         let Some(change) = crate::budget::changes(&crate::budget::hold(rule, &list), &list, budget.high) else { return };
         self.state.borrow_mut().holding = true;
         self.call(Call::Hold(cgroup, change));
@@ -362,6 +392,7 @@ impl<'l, D: 'l> Hub<'l, D> {
     fn reply(&self, reply: Reply) {
         match reply {
             Reply::Event(event) => self.answer(*event),
+            Reply::Notified(result) => if let Err(why) = result { eprintln!("rustam: the desktop notification was not shown: {why}"); },
             Reply::Held(result) => {
                 let watch = {
                     let mut state = self.state.borrow_mut();
@@ -535,7 +566,7 @@ impl<'l, D: 'l> Sessions<'l, D> {
     /// and on each `Budget` while it is open). Empty while the slice is not followed.
     pub fn consumers(&self) -> Vec<Consumer> {
         let cgroup = self.hub.state.borrow().budget.as_ref().and_then(|watch| watch.cgroup());
-        cgroup.map(|cgroup| crate::budget::consumers(&cgroup)).unwrap_or_default()
+        cgroup.map(|cgroup| self.hub.marked(crate::budget::consumers(&cgroup))).unwrap_or_default()
     }
     /// Freeze (`on`) or thaw one child of the work slice, by the unit name `consumers()` gave (a whole session is frozen at
     /// its program, never at `rustam-session`). The budget is read once the loop is back, but `Budget` does not carry the
@@ -544,6 +575,11 @@ impl<'l, D: 'l> Sessions<'l, D> {
         let watch = self.hub.state.borrow().budget.clone().ok_or("the memory budget is not watched")?;
         let cgroup = watch.cgroup().ok_or("the memory budget is not watched")?;
         crate::budget::pause_unit(&cgroup, unit, on)?;
+        // The owner resumes a child paused before the fence: it runs on to the fence and is not paused again (no loop).
+        if !on {
+            let mut state = self.hub.state.borrow_mut();
+            if state.fence_paused.remove(unit) { state.spared.insert(unit.to_owned()); }
+        }
         // Read once the loop is back: the caller may be the event handler itself.
         self.handle.insert_idle(move |_| watch.refresh());
         Ok(())

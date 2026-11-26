@@ -9,7 +9,7 @@
 //! `SessionEvent::BudgetSet`. Without the window's sessions (tests, `--sample`) the calls go through `link.hooks` and the
 //! window answers them at once.
 use std::collections::HashSet;
-use rustam_client::budget::{Budget, Consumer};
+use rustam_client::budget::{Budget, Consumer, Fence};
 use rustam_client::sessions::SessionEvent;
 use rustam_tree::{Align, AxisRule, Edges, Fills, Flex, Key, Kind, Node, SizeRule};
 use super::Ui;
@@ -61,6 +61,8 @@ impl Memories {
     /// The kills the window tells: those after its first reading (or its last "Dismiss").
     pub fn kills(&self) -> u64 { self.last.map_or(0, |b| b.oom_kills.saturating_sub(self.kills_base)) }
     /// The budget the window shows: B, or (not known) the reading's `high`.
+    /// The child the window paused before the fence, while it is paused.
+    pub fn fence_paused(&self) -> Option<(usize, &Consumer)> { self.consumers.iter().enumerate().find(|(_, c)| c.fence == Fence::Paused && c.frozen) }
     pub fn limit(&self) -> Option<u64> { self.budget.or(self.last.and_then(|b| b.high)) }
     /// The work is at its budget: a child is held, or the usage is within a twentieth of B.
     pub fn at_limit(&self) -> bool {
@@ -159,6 +161,11 @@ fn held_words(n: u32) -> String { if n == 1 { "1 command held".into() } else { f
 /// limit); what they mean follows after " — " and rides the buttons' line. The kills are the Dismiss button's.
 pub fn words(m: &Memories) -> Option<String> {
     let b = m.last()?;
+    // Paused before the fence: said first and plainly, with what each button does.
+    if let Some((_, c)) = m.fence_paused() {
+        let fence = m.fence.map(|f| format!(" (fence {} GB)", gb(f))).unwrap_or_default();
+        return Some(format!("{} paused: rustam memory is almost full{fence} — Resume runs it on to the fence, where the kernel stops it; Stop ends it", c.command));
+    }
     if m.at_limit() {
         let mut line = match m.limit() { Some(limit) => format!("Memory budget reached: {} of {} GB", gb(b.current), gb(limit)), None => format!("Memory budget reached: {} GB", gb(b.current)) };
         // who is held comes right after the budget: a narrow area cuts the end of the line, and this is what changed
@@ -188,7 +195,7 @@ pub fn with_row_mark(mut row: Node, total: Option<u64>) -> Node {
 
 /// One thing the strip or the list does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Do { Raise, List, Dismiss, Pause(usize), Stop(usize) }
+pub enum Do { Raise, List, Dismiss, Pause(usize), Stop(usize), FenceResume, FenceStop }
 const RAISE: &str = "memory-raise";
 const LIST: &str = "memory-list-button";
 const DISMISS: &str = "memory-dismiss";
@@ -196,15 +203,17 @@ fn pause_key(i: usize) -> Key { Key::from_text("memory-pause").child_number(i as
 fn stop_key(i: usize) -> Key { Key::from_text("memory-stop").child_number(i as u64) }
 impl Do {
     pub fn key(self) -> Key {
-        match self { Do::Raise => Key::from_text(RAISE), Do::List => Key::from_text(LIST), Do::Dismiss => Key::from_text(DISMISS), Do::Pause(i) => pause_key(i), Do::Stop(i) => stop_key(i) }
+        match self { Do::Raise => Key::from_text(RAISE), Do::List => Key::from_text(LIST), Do::Dismiss => Key::from_text(DISMISS), Do::Pause(i) => pause_key(i), Do::Stop(i) => stop_key(i),
+            Do::FenceResume => Key::from_text("memory-fence-resume"), Do::FenceStop => Key::from_text("memory-fence-stop") }
     }
     fn of_key(key: Key, consumers: usize) -> Option<Do> {
-        [Do::Raise, Do::List, Do::Dismiss].into_iter().chain((0..consumers).flat_map(|i| [Do::Pause(i), Do::Stop(i)])).find(|d| d.key() == key)
+        [Do::Raise, Do::List, Do::Dismiss, Do::FenceResume, Do::FenceStop].into_iter().chain((0..consumers).flat_map(|i| [Do::Pause(i), Do::Stop(i)])).find(|d| d.key() == key)
     }
 }
 /// The buttons of the strip, each with whether it is dimmed (a raise on its way dims it).
 fn buttons(m: &Memories) -> Vec<(Do, String, bool)> {
     let mut out = Vec::new();
+    if m.fence_paused().is_some() { out.push((Do::FenceResume, "Resume".into(), false)); out.push((Do::FenceStop, "Stop".into(), false)); }
     if m.at_limit() && let Some(target) = m.raise_to() { out.push((Do::Raise, format!("Raise to {} GB", half_gb(target)), m.raising())); }
     out.push((Do::List, "What uses it".into(), false));
     match m.kills() { 0 => {} 1 => out.push((Do::Dismiss, "Dismiss 1 kill".into(), false)), n => out.push((Do::Dismiss, format!("Dismiss {n} kills"), false)) }
@@ -213,7 +222,11 @@ fn buttons(m: &Memories) -> Vec<(Do, String, bool)> {
 /// The words of a consumer's line: held at its cap · session · command · memory · swap · paused.
 pub fn consumer_words(c: &Consumer, session: &str) -> String {
     // A held one says so first: a narrow list cuts the end of the line, never the hold (critic 3 C3).
-    let held = c.cap.map(|cap| format!("held at {} GB · ", gb(cap))).unwrap_or_default();
+    let held = match c.fence {
+        Fence::Paused if c.frozen => "paused before the fence · ".to_owned(),
+        Fence::Spared => "runs on to the fence · ".to_owned(),
+        _ => c.cap.map(|cap| format!("held at {} GB · ", gb(cap))).unwrap_or_default(),
+    };
     let mut line = format!("{held}{session} · {} · {} GB", c.command, gb(c.current));
     if c.swap > 0 { line.push_str(&format!(" · swap {} GB", gb(c.swap))); }
     if c.frozen { line.push_str(" · paused"); }
@@ -329,10 +342,11 @@ pub fn process_suffix((rss, swap): (u64, u64)) -> String {
 /// The sample's heavy work (the window without sessions answers "What uses it" with it): a command of a Claude Code session
 /// and a whole Codex session, and two more; the `held` largest carry a cap of their own (the sample's: three quarters of
 /// what they hold).
-pub fn stand_consumers(ids: &[String], held: u32) -> Vec<Consumer> {
+/// `frozen` > 0: the largest held one was paused before the fence (the script's `frozen=N`).
+pub fn stand_consumers(ids: &[String], held: u32, frozen: u32) -> Vec<Consumer> {
     let gib = |tenths: u64| tenths * (1u64 << 30) / 10;
     let session = |i: usize| ids.get(i).or(ids.first()).cloned();
-    let one = |unit: String, i: usize, command: &str, current: u64, swap: u64| Consumer { unit, session: session(i), command: command.into(), current: gib(current), swap: gib(swap), frozen: false, cap: None };
+    let one = |unit: String, i: usize, command: &str, current: u64, swap: u64| Consumer { unit, session: session(i), command: command.into(), current: gib(current), swap: gib(swap), frozen: false, cap: None, fence: Fence::None };
     let mut list = vec![
         one("rustam-w-sample0000001-4101.scope".into(), 0, "cargo build --release -p rustam", 112, 11),
         one("rustam-s-sample0000002.service".into(), 1, "codex --model gpt-5", 66, 0),
@@ -340,6 +354,7 @@ pub fn stand_consumers(ids: &[String], held: u32) -> Vec<Consumer> {
         one("rustam-w-sample0000004-4310.scope".into(), 2, "node server.js", 4, 0),
     ];
     for c in list.iter_mut().take(held as usize) { c.cap = Some(c.current / 4 * 3); }
+    if frozen > 0 && held > 0 { list[0].frozen = true; list[0].fence = Fence::Paused; }
     list
 }
 
@@ -358,7 +373,7 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
         _ => Err(format!("{first} takes the number of a consumer (from 0)")),
     };
     Some(match *first {
-        "budget-raise" => none(Do::Raise), "budget-list" => none(Do::List), "budget-dismiss" => none(Do::Dismiss),
+        "budget-raise" => none(Do::Raise), "budget-list" => none(Do::List), "budget-dismiss" => none(Do::Dismiss), "budget-fence-resume" => none(Do::FenceResume), "budget-fence-stop" => none(Do::FenceStop),
         "budget-pause" => index(Do::Pause), "budget-stop" => index(Do::Stop),
         "budget-state" => parse_state(rest),
         _ => return None,
@@ -374,6 +389,7 @@ fn parse_state(args: &[&str]) -> Result<Step, String> {
     for arg in rest {
         if let Some(n) = arg.strip_prefix("kills=") { state.oom_kills = n.parse().map_err(|_| format!("invalid kills: {n}"))?; }
         else if let Some(n) = arg.strip_prefix("held=") { state.held = n.parse().map_err(|_| format!("invalid held: {n}"))?; }
+        else if let Some(n) = arg.strip_prefix("frozen=") { state.frozen = n.parse().map_err(|_| format!("invalid frozen: {n}"))?; }
         else if let Some(n) = arg.strip_prefix("budget=") { budget = bytes(num(n)?); }
         else { numbers.push(num(arg)?); }
     }
@@ -398,7 +414,8 @@ impl Ui {
         if self.budget_sessions().is_some() || !self.state.memory.wants_consumers() || !self.state.memory.consumers().is_empty() { return; }
         let ids: Vec<String> = self.model.sessions.iter().filter_map(|s| s.terminal.clone()).collect();
         let held = self.state.memory.last().map_or(0, |b| b.held);
-        self.state.memory.set_consumers(stand_consumers(&ids, held));
+        let frozen = self.state.memory.last().map_or(0, |b| b.frozen);
+        self.state.memory.set_consumers(stand_consumers(&ids, held, frozen));
     }
     /// The window's budget B (the settings'), its fence, and whether this window owns the budget (`limits_live`: only the main
     /// window on the real folders; any other cannot reach the main window's brake, so it offers no Raise). Told at the
@@ -436,6 +453,12 @@ impl Ui {
         match act {
             Do::List => { let changed = self.state.memory.toggle_open(); self.memory_sample(); self.memory_read(); changed }
             Do::Dismiss => self.state.memory.dismiss(),
+            // The strip's buttons for the child paused before the fence: its own line's Resume (the owner's resume spares
+            // it from a second pause: it runs on to the fence) and Stop.
+            Do::FenceResume | Do::FenceStop => {
+                let Some((i, _)) = self.state.memory.fence_paused() else { return false };
+                self.memory_do(if act == Do::FenceResume { Do::Pause(i) } else { Do::Stop(i) }, cx)
+            }
             Do::Raise => {
                 if !buttons(&self.state.memory).into_iter().any(|(a, _, dim)| a == Do::Raise && !dim) { return false; }
                 let Some(target) = self.state.memory.raise_to() else { return false };
@@ -516,7 +539,7 @@ mod tests {
     use super::*;
 
     fn at(current: f64, high: f64) -> Budget { Budget { current: (current * GB) as u64, high: Some((high * GB) as u64), ..Budget::default() } }
-    fn consumer(unit: &str, session: &str, current: f64) -> Consumer { Consumer { unit: unit.into(), session: Some(session.into()), command: "cargo test".into(), current: (current * GB) as u64, swap: 0, frozen: false, cap: None } }
+    fn consumer(unit: &str, session: &str, current: f64) -> Consumer { Consumer { unit: unit.into(), session: Some(session.into()), command: "cargo test".into(), current: (current * GB) as u64, swap: 0, frozen: false, cap: None, fence: Fence::None } }
 
     /// The window's state: the reading `b`, the budget B the settings give (`high` of the reading when not told), the kills
     /// since the first reading.
@@ -651,12 +674,27 @@ mod tests {
         assert_eq!(consumer_words(&consumer("a", "s1", 3.2), "x"), "x · cargo test · 3.2 GB");
         let held = Consumer { cap: Some((9.0 * GB) as u64), ..consumer("a", "s1", 11.2) };
         assert_eq!(consumer_words(&held, "x"), "held at 9.0 GB · x · cargo test · 11.2 GB");
+        let paused = Consumer { frozen: true, fence: Fence::Paused, ..held.clone() };
+        assert_eq!(consumer_words(&paused, "x"), "paused before the fence · x · cargo test · 11.2 GB · paused");
+        assert_eq!(consumer_words(&Consumer { fence: Fence::Spared, ..held }, "x"), "runs on to the fence · x · cargo test · 11.2 GB");
+    }
+    #[test]
+    fn a_child_paused_before_the_fence_is_said_plainly_with_resume_and_stop_first() {
+        let mut m = owner(Budget { current: (26.0 * GB) as u64, held: 1, frozen: 1, ..Budget::default() }, 24.5, 27.6);
+        m.set_consumers(vec![Consumer { cap: Some((19.0 * GB) as u64), frozen: true, fence: Fence::Paused, ..consumer("u", "s1", 20.0) }]);
+        assert_eq!(words(&m).unwrap(), "cargo test paused: rustam memory is almost full (fence 27.6 GB) — Resume runs it on to the fence, where the kernel stops it; Stop ends it");
+        let acts: Vec<Do> = buttons(&m).into_iter().map(|(act, _, _)| act).collect();
+        assert_eq!(&acts[..2], &[Do::FenceResume, Do::FenceStop]);
+        // Resumed (not frozen any more): back to the budget's words, no fence buttons.
+        m.set_consumers(vec![Consumer { cap: Some((19.0 * GB) as u64), fence: Fence::Spared, ..consumer("u", "s1", 20.0) }]);
+        assert!(words(&m).unwrap().starts_with("Memory budget reached"));
+        assert!(!buttons(&m).iter().any(|(act, _, _)| *act == Do::FenceResume));
     }
     #[test]
     fn the_sample_holds_its_largest_first() {
-        let list = stand_consumers(&["a".into()], 2);
+        let list = stand_consumers(&["a".into()], 2, 0);
         assert_eq!(list.iter().map(|c| c.cap.is_some()).collect::<Vec<_>>(), [true, true, false, false]);
-        assert!(stand_consumers(&["a".into()], 0).iter().all(|c| c.cap.is_none()));
+        assert!(stand_consumers(&["a".into()], 0, 0).iter().all(|c| c.cap.is_none()));
     }
     #[test]
     fn the_steps_parse() {
