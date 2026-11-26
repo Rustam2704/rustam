@@ -246,10 +246,12 @@ pub fn parse_session(path: &Path) -> io::Result<SessionMeta> {
     let activity = state.activity.or(state.started).unwrap_or_else(|| Utc.timestamp_opt(0,0).single().unwrap());
     let started = state.started.unwrap_or(activity);
     let first = state.first;
-    let summary_prefix: String = super::summary::PROMPT.chars().take(40).collect();
+    // A summary run of the window is known by how it is started, not by its prompt (RU-105, the owner's own prompt of
+    // Settings → Prompts): `claude -p … --no-session-persistence` (`summary::run`) leaves no transcript, and a `-p` run
+    // that did leave one has only `sdk-cli` records, so it is `headless` and listed nowhere. A conversation of a terminal
+    // that begins with the summary's words is the owner's, not a delegate's.
     let delegate = first.starts_with("You are a delegate")
-        || first.starts_with("You are an analyst delegate")
-        || first.starts_with(&summary_prefix);
+        || first.starts_with("You are an analyst delegate");
     let title = if !state.title.is_empty() { state.title } else if !first.is_empty() { compact(&first, 80) } else { id.clone() };
     let renamed_at = state.renamed.filter(|(to, _)| *to == state.custom).and_then(|(_, at)| at);
     Ok(SessionMeta { id, path: path.to_path_buf(), cwd: state.cwd.unwrap_or_default(), title, name: state.custom, renamed_at, first_prompt: first, last_text: state.last, last_activity: activity, started, git_branch: state.branch, msg_count: state.count, bytes: size, is_delegate: delegate, headless: state.sdk && !state.cli })
@@ -375,16 +377,22 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// RU-105: a summary run is known by how the window starts it (`claude -p`: `sdk-cli` records, `headless`), whatever
+    /// its prompt — the default one or the owner's own from Settings → Prompts. The default prompt's words at the start
+    /// of a conversation in a terminal do not make it a delegate's (before, the start of the prompt did).
     #[test]
-    fn summary_prompt_prefix_marked_as_delegate() {
-        let dir = crate::test_dir::TestDir::new("index", "summary-delegate");
+    fn a_summary_run_is_known_by_its_start_not_by_its_prompt() {
+        let dir = crate::test_dir::TestDir::new("index", "summary-run");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("session.jsonl");
-        let prompt_prefix: String = super::super::summary::PROMPT.chars().take(50).collect();
-        let content = format!("{{\"cwd\":\"/tmp\",\"type\":\"user\",\"timestamp\":\"2026-10-30T00:00:00Z\",\"message\":{{\"content\":\"{prompt_prefix} more text\"}}}}\n");
-        fs::write(&path, content).unwrap();
+        let record = |entrypoint: &str, text: &str| format!("{{\"cwd\":\"/tmp\",\"entrypoint\":\"{entrypoint}\",\"type\":\"user\",\"timestamp\":\"2026-10-30T00:00:00Z\",\"message\":{{\"content\":\"{text}\"}}}}\n");
+        for prompt in [super::super::summary::PROMPT, "Describe this project in two sentences for my list."] {
+            fs::write(&path, record("sdk-cli", prompt)).unwrap();
+            assert!(parse_session(&path).unwrap().headless, "a -p run is not listed: {prompt}");
+        }
+        fs::write(&path, record("cli", super::super::summary::PROMPT)).unwrap();
         let meta = parse_session(&path).unwrap();
-        assert!(meta.is_delegate);
+        assert!(!meta.headless && !meta.is_delegate, "the owner's conversation that begins with the summary's words is his");
     }
 
     #[test]

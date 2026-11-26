@@ -143,7 +143,7 @@ impl Ui {
     /// the home folder. True: something changed on screen.
     pub(super) fn open_new_project(&mut self, parent: Option<PathBuf>, cx: &mut Cx) -> bool {
         let parent = parent.or_else(|| self.settings.first_root.clone()).unwrap_or_else(home);
-        let form = Form::new(&parent, self.registry.why_off().map(str::to_owned));
+        let form = Form::new(&parent, self.why_registry_off().map(str::to_owned));
         self.open_dialog(Dialog::NewProject(Box::new(form)), cx);
         true
     }
