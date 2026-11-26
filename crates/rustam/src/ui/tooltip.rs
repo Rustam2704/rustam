@@ -362,7 +362,7 @@ mod tests {
         let now = Instant::now();
         let (a, b, p) = (Key::from_text("row a"), Key::from_text("row b"), Point { x: 5, y: 5 });
         assert!(!tip.moved(Some((a, "a".into())), p, now));
-        assert!(tip.dismiss(Some(a)) == false && tip.due().is_none(), "the wheel drops the wait");
+        assert!(!tip.dismiss(Some(a)) && tip.due().is_none(), "the wheel drops the wait");
         assert!(!tip.relaid(Some((b, "b".into())), p, now + ms(10)));
         assert_eq!(tip.due(), None, "the row the scroll brought under the pointer waits for nothing");
         assert!(!tip.moved(Some((b, "b".into())), Point { x: 6, y: 5 }, now + ms(20)));
