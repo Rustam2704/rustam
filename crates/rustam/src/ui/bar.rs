@@ -630,7 +630,10 @@ mod tests {
         let close = ui.laid.get(Act::Close.key()).unwrap();
         assert!(!close.culled && close.rect.right() <= term.right(), "Close is in the bar: {:?}, the work area ends at {}", close.rect, term.right());
         let name = ui.laid.get(Key::from_text("bar-name")).unwrap().rect;
-        assert!(name.w > 0 && name.right() <= close.rect.x);
+        // The rig measures words 0 wide, so the name has no letters of its own to keep here: with «Questions» and
+        // «Reports» the buttons take what the bar has and the name is down to nothing (with real letters it keeps its
+        // first ones: `a_narrowing_bar_gives_up_the_name_then_the_icons_and_keeps_close`); it never goes over Close.
+        assert!(name.right() <= close.rect.x);
     }
     /// The bar alone, with the questions button and letters 7 px wide: as the work area narrows, the name goes down to its
     /// first letters and "…" first, then the icons give way from the last (Rename) to the first, and Close is the last

@@ -533,7 +533,8 @@ impl Ui {
         let reports = self.reports.showing.then(|| self.reports.panel(session, self.state.shown_ask(), &self.gallery));
         (questions.or(reports), Some(self.right_buttons(session, ask_button)))
     }
-    /// «Questions» and «Reports» side by side: one item of the bar's icon flow, the last to give way.
+    /// «Questions» and «Reports» side by side: one item of the bar's icon flow, the last to give way; a flow itself, so in
+    /// a bar too narrow for both «Reports» goes to the line the bar's clip does not show and «Questions» stays.
     fn right_buttons(&self, session: &str, ask_button: Option<Node>) -> Node {
         let mut buttons = Node::new(Key::from_text("right-buttons"), Kind::Row);
         buttons.size.w = content_w();
@@ -760,7 +761,7 @@ mod tests {
         click(&mut r, title_key(&old));
         assert!(laid(&r, heading_key(&old, 0)));
         click(&mut r, remove_key(&new));
-        assert_eq!(store::read_reports(&root, "s1").0.iter().map(|x| x.id.clone()).collect::<Vec<_>>(), [old.clone()], "its files went");
+        assert_eq!(store::read_reports(&root, "s1").0.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), [old.as_str()], "its files went");
         assert!(laid(&r, report_key(&old)) && !laid(&r, archive_key()), "the older one is the newest now");
     }
 
