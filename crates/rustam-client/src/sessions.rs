@@ -98,6 +98,8 @@ pub enum Call { Start(Ticket, [String; 3], Box<SessionRequest>), Stop(String), J
     Budget(Option<MemoryLimits>),
     /// Stop a unit by its name (a heavy command's scope, a whole session's unit).
     StopUnit(String),
+    /// Stop a child of the work slice at this cgroup: its brake let go, thawed, stopped (`memory::stop_child_on`).
+    StopChild(PathBuf, String),
     /// Put the targeted brake in place on the work slice at this cgroup (`budget::hold`; `memory::hold_on`).
     Hold(PathBuf, Hold) }
 /// What a call answers on the worker: an event of the window, or where the work slice's cgroup is (the loop starts following
@@ -111,6 +113,7 @@ impl Call {
             Call::Start(ticket, ids, request) => SessionEvent::Started(ticket, crate::launch::start_on(connection, &request, &ids)),
             Call::Stop(id) => { let result = crate::units::stop_on(connection, &id); SessionEvent::Stopped(id, result) }
             Call::StopUnit(unit) => { let result = crate::units::stop_unit_on(connection, &unit); SessionEvent::Stopped(unit, result) }
+            Call::StopChild(cgroup, unit) => { let result = crate::memory::stop_child_on(connection, &cgroup, &unit); SessionEvent::Stopped(unit, result) }
             Call::Journal(id) => { let result = crate::journal::read_session(&id); SessionEvent::Journal(id, result) }
             Call::Focus(pids) => SessionEvent::Focused(crate::focus::activate_window_on(&pids, Some(connection))),
             Call::Budget(limits) => return Reply::Slice { asked: limits.is_some(), cgroup: crate::memory::work_slice_on(connection, limits.as_ref()) },
@@ -122,7 +125,7 @@ impl Call {
     fn failed(self, why: &str) -> Reply {
         Reply::Event(Box::new(match self {
             Call::Start(ticket, ..) => SessionEvent::Started(ticket, Err(why.into())),
-            Call::Stop(id) | Call::StopUnit(id) => SessionEvent::Stopped(id, Err(why.into())),
+            Call::Stop(id) | Call::StopUnit(id) | Call::StopChild(_, id) => SessionEvent::Stopped(id, Err(why.into())),
             Call::Journal(id) => SessionEvent::Journal(id, Err(why.into())),
             Call::Focus(_) => SessionEvent::Focused(Err(why.into())),
             Call::Budget(limits) => return Reply::Slice { asked: limits.is_some(), cgroup: Err(why.into()) },
@@ -131,7 +134,7 @@ impl Call {
     }
     /// Whether the call is made to the systemd manager (a start, a stop): it cannot be while the manager is off the bus.
     /// The journal is read from its files and a window is brought forward by its compositor: those go on meanwhile.
-    fn needs_manager(&self) -> bool { matches!(self, Call::Start(..) | Call::Stop(_) | Call::StopUnit(_) | Call::Budget(_) | Call::Hold(..)) }
+    fn needs_manager(&self) -> bool { matches!(self, Call::Start(..) | Call::Stop(_) | Call::StopUnit(_) | Call::StopChild(..) | Call::Budget(_) | Call::Hold(..)) }
 }
 /// How a call is sent off (a worker thread; a test keeps the calls and answers them when it likes).
 type Run<'l> = Rc<dyn Fn(Call) + 'l>;
@@ -661,16 +664,18 @@ impl<'l, D: 'l> Sessions<'l, D> {
         Ok(())
     }
     /// Stop a unit of the work slice by its name, without waiting: the answer is `SessionEvent::Stopped(unit, result)`.
-    /// A paused one is thawed first: a frozen process never sees the SIGTERM of the stop, which would then wait out the
-    /// unit's whole stop timeout holding its memory (p-mem-crit2 B5).
+    /// Its brake is let go and a paused one is thawed first (`memory::stop_child_on`): a frozen process never sees the SIGTERM
+    /// of the stop (p-mem-crit2 B5), and a held one with no swap left sleeps past it; either way the stop would wait out the
+    /// unit's whole stop timeout holding its memory.
     pub fn stop_unit_named(&self, unit: &str) {
         let cgroup = self.hub.state.borrow().budget.as_ref().and_then(|watch| watch.cgroup());
         // Stopping: never paused again, whatever it was (critic 4 B2).
         self.hub.set_mark(unit, None);
         self.hub.state.borrow_mut().stopping.insert(unit.to_owned());
-        if let Some(cgroup) = cgroup { let _ = crate::budget::pause_unit(&cgroup, unit, false); }
         self.hub.tell_paused_soon();
-        self.hub.call(Call::StopUnit(unit.to_owned()));
+        // A child of the slice: its brake is let go and it is thawed on the worker, right before the stop (a frozen process
+        // never sees the SIGTERM, p-mem-crit2 B5; a held one sleeps past it, p-int3).
+        self.hub.call(match cgroup { Some(cgroup) => Call::StopChild(cgroup, unit.to_owned()), None => Call::StopUnit(unit.to_owned()) });
     }
     /// Read what the journal holds of a session, without waiting: the answer is `SessionEvent::Journal`.
     pub fn journal(&self, id: &str) { self.hub.call(Call::Journal(id.to_owned())); }

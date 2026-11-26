@@ -125,6 +125,27 @@ fn slice_on(connection: &Connection, slice: &str, limits: Option<&MemoryLimits>)
     unit_cgroup_on(connection, slice, "Slice")
 }
 
+/// A child's own brake back to `max` (`infinity` over the bus): a whole session's at its program group `job/`, a command's
+/// on its scope.
+fn release(manager: &Proxy<'_>, slice_cgroup: &Path, unit: &str) -> Result<(), String> {
+    if unit.is_empty() || unit.contains('/') || unit.starts_with('.') { return Err(format!("{unit:?} is not a unit of the work slice")); }
+    if unit.ends_with(".service") {
+        let file = slice_cgroup.join(unit).join("job").join("memory.high");
+        fs::write(&file, "max").map_err(|e| format!("{}: {e}", file.display()))
+    } else {
+        set_properties(manager, unit, vec![("MemoryHigh".into(), PropValue::Bytes(u64::MAX))]).map_err(|e| format!("{unit}: {e}"))
+    }
+}
+/// Stop a child of the work slice the way it can end at once: its brake is let go first, then it is thawed, then stopped. A
+/// child held at its `memory.high` with no swap left sleeps in the kernel on every allocation, and that sleep gives way only
+/// to SIGKILL: a program that handles SIGTERM (cleans up, flushes) did not get to its handler and the stop waited out the
+/// unit's whole `TimeoutStopSec` (p-int3 stand: 8.06 s and 8.23 s with the brake on, 32 ms twice with it let go first).
+pub(crate) fn stop_child_on(connection: &Connection, slice_cgroup: &Path, unit: &str) -> Result<(), String> {
+    let manager = crate::units::proxy(connection)?;
+    if let Err(why) = release(&manager, slice_cgroup, unit) { eprintln!("rustam: {unit}: its brake could not be let go before the stop: {why}"); }
+    if let Err(why) = crate::budget::pause_unit(slice_cgroup, unit, false) { eprintln!("rustam: {unit}: could not be thawed before the stop: {why}"); }
+    crate::units::stop_unit_on(connection, unit)
+}
 /// Put `hold` in place (the main window's targeted brake, `budget::hold`): each held child gets its own `memory.high` — a
 /// command's scope by `SetUnitProperties(runtime)` (systemd owns its cgroup attributes, so a reload keeps it), a whole
 /// session's unit at its program group `job/` (delegated to its `rustam-session`; systemd never writes inside it, and
@@ -144,15 +165,7 @@ pub(crate) fn hold_on(connection: &Connection, slice_cgroup: &Path, hold: &crate
         }
     }
     // Let go: the child's own brake back to `max` (`infinity` over the bus).
-    for unit in &hold.release {
-        if unit.is_empty() || unit.contains('/') || unit.starts_with('.') { note(Err(format!("{unit:?} is not a unit of the work slice"))); continue; }
-        if unit.ends_with(".service") {
-            let file = slice_cgroup.join(unit).join("job").join("memory.high");
-            note(fs::write(&file, "max").map_err(|e| format!("{}: {e}", file.display())));
-        } else {
-            note(set_properties(&manager, unit, vec![("MemoryHigh".into(), PropValue::Bytes(u64::MAX))]).map_err(|e| format!("{unit}: {e}")));
-        }
-    }
+    for unit in &hold.release { note(release(&manager, slice_cgroup, unit)); }
     match slice_cgroup.file_name().and_then(|name| name.to_str()) {
         Some(slice) => note(set_properties(&manager, slice, vec![("MemoryHigh".into(), PropValue::Bytes(hold.slice_high))]).map_err(|e| format!("{slice}: {e}"))),
         None => note(Err(format!("{} names no slice", slice_cgroup.display()))),
