@@ -1771,17 +1771,24 @@ mod tests {
         space(&mut r, true, false);
         space(&mut r, true, true);
         let track = r.ui.laid.get(line.child_text("track")).map(|i| i.rect).expect("the line stands under the text while the key is held");
-        assert!(r.ui.laid.get(line.child_text("level")).is_none(), "silence: the line is empty");
+        assert_eq!(r.ui.laid.get(line.child_text("level")).map(|i| i.rect.w), Some(0), "silence: the line is empty");
+        let laid_out = r.ui.stats.counts().1;
         said(&mut r, rustam_voice::Event::Level(0.5));
         let level = r.ui.laid.get(line.child_text("level")).map(|i| i.rect).expect("sound fills the line");
         assert!((level.w - track.w / 2).abs() <= 1, "half the level, half the line: {level:?} of {track:?}");
+        // a new level is drawn without a new layout of the window, only the line is marked, and where a layout would put it
+        assert_eq!(r.ui.stats.counts().1, laid_out, "the level moved in the laid tree, nothing was laid out");
+        let parts = |r: &Rig| ["level", "rest"].map(|k| r.ui.laid.get(line.child_text(k)).map(|i| (i.rect, i.inner)));
+        let moved = parts(&r);
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(parts(&r), moved, "the same rectangles as the window's layout");
         let field = r.ui.laid.get(field_key(&id, 2)).map(|i| i.rect).unwrap();
         assert!(track.y + track.h <= field.y + field.h && track.y >= field.y + field.h - 8, "along the bottom edge, inside the field: {track:?} {field:?}");
         assert_eq!(Some(field), before, "the field keeps its place and size");
         assert_eq!(r.ui.laid.get(send_key(&id)).map(|i| i.rect), send, "and what is under it does not move");
         said(&mut r, rustam_voice::Event::Level(1.0));
         assert_eq!(r.ui.laid.get(line.child_text("level")).map(|i| i.rect.w), Some(track.w), "full");
-        assert!(r.ui.laid.get(line.child_text("rest")).is_none());
+        assert_eq!(r.ui.laid.get(line.child_text("rest")).map(|i| i.rect.w), Some(0));
         space(&mut r, false, false);
         assert!(r.ui.laid.get(line).is_none(), "released: the line goes while the service finishes");
         said(&mut r, rustam_voice::Event::Level(0.7));

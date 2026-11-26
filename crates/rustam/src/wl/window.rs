@@ -825,10 +825,14 @@ mod wake_tests {
         let bounds = Rect::new(0, 0, 1000, 800);
         let unsent = vec![Rect::new(10, 10, 50, 30), Rect::new(600, 500, 700, 520)];
         assert_eq!(keep_damage(Vec::new(), unsent.clone(), bounds), unsent);
-        let kept = keep_damage(vec![Rect::new(40, 20, 90, 40)], unsent, bounds);
-        assert_eq!(kept.len(), 2);
-        assert!(kept.contains(&Rect::new(10, 10, 90, 40)), "{kept:?}");
-        assert!(kept.contains(&Rect::new(600, 500, 700, 520)), "{kept:?}");
+        let pending = Rect::new(40, 20, 90, 40);
+        let kept = keep_damage(vec![pending], unsent.clone(), bounds);
+        // every pixel of both is kept once (two overlapping marks whose box is much more than the two are not merged)
+        let area: u64 = kept.iter().map(|r| r.area()).sum();
+        assert_eq!(area, unsent[0].area() + unsent[1].area() + pending.area() - pending.intersect(unsent[0]).area(), "{kept:?}");
+        for m in [unsent[0], unsent[1], pending] {
+            assert_eq!(kept.iter().map(|r| r.intersect(m).area()).sum::<u64>(), m.area(), "{m:?} in {kept:?}");
+        }
     }
 }
 

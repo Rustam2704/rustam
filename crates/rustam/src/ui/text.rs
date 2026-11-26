@@ -1,12 +1,11 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use crate::app::{Cx, Size};
 use crate::panel_render::text::TextStyle;
 use rustam_tree::{Color, ImageSpec, Measure, RectPx, SizePx, Span, TextSpec};
 use unicode_segmentation::UnicodeSegmentation;
 
-const CACHE_LIMIT: usize = 1024;
 /// The room after a picture in the text, logical points.
 const PICTURE_GAP: f32 = 4.0;
 
@@ -126,13 +125,26 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
             let Some(last) = pieces.last_mut() else { break };
             let st = style(&last.span, 1.0);
             let ell_w = measure("…", &st).w as i32;
-            if last.x + measure(&last.text, &st).w as i32 + ell_w <= limit { last.text.push('…'); break; }
-            let mut c = clusters(&last.text);
-            // Pango ellipsizes even when that needs more space (GTK's `gtklabel.c` `get_static_size`): the first text
-            // keeps the "…" alone where not even it fits, so a label too narrow for its name says "…", not nothing.
-            if c.is_empty() && alone && last.span.image.is_none() { last.text = "…".into(); break; }
-            if c.is_empty() { pieces.pop(); continue; }
-            c.pop(); last.text = c.concat();
+            // The longest start of the piece that fits with the "…" after it. A start is never narrower than a shorter
+            // one, so it is searched by halves: a long name cut in a narrow column was measured once for each character it
+            // lost, every one a new text to shape (a session's path in the project column: ~2 ms per row coming into view,
+            // 26.11).
+            let c = clusters(&last.text);
+            let start = |k: usize| -> String { c[..k].concat() };
+            let fits = |k: usize, measure: &mut dyn FnMut(&str, &TextStyle) -> Size| last.x + measure(&start(k), &st).w as i32 + ell_w <= limit;
+            let found = if fits(c.len(), &mut measure) { Some(c.len()) } else {
+                // fits(lo) is known false above `hi`; the answer is the largest k < c.len() that fits, if any.
+                let (mut lo, mut hi) = (0, c.len());
+                while lo < hi { let mid = (lo + hi) / 2; if fits(mid, &mut measure) { lo = mid + 1; } else { hi = mid; } }
+                lo.checked_sub(1)
+            };
+            match found {
+                Some(k) => { let mut kept = start(k); kept.push('…'); last.text = kept; break; }
+                // Pango ellipsizes even when that needs more space (GTK's `gtklabel.c` `get_static_size`): the first text
+                // keeps the "…" alone where not even it fits, so a label too narrow for its name says "…", not nothing.
+                None if alone && last.span.image.is_none() => { last.text = "…".into(); break; }
+                None => { pieces.pop(); }
+            }
         }
         x = limit;
         // The caret past the shortened text is cut off with it (a shortened line has no end to stand at).
@@ -205,28 +217,131 @@ fn push_token(token: &str, span: &Span, style: &TextStyle, limit: i32, wrap: boo
     }
 }
 
-/// The key of a text laid out at a width and a scale: the spans' text hashed as bytes, every other field by its `Debug` form
-/// (fed to the hasher, not written out). The text of a reader's paragraph can be a megabyte: a key made by formatting the
-/// whole spec escaped every character of it on every layout and every paint.
-pub fn text_key(spec: &TextSpec, width: Option<i32>, scale120: u32) -> u64 {
-    struct Feed<'a>(&'a mut DefaultHasher);
-    impl std::fmt::Write for Feed<'_> { fn write_str(&mut self, s: &str) -> std::fmt::Result { self.0.write(s.as_bytes()); Ok(()) } }
-    use std::fmt::Write as _;
-    let mut h = DefaultHasher::new();
-    for span in &spec.spans {
-        span.text.hash(&mut h);
-        let _ = write!(Feed(&mut h), "{:?}{}{}{}{:?}{:?}", span.color, span.size, span.weight, span.italic, span.image, span.family);
+/// The hasher of the text keys (`text_key`): rustc's FxHash step (a rotate, a xor and a multiply per 8 bytes) with
+/// murmur3's finish, so the keys spread over the maps that take them as they are (`Ids`). The text keys are made for every
+/// text of every layout and paint; SipHash, the standard maps' hasher, was a twentieth of a divider's drag (p-perf, 26.11).
+#[derive(Default, Clone, Copy)]
+pub struct Fx(u64);
+impl Fx {
+    fn add(&mut self, word: u64) { self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95); }
+}
+impl Hasher for Fx {
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, rest) = bytes.as_chunks::<8>();
+        for word in words { self.add(u64::from_le_bytes(*word)); }
+        if !rest.is_empty() { let mut last = [0_u8; 8]; last[..rest.len()].copy_from_slice(rest); self.add(u64::from_le_bytes(last)); }
     }
-    let _ = write!(Feed(&mut h), "{}{}{}{:?}{width:?}{scale120}", spec.wrap, spec.ellipsis, spec.selectable, spec.caret);
+    fn write_u8(&mut self, n: u8) { self.add(u64::from(n)); }
+    fn write_u16(&mut self, n: u16) { self.add(u64::from(n)); }
+    fn write_u32(&mut self, n: u32) { self.add(u64::from(n)); }
+    fn write_u64(&mut self, n: u64) { self.add(n); }
+    fn write_usize(&mut self, n: usize) { self.add(n as u64); }
+    fn finish(&self) -> u64 {
+        let mut h = self.0;
+        h ^= h >> 33; h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33; h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        h ^ (h >> 33)
+    }
+}
+/// The hasher of a map whose keys are already hashes (`text_key`): the key is its own hash.
+#[derive(Default, Clone, Copy)]
+pub struct Id(u64);
+impl Hasher for Id {
+    fn write(&mut self, bytes: &[u8]) { for &b in bytes { self.0 = self.0.rotate_left(8) ^ u64::from(b); } }
+    fn write_u64(&mut self, n: u64) { self.0 = n; }
+    fn finish(&self) -> u64 { self.0 }
+}
+/// The maps keyed by `text_key`.
+pub type Ids = std::hash::BuildHasherDefault<Id>;
+
+/// The key of a text laid out at a width and a scale: every field of the spec fed to the hasher as it is (each text with its
+/// length first, so that two spans cannot run into each other). The text of a reader's paragraph can be a megabyte: a key made
+/// by formatting the whole spec escaped every character of it on every layout and every paint; the fields after it were still
+/// written out by their `Debug` forms into SipHash on every measure (26.11).
+pub fn text_key(spec: &TextSpec, width: Option<i32>, scale120: u32) -> u64 {
+    fn colour(h: &mut Fx, c: Color) { h.write_u32(u32::from_le_bytes([c.r, c.g, c.b, c.a])); }
+    let mut h = Fx::default();
+    h.write_usize(spec.spans.len());
+    for span in &spec.spans {
+        h.write_usize(span.text.len());
+        h.write(span.text.as_bytes());
+        colour(&mut h, span.color);
+        h.write_u32(span.size.to_bits());
+        h.write_u32(u32::from(span.weight) << 1 | u32::from(span.italic));
+        match &span.image {
+            None => h.write_u8(0),
+            Some(image) => {
+                match &image.source {
+                    rustam_tree::ImageSource::Raster(id) => { h.write_u8(1); id.hash(&mut h); }
+                    rustam_tree::ImageSource::Svg(id) => { h.write_u8(2); id.hash(&mut h); }
+                    rustam_tree::ImageSource::Theme(name) => { h.write_u8(3); h.write_usize(name.len()); h.write(name.as_bytes()); }
+                }
+                h.write_u64(u64::from(image.width.to_bits()) << 32 | u64::from(image.height.to_bits()));
+            }
+        }
+        match &span.family { None => h.write_u8(0), Some(family) => { h.write_usize(family.len() + 1); h.write(family.as_bytes()); } }
+    }
+    h.write_u8(u8::from(spec.wrap) | u8::from(spec.ellipsis) << 1 | u8::from(spec.selectable) << 2);
+    match spec.caret {
+        None => h.write_u8(0),
+        Some(c) => {
+            h.write_u8(1);
+            h.write_usize(c.span); h.write_usize(c.at); colour(&mut h, c.color); h.write_u32(c.size.to_bits());
+            match c.scroll { None => h.write_u8(0), Some(px) => { h.write_u8(1); h.write_u32(px as u32); } }
+            match c.selection { None => h.write_u8(0), Some((from, to, bg)) => { h.write_u8(1); h.write_usize(from); h.write_usize(to); colour(&mut h, bg); } }
+        }
+    }
+    match width { None => h.write_u8(0), Some(w) => { h.write_u8(1); h.write_u32(w as u32); } }
+    h.write_u32(scale120);
     h.finish()
 }
 
-/// Measurements remembered by (text, style, width, scale) (`text_key`); owned by the Ui so it
-/// outlives single layouts. Oldest entries leave first once the limit is reached. `handed`: the layouts of wrapped texts made to
-/// measure them, by `text_key`, for the painter to take (`LaidTexts::adopt`): a paragraph of the reader coming into the view was
-/// laid out twice on the loop thread, once for its height and once for its paint (each of its words placed again).
+/// Measured sizes by `text_key`, kept by their last use: a size asked for is moved into the generation being filled (`now`),
+/// and when that one is full it becomes the one before (`before`) and the one before goes. Every text a layout asks for stays
+/// while the texts asked since its last use are fewer than `GENERATION`. It was a queue of 1024 by first measure (26.11):
+/// a scroll of the project list brings new rows in, and their new texts pushed out the oldest ones, which are the ones every
+/// layout asks for (the window's own labels, measured first); the next layout measured those again, and pushed out more.
 #[derive(Default)]
-pub struct MeasureCache { inner: RefCell<(HashMap<u64, SizePx>, VecDeque<u64>)>, handed: RefCell<VecDeque<(u64, Lines)>> }
+struct Kept { now: HashMap<u64, SizePx, Ids>, before: HashMap<u64, SizePx, Ids> }
+/// How many sizes one generation of `Kept` holds: more than every text one layout of a full window asks for (the owner's
+/// window at its project column asked for ~ 600 distinct texts per layout, 26.11).
+const GENERATION: usize = 4096;
+impl Kept {
+    fn get(&mut self, key: u64) -> Option<SizePx> {
+        if let Some(size) = self.now.get(&key) { return Some(*size); }
+        let size = self.before.remove(&key)?;
+        self.put(key, size);
+        Some(size)
+    }
+    fn put(&mut self, key: u64, size: SizePx) {
+        if self.now.len() >= GENERATION { self.before = std::mem::take(&mut self.now); }
+        self.now.insert(key, size);
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize { self.now.len() + self.before.len() }
+}
+
+/// Measurements remembered by (text, style, width, scale) (`text_key`) and kept by their last use (`Kept`); owned by the Ui
+/// so it outlives single layouts. A text that does not wrap is measured once at no width, whatever width it is asked for
+/// (`TextMeasure::text`). `handed`: the layouts of wrapped texts made to measure them, by `text_key`, for the painter to
+/// take (`LaidTexts::adopt`): a paragraph of the reader coming into the view was laid out twice on the loop thread, once for
+/// its height and once for its paint (each of its words placed again).
+#[derive(Default)]
+pub struct MeasureCache { inner: RefCell<Kept>, handed: RefCell<VecDeque<(u64, Lines)>>, counts: std::cell::Cell<MeasureCounts> }
+/// What the measures of one piece of work cost (the debug journal, `RUSTAM_TIMING`): how many texts were asked, how many of
+/// them were not kept and were laid out, and the time those layouts took.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MeasureCounts { pub asked: u32, pub missed: u32, pub missed_ns: u64 }
+impl MeasureCache {
+    /// The counts since the last call, which starts them again.
+    pub fn take_counts(&self) -> MeasureCounts { self.counts.take() }
+    fn count(&self, missed: Option<std::time::Duration>) {
+        let mut c = self.counts.get();
+        c.asked += 1;
+        if let Some(took) = missed { c.missed += 1; c.missed_ns += took.as_nanos() as u64; }
+        self.counts.set(c);
+    }
+}
 /// How many measured layouts wait for the painter: more than the paragraphs one layout of the reader measures.
 const HANDED_LIMIT: usize = 64;
 
@@ -234,7 +349,7 @@ const HANDED_LIMIT: usize = 64;
 /// so a paint reuses the layout of the paint before. A text that did not change is not laid out again (each of its words was
 /// shaped to measure it), and a piece outside the painted area is not drawn. Oldest entries leave first.
 #[derive(Default)]
-pub struct LaidTexts { laid: HashMap<u64, (Lines, Vec<i32>)>, order: VecDeque<u64>, #[cfg(test)] made: u64, #[cfg(test)] pub misses: Vec<String>, #[cfg(test)] pub lay_ns: u128 }
+pub struct LaidTexts { laid: HashMap<u64, (Lines, Vec<i32>), Ids>, order: VecDeque<u64>, #[cfg(test)] made: u64, #[cfg(test)] pub misses: Vec<String>, #[cfg(test)] pub lay_ns: u128 }
 /// How many texts the painter keeps laid out: more than the leaves of one window's screen.
 const LAID_LIMIT: usize = 256;
 impl LaidTexts {
@@ -284,7 +399,7 @@ fn line_bottoms(lines: &Lines) -> Vec<i32> {
 }
 impl MeasureCache {
     #[cfg(test)]
-    pub fn len(&self) -> usize { self.inner.borrow().0.len() }
+    pub fn len(&self) -> usize { self.inner.borrow().len() }
 }
 
 pub struct TextMeasure<'a> { cx: &'a Cx, cache: &'a MeasureCache }
@@ -296,19 +411,30 @@ impl Measure for TextMeasure<'_> {
         // Without a font engine every text measures empty; that must not be remembered, or the window keeps the empty
         // sizes (labels of no width, a body of one line) after the engine is there.
         if !self.cx.can_measure() { return layout(spec, max_width_px, scale120, |s, st| self.cx.measure_text(s, st)).size; }
-        let key = text_key(spec, max_width_px, scale120);
-        if let Some(size) = self.cache.inner.borrow().0.get(&key) { return *size; }
-        let lines = layout(spec, max_width_px, scale120, |s, st| self.cx.measure_text(s, st));
+        // A text that does not wrap has one size at no width, and at a width the layout keeps its height and cuts its width to
+        // that width (an ellipsis takes the width it is given, a scrolled field's text is as wide as its box): it is measured
+        // once, not once per width a row is laid out at.
+        let width = if spec.wrap { max_width_px } else { None };
+        let key = text_key(spec, width, scale120);
+        let cut = |size: SizePx| if spec.wrap { size } else { SizePx { w: size.w.min(max_width_px.map_or(i32::MAX, |w| w.max(0))), h: size.h } };
+        if let Some(size) = self.cache.inner.borrow_mut().get(key) { self.cache.count(None); return cut(size); }
+        let began = crate::timing::on().then(std::time::Instant::now);
+        let lines = layout(spec, width, scale120, |s, st| self.cx.measure_text(s, st));
+        let took = began.map_or_else(Default::default, |at| at.elapsed());
+        self.cache.count(Some(took));
+        // The journal names a text whose layout alone takes a share of a frame.
+        if took.as_secs_f64() > 0.001 {
+            let head: String = spec.spans.iter().flat_map(|s| s.text.chars()).take(32).collect();
+            crate::timing::mark(format_args!("slow text {:.2} ms, wrap {} width {width:?}: {head:?}", took.as_secs_f64() * 1000.0, spec.wrap));
+        }
         let measured = lines.size;
         if spec.wrap {
             let mut handed = self.cache.handed.borrow_mut();
             if handed.len() >= HANDED_LIMIT { handed.pop_front(); }
             handed.push_back((key, lines));
         }
-        let mut cache = self.cache.inner.borrow_mut();
-        if cache.1.len() >= CACHE_LIMIT && let Some(old) = cache.1.pop_front() { cache.0.remove(&old); }
-        cache.1.push_back(key); cache.0.insert(key, measured);
-        measured
+        self.cache.inner.borrow_mut().put(key, measured);
+        cut(measured)
     }
     fn image(&self, _spec: &ImageSpec, scale120: u32) -> SizePx { let n = (32 * scale120 / 120) as i32; SizePx { w: n, h: n } }
 }
@@ -353,6 +479,24 @@ mod tests {
         let wrapped = layout(&spec("hello world", true, false), Some(50), 120, stub);
         assert!(wrapped.size.h >= 32);
         assert!(wrapped.pieces.iter().any(|p| p.y > 0));
+    }
+    /// A long text cut to a narrow place keeps its longest start that fits with the "…", found by a few measures, not one per
+    /// character it loses (a session's path in the project column was measured ~300 times as a row came into view, 26.11).
+    #[test]
+    fn a_long_text_is_cut_with_a_few_measures() {
+        let long = "/home/someone/projects/".repeat(13);
+        let mut calls = 0;
+        let cut = layout(&spec(&long, false, true), Some(100), 120, |s, st| { calls += 1; stub(s, st) });
+        let shown: String = cut.pieces.iter().map(|p| p.text.as_str()).collect();
+        // 8 px a character: 11 characters and the "…" of 8 px are the most that fit in 100
+        assert_eq!(shown, format!("{}…", &long[..11]));
+        assert!(calls < 30, "{calls} measures for a text of {} characters", long.len());
+        for limit in [0, 7, 8, 9, 15, 16, 17, 2000] {
+            let cut = layout(&spec("abcdef", false, true), Some(limit), 120, stub);
+            let shown: String = cut.pieces.iter().map(|p| p.text.as_str()).collect();
+            let expected = if limit >= 48 { "abcdef".to_owned() } else if limit < 16 { "…".to_owned() } else { format!("{}…", &"abcdef"[..(limit as usize - 8) / 8]) };
+            assert_eq!(shown, expected, "at {limit}");
+        }
     }
     /// A name in a place narrower than "…" (a sessions column of 90 px leaves its labels 3 px) still says "…", as Pango does.
     #[test]
@@ -432,13 +576,52 @@ mod tests {
         let cx = Cx::with_text(Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, std::time::Instant::now());
         let cache = MeasureCache::default();
         let m = TextMeasure::new(&cx, &cache);
-        let one = spec("same", false, true);
+        let one = spec("same", true, false);
         m.text(&one, Some(100), 120); m.text(&one, Some(100), 120);
         assert_eq!(cache.len(), 1);
         m.text(&one, Some(101), 120);
-        assert_eq!(cache.len(), 2);
-        for i in 0..CACHE_LIMIT + 50 { m.text(&spec(&format!("t{i}"), false, true), Some(100), 120); }
-        assert!(cache.len() <= CACHE_LIMIT);
+        assert_eq!(cache.len(), 2, "a wrapped text is measured per width");
+        for i in 0..3 * GENERATION { m.text(&spec(&format!("t{i}"), false, true), Some(100), 120); }
+        assert!(cache.len() <= 2 * GENERATION);
+    }
+    /// A text every layout asks for stays measured however many new texts come and go (a scroll of the project list brings
+    /// new rows in): it was a queue by first measure, and the window's own labels, measured first, left first and were
+    /// measured again on the next layout (26.11).
+    #[test]
+    fn a_text_asked_for_on_every_layout_stays_measured_while_new_ones_come_and_go() {
+        use std::{cell::RefCell, path::Path, rc::Rc};
+        if !Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let cx = Cx::with_text(Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, std::time::Instant::now());
+        let cache = MeasureCache::default();
+        let m = TextMeasure::new(&cx, &cache);
+        let labels: Vec<TextSpec> = (0..200).map(|i| spec(&format!("label {i}"), false, true)).collect();
+        for layout in 0..40 {
+            for label in &labels { m.text(label, Some(120), 120); }
+            // each layout brings in the texts of new rows
+            for i in 0..200 { m.text(&spec(&format!("row {layout} {i}"), false, true), Some(180), 120); }
+        }
+        cache.take_counts();
+        for label in &labels { m.text(label, Some(120), 120); }
+        assert_eq!(cache.take_counts().missed, 0, "the labels every layout asked for are all kept");
+    }
+    /// A text that does not wrap is laid out once, whatever widths it is asked at, and each width gets the size its own
+    /// layout gives: the height of all its lines, the width cut to the one given (with or without an ellipsis).
+    #[test]
+    fn a_text_that_does_not_wrap_is_measured_once_for_every_width() {
+        use std::{cell::RefCell, path::Path, rc::Rc};
+        if !Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let cx = Cx::with_text(Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, std::time::Instant::now());
+        let cache = MeasureCache::default();
+        let m = TextMeasure::new(&cx, &cache);
+        for (text, ellipsis) in [("a project title of some length", true), ("a project title of some length", false), ("two\nlines, the second longer", true)] {
+            let one = spec(text, false, ellipsis);
+            cache.take_counts();
+            for w in [None, Some(-5), Some(0), Some(3), Some(40), Some(90), Some(150), Some(400)] {
+                let own = layout(&one, w, 120, |s, st| cx.measure_text(s, st)).size;
+                assert_eq!(m.text(&one, w, 120), own, "{text:?} at {w:?}");
+            }
+            assert_eq!(cache.take_counts().missed, 1, "{text:?}: laid out once");
+        }
     }
     /// A wrapped text laid out to measure it is painted with that layout: the painter takes it and lays out nothing again (a
     /// reader's paragraph coming into the view was laid out twice on the loop thread).
