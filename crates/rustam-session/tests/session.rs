@@ -979,3 +979,31 @@ fn a_shell_works_while_its_command_runs_and_rests_at_its_prompt() {
     view.write_all(&encode_frame(&Message::Input(b"exit\r".to_vec())).unwrap()).unwrap();
     session.wait();
 }
+
+/// Lead w9-dot: a program that tells nothing (here `timeout`, not a shell) is at work while it writes and at rest
+/// once it has been quiet for the session's quiet spell (2 s), before it ends.
+#[test]
+fn a_program_that_tells_nothing_rests_after_its_output_stops() {
+    let dir = TempDir::new("w9-dot-quiet");
+    let _journal = journal_receiver(&dir.path().join("journal"));
+    let ready = dir.path().join("ready");
+    let script = format!("while [ ! -e {} ]; do sleep 0.05; done; echo working; sleep 4", ready.display());
+    let mut session = spawn_session(&dir, "w9d0000000b2", "80", "100", &["timeout", "8", "sh", "-c", &script]);
+    let mut observer = connect(&dir);
+    observer.write_all(&encode_frame(&observer_hello()).unwrap()).unwrap();
+    let mut parser = FrameParser::default();
+    let mut buffer = [0u8; 4096];
+    let welcome = loop {
+        let size = observer.read(&mut buffer).unwrap();
+        if let Some(Message::Welcome(w)) = parser.push(&buffer[..size]).unwrap().into_iter().find(|m| matches!(m, Message::Welcome(_))) { break w; }
+    };
+    assert_eq!(welcome.activity, Some(false), "nothing written yet");
+    fs::write(&ready, "").unwrap();
+    assert!(next_activity(&mut observer, &mut parser), "its output is work");
+    let wrote = std::time::Instant::now();
+    assert!(!next_activity(&mut observer, &mut parser), "its quiet is rest");
+    let quiet = wrote.elapsed();
+    assert!(quiet >= Duration::from_millis(1900) && quiet < Duration::from_millis(3500), "after the quiet spell, before the end: {quiet:?}");
+    drop(session.0.kill());
+    session.wait();
+}

@@ -371,10 +371,16 @@ impl App {
         }
         Ok(())
     }
-    /// The timer follows the activity's deadline; run after every round of events.
+    /// The timer follows the activity's deadline; run after every round of events. Output only moves the deadline
+    /// later, so a timer armed for an earlier time stays (no new timer per chunk of a stream): its event looks, and
+    /// this arms the next one.
     fn activity_timer(&mut self, handle: &calloop::LoopHandle<'_, App>) -> io::Result<()> {
         let deadline = self.session.activity.deadline();
-        if deadline == self.activity_deadline { return Ok(()); }
+        match (self.activity_deadline, deadline) {
+            (Some(armed), Some(next)) if armed <= next => return Ok(()),
+            (None, None) => return Ok(()),
+            _ => (),
+        }
         if let Some(token) = self.activity_token.take() { handle.remove(token); }
         self.activity_deadline = deadline;
         if let Some(deadline) = deadline {
