@@ -394,6 +394,17 @@ const COUNT_W: f32 = 100.0;
 /// A work area narrower than this (logical px) shows no search field and no counter in the reader's bar: Resume and the
 /// session actions (⋯) keep the room (the search field has a least width, so a clip cannot give it up before ⋯).
 const NARROW_BAR: f32 = 300.0;
+/// What the reader's bar needs so that no button that stays in it goes past the work area's edge, as one row of its own
+/// content width: the bar as a narrow work area shows it (Resume, `buttons` — «Reports» of the session that ran the
+/// conversation — and ⋯), the flow of buttons that give way empty. The window lays it out to keep the work area at least
+/// this wide beside the right panel and the columns (`ViewState::bar_least`), as the terminal's bar (`bar::least_row`).
+pub(in crate::ui) fn least_row(buttons: Vec<Node>) -> Node {
+    let mut n = bar(&Controls { find: None, counter: None, tools: false, searching: false, previous: false, resumable: true, ready: true, narrow: true, buttons });
+    n.key = Key::from_text("reader-bar-least");
+    n.size.w = rustam_tree::AxisRule::new(rustam_tree::SizeRule::Content);
+    for child in &mut n.children { if child.key == Key::from_text("reader-bar-lead-clip") { child.children.clear(); } }
+    n
+}
 fn bar(c: &Controls) -> Node {
     let mut n = Node::new(Key::from_text("reader-bar"), Kind::Row);
     n.size.w = fill(); n.size.h = fixed(BAR);
