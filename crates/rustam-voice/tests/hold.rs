@@ -168,7 +168,8 @@ impl Files {
         std::fs::write(dir.join("versions/9.8.7"), "").unwrap();
         let claude = dir.join("claude");
         std::os::unix::fs::symlink(dir.join("versions/9.8.7"), &claude).unwrap();
-        let env = Env { credentials, settings, claude, base_url: base.to_string() };
+        // The setting names Russian: it wins over the locale.
+        let env = Env { credentials, settings, locale: Some("en_US.UTF-8".into()), claude, base_url: base.to_string() };
         Files { dir, env }
     }
 
@@ -264,6 +265,30 @@ fn address_headers_buffered_frames_and_result() {
 
     let shown = format!("{:?} {:?} {:?} {:?} {:?}", files.env, h, events, Breaker::default(), Pcm::instant(vec![1]));
     assert!(!shown.contains(TOKEN), "{shown}");
+}
+
+#[test]
+fn without_a_language_setting_the_locale_names_it_and_a_worktree_gives_its_branch() {
+    let srv = serve(None, |_, msg| match msg {
+        In::Text(t) if is_close_stream(t) => vec![text("привіт"), endpoint(), Out::Close],
+        _ => vec![],
+    });
+    let mut files = Files::new("locale", &srv.base, Some(3_600_000));
+    std::fs::write(&files.env.settings, r#"{"theme":"dark"}"#).unwrap();
+    files.env.locale = Some("uk_UA.UTF-8".into());
+    // A worktree: `.git` is a file naming the folder that holds its HEAD.
+    let project = files.dir.join("tree");
+    std::fs::create_dir_all(files.dir.join("main/.git/worktrees/tree")).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join(".git"), "gitdir: ../main/.git/worktrees/tree\n").unwrap();
+    std::fs::write(files.dir.join("main/.git/worktrees/tree/HEAD"), "ref: refs/heads/night/dictLevel\n").unwrap();
+    let (h, rx) = hold(&files.env, Some(&project), Pcm::instant(tone(3200)));
+    srv.wait(|l| l.first().is_some_and(|c| c.bytes() == 3200));
+    h.release();
+    assert_eq!(until(&rx, is_end).last(), Some(&done("привіт")));
+    let log = &srv.logs()[0];
+    assert!(log.uri.contains("&language=uk&"), "{}", log.uri);
+    assert!(log.header("x-config-keyterms").is_some_and(|k| k.ends_with(",worktree,tree,night,dict,Level")), "{log:?}");
 }
 
 #[test]
@@ -404,7 +429,9 @@ fn expired_and_missing_sign_in() {
     let expired = Files::new("expired", &srv.base, Some(-1000));
     let (_h, rx) = hold(&expired.env, None, Pcm::paced(tone(320_000)));
     let events = until(&rx, is_end);
-    let message = "Claude sign-in has expired: any Claude Code session renews it".to_string();
+    let message = "Claude sign-in has expired: send a message in any Claude Code session (it renews the sign-in), then \
+                   hold Space again"
+        .to_string();
     assert_eq!(events.last(), Some(&Event::Failed { message, salvaged: None }));
 
     let missing = Files::new("missing", &srv.base, None);
@@ -437,8 +464,32 @@ fn cancel_gives_no_events() {
     // The connection is closed by the cancelled hold.
     srv.wait(|l| l.len() == 1);
     std::thread::sleep(Duration::from_millis(2000));
-    assert!(late.lock().unwrap().is_empty(), "{:?}", late.lock().unwrap());
+    // At most the event that was on its way when the hold was cancelled.
+    assert!(late.lock().unwrap().len() <= 1, "{:?}", late.lock().unwrap());
     assert!(srv.logs()[0].texts.iter().all(|t| !is_close_stream(t)));
+}
+
+#[test]
+fn a_sink_that_is_slow_does_not_hold_up_cancel() {
+    let srv = serve(None, |_, _| vec![]);
+    let files = Files::new("slow", &srv.base, Some(3_600_000));
+    let (entered_tx, entered) = mpsc::channel::<()>();
+    let (go, go_rx) = mpsc::channel::<()>();
+    let go_rx = Mutex::new(go_rx);
+    let h = rustam_voice::start(&files.env, None, &Breaker::default(), Box::new(Pcm::paced(tone(320_000))), move |_| {
+        let _ = entered_tx.send(());
+        // The first event waits until the test lets it go.
+        let _ = go_rx.lock().unwrap().recv();
+    });
+    entered.recv_timeout(WAIT).expect("an event reaches the sink");
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        h.cancel();
+        let _ = done_tx.send(());
+    });
+    let returned = done_rx.recv_timeout(Duration::from_secs(3)).is_ok();
+    drop(go);
+    assert!(returned, "cancel waited for the sink");
 }
 
 #[test]

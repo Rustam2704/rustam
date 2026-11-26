@@ -132,6 +132,11 @@ async fn tcp(addrs: Vec<SocketAddr>) -> io::Result<Async<TcpStream>> {
 
 /// Opens a connection (`Z9o`): reads the sign-in, builds the address and headers, connects, sends the first
 /// `KeepAlive` and starts the periodic one.
+///
+/// The original adds `forward_interims=typed` only behind a feature gate that is off unless Anthropic turns it on
+/// (`tengu_brick_follow`, or `CLAUDE_CODE_VOICE_FORWARD_INTERIMS_TYPED` set), so it is not sent: with it the service
+/// would give the current phrase as `TranscriptInterim` rather than `TranscriptText`, and both are read alike here
+/// and there.
 pub(crate) async fn connect(env: Env, language: &'static str, terms: Vec<String>) -> Result<Conn, ConnectFail> {
     let token = auth::read_token(&env.credentials).map_err(ConnectFail::Auth)?;
     let url = format!(

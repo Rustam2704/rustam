@@ -25,7 +25,7 @@ mod session;
 mod stream;
 
 pub use breaker::Breaker;
-pub use lang::language_code;
+pub use lang::{dictation_language, language_code, message_locale};
 pub use mic::Mic;
 pub use pcm::Pcm;
 
@@ -36,6 +36,8 @@ pub struct Env {
     pub credentials: PathBuf,
     /// Claude Code's settings file (`language`).
     pub settings: PathBuf,
+    /// The system's message locale (`ru_RU.UTF-8`): the dictation language when the settings name none.
+    pub locale: Option<String>,
     /// The `claude` launcher link; the name of the file it points to is the version in `User-Agent`.
     pub claude: PathBuf,
     /// The API base (`https://…` or `http://…`; the connection uses `wss://` / `ws://`).
@@ -43,12 +45,13 @@ pub struct Env {
 }
 
 impl Env {
-    /// The real files of this user.
+    /// The real files and the locale of this user.
     pub fn user() -> Env {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         Env {
             credentials: home.join(".claude/.credentials.json"),
             settings: home.join(".claude/settings.json"),
+            locale: lang::message_locale(|name| std::env::var(name).ok()),
             claude: home.join(".local/bin/claude"),
             base_url: "https://api.anthropic.com".to_string(),
         }
@@ -66,7 +69,7 @@ pub trait Capture: Send {
 pub type ChunkFn = Box<dyn FnMut(&[u8]) + Send>;
 /// Called once when a capture ends by itself.
 pub type EndedFn = Box<dyn FnOnce() + Send>;
-type Sink = Box<dyn Fn(Event) + Send>;
+type Sink = Arc<dyn Fn(Event) + Send + Sync>;
 
 /// A running capture.
 pub trait Recording: Send {
@@ -88,12 +91,15 @@ pub enum Event {
 }
 
 /// Delivers events to the caller's sink until the hold is cancelled.
-/// Cancelling drops the sink, so a call in progress finishes before `cancel` returns and none starts after.
+/// The lock only guards taking the sink: it is called outside it, so a slow sink never holds up `cancel` (the
+/// window's thread) and a sink that touches the hold cannot deadlock. An event being delivered while `cancel` runs may
+/// still arrive after it returns; none is sent after that.
 pub(crate) struct Emit(Mutex<Option<Sink>>);
 
 impl Emit {
     pub(crate) fn send(&self, event: Event) {
-        if let Some(sink) = self.0.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        let sink = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(sink) = sink {
             sink(event);
         }
     }
@@ -122,7 +128,8 @@ impl Hold {
         let _ = self.tx.try_send(session::Cmd::Release);
     }
 
-    /// Discard the hold: capturing and the connection stop, no events come after this returns.
+    /// Discard the hold: capturing and the connection stop; at most an event already on its way comes after this
+    /// returns (a caller that starts holds again tells them apart, as the window does by number).
     pub fn cancel(self) {
         drop(self);
     }
@@ -137,16 +144,16 @@ impl Drop for Hold {
 
 /// Starts one hold: checks the breaker, starts `capture`, connects. `project` (the session's folder) adds its name
 /// and git branch words to the recognition hints. `breaker` is kept by the caller between holds. The sink is called
-/// from the hold's worker thread and must not call back into this hold.
+/// from the hold's worker thread, with no lock of the hold held.
 pub fn start(
     env: &Env,
     project: Option<&Path>,
     breaker: &Breaker,
     capture: Box<dyn Capture>,
-    sink: impl Fn(Event) + Send + 'static,
+    sink: impl Fn(Event) + Send + Sync + 'static,
 ) -> Hold {
     let (tx, rx) = async_channel::unbounded();
-    let emit = Arc::new(Emit(Mutex::new(Some(Box::new(sink)))));
+    let emit = Arc::new(Emit(Mutex::new(Some(Arc::new(sink)))));
     let hold = Hold { tx: tx.clone(), emit: emit.clone() };
     let (env, project, breaker) = (env.clone(), project.map(Path::to_path_buf), breaker.clone());
     let worker_emit = emit.clone();

@@ -159,7 +159,7 @@ pub(crate) fn run(
         }
     };
     let mut s = Session {
-        language: auth::language(&env.settings),
+        language: auth::language(&env.settings, env.locale.as_deref()),
         terms: keyterms::collect(project.as_deref()),
         env,
         project,
@@ -386,7 +386,7 @@ impl Session {
             if or_cancel(&self.rx, Timer::after(RETRY_DELAY)).await.is_none() {
                 return;
             }
-            self.language = auth::language(&self.env.settings);
+            self.language = auth::language(&self.env.settings, self.env.locale.as_deref());
             self.terms = keyterms::collect(self.project.as_deref());
             if !self.replay_all().await {
                 return;

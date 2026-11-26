@@ -470,7 +470,8 @@ impl Questions {
                     ring(&mut row, focus == Some(Spot::Choice(k, q, o)));
                     node.children.push(row);
                 }
-                node.children.push(card.field.node(field_key(id, q), focus == Some(Spot::Field(k, q)), HINT, SIZE));
+                let field = card.field.node(field_key(id, q), focus == Some(Spot::Field(k, q)), HINT, SIZE);
+                node.children.push(self.voice.with_meter(session, &voice::Target::Answer { set: id.clone(), question: q }, field));
                 block.children.push(node);
             }
             let mut buttons = Node::new(set_key(id).child_text("buttons"), Kind::Row);
@@ -520,7 +521,8 @@ impl Questions {
             ring(&mut remove, focus == Some(Spot::OwnRemove(n)));
             top.children.push(remove);
             node.children.push(top);
-            node.children.push(card.field.node(own_field_key(n), focus == Some(Spot::Own(n)), OWN_HINT, SIZE));
+            let field = card.field.node(own_field_key(n), focus == Some(Spot::Own(n)), OWN_HINT, SIZE);
+            node.children.push(self.voice.with_meter(session, &voice::Target::Own(n), field));
             section.children.push(node);
         }
         let mut buttons = Node::new(own_key().child_text("buttons"), Kind::Row);
@@ -570,6 +572,11 @@ pub enum Step {
     OwnSend,
     /// `ask-image S Q I`: a click on picture I of question Q of set S (the viewer opens on that question's pictures).
     Image(usize, usize, usize),
+    /// `ask-voice-hold N`: the owner's card N takes the keyboard and Space is held in it, with no microphone and no
+    /// connection: what the hold hears comes from `ask-voice-heard`.
+    VoiceHold(usize),
+    /// `ask-voice-heard LEVEL [TEXT]`: the running hold hears sound of LEVEL (0..1) and, with TEXT, has recognised it.
+    VoiceHeard(f32, Option<String>),
     /// `ask-show PATH`: the set of the JSON file comes for the shown session, as `rustam-ctl ask` gives it.
     Show(PathBuf),
 }
@@ -593,6 +600,11 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
         "ask-show" if !rest.is_empty() => Ok(Step::Show(PathBuf::from(rest))),
         "ask-show" => Err("ask-show: PATH expected".into()),
         "ask-image" => numbers(3).map(|n| Step::Image(n[0], n[1], n[2])),
+        "ask-voice-hold" => numbers(1).map(|n| Step::VoiceHold(n[0])),
+        "ask-voice-heard" => {
+            let (level, text) = rest.split_once(' ').map_or((rest, None), |(l, t)| (l, Some(t.to_owned())));
+            level.parse::<f32>().map(|l| Step::VoiceHeard(l, text)).map_err(|_| "ask-voice-heard: LEVEL [TEXT] expected".to_owned())
+        }
         "ask-own-type" => match rest.split_once(' ').and_then(|(n, t)| Some((n.parse().ok()?, t))) {
             Some((n, t)) => Ok(Step::OwnType(n, t.replace("\\n", "\n"))),
             None => Err("ask-own-type: N TEXT expected".into()),
@@ -1059,6 +1071,19 @@ impl Ui {
                 let Some(key) = self.questions.list(&session).get(k).map(|s| images_key(&s.set.id, q).child_number(i as u64)) else { return (0, 0) };
                 return if self.ask_click(key, cx).is_some() { self.rebuild(cx) } else { (0, 0) };
             }
+            Step::VoiceHold(i) => {
+                let (Some(session), Some(n)) = (self.questions.shown.clone(), self.own_number(i)) else { return (0, 0) };
+                self.ask_focus(Some(Spot::Own(n)));
+                self.questions.voice.inert();
+                self.voice_begin(&session, Spot::Own(n), cx);
+                true
+            }
+            Step::VoiceHeard(level, text) => {
+                self.questions.voice.heard(rustam_voice::Event::Level(level));
+                if let Some(text) = text { self.questions.voice.heard(rustam_voice::Event::Interim(text)); }
+                self.take_voice(cx);
+                true
+            }
         };
         if !done { return (0, 0); }
         self.rebuild(cx)
@@ -1394,6 +1419,10 @@ mod tests {
         assert_eq!(parse_step("ask-own-remove 2"), Some(Ok(Step::OwnRemove(2))));
         assert_eq!(parse_step("ask-own-send"), Some(Ok(Step::OwnSend)));
         assert!(matches!(parse_step("ask-own-type x"), Some(Err(_))));
+        assert_eq!(parse_step("ask-voice-hold 1"), Some(Ok(Step::VoiceHold(1))));
+        assert_eq!(parse_step("ask-voice-heard 0.5"), Some(Ok(Step::VoiceHeard(0.5, None))));
+        assert_eq!(parse_step("ask-voice-heard 0.25 привет мир"), Some(Ok(Step::VoiceHeard(0.25, Some("привет мир".into())))));
+        assert!(matches!(parse_step("ask-voice-heard loud"), Some(Err(_))));
         assert_eq!(parse_step("quick-open"), None);
     }
 
@@ -1581,6 +1610,42 @@ mod tests {
         r.ui.take_voice(&mut r.cx);
     }
     fn field(r: &Rig) -> &LinesField { &r.ui.questions.list("s1")[0].cards[2].field }
+
+    #[test]
+    fn a_level_line_follows_the_sound_along_the_field_while_the_key_is_held_and_nothing_moves() {
+        let (mut r, root, _) = window("ask-voice-level");
+        let id = ask(&mut r, &root, "s1", &input());
+        let _log = r.ui.questions.voice.fake();
+        click(&mut r, field_key(&id, 2));
+        let line = field_key(&id, 2).child_text("voice");
+        let before = r.ui.laid.get(field_key(&id, 2)).map(|i| i.rect);
+        let send = r.ui.laid.get(send_key(&id)).map(|i| i.rect);
+        space(&mut r, true, false);
+        space(&mut r, true, true);
+        let track = r.ui.laid.get(line.child_text("track")).map(|i| i.rect).expect("the line stands under the text while the key is held");
+        assert!(r.ui.laid.get(line.child_text("level")).is_none(), "silence: the line is empty");
+        said(&mut r, rustam_voice::Event::Level(0.5));
+        let level = r.ui.laid.get(line.child_text("level")).map(|i| i.rect).expect("sound fills the line");
+        assert!((level.w - track.w / 2).abs() <= 1, "half the level, half the line: {level:?} of {track:?}");
+        let field = r.ui.laid.get(field_key(&id, 2)).map(|i| i.rect).unwrap();
+        assert!(track.y + track.h <= field.y + field.h && track.y >= field.y + field.h - 8, "along the bottom edge, inside the field: {track:?} {field:?}");
+        assert_eq!(Some(field), before, "the field keeps its place and size");
+        assert_eq!(r.ui.laid.get(send_key(&id)).map(|i| i.rect), send, "and what is under it does not move");
+        said(&mut r, rustam_voice::Event::Level(1.0));
+        assert_eq!(r.ui.laid.get(line.child_text("level")).map(|i| i.rect.w), Some(track.w), "full");
+        assert!(r.ui.laid.get(line.child_text("rest")).is_none());
+        space(&mut r, false, false);
+        assert!(r.ui.laid.get(line).is_none(), "released: the line goes while the service finishes");
+        said(&mut r, rustam_voice::Event::Level(0.7));
+        assert!(r.ui.laid.get(line).is_none(), "and does not come back");
+        said(&mut r, rustam_voice::Event::Done(None));
+        assert_eq!(r.ui.laid.get(field_key(&id, 2)).map(|i| i.rect), before);
+    }
+
+    #[test]
+    fn the_level_is_drawn_in_twelve_steps() {
+        assert_eq!([0.0, 0.04, 0.05, 0.5, 0.99, 1.0, 7.0, -1.0].map(super::voice::step), [0, 0, 1, 6, 12, 12, 12, 0]);
+    }
 
     #[test]
     fn a_tap_of_space_types_a_space_and_fast_typing_keeps_its_order() {

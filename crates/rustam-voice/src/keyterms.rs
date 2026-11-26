@@ -51,9 +51,21 @@ pub(crate) fn split_words(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// The current branch of the project from `.git/HEAD` (`ref: refs/heads/<branch>`); `None` when detached or absent.
+/// The folder that holds the project's `HEAD`: `.git` itself, or, in a worktree or a submodule, where its `.git` file
+/// points (`gitdir: <path>`, relative to the project when not absolute).
+fn git_dir(project: &Path) -> Option<std::path::PathBuf> {
+    let dot = project.join(".git");
+    if dot.is_dir() {
+        return Some(dot);
+    }
+    let link = std::fs::read_to_string(&dot).ok()?;
+    let path = link.lines().next()?.strip_prefix("gitdir:")?.trim();
+    (!path.is_empty()).then(|| project.join(path))
+}
+
+/// The current branch of the project from its `HEAD` (`ref: refs/heads/<branch>`); `None` when detached or absent.
 fn branch(project: &Path) -> Option<String> {
-    let head = std::fs::read_to_string(project.join(".git").join("HEAD")).ok()?;
+    let head = std::fs::read_to_string(git_dir(project)?.join("HEAD")).ok()?;
     let name = head.trim().strip_prefix("ref: refs/heads/")?.trim();
     (!name.is_empty()).then(|| name.to_string())
 }
@@ -160,6 +172,23 @@ mod tests {
         assert_eq!(collect(Some(&project)).len(), BASE.len() + 1);
         assert_eq!(collect(Some(Path::new("/x/ab"))), strings(BASE));
         assert_eq!(collect(None), strings(BASE));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_worktree_or_submodule_gives_the_branch_of_the_folder_its_git_file_names() {
+        let dir = std::env::temp_dir().join(format!("rustam-voice-wt-{}", std::process::id()));
+        let tree = dir.join("tree");
+        let held = dir.join("repo/.git/worktrees/tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::write(held.join("HEAD"), "ref: refs/heads/fixVoice\n").unwrap();
+        std::fs::write(tree.join(".git"), "gitdir: ../repo/.git/worktrees/tree\n").unwrap();
+        assert_eq!(branch(&tree).as_deref(), Some("fixVoice"));
+        std::fs::write(tree.join(".git"), format!("gitdir: {}\n", held.display())).unwrap();
+        assert_eq!(branch(&tree).as_deref(), Some("fixVoice"), "an absolute path");
+        std::fs::write(tree.join(".git"), "not a link\n").unwrap();
+        assert_eq!(branch(&tree), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

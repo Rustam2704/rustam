@@ -1,4 +1,5 @@
-//! The dictation language: the `language` setting of Claude Code mapped to a service code (`ist` of Claude Code).
+//! The dictation language: the `language` setting of Claude Code mapped to a service code (`ist` of Claude Code), or,
+//! when it is not set, the system's message locale.
 
 /// Language names (English and native) to codes.
 const NAMES: &[(&str, &str)] = &[
@@ -74,6 +75,26 @@ pub fn language_code(setting: Option<&str>) -> &'static str {
     CODES.iter().find(|c| **c == head).copied().unwrap_or("en")
 }
 
+/// The language of a dictation: Claude Code's `language` setting when it is set, otherwise the language of the
+/// system's message locale (`ru_RU.UTF-8`, `uk_UA@euro`, `pt_BR`); `C`, `POSIX` and anything the service does not
+/// take are `en`. The service takes one language per connection: its parameter has no list and no automatic value
+/// (Claude Code sends one of `CODES` and falls back to `en`); speech in another language is still recognised.
+pub fn dictation_language(setting: Option<&str>, locale: Option<&str>) -> &'static str {
+    if let Some(setting) = setting.filter(|s| !s.trim().is_empty()) {
+        return language_code(Some(setting));
+    }
+    let tag = locale.map(|l| l.split(['.', '@']).next().unwrap_or("").replace('_', "-"));
+    match tag.as_deref().map(str::trim) {
+        None | Some("") | Some("C") | Some("POSIX") => "en",
+        Some(tag) => language_code(Some(tag)),
+    }
+}
+
+/// The message locale as the C library chooses it: the first set of `LC_ALL`, `LC_MESSAGES`, `LANG`.
+pub fn message_locale(var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().find_map(|name| var(name).filter(|v| !v.is_empty()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::language_code;
@@ -100,5 +121,39 @@ mod tests {
         for (setting, code) in cases {
             assert_eq!(language_code(*setting), *code, "{setting:?}");
         }
+    }
+
+    #[test]
+    fn the_setting_wins_and_without_it_the_locale_speaks() {
+        use super::dictation_language as lang;
+        let cases: &[(Option<&str>, Option<&str>, &str)] = &[
+            (Some("German"), Some("ru_RU.UTF-8"), "de"),
+            (Some("  "), Some("ru_RU.UTF-8"), "ru"),
+            (None, Some("ru_RU.UTF-8"), "ru"),
+            (None, Some("uk_UA@euro"), "uk"),
+            (None, Some("pt_BR"), "pt"),
+            (None, Some("en_US.UTF-8"), "en"),
+            (None, Some("C"), "en"),
+            (None, Some("POSIX"), "en"),
+            (None, Some("C.UTF-8"), "en"),
+            (None, Some("zh_CN.UTF-8"), "en"),
+            (None, Some(""), "en"),
+            (None, None, "en"),
+        ];
+        for (setting, locale, code) in cases {
+            assert_eq!(lang(*setting, *locale), *code, "{setting:?} {locale:?}");
+        }
+    }
+
+    #[test]
+    fn the_locale_is_the_first_of_lc_all_lc_messages_lang() {
+        let vars = |set: &'static [(&'static str, &'static str)]| {
+            move |name: &str| set.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string())
+        };
+        let of = super::message_locale;
+        assert_eq!(of(vars(&[("LANG", "en_US.UTF-8"), ("LC_MESSAGES", "ru_RU.UTF-8")])).as_deref(), Some("ru_RU.UTF-8"));
+        assert_eq!(of(vars(&[("LANG", "en_US.UTF-8"), ("LC_ALL", "uk_UA.UTF-8"), ("LC_MESSAGES", "ru_RU")])).as_deref(), Some("uk_UA.UTF-8"));
+        assert_eq!(of(vars(&[("LANG", "ru_RU.UTF-8"), ("LC_ALL", "")])).as_deref(), Some("ru_RU.UTF-8"));
+        assert_eq!(of(vars(&[])), None);
     }
 }

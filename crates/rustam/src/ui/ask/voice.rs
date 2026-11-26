@@ -21,9 +21,11 @@ use std::rc::Rc;
 use calloop::LoopHandle;
 use calloop::channel::{Event as Msg, Sender, channel};
 use rustam_edit::{Editor, Move};
+use rustam_tree::{AxisRule, Edges, Fills, Justify, Kind, Node, SizeRule};
 use rustam_voice::{Breaker, Env, Event, Hold, Mic};
 use super::Spot;
-use crate::ui::lines::LinesField;
+use crate::ui::lines::{LinesField, PAD_X};
+use crate::ui::widgets::{ACCENT, EDGE, fill, fixed};
 use crate::app::Cx;
 use crate::ui::Ui;
 use crate::wl::Win;
@@ -33,6 +35,12 @@ const SPACE: u32 = 0x20;
 const ESC: u32 = 0xff1b;
 /// The preview while nothing has been recognised yet: the field is listening.
 const LISTENING: &str = "…";
+/// The sound level line under the text of the field being spoken into is this many steps long: a level that does not
+/// change the step redraws nothing.
+const STEPS: u8 = 12;
+
+/// The step of the level line for a level of the hold's audio, 0..=1.
+pub(super) fn step(level: f32) -> u8 { (level.clamp(0.0, 1.0) * f32::from(STEPS)).round() as u8 }
 
 /// A running hold, as the panel needs it: it can be released; dropping it discards it.
 pub(in crate::ui) trait Dictation {
@@ -41,7 +49,7 @@ pub(in crate::ui) trait Dictation {
 impl Dictation for Hold {
     fn release(&self) { Hold::release(self); }
 }
-type Sink = Box<dyn Fn(Event) + Send>;
+type Sink = Box<dyn Fn(Event) + Send + Sync>;
 /// Starts a hold for a project folder; the real one opens the microphone and connects.
 type Starter = Box<dyn FnMut(Option<&Path>, Sink) -> Box<dyn Dictation>>;
 
@@ -58,6 +66,8 @@ struct Running {
     lead: bool,
     tail: bool,
     released: bool,
+    /// The step of the level line now drawn (`step`).
+    level: u8,
 }
 
 pub(super) struct Voice {
@@ -106,9 +116,55 @@ impl Voice {
         });
         log
     }
+    /// For `--script` (`ask-voice-hold`): holds open no microphone and no connection; what they hear comes from the
+    /// script (`heard`).
+    pub(super) fn inert(&mut self) {
+        struct Inert;
+        impl Dictation for Inert {
+            fn release(&self) {}
+        }
+        self.start = Box::new(|_, _| Box::new(Inert));
+    }
+    /// For `--script` (`ask-voice-heard`): what the running hold's thread would send now.
+    pub(super) fn heard(&mut self, event: Event) {
+        if self.running.is_some() { self.inbox.borrow_mut().push((self.serial, event)); }
+    }
     /// What the running hold's thread would send (`old: true` — a hold before it).
     #[cfg(test)]
     pub(super) fn push(&mut self, event: Event, old: bool) { self.inbox.borrow_mut().push((self.serial - u64::from(old), event)); }
+    /// The field as the panel draws it: while the key is held in it, with the level line of what the microphone hears
+    /// along its bottom edge, inside the field's padding, so nothing around it moves.
+    pub(super) fn with_meter(&self, session: &str, target: &Target, field: Node) -> Node {
+        let Some(run) = self.running.as_ref().filter(|r| !r.released && r.session == session && r.target == *target) else { return field };
+        let key = field.key.child_text("voice");
+        let mut track = Node::new(key.child_text("track"), Kind::Row);
+        track.size.w = fill(); track.size.h = fixed(2.0);
+        track.style.radius = 1.0;
+        track.style.fill = Some(Fills { normal: EDGE, hover: None, pressed: None, disabled: None, selected: None });
+        if run.level > 0 {
+            let mut bar = Node::new(key.child_text("level"), Kind::Row);
+            bar.size.w = AxisRule::new(SizeRule::Fill(u16::from(run.level))); bar.size.h = fill();
+            bar.style.radius = 1.0;
+            bar.style.fill = Some(Fills { normal: ACCENT, hover: None, pressed: None, disabled: None, selected: None });
+            track.children.push(bar);
+        }
+        if run.level < STEPS {
+            let mut rest = Node::new(key.child_text("rest"), Kind::Row);
+            rest.size.w = AxisRule::new(SizeRule::Fill(u16::from(STEPS - run.level))); rest.size.h = fill();
+            track.children.push(rest);
+        }
+        let mut line = Node::new(key.child_text("line"), Kind::Col);
+        line.size.w = fill(); line.size.h = fill();
+        line.flex.justify = Justify::End;
+        line.style.padding = Edges { left: PAD_X, top: 0.0, right: PAD_X, bottom: 2.0 };
+        line.behave.no_pointer = true;
+        line.children.push(track);
+        let mut stack = Node::new(key, Kind::Stack);
+        stack.size.w = fill();
+        stack.children.push(field);
+        stack.children.push(line);
+        stack
+    }
 }
 
 /// Whether a space goes before and after words put at the caret: Claude Code's rule — before when something that is
@@ -151,7 +207,8 @@ impl Ui {
                 if self.questions.voice.running.is_some() {
                     // The keys are the hold's until it ends: Space up finishes it, Esc discards it, nothing is typed over the preview.
                     match (*keysym, *pressed) {
-                        (SPACE, false) => self.voice_release(),
+                        // The level line goes with the key: what is left is the service's last words.
+                        (SPACE, false) => { self.voice_release(); self.rebuild(cx); }
                         (ESC, true) => { self.voice_cancel(); self.rebuild(cx); }
                         _ => {}
                     }
@@ -177,7 +234,7 @@ impl Ui {
         let Some(field) = self.questions.field_mut(session, spot) else { return };
         if field.key(SPACE, SPACE, Modifiers::default(), Some(" "), cx) { self.questions.touch(session, spot); }
     }
-    fn voice_begin(&mut self, session: &str, spot: Spot, cx: &mut Cx) {
+    pub(super) fn voice_begin(&mut self, session: &str, spot: Spot, cx: &mut Cx) {
         let Some(target) = self.questions.target_of(session, spot) else { return };
         let project = self.model.projects.iter().find(|p| p.id == self.state.selected_project).map(|p| PathBuf::from(&p.path));
         let Some(field) = self.questions.target_field(session, &target) else { return };
@@ -191,7 +248,7 @@ impl Ui {
             None => Box::new(|_| {}),
         };
         let hold = (voice.start)(project.as_deref(), sink);
-        voice.running = Some(Running { serial, hold, session: session.to_owned(), target, lead, tail, released: false });
+        voice.running = Some(Running { serial, hold, session: session.to_owned(), target, lead, tail, released: false, level: 0 });
         self.rebuild(cx);
     }
     /// The keyboard left the window: Space counts as released. A hold ends as a release does; a tap in waiting types nothing.
@@ -217,7 +274,16 @@ impl Ui {
     pub(in crate::ui) fn take_voice(&mut self, cx: &mut Cx) {
         let events = std::mem::take(&mut *self.questions.voice.inbox.borrow_mut());
         for (serial, event) in events {
-            let Some(run) = self.questions.voice.running.as_ref().filter(|r| r.serial == serial) else { continue };
+            let Some(run) = self.questions.voice.running.as_mut().filter(|r| r.serial == serial) else { continue };
+            if let Event::Level(level) = event {
+                // Only a change of the drawn step redraws, and only while the key is held.
+                let step = step(level);
+                if !run.released && step != run.level {
+                    run.level = step;
+                    self.rebuild(cx);
+                }
+                continue;
+            }
             let (session, target) = (run.session.clone(), run.target.clone());
             let (lead, tail) = (if run.lead { " " } else { "" }, if run.tail { " " } else { "" });
             let (said, error) = match event {

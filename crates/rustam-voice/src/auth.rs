@@ -5,7 +5,8 @@ use std::fmt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub(crate) const EXPIRED: &str = "Claude sign-in has expired: any Claude Code session renews it";
+pub(crate) const EXPIRED: &str =
+    "Claude sign-in has expired: send a message in any Claude Code session (it renews the sign-in), then hold Space again";
 pub(crate) const NOT_FOUND: &str = "Claude sign-in not found: run /login in Claude Code";
 
 /// The version sent in `User-Agent` when the installed one cannot be read.
@@ -41,11 +42,11 @@ pub(crate) fn read_token(credentials: &Path) -> Result<Token, &'static str> {
     Ok(Token(token.to_string()))
 }
 
-/// The `language` field of Claude Code's settings file, as a service code.
-pub(crate) fn language(settings: &Path) -> &'static str {
+/// The `language` field of Claude Code's settings file, or the message locale when it is not set, as a service code.
+pub(crate) fn language(settings: &Path, locale: Option<&str>) -> &'static str {
     let value: Option<serde_json::Value> =
         std::fs::read(settings).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    crate::lang::language_code(value.as_ref().and_then(|v| v["language"].as_str()))
+    crate::lang::dictation_language(value.as_ref().and_then(|v| v["language"].as_str()), locale)
 }
 
 fn looks_like_version(s: &str) -> bool {
