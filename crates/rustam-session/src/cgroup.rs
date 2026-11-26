@@ -169,8 +169,15 @@ impl Job {
             });
         }
         let text = fs::read_to_string("/proc/self/cgroup")?;
-        let path = unit_path(&text)?.join("job");
+        let unit = unit_path(&text)?;
+        let path = unit.join("job");
         fs::create_dir(&path)?;
+        // The memory controller for `main/` and `job/`: systemd delegates the unit's cgroup but enables nothing below it, so
+        // without this `job/` has no `memory.high` and the window's brake cannot hold a whole Codex or shell session at its
+        // program (its `rustam-session` in `main/` stays free). A unit without memory accounting says so once and runs on.
+        if let Err(e) = fs::write(unit.join("cgroup.subtree_control"), "+memory") {
+            eprintln!("warning: no memory controller below {}: {e}; the program cannot be held on its own", unit.display());
+        }
         let slice_name = std::env::var(WORK_SLICE_ENV)
             .ok()
             .filter(|name| !name.is_empty())
