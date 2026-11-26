@@ -191,8 +191,10 @@ impl Ui {
     fn click_session(&mut self, key: Key, cx: &mut Cx) -> Option<Clicked> {
         let (id, has_terminal) = self.model.sessions.iter().find(|s| session_key(s.id) == key).map(|s| (s.id, s.terminal.is_some()))?;
         self.owner_chose();
+        // A saved conversation opens as its reader tab, as the old hub's history row (`read_saved`).
+        let opened = self.read_saved(id);
         let moved = self.select_session(id, cx);
-        let mut changed = moved;
+        let mut changed = moved || opened;
         if moved { self.persist_tab(); }
         // The row of the open reader chosen again: back from the previous transcript, or the file read again.
         else if self.reader.row() == Some(id) { changed |= self.reader_refresh(true, cx); }

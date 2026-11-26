@@ -822,6 +822,24 @@ impl Ui {
         self.sync_pane(true);
         true
     }
+    /// A saved conversation chosen (a click on its row, "Read transcript" on it) opens as a reader tab, as the old hub's
+    /// history row did (`workspace.rs` `Action::History` → `open_transcript`, one tab per transcript): a tab of kind
+    /// `reader` goes into the dead list and the state file (after the last tab), and `inject_dead` makes the conversation's
+    /// row that tab's open row ("Read-only", closed by Ctrl+W or its menu's "Close"). False when the row is no saved
+    /// conversation of the store or is a tab already.
+    pub(super) fn read_saved(&mut self, id: u64) -> bool {
+        let Some((project_id, name, conversation)) = self.model.sessions.iter()
+            .find(|s| s.id == id && s.terminal.is_none() && s.card.is_none() && s.foreign_pid.is_none() && s.transcript.is_some() && !made_by_dead_list(s) && !self.model.readers.contains(&s.id))
+            .and_then(|s| s.claude.clone().map(|c| (s.project_id, s.name.clone(), c))) else { return false };
+        let dir = self.model.projects.iter().find(|p| p.id == project_id).map(|p| p.dir.clone()).unwrap_or_default();
+        let tab = Tab { session: reader_session(&conversation), project: dir, launch_name: name, program: self.settings.claude_bin.clone(),
+            claude_session_id: Some(conversation), kind: TabKind::Reader, position: 0 };
+        self.write(|w| w.put_tab(tab.clone()));
+        self.link.dead.retain(|d| d.tab.session != tab.session);
+        self.link.dead.push(Dead { tab, record: Some(Ok(None)), ended: false, font_scale: 1.0 });
+        self.reinject_dead();
+        true
+    }
     /// "Read transcript" over a held last screen whose row is the reader of its conversation: the screen goes and the reader
     /// shows in its place. False when the row holds no screen.
     pub(super) fn read_held(&mut self, id: u64) -> bool {
@@ -1727,6 +1745,35 @@ mod tests {
         while ui.state.selected_session != Some(reader) { tab(&mut ui, &mut cx, true); }
         assert_eq!(super::super::view::selected_reader(&ui.model, &ui.state).map(|(id, _)| id), Some(reader), "Ctrl+Shift+Tab: the reader shows");
         ui.reader_holds();
+    }
+    /// A click on a saved conversation opens it as its reader tab, as the old hub's history row (`workspace.rs`
+    /// `Action::History` → `open_transcript`): its row becomes an open "Read-only" row, a tab of the state file and a stop
+    /// of Ctrl+Tab with "Sessions" folded; a second click opens no second tab (one per transcript).
+    #[test]
+    fn a_click_on_a_saved_conversation_opens_its_reader_tab() {
+        let (mut ui, mut cx, _, path, _, file) = reading_window("w12-saved");
+        let old = file.with_file_name("c-old.jsonl");
+        std::fs::write(&old, "{}\n").unwrap();
+        let mut model = ui.model.clone();
+        let project_id = model.sessions.iter().find(|s| s.terminal.as_deref() == Some("t-live")).unwrap().project_id;
+        let id = 777_001;
+        model.sessions.push(SessionRow { id, project_id, name: "old talk".into(), subtitle: "Conversation".into(), live: false, status: Status::Idle, time: String::new(),
+            terminal: None, card: None, own: None, claude: Some("c-old".into()), transcript: Some(old), foreign_pid: None });
+        ui.apply_model(model, &mut cx);
+        assert!(!ui.model.readers.contains(&id), "a saved conversation, no tab");
+        let key = super::super::view::session_key(id);
+        ui.click_session(key, &mut cx).expect("its row");
+        assert_eq!(ui.state.selected_session, Some(id));
+        assert!(ui.model.readers.contains(&id), "its row is now a reader tab's");
+        let row = ui.model.sessions.iter().find(|s| s.id == id).unwrap();
+        assert_eq!((row.subtitle.as_str(), row.live), (READ_ONLY, true));
+        assert!(!ui.state.sessions_open && super::super::view::session_ring(&ui.model, &ui.state).contains(&id), "a stop of Ctrl+Tab with the saved ones folded");
+        let count = |path: &TestDir| saved(path).tabs.iter().filter(|t| t.kind == TabKind::Reader && t.claude_session_id.as_deref() == Some("c-old")).count();
+        ui.flush_state();
+        assert_eq!(count(&path), 1, "a tab of the state file");
+        ui.click_session(key, &mut cx);
+        ui.flush_state();
+        assert_eq!(count(&path), 1, "one tab per transcript");
     }
     #[test]
     fn read_transcript_of_a_running_tab_opens_one_reader_tab_that_comes_back_at_the_start_and_close_and_ctrl_w_remove_it() {
