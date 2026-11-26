@@ -566,10 +566,14 @@ impl Ui {
         ["work-panel", "reader", "work-column", "dead-card", "foreign-card"].into_iter().map(Key::from_text).chain([TERM_VIEW]).find_map(|page| laid.get(page))
             .map_or(RectPx { x: 0, y: 0, w: self.state.viewport.w, h: self.state.viewport.h }, |i| i.rect)
     }
-    /// The composer is part of the work panel; its laid top edge is the toast's lower boundary on reader pages.
+    /// The composer is part of the work panel; its laid top edge is the toast's lower boundary on reader pages. On a tab
+    /// whose program ended, the strip "Session ended" over the terminal's bottom is that boundary: the toast stands above
+    /// it and leaves its Resume and Close free.
     fn toast_work_rect(&self, laid: &Laid) -> RectPx {
         let mut work = self.work_rect(laid);
-        if let Some(composer) = laid.get(Key::from_text("reader-composer")) { work.h = (composer.rect.y - work.y).max(0); }
+        for below in [Key::from_text("reader-composer"), bar::ended_key()] {
+            if let Some(item) = laid.get(below) { work.h = work.h.min((item.rect.y - work.y).max(0)); }
+        }
         work
     }
     fn rebuild(&mut self, cx: &mut Cx) -> (usize, u64) {
@@ -889,6 +893,8 @@ impl Ui {
                 self.apply(out, cx);
                 self.bars_pointer(&InputEvent::PointerLeave, cx);
             }
+            // The tree keeps where the pointer stands over the terminal: a toast that comes up under it is lit at once.
+            if pointer { self.state.tree.pointer_on_node(node_host::point_of(&ev).filter(|_| inside).map(|(x, y)| self.point(x, y))); }
             // Leaving the window also clears the tree's hover.
             if !matches!(ev, InputEvent::PointerLeave) { return; }
         }
@@ -1431,6 +1437,57 @@ mod tests {
         assert_eq!(row(&ui).own.unwrap().state, Some(exited));
         assert_eq!(row(&ui).subtitle, data::ENDED);
         assert!(ui.laid.get(bar::ended_key()).is_some(), "the strip stands over the last screen");
+    }
+    /// The tab of the sample's session after its program ended: the strip "Session ended" over its last screen.
+    fn ended_tab() -> (Ui, Cx) {
+        use rustam_proto::{ProgramState, frame::Message};
+        let (mut ui, _, mut cx) = fresh();
+        ui.initial(&mut cx);
+        ui.run_script(ScriptAction::OpenSession("abc123def456".into()), &mut cx);
+        let welcome: rustam_proto::Welcome = serde_json::from_str(&format!("{{\"proto\":{}}}", rustam_proto::PROTO)).unwrap();
+        let exited = ProgramState::Exited { code: Some(0), signal: None };
+        for message in [Message::Welcome(welcome), Message::SnapshotEnd, Message::ProgramState(exited), Message::Closing] {
+            ui.pane.as_mut().unwrap().pane.test_receive(message, &mut cx);
+        }
+        crate::app::Content::wake(&mut ui, &mut cx);
+        assert!(ui.laid.get(bar::ended_key()).is_some());
+        (ui, cx)
+    }
+    fn toast_with_button(ui: &mut Ui, cx: &mut Cx) {
+        ui.toast_button_with("Moved to Archive", false, Some(toast::ToastButton { label: "Undo".into(), action: Box::new(|_, _| {}) }), cx);
+    }
+    /// A toast on a tab whose program ended stands above the strip "Session ended": its Resume and Close stay free.
+    #[test]
+    fn a_toast_stands_above_the_strip_session_ended() {
+        let (mut ui, mut cx) = ended_tab();
+        toast_with_button(&mut ui, &mut cx);
+        let strip = ui.laid.get(bar::ended_key()).unwrap().rect;
+        let shown = ui.laid.get(toast::toast_key()).unwrap().rect;
+        assert!(shown.bottom() <= strip.y, "{shown:?} covers the strip {strip:?}");
+        let term = ui.laid.get(TERM_VIEW).unwrap().rect;
+        assert!(shown.y >= term.y, "and stays over the terminal {term:?}: {shown:?}");
+    }
+    /// The pointer stands still over the terminal and a toast comes up under it: its button is lit at once, before any
+    /// move (the layout that brought it lights what lies under the pointer's last place).
+    #[test]
+    fn a_toast_that_comes_up_under_a_still_pointer_lights_its_button() {
+        let (mut ui, mut cx) = ended_tab();
+        toast_with_button(&mut ui, &mut cx);
+        let button = ui.laid.get(toast::toast_button_key()).unwrap().rect;
+        ui.toasts.dismiss(cx.now());
+        ui.rebuild(&mut cx);
+        assert!(ui.laid.get(toast::toast_key()).is_none());
+        let (x, y) = (f64::from(button.x + button.w / 2), f64::from(button.y + button.h / 2));
+        crate::app::Content::event(&mut ui, InputEvent::PointerMove { x, y }, &mut cx);
+        assert!(ui.in_term(x, y), "the pointer is over the terminal");
+        assert_eq!(ui.state.tree.hover, None);
+        toast_with_button(&mut ui, &mut cx);
+        assert_eq!(ui.state.tree.hover, Some(toast::toast_button_key()), "lit without a move");
+        assert_eq!(ui.laid.get(toast::toast_button_key()).and_then(|i| i.fill), Some(widgets::HOVER));
+        // The pointer leaves the window: the next layout lights nothing.
+        crate::app::Content::event(&mut ui, InputEvent::PointerLeave, &mut cx);
+        ui.rebuild(&mut cx);
+        assert_eq!(ui.state.tree.hover, None);
     }
 
     // ---- the columns: fold, rail, divider, F9, window keys ----

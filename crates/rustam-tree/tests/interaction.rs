@@ -814,3 +814,58 @@ fn a_press_on_the_scroll_track_scrolls_a_page_towards_it_and_the_row_under_it_ge
     let end = state.button(&c, true, Point { x: 97, y: 385 }, Button::Primary, Duration::ZERO);
     assert_eq!(scrolled(&end), vec![(Key(2), Offset { x: 0, y: 100 })], "stops at the end");
 }
+const LIT: Color = Color { r: 9, g: 0, b: 0, a: 255 };
+/// A row lit when the pointer is over it (its hover fill differs from its normal one).
+fn lit_row(key: u64) -> Node {
+    let mut node = row(key, &key.to_string());
+    node.behave.hover = true;
+    node.style.fill = Some(Fills { normal: Color::default(), hover: Some(LIT), pressed: None, disabled: None, selected: None });
+    node
+}
+fn laid_with(root: &Node, state: &TreeState) -> Laid {
+    layout_with_state(root, SizePx { w: 100, h: 50 }, 120, &MeasureStub, state)
+}
+/// A node that comes under a pointer standing still (a toast, a menu) is lit by the layout that brought it, before any
+/// move; the pointer gone from the window lights nothing in the next layout.
+#[test]
+fn a_node_that_comes_under_a_still_pointer_is_lit_at_once() {
+    let mut root = Node::new(Key(500), Kind::Col);
+    fixed(&mut root, 100.0, 50.0);
+    let mut state = TreeState::default();
+    let empty = laid_with(&root, &state);
+    let _ = state.pointer_move(&empty, Point { x: 5, y: 5 });
+    assert_eq!(state.hover, None);
+    root.children.push(lit_row(7));
+    let shown = laid_with(&root, &state);
+    assert_eq!(shown.get(Key::from_number(7)).and_then(|i| i.fill), Some(LIT), "lit in the layout that brought it");
+    assert!(!diff(&empty, &shown).is_empty());
+    reconcile(&mut state, &shown);
+    assert_eq!(state.hover, Some(Key::from_number(7)));
+    // The pointer leaves: the next layout lights nothing, though the row is still where the pointer was.
+    let _ = state.pointer_leave(&shown);
+    let after = laid_with(&root, &state);
+    assert_eq!(after.get(Key::from_number(7)).and_then(|i| i.fill), Some(Color::default()));
+    reconcile(&mut state, &after);
+    assert_eq!(state.hover, None);
+}
+/// A wheel step under a still pointer: the row the step brought under the pointer is lit, the one it took away is not.
+#[test]
+fn the_row_a_wheel_step_brings_under_the_pointer_is_lit() {
+    let mut root = Node::new(Key(100), Kind::Scroll(ScrollSpec { axis: ScrollAxis::Vertical, external: false, bar: false }));
+    fixed(&mut root, 100.0, 50.0);
+    let mut rows = Node::new(Key(101), Kind::Col);
+    rows.children = (0..20).map(lit_row).collect();
+    root.children.push(rows);
+    let mut state = TreeState::default();
+    let first = laid_with(&root, &state);
+    let _ = state.pointer_move(&first, Point { x: 5, y: 15 });
+    let moved = laid_with(&root, &state);
+    reconcile(&mut state, &moved);
+    assert_eq!(state.hover, Some(Key::from_number(1)));
+    assert!(state.wheel(&first, Point { x: 5, y: 15 }, 0, 20).changed);
+    let scrolled = laid_with(&root, &state);
+    assert_eq!(scrolled.get(Key::from_number(3)).and_then(|i| i.fill), Some(LIT));
+    assert_eq!(scrolled.get(Key::from_number(1)).and_then(|i| i.fill), Some(Color::default()));
+    reconcile(&mut state, &scrolled);
+    assert_eq!(state.hover, Some(Key::from_number(3)));
+}

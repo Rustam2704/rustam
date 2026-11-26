@@ -458,6 +458,9 @@ pub struct Laid {
     pub hit_global: Vec<usize>,
     /// What each scroll node's bar draws now, by the node's key (`bars_frame` puts it here; the layout leaves it empty).
     pub bars: BTreeMap<Key, BarPaint>,
+    /// The node this layout lit as hovered: the one under the last known point of the pointer (`TreeState::pointer`), or
+    /// the state's hover when the pointer is not the tree's to light by. `reconcile` makes it the state's.
+    pub hover: Option<Key>,
 }
 impl Laid {
     pub fn get(&self, key: Key) -> Option<&Item> {

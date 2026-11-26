@@ -59,6 +59,9 @@ pub struct TreeState {
     last_click: Option<(Key, Duration)>,
     /// The scroll thumb held by the pointer: the pointer takes the events until the button goes up.
     bar_drag: Option<BarDrag>,
+    /// The last point the tree heard the pointer at (a move, a button, the wheel); none since it left the window or went to
+    /// a node of its own. Each layout lights the node under it (`hover_in`).
+    pointer: Option<Point>,
     /// The scroll nodes' bars: shown, swelled, fading (`bars.rs`).
     pub bars: crate::Bars,
 }
@@ -176,6 +179,21 @@ fn active<'a>(laid: &'a Laid, chain: &[Key], test: impl Fn(&Item) -> bool) -> Op
         .filter_map(|key| laid.get(*key))
         .find(|item| !item.behave.disabled && test(item))
 }
+/// The hover a layout lights: the node under the last known point of the pointer, as a move there would find it. While a
+/// drag or a held thumb has the pointer, and when the tree has no point of it, the state's hover stays.
+pub(crate) fn hover_in(laid: &Laid, state: &TreeState) -> Option<Key> {
+    match state.pointer {
+        Some(point) if state.capture.is_none() && state.bar_drag.is_none() => {
+            let chain = hit(laid, point);
+            // Over a terminal the pointer is the terminal's own: nothing of the tree around it is lit.
+            if chain.first().and_then(|k| laid.get(*k)).is_some_and(|i| i.kind_tag == KindTag::Term) {
+                return None;
+            }
+            active(laid, &chain, |i| i.behave.hover).map(|i| i.key)
+        }
+        _ => state.hover,
+    }
+}
 impl TreeState {
     /// The scroll node whose thumb the pointer holds.
     pub fn held_bar(&self) -> Option<Key> {
@@ -270,6 +288,7 @@ impl TreeState {
         true
     }
     pub fn pointer_move(&mut self, laid: &Laid, point: Point) -> Outcome {
+        self.pointer = Some(point);
         let chain = hit(laid, point);
         let mut out = self.outcome_at(laid, &chain);
         if let Some(BarDrag { scroll, grab }) = self.bar_drag {
@@ -309,6 +328,12 @@ impl TreeState {
         }
         out
     }
+    /// The pointer's event went to a node that takes the pointer itself (the terminal): `Some` — where it is, over that
+    /// node; `None` — the node holds it elsewhere (a held button). The tree lights nothing for it now, but a node of the
+    /// tree's own that a later layout puts under that point (a toast over the terminal) is lit at once (`hover_in`).
+    pub fn pointer_on_node(&mut self, point: Option<Point>) {
+        self.pointer = point;
+    }
     pub fn pointer_leave(&mut self, laid: &Laid) -> Outcome {
         let changed = self
             .hover
@@ -326,6 +351,7 @@ impl TreeState {
             out.actions.push(Action::DragEnd(None));
         }
         self.hover = None;
+        self.pointer = None;
         self.pressed = None;
         self.capture = None;
         self.down = None;
@@ -340,6 +366,7 @@ impl TreeState {
         which: Button,
         now: Duration,
     ) -> Outcome {
+        self.pointer = Some(point);
         let chain = hit(laid, point);
         let mut out = self.outcome_at(laid, &chain);
         if pressed {
@@ -421,6 +448,7 @@ impl TreeState {
     /// The wheel at `point`, its move in each scroll it reaches made by `delta` from that scroll's key and its viewport (device
     /// px): a step of the wheel goes as far as the scroll's own page makes it (GTK's step is `page_size^(2/3)`).
     pub fn wheel_with(&mut self, laid: &Laid, point: Point, delta: impl Fn(Key, SizePx) -> (i32, i32)) -> Outcome {
+        self.pointer = Some(point);
         let chain = hit(laid, point);
         let mut out = self.outcome_at(laid, &chain);
         for key in chain {
@@ -531,6 +559,8 @@ impl Item {
     }
 }
 pub fn reconcile(state: &mut TreeState, laid: &Laid) {
+    // The layout lit what lies under the pointer now (`hover_in`): that is the hover.
+    state.hover = laid.hover;
     if state
         .focus
         .is_some_and(|key| !laid.index.contains_key(&key))
