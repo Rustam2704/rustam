@@ -19,7 +19,7 @@
 //! it by reference (`Overlays` is a window's own fields lent for one call), or the window owns one of the type
 //! (`PointerRoute`).
 use std::time::{Duration, Instant};
-use rustam_tree::{Button, Color, Key, Laid, Outcome, Point, TreeState, diff};
+use rustam_tree::{Button, Color, Key, Laid, Outcome, Point, TreeState, diff_scrolled};
 use crate::anim::Players;
 use crate::app::{Cx, Dues};
 use crate::term::{Ask, Look, Pane};
@@ -325,9 +325,11 @@ pub(super) fn touchpad_points(velocity: f64, step: f64, scale120: u32) -> f64 {
 }
 
 /// The new layout `next` against the one on screen `old`: what moved is marked to be drawn again. Returns the number of
-/// marks and their area (device pixels).
+/// marks and their area (device pixels). A scroll that only moved its content shifts the pixels already drawn
+/// (`Cx::shift`), and only what the shift does not make right is marked (`rustam_tree::diff_scrolled`).
 pub(super) fn mark_moved(old: &Laid, next: &Laid, cx: &mut Cx) -> (usize, u64) {
-    let dirty = diff(old, next);
+    let (dirty, shift) = diff_scrolled(old, next);
+    if let Some(shift) = shift { cx.shift(app_rect(shift.region), shift.dy); }
     let area = dirty.iter().map(|r| (r.w.max(0) as u64) * (r.h.max(0) as u64)).sum();
     for &r in &dirty { cx.mark(app_rect(r)); }
     (dirty.len(), area)

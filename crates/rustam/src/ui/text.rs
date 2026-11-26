@@ -19,6 +19,8 @@ pub fn style(span: &Span, opacity: f32) -> TextStyle {
         opacity: opacity as f64 }
 }
 
+/// A laid piece: its place, the style of its span (`span`, whose own text is left empty: a piece is a word, and a copy of the
+/// whole span's text in each word of a paragraph of a megabyte copied it once per word, 26.11) and its text.
 #[derive(Clone)]
 pub struct Piece { pub x: i32, pub y: i32, pub span: Span, pub text: String }
 /// `caret`: where the text's caret stands, when it has one: the left edge of its line, its top and its height, device pixels
@@ -53,6 +55,9 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
     for (i, span) in spec.spans.iter().enumerate() {
         firsts.push(pieces.len());
         here!(i, 0);
+        // The span's style without its text: what each of its pieces carries.
+        let span = &Span { text: String::new(), color: span.color, size: span.size, weight: span.weight, italic: span.italic, image: span.image.clone(), family: span.family.clone() };
+        let text = spec.spans[i].text.as_str();
         // A picture in the text (the reader's thumbnails): a piece of its own size with no text; it goes to the next line
         // when it does not fit, and the line is as high as its highest piece. `PICTURE_GAP` follows it (the old hub's
         // thumbnail had `margin_end(4)`).
@@ -65,7 +70,7 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
         }
         let st = style(span, 1.0);
         let empty_h = measure("Mg", &st).h as i32;
-        let tokens: Vec<&str> = if spec.wrap { span.text.split_inclusive(char::is_whitespace).collect() } else { vec![span.text.as_str()] };
+        let tokens: Vec<&str> = if spec.wrap { text.split_inclusive(char::is_whitespace).collect() } else { vec![text] };
         let mut b = 0;
         for token in tokens {
             for part in token.split_inclusive('\n') {
@@ -85,7 +90,7 @@ pub fn layout(spec: &TextSpec, width: Option<i32>, scale120: u32, mut measure: i
                 b += part.len();
             }
         }
-        here!(i, span.text.len());
+        here!(i, text.len());
     }
     here!(spec.spans.len(), 0);
     firsts.push(pieces.len());
@@ -204,9 +209,13 @@ pub fn text_key(spec: &TextSpec, width: Option<i32>, scale120: u32) -> u64 {
 }
 
 /// Measurements remembered by (text, style, width, scale) (`text_key`); owned by the Ui so it
-/// outlives single layouts. Oldest entries leave first once the limit is reached.
+/// outlives single layouts. Oldest entries leave first once the limit is reached. `handed`: the layouts of wrapped texts made to
+/// measure them, by `text_key`, for the painter to take (`LaidTexts::adopt`): a paragraph of the reader coming into the view was
+/// laid out twice on the loop thread, once for its height and once for its paint (each of its words placed again).
 #[derive(Default)]
-pub struct MeasureCache { inner: RefCell<(HashMap<u64, SizePx>, VecDeque<u64>)> }
+pub struct MeasureCache { inner: RefCell<(HashMap<u64, SizePx>, VecDeque<u64>)>, handed: RefCell<VecDeque<(u64, Lines)>> }
+/// How many measured layouts wait for the painter: more than the paragraphs one layout of the reader measures.
+const HANDED_LIMIT: usize = 64;
 
 /// The texts as the painter laid them out (`layout`), by `text_key`, with the bottom of each piece's line: owned by the Ui
 /// so a paint reuses the layout of the paint before. A text that did not change is not laid out again (each of its words was
@@ -232,6 +241,16 @@ impl LaidTexts {
     /// How many layouts the painter has made (a text that was kept is not counted again).
     #[cfg(test)]
     pub fn made(&self) -> u64 { self.made }
+    /// Takes the layouts the measures made since the last paint (`MeasureCache::handed`): the paint draws them as they are.
+    pub fn adopt(&mut self, cache: &MeasureCache) {
+        for (key, lines) in cache.handed.borrow_mut().drain(..) {
+            if self.laid.contains_key(&key) { continue; }
+            if self.order.len() >= LAID_LIMIT && let Some(old) = self.order.pop_front() { self.laid.remove(&old); }
+            let bottoms = line_bottoms(&lines);
+            self.order.push_back(key);
+            self.laid.insert(key, (lines, bottoms));
+        }
+    }
 }
 /// The bottom of each piece's line, device pixels inside the text: the top of the next line, the text's height for the last.
 fn line_bottoms(lines: &Lines) -> Vec<i32> {
@@ -259,7 +278,13 @@ impl Measure for TextMeasure<'_> {
         if !self.cx.can_measure() { return layout(spec, max_width_px, scale120, |s, st| self.cx.measure_text(s, st)).size; }
         let key = text_key(spec, max_width_px, scale120);
         if let Some(size) = self.cache.inner.borrow().0.get(&key) { return *size; }
-        let measured = layout(spec, max_width_px, scale120, |s, st| self.cx.measure_text(s, st)).size;
+        let lines = layout(spec, max_width_px, scale120, |s, st| self.cx.measure_text(s, st));
+        let measured = lines.size;
+        if spec.wrap {
+            let mut handed = self.cache.handed.borrow_mut();
+            if handed.len() >= HANDED_LIMIT { handed.pop_front(); }
+            handed.push_back((key, lines));
+        }
         let mut cache = self.cache.inner.borrow_mut();
         if cache.1.len() >= CACHE_LIMIT && let Some(old) = cache.1.pop_front() { cache.0.remove(&old); }
         cache.1.push_back(key); cache.0.insert(key, measured);
@@ -287,6 +312,16 @@ mod tests {
         assert_eq!(lines.size.h, 52);
         let plain = layout(&spec("ab\ncd", true, false), Some(1000), 120, stub);
         assert_eq!(plain.pieces.iter().map(|p| p.y).collect::<Vec<_>>(), [0, 16], "a line without a picture is as it was");
+    }
+    /// The pieces of a wrapped paragraph carry the style of their span, not a copy of the span's whole text: a paragraph of
+    /// N words copied its text N times (a pasted file of a megabyte stopped the reader for a third of a second as it came in).
+    #[test]
+    fn a_laid_piece_carries_its_spans_style_and_not_its_text() {
+        let long = "word ".repeat(2000);
+        let lines = layout(&spec(&long, true, false), Some(400), 120, stub);
+        assert!(lines.pieces.len() >= 2000);
+        assert!(lines.pieces.iter().all(|p| p.span.text.is_empty() && p.span.size == 13.0), "each piece keeps the style only");
+        assert_eq!(lines.pieces.iter().map(|p| p.text.as_str()).collect::<String>(), long);
     }
     #[test]
     fn ellipsis_preserves_graphemes_and_wraps_words() {
@@ -375,5 +410,24 @@ mod tests {
         assert_eq!(cache.len(), 2);
         for i in 0..CACHE_LIMIT + 50 { m.text(&spec(&format!("t{i}"), false, true), Some(100), 120); }
         assert!(cache.len() <= CACHE_LIMIT);
+    }
+    /// A wrapped text laid out to measure it is painted with that layout: the painter takes it and lays out nothing again (a
+    /// reader's paragraph coming into the view was laid out twice on the loop thread).
+    #[test]
+    fn a_text_measured_is_painted_as_laid_for_the_measure() {
+        use std::{cell::RefCell, path::Path, rc::Rc};
+        if !Path::new("/usr/share/fonts/TTF/DejaVuSans.ttf").is_file() { eprintln!("skipped: DejaVu fonts missing"); return; }
+        let cx = Cx::with_text(Rc::new(RefCell::new(crate::fonts::Fonts::new(Some("DejaVu Sans")).unwrap())), 120, std::time::Instant::now());
+        let cache = MeasureCache::default();
+        let long = spec(&"many words of a long paragraph ".repeat(200), true, false);
+        let size = TextMeasure::new(&cx, &cache).text(&long, Some(400), 120);
+        let mut laid = LaidTexts::default();
+        laid.adopt(&cache);
+        let (lines, _) = laid.get(&long, Some(400), 120, || panic!("the measured text is laid out again"));
+        assert_eq!((lines.size, laid.made()), (size, 0));
+        // Handed over once: the measure keeps no layout for a second paint, and what waits stays bounded.
+        assert!(cache.handed.borrow().is_empty());
+        for i in 0..HANDED_LIMIT + 10 { TextMeasure::new(&cx, &cache).text(&spec(&format!("w{i} x"), true, false), Some(400), 120); }
+        assert_eq!(cache.handed.borrow().len(), HANDED_LIMIT);
     }
 }
