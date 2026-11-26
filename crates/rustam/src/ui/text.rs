@@ -232,7 +232,7 @@ const HANDED_LIMIT: usize = 64;
 
 /// The texts as the painter laid them out (`layout`), by `text_key`, with the bottom of each piece's line: owned by the Ui
 /// so a paint reuses the layout of the paint before. A text that did not change is not laid out again (each of its words was
-/// shaped to measure it), and a piece outside the painted area is not drawn. Oldest entries leave first.
+/// shaped to measure it), and a piece outside the painted area is not drawn. The entry used longest ago leaves first.
 #[derive(Default)]
 pub struct LaidTexts { laid: HashMap<u64, (Lines, Vec<i32>)>, order: VecDeque<u64>, #[cfg(test)] made: u64, #[cfg(test)] pub misses: Vec<String>, #[cfg(test)] pub lay_ns: u128 }
 /// How many texts the painter keeps laid out: more than the leaves of one window's screen.
@@ -241,7 +241,13 @@ impl LaidTexts {
     /// The layout of `spec` at `width` and `scale120` (made with `lay` when it is not kept), and the bottom of each piece's line.
     pub fn get(&mut self, spec: &TextSpec, width: Option<i32>, scale120: u32, lay: impl FnOnce() -> Lines) -> &(Lines, Vec<i32>) {
         let key = text_key(spec, width, scale120);
-        if !self.laid.contains_key(&key) {
+        if self.laid.contains_key(&key) {
+            // Used now: it leaves last (a text still on the screen was evicted as the oldest in a long scroll, and laid out again).
+            if let Some(at) = self.order.iter().rposition(|k| *k == key) && at + 1 != self.order.len() {
+                self.order.remove(at);
+                self.order.push_back(key);
+            }
+        } else {
             if self.order.len() >= LAID_LIMIT && let Some(old) = self.order.pop_front() { self.laid.remove(&old); }
             #[cfg(test)] let at = std::time::Instant::now();
             let lines = lay();
@@ -285,6 +291,22 @@ fn line_bottoms(lines: &Lines) -> Vec<i32> {
 impl MeasureCache {
     #[cfg(test)]
     pub fn len(&self) -> usize { self.inner.borrow().0.len() }
+    /// The size remembered for the text of key `key` (`text_key`), when it was measured.
+    pub fn size_of(&self, key: u64) -> Option<SizePx> { self.inner.borrow().0.get(&key).copied() }
+    /// The layout of the text of key `key`, made here or on a worker: its size is remembered, and a wrapped text's layout is
+    /// handed to the painter (`LaidTexts::adopt`).
+    pub fn put(&self, key: u64, lines: Lines, wrap: bool) {
+        let measured = lines.size;
+        if wrap {
+            let mut handed = self.handed.borrow_mut();
+            if handed.len() >= HANDED_LIMIT { handed.pop_front(); }
+            handed.push_back((key, lines));
+        }
+        let mut cache = self.inner.borrow_mut();
+        if cache.0.contains_key(&key) { return; }
+        if cache.1.len() >= CACHE_LIMIT && let Some(old) = cache.1.pop_front() { cache.0.remove(&old); }
+        cache.1.push_back(key); cache.0.insert(key, measured);
+    }
 }
 
 pub struct TextMeasure<'a> { cx: &'a Cx, cache: &'a MeasureCache }
@@ -300,14 +322,7 @@ impl Measure for TextMeasure<'_> {
         if let Some(size) = self.cache.inner.borrow().0.get(&key) { return *size; }
         let lines = layout(spec, max_width_px, scale120, |s, st| self.cx.measure_text(s, st));
         let measured = lines.size;
-        if spec.wrap {
-            let mut handed = self.cache.handed.borrow_mut();
-            if handed.len() >= HANDED_LIMIT { handed.pop_front(); }
-            handed.push_back((key, lines));
-        }
-        let mut cache = self.cache.inner.borrow_mut();
-        if cache.1.len() >= CACHE_LIMIT && let Some(old) = cache.1.pop_front() { cache.0.remove(&old); }
-        cache.1.push_back(key); cache.0.insert(key, measured);
+        self.cache.put(key, lines, spec.wrap);
         measured
     }
     fn image(&self, _spec: &ImageSpec, scale120: u32) -> SizePx { let n = (32 * scale120 / 120) as i32; SizePx { w: n, h: n } }
@@ -342,6 +357,21 @@ mod tests {
         assert!(lines.pieces.len() >= 2000);
         assert!(lines.pieces.iter().all(|p| p.span.text.is_empty() && p.span.size == 13.0), "each piece keeps the style only");
         assert_eq!(lines.pieces.iter().map(|p| p.text.as_str()).collect::<String>(), long);
+    }
+    /// The painter's layouts leave by their last use, not by their first: a text painted at every step of a long scroll stays
+    /// while the texts that came after it and went push the kept ones out (before: the first laid left first, on the screen or not).
+    #[test]
+    fn the_painter_keeps_the_layout_it_used_last() {
+        let mut laid = LaidTexts::default();
+        let lay = |spec: &TextSpec| layout(spec, Some(400), 120, stub);
+        let kept = spec("on the screen", true, false);
+        laid.get(&kept, Some(400), 120, || lay(&kept));
+        for i in 0..LAID_LIMIT * 2 {
+            let other = spec(&format!("text {i}"), true, false);
+            laid.get(&other, Some(400), 120, || lay(&other));
+            laid.get(&kept, Some(400), 120, || panic!("the text in use was laid out again after {i} others"));
+        }
+        assert!(laid.order.len() <= LAID_LIMIT);
     }
     #[test]
     fn ellipsis_preserves_graphemes_and_wraps_words() {

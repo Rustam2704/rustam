@@ -45,9 +45,51 @@ pub(super) fn spec_of(block: &Block, size: f32, family: Option<&Arc<str>>) -> (T
 /// The colour under the selected text.
 const CHOSEN: Color = Color { r: 38, g: 79, b: 120, a: 255 };
 
+/// A paragraph of this many bytes of text or more is laid out on the reader's worker the first time it is measured: its first
+/// layout on the loop cost about 1.3 µs a byte (26 ms for 18 KB, a stall as it came into the view, 26.11).
+const LONG: usize = 4096;
+/// How much of the text such a paragraph shows until its layout comes (laid out on the loop: a few ms at most).
+const PREVIEW: usize = 3072;
+/// The text whose width per character gives the estimate of a long paragraph's lines.
+const SAMPLE: &str = "The quick brown fox jumps over the lazy dog, 0123456789.";
+/// The height of a long paragraph until its layout comes: each line of its text as many lines of the width as its characters
+/// fill at the width per character of `SAMPLE` in its style, each a line of its size high (as `text::layout` lays them).
+fn estimate(spec: &TextSpec, width: i32, cx: &Cx) -> i32 {
+    let (mut lines, mut line_h, mut run) = (0i64, 0i32, 0usize);
+    let mut per_line = 1usize;
+    for span in &spec.spans {
+        let st = text::style(span, 1.0);
+        let sample = cx.measure_text(SAMPLE, &st);
+        line_h = line_h.max(cx.measure_text("Mg", &st).h as i32);
+        let char_w = (f64::from(sample.w) / SAMPLE.chars().count() as f64).max(1.0);
+        per_line = ((f64::from(width.max(1)) / char_w) as usize).max(1);
+        for c in span.text.chars() {
+            if c == '\n' { lines += run.div_ceil(per_line).max(1) as i64; run = 0; } else { run += 1; }
+        }
+    }
+    lines += run.div_ceil(per_line).max(1) as i64;
+    i32::try_from(lines * i64::from(line_h)).unwrap_or(i32::MAX)
+}
+/// The start of a long paragraph's text (`PREVIEW` bytes, cut after a blank), what it shows until its layout comes: its first
+/// lines are the lines of the whole text.
+fn preview_of(spec: &TextSpec) -> TextSpec {
+    let mut left = PREVIEW;
+    let spans = spec.spans.iter().map(|s| {
+        let mut cut = s.text.len().min(left);
+        while !s.text.is_char_boundary(cut) { cut -= 1; }
+        if cut < s.text.len() && let Some(blank) = s.text[..cut].rfind(char::is_whitespace) { cut = blank + 1; }
+        left -= cut.min(left);
+        Span { text: s.text[..cut].to_owned(), color: s.color, size: s.size, weight: s.weight, italic: s.italic, image: s.image.clone(), family: s.family.clone() }
+    }).collect();
+    TextSpec { spans, wrap: spec.wrap, ellipsis: spec.ellipsis, selectable: spec.selectable, caret: spec.caret }
+}
+/// A layout asked of the reader's worker: the paragraph of block `id`, its spec at `width` and `scale`, and its key (`text_key`).
+pub(super) struct Ask { pub(super) id: u64, pub(super) key: u64, pub(super) spec: TextSpec, pub(super) width: i32, pub(super) scale: u32 }
+
 /// One paragraph in the tree: its text, its height, the boxes of the hits and of the selection under its text.
-/// `body_at`: where the text begins in the spec's joined string (`spec_of`).
-pub(super) struct Para { pub(super) id: u64, pub(super) spec: TextSpec, body_at: usize, height: i32, boxes: Vec<Box4>, chosen: Vec<(i32, i32, i32, i32)> }
+/// `body_at`: where the text begins in the spec's joined string (`spec_of`). `preview`: a long paragraph whose layout is on its
+/// way: the spec is the start of its text (`preview_of`), and the boxes come with the layout.
+pub(super) struct Para { pub(super) id: u64, pub(super) spec: TextSpec, body_at: usize, height: i32, boxes: Vec<Box4>, chosen: Vec<(i32, i32, i32, i32)>, pub(super) preview: bool }
 /// What is in the tree now: the paragraphs of the window and the room before and after them. `texts`: the `Ready::texts` its
 /// paragraphs' specs were made for; the next layout takes the spec of a paragraph still in the window from here.
 #[derive(Default)]
@@ -135,10 +177,15 @@ pub(super) struct Ready {
     /// How many paragraph specs the layouts have made (`spec_of`, its text cloned).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) specs_made: u64,
+    /// The long paragraphs (`LONG`) whose layout the worker makes: block id → the key of the layout asked for. Until it comes
+    /// (`laid`) the paragraph has its estimated height and shows the start of its text.
+    pub(super) pending: HashMap<u64, u64>,
+    /// The layouts the last `prepare` asked for, for the host to give to the worker.
+    pub(super) asks: Vec<Ask>,
 }
 impl Ready {
     pub(super) fn new(t: Transcript, zoom: f32, (pt, family): (f64, Option<Arc<str>>)) -> Self {
-        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), find_pointer: FieldPointer::default(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, place: Place::End, frame: Frame::default(), previous: t.previous, zoom, measured: 0, texts: 1, specs_made: 0 };
+        let mut ready = Self { blocks: t.blocks, truncated: t.truncated, total_lines: t.total_lines, tools: false, shown: Vec::new(), pager: Pager::new(0, 0), query: String::new(), find: Editor::new(), find_pointer: FieldPointer::default(), chosen: None, drag: None, clicks: None, pt, family, scale: 0, width: 0, viewport: 0, place: Place::End, frame: Frame::default(), previous: t.previous, zoom, measured: 0, texts: 1, specs_made: 0, pending: HashMap::new(), asks: Vec::new() };
         ready.reshow();
         ready
     }
@@ -152,6 +199,9 @@ impl Ready {
             let same = to < t.blocks.len() && (from..=to).all(|i| { let (old, new) = (&self.blocks[i], &t.blocks[i]); old.role == new.role && old.time == new.time && old.text == new.text });
             if !same { self.chosen = None; self.drag = None; }
         }
+        // A layout on its way stays wanted only for a block that is the same.
+        let blocks = &self.blocks;
+        self.pending.retain(|&id, _| { let i = id as usize; i < t.blocks.len() && { let (old, new) = (&blocks[i], &t.blocks[i]); old.role == new.role && old.time == new.time && old.text == new.text } });
         self.blocks = t.blocks; self.truncated = t.truncated; self.total_lines = t.total_lines; self.previous = t.previous;
         self.texts += 1;
         self.reshow();
@@ -226,6 +276,17 @@ impl Ready {
         self.chosen = held.chosen.filter(|((a, b), print)| self.blocks.get(a.block.min(b.block)..=a.block.max(b.block)).is_some_and(|covered| fingerprint(covered) == *print)).map(|(c, _)| c);
         self.place = held.place;
     }
+    /// The worker's layout of the long paragraph of block `id` came (its size is in the measure cache and its lines wait for the
+    /// painter): the paragraph gets its height in place of the estimate, the text in the view staying where it is
+    /// (`Pager::refine`). A layout asked for heights that went (another width, scale or font) is not taken. True when the
+    /// paragraph was waiting for it.
+    pub(super) fn laid(&mut self, id: u64, key: u64, height: i32) -> bool {
+        if self.pending.get(&id) != Some(&key) { return false; }
+        self.pending.remove(&id);
+        let index = self.shown.partition_point(|&b| (b as u64) < id);
+        if index < self.pager.len() && self.pager.item(index).id == id { self.pager.refine(index, height); }
+        true
+    }
     /// Everything that depends on the window: scale, width, the font, the position, the paragraphs of the view.
     pub(super) fn prepare(&mut self, state: &mut ViewState, cx: &Cx, cache: &MeasureCache, composer: i32, (zoom, pt, family): (f32, f64, &Option<Arc<str>>)) {
         let scale = state.scale120.max(1);
@@ -242,9 +303,12 @@ impl Ready {
             self.zoom = zoom; self.pt = pt; self.family.clone_from(family);
             self.texts += 1;
             self.pager.forget_heights();
+            self.pending.clear();
         }
         let size = self.size();
         let width = (state.work_width_px() - 2 * px(PAD, scale)).max(1);
+        // The heights are forgotten at another scale, size, family or width: a layout on its way is for the heights that went.
+        if width != self.width || self.frame.scale != scale { self.pending.clear(); }
         if width != self.width { self.width = width; self.pager.set_width(width); }
         let note = if self.truncated { px(NOTE, scale) } else { 0 };
         let viewport = (state.viewport.h - px(BAR + HEAD, scale) - note - composer).max(1);
@@ -256,14 +320,25 @@ impl Ready {
         // measure it. Before, every layout cloned the text of each paragraph of the window (a pasted file of a megabyte
         // included) to make its spec again.
         let mut kept: HashMap<u64, (TextSpec, usize)> = if self.frame.texts == self.texts {
-            std::mem::take(&mut self.frame.paras).into_iter().map(|p| (p.id, (p.spec, p.body_at))).collect()
+            std::mem::take(&mut self.frame.paras).into_iter().filter(|p| !p.preview).map(|p| (p.id, (p.spec, p.body_at))).collect()
         } else { HashMap::new() };
         let mut made: HashMap<u64, (TextSpec, usize)> = HashMap::new();
         let (blocks, mut asked, family) = (&self.blocks, 0u64, self.family.as_ref());
+        let (pending, asks) = (&mut self.pending, &mut self.asks);
         let mut measure = |item: &Item, w: i32| {
             asked += 1;
             let spec = spec_of(&blocks[item.id as usize], size, family);
-            let h = m.text(&spec.0, Some(w), scale).h;
+            // A long paragraph not measured yet is laid out on the worker: until its layout comes it has the estimate.
+            let long = cx.can_measure() && blocks[item.id as usize].text.len() >= LONG;
+            let key = long.then(|| text::text_key(&spec.0, Some(w), scale));
+            let h = match key.map(|key| (key, cache.size_of(key))) {
+                Some((key, None)) => {
+                    if pending.insert(item.id, key) != Some(key) { asks.push(Ask { id: item.id, key, spec: spec.0.clone(), width: w, scale }); }
+                    estimate(&spec.0, w, cx)
+                }
+                Some((_, Some(laid))) => laid.h,
+                None => { pending.remove(&item.id); m.text(&spec.0, Some(w), scale).h }
+            };
             made.insert(item.id, spec);
             h
         };
@@ -285,6 +360,11 @@ impl Ready {
                 self.specs_made += 1;
                 spec_of(&self.blocks[block], size, self.family.as_ref())
             });
+            // A long paragraph whose layout is on its way shows the start of its text; its boxes come with the layout (each
+            // would lay the whole text out here).
+            if self.pending.get(&item.id).is_some_and(|key| cache.size_of(*key).is_none()) {
+                return Para { id: item.id, spec: preview_of(&spec), body_at, height: p.height, boxes: Vec::new(), chosen: Vec::new(), preview: true };
+            }
             let hits = self.pager.hits_in(p.index);
             let first = self.pager.hits().partition_point(|h| h.item < p.index);
             let boxes = if hits.is_empty() { Vec::new() } else { hit_boxes(&spec, body_at, (width, scale), cx, hits, (first, current)) };
@@ -294,7 +374,7 @@ impl Ready {
                 (if a.block == block { a.at.min(len) } else { 0 }, if b.block == block { b.at.min(len) } else { len })
             }).filter(|(from, to)| to > from);
             let chosen = range.map(|r| range_boxes(&spec, (width, scale), cx, &[r]).into_iter().map(|(_, x, y, w, h)| (x, y, w, h)).collect()).unwrap_or_default();
-            Para { id: item.id, spec, body_at, height: p.height, boxes, chosen }
+            Para { id: item.id, spec, body_at, height: p.height, boxes, chosen, preview: false }
         }).collect();
         self.frame = Frame { scale, first_y: window.items.first().map_or(0, |p| p.y), total: window.total, texts: self.texts, paras };
     }
@@ -950,20 +1030,50 @@ mod tests {
         // every text empty, so the reader's heights were 0 and the painter made every layout itself.
         let fonts = Rc::new(RefCell::new(fonts));
         let (mut ui, _) = rig();
+        // The reader's worker as the window has it: the long paragraphs are laid out there.
+        let laid_rx = ui.reader.bench_worker();
         let mut cx = Cx::with_text(fonts.clone(), 120, Instant::now());
         ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         open(&mut ui, &mut cx, t);
+        // The worker's layouts the reader waits for, as the loop gets them (none: false).
+        let land = |ui: &mut Ui| -> bool {
+            if ready_of(ui).pending.is_empty() { return false; }
+            let at = Instant::now();
+            while ui.reader.laid.borrow().is_empty() && at.elapsed() < std::time::Duration::from_secs(5) {
+                match laid_rx.try_recv() { Ok(laid) => ui.reader.laid.borrow_mut().push_back(laid), Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)) }
+            }
+            while let Ok(laid) = laid_rx.try_recv() { ui.reader.laid.borrow_mut().push_back(laid); }
+            !ui.reader.laid.borrow().is_empty()
+        };
         let bounds = Rect::new(0, 0, 1405, 942);
         let mut frame = vec![0u8; 1405 * 942 * 4];
+        while land(&mut ui) { ui.reader_wake(&mut cx); }
+        cx.take_shift();
         let marks = cx.take_marks(bounds);
         ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts.borrow_mut(), 120), &marks);
-        let (mut events, mut paints, mut areas, mut specs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for _ in 0..50 {
+        let (mut events, mut paints, mut areas, mut specs, mut landings) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let steps = std::env::var("RUSTAM_SCROLL_STEPS").ok().and_then(|s| s.parse().ok()).unwrap_or(50);
+        for _ in 0..steps {
             let measured = ready_of(&ui).measured;
+            let old = ui.laid.clone();
             let at = Instant::now();
             wheel(&mut ui, &mut cx, -1.0);
             events.push(at.elapsed().as_secs_f64() * 1000.0);
             let shift = cx.take_shift();
+            // A step without a shift: what of the scroll and its ancestors changed (the shift needs them as they were).
+            if shift.is_none() {
+                let mut at = old.index.get(&READER_SCROLL).copied();
+                while let Some(i) = at {
+                    let a = &old.items[i];
+                    let b = ui.laid.get(a.key);
+                    if b.is_none_or(|b| b.rect != a.rect || b.inner != a.inner || b.clip != a.clip || b.paint_hash != a.paint_hash || b.round_clip.is_some()) {
+                        eprintln!("scroll-bench step {}: no shift; {:?} {:?} was {:?} {:?} {:#x}, now {:?}", events.len(), a.key, a.kind_tag, a.rect, a.clip, a.paint_hash, b.map(|b| (b.rect, b.clip, b.paint_hash, b.round_clip.is_some())));
+                    }
+                    at = a.parent;
+                }
+                let (offset_was, offset) = (old.get(READER_SCROLL).map(|s| s.inner), ui.laid.get(READER_SCROLL).map(|s| s.inner));
+                eprintln!("scroll-bench step {}: no shift; scroll inner {offset_was:?} -> {offset:?}, offset {}", events.len(), ready_of(&ui).pager.offset());
+            }
             let marks = cx.take_marks(bounds);
             areas.push(marks.iter().map(|r| i64::from(r.x1 - r.x0) * i64::from(r.y1 - r.y0)).sum::<i64>());
             let at = Instant::now();
@@ -992,9 +1102,23 @@ mod tests {
             } else if !ui.painted.misses.is_empty() {
                 eprintln!("scroll-bench step {}: painter layouts {} ({:.1} ms)", events.len(), ui.painted.misses.len(), ui.painted.lay_ns as f64 / 1e6);
             }
+            // The layouts the step asked of the worker come: their landing (the wake, its layout and its paint) is a frame of its own.
+            while land(&mut ui) {
+                let at = Instant::now();
+                ui.reader_wake(&mut cx);
+                cx.take_shift();
+                let marks = cx.take_marks(bounds);
+                ui.draw(&mut Canvas::new(crate::app::Target { data: &mut frame, w: 1405, h: 942 }, &mut fonts.borrow_mut(), 120), &marks);
+                landings.push(at.elapsed().as_secs_f64() * 1000.0);
+                if *landings.last().unwrap() > 16.0 { eprintln!("scroll-bench slow landing after step {}: {:.1} ms", events.len(), landings.last().unwrap()); }
+            }
         }
-        let sum: Vec<f64> = events.iter().zip(&paints).map(|(a, b)| a + b).collect();
+        let mut sum: Vec<f64> = events.iter().zip(&paints).map(|(a, b)| a + b).collect();
         let report = |name: &str, v: &[f64]| { let mut s = v.to_vec(); s.sort_by(f64::total_cmp); eprintln!("scroll-bench {name}: median {:.2} ms, worst {:.2} ms", s[s.len() / 2], s[s.len() - 1]); };
+        if !landings.is_empty() { report("landing (wake+layout+paint)", &landings); }
+        eprintln!("scroll-bench landings: {}", landings.len());
+        // A landing is a frame of its own: the steps' worst counts it.
+        sum.extend(&landings);
         report("event+layout", &events);
         report("paint", &paints);
         report("step", &sum);
@@ -1161,6 +1285,76 @@ mod tests {
         let painted = ui.laid.items.iter().filter(|i| i.kind_tag == rustam_tree::KindTag::Text && i.clip == ui.laid.get(READER_SCROLL).unwrap().inner.intersect(ui.laid.get(READER_SCROLL).unwrap().clip)).map(|i| i.rect.w).collect::<Vec<_>>();
         assert!(painted.iter().all(|&w| w == width), "the paint lays out at the measured width: {painted:?} vs {width}");
         for spec in &specs { ui.painted.get(spec, Some(width), scale, || panic!("a measured paragraph is laid out again for its paint")); }
+    }
+    /// 30 short blocks and a long one (block 25, about 13 KB, "NEEDLE" near its end), read in a window with fonts: the long
+    /// paragraph is laid out on the worker (here, without a loop, at once, its answer waiting in the inbox for the wake).
+    fn long_rig() -> Option<(Ui, Cx)> {
+        let fonts = crate::fonts::Fonts::new(Some("DejaVu Sans")).ok()?;
+        let (mut ui, _) = rig();
+        let mut cx = Cx::with_text(Rc::new(RefCell::new(fonts)), 120, Instant::now());
+        ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
+        let mut long = "some words of a long pasted file\n".repeat(400);
+        long.push_str("the end with the NEEDLE in it");
+        let blocks = (0..30).map(|i| Block { role: if i % 2 == 0 { Role::User } else { Role::Assistant }, time: None, text: if i == 25 { long.clone() } else { format!("message {i}") } }).collect();
+        open(&mut ui, &mut cx, Transcript { blocks, previous: None, truncated: false, total_lines: 30 });
+        Some((ui, cx))
+    }
+    fn para_of(ui: &Ui, id: u64) -> &Para { ready_of(ui).frame.paras.iter().find(|p| p.id == id).expect("the paragraph is in the window") }
+    /// A long paragraph coming into the view is laid out on the reader's worker, not on the loop: until its layout comes it has
+    /// an estimated height and shows the start of its text. When the layout comes the paragraph gets its height and its whole
+    /// text, and nothing in the view moves: the paragraphs after it (it starts above the view) stay where they were on the
+    /// screen, and the paint draws the worker's layout without laying the text out again.
+    #[test]
+    fn a_long_paragraph_laid_out_on_the_worker_moves_no_text_in_the_view_when_its_layout_comes() {
+        let Some((mut ui, mut cx)) = long_rig() else { eprintln!("skipped: no fonts"); return };
+        let r = ready_of(&ui);
+        assert!(r.pending.contains_key(&25), "the long paragraph waits for the worker");
+        let long = para_of(&ui, 25);
+        let full = r.blocks[25].text.len();
+        assert!(long.preview && long.spec.spans.iter().map(|s| s.text.len()).sum::<usize>() <= PREVIEW, "it shows the start of its text");
+        let estimated = long.height;
+        let index = |r: &Ready, id: u64| r.shown.iter().position(|&b| b as u64 == id).unwrap();
+        let screen = |ui: &Ui| { let r = ready_of(ui); (26..30).map(|id| r.pager.y_of(index(r, id)) - r.pager.offset()).collect::<Vec<_>>() };
+        let before = screen(&ui);
+        assert!(r.pager.y_of(index(r, 25)) < r.pager.offset(), "the long paragraph starts above the view");
+        ui.reader_wake(&mut cx);
+        let r = ready_of(&ui);
+        assert!(r.pending.is_empty());
+        let long = para_of(&ui, 25);
+        assert!(!long.preview && long.spec.spans.last().unwrap().text.len() == full, "the whole text");
+        eprintln!("estimated {estimated} px, laid {} px", long.height);
+        assert_eq!(screen(&ui), before, "the paragraphs after it stay where they were on the screen");
+        assert!(r.pager.at_end(r.viewport), "the reader opened at the end stays at the end");
+        let (spec, width, scale) = (long.spec.clone(), r.width, r.frame.scale);
+        ui.painted.adopt(&ui.measures);
+        ui.painted.get(&spec, Some(width), scale, || panic!("the worker's layout is painted, not made again"));
+    }
+    /// The search and the selection work on a long paragraph whose layout has not come: the search counts its hits and the
+    /// step to one brings the paragraph into the view; the selection takes its whole text; the boxes of both come with the
+    /// layout.
+    #[test]
+    fn search_and_selection_work_on_a_long_paragraph_not_laid_out_yet() {
+        let Some((mut ui, mut cx)) = long_rig() else { eprintln!("skipped: no fonts"); return };
+        assert!(para_of(&ui, 25).preview);
+        let full = ready_of(&ui).blocks[25].text.clone();
+        let ready = ui.reader.ready_mut().unwrap();
+        ready.chosen = Some((Spot { block: 24, at: 0 }, Spot { block: 26, at: 3 }));
+        ui.rebuild(&mut cx);
+        assert!(ready_of(&ui).selected_text().is_some_and(|t| t.contains(&full)), "the selection holds the whole text");
+        assert!(para_of(&ui, 25).chosen.is_empty(), "no boxes while the layout is on its way");
+        ui.reader_wake(&mut cx);
+        assert!(!para_of(&ui, 25).chosen.is_empty(), "the boxes came with the layout");
+        // The search, on a second window whose paragraph waits.
+        let Some((mut ui, mut cx)) = long_rig() else { return };
+        ui.run_script(ScriptAction::ReaderSearch("NEEDLE".into()), &mut cx);
+        assert_eq!(ui.reader.counter().as_deref(), Some("1 of 1"));
+        assert_eq!(ui.reader.current_block(), Some(25));
+        assert!(laid(&ui, 25), "the step brought the paragraph of the hit");
+        let mark = |ui: &Ui| (0..4).any(|i| ui.laid.get(Key::from_text("para").child_number(25).child_text("mark").child_number(i)).is_some());
+        assert!(!mark(&ui) && para_of(&ui, 25).preview, "its box comes with the layout");
+        ui.reader_wake(&mut cx);
+        assert_eq!(ui.reader.current_block(), Some(25));
+        assert!(mark(&ui), "the hit's box");
     }
     /// A touchpad's scroll moves the reader while its moves come and stops with them, as the terminal does: after the
     /// last move the reader holds no tick of a glide and does not move on.

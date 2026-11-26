@@ -298,6 +298,9 @@ impl Cx {
     pub fn set_now(&mut self, now: Instant) { self.now = now; }
     /// Whether text can be measured here: a `Cx` made without the font engine (`Cx::new`) measures every text as empty.
     pub fn can_measure(&self) -> bool { self.text.is_some() }
+    /// The engine's interface font and the scale it measures at, for a worker that lays text out with an engine of its own:
+    /// `None` without the engine.
+    pub fn measure_setup(&self) -> Option<(String, u32)> { self.text.as_ref().map(|t| (t.borrow().ui().to_owned(), self.scale120)) }
     pub fn measure_text(&self, value: &str, style: &text::TextStyle) -> Size {
         let Some(engine) = &self.text else { return Size::default() };
         measure_text(&mut engine.borrow_mut(), value, style, self.scale120)
@@ -644,7 +647,7 @@ fn copy_rows(data: &mut [u8], stride: usize, clip: Rect, dst: Rect, src: &[u8], 
     }
     copied
 }
-fn measure_text(engine: &mut Fonts, value: &str, style: &text::TextStyle, scale120: u32) -> Size {
+pub(crate) fn measure_text(engine: &mut Fonts, value: &str, style: &text::TextStyle, scale120: u32) -> Size {
     let mut style = style.clone();
     style.dpr = scale120 as f64 / 120.0;
     let began = crate::timing::on().then(crate::timing::cpu_ms);

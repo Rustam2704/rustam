@@ -192,7 +192,7 @@ impl Ui {
     }
     /// The loop woke the window: the readings and the composer's work that came are taken, what failed is told.
     pub(in crate::ui) fn reader_wake(&mut self, cx: &mut Cx) {
-        let changed = self.reader.take();
+        let changed = self.reader.take(cx, &self.measures);
         for why in std::mem::take(&mut self.reader.errors) { self.toast_error(why, cx); }
         // A picture pasted into a terminal, saved: its path goes to the session it was pasted into, a failure is told.
         for (session, file) in self.reader.take_terminal_pictures() {
