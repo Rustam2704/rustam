@@ -422,7 +422,7 @@ pub fn with_row_badge(mut row: Node, count: usize) -> Node {
 
 impl Questions {
     /// The panel of the session's sets, `width` logical points wide; `focus`: the place with the keyboard, when the panel has it.
-    fn panel(&self, session: &str, width: f32, focus: Option<Spot>) -> Node {
+    fn panel(&self, session: &str, width: f32, focus: Option<Spot>, gallery: &super::gallery::Gallery) -> Node {
         let mut head = Node::new(Key::from_text("ask-head"), Kind::Row);
         head.size.w = fill(); head.size.h = fixed(40.0);
         head.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
@@ -452,7 +452,7 @@ impl Questions {
                 node.style.radius = 6.0;
                 node.style.fill = Some(Fills { normal: CHOICE_BG, hover: None, pressed: None, disabled: None, selected: None });
                 node.children.push(wrapped(question_key(id, q).child_text("short"), format!("{number}. {}", question.short), TEXT, SIZE));
-                if !question.images.is_empty() { node.children.push(super::gallery::strip(images_key(id, q), &question.images.iter().map(PathBuf::from).collect::<Vec<_>>())); }
+                if !question.images.is_empty() { node.children.push(super::gallery::strip(images_key(id, q), &question.images.iter().map(PathBuf::from).collect::<Vec<_>>(), gallery)); }
                 if let Some(details) = question.details.as_deref().filter(|d| !d.trim().is_empty()) {
                     let mut toggle = click_row(details_key(id, q));
                     toggle.children.push(text(details_key(id, q).child_text("label"), if card.details { "▾ Details" } else { "▸ Details" }, ACCENT, 12.0, false));
@@ -570,6 +570,8 @@ pub enum Step {
     OwnSend,
     /// `ask-image S Q I`: a click on picture I of question Q of set S (the viewer opens on that question's pictures).
     Image(usize, usize, usize),
+    /// `ask-show PATH`: the set of the JSON file comes for the shown session, as `rustam-ctl ask` gives it.
+    Show(PathBuf),
 }
 pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
     let part = part.trim();
@@ -588,6 +590,8 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
         "ask-own-add" => Ok(Step::OwnAdd),
         "ask-own-remove" => numbers(1).map(|n| Step::OwnRemove(n[0])),
         "ask-own-send" => Ok(Step::OwnSend),
+        "ask-show" if !rest.is_empty() => Ok(Step::Show(PathBuf::from(rest))),
+        "ask-show" => Err("ask-show: PATH expected".into()),
         "ask-image" => numbers(3).map(|n| Step::Image(n[0], n[1], n[2])),
         "ask-own-type" => match rest.split_once(' ').and_then(|(n, t)| Some((n.parse().ok()?, t))) {
             Some((n, t)) => Ok(Step::OwnType(n, t.replace("\\n", "\n"))),
@@ -691,7 +695,7 @@ impl Ui {
         let count = self.questions.count(session);
         let open = self.questions.showing;
         let focus = self.questions.focus.filter(|_| self.ask_keys());
-        (open.then(|| self.questions.panel(session, self.state.shown_ask(), focus)), Some(button(count, open)))
+        (open.then(|| self.questions.panel(session, self.state.shown_ask(), focus, &self.gallery)), Some(button(count, open)))
     }
     /// The input method's box at the caret of the field that has the keyboard.
     pub(super) fn ask_ime(&mut self, cx: &mut Cx) {
@@ -1042,6 +1046,13 @@ impl Ui {
             }
             Step::Send(k) => self.ask_send(k, cx),
             Step::Dismiss(k) => self.ask_activate(Spot::Dismiss(k), cx),
+            Step::Show(path) => {
+                let (Some(root), Some(session)) = (self.questions.root.clone(), self.questions.shown.clone()) else { return (0, 0) };
+                match std::fs::read(&path).map_err(|e| e.to_string()).and_then(|b| store::parse_input(&b)).and_then(|input| store::write_set(&root, &session, &input, std::time::SystemTime::now()).map_err(|e| e.to_string())) {
+                    Ok(_) => { self.questions.inbox.borrow_mut().push(AskChange::Session(session)); self.take_questions(cx); true }
+                    Err(e) => { eprintln!("rustam: script: ask-show {}: {e}", path.display()); false }
+                }
+            }
             Step::Image(k, q, i) => {
                 let Some(session) = self.questions.shown.clone() else { return (0, 0) };
                 let Some(key) = self.questions.list(&session).get(k).map(|s| images_key(&s.set.id, q).child_number(i as u64)) else { return (0, 0) };
@@ -1133,7 +1144,8 @@ mod tests {
         assert!(r.ui.laid.get(strip.child_number(1).child_text("plate")).is_some(), "the missing file shows its plate");
         click(&mut r, strip.child_number(1));
         assert_eq!(r.ui.gallery.position(), Some((1, 2)), "the viewer opens at the clicked picture");
-        assert_eq!(r.ui.laid.get(viewer_key()).map(|v| v.rect), Some(r.ui.work_rect(&r.ui.laid)), "over the work area");
+        assert_eq!(r.ui.laid.get(viewer_key()).map(|v| v.rect), Some(r.ui.viewer_area()), "over the work area");
+        assert_ne!(r.ui.viewer_area(), r.ui.work_rect(&r.ui.laid), "the terminal's column, not the whole window");
         key(&mut r, 0xff53, None, Modifiers::default());
         assert_eq!(r.ui.gallery.position(), Some((1, 2)), "Right stops at the end");
         key(&mut r, 0xff51, None, Modifiers::default());

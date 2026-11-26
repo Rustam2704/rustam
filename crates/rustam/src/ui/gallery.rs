@@ -8,7 +8,7 @@
 //! new is decoded on the gallery's worker (the window's decoder `icons::decode_picture`, scaled by the reader's `shrink`)
 //! and comes back through the loop's channel, which wakes the loop (`Ui::wake` takes it and rebuilds); what no panel
 //! shows any more is dropped. Without a loop (a test) a picture is made at once. The tree names a picture through
-//! `ImageSource::Raster` with an id of the reserved range `IDS` (`thumb_id`, `VIEWER_ID`); the painter blends it into its
+//! `ImageSource::Raster` with an id of the reserved range `IDS` (`thumb_id`, `viewer_id`); the painter blends it into its
 //! leaf, fitted keeping the aspect (`fit`).
 
 use std::cell::RefCell;
@@ -37,17 +37,22 @@ const LIGHT: Color = Color { r: 0xe8, g: 0xec, b: 0xef, a: 255 };
 /// The ids of the gallery's pictures in `ImageSource::Raster` ("GALL" in the high half; the card screen's is far away).
 const IDS: u64 = 0x4741_4c4c_0000_0000;
 const IDS_MASK: u64 = 0xffff_ffff_0000_0000;
-/// The viewer's picture.
-pub const VIEWER_ID: u64 = IDS;
+/// The viewer's pictures: this bit and the picture's place in the viewer's list.
+const VIEWER: u64 = 0x4000_0000;
+/// Set in the id a node names once its picture is made: the node changes with it, so the tree's damage repaints it (a
+/// picture that came after the last paint is drawn; the next one in the viewer is drawn over the one before).
+const MADE: u64 = 0x8000_0000;
 
 /// Whether a raster id names a gallery picture.
 pub fn is_gallery_id(id: u64) -> bool { id & IDS_MASK == IDS }
-/// The id of the thumbnail of a file (never `VIEWER_ID`).
+/// The id of the thumbnail of a file (never a viewer's).
 pub fn thumb_id(path: &Path) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
-    IDS | (h.finish() & 0xffff_ffff).max(1)
+    IDS | (h.finish() & 0x3fff_ffff).max(1)
 }
+/// The id of the viewer's picture at place `at` of its list.
+pub fn viewer_id(at: usize) -> u64 { IDS | VIEWER | (at as u64 & 0x3fff_ffff) }
 pub fn viewer_key() -> Key { Key::from_text("gallery-viewer") }
 fn name_of(path: &Path) -> String {
     path.file_name().map_or_else(|| path.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned())
@@ -58,14 +63,14 @@ fn shows(path: &Path) -> bool { is_image_file(path) && thumbable(path) }
 /// A row of thumbnails (wraps to the column's width), one per path; thumbnail i has key `key.child_number(i as u64)`,
 /// is clickable (hover/pressed fill), its tooltip is the file name. An unreadable/missing file shows a small plate with
 /// its file name instead (never a panic). Thumbnail box at most 160×120 logical points, aspect kept.
-pub fn strip(key: Key, paths: &[PathBuf]) -> Node {
+pub fn strip(key: Key, paths: &[PathBuf], gallery: &Gallery) -> Node {
     let mut row = Node::new(key, Kind::Row);
     row.size.w = fill();
     row.flex = Flex { gap: GAP, align: Align::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true }), ..Flex::default() };
-    row.children = paths.iter().enumerate().map(|(i, path)| thumb(key.child_number(i as u64), path)).collect();
+    row.children = paths.iter().enumerate().map(|(i, path)| thumb(key.child_number(i as u64), path, gallery)).collect();
     row
 }
-fn thumb(key: Key, path: &Path) -> Node {
+fn thumb(key: Key, path: &Path, gallery: &Gallery) -> Node {
     let mut n = Node::new(key, Kind::Col);
     n.size.w = fixed(THUMB_W); n.size.h = fixed(THUMB_H);
     n.flex.align = Align::Center; n.flex.justify = Justify::Center;
@@ -75,7 +80,7 @@ fn thumb(key: Key, path: &Path) -> Node {
     n.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, ..Behave::default() };
     n.behave.tooltip = Some(name_of(path));
     if shows(path) {
-        let mut picture = Node::new(key.child_text("picture"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Raster(thumb_id(path)), tint: None, round: false })));
+        let mut picture = Node::new(key.child_text("picture"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Raster(gallery.shown_id(thumb_id(path))), tint: None, round: false })));
         picture.size.w = fill(); picture.size.h = fill();
         n.children.push(picture);
     } else {
@@ -153,7 +158,7 @@ impl Gallery {
         let side = (logical_px(THUMB_W, scale120).max(1).unsigned_abs(), logical_px(THUMB_H, scale120).max(1).unsigned_abs());
         let mut ids = HashMap::new();
         for path in thumbs.iter().filter(|p| shows(p)) { ids.insert(thumb_id(path), (path.clone(), side)); }
-        if let Some(v) = &self.viewer && viewer_px.0 > 0 && viewer_px.1 > 0 { ids.insert(VIEWER_ID, (v.paths[v.at].clone(), viewer_px)); }
+        if let Some(v) = &self.viewer && viewer_px.0 > 0 && viewer_px.1 > 0 { ids.insert(viewer_id(v.at), (v.paths[v.at].clone(), viewer_px)); }
         self.slots.retain(|want, _| ids.values().any(|w| w == want));
         let new: Vec<Want> = ids.values().filter(|w| !self.slots.contains_key(*w)).cloned().collect();
         for want in new { self.ask(want); }
@@ -178,8 +183,10 @@ impl Gallery {
     }
     /// The pixels a raster id of the gallery names, once made.
     pub fn pixmap(&self, id: u64) -> Option<&Pixmap> {
-        match self.slots.get(self.ids.get(&id)?)? { Slot::Ready(p) => Some(p), Slot::Pending | Slot::Failed => None }
+        match self.slots.get(self.ids.get(&(id & !MADE))?)? { Slot::Ready(p) => Some(p), Slot::Pending | Slot::Failed => None }
     }
+    /// The id a node names for picture `id`: with `MADE` once its pixels are there.
+    pub fn shown_id(&self, id: u64) -> u64 { if self.pixmap(id).is_some() { id | MADE } else { id } }
     fn failed(&self, id: u64) -> bool { matches!(self.ids.get(&id).and_then(|w| self.slots.get(w)), Some(Slot::Failed)) }
     pub(super) fn is_open(&self) -> bool { self.viewer.is_some() }
     /// The viewer's place: (picture shown, from 0; pictures of the list).
@@ -210,11 +217,12 @@ impl Gallery {
         n.style.fill = Some(Fills { normal: BACKDROP, hover: None, pressed: None, disabled: None, selected: None });
         n.behave = Behave { click: true, cursor: Cursor::Arrow, ..Behave::default() };
         n.overlay = Some(Overlay { anchor: Anchor::Point(Point { x: work.x, y: work.y }), min_width_of_anchor: false, prefer: Side::Below, modal: true });
-        let mut picture = Node::new(viewer_key().child_text("picture"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Raster(VIEWER_ID), tint: None, round: false })));
-        picture.size.w = fill(); picture.size.h = fixed((pt(work.h) - CAPTION).max(0.0));
+        let mut picture = Node::new(viewer_key().child_text("picture"), Kind::Leaf(Leaf::Image(ImageSpec { source: ImageSource::Raster(self.shown_id(viewer_id(v.at))), tint: None, round: false })));
+        // As wide as the work area: a child of a centring column is as wide as its content, which a picture has none of.
+        picture.size.w = fixed(pt(work.w)); picture.size.h = fixed((pt(work.h) - CAPTION).max(0.0));
         n.children.push(picture);
         let path = &v.paths[v.at];
-        let unread = if self.failed(VIEWER_ID) { " (could not be read)" } else { "" };
+        let unread = if self.failed(viewer_id(v.at)) { " (could not be read)" } else { "" };
         let mut line = Node::new(viewer_key().child_text("line"), Kind::Row);
         line.size.w = fill(); line.size.h = fixed(CAPTION);
         line.flex.align = Align::Center; line.flex.justify = Justify::Center;
@@ -266,11 +274,16 @@ impl Ui {
     pub(super) fn gallery_prepare(&mut self) {
         let mut thumbs = self.ask_images();
         thumbs.extend(self.report_images());
-        let px = viewer_px(self.work_rect(&self.laid), self.state.scale120);
+        let px = viewer_px(self.viewer_area(), self.state.scale120);
         self.gallery.prepare(&thumbs, self.state.scale120, px);
     }
     /// The viewer's branch over the work area of the last layout.
-    pub(super) fn gallery_branch(&self) -> Option<Node> { self.gallery.branch(self.work_rect(&self.laid), self.state.scale120) }
+    pub(super) fn gallery_branch(&self) -> Option<Node> { self.gallery.branch(self.viewer_area(), self.state.scale120) }
+    /// The work area of the last layout the viewer covers: a terminal's column (its bar and the terminal), else the page
+    /// shown there (`work_rect`).
+    pub(super) fn viewer_area(&self) -> RectPx {
+        self.laid.get(Key::from_text("work-column")).map_or_else(|| self.work_rect(&self.laid), |i| i.rect)
+    }
     /// The pictures made on the worker: the window is laid out again when one it shows came.
     pub(super) fn gallery_wake(&mut self, cx: &mut Cx) { if self.gallery.take() { self.rebuild(cx); } }
     /// The open viewer takes the keyboard: Left, Right, Esc; every other key is kept from what is under it.
@@ -325,12 +338,17 @@ pub(in crate::ui) mod tests {
         let mut r = rig("gallery-viewer");
         let (a, b) = (png(&r.scratch, "a.png", 400, 200), png(&r.scratch, "b.png", 50, 100));
         r.ui.gallery_open(vec![a, b], 0, &mut r.cx);
-        let work = r.ui.work_rect(&r.ui.laid);
+        let work = r.ui.viewer_area();
         assert_eq!(r.ui.laid.get(viewer_key()).map(|v| v.rect), Some(work), "the viewer is the work area");
-        let picture = r.ui.gallery.pixmap(VIEWER_ID).expect("the picture is made");
+        let picture = r.ui.gallery.pixmap(viewer_id(0)).expect("the picture is made");
+        let named = |r: &super::super::foreign::tests::Rig| r.ui.root.children.iter().find(|c| c.key == viewer_key()).and_then(|v| v.children.first()).and_then(|n| match &n.kind { Kind::Leaf(Leaf::Image(spec)) => Some(spec.source.clone()), _ => None });
+        assert_eq!(named(&r), Some(ImageSource::Raster(viewer_id(0) | MADE)), "the node names its picture as made: the tree repaints it");
+        assert!(r.ui.laid.get(viewer_key().child_text("picture")).is_some_and(|p| p.rect.w == work.w), "the picture's box is the work area's width");
         let (bw, bh) = viewer_px(work, r.ui.state.scale120);
         assert!(picture.width() <= bw && picture.height() <= bh && (picture.width() == bw || picture.height() == bh), "fitted in the box");
         assert_eq!(picture.width() * 200, picture.height() * 400, "the aspect is kept");
+        r.ui.script_gallery(Step::Next, &mut r.cx);
+        assert_eq!(named(&r), Some(ImageSource::Raster(viewer_id(1) | MADE)), "the next picture is another node's content");
         assert_eq!(fit(RectPx { x: 0, y: 0, w: 100, h: 100 }, 200, 100), RectPx { x: 0, y: 25, w: 100, h: 50 });
     }
 

@@ -22,6 +22,7 @@ use calloop::LoopHandle;
 use rustam_data::report::{self as store, Report, ReportChange, ReportWatch, Section};
 use rustam_tree::{Align, AxisRule, Behave, Cursor, Edges, Fills, Flex, Justify, Key, Kind, Leaf, Node, ScrollAxis, ScrollSpec, SizeRule, Stroke, Wrap};
 use super::Ui;
+use super::gallery::Gallery;
 use super::widgets::{ACCENT, CHOICE_BG, EDGE, HOVER, MUTED, PANEL_BG, PRESSED, SELECTED, TEXT, fill, fixed, icon_button, panel, text};
 use crate::app::Cx;
 use crate::wl::Win;
@@ -206,6 +207,9 @@ fn plate(fill_color: rustam_tree::Color) -> Option<Fills> { Some(Fills { normal:
 impl Reports {
     /// A text with line breaks: each line a wrapped text, or, with links in it, a flow of its words and its links.
     fn rich(&self, key: Key, value: &str, color: rustam_tree::Color, size: f32) -> Node {
+        // One line without links is the wrapped text itself: a row (a list item, a table's row) measures the height of
+        // a wrapping text it holds directly at its width, not of one inside a column of its own.
+        if !value.contains('\n') && !pieces(value).iter().any(|p| matches!(p, Piece::Link(_))) { return wrapped(key, value, color, size, false); }
         let mut col = Node::new(key, Kind::Col);
         col.size.w = fill(); col.flex.gap = 2.0;
         for (l, line) in value.lines().enumerate() {
@@ -252,6 +256,8 @@ impl Reports {
             }
             col.children.push(flow);
         }
+        // One line is its own node, for the same reason as above.
+        if col.children.len() == 1 && let Some(only) = col.children.pop() { return only; }
         col
     }
     fn table(&self, key: Key, table: &store::Table) -> Node {
@@ -268,20 +274,20 @@ impl Reports {
             let mut row = Node::new(row_key, Kind::Row);
             row.size.w = fill(); row.flex.gap = 1.0;
             for c in 0..columns {
-                let mut cell = Node::new(row_key.child_number(c as u64), Kind::Col);
+                // The cell is its text itself (a wrapping text inside a column of its own did not give the row its height).
+                let value = cells.get(c).map_or("", String::as_str);
+                let cell_key = row_key.child_number(c as u64);
+                let mut cell = if is_head { wrapped(cell_key, value, TEXT, 12.0, true) } else { self.rich(cell_key, value, TEXT, 12.0) };
                 cell.size.w = fill();
                 cell.style.padding = Edges { left: 6.0, top: 4.0, right: 6.0, bottom: 4.0 };
                 cell.style.fill = plate(if is_head { SELECTED } else if r % 2 == 0 { CHOICE_BG } else { PANEL_BG });
-                let value = cells.get(c).map_or("", String::as_str);
-                if is_head { cell.children.push(wrapped(row_key.child_number(c as u64).child_text("text"), value, TEXT, 12.0, true)); }
-                else { cell.children.push(self.rich(row_key.child_number(c as u64).child_text("text"), value, TEXT, 12.0)); }
                 row.children.push(cell);
             }
             grid.children.push(row);
         }
         grid
     }
-    fn section(&self, report: &Report, s: usize, section: &Section) -> Node {
+    fn section(&self, report: &Report, s: usize, section: &Section, gallery: &Gallery) -> Node {
         let id = &report.id;
         let open = self.section_open(report, s);
         let mut node = Node::new(section_key(id, s), Kind::Col);
@@ -307,27 +313,22 @@ impl Reports {
             let mut list = Node::new(section_key(id, s).child_text("list"), Kind::Col);
             list.size.w = fill(); list.flex.gap = 3.0;
             for (i, item) in section.list.iter().enumerate() {
+                // The bullet leads the item's text (a row of a bullet and a wrapping text did not grow with its lines).
                 let item_key = section_key(id, s).child_text("list").child_number(i as u64);
-                let mut row = Node::new(item_key, Kind::Row);
-                row.size.w = fill(); row.flex = Flex { gap: 6.0, align: Align::Start, ..Flex::default() };
-                let mut bullet = text(item_key.child_text("bullet"), "•", ACCENT, SIZE, false);
-                bullet.size.w = fixed(8.0);
-                row.children.push(bullet);
-                row.children.push(self.rich(item_key.child_text("text"), item, TEXT, SIZE));
-                list.children.push(row);
+                list.children.push(self.rich(item_key, &format!("• {item}"), TEXT, SIZE));
             }
             body.children.push(list);
         }
         if let Some(table) = section.table.as_ref().filter(|t| !t.head.is_empty() || !t.rows.is_empty()) { body.children.push(self.table(section_key(id, s).child_text("table"), table)); }
         if !section.images.is_empty() {
             let paths: Vec<PathBuf> = section.images.iter().map(PathBuf::from).collect();
-            body.children.push(super::gallery::strip(images_key(id, s), &paths));
+            body.children.push(super::gallery::strip(images_key(id, s), &paths, gallery));
         }
         node.children.push(body);
         node
     }
     /// One report: its title with «×», its time, its summary and its sections (an archived one only while unfolded).
-    fn card(&self, session: &str, report: &Report) -> Node {
+    fn card(&self, session: &str, report: &Report, gallery: &Gallery) -> Node {
         let id = &report.id;
         let unfolded = self.unfolded(session, id);
         let archived = self.archived(session, id);
@@ -358,11 +359,11 @@ impl Reports {
         node.children.push(text(report_key(id).child_text("time"), when(id), MUTED, 11.0, false));
         if !unfolded { return node; }
         if let Some(summary) = report.input.summary.as_deref().filter(|s| !s.trim().is_empty()) { node.children.push(self.rich(report_key(id).child_text("summary"), summary, TEXT, SIZE)); }
-        for (s, section) in report.input.sections.iter().enumerate() { node.children.push(self.section(report, s, section)); }
+        for (s, section) in report.input.sections.iter().enumerate() { node.children.push(self.section(report, s, section, gallery)); }
         node
     }
     /// The panel of the session's reports, `width` logical points wide.
-    fn panel(&self, session: &str, width: f32) -> Node {
+    fn panel(&self, session: &str, width: f32, gallery: &Gallery) -> Node {
         self.links.borrow_mut().clear();
         let mut head = Node::new(Key::from_text("report-head"), Kind::Row);
         head.size.w = fill(); head.size.h = fixed(40.0);
@@ -382,7 +383,7 @@ impl Reports {
         match list.split_last() {
             None => content.children.push(wrapped(Key::from_text("report-none"), "No reports from this session yet.", MUTED, 12.0, false)),
             Some((newest, older)) => {
-                content.children.push(self.card(session, newest));
+                content.children.push(self.card(session, newest, gallery));
                 if !older.is_empty() {
                     let open = self.archive.contains(session);
                     let mut band = Node::new(archive_key(), Kind::Row);
@@ -394,7 +395,7 @@ impl Reports {
                     band.behave = Behave { hover: true, click: true, cursor: Cursor::Arrow, tooltip: Some(if open { "Fold the older reports" } else { "Show the older reports" }.into()), ..Behave::default() };
                     band.children.push(text(archive_key().child_text("label"), format!("{} Archive ({})", if open { "▾" } else { "▸" }, older.len()), MUTED, 12.0, true));
                     content.children.push(band);
-                    if open { for report in older.iter().rev() { content.children.push(self.card(session, report)); } }
+                    if open { for report in older.iter().rev() { content.children.push(self.card(session, report, gallery)); } }
                 }
             }
         }
@@ -529,7 +530,7 @@ impl Ui {
     pub(super) fn right_parts(&self) -> (Option<Node>, Option<Node>) {
         let (questions, ask_button) = self.ask_parts();
         let Some(session) = self.questions.shown_session() else { return (questions, ask_button) };
-        let reports = self.reports.showing.then(|| self.reports.panel(session, self.state.shown_ask()));
+        let reports = self.reports.showing.then(|| self.reports.panel(session, self.state.shown_ask(), &self.gallery));
         (questions.or(reports), Some(self.right_buttons(session, ask_button)))
     }
     /// «Questions» and «Reports» side by side: one item of the bar's icon flow, the last to give way.
