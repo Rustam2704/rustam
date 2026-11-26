@@ -113,6 +113,13 @@ impl Core {
     pub fn title(&self) -> Option<&str> { self.title.as_deref() }
     /// Last stream status announced by the program (the single owner of this state).
     pub fn status(&self) -> Option<&StreamStatus> { self.status.as_ref() }
+    /// The program that told the status is gone (its shell has its terminal back, hour-crit-05 B3): the status is no
+    /// one's any more. The observers hear it as `clear`, which every window reads as nothing told.
+    pub fn clear_status(&mut self) -> Option<Action> {
+        let previous = self.status.take()?;
+        let state = previous.state.clone();
+        Some(Action::Status { status: StreamStatus { state: StreamState::Clear, ..previous }, previous: Some(state) })
+    }
     /// Size of the screen the core follows (the view's size, or the last one set).
     pub fn size(&self) -> &Resize { &self.size }
     /// Bytes that recreate this core's state in an empty core of the same size, in pieces.

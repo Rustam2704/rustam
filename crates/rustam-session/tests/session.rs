@@ -954,36 +954,104 @@ fn next_activity_of(stream: &mut UnixStream, parser: &mut FrameParser) -> rustam
     }
 }
 
-/// Lead w9-dot (owner 26.11, TASK.md 39): a live shell is at work while its command holds the terminal, also one that
-/// writes nothing (`sleep`), and at rest at its prompt; the observers hear each change, the welcome tells the state.
-#[test]
-fn a_shell_works_while_its_command_runs_and_rests_at_its_prompt() {
-    let dir = TempDir::new("w9-dot-shell");
-    let _journal = journal_receiver(&dir.path().join("journal"));
-    let mut session = spawn_session(&dir, "w9d0000000a1", "80", "100", &["sh", "-i"]);
-    let mut view = connect(&dir);
-    view.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
-    let mut observer = connect(&dir);
-    observer.write_all(&encode_frame(&observer_hello()).unwrap()).unwrap();
-    let mut parser = FrameParser::default();
-    let mut buffer = [0u8; 4096];
-    let welcome = loop {
-        let size = observer.read(&mut buffer).unwrap();
-        if let Some(Message::Welcome(w)) = parser.push(&buffer[..size]).unwrap().into_iter().find(|m| matches!(m, Message::Welcome(_))) { break w; }
-    };
-    assert_eq!(welcome.activity, Some(rustam_proto::Activity { working: false, command: None }), "a shell starts at rest");
-    view.write_all(&encode_frame(&Message::Input(b"sleep 1\r".to_vec())).unwrap()).unwrap();
-    let started = std::time::Instant::now();
-    let mut running = next_activity_of(&mut observer, &mut parser);
-    if running == (rustam_proto::Activity { working: true, command: None }) {
-        // The shell's fork was found before it started `sleep`: one more look names it.
-        running = next_activity_of(&mut observer, &mut parser);
+/// An observer's view of a session's activity: every `Activity` frame in order, none lost when several come in one read.
+struct Watch { stream: UnixStream, parser: FrameParser, queue: std::collections::VecDeque<rustam_proto::Activity>, frames: usize }
+impl Watch {
+    /// Connect as an observer: the welcome's activity, and the watch.
+    fn open(dir: &TempDir) -> (Option<rustam_proto::Activity>, Self) {
+        let mut stream = connect(dir);
+        stream.write_all(&encode_frame(&observer_hello()).unwrap()).unwrap();
+        let mut watch = Self { stream, parser: FrameParser::default(), queue: Default::default(), frames: 0 };
+        let mut buffer = [0u8; 4096];
+        loop {
+            let size = watch.stream.read(&mut buffer).unwrap();
+            assert!(size > 0, "socket closed before the welcome");
+            let mut welcome = None;
+            for message in watch.parser.push(&buffer[..size]).unwrap() {
+                match message {
+                    Message::Welcome(w) => welcome = Some(w.activity),
+                    Message::Activity(a) if welcome.is_some() => watch.queue.push_back(a),
+                    _ => (),
+                }
+            }
+            if let Some(activity) = welcome { watch.frames = watch.queue.len(); return (activity, watch); }
+        }
     }
-    assert_eq!(running, rustam_proto::Activity { working: true, command: Some("sleep".into()) }, "the silent command is work, named");
-    assert!(started.elapsed() < Duration::from_millis(900), "found while it runs: {:?}", started.elapsed());
-    assert_eq!(next_activity_of(&mut observer, &mut parser), rustam_proto::Activity { working: false, command: None }, "the prompt again is rest");
-    assert!(started.elapsed() >= Duration::from_millis(900), "not before the command ended: {:?}", started.elapsed());
-    view.write_all(&encode_frame(&Message::Input(b"exit\r".to_vec())).unwrap()).unwrap();
+    /// The next frame, within the socket's ten seconds.
+    fn next(&mut self) -> rustam_proto::Activity {
+        let mut buffer = [0u8; 4096];
+        while self.queue.is_empty() {
+            let size = self.stream.read(&mut buffer).expect("no activity in time");
+            assert!(size > 0, "socket closed before an activity");
+            for message in self.parser.push(&buffer[..size]).unwrap() {
+                if let Message::Activity(a) = message { self.frames += 1; self.queue.push_back(a); }
+            }
+        }
+        self.queue.pop_front().unwrap()
+    }
+    /// Frames until one that `done` takes; the ones before it, for asserting on.
+    fn until(&mut self, done: impl Fn(&rustam_proto::Activity) -> bool) -> Vec<rustam_proto::Activity> {
+        let mut before = Vec::new();
+        loop {
+            let a = self.next();
+            if done(&a) { return before; }
+            before.push(a);
+        }
+    }
+    /// A shell's first prompt is output, work for a quiet spell: wait until it is at rest after it.
+    fn settle(&mut self, welcome: &rustam_proto::Activity) {
+        if !welcome.working { self.until(|a| a.working); }
+        self.until(|a| !a.working);
+    }
+}
+fn shell_session(dir: &TempDir, id: &str) -> (Session, UnixStream, Watch) {
+    let session = spawn_session(dir, id, "80", "100", &["bash", "--norc", "--noprofile", "-i"]);
+    let mut view = connect(dir);
+    view.write_all(&encode_frame(&view_hello()).unwrap()).unwrap();
+    let (welcome, mut watch) = Watch::open(dir);
+    watch.settle(&welcome.expect("a shell tells its activity"));
+    (session, view, watch)
+}
+fn type_line(view: &mut UnixStream, line: &str) { view.write_all(&encode_frame(&Message::Input(format!("{line}\r").into_bytes())).unwrap()).unwrap(); }
+
+/// Lead w10-dot2 (hour-crit-05 A1): a command that waits for input (`cat`) is named but at rest, also through the echo
+/// of its line; a stream of output is work. All by the order of events, no times.
+#[test]
+fn a_shell_names_its_command_and_works_only_while_it_writes() {
+    let dir = TempDir::new("w10-dot2-cat");
+    let _journal = journal_receiver(&dir.path().join("journal"));
+    let (mut session, mut view, mut watch) = shell_session(&dir, "w10d000000a1");
+    type_line(&mut view, "cat");
+    let before = watch.until(|a| a.command.as_deref() == Some("cat"));
+    assert!(before.iter().all(|a| !a.working), "the echo of the line is not work: {before:?}");
+    // cat waits: the next news is the end of it, when the owner ends its input — the shell's prompt, then rest.
+    view.write_all(&encode_frame(&Message::Input(b"\x04".to_vec())).unwrap()).unwrap();
+    assert_eq!(watch.next(), rustam_proto::Activity { working: true, command: None }, "the prompt after cat");
+    assert_eq!(watch.next(), rustam_proto::Activity { working: false, command: None }, "then rest");
+    // `yes | head -c 1M`: a stream of output is work, one spell of it.
+    type_line(&mut view, "yes | head -c 1000000");
+    let frames = watch.frames;
+    let spell = watch.until(|a| !a.working);
+    assert!(spell.iter().all(|a| a.working) && !spell.is_empty(), "work, then rest: {spell:?}");
+    assert!(watch.frames - frames <= 4, "one spell of work: {} frames", watch.frames - frames);
+    type_line(&mut view, "exit");
+    session.wait();
+}
+
+/// Lead w10-dot2 (hour-crit-05 A2: 44 frames in 6 s): a loop of short commands that write is one spell of work.
+#[test]
+fn a_loop_of_short_commands_does_not_blink() {
+    let dir = TempDir::new("w10-dot2-loop");
+    let _journal = journal_receiver(&dir.path().join("journal"));
+    let (mut session, mut view, mut watch) = shell_session(&dir, "w10d000000b2");
+    let frames = watch.frames;
+    type_line(&mut view, "for i in $(seq 100); do /bin/echo x; /bin/sleep 0.02; done");
+    let spell = watch.until(|a| !a.working);
+    let count = watch.frames - frames;
+    eprintln!("loop: {count} activity frames: {spell:?}");
+    assert!(spell.iter().all(|a| a.working), "no rest inside the loop: {spell:?}");
+    assert!(count <= 4, "the loop blinks: {count} frames");
+    type_line(&mut view, "exit");
     session.wait();
 }
 

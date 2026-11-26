@@ -391,6 +391,17 @@ impl App {
         }
         Ok(())
     }
+    /// What the output, input or deadline just taken changed of the program's activity goes to every observer. A shell's
+    /// terminal that went back to the shell from a command ends what that command told of itself (hour-crit-05 B3: a
+    /// `claude` run by hand in the shell and left): the core's stream status is cleared, and the observers hear it.
+    fn activity_news(&mut self) -> io::Result<()> {
+        let held = self.session.activity.holds();
+        let (master, shell) = (&self.pty.master, self.program.child.id());
+        let change = self.session.activity.news(std::time::Instant::now(), || activity::holder(master, shell));
+        if held && !self.session.activity.holds() && let Some(action) = self.core.clear_status() { self.core_actions(vec![action])?; }
+        self.tell_activity(change);
+        Ok(())
+    }
     /// A change of the program's activity goes to every observer.
     fn tell_activity(&mut self, change: Option<rustam_proto::Activity>) {
         let Some(activity) = change else { return };
@@ -443,6 +454,8 @@ impl App {
     /// What the owner of the texts asked for: the bytes to the program, each answer to its asker while connected.
     fn paste_step(&mut self, step: paste::Step) -> io::Result<()> {
         let tell_view = step.tells_view(self.session.view);
+        // A paste asked of the session (`rustam-ctl paste`) is input as the owner's typing is: its echo is not work.
+        self.session.activity.input(&step.bytes, std::time::Instant::now());
         self.pty.queue(step.bytes)?;
         if let Some(view) = self.session.view.filter(|_| tell_view) { self.send(view, Message::TextPasted); }
         for (id, answer) in step.answers {
@@ -666,7 +679,9 @@ impl App {
             }
             Message::ClipboardData(data) if self.session.view == Some(id) => {
                 if let Some(formatter) = self.clipboard_loads.pop_front() {
-                    self.pty.queue(formatter(&String::from_utf8_lossy(&data)).into_bytes())?;
+                    let bytes = formatter(&String::from_utf8_lossy(&data)).into_bytes();
+                    self.session.activity.input(&bytes, std::time::Instant::now());
+                    self.pty.queue(bytes)?;
                 }
             }
             _ => (),
@@ -749,17 +764,14 @@ impl App {
                     .read_available(|bytes| chunks.push(bytes.to_vec()))?;
                 let wrote = !chunks.is_empty();
                 for chunk in chunks {
+                    self.session.activity.output(&chunk, std::time::Instant::now());
                     let (actions, output) = self.session.on_pty_bytes(&mut self.core, &chunk);
                     self.core_actions(actions)?;
                     if let Some((id, msg)) = output {
                         self.send(id, msg);
                     }
                 }
-                if wrote {
-                    let (master, shell) = (&self.pty.master, self.program.child.id());
-                    let change = self.session.activity.output(std::time::Instant::now(), || activity::holder(master, shell));
-                    self.tell_activity(change);
-                }
+                if wrote { self.activity_news()?; }
                 let mut actions = Vec::new();
                 self.pastes.screen_changed(&mut self.core, &mut actions, std::time::Instant::now());
                 self.core_actions(actions)?;
@@ -797,9 +809,8 @@ impl App {
             Event::Activity => {
                 self.activity_token = None;
                 self.activity_deadline = None;
-                let (master, shell) = (&self.pty.master, self.program.child.id());
-                let change = self.session.activity.due(std::time::Instant::now(), || activity::holder(master, shell));
-                self.tell_activity(change);
+                self.session.activity.due(std::time::Instant::now());
+                self.activity_news()?;
             }
             Event::Stopped(pid) => {
                 if let Some(token) = self.stop_tokens.remove(&pid) { self.to_remove.push(token); }

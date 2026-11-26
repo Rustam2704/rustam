@@ -17,8 +17,10 @@ pub struct SessionInfo {
 /// without an `id`, each subagent's with `id=<agent id>`. A session started before 26.11 still hands every line on
 /// (the last of them in its welcome too), so the window takes only the main turn's; the subagents are the agent set's.
 fn main_turn(status: &StreamStatus) -> bool { status.id.is_none() }
+/// A main turn's status that tells something: `clear` tells nothing.
+fn told(status: &StreamStatus) -> bool { main_turn(status) && status.state != rustam_proto::osc7501::StreamState::Clear }
 impl From<&Welcome> for SessionInfo {
-    fn from(w: &Welcome) -> Self { Self { program_state: w.state.clone(), stream_status: w.stream_status.clone().filter(main_turn), agents: w.agents.clone(),
+    fn from(w: &Welcome) -> Self { Self { program_state: w.state.clone(), stream_status: w.stream_status.clone().filter(told), agents: w.agents.clone(),
         title: w.title.clone(), program: w.program_name.clone(), cwd: w.cwd.clone(), pid: w.program_pid,
         claude_session_id: w.claude_session_id.clone(), activity: w.activity.clone() } }
 }
@@ -26,7 +28,9 @@ impl SessionInfo {
     pub fn apply(&mut self, message: &Message) -> bool {
         match message {
             Message::ProgramState(s) => self.program_state = Some(s.clone()),
-            Message::StreamStatus(s) if main_turn(s) => self.stream_status = Some(s.clone()),
+            // `clear` takes the status back: nothing is told (also the session's own word once the program that told
+            // is gone from its shell's terminal, hour-crit-05 B3).
+            Message::StreamStatus(s) if main_turn(s) => self.stream_status = told(s).then(|| s.clone()),
             Message::Agents(a) => self.agents = a.clone(),
             Message::Title(t) => self.title = Some(t.title.clone()),
             Message::Alive(a) => self.agents = a.agents.clone(),

@@ -82,14 +82,22 @@ impl Ui {
     /// is left and saved (as the old hub's field saved when it lost the focus); a new holder lets the input method go and
     /// the window is laid out with it (its frame, its caret, the input method at its caret); the terminal node is told
     /// whether it has the keyboard, which it has only when the window has it, the terminal holds it and no dialog is over it.
+    /// The terminal that loses the keyboard is told before the layout, so its letting go of the input method comes
+    /// before the new holder's field places it (hour-crit-05 B5); the terminal that gets it is told after, so its input
+    /// method comes after the layout's.
     pub(super) fn sync_keys(&mut self, cx: &mut Cx) {
         let left = self.keys != Holder::Overview && self.end_edit(true, cx);
+        let focused = self.win_focus && self.term_keys() && self.pane.is_some() && self.dialog.is_none();
+        if !focused { self.tell_pane_focus(false, cx); }
         if left || self.keys_told != self.keys {
             self.keys_told = self.keys;
             cx.ime(None);
             self.rebuild(cx);
         }
-        let focused = self.win_focus && self.term_keys() && self.pane.is_some() && self.dialog.is_none();
+        if focused { self.tell_pane_focus(true, cx); }
+    }
+    /// The terminal node is told whether it has the keyboard, once per change.
+    fn tell_pane_focus(&mut self, focused: bool, cx: &mut Cx) {
         if focused == self.pane_focus_told { return; }
         self.pane_focus_told = focused;
         self.with_pane(cx, |pane, cx| pane.event(InputEvent::KeyboardFocus(focused), cx));
