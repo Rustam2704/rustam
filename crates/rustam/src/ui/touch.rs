@@ -140,18 +140,6 @@ impl Ui {
         }
     }
 
-    /// A touchpad's scroll ended at `at` with `velocity` (surface px per second, the wheel's sign): the scroll under it glides
-    /// on as after a finger's lift (gtkscrolledwindow.c's `scroll_controller_decelerate`), from the speed the touchpad moved
-    /// it at (its steps times the wheel's step, `node_host::touchpad_points`). The glide is the one of the fingers: one
-    /// owner, one tick at a time, none at rest.
-    pub(super) fn wheel_glide(&mut self, at: (f64, f64), velocity: f64, now: Instant, cx: &mut Cx) {
-        let step = self.wheel_step.px(&self.settings.look, self.state.scale120, self.pane.as_ref().map(|open| &open.pane));
-        let Some(fling) = Fling::start(super::node_host::touchpad_points(velocity, step, self.state.scale120), now) else { return };
-        let glide = Glide { fling, at, applied: 0.0 };
-        self.touch.glide = Some(glide);
-        self.touch.rest = 0.0;
-        cx.request_tick_at(self.next_glide_tick(&glide));
-    }
     /// One frame of the glide: the distance by `now`, less what was applied. Asks for the next tick while the glide
     /// runs and the list has not ended.
     pub(super) fn touch_tick(&mut self, now: Instant, cx: &mut Cx) {
@@ -381,9 +369,25 @@ mod tests {
         }
         assert!(heights[0] > 800 && heights[1] < 300, "{heights:?}");
     }
+    /// A touchpad's scroll moves the list while its moves come and stops with them, as the terminal's does: after the last
+    /// move there is no glide, no tick of one, and the list stays where the moves left it.
+    #[test]
+    fn a_touchpads_scroll_stops_with_its_last_move() {
+        let (mut ui, mut cx) = fresh();
+        let (x, y) = spot(&ui);
+        for _ in 0..30 {
+            ui.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: 6.0 / 15.0, horizontal_pixels: 0.0, vertical_pixels: 6.0 }, &mut cx);
+        }
+        let lifted = offset(&ui);
+        assert!(lifted > 0, "the moves scrolled the list");
+        assert_eq!(ui.glide_due(), None, "nothing glides after the last move");
+        let now = cx.now();
+        for ms in [16, 100, 300, 1000] { ui.tick(now + std::time::Duration::from_millis(ms), &mut cx); }
+        assert_eq!(offset(&ui), lifted, "the list did not move after the last move");
+    }
     /// A measure of the project column's scroll (the sample's 40 projects, 1405×942): the time of the window's handling of
     /// each event (event, rebuild, layout) and of the painting of what it marked, for 40 wheel detents down, then a
-    /// touchpad's swipe of 60 moves of 4 px and its glide to the end, tick by tick. The median and the worst are printed.
+    /// touchpad's swipe of 60 moves of 4 px. The median and the worst are printed.
     /// At the scale 1 with the sample's icons, at 1 with an emoji on every project, at 1.5 with them.
     #[test]
     #[ignore = "a measure, run by hand in release"]
@@ -437,28 +441,6 @@ mod tests {
         report("touchpad event", &events);
         report("touchpad paint", &paints);
         eprintln!("project-bench touchpad moves (px): {:?}", &moves[..8]);
-        let t0 = Instant::now();
-        cx.set_now(t0);
-        let _ = cx.take_deadline();
-        ui.event(InputEvent::WheelGlide { x, y, velocity: 1500.0 }, &mut cx);
-        let (mut ticks, mut paints, mut moves, mut gaps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let mut last = t0;
-        while let Some(due) = cx.take_deadline() {
-            if ui.touch.glide.is_none() || ticks.len() > 5000 { break; }
-            cx.set_now(due);
-            gaps.push(due.saturating_duration_since(last).as_secs_f64() * 1000.0);
-            last = due;
-            let before = offset(&ui);
-            let at = Instant::now();
-            ui.touch_tick(due, &mut cx);
-            ticks.push(at.elapsed().as_secs_f64() * 1000.0);
-            paints.push(paint(&mut ui, &mut cx));
-            moves.push(offset(&ui) - before);
-        }
-        report("glide tick", &ticks);
-        report("glide paint", &paints);
-        report("glide gap between asked ticks", &gaps);
-        eprintln!("project-bench glide: {} ticks, {} px, first moves {:?}", ticks.len(), moves.iter().sum::<i32>(), &moves[..moves.len().min(8)]);
     }
     #[test]
     fn the_end_of_the_list_stops_the_glide() {

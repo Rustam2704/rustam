@@ -796,11 +796,6 @@ impl Ui {
         self.tip_event(&ev, cx);
         // Any other input ends the glide of the finger on the lists.
         if matches!(ev, InputEvent::PointerButton { .. } | InputEvent::Wheel { .. } | InputEvent::Key { .. }) { self.touch.stop_glide(); }
-        // The end of a touchpad's scroll over the window's own scrolls: they glide on (`touch.rs`); the terminal has no glide.
-        if let InputEvent::WheelGlide { x, y, velocity } = ev {
-            if !self.in_term(x, y) && self.menu.is_none() && self.dialog.is_none() { self.wheel_glide((x, y), velocity, cx.now(), cx); }
-            return;
-        }
         // The left button in a one-line field (its caret, its selection) is seen before anything takes it (`field_mouse.rs`).
         if self.field_mouse_event(&ev, cx) { return; }
         // An open menu takes the keyboard whole (Esc closes it) and the pointer: nothing goes through it to the terminal

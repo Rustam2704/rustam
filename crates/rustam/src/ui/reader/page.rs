@@ -955,24 +955,24 @@ mod tests {
         assert!(!ready_of(&ui).pager.at_end(ready_of(&ui).viewport), "it scrolled");
         assert_eq!((ui.painted.made(), ready_of(&ui).measured), (made, measured), "nothing laid out or measured again");
     }
-    /// A touchpad's scroll that ends with the fingers moving glides on (GTK's kinetic scrolling), at 2.5 times the touchpad's
-    /// speed, on the ticks it asks for; any wheel stops it.
+    /// A touchpad's scroll moves the reader while its moves come and stops with them, as the terminal does: after the
+    /// last move the reader holds no tick of a glide and does not move on.
     #[test]
-    fn a_touchpads_lift_glides_the_reader_on() {
+    fn a_touchpads_lift_leaves_the_reader_where_it_is() {
         let (mut ui, mut cx) = rig();
         open(&mut ui, &mut cx, transcript());
         let scroll = ui.laid.get(READER_SCROLL).unwrap().rect;
         let (x, y) = (f64::from(scroll.x + 60), f64::from(scroll.y + 60));
-        let (before, now) = (ready_of(&ui).pager.offset(), cx.now());
-        ui.event(InputEvent::WheelGlide { x, y, velocity: -1000.0 }, &mut cx);
+        let before = ready_of(&ui).pager.offset();
+        for _ in 0..20 {
+            ui.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: -8.0 / 15.0, horizontal_pixels: 0.0, vertical_pixels: -8.0 }, &mut cx);
+        }
+        let lifted = ready_of(&ui).pager.offset();
+        assert_ne!(lifted, before, "the moves scrolled the reader");
+        assert_eq!(ui.glide_due(), None, "nothing glides after the last move");
+        let now = cx.now();
         ui.tick(now + Interval::from_millis(300), &mut cx);
-        let glided = before - ready_of(&ui).pager.offset();
-        // 2500 px/s decaying with `kinetic`'s 0.325 s: 490 px by 300 ms (the pager's offset moves more as the paragraphs it
-        // passes are measured); at the touchpad's own speed the whole glide would be 1000 * 0.325 = 325 px.
-        assert!(glided > 325, "glided {glided} px");
-        ui.event(InputEvent::Wheel { x, y, horizontal_steps: 0.0, vertical_steps: 0.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 }, &mut cx);
-        let stopped = ready_of(&ui).pager.offset();
         ui.tick(now + Interval::from_millis(600), &mut cx);
-        assert_eq!(ready_of(&ui).pager.offset(), stopped, "the wheel stopped the glide");
+        assert_eq!(ready_of(&ui).pager.offset(), lifted, "the reader did not move after the last move");
     }
 }

@@ -158,9 +158,6 @@ pub struct Win {
     pub(super) text_input: TextInput,
     /// The last answer given to the compositor for the drag in progress (`None`: not answered yet).
     drag_answer: Option<bool>,
-    /// The touchpad's scroll going on: the path of its vertical moves (surface px) and their speed (`InputEvent::WheelGlide`
-    /// at its stop). Begun again at every stop.
-    swipe: (f64, crate::kinetic::Tracker),
     mods: InputMods,
     layouts: super::keys::Layouts,
     events: Vec<InputEvent>,
@@ -1017,7 +1014,6 @@ pub fn run(
         clipboard,
         text_input: TextInput::bind(&globals, &qh),
         drag_answer: None,
-        swipe: (0.0, crate::kinetic::Tracker::new()),
         mods: InputMods::default(),
         layouts: super::keys::Layouts::default(),
         events: Vec::new(),
@@ -1448,7 +1444,6 @@ impl PointerHandler for Win {
                     })
                 }
                 PointerEventKind::Axis {
-                    time,
                     horizontal,
                     vertical,
                     ..
@@ -1472,18 +1467,7 @@ impl PointerHandler for Win {
                         horizontal_pixels: pixels(&horizontal),
                         vertical_pixels: pixels(&vertical),
                     });
-                    let moved = pixels(&vertical);
-                    if moved != 0.0 {
-                        self.swipe.0 += moved;
-                        self.swipe.1.push(time, self.swipe.0);
-                    }
-                    if vertical.stop {
-                        let velocity = self.swipe.1.velocity(time);
-                        self.swipe = (0.0, crate::kinetic::Tracker::new());
-                        if velocity != 0.0 {
-                            self.events.push(InputEvent::WheelGlide { x, y, velocity });
-                        }
-                    }
+                    // The fingers' lift (`axis_stop`) ends the scroll there, as in the terminal: nothing glides on.
                 }
             }
         }
