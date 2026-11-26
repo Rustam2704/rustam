@@ -45,6 +45,8 @@ fn section_key(id: &str, s: usize) -> Key { report_key(id).child_number(s as u64
 pub fn heading_key(id: &str, s: usize) -> Key { section_key(id, s).child_text("heading") }
 pub fn images_key(id: &str, s: usize) -> Key { section_key(id, s).child_text("images") }
 fn archive_key() -> Key { Key::from_text("report-archive") }
+/// The line under the panel's head that leads to the «Archive» («N older reports ↓»).
+fn older_key() -> Key { Key::from_text("report-older") }
 /// The dot of the button while the session has a report the owner has not seen.
 pub fn dot_key() -> Key { button_key().child_text("dot") }
 
@@ -401,7 +403,22 @@ impl Reports {
         scroll.size.w = fill(); scroll.size.h = fill();
         scroll.children.push(content);
         self.select.built();
-        panel(panel_key(), Some(width), vec![head, scroll])
+        let mut parts = vec![head];
+        // With older reports: a line under the head says how many and a click on it scrolls to their «Archive».
+        let older = list.len().saturating_sub(1);
+        if older > 0 {
+            let mut line = Node::new(older_key(), Kind::Row);
+            line.size.w = fill();
+            line.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
+            line.style.padding = Edges { left: PAD + 4.0, top: 0.0, right: PAD, bottom: 6.0 };
+            line.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+            line.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some("Go to the Archive".into()), ..Behave::default() };
+            let what = if older == 1 { "1 older report ↓".to_owned() } else { format!("{older} older reports ↓") };
+            line.children.push(text(older_key().child_text("text"), what, ACCENT, 12.0, false));
+            parts.push(line);
+        }
+        parts.push(scroll);
+        panel(panel_key(), Some(width), parts)
     }
 }
 
@@ -662,6 +679,13 @@ impl Ui {
         if key == button_key() || key == close_key() { return Some(self.report_toggle()); }
         if !self.reports.showing { return None; }
         let session = self.questions.shown_session()?.to_owned();
+        if key == older_key() || key == older_key().child_text("text") {
+            // The older reports unfold under their «Archive», laid out, and the band is brought to the panel's top.
+            self.reports.archive.insert(session);
+            self.rebuild(cx);
+            self.report_to_archive();
+            return Some(true);
+        }
         if key == archive_key() {
             if !self.reports.archive.remove(&session) { self.reports.archive.insert(session); }
             return Some(true);
@@ -685,6 +709,16 @@ impl Ui {
             }
         }
         None
+    }
+    /// The «N older reports ↓» line: the panel scrolls so the «Archive» band stands at its top (as far as the panel goes).
+    fn report_to_archive(&mut self) -> bool {
+        let (Some(view), Some(band)) = (self.laid.get(scroll_key()), self.laid.get(archive_key())) else { return false };
+        let offset = self.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default().y;
+        let most = view.content_size.map_or(i32::MAX, |c| (c.h - view.inner.h).max(0));
+        let wanted = (band.rect.y - view.inner.y + offset).clamp(0, most);
+        if wanted == offset { return false; }
+        self.state.tree.scroll.insert(scroll_key(), rustam_tree::Offset { x: 0, y: wanted });
+        true
     }
     /// A step of `--script`.
     pub(super) fn script_report(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {
@@ -914,6 +948,29 @@ mod tests {
         r.ui.rebuild(&mut r.cx);
         assert_eq!(store::read_reports(&root, "s1").0.len(), 0, "«×» removes it");
         assert!(!laid(&r, button_key()), "no reports left: no button on the ended tab");
+    }
+
+    /// With older reports, the line under the head counts them and a click on it brings the «Archive» to the panel's top.
+    #[test]
+    fn the_older_reports_line_counts_them_and_scrolls_to_the_archive() {
+        let (mut r, root, _) = window("report-older");
+        report(&mut r, &root, "s1", &input("One"));
+        assert!(!laid(&r, older_key()), "one report: no line");
+        report(&mut r, &root, "s1", &input("Two"));
+        report(&mut r, &root, "s1", &input("Three"));
+        r.ui.state.viewport.h = 300;
+        r.ui.rebuild(&mut r.cx);
+        fn words(node: &Node, key: Key) -> Option<String> { if node.key == key { if let Kind::Leaf(Leaf::Text(s)) = &node.kind { return Some(s.spans.iter().map(|x| x.text.as_str()).collect()); } } node.children.iter().find_map(|c| words(c, key)) }
+        assert_eq!(words(&r.ui.root, older_key().child_text("text")).as_deref(), Some("2 older reports ↓"));
+        let view = r.ui.laid.get(scroll_key()).unwrap().inner;
+        assert!(r.ui.laid.get(archive_key()).is_none_or(|i| i.culled || i.rect.y >= view.bottom()), "the Archive is below the panel's view");
+        click(&mut r, older_key());
+        let band = r.ui.laid.get(archive_key()).unwrap().rect;
+        // At the top, or as near it as the end of the content lets the panel go.
+        let laid_view = r.ui.laid.get(scroll_key()).unwrap();
+        let at_end = laid_view.content_size.is_some_and(|c| r.ui.state.tree.scroll.get(&scroll_key()).copied().unwrap_or_default().y >= c.h - view.h - 1);
+        assert!(band.y >= view.y && band.bottom() <= view.bottom() && (band.y <= view.y + 2 || at_end), "the Archive is brought up: {band:?} in {view:?}");
+        assert!(laid(&r, report_key(&r.ui.reports.nth("s1", 1).unwrap().id.clone())), "the older reports are unfolded under it");
     }
 
     /// Reports from a session of ANOTHER project: several at once are one toast that counts them, and its "Show", clicked
