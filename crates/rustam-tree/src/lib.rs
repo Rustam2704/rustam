@@ -647,6 +647,12 @@ impl Context<'_> {
             _ => width,
         };
         let (l, t, r, b) = self.padding(node);
+        // A node that fills or has a fixed size on both axes is that size whatever its content asks (`resolved`): its
+        // content is not measured. A wrapped text that fills its room is laid out in the width it is placed in, never
+        // asked its one-line size: inside a vertical scroll that was a second whole layout of every new paragraph.
+        if !matches!(node.size.w.rule, SizeRule::Content) && !matches!(node.size.h.rule, SizeRule::Content) {
+            return SizePx { w: self.resolved(node.size.w, 0, width.unwrap_or(0)), h: self.resolved(node.size.h, 0, 0) };
+        }
         let child_w = width.map(|w| w.saturating_sub(l).saturating_sub(r).max(0));
         let gap = self.px(node.flex.gap);
         let raw =
@@ -1088,8 +1094,6 @@ impl Context<'_> {
         let mut fill = Vec::new();
         for (i, child) in node.children.iter().enumerate() {
             let axis = if row { child.size.w } else { child.size.h };
-            let natural = self.intrinsic(child, if row { None } else { Some(cross) });
-            let content = if row { natural.w } else { natural.h };
             let (min, max) = self.limits(axis);
             match axis.rule {
                 SizeRule::Fill(weight) => {
@@ -1100,7 +1104,11 @@ impl Context<'_> {
                     fill.push((i, weight, max));
                 }
                 SizeRule::Fixed(v) => lengths[i] = self.px(v).clamp(min, max),
-                SizeRule::Content => lengths[i] = content.clamp(min, max),
+                // Only a content length asks the child its size (a fill or a fixed one does not use it).
+                SizeRule::Content => {
+                    let natural = self.intrinsic(child, if row { None } else { Some(cross) });
+                    lengths[i] = if row { natural.w } else { natural.h }.clamp(min, max);
+                }
             }
         }
         let used: i32 = lengths.iter().sum();

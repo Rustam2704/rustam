@@ -427,10 +427,8 @@ impl MeasureCache {
             if handed.len() >= HANDED_LIMIT { handed.pop_front(); }
             handed.push_back((key, lines));
         }
-        self.put_size(key, measured);
+        self.inner.borrow_mut().put(key, measured);
     }
-    /// The size of the text of key `key`, measured here or on a worker.
-    pub fn put_size(&self, key: u64, measured: SizePx) { self.inner.borrow_mut().put(key, measured); }
 }
 
 pub struct TextMeasure<'a> { cx: &'a Cx, cache: &'a MeasureCache }
