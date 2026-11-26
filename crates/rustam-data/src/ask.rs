@@ -27,6 +27,9 @@ pub struct Question {
     pub options: Vec<String>,
     #[serde(default)]
     pub multi: bool,
+    /// Pictures shown under `short` (absolute paths); a click opens them in the window's viewer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 /// What `rustam-ctl ask` takes and what a set's file holds.
@@ -94,6 +97,9 @@ fn question(n: usize, value: Value) -> Result<Question, String> {
         return Err(format!("question {n}, option {}: empty", m + 1));
     }
     if q.multi && q.options.is_empty() { return Err(format!("question {n}: \"multi\" without \"options\"")); }
+    if let Some(m) = q.images.iter().position(|p| !p.starts_with('/')) {
+        return Err(format!("question {n}, image {}: not an absolute path", m + 1));
+    }
     Ok(q)
 }
 
@@ -253,7 +259,7 @@ mod tests {
     use calloop::EventLoop;
     use std::{cell::RefCell, rc::Rc, time::{Duration, Instant}};
 
-    fn q(short: &str) -> Question { Question { short: short.into(), details: None, options: Vec::new(), multi: false } }
+    fn q(short: &str) -> Question { Question { short: short.into(), details: None, options: Vec::new(), multi: false, images: Vec::new() } }
     fn input() -> Input { Input { title: Some("Plan".into()), questions: vec![q("One?"), q("Two?")] } }
     fn at(millis: u64) -> SystemTime { UNIX_EPOCH + Duration::from_millis(millis) }
     fn names(dir: &Path) -> Vec<String> {
@@ -270,8 +276,13 @@ mod tests {
         let parsed = parse_input(full).unwrap();
         assert_eq!(parsed.title.as_deref(), Some("Panel"));
         assert_eq!(parsed.questions[0], Question { short: "Which side?".into(), details: Some("Left or right".into()),
-            options: vec!["Left".into(), "Right".into()], multi: true });
+            options: vec!["Left".into(), "Right".into()], multi: true, images: Vec::new() });
         assert_eq!(parsed.questions[1], q("Why?"));
+        // Pictures under a question go through as they were given, and back out the same.
+        let pictured = parse_input(br#"{"questions": [{"short": "Look", "images": ["/p/a.png", "/p/b.png"]}]}"#).unwrap();
+        assert_eq!(pictured.questions[0].images, vec!["/p/a.png".to_owned(), "/p/b.png".to_owned()]);
+        assert_eq!(serde_json::from_str::<Input>(&serde_json::to_string(&pictured).unwrap()).unwrap(), pictured);
+        assert!(!serde_json::to_string(&input()).unwrap().contains("images"), "no pictures, no field");
         assert_eq!(parse_input(br#"{"questions": [{"short": "Only"}]}"#).unwrap(), Input { title: None, questions: vec![q("Only")] });
     }
 
@@ -284,6 +295,7 @@ mod tests {
         assert_eq!(err(r#"{"questions": [{"short": "a"}, {"short": "  "}]}"#), "question 2: \"short\" is empty");
         assert_eq!(err(r#"{"questions": [{"short": "a"}, {"short": "b"}, {"short": "c", "options": [" ", "x"]}]}"#), "question 3, option 1: empty");
         assert_eq!(err(r#"{"questions": [{"short": "a", "multi": true}]}"#), "question 1: \"multi\" without \"options\"");
+        assert_eq!(err(r#"{"questions": [{"short": "a"}, {"short": "b", "images": ["/p/a.png", "b.png"]}]}"#), "question 2, image 2: not an absolute path");
         assert_eq!(err(r#"{"questions": [{"short": "a"}, {"short": 5}]}"#), "question 2: invalid type: integer `5`, expected a string");
         assert_eq!(err(r#"{"questions": [{"details": "x"}]}"#), "question 1: missing field `short`");
         assert!(err(r#"{"questions": 3}"#).starts_with("\"questions\": invalid type"));
@@ -409,7 +421,7 @@ mod tests {
 
     #[test]
     fn answer_text_lists_each_question() {
-        let pick = Question { short: "Side?".into(), details: Some("ignored".into()), options: vec!["Left".into(), "Right".into(), "Top".into()], multi: true };
+        let pick = Question { short: "Side?".into(), details: Some("ignored".into()), options: vec!["Left".into(), "Right".into(), "Top".into()], multi: true, images: Vec::new() };
         let draft = Draft { answers: vec![
             Answer { chosen: vec![2, 0, 9], text: "both\n\n  and more  \n\n".into() },
             Answer { chosen: vec![], text: "  ".into() },

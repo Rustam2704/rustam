@@ -56,7 +56,7 @@ pub(super) fn mention(path: &Path) -> String {
     let p = path.to_string_lossy();
     if p.chars().any(char::is_whitespace) { format!("@\"{p}\"") } else { format!("@{p}") }
 }
-pub(super) fn is_image_file(path: &Path) -> bool {
+pub(crate) fn is_image_file(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&e.to_ascii_lowercase().as_str()))
 }
 /// Thumbnail box: fixed height, width follows the aspect ratio within 24..=96 points.
@@ -65,7 +65,7 @@ fn thumb_size(width: i32, height: i32) -> (i32, i32) {
     ((i64::from(THUMB_HEIGHT) * i64::from(width) / i64::from(height)).clamp(24, 96) as i32, THUMB_HEIGHT)
 }
 /// The size the picture takes inside its box, keeping its aspect (as the old hub's `Pixbuf::from_file_at_scale` makes it).
-fn fit_in(width: i32, height: i32, (bw, bh): (i32, i32)) -> (i32, i32) {
+pub(crate) fn fit_in(width: i32, height: i32, (bw, bh): (i32, i32)) -> (i32, i32) {
     if width <= 0 || height <= 0 { return (bw, bh); }
     let k = (f64::from(bw) / f64::from(width)).min(f64::from(bh) / f64::from(height));
     (((f64::from(width) * k).round() as i32).max(1), ((f64::from(height) * k).round() as i32).max(1))
@@ -86,7 +86,7 @@ pub struct Thumbnail { pub(super) size: (i32, i32), pub(super) pixmap: Pixmap }
 pub type Thumbs = HashMap<u64, Pixmap>;
 
 /// A premultiplied RGBA picture scaled to `dw`×`dh` by averaging the pixels each one covers.
-fn shrink(sw: usize, sh: usize, src: &[u8], dw: u32, dh: u32) -> Option<Pixmap> {
+pub(crate) fn shrink(sw: usize, sh: usize, src: &[u8], dw: u32, dh: u32) -> Option<Pixmap> {
     let (n, m) = (dw as usize, dh as usize);
     if sw == 0 || sh == 0 || n == 0 || m == 0 || src.len() < sw * sh * 4 { return None; }
     let (fx, fy) = (sw as f32 / n as f32, sh as f32 / m as f32);
@@ -234,7 +234,7 @@ pub(super) enum Work { Saved(Result<(PathBuf, Option<Thumbnail>), String>), Thum
 pub(super) fn image_span(like: &Span, image: ImageRef) -> Span { Span { text: String::new(), color: CLEAR, size: like.size, weight: 400, italic: false, image: Some(image), family: like.family.clone() } }
 /// Whether a picture file may get a thumbnail: it is a file of at most `THUMB_FILE_LIMIT` (the old hub's size check, made
 /// before its anchor goes into the text; the file is read and decoded on a worker).
-pub(super) fn thumbable(path: &Path) -> bool { std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= THUMB_FILE_LIMIT) }
+pub(crate) fn thumbable(path: &Path) -> bool { std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= THUMB_FILE_LIMIT) }
 
 #[cfg(test)]
 mod tests {

@@ -232,18 +232,21 @@ impl Reports {
                         }
                     }
                     Piece::Link(target) => {
+                        // A long path or address breaks after its slashes: each part is a piece of the same link, so the
+                        // flow puts the rest on the next line instead of cutting it.
                         let link_key = line_key.child_number(n).child_text("link");
                         n += 1;
-                        let mut link = text(link_key.child_text("text"), target.as_str(), ACCENT, size, false);
-                        if let Kind::Leaf(Leaf::Text(spec)) = &mut link.kind { spec.wrap = true; }
-                        let mut node = Node::new(link_key, Kind::Row);
-                        node.size.w = content_w();
-                        node.style.underline = Some(Stroke { color: ACCENT, width: 1.0 });
-                        node.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(format!("Open {target}")), ..Behave::default() };
-                        node.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
-                        node.children.push(link);
-                        self.links.borrow_mut().insert(link_key, target);
-                        flow.children.push(node);
+                        for (c, part) in target.split_inclusive('/').enumerate() {
+                            let part_key = link_key.child_number(c as u64);
+                            let mut node = Node::new(part_key, Kind::Row);
+                            node.size.w = content_w();
+                            node.style.underline = Some(Stroke { color: ACCENT, width: 1.0 });
+                            node.behave = Behave { hover: true, click: true, cursor: Cursor::Hand, tooltip: Some(format!("Open {target}")), ..Behave::default() };
+                            node.style.fill = Some(Fills { normal: rustam_tree::Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(HOVER), pressed: Some(PRESSED), disabled: None, selected: None });
+                            node.children.push(text(part_key.child_text("text"), part, ACCENT, size, false));
+                            self.links.borrow_mut().insert(part_key, target.clone());
+                            flow.children.push(node);
+                        }
                     }
                 }
             }
@@ -548,8 +551,23 @@ impl Ui {
         let Some(node) = super::bar::least_row(row, self.state.bars.get(session), Some(self.right_buttons(session, Some(ask)))) else { return };
         let scale = self.state.scale120.max(1);
         let measure = super::text::TextMeasure::new(cx, &self.measures);
-        let laid = rustam_tree::layout(&node, rustam_tree::SizePx { w: 100_000, h: 100 }, scale, &measure, &self.state.tree.scroll);
-        if let Some(item) = laid.get(node.key) { self.state.bar_least = (item.rect.w as f32 * 120.0 / scale as f32).ceil(); }
+        // The root of a layout takes the window's size: the row is laid out as the child of one, at its own width.
+        let key = node.key;
+        let mut root = Node::new(Key::from_text("bar-least-root"), Kind::Row);
+        root.flex.align = Align::Start;
+        root.children.push(node);
+        let laid = rustam_tree::layout(&root, rustam_tree::SizePx { w: 100_000, h: 100 }, scale, &measure, &self.state.tree.scroll);
+        if let Some(item) = laid.get(key) { self.state.bar_least = (item.rect.w as f32 * 120.0 / scale as f32).ceil(); }
+    }
+    /// The pictures the panel shows now (the unfolded sections of the shown reports), for the gallery's prepare.
+    pub(super) fn report_images(&self) -> Vec<PathBuf> {
+        let Some(session) = self.questions.shown_session().filter(|_| self.reports.showing) else { return Vec::new() };
+        let r = &self.reports;
+        let archive = r.archive.contains(session);
+        r.list(session).iter()
+            .filter(|x| !r.archived(session, &x.id) || archive && r.expanded.contains(&x.id))
+            .flat_map(|x| x.input.sections.iter().enumerate().filter(|(s, _)| r.section_open(x, *s)).flat_map(|(_, sec)| sec.images.iter().map(PathBuf::from)))
+            .collect()
     }
     /// The reports' button and «×»: the panel closes, or opens in place of the questions (closing them).
     fn report_toggle(&mut self) -> bool {
@@ -580,9 +598,10 @@ impl Ui {
             if !self.reports.archive.remove(&session) { self.reports.archive.insert(session); }
             return Some(true);
         }
-        if let Some(target) = self.reports.links.borrow().get(&key).cloned() { self.reports.open_link(&target); return Some(false); }
-        let reports: Vec<(String, usize, Vec<String>)> = self.reports.list(&session).iter().map(|r| (r.id.clone(), r.input.sections.len(), r.input.sections.iter().map(|s| s.images.len().to_string()).collect())).collect();
-        for (id, sections, _) in &reports {
+        let link = self.reports.links.borrow().get(&key).cloned();
+        if let Some(target) = link { self.reports.open_link(&target); return Some(false); }
+        let reports: Vec<(String, usize)> = self.reports.list(&session).iter().map(|r| (r.id.clone(), r.input.sections.len())).collect();
+        for (id, sections) in &reports {
             if key == remove_key(id) { self.reports.remove(&session, id); return Some(true); }
             if key == title_key(id) && self.reports.archived(&session, id) {
                 if !self.reports.expanded.remove(id) { self.reports.expanded.insert(id.clone()); }
@@ -751,7 +770,8 @@ mod tests {
         let links: Vec<(Key, String)> = r.ui.reports.links.borrow().iter().map(|(k, t)| (*k, t.clone())).collect();
         let (key, target) = links.iter().find(|(_, t)| t == "https://example.org/a").cloned().expect("the link is in the panel");
         assert!(laid(&r, key));
-        click(&mut r, key);
+        // The rig's text measure gives words no width: the click goes to the panel's owner by its key.
+        assert_eq!(r.ui.report_click(key, &mut r.cx), Some(false), "the panel's owner takes the link's click");
         assert_eq!(opened.borrow().as_slice(), [target]);
         assert!(links.iter().any(|(_, t)| t == "/etc/hosts"), "a path in a cell is a link");
         assert!(links.iter().any(|(_, t)| t == "~/notes.txt"), "a path in a list item is a link");

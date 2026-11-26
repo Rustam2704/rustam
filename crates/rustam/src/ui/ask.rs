@@ -54,6 +54,8 @@ fn set_key(id: &str) -> Key { Key::from_text("ask-set").child_text(id) }
 fn question_key(id: &str, q: usize) -> Key { set_key(id).child_number(q as u64) }
 fn details_key(id: &str, q: usize) -> Key { question_key(id, q).child_text("details") }
 fn option_key(id: &str, q: usize, o: usize) -> Key { question_key(id, q).child_text("option").child_number(o as u64) }
+/// The strip of a question's pictures (`gallery::strip`); thumbnail i is `images_key(id, q).child_number(i)`.
+fn images_key(id: &str, q: usize) -> Key { question_key(id, q).child_text("images") }
 pub fn field_key(id: &str, q: usize) -> Key { question_key(id, q).child_text("field") }
 fn send_key(id: &str) -> Key { set_key(id).child_text("send") }
 fn dismiss_key(id: &str) -> Key { set_key(id).child_text("dismiss") }
@@ -337,6 +339,13 @@ impl Questions {
         })
     }
     /// What a key of the panel stands for.
+    /// The pictures of the question whose thumbnail `key` is, and which of them it is.
+    fn image_at(&self, session: &str, key: Key) -> Option<(Vec<PathBuf>, usize)> {
+        self.list(session).iter().find_map(|shown| shown.set.questions.iter().enumerate().find_map(|(q, question)| {
+            let at = super::gallery::hit(images_key(&shown.set.id, q), key, question.images.len())?;
+            Some((question.images.iter().map(PathBuf::from).collect(), at))
+        }))
+    }
     fn spot_of(&self, session: &str, key: Key) -> Option<Spot> {
         if key == own_add_key() { return Some(Spot::OwnAdd); }
         if key == own_send_key() { return Some(Spot::OwnSend); }
@@ -443,6 +452,7 @@ impl Questions {
                 node.style.radius = 6.0;
                 node.style.fill = Some(Fills { normal: CHOICE_BG, hover: None, pressed: None, disabled: None, selected: None });
                 node.children.push(wrapped(question_key(id, q).child_text("short"), format!("{number}. {}", question.short), TEXT, SIZE));
+                if !question.images.is_empty() { node.children.push(super::gallery::strip(images_key(id, q), &question.images.iter().map(PathBuf::from).collect::<Vec<_>>())); }
                 if let Some(details) = question.details.as_deref().filter(|d| !d.trim().is_empty()) {
                     let mut toggle = click_row(details_key(id, q));
                     toggle.children.push(text(details_key(id, q).child_text("label"), if card.details { "▾ Details" } else { "▸ Details" }, ACCENT, 12.0, false));
@@ -558,6 +568,8 @@ pub enum Step {
     OwnRemove(usize),
     /// `ask-own-send`: «Send» of the owner's cards.
     OwnSend,
+    /// `ask-image S Q I`: a click on picture I of question Q of set S (the viewer opens on that question's pictures).
+    Image(usize, usize, usize),
 }
 pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
     let part = part.trim();
@@ -576,6 +588,7 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
         "ask-own-add" => Ok(Step::OwnAdd),
         "ask-own-remove" => numbers(1).map(|n| Step::OwnRemove(n[0])),
         "ask-own-send" => Ok(Step::OwnSend),
+        "ask-image" => numbers(3).map(|n| Step::Image(n[0], n[1], n[2])),
         "ask-own-type" => match rest.split_once(' ').and_then(|(n, t)| Some((n.parse().ok()?, t))) {
             Some((n, t)) => Ok(Step::OwnType(n, t.replace("\\n", "\n"))),
             None => Err("ask-own-type: N TEXT expected".into()),
@@ -594,6 +607,11 @@ pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
 impl Ui {
     /// The session whose terminal the work area shows live: the one the panel is for.
     fn ask_session(&self) -> Option<String> { super::view::selected_terminal(&self.model, &self.state).map(str::to_owned) }
+    /// The pictures of the questions the open panel shows (thumbnails under each `short`), for the gallery's prepare.
+    pub(super) fn ask_images(&self) -> Vec<PathBuf> {
+        let Some(session) = self.questions.shown.as_deref().filter(|_| self.state.ask_open) else { return Vec::new() };
+        self.questions.list(session).iter().flat_map(|s| s.set.questions.iter()).flat_map(|q| q.images.iter().map(PathBuf::from)).collect()
+    }
     /// Where the sets are (`<state>/rustam/ask`, from `main`); without it the window has no questions.
     pub fn set_ask_root(&mut self, root: Option<PathBuf>) { self.questions.set_root(root); }
     /// The panel has the keyboard: a place of it is chosen and nothing else holds the keys.
@@ -882,6 +900,7 @@ impl Ui {
         if let Some(done) = self.report_click(key, cx) { return Some(done); }
         if key == button_key() || key == close_key() { return Some(self.ask_toggle(cx)); }
         let session = self.questions.shown.clone()?;
+        if let Some((paths, at)) = self.questions.image_at(&session, key) { self.gallery_open(paths, at, cx); return Some(true); }
         let spot = self.questions.spot_of(&session, key)?;
         Some(self.ask_activate(spot, cx))
     }
@@ -1023,6 +1042,11 @@ impl Ui {
             }
             Step::Send(k) => self.ask_send(k, cx),
             Step::Dismiss(k) => self.ask_activate(Spot::Dismiss(k), cx),
+            Step::Image(k, q, i) => {
+                let Some(session) = self.questions.shown.clone() else { return (0, 0) };
+                let Some(key) = self.questions.list(&session).get(k).map(|s| images_key(&s.set.id, q).child_number(i as u64)) else { return (0, 0) };
+                return if self.ask_click(key, cx).is_some() { self.rebuild(cx) } else { (0, 0) };
+            }
         };
         if !done { return (0, 0); }
         self.rebuild(cx)
@@ -1043,7 +1067,7 @@ mod tests {
 
     type Sent = Rc<RefCell<Vec<(String, String)>>>;
     fn q(short: &str, options: &[&str], multi: bool) -> Question {
-        Question { short: short.into(), details: None, options: options.iter().map(|s| s.to_string()).collect(), multi }
+        Question { short: short.into(), details: None, options: options.iter().map(|s| s.to_string()).collect(), multi, images: Vec::new() }
     }
     fn input() -> Input {
         Input { title: Some("Plan".into()), questions: vec![
@@ -1089,6 +1113,38 @@ mod tests {
         }
     }
     fn files(root: &std::path::Path, session: &str) -> usize { std::fs::read_dir(root.join(session)).map_or(0, |d| d.count()) }
+
+    #[test]
+    fn pictures_under_a_question_open_the_viewer_which_steps_and_closes() {
+        use super::super::gallery::{self, tests::png, viewer_key};
+        let (mut r, root, _) = window("ask-images");
+        let good = png(&r.scratch, "shot.png", 300, 150);
+        let missing = r.scratch.join("gone.png");
+        let images = vec![good.to_string_lossy().into_owned(), missing.to_string_lossy().into_owned()];
+        let id = ask(&mut r, &root, "s1", &Input { title: None, questions: vec![Question { images, ..q("Look?", &[], false) }] });
+        let strip = images_key(&id, 0);
+        let (short, row) = (r.ui.laid.get(question_key(&id, 0).child_text("short")).unwrap().rect, r.ui.laid.get(strip).expect("the strip is laid").rect);
+        assert!(row.y >= short.bottom(), "the strip is under the question");
+        assert!(r.ui.laid.get(strip.child_number(0)).is_some() && r.ui.laid.get(strip.child_number(1)).is_some(), "two thumbnails");
+        assert!(r.ui.laid.get(strip.child_number(2)).is_none());
+        let thumb = r.ui.laid.get(strip.child_number(0)).unwrap().rect;
+        assert!(thumb.w <= 160 && thumb.h <= 120);
+        assert!(r.ui.gallery.pixmap(gallery::thumb_id(&good)).is_some(), "the thumbnail's pixels are made");
+        assert!(r.ui.laid.get(strip.child_number(1).child_text("plate")).is_some(), "the missing file shows its plate");
+        click(&mut r, strip.child_number(1));
+        assert_eq!(r.ui.gallery.position(), Some((1, 2)), "the viewer opens at the clicked picture");
+        assert_eq!(r.ui.laid.get(viewer_key()).map(|v| v.rect), Some(r.ui.work_rect(&r.ui.laid)), "over the work area");
+        key(&mut r, 0xff53, None, Modifiers::default());
+        assert_eq!(r.ui.gallery.position(), Some((1, 2)), "Right stops at the end");
+        key(&mut r, 0xff51, None, Modifiers::default());
+        assert_eq!(r.ui.gallery.position(), Some((0, 2)), "Left goes back");
+        key(&mut r, 0xff1b, None, Modifiers::default());
+        assert!(!r.ui.gallery_is_open() && r.ui.laid.get(viewer_key()).is_none(), "Esc closes");
+        r.ui.script_ask(Step::Image(0, 0, 0), &mut r.cx);
+        assert_eq!(r.ui.gallery.position(), Some((0, 2)));
+        click(&mut r, viewer_key());
+        assert!(!r.ui.gallery_is_open(), "a click closes");
+    }
 
     #[test]
     fn a_set_for_the_shown_session_opens_the_panel_and_marks_its_row_and_one_for_another_tells_in_a_toast() {
