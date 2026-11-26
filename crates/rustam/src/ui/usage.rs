@@ -288,13 +288,26 @@ impl Usage {
         let wall = self.wall(now);
         self.labels_at = Some(wall);
         let shown = Source::ALL.into_iter().filter(|source| !source.one_line()).map(|source| &self.slots[source.index()]).filter(|slot| slot.answered).flat_map(|slot| &slot.pools);
-        let change = shown.filter(|pool| pool.used_percent.is_some()).filter_map(|pool| store::reset_label_changes(pool.resets_at?, wall)).min();
-        self.label_due = change.map(|at| now + (at - wall).to_std().unwrap_or_default());
+        let resets: Vec<DateTime<Local>> = shown.filter(|pool| pool.used_percent.is_some()).filter_map(|pool| pool.resets_at).collect();
+        let change = resets.iter().filter_map(|&at| store::reset_label_changes(at, wall)).min();
+        // A reset still to come is a moment too: when it passes, the reading that names it is outdated (`label_timer`).
+        let passes = resets.iter().copied().filter(|&at| at > wall).min();
+        self.label_due = change.into_iter().chain(passes).min().map(|at| now + (at - wall).to_std().unwrap_or_default());
     }
-    /// The loop's exact time came: when it is the reset column's, the labels are written again for it. True when the
-    /// screen changes.
+    /// The sources of the open window whose shown limit has a reset at or before `wall`: their reading tells of a window
+    /// of use that is over.
+    fn reset_passed(&self, wall: DateTime<Local>) -> Vec<Source> {
+        Source::ALL.into_iter().filter(|source| !source.one_line()).filter(|source| {
+            let slot = &self.slots[source.index()];
+            slot.answered && !slot.reading && slot.pools.iter().any(|pool| pool.used_percent.is_some() && pool.resets_at.is_some_and(|at| at <= wall))
+        }).collect()
+    }
+    /// The loop's exact time came: when it is the reset column's, the labels are written again for it, and a source
+    /// whose shown reset has just passed is read again, so the window does not keep a reset that is over (and the
+    /// numbers of the window before it) until it is opened again. True when the screen changes.
     pub fn label_timer(&mut self, now: Instant) -> bool {
         if !self.label_due.is_some_and(|due| due <= now) { return false; }
+        if self.live { for source in self.reset_passed(self.wall(now)) { self.request(source); } }
         self.stamp_labels(now);
         true
     }

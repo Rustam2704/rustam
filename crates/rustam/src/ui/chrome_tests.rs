@@ -475,8 +475,21 @@ fn the_open_window_rewrites_a_reset_label_at_the_exact_moment_it_reads_otherwise
     assert!(has(&ui, &day), "nothing before its time");
     ui.timer(due, &mut cx);
     assert!(has(&ui, &time) && !has(&ui, &day), "the label changed while the window is open: {:?}", shown(&ui));
-    assert!(ui.usage.due().is_none(), "no label will change again: no time is asked");
+    // RU-105 (2): the next moment is the reset itself; when it passes the window reads Claude again instead of keeping
+    // a reset that is over.
+    let reset = t0 + Duration::from_secs(24 * 3600 + 600);
+    assert_eq!(ui.usage.due(), Some(reset), "the reset is the next exact moment");
+    let asked = ui.usage.asked.len();
+    ui.timer(reset - Duration::from_nanos(1), &mut cx);
+    assert_eq!(ui.usage.asked.len(), asked, "nothing read before the reset");
+    ui.timer(reset, &mut cx);
+    assert_eq!(ui.usage.asked[asked..], [Source::Claude], "the reset passed: Claude is read again at once");
+    ui.usage.finish(Source::Claude, Ok(vec![pool(CLAUDE_WEEK, "Week", 0.0, None)]), reset);
+    assert!(ui.usage.due().is_none_or(|due| due > reset), "a passed reset asks no time again");
     ui.usage.close();
+    let mut week = pool(CLAUDE_WEEK, "Week", 40.0, None);
+    week.resets_at = Some(at);
+    ui.usage.finish(Source::Claude, Ok(vec![week]), t0);
     ui.usage.open_window(t0);
     assert_eq!(ui.usage.due(), Some(due), "opened again: the time is taken from what is shown");
     ui.usage.close();
