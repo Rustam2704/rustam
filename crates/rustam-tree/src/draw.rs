@@ -263,6 +263,157 @@ pub fn diff(old: &Laid, new: &Laid) -> Vec<RectPx> {
     rects
 }
 
+/// A scroll whose offset alone changed between two layouts: the pixels already drawn in `region` (its viewport as seen)
+/// move by `dy` (down when positive) in the window's picture, and only what that does not cover is drawn again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shift {
+    pub region: RectPx,
+    pub dy: i32,
+}
+
+/// `diff` for a new layout in which a scroll may only have moved its content: the scroll whose content moved by the
+/// change of its offset (same viewport, same ancestors) gives a `Shift`, and the rectangles are then what the shifted
+/// pixels do not make right — the strip the move uncovers, every item over the viewport that does not move with the
+/// content (a bar, an overlay: where it was, where its pixels were carried, where it is), and every item that changed
+/// besides the move. Without such a scroll it is `diff`. One scroll per layout: of two, the larger is shifted.
+pub fn diff_scrolled(old: &Laid, new: &Laid) -> (Vec<RectPx>, Option<Shift>) {
+    let Some((scroll, shift)) = scroll_shift(old, new) else { return (diff(old, new), None) };
+    let region = shift.region;
+    let moved = |r: RectPx| RectPx { y: r.y + shift.dy, ..r };
+    let shifted = moved(region).intersect(region);
+    let mut rects = Vec::new();
+    // The strip the move uncovers (the viewport less where its old pixels landed).
+    if shift.dy > 0 {
+        rects.push(RectPx { h: shifted.y - region.y, ..region });
+    } else {
+        rects.push(RectPx { y: shifted.bottom(), h: region.bottom() - shifted.bottom(), ..region });
+    }
+    let ancestors = |laid: &Laid, from: usize| {
+        let mut chain = Vec::new();
+        let mut at = Some(from);
+        while let Some(i) = at { chain.push(laid.items[i].key); at = laid.items[i].parent; }
+        chain
+    };
+    let keep: Vec<Key> = ancestors(new, scroll);
+    // The viewport's part left out of the region (the bar's column): the content under it moved too, so it is drawn when a
+    // moving item reaches into it.
+    let viewport = new.items[scroll].inner.intersect(new.items[scroll].clip);
+    let column = RectPx { x: region.right(), w: viewport.right() - region.right(), ..region };
+    let mut under_column = false;
+    let inside = |laid: &Laid, index: usize| {
+        let mut at = laid.items[index].parent;
+        while let Some(i) = at {
+            if laid.items[i].key == new.items[scroll].key { return true; }
+            at = laid.items[i].parent;
+        }
+        false
+    };
+    for (index, item) in old.items.iter().enumerate() {
+        if keep.contains(&item.key) { continue; }
+        let other = new.index.get(&item.key).map(|&i| (i, &new.items[i]));
+        let changed = other.is_none_or(|(_, b)| b.rect != item.rect || b.inner != item.inner || b.clip != item.clip || b.paint_hash != item.paint_hash);
+        let rides = !matches!(item.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb)
+            && inside(old, index)
+            && other.is_some_and(|(i, b)| inside(new, i) && b.rect == moved(item.rect) && b.inner == moved(item.inner) && b.clip == item.clip && b.paint_hash == item.paint_hash);
+        if rides {
+            under_column |= area(visible(item).intersect(column)) > 0 || other.is_some_and(|(_, b)| area(visible(b).intersect(column)) > 0);
+            continue;
+        }
+        // A box of the content that grew or moved with its ends outside the viewport (the column of a list that lays out
+        // only its part in view): in the viewport it paints the same pixels in every row, which the shift keeps. A filled
+        // box keeps its rounded corners 32 px away.
+        let margin = if item.fill.is_some() { 32 } else { 0 };
+        let spans = |r: RectPx| r.y + margin <= region.y && r.bottom() >= region.bottom() + margin;
+        let spanning = matches!(item.kind_tag, KindTag::Row | KindTag::Col | KindTag::Stack)
+            && inside(old, index)
+            && spans(item.rect)
+            && other.is_some_and(|(i, b)| inside(new, i) && spans(b.rect) && b.rect.x == item.rect.x && b.rect.w == item.rect.w && b.clip == item.clip && b.fill == item.fill && b.paint_hash == item.paint_hash);
+        if spanning { continue; }
+        let seen = visible(item);
+        if !changed && area(seen.intersect(region)) == 0 { continue; }
+        for r in [seen, moved(seen).intersect(region)] {
+            if area(r) > 0 { rects.push(r); }
+        }
+        if let Some((_, b)) = other {
+            let r = visible(b);
+            if area(r) > 0 { rects.push(r); }
+        }
+    }
+    for item in &new.items {
+        if !old.index.contains_key(&item.key) {
+            let r = visible(item);
+            if area(r) > 0 { rects.push(r); }
+        }
+    }
+    if under_column && area(column) > 0 { rects.push(column); }
+    merge(&mut rects);
+    (rects, Some(shift))
+}
+
+/// Whether item `index` of `laid` lies inside item `scroll`.
+fn below(laid: &Laid, index: usize, scroll: usize) -> bool {
+    let mut at = laid.items[index].parent;
+    while let Some(i) = at {
+        if i == scroll { return true; }
+        at = laid.items[i].parent;
+    }
+    false
+}
+
+/// The scroll of `new` (its index) that only moved its content since `old`, and that move: same key, rectangles and clip,
+/// unchanged ancestors without a rounded clip, a vertical move of its content smaller than its viewport.
+fn scroll_shift(old: &Laid, new: &Laid) -> Option<(usize, Shift)> {
+    if old.modal_top.map(|i| (old.items[i].key, old.items[i].dim)) != new.modal_top.map(|i| (new.items[i].key, new.items[i].dim)) {
+        return None;
+    }
+    // How far the scroll's content moved: the move most of its seen area made (a list that lays out only the part in view
+    // moves its spacers, not its laid items, when the part changes).
+    let moved_by = |was: usize, index: usize, region: RectPx| {
+        let mut votes: Vec<(i32, i64)> = Vec::new();
+        for (i, b) in new.items.iter().enumerate().skip(index + 1) {
+            if matches!(b.kind_tag, KindTag::ScrollTrack | KindTag::ScrollThumb) || !below(new, i, index) { continue; }
+            let Some(&j) = old.index.get(&b.key) else { continue };
+            let a = &old.items[j];
+            if !below(old, j, was) || a.rect.x != b.rect.x || a.rect.w != b.rect.w || a.rect.h != b.rect.h || a.paint_hash != b.paint_hash { continue; }
+            let weight = area(visible(b).intersect(region));
+            if weight == 0 { continue; }
+            let dy = b.rect.y - a.rect.y;
+            match votes.iter_mut().find(|v| v.0 == dy) { Some(v) => v.1 += weight, None => votes.push((dy, weight)) }
+        }
+        votes.into_iter().max_by_key(|v| v.1).map(|v| v.0)
+    };
+    let mut best: Option<(usize, Shift)> = None;
+    for (index, item) in new.items.iter().enumerate() {
+        if item.kind_tag != KindTag::Scroll { continue; }
+        let Some(&was) = old.index.get(&item.key) else { continue };
+        let before = &old.items[was];
+        if before.rect != item.rect || before.inner != item.inner || before.clip != item.clip || before.round_clip.is_some() {
+            continue;
+        }
+        let mut region = item.inner.intersect(item.clip);
+        // The bar's column at the right edge does not move with the content: it is left out of the region (its track spans
+        // the viewport's height, and marked over the region it would join the uncovered strip into the whole viewport).
+        if let Some(track) = new.items.iter().skip(index + 1).find(|i| i.parent == Some(index) && i.kind_tag == KindTag::ScrollTrack) {
+            if track.rect.x > region.x && track.rect.x < region.right() { region.w = track.rect.x - region.x; }
+        }
+        if area(region) == 0 { continue; }
+        let Some(dy) = moved_by(was, index, region) else { continue };
+        if dy == 0 || dy.abs() >= region.h { continue; }
+        // The ancestors' pixels under the viewport must not change: same place and paint, no rounded clip.
+        let mut at = item.parent;
+        let mut steady = true;
+        while let Some(i) = at {
+            let up = &new.items[i];
+            steady &= up.round_clip.is_none() && old.get(up.key).is_some_and(|o| o.rect == up.rect && o.clip == up.clip && o.paint_hash == up.paint_hash);
+            at = up.parent;
+        }
+        if steady && best.is_none_or(|(_, s)| area(s.region) < area(region)) {
+            best = Some((index, Shift { region, dy }));
+        }
+    }
+    best
+}
+
 /// The running animations with any part on the screen: each with its whole laid rectangle — the film is drawn at its
 /// own size and the clip of the scrolling list cuts it (the painter's `anim` draws under the item's clip), so a dot half
 /// under the list's edge stays round and is cut straight, not squeezed into the visible strip.
