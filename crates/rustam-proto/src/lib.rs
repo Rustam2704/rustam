@@ -267,6 +267,11 @@ pub struct Paste {
     pub text: String,
     #[serde(default)]
     pub wait: bool,
+    /// A paste into the terminal as its shown node makes it (framed when the program asked for bracketed paste), not
+    /// into Claude Code's input box: the window's paste for a tab it no longer shows. Never `wait`. A session before
+    /// this field reads it as an input box paste and refuses it when the box is not on screen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub terminal: bool,
 }
 
 /// The session's answer to `Paste`: `refused` is `None` when the text went to the program, else why it did not.

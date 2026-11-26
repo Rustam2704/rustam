@@ -338,7 +338,7 @@ mod tests {
         let files = files_in(&dir);
         assert_eq!(files.len(), 1);
         let text = format!("{} ", shell_quote(&files[0]));
-        assert_eq!(*sent.borrow(), [("sample-tab".to_owned(), rustam_proto::frame::Message::Paste(rustam_proto::Paste { id: 1, text, wait: false }))]);
+        assert_eq!(*sent.borrow(), [("sample-tab".to_owned(), rustam_proto::frame::Message::Paste(rustam_proto::Paste { id: 1, text, wait: false, terminal: false }))]);
         assert_eq!(ui.toasts.current(), None);
         ui.reader.save_for_terminal("gone".into(), "image/png".into(), png(8, 8));
         ui.reader_wake(&mut cx);

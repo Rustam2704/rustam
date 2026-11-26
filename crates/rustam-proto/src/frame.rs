@@ -460,7 +460,8 @@ mod tests {
                 reason: "own session".into(),
             }),
             Message::ClaudeSession(ClaudeSession { id: "abc".into() }),
-            Message::Paste(Paste { id: 7, text: "see /tmp/p".into(), wait: true }),
+            Message::Paste(Paste { id: 7, text: "see /tmp/p".into(), wait: true, terminal: false }),
+            Message::Paste(Paste { id: 8, text: "x".into(), wait: false, terminal: true }),
             Message::Pasted(Pasted { id: 7, refused: Some("not at the input box".into()) }),
             Message::StopProcess(StopProcess { pid: 42 }),
             Message::SnapshotWraps(SnapshotWraps { lines: vec![0, 4] }),
@@ -498,7 +499,7 @@ mod tests {
 
     #[test]
     fn a_paste_is_asked_by_a_view_or_an_observer_and_answered_to_both() {
-        let ask = Message::Paste(Paste { id: 1, text: "x".into(), wait: false });
+        let ask = Message::Paste(Paste { id: 1, text: "x".into(), wait: false, terminal: false });
         assert_eq!(ask.type_number(), 33);
         assert!(ask.allowed_from(Role::View) && ask.allowed_from(Role::Observer) && !ask.allowed_from(Role::Event));
         let answer = Message::Pasted(Pasted { id: 1, refused: None });
@@ -509,7 +510,7 @@ mod tests {
         let mut frame = (body.len() as u32).to_le_bytes().to_vec();
         frame.extend(33u16.to_le_bytes());
         frame.extend(body);
-        assert_eq!(FrameParser::default().push(&frame).unwrap(), [Message::Paste(Paste { id: 3, text: "t".into(), wait: false })]);
+        assert_eq!(FrameParser::default().push(&frame).unwrap(), [Message::Paste(Paste { id: 3, text: "t".into(), wait: false, terminal: false })]);
     }
 
     #[test]

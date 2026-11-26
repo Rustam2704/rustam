@@ -72,6 +72,9 @@ impl Ui {
     /// The pastes asked during an event and not claimed by the node are the field's that has the keyboard.
     pub(super) fn claim_field_pastes(&mut self, cx: &mut Cx) {
         let holder = self.paste_holder();
+        // a field that no longer has the keyboard takes no answer: its record goes now, not with an answer that may
+        // never come (a board owner that leaves its pipe open)
+        self.pastes.waiting.retain(|_, asker| !matches!(asker, Asker::Field(h) if *h != holder));
         self.pastes.claim(cx, || Asker::Field(holder.clone()));
     }
     /// The answer to a paste goes to whoever asked it (`Askers`):
@@ -92,22 +95,36 @@ impl Ui {
     }
     /// A paste into the terminal of `session`, whose tab was left before the board was read.
     fn paste_to_left_session(&mut self, session: &str, content: Pasted, cx: &mut Cx) {
-        let text = match content {
-            Pasted::Text(text) => Some(text).filter(|t| !t.is_empty()),
-            Pasted::Files(files) => crate::term::files_path_text(&files),
+        let (text, terminal) = match content {
+            Pasted::Text(text) => (Some(text).filter(|t| !t.is_empty()), true),
+            Pasted::Files(files) => (crate::term::files_path_text(&files), false),
             Pasted::Picture { mime, bytes } => {
                 // saved on the reader's worker; its path goes to the session when it is written (`reader_wake`)
                 self.reader.save_for_terminal(session.to_owned(), mime, bytes);
                 self.reader_wake(cx);
-                None
+                (None, true)
             }
-            Pasted::Image => { self.toast_error(crate::term::PICTURE_UNREADABLE, cx); None }
-            Pasted::Empty => None,
+            Pasted::Image => { self.toast_error(crate::term::PICTURE_UNREADABLE, cx); (None, true) }
+            Pasted::Empty => (None, true),
         };
         let Some(text) = text else { return };
-        let label = self.live_targets().into_iter().find(|(_, terminal, _)| terminal == session).map(|(_, _, label)| label);
-        let Some(label) = label else { self.toast_error("The paste was not delivered: its session has ended", cx); return };
-        if let Err(why) = self.paste_to(session, &label, text, false) { self.toast_error(why, cx); }
+        self.paste_into_left_terminal(session, text, terminal, cx);
+    }
+    /// `text` for the terminal of `session`, whose tab is not shown: asked of its session (`paste_for_tab`) — `terminal`:
+    /// into the terminal as the shown node pastes a text or a picture's path (framed when the program asked for
+    /// bracketed paste, whatever program it is); otherwise into Claude Code's input box, as the node pastes files'
+    /// paths. A tab that is closed, a request not sent and a refusal are told in the paste's own words.
+    pub(super) fn paste_into_left_terminal(&mut self, session: &str, text: String, terminal: bool, cx: &mut Cx) {
+        let name = self.paste_tab_name(session);
+        if !self.live_targets().iter().any(|(_, t, _)| t == session) {
+            self.toast_error(super::conversation::paste_not_reached(&name, "its tab is closed"), cx);
+            return;
+        }
+        if let Err(why) = self.paste_for_tab(session, &name, text, terminal) { self.toast_error(why, cx); }
+    }
+    /// The name of the tab of `session` as its row shows it ("its tab" once the row is gone too).
+    pub(super) fn paste_tab_name(&self, session: &str) -> String {
+        self.model.sessions.iter().find(|s| s.terminal.as_deref() == Some(session)).map_or_else(|| "its tab".to_owned(), |s| s.name.clone())
     }
 }
 
@@ -156,6 +173,9 @@ mod tests {
     fn pastes_to(sent: &Sent, session: &str) -> Vec<String> {
         sent.borrow().iter().filter(|(s, _)| s == session).filter_map(|(_, m)| if let Message::Paste(p) = m { Some(p.text.clone()) } else { None }).collect()
     }
+    fn terminal_pastes(sent: &Sent, session: &str) -> Vec<bool> {
+        sent.borrow().iter().filter(|(s, _)| s == session).filter_map(|(_, m)| if let Message::Paste(p) = m { Some(p.terminal) } else { None }).collect()
+    }
     fn png() -> Vec<u8> {
         let mut p = tiny_skia::Pixmap::new(4, 4).unwrap();
         p.fill(tiny_skia::Color::from_rgba8(200, 30, 30, 255));
@@ -189,6 +209,27 @@ mod tests {
         assert_eq!(files.len(), 1, "the picture is saved");
         assert_eq!(pastes_to(&sent, "sample-tab")[1], crate::term::picture_path_text(&files[0]), "its path goes to the session that asked");
         assert!(pastes_to(&sent, "sample-ended").is_empty() && ui.toasts.current().is_none());
+        assert_eq!(terminal_pastes(&sent, "sample-tab"), [true, true], "both into the terminal, whatever program runs there, not Claude Code's box");
+        // copied files: their paths go to Claude Code's input box, as the shown node pastes them
+        ui.run_script(ScriptAction::SelectSession(13), &mut cx);
+        ctrl_shift_v(&mut ui, &mut cx);
+        let files = asked(&mut cx);
+        ui.run_script(ScriptAction::SelectSession(14), &mut cx);
+        ui.event(InputEvent::PasteAnswer { ticket: files.ticket, board: files.board, content: Pasted::Files(vec!["/tmp/a b".into()]) }, &mut cx);
+        assert_eq!(terminal_pastes(&sent, "sample-tab"), [true, true, false]);
+    }
+    /// A refusal of the session that asked is told in the paste's own words, with the tab's name.
+    #[test]
+    fn a_refused_paste_for_a_left_tab_is_told_in_the_pastes_words() {
+        let (mut ui, mut cx, sent) = with_term();
+        ctrl_shift_v(&mut ui, &mut cx);
+        let ask = asked(&mut cx);
+        ui.run_script(ScriptAction::SelectSession(14), &mut cx);
+        ui.event(InputEvent::PasteAnswer { ticket: ask.ticket, board: ask.board, content: Pasted::Text("hello".into()) }, &mut cx);
+        let id = sent.borrow().iter().find_map(|(s, m)| if let (true, Message::Paste(p)) = (s == "sample-tab", m) { Some(p.id) } else { None }).unwrap();
+        ui.paste_answered("sample-tab", rustam_proto::Pasted { id, refused: Some("the program has exited".into()) }, &mut cx);
+        let name = ui.paste_tab_name("sample-tab");
+        assert_eq!(ui.toasts.current().map(|(t, _)| t.to_owned()), Some(format!("The paste did not reach {name}: the program has exited")));
     }
     /// The tab that asked is shown again when its paste is read: its node takes it (not the session's input box); the
     /// session of a tab that is gone by then is told in a toast.
@@ -208,6 +249,6 @@ mod tests {
         let ask = asked(&mut cx);
         ui.pastes.waiting.insert(ask.ticket, Asker::Term("gone".into()));
         ui.event(InputEvent::PasteAnswer { ticket: ask.ticket, board: ask.board, content: Pasted::Text("x".into()) }, &mut cx);
-        assert_eq!(ui.toasts.current(), Some(("The paste was not delivered: its session has ended", true)));
+        assert_eq!(ui.toasts.current(), Some(("The paste did not reach its tab: its tab is closed", true)));
     }
 }

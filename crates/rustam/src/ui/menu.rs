@@ -1118,7 +1118,7 @@ mod tests {
     #[test]
     fn send_reference_goes_to_the_selected_or_last_live_session_even_from_the_reader() {
         let (mut r, _) = conversations("send", false, false);
-        let ask = |id: u64| Message::Paste(rustam_proto::Paste { id, text: "session conv-2".into(), wait: false });
+        let ask = |id: u64| Message::Paste(rustam_proto::Paste { id, text: "session conv-2".into(), wait: false, terminal: false });
         let dismiss = |r: &mut Rig| r.ui.toasts.dismiss(std::time::Instant::now());
         // The project page is shown: there is no current session (the original's `overview_active`).
         choose(&mut r, session_key(2), 4);
