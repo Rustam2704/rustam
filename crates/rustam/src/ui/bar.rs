@@ -766,7 +766,7 @@ mod tests {
         click(&mut ui, &mut cx, Act::Close.key());
         answer(&mut ui, &mut cx, two());
         assert!(line_count(&ui) > 0);
-        ui.focus_term = false;
+        ui.keys_off_terminal();
         let esc = InputEvent::Key { raw: 0, keysym: 0xff1b, unshifted: 0xff1b, base: 0xff1b, keypad: false, text: None, mods: crate::wl::input::Modifiers::default(), pressed: true, repeat: false };
         ui.event(esc, &mut cx);
         assert_eq!(line_count(&ui), 0);

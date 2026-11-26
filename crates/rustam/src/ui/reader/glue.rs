@@ -14,13 +14,16 @@ impl Ui {
     /// Ctrl+F, Esc and a press of the pointer. True when the event was taken.
     pub(in crate::ui) fn reader_key(&mut self, ev: &InputEvent, cx: &mut Cx) -> bool {
         if !self.reader.is_open() { return false; }
-        let focus = self.reader.focus();
+        // The reader's own parts (its find field, its composer) have the keyboard only while no other place of the window
+        // holds it (`keyboard.rs`): typing in the search's results is not the composer's.
+        let held = self.keys == super::super::Holder::Window;
+        let focus = if held { self.reader.focus() } else { Focus::Text };
         let (composing, searching) = (focus == Focus::Compose, focus == Focus::Search);
         let used = match ev {
             InputEvent::Key { keysym, unshifted, base, mods, text, pressed: true, .. } => {
                 let plain_ctrl = mods.ctrl && !mods.alt && !mods.logo;
                 if let Some(dir) = zoom_chord(&[*keysym, *unshifted, *base], *mods) { self.reader.zoom(dir); true }
-                else if plain_ctrl && !mods.shift && *unshifted == 0x66 { self.reader.focus_find() }
+                else if plain_ctrl && !mods.shift && *unshifted == 0x66 { self.give_keys(super::super::Holder::Window); self.reader.focus_find() }
                 // Ctrl+Shift+O (with Alt: open-path's menu); the key as typed or its Latin key in a layout that is not Latin.
                 else if mods.ctrl && mods.shift && !mods.logo && (*unshifted == 0x6f || *base == 0x6f) { self.reader_open_path(mods.alt); true }
                 else if composing {
@@ -426,7 +429,7 @@ impl Ui {
         // The search field keeps the scroll its text is drawn with (`caret::scroll`; 0 without the keyboard: drawn from its
         // start), so that the next layout and a press on it take the text where it is on screen.
         if let Some(px) = super::caret::scroll(&self.root, &self.laid, find_text_key(), self.state.scale120, cx) && let Some(ready) = self.reader.ready_mut() { ready.find.set_scroll(px); }
-        let free = self.dialog.is_none() && self.menu.is_none();
+        let free = self.dialog.is_none() && self.menu.is_none() && self.keys == super::super::Holder::Window;
         // The caret's place in the field's text as laid out now (`caret::ime_area`): the composer's scrolled with its text.
         let field = match (free, self.reader.open.as_ref()) {
             (true, Some(reader)) if reader.focus == Focus::Compose => Some(compose_text_key()),

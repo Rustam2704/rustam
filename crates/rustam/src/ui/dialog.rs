@@ -557,7 +557,7 @@ pub(super) fn finish(mut col: Node, key: Key, buttons: Vec<Node>, anchor: Anchor
 }
 
 impl Ui {
-    /// Open a dialog: it is modal, an open menu closes, the terminal node is told it has no keyboard (see `sync_pane_focus`).
+    /// Open a dialog: it is modal, an open menu closes, the terminal node is told it has no keyboard (see `sync_keys`).
     /// The dialog takes the keyboard, so the overview's field that had it is left and saved by its owner, as the old hub's
     /// entry saved on the leave of its focus (`project_page.rs:287`) — the same as when a popup or the search takes it.
     pub(super) fn open_dialog(&mut self, dialog: Dialog, cx: &mut Cx) {
@@ -751,8 +751,9 @@ mod tests {
     #[test]
     fn under_a_dialog_the_keys_and_the_clicks_reach_neither_the_list_nor_the_terminal() {
         let mut r = rig();
-        r.0.focus_term = true;
+        r.0.give_keys(crate::ui::Holder::Search);
         rename_prompt(&mut r);
+        let held = r.0.keys;
         let before = (r.0.state.selected_project, r.0.state.selected_session, r.0.state.projects_hidden);
         press(&mut r, 0xffc6); // F9, the window's own combination
         ctrl(&mut r, '2', false);
@@ -763,7 +764,7 @@ mod tests {
         let shown = r.0.state.selected_session;
         left_click(&mut r, x, y);
         assert_eq!(r.0.state.selected_session, shown, "a click on a row under the dimming does nothing");
-        assert!(r.0.dialog.is_some() && r.0.focus_term, "the click did not take the terminal's focus either");
+        assert!(r.0.dialog.is_some() && r.0.keys == held, "the click did not move the keyboard under the dialog either");
         r.0.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("q".into()) }, &mut r.1);
         assert_eq!(field_text(&r), "zq", "the typed letter and the paste went into the field");
     }

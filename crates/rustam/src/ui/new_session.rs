@@ -350,7 +350,7 @@ mod tests {
         click(&mut r, Key::from_text("ov-new-session"));
         assert!(matches!(r.ui.dialog, Some(Dialog::Form(_))));
         run(&mut r, "dialog-key esc");
-        r.ui.focus_term = true;
+        r.ui.give_keys(crate::ui::Holder::Terminal);
         r.ui.event(key(0x6e, Modifiers { ctrl: true, ..Modifiers::default() }), &mut r.cx);
         assert!(matches!(r.ui.dialog, Some(Dialog::Form(_))), "Ctrl+N (as in the old hub) opens it with the focus in the terminal");
         assert!(r.ui.swallowed.contains(&11), "the key was the window's: it does not go on to the terminal");

@@ -397,7 +397,7 @@ mod tests {
         assert_eq!(PathBuf::from(form(&r).text(0)), home(), "no root: the home folder");
         click(&mut r, button_key(0));
         assert!(r.ui.dialog.is_none(), "Cancel closes it");
-        r.ui.focus_term = true;
+        r.ui.give_keys(crate::ui::Holder::Terminal);
         r.ui.event(key(0x4e, Modifiers { ctrl: true, shift: true, ..Modifiers::default() }), &mut r.cx);
         assert!(matches!(r.ui.dialog, Some(Dialog::NewProject(_))), "Ctrl+Shift+N opens it with the focus in the terminal");
         assert!(r.ui.swallowed.contains(&21), "the key was the window's: it does not go on to the terminal");

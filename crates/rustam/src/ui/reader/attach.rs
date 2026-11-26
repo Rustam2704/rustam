@@ -297,7 +297,7 @@ mod tests {
         ui.run_script(ScriptAction::SelectSession(13), &mut cx);
         ui.reader.paste_dir = Some(dir.to_path_buf());
         ui.pane.as_mut().expect("the sample's session 13 has a terminal").pane.record_live();
-        ui.focus_term = true;
+        ui.give_keys(crate::ui::Holder::Terminal);
         let inputs = |ui: &Ui| ui.pane.as_ref().unwrap().pane.recorded_inputs();
         let bytes = png(80, 40);
         ui.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Picture { mime: "image/png".into(), bytes: bytes.clone() } }, &mut cx);

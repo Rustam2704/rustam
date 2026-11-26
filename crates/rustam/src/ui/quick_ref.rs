@@ -136,7 +136,7 @@ impl Ui {
         let at = Point { x: ((self.state.viewport.w - logical_px(WIDTH, scale)) / 2).max(0), y: top };
         self.close_menu();
         self.end_edit(true, cx);
-        self.search_blur(cx);
+        self.search_blur();
         self.icon_close(cx);
         self.move_close(cx);
         // The modal branch dims the window by default; this one does not (a popover).
@@ -287,7 +287,7 @@ mod tests {
     fn ctrl_shift_r_opens_the_popup_over_the_terminal_and_the_typing_goes_to_its_field() {
         let (mut r, _) = window("k2-chord");
         run(&mut r, "select-session 0");
-        r.ui.focus_term = true;
+        r.ui.give_keys(crate::ui::Holder::Terminal);
         key(&mut r, 0x52, None, Modifiers { ctrl: true, shift: true, ..Modifiers::default() });
         assert!(open(&r), "open with the terminal holding the keyboard");
         assert!(r.ui.swallowed.is_empty(), "the combination's release was taken too");
