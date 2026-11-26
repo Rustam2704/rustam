@@ -861,6 +861,8 @@ impl Ui {
         if matches!(ev, InputEvent::PointerButton { .. } | InputEvent::Wheel { .. } | InputEvent::Key { .. }) { self.touch.stop_glide(); }
         // The left button in a one-line field (its caret, its selection) is seen before anything takes it (`field_mouse.rs`).
         if self.field_mouse_event(&ev, cx) { return; }
+        // Shift+F10 and the Menu key in a one-line field: its menu at the caret, as its right button (`field_mouse.rs`).
+        if self.field_menu_key(&ev, cx) { return; }
         // An open menu takes the keyboard whole (Esc closes it) and the pointer: nothing goes through it to the terminal
         // or to the window's own key combinations. A right button outside it closes it and goes on to open the next one.
         // An open dialog takes the keyboard and the input method whole, and the pointer too (see `dialog.rs`).
