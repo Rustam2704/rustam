@@ -682,12 +682,20 @@ mod tests {
     fn list_shown(ui: &Ui) -> bool { ui.laid.get(Key::from_text("memory-list")).is_some() }
     fn tell(ui: &mut Ui, cx: &mut Cx, budget: Budget) { ui.session_event(SessionEvent::Budget(budget), cx); }
     fn row_mark_text(ui: &Ui) -> bool { ui.laid.get(session_key(5).child_text("memory")).is_some() }
+    /// The main window with a budget of 25 GB under a fence of 40 GB (the settings', not this machine's).
+    fn owns_budget(ui: &mut Ui) {
+        let limits = |m: rustam_proto::unit::MemoryLimits| rustam_proto::unit::MemoryLimits { all_high: 25 << 30, all_max: 40 << 30, ..m };
+        ui.settings.machine = limits(ui.settings.machine);
+        ui.settings.memory = limits(ui.settings.memory);
+        ui.limits_live = true;
+    }
 
     /// The strip is there while the work is at the budget or the kernel killed something since the window looked, whichever
     /// session is selected, and only then; the rows of the sessions that have consumers carry their mark meanwhile.
     #[test]
     fn the_budget_strip_and_the_row_mark_follow_the_reading() {
         let (mut ui, mut cx, _, _) = live(ProgramState::Running);
+        owns_budget(&mut ui);
         assert!(!strip_shown(&ui) && !row_mark_text(&ui));
         tell(&mut ui, &mut cx, Budget { current: 1 << 30, oom_kills: 2, ..at_limit() });
         assert!(!strip_shown(&ui), "the two kills were there before the window looked");
@@ -703,11 +711,26 @@ mod tests {
         click(&mut ui, &mut cx, Do::Dismiss.key());
         assert!(!strip_shown(&ui), "dismissed");
     }
+    /// A held child is the work at its budget even far below it; only the window that owns the budget offers a Raise.
+    #[test]
+    fn a_held_child_shows_the_strip_and_only_the_owner_of_the_budget_raises() {
+        let (mut ui, mut cx, _, _) = live(ProgramState::Running);
+        owns_budget(&mut ui);
+        let held = Budget { current: 5 << 30, held: 1, ..at_limit() };
+        tell(&mut ui, &mut cx, held);
+        assert!(strip_shown(&ui) && ui.laid.get(Do::Raise.key()).is_some());
+        click(&mut ui, &mut cx, Do::List.key());
+        assert!(ui.state.memory.consumers()[0].cap.is_some(), "the sample holds its largest");
+        ui.limits_live = false;
+        tell(&mut ui, &mut cx, held);
+        assert!(strip_shown(&ui) && ui.laid.get(Do::Raise.key()).is_none(), "not the main window: no Raise");
+    }
     /// "What uses it" opens the list under the strip, largest first; "Pause" and "Stop" go to their calls and the list shows
     /// the answers; "Raise" asks for the budget and a quarter (to half a GB) and is dimmed until it is answered.
     #[test]
     fn the_list_pauses_and_stops_and_the_raise_asks_for_a_bigger_budget() {
         let (mut ui, mut cx, _, _) = live(ProgramState::Running);
+        owns_budget(&mut ui);
         let calls: Rc<RefCell<Vec<String>>> = Rc::default();
         let (a, b, c) = (calls.clone(), calls.clone(), calls.clone());
         ui.link.hooks.budget_set = Box::new(move |limits| { a.borrow_mut().push(format!("budget {}", limits.all_high)); Ok(()) });
@@ -728,17 +751,30 @@ mod tests {
         assert_eq!(calls.borrow().last(), Some(&format!("{first} pause false")));
         assert!(!ui.state.memory.consumers()[0].frozen);
         let before = ui.state.memory.consumers().len();
+        let session = ui.state.memory.consumers()[1].unit.clone();
+        assert!(session.ends_with(".service"), "the sample's second is a whole session: {session}");
+        let calls_before = calls.borrow().len();
         click(&mut ui, &mut cx, Do::Stop(1).key());
-        assert!(calls.borrow().last().is_some_and(|s| s.ends_with(" stop")));
+        assert!(ui.state.memory.armed(&session) && calls.borrow().len() == calls_before, "the first Stop of a whole session only asks");
+        click(&mut ui, &mut cx, Do::Pause(0).key());
+        assert!(!ui.state.memory.armed(&session), "any other act takes the question back");
+        click(&mut ui, &mut cx, Do::Pause(0).key());
+        click(&mut ui, &mut cx, Do::Stop(1).key());
+        click(&mut ui, &mut cx, Do::Stop(1).key());
+        assert!(calls.borrow().last().is_some_and(|s| s.ends_with(" stop")), "the second Stop stops it");
         assert_eq!(ui.state.memory.consumers().len(), before - 1, "the stopped unit is off the list");
+        let before = ui.state.memory.consumers().len();
+        click(&mut ui, &mut cx, Do::Stop(0).key());
+        assert!(ui.state.memory.consumers().len() == before - 1 && calls.borrow().last().is_some_and(|s| s.ends_with(" stop")), "a command's scope stops at once");
         ui.link.deferred = Some(Vec::new());
         click(&mut ui, &mut cx, Do::Raise.key());
         let target = super::super::memory::raise_target(25 << 30);
         assert_eq!(calls.borrow().last(), Some(&format!("budget {target}")), "25 GB x 1.25 to half a GB");
         assert!(ui.state.memory.raising(), "on its way until BudgetSet");
         tell(&mut ui, &mut cx, at_limit());
-        click(&mut ui, &mut cx, Do::Raise.key());
-        assert_eq!(calls.borrow().iter().filter(|s| s.starts_with("budget")).count(), 1, "a dimmed button asks for nothing");
+        assert!(!strip_shown(&ui), "the budget is the new one at once: 24 GB is far from 31.5");
+        assert!(!ui.memory_do(Do::Raise, &mut cx), "no strip, no raise");
+        assert_eq!(calls.borrow().iter().filter(|s| s.starts_with("budget")).count(), 1, "a second raise asks for nothing");
         let kept = ui.link.deferred.take().unwrap();
         for event in kept { ui.session_event(event, &mut cx); }
         assert!(!ui.state.memory.raising() && !strip_shown(&ui), "raised: the strip is gone");

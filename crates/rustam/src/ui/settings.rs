@@ -34,12 +34,13 @@ const MIB: u64 = 1 << 20;
 /// The least an owner's limit may be, in GB.
 pub const MIN_GB: f64 = 1.0;
 /// The limits of the machine `machine` with the owner's budget over them: `all_gb` replaces the budget of all heavy work
-/// (zero or less: the machine's own; at least `MIN_GB`). The fence (`all_max`) is never below the budget it guards; the
-/// swap cap stays the machine's. (`session_high` is not used any more.)
+/// (zero or less: the machine's own; at least `MIN_GB`, at most the fence). The fence (`all_max`, 90% of the RAM) is
+/// never lifted: it is the machine's, whatever the owner's budget is; a budget above it is taken as the fence. The swap
+/// cap stays the machine's. (`session_high` is not used any more.)
 pub fn limits_over(machine: MemoryLimits, all_gb: f64) -> MemoryLimits {
     let bytes = |gb: f64| ((gb.max(MIN_GB) * GIB as f64) as u64) / MIB * MIB;
-    let all_high = if all_gb.is_finite() && all_gb > 0.0 { bytes(all_gb) } else { machine.all_high };
-    MemoryLimits { all_high, all_max: all_high.max(machine.all_max), ..machine }
+    let all_high = if all_gb.is_finite() && all_gb > 0.0 { bytes(all_gb).min(machine.all_max) } else { machine.all_high };
+    MemoryLimits { all_high, all_max: machine.all_max, ..machine }
 }
 /// A limit in GB as the page shows it: one decimal, cut (not rounded), so the figure is never above the limit.
 pub fn gb_text(bytes: u64) -> String { format!("{:.1}", (bytes as f64 / GIB as f64 * 10.0).floor() / 10.0) }
@@ -70,7 +71,12 @@ impl Settings {
 pub const MEMORY_TITLE: &str = "Memory for heavy work of all sessions, GB";
 /// What the field means and its default on this machine; an empty field is the default.
 pub fn memory_note(machine: &MemoryLimits) -> String {
-    format!("Commands of Claude Code sessions and whole Codex/shell sessions share it; over it they are slowed down, not killed; agents are never slowed. Default: 80% of the RAM ({} GB). At 90% of the RAM the kernel stops the largest heavy process.", gb_text(machine.all_high))
+    format!("Commands of Claude Code sessions and whole Codex/shell sessions share it. Over it the largest heavy commands are slowed down, not killed; small commands and agents are not. Default: 80% of the RAM ({} GB). The fence at 90% of the RAM ({} GB) stays, and the budget cannot be above it: there the kernel stops the largest heavy process. A value above the fence is taken as the fence.", gb_text(machine.all_high), gb_text(machine.all_max))
+}
+/// Said under the field when what it holds is above the fence: what it will be taken as. `None` when it is not above.
+pub fn over_fence(text: &str, machine: &MemoryLimits) -> Option<String> {
+    let gb = parse_gb(text).ok().flatten()?;
+    (gb * GIB as f64 > machine.all_max as f64).then(|| format!("Above the fence: it is taken as {} GB.", gb_text(machine.all_max)))
 }
 /// What the field shows for the budget in force.
 pub fn memory_shown(memory: &MemoryLimits) -> String { gb_text(memory.all_high) }
@@ -167,12 +173,16 @@ mod tests {
     }
 
     #[test]
-    fn the_fence_is_never_below_the_budget_and_nothing_is_under_one_gb() {
+    fn the_fence_is_never_lifted_and_nothing_is_under_one_gb() {
         let m = machine();
         let l = limits_over(m, 0.5);
         assert_eq!(l.all_high, GIB, "the minimum is 1 GB");
         let l = limits_over(m, 30.0);
-        assert_eq!((l.all_high, l.all_max), (30 * GIB, 30 * GIB), "the fence is never below the budget it guards");
+        assert_eq!((l.all_high, l.all_max), (m.all_max, m.all_max), "a budget above the fence is taken as the fence");
+        let l = limits_over(m, 26.0);
+        assert_eq!((l.all_high, l.all_max), (26 * GIB, m.all_max), "under the fence the budget is the owner's and the fence stays");
+        assert_eq!(over_fence("30", &m), Some("Above the fence: it is taken as 28.7 GB.".into()));
+        assert_eq!((over_fence("26", &m), over_fence("", &m), over_fence("lots", &m)), (None, None, None));
         let unknown = MemoryLimits { session_high: u64::MAX, session_swap: u64::MAX, all_high: u64::MAX, all_max: u64::MAX, all_swap: u64::MAX };
         assert_eq!(limits_over(unknown, 4.0).all_high, 4 * GIB, "a machine of unknown memory still takes the owner's value");
     }
@@ -190,7 +200,8 @@ mod tests {
     fn the_note_of_the_memory_field_names_the_machines_default() {
         let m = machine();
         assert!(memory_note(&m).contains("Default: 80% of the RAM (25.5 GB)"), "25.599 GB is shown cut, not rounded up: {}", memory_note(&m));
-        assert!(memory_note(&m).contains("agents are never slowed"));
+        assert!(memory_note(&m).contains("the largest heavy commands are slowed down, not killed; small commands and agents are not"));
+        assert!(memory_note(&m).contains("The fence at 90% of the RAM (28.7 GB) stays, and the budget cannot be above it: there the kernel stops the largest heavy process. A value above the fence is taken as the fence."), "{}", memory_note(&m));
         assert_eq!(MEMORY_TITLE, "Memory for heavy work of all sessions, GB");
         assert_eq!(memory_shown(&limits_over(m, 6.0)), "6.0");
     }

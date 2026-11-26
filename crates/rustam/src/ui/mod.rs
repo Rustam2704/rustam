@@ -427,6 +427,7 @@ impl Ui {
         // `write::access`): a test window or a copy never touches the units of the owner's sessions.
         self.limits_live = matches!(rustam_data::write::access(&places.paths, main_window), rustam_data::write::Access::Granted(rustam_data::write::Why::Owner));
         self.trash.go_live(places, main_window);
+        self.memory_sync();
         self.root = self.compose(self.work_rect(&self.laid));
     }
     /// Show a new model: rebuild only when it differs from the shown one.

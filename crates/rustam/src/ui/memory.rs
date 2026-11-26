@@ -46,15 +46,50 @@ pub struct Memories {
     raising: bool,
     /// The units whose stop is on its way (their "Stop" is dimmed until the answer).
     stopping: HashSet<String>,
+    /// The budget B of the owner (the settings'): what the heavy work is held to. Not the slice's own `memory.high`, which
+    /// the client moves above the usage while single children are held. `None`: not known, the reading's `high` is used.
+    budget: Option<u64>,
+    /// The fence (`MemoryMax` of the slice): the budget cannot be raised above it.
+    fence: Option<u64>,
+    /// This window owns the budget (the main window on the real folders): only it may raise it.
+    can_raise: bool,
+    /// The unit whose "Stop" asked "Stop the whole session?" and waits for the second click.
+    armed: Option<String>,
 }
 impl Memories {
     pub fn last(&self) -> Option<&Budget> { self.last.as_ref() }
     /// The kills the window tells: those after its first reading (or its last "Dismiss").
     pub fn kills(&self) -> u64 { self.last.map_or(0, |b| b.oom_kills.saturating_sub(self.kills_base)) }
-    pub fn at_limit(&self) -> bool { self.last.is_some_and(|b| b.at_limit()) }
+    /// The budget the window shows: B, or (not known) the reading's `high`.
+    pub fn limit(&self) -> Option<u64> { self.budget.or(self.last.and_then(|b| b.high)) }
+    /// The work is at its budget: a child is held, or the usage is within a twentieth of B.
+    pub fn at_limit(&self) -> bool {
+        let Some(b) = self.last else { return false };
+        b.held > 0 || match self.budget { Some(limit) => b.current >= limit - limit / 20, None => b.at_limit() }
+    }
+    /// B, the fence and whether this window may raise: told by the window at its start and whenever the settings change.
+    /// True when what is shown changed.
+    pub fn set_budget(&mut self, budget: Option<u64>, fence: Option<u64>, can_raise: bool) -> bool {
+        let before = self.face();
+        (self.budget, self.fence, self.can_raise) = (budget, fence, can_raise);
+        if !self.shows_strip() { self.close(); }
+        before != self.face()
+    }
+    /// What a "Raise" sets: the budget and a quarter, never above the fence; `None` where a raise is not honest (not the
+    /// window that owns the budget, no budget known, or already at the fence).
+    pub fn raise_to(&self) -> Option<u64> {
+        let (budget, fence) = (self.budget?, self.fence?);
+        (self.can_raise && budget < fence).then(|| raise_target(budget).min(fence))
+    }
+    /// "Stop" of a whole session was pressed once: the second press stops. False when it was not armed for this unit.
+    pub fn armed(&self, unit: &str) -> bool { self.armed.as_deref() == Some(unit) }
+    pub fn arm(&mut self, unit: &str) -> bool { self.armed.replace(unit.to_owned()).as_deref() != Some(unit) }
+    /// Forget the asking; true when there was one.
+    pub fn disarm(&mut self) -> bool { self.armed.take().is_some() }
     /// The strip is there: the work is at the budget, or the kernel killed something since the window looked.
     pub fn shows_strip(&self) -> bool { self.at_limit() || self.kills() > 0 }
     pub fn open(&self) -> bool { self.open }
+    fn close(&mut self) { self.open = false; self.armed = None; }
     pub fn consumers(&self) -> &[Consumer] { &self.consumers }
     /// The consumers are read (the window asks when the list is open or the work is at the budget; else it keeps none).
     pub fn wants_consumers(&self) -> bool { self.open || self.at_limit() }
@@ -63,34 +98,38 @@ impl Memories {
     /// Keep a reading; true when what is shown of it changed. The first one is where the kills are counted from
     /// (`first_base`: the kills of that reading, or what the script gives).
     pub fn set(&mut self, budget: Budget, first_base: u64) -> bool {
-        let before = (self.last.map(face), self.shows_strip());
+        let before = self.face();
         if self.last.is_none() { self.kills_base = first_base; }
         self.last = Some(budget);
-        if !self.shows_strip() { self.open = false; }
-        before != (self.last.map(face), self.shows_strip())
+        if !self.shows_strip() { self.close(); }
+        before != self.face()
     }
     /// "Dismiss": the kills told so far are not told again. True when that changed the picture.
     pub fn dismiss(&mut self) -> bool {
         let Some(budget) = self.last else { return false };
         if self.kills() == 0 { return false; }
         self.kills_base = budget.oom_kills;
-        if !self.shows_strip() { self.open = false; }
+        if !self.shows_strip() { self.close(); }
         true
     }
-    /// Open or close the list; true when it changed (it opens only under the strip).
+    /// Open or close the list; true when it changed (it opens only under the strip). Closing it takes the asking back.
     pub fn toggle_open(&mut self) -> bool {
         if !self.open && !self.shows_strip() { return false; }
-        self.open = !self.open;
+        if self.open { self.close(); } else { self.open = true; }
         true
     }
-    /// Keep the consumers; true when they changed.
-    pub fn set_consumers(&mut self, list: Vec<Consumer>) -> bool { if self.consumers == list { false } else { self.consumers = list; true } }
+    /// Keep the consumers; true when they changed. A unit that is not in the new reading is not asked about any more.
+    pub fn set_consumers(&mut self, list: Vec<Consumer>) -> bool {
+        if self.armed.as_ref().is_some_and(|unit| !list.iter().any(|c| &c.unit == unit)) { self.armed = None; }
+        if self.consumers == list { false } else { self.consumers = list; true }
+    }
     /// A unit's stop went out (`true`) or was answered (`false`; a stop that worked takes the unit off the list too).
     pub fn stopping(&mut self, unit: &str, on: bool, gone: bool) -> bool {
         let before = self.consumers.len();
         if on { return self.stopping.insert(unit.to_owned()); }
         let was = self.stopping.remove(unit);
         if gone { self.consumers.retain(|c| c.unit != unit); }
+        if self.armed(unit) { self.armed = None; }
         was || self.consumers.len() != before
     }
     /// What the sessions' rows show: the memory the heavy work of `session` holds, while the work is at the budget.
@@ -103,25 +142,37 @@ impl Memories {
     /// The strip with its list (when open), at the top of the work column. `name`: a session's name by its id.
     pub fn panel(&self, name: impl Fn(&str) -> Option<String>) -> Option<Node> { panel(self, &name) }
     pub fn forget_session(&mut self, session: &str) { self.consumers.retain(|c| c.session.as_deref() != Some(session)); }
+    /// What the window shows of the reading and the budget: two states with the same face are the same picture.
+    fn face(&self) -> Option<Face> {
+        let b = self.last?;
+        Some(Face { current: tenths(b.current), limit: self.limit().map(tenths), swap: tenths(b.swap), swap_max: b.swap_max.map(tenths),
+            stall: if b.stall_pct < 1.0 { 0 } else { b.stall_pct.round() as u32 }, kills: self.kills(), held: b.held, at_limit: self.at_limit(), strip: self.shows_strip(),
+            raise: self.raise_to().map(tenths) })
+    }
 }
-/// What the window shows of a reading: two readings with the same face are the same picture.
-fn face(b: Budget) -> (u64, Option<u64>, u64, Option<u64>, u32, u64, bool) {
-    (tenths(b.current), b.high.map(tenths), tenths(b.swap), b.swap_max.map(tenths), if b.stall_pct < 1.0 { 0 } else { b.stall_pct.round() as u32 }, b.oom_kills, b.at_limit())
-}
+#[derive(PartialEq)]
+struct Face { current: u64, limit: Option<u64>, swap: u64, swap_max: Option<u64>, stall: u32, kills: u64, held: u32, at_limit: bool, strip: bool, raise: Option<u64> }
 
-/// The words of the strip; `None` when there is no strip.
-pub fn words(b: &Budget, kills: u64) -> Option<String> {
-    let killed = match kills { 0 => String::new(), 1 => " · the kernel killed 1 heavy process".into(), n => format!(" · the kernel killed {n} heavy processes") };
-    if b.at_limit() {
-        let mut line = format!("rustam memory budget reached: {} of {} GB", gb(b.current), gb(b.high?));
+/// `1 heavy command held` / `3 heavy commands held`.
+fn held_words(n: u32) -> String { if n == 1 { "1 heavy command held".into() } else { format!("{n} heavy commands held") } }
+/// The words of the strip; `None` when there is no strip. The first line is the facts (the budget B, never the slice's own
+/// limit); what they mean follows after " — " and rides the buttons' line. The kills are the Dismiss button's.
+pub fn words(m: &Memories) -> Option<String> {
+    let b = m.last()?;
+    if m.at_limit() {
+        let mut line = match m.limit() { Some(limit) => format!("rustam memory budget reached: {} of {} GB", gb(b.current), gb(limit)), None => format!("rustam memory budget reached: {} GB", gb(b.current)) };
+        // who is held comes right after the budget: a narrow area cuts the end of the line, and this is what changed
+        if b.held > 0 { line.push_str(&format!(" · {}", held_words(b.held))); }
         if b.swap > 0 {
             match b.swap_max { Some(max) => line.push_str(&format!(" · swap {} of {} GB", gb(b.swap), gb(max))), None => line.push_str(&format!(" · swap {} GB", gb(b.swap))) }
         }
         if b.stall_pct >= 1.0 { line.push_str(&format!(" · slowed {}%", b.stall_pct.round())); }
-        return Some(format!("{line}{killed} — heavy commands are throttled, agents are not"));
+        return Some(format!("{line} — the largest commands are slowed, the rest are not"));
     }
+    let kills = m.kills();
     if kills == 0 { return None; }
-    Some(match b.high { Some(high) => format!("rustam memory: {} of {} GB{killed}", gb(b.current), gb(high)), None => format!("rustam memory: {} GB{killed}", gb(b.current)) })
+    let line = match m.limit() { Some(limit) => format!("rustam memory: {} of {} GB", gb(b.current), gb(limit)), None => format!("rustam memory: {} GB", gb(b.current)) };
+    Some(format!("{line} — the kernel stopped {}", if kills == 1 { "1 heavy process".to_owned() } else { format!("{kills} heavy processes") }))
 }
 const AMBER: rustam_tree::Color = rustam_tree::Color { r: 240, g: 176, b: 64, a: 255 };
 /// The row with its mark in place of its time: `▲ 3.2 GB`.
@@ -154,18 +205,21 @@ impl Do {
 /// The buttons of the strip, each with whether it is dimmed (a raise on its way dims it).
 fn buttons(m: &Memories) -> Vec<(Do, String, bool)> {
     let mut out = Vec::new();
-    if let Some(b) = m.last() && b.at_limit() && let Some(high) = b.high { out.push((Do::Raise, format!("Raise to {} GB", half_gb(raise_target(high))), m.raising())); }
+    if m.at_limit() && let Some(target) = m.raise_to() { out.push((Do::Raise, format!("Raise to {} GB", half_gb(target)), m.raising())); }
     out.push((Do::List, "What uses it".into(), false));
-    if m.kills() > 0 { out.push((Do::Dismiss, "Dismiss".into(), false)); }
+    match m.kills() { 0 => {} 1 => out.push((Do::Dismiss, "Dismiss 1 kill".into(), false)), n => out.push((Do::Dismiss, format!("Dismiss {n} kills"), false)) }
     out
 }
-/// The words of a consumer's line: session · command · memory · swap · paused.
+/// The words of a consumer's line: session · command · memory · swap · paused · held at its cap.
 pub fn consumer_words(c: &Consumer, session: &str) -> String {
     let mut line = format!("{session} · {} · {} GB", c.command, gb(c.current));
     if c.swap > 0 { line.push_str(&format!(" · swap {} GB", gb(c.swap))); }
     if c.frozen { line.push_str(" · paused"); }
+    if let Some(cap) = c.cap { line.push_str(&format!(" · held at {} GB", gb(cap))); }
     line
 }
+/// A whole Codex or shell session (a service unit): its Stop asks first.
+fn is_session_unit(unit: &str) -> bool { unit.ends_with(".service") }
 /// Consumers shown at most; the rest are counted.
 const LIST_MAX: usize = 8;
 const LINE_H: f32 = 26.0;
@@ -179,8 +233,7 @@ fn button(act: Do, label: &str, dim: bool) -> Node {
     if dim { dimmed(b) } else { b }
 }
 fn panel(m: &Memories, name: &dyn Fn(&str) -> Option<String>) -> Option<Node> {
-    let budget = m.last()?;
-    let words = words(budget, m.kills())?;
+    let words = words(m)?;
     let mut strip = Node::new(Key::from_text("memory-strip"), Kind::Col);
     strip.size.w = fill(); strip.size.h = fixed(STRIP_H);
     strip.flex = Flex { gap: 4.0, ..Flex::default() };
@@ -239,11 +292,12 @@ fn list(m: &Memories, name: &dyn Fn(&str) -> Option<String>) -> Node {
         let mut row = Node::new(Key::from_text("memory-consumer").child_number(i as u64), Kind::Row);
         row.size.w = fill(); row.size.h = fixed(LINE_H);
         row.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
-        let mut label = text(Key::from_text("memory-consumer-words").child_number(i as u64), words.clone(), TEXT, 12.0, true);
+        let mut label = text(Key::from_text("memory-consumer-words").child_number(i as u64), words.clone(), if c.cap.is_some() { AMBER } else { TEXT }, 12.0, true);
         label.size.w = fill(); label.size.h = fixed(18.0);
         label.behave.tooltip = Some(words);
         let stopping = m.stopping.contains(&c.unit);
-        row.children = vec![label, button(Do::Pause(i), if c.frozen { "Resume" } else { "Pause" }, stopping), button(Do::Stop(i), "Stop", stopping)];
+        let stop = if m.armed(&c.unit) { "Stop the whole session?" } else { "Stop" };
+        row.children = vec![label, button(Do::Pause(i), if c.frozen { "Resume" } else { "Pause" }, stopping), button(Do::Stop(i), stop, stopping)];
         list.children.push(row);
         height += LINE_H;
     }
@@ -272,24 +326,28 @@ pub fn process_suffix((rss, swap): (u64, u64)) -> String {
 }
 
 /// The sample's heavy work (the window without sessions answers "What uses it" with it): a command of a Claude Code session
-/// and a whole Codex session, and two more.
-pub fn stand_consumers(ids: &[String]) -> Vec<Consumer> {
+/// and a whole Codex session, and two more; the `held` largest carry a cap of their own (the sample's: three quarters of
+/// what they hold).
+pub fn stand_consumers(ids: &[String], held: u32) -> Vec<Consumer> {
     let gib = |tenths: u64| tenths * (1u64 << 30) / 10;
     let session = |i: usize| ids.get(i).or(ids.first()).cloned();
     let one = |unit: String, i: usize, command: &str, current: u64, swap: u64| Consumer { unit, session: session(i), command: command.into(), current: gib(current), swap: gib(swap), frozen: false, cap: None };
-    vec![
+    let mut list = vec![
         one("rustam-w-sample0000001-4101.scope".into(), 0, "cargo build --release -p rustam", 112, 11),
         one("rustam-s-sample0000002.service".into(), 1, "codex --model gpt-5", 66, 0),
         one("rustam-w-sample0000003-4207.scope".into(), 0, "python3 train.py --epochs 40", 32, 0),
         one("rustam-w-sample0000004-4310.scope".into(), 2, "node server.js", 4, 0),
-    ]
+    ];
+    for c in list.iter_mut().take(held as usize) { c.cap = Some(c.current / 4 * 3); }
+    list
 }
 
 /// The script's steps (`budget-state`, `budget-raise`, `budget-list`, `budget-pause`, `budget-stop`, `budget-dismiss`).
 #[derive(Clone, Debug)]
-pub enum Step { State(Budget), Do(Do) }
-/// `budget-state <current-gb> <high-gb> [swap-gb] [stall-pct] [kills=N]`: the reading the window is told (its swap limit, when
-/// it holds swap, is 28.4 GB; the kills count from none).
+pub enum Step { State(Budget, u64), Do(Do) }
+/// `budget-state <current-gb> <high-gb> [swap-gb] [stall-pct] [kills=N] [held=N] [budget=GB]`: the reading the window is told
+/// (its swap limit, when it holds swap, is 28.4 GB; the kills count from none; `held` children are held; the budget B the
+/// window shows is `budget`, without it the `high` argument).
 pub fn parse_step(part: &str) -> Option<Result<Step, String>> {
     let words: Vec<&str> = part.split_whitespace().collect();
     let (first, rest) = words.split_first()?;
@@ -311,13 +369,16 @@ fn parse_state(args: &[&str]) -> Result<Step, String> {
     let [current, high, rest @ ..] = args else { return Err("budget-state requires <current-gb> <high-gb>".into()) };
     let mut state = Budget { current: bytes(num(current)?), high: Some(bytes(num(high)?)), ..Budget::default() };
     let mut numbers = Vec::new();
+    let mut budget = bytes(num(high)?);
     for arg in rest {
         if let Some(n) = arg.strip_prefix("kills=") { state.oom_kills = n.parse().map_err(|_| format!("invalid kills: {n}"))?; }
+        else if let Some(n) = arg.strip_prefix("held=") { state.held = n.parse().map_err(|_| format!("invalid held: {n}"))?; }
+        else if let Some(n) = arg.strip_prefix("budget=") { budget = bytes(num(n)?); }
         else { numbers.push(num(arg)?); }
     }
     if let Some(swap) = numbers.first() { state.swap = bytes(*swap); if state.swap > 0 { state.swap_max = Some(bytes(28.4)); } }
     if let Some(stall) = numbers.get(1) { state.stall_pct = *stall as f32; }
-    Ok(Step::State(state))
+    Ok(Step::State(state, budget))
 }
 
 impl Ui {
@@ -335,13 +396,25 @@ impl Ui {
     fn memory_sample(&mut self) {
         if self.budget_sessions().is_some() || !self.state.memory.wants_consumers() || !self.state.memory.consumers().is_empty() { return; }
         let ids: Vec<String> = self.model.sessions.iter().filter_map(|s| s.terminal.clone()).collect();
-        self.state.memory.set_consumers(stand_consumers(&ids));
+        let held = self.state.memory.last().map_or(0, |b| b.held);
+        self.state.memory.set_consumers(stand_consumers(&ids, held));
     }
-    /// A reading of the budget from the client (or the script's, counted from no kills): the view changes when what is shown
-    /// did. True when it did.
-    pub(super) fn memory_told(&mut self, budget: Budget, script: bool) -> bool {
-        let first = if script { 0 } else { budget.oom_kills };
-        let shown = self.state.memory.set(budget, first);
+    /// The window's budget B (the settings'), its fence, and whether this window owns the budget (`limits_live`: only the main
+    /// window on the real folders; any other cannot reach the main window's brake, so it offers no Raise). Told at the
+    /// start, when the settings change and with every reading. True when what is shown changed.
+    pub(super) fn memory_sync(&mut self) -> bool {
+        let limits = self.settings.memory;
+        self.state.memory.set_budget(Some(limits.all_high), Some(limits.all_max), self.limits_live)
+    }
+    /// A reading of the budget from the client (or the script's, counted from no kills and with the budget `script_limit`):
+    /// the view changes when what is shown did. True when it did.
+    pub(super) fn memory_told(&mut self, budget: Budget, script: Option<u64>) -> bool {
+        let first = if script.is_some() { 0 } else { budget.oom_kills };
+        let synced = match script {
+            Some(limit) => self.state.memory.set_budget(Some(limit), Some(self.settings.memory.all_max), self.limits_live),
+            None => self.memory_sync(),
+        };
+        let shown = self.state.memory.set(budget, first) | synced;
         self.memory_sample();
         let read = self.memory_read();
         shown | read
@@ -354,20 +427,30 @@ impl Ui {
     /// Run one act on the strip or the list, when it is offered now and not dimmed.
     pub(super) fn memory_do(&mut self, act: Do, cx: &mut Cx) -> bool {
         if !self.state.memory.shows_strip() { return false; }
+        // Any act but a Stop takes back the question "Stop the whole session?"; a Stop decides it itself.
+        let disarmed = !matches!(act, Do::Stop(_)) && self.state.memory.disarm();
+        self.memory_act(act, cx) | disarmed
+    }
+    fn memory_act(&mut self, act: Do, cx: &mut Cx) -> bool {
         match act {
             Do::List => { let changed = self.state.memory.toggle_open(); self.memory_sample(); self.memory_read(); changed }
             Do::Dismiss => self.state.memory.dismiss(),
             Do::Raise => {
                 if !buttons(&self.state.memory).into_iter().any(|(a, _, dim)| a == Do::Raise && !dim) { return false; }
-                let Some(high) = self.state.memory.last().and_then(|b| b.high) else { return false };
+                let Some(target) = self.state.memory.raise_to() else { return false };
                 self.state.memory.set_raising(true);
-                if let Err(why) = self.raise_budget(raise_target(high) as f64 / GB, cx) { self.state.memory.set_raising(false); self.toast_error(format!("Could not raise the memory budget: {why}"), cx); }
+                if let Err(why) = self.raise_budget(target as f64 / GB, cx) { self.state.memory.set_raising(false); self.toast_error(format!("Could not raise the memory budget: {why}"), cx); }
                 true
             }
             Do::Pause(i) | Do::Stop(i) => {
                 let Some(consumer) = self.state.memory.consumers().get(i).cloned() else { return false };
                 if self.state.memory.stopping.contains(&consumer.unit) { return false; }
-                if matches!(act, Do::Stop(_)) { return self.memory_stop(&consumer.unit, cx); }
+                if matches!(act, Do::Stop(_)) {
+                    // A whole session asks first: the first press arms the button, the second stops.
+                    if is_session_unit(&consumer.unit) && !self.state.memory.armed(&consumer.unit) { return self.state.memory.arm(&consumer.unit); }
+                    let disarmed = self.state.memory.disarm();
+                    return self.memory_stop(&consumer.unit, cx) | disarmed;
+                }
                 let on = !consumer.frozen;
                 let result = match self.budget_sessions() {
                     Some(sessions) => sessions.pause_unit(&consumer.unit, on).map(|()| Some(sessions.consumers())),
@@ -421,7 +504,7 @@ impl Ui {
     pub(super) fn script_memory(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {
         let changed = match step {
             Step::Do(act) => self.memory_do(act, cx),
-            Step::State(budget) => self.memory_told(budget, true),
+            Step::State(budget, limit) => self.memory_told(budget, Some(limit)),
         };
         if changed { self.rebuild(cx) } else { (0, 0) }
     }
@@ -434,21 +517,64 @@ mod tests {
     fn at(current: f64, high: f64) -> Budget { Budget { current: (current * GB) as u64, high: Some((high * GB) as u64), ..Budget::default() } }
     fn consumer(unit: &str, session: &str, current: f64) -> Consumer { Consumer { unit: unit.into(), session: Some(session.into()), command: "cargo test".into(), current: (current * GB) as u64, swap: 0, frozen: false, cap: None } }
 
+    /// The window's state: the reading `b`, the budget B the settings give (`high` of the reading when not told), the kills
+    /// since the first reading.
+    fn mem(b: Budget, kills: u64) -> Memories {
+        let mut m = Memories::default();
+        m.set(Budget { oom_kills: kills, ..b }, 0);
+        m
+    }
+    /// The main window with a budget of `budget` GB under a fence of `fence` GB.
+    fn owner(b: Budget, budget: f64, fence: f64) -> Memories {
+        let mut m = mem(b, 0);
+        m.set_budget(Some((budget * GB) as u64), Some((fence * GB) as u64), true);
+        m
+    }
+
     #[test]
     fn the_words_of_the_strip() {
-        assert_eq!(words(&at(5.0, 24.5), 0), None, "far from the budget: no strip");
+        assert_eq!(words(&mem(at(5.0, 24.5), 0)), None, "far from the budget: no strip");
         let limit = Budget { swap: (3.0 * GB) as u64, swap_max: Some((28.4 * GB) as u64), stall_pct: 40.0, ..at(24.1, 24.5) };
-        assert_eq!(words(&limit, 0).unwrap(), "rustam memory budget reached: 24.1 of 24.5 GB · swap 3.0 of 28.4 GB · slowed 40% — heavy commands are throttled, agents are not");
-        assert_eq!(words(&at(24.1, 24.5), 0).unwrap(), "rustam memory budget reached: 24.1 of 24.5 GB — heavy commands are throttled, agents are not", "no swap and no slowing: neither is said");
-        assert!(words(&at(24.1, 24.5), 1).unwrap().contains("the kernel killed 1 heavy process —"));
-        assert_eq!(words(&at(1.0, 24.5), 2).unwrap(), "rustam memory: 1.0 of 24.5 GB · the kernel killed 2 heavy processes");
+        assert_eq!(words(&mem(limit, 0)).unwrap(), "rustam memory budget reached: 24.1 of 24.5 GB · swap 3.0 of 28.4 GB · slowed 40% — the largest commands are slowed, the rest are not");
+        assert_eq!(words(&mem(at(24.1, 24.5), 0)).unwrap(), "rustam memory budget reached: 24.1 of 24.5 GB — the largest commands are slowed, the rest are not", "no swap and no slowing: neither is said");
+        assert_eq!(words(&mem(at(24.1, 24.5), 1)).unwrap(), words(&mem(at(24.1, 24.5), 0)).unwrap(), "the kills are the Dismiss button's, not the first line's");
+        assert_eq!(words(&mem(at(1.0, 24.5), 2)).unwrap(), "rustam memory: 1.0 of 24.5 GB — the kernel stopped 2 heavy processes");
+        assert_eq!(words(&mem(at(1.0, 24.5), 1)).unwrap(), "rustam memory: 1.0 of 24.5 GB — the kernel stopped 1 heavy process");
+    }
+    #[test]
+    fn the_strip_shows_the_owners_budget_not_the_slices_limit_and_tells_who_is_held() {
+        // The slice's own `memory.high` (25 GB here) was moved above the usage; the budget is B = 20 GB.
+        let held = Budget { held: 2, ..at(21.0, 25.0) };
+        let m = owner(held, 20.0, 28.0);
+        assert!(m.at_limit());
+        assert_eq!(words(&m).unwrap(), "rustam memory budget reached: 21.0 of 20.0 GB · 2 heavy commands held — the largest commands are slowed, the rest are not");
+        let one = owner(Budget { held: 1, ..at(5.0, 25.0) }, 20.0, 28.0);
+        assert!(one.at_limit(), "a child held is the work at its budget, whatever the usage");
+        assert!(words(&one).unwrap().contains("5.0 of 20.0 GB · 1 heavy command held —"), "{:?}", words(&one));
+        assert!(!owner(at(18.9, 25.0), 20.0, 28.0).at_limit(), "under B - B/20 and none held: not at the budget");
+        assert!(owner(at(19.0, 25.0), 20.0, 28.0).at_limit(), "within a twentieth of B");
+        assert!(!owner(at(24.1, 25.0), 30.0, 32.0).at_limit(), "B, not the slice's high, is the budget");
+        assert!(mem(at(24.1, 24.5), 0).at_limit(), "no B known: the reading's high");
+        assert_eq!(held_words(1), "1 heavy command held");
     }
     #[test]
     fn the_raise_is_the_budget_and_a_quarter_to_half_a_gb_and_always_more() {
         assert_eq!(half_gb(raise_target((24.5 * GB) as u64)), "30.5");
         assert_eq!(half_gb(raise_target(20 * (1 << 30))), "25");
         assert_eq!(half_gb(raise_target(1 << 30)), "1.5", "a small budget still grows");
-        assert_eq!(buttons(&{ let mut m = Memories::default(); m.set(at(24.1, 24.5), 0); m })[0].1, "Raise to 30.5 GB");
+        assert_eq!(buttons(&owner(at(24.1, 24.5), 24.5, 40.0))[0].1, "Raise to 30.5 GB");
+    }
+    #[test]
+    fn a_raise_is_offered_only_to_the_window_that_owns_the_budget_and_never_over_the_fence() {
+        let mut m = owner(at(24.1, 24.5), 24.5, 28.0);
+        assert_eq!(buttons(&m)[0].1, "Raise to 28 GB", "30.5 GB is cut at the fence");
+        assert_eq!(m.raise_to(), Some(28 << 30));
+        m.set_budget(Some((24.5 * GB) as u64), Some((28.0 * GB) as u64), false);
+        assert_eq!(m.raise_to(), None);
+        assert!(buttons(&m).iter().all(|b| b.0 != Do::Raise), "a window that does not own the budget has no Raise");
+        let at_fence = owner(at(27.0, 28.0), 28.0, 28.0);
+        assert!(at_fence.at_limit() && buttons(&at_fence).iter().all(|b| b.0 != Do::Raise), "at the fence there is nothing to raise to");
+        assert!(buttons(&mem(at(24.1, 24.5), 0)).iter().all(|b| b.0 != Do::Raise), "no budget told: no honest raise");
     }
     #[test]
     fn kills_count_from_the_first_reading_and_dismiss_moves_the_start() {
@@ -460,7 +586,31 @@ mod tests {
         assert!(m.dismiss() && !m.shows_strip());
         assert!(!m.dismiss());
         m.set(Budget { oom_kills: 4, ..at(24.1, 24.5) }, 0);
+        m.set_budget(Some((24.5 * GB) as u64), Some((28.0 * GB) as u64), true);
         assert_eq!(buttons(&m).iter().map(|b| b.0).collect::<Vec<_>>(), [Do::Raise, Do::List], "no kills: no Dismiss");
+        m.set(Budget { oom_kills: 5, ..at(24.1, 24.5) }, 0);
+        assert_eq!(buttons(&m).last().unwrap().1, "Dismiss 1 kill");
+        m.set(Budget { oom_kills: 7, ..at(24.1, 24.5) }, 0);
+        assert_eq!(buttons(&m).last().unwrap().1, "Dismiss 3 kills");
+    }
+    #[test]
+    fn a_whole_sessions_stop_asks_first_and_anything_else_takes_the_question_back() {
+        let mut m = mem(at(24.1, 24.5), 0);
+        m.toggle_open();
+        m.set_consumers(vec![consumer("rustam-s-x.service", "s1", 3.0), consumer("rustam-w-y-1.scope", "s1", 1.0)]);
+        assert!(!m.armed("rustam-s-x.service"));
+        assert!(m.arm("rustam-s-x.service") && m.armed("rustam-s-x.service"));
+        assert!(!m.arm("rustam-s-x.service"), "asking again changes nothing");
+        assert!(m.disarm() && !m.disarm());
+        m.arm("rustam-s-x.service");
+        m.set_consumers(vec![consumer("rustam-s-x.service", "s1", 2.9), consumer("rustam-w-y-1.scope", "s1", 1.0)]);
+        assert!(m.armed("rustam-s-x.service"), "a new reading that still has the unit keeps the question");
+        m.set_consumers(vec![consumer("rustam-w-y-1.scope", "s1", 1.0)]);
+        assert!(!m.armed("rustam-s-x.service"), "the unit is gone from the reading");
+        m.set_consumers(vec![consumer("rustam-s-x.service", "s1", 3.0)]);
+        m.arm("rustam-s-x.service");
+        assert!(m.toggle_open() && !m.armed("rustam-s-x.service"), "closing the list takes the question back");
+        assert!(is_session_unit("rustam-s-x.service") && !is_session_unit("rustam-w-y-1.scope"));
     }
     #[test]
     fn a_reading_that_shows_the_same_is_not_a_change() {
@@ -498,11 +648,22 @@ mod tests {
         let c = Consumer { swap: (1.1 * GB) as u64, frozen: true, ..consumer("a", "s1", 3.2) };
         assert_eq!(consumer_words(&c, "Fix build"), "Fix build · cargo test · 3.2 GB · swap 1.1 GB · paused");
         assert_eq!(consumer_words(&consumer("a", "s1", 3.2), "x"), "x · cargo test · 3.2 GB");
+        let held = Consumer { cap: Some((9.0 * GB) as u64), ..consumer("a", "s1", 11.2) };
+        assert_eq!(consumer_words(&held, "x"), "x · cargo test · 11.2 GB · held at 9.0 GB");
+    }
+    #[test]
+    fn the_sample_holds_its_largest_first() {
+        let list = stand_consumers(&["a".into()], 2);
+        assert_eq!(list.iter().map(|c| c.cap.is_some()).collect::<Vec<_>>(), [true, true, false, false]);
+        assert!(stand_consumers(&["a".into()], 0).iter().all(|c| c.cap.is_none()));
     }
     #[test]
     fn the_steps_parse() {
-        let Some(Ok(Step::State(s))) = parse_step("budget-state 24.1 24.5 3.0 40 kills=2") else { panic!() };
-        assert_eq!((gb(s.current), gb(s.high.unwrap()), gb(s.swap), s.stall_pct, s.oom_kills), ("24.1".into(), "24.5".into(), "3.0".into(), 40.0, 2));
+        let Some(Ok(Step::State(s, b))) = parse_step("budget-state 24.1 24.5 3.0 40 kills=2") else { panic!() };
+        assert_eq!((gb(s.current), gb(s.high.unwrap()), gb(s.swap), s.stall_pct, s.oom_kills, s.held, gb(b)), ("24.1".into(), "24.5".into(), "3.0".into(), 40.0, 2, 0, "24.5".into()), "without budget= B is the high argument");
+        let Some(Ok(Step::State(s, b))) = parse_step("budget-state 24.1 30 3.0 40 held=2 budget=20 kills=1") else { panic!() };
+        assert_eq!((s.held, s.oom_kills, gb(b), gb(s.high.unwrap())), (2, 1, "20.0".into(), "30.0".into()));
+        assert!(matches!(parse_step("budget-state 1 2 held=x"), Some(Err(_))));
         assert!(matches!(parse_step("budget-list"), Some(Ok(Step::Do(Do::List)))));
         assert!(matches!(parse_step("budget-pause 1"), Some(Ok(Step::Do(Do::Pause(1))))));
         assert!(matches!(parse_step("budget-stop x"), Some(Err(_))));

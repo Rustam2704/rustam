@@ -1265,7 +1265,7 @@ impl Ui {
                 if let Err(why) = result { eprintln!("rustam: memory budget: {why}"); out.toast = Some(format!("Could not set the memory budget: {why}")); }
             }
             // The work slice's reading: the strip, the list and the rows' marks change when what they show did.
-            SessionEvent::Budget(budget) => out.changed |= self.memory_told(*budget, false),
+            SessionEvent::Budget(budget) => out.changed |= self.memory_told(*budget, None),
             // The row goes away with the model; a tab of the file becomes a dead one, with what the journal knows of it.
             SessionEvent::Alive(id, alive) => { out.changed = true; if let Some(why) = self.bar_alive(id, alive.clone()) { out.toast = Some(why); } }
             SessionEvent::Removed(id, last) => {

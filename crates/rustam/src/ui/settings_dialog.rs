@@ -223,6 +223,10 @@ impl Page {
     pub fn memory_problem(&self) -> Option<&'static str> {
         parse_gb(&self.prompts.0.get(MEMORY_AT)?.text()).err()
     }
+    /// What the memory field says when its number is above the fence: what it will be taken as.
+    pub fn memory_over_fence(&self) -> Option<String> {
+        super::settings::over_fence(&self.prompts.0.get(MEMORY_AT)?.text(), &self.machine)
+    }
     /// The field that has the keyboard, on the page itself (not its question or the restore chooser).
     pub fn field_focus(&self) -> Option<usize> {
         let k = self.focus.checked_sub(FOCUS_FIELD)?;
@@ -311,6 +315,7 @@ pub fn content(page: &Page) -> Vec<Node> {
     out.push(super::dialog::text_box(super::dialog::field_n_key(k), page.field_focus() == Some(k), &page.prompts.0[k]));
     out.push(wrapped(key.child_text("memory-note").child_number(0), &memory_note(&page.machine), 12.0));
     if let Some(problem) = page.memory_problem() { out.push(wrapped(key.child_text("memory-problem").child_number(0), problem, 12.0)); }
+    if let Some(over) = page.memory_over_fence() { out.push(wrapped(key.child_text("memory-fence").child_number(0), &over, 12.0)); }
     // The section "Prompts": each prompt's title, its field of lines, what its labels stand for, "Reset to default".
     out.push(text(key.child_text("group-prompts"), "Prompts", MUTED, 12.0, false));
     for (k, prompt) in Prompt::ALL.iter().enumerate() {
@@ -398,6 +403,12 @@ impl super::Ui {
         // what was typed is the page's new start: a second keep compares against it
         page.memory_opened = memory.clone();
         self.keep_memory(memory, opened, cx);
+        // the field shows the value in force: a number above the fence is the fence now
+        let shown = memory_shown(&self.settings.memory);
+        if let Some(Dialog::Settings(page)) = self.dialog.as_mut() && page.memory_over_fence().is_some() {
+            page.prompts.0[MEMORY_AT].set_text(&shown);
+            page.memory_opened = page.prompts.split().1;
+        }
         self.rebuild(cx);
     }
     /// The memory field's `texts` (one), against `opened`, the texts the page had: a field left as it was keeps its value
@@ -415,6 +426,7 @@ impl super::Ui {
     pub(super) fn set_memory_gb(&mut self, gb: f64, cx: &mut crate::app::Cx) {
         self.settings.memory_gb = gb;
         self.settings.memory = limits_over(self.settings.machine, gb);
+        self.memory_sync();
         if self.data.is_some() && self.registry.why_off().is_none() {
             let path = self.places.paths.config.join("config.toml");
             if let Err(why) = rustam_data::store::projects::save_memory(&path, 0.0, gb) { self.toast_error(format!("Could not save the memory budget: {why}"), cx); }
@@ -889,6 +901,8 @@ mod tests {
         assert!(ui.dialog.is_none(), "Space on Close closed the page");
     }
     const GIB: u64 = 1 << 30;
+    /// The limits whose budget is the machine's fence.
+    fn machine_fence(machine: MemoryLimits) -> MemoryLimits { MemoryLimits { all_high: machine.all_max, ..machine } }
     fn memory_rig() -> (Ui, Cx) {
         let (mut ui, cx) = rig(granted());
         ui.settings = Settings::from_config_on(&rustam_data::store::projects::Config::default(), MemoryLimits::for_machine(32 * GIB, 8 * GIB));
@@ -927,11 +941,12 @@ mod tests {
         assert_eq!(ui.limits_asked, vec![Some(ui.settings.memory)], "the budget of the slice");        assert_eq!(ui.settings.memory.all_high, 22 * GIB);
         ui.run_script(parse_script("settings-memory 22").unwrap().remove(0), &mut cx);
         assert_eq!(ui.limits_asked.len(), 1, "the same value is no change");
-        // one under the minimum is the minimum; the fence goes up with a budget over it
+        // one under the minimum is the minimum; the fence never goes up: a budget over it is the fence, and the field says so
         ui.run_script(parse_script("settings-memory 0.2").unwrap().remove(0), &mut cx);
         assert_eq!((ui.settings.memory.all_high, ui.settings.memory_gb), (GIB, 1.0));
         ui.run_script(parse_script("settings-memory 40").unwrap().remove(0), &mut cx);
-        assert_eq!((ui.settings.memory.all_high, ui.settings.memory.all_max), (40 * GIB, 40 * GIB));
+        assert_eq!((ui.settings.memory.all_high, ui.settings.memory.all_max), (machine.all_max, machine.all_max));
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.prompts.0[MEMORY_AT].text() == memory_shown(&machine_fence(machine))), "the field shows the fence");
         if let Some(Dialog::Settings(page)) = ui.dialog.as_mut() { page.prompts.0[MEMORY_AT].set_text(""); }
         ui.close_dialog(&mut cx);
         assert_eq!(ui.settings.memory, machine, "an empty field is the machine's default");
