@@ -1,0 +1,346 @@
+//! Reports Claude Code shows the owner: `rustam-ctl report` writes a report, the window's Reports panel reads the
+//! reports of a session, marks the ones the owner has read and removes the ones he throws away.
+//!
+//! Layout under the root (`$XDG_STATE_HOME/rustam/report`): `<session>/<id>.json` is a report (pretty JSON of
+//! [`Input`]), `<session>/<id>.read` the empty mark of a report the owner has read. Files are written to a dotfile in
+//! the same folder and renamed into place, so a reader sees a whole file or none, and dotfiles are never reports.
+//! The same title sent again is a new report: the folder is the history.
+use std::{ffi::OsString, fs, io, path::{Path, PathBuf}, time::SystemTime};
+
+use calloop::LoopHandle;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{files::{ignore_missing, invalid, session_dir, state_root, sync_dir, valid_session, write_new, write_synced}, item_watch::FolderWatch};
+pub use crate::files::{remove_session, sessions};
+/// What changed under the root: the reports of one session, or anything (the event queue overflowed, the root went).
+pub use crate::item_watch::Change as ReportChange;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Table {
+    #[serde(default)]
+    pub head: Vec<String>,
+    #[serde(default)]
+    pub rows: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Section {
+    pub heading: String,
+    #[serde(default)]
+    pub open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub list: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<Table>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+}
+
+/// What `rustam-ctl report` takes and what a report's file holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Input {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub sections: Vec<Section>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report { pub session: String, pub id: String, pub input: Input, pub read: bool }
+
+const READ: &str = ".read";
+
+/// The JSON of a report, checked. Each error names its place: the field, or the section (1-based) and its item.
+pub fn parse_input(bytes: &[u8]) -> Result<Input, String> {
+    let value: Value = serde_json::from_slice(bytes).map_err(|e| format!("not valid JSON: {e}"))?;
+    let Value::Object(mut map) = value else {
+        return Err("not a JSON object: the input is {\"title\": ..., \"summary\": ..., \"sections\": [...]}".into());
+    };
+    let title = match map.remove("title") {
+        None | Some(Value::Null) => return Err("\"title\": missing".into()),
+        Some(v) => serde_json::from_value::<String>(v).map_err(|e| format!("\"title\": {e}"))?,
+    };
+    if title.trim().is_empty() { return Err("\"title\": empty".into()); }
+    if title.contains(['\n', '\r']) { return Err("\"title\": a line break in it (the title is one line)".into()); }
+    let summary = match map.remove("summary") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(serde_json::from_value::<String>(v).map_err(|e| format!("\"summary\": {e}"))?),
+    };
+    let sections = match map.remove("sections") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => serde_json::from_value::<Vec<Value>>(v).map_err(|e| format!("\"sections\": {e}"))?,
+    };
+    let sections = sections.into_iter().enumerate().map(|(i, v)| section(i + 1, v)).collect::<Result<Vec<_>, _>>()?;
+    Ok(Input { title, summary, sections })
+}
+
+fn section(n: usize, value: Value) -> Result<Section, String> {
+    let s: Section = serde_json::from_value(value).map_err(|e| format!("section {n}: {e}"))?;
+    if s.heading.trim().is_empty() { return Err(format!("section {n}: \"heading\" is empty")); }
+    if let Some(m) = s.list.iter().position(|item| item.trim().is_empty()) {
+        return Err(format!("section {n}, list item {}: empty", m + 1));
+    }
+    let head = s.table.as_ref().map_or(0, |t| t.head.len());
+    if let Some((m, row)) = s.table.iter().flat_map(|t| t.rows.iter().enumerate()).find(|(_, row)| head > 0 && row.len() != head) {
+        return Err(format!("section {n}, table: row {} has {} cells, the head has {head}", m + 1, row.len()));
+    }
+    if let Some(m) = s.images.iter().position(|path| !path.starts_with('/')) {
+        return Err(format!("section {n}, image {}: not an absolute path", m + 1));
+    }
+    let text = s.text.as_deref().is_some_and(|t| !t.trim().is_empty());
+    let table = s.table.as_ref().is_some_and(|t| !t.head.is_empty() || !t.rows.is_empty());
+    if !text && s.list.is_empty() && !table && s.images.is_empty() { return Err(format!("section {n}: nothing in it")); }
+    Ok(s)
+}
+
+/// `$XDG_STATE_HOME/rustam/report`, without the variable `$HOME/.local/state/rustam/report`.
+pub fn report_root(env: &impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, String> {
+    state_root(env, "report")
+}
+
+fn checked_id(id: &str) -> io::Result<&str> {
+    if valid_session(id) { Ok(id) } else { Err(invalid("report id", id)) }
+}
+
+/// The id of a report file's name: `<id>.json`, not a read mark, not a dotfile.
+fn report_id(name: &str) -> Option<&str> {
+    if name.starts_with('.') { return None; }
+    name.strip_suffix(".json").filter(|id| valid_session(id))
+}
+
+fn is_report(name: &str) -> bool { report_id(name).is_some() }
+
+/// Writes a new report and returns its id, `<milliseconds of now, 13 digits>-<nnn>`: ids sort by time as strings. A
+/// report of the same millisecond already there (or being written) takes the next `nnn`.
+pub fn write_report(root: &Path, session: &str, input: &Input, now: SystemTime) -> io::Result<String> {
+    let mut bytes = serde_json::to_vec_pretty(input).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    write_new(root, session, &bytes, now)
+}
+
+/// The reports of a session sorted by id, and a line `"<path>: <reason>"` for each file that is not a valid report.
+pub fn read_reports(root: &Path, session: &str) -> (Vec<Report>, Vec<String>) {
+    let (mut reports, mut log) = (Vec::new(), Vec::new());
+    let Ok(dir) = session_dir(root, session) else { return (reports, log) };
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (reports, log),
+        Err(e) => { log.push(format!("{}: {e}", dir.display())); return (reports, log); }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(report_id) else { continue };
+        let path = entry.path();
+        match fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| parse_input(&bytes)) {
+            Ok(input) => {
+                let read = dir.join(format!("{id}{READ}")).exists();
+                reports.push(Report { session: session.into(), id: id.into(), input, read });
+            }
+            Err(reason) => log.push(format!("{}: {reason}", path.display())),
+        }
+    }
+    reports.sort_by(|a, b| a.id.cmp(&b.id));
+    log.sort();
+    (reports, log)
+}
+
+/// Marks a report as read by the owner: an empty `<id>.read` next to it. Marking it again changes nothing.
+pub fn mark_read(root: &Path, session: &str, id: &str) -> io::Result<()> {
+    let dir = session_dir(root, session)?;
+    let id = checked_id(id)?;
+    write_synced(&dir.join(format!("{id}{READ}")), b"", false)?;
+    sync_dir(&dir);
+    Ok(())
+}
+
+/// Removes a report and its read mark (the mark first: no mark is left without its report). Missing files are not an
+/// error.
+pub fn remove_report(root: &Path, session: &str, id: &str) -> io::Result<()> {
+    let dir = session_dir(root, session)?;
+    let id = checked_id(id)?;
+    ignore_missing(fs::remove_file(dir.join(format!("{id}{READ}"))))?;
+    ignore_missing(fs::remove_file(dir.join(format!("{id}.json"))))
+}
+
+/// Watches the root for session folders and each session folder for its report files, and says which session
+/// changed. Read marks and dotfiles (temp files) are not changes.
+pub struct ReportWatch<'l, D> { _watch: FolderWatch<'l, D> }
+
+impl<'l, D: 'l> ReportWatch<'l, D> {
+    /// `root` must exist; it is not created here.
+    pub fn new(handle: &LoopHandle<'l, D>, root: &Path, on_change: impl FnMut(ReportChange) + 'l) -> io::Result<Self> {
+        Ok(Self { _watch: FolderWatch::new(handle, root, is_report, on_change)? })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_dir::TestDir;
+    use calloop::EventLoop;
+    use std::{cell::RefCell, rc::Rc, time::{Duration, Instant, UNIX_EPOCH}};
+
+    fn text(heading: &str, text: &str) -> Section {
+        Section { heading: heading.into(), open: false, text: Some(text.into()), list: Vec::new(), table: None, images: Vec::new() }
+    }
+    fn input() -> Input { Input { title: "Night run".into(), summary: None, sections: vec![text("What", "done")] } }
+    fn at(millis: u64) -> SystemTime { UNIX_EPOCH + Duration::from_millis(millis) }
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+    fn ids(reports: &[Report]) -> Vec<&str> { reports.iter().map(|r| r.id.as_str()).collect() }
+
+    #[test]
+    fn parse_good_and_minimal_input() {
+        let full = br#"{"title": "Panel", "extra": 1, "summary": "All of it", "sections": [
+            {"heading": "Steps", "open": true, "text": "Did this", "list": ["a", "b"], "x": null,
+             "table": {"head": ["k", "v"], "rows": [["1", "2"], ["3", "4"]]}, "images": ["/tmp/shot.png"]},
+            {"heading": "Loose table", "table": {"rows": [["1"], ["2", "3"]]}}]}"#;
+        let parsed = parse_input(full).unwrap();
+        assert_eq!(parsed.title, "Panel");
+        assert_eq!(parsed.summary.as_deref(), Some("All of it"));
+        assert_eq!(parsed.sections[0], Section { heading: "Steps".into(), open: true, text: Some("Did this".into()),
+            list: vec!["a".into(), "b".into()],
+            table: Some(Table { head: vec!["k".into(), "v".into()], rows: vec![vec!["1".into(), "2".into()], vec!["3".into(), "4".into()]] }),
+            images: vec!["/tmp/shot.png".into()] });
+        assert_eq!(parsed.sections[1].table.as_ref().unwrap().rows.len(), 2, "rows of unequal length without a head");
+        assert_eq!(parse_input(br#"{"title": "Only"}"#).unwrap(), Input { title: "Only".into(), summary: None, sections: Vec::new() });
+        let bytes = serde_json::to_vec(&parsed).unwrap();
+        assert_eq!(parse_input(&bytes).unwrap(), parsed, "what is written is read back");
+    }
+
+    #[test]
+    fn parse_errors_name_their_place() {
+        let err = |s: &str| parse_input(s.as_bytes()).unwrap_err();
+        assert!(err("{nope").starts_with("not valid JSON: "), "{}", err("{nope"));
+        assert!(err("[1]").starts_with("not a JSON object"));
+        assert_eq!(err("{}"), "\"title\": missing");
+        assert!(err(r#"{"title": 3}"#).starts_with("\"title\": invalid type"));
+        assert_eq!(err(r#"{"title": "  "}"#), "\"title\": empty");
+        assert_eq!(err(r#"{"title": "a\nb"}"#), "\"title\": a line break in it (the title is one line)");
+        assert!(err(r#"{"title": "t", "summary": 1}"#).starts_with("\"summary\": invalid type"));
+        assert!(err(r#"{"title": "t", "sections": 3}"#).starts_with("\"sections\": invalid type"));
+        let one = |s: &str| err(&format!(r#"{{"title": "t", "sections": [{{"heading": "ok", "text": "x"}}, {s}]}}"#));
+        assert_eq!(one(r#"{"text": "x"}"#), "section 2: missing field `heading`");
+        assert_eq!(one(r#"{"heading": 5}"#), "section 2: invalid type: integer `5`, expected a string");
+        assert_eq!(one(r#"{"heading": " ", "text": "x"}"#), "section 2: \"heading\" is empty");
+        assert_eq!(one(r#"{"heading": "h", "list": ["a", " "]}"#), "section 2, list item 2: empty");
+        assert_eq!(one(r#"{"heading": "h", "table": {"head": ["a", "b"], "rows": [["1", "2"], ["3"]]}}"#),
+            "section 2, table: row 2 has 1 cells, the head has 2");
+        assert_eq!(one(r#"{"heading": "h", "images": ["/a.png", "b.png"]}"#), "section 2, image 2: not an absolute path");
+        assert_eq!(one(r#"{"heading": "h"}"#), "section 2: nothing in it");
+        assert_eq!(one(r#"{"heading": "h", "text": " ", "table": {}}"#), "section 2: nothing in it");
+    }
+
+    #[test]
+    fn the_root() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| OsString::from(v));
+        assert_eq!(report_root(&env(&[("XDG_STATE_HOME", "/s"), ("HOME", "/h")])).unwrap(), PathBuf::from("/s/rustam/report"));
+        assert_eq!(report_root(&env(&[("HOME", "/h")])).unwrap(), PathBuf::from("/h/.local/state/rustam/report"));
+        assert!(report_root(&env(&[])).is_err());
+    }
+
+    #[test]
+    fn two_reports_of_one_millisecond_take_the_next_number() {
+        let root = TestDir::new("report", "write");
+        let first = write_report(&root, "s1", &input(), at(1_700_000_000_123)).unwrap();
+        let second = write_report(&root, "s1", &input(), at(1_700_000_000_123)).unwrap();
+        assert_eq!((first.as_str(), second.as_str()), ("1700000000123-000", "1700000000123-001"), "the same title twice is two reports");
+        assert_eq!(names(&root.join("s1")), ["1700000000123-000.json", "1700000000123-001.json"], "no temp file left");
+        let early = write_report(&root, "s1", &input(), at(5)).unwrap();
+        let (reports, log) = read_reports(&root, "s1");
+        assert!(log.is_empty(), "{log:?}");
+        assert_eq!(ids(&reports), [early.as_str(), &first, &second], "sorted by time");
+        assert_eq!(reports[0], Report { session: "s1".into(), id: early, input: input(), read: false });
+        assert_eq!(write_report(&root, "../x", &input(), at(1)).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_broken_report_is_skipped_and_named_and_marks_and_dotfiles_are_not_reports() {
+        let root = TestDir::new("report", "broken");
+        write_report(&root, "s1", &input(), at(1)).unwrap();
+        write_report(&root, "s1", &input(), at(3)).unwrap();
+        let dir = root.join("s1");
+        fs::write(dir.join("0000000000002-000.json"), b"{\"title\": \"\"}").unwrap();
+        fs::write(dir.join("0000000000001-000.read"), b"").unwrap();
+        fs::write(dir.join("0000000000009-000.read"), b"").unwrap();
+        fs::write(dir.join(".0000000000004-000.tmp"), b"x").unwrap();
+        fs::write(dir.join("0000000000005-000.tmp"), b"x").unwrap();
+        fs::write(dir.join(".hidden.json"), b"x").unwrap();
+        let (reports, log) = read_reports(&root, "s1");
+        assert_eq!(ids(&reports), ["0000000000001-000", "0000000000003-000"]);
+        assert_eq!(log, [format!("{}: \"title\": empty", dir.join("0000000000002-000.json").display())]);
+        assert_eq!(read_reports(&root, "missing"), (Vec::new(), Vec::new()));
+        assert_eq!(read_reports(&root, "../s1"), (Vec::new(), Vec::new()));
+        fs::create_dir(root.join("bad name")).unwrap();
+        fs::write(root.join("file"), b"x").unwrap();
+        assert_eq!(sessions(&root), ["s1"]);
+    }
+
+    #[test]
+    fn marking_read_and_removing() {
+        let root = TestDir::new("report", "read");
+        let id = write_report(&root, "s1", &input(), at(1)).unwrap();
+        let other = write_report(&root, "s1", &input(), at(2)).unwrap();
+        mark_read(&root, "s1", &id).unwrap();
+        mark_read(&root, "s1", &id).unwrap();
+        let (reports, _) = read_reports(&root, "s1");
+        assert_eq!(reports.iter().map(|r| r.read).collect::<Vec<_>>(), [true, false]);
+        assert_eq!(names(&root.join("s1")), [format!("{id}.json"), format!("{id}.read"), format!("{other}.json")], "one mark, no temp file");
+        assert_eq!(fs::read(root.join("s1").join(format!("{id}.read"))).unwrap(), b"");
+        assert_eq!(mark_read(&root, "s1", "../x").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        remove_report(&root, "s1", &id).unwrap();
+        assert_eq!(names(&root.join("s1")), [format!("{other}.json")], "the report and its mark are gone");
+        remove_report(&root, "s1", &id).unwrap();
+        remove_report(&root, "gone", &id).unwrap();
+        assert_eq!(remove_report(&root, "../x", &id).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        fs::create_dir(root.join("x")).unwrap();
+        remove_session(&root, "s1").unwrap();
+        assert!(!root.join("s1").exists() && root.join("x").exists());
+        remove_session(&root, "s1").unwrap();
+    }
+
+    type Seen = Rc<RefCell<Vec<ReportChange>>>;
+    fn until(loop_: &mut EventLoop<()>, done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { return false; }
+            loop_.dispatch(Some(left), &mut ()).unwrap();
+        }
+        true
+    }
+    fn has(seen: &Seen, change: &ReportChange) -> bool { seen.borrow().contains(change) }
+    fn session(name: &str) -> ReportChange { ReportChange::Session(name.into()) }
+
+    #[test]
+    fn the_watch_names_the_session_of_a_report_and_ignores_marks_and_dotfiles() {
+        let root = TestDir::new("report", "watch");
+        let mut loop_ = EventLoop::<()>::try_new().unwrap();
+        let seen: Seen = Rc::new(RefCell::new(Vec::new()));
+        let events = seen.clone();
+        let _watch = ReportWatch::new(&loop_.handle(), &root, move |change| events.borrow_mut().push(change)).unwrap();
+        let id = write_report(&root, "s1", &input(), at(1)).unwrap();
+        assert!(until(&mut loop_, || has(&seen, &session("s1"))), "a report in a new session folder is announced");
+        seen.borrow_mut().clear();
+        write_report(&root, "s1", &input(), at(2)).unwrap();
+        assert!(until(&mut loop_, || has(&seen, &session("s1"))), "a report in a known session folder is announced");
+        seen.borrow_mut().clear();
+        mark_read(&root, "s1", &id).unwrap();
+        fs::write(root.join("s1/.note.json"), b"x").unwrap();
+        // The marker: one queue keeps its order, so whatever the mark and the dotfile gave has been read once it comes.
+        write_report(&root, "m", &input(), at(3)).unwrap();
+        assert!(until(&mut loop_, || has(&seen, &session("m"))), "the marker came");
+        assert!(!has(&seen, &session("s1")), "a read mark and a dotfile are not changes: {:?}", seen.borrow());
+        seen.borrow_mut().clear();
+        remove_session(&root, "s1").unwrap();
+        assert!(until(&mut loop_, || has(&seen, &session("s1"))), "a removed session is announced");
+        assert!(ReportWatch::new(&loop_.handle(), &root.join("none"), |_| {}).is_err(), "the root must exist");
+    }
+}
