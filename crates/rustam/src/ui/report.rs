@@ -753,13 +753,10 @@ impl Ui {
         if self.state.measured.bar.as_ref().is_some_and(|(last, at)| *at == scale && *last == node) { return; }
         self.state.measured.bar = Some((node.clone(), scale));
         let measure = super::text::TextMeasure::new(cx, &self.measures);
-        // The root of a layout takes the window's size: the row is laid out as the child of one, at its own width.
-        let key = node.key;
-        let mut root = Node::new(Key::from_text("bar-least-root"), Kind::Row);
-        root.flex.align = Align::Start;
-        root.children.push(node);
-        let laid = rustam_tree::layout(&root, rustam_tree::SizePx { w: 100_000, h: 100 }, scale, &measure, &self.state.tree.scroll);
-        if let Some(item) = laid.get(key) { self.state.bar_least = (item.rect.w as f32 * 120.0 / scale as f32).ceil(); }
+        // The layout's own least (`rustam_tree::least_width`): the bar's name at its first characters and "…" as the
+        // bar cuts it, every button whole.
+        let least = rustam_tree::least_width(&node, scale, &measure);
+        self.state.bar_least = (least as f32 * 120.0 / scale as f32).ceil();
     }
     /// The least of the work area of an ended tab: its held last screen (bar and strip «Session ended») or its card (bar),
     /// as the view shows them (`view.rs`: a screen before the reader, the reader before the card).

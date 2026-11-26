@@ -391,14 +391,14 @@ pub fn card_column(row: &SessionRow, card: Node, ask: Vec<Node>) -> Node {
 /// (`ViewState::bar_least`): the columns give way for it (`ViewState::room`), not the bar's buttons (p-crit3 B2).
 pub fn least_row(row: &SessionRow, entry: Option<&Entry>, ask: Vec<Node>) -> Option<Node> {
     let own = row.own.as_ref()?;
-    let bar = least_bar(row, ask, bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)).collect());
+    let bar = least_bar(live_bar(row, own, entry, ask));
     Some(if super::view::ended(row) { with_least_strip(bar, row.claude.is_some()) } else { bar })
 }
 /// What the work area of an ended tab needs (`held_column`, `card_column`): its bar (the name, the right panels'
 /// buttons, the four icons) and, over a held last screen (`strip`: whether it can resume), the strip "Session ended"
 /// whole (p-crit3 B3).
 pub fn ended_least_row(row: &SessionRow, ask: Vec<Node>, strip: Option<bool>) -> Node {
-    let bar = least_bar(row, ask, Vec::new());
+    let bar = least_bar(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, ask));
     match strip { Some(can_resume) => with_least_strip(bar, can_resume), None => bar }
 }
 /// The widest of the bar's least and the ended strip's.
@@ -409,27 +409,31 @@ fn with_least_strip(bar: Node, can_resume: bool) -> Node {
     both.children = vec![bar, ended_least(can_resume)];
     both
 }
-/// The bar's least row: its padding, the name's first three letters and "…", the right panels' buttons, the four icons
-/// and `buttons` after them, as the bar lays them out (`name_bar`).
-fn least_bar(row: &SessionRow, ask: Vec<Node>, buttons: Vec<Node>) -> Node {
-    let mut bar = Node::new(Key::from_text("bar-least"), Kind::Row);
-    bar.size.w = AxisRule::new(SizeRule::Content); bar.size.h = fixed(28.0);
-    bar.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
-    bar.style.padding = Edges { left: 10.0, top: 3.0, right: 6.0, bottom: 3.0 };
-    // The name keeps its first three letters and "…" in a narrow bar (as the live bar shows it).
-    let first: String = row.name.chars().take(3).chain(['…']).collect();
-    bar.children.push(text(Key::from_text("bar-least-name"), first, MUTED, 12.0, false));
-    bar.children.extend(ask);
-    bar.children.extend(Tool::ICONS.into_iter().map(|tool| tool_button(tool, row)));
-    bar.children.extend(buttons);
+/// The bar's least row, made from the bar itself (its nodes, padding and gaps): the icons' flow, which a narrow bar wraps
+/// to the line its clip does not show (so the flow and its clip need no width), is put in the row as one line of its
+/// items, and the row's least width (`rustam_tree::least_width`, the layout's own rule) counts every icon. The name stays
+/// the bar's own text («sh · running»), whose least is its first three characters and "…" as the bar cuts it («sh »
+/// and "…"; a copy cut from the row's name alone, «sh…», came out a space narrower and the clip lost Rename, p-crit4 B1).
+fn least_bar(mut bar: Node) -> Node {
+    bar.key = Key::from_text("bar-least");
+    bar.size.w = AxisRule::new(SizeRule::Content);
+    let icons = Key::from_text("bar-icons-clip");
+    bar.children = std::mem::take(&mut bar.children).into_iter()
+        .flat_map(|child| if child.key == icons { child.children.into_iter().flat_map(|flow| flow.children).collect() } else { vec![child] })
+        .collect();
+    bar
+}
+/// The bar of a live session as its work area shows it: the name bar and the bar's own text buttons after it.
+fn live_bar(row: &SessionRow, own: &OwnState, entry: Option<&Entry>, ask: Vec<Node>) -> Node {
+    let mut bar = name_bar(row, own.state.as_ref(), entry.and_then(|e| e.lost.as_deref()), ask);
+    bar.children.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)));
     bar
 }
 /// The work area of a live rustam session: the bar (28 high), the list when shown, the terminal for the rest. `ask`: the
 /// button of the session's questions (`ask.rs`), right after the name, which gives way to it.
 pub fn work_column(row: &SessionRow, entry: Option<&Entry>, term: Node, ask: Vec<Node>) -> Node {
     let Some(own) = &row.own else { return term };
-    let mut bar = name_bar(row, own.state.as_ref(), entry.and_then(|e| e.lost.as_deref()), ask);
-    bar.children.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)));
+    let bar = live_bar(row, own, entry, ask);
     // The program ended and the session keeps its screen: the strip "Session ended" over the last screen.
     let term = if super::view::ended(row) { with_ended_strip(term, row.claude.is_some()) } else { term };
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
@@ -740,6 +744,47 @@ mod tests {
         }
         assert!(lay(200).get(Act::Close.key()).unwrap().rect.right() <= 200, "the critic's 200 px keep Close");
         assert!(icons(&lay(200)).len() < Tool::ICONS.len());
+    }
+    /// p-crit4 B1: a work area as wide as the bar's least (`least_row`, measured as the window does,
+    /// `rustam_tree::least_width`) shows the bar with its name at three characters and "…" and every icon on its line —
+    /// for a live `sh` («sh · running», cut to «sh » and "…") as for a longer name, with and without the panels' buttons,
+    /// and the bar of an ended tab (`ended_least_row`) the same. The least made from the name alone («sh…») was a space
+    /// narrower, and Rename went to the line the clip hides.
+    #[test]
+    fn a_work_area_as_wide_as_the_bar_s_least_shows_every_icon() {
+        use rustam_tree::{Leaf, Measure, ScrollOffsets, SizePx, TermSpec, TextSpec, ImageSpec};
+        struct Letters;
+        impl Measure for Letters {
+            fn text(&self, spec: &TextSpec, width: Option<i32>, _: u32) -> SizePx {
+                let w = spec.spans.iter().map(|s| s.text.chars().count() as i32 * 7).sum();
+                SizePx { w: width.map_or(w, |limit| w.min(limit)), h: 16 }
+            }
+            fn image(&self, _: &ImageSpec, _: u32) -> SizePx { SizePx { w: 16, h: 16 } }
+        }
+        let panels = || vec![text_button(Key::from_text("ask-button"), "Questions"), crate::ui::report::button(true, false)];
+        let term = || {
+            let mut term = Node::new(crate::ui::view::TERM_VIEW, Kind::Leaf(Leaf::Term(TermSpec { id: 1 })));
+            term.size.w = fill(); term.size.h = fill();
+            term
+        };
+        let check = |column: Node, least: Node, what: &str| {
+            let width = rustam_tree::least_width(&least, 120, &Letters);
+            let laid = rustam_tree::layout(&column, SizePx { w: width, h: 300 }, 120, &Letters, &ScrollOffsets::new());
+            let clip = laid.get(Key::from_text("bar-icons-clip")).unwrap().rect;
+            for tool in Tool::ICONS {
+                let icon = laid.get(tool.key()).unwrap();
+                assert!(!icon.culled && icon.rect.y >= clip.y && icon.rect.bottom() <= clip.bottom() && icon.rect.right() <= clip.right(),
+                    "{what} at its least {width} px: {tool:?} {:?} shows in the clip {clip:?}", icon.rect);
+            }
+            assert!(laid.get(Key::from_text("bar-name")).unwrap().rect.w >= 4 * 7, "{what}: the name keeps three characters and \"…\"");
+        };
+        for name in ["sh", "work", "a"] {
+            let row = SessionRow { name: name.into(), ..own_row(ProgramState::Running) };
+            for ask in [panels(), Vec::new()] {
+                check(work_column(&row, None, term(), ask.clone()), least_row(&row, None, ask.clone()).unwrap(), &format!("live «{name}»"));
+                check(card_column(&row, term(), ask.clone()), ended_least_row(&row, ask, None), &format!("ended «{name}»"));
+            }
+        }
     }
     #[test]
     fn the_bar_is_over_the_terminal_of_a_live_session_only() {
