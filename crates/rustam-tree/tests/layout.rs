@@ -274,6 +274,33 @@ fn a_fill_in_a_narrow_row_keeps_its_contents_least_width_and_the_rest_is_clipped
     assert_eq!(rect(&layout_at(&row, 100, 20), 12).w, 35);
 }
 
+/// A clip of content width in a row short of room (the terminal bar's icons, `bar.rs`): it is as wide as its child while
+/// there is room and gives up what the row lacks, down to nothing, so the fixed child after it stays inside the row; a
+/// flow in it puts what does not fit on lines the clip does not show.
+#[test]
+fn a_clip_in_a_row_short_of_room_narrows_and_the_child_after_it_stays_inside() {
+    let bar = |w: i32| {
+        let mut flow = node(3, Kind::Row);
+        flow.flex = Flex { gap: 0.0, align: Align::Start, justify: Justify::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true }) };
+        flow.children = (0..4).map(|i| fixed(node(10 + i, Kind::Stack), 20.0, 20.0)).collect();
+        let mut clip = node(2, Kind::Clip);
+        clip.size.h = AxisRule::new(SizeRule::Fixed(20.0));
+        clip.children = vec![flow];
+        let mut row = node(1, Kind::Row);
+        row.children = vec![fixed(node(4, Kind::Stack), 30.0, 20.0), clip, fixed(node(5, Kind::Stack), 40.0, 20.0)];
+        layout_at(&row, w, 20)
+    };
+    let wide = bar(200);
+    assert_eq!(rect(&wide, 2).w, 80, "as wide as its child");
+    assert!((10..14).all(|n| !wide.get(key(n)).unwrap().culled));
+    let narrow = bar(115);
+    assert_eq!(rect(&narrow, 2).w, 45, "gives up what the row lacks");
+    assert_eq!(rect(&narrow, 5).right(), 115, "the child after it stays inside");
+    let shown: Vec<u64> = (10..14).filter(|&n| !narrow.get(key(n)).unwrap().culled).collect();
+    assert_eq!(shown, [10, 11], "the flow's last children go to a line the clip does not show");
+    assert_eq!(rect(&bar(60), 2).w, 0, "down to nothing");
+}
+
 /// The least width of an ellipsizing fill: 3 characters (grapheme clusters: "a" with a combining accent is one) and the
 /// "…"; a text that is whole in that or less keeps just its own width, never more.
 #[test]

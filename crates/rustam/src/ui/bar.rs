@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use rustam_proto::frame::Message;
 use rustam_proto::{Alive, End, EndMode, ProgramState};
-use rustam_tree::{Align, AxisRule, Edges, SizeRule, Fills, Flex, Key, Kind, Node};
+use rustam_tree::{Align, AxisRule, Edges, SizeRule, Fills, Flex, Key, Kind, Node, Wrap};
 use super::Ui;
 use super::data::program_words;
 use super::menu::{self, Target};
@@ -127,7 +127,11 @@ pub fn with_ended_strip(term: Node, can_resume: bool) -> Node {
     room.style.padding = Edges { left: 12.0, top: 0.0, right: 12.0 + SCROLLBAR, bottom: 12.0 + 24.0 };
     let mut space = Node::new(ended_key().child_text("space"), Kind::Col);
     space.size.w = fill(); space.size.h = fill();
-    room.children = vec![space, strip];
+    // Cut at the edge of a narrow work area rather than widening it (and the terminal under it) to the strip's buttons.
+    let mut strip_clip = Node::new(ended_key().child_text("clip"), Kind::Clip);
+    strip_clip.size.w = fill(); strip_clip.size.h = fixed(34.0);
+    strip_clip.children.push(strip);
+    room.children = vec![space, strip_clip];
     let mut stack = Node::new(ended_key().child_text("stack"), Kind::Stack);
     stack.size.w = fill(); stack.size.h = fill();
     stack.children = vec![term, room];
@@ -311,16 +315,37 @@ fn list(entry: &Entry, alive: &Alive, choice: &[Act]) -> Node {
 fn bar_words(state: Option<&ProgramState>, lost: Option<&str>) -> String {
     match lost { Some(reason) => format!("Disconnected: {reason}. Press Enter to reconnect"), None => program_words(state) }
 }
-/// The bar of a tab (28 high): the row's name with what its program does, then the four icon buttons.
-fn name_bar(row: &SessionRow, state: Option<&ProgramState>, lost: Option<&str>) -> Node {
+/// The bar of a tab (28 high): the row's name with what its program does, then the questions button when there is one and
+/// the four icon buttons.
+fn name_bar(row: &SessionRow, state: Option<&ProgramState>, lost: Option<&str>, ask: Option<Node>) -> Node {
     let mut bar = Node::new(Key::from_text("bar"), Kind::Row);
     bar.size.w = fill(); bar.size.h = fixed(28.0);
     bar.flex = Flex { gap: 6.0, align: Align::Center, ..Flex::default() };
     bar.style.fill = Some(Fills { normal: rgba(14, 17, 20), hover: None, pressed: None, disabled: None, selected: None });
     bar.style.padding = Edges { left: 10.0, top: 3.0, right: 6.0, bottom: 3.0 };
     bar.children.push(text(Key::from_text("bar-name"), format!("{} · {}", row.name, bar_words(state, lost)), MUTED, 12.0, true));
-    bar.children.extend(Tool::ICONS.into_iter().map(|tool| tool_button(tool, row)));
+    // The icons are a flow one line high in a clip: in a narrow bar, once the name is down to its first letters and "…",
+    // the row narrows the flow, its last icons go to a next line the clip does not show, and the buttons after it (Close)
+    // stay in the bar. They give way from the last: Rename first, then Show location, Read, Copy reference, and the
+    // questions button, which leads the flow, last.
+    let mut icons = Node::new(Key::from_text("bar-icons"), Kind::Row);
+    icons.flex = Flex { gap: 6.0, align: Align::Start, wrap: Some(Wrap { cell_w: 0.0, columns: 0, own_widths: true }), ..Flex::default() };
+    icons.children.extend(ask);
+    icons.children.extend(Tool::ICONS.into_iter().map(|tool| tool_button(tool, row)));
+    let mut clip = Node::new(Key::from_text("bar-icons-clip"), Kind::Clip);
+    clip.size.h = fixed(22.0);
+    clip.children.push(icons);
+    bar.children.push(clip);
     bar
+}
+/// The bar in the old hub's `Clip` (`clip.rs`): it asks the work area for no width, so the terminal under it is never
+/// wider than the work area, and a bar narrower than its least (the name's first letters, the questions and Close) is cut
+/// at the edge.
+fn clipped(bar: Node) -> Node {
+    let mut clip = Node::new(Key::from_text("bar-clip"), Kind::Clip);
+    clip.size.w = fill(); clip.size.h = bar.size.h;
+    clip.children.push(bar);
+    clip
 }
 /// The work area of a tab whose session ended while its last screen was shown (the screen is held, `ViewState::held`): the
 /// bar with the name of the row that stands for the tab now and the four icon buttons (the old hub keeps the bar), the last
@@ -328,21 +353,20 @@ fn name_bar(row: &SessionRow, state: Option<&ProgramState>, lost: Option<&str>) 
 pub fn held_column(row: &SessionRow, term: Node, can_resume: bool) -> Node {
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children = vec![name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None), with_ended_strip(term, can_resume)];
+    column.children = vec![clipped(name_bar(row, Some(&ProgramState::Exited { code: None, signal: None }), None, None)), with_ended_strip(term, can_resume)];
     column
 }
 /// The work area of a live rustam session: the bar (28 high), the list when shown, the terminal for the rest. `ask`: the
 /// button of the session's questions (`ask.rs`), right after the name, which gives way to it.
 pub fn work_column(row: &SessionRow, entry: Option<&Entry>, term: Node, ask: Option<Node>) -> Node {
     let Some(own) = &row.own else { return term };
-    let mut bar = name_bar(row, own.state.as_ref(), entry.and_then(|e| e.lost.as_deref()));
-    if let Some(ask) = ask { bar.children.insert(1, ask); }
+    let mut bar = name_bar(row, own.state.as_ref(), entry.and_then(|e| e.lost.as_deref()), ask);
     bar.children.extend(bar_buttons(own, entry).into_iter().map(|(act, dim)| button(act, dim)));
     // The program ended and the session keeps its screen: the strip "Session ended" over the last screen.
     let term = if super::view::ended(row) { with_ended_strip(term, row.claude.is_some()) } else { term };
     let mut column = Node::new(Key::from_text("work-column"), Kind::Col);
     column.size.w = fill(); column.size.h = fill();
-    column.children.push(bar);
+    column.children.push(clipped(bar));
     if let Some((entry, alive)) = entry.filter(|e| e.open).and_then(|e| e.last.as_ref().map(|a| (e, a))) {
         column.children.push(list(entry, alive, &choice_buttons(own, Some(entry))));
     }
@@ -573,6 +597,73 @@ mod tests {
     fn line_count(ui: &Ui) -> usize { (0..40).filter(|i| ui.laid.get(Key::from_text("bar-line").child_number(*i)).is_some()).count() }
     fn two() -> Alive { alive(vec![process(10, "claude", false), process(11, "sleep", true)], Agents::default()) }
 
+    /// A narrow work area (the critic's 26.11, 200 px): the bar no longer pushes its buttons past the window's edge. The name
+    /// is down to its first letters and "…", the last icons give way, Close stays in the bar, and the terminal is as wide as
+    /// the work area.
+    #[test]
+    fn in_a_narrow_work_area_close_stays_in_the_bar_and_the_last_icons_give_way() {
+        let (mut ui, mut cx, _, _) = live(ProgramState::Running);
+        let culled = |ui: &Ui, key: Key| ui.laid.get(key).is_none_or(|item| item.culled);
+        assert!(Tool::ICONS.into_iter().all(|t| !culled(&ui, t.key())), "a wide bar shows every icon");
+        ui.run_script(crate::ui::ScriptAction::DragDivider(crate::ui::Side::Projects, 800.0), &mut cx);
+        ui.run_script(crate::ui::ScriptAction::DragDivider(crate::ui::Side::Sessions, 800.0), &mut cx);
+        let work = ui.state.work_width_px();
+        assert!(work <= 220, "a narrow work area: {work} px");
+        let term = ui.laid.get(crate::ui::view::TERM_VIEW).unwrap().rect;
+        assert_eq!(term.w, work, "the terminal is as wide as the work area");
+        let close = ui.laid.get(Act::Close.key()).unwrap();
+        assert!(!close.culled && close.rect.right() <= term.right(), "Close is in the bar: {:?}, the work area ends at {}", close.rect, term.right());
+        let name = ui.laid.get(Key::from_text("bar-name")).unwrap().rect;
+        assert!(name.w > 0 && name.right() <= close.rect.x);
+    }
+    /// The bar alone, with the questions button and letters 7 px wide: as the work area narrows, the name goes down to its
+    /// first letters and "…" first, then the icons give way from the last (Rename) to the first, and Close is the last
+    /// thing the bar keeps whole; nothing of it is ever laid past the work area's edge.
+    #[test]
+    fn a_narrowing_bar_gives_up_the_name_then_the_icons_and_keeps_close() {
+        use rustam_tree::{Leaf, Measure, ScrollOffsets, SizePx, TermSpec, TextSpec, ImageSpec};
+        struct Letters;
+        impl Measure for Letters {
+            fn text(&self, spec: &TextSpec, width: Option<i32>, _: u32) -> SizePx {
+                let w = spec.spans.iter().map(|s| s.text.chars().count() as i32 * 7).sum();
+                SizePx { w: width.map_or(w, |limit| w.min(limit)), h: 16 }
+            }
+            fn image(&self, _: &ImageSpec, _: u32) -> SizePx { SizePx { w: 16, h: 16 } }
+        }
+        let lay = |width: i32| {
+            let mut term = Node::new(crate::ui::view::TERM_VIEW, Kind::Leaf(Leaf::Term(TermSpec { id: 1 })));
+            term.size.w = fill(); term.size.h = fill();
+            let ask = text_button(Key::from_text("ask-button"), "Questions");
+            let column = work_column(&own_row(ProgramState::Running), None, term, Some(ask));
+            rustam_tree::layout(&column, SizePx { w: width, h: 300 }, 120, &Letters, &ScrollOffsets::new())
+        };
+        let shown = |laid: &rustam_tree::Laid, key: Key| laid.get(key).is_some_and(|item| !item.culled);
+        let icons = |laid: &rustam_tree::Laid| Tool::ICONS.into_iter().filter(|t| shown(laid, t.key())).collect::<Vec<_>>();
+        let wide = lay(600);
+        assert_eq!(icons(&wide), Tool::ICONS, "a wide bar shows every icon");
+        let mut before = Tool::ICONS.len();
+        for width in (120..=600).rev().step_by(10) {
+            let laid = lay(width);
+            let close = laid.get(Act::Close.key()).unwrap().rect;
+            let term = laid.get(crate::ui::view::TERM_VIEW).unwrap().rect;
+            assert_eq!(term.w, width, "the terminal is as wide as the work area");
+            let now = icons(&laid);
+            assert_eq!(now, Tool::ICONS[..now.len()], "{width} px: the icons give way from the last");
+            assert!(now.len() <= before, "{width} px: a narrower bar never shows more icons");
+            before = now.len();
+            let name = laid.get(Key::from_text("bar-name")).unwrap().rect;
+            if !now.is_empty() || close.right() <= width {
+                assert!(close.right() <= width, "{width} px: Close stays in the bar while there is room for it");
+            }
+            if !now.is_empty() { assert!(shown(&laid, Key::from_text("ask-button")), "{width} px: the questions button gives way after the icons"); }
+            if now.len() < Tool::ICONS.len() {
+                assert_eq!(name.w, 4 * 7, "{width} px: the icons give way only once the name is down to three letters and \"…\"");
+            }
+            for tool in &now { assert!(laid.get(tool.key()).unwrap().rect.right() <= close.x, "{width} px: {tool:?} stands before Close"); }
+        }
+        assert!(lay(200).get(Act::Close.key()).unwrap().rect.right() <= 200, "the critic's 200 px keep Close");
+        assert!(icons(&lay(200)).len() < Tool::ICONS.len());
+    }
     #[test]
     fn the_bar_is_over_the_terminal_of_a_live_session_only() {
         let (ui, _, _, _) = live(ProgramState::Running);
