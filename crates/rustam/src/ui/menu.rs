@@ -43,13 +43,17 @@ pub enum Act {
     Term(crate::term::MenuAct),
     /// The items of the menu of the reader's text (`Target::Reader`): its selection to the clipboard, all of it selected.
     ReaderCopy, ReaderSelectAll,
+    /// The items of the menu of the Reports panel's text (`Target::Report`, `report.rs`).
+    ReportCopy, ReportSelectAll,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of the window's header. */ Window,
     /// The menu of the terminal node shown in the work area (right button, long touch); its target text is the node's.
     Terminal,
     /// The menu of the text of the conversation the reader shows (right button on it): Copy, Select All.
-    Reader }
+    Reader,
+    /// The menu of the Reports panel's text (right button on the panel): Copy, Select All.
+    Report }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub label: &'static str, pub act: Option<Act>, pub danger: bool,
@@ -103,7 +107,7 @@ pub fn scroll_key() -> Key { menu_key().child_text("scroll") }
 /// The gap kept between a menu that fills the window's height and its edges.
 const EDGE: f32 = 8.0;
 
-fn item(label: &'static str, act: Act, works: bool) -> Item { Item { label, act: works.then_some(act), danger: false, why: None, shown: None } }
+pub(super) fn item(label: &'static str, act: Act, works: bool) -> Item { Item { label, act: works.then_some(act), danger: false, why: None, shown: None } }
 /// The red "Delete…": it works when `works` and the right to delete is given; without the right it says why.
 fn delete_item(works: bool, rights: Rights) -> Item {
     Item { label: "Delete…", act: (works && rights.delete).then_some(Act::Delete), danger: true, why: (!rights.delete).then_some(NO_DELETE), shown: None }
@@ -202,6 +206,8 @@ pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Ite
         Target::Terminal => None,
         // Made by the reader from its selection when the menu is asked for (`open_reader_menu`).
         Target::Reader => None,
+        // Made by the Reports panel from its selection (`open_report_menu`).
+        Target::Report => None,
     }
 }
 /// The items of the reader's "Actions" menu, in this order. They are taken from the saved conversation's own menu, so the acts and the
@@ -401,7 +407,7 @@ impl Ui {
         true
     }
     /// Every menu of this window opens here, the same way as in the window of `--attach` (`node_host::show_menu`).
-    fn show_menu(&mut self, menu: Menu) { super::node_host::show_menu(&mut self.menu, &mut self.state.tree, menu); }
+    pub(super) fn show_menu(&mut self, menu: Menu) { super::node_host::show_menu(&mut self.menu, &mut self.state.tree, menu); }
     /// This window's overlays (its menu, its toasts, its tree's state, its pointer's route) lent for one call to the
     /// rules both windows share (`node_host::Overlays`).
     pub(super) fn overlays(&mut self) -> super::node_host::Overlays<'_> {
@@ -434,9 +440,11 @@ impl Ui {
         let header = self.header_items();
         let term = self.pane.is_some();
         let text = self.reader_menu_holds();
+        let report = self.report_menu_holds();
         let Some(menu) = self.menu.as_mut() else { return };
         // The text's menu keeps its items too; it goes with the text it was opened on.
         if menu.target == Target::Reader { if !text { self.menu = None; } return; }
+        if menu.target == Target::Report { if !report { self.menu = None; } return; }
         // The header's menu follows the window's state (the right to write, a batch that runs).
         if menu.target == Target::Window { menu.items = header; return; }
         // The terminal's menu keeps the items it was opened with (the original's popover too); it goes with its node.
@@ -524,6 +532,7 @@ impl Ui {
             (Act::Quit, Target::Window) => cx.quit(),
             (Act::Term(act), Target::Terminal) => { self.with_pane(cx, |pane, cx| pane.menu_act(act, cx)); }
             (Act::ReaderCopy | Act::ReaderSelectAll, Target::Reader) => self.reader_menu_act(act, cx),
+            (Act::ReportCopy | Act::ReportSelectAll, Target::Report) => self.report_menu_act(act, cx),
             _ => {}
         }
     }
