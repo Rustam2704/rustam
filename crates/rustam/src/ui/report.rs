@@ -614,14 +614,16 @@ impl Ui {
         buttons.push(button(self.reports.unread(session), self.reports.showing));
         buttons
     }
-    /// While a right panel stands: the least the work area keeps beside it is what the bar over the terminal needs for
+    /// The least the work area keeps, the right panel open or not, is what the bar over the shown live terminal needs for
     /// its buttons, laid out from the same nodes the bar is made of (`bar::least_row`), so a longer label or another
-    /// button moves it with them; a layout that changes none of it measures nothing.
+    /// button moves it with them; a layout that changes none of it measures nothing. No live session's bar shown: 0.
     pub(super) fn right_least(&mut self, session: Option<&str>, cx: &mut Cx) {
-        let Some(session) = session.filter(|_| self.state.ask_open) else { return };
-        let Some(row) = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session)) else { return };
-        let ask = super::ask::button(self.questions.count(session), self.questions.showing);
-        let Some(node) = super::bar::least_row(row, self.state.bars.get(session), self.right_buttons(session, Some(ask))) else { return };
+        let row = session.and_then(|s| self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(s)));
+        let node = row.zip(session).and_then(|(row, session)| {
+            let ask = super::ask::button(self.questions.count(session), self.questions.showing);
+            super::bar::least_row(row, self.state.bars.get(session), self.right_buttons(session, Some(ask)))
+        });
+        let Some(node) = node else { self.state.bar_least = 0.0; self.state.measured.bar = None; return };
         let scale = self.state.scale120.max(1);
         // Measured again only when the bar's content or the scale changed (`ViewState::measured`).
         if self.state.measured.bar.as_ref().is_some_and(|(last, at)| *at == scale && *last == node) { return; }

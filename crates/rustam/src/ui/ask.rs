@@ -1477,6 +1477,29 @@ mod tests {
         assert_ne!(r.ui.state.bar_least, 500.0, "measured at the new scale");
     }
 
+    /// The lead's decision (26.11, w6-cols3): with no right panel open the bar over the terminal is measured too and the
+    /// work area keeps it, so at 640 «Questions», «Reports» and «Close» stay whole in the window. The rig's font needs less
+    /// than the live one (86 px against 280): the live bar's 280 is set as the measured value, which the cache keeps.
+    #[test]
+    fn with_the_panel_closed_the_bar_keeps_questions_reports_and_close_whole_in_a_narrow_window() {
+        let (mut r, _, _) = window("ask-closed-bar");
+        assert!(!r.ui.state.ask_open);
+        assert!(r.ui.state.bar_least > 0.0, "the bar is measured with the panel closed");
+        r.ui.state.project_width = 300.0;
+        r.ui.state.session_width = 250.0;
+        r.ui.state.viewport.w = 640;
+        r.ui.rebuild(&mut r.cx);
+        r.ui.state.bar_least = 280.0;
+        r.ui.rebuild(&mut r.cx);
+        assert_eq!(r.ui.state.bar_least, 280.0, "the bar did not change: not measured again");
+        assert!(r.ui.state.work_width_px() >= 280, "the work area keeps the bar's least: {}", r.ui.state.work_width_px());
+        for key in [button_key(), super::super::report::button_key(), super::super::bar::Act::Close.key()] {
+            let item = r.ui.laid.get(key).unwrap_or_else(|| panic!("{key:?} in the bar"));
+            assert!(item.clip.intersect(item.rect) == item.rect && item.rect.x + item.rect.w <= r.ui.state.viewport.w, "{key:?} whole in the window: {:?} {:?}", item.rect, item.clip);
+        }
+        assert_eq!((r.ui.state.project_width, r.ui.state.session_width), (300.0, 250.0), "the owner's widths are kept");
+    }
+
     /// The rig measures text narrower than the window's font (its bar needs 86 px where the live one needs 280): the
     /// columns' least is set as wide as leaves the panel no room at 760 and 640 beside the work area's own least, as the
     /// live window's bar does. The rows are not measured again while they stay the same (`ViewState::measured`).
