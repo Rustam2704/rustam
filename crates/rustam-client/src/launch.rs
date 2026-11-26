@@ -56,8 +56,10 @@ struct LaunchEnv { utf8: Vec<(String, String)>, raw: Vec<(OsString, OsString)> }
 fn unit_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> LaunchEnv {
     let mut env = LaunchEnv::default();
     for (key, value) in vars {
-        // What systemd told the launching unit about itself is not the new unit's (`names::UNIT_ONLY_ENV`).
-        if names::unit_only_env(&key) { continue; }
+        // What systemd told the launching unit about itself is not the new unit's (`names::UNIT_ONLY_ENV`), nor what the
+        // launching Claude Code told its own children (`names::claude_env`): with them the new session's claude writes no
+        // session file and no transcript. Both parts are cleaned here, the not-UTF-8 one too.
+        if names::unit_only_env(&key) || names::claude_env(&key) { continue; }
         match (key.into_string(), value.into_string()) {
             (Ok(key), Ok(value)) => env.utf8.push((key, value)),
             (key, value) => env.raw.push((key.map_or_else(|k| k, OsString::from), value.map_or_else(|v| v, OsString::from))),
@@ -271,7 +273,7 @@ fn ensure_daemon_with(program: &str, path_var: Option<OsString>, inherited_env: 
     let executable = daemon_executable(program, path_var)?;
     let executable = executable.to_str().ok_or_else(|| format!("{}: path is not UTF-8", executable.display()))?;
     let command = vec![executable.to_owned(), "daemon".into(), "run".into()];
-    let environment: Vec<String> = inherited_env.into_iter().filter(|(k, _)| k != names::SESSION_ENV && !k.starts_with("CLAUDE")).map(|(k, v)| format!("{k}={v}")).collect();
+    let environment: Vec<String> = inherited_env.into_iter().filter(|(k, _)| k != names::SESSION_ENV).map(|(k, v)| format!("{k}={v}")).collect();
     start(vec![
         ("Description".into(), PropValue::String("Rustam Claude daemon".into())),
         ("Type".into(), PropValue::String("simple".into())),
@@ -323,6 +325,23 @@ mod tests {
         assert!(inherited.raw.is_empty());
         let env = environment(&prepared(&request(false), "abc123def456", &inherited).unwrap());
         assert!(!env.iter().any(|entry| names::UNIT_ONLY_ENV.iter().any(|own| entry.starts_with(&format!("{own}=")))), "{env:?}");
+    }
+    /// A window or a `rustam-ctl run` started from inside Claude Code holds that program's own variables; a claude in
+    /// the new session that got them took itself for its child and wrote no session file and no transcript. Neither the
+    /// unit's `Environment=` nor the bytes for the session's env file carry them; the launch's own for its claude stays.
+    #[test]
+    fn what_the_launching_claude_told_its_children_does_not_go_to_the_new_session() {
+        let vars = vec![("PATH".into(), "/bin".into()), ("CLAUDECODE".into(), "1".into()), ("CLAUDE_CODE_CHILD_SESSION".into(), "1".into()),
+            ("CLAUDE_CODE_SESSION_ID".into(), "0b6f".into()), ("CLAUDE_CODE_ENTRYPOINT".into(), "cli".into()), ("CLAUDE_RAW".into(), bad())];
+        let inherited = unit_env(vars);
+        assert_eq!(inherited, LaunchEnv { utf8: vec![("PATH".to_owned(), "/bin".to_owned())], raw: Vec::new() });
+        let mut properties = prepared(&request(false), "abc123def456", &inherited).unwrap();
+        assert!(!environment(&properties).iter().any(|entry| entry.starts_with("CLAUDE")), "{:?}", environment(&properties));
+        // What `prepared` adds for a claude of its own (`claude_command`) comes after the cleaning and stays.
+        add_environment(&mut properties, &[("CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN".into(), "1".into())]).unwrap();
+        let env = environment(&properties);
+        let claude: Vec<&String> = env.iter().filter(|entry| entry.starts_with("CLAUDE")).collect();
+        assert_eq!(claude, vec!["CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1"], "{env:?}");
     }
     #[test]
     fn a_variable_that_is_not_utf8_goes_to_the_session_as_bytes() {
@@ -491,7 +510,7 @@ mod tests {
     #[test]
     fn the_daemon_runs_the_configured_claude_program() {
         let mut started = None;
-        ensure_daemon_with("/opt/x/cc-wrapper", None, vec![("PATH".into(), "/bin".into()), ("CLAUDE_X".into(), "1".into()), (names::SESSION_ENV.into(), "id".into())],
+        ensure_daemon_with("/opt/x/cc-wrapper", None, unit_env(vec![("PATH".into(), "/bin".into()), ("CLAUDE_X".into(), "1".into()), (names::SESSION_ENV.into(), "id".into())]).utf8,
             || Ok(false), |properties| { started = Some(properties); Ok(()) }).unwrap();
         let properties = started.expect("the daemon's unit was not started");
         let exec = properties.iter().find(|(name, _)| name == "ExecStart").map(|(_, value)| value.clone());

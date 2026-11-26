@@ -141,18 +141,17 @@ impl Voice {
         track.size.w = fill(); track.size.h = fixed(2.0);
         track.style.radius = 1.0;
         track.style.fill = Some(Fills { normal: EDGE, hover: None, pressed: None, disabled: None, selected: None });
-        if run.level > 0 {
-            let mut bar = Node::new(key.child_text("level"), Kind::Row);
-            bar.size.w = AxisRule::new(SizeRule::Fill(u16::from(run.level))); bar.size.h = fill();
-            bar.style.radius = 1.0;
-            bar.style.fill = Some(Fills { normal: ACCENT, hover: None, pressed: None, disabled: None, selected: None });
-            track.children.push(bar);
-        }
-        if run.level < STEPS {
-            let mut rest = Node::new(key.child_text("rest"), Kind::Row);
-            rest.size.w = AxisRule::new(SizeRule::Fill(u16::from(STEPS - run.level))); rest.size.h = fill();
-            track.children.push(rest);
-        }
+        // The level and the rest of the line are always there (a side of no width at silence and at full), so that a new level
+        // moves the edge between them in the laid tree without a new layout (`Ui::level_moved`).
+        let part = |steps: u8| AxisRule::new(if steps == 0 { SizeRule::Fixed(0.0) } else { SizeRule::Fill(u16::from(steps)) });
+        let mut bar = Node::new(key.child_text("level"), Kind::Row);
+        bar.size.w = part(run.level); bar.size.h = fill();
+        bar.style.radius = 1.0;
+        bar.style.fill = Some(Fills { normal: ACCENT, hover: None, pressed: None, disabled: None, selected: None });
+        track.children.push(bar);
+        let mut rest = Node::new(key.child_text("rest"), Kind::Row);
+        rest.size.w = part(STEPS - run.level); rest.size.h = fill();
+        track.children.push(rest);
         let mut line = Node::new(key.child_text("line"), Kind::Col);
         line.size.w = fill(); line.size.h = fill();
         line.flex.justify = Justify::End;
@@ -277,11 +276,14 @@ impl Ui {
         for (serial, event) in events {
             let Some(run) = self.questions.voice.running.as_mut().filter(|r| r.serial == serial) else { continue };
             if let Event::Level(level) = event {
-                // Only a change of the drawn step redraws, and only while the key is held.
+                // Only a change of the drawn step redraws, and only while the key is held: the line's edge moves in the laid
+                // tree and only the line is drawn again (a level comes up to 30 times a second while the owner speaks, and
+                // each one laid out and diffed the whole window, 26.11). A line not laid out yet is laid out with the window.
                 let step = step(level);
                 if !run.released && step != run.level {
                     run.level = step;
-                    self.rebuild(cx);
+                    let target = run.target.clone();
+                    if !self.level_moved(&target, step, cx) { self.rebuild(cx); }
                 }
                 continue;
             }
@@ -312,5 +314,24 @@ impl Ui {
             if let Some(message) = error { self.toast_error(message, cx); }
             self.rebuild(cx);
         }
+    }
+    /// The level line of the field `target` drawn at `step` without a new layout: the edge between its level and its rest
+    /// moves in the laid tree where the layout would put it (the track's width shared out by the steps of each, the level
+    /// first, as `Fill` shares it), and only the track is marked — as the scroll bars change in the laid tree between
+    /// layouts (`bars_frame`). The next layout composes the same line from `Running::level`. False when the line is not laid
+    /// out (the window lays it out).
+    fn level_moved(&mut self, target: &Target, step: u8, cx: &mut Cx) -> bool {
+        let field = match target { Target::Answer { set, question } => super::field_key(set, *question), Target::Own(n) => super::own_field_key(*n) };
+        let line = field.child_text("voice");
+        let Some((track, seen)) = self.laid.get(line.child_text("track")).map(|t| (t.inner, t.rect.intersect(t.clip))) else { return false };
+        let (Some(&level), Some(&rest)) = (self.laid.index.get(&line.child_text("level")), self.laid.index.get(&line.child_text("rest"))) else { return false };
+        let w = track.w.max(0) * i32::from(step) / i32::from(STEPS);
+        for (i, x, w) in [(level, track.x, w), (rest, track.x + w, track.w.max(0) - w)] {
+            let item = &mut self.laid.items[i];
+            item.rect.x = x; item.rect.w = w;
+            item.inner.x = x; item.inner.w = w;
+        }
+        cx.mark(crate::ui::painter::app_rect(seen));
+        true
     }
 }

@@ -354,7 +354,7 @@ impl Ui {
     /// A window that has the folders of the program in `places` (built once, in `main`): the one value every part of the
     /// window takes its folders from.
     pub fn with_places(places: Arc<rustam_data::load::Places>, model: Model, stats: Arc<UiStats>, render_stats: Arc<RenderStats>, script: Vec<ScriptAction>) -> Self {
-        Self::with_places_at(places, model, stats, render_stats, script, Instant::now())
+        Self::with_places_at(places, model, stats, render_stats, script, crate::clock::now())
     }
     /// A test window: its folders are under a root that does not exist, so no test reads or writes the owner's folders.
     #[cfg(test)]
@@ -585,9 +585,13 @@ impl Ui {
         work
     }
     fn rebuild(&mut self, cx: &mut Cx) -> (usize, u64) {
-        let began = crate::timing::on().then(|| (Instant::now(), crate::timing::cpu_ms()));
+        let began = crate::timing::on().then(|| (Instant::now(), crate::timing::cpu_ms(), self.measures.take_counts()));
         let out = self.rebuild_now(cx);
-        if let Some((began, cpu)) = began { crate::timing::mark(format_args!("rebuild {:.2} ms, cpu {:.2} ms, marked {} px", began.elapsed().as_secs_f64() * 1000.0, crate::timing::cpu_ms() - cpu, out.1)); }
+        if let Some((began, cpu, _)) = began {
+            // The texts the rebuild measured: asked, not kept (laid out to be measured) and the time of those layouts.
+            let m = self.measures.take_counts();
+            crate::timing::mark(format_args!("rebuild {:.2} ms, cpu {:.2} ms, marked {} px, measures {} missed {} in {:.2} ms", began.elapsed().as_secs_f64() * 1000.0, crate::timing::cpu_ms() - cpu, out.1, m.asked, m.missed, m.missed_ns as f64 / 1e6));
+        }
         out
     }
     fn rebuild_now(&mut self, cx: &mut Cx) -> (usize, u64) {
@@ -925,7 +929,7 @@ impl Ui {
         // The events whose outcome the tree computes at the pointer's place, and so names its shape (the leave: the
         // gestures held were let go in `event`, the tree forgets its hover and capture).
         let (wheel_step, look, pane) = (&mut self.wheel_step, &self.settings.look, self.pane.as_ref().map(|open| &open.pane));
-        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), |steps, pixels| wheel_step.delta(look, self.state.scale120, pane, steps, pixels)) {
+        if let Some(out) = node_host::tree_pointer(&mut self.state.tree, &self.laid, &ev, self.state.scale120, cx.now().saturating_duration_since(self.started), |scroll, steps, pixels| wheel_step.delta(scroll, look, self.state.scale120, pane, steps, pixels)) {
             self.set_cursor(out.cursor, cx);
             let scrolled = out.changed && matches!(ev, InputEvent::Wheel { .. });
             self.apply(out, cx);

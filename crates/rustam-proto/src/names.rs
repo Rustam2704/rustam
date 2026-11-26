@@ -19,6 +19,11 @@ pub const UNIT_ONLY_ENV: [&str; 18] = [
 ];
 /// Whether a variable is one of [`UNIT_ONLY_ENV`].
 pub fn unit_only_env(name: &std::ffi::OsStr) -> bool { UNIT_ONLY_ENV.iter().any(|own| name == std::ffi::OsStr::new(own)) }
+/// The variables of a running Claude Code (`CLAUDECODE`, `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_SESSION_ID` … — every
+/// name that begins with `CLAUDE`). A program started from inside one inherits them; passed on to a new session, its
+/// claude takes itself for a child of that one and writes no session file and no transcript. A launch drops them from
+/// what it inherits (`rustam-client` `launch::unit_env`); what a launch sets for its own claude is added after that.
+pub fn claude_env(name: &std::ffi::OsStr) -> bool { std::os::unix::ffi::OsStrExt::as_bytes(name).starts_with(b"CLAUDE") }
 
 pub fn valid_id(id: &str) -> bool {
     id.len() == 12
