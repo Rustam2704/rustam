@@ -21,6 +21,10 @@ pub struct Config {
     /// What "Continue in new session…" puts into the new session's input box; `{name}`, `{id}` and `{transcript}`
     /// stand for the conversation's hub name, its id and its transcript (the window's settings, "Prompts").
     pub prompt_continue: String,
+    /// The memory one rustam session may use before it is slowed down, and all sessions together, in GB (the window's
+    /// settings, "Memory"). Absent or zero or less: the machine's default (half and 80 % of the RAM).
+    pub session_memory_gb: f64,
+    pub sessions_memory_gb: f64,
     /// Why config.toml was not used (it does not parse or cannot be read): everything above is then the built-in
     /// default, and the window says so once instead of quietly running with other roots.
     #[serde(skip)]
@@ -40,6 +44,8 @@ impl Default for Config {
             claude_fullscreen: false,
             prompt_summary: super::summary::PROMPT.into(),
             prompt_continue: CONTINUE_PROMPT.into(),
+            session_memory_gb: 0.0,
+            sessions_memory_gb: 0.0,
             load_error: None,
         }
     }
@@ -57,6 +63,21 @@ pub fn save_prompts(path: &Path, summary: &str, continue_new: &str) -> Result<()
     let mut doc = raw.parse::<toml_edit::DocumentMut>().map_err(|e| format!("{} does not parse: {}", path.display(), e.message()))?;
     doc["prompt_summary"] = toml_edit::value(summary);
     doc["prompt_continue"] = toml_edit::value(continue_new);
+    super::atomic_write(path, doc.to_string().as_bytes()).map_err(|e| format!("{} cannot be written: {e}", path.display()))
+}
+/// The memory limits of the window's settings into `config.toml` at `path`, in GB: only their two keys change (a value of
+/// zero or less is the machine's default: its key is removed), the rest of the file stays as written. A file that does
+/// not parse is not touched.
+pub fn save_memory(path: &Path, session_gb: f64, all_gb: f64) -> Result<(), String> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("{} cannot be read: {e}", path.display())),
+    };
+    let mut doc = raw.parse::<toml_edit::DocumentMut>().map_err(|e| format!("{} does not parse: {}", path.display(), e.message()))?;
+    for (key, gb) in [("session_memory_gb", session_gb), ("sessions_memory_gb", all_gb)] {
+        if gb.is_finite() && gb > 0.0 { doc[key] = toml_edit::value(gb); } else { doc.remove(key); }
+    }
     super::atomic_write(path, doc.to_string().as_bytes()).map_err(|e| format!("{} cannot be written: {e}", path.display()))
 }
 pub fn load_config(path: &Path, home: Option<&Path>) -> Config {
@@ -400,6 +421,29 @@ mod tests {
         assert_eq!((config.prompt_summary.as_str(), config.prompt_continue.as_str(), config.font.as_str()), ("Say \"what\".\nTwo lines", "Go on from {name}", "Iosevka 12"));
         fs::write(&path, "roots = [").unwrap();
         assert!(save_prompts(&path, "a", "b").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "roots = [");
+    }
+    /// The memory keys: absent they are zero (the machine's default); saving changes only them and keeps the owner's
+    /// lines; a value of zero removes its key; a config that does not parse is left as it is.
+    #[test]
+    fn memory_keys_default_to_zero_and_saving_keeps_the_rest_of_the_file() {
+        let dir = crate::test_dir::TestDir::new("projects", "config-memory");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let old = "# mine\nfont = \"Iosevka 12\"\n";
+        fs::write(&path, old).unwrap();
+        let config = load_config(&path, None);
+        assert_eq!((config.session_memory_gb, config.sessions_memory_gb), (0.0, 0.0));
+        save_memory(&path, 12.5, 20.0).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.starts_with(old), "the owner's lines stay first and unchanged: {raw}");
+        let config = load_config(&path, None);
+        assert_eq!((config.session_memory_gb, config.sessions_memory_gb, config.font.as_str()), (12.5, 20.0, "Iosevka 12"));
+        save_memory(&path, 0.0, 24.0).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("session_memory_gb") && raw.contains("sessions_memory_gb = 24.0"), "{raw}");
+        fs::write(&path, "roots = [").unwrap();
+        assert!(save_memory(&path, 1.0, 2.0).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "roots = [");
     }
     #[test]

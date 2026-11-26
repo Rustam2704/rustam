@@ -344,6 +344,12 @@ pub struct Ui {
     gallery: gallery::Gallery,
     /// The hub's trash as the settings page shows it: who may empty it, the one count or emptying at work.
     trash: settings_dialog::Trash,
+    /// This window sets the memory limits of the live sessions: it is the main window on the real folders (the one that
+    /// holds the hub's name on the bus), never `--sample`, a test window or a copy. Given once, by `live_data`.
+    limits_live: bool,
+    /// The limits the window asked the sessions to take (the live ids, or `None` for all that run), for the tests.
+    #[cfg(test)]
+    limits_asked: Vec<(Option<Vec<String>>, rustam_proto::unit::MemoryLimits, rustam_client::memory::Replace)>,
     /// The search field of the project column: the query and who has the keyboard (see `search.rs`).
     search: search::Search,
     /// The left button in the one-line fields of the window (see `field_mouse.rs`).
@@ -398,7 +404,7 @@ impl Ui {
         link.hooks.plugin = launch::plugin_hook(&places, false);
         link.trusts.work = trust::work_for(places.clone());
         let root = menu::wrap(view_with(&model, &state, None, view::Chrome::default()), None, &state.tree.scroll, state.viewport, state.scale120);
-        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
+        Self { win_focus: false, pane_focus_told: false, route: node_host::PointerRoute::default(), touch:touch::Touch::default(), wheel_step: node_host::WheelStep::default(), model, state, root, laid: Laid::default(), players: Players::new(now, render_stats), measures: MeasureCache::default(), painted: LaidTexts::default(), stats, schedule: Schedule::new(script), started: now, data: None, freeze_anim: false, handle: None, term_stats: TermStats::default(), pane: None, shelf: crate::term::Shelf::default(), pane_due: None, keys: Holder::Window, keys_told: Holder::Window, link, places, inbox: None, commands: std::collections::VecDeque::new(), waiting: commands::Waiting::default(), activation: None, drag: None, swallowed: Vec::new(), menu: None, sending: conversation::Sending::default(), reader: reader::Host::default(), dialog: None, import: None, toasts: toast::Toasts::default(), registry: registry::Gate::default(), overview: overview::Overview::default(), new_project: new_project::NewProject::default(), picker: picker::Picker::default(), icon_picker: icon_picker::IconPicker::default(), move_picker: move_picker::MovePicker::default(), quick: quick_ref::QuickRef::default(), questions: ask::Questions::default(), reports: report::Reports::default(), batch: None,settings: settings::Settings::default(), tray_wanted: None, tray: None, account: account::Strip::sample(), usage: usage::Usage::sample(), card_screen: card_screen::CardScreen::default(), gallery: gallery::Gallery::default(), trash: Default::default(), limits_live: false, #[cfg(test)] limits_asked: Vec::new(), search: search::Search::default(), fields: field_mouse::FieldMouse::default(), reorder: reorder::Reorder::default(), icons: icons::Cache::default(), tip: tooltip::Tip::default(), deleting: delete::Deleting::default(), pastes: paste::Askers::default() }
     }
     pub fn initial(&mut self, cx: &mut Cx) {
         self.schedule.start(cx.now());
@@ -416,6 +422,9 @@ impl Ui {
         self.link.hooks.plugin = launch::plugin_hook(&places, may_write);
         self.data = Some(Data::new(places.clone(), may_write, self.stats.clone()));
         self.model = Model::loading(); self.account = account::Strip::default(); self.usage.go_live(places.clone());
+        // The live sessions' limits are the main window's on the real folders (the same rule that gives it the registry,
+        // `write::access`): a test window or a copy never touches the units of the owner's sessions.
+        self.limits_live = matches!(rustam_data::write::access(&places.paths, main_window), rustam_data::write::Access::Granted(rustam_data::write::Why::Owner));
         self.trash.go_live(places, main_window);
         self.root = self.compose(self.work_rect(&self.laid));
     }
