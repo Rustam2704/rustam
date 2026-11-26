@@ -147,6 +147,15 @@ impl Reports {
         let at = store::written(&report.id)?;
         Some((rustam_client::journal::conversation_at(conversations, at), cwd.as_deref()))
     }
+    /// The journal shows the report's session learned `conversation` only after the report was written (no record of it
+    /// at or before the report's time, one after): it was not the report's. False when the journal does not know it or
+    /// has no record of the session.
+    fn learned_after(&self, report: &Report, conversation: &str) -> bool {
+        let Some(Some(Some((learned, _)))) = self.journal.get(&report.session) else { return false };
+        let Some(at) = store::written(&report.id) else { return false };
+        let times: Vec<_> = learned.iter().filter(|(_, c)| c == conversation).map(|(t, _)| *t).collect();
+        !times.is_empty() && times.iter().all(|t| *t > at)
+    }
     /// The session with reports that ran `conversation`; of several, the one with the newest report.
     fn of_conversation(&self, conversation: &str) -> Option<&str> {
         self.lists.iter().filter(|(_, list)| list.iter().any(|r| self.conversation_of(r) == Some(conversation)))
@@ -701,9 +710,11 @@ impl Ui {
                 .filter(|r| !r.input.origin.as_ref().is_some_and(Origin::done) && !self.reports.completing.contains(&(session.clone(), r.id.clone())))
                 .filter_map(|r| {
                     let had = r.input.origin.clone().unwrap_or_default();
-                    // The command's own conversation stands; one a window checked by the first rule (the tab's at the
-                    // time of the check) is taken again from the journal.
-                    let own = had.conversation.clone().filter(|_| !had.checked);
+                    // The command's own conversation stands. A window of the first rule kept it too, or put the tab's
+                    // conversation at the time of its check in its place: that one is replaced only when the journal
+                    // shows the session learned it after the report was written; a conversation the journal does not
+                    // know (the command's, from a `claude` started by hand) or ran by then stands (hour-crit-06 B5).
+                    let own = had.conversation.clone().filter(|c| !had.checked || !self.reports.learned_after(r, c));
                     let journaled = self.reports.journaled(r);
                     let conversation = match (own, journaled) {
                         (Some(own), _) => Some(own),
@@ -1434,13 +1445,19 @@ mod tests {
         let t = |secs: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
         let mut model = r.ui.model.clone();
         let tab = |id: u64, terminal: &str, claude: Option<&str>| SessionRow { id, name: format!("t{id}"), terminal: Some(terminal.into()), claude: claude.map(Into::into), ..model.sessions[0].clone() };
-        model.sessions.extend([tab(11, "s11", Some("c-new")), tab(12, "s12", None), tab(13, "s13", Some("c-wrong"))]);
+        model.sessions.extend([tab(11, "s11", Some("c-new")), tab(12, "s12", None), tab(13, "s13", Some("c-wrong")), tab(14, "s14", Some("c-later")), tab(15, "s15", None)]);
         r.ui.apply_model(model, &mut r.cx);
-        let asked = journal(&mut r, vec![("s11", vec![(t(1000), "c-old"), (t(3000), "c-new")]), ("s13", vec![(t(1000), "c-right")])]);
+        let asked = journal(&mut r, vec![("s11", vec![(t(1000), "c-old"), (t(3000), "c-new")]), ("s13", vec![(t(1000), "c-right"), (t(3000), "c-wrong")]), ("s14", vec![(t(3000), "c-later")]), ("s15", vec![])]);
         let old = |session: &str| store::write_report(&root, session, &input("Old"), t(2000)).unwrap();
         let (cleared, fresh, first_rule) = (old("s11"), old("s12"), old("s13"));
         store::write_origin(&root, "s13", &first_rule, Origin { session: "s13".into(), conversation: Some("c-wrong".into()), checked: true, ..Origin::default() }).unwrap();
-        for session in ["s11", "s12", "s13"] { r.ui.reports.job(Job::Session(session.into())); }
+        // hour-crit-06 B5: the command's own conversation, which a first-rule window kept and checked, stands: the journal
+        // has no record of the session's conversation by then (s14) or none at all (s15, a `claude` started by hand).
+        for (session, conversation) in [("s14", "c-ctl"), ("s15", "c-hand")] {
+            let id = old(session);
+            store::write_origin(&root, session, &id, Origin { session: session.into(), conversation: Some(conversation.into()), checked: true, ..Origin::default() }).unwrap();
+        }
+        for session in ["s11", "s12", "s13", "s14", "s15"] { r.ui.reports.job(Job::Session(session.into())); }
         r.ui.take_reports(&mut r.cx);
         for _ in 0..3 { r.ui.report_links(); r.ui.rebuild(&mut r.cx); }
         let origin = |session: &str| store::read_reports(&root, session).0[0].input.origin.clone();
@@ -1449,6 +1466,9 @@ mod tests {
             "the conversation it ran at the report's time, not the tab's current one ({cleared})");
         assert_eq!(origin("s12"), None, "nothing known: not checked with nothing ({fresh})");
         assert_eq!(origin("s13").and_then(|o| o.conversation.filter(|_| o.rule == store::ORIGIN_RULE)).as_deref(), Some("c-right"), "the first rule's guess is taken again from the journal");
+        for (session, conversation) in [("s14", "c-ctl"), ("s15", "c-hand")] {
+            assert_eq!(origin(session).filter(|o| o.rule == store::ORIGIN_RULE).and_then(|o| o.conversation).as_deref(), Some(conversation), "{session}: the command's conversation is kept");
+        }
         let counts: Vec<usize> = ["s11", "s12", "s13"].iter().map(|s| asked.borrow().iter().filter(|a| a == s).count()).collect();
         assert_eq!(counts, [1, 1, 1], "the journal is asked once per session");
     }
