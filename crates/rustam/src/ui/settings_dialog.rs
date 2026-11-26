@@ -29,8 +29,7 @@ use crate::wl::Win;
 use super::account::pipe;
 use super::dialog::{Dialog, DialogAct, Reaction, dialog_key};
 use rustam_proto::unit::MemoryLimits;
-use rustam_client::memory::Replace;
-use super::settings::{MIN_GB, MemoryField, Prompt, Prompts, Settings, limits_over, parse_gb};
+use super::settings::{MEMORY_TITLE, MIN_GB, Prompt, Prompts, Settings, limits_over, memory_note, memory_shown, parse_gb};
 use super::widgets::{MUTED, TEXT, fill, text};
 
 const COUNT_FAILED: &str = "Could not count the trash";
@@ -181,12 +180,12 @@ pub struct PromptFields(pub Vec<rustam_edit::Editor>);
 impl PartialEq for PromptFields { fn eq(&self, other: &Self) -> bool { self.texts() == other.texts() } }
 impl Eq for PromptFields {}
 /// The field number of the first memory field: the fields of the page are the prompts (`Prompt::ALL`), then the two of
-/// the section "Memory" (`MemoryField::ALL`), which is drawn above them.
+/// the one of the section "Memory" (the budget), which is drawn above them.
 pub const MEMORY_AT: usize = Prompt::ALL.len();
 impl PromptFields {
     pub fn new(settings: &Settings) -> Self {
         let prompts = Prompt::ALL.iter().map(|p| settings.prompts.get(*p).to_owned());
-        let memory = MemoryField::ALL.iter().map(|f| f.shown(&settings.memory));
+        let memory = std::iter::once(memory_shown(&settings.memory));
         Self(prompts.chain(memory).map(|text| { let mut editor = rustam_edit::Editor::new(); editor.set_text(&text); editor }).collect())
     }
     pub fn texts(&self) -> Vec<String> { self.0.iter().map(rustam_edit::Editor::text).collect() }
@@ -220,9 +219,9 @@ impl Page {
         let memory_opened = prompts.split().1;
         Self { state: if trash.live { State::Counting } else { State::Sample }, focus: 1, denied: trash.denied, asking: None, listing: None, list_busy: false, selected: None, offset: 0, prompts, memory_opened, machine: settings.machine }
     }
-    /// What the memory field `i` says of its text: why it is not a number (and what then stays), or `None`.
-    pub fn memory_problem(&self, i: usize) -> Option<&'static str> {
-        parse_gb(&self.prompts.0.get(MEMORY_AT + i)?.text()).err()
+    /// What the memory field says of its text: why it is not a number (and what then stays), or `None`.
+    pub fn memory_problem(&self) -> Option<&'static str> {
+        parse_gb(&self.prompts.0.get(MEMORY_AT)?.text()).err()
     }
     /// The field that has the keyboard, on the page itself (not its question or the restore chooser).
     pub fn field_focus(&self) -> Option<usize> {
@@ -234,7 +233,7 @@ impl Page {
     pub fn tab(&mut self, back: bool, n: usize) {
         if self.asking.is_some() || self.listing.is_some() || self.list_busy { self.focus = if back { (self.focus + n - 1) % n } else { (self.focus + 1) % n }; return; }
         let mut order = vec![0, 2, 1];
-        order.extend((0..MemoryField::ALL.len()).map(|i| FOCUS_FIELD + MEMORY_AT + i));
+        order.push(FOCUS_FIELD + MEMORY_AT);
         for k in 0..MEMORY_AT { order.extend([FOCUS_FIELD + k, FOCUS_RESET + k]); }
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = order[if back { (at + order.len() - 1) % order.len() } else { (at + 1) % order.len() }];
@@ -304,16 +303,14 @@ pub fn content(page: &Page) -> Vec<Node> {
         wrapped(key.child_text("caption"), &page.caption(), 12.0),
     ];
     if let (Some(phrase), false) = (page.denied, page.state == State::Sample) { out.push(wrapped(key.child_text("denied"), phrase, 12.0)); }
-    // The section "Memory": a one-line field of GB for one session and for all of them, what it means under it (and why a
+    // The section "Memory": a one-line field of GB for the heavy work of all sessions, what it means under it (and why a
     // text is not taken, when it is not).
     out.push(text(key.child_text("group-memory"), "Memory", MUTED, 12.0, false));
-    for (i, field) in MemoryField::ALL.iter().enumerate() {
-        let k = MEMORY_AT + i;
-        out.push(text(key.child_text("memory-title").child_number(i as u64), field.title(), TEXT, 13.0, false));
-        out.push(super::dialog::text_box(super::dialog::field_n_key(k), page.field_focus() == Some(k), &page.prompts.0[k]));
-        out.push(wrapped(key.child_text("memory-note").child_number(i as u64), &field.note(&page.machine), 12.0));
-        if let Some(problem) = page.memory_problem(i) { out.push(wrapped(key.child_text("memory-problem").child_number(i as u64), problem, 12.0)); }
-    }
+    let k = MEMORY_AT;
+    out.push(text(key.child_text("memory-title").child_number(0), MEMORY_TITLE, TEXT, 13.0, false));
+    out.push(super::dialog::text_box(super::dialog::field_n_key(k), page.field_focus() == Some(k), &page.prompts.0[k]));
+    out.push(wrapped(key.child_text("memory-note").child_number(0), &memory_note(&page.machine), 12.0));
+    if let Some(problem) = page.memory_problem() { out.push(wrapped(key.child_text("memory-problem").child_number(0), problem, 12.0)); }
     // The section "Prompts": each prompt's title, its field of lines, what its labels stand for, "Reset to default".
     out.push(text(key.child_text("group-prompts"), "Prompts", MUTED, 12.0, false));
     for (k, prompt) in Prompt::ALL.iter().enumerate() {
@@ -391,50 +388,48 @@ impl super::Ui {
         if let Some(dialog) = self.dialog.as_mut() && dialog.focus_field(k) { self.rebuild(cx); }
         self.dialog_reveal(before, cx);
     }
-    /// The script's `settings-memory SESSION ALL`: the page (opened when it is not) with the two memory fields typed as
-    /// the owner would and kept at once, as if the page had been closed (it stays open, with the values in force).
-    pub(super) fn script_settings_memory(&mut self, session: String, all: String, cx: &mut crate::app::Cx) {
+    /// The script's `settings-memory GB`: the page (opened when it is not) with the memory field typed as the owner would
+    /// and kept at once, as if the page had been closed (it stays open, with the value in force).
+    pub(super) fn script_settings_memory(&mut self, gb: String, cx: &mut crate::app::Cx) {
         if !matches!(self.dialog, Some(Dialog::Settings(_))) { self.open_settings(cx); }
         let Some(Dialog::Settings(page)) = self.dialog.as_mut() else { return };
-        for (i, text) in [session, all].iter().enumerate() { page.prompts.0[MEMORY_AT + i].set_text(text); }
+        page.prompts.0[MEMORY_AT].set_text(&gb);
         let (memory, opened) = (page.prompts.split().1, std::mem::take(&mut page.memory_opened));
         // what was typed is the page's new start: a second keep compares against it
         page.memory_opened = memory.clone();
         self.keep_memory(memory, opened, cx);
         self.rebuild(cx);
     }
-    /// The memory fields' `texts` (session, all), against `opened`, the texts the page had: a field left as it was keeps
-    /// its value (a default stays the default), an empty one is the default, a number is taken (at least `MIN_GB`), a text
-    /// that is not a number is not taken. A change is saved into `config.toml` (`save_memory`) and the live sessions that
-    /// still have the old default take the new limits (`apply_limits`).
+    /// The memory field's `texts` (one), against `opened`, the texts the page had: a field left as it was keeps its value
+    /// (a default stays the default), an empty one is the default, a number is taken (at least `MIN_GB`), a text that is not
+    /// a number is not taken. A change is saved into `config.toml` and the main window gives the slice its new budget.
     pub(super) fn keep_memory(&mut self, texts: Vec<String>, opened: Vec<String>, cx: &mut crate::app::Cx) {
-        let mut gb = [self.settings.memory_gb.0, self.settings.memory_gb.1];
-        for (i, text) in texts.iter().enumerate().take(2) {
-            if opened.get(i) == Some(text) { continue; }
-            if let Ok(parsed) = parse_gb(text) { gb[i] = parsed.map_or(0.0, |v| v.max(MIN_GB)); }
-        }
-        if (gb[0], gb[1]) == self.settings.memory_gb { return; }
-        let old = self.settings.memory;
-        self.settings.memory_gb = (gb[0], gb[1]);
-        self.settings.memory = limits_over(self.settings.machine, gb[0], gb[1]);
+        let mut gb = self.settings.memory_gb;
+        if let Some(text) = texts.first() && opened.first() != Some(text) && let Ok(parsed) = parse_gb(text) { gb = parsed.map_or(0.0, |v| v.max(MIN_GB)); }
+        if gb == self.settings.memory_gb { return; }
+        self.set_memory_gb(gb, cx);
+        self.apply_budget(false);
+    }
+    /// The budget of all heavy work is `gb` GB (zero: the machine's default): the settings take it and `config.toml` keeps it
+    /// (`sessions_memory_gb`). The slice is given it by `apply_budget`.
+    pub(super) fn set_memory_gb(&mut self, gb: f64, cx: &mut crate::app::Cx) {
+        self.settings.memory_gb = gb;
+        self.settings.memory = limits_over(self.settings.machine, gb);
         if self.data.is_some() && self.registry.why_off().is_none() {
             let path = self.places.paths.config.join("config.toml");
-            if let Err(why) = rustam_data::store::projects::save_memory(&path, gb[0], gb[1]) { self.toast_error(format!("Could not save the memory limits: {why}"), cx); }
+            if let Err(why) = rustam_data::store::projects::save_memory(&path, 0.0, gb) { self.toast_error(format!("Could not save the memory budget: {why}"), cx); }
         }
-        // Only the sessions that still have the old default change: one the owner raised or lowered keeps its own.
-        self.apply_limits(None, Replace::Equal(old.session_high));
     }
-    /// Ask the sessions' units to take the settings' memory limits: `ids` (the sessions the bus listed) or, `None`, all that
-    /// run now; `replace` says which of them (`Replace`). Only the main window on the real folders does (`limits_live`);
-    /// the units answer as `SessionEvent::LimitsSet`.
-    pub(super) fn apply_limits(&mut self, ids: Option<Vec<String>>, replace: Replace) {
-        if !self.limits_live { return; }
-        let limits = self.settings.memory;
+    /// Give the work slice the settings' budget. Only the main window on the real folders does (`limits_live`); at the start
+    /// (`start`) any other window only looks at the slice (`watch_budget`). The slice answers as `SessionEvent::BudgetSet`,
+    /// then `SessionEvent::Budget`.
+    pub(super) fn apply_budget(&mut self, start: bool) {
+        let limits = self.limits_live.then_some(self.settings.memory);
+        if limits.is_none() && !start { return; }
         #[cfg(test)]
-        self.limits_asked.push((ids.clone(), limits, replace));
+        self.limits_asked.push(limits);
         let Some(sessions) = self.data.as_ref().and_then(super::data::Data::sessions) else { return };
-        let ids = ids.unwrap_or_else(|| sessions.live_ids());
-        sessions.set_limits(ids, limits, replace);
+        match limits { Some(limits) => sessions.set_budget(limits), None => sessions.watch_budget() }
     }
     /// The page closed with `texts` in its prompt fields (in `Prompt::ALL` order): the settings take them, and a window
     /// that reads the hub's data and may change it writes them into its `config.toml` (`save_prompts`: only their keys).
@@ -878,9 +873,9 @@ mod tests {
         assert_eq!(focus(&ui), 1, "Down, Right: on to Close");
         key(&mut ui, &mut cx, 0xff53, None);
         assert_eq!(focus(&ui), FOCUS_FIELD + MEMORY_AT, "Right from Close: the first field of the page, the memory one");
-        // in a field the arrows are the field's: Tab walks on, memory fields, then the first prompt
-        for _ in 0..2 { key(&mut ui, &mut cx, 0xff09, None); }
-        assert_eq!(focus(&ui), FOCUS_FIELD, "Tab, Tab: the first prompt");
+        // in a field the arrows are the field's: Tab walks on, from the memory field to the first prompt
+        key(&mut ui, &mut cx, 0xff09, None);
+        assert_eq!(focus(&ui), FOCUS_FIELD, "Tab: the first prompt");
         key(&mut ui, &mut cx, 0x20, Some(" "));
         key(&mut ui, &mut cx, 0xff51, None);
         assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.focus == FOCUS_FIELD && p.prompts.0[0].text().ends_with(' ')), "the field's own Space and Left");
@@ -899,14 +894,14 @@ mod tests {
         ui.settings = Settings::from_config_on(&rustam_data::store::projects::Config::default(), MemoryLimits::for_machine(32 * GIB, 8 * GIB));
         (ui, cx)
     }
-    /// The section "Memory": two one-line fields over the prompts with what each means and the machine's default under it;
+    /// The section "Memory": one one-line field over the prompts with what it means and the machine's default under it;
     /// a text that is not a number says so under its field and is not taken.
     #[test]
-    fn the_memory_section_shows_the_limits_in_force_and_says_why_a_text_is_not_taken() {
+    fn the_memory_section_shows_the_budget_in_force_and_says_why_a_text_is_not_taken() {
         let (mut ui, mut cx) = memory_rig();
         ui.open_settings(&mut cx);
-        for line in ["Memory", "Memory per session, GB", "Memory for all sessions, GB", "16.0", "25.5",
-            "A session over it is slowed down, not killed. Default: half of the RAM (16.0 GB)", "All rustam sessions together. Default: 80% of the RAM (25.5 GB)"] { assert!(has(&ui, line), "{line}"); }
+        for line in ["Memory", MEMORY_TITLE, "25.5", &memory_note(&ui.settings.machine)] { assert!(has(&ui, line), "{line}"); }
+        assert!(!has(&ui, "Memory per session, GB"), "one field, not two");
         let at = |ui: &Ui, key: Key| ui.laid.get(key).unwrap().rect.y;
         assert!(at(&ui, crate::ui::dialog::field_n_key(MEMORY_AT)) < at(&ui, crate::ui::dialog::field_n_key(0)), "Memory is above Prompts");
         assert!(!has(&ui, "Not a number of GB: the last value stays."));
@@ -914,58 +909,55 @@ mod tests {
         ui.rebuild(&mut cx);
         assert!(has(&ui, "Not a number of GB: the last value stays."));
         ui.close_dialog(&mut cx);
-        assert_eq!(ui.settings.memory_gb, (0.0, 0.0), "the last value stays");
+        assert_eq!(ui.settings.memory_gb, 0.0, "the last value stays");
         ui.open_settings(&mut cx);
-        assert!(has(&ui, "16.0") && !has(&ui, "lots"), "the page opens on the value in force");
+        assert!(has(&ui, "25.5") && !has(&ui, "lots"), "the page opens on the value in force");
     }
-    /// Keeping the page's memory fields: a changed value is taken and only the main window asks the sessions to take it
-    /// (those that still have the old default); a field left alone changes nothing; an empty one is the default.
+    /// Keeping the page's memory field: a changed value is taken and only the main window gives the slice its budget; a field
+    /// left alone changes nothing; an empty one is the default.
     #[test]
-    fn a_changed_memory_value_is_kept_and_only_the_main_window_asks_the_sessions() {
+    fn a_changed_memory_value_is_kept_and_only_the_main_window_sets_the_budget() {
         let (mut ui, mut cx) = memory_rig();
         let machine = ui.settings.machine;
-        ui.run_script(parse_script("settings-memory 6 20").unwrap().remove(0), &mut cx);
-        assert_eq!((ui.settings.memory.session_high, ui.settings.memory.all_high, ui.settings.memory_gb), (6 * GIB, 20 * GIB, (6.0, 20.0)));
+        ui.run_script(parse_script("settings-memory 20").unwrap().remove(0), &mut cx);
+        assert_eq!((ui.settings.memory.all_high, ui.settings.memory_gb), (20 * GIB, 20.0));
         assert!(ui.limits_asked.is_empty(), "not the main window on the real folders: no unit is touched");
         ui.limits_live = true;
-        ui.run_script(parse_script("settings-memory 8 20").unwrap().remove(0), &mut cx);
-        assert_eq!(ui.limits_asked, vec![(None, ui.settings.memory, Replace::Equal(6 * GIB))], "the sessions that still have the old default");
-        assert_eq!(ui.settings.memory.session_high, 8 * GIB);
-        ui.run_script(parse_script("settings-memory 8 20").unwrap().remove(0), &mut cx);
-        assert_eq!(ui.limits_asked.len(), 1, "the same values are no change");
-        // an empty field is the machine's default; one under the minimum is the minimum; one over all of them is clamped
-        ui.run_script(parse_script("settings-memory 0.2 40").unwrap().remove(0), &mut cx);
-        assert_eq!((ui.settings.memory.session_high, ui.settings.memory.all_high, ui.settings.memory_gb), (GIB, 40 * GIB, (1.0, 40.0)));
-        let page_texts =|ui: &mut Ui, a: &str, b: &str| if let Some(Dialog::Settings(page)) = ui.dialog.as_mut() { page.prompts.0[MEMORY_AT].set_text(a); page.prompts.0[MEMORY_AT + 1].set_text(b); };
-        page_texts(&mut ui, "", "");
+        ui.run_script(parse_script("settings-memory 22").unwrap().remove(0), &mut cx);
+        assert_eq!(ui.limits_asked, vec![Some(ui.settings.memory)], "the budget of the slice");        assert_eq!(ui.settings.memory.all_high, 22 * GIB);
+        ui.run_script(parse_script("settings-memory 22").unwrap().remove(0), &mut cx);
+        assert_eq!(ui.limits_asked.len(), 1, "the same value is no change");
+        // one under the minimum is the minimum; the fence goes up with a budget over it
+        ui.run_script(parse_script("settings-memory 0.2").unwrap().remove(0), &mut cx);
+        assert_eq!((ui.settings.memory.all_high, ui.settings.memory_gb), (GIB, 1.0));
+        ui.run_script(parse_script("settings-memory 40").unwrap().remove(0), &mut cx);
+        assert_eq!((ui.settings.memory.all_high, ui.settings.memory.all_max), (40 * GIB, 40 * GIB));
+        if let Some(Dialog::Settings(page)) = ui.dialog.as_mut() { page.prompts.0[MEMORY_AT].set_text(""); }
         ui.close_dialog(&mut cx);
-        assert_eq!(ui.settings.memory, machine);
-        assert_eq!(ui.limits_asked.last().map(|(_, l, r)| (*l, *r)), Some((machine, Replace::Equal(GIB))), "closing the page kept the fields");
+        assert_eq!(ui.settings.memory, machine, "an empty field is the machine's default");
+        assert_eq!(ui.limits_asked.last(), Some(&Some(machine)), "closing the page kept the field");
         // a field the owner did not touch keeps what it had, however it was drawn
         ui.open_settings(&mut cx);
         ui.close_dialog(&mut cx);
-        assert_eq!(ui.limits_asked.len(), 3);
-        ui.settings.memory_gb = (30.0, 0.0);
-        ui.settings.memory = limits_over(machine, 30.0, 0.0);
+        assert_eq!(ui.limits_asked.len(), 4);
+        ui.settings.memory_gb = 30.0;
+        ui.settings.memory = limits_over(machine, 30.0);
         ui.open_settings(&mut cx);
         ui.close_dialog(&mut cx);
-        assert_eq!(ui.settings.memory_gb, (30.0, 0.0), "a value clamped by the other field is not rewritten by merely opening the page");
+        assert_eq!(ui.settings.memory_gb, 30.0, "merely opening the page does not rewrite the value");
     }
-    /// The sessions that run when the bus comes up get the settings' limits where they have none; a failure is a line of
-    /// the log, said only when every unit failed.
+    /// At the start the main window gives the slice its budget; another window only looks at it.
     #[test]
-    fn the_sessions_found_at_the_start_get_the_limits_and_a_failure_is_said_only_when_all_failed() {
+    fn the_main_window_sets_the_budget_at_the_start_and_any_other_only_watches_it() {
         use rustam_client::sessions::SessionEvent;
         let (mut ui, mut cx) = memory_rig();
         ui.session_event(SessionEvent::UnitsReady(Ok(vec!["a".into()])), &mut cx);
-        assert!(ui.limits_asked.is_empty(), "a test or sample window asks nothing");
+        assert_eq!(ui.limits_asked, vec![None], "not the main window: it only watches the slice");
         ui.limits_live = true;
         ui.session_event(SessionEvent::UnitsReady(Ok(vec!["a".into(), "b".into()])), &mut cx);
-        assert_eq!(ui.limits_asked, vec![(Some(vec!["a".into(), "b".into()]), ui.settings.memory, Replace::Unlimited)], "only sessions with no limit change");
-        ui.session_event(SessionEvent::LimitsSet(Ok(vec![("a".into(), Ok(())), ("b".into(), Err("gone".into()))])), &mut cx);
-        assert!(!ui.toasts.is_shown(), "one unit failed: the log, no toast");
-        ui.session_event(SessionEvent::LimitsSet(Ok(vec![("a".into(), Err("gone".into())), ("b".into(), Err("gone".into()))])), &mut cx);
-        assert_eq!(ui.toasts.current(), Some(("Could not set the memory limits of the sessions", true)));
+        assert_eq!(ui.limits_asked, vec![None, Some(ui.settings.memory)]);
+        ui.session_event(SessionEvent::BudgetSet(Err("no bus".into())), &mut cx);
+        assert_eq!(ui.toasts.current(), Some(("Could not set the memory budget: no bus", true)));
     }
     /// Shift+Tab on the question and the restore chooser walks their buttons back, as GTK does; it went forward.
     #[test]

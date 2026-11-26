@@ -158,16 +158,15 @@ fn ended_least(can_resume: bool) -> Node {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Then { #[default] Show, Close, Memory }
+enum Then { #[default] Show, Close }
 
 /// What the window knows of one session's list: the last answer, whether a request is out, whether it is shown.
 #[derive(Clone, Debug, Default)]
 /// `stopping`: systemd's stop of the unit was asked and its answer is on its way ("Stop unit" is dimmed until then).
 /// `stops`: the processes of the list whose "Stop" went out; the session's next list (sent when the process is gone)
 /// clears them.
-/// `mem`: what each process of the last answer holds (resident, swap), read when the answer came; `by_memory`: the list
-/// was asked for by the memory strip, so its processes are in the order of what they hold.
-pub struct Entry { pub last: Option<Alive>, pub inflight: bool, pub open: bool, pub choice: bool, then: Then, pub lost: Option<String>, pub stopping: bool, pub stops: Vec<u32>, pub mem: HashMap<u32, (u64, u64)>, by_memory: bool }
+/// `mem`: what each process of the last answer holds (resident, swap), read when the answer came.
+pub struct Entry { pub last: Option<Alive>, pub inflight: bool, pub open: bool, pub choice: bool, then: Then, pub lost: Option<String>, pub stopping: bool, pub stops: Vec<u32>, pub mem: HashMap<u32, (u64, u64)> }
 
 #[derive(Debug, Default)]
 /// `closed`: the sessions this window told to end (`End`, the owner's "Close", "Close program", "Kill all"); a session of
@@ -189,18 +188,16 @@ impl Bars {
     fn unasked(&mut self, id: &str) { if let Some(entry) = self.by.get_mut(id) { entry.inflight = false; } }
     /// The answer came. When it was asked for, it is shown, or (for "Close" with only the program alive) the polite
     /// close is returned to be sent. An answer nobody asked for only replaces the copy.
-    fn answered(&mut self, id: &str, mut alive: Alive, mem: HashMap<u32, (u64, u64)>) -> Option<Message> {
+    fn answered(&mut self, id: &str, alive: Alive, mem: HashMap<u32, (u64, u64)>) -> Option<Message> {
         let entry = self.by.entry(id.to_string()).or_default();
         let asked = std::mem::take(&mut entry.inflight);
         let single = alive.processes.len() <= 1 && alive.agents.by_id.is_empty() && alive.agents.tasks.is_empty();
-        if asked { entry.by_memory = entry.then == Then::Memory; }
-        if entry.by_memory { alive.processes.sort_by_key(|p| std::cmp::Reverse(mem.get(&p.pid).map_or(0, |(rss, swap)| rss + swap))); }
         entry.mem = mem;
         entry.last = Some(alive);
         entry.stops.clear();
         if !asked { return None; }
         match (entry.then, single) {
-            (Then::Show | Then::Memory, _) => { entry.open = true; entry.choice = false; None }
+            (Then::Show, _) => { entry.open = true; entry.choice = false; None }
             (Then::Close, true) => { entry.open = false; entry.choice = false; Some(Message::End(End { mode: EndMode::Close })) }
             (Then::Close, false) => { entry.open = true; entry.choice = true; None }
         }
@@ -568,17 +565,6 @@ impl Ui {
         let Some((id, _)) = self.bar_target() else { return false };
         self.state.bars.hide(&id)
     }
-    /// "Processes" of the memory strip: the list of who is alive, with what each holds, the largest first. The window without
-    /// sessions and without a send hook (the sample) answers at once with its own list.
-    pub(super) fn bar_ask_memory(&mut self, id: &str, cx: &mut Cx) -> bool {
-        if self.data.is_none() && self.link.hooks.send.is_none() {
-            if !self.state.bars.ask(id, Then::Memory) { return false; }
-            self.link.hooks.process_memory = Box::new(super::memory::stand_process_memory);
-            self.answer_now(rustam_client::sessions::SessionEvent::Alive(id.to_string(), super::memory::stand_alive()));
-            return true;
-        }
-        self.bar_ask(id, Then::Memory, true, cx)
-    }
     /// Send `WhoIsAlive`; the request stays in flight until the answer, or is dropped when it could not be sent.
     fn bar_ask(&mut self, id: &str, then: Then, report: bool, cx: &mut Cx) -> bool {
         let (changed, failure) = self.bar_ask_quiet(id, then);
@@ -688,77 +674,85 @@ mod tests {
     fn line_count(ui: &Ui) -> usize { (0..40).filter(|i| ui.laid.get(Key::from_text("bar-line").child_number(*i)).is_some()).count() }
     fn two() -> Alive { alive(vec![process(10, "claude", false), process(11, "sleep", true)], Agents::default()) }
 
-    fn at_limit() -> rustam_client::memory::MemState { rustam_client::memory::MemState { current: 31 << 29, high: Some(16 << 30), swap: 2 << 30, swap_max: Some(12 << 30), stall_pct: 63.0, ..Default::default() } }
+    use rustam_client::budget::Budget;
+    use super::super::memory::Do;
+    /// 24 of 25 GB, 3 GB of swap, slowed 40%: the work is at its budget.
+    fn at_limit() -> Budget { Budget { current: 24 << 30, high: Some(25 << 30), swap: 3 << 30, swap_max: Some(28 << 30), stall_pct: 40.0, ..Default::default() } }
     fn strip_shown(ui: &Ui) -> bool { ui.laid.get(Key::from_text("memory-strip")).is_some() }
-    fn tell(ui: &mut Ui, cx: &mut Cx, state: rustam_client::memory::MemState) { ui.session_event(SessionEvent::Memory("s1".into(), state), cx); }
+    fn list_shown(ui: &Ui) -> bool { ui.laid.get(Key::from_text("memory-list")).is_some() }
+    fn tell(ui: &mut Ui, cx: &mut Cx, budget: Budget) { ui.session_event(SessionEvent::Budget(budget), cx); }
     fn row_mark_text(ui: &Ui) -> bool { ui.laid.get(session_key(5).child_text("memory")).is_some() }
 
-    /// The memory strip is there while the session is at its limit, paused or had a process killed, and only then; the row
-    /// of the session column carries its short mark meanwhile.
+    /// The strip is there while the work is at the budget or the kernel killed something since the window looked, whichever
+    /// session is selected, and only then; the rows of the sessions that have consumers carry their mark meanwhile.
     #[test]
-    fn the_memory_strip_and_the_row_mark_follow_the_reading() {
+    fn the_budget_strip_and_the_row_mark_follow_the_reading() {
         let (mut ui, mut cx, _, _) = live(ProgramState::Running);
         assert!(!strip_shown(&ui) && !row_mark_text(&ui));
+        tell(&mut ui, &mut cx, Budget { current: 1 << 30, oom_kills: 2, ..at_limit() });
+        assert!(!strip_shown(&ui), "the two kills were there before the window looked");
         tell(&mut ui, &mut cx, at_limit());
         assert!(strip_shown(&ui) && row_mark_text(&ui));
-        for act in [super::super::memory::Do::Raise, super::super::memory::Do::Pause, super::super::memory::Do::Processes] { assert!(ui.laid.get(act.key()).is_some(), "{act:?} is offered at the limit"); }
-        assert!(ui.laid.get(super::super::memory::Do::Resume.key()).is_none());
-        tell(&mut ui, &mut cx, rustam_client::memory::MemState { frozen: true, ..at_limit() });
-        assert!(ui.laid.get(super::super::memory::Do::Resume.key()).is_some() && ui.laid.get(super::super::memory::Do::Pause.key()).is_none());
-        tell(&mut ui, &mut cx, rustam_client::memory::MemState { current: 1 << 30, ..at_limit() });
-        assert!(!strip_shown(&ui) && !row_mark_text(&ui), "far from the limit: nothing");
-        tell(&mut ui, &mut cx, rustam_client::memory::MemState { current: 1 << 30, oom_kills: 1, ..at_limit() });
+        for act in [Do::Raise, Do::List] { assert!(ui.laid.get(act.key()).is_some(), "{act:?} is offered at the budget"); }
+        assert!(ui.laid.get(Do::Dismiss.key()).is_none(), "no kills, no Dismiss");
+        tell(&mut ui, &mut cx, Budget { current: 1 << 30, ..at_limit() });
+        assert!(!strip_shown(&ui) && !row_mark_text(&ui), "far from the budget: nothing");
+        tell(&mut ui, &mut cx, Budget { current: 1 << 30, oom_kills: 3, ..at_limit() });
         assert!(strip_shown(&ui) && !row_mark_text(&ui), "a kill shows the strip, not the row's mark");
-        ui.session_event(SessionEvent::Removed("s1".into(), None), &mut cx);
-        assert!(ui.state.memory.get("s1").is_none(), "dropped with the session");
+        assert!(ui.laid.get(Do::Dismiss.key()).is_some() && ui.laid.get(Do::Raise.key()).is_none());
+        click(&mut ui, &mut cx, Do::Dismiss.key());
+        assert!(!strip_shown(&ui), "dismissed");
     }
-    /// "Raise" asks for the limit and a half (to half a GB) and is dimmed until it is answered; "Pause" and "Resume" go to
-    /// the pause call, and the window shows the answer.
+    /// "What uses it" opens the list under the strip, largest first; "Pause" and "Stop" go to their calls and the list shows
+    /// the answers; "Raise" asks for the budget and a quarter (to half a GB) and is dimmed until it is answered.
     #[test]
-    fn raise_pause_and_resume_make_their_calls() {
-        use super::super::memory::Do;
+    fn the_list_pauses_and_stops_and_the_raise_asks_for_a_bigger_budget() {
         let (mut ui, mut cx, _, _) = live(ProgramState::Running);
         let calls: Rc<RefCell<Vec<String>>> = Rc::default();
-        let (a, b) = (calls.clone(), calls.clone());
-        ui.link.hooks.memory_high = Box::new(move |id, bytes| { a.borrow_mut().push(format!("{id} high {bytes}")); Ok(()) });
-        ui.link.hooks.memory_pause = Box::new(move |id, on| { b.borrow_mut().push(format!("{id} pause {on}")); Ok(()) });
+        let (a, b, c) = (calls.clone(), calls.clone(), calls.clone());
+        ui.link.hooks.budget_set = Box::new(move |limits| { a.borrow_mut().push(format!("budget {}", limits.all_high)); Ok(()) });
+        ui.link.hooks.memory_pause = Box::new(move |unit, on| { b.borrow_mut().push(format!("{unit} pause {on}")); Ok(()) });
+        ui.link.hooks.memory_stop = Box::new(move |unit| { c.borrow_mut().push(format!("{unit} stop")); Ok(()) });
+        tell(&mut ui, &mut cx, Budget { current: 1 << 30, ..at_limit() });
         tell(&mut ui, &mut cx, at_limit());
-        click(&mut ui, &mut cx, Do::Pause.key());
-        assert_eq!(calls.borrow().last().map(String::as_str), Some("s1 pause true"));
-        assert!(ui.state.memory.get("s1").unwrap().frozen && ui.laid.get(Do::Resume.key()).is_some(), "the answer is shown");
-        click(&mut ui, &mut cx, Do::Resume.key());
-        assert_eq!(calls.borrow().last().map(String::as_str), Some("s1 pause false"));
-        assert!(!ui.state.memory.get("s1").unwrap().frozen);
+        assert!(!list_shown(&ui));
+        click(&mut ui, &mut cx, Do::List.key());
+        assert!(list_shown(&ui));
+        let sizes: Vec<u64> = ui.state.memory.consumers().iter().map(|c| c.current + c.swap).collect();
+        assert!(sizes.len() >= 3 && sizes.windows(2).all(|w| w[0] >= w[1]), "largest first: {sizes:?}");
+        let first = ui.state.memory.consumers()[0].unit.clone();
+        click(&mut ui, &mut cx, Do::Pause(0).key());
+        assert_eq!(calls.borrow().last(), Some(&format!("{first} pause true")));
+        assert!(ui.state.memory.consumers()[0].frozen, "the answer is shown");
+        click(&mut ui, &mut cx, Do::Pause(0).key());
+        assert_eq!(calls.borrow().last(), Some(&format!("{first} pause false")));
+        assert!(!ui.state.memory.consumers()[0].frozen);
+        let before = ui.state.memory.consumers().len();
+        click(&mut ui, &mut cx, Do::Stop(1).key());
+        assert!(calls.borrow().last().is_some_and(|s| s.ends_with(" stop")));
+        assert_eq!(ui.state.memory.consumers().len(), before - 1, "the stopped unit is off the list");
         ui.link.deferred = Some(Vec::new());
         click(&mut ui, &mut cx, Do::Raise.key());
-        assert_eq!(calls.borrow().last().map(String::as_str), Some(&*format!("s1 high {}", 24u64 << 30)), "16 GB × 1.5");
-        assert!(ui.state.memory.raising("s1"), "on its way until HighSet");
+        let target = super::super::memory::raise_target(25 << 30);
+        assert_eq!(calls.borrow().last(), Some(&format!("budget {target}")), "25 GB x 1.25 to half a GB");
+        assert!(ui.state.memory.raising(), "on its way until BudgetSet");
         tell(&mut ui, &mut cx, at_limit());
-        assert!(ui.laid.get(Do::Raise.key()).is_some(), "a reading while the raise is on its way keeps the dimmed button");
         click(&mut ui, &mut cx, Do::Raise.key());
-        assert_eq!(calls.borrow().len(), 3, "a dimmed button asks for nothing");
+        assert_eq!(calls.borrow().iter().filter(|s| s.starts_with("budget")).count(), 1, "a dimmed button asks for nothing");
         let kept = ui.link.deferred.take().unwrap();
         for event in kept { ui.session_event(event, &mut cx); }
-        assert!(!ui.state.memory.raising("s1") && !strip_shown(&ui), "raised to 24 GB: the strip is gone");
+        assert!(!ui.state.memory.raising() && !strip_shown(&ui), "raised: the strip is gone");
+        assert_eq!(ui.settings.memory.all_high, target, "the settings have it too");
     }
-    /// "Processes" asks who is alive; the answer is read for what each process holds and listed largest first.
+    /// The bar's list of who is alive says what each process holds.
     #[test]
-    fn the_processes_list_from_the_strip_is_sorted_by_memory() {
-        use super::super::memory::Do;
-        let (mut ui, mut cx, log, _) = live(ProgramState::Running);
+    fn the_processes_list_says_what_each_process_holds() {
+        let (mut ui, mut cx, _, _) = live(ProgramState::Running);
         ui.link.hooks.process_memory = Box::new(|pid| match pid { 10 => Some((1 << 30, 0)), 11 => Some((3 << 30, 1 << 30)), _ => None });
-        tell(&mut ui, &mut cx, at_limit());
-        click(&mut ui, &mut cx, Do::Processes.key());
-        assert_eq!(what(&log), ["who"]);
         answer(&mut ui, &mut cx, two());
         let entry = ui.state.bars.get("s1").unwrap();
-        assert_eq!(entry.last.as_ref().unwrap().processes.iter().map(|p| p.pid).collect::<Vec<_>>(), [11, 10], "largest first");
         assert_eq!(entry.mem.get(&11), Some(&(3 << 30, 1 << 30)));
-        assert_eq!(lines(entry.last.as_ref().unwrap(), &entry.mem)[1].0.rsplit(" · ").take(2).collect::<Vec<_>>(), ["swap 1.0 GB", "3.0 GB"]);
-        // A list nobody asked the strip for keeps the session's own order.
-        let (mut ui, mut cx, _, _) = live(ProgramState::Running);
-        answer(&mut ui, &mut cx, two());
-        assert_eq!(ui.state.bars.get("s1").unwrap().last.as_ref().unwrap().processes.iter().map(|p| p.pid).collect::<Vec<_>>(), [10, 11]);
+        assert_eq!(lines(entry.last.as_ref().unwrap(), &entry.mem)[2].0.rsplit(" · ").take(2).collect::<Vec<_>>(), ["swap 1.0 GB", "3.0 GB"]);
     }
 
     /// A narrow work area (the critic's 26.11, 200 px): the bar no longer pushes its buttons past the window's edge. The name

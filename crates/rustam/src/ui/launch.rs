@@ -48,13 +48,15 @@ const MIN_WINDOW: [u32; 2] = [640, 400];
 pub struct Hooks { pub plugin: PluginFn, pub start: StartFn, pub journal: JournalFn, pub send: Option<SendFn>, pub stop: StopFn, pub spawn: SpawnFn, pub reference: super::conversation::ReferenceFn, pub focus: FocusFn, pub pick: super::picker::PickFn, pub continued: super::conversation::ContinueFn,
     pub reconnect: Option<ReconnectFn>, pub rename_live: RenameLiveFn,
     /// The memory strip's calls without the window's sessions (tests, the sample): the window answers them at once.
-    pub memory_high: MemoryHighFn, pub memory_pause: MemoryPauseFn,
+    pub budget_set: BudgetSetFn, pub memory_pause: MemoryPauseFn, pub memory_stop: MemoryStopFn,
     /// What a process holds (`/proc/<pid>/status`), read when the answer to "who is alive" arrives.
     pub process_memory: Box<dyn FnMut(u32) -> Option<(u64, u64)>> }
-/// Set one session's `MemoryHigh` (bytes).
-pub type MemoryHighFn = Box<dyn FnMut(&str, u64) -> Result<(), String>>;
-/// Freeze (`true`) or thaw the program of a session.
+/// Give the work slice its budget.
+pub type BudgetSetFn = Box<dyn FnMut(rustam_proto::unit::MemoryLimits) -> Result<(), String>>;
+/// Freeze (`true`) or thaw a unit of the work slice.
 pub type MemoryPauseFn = Box<dyn FnMut(&str, bool) -> Result<(), String>>;
+/// Stop a unit of the work slice.
+pub type MemoryStopFn = Box<dyn FnMut(&str) -> Result<(), String>>;
 /// Give a running Claude Code a new name over its messaging socket (`rustam_data::peer`): the socket, the folder of its
 /// session records (its key file), its pid and the name. The window's own copy has the name already; Claude Code takes
 /// it in its session file, transcript, `/status` and `--resume` list. On a worker: a failure is written to the log, and
@@ -98,7 +100,7 @@ impl Default for Hooks {
             pick: Box::new(super::picker::portal_pick),
             reconnect: None,
             rename_live: Box::new(rename_live_on_worker),
-            memory_high: Box::new(|_, _| Ok(())), memory_pause: Box::new(|_, _| Ok(())), process_memory: Box::new(rustam_client::memory::process_memory),
+            budget_set: Box::new(|_| Ok(())), memory_pause: Box::new(|_, _| Ok(())), memory_stop: Box::new(|_| Ok(())), process_memory: Box::new(rustam_client::memory::process_memory),
             spawn: Box::new(|handle, command| match handle { Some(handle) => rustam_data::sys::proc::spawn_detached(handle, command), None => Err(io::Error::other("the window is not attached to its loop")) }) }
     }
 }
@@ -1253,29 +1255,19 @@ impl Ui {
                 let before = self.link.dead.len();
                 self.sessions_up(result.as_ref().ok().cloned());
                 out.changed |= self.link.dead.len() != before;
-                // Sessions that run already (started before there were limits, or under the owner's earlier ones): the ones
-                // with no limit get the settings' (one the owner raised keeps its own).
-                if let Ok(ids) = result { self.apply_limits(Some(ids.clone()), rustam_client::memory::Replace::Unlimited); }
+                // The memory budget of rustam: the main window gives the work slice its budget (and starts it), any other
+                // window only looks at it.
+                if result.is_ok() { self.apply_budget(true); }
             }
-            // The answer to a change of the limits: a unit's failure is a line of the log; only when none took it, it is said.
-            SessionEvent::LimitsSet(result) => {
-                let (failed, total) = match result {
-                    Err(why) => { eprintln!("rustam: memory limits: {why}"); (1, 1) }
-                    Ok(list) => {
-                        for (id, one) in list { if let Err(why) = one { eprintln!("rustam: memory limits: {id}: {why}"); } }
-                        (list.iter().filter(|(_, one)| one.is_err()).count(), list.len())
-                    }
-                };
-                if failed > 0 && failed == total { out.toast = Some("Could not set the memory limits of the sessions".to_owned()); }
+            // The answer to the budget given: its failure is said (the slice then runs on without it, or not at all).
+            SessionEvent::BudgetSet(result) => {
+                out.changed |= self.state.memory.set_raising(false);
+                if let Err(why) = result { eprintln!("rustam: memory budget: {why}"); out.toast = Some(format!("Could not set the memory budget: {why}")); }
             }
+            // The work slice's reading: the strip, the list and the rows' marks change when what they show did.
+            SessionEvent::Budget(budget) => out.changed |= self.memory_told(*budget, false),
             // The row goes away with the model; a tab of the file becomes a dead one, with what the journal knows of it.
             SessionEvent::Alive(id, alive) => { out.changed = true; if let Some(why) = self.bar_alive(id, alive.clone()) { out.toast = Some(why); } }
-            // The unit's memory (may come before its `Added`): kept for the row's mark and the strip; changed when what they show did.
-            SessionEvent::Memory(id, state) => out.changed |= self.state.memory.set(id, *state),
-            SessionEvent::HighSet(id, result) => {
-                out.changed |= self.state.memory.raise(id, false);
-                if let Err(why) = result { out.toast = Some(format!("Could not raise the memory limit of session {id}: {why}")); }
-            }
             SessionEvent::Removed(id, last) => {
                 // A start whose session ended before this window was attached to it (A4-01): the launch is over.
                 if let Some(waiting) = self.link.waiting.take_if(|w| w.is_session(id)) {
@@ -1284,7 +1276,7 @@ impl Ui {
                 self.answers_lost(id, "the session ended", &mut out);
                 let by_owner = self.state.bars.closed_by_owner(id);
                 self.state.bars.forget(id);
-                self.state.memory.forget(id);
+                self.state.memory.forget_session(id);
                 self.ask_session_gone(id);
                 // The owner closed it from this window: its tab goes with it, as a closed reader tab goes. No last screen
                 // and no card stay; its conversation is in the column's saved ones, read only when the owner picks it.
@@ -1346,6 +1338,8 @@ impl Ui {
             SessionEvent::Stopped(id, result) => {
                 self.state.bars.stopping(id, false);
                 if let Err(error) = result { self.set_command_note(Some(format!("Could not stop {id}: {error}"))); }
+                // A unit of the work slice (`memory.rs` "Stop") leaves the list; the list is read again.
+                self.memory_stopped(id, result.is_ok());
                 out.changed = true;
             }
             SessionEvent::Focused(result) => self.set_command_note(result.as_ref().err().map(|e| format!("Could not bring the window forward: {e}"))),

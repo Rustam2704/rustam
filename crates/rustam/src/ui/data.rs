@@ -258,9 +258,8 @@ impl World {
             SessionEvent::UnitsReady(Ok(_)) => false,
             // The answers to the window's own calls (`launch.rs` `absorb`).
             SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_)
-            // The memory of a session is the window's view state (`memory.rs`, `launch.rs` `absorb`), not a row of the model;
-            // the answer to a change of the common limits is the Settings page's (B2b).
-            | SessionEvent::Memory(..) | SessionEvent::HighSet(..) | SessionEvent::LimitsSet(_) => false,
+            // The memory budget of rustam is the window's view state (`memory.rs`, `launch.rs` `absorb`), not a row of the model.
+            | SessionEvent::Budget(_) | SessionEvent::BudgetSet(_) => false,
         }
     }
     /// Keep the session's new state; its time of change moves when it is new, renamed or its program changed state (as
@@ -755,7 +754,7 @@ impl Data {
                     if matches!(*event, SessionEvent::Added(..) | SessionEvent::Changed(..) | SessionEvent::Removed(..) | SessionEvent::StartFailed(_) | SessionEvent::Alive(..) | SessionEvent::Pasted(..)
                         | SessionEvent::ConnectFailed(..) | SessionEvent::Disconnected { .. } | SessionEvent::UnitsLost(_) | SessionEvent::UnitsBack | SessionEvent::UnitsReady(_)
                         | SessionEvent::Started(..) | SessionEvent::Stopped(..) | SessionEvent::Journal(..) | SessionEvent::Focused(_)
-                        | SessionEvent::LimitsSet(_) | SessionEvent::Memory(..) | SessionEvent::HighSet(..)) { self.events.push(*event); }
+                        | SessionEvent::Budget(_) | SessionEvent::BudgetSet(_)) { self.events.push(*event); }
                 }
                 // A task file of an idle session changed: whether its tasks still run is read again.
                 Inbound::Watch(Event::Tasks(_)) => { self.stats.tasks.fetch_add(1, Ordering::Relaxed); self.start_live(); }

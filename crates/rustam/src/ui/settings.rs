@@ -18,12 +18,12 @@ pub struct Settings {
     /// The texts the window itself gives a session (`prompt_summary`, `prompt_continue`): every place of use takes them
     /// from here.
     pub prompts: Prompts,
-    /// The memory limits of the sessions (the section "Memory"): the machine's, with the owner's values over them.
+    /// The memory budget of rustam (the section "Memory"): the machine's limits, with the owner's budget over them.
     pub memory: MemoryLimits,
     /// The machine's own limits (what an empty field of "Memory" means).
     pub machine: MemoryLimits,
-    /// What the owner set, in GB (`session_memory_gb`, `sessions_memory_gb`); zero is the machine's default.
-    pub memory_gb: (f64, f64),
+    /// What the owner set, in GB (`sessions_memory_gb`); zero is the machine's default.
+    pub memory_gb: f64,
 }
 impl Default for Settings {
     fn default() -> Self { Self::from_config(&Config::default()) }
@@ -33,16 +33,13 @@ const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 /// The least an owner's limit may be, in GB.
 pub const MIN_GB: f64 = 1.0;
-/// The limits of the machine `machine` with the owner's values over them: `session_gb` replaces the limit of one
-/// session, `all_gb` that of all sessions together (zero or less: the machine's own; at least `MIN_GB`). One session
-/// never gets more than all of them; the wall of all sessions (`all_max`) is never below their limit; the swap caps
-/// stay the machine's.
-pub fn limits_over(machine: MemoryLimits, session_gb: f64, all_gb: f64) -> MemoryLimits {
+/// The limits of the machine `machine` with the owner's budget over them: `all_gb` replaces the budget of all heavy work
+/// (zero or less: the machine's own; at least `MIN_GB`). The fence (`all_max`) is never below the budget it guards; the
+/// swap cap stays the machine's. (`session_high` is not used any more.)
+pub fn limits_over(machine: MemoryLimits, all_gb: f64) -> MemoryLimits {
     let bytes = |gb: f64| ((gb.max(MIN_GB) * GIB as f64) as u64) / MIB * MIB;
-    let owner = |gb: f64| (gb.is_finite() && gb > 0.0).then(|| bytes(gb));
-    let all_high = owner(all_gb).unwrap_or(machine.all_high);
-    let session_high = owner(session_gb).unwrap_or(machine.session_high).min(all_high);
-    MemoryLimits { session_high, all_high, all_max: all_high.max(machine.all_max), ..machine }
+    let all_high = if all_gb.is_finite() && all_gb > 0.0 { bytes(all_gb) } else { machine.all_high };
+    MemoryLimits { all_high, all_max: all_high.max(machine.all_max), ..machine }
 }
 /// A limit in GB as the page shows it: one decimal, cut (not rounded), so the figure is never above the limit.
 pub fn gb_text(bytes: u64) -> String { format!("{:.1}", (bytes as f64 / GIB as f64 * 10.0).floor() / 10.0) }
@@ -65,27 +62,18 @@ impl Settings {
         let scrollback = usize::try_from(config.scrollback_lines).unwrap_or(0);
         let claude_bin = if config.claude_bin.trim().is_empty() { "claude".to_string() } else { config.claude_bin.trim().to_string() };
         Self { look: Look { family, pt, scrollback }, claude_bin, fullscreen: config.claude_fullscreen, first_root: config.roots.first().cloned(), prompts: Prompts::from_config(config),
-            machine, memory: limits_over(machine, config.session_memory_gb, config.sessions_memory_gb),
-            memory_gb: (config.session_memory_gb.max(0.0), config.sessions_memory_gb.max(0.0)) }
+            machine, memory: limits_over(machine, config.sessions_memory_gb), memory_gb: config.sessions_memory_gb.max(0.0) }
     }
 }
 
-/// One field of the settings' section "Memory".
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MemoryField { Session, All }
-impl MemoryField {
-    pub const ALL: [MemoryField; 2] = [MemoryField::Session, MemoryField::All];
-    pub fn title(self) -> &'static str { match self { MemoryField::Session => "Memory per session, GB", MemoryField::All => "Memory for all sessions, GB" } }
-    /// What the field means and its default on this machine; an empty field is the default.
-    pub fn note(self, machine: &MemoryLimits) -> String {
-        match self {
-            MemoryField::Session => format!("A session over it is slowed down, not killed. Default: half of the RAM ({} GB)", gb_text(machine.session_high)),
-            MemoryField::All => format!("All rustam sessions together. Default: 80% of the RAM ({} GB)", gb_text(machine.all_high)),
-        }
-    }
-    /// What the field shows for the limit in force.
-    pub fn shown(self, memory: &MemoryLimits) -> String { gb_text(match self { MemoryField::Session => memory.session_high, MemoryField::All => memory.all_high }) }
+/// The field of the settings' section "Memory": one budget for the heavy work of all sessions.
+pub const MEMORY_TITLE: &str = "Memory for heavy work of all sessions, GB";
+/// What the field means and its default on this machine; an empty field is the default.
+pub fn memory_note(machine: &MemoryLimits) -> String {
+    format!("Commands of Claude Code sessions and whole Codex/shell sessions share it; over it they are slowed down, not killed; agents are never slowed. Default: 80% of the RAM ({} GB). At 90% of the RAM the kernel stops the largest heavy process.", gb_text(machine.all_high))
 }
+/// What the field shows for the budget in force.
+pub fn memory_shown(memory: &MemoryLimits) -> String { gb_text(memory.all_high) }
 /// One prompt of the settings' section "Prompts".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prompt { Summary, Continue }
@@ -166,30 +154,27 @@ mod tests {
     fn no_memory_keys_give_the_machines_limits_and_the_owners_values_replace_them() {
         let m = machine();
         let s = Settings::from_config_on(&Config::default(), m);
-        assert_eq!((s.memory, s.memory_gb), (m, (0.0, 0.0)));
+        assert_eq!((s.memory, s.memory_gb), (m, 0.0));
+        // `session_memory_gb` is not read any more
         let s = Settings::from_config_on(&Config { session_memory_gb: 6.0, sessions_memory_gb: 20.0, ..Config::default() }, m);
-        assert_eq!((s.memory.session_high, s.memory.all_high), (6 * GIB, 20 * GIB));
+        assert_eq!((s.memory.session_high, s.memory.all_high), (m.session_high, 20 * GIB));
         assert_eq!((s.memory.session_swap, s.memory.all_swap), (m.session_swap, m.all_swap), "the swap caps stay the machine's");
-        assert_eq!(s.memory.all_max, m.all_max, "the wall stays where it was while it is above the limit");
-        // zero or less is the default, one key alone leaves the other as it is
+        assert_eq!(s.memory.all_max, m.all_max, "the fence stays where it was while it is above the budget");
+        // zero or less is the default
         for gb in [0.0, -3.0, f64::NAN] {
-            assert_eq!(Settings::from_config_on(&Config { session_memory_gb: gb, sessions_memory_gb: gb, ..Config::default() }, m).memory, m, "{gb}");
+            assert_eq!(Settings::from_config_on(&Config { sessions_memory_gb: gb, ..Config::default() }, m).memory, m, "{gb}");
         }
-        let only_all = limits_over(m, 0.0, 10.0);
-        assert_eq!((only_all.session_high, only_all.all_high), (10 * GIB, 10 * GIB), "the default of one session is clamped to all of them");
     }
 
     #[test]
-    fn a_session_never_gets_more_than_all_sessions_and_nothing_is_under_one_gb() {
+    fn the_fence_is_never_below_the_budget_and_nothing_is_under_one_gb() {
         let m = machine();
-        let l = limits_over(m, 30.0, 12.0);
-        assert_eq!((l.session_high, l.all_high), (12 * GIB, 12 * GIB));
-        let l = limits_over(m, 0.2, 0.5);
-        assert_eq!((l.session_high, l.all_high), (GIB, GIB), "the minimum is 1 GB");
-        let l = limits_over(m, 1.0, 30.0);
-        assert_eq!((l.all_high, l.all_max), (30 * GIB, 30 * GIB), "the wall is never below the limit it guards");
+        let l = limits_over(m, 0.5);
+        assert_eq!(l.all_high, GIB, "the minimum is 1 GB");
+        let l = limits_over(m, 30.0);
+        assert_eq!((l.all_high, l.all_max), (30 * GIB, 30 * GIB), "the fence is never below the budget it guards");
         let unknown = MemoryLimits { session_high: u64::MAX, session_swap: u64::MAX, all_high: u64::MAX, all_max: u64::MAX, all_swap: u64::MAX };
-        assert_eq!(limits_over(unknown, 4.0, 0.0).session_high, 4 * GIB, "a machine of unknown memory still takes the owner's value");
+        assert_eq!(limits_over(unknown, 4.0).all_high, 4 * GIB, "a machine of unknown memory still takes the owner's value");
     }
 
     #[test]
@@ -202,12 +187,12 @@ mod tests {
     }
 
     #[test]
-    fn the_notes_of_the_memory_fields_name_the_machines_default() {
+    fn the_note_of_the_memory_field_names_the_machines_default() {
         let m = machine();
-        assert_eq!(MemoryField::Session.note(&m), "A session over it is slowed down, not killed. Default: half of the RAM (16.0 GB)");
-        assert_eq!(MemoryField::All.note(&m), "All rustam sessions together. Default: 80% of the RAM (25.5 GB)", "25.599 GB is shown cut, not rounded up");
-        assert_eq!((MemoryField::Session.title(), MemoryField::All.title()), ("Memory per session, GB", "Memory for all sessions, GB"));
-        assert_eq!(MemoryField::Session.shown(&limits_over(m, 6.0, 0.0)), "6.0");
+        assert!(memory_note(&m).contains("Default: 80% of the RAM (25.5 GB)"), "25.599 GB is shown cut, not rounded up: {}", memory_note(&m));
+        assert!(memory_note(&m).contains("agents are never slowed"));
+        assert_eq!(MEMORY_TITLE, "Memory for heavy work of all sessions, GB");
+        assert_eq!(memory_shown(&limits_over(m, 6.0)), "6.0");
     }
 
     #[test]

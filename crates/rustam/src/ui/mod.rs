@@ -345,12 +345,12 @@ pub struct Ui {
     gallery: gallery::Gallery,
     /// The hub's trash as the settings page shows it: who may empty it, the one count or emptying at work.
     trash: settings_dialog::Trash,
-    /// This window sets the memory limits of the live sessions: it is the main window on the real folders (the one that
+    /// This window gives the work slice its memory budget: it is the main window on the real folders (the one that
     /// holds the hub's name on the bus), never `--sample`, a test window or a copy. Given once, by `live_data`.
     limits_live: bool,
-    /// The limits the window asked the sessions to take (the live ids, or `None` for all that run), for the tests.
+    /// What the window asked of the work slice (the budget it gave, or `None`: only watched), for the tests.
     #[cfg(test)]
-    limits_asked: Vec<(Option<Vec<String>>, rustam_proto::unit::MemoryLimits, rustam_client::memory::Replace)>,
+    limits_asked: Vec<Option<rustam_proto::unit::MemoryLimits>>,
     /// The search field of the project column: the query and who has the keyboard (see `search.rs`).
     search: search::Search,
     /// The left button in the one-line fields of the window (see `field_mouse.rs`).

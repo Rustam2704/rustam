@@ -51,7 +51,7 @@ pub struct ViewState {
     pub launching: bool,
     /// The lists "Who's alive" of the rustam sessions and their requests (see `bar.rs`).
     pub bars: Bars,
-    /// The last reading of each session's memory and the raises on their way (see `memory.rs`).
+    /// The memory budget of rustam: its last reading, the list of what uses it, the raise on its way (see `memory.rs`).
     pub memory: super::memory::Memories,
     /// The row of a conversation running in another terminal whose reader the owner opened with "Read" (its card shows
     /// otherwise). Cleared by every change of the selection, so the card is what a chosen row shows first.
@@ -486,7 +486,7 @@ fn session_entries(model: &Model, state: &ViewState, lane: &super::reorder::Lane
         // The name alone is shown only when the row cuts it (lead's decision B2): a whole name needs no tooltip.
         if !model.titles.contains_key(&s.id) { item.behave.tooltip_when_cut = Some(session_key(s.id).child_text("title")); }
         let (h, shaped) = with_time(session_shape(match row_mark(model, state, s) { Some((mark, tip)) => with_mark(item, mark, &tip), None => item }, SESSION_ROW_H), &s.time);
-        let shaped = (h, super::memory::with_row_mark(shaped, s.terminal.as_deref().and_then(|id| state.memory.get(id))));
+        let shaped = (h, super::memory::with_row_mark(shaped, s.terminal.as_deref().and_then(|id| state.memory.row_total(id))));
         (shaped.0, super::ask::with_row_badge(shaped.1, asks_of(state, s)))
     };
     // "Open" is there always, with nothing under it too, as "Sessions" below (the old hub's `workspace.rs:402` puts its
@@ -842,7 +842,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
         root.children.push(match (selected_row(model, state), &state.held) {
             (Some(row), Some(held)) if row.terminal.is_none() => bar::held_column(row, term, held.can_resume, std::mem::take(&mut chrome.ask_button)),
             (Some(row), _) => super::memory::with_strip(bar::work_column(row, state.bars.get(id), term, std::mem::take(&mut chrome.ask_button)),
-                state.memory.strip(id, state.bars.get(id).is_some_and(|e| e.lost.is_some()))),
+                row.terminal.as_ref().and_then(|_| state.memory.panel(|id| model.sessions.iter().find(|s| s.terminal.as_deref() == Some(id)).map(|s| s.name.clone())))),
             (None, _) => term,
         });
         // The questions of the session, in a third column right of the work area.
