@@ -621,9 +621,17 @@ impl Ui {
     /// button moves it with them; a layout that changes none of it measures nothing.
     pub(super) fn right_least(&mut self, session: Option<&str>, cx: &mut Cx) {
         let Some(session) = session.filter(|_| self.state.ask_open) else { return };
-        let Some(row) = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session)) else { return };
-        let ask = super::ask::button(self.questions.count(session), self.questions.showing);
-        let Some(node) = super::bar::least_row(row, self.state.bars.get(session), self.right_buttons(session, Some(ask))) else { return };
+        let node = self.model.sessions.iter().find(|r| r.terminal.as_deref() == Some(session)).and_then(|row| {
+            let ask = super::ask::button(self.questions.count(session), self.questions.showing);
+            super::bar::least_row(row, self.state.bars.get(session), self.right_buttons(session, Some(ask)))
+        });
+        // No live session's bar beside the panel (a reader, a held last screen): the work area keeps its plain least, not
+        // the bar measured for the terminal shown before; that one is measured afresh when it is shown again.
+        let Some(node) = node else {
+            self.state.bar_least = 0.0;
+            self.state.measured.bar = None;
+            return;
+        };
         let scale = self.state.scale120.max(1);
         // Measured again only when the bar's content or the scale changed (`ViewState::measured`).
         if self.state.measured.bar.as_ref().is_some_and(|(last, at)| *at == scale && *last == node) { return; }
@@ -1065,9 +1073,12 @@ mod tests {
         let (one, other) = (saved(7, "c-read"), saved(8, "c-other"));
         model.sessions.extend([one, other]);
         r.ui.apply_model(model, &mut r.cx);
+        // The least a live terminal's bar needed, left from the tab shown before.
+        r.ui.state.bar_least = 500.0;
         r.ui.choose_session(7, &mut r.cx);
         assert!(laid(&r, Key::from_text("reader")), "the reader shows the conversation");
         assert!(laid(&r, button_key()) && laid(&r, panel_key()) && laid(&r, title_key(&id)), "its session's reports stand beside it");
+        assert_eq!(r.ui.state.bar_least, 0.0, "beside a reader the work area keeps its plain least, not the last terminal's bar");
         r.ui.choose_session(8, &mut r.cx);
         assert!(laid(&r, Key::from_text("reader")) && !laid(&r, button_key()) && !laid(&r, panel_key()), "another conversation has none");
         r.ui.choose_session(7, &mut r.cx);
