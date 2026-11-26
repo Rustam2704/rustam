@@ -700,6 +700,9 @@ impl Ui {
         // and its reports are not read, the owner's open kept, so it stands again when the window is wide enough.
         let stands = self.state.ask_stands();
         self.questions.showing = open && stands;
+        // A panel that does not stand holds no keyboard: its place gives it to the window's nodes (as a hidden GTK widget
+        // loses the focus), so no key goes to a place that is not on screen.
+        if !self.questions.showing && self.ask_spot().is_some() { self.give_keys(Holder::Window); }
         self.reports.showing &= stands;
         if let Some(s) = session.as_deref().filter(|_| self.reports.showing) { self.reports.mark_read(s); }
         let Some(session) = session.filter(|_| open && stands) else { return };
@@ -1371,6 +1374,17 @@ mod tests {
         click(&mut r, button_key());
         assert!(r.ui.laid.get(panel_key()).is_none(), "the button closed the panel");
         assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Terminal), "closed, the keyboard is the terminal's");
+        // a window too narrow for the panel: its place holds the keyboard no more
+        let (mut r, root, _) = window("ask-one-holder-narrow");
+        let id = ask(&mut r, &root, "s1", &input());
+        click(&mut r, field_key(&id, 0));
+        assert_eq!(one_holder(&r.ui), Keyboard::Has(Holder::Questions(Spot::Field(0, 0))));
+        // as in `without_room_the_open_panel_does_not_stand…`: the bar's least and 760 px leave no room for the panel
+        r.ui.state.bar_least = 500.0;
+        r.ui.state.viewport.w = 760;
+        r.ui.rebuild(&mut r.cx);
+        assert!(r.ui.laid.get(panel_key()).is_none(), "the panel does not stand: {:?}", r.ui.state.room());
+        assert_eq!(r.ui.keys, Holder::Window, "the place that is not on screen gave the keyboard up");
     }
     #[test]
     fn keys_walk_the_panel_mark_with_space_send_with_ctrl_enter_and_esc_gives_the_terminal_back() {
