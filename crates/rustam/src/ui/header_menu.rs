@@ -46,7 +46,7 @@ impl Ui {
     /// runs or without the right. True when a batch started.
     pub(super) fn generate_summaries(&mut self, cx: &mut Cx) -> bool {
         if self.batch.is_some() { return false; }
-        if let Some(why) = self.registry.why_off().map(str::to_owned) { self.toast_error(why, cx); return false; }
+        if let Some(why) = self.why_registry_off().map(str::to_owned) { self.toast_error(why, cx); return false; }
         let paths = match self.registry.sink().and_then(|sink| sink.missing_summaries().map_err(|e| e.to_string())) {
             Ok(paths) => paths,
             Err(why) => { self.toast_error(why, cx); return false; }

@@ -427,6 +427,8 @@ impl Ui {
             // The home project, as the old hub at start: registered when missing, selected without a project of the last run.
             if first && let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) { self.start_home(&home, restored.is_some(), cx); }
         }
+        // The home folder that waited for a registry file that could not be read, once a load reads it again.
+        self.home_owed(cx);
         // The project the dialog just made, once the model holds it.
         self.resolve_new_project(cx);
         // A row that went from the model is no longer chosen, nor read; the page of a project that went is left (`reselect`).

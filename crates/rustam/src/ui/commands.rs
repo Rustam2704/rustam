@@ -116,7 +116,7 @@ impl Ui {
             Some(id) => {
                 // A project of the registry whose folder is gone: as the old hub, the folder is made and the start goes on
                 // whatever came of it (its failure is the start's to tell) — but only under the right to write.
-                if new && !path.is_dir() && self.registry_writable() && let Err(error) = std::fs::create_dir_all(&path) { eprintln!("rustam: --open-new {}: {error}", path.display()); }
+                if new && !path.is_dir() && self.registry.why_off().is_none() && let Err(error) = std::fs::create_dir_all(&path) { eprintln!("rustam: --open-new {}: {error}", path.display()); }
                 (id, false)
             }
             None if new => match self.register_folder(&path) {
