@@ -237,6 +237,14 @@ impl Dialog {
             // Enter on the flag of a new project does nothing, as in the old hub: only Space turns a GTK check button
             // over, and its dialog has no default button for Enter to press (`new_project.rs`: Enter is the fields').
             0xff0d | 0xff8d if !matches!(self, Dialog::NewProject(form) if form.focus == super::new_project::FOCUS_CHECK) => return self.activate(),
+            // The old hub's Settings is GTK's: Space presses the focused button as Enter does, and the arrows move the
+            // focus between its buttons (Left / Up back, Right / Down on). A prompt's field took its keys above.
+            0x20 if matches!(self, Dialog::Settings(_)) => return self.activate(),
+            0xff51..=0xff54 if matches!(self, Dialog::Settings(_)) => {
+                let n = self.slots();
+                if let Dialog::Settings(page) = self { page.tab(matches!(keysym, 0xff51 | 0xff52), n); }
+                return Reaction::Stay(true);
+            }
             _ => {}
         }
         if let Dialog::NewProject(form) = self && form.focus >= super::new_project::FOCUS_CHECK {

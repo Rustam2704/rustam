@@ -213,7 +213,7 @@ impl Page {
     /// Tab (`back`: Shift+Tab) on the page: the trash's buttons, then each prompt and its "Reset to default"; on the
     /// question and the chooser it walks their `n` buttons as before.
     pub fn tab(&mut self, back: bool, n: usize) {
-        if self.asking.is_some() || self.listing.is_some() || self.list_busy { self.focus = (self.focus + 1) % n; return; }
+        if self.asking.is_some() || self.listing.is_some() || self.list_busy { self.focus = if back { (self.focus + n - 1) % n } else { (self.focus + 1) % n }; return; }
         let mut order = vec![0, 2, 1];
         for k in 0..self.prompts.0.len() { order.extend([FOCUS_FIELD + k, FOCUS_RESET + k]); }
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
@@ -750,6 +750,50 @@ mod tests {
         assert!(ui.dialog.is_none() && !has(&ui, "Deleted and moved sessions"));
         feed(&mut ui, &mut cx, Done::Counted(Ok(found(1, 1))));
         assert!(ui.dialog.is_none());
+    }
+    /// RU-109 (9): the old hub's Settings is GTK's: the arrows move the focus between its buttons (Left / Up back, Right /
+    /// Down on) and Space presses the focused one as Enter does; before, both did nothing. A prompt's field keeps them.
+    #[test]
+    fn the_arrows_walk_the_settings_buttons_and_space_presses_the_focused_one() {
+        let (mut ui, mut cx) = rig(granted());
+        ui.open_settings(&mut cx);
+        feed(&mut ui, &mut cx, Done::Counted(Ok(found(3, 3 << 20))));
+        let key = |ui: &mut Ui, cx: &mut Cx, sym: u32, typed: Option<&str>| {
+            ui.event(InputEvent::Key { raw: 7, keysym: sym, unshifted: sym, base: sym, keypad: false, text: typed.map(str::to_owned), mods: Default::default(), pressed: true, repeat: false }, cx);
+        };
+        let focus = |ui: &Ui| if let Some(Dialog::Settings(p)) = &ui.dialog { p.focus } else { usize::MAX };
+        assert_eq!(focus(&ui), 1, "Close has the focus on open");
+        key(&mut ui, &mut cx, 0xff51, None);
+        assert_eq!(focus(&ui), 2, "Left: back to Restore");
+        key(&mut ui, &mut cx, 0xff52, None);
+        assert_eq!(focus(&ui), 0, "Up: back to Empty…");
+        key(&mut ui, &mut cx, 0xff54, None);
+        key(&mut ui, &mut cx, 0xff53, None);
+        assert_eq!(focus(&ui), 1, "Down, Right: on to Close");
+        key(&mut ui, &mut cx, 0xff53, None);
+        assert_eq!(focus(&ui), FOCUS_FIELD, "Right from Close: the first prompt");
+        key(&mut ui, &mut cx, 0x20, Some(" "));
+        key(&mut ui, &mut cx, 0xff51, None);
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.focus == FOCUS_FIELD && p.prompts.0[0].text().ends_with(' ')), "the field's own Space and Left");
+        if let Some(Dialog::Settings(p)) = ui.dialog.as_mut() { p.focus = 0; }
+        key(&mut ui, &mut cx, 0x20, Some(" "));
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking.is_some()), "Space pressed Empty…: the question is asked");
+        key(&mut ui, &mut cx, 0x20, Some(" "));
+        assert!(matches!(&ui.dialog, Some(Dialog::Settings(p)) if p.asking.is_none()), "Space on Cancel answered it");
+        if let Some(Dialog::Settings(p)) = ui.dialog.as_mut() { p.focus = 1; }
+        key(&mut ui, &mut cx, 0x20, Some(" "));
+        assert!(ui.dialog.is_none(), "Space on Close closed the page");
+    }
+    /// Shift+Tab on the question and the restore chooser walks their buttons back, as GTK does; it went forward.
+    #[test]
+    fn shift_tab_walks_the_question_and_the_chooser_back() {
+        let mut page = Page::open(&Trash::default(), &Prompts::default());
+        page.list_busy = true;
+        page.focus = 0;
+        page.tab(true, 8);
+        assert_eq!(page.focus, 7);
+        page.tab(false, 8);
+        assert_eq!(page.focus, 0);
     }
     #[test]
     fn the_sample_window_counts_nothing_and_empty_is_dimmed() {

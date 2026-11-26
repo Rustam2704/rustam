@@ -371,8 +371,15 @@ pub fn page(p: &ProjectRow, ov: &Overview, off: Option<&str>, delete_off: Option
 }
 
 /// One key press for the field's editor. False when the key is not the editor's (it goes on to the window).
+/// Copy and cut are GtkText's bindings, the old hub's fields' own: Ctrl+C / Ctrl+Insert copy, Ctrl+X / Shift+Delete cut.
 pub(super) fn edit_key(editor: &mut Editor, keysym: u32, unshifted: u32, mods: Modifiers, typed: Option<&str>, multiline: bool, cx: &mut Cx) -> bool {
     let (ctrl, shift) = (mods.ctrl, mods.shift);
+    let copy = (ctrl && !shift && !mods.alt && unshifted == 0x63) || (ctrl && !shift && keysym == 0xff63);
+    let cut = (ctrl && !shift && !mods.alt && unshifted == 0x78) || (shift && !ctrl && keysym == 0xffff);
+    if copy || cut {
+        if let Some(text) = if cut { editor.cut() } else { editor.selected_text() } { cx.copy(Board::Clipboard, text); }
+        return true;
+    }
     match keysym {
         0xff0d | 0xff8d => editor.newline(),
         0xff08 => if ctrl { editor.delete_word_left() } else { editor.backspace() },
