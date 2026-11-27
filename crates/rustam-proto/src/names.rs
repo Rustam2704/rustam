@@ -175,6 +175,16 @@ mod tests {
             assert!(parse_env_hex(bad).is_err(), "{bad:?} was accepted");
         }
     }
+    /// A session is told its work slice by its launch; one that was told nothing was started before the slice moved, and
+    /// its commands must stay where that session looks for them.
+    #[test]
+    fn a_session_told_no_work_slice_keeps_the_one_of_the_builds_before() {
+        assert_eq!(work_slice_of(Some(WORK_SLICE.into())), "rustamwork.slice");
+        assert_eq!(work_slice_of(Some("pmem-x.slice".into())), "pmem-x.slice");
+        assert_eq!(work_slice_of(None), "app-rustam-work.slice");
+        assert_eq!(work_slice_of(Some(String::new())), "app-rustam-work.slice");
+        assert_ne!(WORK_SLICE, WORK_SLICE_UNNAMED);
+    }
     #[test]
     fn work_scopes_name_their_session() {
         let id = "abc123def456";
