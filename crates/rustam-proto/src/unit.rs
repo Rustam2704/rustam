@@ -10,12 +10,17 @@ pub enum PropValue {
     Micros(u64),
     /// A size in bytes (D-Bus `t`); `u64::MAX` is "infinity".
     Bytes(u64),
+    /// A CPU weight (D-Bus `t`): 1–10000, or [`CPU_WEIGHT_IDLE`].
+    Weight(u64),
 }
+/// `CPUWeight=idle` as systemd takes it over the bus: the unit's cgroup gets `cpu.idle = 1`, and its processes run only
+/// when no sibling cgroup wants the CPU (taken so by systemd 262, 27.11).
+pub const CPU_WEIGHT_IDLE: u64 = 0;
 
 const MIB: u64 = 1 << 20;
 
 /// The memory limits of the sessions, in bytes: what one session's program group (`job/`) may use before it is throttled
-/// (`memory.high`) and may push to swap (`memory.swap.max`), and what all sessions together may (`app-rustam.slice`).
+/// (`memory.high`) and may push to swap (`memory.swap.max`), and what all sessions together may (`names::WORK_SLICE`).
 /// Throttling, not killing: only the slice has a `MemoryMax`, as the last wall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryLimits { pub session_high: u64, pub session_swap: u64, pub all_high: u64, pub all_max: u64, pub all_swap: u64 }
@@ -78,6 +83,7 @@ pub fn session_properties(input: SessionUnit<'_>) -> Option<Vec<(String, PropVal
         (names::SESSION_ENV, input.id),
         (names::PROJECT_ENV, input.project_dir),
         (names::PROTO_ENV, "1"),
+        (names::WORK_SLICE_ENV, names::WORK_SLICE),
         ("TERM", "xterm-256color"),
         ("COLORTERM", "truecolor"),
         ("TERM_PROGRAM", "rustam"),
@@ -133,6 +139,7 @@ mod tests {
         };
         assert!(env.contains(&"PATH=/bin".into()));
         assert!(env.contains(&"RUSTAM_PROTO=1".into()));
+        assert!(env.contains(&"RUSTAM_WORK_SLICE=rustamwork.slice".into()), "the session is told where its heavy work goes");
         assert_eq!(get("TimeoutStopUSec"), &PropValue::Micros(5_000_000));
         assert_eq!(get("Slice"), &PropValue::String("app-rustam.slice".into()));
         assert_eq!(get("MemoryAccounting"), &PropValue::Bool(true));
@@ -147,8 +154,17 @@ mod tests {
                 command: &["/bin/x".into()], heavy }).unwrap();
             props.into_iter().find(|(name, _)| name == "Slice").unwrap().1
         };
-        assert_eq!(slice(true), PropValue::String("app-rustam-work.slice".into()));
+        assert_eq!(slice(true), PropValue::String("rustamwork.slice".into()));
         assert_eq!(slice(false), PropValue::String("app-rustam.slice".into()));
+    }
+    #[test]
+    fn a_launch_names_the_work_slice_over_what_it_inherited() {
+        let inherited = [("RUSTAM_WORK_SLICE".to_owned(), "app-rustam-work.slice".to_owned())];
+        let props = session_properties(SessionUnit { id: "abc123def456", project_dir: "/p", launch_name: "n", inherited_env: &inherited,
+            command: &["/bin/x".into()], heavy: false }).unwrap();
+        let Some((_, PropValue::Strings(env))) = props.into_iter().find(|(name, _)| name == "Environment") else { panic!("Environment") };
+        let said: Vec<&String> = env.iter().filter(|line| line.starts_with("RUSTAM_WORK_SLICE=")).collect();
+        assert_eq!(said, [&"RUSTAM_WORK_SLICE=rustamwork.slice".to_owned()], "a session started from inside an older one is a new session");
     }
     #[test]
     fn limits_of_a_machine() {

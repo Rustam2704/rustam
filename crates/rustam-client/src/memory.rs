@@ -87,10 +87,12 @@ pub(crate) fn drain(fd: &OwnedFd) -> io::Result<Vec<(i32, u32)>> {
 // --- what the work slice is given over the bus ---------------------------------------------------------------------------
 
 /// What the work slice (`names::WORK_SLICE`) is given: the budget (`MemoryHigh`, over it the heavy work is slowed down),
-/// the swap it may use, and the fence (`MemoryMax`, where the kernel stops the largest heavy process).
+/// the swap it may use, the fence (`MemoryMax`, where the kernel stops the largest heavy process), and its CPU class
+/// (`CPUWeight=idle`: the heavy work runs on what the rest of the user's programs leave free — the desktop goes first,
+/// the owner's word of 27.11). The class counts among the slice's siblings, which is why the slice is where it is.
 pub fn slice_properties(limits: &MemoryLimits) -> Vec<(String, PropValue)> {
     vec![("MemoryHigh".into(), PropValue::Bytes(limits.all_high)), ("MemoryMax".into(), PropValue::Bytes(limits.all_max)),
-        ("MemorySwapMax".into(), PropValue::Bytes(limits.all_swap))]
+        ("MemorySwapMax".into(), PropValue::Bytes(limits.all_swap)), ("CPUWeight".into(), PropValue::Weight(rustam_proto::unit::CPU_WEIGHT_IDLE))]
 }
 pub(crate) fn set_properties(manager: &Proxy<'_>, unit: &str, properties: Vec<(String, PropValue)>) -> Result<(), String> {
     let properties: Vec<(String, OwnedValue)> = crate::units::dbus_properties(properties)?;
@@ -256,6 +258,7 @@ mod tests {
         let mib = 1u64 << 20;
         let limits = MemoryLimits { session_high: 0, session_swap: 0, all_high: 150 * mib, all_max: 400 * mib, all_swap: 50 * mib };
         let cgroup = slice_on(&connection, "pmem2t-work.slice", Some(&limits)).unwrap();
+        assert_eq!(fs::read_to_string(cgroup.join("cpu.idle")).unwrap().trim(), "1", "the slice's work yields the CPU to its siblings");
         let mut eater = Command::new("systemd-run").args(["--user", "--quiet", "--scope", "--unit=pmem2t-eater", "--slice=pmem2t-work.slice", "python3", "-c",
             "a=bytearray(300<<20)\nfor i in range(0,len(a),4096): a[i]=1\nimport time; time.sleep(600)"]).spawn().unwrap();
         // The eater fills its share: past the high, with the swap used up.
@@ -421,12 +424,19 @@ mod tests {
         assert!(ok && at.elapsed() < Duration::from_millis(1500));
     }
     #[test]
-    fn the_slice_gets_the_budget_the_swap_and_the_fence() {
+    fn the_slice_gets_the_budget_the_swap_the_fence_and_the_idle_cpu_class() {
         let limits = MemoryLimits::for_machine(16 << 30, 8 << 30);
         let props = slice_properties(&limits);
         assert_eq!(props, vec![("MemoryHigh".into(), PropValue::Bytes(limits.all_high)), ("MemoryMax".into(), PropValue::Bytes(limits.all_max)),
-            ("MemorySwapMax".into(), PropValue::Bytes(limits.all_swap))]);
+            ("MemorySwapMax".into(), PropValue::Bytes(limits.all_swap)), ("CPUWeight".into(), PropValue::Weight(0))]);
         let signatures = crate::units::dbus_properties(props).unwrap().iter().map(|(name, value)| (name.clone(), value.value_signature().to_string())).collect::<Vec<_>>();
-        assert_eq!(signatures, vec![("MemoryHigh".into(), "t".into()), ("MemoryMax".into(), "t".into()), ("MemorySwapMax".into(), "t".into())]);
+        assert_eq!(signatures, vec![("MemoryHigh".into(), "t".into()), ("MemoryMax".into(), "t".into()), ("MemorySwapMax".into(), "t".into()),
+            ("CPUWeight".into(), "t".into())]);
+    }
+    /// The CPU class is the slice's against its siblings: the work slice must be a child of the user manager itself, beside
+    /// `app.slice` and `session.slice`, or the desktop does not go first.
+    #[test]
+    fn the_work_slice_is_a_child_of_the_user_manager() {
+        assert!(names::WORK_SLICE.ends_with(".slice") && !names::WORK_SLICE.contains('-'), "systemd nests a slice by the dashes of its name");
     }
 }

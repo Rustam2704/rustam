@@ -190,7 +190,7 @@ pub fn dbus_properties(properties: Vec<(String, PropValue)>) -> Result<Vec<(Stri
             (_, PropValue::String(value)) => Value::new(value),
             (_, PropValue::Bool(value)) => Value::new(value),
             (_, PropValue::Strings(value)) => Value::new(value),
-            (_, PropValue::Micros(value) | PropValue::Bytes(value)) => Value::new(value),
+            (_, PropValue::Micros(value) | PropValue::Bytes(value) | PropValue::Weight(value)) => Value::new(value),
         };
         OwnedValue::try_from(value).map(|value| (name, value)).map_err(|e| e.to_string())
     }).collect()

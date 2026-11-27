@@ -3,8 +3,20 @@ use std::path::{Path, PathBuf};
 /// The slice every session unit lives in (`Slice=` of its properties); systemd nests it under `app.slice` by its name.
 pub const SESSIONS_SLICE: &str = "app-rustam.slice";
 /// The slice of ALL heavy work of all sessions (the commands of Claude Code sessions, whole Codex/shell sessions): it carries
-/// the one memory budget of rustam (`MemoryHigh`, swap, the fence `MemoryMax`).
-pub const WORK_SLICE: &str = "app-rustam-work.slice";
+/// the one memory budget of rustam (`MemoryHigh`, swap, the fence `MemoryMax`) and the CPU class of that work
+/// (`CPUWeight=idle`: the desktop goes first). Its name has no dash, so systemd puts it right under the user manager, a
+/// sibling of `app.slice`, `session.slice` and `background.slice`: a CPU class counts only among siblings, and a slice
+/// nested in `app-rustam.slice` yielded to nothing of the desktop (measured 27.11, setup P322).
+pub const WORK_SLICE: &str = "rustamwork.slice";
+/// The work slice of a session whose launch named none: one started by a build from before 27.11.2026. It lives on while
+/// such a session does; nothing new is put there.
+pub const WORK_SLICE_UNNAMED: &str = "app-rustam-work.slice";
+/// By this variable a launch tells its session where its heavy work goes (`unit::session_properties`). The session
+/// follows the scopes of that slice (`rustam-session` `cgroup::Job`) and its program inherits the variable, so
+/// `rustam-work` puts each command where the session looks for it — whatever build either of them is.
+pub const WORK_SLICE_ENV: &str = "RUSTAM_WORK_SLICE";
+/// The work slice of a session, from what its environment says in [`WORK_SLICE_ENV`] (`None`, empty: not said).
+pub fn work_slice_of(said: Option<String>) -> String { said.filter(|slice| !slice.is_empty()).unwrap_or_else(|| WORK_SLICE_UNNAMED.into()) }
 /// The prefix of a heavy command's scope: `rustam-w-<session id>-<pid>.scope`.
 pub const WORK_SCOPE_PREFIX: &str = "rustam-w-";
 /// What Claude Code runs before each Bash command (`CLAUDE_CODE_SHELL_PREFIX`).

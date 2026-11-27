@@ -9,9 +9,6 @@ use std::sync::Mutex;
 
 use rustam_proto::names;
 
-/// The slice of the work scopes, for tests (a slice unit name).
-const WORK_SLICE_ENV: &str = "RUSTAM_WORK_SLICE";
-
 pub fn unit_path(text: &str) -> io::Result<PathBuf> {
     let line = text
         .lines()
@@ -178,10 +175,9 @@ impl Job {
         if let Err(e) = fs::write(unit.join("cgroup.subtree_control"), "+memory") {
             eprintln!("warning: no memory controller below {}: {e}; the program cannot be held on its own", unit.display());
         }
-        let slice_name = std::env::var(WORK_SLICE_ENV)
-            .ok()
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| names::WORK_SLICE.to_owned());
+        // The launch says where this session's heavy work goes; one that says nothing is of a build from before the slice
+        // moved (`names::WORK_SLICE_UNNAMED`).
+        let slice_name = names::work_slice_of(std::env::var(names::WORK_SLICE_ENV).ok());
         let slice = slice_dir(&text, &slice_name);
         if slice.is_none() {
             eprintln!("warning: no work slice {slice_name} found; only job/ is followed");
@@ -451,6 +447,15 @@ mod tests {
         assert_eq!(
             slice_dir(REAL, "a-b-c.slice").unwrap(),
             PathBuf::from("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/a.slice/a-b.slice/a-b-c.slice")
+        );
+        assert_eq!(
+            slice_dir(REAL, names::WORK_SLICE).unwrap(),
+            PathBuf::from("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/rustamwork.slice")
+        );
+        // A whole Codex or shell session lives in the work slice itself.
+        assert_eq!(
+            slice_dir("0::/user.slice/user-1000.slice/user@1000.service/rustamwork.slice/rustam-s-abc.service/main\n", names::WORK_SLICE).unwrap(),
+            PathBuf::from("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/rustamwork.slice")
         );
         assert_eq!(
             slice_dir(REAL, "work.slice").unwrap(),

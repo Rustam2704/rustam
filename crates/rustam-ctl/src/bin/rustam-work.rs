@@ -1,12 +1,13 @@
 //! `rustam-work <command string>` — what Claude Code runs before each Bash command of a rustam session
-//! (`CLAUDE_CODE_SHELL_PREFIX`). It puts itself into a transient scope of the work slice (`app-rustam-work.slice`, which
-//! carries the one memory budget of all sessions' heavy work), waits until systemd has moved it there, and then becomes
+//! (`CLAUDE_CODE_SHELL_PREFIX`). It puts itself into a transient scope of the session's work slice (`names::WORK_SLICE`,
+//! which carries the one memory budget and the idle CPU class of all sessions' heavy work; the session's launch names it
+//! in `RUSTAM_WORK_SLICE`), waits until systemd has moved it there, and then becomes
 //! `/bin/bash -c <command string>`: the command and everything it starts is in the scope. The agent (Claude Code itself)
 //! stays outside the slice and is never slowed.
 //!
 //! The scope is bound to the session's unit (`BindsTo=`): it ends with the session. When there is no session or no bus the
 //! command runs all the same, outside the budget, with one line on stderr that says why.
-//! For tests only: `RUSTAM_WORK_SLICE` (the slice), `RUSTAM_WORK_BIND` (the unit to bind to).
+//! For tests only: `RUSTAM_WORK_BIND` (the unit to bind to).
 use rustam_proto::names;
 use std::{os::unix::process::CommandExt, process::{Command, ExitCode}};
 use zbus::{blocking::{Connection, Proxy}, zvariant::{OwnedObjectPath, Value}};
@@ -14,7 +15,6 @@ use zbus::{blocking::{Connection, Proxy}, zvariant::{OwnedObjectPath, Value}};
 const BUS: &str = "org.freedesktop.systemd1";
 const PATH: &str = "/org/freedesktop/systemd1";
 const IFACE: &str = "org.freedesktop.systemd1.Manager";
-const SLICE_ENV: &str = "RUSTAM_WORK_SLICE";
 const BIND_ENV: &str = "RUSTAM_WORK_BIND";
 /// How long a stopped command may take before SIGKILL.
 const STOP_TIMEOUT_USEC: u64 = 5_000_000;
@@ -32,7 +32,8 @@ fn plan(command: &str, pid: u32, var: impl Fn(&str) -> Option<String>) -> Result
         Some(unit) => unit,
         None => names::session_unit(&session).ok_or_else(|| format!("{} is not a session id: {session:?}", names::SESSION_ENV))?,
     };
-    let slice = var(SLICE_ENV).filter(|slice| !slice.is_empty()).unwrap_or_else(|| names::WORK_SLICE.into());
+    // The slice the session follows: a command put anywhere else is not the session's (it could not reach its socket).
+    let slice = names::work_slice_of(var(names::WORK_SLICE_ENV));
     // The scope says what the command is, not Claude Code's wrapper around it (`names::shown_command`).
     Ok(Plan { scope, slice, bind, description: names::shown_command(command).chars().take(120).collect() })
 }
@@ -97,9 +98,13 @@ mod tests {
     }
     #[test]
     fn a_command_gets_a_scope_of_its_session_in_the_work_slice_bound_to_the_sessions_unit() {
-        let plan = plan("cargo build", 4242, env(&[("RUSTAM_SESSION", "abc123def456")])).unwrap();
-        assert_eq!(plan, Plan { scope: "rustam-w-abc123def456-4242.scope".into(), slice: "app-rustam-work.slice".into(),
+        let plan = plan("cargo build", 4242, env(&[("RUSTAM_SESSION", "abc123def456"), ("RUSTAM_WORK_SLICE", "rustamwork.slice")])).unwrap();
+        assert_eq!(plan, Plan { scope: "rustam-w-abc123def456-4242.scope".into(), slice: "rustamwork.slice".into(),
             bind: "rustam-s-abc123def456.service".into(), description: "cargo build".into() });
+        // A session started before the slice moved names none: its commands stay where that session looks for them.
+        let unnamed = super::plan("cargo build", 4242, env(&[("RUSTAM_SESSION", "abc123def456")])).unwrap();
+        assert_eq!(unnamed.slice, "app-rustam-work.slice");
+        assert_eq!(super::plan("x", 1, env(&[("RUSTAM_SESSION", "abc123def456"), ("RUSTAM_WORK_SLICE", "")])).unwrap().slice, "app-rustam-work.slice");
         let props = properties(&plan, 4242);
         let names: Vec<&str> = props.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["PIDs", "Slice", "Description", "BindsTo", "After", "CollectMode", "TimeoutStopUSec"]);
