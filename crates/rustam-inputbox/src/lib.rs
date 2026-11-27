@@ -368,7 +368,10 @@ pub fn selection_in_box<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), care
         (row, wide_end.unwrap_or(col + 1))
     };
     let (start, end_place) = (place(from), place(after(to)));
-    let (start, end_place) = match whole_rows {
+    // only rows of the draft go with a break: rows taken on a rule, on the status line or on the blank rows under the
+    // text are no rows of it (their edges fall on the draft's ends and select nothing)
+    let of_draft = whole_rows && from.0 >= first && to.0 <= last;
+    let (start, end_place) = match of_draft {
         true if end_place.0 < last => (start, (end_place.0 + 1, 0)),
         true if start.0 > first => ((start.0 - 1, cols), end_place),
         _ => (start, end_place),
@@ -797,6 +800,11 @@ mod tests {
         // an empty row between two: the row itself is the break
         let (r, b) = screen(&["\u{276F} one", "", "  three"]);
         assert_eq!(selection_in_box(&r, b, (5, 7), ((4, 0), (4, 79)), 80, true), Some((-5, 1)));
+        // rows that are not the draft's take nothing (critic 27.11, A1): the rule above, the rule below, the status line
+        let (r, b) = screen(&["\u{276F} one", "  two", "  three"]);
+        for row in [b.0 - 1, b.1, b.1 + 1] {
+            assert_eq!(selection_in_box(&r, b, (5, 7), ((row, 0), (row, 79)), 80, true), None, "row {row}");
+        }
         // a draft of one row has no break to take
         let (r, b) = screen(&["\u{276F} hello world"]);
         assert_eq!(selection_in_box(&r, b, (3, 13), ((3, 0), (3, 79)), 80, true), Some((0, 11)));

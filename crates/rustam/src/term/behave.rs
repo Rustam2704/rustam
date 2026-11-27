@@ -593,7 +593,9 @@ impl Pane {
     /// `replaces`: the content is the clipboard's (Ctrl+V, the menu's Paste) and takes the place of a selection in the
     /// input box (owner 27.11). A middle-click paste and dropped files do not: the selection is what they carry.
     pub(super) fn pasted(&mut self, content: Pasted, replaces: bool, cx: &mut Cx) {
-        let comes = match &content { Pasted::Text(text) => !text.is_empty(), Pasted::Files(files) => files_path_text(files).is_some(), Pasted::Picture { .. } => true, Pasted::Image | Pasted::Empty => false };
+        let comes = match &content { Pasted::Text(text) => !text.is_empty(), Pasted::Files(files) => files_path_text(files).is_some(), Pasted::Picture { .. } => false, Pasted::Image | Pasted::Empty => false };
+        // a picture takes the selection's place when its file is saved (`paste_picture_file`): a failed save pastes
+        // nothing and so removes nothing
         if replaces && comes { self.replace_selection(cx); }
         match content {
             Pasted::Text(text) => {
@@ -618,6 +620,7 @@ impl Pane {
     /// The file of a picture pasted into the node (saved by the window): its path as a normal paste (`picture_path_text`);
     /// Claude Code takes a pasted path of a picture as an attached image.
     pub fn paste_picture_file(&mut self, path: &Path, cx: &mut Cx) {
+        self.replace_selection(cx);
         self.scroll_to_bottom();
         self.send_pending(Pending::Paste(picture_path_text(path)), cx);
     }
