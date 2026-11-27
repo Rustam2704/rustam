@@ -4,7 +4,7 @@
 //! they belong to the panel, which runs them from its own tree.
 //! The panel's tree is read only: what rustam needs that these modules do not have is described, not patched here.
 #[allow(dead_code, unused_imports)]
-#[path = "/home/user/ai/claude/setup/rust/sky-panel/src/render"]
+#[path = "/home/user/ai/claude/sky-panel/src/render"]
 pub mod render {
     pub mod text;
 }

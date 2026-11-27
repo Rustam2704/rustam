@@ -806,8 +806,9 @@ fn a_triple_click_on_a_row_of_the_draft_and_backspace_delete_that_row() {
     assert_eq!(p.core.selection_text().as_deref(), Some("  second line with words\n"));
     sent(&mut p).clear();
     p.event(named(BACKSPACE, false, false, false), &mut cx);
-    // the row's 22 characters; its end is the row break and the wrapped line (94 + 1 + 30) before the caret
-    assert_eq!(inputs(&mut p), vec![arrows(126, 22)]);
+    // the row's 22 characters and the row break after it (owner 27.11: no empty row is left); the wrapped line
+    // (94 + 1 + 30) lies between that break and the caret
+    assert_eq!(inputs(&mut p), vec![arrows(125, 23)]);
 }
 
 #[test]
@@ -851,15 +852,57 @@ fn ctrl_shift_a_highlights_the_box_and_ctrl_c_copies_its_text() {
     assert_eq!(cx.take_copies(), vec![(Board::Clipboard, "hello world".to_owned())]);
     assert_eq!(highlighted(&p), None);
     assert!(inputs(&mut p).is_empty());
-    // any other key dismisses it and goes on
+    // a key that neither removes nor types dismisses it and goes on
     p.event(letter('a', true, true, false), &mut cx);
-    p.event(key('x'), &mut cx);
+    p.event(named(0xff51, false, false, false), &mut cx); // Left
     assert_eq!(highlighted(&p), None);
-    assert_eq!(inputs(&mut p), vec![b"x".to_vec()]);
+    assert_eq!(inputs(&mut p), vec![b"\x1b[D".to_vec()]);
     // new output dismisses it too
     p.event(letter('a', true, true, false), &mut cx);
     out(&mut p, &mut cx, b"\x1b[4;14Hz");
     assert_eq!(highlighted(&p), None);
+}
+
+/// Owner 27.11: the highlighted draft is edited as a text field with all its text selected — Backspace and Delete
+/// remove it, a typed character and what Ctrl+V brings take its place. Before, the key only took the highlight away.
+#[test]
+fn the_highlighted_draft_is_removed_by_backspace_and_replaced_by_typing_and_by_ctrl_v() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    let all = "\x7f".repeat(11).into_bytes(); // "hello world", the caret after it
+    p.event(letter('a', true, true, false), &mut cx);
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![all.clone()], "Backspace: the whole draft, and the key itself is not sent after it");
+    assert!(p.local.box_sel.is_none());
+    p.event(letter('a', true, true, false), &mut cx);
+    p.event(key('x'), &mut cx);
+    assert_eq!(inputs(&mut p)[1..], [all.clone(), b"x".to_vec()], "a typed character lands in the emptied box");
+    // Ctrl+V: the highlight waits for the board; an empty board changes nothing, a text takes the draft's place
+    p.event(letter('a', true, true, false), &mut cx);
+    p.event(letter('v', true, false, false), &mut cx);
+    assert_eq!(cx.take_picture_pastes(), vec![Board::Clipboard]);
+    assert!(p.local.box_sel.is_some() && inputs(&mut p).len() == 3, "nothing is removed before the board answers");
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Empty }, &mut cx);
+    assert!(p.local.box_sel.is_some() && inputs(&mut p).len() == 3, "an empty board removes nothing");
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("new".into()) }, &mut cx);
+    assert_eq!(inputs(&mut p)[3..], [all, b"new".to_vec()]);
+    assert!(p.local.box_sel.is_none());
+}
+
+/// Owner 27.11: Ctrl+V with a mouse selection in the draft replaces it. A middle-click paste does not: the selection
+/// is what it carries.
+#[test]
+fn ctrl_v_replaces_a_mouse_selection_in_the_draft_and_a_middle_click_paste_does_not() {
+    let (mut p, mut cx) = pane_sized(40, 6);
+    box_screen(&mut p, &mut cx);
+    drag(&mut p, &mut cx, (5, 3), (9, 3)); // "lo wo"
+    sent(&mut p).clear();
+    p.event(InputEvent::Pasted { board: Board::Primary, content: Pasted::Text("mid".into()) }, &mut cx);
+    assert_eq!(inputs(&mut p), vec![b"mid".to_vec()]);
+    assert!(p.core.has_selection());
+    p.event(InputEvent::Pasted { board: Board::Clipboard, content: Pasted::Text("Z".into()) }, &mut cx);
+    assert_eq!(inputs(&mut p)[1..], [format!("{}{}", "\x1b[D".repeat(3), "\x7f".repeat(5)).into_bytes(), b"Z".to_vec()]);
+    assert!(!p.core.has_selection());
 }
 
 /// The old hub draws the Ctrl+Shift+A highlight as #F3F3F3 at 28 % over the box's rows, the text keeping its colours

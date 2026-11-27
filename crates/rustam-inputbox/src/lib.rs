@@ -337,7 +337,11 @@ pub type Cell = (usize, usize);
 /// The characters are counted by `caret_steps`, the same count the arrow keys step over, so the trailing blanks the
 /// caret stands behind are in it. `None`: the caret is not in the box, the selection begins above it, or no
 /// character of the draft is selected.
-pub fn selection_in_box<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), caret: Cell, span: (Cell, Cell), cols: usize) -> Option<(i64, usize)> {
+///
+/// `whole_rows`: the selection was made by rows (a triple click). Rows taken whole go with a row break, as a line cut
+/// from a text: the break after the last selected row, or, when that row ends the draft, the break before the first
+/// one — so no empty row is left where they stood (owner 27.11). A draft of one row has no break to take.
+pub fn selection_in_box<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), caret: Cell, span: (Cell, Cell), cols: usize, whole_rows: bool) -> Option<(i64, usize)> {
     let (first, end) = box_rows;
     if end > rows.len() || first >= end {
         return None;
@@ -363,8 +367,14 @@ pub fn selection_in_box<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), care
         let wide_end = (first..end).contains(&row).then(|| parse_box_row(&rows[row], row == first)).and_then(|r| (0..r.cells.len()).find(|&k| r.start(k) <= col && col < r.cells[k].1).map(|k| r.cells[k].1));
         (row, wide_end.unwrap_or(col + 1))
     };
-    let to_end = caret_steps(rows, box_rows, caret, place(after(to)), cols)?;
-    let to_start = caret_steps(rows, box_rows, caret, place(from), cols)?;
+    let (start, end_place) = (place(from), place(after(to)));
+    let (start, end_place) = match whole_rows {
+        true if end_place.0 < last => (start, (end_place.0 + 1, 0)),
+        true if start.0 > first => ((start.0 - 1, cols), end_place),
+        _ => (start, end_place),
+    };
+    let to_end = caret_steps(rows, box_rows, caret, end_place, cols)?;
+    let to_start = caret_steps(rows, box_rows, caret, start, cols)?;
     let count = usize::try_from(to_end - to_start).ok().filter(|&n| n > 0)?;
     Some((to_end, count))
 }
@@ -395,11 +405,29 @@ pub fn click_to_move<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<(usize
 /// `None` — nothing is sent and the key behaves as usual.
 // original:`hub/ui/terminal.rs:847` (delete_selection_in_box)
 pub fn delete_selection<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<Cell>, span: Option<(Cell, Cell)>) -> Option<Vec<u8>> {
+    delete_span(rows, cols, caret, span, false)
+}
+
+/// `delete_selection` for a selection made by rows (a triple click): the rows go with a row break
+/// (`selection_in_box`, `whole_rows`).
+pub fn delete_selected_rows<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<Cell>, span: Option<(Cell, Cell)>) -> Option<Vec<u8>> {
+    delete_span(rows, cols, caret, span, true)
+}
+
+/// The bytes that delete the whole typed text of the input box (the box highlighted by Ctrl+Shift+A, then Backspace,
+/// Delete, a typed character or a paste): the draft from its first character to its last, as a selection of all its
+/// rows. `None` as `delete_selection`, and when nothing is typed.
+pub fn delete_draft<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<Cell>) -> Option<Vec<u8>> {
+    let (first, end) = input_box_rows(rows)?;
+    delete_span(rows, cols, caret, Some(((first, 0), (end.checked_sub(1)?, cols.checked_sub(1)?))), false)
+}
+
+fn delete_span<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<Cell>, span: Option<(Cell, Cell)>, whole_rows: bool) -> Option<Vec<u8>> {
     let box_rows = input_box_rows(rows)?;
     if looks_like_menu(rows, box_rows.0) {
         return None;
     }
-    let (steps, selected) = selection_in_box(rows, box_rows, caret?, span?, cols)?;
+    let (steps, selected) = selection_in_box(rows, box_rows, caret?, span?, cols, whole_rows)?;
     let count = steps.unsigned_abs() as usize;
     if count > MAX_ARROWS || selected > MAX_ARROWS {
         return None;
@@ -620,7 +648,7 @@ mod tests {
     /// The box rows start at screen row 3; cells and the caret are given as `(row of the box, column)`.
     fn sel(box_lines: &[&str], caret: Cell, from: Cell, to: Cell, cols: usize) -> Option<(i64, usize)> {
         let (rows, b) = screen(box_lines);
-        selection_in_box(&rows, b, (3 + caret.0, caret.1), ((3 + from.0, from.1), (3 + to.0, to.1)), cols)
+        selection_in_box(&rows, b, (3 + caret.0, caret.1), ((3 + from.0, from.1), (3 + to.0, to.1)), cols, false)
     }
     #[test]
     fn selection_inside_a_row() {
@@ -679,13 +707,13 @@ mod tests {
         let caret = (b.0 + 1, 7);
         // from "world" down to the bottom rule and to the status line under it: "world", the break, "again"
         for row in b.1..rows.len() {
-            assert_eq!(selection_in_box(&rows, b, caret, ((b.0, 8), (row, 10)), 80), Some((0, 11)), "end on row {row}");
+            assert_eq!(selection_in_box(&rows, b, caret, ((b.0, 8), (row, 10)), 80, false), Some((0, 11)), "end on row {row}");
         }
         // begun on the rule above the ❯ row: from the start of the draft
-        assert_eq!(selection_in_box(&rows, b, caret, ((b.0 - 1, 30), (b.0, 6)), 80), Some((-12, 5)));
+        assert_eq!(selection_in_box(&rows, b, caret, ((b.0 - 1, 30), (b.0, 6)), 80, false), Some((-12, 5)));
         // the caret's own blank row under the text (Shift+Enter) is a row of the draft: its break is selected too
         let (rows, b) = screen(&["\u{276F} abc", "  "]);
-        assert_eq!(selection_in_box(&rows, b, (b.0 + 1, 2), ((b.0, 2), (b.1, 5)), 80), Some((0, 4)));
+        assert_eq!(selection_in_box(&rows, b, (b.0 + 1, 2), ((b.0, 2), (b.1, 5)), 80, false), Some((0, 4)));
     }
     #[test]
     fn selection_not_of_the_draft_is_none() {
@@ -693,15 +721,15 @@ mod tests {
         let caret = (b.0 + 1, 7);
         // begun in the output above the box: it carries output, the draft keeps its text
         for row in 0..b.0 - 1 {
-            assert_eq!(selection_in_box(&rows, b, caret, ((row, 2), (b.0, 6)), 80), None, "begins on row {row}");
+            assert_eq!(selection_in_box(&rows, b, caret, ((row, 2), (b.0, 6)), 80, false), None, "begins on row {row}");
         }
         // wholly under the draft
-        assert_eq!(selection_in_box(&rows, b, caret, ((b.1, 0), (b.1 + 1, 10)), 80), None);
+        assert_eq!(selection_in_box(&rows, b, caret, ((b.1, 0), (b.1 + 1, 10)), 80, false), None);
         // the caret is not in the box: Claude Code is not at its prompt
-        assert_eq!(selection_in_box(&rows, b, (0, 3), ((b.0, 2), (b.0, 6)), 80), None);
+        assert_eq!(selection_in_box(&rows, b, (0, 3), ((b.0, 2), (b.0, 6)), 80, false), None);
         // an empty box has nothing to delete
         let (rows, b) = screen(&["\u{276F} "]);
-        assert_eq!(selection_in_box(&rows, b, (b.0, 2), ((b.0, 0), (b.0, 79)), 80), None);
+        assert_eq!(selection_in_box(&rows, b, (b.0, 2), ((b.0, 0), (b.0, 79)), 80, false), None);
     }
     #[test]
     fn selection_takes_a_wide_character_whole() {
@@ -753,6 +781,36 @@ mod tests {
         // caret already at the selection's end: only DEL
         let (r, _) = screen(&["\u{276F} aa aa"]);
         assert_eq!(delete_selection(&r, 80, Some((3, 7)), Some(((3, 5), (3, 6)))), Some(keys(0, 0, 2)));
+    }
+    /// Owner 27.11: a triple click on a row of the draft and Backspace left an empty row — the row's text went, its
+    /// break stayed. Rows taken whole go with a break: the one after them, or before them at the draft's end.
+    #[test]
+    fn rows_selected_whole_go_with_a_row_break() {
+        // "one\ntwo\nthree": the caret after "three" (13 characters before it)
+        let (r, b) = screen(&["\u{276F} one", "  two", "  three"]);
+        let whole = |row: usize, by_rows: bool| selection_in_box(&r, b, (5, 7), ((row, 0), (row, 79)), 80, by_rows);
+        assert_eq!(whole(4, false), Some((-6, 3)), "a drag over the row's text: the text alone");
+        assert_eq!(whole(4, true), Some((-5, 4)), "the middle row and the break after it");
+        assert_eq!(whole(3, true), Some((-9, 4)), "the first row and the break after it");
+        assert_eq!(whole(5, true), Some((0, 6)), "the last row and the break before it");
+        assert_eq!(delete_selected_rows(&r, 80, Some((5, 7)), Some(((4, 0), (4, 79)))), Some(keys(5, 0, 4)));
+        // an empty row between two: the row itself is the break
+        let (r, b) = screen(&["\u{276F} one", "", "  three"]);
+        assert_eq!(selection_in_box(&r, b, (5, 7), ((4, 0), (4, 79)), 80, true), Some((-5, 1)));
+        // a draft of one row has no break to take
+        let (r, b) = screen(&["\u{276F} hello world"]);
+        assert_eq!(selection_in_box(&r, b, (3, 13), ((3, 0), (3, 79)), 80, true), Some((0, 11)));
+    }
+    /// Owner 27.11: the box highlighted by Ctrl+Shift+A is emptied by Backspace — every character of the draft.
+    #[test]
+    fn delete_draft_removes_all_that_is_typed() {
+        let (r, _) = screen(&["\u{276F} hello world"]);
+        assert_eq!(delete_draft(&r, 80, Some((3, 13))), Some(keys(0, 0, 11)));
+        assert_eq!(delete_draft(&r, 80, Some((3, 7))), Some(keys(0, 6, 11)), "the caret in the middle: to the end first");
+        let (r, _) = screen(&["\u{276F} one", "  two"]);
+        assert_eq!(delete_draft(&r, 80, Some((4, 5))), Some(keys(0, 0, 7)), "both rows and the break between them");
+        assert_eq!(delete_draft(&r, 80, None), None, "the caret out of view");
+        assert_eq!(delete_draft(&question(), 80, Some((5, 5))), None, "a question is up");
     }
     #[test]
     fn delete_selection_leaves_the_key_alone() {

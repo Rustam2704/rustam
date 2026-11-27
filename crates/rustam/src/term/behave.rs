@@ -444,11 +444,23 @@ impl Pane {
             return taken.map(|i| self.local.swallowed.remove(i)).is_some();
         }
         let key = chord_name(*keysym, *base);
+        let plain = !mods.ctrl && !mods.alt;
+        let removes = plain && matches!(key, KEY_BACKSPACE | KEY_DELETE | KEY_KP_DELETE);
+        let printable = plain && text.as_deref().and_then(|t| t.chars().next()).is_some_and(|c| !c.is_control());
         if self.local.box_sel.is_some() && !MODIFIER_KEYS.contains(keysym) {
             // a highlighted input box behaves like a selection: Ctrl+C copies it, anything else dismisses it
             let copy = mods.ctrl && !mods.alt && key == KEY_C;
             if copy && let Some(sel) = self.local.box_sel.as_ref() {
                 cx.copy(Board::Clipboard, sel.draft.clone());
+            }
+            // Ctrl+V keeps the highlight until the board answers: what is pasted takes the draft's place (`pasted`)
+            if matches!(chord(mods.ctrl, mods.shift, mods.alt, key), Some(Chord::Paste)) {
+                return self.run_chord(Chord::Paste, cx) && self.consume(*keysym);
+            }
+            // the highlighted draft is edited like a text field with all its text selected (owner 27.11): Backspace
+            // and Delete remove it, a typed character takes its place
+            if (removes || printable) && self.delete_draft(cx) {
+                return removes && self.consume(*keysym);
             }
             self.drop_box_selection();
             if copy {
@@ -456,13 +468,9 @@ impl Pane {
             }
         }
         // a mouse selection inside the input box is edited like a text field's (original :185-195)
-        if self.core.has_selection() && !mods.ctrl && !mods.alt {
-            let removes = matches!(key, KEY_BACKSPACE | KEY_DELETE | KEY_KP_DELETE);
-            let printable = text.as_deref().and_then(|t| t.chars().next()).is_some_and(|c| !c.is_control());
-            if (removes || printable) && self.delete_selection_in_box(cx) {
-                // the deletion is sent; a typed character still goes on and lands after it
-                return removes && self.consume(*keysym);
-            }
+        if self.core.has_selection() && (removes || printable) && self.delete_selection_in_box(cx) {
+            // the deletion is sent; a typed character still goes on and lands after it
+            return removes && self.consume(*keysym);
         }
         let Some(chord) = chord(mods.ctrl, mods.shift, mods.alt, key) else { return false };
         // VTE scrolls by Shift+Page Up / Page Down / Home / End on the normal screen only: on the alternate one (a
@@ -550,18 +558,43 @@ impl Pane {
         let rows = self.screen_rows();
         let cols = usize::from(self.core.size().0);
         let caret = self.core.cursor_cell().map(cell);
-        let Some(bytes) = inputbox::delete_selection(&rows, cols, caret, span) else { return false };
+        // a triple click took whole rows: they go with a row break
+        let bytes = if self.core.selection_by_rows() { inputbox::delete_selected_rows(&rows, cols, caret, span) } else { inputbox::delete_selection(&rows, cols, caret, span) };
+        let Some(bytes) = bytes else { return false };
         self.send_input(bytes, cx);
         self.core.select_clear();
         self.unconsumed = true;
         true
     }
 
+    /// The input box highlighted by Ctrl+Shift+A is emptied: the keys that remove all its typed text, and the
+    /// highlight goes. `false`: nothing was sent (no highlight, or the box is not what it was).
+    fn delete_draft(&mut self, cx: &mut Cx) -> bool {
+        if self.local.box_sel.is_none() { return false; }
+        let rows = self.screen_rows();
+        let caret = self.core.cursor_cell().map(|(row, col)| (usize::from(row), usize::from(col)));
+        let Some(bytes) = inputbox::delete_draft(&rows, usize::from(self.core.size().0), caret) else { return false };
+        self.send_input(bytes, cx);
+        self.drop_box_selection();
+        true
+    }
+
+    /// What comes in takes the place of what is selected in the input box, as in a text field: the highlighted draft
+    /// (Ctrl+Shift+A), else a mouse selection in the typed text. Nothing is selected there: nothing is removed.
+    pub(super) fn replace_selection(&mut self, cx: &mut Cx) {
+        if self.local.box_sel.is_some() { self.delete_draft(cx); } else if self.core.has_selection() { self.delete_selection_in_box(cx); }
+    }
+
     // ---- paste ----
 
     /// The answer to `Cx::paste_picture`. (original `paste_like_kitty`, :401: files as quoted paths, anything else as a
     /// normal paste; a picture there was Ctrl+V for the program to read the board itself, here the window reads it)
-    pub(super) fn pasted(&mut self, content: Pasted, cx: &mut Cx) {
+    ///
+    /// `replaces`: the content is the clipboard's (Ctrl+V, the menu's Paste) and takes the place of a selection in the
+    /// input box (owner 27.11). A middle-click paste and dropped files do not: the selection is what they carry.
+    pub(super) fn pasted(&mut self, content: Pasted, replaces: bool, cx: &mut Cx) {
+        let comes = match &content { Pasted::Text(text) => !text.is_empty(), Pasted::Files(files) => files_path_text(files).is_some(), Pasted::Picture { .. } => true, Pasted::Image | Pasted::Empty => false };
+        if replaces && comes { self.replace_selection(cx); }
         match content {
             Pasted::Text(text) => {
                 if !text.is_empty() {

@@ -1114,7 +1114,7 @@ impl Content for Pane {
                 self.pointer = self.device(*x, *y);
                 self.wheel(*x, *y, *vertical_steps, cx);
             }
-            InputEvent::Pasted { content, .. } => self.pasted(content.clone(), cx),
+            InputEvent::Pasted { board, content } => self.pasted(content.clone(), *board == crate::app::Board::Clipboard, cx),
             InputEvent::Preedit { text, cursor } => {
                 if self.ime_area().is_some() {
                     self.set_preedit(text.clone(), *cursor, cx);
@@ -1124,18 +1124,16 @@ impl Content for Pane {
                 if self.accepts_input() && !text.is_empty() {
                     self.hide_pointer(cx);
                     // text from the input method is typed text: it takes the place of a selection in the input box
-                    if self.core.has_selection() {
-                        self.delete_selection_in_box(cx);
-                    }
+                    self.replace_selection(cx);
                     self.scroll_to_bottom();
                     self.send_input(text.clone().into_bytes(), cx);
                 }
             }
             // A list of files dropped on the node goes in as a pasted list of files.
-            InputEvent::Dropped { content: content @ crate::app::Pasted::Files(_), .. } => self.pasted(content.clone(), cx),
+            InputEvent::Dropped { content: content @ crate::app::Pasted::Files(_), .. } => self.pasted(content.clone(), false, cx),
             InputEvent::Dropped { .. } => {}
             // A node standing alone is the only asker of its window: an answer with a ticket is its own paste too.
-            InputEvent::PasteAnswer { content, .. } => self.pasted(content.clone(), cx),
+            InputEvent::PasteAnswer { board, content, .. } => self.pasted(content.clone(), *board == crate::app::Board::Clipboard, cx),
             InputEvent::Touch { id, phase, x, y, time_ms } => self.touch_event(*id, *phase, *x, *y, *time_ms, cx),
         }
         self.settle(cx);

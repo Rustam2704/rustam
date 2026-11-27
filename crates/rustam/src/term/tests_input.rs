@@ -99,7 +99,7 @@ fn input_made_before_the_snapshot_end_is_encoded_by_the_snapshots_modes() {
     push(&p, welcome());
     p.wake(&mut cx);
     assert_eq!(p.state, PaneState::Snapshot);
-    p.pasted(Pasted::Text("a\nb".into()), &mut cx);
+    p.pasted(Pasted::Text("a\nb".into()), false, &mut cx);
     p.event(named(0xff52, 103), &mut cx); // Up
     assert!(inputs(&mut p).is_empty(), "nothing goes before the snapshot ends");
     push(&p, Message::Snapshot(b"\x1b[?2004h\x1b[?1h".to_vec()));
@@ -114,7 +114,7 @@ fn input_made_before_the_snapshot_end_is_encoded_by_the_snapshots_modes() {
 fn waiting_input_keeps_its_order_across_kinds() {
     let (mut p, mut cx) = pane(20, 5);
     p.event(InputEvent::Commit("x".into()), &mut cx);
-    p.pasted(Pasted::Text("y".into()), &mut cx);
+    p.pasted(Pasted::Text("y".into()), false, &mut cx);
     push(&p, welcome());
     push(&p, Message::Snapshot(b"hello".to_vec()));
     push(&p, Message::SnapshotEnd);

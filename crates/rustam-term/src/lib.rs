@@ -696,6 +696,11 @@ impl Screen {
         Some((cell(range.start)?, cell(range.end)?))
     }
 
+    /// The selection was made by whole rows (`SelectKind::Line`, a triple click).
+    pub fn selection_by_rows(&self) -> bool {
+        self.term.selection.as_ref().is_some_and(|selection| selection.ty == SelectionType::Lines && !selection.is_empty())
+    }
+
     pub fn selection_text(&self) -> Option<String> {
         if !self.has_selection() {
             return None;
@@ -1141,6 +1146,10 @@ impl TermCore {
     /// See `Screen::selection_span`.
     pub fn selection_span(&self) -> Option<((u16, u16), (u16, u16))> {
         self.read(Screen::selection_span)
+    }
+    /// See `Screen::selection_by_rows`.
+    pub fn selection_by_rows(&self) -> bool {
+        self.read(Screen::selection_by_rows)
     }
     pub fn selection_text(&self) -> Option<String> {
         self.read(Screen::selection_text)
