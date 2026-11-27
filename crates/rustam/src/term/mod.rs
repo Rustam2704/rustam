@@ -1123,6 +1123,10 @@ impl Content for Pane {
             InputEvent::Commit(text) => {
                 if self.accepts_input() && !text.is_empty() {
                     self.hide_pointer(cx);
+                    // text from the input method is typed text: it takes the place of a selection in the input box
+                    if self.core.has_selection() {
+                        self.delete_selection_in_box(cx);
+                    }
                     self.scroll_to_bottom();
                     self.send_input(text.clone().into_bytes(), cx);
                 }

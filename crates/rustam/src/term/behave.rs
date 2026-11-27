@@ -314,9 +314,6 @@ impl Local {
 #[derive(Default)]
 pub(super) struct Local {
     pub(super) clicks: Option<ClickMark>,
-    /// Where the last left press landed: the row counted from the top of the screen at the bottom of the history
-    /// (negative = in the history above) and the column. Same meaning as the original's `ClickState::anchor`.
-    pub(super) anchor: Option<(i64, usize)>,
     /// The press that is still a plain click, in device pixels.
     tap: Option<(f64, f64)>,
     left: Left,
@@ -344,12 +341,11 @@ pub(super) struct Local {
 }
 
 impl Local {
-    /// The screen these marks stood on is gone (the core was rebuilt after a panic): the clicks counted on it, the
-    /// anchor, a selection being made and the highlighted input box go with it. A press reported to the program
+    /// The screen these marks stood on is gone (the core was rebuilt after a panic): the clicks counted on it, a
+    /// selection being made and the highlighted input box go with it. A press reported to the program
     /// keeps its release; the folder, the pastes, the menu and the swallowed keys are not the screen's.
     pub(super) fn forget_screen(&mut self) {
         self.clicks = None;
-        self.anchor = None;
         self.tap = None;
         if self.left == Left::Select {
             self.left = Left::None;
@@ -545,17 +541,16 @@ impl Pane {
         }
     }
 
-    /// Backspace / Delete / a printable key with a selection standing, inside the typed text of the input box: the
-    /// arrows and DEL that remove it. (original `delete_selection_in_box`, :847)
-    fn delete_selection_in_box(&mut self, cx: &mut Cx) -> bool {
-        let Some(selected) = self.core.selection_text() else { return false };
+    /// Backspace / Delete / typed text with a selection standing in the typed text of the input box: the arrows and
+    /// DEL that remove it. (original `delete_selection_in_box`, :847; there the place of the selection was looked up
+    /// by its text around the press, here the core names its cells)
+    pub(super) fn delete_selection_in_box(&mut self, cx: &mut Cx) -> bool {
+        let cell = |(row, col): (u16, u16)| (usize::from(row), usize::from(col));
+        let span = self.core.selection_span().map(|(from, to)| (cell(from), cell(to)));
         let rows = self.screen_rows();
         let cols = usize::from(self.core.size().0);
-        let caret = self.core.cursor_cell().map(|(row, col)| (usize::from(row), usize::from(col)));
-        // the press as a screen cell of the view as it is scrolled now; scrolled out of sight it names no row
-        let offset = i64::try_from(self.core.display_offset()).unwrap_or(i64::MAX);
-        let anchor = self.local.anchor.and_then(|(row, col)| usize::try_from(row.saturating_add(offset)).ok().map(|row| (row, col)));
-        let Some(bytes) = inputbox::delete_selection(&rows, cols, caret, anchor, &selected) else { return false };
+        let caret = self.core.cursor_cell().map(cell);
+        let Some(bytes) = inputbox::delete_selection(&rows, cols, caret, span) else { return false };
         self.send_input(bytes, cx);
         self.core.select_clear();
         self.unconsumed = true;
@@ -869,8 +864,6 @@ impl Pane {
         let (cell, half) = self.cell_and_half(self.pointer);
         let (col, row) = cell;
         let n = self.count_click(now, (col, row));
-        let offset = i64::try_from(self.core.display_offset()).unwrap_or(i64::MAX);
-        self.local.anchor = Some((i64::from(row) - offset, col as usize));
         let m = self.mods;
         let plain = !(m.ctrl || m.shift || m.alt || m.logo);
         self.local.tap = (n == 1 && plain).then_some(self.pointer);

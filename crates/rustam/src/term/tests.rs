@@ -730,6 +730,105 @@ fn a_printable_key_replaces_the_selection_in_the_box() {
     assert_eq!(inputs(&mut p), vec![arrows(3, 5), b"x".to_vec()]);
 }
 
+/// Claude Code 2.1.322's own bytes (recorded from the program 27.11, 100×30, `CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1`
+/// as rustam's sessions run it): a draft of three typed lines, the third wrapped, the caret at its end. Row 5 the
+/// rule, 6 `❯ hello world foo bar baz`, 7 `  second line with words`, 8 `  the quick … is full` (94 characters),
+/// 9 `  and wraps to the next one here`, 10 the rule: 172 characters of the draft. The expected keys of the tests on
+/// it were sent to the program itself the same day and removed exactly the selected text.
+fn claude_draft() -> (Pane, Cx) {
+    let (mut p, mut cx) = pane_sized(100, 30);
+    out(&mut p, &mut cx, include_bytes!("claude_draft_2_1_322.bin"));
+    assert_eq!(p.core.row_text(6), "\u{276F}\u{a0}hello world foo bar baz");
+    assert_eq!(p.core.row_text(9), "  and wraps to the next one here");
+    assert_eq!(p.core.cursor_cell(), Some((9, 32)));
+    sent(&mut p).clear();
+    (p, cx)
+}
+
+/// Owner 27.11: a selection in the input box that the old lookup by text did not find (begun on the ❯ mark, on a
+/// row's indent, past the end of a row, the whole draft) left Backspace, Delete and a typed character to the caret.
+#[test]
+fn a_selection_begun_on_the_prompt_mark_is_deleted_whole() {
+    let (mut p, mut cx) = claude_draft();
+    drag(&mut p, &mut cx, (0, 6), (12, 6));
+    assert_eq!(p.core.selection_text().as_deref(), Some("\u{276F}\u{a0}hello world"));
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    // the end of "world" is 161 characters before the caret; "hello world" is 11
+    assert_eq!(inputs(&mut p), vec![arrows(161, 11)]);
+    assert!(!p.core.has_selection());
+}
+
+#[test]
+fn a_selection_dragged_back_from_past_the_end_of_the_row_is_deleted_by_delete() {
+    let (mut p, mut cx) = claude_draft();
+    drag(&mut p, &mut cx, (40, 6), (8, 6));
+    assert_eq!(p.core.selection_text().as_deref(), Some("orld foo bar baz"));
+    p.event(named(DELETE, false, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(149, 16)]);
+    assert!(!p.core.has_selection());
+}
+
+#[test]
+fn the_whole_draft_selected_from_the_mark_to_under_its_last_row_is_deleted_whole() {
+    let (mut p, mut cx) = claude_draft();
+    drag(&mut p, &mut cx, (0, 6), (60, 11));
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(0, 172)]);
+}
+
+#[test]
+fn a_typed_character_replaces_a_selection_begun_on_a_rows_indent() {
+    let (mut p, mut cx) = claude_draft();
+    drag(&mut p, &mut cx, (0, 7), (7, 7));
+    assert_eq!(p.core.selection_text().as_deref(), Some("  second"));
+    p.event(key('x'), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(142, 6), b"x".to_vec()]);
+}
+
+#[test]
+fn a_selection_across_a_wrap_takes_the_blank_the_wrap_swallowed() {
+    let (mut p, mut cx) = claude_draft();
+    drag(&mut p, &mut cx, (90, 8), (5, 9));
+    assert_eq!(p.core.selection_text().as_deref(), Some("s full\n  and "));
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    // "s full", the blank between "full" and "and", "and "
+    assert_eq!(inputs(&mut p), vec![arrows(26, 11)]);
+}
+
+#[test]
+fn a_triple_click_on_a_row_of_the_draft_and_backspace_delete_that_row() {
+    let (mut p, mut cx) = claude_draft();
+    let at = pt(&p, 10, 7, false);
+    for _ in 0..3 {
+        press(&mut p, &mut cx, at, 0x110, true);
+        press(&mut p, &mut cx, at, 0x110, false);
+    }
+    assert_eq!(p.core.selection_text().as_deref(), Some("  second line with words\n"));
+    sent(&mut p).clear();
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    // the row's 22 characters; its end is the row break and the wrapped line (94 + 1 + 30) before the caret
+    assert_eq!(inputs(&mut p), vec![arrows(126, 22)]);
+}
+
+#[test]
+fn text_from_the_input_method_replaces_a_selection_in_the_box() {
+    let (mut p, mut cx) = claude_draft();
+    drag(&mut p, &mut cx, (8, 6), (12, 6));
+    assert_eq!(p.core.selection_text().as_deref(), Some("world"));
+    p.event(InputEvent::Commit("мир".to_owned()), &mut cx);
+    assert_eq!(inputs(&mut p), vec![arrows(161, 5), "мир".as_bytes().to_vec()]);
+    assert!(!p.core.has_selection());
+}
+
+#[test]
+fn a_selection_begun_in_the_output_above_the_box_leaves_the_draft_alone() {
+    let (mut p, mut cx) = claude_draft();
+    drag(&mut p, &mut cx, (0, 2), (12, 6));
+    p.event(named(BACKSPACE, false, false, false), &mut cx);
+    assert_eq!(inputs(&mut p), vec![vec![0x7fu8]]);
+    assert!(p.core.has_selection());
+}
+
 #[test]
 fn backspace_with_a_selection_outside_the_box_is_a_plain_backspace() {
     let (mut p, mut cx) = pane_sized(40, 6);
@@ -1626,7 +1725,7 @@ fn a_panic_in_the_parse_reconnects_this_node_only_and_the_snapshot_brings_the_sc
     go_live(&mut p, &mut cx);
     out(&mut p, &mut cx, b"old screen");
     drag(&mut p, &mut cx, (0, 0), (2, 0));
-    assert!(p.core.has_selection() && p.local.anchor.is_some() && p.painted);
+    assert!(p.core.has_selection() && p.painted);
     let old = p.generation;
     p.core.inject(rustam_term::Inject::Feed);
     out(&mut p, &mut cx, b"more");
@@ -1635,7 +1734,7 @@ fn a_panic_in_the_parse_reconnects_this_node_only_and_the_snapshot_brings_the_sc
     assert!(!p.painted, "the picture is emptied: the label shows until the snapshot");
     let blank = Image::new(p.image.cols, p.image.rows, p.glyphs.metrics());
     assert!(p.image.in_order() == blank.in_order());
-    assert!(!p.core.has_selection() && p.local.anchor.is_none() && p.local.clicks.is_none());
+    assert!(!p.core.has_selection() && p.local.clicks.is_none());
     assert_eq!(p.core.row_text(0), "");
     // The dropped connection's events are not this one's; a key waits for the snapshot.
     p.inbox.borrow_mut().push_back((old, ConnEvent::Message(Message::Output(b"stale".to_vec()))));

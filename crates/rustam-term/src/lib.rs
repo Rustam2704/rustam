@@ -679,6 +679,23 @@ impl Screen {
             .is_some_and(|selection| !selection.is_empty())
     }
 
+    /// The first and the last selected cell `(row, column)` of a selection that runs along the rows, both included,
+    /// in reading order; the rows are counted from the top of the view as it is scrolled now. A word or a line
+    /// selection gives the cells it grew to. `None` without a selection, for a block (it is not a run of the text),
+    /// and when an end lies outside the view.
+    pub fn selection_span(&self) -> Option<((u16, u16), (u16, u16))> {
+        let range = self.term.selection.as_ref()?.to_range(&self.term)?;
+        if range.is_block {
+            return None;
+        }
+        let offset = i32::try_from(self.display_offset()).ok()?;
+        let cell = |point: Point| {
+            let row = u16::try_from(point.line.0.checked_add(offset)?).ok().filter(|row| *row < self.rows)?;
+            Some((row, u16::try_from(point.column.0).ok()?))
+        };
+        Some((cell(range.start)?, cell(range.end)?))
+    }
+
     pub fn selection_text(&self) -> Option<String> {
         if !self.has_selection() {
             return None;
@@ -1121,6 +1138,10 @@ impl TermCore {
     pub fn has_selection(&self) -> bool {
         self.read(Screen::has_selection)
     }
+    /// See `Screen::selection_span`.
+    pub fn selection_span(&self) -> Option<((u16, u16), (u16, u16))> {
+        self.read(Screen::selection_span)
+    }
     pub fn selection_text(&self) -> Option<String> {
         self.read(Screen::selection_text)
     }
@@ -1484,6 +1505,62 @@ mod tests {
         term.select_start(0, 1, false, SelectKind::Block);
         term.select_update(2, 3, true);
         assert_eq!(term.selection_text().as_deref(), Some("bcd\nhij\nnop"));
+    }
+
+    #[test]
+    fn selection_span_names_the_first_and_the_last_selected_cell() {
+        let mut term = core(20, 4);
+        term.feed(b"foo (bar baz) qux\r\nline two\r\nthird");
+        assert_eq!(term.selection_span(), None);
+        // by cells: a press on the right half of a cell leaves that cell out, a pointer on a left half too
+        term.select_start(0, 0, false, SelectKind::Cell);
+        assert_eq!(term.selection_span(), None, "a press alone selects nothing");
+        term.select_update(0, 4, true);
+        assert_eq!(term.selection_span(), Some(((0, 0), (0, 4))));
+        term.select_start(0, 4, true, SelectKind::Cell);
+        term.select_update(1, 3, false);
+        assert_eq!(term.selection_span(), Some(((0, 5), (1, 2))));
+        // dragged backwards: still in reading order
+        term.select_start(1, 3, false, SelectKind::Cell);
+        term.select_update(0, 5, false);
+        assert_eq!(term.selection_span(), Some(((0, 5), (1, 2))));
+        // a word and a line give the cells they grew to
+        term.select_start(0, 6, false, SelectKind::Word);
+        assert_eq!(term.selection_span(), Some(((0, 5), (0, 7))));
+        term.select_start(1, 2, false, SelectKind::Line);
+        assert_eq!(term.selection_span(), Some(((1, 0), (1, 19))));
+        // a block is not a run of the text
+        term.select_start(0, 1, false, SelectKind::Block);
+        term.select_update(2, 3, true);
+        assert!(term.has_selection());
+        assert_eq!(term.selection_span(), None);
+    }
+
+    #[test]
+    fn selection_span_is_counted_from_the_top_of_the_view() {
+        let mut term = core(12, 4);
+        for i in 0..10 {
+            term.feed(format!("L{i:02}").as_bytes());
+            if i < 9 {
+                term.feed(b"\r\n");
+            }
+        }
+        term.select_start(2, 0, false, SelectKind::Cell);
+        term.select_update(3, 2, true);
+        assert_eq!(term.selection_text().as_deref(), Some("L08\nL09"));
+        assert_eq!(term.selection_span(), Some(((2, 0), (3, 2))));
+        // the view moves one line into the history: the last selected row is below it now
+        term.scroll(1);
+        assert_eq!(term.selection_span(), None);
+        term.scroll(-1);
+        assert_eq!(term.selection_span(), Some(((2, 0), (3, 2))));
+        // selected in the history and looked at from the bottom: above the view
+        term.scroll(3);
+        term.select_start(0, 0, false, SelectKind::Cell);
+        term.select_update(0, 2, true);
+        assert_eq!(term.selection_span(), Some(((0, 0), (0, 2))));
+        term.scroll(-3);
+        assert_eq!(term.selection_span(), None);
     }
 
     #[test]

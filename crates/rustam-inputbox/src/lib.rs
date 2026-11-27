@@ -317,76 +317,50 @@ pub fn looks_like_menu<R: ScreenRow>(rows: &[R], prompt: usize) -> bool {
     digits > 0 && after[digits..].starts_with(['.', ')'])
 }
 
-/// Where a mouse selection sits in the typed text of the input box, as draft-character offsets. VTE exposes only
-/// the selected text, not its coordinates, so the place comes from `anchor` — the screen cell of the button press
-/// that made the selection — and the text is then matched against the typed rows around it. A selection whose press
-/// is unknown or lies outside the typed rows (the output above the box, the status line below it) is not in the box,
-/// whatever its text: the same word standing once in the draft proves nothing. `selected` is
-/// `text_selected`: lines split on `\n`, trailing blanks of every line and a trailing empty line dropped, the
-/// indent of the lines after the first (they start at column 0 of a continuation row) dropped too. A line must equal
-/// the cells of a row (first line: the row's tail from some character, a single line: any run inside a row; middle
-/// lines: whole rows; last line: the start of its row).
+/// A screen cell: `(row, column)`.
+pub type Cell = (usize, usize);
+
+/// The part of a selection that lies in the typed text of the input box: `(arrow presses that carry the caret to its
+/// end, characters of the draft in it)`. `span` is the selection as the terminal's core holds it: its first and its
+/// last selected cell, both included, in reading order. The original (`hub/ui/terminal.rs:798`) had only the selected
+/// text and the cell of the button press, since VTE names no cells: it looked the text up in the rows around the
+/// press, and a selection that carried the ❯ mark or a row's indent, or whose press stood past the end of a row, was
+/// "not in the box", so the key went to the caret instead (owner 27.11). The core names the cells, so nothing is
+/// looked up.
 ///
-/// Returns `(start, end, end_cell)`: the offsets are counted like `caret_steps` counts (characters of the draft,
-/// plus `join_chars` between rows), `end_cell` is `(screen row, column just after the last selected character)`,
-/// the target to move the caret to. `None` when no occurrence of the text in the typed rows begins or ends under
-/// the press, when two do and the press cannot tell which, or when the text is empty: the selection is then not
-/// ours to edit.
-// original:`hub/ui/terminal.rs:798`
-pub fn selection_in_box<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), anchor: Option<(usize, usize)>, selected: &str, cols: usize) -> Option<(usize, usize, (usize, usize))> {
+/// The two edges of the selection are places of the caret: before the first selected cell and after the last one.
+/// An edge on the ❯ mark or in a row's indent is the start of that row's text; an edge past the end of a row is the
+/// end of its text (a selection that runs on into the next row takes the row break with it, as in a text field);
+/// an edge below the draft (blank rows, the bottom rule, the status line) is the end of the draft; an edge on the
+/// rule above the ❯ row is its start. A selection that begins higher, in the output, is not an edit of the draft.
+/// The characters are counted by `caret_steps`, the same count the arrow keys step over, so the trailing blanks the
+/// caret stands behind are in it. `None`: the caret is not in the box, the selection begins above it, or no
+/// character of the draft is selected.
+pub fn selection_in_box<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), caret: Cell, span: (Cell, Cell), cols: usize) -> Option<(i64, usize)> {
     let (first, end) = box_rows;
     if end > rows.len() || first >= end {
         return None;
     }
-    let parsed: Vec<BoxRow> = (first..end).map(|r| parse_box_row(&rows[r], r == first)).collect();
-    let last_text = parsed.iter().rposition(|r| !r.cells.is_empty())?;
-    let mut lines: Vec<Vec<char>> = selected
-        .split('\n')
-        .enumerate()
-        .map(|(i, l)| strip_indent(l.trim_end_matches(is_blank), if i == 0 { 0 } else { 2 }).chars().collect())
-        .collect();
-    if lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
-    if lines.is_empty() {
+    let (from, to) = span;
+    let top = first - usize::from(first > 0 && is_border(rows[first - 1].text()));
+    if from.0 < top || to < from {
         return None;
     }
-    let text = |r: usize| -> Vec<char> { parsed[r].cells.iter().map(|(c, _)| *c).collect() };
-    let m = lines.len();
-    // candidates: (row, first char index, last row, end char index in the last row)
-    let mut found: Vec<(usize, usize, usize, usize)> = Vec::new();
-    for r in 0..=last_text {
-        let row = text(r);
-        if m == 1 {
-            let n = lines[0].len();
-            found.extend((0..=row.len().saturating_sub(n)).filter(|&k| k + n <= row.len() && row[k..k + n] == lines[0][..]).map(|k| (r, k, r, k + n)));
-        } else if r + m - 1 <= last_text {
-            let start_ok = |k: usize| row[k..] == lines[0][..];
-            let rest_ok = (1..m - 1).all(|i| text(r + i) == lines[i]) && text(r + m - 1).starts_with(&lines[m - 1]);
-            if rest_ok {
-                found.extend((0..=row.len()).filter(|&k| start_ok(k)).map(|k| (r, k, r + m - 1, lines[m - 1].len())));
-            }
+    // the last row of the draft: the last one with text, or the caret's own blank row under it (after Shift+Enter)
+    let last = (first..end).rev().find(|&r| !parse_box_row(&rows[r], r == first).cells.is_empty()).unwrap_or(first).max(caret.0);
+    let place = |(row, col): Cell| {
+        if row < first {
+            (first, 0)
+        } else if row > last {
+            (last, cols)
+        } else {
+            (row, col)
         }
-    }
-    // the cell where character `k` of row `r` begins / where the characters before `k` end
-    let begin_col = |r: usize, k: usize| parsed[r].start(k);
-    let end_col = |r: usize, k: usize| if k == 0 { parsed[r].first_start() } else { parsed[r].cells[k - 1].1 };
-    let (arow, acol) = anchor?;
-    let a = (arow.checked_sub(first)?, acol);
-    // the press began at the first or (dragging backwards) the last selected character, give or take one cell
-    let first_span = |c: &(usize, usize, usize, usize)| a.0 == c.0 && (begin_col(c.0, c.1)..=end_col(c.0, if m == 1 { c.3 } else { parsed[c.0].cells.len() })).contains(&a.1);
-    let last_span = |c: &(usize, usize, usize, usize)| a.0 == c.2 && (begin_col(c.2, if m == 1 { c.1 } else { 0 })..=end_col(c.2, c.3)).contains(&a.1);
-    let hits: Vec<_> = found.iter().filter(|c| first_span(c) || last_span(c)).copied().collect();
-    // overlapping occurrences ("aa" in "aaaa"): the one that begins or ends exactly under the press
-    let exact: Vec<_> = hits.iter().filter(|c| (a.0 == c.0 && a.1 == begin_col(c.0, c.1)) || (a.0 == c.2 && a.1 + 1 == end_col(c.2, c.3))).copied().collect();
-    let (r, k, r_end, k_end) = match (hits.len(), exact.len()) {
-        (1, _) => hits.first().copied(),
-        (_, 1) => exact.first().copied(),
-        _ => None,
-    }?;
-    let offset = |row: usize, k: usize| (0..row).map(|i| parsed[i].cells.len() + join_chars(&parsed[i], &parsed[i + 1], cols)).sum::<usize>() + k;
-    let (start, stop) = (offset(r, k), offset(r_end, k_end));
-    (stop > start).then(|| (start, stop, (first + r_end, end_col(r_end, k_end))))
+    };
+    let to_end = caret_steps(rows, box_rows, caret, place((to.0, to.1 + 1)), cols)?;
+    let to_start = caret_steps(rows, box_rows, caret, place(from), cols)?;
+    let count = usize::try_from(to_end - to_start).ok().filter(|&n| n > 0)?;
+    Some((to_end, count))
 }
 
 /// A plain click on a typed row of the input box → the arrow bytes that carry Claude Code's caret there.
@@ -408,25 +382,24 @@ pub fn click_to_move<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<(usize
     Some(if steps < 0 { ARROW_LEFT } else { ARROW_RIGHT }.repeat(count).into_bytes())
 }
 
-/// Backspace / Delete / a printable key with a mouse selection standing: when the selection lies inside the typed
-/// text of the input box, the bytes that delete it there — arrows to the selection's end, then one `DEL` per selected
-/// character. `anchor` is the press cell as a screen cell of the view as it is now (`None` when unknown or scrolled
-/// out of sight), `selected` the selected text. `None` — nothing is sent and the key behaves as usual.
+/// Backspace / Delete / typed text with a mouse selection standing: when the selection lies in the typed text of the
+/// input box, the bytes that delete it there — arrows to the selection's end, then one `DEL` per selected character.
+/// `caret` is the terminal cursor's cell (`None` when scrolled out of view), `span` the selection's first and last
+/// cell as `selection_in_box` takes them (`None`: no selection that runs along the rows, or it is not all in view).
+/// `None` — nothing is sent and the key behaves as usual.
 // original:`hub/ui/terminal.rs:847` (delete_selection_in_box)
-pub fn delete_selection<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<(usize, usize)>, anchor: Option<(usize, usize)>, selected: &str) -> Option<Vec<u8>> {
+pub fn delete_selection<R: ScreenRow>(rows: &[R], cols: usize, caret: Option<Cell>, span: Option<(Cell, Cell)>) -> Option<Vec<u8>> {
     let box_rows = input_box_rows(rows)?;
     if looks_like_menu(rows, box_rows.0) {
         return None;
     }
-    let caret = caret?;
-    let (start, end, end_cell) = selection_in_box(rows, box_rows, anchor, selected, cols)?;
-    let steps = caret_steps(rows, box_rows, caret, end_cell, cols)?;
+    let (steps, selected) = selection_in_box(rows, box_rows, caret?, span?, cols)?;
     let count = steps.unsigned_abs() as usize;
-    if count > MAX_ARROWS || end - start > MAX_ARROWS {
+    if count > MAX_ARROWS || selected > MAX_ARROWS {
         return None;
     }
     let mut keys = if steps < 0 { ARROW_LEFT } else { ARROW_RIGHT }.repeat(count);
-    keys.push_str(&DEL.repeat(end - start));
+    keys.push_str(&DEL.repeat(selected));
     Some(keys.into_bytes())
 }
 
@@ -637,66 +610,99 @@ mod tests {
         assert_eq!(input_box_rows(&rows("just a shell $ ")), None);
     }
 
-    // ---- selection in the input box: where a selected text sits in the draft ----
-    fn sel(box_lines: &[&str], anchor: Option<(usize, usize)>, selected: &str, cols: usize) -> Option<(usize, usize, (usize, usize))> {
+    // ---- selection in the input box: the core's cells → arrows to its end and the characters in it ----
+    /// The box rows start at screen row 3; cells and the caret are given as `(row of the box, column)`.
+    fn sel(box_lines: &[&str], caret: Cell, from: Cell, to: Cell, cols: usize) -> Option<(i64, usize)> {
         let (rows, b) = screen(box_lines);
-        selection_in_box(&rows, b, anchor.map(|(r, c)| (3 + r, c)), selected, cols)
+        selection_in_box(&rows, b, (3 + caret.0, caret.1), ((3 + from.0, from.1), (3 + to.0, to.1)), cols)
     }
     #[test]
-    fn selection_single_line_offsets_and_end_cell() {
-        // "hello world": text from column 2; "lo wo" = characters 3..8, ends after the o of "world" (column 10)
-        assert_eq!(sel(&["\u{276F} hello world"], Some((0, 5)), "lo wo", 80), Some((3, 8, (3, 10))));
-        // trailing blanks of the selection do not matter
-        assert_eq!(sel(&["\u{276F} hello world"], Some((0, 5)), "lo wo  ", 80), Some((3, 8, (3, 10))));
+    fn selection_inside_a_row() {
+        // "hello world": text from column 2, the caret after the d (column 13). "lo wo" = columns 5..=9: its end is
+        // 3 presses left of the caret, 5 characters
+        assert_eq!(sel(&["\u{276F} hello world"], (0, 13), (0, 5), (0, 9), 80), Some((-3, 5)));
+        // the caret before the selection: 8 presses right to its end
+        assert_eq!(sel(&["\u{276F} hello world"], (0, 2), (0, 5), (0, 9), 80), Some((8, 5)));
+        // the caret at its end already
+        assert_eq!(sel(&["\u{276F} aa aa"], (0, 7), (0, 5), (0, 6), 80), Some((0, 2)));
     }
     #[test]
-    fn selection_across_a_newline_counts_it() {
-        // c, newline, d, e = characters 2..6; the end is after the e (row 1, column 4)
-        assert_eq!(sel(&["\u{276F} abc", "  def"], Some((0, 4)), "c\nde", 80), Some((2, 6, (4, 4))));
-        // a selection that began at column 0 of the continuation row carries its indent
-        assert_eq!(sel(&["\u{276F} abc", "  def"], Some((1, 3)), "c\n  de", 80), Some((2, 6, (4, 4))));
+    fn selection_from_the_prompt_mark_or_the_indent_is_from_the_start_of_the_text() {
+        // owner 27.11: a drag that began on the ❯ or on the blank after it selects "❯ hello" — the hello is the draft's
+        assert_eq!(sel(&["\u{276F} hello world"], (0, 13), (0, 0), (0, 6), 80), Some((-6, 5)));
+        assert_eq!(sel(&["\u{276F} hello world"], (0, 13), (0, 1), (0, 6), 80), Some((-6, 5)));
+        // the same on a continuation row: its two blanks are not text
+        assert_eq!(sel(&["\u{276F} abc", "  def"], (1, 5), (1, 0), (1, 3), 80), Some((-1, 2)));
+        // the mark and its blank alone are no character of the draft
+        assert_eq!(sel(&["\u{276F} hello world"], (0, 13), (0, 0), (0, 1), 80), None);
     }
     #[test]
-    fn selection_repeated_word_is_settled_by_the_anchor() {
-        // "aa aa": the second aa begins at column 5
-        assert_eq!(sel(&["\u{276F} aa aa"], Some((0, 5)), "aa", 80), Some((3, 5, (3, 7))));
-        assert_eq!(sel(&["\u{276F} aa aa"], Some((0, 2)), "aa", 80), Some((0, 2, (3, 4))));
-        // dragged backwards: the press is at the last character
-        assert_eq!(sel(&["\u{276F} aa aa"], Some((0, 6)), "aa", 80), Some((3, 5, (3, 7))));
-        // overlapping occurrences: the press at the first cell can only begin the first one ...
-        assert_eq!(sel(&["\u{276F} aaaa"], Some((0, 2)), "aa", 80), Some((0, 2, (3, 4))));
-        // ... and in the middle it could be a forward drag from one or a backward drag to another: not ours
-        assert_eq!(sel(&["\u{276F} aaaa"], Some((0, 3)), "aa", 80), None);
+    fn selection_past_the_end_of_a_row_ends_with_its_text() {
+        // dragged from "world" to the blank cells right of the text
+        assert_eq!(sel(&["\u{276F} hello world"], (0, 13), (0, 8), (0, 60), 80), Some((0, 5)));
+        // only blank cells past the text: nothing of the draft
+        assert_eq!(sel(&["\u{276F} hello world"], (0, 13), (0, 20), (0, 60), 80), None);
+        // the trailing blanks the caret stands behind are characters: "ab  " typed, the caret at column 6
+        assert_eq!(sel(&["\u{276F} ab"], (0, 6), (0, 3), (0, 60), 80), Some((0, 3)));
+        assert_eq!(sel(&["\u{276F} ab"], (0, 6), (0, 3), (0, 4), 80), Some((-1, 2)));
     }
     #[test]
-    fn selection_not_ours_is_none() {
-        assert_eq!(sel(&["\u{276F} aa aa"], Some((0, 40)), "aa", 80), None); // anchor away from both
-        assert_eq!(sel(&["\u{276F} aa aa"], Some((0, 2)), "zzz", 80), None);
-        assert_eq!(sel(&["\u{276F} aa aa"], Some((0, 2)), "", 80), None);
-        assert_eq!(sel(&["\u{276F} aa aa"], Some((0, 2)), "  \n", 80), None);
-        assert_eq!(sel(&["\u{276F} abc", "  def"], Some((0, 4)), "c\nxe", 80), None);
-    }
-    #[test]
-    fn selection_made_outside_the_typed_text_is_never_ours() {
-        // the word stands once in the draft and was selected somewhere else: the draft keeps it
-        let (rows, b) = screen(&["\u{276F} hello world", "  again"]);
-        for row in 0..b.0 {
-            assert_eq!(selection_in_box(&rows, b, Some((row, 2)), "world", 80), None, "press in the output, row {row}");
-        }
-        for row in b.1..rows.len() + 2 {
-            assert_eq!(selection_in_box(&rows, b, Some((row, 2)), "world", 80), None, "press below the box, row {row}");
-        }
-        // a selection nobody saw being made (no press, or a press scrolled out of sight)
-        assert_eq!(selection_in_box(&rows, b, None, "world", 80), None);
-        // the same press inside the word is ours
-        assert_eq!(selection_in_box(&rows, b, Some((b.0, 9)), "world", 80), Some((6, 11, (b.0, 13))));
-    }
-    #[test]
-    fn selection_across_a_split_word_adds_no_join() {
+    fn selection_across_rows_counts_the_break() {
+        // c, newline, d, e: from the c (row 0, column 4) to the e (row 1, column 3); the caret after the f
+        assert_eq!(sel(&["\u{276F} abc", "  def"], (1, 5), (0, 4), (1, 3), 80), Some((-1, 4)));
+        // to the next row's indent only: the c and the row break
+        assert_eq!(sel(&["\u{276F} abc", "  def"], (1, 5), (0, 4), (1, 1), 80), Some((-3, 2)));
+        // from the blank cells after "abc": the break and "de"
+        assert_eq!(sel(&["\u{276F} abc", "  def"], (1, 5), (0, 30), (1, 3), 80), Some((-1, 3)));
         // 20 columns (rows hold 16): the wrap split the 20-letter word, so o p | q r are four neighbours
-        assert_eq!(sel(&["\u{276F} abcdefghijklmnop", "  qrst"], Some((0, 16)), "op\nqr", 20), Some((14, 18, (4, 4))));
-        // and a wrap that swallowed a blank counts it
-        assert_eq!(sel(&["\u{276F} aaaa bbbb cc ddd", "  eee fff"], Some((0, 15)), "ddd\neee", 20), Some((13, 20, (4, 5))));
+        assert_eq!(sel(&["\u{276F} abcdefghijklmnop", "  qrst"], (1, 6), (0, 16), (1, 3), 20), Some((-2, 4)));
+        // and a wrap that swallowed a blank counts it: "ddd", the blank, "eee"
+        assert_eq!(sel(&["\u{276F} aaaa bbbb cc ddd", "  eee fff"], (1, 9), (0, 15), (1, 4), 20), Some((-4, 7)));
+    }
+    #[test]
+    fn selection_of_whole_rows() {
+        // a triple click takes the row from its first to its last cell
+        assert_eq!(sel(&["\u{276F} abc", "  def"], (1, 5), (0, 0), (0, 79), 80), Some((-4, 3)));
+        assert_eq!(sel(&["\u{276F} abc", "  def"], (1, 5), (1, 0), (1, 79), 80), Some((0, 3)));
+        // the whole draft, dragged from the mark down to under the last row
+        assert_eq!(sel(&["\u{276F} abc", "  def"], (1, 5), (0, 0), (1, 79), 80), Some((0, 7)));
+    }
+    #[test]
+    fn selection_that_ends_below_the_draft_ends_with_it() {
+        let (rows, b) = screen(&["\u{276F} hello world", "  again"]);
+        let caret = (b.0 + 1, 7);
+        // from "world" down to the bottom rule and to the status line under it: "world", the break, "again"
+        for row in b.1..rows.len() {
+            assert_eq!(selection_in_box(&rows, b, caret, ((b.0, 8), (row, 10)), 80), Some((0, 11)), "end on row {row}");
+        }
+        // begun on the rule above the ❯ row: from the start of the draft
+        assert_eq!(selection_in_box(&rows, b, caret, ((b.0 - 1, 30), (b.0, 6)), 80), Some((-12, 5)));
+        // the caret's own blank row under the text (Shift+Enter) is a row of the draft: its break is selected too
+        let (rows, b) = screen(&["\u{276F} abc", "  "]);
+        assert_eq!(selection_in_box(&rows, b, (b.0 + 1, 2), ((b.0, 2), (b.1, 5)), 80), Some((0, 4)));
+    }
+    #[test]
+    fn selection_not_of_the_draft_is_none() {
+        let (rows, b) = screen(&["\u{276F} hello world", "  again"]);
+        let caret = (b.0 + 1, 7);
+        // begun in the output above the box: it carries output, the draft keeps its text
+        for row in 0..b.0 - 1 {
+            assert_eq!(selection_in_box(&rows, b, caret, ((row, 2), (b.0, 6)), 80), None, "begins on row {row}");
+        }
+        // wholly under the draft
+        assert_eq!(selection_in_box(&rows, b, caret, ((b.1, 0), (b.1 + 1, 10)), 80), None);
+        // the caret is not in the box: Claude Code is not at its prompt
+        assert_eq!(selection_in_box(&rows, b, (0, 3), ((b.0, 2), (b.0, 6)), 80), None);
+        // an empty box has nothing to delete
+        let (rows, b) = screen(&["\u{276F} "]);
+        assert_eq!(selection_in_box(&rows, b, (b.0, 2), ((b.0, 0), (b.0, 79)), 80), None);
+    }
+    #[test]
+    fn selection_takes_a_wide_character_whole() {
+        // 日 = cells 2-3, 本 = 4-5, 語 = 6-7, x = 8; the caret after the x (column 9). 本語 selected = cells 4..=7
+        assert_eq!(sel(&["\u{276F} \u{65e5}\u{672c}\u{8a9e}x"], (0, 9), (0, 4), (0, 7), 80), Some((-1, 2)));
+        // begun on the second cell of 本: the character is in
+        assert_eq!(sel(&["\u{276F} \u{65e5}\u{672c}\u{8a9e}x"], (0, 9), (0, 5), (0, 7), 80), Some((-1, 2)));
     }
 
     // ---- new: the decisions that were GTK calls in the original ----
@@ -728,20 +734,24 @@ mod tests {
     #[test]
     fn delete_selection_sends_arrows_and_dels() {
         let (r, _) = screen(&["\u{276F} hello world"]);
-        // "lo wo" ends at column 10, the caret stands after the d (column 13): 3 Left, 5 DEL
-        assert_eq!(delete_selection(&r, 80, Some((3, 13)), Some((3, 5)), "lo wo"), Some(keys(3, 0, 5)));
+        // "lo wo" = columns 5..=9, the caret stands after the d (column 13): 3 Left, 5 DEL
+        assert_eq!(delete_selection(&r, 80, Some((3, 13)), Some(((3, 5), (3, 9)))), Some(keys(3, 0, 5)));
+        // the caret before the selection: 8 Right, 5 DEL
+        assert_eq!(delete_selection(&r, 80, Some((3, 2)), Some(((3, 5), (3, 9)))), Some(keys(0, 8, 5)));
+        // the whole row from the ❯ mark to the edge (owner 27.11): no move, 11 DEL
+        assert_eq!(delete_selection(&r, 80, Some((3, 13)), Some(((3, 0), (3, 79)))), Some(keys(0, 0, 11)));
         // caret already at the selection's end: only DEL
         let (r, _) = screen(&["\u{276F} aa aa"]);
-        assert_eq!(delete_selection(&r, 80, Some((3, 7)), Some((3, 5)), "aa"), Some(keys(0, 0, 2)));
+        assert_eq!(delete_selection(&r, 80, Some((3, 7)), Some(((3, 5), (3, 6)))), Some(keys(0, 0, 2)));
     }
     #[test]
     fn delete_selection_leaves_the_key_alone() {
         let (r, _) = screen(&["\u{276F} aa aa"]);
-        assert_eq!(delete_selection(&r, 80, Some((3, 7)), None, "aa"), None); // press unknown
-        assert_eq!(delete_selection(&r, 80, None, Some((3, 5)), "aa"), None); // caret out of view
-        assert_eq!(delete_selection(&r, 80, Some((3, 7)), Some((3, 5)), "zzz"), None); // text not in the draft
+        assert_eq!(delete_selection(&r, 80, Some((3, 7)), None), None); // no selection along the rows
+        assert_eq!(delete_selection(&r, 80, None, Some(((3, 5), (3, 6)))), None); // caret out of view
+        assert_eq!(delete_selection(&r, 80, Some((3, 7)), Some(((0, 0), (0, 5)))), None); // selected in the output
         let q = question();
-        assert_eq!(delete_selection(&q, 80, Some((5, 5)), Some((5, 3)), "Red"), None); // a question is up
+        assert_eq!(delete_selection(&q, 80, Some((5, 5)), Some(((5, 5), (5, 7)))), None); // a question is up
     }
     #[test]
     fn select_box_decides() {
