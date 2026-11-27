@@ -1035,7 +1035,10 @@ impl Ui {
         // session is up (`record_started`).
         let known = resume.as_deref().filter(|_| !fork).and_then(|id| self.data.as_ref()?.given_name(id));
         let rename = known.is_some();
-        let launch_name = known.or(launch_name).unwrap_or_else(|| self.next_launch_name(&dir));
+        // A resume no caller names (`rustam --open-resume`) keeps the name the conversation has (`Data::kept_name`): the
+        // name is the conversation's, so its owner finds it here, not each caller.
+        let kept = || resume.as_deref().filter(|_| !fork).and_then(|id| self.data.as_ref()?.kept_name(id));
+        let launch_name = known.or(launch_name).or_else(kept).unwrap_or_else(|| self.next_launch_name(&dir));
         let kind = if fork { TabKind::Fork } else if resume.is_some() { TabKind::Resume } else if program.get(1).is_some_and(|a| a == "attach") { TabKind::Attach } else { TabKind::New };
         let (cols, rows, cell_w, cell_h) = self.link.size.unwrap_or(DEFAULT_SIZE);
         // The plugin's folder of a Claude start comes with its trust's answer (`take_trusts`): checked off the loop.

@@ -356,6 +356,13 @@ impl World {
     /// The name the owner gave the conversation `id` by his last action (`Naming::given`): the name a resume hands
     /// Claude Code. `None`: he never named it.
     pub fn given_name(&self, id: &str) -> Option<String> { self.naming(id, None).given().map(str::to_owned) }
+    /// The name the conversation `id` has without its title, when nobody starts it by a name: the given one, else the name
+    /// of the window's tab it ran in, else Claude Code's own (`rustam --open-resume` of a conversation whose tab ended
+    /// or was closed keeps its name instead of taking the folder's next one).
+    pub fn kept_name(&self, id: &str) -> Option<String> {
+        let naming = self.naming(id, None);
+        naming.given().or(naming.launch).or(naming.program.map(|(name, _)| name)).map(str::to_owned)
+    }
     /// The name of a tab started as `launch` whose conversation is `id` (`None`: not known yet), by the one rule.
     pub fn tab_name(&self, id: Option<&str>, launch: &str) -> String {
         id.and_then(|id| self.naming(id, Some(launch)).name().map(str::to_owned)).unwrap_or_else(|| launch.to_owned())
@@ -629,6 +636,7 @@ impl Data {
     pub fn hub_name(&self, id: &str) -> Option<HubName<'_>> { self.world.hub_name(id) }
     pub fn set_tab_names(&mut self, names: BTreeMap<String, String>) -> bool { self.world.set_tab_names(names) }
     pub fn given_name(&self, id: &str) -> Option<String> { self.world.given_name(id) }
+    pub fn kept_name(&self, id: &str) -> Option<String> { self.world.kept_name(id) }
     pub fn tab_name(&self, id: Option<&str>, launch: &str) -> String { self.world.tab_name(id, launch) }
     /// Where the running Claude Code of the conversation `id` takes messages (`rustam_data::peer`): its socket, the
     /// folder of its session records (its key file is there) and its pid. `None`: no running Claude Code of it says one.
@@ -980,6 +988,7 @@ mod tests {
         assert!(w.set_tab_names([("a2".to_string(), "rustam-10".to_string())].into()), "the names of the tabs changed");
         assert!(!w.set_tab_names([("a2".to_string(), "rustam-10".to_string())].into()), "the same names are no change");
         assert_eq!((name_of(&w), w.given_name("a2")), ("rustam-10".to_string(), None), "(d) the tab's name; given by no one");
+        assert_eq!(w.kept_name("a2").as_deref(), Some("rustam-10"), "(d) and a resume nobody names keeps it");
         let found = w.model(at(NOW)).index.find("rustam-10").sessions.len();
         assert_eq!(found, 1, "the search finds it by the tab's name");
         // (c) the card of a tab whose conversation has no transcript: "Rename…" names it, else the tab's name
@@ -2376,6 +2385,13 @@ mod ui_tests {
         // A conversation the hub has no name for keeps its own: the tab's name, and Claude Code is not renamed.
         assert!(ui.begin("/w/pinned".into(), id, Some("pinned-1".into()), Some("c-other".into()), None, &mut cx));
         assert_eq!((requests.borrow()[3].launch_name.as_str(), requests.borrow()[3].rename), ("pinned-1", false));
+        ui.session_event(SessionEvent::StartFailed(4), &mut cx);
+        // RU-119: `--open-resume` of a conversation never named whose tab ended as "pinned-2" (the resume was counted as
+        // "pinned-8"): the tab's name stays, and Claude Code, which was not renamed, is not told one.
+        ui.data.as_mut().unwrap().set_tab_names([("c-tab".to_string(), "pinned-2".to_string())].into());
+        ui.submit(request(vec![Command::OpenResume("/w/pinned".into(), "c-tab".into())], None));
+        ui.run_commands(&mut cx);
+        assert_eq!((requests.borrow()[4].launch_name.as_str(), requests.borrow()[4].rename), ("pinned-2", false));
     }
     /// o-rename (owner 26.11: "after the rename there is no refresh that would pull the new name"): "Rename…" is the
     /// conversation's name in the frame of the rename, without a load, a restart or a Resume, on every kind of row —
