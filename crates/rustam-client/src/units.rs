@@ -66,14 +66,11 @@ fn signal_event(message: &zbus::Message) -> Option<UnitEvent> {
 /// once the window's loop is gone: then `None`. Otherwise whether the manager said anything over this connection — a
 /// signal of any member is a successful exchange (a start or a stop made over it brings its own signals too).
 ///
-/// This thread only takes the signals and hands them on: it makes no call and waits for nothing on its connection.
-/// The connection keeps the signals in a queue of 64 and reads nothing more from its socket while that queue is full
-/// (zbus: "When the queue is full, no more messages can be received until room is created"), the answer of a call
-/// included. Until 27.11 the end of a reload was told as the list of units read here (`relist`, a call): two
-/// `daemon-reload` in a row put some hundreds of `UnitRemoved` / `UnitNew` behind the first `Reloading(false)`, the
-/// queue filled while this thread waited for the answer of `Subscribe`, the answer was never read, and the window
-/// heard no unit come or go from then on (the owner's window, 02:45:17: a tab closed at 02:52 stayed, a session
-/// started outside the window was not attached). The list is the window's call now (`UnitEvent::Reloaded`).
+/// The signals are handed on as they are, the two of a reload too: this makes no call. Until 27.11 the end of a reload
+/// was told as the list of units read here (`relist`, a call on the connection whose signals this thread was not
+/// taking meanwhile, see `pump`): the owner's window stopped there for good at 02:45:17, after two `daemon-reload` in a
+/// row, and heard no unit come or go from then on (a tab closed at 02:52 stayed, a session started outside the window
+/// was not attached). The list is the window's call now (`UnitEvent::Reloaded`).
 fn forward_signals(signals: impl IntoIterator<Item = zbus::Message>, mut send: impl FnMut(UnitEvent) -> bool) -> Option<bool> {
     let mut exchanged = false;
     for message in signals {
@@ -113,14 +110,28 @@ where S: IntoIterator<Item = zbus::Message>, W: FnOnce() {
         earned = false;
     }
 }
+/// The pump of a connection's signals: a thread that does nothing but take them out of the connection's queue as they
+/// come and keep them, in their order, for whoever reads them. zbus holds the signals of a stream in a queue of 64 and
+/// reads nothing more from the connection's socket while a queue is full ("When the queue is full, no more messages
+/// can be received until room is created"), the answer of a call included: a thread that owns a stream and waits for
+/// the answer of a call on the same connection waits for ever once 64 signals stand before that answer (the reader's
+/// list at a reload's end did, 27.11; its list at the opening could). The pump never waits for anything but the next
+/// signal, so the queue never fills whatever the reader does. It ends with the stream (the connection closed), or at
+/// the first signal nobody reads any more.
+fn pump<S: IntoIterator<Item = zbus::Message> + Send + 'static>(signals: S) -> std::sync::mpsc::Receiver<zbus::Message> {
+    let (keep, kept) = std::sync::mpsc::channel();
+    thread::spawn(move || { for message in signals { if keep.send(message).is_err() { return; } } });
+    kept
+}
 /// Open the window's connection to the session bus: subscribed to the manager, its signals and the owner of its name
-/// watched before the list is read (a change after the list is not missed). Blocking: the bus reader's thread runs it.
+/// watched before the list is read (a change after the list is not missed); the signals are pumped from then on, so
+/// the calls made here and later wait behind none of them. Blocking: the bus reader's thread runs it.
 fn open_bus(news: channel::Sender<BusNews>, stop: &Stop) -> Result<Opened<Connection, impl IntoIterator<Item = zbus::Message>, impl FnOnce()>, String> {
     let connection = connection()?;
     stop.register(&connection)?;
     let proxy = proxy(&connection)?;
     subscribe(&proxy)?;
-    let signals = proxy.receive_all_signals().map_err(|e| e.to_string())?;
+    let signals = pump(proxy.receive_all_signals().map_err(|e| e.to_string())?);
     let owners = proxy.receive_owner_changed().map_err(|e| e.to_string())?;
     let units = list_with_proxy(&proxy)?;
     // What a launch killed between its file and its unit left is reset now, as the link to systemd opens: each such
@@ -363,6 +374,33 @@ mod tests {
         let late = open();
         assert_eq!(stop.register(&late), Err(STOPPED.to_owned()));
         assert!(late.is_closed());
+    }
+    /// The owner's window, 27.11, on a bus of the test's own: a connection whose stream of the manager's signals nobody
+    /// takes gets 300 of them, then makes a call. The answer stands behind the signals in the socket and is never read
+    /// (the stream's queue holds 64): the call does not return. With the stream pumped it returns, and every signal is
+    /// kept in its order.
+    #[test]
+    fn a_call_behind_an_undrained_stream_of_signals_never_returns_and_the_pump_lets_it_through() {
+        use std::time::Duration;
+        let bus = crate::testbus::PrivateBus::start("units-pump");
+        let open = || zbus::blocking::connection::Builder::address(bus.address.as_str()).unwrap();
+        let manager = open().name(BUS).unwrap().build().unwrap();
+        let client = open().build().unwrap();
+        let get_id = |connection: &Connection| connection.call_method(Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", Some("org.freedesktop.DBus"), "GetId", &()).is_ok();
+        let signals = proxy(&client).unwrap().receive_all_signals().unwrap();
+        let path = OwnedObjectPath::try_from("/org/freedesktop/systemd1/unit/x").unwrap();
+        for n in 0..300 { manager.emit_signal(None::<zbus::names::BusName<'_>>, PATH, IFACE, "UnitNew", &(format!("rustam-s-{n:012}.service"), &path)).unwrap(); }
+        // The bus has handed all of them on once it answers the manager itself.
+        assert!(get_id(&manager));
+        let (done, answer) = std::sync::mpsc::channel();
+        let caller = client.clone();
+        thread::spawn(move || { let _ = done.send(get_id(&caller)); });
+        assert!(answer.recv_timeout(Duration::from_millis(1500)).is_err(), "nobody takes the signals: the call's answer is not read");
+        let kept = pump(signals);
+        assert_eq!(answer.recv_timeout(Duration::from_secs(10)), Ok(true), "the pump took the signals: the answer came");
+        let units: Vec<UnitEvent> = (0..300).map(|_| kept.recv_timeout(Duration::from_secs(10)).ok().and_then(|m| signal_event(&m)).expect("a signal")).collect();
+        assert_eq!(units.first(), Some(&UnitEvent::Appeared(format!("{:012}", 0))));
+        assert_eq!(units.last(), Some(&UnitEvent::Appeared(format!("{:012}", 299))));
     }
     #[test]
     fn the_manager_leaving_is_news_and_its_return_lists_once() {

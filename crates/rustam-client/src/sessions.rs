@@ -173,16 +173,17 @@ fn unit_id(event: &UnitEvent) -> Option<&str> {
 }
 /// Where a reload of the manager stands for this window. Its owner is `Hub::unit_event`; every way out of a reload ends
 /// in `Idle`: the list asked at its end (`Hub::reply`), a list from elsewhere or the manager leaving the bus
-/// (`UnitEvent::Listed`, `Lost`), the bus connection closing (`Hub::closed`). `held` is the units' news that waits for
-/// that way out; it is told then, in its order.
+/// (`UnitEvent::Listed`, `Lost`), the bus connection closing (`Hub::closed`).
 enum Reload {
     Idle,
     /// The manager reloads (`UnitEvent::Reloading`): units seen to go or come are its reload, not sessions that ended
-    /// or started, and are dropped.
-    Going { held: Vec<UnitEvent> },
+    /// or started, and are dropped; the list read after it tells what really went or came.
+    Going,
     /// The reload ended (`UnitEvent::Reloaded`) and the list of units as it left them is asked for (`Call::Units` with
-    /// this number). The units' news that comes before the answer was said by the manager after the reload: it waits,
-    /// and is told after the list, so nothing the list does not know yet is undone by it.
+    /// this number). The units' news that comes before the answer (`held`) was said by the manager after the reload:
+    /// it waits and is told after the list, in its order, so nothing the list does not know yet is undone by it. A
+    /// reload that begins before the answer ends this wait: its own list will be newer than every coming and going
+    /// kept here, so those are dropped as its own are, and the ends of start jobs are told at once (critic 27.11, B2).
     Listing { asked: u64, held: Vec<UnitEvent> },
 }
 /// How the window opens an observer connection to a session (a test hands out its own streams).
@@ -468,8 +469,8 @@ impl<'l, D: 'l> Hub<'l, D> {
     /// The wait of a reload is over, whichever way: the units' news kept for it, to be told now.
     fn reload_over(&self) -> Vec<UnitEvent> {
         match std::mem::replace(&mut self.state.borrow_mut().reload, Reload::Idle) {
-            Reload::Idle => Vec::new(),
-            Reload::Going { held } | Reload::Listing { held, .. } => held,
+            Reload::Idle | Reload::Going => Vec::new(),
+            Reload::Listing { held, .. } => held,
         }
     }
     /// Ask systemd for a session: the ids of its tries are made here, so the news of its unit that comes before the
@@ -553,7 +554,12 @@ impl<'l, D: 'l> Hub<'l, D> {
         // sessions run on). At its end the window asks for the list of units, which tells what the reload really
         // changed; a reload that begins before that answer takes the wait over (the earlier answer is not taken).
         match event {
-            UnitEvent::Reloading => { let held = self.reload_over(); self.state.borrow_mut().reload = Reload::Going { held }; return; }
+            UnitEvent::Reloading => {
+                let held = self.reload_over();
+                self.state.borrow_mut().reload = Reload::Going;
+                for event in held { if matches!(event, UnitEvent::JobDone { .. }) { self.unit_event(event); } }
+                return;
+            }
             UnitEvent::Reloaded => {
                 let held = self.reload_over();
                 let asked = { let mut state = self.state.borrow_mut(); state.lists += 1; state.reload = Reload::Listing { asked: state.lists, held }; state.lists };
@@ -563,7 +569,7 @@ impl<'l, D: 'l> Hub<'l, D> {
             _ => {}
         }
         match &mut self.state.borrow_mut().reload {
-            Reload::Going { .. } if matches!(event, UnitEvent::Appeared(_) | UnitEvent::Gone(_)) => return,
+            Reload::Going if matches!(event, UnitEvent::Appeared(_) | UnitEvent::Gone(_)) => return,
             Reload::Listing { held, .. } if unit_id(&event).is_some() => { held.push(event); return; }
             _ => {}
         }
@@ -990,8 +996,33 @@ mod tests {
         assert!(removed(&events).is_empty(), "the first answer is no longer waited for: {:?}", events.borrow());
         hub.unit_event(UnitEvent::Reloaded);
         assert!(matches!(calls.borrow()[..], [Call::Units(1), Call::Units(2)]), "{:?}", calls.borrow());
-        hub.reply(Reply::Units(2, Ok(vec![unit("x", "activating"), unit("y", "activating")])));
-        assert_eq!(removed(&events), vec!["x".to_owned()], "y ran on through the second reload; x went between the two");
+        hub.reply(Reply::Units(2, Ok(vec![unit("y", "activating")])));
+        assert_eq!(removed(&events), vec!["x".to_owned()], "y ran on through the second reload; x went between the two, the second list says so, once");
+    }
+    /// Critic 27.11, B2: a start job ended between two reloads and its session was closed during the second one. The
+    /// job's end is told when the second reload begins (the session is attached while it lives), not after the second
+    /// list, which no longer names it: the session is told gone, and nothing tries to attach it after that.
+    #[test]
+    fn nothing_older_than_the_list_of_a_later_reload_is_told_after_it() {
+        let loop_ = EventLoop::<()>::try_new().unwrap();
+        let (client, _peer) = UnixStream::pair().unwrap();
+        let (hub, events, connects) = rig(&loop_.handle(), vec![client]);
+        let _calls = keep_calls(&hub);
+        hub.state.borrow_mut().launched.insert("x".to_owned());
+        hub.unit_event(UnitEvent::Reloading);
+        hub.unit_event(UnitEvent::Reloaded);
+        hub.unit_event(UnitEvent::JobDone { job: 1, id: "x".into(), ok: true });
+        hub.unit_event(UnitEvent::Appeared("x".into()));
+        assert_eq!(connects.get(), 0, "it waits for the first list");
+        hub.unit_event(UnitEvent::Reloading);
+        assert_eq!(connects.get(), 1, "the job's end is told as the second reload begins");
+        hub.unit_event(UnitEvent::Gone("x".into()));
+        hub.unit_event(UnitEvent::Reloaded);
+        hub.reply(Reply::Units(2, Ok(Vec::new())));
+        assert_eq!(removed(&events), vec!["x".to_owned()]);
+        assert_eq!(connects.get(), 1, "nothing is attached after the list that does not name it");
+        assert!(!events.borrow().iter().any(|e| matches!(e, SessionEvent::ConnectFailed(..))), "{:?}", events.borrow());
+        assert!(matches!(events.borrow().last(), Some(SessionEvent::Removed(..))), "{:?}", events.borrow());
     }
     /// No way out of a reload leaves the window waiting: a list that could not be read, the manager gone from the bus
     /// and the bus connection closed each end the wait and tell what was kept.

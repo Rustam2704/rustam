@@ -328,7 +328,8 @@ pub type Cell = (usize, usize);
 /// "not in the box", so the key went to the caret instead (owner 27.11). The core names the cells, so nothing is
 /// looked up.
 ///
-/// The two edges of the selection are places of the caret: before the first selected cell and after the last one.
+/// The two edges of the selection are places of the caret: before the first selected cell and after the last one
+/// (after the whole character when the last cell is the first of a wide one: the core selects that character).
 /// An edge on the ❯ mark or in a row's indent is the start of that row's text; an edge past the end of a row is the
 /// end of its text (a selection that runs on into the next row takes the row break with it, as in a text field);
 /// an edge below the draft (blank rows, the bottom rule, the status line) is the end of the draft; an edge on the
@@ -357,7 +358,12 @@ pub fn selection_in_box<R: ScreenRow>(rows: &[R], box_rows: (usize, usize), care
             (row, col)
         }
     };
-    let to_end = caret_steps(rows, box_rows, caret, place((to.0, to.1 + 1)), cols)?;
+    // the column where the character in the last selected cell ends
+    let after = |(row, col): Cell| {
+        let wide_end = (first..end).contains(&row).then(|| parse_box_row(&rows[row], row == first)).and_then(|r| (0..r.cells.len()).find(|&k| r.start(k) <= col && col < r.cells[k].1).map(|k| r.cells[k].1));
+        (row, wide_end.unwrap_or(col + 1))
+    };
+    let to_end = caret_steps(rows, box_rows, caret, place(after(to)), cols)?;
     let to_start = caret_steps(rows, box_rows, caret, place(from), cols)?;
     let count = usize::try_from(to_end - to_start).ok().filter(|&n| n > 0)?;
     Some((to_end, count))
@@ -703,6 +709,10 @@ mod tests {
         assert_eq!(sel(&["\u{276F} \u{65e5}\u{672c}\u{8a9e}x"], (0, 9), (0, 4), (0, 7), 80), Some((-1, 2)));
         // begun on the second cell of 本: the character is in
         assert_eq!(sel(&["\u{276F} \u{65e5}\u{672c}\u{8a9e}x"], (0, 9), (0, 5), (0, 7), 80), Some((-1, 2)));
+        // ended on the first cell of 語 (critic 27.11, B3: the core's selection ends there and its text has the 語)
+        assert_eq!(sel(&["\u{276F} \u{65e5}\u{672c}\u{8a9e}x"], (0, 9), (0, 4), (0, 6), 80), Some((-1, 2)));
+        // a wide character alone, picked by its first cell
+        assert_eq!(sel(&["\u{276F} \u{65e5}\u{672c}\u{8a9e}x"], (0, 9), (0, 2), (0, 2), 80), Some((-3, 1)));
     }
 
     // ---- new: the decisions that were GTK calls in the original ----
