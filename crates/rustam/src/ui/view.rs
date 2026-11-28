@@ -116,6 +116,8 @@ impl Default for ViewState {
     fn default() -> Self { Self { selected_project: 0, selected_session: None, collapsed: [false, false, false, true], project_width: 234.0, session_width: 173.0, project_folded: false, session_folded: false, projects_hidden: false, viewport: SizePx { w: 1405, h: 942 }, scale120: 120, tree: TreeState::default(), note: None, launching: false, bars: Bars::default(), memory: Default::default(), reading: None, delegates_open: false, sessions_open: false, project_in_all: false, held: None, asks: Default::default(), ask_width: super::ask::WIDTH, ask_open: false, ask_insisted: Default::default(), ask_insist: false, bar_least: 0.0, column_least: [0.0; 2], kept_open: None, measured: Measured::default() } }
 }
 impl ViewState {
+    /// The height the columns have: the window's less the notice lane over them.
+    pub fn body_h(&self) -> i32 { (self.viewport.h - rustam_tree::logical_px(super::permission::STRIP_H, self.scale120)).max(0) }
     pub fn projects_column(&self) -> Column { Column { width: self.project_width, folded: self.project_folded } }
     pub fn sessions_column(&self) -> Column { Column { width: self.session_width, folded: self.session_folded } }
     pub fn set_projects_column(&mut self, c: Column) { self.project_width = c.width; self.project_folded = c.folded; }
@@ -736,7 +738,12 @@ fn head_gap(key: &str) -> Node {
     n
 }
 /// The window; `reader` is the work area of the open reader (made by `reader.rs` for the selected saved conversation).
-pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: Chrome) -> Node {
+/// The window's view: the notice lane (`permission.rs`: the window's own first row, so what it tells covers nothing) and
+/// under it the columns, which have the rest of the height (`ViewState::body_h`).
+pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, chrome: Chrome) -> Node {
+    super::permission::under_lane(model, columns(model, state, reader, chrome))
+}
+fn columns(model: &Model, state: &ViewState, reader: Option<Node>, mut chrome: Chrome) -> Node {
     let mut root = Node::new(Key::from_text("root"), Kind::Row);
     root.size.w = fill(); root.size.h = fill();
     root.style.fill = Some(Fills { normal: BG, hover: None, pressed: None, disabled: None, selected: None });
@@ -792,7 +799,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     let strip_height = if chrome.strip.is_some() { super::account::BAR } else { 0.0 };
     // The list below fills what the note leaves (its node's height is `fill`); this height only bounds the rows made for
     // it, so without the note's height it is never too small.
-    let project_height = (state.viewport.h - rustam_tree::logical_px(head + strip_height, scale)).max(0);
+    let project_height = (state.body_h() - rustam_tree::logical_px(head + strip_height, scale)).max(0);
     // With a query the results take the place of the sections; the rail ignores the query.
     let project_entries = if projects_folded { project_rail_entries(model, state) } else { chrome.search_rows.take().unwrap_or_else(|| section_entries(model, state, &chrome.reorder.pinned)) };
     let mut project_list = vscroll(list_key, project_entries, project_offset, project_height, scale);
@@ -820,7 +827,7 @@ pub fn view_with(model: &Model, state: &ViewState, reader: Option<Node>, mut chr
     }
     let session_entries = if sessions_folded { session_rail_entries(model, state) } else { session_entries(model, state, &chrome.reorder.open) };
     let session_offset = state.tree.scroll.get(&SESSION_SCROLL).copied().unwrap_or_default().y;
-    let session_height = (state.viewport.h - rustam_tree::logical_px(TOP_H, scale)).max(0);
+    let session_height = (state.body_h() - rustam_tree::logical_px(TOP_H, scale)).max(0);
     // The old hub's `Clip` around its top row (`workspace.rs:104`, `clip.rs`): the head asks the column for no width, keeps
     // its buttons' own size and is cut at the column's edge, so the column goes down to `FULL_MIN` and nothing of the head
     // is drawn past it.

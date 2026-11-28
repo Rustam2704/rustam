@@ -8,8 +8,14 @@
 //!   (`data.rs` `World`) reads it into `Model::permission` (`data::permission_ask`). That map is the one source of all
 //!   below; nothing here keeps a second copy of whether a session asks, so everything goes out with the model's next
 //!   state — no timer, no look;
-//! - this file draws it: the red strip over the whole window ("<session> asks permission: <command>", "Show" goes to the
-//!   session that waits longest), the red mark and ground of the session's row in the list and the rail;
+//! - this file draws it: the notice lane — the window's first row, always there and empty while nothing is told (owner
+//!   28.11: the strip lay over the heads of the columns and the bar of the terminal and covered their buttons), so a
+//!   notice coming or going moves nothing and resizes no terminal; in it the red strip ("<session> asks permission:
+//!   <command>", "Show" goes to the session that waits longest); the red mark and ground of the session's row in the
+//!   list and the rail;
+//! - the list of all that waits: a click on the strip while more than one ask waits opens it under the strip — a menu
+//!   of the window (`menu.rs`, `Target::Notices`: one field `Ui.menu`, made from the model before every layout, closed
+//!   by a click outside, Esc, a chosen line), `LIST_ROWS` lines at a time, the rest scrolls; a line goes to its session;
 //! - the desktop notification is the `Notifier`'s (`rustam-tray::notify`): this file says which asks it shows — the ones
 //!   that came while the window was not in front — and closes each when its ask goes or the window comes to the front.
 use std::collections::BTreeMap;
@@ -20,11 +26,14 @@ use super::text::rgba;
 use super::widgets::{fill, fixed, text};
 use crate::app::Cx;
 
-/// The height of the strip: it lies over the top of the window — the heads of the columns and the bar over the terminal —
-/// and takes no room from anything (critic p-perm-crit B1: a strip that pushed the columns down changed the terminal's size,
-/// two SIGWINCH for the program the owner works in, and moved every button under the pointer). As high as the bar over the
-/// terminal, so the terminal's rows are never under it.
+/// The height of the notice lane and of the strip in it. The lane is a row of the window at all times, so the strip takes
+/// no room from anything when it comes (critic p-perm-crit B1: a strip that pushed the columns down changed the terminal's
+/// size, two SIGWINCH for the program the owner works in, and moved every button under the pointer).
 pub const STRIP_H: f32 = 28.0;
+/// How many lines the list of the lane shows at a time; the rest scrolls (owner 28.11).
+pub const LIST_ROWS: usize = 5;
+/// The ground of the lane while it tells nothing.
+const LANE: Color = Color { r: 12, g: 15, b: 18, a: 255 };
 const RED: Color = Color { r: 196, g: 30, b: 36, a: 255 };
 const WHITE: Color = Color { r: 255, g: 255, b: 255, a: 255 };
 /// The ground of a row whose session asks: red, darker than the strip, so its name stays readable.
@@ -32,6 +41,7 @@ const ROW_GROUND: Color = Color { r: 92, g: 16, b: 20, a: 255 };
 
 pub fn strip_key() -> Key { Key::from_text("permission-strip") }
 pub fn show_key() -> Key { strip_key().child_text("show") }
+pub fn lane_key() -> Key { Key::from_text("notice-lane") }
 
 /// The ask that waits longest: what "Show" goes to.
 pub fn oldest(model: &Model) -> Option<(&str, &PermissionAsk)> {
@@ -65,6 +75,10 @@ pub fn strip(model: &Model) -> Option<Node> {
     sign.size.w = AxisRule::new(SizeRule::Content);
     n.children.push(sign);
     // One line: a narrow window cuts the command with "…"; the whole of it is the tooltip.
+    // More than one waits: the strip itself is the button of their list.
+    if more.is_some() {
+        n.behave = rustam_tree::Behave { hover: true, click: true, cursor: rustam_tree::Cursor::Arrow, tooltip: Some("Show all that wait".into()), ..rustam_tree::Behave::default() };
+    }
     let mut said = text(strip_key().child_text("words"), &line, WHITE, 13.0, true);
     if let Kind::Leaf(rustam_tree::Leaf::Text(spec)) = &mut said.kind { for s in &mut spec.spans { s.weight = 700; } }
     said.behave.tooltip = Some(line);
@@ -72,6 +86,11 @@ pub fn strip(model: &Model) -> Option<Node> {
     if let Some(more) = more {
         let mut count = text(strip_key().child_text("more"), more, WHITE, 12.0, false);
         count.size.w = AxisRule::new(SizeRule::Content);
+        // While the list is open under it the count is lit (`menu::light` takes the hover fill): a darker red, not the
+        // window's hover colour.
+        count.style.fill = Some(Fills { normal: Color { r: 0, g: 0, b: 0, a: 0 }, hover: Some(Color { r: 140, g: 18, b: 24, a: 255 }), pressed: None, disabled: None, selected: None });
+        count.style.radius = 4.0;
+        count.style.padding = Edges { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 };
         n.children.push(count);
     }
     let mut show = super::widgets::text_button(show_key(), "Show");
@@ -86,12 +105,24 @@ pub fn strip(model: &Model) -> Option<Node> {
     n.children.push(show);
     Some(n)
 }
-/// The strip as a branch over the window's top edge, the window's width, while any session asks.
-pub fn branch(model: &Model, viewport_w_px: i32, scale120: u32) -> Option<Node> {
-    let mut n = strip(model)?;
-    n.size.w = fixed(viewport_w_px as f32 * 120.0 / scale120.max(1) as f32);
-    n.overlay = Some(rustam_tree::Overlay { anchor: rustam_tree::Anchor::Point(rustam_tree::Point { x: 0, y: 0 }), min_width_of_anchor: false, prefer: rustam_tree::Side::Below, modal: false });
-    Some(n)
+/// The window's view under the notice lane: the lane is the first row, empty while nothing is told, the red strip in it
+/// while any session asks.
+pub fn under_lane(model: &Model, view: Node) -> Node {
+    let mut lane = Node::new(lane_key(), Kind::Row);
+    lane.size.w = fill(); lane.size.h = fixed(STRIP_H);
+    lane.style.fill = Some(Fills { normal: LANE, hover: None, pressed: None, disabled: None, selected: None });
+    lane.children.extend(strip(model));
+    let mut col = Node::new(Key::from_text("under-lane"), Kind::Col);
+    col.size.w = fill(); col.size.h = fill();
+    col.children.push(lane);
+    col.children.push(view);
+    col
+}
+/// The lines of the lane's list: every ask that waits, the longest first, each going to its session.
+pub fn items(model: &Model) -> Vec<super::menu::Item> {
+    let mut asks: Vec<_> = model.permission.iter().collect();
+    asks.sort_by_key(|(_, ask)| ask.order);
+    asks.into_iter().map(|(id, ask)| super::menu::Item { label: "", act: Some(super::menu::Act::Notice(ask.order)), danger: false, why: None, shown: Some(format!("{}: {}", name_of(model, id), ask.what)) }).collect()
 }
 
 /// The row of a session that asks: a red ground and a red "!" before its right column (the list), at its end (the rail).
@@ -261,9 +292,23 @@ impl Ui {
         log
     }
     pub(super) fn permission_click(&mut self, key: Key, cx: &mut Cx) -> Option<bool> {
+        if key == strip_key() { return Some(self.open_notices()); }
         if key != show_key() { return None; }
         let id = oldest(&self.model)?.0.to_owned();
         Some(self.show_terminal(&id, cx) != (0, 0))
+    }
+    /// The list of all that waits, under the strip (under its "+N more waiting" when laid). Nothing with one ask or none.
+    fn open_notices(&mut self) -> bool {
+        let items = items(&self.model);
+        if items.len() < 2 { return false; }
+        let from = [strip_key().child_text("more"), strip_key()].into_iter().find_map(|key| self.laid.get(key).map(|item| (key, item.rect)));
+        self.show_menu(super::menu::Menu { anchor: rustam_tree::Point { x: 0, y: 0 }, around: from, target: super::menu::Target::Notices, items, actions: false, sends: false, width: super::menu::WIDTH });
+        true
+    }
+    /// A line of the list chosen: the session of the ask of that place, when it still waits.
+    pub(super) fn show_notice(&mut self, order: u64, cx: &mut Cx) -> bool {
+        let Some(id) = self.model.permission.iter().find(|(_, ask)| ask.order == order).map(|(id, _)| id.clone()) else { return false };
+        self.show_terminal(&id, cx) != (0, 0)
     }
     pub(super) fn script_permission(&mut self, step: Step, cx: &mut Cx) -> (usize, u64) {
         let mut next = self.model.clone();
@@ -347,6 +392,45 @@ mod tests {
         assert_eq!((strip.x, strip.y, strip.w), (0, 0, r.ui.state.viewport.w), "the strip spans the window's top edge");
         step(&mut r, "perm-clear s4");
         assert_eq!(rects(&r), before);
+    }
+
+    /// Owner 28.11: the lane is a row of the window whether anything is told or not, so the strip covers nothing; a click
+    /// on the strip while more than one ask waits lists them all, five lines at a time, and a line goes to its session.
+    #[test]
+    fn the_lane_is_always_there_and_its_strip_lists_all_that_wait() {
+        use super::super::menu;
+        let mut r = window("perm-lane");
+        click(&mut r, session_key(1));
+        let lane = r.ui.laid.get(lane_key()).expect("the lane with nothing to tell").rect;
+        assert_eq!((lane.x, lane.y, lane.w), (0, 0, r.ui.state.viewport.w));
+        let under = |r: &Rig| [super::super::view::TERM_VIEW, Key::from_text("sessions-panel"), Key::from_text("projects-panel")].map(|k| r.ui.laid.get(k).map(|n| n.rect));
+        assert!(under(&r).iter().flatten().all(|rect| rect.y >= lane.bottom()), "nothing of the window is under the lane");
+        step(&mut r, "perm-ask s4 approve Bash: ls");
+        assert_eq!(r.ui.laid.get(strip_key()).unwrap().rect, lane, "the strip fills the lane");
+        click(&mut r, strip_key());
+        assert!(r.ui.menu.is_none(), "one ask: the strip says it all, no list");
+        step(&mut r, "perm-ask s1 approve Write: /etc/hosts");
+        click(&mut r, session_key(1));
+        click(&mut r, strip_key());
+        let shown = |r: &Rig| r.ui.menu.as_ref().map(|m| m.items.iter().map(|it| it.shown.clone().unwrap()).collect::<Vec<_>>());
+        assert_eq!(shown(&r), Some(vec!["«second» in p: ls".to_owned(), "«s1» in p: Write: /etc/hosts".to_owned()]), "the longest wait first");
+        click(&mut r, menu::item_key(0));
+        assert!(r.ui.menu.is_none());
+        assert_eq!(r.ui.state.selected_session, Some(4), "a line goes to its session");
+        // Five lines at a time, however many wait; the list goes when one is left.
+        let mut model = r.ui.model.clone();
+        for k in 0..7u64 { model.permission.insert(format!("x{k}"), PermissionAsk { what: "ls".into(), order: 10 + k }); }
+        r.ui.apply_model(model, &mut r.cx);
+        click(&mut r, strip_key());
+        let menu = r.ui.menu.clone().expect("the list");
+        assert_eq!(menu.items.len(), 9);
+        let (two, nine) = (menu::size(&menu::Menu { items: menu.items[..2].to_vec(), ..menu.clone() }, r.ui.state.viewport, r.ui.state.scale120).h, menu::size(&menu, r.ui.state.viewport, r.ui.state.scale120).h);
+        let row = (menu::ROW * r.ui.state.scale120 as f32 / 120.0).round() as i32;
+        assert_eq!(nine - two, 3 * row, "nine lines are as high as five");
+        let mut model = r.ui.model.clone();
+        model.permission.retain(|id, _| id == "s1");
+        r.ui.apply_model(model, &mut r.cx);
+        assert!(r.ui.menu.is_none(), "one ask left: the list goes");
     }
 
     /// Critic C1: the same prompt asks for another command: the notification says the new one.

@@ -1698,8 +1698,9 @@ mod ui_tests {
         ui.run_script(ScriptAction::SelectSession(0), &mut cx);
         let term = ui.laid.get(TERM_VIEW).expect("the terminal leaf").rect;
         let divider = ui.laid.get(Key::from_text("session-divider")).unwrap().rect;
-        // The bar of a live rustam session (28 high) is over the terminal; the terminal has the rest.
-        assert_eq!((term.x, term.y, term.right(), term.bottom()), (divider.right(), 28, ui.state.viewport.w, ui.state.viewport.h));
+        // The notice lane (28 high) and under it the bar of a live rustam session (28 high) are over the terminal; the
+        // terminal has the rest.
+        assert_eq!((term.x, term.y, term.right(), term.bottom()), (divider.right(), 56, ui.state.viewport.w, ui.state.viewport.h));
         assert_eq!(ui.laid.get(Key::from_text("bar")).unwrap().rect.h, 28);
         assert!(ui.laid.get(super::super::overview::title_key()).is_none());
         assert_eq!(ui.pane.as_ref().map(|o| o.tree_id), Some(stable_id("r1")));

@@ -95,7 +95,7 @@ impl Ui {
                 self.reference_for(Subject::Session(&conversation))
             }
             Target::Background(_) => Err("a background job has no reference".to_owned()),
-            Target::Window => Err("the window has no reference".to_owned()),
+            Target::Window | Target::Notices => Err("the window has no reference".to_owned()),
             Target::Terminal => Err("the terminal has no reference".to_owned()),
             Target::Reader | Target::Report | Target::Field => Err("the text has no reference".to_owned()),
         }

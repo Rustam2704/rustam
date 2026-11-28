@@ -869,7 +869,8 @@ fn ctrl_shift_a_highlights_the_box_and_ctrl_c_copies_its_text() {
 fn the_highlighted_draft_is_removed_by_backspace_and_replaced_by_typing_and_by_ctrl_v() {
     let (mut p, mut cx) = pane_sized(40, 6);
     box_screen(&mut p, &mut cx);
-    let all = "\x7f".repeat(11).into_bytes(); // "hello world", the caret after it
+    // one row of typed text: Claude Code's line removal, two presses each way
+    let all = [rustam_inputbox::KILL_TO_LINE_END.repeat(2), rustam_inputbox::KILL_TO_LINE_START.repeat(2)].concat().into_bytes();
     p.event(letter('a', true, true, false), &mut cx);
     p.event(named(BACKSPACE, false, false, false), &mut cx);
     assert_eq!(inputs(&mut p), vec![all.clone()], "Backspace: the whole draft, and the key itself is not sent after it");

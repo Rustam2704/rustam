@@ -328,7 +328,7 @@ impl Ready {
         if width != self.width || self.frame.scale != scale { self.pending.clear(); }
         if width != self.width { self.width = width; self.pager.set_width(width); }
         let note = if self.truncated { px(NOTE, scale) } else { 0 };
-        let viewport = (state.viewport.h - px(BAR + HEAD, scale) - note - composer).max(1);
+        let viewport = (state.body_h() - px(BAR + HEAD, scale) - note - composer).max(1);
         self.viewport = viewport;
         let place = std::mem::replace(&mut self.place, Place::Kept);
         put(&mut self.pager, &self.shown, place, viewport, scale);

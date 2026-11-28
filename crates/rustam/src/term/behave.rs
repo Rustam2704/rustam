@@ -571,9 +571,7 @@ impl Pane {
     /// highlight goes. `false`: nothing was sent (no highlight, or the box is not what it was).
     fn delete_draft(&mut self, cx: &mut Cx) -> bool {
         if self.local.box_sel.is_none() { return false; }
-        let rows = self.screen_rows();
-        let caret = self.core.cursor_cell().map(|(row, col)| (usize::from(row), usize::from(col)));
-        let Some(bytes) = inputbox::delete_draft(&rows, usize::from(self.core.size().0), caret) else { return false };
+        let Some(bytes) = inputbox::delete_draft(&self.screen_rows()) else { return false };
         self.send_input(bytes, cx);
         self.drop_box_selection();
         true

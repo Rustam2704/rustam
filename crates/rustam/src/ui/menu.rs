@@ -48,6 +48,9 @@ pub enum Act {
     /// The items of the menu of a one-line field (`Target::Field`, `field_mouse.rs`): GtkText's Cut, Copy, Paste, Delete,
     /// Select All. Each is the field's own key (`Ui::field_menu_act`).
     FieldCut, FieldCopy, FieldPaste, FieldDelete, FieldSelectAll,
+    /// A line of the list of the notice lane (`Target::Notices`, `permission.rs`): the ask of that place
+    /// (`PermissionAsk::order`); the window goes to its session.
+    Notice(u64),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of the window's header. */ Window,
@@ -58,7 +61,9 @@ pub enum Target { Project(u64), Session(u64), Background(u64), /** The menu of t
     /// The menu of the Reports panel's text (right button on the panel): Copy, Select All.
     Report,
     /// The menu of the one-line field that has the keyboard (right button on it): Cut, Copy, Paste, Delete, Select All.
-    Field }
+    Field,
+    /// The list of all that the notice lane tells (a click on the lane while it tells of more than one): `permission.rs`.
+    Notices }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub label: &'static str, pub act: Option<Act>, pub danger: bool,
@@ -215,6 +220,7 @@ pub fn items_of(model: &Model, target: Target, rights: Rights) -> Option<Vec<Ite
         Target::Report => None,
         // Made by the field from its editor when the menu is asked for (`open_field_menu`).
         Target::Field => None,
+        Target::Notices => None,
     }
 }
 /// The items of the reader's "Actions" menu, in this order. They are taken from the saved conversation's own menu, so the acts and the
@@ -235,7 +241,9 @@ fn px(logical: f32, scale120: u32) -> i32 { (logical * scale120 as f32 / 120.0).
 /// The menu's height (logical): all its item rows, or the window's height less `EDGE` above and below when they do not
 /// fit (the rest scrolls); never less than one row.
 fn height(menu: &Menu, viewport: SizePx, scale120: u32) -> f32 {
-    let full = 2.0 * PAD + ROW * menu.items.len() as f32;
+    // The lane's list shows `permission::LIST_ROWS` lines at a time, the rest scrolls (owner 28.11).
+    let rows = if menu.target == Target::Notices { menu.items.len().min(super::permission::LIST_ROWS) } else { menu.items.len() };
+    let full = 2.0 * PAD + ROW * rows as f32;
     let room = viewport.h as f32 * 120.0 / scale120 as f32 - 2.0 * EDGE;
     full.min(room.max(2.0 * PAD + ROW))
 }
@@ -466,6 +474,12 @@ impl Ui {
         if menu.target == Target::Field { return; }
         // The header's menu follows the window's state (the right to write, a batch that runs).
         if menu.target == Target::Window { menu.items = header; return; }
+        // The lane's list is the asks that wait now; with one left the lane itself says it all.
+        if menu.target == Target::Notices {
+            let items = super::permission::items(&self.model);
+            if items.len() < 2 { self.menu = None; } else { menu.items = items; }
+            return;
+        }
         // The terminal's menu keeps the items it was opened with (the original's popover too); it goes with its node.
         if menu.target == Target::Terminal { if !term { self.menu = None; } return; }
         // The list of sessions follows the sessions that run; it closes when none is left.
@@ -554,6 +568,7 @@ impl Ui {
             (Act::GenerateSummaries, Target::Window) => { self.generate_summaries(cx); }
             (Act::CancelSummaries, Target::Window) => self.cancel_summaries(),
             (Act::Quit, Target::Window) => cx.quit(),
+            (Act::Notice(order), Target::Notices) => { self.show_notice(order, cx); }
             (Act::Term(act), Target::Terminal) => { self.with_pane(cx, |pane, cx| pane.menu_act(act, cx)); }
             (Act::ReaderCopy | Act::ReaderSelectAll, Target::Reader) => self.reader_menu_act(act, cx),
             (Act::ReportCopy | Act::ReportSelectAll, Target::Report) => self.report_menu_act(act, cx),

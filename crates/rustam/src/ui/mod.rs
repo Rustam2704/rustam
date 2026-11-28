@@ -605,8 +605,6 @@ impl Ui {
         let projects_folded = self.state.shown_columns().0.folded;
         let chrome = view::Chrome { strip: Some(self.account.bar(projects_folded)), ring: Some(self.usage.ring_node()), search_field: Some(search_field), search_rows, reorder: self.reorder_lanes(), card_screen: self.card_screen.shown(), ask, ask_button };
         let mut tree = menu::wrap_lit(view_with(&self.model, &self.state, self.reader.node(&self.state, head.as_ref(), self.reader_focus()).or_else(|| self.overview_node()), chrome), self.menu.as_ref());
-        // The red strip of a permission request over the window's top edge (`permission.rs`), under every popup.
-        tree.children.extend(permission::branch(&self.model, self.state.viewport.w, self.state.scale120));
         // The picture of a row in the hand, over the lists and under the windows that come after it.
         tree.children.extend(self.reorder_ghost());
         tree.children.extend(self.icon_branch());
@@ -1255,8 +1253,11 @@ mod tests {
             let p = laid.get(Key::from_text("projects-panel")).unwrap().rect;
             let s = laid.get(Key::from_text("sessions-panel")).unwrap().rect;
             let w = laid.get(Key::from_text("work-panel")).unwrap().rect;
-            assert_eq!(p.x, 0); assert_eq!(p.y, 0); assert_eq!(p.h, state.viewport.h);
-            assert_eq!(w.right(), state.viewport.w); assert_eq!(s.h, state.viewport.h);
+            // The columns stand under the notice lane and have the rest of the window.
+            let lane = laid.get(permission::lane_key()).unwrap().rect;
+            assert_eq!((lane.y, lane.h), (0, rustam_tree::logical_px(permission::STRIP_H, scale)));
+            assert_eq!(p.x, 0); assert_eq!(p.y, lane.h); assert_eq!(p.bottom(), state.viewport.h);
+            assert_eq!(w.right(), state.viewport.w); assert_eq!((s.y, s.bottom()), (lane.h, state.viewport.h));
             assert_eq!(p.right() + laid.get(Key::from_text("project-divider")).unwrap().rect.w, s.x);
             assert_eq!(s.right() + laid.get(Key::from_text("session-divider")).unwrap().rect.w, w.x);
             assert!(laid.get(project_key(0)).is_some());
@@ -1443,12 +1444,12 @@ mod tests {
     #[test]
     fn script_hover_marks_an_unselected_row_and_not_the_selected_one() {
         let stats = Arc::new(UiStats::default());
-        let mut ui = Ui::new(Model::sample(), stats, Arc::default(), parse_script("hover 120,100;hover 120,150").unwrap());
+        let mut ui = Ui::new(Model::sample(), stats, Arc::default(), parse_script("hover 120,130;hover 120,180").unwrap());
         let mut cx = Cx::default(); ui.resize(Size { w: 1405, h: 942 }, 120, &mut cx);
         let full = Rect::new(0, 0, 1405, 942);
         cx.take_marks(full);
         let (first, second) = (ui.laid.get(project_key(0)).unwrap().rect, ui.laid.get(project_key(1)).unwrap().rect);
-        assert!(first.y <= 100 && 100 < first.bottom() && second.y <= 150 && 150 < second.bottom(), "rows under the script points: {first:?} {second:?}");
+        assert!(first.y <= 130 && 130 < first.bottom() && second.y <= 180 && 180 < second.bottom(), "rows under the script points: {first:?} {second:?}");
         ui.initial(&mut cx);
         ui.timer(Instant::now(), &mut cx);
         assert!(cx.take_marks(full).is_empty(), "row 0 is selected: its fill is the same hovered or not, nothing to repaint");
