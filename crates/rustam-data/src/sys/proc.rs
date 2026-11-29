@@ -3,7 +3,9 @@
 //! (`rustam-session`, its grace timer), which outlives the window; for the window's helpers, `stop_helpers`, which the
 //! window waits on as it leaves. The window keeps no SIGKILL timer of its own, which its leaving would drop. One owner for
 //! the helpers the hub starts: `spawn_detached` for those it does not wait for (collected when they exit, never left
-//! `<defunct>`), `run_bounded` for those whose output it wants (a time limit and an output limit, both enforced here).
+//! `<defunct>`), `run_bounded` for those whose output it wants (a time limit and an output limit, both enforced here),
+//! `spawn_answering` for a helper of an instant whose one line the loop itself wants (handed over on the event of its
+//! exit, the loop waits for nothing).
 use std::{io::{self, Read, Write}, os::fd::{AsRawFd, FromRawFd, OwnedFd}, process::{Command, ExitStatus, Stdio}, time::{Duration, Instant}};
 use calloop::{generic::Generic, Interest, LoopHandle, Mode, PostAction};
 
@@ -61,6 +63,39 @@ pub fn spawn_detached<'l, Data>(handle: &LoopHandle<'l, Data>, mut command: Comm
         Ok(PostAction::Remove)
     }) {
         if let Some(mut child) = held.borrow_mut().take() { let _ = child.kill(); let _ = child.wait(); }
+        return Err(io::Error::other(error.to_string()));
+    }
+    Ok(pid)
+}
+
+/// The most a helper of `spawn_answering` may say.
+const ANSWER_CAP: usize = 64 * 1024;
+
+/// Start a helper whose short answer the loop wants, and give `then` the answer on the event of its exit: what it
+/// printed when it exited with success, `None` otherwise (also when it printed more than a helper's answer is, or no
+/// text). The loop waits for nothing: the pipe is read once the helper has exited and without blocking, so a process
+/// it left behind that holds the pipe open delays nobody; what such a process writes later is not read. The helper is
+/// collected here whatever happens — an error leaves no process and `then` is not called.
+pub fn spawn_answering<'l, Data>(handle: &LoopHandle<'l, Data>, mut command: Command, then: impl FnOnce(Option<String>) + 'l) -> io::Result<u32> {
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
+    let pid = child.id();
+    let end = |child: &mut std::process::Child| { let _ = child.kill(); let _ = child.wait(); };
+    let Some(process) = pidfd(pid as i32) else {
+        end(&mut child);
+        return Err(io::Error::other("no handle on the helper process"));
+    };
+    let held = std::rc::Rc::new(std::cell::RefCell::new(Some((child, then))));
+    let on_exit = held.clone();
+    if let Err(error) = handle.insert_source(Generic::new(process, Interest::READ, Mode::Level), move |_, _, _| {
+        if let Some((mut child, then)) = on_exit.borrow_mut().take() {
+            let mut said = Pipe::new(child.stdout.take());
+            said.drain(ANSWER_CAP);
+            let answered = child.wait().is_ok_and(|status| status.success()) && !said.over;
+            then(answered.then(|| String::from_utf8(said.bytes).ok()).flatten());
+        }
+        Ok(PostAction::Remove)
+    }) {
+        if let Some((mut child, _)) = held.borrow_mut().take() { end(&mut child); }
         return Err(io::Error::other(error.to_string()));
     }
     Ok(pid)
@@ -336,6 +371,30 @@ mod tests {
             assert!(Instant::now() < deadline, "the process the helper started outlived it");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn an_answering_helper_hands_its_line_over_on_its_exit_and_a_failed_one_hands_none() {
+        let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let handle = event_loop.handle();
+        let answers = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        // the third leaves a process behind that keeps the pipe open: its answer comes at its own exit all the same
+        for (n, script) in ["printf 'a\\tb\\n'", "printf said; exit 3", "sleep 30 & printf left"].into_iter().enumerate() {
+            let mut helper = Command::new("sh");
+            helper.args(["-c", script]);
+            let got = answers.clone();
+            let pid = spawn_answering(&handle, helper, move |answer| got.borrow_mut().push(answer)).unwrap();
+            let start = Instant::now();
+            while answers.borrow().len() <= n {
+                assert!(start.elapsed() < Duration::from_secs(20), "no answer: {script}");
+                event_loop.dispatch(Some(Duration::from_millis(50)), &mut ()).unwrap();
+            }
+            assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "collected: {script}");
+        }
+        assert_eq!(*answers.borrow(), [Some("a\tb\n".to_owned()), None, Some("left".to_owned())]);
+        let mut none = Command::new("/nonexistent/helper");
+        none.arg("x");
+        assert!(spawn_answering(&handle, none, |_| panic!("no helper, no answer")).is_err());
     }
 
     #[test]

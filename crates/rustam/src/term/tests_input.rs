@@ -186,13 +186,16 @@ fn ctrl_click_on_a_path_the_program_wrapped_itself_offers_it_glued_over_the_rows
     out(&mut p, &mut cx, "\u{25cf} Done: /w/setup/work/2026-11\r\n  -16-hinge/reply-3.html. Open it in\r\n  the browser.\r\n\r\nsee /tmp/a".as_bytes());
     assert!(!p.core.wraps_into_next(0), "the program broke the row, not the terminal");
     p.event(InputEvent::Modifiers(Modifiers { ctrl: true, ..Modifiers::default() }), &mut cx);
-    let asked = |glued: &str| vec![(OPEN_PATH.to_owned(), vec!["--resolve".to_owned(), "--".to_owned(), glued.to_owned()])];
+    let asked = |word: &str, glued: &str| {
+        let args = ["--resolve", "--near", word, "--", glued].iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
+        vec![(OPEN_PATH.to_owned(), args)]
+    };
     let whole = "/w/setup/work/2026-11-16-hinge/reply-3.html.";
     click(&mut p, &mut cx, 12, 0);
-    assert_eq!(p.local.launched, asked(whole), "a click on the first row");
+    assert_eq!(p.local.launched, asked("/w/setup/work/2026-11", whole), "a click on the first row");
     p.local.launched.clear();
     click(&mut p, &mut cx, 5, 1);
-    assert_eq!(p.local.launched, asked(whole), "a click on the row it goes on in");
+    assert_eq!(p.local.launched, asked("-16-hinge/reply-3.html.", whole), "a click on the row it goes on in");
     p.local.launched.clear();
     // a word in the middle of a row has no neighbour; one that ends its row is offered with the next row's first word,
     // and open-path, finding no such file, gets the word alone afterwards
@@ -200,7 +203,7 @@ fn ctrl_click_on_a_path_the_program_wrapped_itself_offers_it_glued_over_the_rows
     assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), vec!["Open".to_owned()])]);
     p.local.launched.clear();
     click(&mut p, &mut cx, 34, 1);
-    assert_eq!(p.local.launched, asked("inthe"));
+    assert_eq!(p.local.launched, asked("in", "inthe"));
     p.local.launched.clear();
     // an empty row ends it: the last word of the text and the first of the next paragraph are not neighbours
     click(&mut p, &mut cx, 7, 2);
@@ -218,8 +221,44 @@ fn the_glued_readings_are_asked_in_the_sessions_folder_longest_first() {
     out(&mut p, &mut cx, b"at src/aaaa\r\n  bbbbbbbb\r\n  cc/d.rs ok");
     p.event(InputEvent::Modifiers(Modifiers { ctrl: true, ..Modifiers::default() }), &mut cx);
     click(&mut p, &mut cx, 4, 1);
-    let args: Vec<String> = ["--resolve", "--cwd", "/w", "--", "src/aaaabbbbbbbbcc/d.rs", "src/aaaabbbbbbbb", "bbbbbbbbcc/d.rs"].iter().map(|a| (*a).to_owned()).collect();
+    let args: Vec<String> = ["--resolve", "--cwd", "/w", "--near", "bbbbbbbb", "--", "src/aaaabbbbbbbbcc/d.rs", "src/aaaabbbbbbbb", "bbbbbbbbcc/d.rs"].iter().map(|a| (*a).to_owned()).collect();
     assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), args)]);
+}
+
+/// The critic's cases (29.11): open-path reads an address or a path out of the middle of a text, so a word is never
+/// offered glued to an address of the web, and every question names the word under the pointer (`--near`).
+#[test]
+fn a_word_beside_a_web_address_is_opened_alone_and_the_other_buttons_ask_the_same_question() {
+    let (mut p, mut cx) = live(30, 6);
+    out(&mut p, &mut cx, b"see /etc/hosts\r\nhttps://e.org/a\r\nREADME.md is\r\n\r\nat /w/2026-11\r\n  -16/a.rs");
+    p.event(InputEvent::Modifiers(Modifiers { ctrl: true, ..Modifiers::default() }), &mut cx);
+    let own = |list: &[&str]| -> Vec<String> { list.iter().map(|a| (*a).to_owned()).collect() };
+    click(&mut p, &mut cx, 6, 0);
+    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), own(&["/etc/hosts"]))], "the address under it is not its rest");
+    p.local.launched.clear();
+    click(&mut p, &mut cx, 3, 2);
+    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), own(&["README.md"]))], "nor the address above its start");
+    p.local.launched.clear();
+    click(&mut p, &mut cx, 3, 1);
+    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), own(&["https://e.org/a"]))], "an address is opened as written");
+    p.local.launched.clear();
+    p.event(InputEvent::Modifiers(Modifiers::default()), &mut cx);
+    // the middle button: the same question; its answer then goes to open-path's menu
+    let question = own(&["--resolve", "--near", "/w/2026-11", "--", "/w/2026-11-16/a.rs"]);
+    let m = p.glyphs.metrics();
+    let (x, y) = (f64::from(6 * m.cell_w + 1), f64::from(4 * m.cell_h + 1));
+    p.event(InputEvent::PointerMove { x, y }, &mut cx);
+    p.event(InputEvent::PointerButton { x, y, button: 0x112, pressed: true }, &mut cx);
+    p.event(InputEvent::PointerButton { x, y, button: 0x112, pressed: false }, &mut cx);
+    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), question.clone())]);
+    p.local.launched.clear();
+    // the context menu keeps the word with its readings: "Open" and "Show location" ask it too
+    p.event(InputEvent::PointerButton { x, y, button: 0x111, pressed: true }, &mut cx);
+    p.event(InputEvent::PointerButton { x, y, button: 0x111, pressed: false }, &mut cx);
+    p.take_asks();
+    p.menu_act(crate::term::MenuAct::Open, &mut cx);
+    p.menu_act(crate::term::MenuAct::ShowLocation, &mut cx);
+    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), question.clone()), (OPEN_PATH.to_owned(), question)]);
 }
 
 /// A2-05: a click in the input box after a wide character sends the right number of arrows. The caret is on the

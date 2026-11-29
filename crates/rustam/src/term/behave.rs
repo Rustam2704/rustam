@@ -2,9 +2,8 @@
 //! Ctrl+click on a link or path, and the input box of Claude Code. Translated rule by rule from
 //! `claude-hub/app/src/ui/terminal.rs`; the line of the original is in each comment.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use calloop::LoopHandle;
@@ -306,9 +305,10 @@ impl PathText {
 
 /// The readings of `word` glued to the pieces before it (`before`, the nearest first) and after it (`after`, the
 /// nearest first): every run of neighbouring pieces with the word in it, the longest first, the word alone left out.
-/// A web address is opened as written, whatever exists: neither such a word nor a reading that begins as one is glued.
+/// A web address is opened as written, whatever exists, and open-path finds one anywhere in a text: a word that is
+/// one is not glued, and no reading with one in it is offered.
 fn glued_readings(word: &str, before: &[String], after: &[String]) -> Vec<String> {
-    let web = |text: &str| WEB_WORDS.iter().any(|w| text.starts_with(w));
+    let web = |text: &str| WEB_WORDS.iter().any(|w| text.contains(w));
     if web(word) {
         return Vec::new();
     }
@@ -328,29 +328,22 @@ fn lines_without_indent(text: &str) -> String {
     text.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
-/// Start a helper with `ask` and, when it has exited, start it again with what `next` makes of its answer: the text
-/// it printed when it exited with success, `None` otherwise. Nothing waits: the second start is the event of the
-/// first one's exit on `handle`, and the second helper is collected as any helper the node does not wait for.
+/// Start a helper with `ask` and, when it has answered, start it again with what `next` makes of its answer (`None`:
+/// it exited without success). Nothing waits: the second start is the event of the first one's exit on `handle`
+/// (`proc::spawn_answering`), and the second helper is collected as any helper the node does not wait for.
 fn ask_then_act<'l, Data: 'l>(
     handle: &LoopHandle<'l, Data>,
     helper: impl Fn(&[String]) -> Command + 'l,
     ask: &[String],
     next: impl FnOnce(Option<&str>) -> Vec<String> + 'l,
 ) -> std::io::Result<()> {
-    let mut asked = helper(ask).stdin(Stdio::null()).stdout(Stdio::piped()).spawn()?;
     let then = handle.clone();
-    rustam_data::sys::proc::when_gone(handle, asked.id() as i32, move || {
-        // it has exited: what it printed (one line) is in the pipe, and the read ends at once
-        let mut answer = String::new();
-        if let Some(mut pipe) = asked.stdout.take() {
-            let _ = pipe.read_to_string(&mut answer);
-        }
-        let answered = asked.wait().is_ok_and(|status| status.success());
-        let args = next(answered.then_some(answer.as_str()));
-        if let Err(error) = rustam_data::sys::proc::spawn_detached(&then, helper(&args)) {
+    let asked = helper(ask);
+    rustam_data::sys::proc::spawn_answering(handle, asked, move |answer| {
+        if let Err(error) = rustam_data::sys::proc::spawn_detached(&then, helper(&next(answer.as_deref()))) {
             eprintln!("rustam: a helper after its answer: {error}");
         }
-    });
+    })?;
     Ok(())
 }
 
@@ -374,12 +367,14 @@ fn plain_args(act: PathAct, text: &str) -> Vec<String> {
 }
 
 /// open-path's arguments that ask which of the glued readings exists: the first that does is printed as `path\tline`.
-fn resolve_args(cwd: Option<&Path>, glued: &[String]) -> Vec<String> {
+/// open-path also reads a path out of a part of a text (`README.md/etc/hosts` holds `/etc/hosts`); `--near` with the
+/// word under the pointer leaves only the readings of a text that have this word in them, as the kitty kitten asks.
+fn resolve_args(cwd: Option<&Path>, word: &str, glued: &[String]) -> Vec<String> {
     let mut args = vec!["--resolve".to_owned()];
     if let Some(cwd) = cwd {
         args.extend(["--cwd".to_owned(), cwd.to_string_lossy().into_owned()]);
     }
-    args.push("--".to_owned());
+    args.extend(["--near".to_owned(), word.to_owned(), "--".to_owned()]);
     args.extend(glued.iter().cloned());
     args
 }
@@ -537,7 +532,7 @@ impl Pane {
             self.launch(OPEN_PATH, &args.iter().map(String::as_str).collect::<Vec<_>>());
             return;
         }
-        let args = resolve_args(self.local.cwd.as_deref(), &target.glued);
+        let args = resolve_args(self.local.cwd.as_deref(), &target.text, &target.glued);
         if self.record_launch(OPEN_PATH, &args.iter().map(String::as_str).collect::<Vec<_>>()) {
             return;
         }
@@ -1296,6 +1291,8 @@ mod unit {
         );
         assert_eq!(glued_readings("https://e.org/a", &[], &own(&["next"])), own(&[]), "an address is opened as written");
         assert_eq!(glued_readings("README.md", &own(&["https://e.org/a"]), &own(&["x"])), own(&["README.mdx"]), "nor glued to from the row above");
+        assert_eq!(glued_readings("/etc/hosts", &[], &own(&["https://e.org/a"])), own(&[]), "nor an address after the word");
+        assert_eq!(glued_readings("README.md", &own(&["https://e.org/a", "Docs"]), &[]), own(&[]), "nor one in the middle of a reading");
     }
 
     #[test]
@@ -1309,10 +1306,10 @@ mod unit {
     fn the_answer_about_the_glued_readings_names_the_next_command() {
         let own = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() };
         assert_eq!(
-            resolve_args(Some(Path::new("/w")), &own(&["ab", "b"])),
-            own(&["--resolve", "--cwd", "/w", "--", "ab", "b"])
+            resolve_args(Some(Path::new("/w")), "b", &own(&["ab", "bc"])),
+            own(&["--resolve", "--cwd", "/w", "--near", "b", "--", "ab", "bc"])
         );
-        assert_eq!(resolve_args(None, &own(&["ab"])), own(&["--resolve", "--", "ab"]));
+        assert_eq!(resolve_args(None, "a", &own(&["ab"])), own(&["--resolve", "--near", "a", "--", "ab"]));
         let after = |act, found: Option<&str>| args_after_resolve(act, found, "word");
         assert_eq!(after(PathAct::Open, Some("/w/a.rs\t12\n")), own(&["--exact", "/w/a.rs", "--line", "12"]));
         assert_eq!(after(PathAct::Open, Some("/w/a b.rs\t\n")), own(&["--exact", "/w/a b.rs"]));
@@ -1335,7 +1332,7 @@ mod unit {
         let dir = rustam_testdir::TestDir::new("term", "ask-then-act");
         std::fs::create_dir_all(dir.path()).unwrap();
         let program = dir.path().join("opener");
-        let script = "#!/bin/sh\nif [ \"$1\" = --resolve ]; then\n  [ \"$3\" = known ] || exit 1\n  printf '/w/a.rs\\t12\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > \"$OUT.part\" && mv \"$OUT.part\" \"$OUT\"\n";
+        let script = "#!/bin/sh\nif [ \"$1\" = --resolve ]; then\n  [ \"$5\" = known ] || exit 1\n  printf '/w/a.rs\\t12\\n'\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > \"$OUT.part\" && mv \"$OUT.part\" \"$OUT\"\n";
         std::fs::write(&program, script).unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut event_loop = calloop::EventLoop::<()>::try_new().unwrap();
@@ -1348,7 +1345,7 @@ mod unit {
                 command
             };
             let next = |found: Option<&str>| args_after_resolve(PathAct::Open, found, "word");
-            ask_then_act(&event_loop.handle(), helper, &own(&["--resolve", "--", reading]), next).unwrap();
+            ask_then_act(&event_loop.handle(), helper, &own(&["--resolve", "--near", "word", "--", reading]), next).unwrap();
             let until = Instant::now() + Duration::from_secs(20);
             while !written.exists() {
                 assert!(Instant::now() < until, "the second start for `{reading}` never came");
