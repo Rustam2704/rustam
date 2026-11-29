@@ -1061,6 +1061,21 @@ fn ctrl_shift_o_opens_the_selection_with_open_path() {
     );
 }
 
+/// Owner 29.11: a selection over a path Claude Code wrapped carries the indent of its second row; open-path joins the
+/// lines as they are, so the indent goes before the text is handed over.
+#[test]
+fn ctrl_shift_o_on_a_selection_over_a_wrapped_path_hands_its_lines_without_their_indent() {
+    let (mut p, mut cx) = pane_sized(24, 5);
+    out(&mut p, &mut cx, b"at /w/work/2026-11\r\n  -16-hinge/a.html ok");
+    drag(&mut p, &mut cx, (3, 0), (10, 1));
+    assert_eq!(p.core.selection_text().as_deref(), Some("/w/work/2026-11\n  -16-hinge"));
+    p.event(letter('o', true, true, false), &mut cx);
+    assert_eq!(
+        p.local.launched,
+        vec![("/home/user/.local/bin/open-path".to_owned(), vec!["/w/work/2026-11\n-16-hinge".to_owned()])]
+    );
+}
+
 #[test]
 fn ctrl_click_opens_a_link_with_xdg_open_and_a_path_word_with_open_path() {
     let (mut p, mut cx) = pane_sized(40, 5);

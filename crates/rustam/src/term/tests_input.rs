@@ -177,6 +177,51 @@ fn ctrl_click_on_a_wrapped_path_takes_the_whole_path() {
     assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), vec!["/tmp/b".to_owned()])], "a row that does not wrap is its own");
 }
 
+/// Owner 29.11: Claude Code wrapped a path itself — `…/work/2026-11`, a new row, an indent, `-16-tablet-hinge/…html.` —
+/// and a Ctrl+click gave open-path the piece of one row ("Nothing to open"). The pieces of both rows are now offered
+/// to open-path glued, from a click on either row; it answers which reading exists.
+#[test]
+fn ctrl_click_on_a_path_the_program_wrapped_itself_offers_it_glued_over_the_rows() {
+    let (mut p, mut cx) = live(40, 6);
+    out(&mut p, &mut cx, "\u{25cf} Done: /w/setup/work/2026-11\r\n  -16-hinge/reply-3.html. Open it in\r\n  the browser.\r\n\r\nsee /tmp/a".as_bytes());
+    assert!(!p.core.wraps_into_next(0), "the program broke the row, not the terminal");
+    p.event(InputEvent::Modifiers(Modifiers { ctrl: true, ..Modifiers::default() }), &mut cx);
+    let asked = |glued: &str| vec![(OPEN_PATH.to_owned(), vec!["--resolve".to_owned(), "--".to_owned(), glued.to_owned()])];
+    let whole = "/w/setup/work/2026-11-16-hinge/reply-3.html.";
+    click(&mut p, &mut cx, 12, 0);
+    assert_eq!(p.local.launched, asked(whole), "a click on the first row");
+    p.local.launched.clear();
+    click(&mut p, &mut cx, 5, 1);
+    assert_eq!(p.local.launched, asked(whole), "a click on the row it goes on in");
+    p.local.launched.clear();
+    // a word in the middle of a row has no neighbour; one that ends its row is offered with the next row's first word,
+    // and open-path, finding no such file, gets the word alone afterwards
+    click(&mut p, &mut cx, 27, 1);
+    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), vec!["Open".to_owned()])]);
+    p.local.launched.clear();
+    click(&mut p, &mut cx, 34, 1);
+    assert_eq!(p.local.launched, asked("inthe"));
+    p.local.launched.clear();
+    // an empty row ends it: the last word of the text and the first of the next paragraph are not neighbours
+    click(&mut p, &mut cx, 7, 2);
+    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), vec!["browser.".to_owned()])]);
+    p.local.launched.clear();
+    click(&mut p, &mut cx, 1, 4);
+    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), vec!["see".to_owned()])]);
+}
+
+/// The session's folder goes to open-path with the question, and a path over three rows is glued whole first.
+#[test]
+fn the_glued_readings_are_asked_in_the_sessions_folder_longest_first() {
+    let (mut p, mut cx) = live(12, 6);
+    p.local.cwd = Some(std::path::PathBuf::from("/w"));
+    out(&mut p, &mut cx, b"at src/aaaa\r\n  bbbbbbbb\r\n  cc/d.rs ok");
+    p.event(InputEvent::Modifiers(Modifiers { ctrl: true, ..Modifiers::default() }), &mut cx);
+    click(&mut p, &mut cx, 4, 1);
+    let args: Vec<String> = ["--resolve", "--cwd", "/w", "--", "src/aaaabbbbbbbbcc/d.rs", "src/aaaabbbbbbbb", "bbbbbbbbcc/d.rs"].iter().map(|a| (*a).to_owned()).collect();
+    assert_eq!(p.local.launched, vec![(OPEN_PATH.to_owned(), args)]);
+}
+
 /// A2-05: a click in the input box after a wide character sends the right number of arrows. The caret is on the
 /// second row; the click on `h` of the first row is 2 characters into the draft (✅ and the blank), the caret 13.
 #[test]
