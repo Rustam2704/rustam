@@ -8,7 +8,7 @@
 //! archive.
 
 use crate::feed::{Release, Transport, Trouble};
-use crate::layout::{self, Dirs, Lock, MANIFEST, Package};
+use crate::layout::{self, Dirs, Hold, Lock, MANIFEST, Package};
 use flate2::read::GzDecoder;
 use ring::digest;
 use std::collections::HashSet;
@@ -264,8 +264,16 @@ fn starts(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// A build that was added and is not current yet: its id and the claim on it. Whoever fetched keeps `hold` until the
+/// build has become current or is given up; `collect` of anybody else leaves a held build alone.
+#[derive(Debug)]
+pub struct Fetched {
+    pub id: String,
+    pub hold: Hold,
+}
+
 /// Downloads the release's archive, checks it, unpacks it and adds it to the install. Returns the build's id
-/// (the directory under `versions/`). Nothing is switched here.
+/// (the directory under `versions/`) with its hold. Nothing is switched here.
 /// `cache`: the folder of the download (`<XDG cache>/rustam/update`), made when missing.
 pub fn fetch(
     transport: &dyn Transport,
@@ -273,7 +281,7 @@ pub fn fetch(
     dirs: &Dirs,
     cache: &Path,
     progress: &mut dyn FnMut(Stage),
-) -> Result<String, FetchError> {
+) -> Result<Fetched, FetchError> {
     if !layout::valid_id(&release.version) {
         return Err(FetchError::WrongBuild(format!("{:?} cannot name a build", release.version)));
     }
@@ -294,16 +302,27 @@ pub fn fetch(
         let kind = if package.build.release { "a release" } else { "a developer build" };
         return Err(FetchError::WrongBuild(format!("it is {kind} of version {}, the update list names {}", package.build.version, release.version)));
     }
-    let lock = Lock::take(dirs).map_err(|e| FetchError::Io(e.to_string()))?;
-    let added = layout::add(dirs, &lock, &package).map_err(|e| FetchError::Io(e.to_string()))?;
+    let failed = |e: std::io::Error| FetchError::Io(e.to_string());
+    // the hold first, then the add, under the layout lock; the lock is let go before anything outside is waited for
+    let (added, hold) = {
+        let lock = Lock::take(dirs).map_err(failed)?;
+        let hold = layout::hold(dirs, &lock, &package.id).map_err(failed)?;
+        (layout::add(dirs, &lock, &package).map_err(failed)?, hold)
+    };
     if let Err(why) = starts(&added.dir) {
         // a build that was already there and equal is not ours to take away
-        if added.fresh && let Err(error) = layout::discard(dirs, &lock, &added.id) {
-            return Err(FetchError::DoesNotRun(format!("{why}; and it could not be removed again: {error}")));
+        if added.fresh {
+            let discarded = Lock::take(dirs).and_then(|lock| {
+                layout::discard(dirs, &lock, &added.id)?;
+                hold.forget(&lock)
+            });
+            if let Err(error) = discarded {
+                return Err(FetchError::DoesNotRun(format!("{why}; and it could not be removed again: {error}")));
+            }
         }
         return Err(FetchError::DoesNotRun(why));
     }
-    Ok(added.id)
+    Ok(Fetched { id: added.id, hold })
 }
 
 #[cfg(test)]
@@ -422,7 +441,7 @@ mod tests {
     fn run(stand: &Stand, release: &Release, body: Vec<u8>) -> (Result<String, FetchError>, Vec<Stage>) {
         let mut stages = Vec::new();
         let result = fetch(&Memory(body), release, &stand.dirs, &stand.cache, &mut |stage| stages.push(stage));
-        (result, stages)
+        (result.map(|fetched| fetched.id), stages)
     }
 
     fn cache_is_empty(stand: &Stand) -> bool { fs::read_dir(&stand.cache).unwrap().next().is_none() }
@@ -447,6 +466,35 @@ mod tests {
         assert_eq!(stages.first(), Some(&Stage::Downloading { done: 0, total: release.artifact.size }));
         let tail: Vec<Stage> = stages.iter().copied().filter(|s| !matches!(s, Stage::Downloading { .. })).collect();
         assert_eq!(tail, [Stage::Checking, Stage::Unpacking, Stage::Adding]);
+    }
+
+    #[test]
+    fn a_fetched_build_is_held_until_its_hold_is_dropped() {
+        let stand = stand("held");
+        let made = package(stand.td.path(), "0.3.0", GOOD_CTL, true);
+        let list = entries(&made);
+        let archive = pack(&list);
+        let release = release_of("0.3.0", &archive, &list);
+        let fetched = fetch(&Memory(archive), &release, &stand.dirs, &stand.cache, &mut |_| {}).unwrap();
+        // not current, not previous, not running: only the hold keeps it from somebody else's collect
+        let lock = Lock::take(&stand.dirs).unwrap();
+        assert!(layout::collect(&stand.dirs, &lock).unwrap().is_empty());
+        assert!(stand.dirs.version(&fetched.id).is_dir());
+        drop(fetched);
+        assert_eq!(layout::collect(&stand.dirs, &lock).unwrap(), ["0.3.0".to_string()]);
+    }
+
+    #[test]
+    fn the_new_build_is_started_without_the_layout_lock() {
+        let stand = stand("unlocked");
+        // the build's own `--version` fails when it cannot take the layout lock at once
+        let ctl = format!("#!/bin/sh\nflock -n {} true || {{ echo the layout lock is held >&2; exit 1; }}\necho \"rustam-ctl 9.9.9\"\n", stand.dirs.root().join("lock").display());
+        let made = package(stand.td.path(), "0.3.0", &ctl, true);
+        let list = entries(&made);
+        let archive = pack(&list);
+        let release = release_of("0.3.0", &archive, &list);
+        let fetched = fetch(&Memory(archive), &release, &stand.dirs, &stand.cache, &mut |_| {}).unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(fetched.id, "0.3.0");
     }
 
     #[test]

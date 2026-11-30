@@ -65,10 +65,11 @@ pub fn stop(connection: &zbus::blocking::Connection, name: &str) -> Result<(), S
     units::stop_unit_on(connection, name)
 }
 
-/// `app-rustam-<unix seconds>-<pid>.service`.
+/// `app-rustam@<unix seconds>-<pid>.service`: the form desktops read as application `rustam` (the instance after the `@`);
+/// `app-rustam-<…>.service` would parse as launcher `rustam`.
 pub fn fresh_name() -> String {
     let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    format!("app-rustam-{seconds}-{}.service", std::process::id())
+    format!("app-rustam@{seconds}-{}.service", std::process::id())
 }
 
 #[cfg(test)]
@@ -123,9 +124,9 @@ mod tests {
     }
 
     #[test]
-    fn fresh_name_is_app_rustam_seconds_pid() {
+    fn fresh_name_is_app_rustam_at_seconds_pid() {
         let name = fresh_name();
-        let middle = name.strip_prefix("app-rustam-").and_then(|rest| rest.strip_suffix(".service")).unwrap_or_else(|| panic!("{name}"));
+        let middle = name.strip_prefix("app-rustam@").and_then(|rest| rest.strip_suffix(".service")).unwrap_or_else(|| panic!("{name}"));
         let (seconds, pid) = middle.split_once('-').unwrap_or_else(|| panic!("{name}"));
         assert!(!seconds.is_empty() && seconds.bytes().all(|b| b.is_ascii_digit()), "{name}");
         assert_eq!(pid, std::process::id().to_string());

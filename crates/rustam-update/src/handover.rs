@@ -109,9 +109,9 @@ fn attempt(plan: &Plan, windows: &mut dyn Windows, exe: &Path, failed: Option<&s
             match read_mark(&mut parent, None) {
                 Mark::Byte(COMMITTED) => { say(&format!("{started}: installed after {} ms", ms(began))); Ok(true) }
                 Mark::Byte(NOT_INSTALLED) => { say(&format!("{started}: has the window but did not make itself the installed build (after {} ms)", ms(began))); Ok(false) }
-                Mark::Eof => Err("exited after taking over".into()),
+                // the wait has no deadline here, so `Deadline` cannot come; it reads like the end of the stream
+                Mark::Eof | Mark::Deadline => Err("exited after taking over".into()),
                 Mark::Byte(other) => { windows.stop(&started); wait_for_end(&mut parent); Err(format!("answered with an unknown mark ({other:#04x}) after taking over")) }
-                Mark::Deadline => Err("exited after taking over".into()),
                 Mark::Failed(e) => Err(e),
             }
         }
@@ -193,6 +193,8 @@ mod tests {
         Unknown,
         /// Writes `R`, waits for the release, drops the socket.
         ReadyThenDies,
+        /// Writes `R`, waits for the release, makes `id` current, writes `F` and holds the socket until it is stopped.
+        SwitchesThenNotInstalled { dirs: Dirs, id: String },
         /// Writes `R`, waits for the release, makes `id` current, drops the socket without `C`.
         SwitchesThenDies { dirs: Dirs, id: String },
     }
@@ -234,6 +236,15 @@ mod tests {
                 Child::Silent => { let _ = stop_rx.recv(); }
                 Child::Unknown => { stream.write_all(b"X").unwrap(); let _ = stop_rx.recv(); }
                 Child::ReadyThenDies => { stream.write_all(&[READY]).unwrap(); wait(&release_rx); }
+                Child::SwitchesThenNotInstalled { dirs, id } => {
+                    stream.write_all(&[READY]).unwrap();
+                    wait(&release_rx);
+                    let lock = Lock::take(&dirs).unwrap();
+                    layout::switch(&dirs, &lock, &id).unwrap();
+                    drop(lock);
+                    stream.write_all(&[NOT_INSTALLED]).unwrap();
+                    let _ = stop_rx.recv();
+                }
                 Child::SwitchesThenDies { dirs, id } => {
                     stream.write_all(&[READY]).unwrap();
                     wait(&release_rx);
@@ -290,6 +301,24 @@ mod tests {
         assert_eq!(r.stand.started[0], (dirs.version("new").join("rustam").display().to_string(), None));
         assert!(r.said.iter().any(|l| l.contains("ready after")) && r.said.iter().any(|l| l.contains("installed after")), "{:?}", r.said);
         r.stand.join();
+    }
+
+    #[test]
+    fn a_target_that_has_the_window_but_is_not_installed_is_left_alone() {
+        let td = TestDir::new("handover", "not-installed");
+        let dirs = layout_with(&td);
+        let r = run(&dirs, vec![Child::SwitchesThenNotInstalled { dirs: dirs.clone(), id: "new".into() }], LONG);
+        assert_eq!(r.verdict, Verdict::TookOverNotInstalled);
+        assert_eq!(r.released, 1);
+        assert_eq!(r.stand.started.len(), 1, "no second attempt: the new build has the window");
+        assert!(r.stand.stopped.is_empty(), "it is not stopped");
+        assert_eq!(layout::current(&dirs).as_deref(), Some("new"), "no switch is undone");
+        assert!(r.said.iter().any(|l| l.contains("did not make itself the installed build")), "{:?}", r.said);
+        assert!(!r.said.iter().any(|l| l.contains("undo") || l.contains("returning")), "{:?}", r.said);
+        // `stand.join` would wait for the child that holds its socket: it is let go by stopping it
+        let mut stand = r.stand;
+        stand.stop("stand-in-0");
+        stand.join();
     }
 
     #[test]

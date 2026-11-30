@@ -348,3 +348,88 @@ fn the_folders_come_from_the_environment() {
     assert!(Dirs::from_env(&env(&[("HOME", "h")])).is_err());
     assert_eq!(plain.version("a"), Path::new("/h/.local/share/rustam/versions/a"));
 }
+
+fn hold_file(dirs: &Dirs, id: &str) -> PathBuf { dirs.versions().join(format!("{HOLD}{id}")) }
+
+#[test]
+fn a_held_build_survives_collect_and_goes_with_its_hold() {
+    let td = TestDir::new("update", "hold");
+    let dirs = Dirs::under(&td.join("prefix"));
+    let lock = Lock::take(&dirs).unwrap();
+    let old = add(&dirs, &lock, &package(&td, "old", "old", false)).unwrap().id;
+    switch(&dirs, &lock, &old).unwrap();
+    let held = package(&td, "held", "held", false);
+    let hold_of = hold(&dirs, &lock, &held.id).unwrap();
+    let held = add(&dirs, &lock, &held).unwrap().id;
+    assert!(hold_file(&dirs, &held).is_file());
+    // neither current, nor previous, nor running: only the hold keeps it
+    assert!(collect(&dirs, &lock).unwrap().is_empty());
+    assert!(dirs.version(&held).is_dir() && hold_file(&dirs, &held).is_file());
+
+    drop(hold_of);
+    assert_eq!(collect(&dirs, &lock).unwrap(), std::slice::from_ref(&held));
+    assert!(!dirs.version(&held).exists());
+    assert!(!hold_file(&dirs, &held).exists(), "a hold nobody holds is a leftover");
+    assert!(dirs.version(&old).is_dir());
+}
+
+#[test]
+fn a_build_cannot_be_held_twice_and_a_hold_that_is_forgotten_leaves_no_file() {
+    let td = TestDir::new("update", "hold-twice");
+    let dirs = Dirs::under(&td.join("prefix"));
+    let lock = Lock::take(&dirs).unwrap();
+    let first = hold(&dirs, &lock, "b-1").unwrap();
+    let error = hold(&dirs, &lock, "b-1").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(error.to_string().contains("another install of build b-1 is under way"), "{error}");
+    hold(&dirs, &lock, "b-2").unwrap();
+    first.forget(&lock).unwrap();
+    assert!(!hold_file(&dirs, "b-1").exists());
+    drop(hold(&dirs, &lock, "b-1").unwrap());
+    assert!(hold_file(&dirs, "b-1").is_file(), "dropping leaves the file for collect");
+    assert!(hold(&dirs, &lock, "../x").is_err());
+}
+
+#[test]
+fn make_true_leaves_a_hold_file_alone() {
+    let td = TestDir::new("update", "hold-make-true");
+    let dirs = Dirs::under(&td.join("prefix"));
+    let lock = Lock::take(&dirs).unwrap();
+    let old = add(&dirs, &lock, &package(&td, "old", "old", false)).unwrap().id;
+    switch(&dirs, &lock, &old).unwrap();
+    let held = hold(&dirs, &lock, "next-1").unwrap();
+    fs::write(dirs.versions().join(".tmp-x"), "half").unwrap();
+    make_true(&dirs, &lock).unwrap();
+    assert!(hold_file(&dirs, "next-1").is_file());
+    assert!(!dirs.versions().join(".tmp-x").exists());
+    drop(held);
+}
+
+#[test]
+fn two_installs_at_once_the_second_one_does_not_collect_the_first() {
+    let td = TestDir::new("update", "two-installs");
+    let dirs = Dirs::under(&td.join("prefix"));
+    let first_package = package(&td, "a", "a", false);
+    let second_package = package(&td, "b", "b", false);
+    // A: under the layout lock it takes the hold and adds, then lets the lock go (it asks the window)
+    let a = {
+        let lock = Lock::take(&dirs).unwrap();
+        let hold_a = hold(&dirs, &lock, &first_package.id).unwrap();
+        add(&dirs, &lock, &first_package).unwrap();
+        hold_a
+    };
+    // B: adds, switches and collects, while A has not become current
+    let lock = Lock::take(&dirs).unwrap();
+    let _b = hold(&dirs, &lock, &second_package.id).unwrap();
+    add(&dirs, &lock, &second_package).unwrap();
+    switch(&dirs, &lock, &second_package.id).unwrap();
+    make_true(&dirs, &lock).unwrap();
+    assert!(collect(&dirs, &lock).unwrap().is_empty());
+    assert!(dirs.version(&first_package.id).is_dir(), "A's build is still there");
+    drop(lock);
+    // A goes on: its build is still intact and becomes current
+    let lock = Lock::take(&dirs).unwrap();
+    switch(&dirs, &lock, &first_package.id).unwrap();
+    assert_eq!(current(&dirs), Some(first_package.id.clone()));
+    drop(a);
+}

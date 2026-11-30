@@ -9,6 +9,7 @@
 //! <data>/rustam/current  -> versions/<id>        (relative link)
 //! <data>/rustam/previous -> versions/<id>        (relative link; absent = none)
 //! <data>/rustam/lock                              flock'ed by whoever changes anything above
+//! <data>/rustam/versions/.hold-<id>               flock'ed by the process that is installing build <id>
 //! <bin>/<name> -> <data>/rustam/current/<name>   (absolute links)
 //! <data>/applications/…, <data>/icons/…          copies of current's share/
 //! ```
@@ -34,6 +35,8 @@ pub(crate) const MANIFEST: &str = "BUILD.json";
 const MANIFEST_LIMIT: u64 = 1 << 20;
 const SCHEMA: u32 = 1;
 const TEMP: &str = ".tmp-";
+/// `versions/.hold-<id>`: a file whose lock says "this build is being installed by a live process".
+const HOLD: &str = ".hold-";
 
 // ---- errors ----
 
@@ -439,6 +442,68 @@ pub fn add(dirs: &Dirs, _lock: &Lock, package: &Package) -> io::Result<Added> {
     Ok(Added { id: package.id.clone(), dir: target, fresh: true })
 }
 
+/// The claim of a process on a build it has added and that is not yet current: the open `versions/.hold-<id>` with an
+/// exclusive lock on it. The kernel is the owner of "this build is being installed": dropping the `Hold`, or the death
+/// of the process, lets the lock go, and `collect` keeps every build whose hold file is locked by someone.
+#[derive(Debug)]
+pub struct Hold {
+    file: File,
+    path: PathBuf,
+}
+
+impl Hold {
+    /// Removes the hold file while the lock is still held and then lets it go. Only under the layout lock (so nobody
+    /// can be taking a hold of the same build in between): for a build that was discarded.
+    pub fn forget(self, _lock: &Lock) -> io::Result<()> {
+        fs::remove_file(&self.path).map_err(|e| wrap(&self.path, "removing", e))?;
+        drop(self.file);
+        Ok(())
+    }
+}
+
+/// Takes the hold of build `id` (the file is made when missing). Call it under the layout lock and before `add`.
+/// An error of kind `WouldBlock` when another process (or another hold of this process) already holds that build.
+pub fn hold(dirs: &Dirs, _lock: &Lock, id: &str) -> io::Result<Hold> {
+    check_id(id)?;
+    let versions = dirs.versions();
+    fs::create_dir_all(&versions).map_err(|e| wrap(&versions, "creating", e))?;
+    let path = versions.join(format!("{HOLD}{id}"));
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o644).open(&path).map_err(|e| wrap(&path, "opening the hold file", e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Hold { file, path }),
+        Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(io::ErrorKind::WouldBlock, format!("another install of build {id} is under way ({})", path.display()))),
+        Err(fs::TryLockError::Error(e)) => Err(wrap(&path, "locking", e)),
+    }
+}
+
+/// The ids whose hold is taken by somebody; a hold file nobody holds is a leftover and is removed here. Under the
+/// layout lock, so a hold cannot be taken between the try and the removal.
+fn held_ids(versions: &Path) -> io::Result<BTreeSet<String>> {
+    let mut held = BTreeSet::new();
+    let entries = match fs::read_dir(versions) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(held),
+        Err(e) => return Err(wrap(versions, "listing", e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| wrap(versions, "listing", e))?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|n| n.strip_prefix(HOLD)) else { continue };
+        let path = entry.path();
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(wrap(&path, "opening the hold file", e)),
+        };
+        match file.try_lock() {
+            Ok(()) => fs::remove_file(&path).map_err(|e| wrap(&path, "removing", e))?,
+            Err(fs::TryLockError::WouldBlock) => { held.insert(id.to_string()); }
+            Err(fs::TryLockError::Error(e)) => return Err(wrap(&path, "locking", e)),
+        }
+    }
+    Ok(held)
+}
+
 /// The id a link of the root names, when it is the relative link `versions/<id>` to an existing directory.
 fn link_id(dirs: &Dirs, name: &str) -> Option<String> {
     let target = fs::read_link(dirs.root().join(name)).ok()?;
@@ -633,13 +698,14 @@ pub fn in_use(dirs: &Dirs) -> io::Result<BTreeSet<String>> {
     Ok(used)
 }
 
-/// Removes every build that is not current, not previous and not in use; returns the removed ids. When `in_use`
+/// Removes every build that is not current, not previous, not in use and not held (`hold`); returns the removed ids. When `in_use`
 /// fails nothing is removed. A directory is first renamed to `.tmp-rm-<id>-<pid>` so a half-deleted build never looks
 /// installed.
 pub fn collect(dirs: &Dirs, _lock: &Lock) -> io::Result<Vec<String>> {
     let used = in_use(dirs)?;
-    let keep: BTreeSet<String> = [link_id(dirs, "current"), link_id(dirs, "previous")].into_iter().flatten().chain(used).collect();
     let versions = dirs.versions();
+    let held = held_ids(&versions)?;
+    let keep: BTreeSet<String> = [link_id(dirs, "current"), link_id(dirs, "previous")].into_iter().flatten().chain(used).chain(held).collect();
     let entries = match fs::read_dir(&versions) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

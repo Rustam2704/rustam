@@ -169,14 +169,15 @@ pub fn update(
     let checked = check();
     if let Some(code) = say_check(setup, &checked, platform, out, err) { return code }
     let Check::Available(release) = checked else { return 0 };
-    let id = match download(setup, transport, &release, out) {
-        Ok(id) => id,
+    // the fetched build is held (`Fetched::hold`) until it is current or given up: through `activate`
+    let fetched = match download(setup, transport, &release, out) {
+        Ok(fetched) => fetched,
         Err(why) => { tell(err, setup, &why); return FAILED }
     };
-    make_running(setup, &id, asker, out, err)
+    make_running(setup, &fetched.id, asker, out, err)
 }
 
-fn download(setup: &Setup<'_>, transport: &dyn Transport, release: &Release, out: &mut impl Write) -> Result<String, String> {
+fn download(setup: &Setup<'_>, transport: &dyn Transport, release: &Release, out: &mut impl Write) -> Result<fetch::Fetched, String> {
     let mut progress = Progress { out, tty: setup.tty, version: &release.version, open: false, told: None };
     fetch::fetch(transport, release, setup.dirs, setup.cache, &mut |stage| progress.stage(stage)).map_err(|e| e.text())
 }
@@ -437,13 +438,13 @@ mod tests {
     }
 
     #[test]
-    fn a_window_that_does_not_confirm_is_an_error_of_the_update() {
+    fn a_window_that_went_away_unanswered_is_an_error_of_the_update() {
         let s = stand("unconfirmed");
         let (release, body) = release_of(&package(&s.td, "2.0.0", true, GOOD_CTL));
         let (said, calls) = run_update(&s, &s.managed(true), &|| Check::Available(release.clone()), &Memory(body), Ok(Sent::Delivered));
         assert_eq!(said.0, 1);
         assert_eq!(calls.len(), 1);
-        assert!(said.2.contains("the window did not confirm the hand-over"), "{}", said.2);
+        assert!(said.2.contains("the window went away before it answered"), "{}", said.2);
         assert_eq!(s.current().as_deref(), Some(s.old.as_str()));
     }
 
