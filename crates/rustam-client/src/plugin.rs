@@ -1,14 +1,22 @@
 //! The Claude Code plugin whose hook handlers call `rustam-ctl event`. Its files are templates inside this
-//! binary and are written to `$XDG_RUNTIME_DIR/rustam/plugin/<contract number>/` when missing or different.
+//! binary and are written to `$XDG_RUNTIME_DIR/rustam/plugin/<build id or contract number>/` when missing or different.
 
 use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
 
 const PLUGIN_JSON: &str = include_str!("../../rustam-ctl/plugin/plugin.json");
 const HOOKS_TEMPLATE: &str = include_str!("../../rustam-ctl/plugin/hooks.json");
 
-/// The directory of the plugin for this runtime directory and this contract number.
-pub fn plugin_root(runtime: &Path) -> PathBuf {
-    runtime.join("rustam").join("plugin").join(rustam_proto::PROTO.to_string())
+/// The directory of the plugin for this runtime directory and this `rustam-ctl`. An installed build
+/// (`…/versions/<id>/rustam-ctl`) has a directory of its own named by its id, so two builds never write each
+/// other's `hooks.json` and a session keeps calling the build it was started by; any other `rustam-ctl` shares
+/// the directory of its contract number.
+pub fn plugin_root(runtime: &Path, ctl: &Path) -> PathBuf {
+    let plugins = runtime.join("rustam").join("plugin");
+    let installed = ctl.parent().filter(|dir| dir.parent().and_then(Path::file_name).is_some_and(|n| n == "versions")).and_then(Path::file_name);
+    match installed {
+        Some(id) => plugins.join(id),
+        None => plugins.join(rustam_proto::PROTO.to_string()),
+    }
 }
 
 /// `hooks.json` with the absolute path of `rustam-ctl` in every handler.
@@ -57,8 +65,8 @@ pub fn ensure(root: &Path, ctl: &Path) -> Result<(), String> {
 /// The plugin of the running `rustam-ctl`, ready to be passed to `claude --plugin-dir`.
 pub fn plugin_dir() -> Result<PathBuf, String> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").ok_or("XDG_RUNTIME_DIR is not set")?;
-    let root = plugin_root(Path::new(&runtime));
     let ctl = crate::sibling_binary("rustam-ctl")?;
+    let root = plugin_root(Path::new(&runtime), &ctl);
     ensure(&root, &ctl)?;
     Ok(root)
 }
@@ -71,8 +79,8 @@ mod tests {
     #[test]
     fn plugin_is_created_once_and_has_absolute_handlers() {
         let runtime = rustam_testdir::TestDir::new("plugin", "created");
-        let root = plugin_root(&runtime);
         let ctl = Path::new("/opt/rustam/bin/rustam-ctl");
+        let root = plugin_root(&runtime, ctl);
         ensure(&root, ctl).unwrap();
         let hooks_path = root.join("hooks/hooks.json");
         let manifest_path = root.join(".claude-plugin/plugin.json");
@@ -102,6 +110,22 @@ mod tests {
         // Another binary path rewrites the handlers.
         ensure(&root, Path::new("/other/rustam-ctl")).unwrap();
         assert!(fs::read_to_string(&hooks_path).unwrap().contains("/other/rustam-ctl"));
+    }
+
+    #[test]
+    fn each_installed_build_has_a_plugin_directory_of_its_own() {
+        let runtime = Path::new("/run/user/1000");
+        let proto = rustam_proto::PROTO.to_string();
+        let a = plugin_root(runtime, Path::new("/home/u/.local/share/rustam/versions/0.1.0-dev.aaaaaaaaaaaa/rustam-ctl"));
+        let b = plugin_root(runtime, Path::new("/home/u/.local/share/rustam/versions/0.1.0/rustam-ctl"));
+        assert_eq!(a, Path::new("/run/user/1000/rustam/plugin/0.1.0-dev.aaaaaaaaaaaa"));
+        assert_eq!(b, Path::new("/run/user/1000/rustam/plugin/0.1.0"));
+        // anything else keeps the directory of the contract number
+        let flat = Path::new("/run/user/1000/rustam/plugin").join(&proto);
+        assert_eq!(plugin_root(runtime, Path::new("/home/u/.local/bin/rustam-ctl")), flat);
+        assert_eq!(plugin_root(runtime, Path::new("/x/target/release/rustam-ctl")), flat);
+        assert_eq!(plugin_root(runtime, Path::new("/x/versions/rustam-ctl")), flat, "versions itself is not a build");
+        assert_eq!(plugin_root(runtime, Path::new("rustam-ctl")), flat);
     }
 
     #[test]

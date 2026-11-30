@@ -1,5 +1,6 @@
 mod event;
 mod filter;
+mod install;
 mod session;
 mod systemd;
 
@@ -25,6 +26,10 @@ enum Command {
     /// `source` is a file path or `-` (stdin); without `session` the session is `RUSTAM_SESSION`.
     Report { source: String, session: Option<String> },
     PluginDir,
+    /// Writes `BUILD.json` for the files in `dir`.
+    Package { dir: PathBuf },
+    /// `dir` is the package (default: the directory of this program); `prefix` replaces the user's own folders.
+    Install { dir: Option<PathBuf>, prefix: Option<PathBuf> },
     Help,
     Version,
 }
@@ -80,6 +85,23 @@ fn parse(args: &[String]) -> Result<Command, String> {
         "ask" => source_and_session("ask", rest).map(|(source, session)| Command::Ask { source, session }),
         "report" => source_and_session("report", rest).map(|(source, session)| Command::Report { source, session }),
         "plugin-dir" if rest.is_empty() => Ok(Command::PluginDir),
+        "package" if rest.len() == 1 && !rest[0].is_empty() && !rest[0].starts_with('-') => Ok(Command::Package { dir: rest[0].clone().into() }),
+        "install" => {
+            let (mut dir, mut prefix) = (None, None);
+            let mut pos = 0;
+            while pos < rest.len() {
+                match rest[pos].as_str() {
+                    "--prefix" => {
+                        let value = rest.get(pos + 1).filter(|s| !s.is_empty() && !s.starts_with('-')).ok_or("install: --prefix requires a folder")?;
+                        if prefix.replace(PathBuf::from(value)).is_some() { return Err("install: --prefix given twice".into()) }
+                        pos += 2;
+                    }
+                    other if dir.is_none() && !other.is_empty() && !other.starts_with('-') => { dir = Some(PathBuf::from(other)); pos += 1; }
+                    other => return Err(format!("invalid install argument: {other}")),
+                }
+            }
+            Ok(Command::Install { dir, prefix })
+        }
         _ => Err(format!("invalid {command} command or arguments")),
     }
 }
@@ -253,6 +275,12 @@ fn execute(command: Command) -> Result<i32, String> {
         Command::Report { source, session } =>
             report_command(&source, session, &|key| env::var_os(key), &mut std::io::stdin(), &mut std::io::stdout(), std::time::SystemTime::now()),
         Command::PluginDir => { println!("{}", plugin::plugin_dir()?.display()); Ok(0) }
+        Command::Package { dir } => install::package(&dir, &mut std::io::stdout()).map(|()| 0),
+        Command::Install { dir, prefix } => {
+            let dirs = install::dirs_for(prefix.as_deref(), &|key| env::var_os(key))?;
+            let dir = match dir { Some(dir) => dir, None => install::own_dir()? };
+            install::install(&dirs, &dir, &mut std::io::stdout(), &mut std::io::stderr()).map(|()| 0)
+        }
     }
 }
 
@@ -299,6 +327,16 @@ mod tests {
         assert_eq!(parse(&args(&["ls", "--json"])), Ok(Command::Ls { json: true }));
         assert_eq!(parse(&args(&["end", "abc123def456", "--all"])), Ok(Command::End { id: "abc123def456".into(), all: true }));
         assert_eq!(parse(&args(&["plugin-dir"])), Ok(Command::PluginDir));
+        assert_eq!(parse(&args(&["package", "/p"])), Ok(Command::Package { dir: "/p".into() }));
+        assert!(parse(&args(&["package"])).is_err());
+        assert!(parse(&args(&["package", "a", "b"])).is_err());
+        assert_eq!(parse(&args(&["install"])), Ok(Command::Install { dir: None, prefix: None }));
+        assert_eq!(parse(&args(&["install", "/d"])), Ok(Command::Install { dir: Some("/d".into()), prefix: None }));
+        assert_eq!(parse(&args(&["install", "--prefix", "/p", "/d"])), Ok(Command::Install { dir: Some("/d".into()), prefix: Some("/p".into()) }));
+        assert_eq!(parse(&args(&["install", "/d", "--prefix", "/p"])), Ok(Command::Install { dir: Some("/d".into()), prefix: Some("/p".into()) }));
+        for wrong in [&["install", "--prefix"][..], &["install", "a", "b"], &["install", "--bogus"], &["install", "--prefix", "/a", "--prefix", "/b"], &["install", "--prefix", "--x"]] {
+            assert!(parse(&args(wrong)).is_err(), "{wrong:?}");
+        }
         assert_eq!(parse(&args(&["paste", "abc123def456", "see /tmp/p"])), Ok(Command::Paste { id: "abc123def456".into(), text: "see /tmp/p".into() }));
         assert!(parse(&args(&["paste", "abc123def456"])).is_err());
         assert!(parse(&args(&["paste", "abc123def456", ""])).is_err());

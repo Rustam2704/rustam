@@ -271,6 +271,25 @@ fn main() -> std::process::ExitCode {
         }
     }
 }
+/// The owner's window started from an installed build makes the rest of the install true for it (the links in bin, the
+/// desktop entry, the icons) and removes the builds nothing uses. One short thread, once per start: it takes the lock only
+/// when nobody else holds it (an install that runs does the same itself), tells nothing to the window and is not waited for.
+fn keep_layout_true() {
+    let spawned = std::thread::Builder::new().name("install".into()).spawn(|| {
+        if let Err(error) = make_layout_true() { eprintln!("rustam: install: {error}") }
+    });
+    if let Err(error) = spawned { eprintln!("rustam: install: {error}") }
+}
+
+fn make_layout_true() -> std::io::Result<()> {
+    use rustam_update::layout::{self, Dirs, Lock, Origin};
+    let dirs = Dirs::from_env(&|name| std::env::var_os(name))?;
+    if layout::origin(&dirs, &std::env::current_exe()?) == Origin::Outside { return Ok(()) }
+    let Some(lock) = Lock::try_take(&dirs)? else { return Ok(()) };
+    layout::make_true(&dirs, &lock)?;
+    layout::collect(&dirs, &lock)?;
+    Ok(())
+}
 fn start() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if wants_version(&args) {
@@ -331,6 +350,7 @@ fn start() -> Result<(), Box<dyn Error>> {
         if let Some(state) = state {
             ui.open_state(state);
             ui.live_data(options.instance.is_none());
+            if options.instance.is_none() { keep_layout_true() }
             let inbox: ui::Inbox = Rc::new(RefCell::new(Vec::new()));
             ui.set_inbox(inbox.clone());
             // The main window always has its tray icon; a test window (`--instance`) only when asked (`--tray`).

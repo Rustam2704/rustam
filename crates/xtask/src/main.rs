@@ -1,175 +1,19 @@
-//! Project tasks. `cargo run --release -p xtask -- install [--prefix <dir>]` builds and installs rustam.
+//! Project tasks. `cargo run --release -p xtask -- install [--prefix <dir>]` builds rustam, stages the build as a package
+//! (the four programs, the desktop entry and the icons) and has the package's own `rustam-ctl` seal and install it: what
+//! an install does to the user's folders is owned by `rustam-update` (`rustam-ctl package` and `rustam-ctl install`).
 
-use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const BINARIES: [&str; 4] = ["rustam-session", "rustam-ctl", "rustam-work", "rustam"];
 const ICON_SIZES: [u32; 8] = [16, 24, 32, 48, 64, 128, 256, 512];
 const USAGE: &str = "usage: xtask install [--prefix <dir>]\n\n\
-    install   build rustam, rustam-ctl and rustam-session in release mode and install them\n\
-    \x20         with the launcher and icons (default prefix: $HOME/.local)\n";
-
-/// Directories the installer works with; all of them are passed in.
-struct Layout {
-    /// Directory holding the built binaries.
-    built: PathBuf,
-    /// The `dist` directory of the workspace.
-    dist: PathBuf,
-    /// Absolute destination directory of the binaries.
-    bin: PathBuf,
-    /// Destination data directory (icons, applications).
-    data: PathBuf,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Status {
-    Installed,
-    Unchanged,
-}
-
-#[derive(Debug)]
-struct Step {
-    path: PathBuf,
-    status: Status,
-}
-
-/// One file to install: its content and where it goes.
-struct Item {
-    content: Vec<u8>,
-    dest: PathBuf,
-    mode: u32,
-}
-
-fn lookup_env(name: &str) -> Option<OsString> {
-    std::env::var_os(name)
-}
-
-/// Resolves `(bin, data)` from the optional `--prefix` and the environment.
-fn resolve_dirs(
-    prefix: Option<&Path>,
-    env: &dyn Fn(&str) -> Option<OsString>,
-) -> io::Result<(PathBuf, PathBuf)> {
-    let home = || {
-        env("HOME")
-            .map(PathBuf::from)
-            .filter(|h| h.is_absolute())
-            .ok_or_else(|| io::Error::other("HOME is not set to an absolute path"))
-    };
-    let (root, data) = match prefix {
-        Some(p) => (p.to_path_buf(), p.join("share")),
-        None => {
-            let root = home()?.join(".local");
-            let data = match env("XDG_DATA_HOME").map(PathBuf::from) {
-                Some(d) if d.is_absolute() => d,
-                _ => root.join("share"),
-            };
-            (root, data)
-        }
-    };
-    Ok((root.join("bin"), data))
-}
-
-fn read_source(path: &Path) -> io::Result<Vec<u8>> {
-    fs::read(path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))
-}
-
-/// Reads every source first, so a missing file leaves nothing written.
-fn collect_items(layout: &Layout) -> io::Result<Vec<Item>> {
-    let mut items = Vec::new();
-    for name in BINARIES {
-        items.push(Item {
-            content: read_source(&layout.built.join(name))?,
-            dest: layout.bin.join(name),
-            mode: 0o755,
-        });
-    }
-    for size in ICON_SIZES {
-        items.push(Item {
-            content: read_source(&layout.dist.join(format!("icons/rustam-{size}.png")))?,
-            dest: layout.data.join(format!("icons/hicolor/{size}x{size}/apps/rustam.png")),
-            mode: 0o644,
-        });
-    }
-    let desktop = String::from_utf8(read_source(&layout.dist.join("rustam.desktop"))?)
-        .map_err(io::Error::other)?
-        .replace("@BIN@", &layout.bin.to_string_lossy());
-    items.push(Item {
-        content: desktop.into_bytes(),
-        dest: layout.data.join("applications/rustam.desktop"),
-        mode: 0o644,
-    });
-    Ok(items)
-}
-
-/// Stage a changed item beside its destination. The caller publishes all staged items only after every write succeeds.
-fn write_item(item: &Item) -> io::Result<Option<PathBuf>> {
-    if fs::symlink_metadata(&item.dest).is_ok_and(|meta| meta.file_type().is_file() && meta.permissions().mode() & 0o777 == item.mode)
-        && fs::read(&item.dest).is_ok_and(|old| old == item.content) { return Ok(None); }
-    // A directory cannot be replaced by a file: say so now, in the first phase, while nothing has been changed.
-    if fs::symlink_metadata(&item.dest).is_ok_and(|meta| meta.file_type().is_dir()) {
-        return Err(io::Error::other(format!("{} is a directory", item.dest.display())));
-    }
-    let dir = item.dest.parent().ok_or_else(|| io::Error::other("destination has no directory"))?;
-    fs::create_dir_all(dir)?;
-    let name = item.dest.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dir.join(format!(".{name}.new-{}", std::process::id()));
-    let result = (|| {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(item.mode)
-            .open(&tmp)?;
-        // The creation mode is filtered by the umask; set it exactly.
-        file.set_permissions(fs::Permissions::from_mode(item.mode))?;
-        file.write_all(&item.content)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result.map(|()| Some(tmp))
-}
-
-/// Removes temporary files that will not be renamed.
-fn remove_staged<'a>(paths: impl Iterator<Item = &'a PathBuf>) {
-    for path in paths { let _ = fs::remove_file(path); }
-}
-
-fn install_files(layout: &Layout) -> io::Result<Vec<Step>> {
-    let items = collect_items(layout)?;
-    // Phase one: every changed item is written beside its destination. An error here changes no destination.
-    let mut staged: Vec<Option<PathBuf>> = Vec::new();
-    for item in &items {
-        match write_item(item) {
-            Ok(tmp) => staged.push(tmp),
-            Err(error) => {
-                remove_staged(staged.iter().flatten());
-                return Err(error);
-            }
-        }
-    }
-    // Phase two: the renames, in the order of `items` (the window's binary after the others).
-    let mut dirs = std::collections::BTreeSet::new();
-    let mut steps = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        let status = if let Some(tmp) = &staged[index] {
-            if let Err(error) = fs::rename(tmp, &item.dest) {
-                remove_staged(staged[index..].iter().flatten());
-                return Err(error);
-            }
-            dirs.insert(item.dest.parent().unwrap().to_path_buf());
-            Status::Installed
-        } else { Status::Unchanged };
-        steps.push(Step { path: item.dest.clone(), status });
-    }
-    for dir in dirs { fs::File::open(dir)?.sync_all()?; }
-    Ok(steps)
-}
+    install   build rustam, rustam-ctl and rustam-session in release mode, stage the build as a package and install it\n\
+    \x20         as the current build next to the one before it, with the launcher and icons\n\
+    \x20         (default prefix: $HOME/.local; the package is target/install/package)\n";
 
 /// The compile-time variables that tell a binary what it was built from (`rustam_proto::build::Build::own`).
 const BUILD_VARIABLES: [&str; 4] =
@@ -215,6 +59,41 @@ fn build(root: &Path) -> io::Result<()> {
     if status.success() { Ok(()) } else { Err(io::Error::other(format!("build failed: {status}"))) }
 }
 
+/// Makes `package` anew from the built programs, the desktop entry as it is (the layout replaces `@BIN@`) and the icons.
+fn stage(built: &Path, dist: &Path, package: &Path) -> io::Result<()> {
+    let put = |from: PathBuf, to: PathBuf, mode: u32| -> io::Result<()> {
+        let describe = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", from.display()));
+        if let Some(parent) = to.parent() { fs::create_dir_all(parent)? }
+        fs::copy(&from, &to).map_err(describe)?;
+        fs::set_permissions(&to, fs::Permissions::from_mode(mode))
+    };
+    // every source is there before anything of the old package is removed
+    for name in BINARIES { fs::metadata(built.join(name)).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", built.join(name).display())))?; }
+    if fs::symlink_metadata(package).is_ok() { fs::remove_dir_all(package)? }
+    fs::create_dir_all(package)?;
+    for name in BINARIES { put(built.join(name), package.join(name), 0o755)? }
+    put(dist.join("rustam.desktop"), package.join("share/applications/rustam.desktop"), 0o644)?;
+    for size in ICON_SIZES {
+        put(dist.join(format!("icons/rustam-{size}.png")), package.join(format!("share/icons/hicolor/{size}x{size}/apps/rustam.png")), 0o644)?;
+    }
+    Ok(())
+}
+
+/// Runs the package's `rustam-ctl` with `args`; its output goes straight through.
+fn ctl(package: &Path, args: &[&std::ffi::OsStr]) -> io::Result<()> {
+    let program = package.join("rustam-ctl");
+    let status = Command::new(&program).args(args).status().map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", program.display())))?;
+    if status.success() { Ok(()) } else { Err(io::Error::other(format!("{} {}: {status}", program.display(), args.first().map(|a| a.to_string_lossy()).unwrap_or_default()))) }
+}
+
+/// The folder the programs are linked in: `<prefix>/bin`, else `$HOME/.local/bin` (as `rustam_update` has it).
+fn bin_dir(prefix: Option<&Path>, home: Option<std::ffi::OsString>) -> io::Result<PathBuf> {
+    match prefix {
+        Some(prefix) => Ok(prefix.join("bin")),
+        None => home.map(PathBuf::from).filter(|h| h.is_absolute()).map(|h| h.join(".local/bin")).ok_or_else(|| io::Error::other("HOME is not set to an absolute path")),
+    }
+}
+
 fn install(args: &[String]) -> Result<(), String> {
     let mut prefix: Option<PathBuf> = None;
     let mut it = args.iter();
@@ -232,15 +111,15 @@ fn install(args: &[String]) -> Result<(), String> {
         p => p,
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().map_err(fail)?;
-    let (bin, data) = resolve_dirs(prefix.as_deref(), &lookup_env).map_err(fail)?;
+    let bin = bin_dir(prefix.as_deref(), std::env::var_os("HOME")).map_err(fail)?;
     build(&root).map_err(fail)?;
-    let layout =
-        Layout { built: root.join("target/install/release"), dist: root.join("dist"), bin, data };
-    for step in install_files(&layout).map_err(fail)? {
-        let word = if step.status == Status::Installed { "installed" } else { "unchanged" };
-        println!("{word} {}", step.path.display());
-    }
-    let out = Command::new(layout.bin.join("rustam")).arg("--version").output().map_err(fail)?;
+    let package = root.join("target/install/package");
+    stage(&root.join("target/install/release"), &root.join("dist"), &package).map_err(fail)?;
+    ctl(&package, &["package".as_ref(), package.as_os_str()]).map_err(fail)?;
+    let mut install: Vec<&std::ffi::OsStr> = vec!["install".as_ref(), package.as_os_str()];
+    if let Some(prefix) = &prefix { install.extend(["--prefix".as_ref(), prefix.as_os_str()]) }
+    ctl(&package, &install).map_err(fail)?;
+    let out = Command::new(bin.join("rustam")).arg("--version").output().map_err(fail)?;
     print!("{}", String::from_utf8_lossy(&out.stdout));
     Ok(())
 }
@@ -269,8 +148,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
 
     struct Tmp(PathBuf);
     impl Tmp {
@@ -334,187 +211,75 @@ mod tests {
         assert!(identity(&plain).is_empty());
     }
 
-    fn fixture(tmp: &Tmp) -> Layout {
+    /// A fake built directory and a fake `dist` in `tmp`.
+    fn fixture(tmp: &Tmp) -> (PathBuf, PathBuf) {
         let built = tmp.0.join("built");
         let dist = tmp.0.join("dist");
         fs::create_dir_all(&built).unwrap();
         fs::create_dir_all(dist.join("icons")).unwrap();
         for name in BINARIES {
-            fs::write(built.join(name), format!("binary {name} v1")).unwrap();
+            fs::write(built.join(name), format!("binary {name}")).unwrap();
         }
         for size in ICON_SIZES {
             fs::write(dist.join(format!("icons/rustam-{size}.png")), format!("png {size}")).unwrap();
         }
         fs::write(dist.join("rustam.desktop"), "Exec=@BIN@/rustam\n").unwrap();
-        Layout { built, dist, bin: tmp.0.join("prefix/bin"), data: tmp.0.join("prefix/share") }
+        (built, dist)
     }
 
-    fn mode(p: &Path) -> u32 {
-        fs::metadata(p).unwrap().permissions().mode() & 0o777
-    }
-
-    #[test]
-    fn fresh_install() {
-        let tmp = Tmp::new("fresh");
-        let l = fixture(&tmp);
-        let steps = install_files(&l).unwrap();
-        assert_eq!(steps.len(), 13);
-        assert!(steps.iter().all(|s| s.status == Status::Installed));
-        // The window's binary is renamed after the other two, the icons and the launcher entry after the binaries.
-        let order: Vec<PathBuf> = steps.iter().map(|s| s.path.clone()).collect();
-        assert_eq!(order[..4], [l.bin.join("rustam-session"), l.bin.join("rustam-ctl"), l.bin.join("rustam-work"), l.bin.join("rustam")]);
-        assert!(order[4..].iter().all(|path| path.starts_with(&l.data)));
-        for name in BINARIES {
-            assert_eq!(mode(&l.bin.join(name)), 0o755);
-        }
-        for size in ICON_SIZES {
-            let p = l.data.join(format!("icons/hicolor/{size}x{size}/apps/rustam.png"));
-            assert_eq!(fs::read_to_string(&p).unwrap(), format!("png {size}"));
-            assert_eq!(mode(&p), 0o644);
-        }
-        let desktop = fs::read_to_string(l.data.join("applications/rustam.desktop")).unwrap();
-        assert_eq!(desktop, format!("Exec={}/rustam\n", l.bin.display()));
-    }
-
-    #[test]
-    fn second_run_changes_nothing() {
-        let tmp = Tmp::new("again");
-        let l = fixture(&tmp);
-        let first = install_files(&l).unwrap();
-        let inodes: Vec<u64> = first.iter().map(|s| fs::metadata(&s.path).unwrap().ino()).collect();
-        let second = install_files(&l).unwrap();
-        assert!(second.iter().all(|s| s.status == Status::Unchanged));
-        let after: Vec<u64> = second.iter().map(|s| fs::metadata(&s.path).unwrap().ino()).collect();
-        assert_eq!(inodes, after);
-    }
-
-    #[test]
-    fn changed_source_is_replaced_by_rename() {
-        let tmp = Tmp::new("rename");
-        let l = fixture(&tmp);
-        install_files(&l).unwrap();
-        let installed = l.bin.join("rustam");
-        let mut old = fs::File::open(&installed).unwrap();
-        fs::write(l.built.join("rustam"), "binary rustam v2").unwrap();
-        let steps = install_files(&l).unwrap();
-        assert_eq!(steps.iter().filter(|s| s.status == Status::Installed).count(), 1);
-        let mut buf = String::new();
-        old.read_to_string(&mut buf).unwrap();
-        assert_eq!(buf, "binary rustam v1");
-        assert_eq!(fs::read_to_string(&installed).unwrap(), "binary rustam v2");
-        let leftovers = fs::read_dir(&l.bin)
-            .unwrap()
-            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".new-"))
-            .count();
-        assert_eq!(leftovers, 0);
-    }
-
-    #[test]
-    fn missing_source_writes_nothing() {
-        let tmp = Tmp::new("missing");
-        let l = fixture(&tmp);
-        fs::remove_file(l.built.join("rustam-ctl")).unwrap();
-        let err = install_files(&l).unwrap_err();
-        assert!(err.to_string().contains("rustam-ctl"));
-        assert!(!l.bin.exists());
-        assert!(!l.data.exists());
-    }
-
-    #[test]
-    fn staging_failure_keeps_all_installed_binaries_and_removes_temporary_files() {
-        let tmp = Tmp::new("stage-fail");
-        let l = fixture(&tmp);
-        install_files(&l).unwrap();
-        let before = snapshot(&l);
-        for name in BINARIES { fs::write(l.built.join(name), format!("changed {name}")).unwrap(); }
-        // The destination of an item behind the binaries is a directory: found in phase one, nothing is renamed.
-        let icon = l.data.join("icons/hicolor/16x16/apps/rustam.png");
-        fs::remove_file(&icon).unwrap();
-        fs::create_dir(&icon).unwrap();
-        let error = install_files(&l).unwrap_err();
-        assert!(error.to_string().contains("is a directory"), "{error}");
-        fs::remove_dir(&icon).unwrap();
-        fs::write(&icon, "png 16").unwrap();
-        fs::set_permissions(&icon, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(snapshot(&l), before, "no destination changed");
-        assert_eq!(leftovers(&tmp), Vec::<PathBuf>::new());
-    }
-
-    #[test]
-    fn a_write_that_fails_on_the_last_item_changes_no_destination_and_leaves_no_temporary_file() {
-        if fs::metadata("/proc/self").unwrap().uid() == 0 { return; } // root writes into a read-only directory
-        let tmp = Tmp::new("stage-late");
-        let l = fixture(&tmp);
-        install_files(&l).unwrap();
-        let before = snapshot(&l);
-        for name in BINARIES { fs::write(l.built.join(name), format!("changed {name}")).unwrap(); }
-        for size in ICON_SIZES { fs::write(l.dist.join(format!("icons/rustam-{size}.png")), format!("new png {size}")).unwrap(); }
-        fs::write(l.dist.join("rustam.desktop"), "Exec=@BIN@/new\n").unwrap();
-        // The launcher entry comes last: its directory refuses the temporary file after eleven items were written.
-        let applications = l.data.join("applications");
-        fs::set_permissions(&applications, fs::Permissions::from_mode(0o555)).unwrap();
-        let result = install_files(&l);
-        fs::set_permissions(&applications, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(result.is_err());
-        assert_eq!(snapshot(&l), before, "every destination keeps its bytes");
-        assert_eq!(leftovers(&tmp), Vec::<PathBuf>::new());
-    }
-
-    /// Every destination of the layout with its bytes and mode.
-    fn snapshot(l: &Layout) -> Vec<(PathBuf, Vec<u8>, u32)> {
-        collect_items(l).unwrap().into_iter().map(|item| (item.dest.clone(), fs::read(&item.dest).unwrap(), mode(&item.dest))).collect()
-    }
-
-    /// Temporary files of the installer anywhere under the test directory.
-    fn leftovers(tmp: &Tmp) -> Vec<PathBuf> {
-        fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+    /// Every file under `dir` (relative path, bytes, mode), sorted.
+    fn tree(dir: &Path) -> Vec<(String, Vec<u8>, u32)> {
+        fn walk(base: &Path, dir: &Path, found: &mut Vec<(String, Vec<u8>, u32)>) {
             for entry in fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
-                if path.is_dir() { walk(&path, found); } else if path.to_string_lossy().contains(".new-") { found.push(path); }
+                if path.is_dir() { walk(base, &path, found) } else {
+                    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                    found.push((path.strip_prefix(base).unwrap().to_string_lossy().into_owned(), fs::read(&path).unwrap(), mode));
+                }
             }
         }
         let mut found = Vec::new();
-        walk(&tmp.0, &mut found);
+        walk(dir, dir, &mut found);
+        found.sort();
         found
     }
 
     #[test]
-    fn equal_bytes_with_wrong_mode_or_a_symlink_are_replaced() {
-        let tmp = Tmp::new("mode-link");
-        let l = fixture(&tmp);
-        install_files(&l).unwrap();
-        let window = l.bin.join("rustam");
-        fs::set_permissions(&window, fs::Permissions::from_mode(0o644)).unwrap();
-        let target = tmp.0.join("target-icon");
-        let icon = l.data.join("icons/hicolor/16x16/apps/rustam.png");
-        fs::rename(&icon, &target).unwrap();
-        std::os::unix::fs::symlink(&target, &icon).unwrap();
-        let steps = install_files(&l).unwrap();
-        assert_eq!(steps.iter().filter(|step| step.status == Status::Installed).count(), 2);
-        assert_eq!(mode(&window), 0o755);
-        assert!(fs::symlink_metadata(&icon).unwrap().file_type().is_file());
-        assert_eq!(mode(&icon), 0o644);
-        assert_eq!(fs::read(&target).unwrap(), fs::read(&icon).unwrap());
+    fn the_package_holds_the_programs_the_template_as_it_is_and_eight_icons() {
+        let tmp = Tmp::new("stage");
+        let (built, dist) = fixture(&tmp);
+        let package = tmp.0.join("target/install/package");
+        // an old package with a file that no longer belongs is gone
+        fs::create_dir_all(package.join("share")).unwrap();
+        fs::write(package.join("stale"), "old").unwrap();
+        stage(&built, &dist, &package).unwrap();
+        let mut expected: Vec<(String, Vec<u8>, u32)> = BINARIES.iter().map(|n| (n.to_string(), format!("binary {n}").into_bytes(), 0o755)).collect();
+        expected.push(("share/applications/rustam.desktop".into(), fs::read(dist.join("rustam.desktop")).unwrap(), 0o644));
+        for size in ICON_SIZES {
+            expected.push((format!("share/icons/hicolor/{size}x{size}/apps/rustam.png"), format!("png {size}").into_bytes(), 0o644));
+        }
+        expected.sort();
+        assert_eq!(tree(&package), expected);
+        assert_eq!(fs::read(package.join("share/applications/rustam.desktop")).unwrap(), b"Exec=@BIN@/rustam\n", "the placeholder stays");
     }
 
     #[test]
-    fn dirs_from_environment_and_prefix() {
-        let env = |xdg: Option<&'static str>| {
-            move |k: &str| match k {
-                "HOME" => Some(OsString::from("/home/u")),
-                "XDG_DATA_HOME" => xdg.map(OsString::from),
-                _ => None,
-            }
-        };
-        let (bin, data) = resolve_dirs(None, &env(None)).unwrap();
-        assert_eq!(bin, Path::new("/home/u/.local/bin"));
-        assert_eq!(data, Path::new("/home/u/.local/share"));
-        let (_, data) = resolve_dirs(None, &env(Some("/x/data"))).unwrap();
-        assert_eq!(data, Path::new("/x/data"));
-        let (_, data) = resolve_dirs(None, &env(Some("relative"))).unwrap();
-        assert_eq!(data, Path::new("/home/u/.local/share"));
-        let (bin, data) = resolve_dirs(Some(Path::new("/p")), &env(Some("/x/data"))).unwrap();
-        assert_eq!(bin, Path::new("/p/bin"));
-        assert_eq!(data, Path::new("/p/share"));
+    fn a_missing_program_leaves_the_old_package_alone() {
+        let tmp = Tmp::new("stage-missing");
+        let (built, dist) = fixture(&tmp);
+        let package = tmp.0.join("package");
+        stage(&built, &dist, &package).unwrap();
+        let before = tree(&package);
+        fs::remove_file(built.join("rustam-ctl")).unwrap();
+        assert!(stage(&built, &dist, &package).unwrap_err().to_string().contains("rustam-ctl"));
+        assert_eq!(tree(&package), before);
+    }
+
+    #[test]
+    fn the_programs_are_linked_in_bin_of_the_prefix_or_of_home() {
+        assert_eq!(bin_dir(Some(Path::new("/p")), Some("/home/u".into())).unwrap(), Path::new("/p/bin"));
+        assert_eq!(bin_dir(None, Some("/home/u".into())).unwrap(), Path::new("/home/u/.local/bin"));
+        assert!(bin_dir(None, Some("rel".into())).is_err());
+        assert!(bin_dir(None, None).is_err());
     }
 }

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+rustam-update = { path = "../rustam-update" }
 rustam-keys = { path = "../rustam-keys" }
 rustam-term = { path = "../rustam-term" }
 rustam-glyphs = { path = "../rustam-glyphs" }
