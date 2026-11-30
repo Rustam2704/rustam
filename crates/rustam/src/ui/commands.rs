@@ -108,6 +108,8 @@ impl Ui {
             }
             // Served in `run_commands`, before any command waits; no queue of this window holds it here.
             Command::Quit => { cx.quit(); return false; }
+            // served by the step that follows (3c)
+            Command::HandOver(_) => { return false; }
         };
         let before = self.state.note.clone();
         let path: PathBuf = path.canonicalize().unwrap_or(path);

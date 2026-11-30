@@ -8,6 +8,7 @@ use std::task::{Context, Poll, Waker};
 
 use calloop::{LoopHandle, RegistrationToken, channel};
 use zbus::{
+    export::futures_core::Stream,
     blocking::{Connection, Proxy, connection::Builder, fdo::DBusProxy},
     fdo::{RequestNameFlags, RequestNameReply},
 };
@@ -28,18 +29,22 @@ pub enum Command {
     /// The tab with this id (a session id, or a Claude conversation id) is closed as its own close control closes it.
     /// A control command: it never opens a window (`send`).
     CloseTab(String),
+    /// The window hands over to the installed build with this id: it leaves its loop, starts that build, and gives the
+    /// bus name to it when the build says it is ready (`Instance::release`). The outcome (`Answer::give`) is given when the
+    /// hand-over is over: `Ok`, the new build took over; `Err`, it did not and why. A control command (`send`).
+    HandOver(String),
 }
 
 impl Command {
     /// A control command acts on a window that runs already; a launch that carries one never opens a window (`send`).
-    pub fn is_control(&self) -> bool { matches!(self, Self::Quit | Self::CloseTab(_)) }
+    pub fn is_control(&self) -> bool { matches!(self, Self::Quit | Self::CloseTab(_) | Self::HandOver(_)) }
 
     /// Whether the command can be sent again after a call that went unanswered: the window may have carried it out and
     /// gone before its reply came, so only a command that does the same the second time may be replayed.
     pub fn is_idempotent(&self) -> bool {
         match self {
             Self::Select(_) => true,
-            Self::OpenNew(_) | Self::OpenResume(_, _) | Self::Quit | Self::CloseTab(_) => false,
+            Self::OpenNew(_) | Self::OpenResume(_, _) | Self::Quit | Self::CloseTab(_) | Self::HandOver(_) => false,
         }
     }
 
@@ -51,6 +56,7 @@ impl Command {
             Self::OpenResume(path, id) => ("open-resume".to_owned(), text(path)?, id.clone()),
             Self::Quit => ("quit".to_owned(), String::new(), String::new()),
             Self::CloseTab(id) => ("close-tab".to_owned(), String::new(), id.clone()),
+            Self::HandOver(id) => ("hand-over".to_owned(), String::new(), id.clone()),
         })
     }
 
@@ -61,6 +67,7 @@ impl Command {
             "open-resume" => Ok(Self::OpenResume(path.into(), id)),
             "quit" if path.is_empty() && id.is_empty() => Ok(Self::Quit),
             "close-tab" if path.is_empty() && !id.is_empty() => Ok(Self::CloseTab(id)),
+            "hand-over" if path.is_empty() && !id.is_empty() => Ok(Self::HandOver(id)),
             _ => Err(format!("invalid command kind or id: {kind}")),
         }
     }
@@ -92,6 +99,7 @@ pub fn parse_cli(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<C
             }
             "--quit" => cli.commands.push(Command::Quit),
             "--close-tab" => cli.commands.push(Command::CloseTab(option_value(&mut args, &arg)?)),
+            "--hand-over" => cli.commands.push(Command::HandOver(option_value(&mut args, &arg)?)),
             "--instance" => {
                 let suffix = option_value(&mut args, &arg)?;
                 bus_name(Some(&suffix))?;
@@ -420,6 +428,58 @@ type Bus<'a> = &'a dyn Fn() -> zbus::Result<Builder<'static>>;
 /// The launch's own connection: every call over it gives up after `CALL_TIMEOUT`.
 fn quick(bus: Bus<'_>) -> zbus::Result<Builder<'static>> { bus().map(|builder| builder.method_timeout(CALL_TIMEOUT)) }
 
+/// What `claim_on` and `claim_queued_on` have built before they ask for the name: the connection that serves the window's
+/// interface, and the channel its requests come through.
+struct Wire {
+    connection: Connection,
+    name: String,
+    sender: channel::Sender<(Request, Answer)>,
+    receiver: channel::Channel<(Request, Answer)>,
+}
+
+fn connect(bus: Bus<'_>, instance: Option<&str>, handover: Option<Handover>) -> Result<Wire, String> {
+    let name = bus_name(instance)?;
+    let (sender, receiver) = channel::channel();
+    let connection = quick(bus)
+        .map_err(|e| e.to_string())?
+        .serve_at(OBJECT_PATH, Hub { sender: sender.clone(), handover, outcomes: Outcomes::default() })
+        .map_err(|e| e.to_string())?
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(Wire { connection, name, sender, receiver })
+}
+
+/// The name is this connection's: the sources of the loop (requests, `own`, the loss of the connection) and the watch.
+fn start<'l, D: 'l>(
+    wire: Wire,
+    handle: &LoopHandle<'l, D>,
+    own: Request,
+    on_request: impl FnMut(Request, Answer) + 'l,
+    on_lost: impl FnMut(&mut D) + 'l,
+    handover: Option<Handover>,
+) -> Result<Instance<'l, D>, String> {
+    let Wire { connection, name, sender, receiver } = wire;
+    let mut on_request = on_request;
+    let token = handle.insert_source(receiver, move |event, _, _| {
+        // The loop has the request: an answer let go from here on says "taken".
+        if let channel::Event::Msg((request, mut answer)) = event { answer.take(); on_request(request, answer); }
+    }).map_err(|e| e.to_string())?;
+    if sender.send((own, Answer::none())).is_err() {
+        handle.remove(token);
+        return Err(CLOSING.to_owned());
+    }
+    let (lost, gone) = channel::channel::<()>();
+    let mut on_lost = on_lost;
+    let lost_token = handle.insert_source(gone, move |event, _, data| {
+        if let channel::Event::Msg(()) = event { on_lost(data); }
+    }).map_err(|e| e.to_string())?;
+    let watch = Watch::start(&connection, lost)?;
+    Ok(Instance {
+        connection: Some(connection), name, handle: handle.clone(), token: Some(token), lost: Some(lost_token),
+        watch: Some(watch), acquired: None, acquire: None, released: false, handover,
+    })
+}
+
 /// `claim` on the bus that `bus` connects to (the session bus; a private bus in tests).
 fn claim_on<'l, D: 'l>(
     bus: Bus<'_>,
@@ -430,42 +490,21 @@ fn claim_on<'l, D: 'l>(
     on_lost: impl FnMut(&mut D) + 'l,
     handover: Option<Handover>,
 ) -> Result<Claim<'l, D>, String> {
-    let name = bus_name(instance)?;
-    let (sender, receiver) = channel::channel();
-    let connection = quick(bus)
-        .map_err(|e| e.to_string())?
-        .serve_at(OBJECT_PATH, Hub { sender: sender.clone(), handover: handover.clone(), outcomes: Outcomes::default() })
-        .map_err(|e| e.to_string())?
-        .build()
-        .map_err(|e| e.to_string())?;
+    let Wire { connection, name, sender, receiver } = connect(bus, instance, handover.clone())?;
     let mut changes = DBusProxy::new(&connection)
         .and_then(|bus| bus.receive_name_owner_changed_with_args(&[(0, name.as_str())]))
         .map_err(|e| e.to_string())?;
     loop {
         match connection.request_name_with_flags(name.as_str(), RequestNameFlags::DoNotQueue.into()) {
             Ok(RequestNameReply::PrimaryOwner) => {
-                let mut on_request = on_request;
-                let token = handle.insert_source(receiver, move |event, _, _| {
-                    // The loop has the request: an answer let go from here on says "taken".
-                    if let channel::Event::Msg((request, mut answer)) = event { answer.take(); on_request(request, answer); }
-                }).map_err(|e| e.to_string())?;
-                if sender.send((own, Answer::none())).is_err() {
-                    handle.remove(token);
-                    return Err(CLOSING.to_owned());
-                }
-                let (lost, gone) = channel::channel::<()>();
-                let mut on_lost = on_lost;
-                let lost_token = handle.insert_source(gone, move |event, _, data| {
-                    if let channel::Event::Msg(()) = event { on_lost(data); }
-                }).map_err(|e| e.to_string())?;
-                let watch = Watch::start(&connection, lost)?;
-                return Ok(Claim::First(Instance { connection: Some(connection), handle: handle.clone(), token: Some(token), lost: Some(lost_token), watch: Some(watch), handover }));
+                let wire = Wire { connection, name, sender, receiver };
+                return start(wire, handle, own, on_request, on_lost, handover).map(Claim::First);
             }
             // With `DoNotQueue`, zbus reports an already-owned name as `NameTaken`.
             Err(zbus::Error::NameTaken) | Ok(RequestNameReply::Exists) => {
                 let commands = own.commands.iter().map(Command::to_wire).collect::<Result<Vec<_>, _>>()?;
                 let before = owner_of(&connection, name.as_str())?;
-                match run_on_owner(&connection, bus, name.as_str(), &commands, own.activation_token.clone().unwrap_or_default(), false) {
+                match run_on_owner(&connection, bus, name.as_str(), before.as_deref(), &commands, own.activation_token.clone().unwrap_or_default(), false) {
                     Ok(()) => return Ok(Claim::Forwarded),
                     // No reply: the owner left without answering (the name is free or taken by another: ask again),
                     // or it holds the name and does not answer (frozen): that is the launch's error, not a wait.
@@ -478,7 +517,9 @@ fn claim_on<'l, D: 'l>(
                             return Err(UNANSWERED_COMMAND.to_owned());
                         }
                     }
-                    // The name was owned when it was asked for, so its leaving is (or will be) in `changes`.
+                    // The name was owned when it was asked for, so its leaving is (or will be) in `changes`. Whether it
+                    // went free or to another (a window that hands over to a new build: the name goes from the one to the
+                    // other and is never free), the next round asks again: for the name, or for the new owner.
                     Err(error) if owner_leaving(&error) => {
                         changes.next().ok_or("the bus closed while the first instance was closing")?;
                     }
@@ -489,6 +530,68 @@ fn claim_on<'l, D: 'l>(
             Err(e) => return Err(e.to_string()),
         }
     }
+}
+
+/// The result of `claim_queued`: the instance, and whether the name is already its own.
+pub struct Queued<'l, D> {
+    pub instance: Instance<'l, D>,
+    /// `true`: the bus gave the name at once (the owner before was gone); `false`: it is in the queue for it, and
+    /// `on_acquired` is called when it gets it.
+    pub owned: bool,
+}
+
+/// `claim` for the new build of a window that is handed over to (`Command::HandOver`): it asks for the name WITH queueing,
+/// and never forwards and never fails because the name is owned. The window that hands over keeps the name while the new
+/// build starts, and lets it go (`Instance::release`) when the new build says it is ready: the bus gives it to the first
+/// in the queue at that instant, so it is never without an owner. The owner gone first gives it at once.
+///
+/// Everything else is as for a first instance (`claim`): `own` goes to the loop, `on_request` gets the requests once the
+/// name is this window's, `on_lost` tells the loss of the connection. `on_acquired` is called in the loop once, when the bus
+/// tells this connection that it got the name (`NameAcquired`, subscribed to before the name is asked for, so it cannot be
+/// missed); when the name was owned at once it is called once from the loop as well.
+pub fn claim_queued<'l, D: 'l>(
+    handle: &LoopHandle<'l, D>,
+    instance: Option<&str>,
+    own: Request,
+    on_request: impl FnMut(Request, Answer) + 'l,
+    on_lost: impl FnMut(&mut D) + 'l,
+    on_acquired: impl FnMut(&mut D) + 'l,
+) -> Result<Queued<'l, D>, String> {
+    claim_queued_on(&Builder::session, handle, instance, own, on_request, on_lost, on_acquired)
+}
+
+/// `claim_queued` on the bus that `bus` connects to (the session bus; a private bus in tests).
+fn claim_queued_on<'l, D: 'l>(
+    bus: Bus<'_>,
+    handle: &LoopHandle<'l, D>,
+    instance: Option<&str>,
+    own: Request,
+    on_request: impl FnMut(Request, Answer) + 'l,
+    on_lost: impl FnMut(&mut D) + 'l,
+    on_acquired: impl FnMut(&mut D) + 'l,
+) -> Result<Queued<'l, D>, String> {
+    let wire = connect(bus, instance, None)?;
+    let signal = Acquire::subscribe(&wire.connection, &wire.name)?;
+    // No flags: not `DoNotQueue`, which zbus makes the default of the set.
+    let queueing = std::iter::empty::<RequestNameFlags>().collect();
+    let owned = match wire.connection.request_name_with_flags(wire.name.as_str(), queueing) {
+        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => true,
+        Ok(RequestNameReply::InQueue) => false,
+        Ok(reply) => return Err(format!("unexpected D-Bus name claim reply: {reply}")),
+        Err(e) => return Err(e.to_string()),
+    };
+    let (told, acquired) = channel::channel::<()>();
+    let mut instance = start(wire, handle, own, on_request, on_lost, None)?;
+    let mut on_acquired = on_acquired;
+    instance.acquired = Some(handle.insert_source(acquired, move |event, _, data| {
+        if let channel::Event::Msg(()) = event { on_acquired(data); }
+    }).map_err(|e| e.to_string())?);
+    if owned {
+        told.send(()).map_err(|e| e.to_string())?;
+    } else {
+        instance.acquire = Some(Acquire::start(signal, told)?);
+    }
+    Ok(Queued { instance, owned })
 }
 
 /// What a control launch found.
@@ -522,55 +625,75 @@ fn send_on(bus: Bus<'_>, instance: Option<&str>, request: &Request) -> Result<Se
         .and_then(|bus| bus.receive_name_owner_changed_with_args(&[(0, name.as_str())]))
         .map_err(|e| e.to_string())?;
     let commands = request.commands.iter().map(Command::to_wire).collect::<Result<Vec<_>, _>>()?;
-    let before = owner_of(&connection, name.as_str())?;
-    // The outcome of a `--close-tab` is the launch's: a refusal is its error (exit 1).
-    let outcome = !quit && request.commands.iter().any(|c| matches!(c, Command::CloseTab(_)));
-    match run_on_owner(&connection, bus, name.as_str(), &commands, request.activation_token.clone().unwrap_or_default(), outcome) {
-        Ok(()) => {}
-        // No reply: the window that held the name is gone (for a `Quit`, it has taken it), or it still holds it and
-        // does not answer.
-        Err(error) if no_reply(&error) => {
-            if is_frozen(before.as_deref(), owner_of(&connection, name.as_str())?.as_deref()) {
-                return Err(NOT_ANSWERING.to_owned());
+    // The outcome of a `--close-tab` is the launch's: a refusal is its error (exit 1). So is that of a `--hand-over`: the
+    // window that hands over gives it when the new build has taken the name, or when it has not and why.
+    let outcome = !quit && request.commands.iter().any(|c| matches!(c, Command::CloseTab(_) | Command::HandOver(_)));
+    // One round per owner: an owner that answers that it is closing may hand the name to a new build (it goes from the one
+    // to the other and is never free), and the request is then for the new owner.
+    let before = loop {
+        let before = owner_of(&connection, name.as_str())?;
+        match run_on_owner(&connection, bus, name.as_str(), before.as_deref(), &commands, request.activation_token.clone().unwrap_or_default(), outcome) {
+            Ok(()) => break before,
+            // No reply: the window that held the name is gone (for a `Quit`, it has taken it), or it still holds it and
+            // does not answer.
+            Err(error) if no_reply(&error) => {
+                if is_frozen(before.as_deref(), owner_of(&connection, name.as_str())?.as_deref()) {
+                    return Err(NOT_ANSWERING.to_owned());
+                }
+                // For a `Quit` the owner's leaving is the answer. Any other command it may have carried out before it left,
+                // and the launch must not start it a second time.
+                if before.is_some() && !quit && request.commands.iter().any(|command| !command.is_idempotent()) {
+                    return Err(UNANSWERED_COMMAND.to_owned());
+                }
+                return Ok(if quit { Sent::Delivered } else { Sent::NoWindow });
             }
-            // For a `Quit` the owner's leaving is the answer. Any other command it may have carried out before it left,
-            // and the launch must not start it a second time.
-            if before.is_some() && !quit && request.commands.iter().any(|command| !command.is_idempotent()) {
-                return Err(UNANSWERED_COMMAND.to_owned());
+            Err(zbus::Error::MethodError(error, ..)) if matches!(error.as_str(),
+                "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner") => return Ok(Sent::NoWindow),
+            Err(zbus::Error::MethodError(error, ..)) if error.as_str() == "org.freedesktop.DBus.Error.InvalidArgs" => {
+                return Err(OLDER_BUILD.to_owned());
             }
-            return Ok(if quit { Sent::Delivered } else { Sent::NoWindow });
+            Err(error) if owner_leaving(&error) && quit => break before,
+            // The owner said it is closing: it did not take the command, sending it again is safe. But the launch goes on to
+            // read the state the window leaves, and the window writes it before it lets the name go: the launch waits for the
+            // owner to let the name go, so it reads what the window wrote and not what was there before. Then the name is
+            // free (no window), or another build has it already (a hand-over): the request goes to that one.
+            Err(error) if owner_closing(&error) => match wait_until_left(&mut changes, before.as_deref())? {
+                Left::Free => return Ok(Sent::NoWindow),
+                Left::Taken => {}
+            },
+            // The owner was gone when the call came: nothing to wait for.
+            Err(error) if owner_leaving(&error) => return Ok(Sent::NoWindow),
+            // The window served the command and refused it (`--close-tab` of a tab it has not, or cannot close now): its
+            // reason is the launch's error.
+            Err(zbus::Error::MethodError(name, Some(why), _)) if name.as_str() == "org.freedesktop.DBus.Error.Failed" => return Err(why),
+            Err(error) => return Err(error.to_string()),
         }
-        Err(zbus::Error::MethodError(error, ..)) if matches!(error.as_str(),
-            "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner") => return Ok(Sent::NoWindow),
-        Err(zbus::Error::MethodError(error, ..)) if error.as_str() == "org.freedesktop.DBus.Error.InvalidArgs" => {
-            return Err("the running window does not know this command (older build)".to_owned());
-        }
-        Err(error) if owner_leaving(&error) && quit => {}
-        // The owner said it is closing: it did not take the command, sending it again is safe. But the launch goes on to
-        // read the state the window leaves, and the window writes it before it lets the name go: the launch waits for the
-        // name, so it reads what the window wrote and not what was there before.
-        Err(error) if owner_closing(&error) => {
-            wait_until_left(&mut changes, before.as_deref())?;
-            return Ok(Sent::NoWindow);
-        }
-        // The owner was gone when the call came: nothing to wait for.
-        Err(error) if owner_leaving(&error) => return Ok(Sent::NoWindow),
-        // The window served the command and refused it (`--close-tab` of a tab it has not, or cannot close now): its
-        // reason is the launch's error.
-        Err(zbus::Error::MethodError(name, Some(why), _)) if name.as_str() == "org.freedesktop.DBus.Error.Failed" => return Err(why),
-        Err(error) => return Err(error.to_string()),
-    }
+    };
     if quit { wait_until_left(&mut changes, before.as_deref())?; }
     Ok(Sent::Delivered)
 }
 
-/// Blocks until the bus announces that `owner` (the unique name of the owner seen before the call) has let the name go.
-fn wait_until_left(changes: &mut zbus::blocking::fdo::NameOwnerChangedIterator, owner: Option<&str>) -> Result<(), String> {
+/// Where the name went when its owner let it go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Left {
+    /// Nobody has it.
+    Free,
+    /// Another owner has it already (a window that hands over to a new build): it was never free.
+    Taken,
+}
+
+/// Blocks until the bus announces that `owner` (the unique name of the owner seen before the call) has let the name go, to
+/// nobody or to another; says which. With no `owner` seen, until the name is free.
+fn wait_until_left(changes: &mut zbus::blocking::fdo::NameOwnerChangedIterator, owner: Option<&str>) -> Result<Left, String> {
     for change in changes {
         let args = change.args().map_err(|e| e.to_string())?;
-        if args.new_owner().is_none() && owner.is_none_or(|owner| args.old_owner().as_ref().is_some_and(|old| old.as_str() == owner)) { break; }
+        let left = match owner {
+            Some(owner) => args.old_owner().as_ref().is_some_and(|old| old.as_str() == owner),
+            None => args.new_owner().is_none(),
+        };
+        if left { return Ok(if args.new_owner().is_none() { Left::Free } else { Left::Taken }); }
     }
-    Ok(())
+    Ok(Left::Free)
 }
 
 /// The owner of the name answered that it is closing: alive, and about to let the name go.
@@ -590,7 +713,8 @@ fn owner_closing(error: &zbus::Error) -> bool {
 /// `Take` instead of `Run` — answered, with the same limit, when the window's loop has the request — and then asks for the
 /// outcome (`Outcome`) on a connection with no limit: the command may wait its turn in the window's queue, and a launch
 /// does not tell of a failure of what the window will do. A window of an older build has no `Take`: `Run`, as before.
-fn run_on_owner(connection: &Connection, bus: Bus<'_>, name: &str, commands: &[WireCommand], token: String, outcome: bool) -> zbus::Result<()> {
+/// `owner`: the unique name of the owner seen before the call.
+fn run_on_owner(connection: &Connection, bus: Bus<'_>, name: &str, owner: Option<&str>, commands: &[WireCommand], token: String, outcome: bool) -> zbus::Result<()> {
     let proxy = Proxy::new(connection, name, OBJECT_PATH, INTERFACE)?;
     let holds = match proxy.call::<_, _, bool>("HoldsCalls", &()) {
         Ok(holds) => holds,
@@ -604,7 +728,9 @@ fn run_on_owner(connection: &Connection, bus: Bus<'_>, name: &str, commands: &[W
     match caller.call::<_, _, u64>("Take", &(commands, &token)) {
         Ok(ticket) => {
             let patient = match patient { Some(patient) => patient, None => bus()?.build()? };
-            match Proxy::new(&patient, name, OBJECT_PATH, INTERFACE)?.call::<_, _, ()>("Outcome", &(ticket,)) {
+            // The outcome is asked of the owner that took the command (its unique name, `owner`): the window that hands over
+            // may have let the name go to the new build by now, and the ticket is only known to the one that gave it.
+            match Proxy::new(&patient, owner.unwrap_or(name), OBJECT_PATH, INTERFACE)?.call::<_, _, ()>("Outcome", &(ticket,)) {
                 // The window took the command and left before it was asked what came of it (it served it, or it dropped
                 // its queue as it went): taken is all there is to tell.
                 Err(error) if owner_leaving(&error) || no_reply(&error) => Ok(()),
@@ -630,6 +756,8 @@ fn owner_leaving(error: &zbus::Error) -> bool {
 }
 
 /// What a launch says when the name's owner is there and does not answer.
+/// What a launch is told by a window of an older build that does not know the command (callers match on it).
+pub const OLDER_BUILD: &str = "the running window does not know this command (older build)";
 const NOT_ANSWERING: &str = "the running window does not answer";
 const UNANSWERED_COMMAND: &str = "the window closed while taking the command; it may have been carried out";
 
@@ -656,11 +784,45 @@ fn owner_of(connection: &Connection, name: &str) -> Result<Option<String>, Strin
 /// A fact of the bus, not a timer: the owner before the call still holds the name after it went unanswered.
 fn is_frozen(before: Option<&str>, after: Option<&str>) -> bool { before.is_some() && before == after }
 
+/// The wait for the bus to tell this connection that it got the name it is queued for (`NameAcquired`): a thread of its
+/// own sleeps until the signal comes (told to the loop once, as an event) or the instance stops it (`stop`, from its drop).
+/// Like `Watch`, it holds the connection while it waits, so the instance stops it and waits for it before the connection goes.
+struct Acquire { stop: Reply, thread: Option<std::thread::JoinHandle<()>> }
+impl Acquire {
+    /// The signal for `name`, asked for before the name is: a signal that comes before the thread is up waits in it.
+    fn subscribe(connection: &Connection, name: &str) -> Result<impl Stream + Send + use<>, String> {
+        let bus = block_on(zbus::fdo::DBusProxy::new(connection.inner())).map_err(|e| e.to_string())?;
+        block_on(bus.receive_name_acquired_with_args(&[(0, name)])).map_err(|e| e.to_string())
+    }
+
+    fn start<S: Stream + Send + 'static>(signal: S, acquired: channel::Sender<()>) -> Result<Self, String> {
+        let stop = Reply::default();
+        let mut stopped = stop.clone();
+        let thread = std::thread::Builder::new().name("rustam-bus-acquired".into()).spawn(move || {
+            let mut signal = std::pin::pin!(signal);
+            let got = block_on(std::future::poll_fn(|cx| {
+                if let Poll::Ready(item) = signal.as_mut().poll_next(cx) { return Poll::Ready(item.is_some()); }
+                Pin::new(&mut stopped).poll(cx).map(|_| false)
+            }));
+            if got { let _ = acquired.send(()); }
+        }).map_err(|e| e.to_string())?;
+        Ok(Self { stop, thread: Some(thread) })
+    }
+}
+impl Drop for Acquire {
+    fn drop(&mut self) {
+        self.stop.answer(Ok(()));
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}
+
 /// Keeps the bus connection and calloop source alive for the first instance.
 pub struct Instance<'l, D> {
     /// Held, not used: the name is the instance's while the connection lives; dropping it gives the name back.
     /// `None` only inside `drop`.
     connection: Option<Connection>,
+    /// The name it holds (or is queued for).
+    name: String,
     handle: LoopHandle<'l, D>,
     /// The source that takes requests; `None` once `closing` has removed it.
     token: Option<RegistrationToken>,
@@ -668,6 +830,12 @@ pub struct Instance<'l, D> {
     lost: Option<RegistrationToken>,
     /// The watch of the connection; stopped (and waited for) before the connection goes.
     watch: Option<Watch>,
+    /// The source that tells the loop the name was got (`on_acquired`, `claim_queued`); `None` once `closing` has removed it.
+    acquired: Option<RegistrationToken>,
+    /// The wait for the name of an instance that is queued for it; stopped (and waited for) before the connection goes.
+    acquire: Option<Acquire>,
+    /// The name was let go (`release`) while the connection stays: answers may be on their way out through it.
+    released: bool,
     /// The calls this instance holds for a window that stands in for the main one (`claim_import`).
     handover: Option<Handover>,
 }
@@ -675,12 +843,27 @@ pub struct Instance<'l, D> {
 impl<D> Instance<'_, D> {
     /// The window is leaving: no more requests are taken. The source (and with it the receiver) goes, so `Hub::run`
     /// answers `CLOSING` from now on and a launch that comes waits for the name; the connection — and the name —
-    /// stay until the instance is dropped. The calls a `Handover` still holds are answered now. Once only: a second
-    /// call does nothing.
+    /// stay until the instance is dropped (or released). The calls a `Handover` still holds are answered now. Once only: a
+    /// second call does nothing.
     pub fn closing(&mut self) {
         if let Some(token) = self.token.take() { self.handle.remove(token); }
         if let Some(token) = self.lost.take() { self.handle.remove(token); }
+        if let Some(token) = self.acquired.take() { self.handle.remove(token); }
         if let Some(handover) = &self.handover { handover.close(); }
+    }
+
+    /// The window that hands over to a new build (`Command::HandOver`) lets the name go while its connection stays open: the
+    /// outcome of the hand-over call is still to be answered through it (`Answer::give`), and `drop` lets it out before the
+    /// connection goes. The bus gives the name to the first build queued for it (`claim_queued`) at that instant, and to
+    /// nobody if none is.
+    pub fn release(&mut self) -> Result<(), String> {
+        let connection = self.connection.as_ref().ok_or("the connection is gone")?;
+        if connection.release_name(self.name.as_str()).map_err(|e| e.to_string())? {
+            self.released = true;
+            Ok(())
+        } else {
+            Err(format!("the name {} was not this instance's to let go", self.name))
+        }
     }
 }
 
@@ -688,9 +871,13 @@ impl<D> Drop for Instance<'_, D> {
     fn drop(&mut self) {
         self.closing();
         drop(self.watch.take());
+        drop(self.acquire.take());
         // The answers of the held calls leave through this connection from tasks of its own; closing it at once could cut
-        // them off. `graceful_shutdown` returns when the last of those tasks has let go of it.
-        if self.handover.is_some() && let Some(connection) = self.connection.take() { connection.graceful_shutdown(); }
+        // them off. `graceful_shutdown` returns when the last of those tasks has let go of it. It is run where answers are
+        // expected to be on their way: for a `Handover`, and after a `release` (the outcome of the hand-over call is given
+        // right before the drop). Not always: a window that holds a `Take` outcome it has not given would make the drop wait
+        // for it, and a plain window's drop does not wait for anyone.
+        if (self.handover.is_some() || self.released) && let Some(connection) = self.connection.take() { connection.graceful_shutdown(); }
     }
 }
 
@@ -706,6 +893,7 @@ mod tests {
             (Command::OpenResume("/a".into(), "id".into()), false),
             (Command::Quit, false),
             (Command::CloseTab("id".into()), false),
+            (Command::HandOver("build".into()), false),
         ] { assert_eq!(command.is_idempotent(), safe, "{command:?}"); }
     }
 
@@ -1065,7 +1253,7 @@ mod tests {
 
     #[test]
     fn control_commands_travel_as_kind_and_id_and_a_malformed_one_is_refused() {
-        for command in [Command::Quit, Command::CloseTab("s1".into())] {
+        for command in [Command::Quit, Command::CloseTab("s1".into()), Command::HandOver("b1".into())] {
             assert!(command.is_control());
             assert_eq!(Command::from_wire(command.to_wire().unwrap()).unwrap(), command);
         }
@@ -1074,6 +1262,9 @@ mod tests {
         assert_eq!(Command::CloseTab("tab7".into()).to_wire().unwrap(), ("close-tab".into(), "".into(), "tab7".into()));
         assert!(Command::from_wire(("close-tab".into(), "".into(), "".into())).is_err(), "a tab without an id");
         assert!(Command::from_wire(("quit".into(), "/a".into(), "".into())).is_err());
+        assert_eq!(Command::HandOver("b1".into()).to_wire().unwrap(), ("hand-over".into(), "".into(), "b1".into()));
+        assert!(Command::from_wire(("hand-over".into(), "".into(), "".into())).is_err(), "a hand-over without an id");
+        assert!(Command::from_wire(("hand-over".into(), "/a".into(), "b1".into())).is_err());
     }
 
     #[test]
@@ -1082,7 +1273,9 @@ mod tests {
         let cli = parse_cli(["--close-tab", "s1", "--instance", "x", "--quit", "-y"].map(str::to_owned), cwd).unwrap();
         assert_eq!(cli.commands, vec![Command::CloseTab("s1".into()), Command::Quit]);
         assert_eq!((cli.instance.as_deref(), cli.rest.as_slice()), (Some("x"), ["-y".to_owned()].as_slice()));
-        for args in [vec!["--close-tab"], vec!["--close-tab", "--quit"]] {
+        let cli = parse_cli(["--hand-over", "b1"].map(str::to_owned), cwd).unwrap();
+        assert_eq!(cli.commands, vec![Command::HandOver("b1".into())]);
+        for args in [vec!["--close-tab"], vec!["--close-tab", "--quit"], vec!["--hand-over"], vec!["--hand-over", "--quit"]] {
             assert!(parse_cli(args.into_iter().map(str::to_owned), cwd).is_err());
         }
     }
@@ -1257,5 +1450,206 @@ mod tests {
         assert!(!lost, "the instance's own end is no loss");
         let request = Request { commands: vec![Command::Select("/a".into())], activation_token: None };
         assert_eq!(send_on(&at(&bus.address), Some("own_end"), &request), Ok(Sent::NoWindow), "the name was given back with the instance");
+    }
+
+    /// A window that is queued for the name (`claim_queued`) on a thread of its own, until it is stopped. `ready` gets whether
+    /// it owned the name at once and the way to stop it; `acquired` is told of each call of `on_acquired`, `requests` of each
+    /// request the loop took (its own first).
+    fn queued_window(address: String, tag: &'static str, ready: std::sync::mpsc::Sender<(bool, channel::Sender<()>)>, acquired: std::sync::mpsc::Sender<()>, requests: std::sync::mpsc::Sender<Request>) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            let mut event_loop = calloop::EventLoop::<bool>::try_new().unwrap();
+            let (stop, stopped) = channel::channel::<()>();
+            event_loop.handle().insert_source(stopped, |_, _, done| *done = true).unwrap();
+            let own = Request { commands: Vec::new(), activation_token: None };
+            let queued = claim_queued_on(&at(&address), &event_loop.handle(), Some(tag), own,
+                move |request, _| { let _ = requests.send(request); }, |_| {}, move |_| { let _ = acquired.send(()); }).expect("the queued claim");
+            ready.send((queued.owned, stop)).unwrap();
+            let mut done = false;
+            while !done { event_loop.dispatch(None, &mut done).unwrap(); }
+            drop(queued);
+        })
+    }
+
+    fn select(path: &str) -> Request { Request { commands: vec![Command::Select(path.into())], activation_token: None } }
+
+    #[test]
+    fn a_queued_instance_gets_the_name_when_the_first_releases_it_and_the_name_is_never_free() {
+        let wait = std::time::Duration::from_secs(20);
+        let bus = PrivateBus::start("hand_over");
+        let name = bus_name(Some("hand_over")).unwrap();
+        let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let Ok(Claim::First(mut first)) = claim_on(&at(&bus.address), &event_loop.handle(), Some("hand_over"), select("/first"), |_, _| {}, |_| {}, None)
+            else { panic!("the first launch did not become the first") };
+        let observer = quick(&at(&bus.address)).unwrap().build().unwrap();
+        let mut changes = DBusProxy::new(&observer).and_then(|bus| bus.receive_name_owner_changed_with_args(&[(0, name.as_str())])).unwrap();
+        let parent = owner_of(&observer, name.as_str()).unwrap().expect("the first owns the name");
+        let (ready, up) = std::sync::mpsc::channel();
+        let (acquired_tx, acquired) = std::sync::mpsc::channel();
+        let (requests_tx, requests) = std::sync::mpsc::channel();
+        let second = queued_window(bus.address.clone(), "hand_over", ready, acquired_tx, requests_tx);
+        let (owned, stop) = up.recv_timeout(wait).expect("the second never came up");
+        assert!(!owned, "the name is the first's: the second is in the queue");
+        assert!(requests.recv_timeout(wait).expect("the second's own request").commands.is_empty());
+        assert!(acquired.try_recv().is_err(), "the second was told it has the name while the first holds it");
+        first.release().unwrap();
+        acquired.recv_timeout(wait).expect("the second was never told it got the name");
+        assert_eq!(send_on(&at(&bus.address), Some("hand_over"), &select("/a")), Ok(Sent::Delivered));
+        assert_eq!(requests.recv_timeout(wait).expect("the launch's request").commands, [Command::Select("/a".into())], "served by the second");
+        stop.send(()).unwrap();
+        second.join().unwrap();
+        assert!(acquired.try_recv().is_err(), "on_acquired is called once");
+        // One change from the first to the second, and then the second's own end: the name was not free in between.
+        let change = changes.next().unwrap();
+        let args = change.args().unwrap();
+        let (old, new) = (args.old_owner().as_ref().map(ToString::to_string), args.new_owner().as_ref().map(ToString::to_string));
+        assert_eq!(old.as_deref(), Some(parent.as_str()));
+        assert!(new.as_deref().is_some_and(|new| !new.is_empty() && new != parent), "the name went to the second: {new:?}");
+        let change = changes.next().unwrap();
+        let args = change.args().unwrap();
+        assert_eq!((args.old_owner().as_ref().map(ToString::to_string), args.new_owner().is_none()), (new, true));
+        drop(first);
+    }
+
+    #[test]
+    fn a_launch_that_comes_while_the_first_is_closing_is_served_by_the_build_that_takes_the_name() {
+        let wait = std::time::Duration::from_secs(20);
+        let bus = PrivateBus::start("closing_next");
+        let name = bus_name(Some("closing_next")).unwrap();
+        let (sender, receiver) = channel::channel();
+        drop(receiver);
+        let (told, came) = std::sync::mpsc::channel();
+        let owner = Builder::address(bus.address.as_str()).unwrap()
+            .serve_at(OBJECT_PATH, Closing { hub: Hub { sender, handover: None, outcomes: Outcomes::default() }, told }).unwrap()
+            .name(name.as_str()).unwrap().build().unwrap();
+        let (ready, up) = std::sync::mpsc::channel();
+        let (acquired_tx, acquired) = std::sync::mpsc::channel();
+        let (requests_tx, requests) = std::sync::mpsc::channel();
+        let second = queued_window(bus.address.clone(), "closing_next", ready, acquired_tx, requests_tx);
+        let (owned, stop) = up.recv_timeout(wait).expect("the second never came up");
+        assert!(!owned);
+        requests.recv_timeout(wait).expect("the second's own request");
+        let (done, seen) = std::sync::mpsc::channel();
+        let address = bus.address.clone();
+        std::thread::spawn(move || { let _ = done.send(send_on(&at(&address), Some("closing_next"), &select("/a"))); });
+        came.recv_timeout(wait).expect("the launch never called the owner");
+        assert!(seen.recv_timeout(std::time::Duration::from_millis(700)).is_err(), "the launch came back while the closing window held the name");
+        owner.release_name(name.as_str()).unwrap();
+        assert_eq!(seen.recv_timeout(wait), Ok(Ok(Sent::Delivered)));
+        acquired.recv_timeout(wait).expect("the second was never told it got the name");
+        assert_eq!(requests.recv_timeout(wait).expect("the launch's request").commands, [Command::Select("/a".into())], "the request arrived at the second");
+        stop.send(()).unwrap();
+        second.join().unwrap();
+    }
+
+    #[test]
+    fn a_launch_that_comes_while_the_first_is_closing_finds_no_window_when_nobody_takes_the_name() {
+        let wait = std::time::Duration::from_secs(20);
+        let bus = PrivateBus::start("closing_alone");
+        let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let Ok(Claim::First(mut first)) = claim_on(&at(&bus.address), &event_loop.handle(), Some("closing_alone"), select("/first"), |_, _| {}, |_| {}, None)
+            else { panic!("the first launch did not become the first") };
+        first.closing();
+        let (done, seen) = std::sync::mpsc::channel();
+        let address = bus.address.clone();
+        std::thread::spawn(move || { let _ = done.send(send_on(&at(&address), Some("closing_alone"), &select("/a"))); });
+        assert!(seen.recv_timeout(std::time::Duration::from_millis(700)).is_err(), "the launch came back while the closing window held the name");
+        drop(first);
+        assert_eq!(seen.recv_timeout(wait), Ok(Ok(Sent::NoWindow)));
+    }
+
+    #[test]
+    fn a_queued_claim_on_a_free_name_owns_it_and_tells_the_loop_once() {
+        let wait = std::time::Duration::from_secs(20);
+        let bus = PrivateBus::start("queued_free");
+        let mut event_loop = calloop::EventLoop::<u32>::try_new().unwrap();
+        let own = Request { commands: Vec::new(), activation_token: None };
+        let queued = claim_queued_on(&at(&bus.address), &event_loop.handle(), Some("queued_free"), own, |_, _| {}, |_| {}, |count: &mut u32| *count += 1)
+            .expect("the queued claim");
+        assert!(queued.owned);
+        let mut count = 0;
+        while count == 0 { event_loop.dispatch(Some(wait), &mut count).unwrap(); }
+        event_loop.dispatch(Some(std::time::Duration::ZERO), &mut count).unwrap();
+        assert_eq!(count, 1);
+        let owner = owner_of(&quick(&at(&bus.address)).unwrap().build().unwrap(), bus_name(Some("queued_free")).unwrap().as_str()).unwrap();
+        assert!(owner.is_some(), "the name has an owner");
+        drop(queued);
+    }
+
+    #[test]
+    fn a_queued_instance_gets_the_name_at_once_when_the_first_is_gone_without_a_word() {
+        let wait = std::time::Duration::from_secs(20);
+        let bus = PrivateBus::start("queued_death");
+        let event_loop = calloop::EventLoop::<()>::try_new().unwrap();
+        let Ok(Claim::First(first)) = claim_on(&at(&bus.address), &event_loop.handle(), Some("queued_death"), select("/first"), |_, _| {}, |_| {}, None)
+            else { panic!("the first launch did not become the first") };
+        let (ready, up) = std::sync::mpsc::channel();
+        let (acquired_tx, acquired) = std::sync::mpsc::channel();
+        let (requests_tx, _requests) = std::sync::mpsc::channel();
+        let second = queued_window(bus.address.clone(), "queued_death", ready, acquired_tx, requests_tx);
+        let (owned, stop) = up.recv_timeout(wait).expect("the second never came up");
+        assert!(!owned);
+        drop(first);
+        acquired.recv_timeout(wait).expect("the queued instance was not given the name of the first that is gone");
+        stop.send(()).unwrap();
+        second.join().unwrap();
+    }
+
+    /// What the test tells the window that hands over.
+    enum Step { Release, Give(Outcome) }
+
+    #[test]
+    fn the_outcome_of_a_hand_over_is_the_windows_to_give_and_survives_the_release_and_the_drop() {
+        let wait = std::time::Duration::from_secs(20);
+        for (tag, outcome) in [("handout_err", Err("did not start".to_owned())), ("handout_ok", Ok(()))] {
+            let bus = PrivateBus::start(tag);
+            let (arrived, came) = std::sync::mpsc::channel::<()>();
+            let (released, was_released) = std::sync::mpsc::channel::<()>();
+            let (control, steps) = channel::channel::<Step>();
+            let (up_tx, up) = std::sync::mpsc::channel::<()>();
+            let address = bus.address.clone();
+            let window = std::thread::spawn(move || {
+                let mut event_loop = calloop::EventLoop::<bool>::try_new().unwrap();
+                let held = std::rc::Rc::new(std::cell::RefCell::new(None::<Answer>));
+                let instance = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let (keep, give_from, release_with) = (held.clone(), held.clone(), instance.clone());
+                event_loop.handle().insert_source(steps, move |event, _, done| {
+                    let channel::Event::Msg(step) = event else { return };
+                    match step {
+                        Step::Release => {
+                            let mut instance = release_with.borrow_mut();
+                            let instance: &mut Instance<'_, bool> = instance.as_mut().expect("the window's instance");
+                            instance.release().unwrap();
+                            released.send(()).unwrap();
+                        }
+                        Step::Give(outcome) => { give_from.take().expect("the held answer").give(outcome); *done = true; }
+                    }
+                }).unwrap();
+                let own = Request { commands: Vec::new(), activation_token: None };
+                let claim = claim_on(&at(&address), &event_loop.handle(), Some(tag), own, move |request, answer| {
+                    if request.commands == [Command::HandOver("x".into())] { *keep.borrow_mut() = Some(answer); arrived.send(()).unwrap(); }
+                }, |_| {}, None);
+                let Ok(Claim::First(first)) = claim else { panic!("the window did not become the first") };
+                *instance.borrow_mut() = Some(first);
+                up_tx.send(()).unwrap();
+                let mut done = false;
+                while !done { event_loop.dispatch(None, &mut done).unwrap(); }
+                // The outcome was given just now: the drop lets it out before the connection goes.
+                drop(instance.take());
+            });
+            up.recv_timeout(wait).expect("the window never came up");
+            let (done, seen) = std::sync::mpsc::channel();
+            let address = bus.address.clone();
+            std::thread::spawn(move || {
+                let request = Request { commands: vec![Command::HandOver("x".into())], activation_token: None };
+                let _ = done.send(send_on(&at(&address), Some(tag), &request));
+            });
+            came.recv_timeout(wait).expect("the hand-over never reached the window");
+            control.send(Step::Release).unwrap();
+            was_released.recv_timeout(wait).expect("the window did not release the name");
+            assert!(seen.recv_timeout(std::time::Duration::from_millis(700)).is_err(), "the launch returned before the window gave the outcome");
+            control.send(Step::Give(outcome.clone())).unwrap();
+            assert_eq!(seen.recv_timeout(wait), Ok(outcome.map(|()| Sent::Delivered)));
+            window.join().unwrap();
+        }
     }
 }
