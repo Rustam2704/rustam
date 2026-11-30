@@ -14,6 +14,13 @@
 //! --dir DIR --key FILE` checks every archive that `dist` described in DIR, signs the manifest with that key and writes
 //! `DIR/update.json`, the file the program updates itself from; it proves the signature with the keys of `keys.txt`
 //! before it writes anything.
+//!
+//! `xtask publish --version V --key FILE [--gate PROGRAM] [--attaches-from A.B.C] [--repo OWNER/NAME] [--dir DIR]` takes
+//! the DRAFT release `v<V>` that the release workflow left on GitHub to a published one, in this order: sign (download
+//! the archives and their side files into DIR, write the signed `DIR/update.json`) -> gate (`PROGRAM DIR`, when given:
+//! the bytes are final by then, and a refusal stops everything with nothing uploaded) -> upload (`update.json` only,
+//! never over an existing asset) -> publish (the draft becomes the latest release). A published release is never
+//! changed. Every call of `gh` goes through one function, `gh`, that tests replace.
 
 use std::fs;
 use std::os::unix::fs::OpenOptionsExt;
@@ -26,7 +33,8 @@ use std::process::{Command, ExitCode};
 const BINARIES: [&str; 4] = ["rustam-session", "rustam-ctl", "rustam-work", "rustam"];
 const ICON_SIZES: [u32; 8] = [16, 24, 32, 48, 64, 128, 256, 512];
 const USAGE: &str = "usage: xtask install [--prefix <dir>]\n       xtask dist [--out <dir>]\n       xtask keygen --out <file>\n\
-    \x20      xtask manifest --version <V> --dir <dir> --key <file> [--notes-url <url>] [--attaches-from <A.B.C>] [--base-url <url>]\n\n\
+    \x20      xtask manifest --version <V> --dir <dir> --key <file> [--notes-url <url>] [--attaches-from <A.B.C>] [--base-url <url>]\n\
+    \x20      xtask publish --version <V> --key <file> [--gate <program>] [--attaches-from <A.B.C>] [--repo <owner/name>] [--dir <dir>]\n\n\
     install   build rustam, rustam-ctl and rustam-session in release mode, stage the build as a package and install it\n\
     \x20         as the current build next to the one before it, with the launcher and icons\n\
     \x20         (default prefix: $HOME/.local; the package is target/install/package)\n\
@@ -36,7 +44,10 @@ const USAGE: &str = "usage: xtask install [--prefix <dir>]\n       xtask dist [-
     keygen    make a release key pair: the secret key (encrypted with a password of 16 or more characters) goes to <file>,\n\
     \x20         the public key is printed as one line for crates/rustam-update/src/keys.txt\n\
     manifest  check the archives that dist wrote to <dir>, sign the manifest with the key and write <dir>/update.json\n\
-    \x20         (the password is asked, or comes from RUSTAM_RELEASE_KEY_PASSWORD)\n";
+    \x20         (the password is asked, or comes from RUSTAM_RELEASE_KEY_PASSWORD)\n\
+    publish   take the draft release v<V> on GitHub to a published one: download its archives into <dir>, sign (as manifest\n\
+    \x20         does), run the gate, upload update.json, publish; in that order, and a failing step stops there\n\
+    \x20         (default dir: target/publish/<V>; default repo: the one in feed.rs; the gate is run as PROGRAM <dir>)\n";
 
 /// The compile-time variables that tell a binary what it was built from (`rustam_proto::build::Build::own`).
 const BUILD_VARIABLES: [&str; 4] =
@@ -484,35 +495,216 @@ fn sign_update(request: &Request, password: &str, keys_text: &str, date: &str) -
     Ok((path, listed))
 }
 
-/// `xtask manifest --version V --dir DIR --key FILE [--notes-url URL] [--attaches-from A.B.C] [--base-url URL]`.
-fn manifest(args: &[String]) -> Result<(), String> {
-    let found = flags(args, &["version", "dir", "key", "notes-url", "attaches-from", "base-url"])?;
-    let version = required(&found, "version")?;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().map_err(|e| e.to_string())?;
-    let repository = || {
-        let source = fs::read_to_string(root.join(FEED_SOURCE)).map_err(|e| format!("{FEED_SOURCE}: {e}"))?;
-        repository_of(&source).ok_or_else(|| format!("{FEED_SOURCE}: no ADDRESS with /releases/latest/ in it"))
-    };
-    let request = Request {
-        dir: PathBuf::from(required(&found, "dir")?),
-        key: PathBuf::from(required(&found, "key")?),
-        notes_url: match found.get("notes-url") { Some(url) => url.clone(), None => format!("{}/releases/tag/v{version}", repository()?) },
-        base_url: match found.get("base-url") { Some(url) => url.clone(), None => format!("{}/releases/download/v{version}", repository()?) },
-        attaches_from: found.get("attaches-from").cloned(),
-        version,
-    };
-    let password = match std::env::var(PASSWORD_VARIABLE) {
-        Ok(password) => password,
-        Err(_) => rpassword::prompt_password("Password of the release key: ").map_err(|e| format!("the password could not be read: {e}"))?,
-    };
-    let keys = fs::read_to_string(root.join(KEYS_FILE)).map_err(|e| format!("{KEYS_FILE}: {e}"))?;
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
-    let (path, listed) = sign_update(&request, &password, &keys, &date_of(now))?;
+/// The root of this tree.
+fn source_root() -> Result<PathBuf, String> {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().map_err(|e| e.to_string())
+}
+
+/// The repository's address as `feed.rs` of the tree at `root` has it.
+fn repository(root: &Path) -> Result<String, String> {
+    let source = fs::read_to_string(root.join(FEED_SOURCE)).map_err(|e| format!("{FEED_SOURCE}: {e}"))?;
+    repository_of(&source).ok_or_else(|| format!("{FEED_SOURCE}: no ADDRESS with /releases/latest/ in it"))
+}
+
+/// The password of the release key: from `RUSTAM_RELEASE_KEY_PASSWORD`, or asked at the terminal.
+fn release_password() -> Result<String, String> {
+    match std::env::var(PASSWORD_VARIABLE) {
+        Ok(password) => Ok(password),
+        Err(_) => rpassword::prompt_password("Password of the release key: ").map_err(|e| format!("the password could not be read: {e}")),
+    }
+}
+
+fn unix_now() -> Result<u64, String> {
+    Ok(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs())
+}
+
+/// What `manifest` and `publish` tell about the signed file.
+fn print_signed(path: &Path, listed: Vec<Listed>) {
     println!("{}", path.display());
     for item in listed {
         println!("{}\n  url    {}\n  size   {}\n  sha256 {}", item.platform, item.url, item.size, item.sha256);
     }
+}
+
+/// `xtask manifest --version V --dir DIR --key FILE [--notes-url URL] [--attaches-from A.B.C] [--base-url URL]`.
+fn manifest(args: &[String]) -> Result<(), String> {
+    let found = flags(args, &["version", "dir", "key", "notes-url", "attaches-from", "base-url"])?;
+    let version = required(&found, "version")?;
+    let root = source_root()?;
+    let request = Request {
+        dir: PathBuf::from(required(&found, "dir")?),
+        key: PathBuf::from(required(&found, "key")?),
+        notes_url: match found.get("notes-url") { Some(url) => url.clone(), None => format!("{}/releases/tag/v{version}", repository(&root)?) },
+        base_url: match found.get("base-url") { Some(url) => url.clone(), None => format!("{}/releases/download/v{version}", repository(&root)?) },
+        attaches_from: found.get("attaches-from").cloned(),
+        version,
+    };
+    let password = release_password()?;
+    let keys = fs::read_to_string(root.join(KEYS_FILE)).map_err(|e| format!("{KEYS_FILE}: {e}"))?;
+    let (path, listed) = sign_update(&request, &password, &keys, &date_of(unix_now()?))?;
+    print_signed(&path, listed);
     Ok(())
+}
+
+/// The one way the code talks to GitHub: `gh <args>`, its stdout when it succeeds, else what it said. Tests give
+/// `publish_release` another one.
+type Gh<'a> = &'a dyn Fn(&[&str]) -> Result<String, String>;
+/// Runs the gate: `program`, the folder, the version; the exit code (-1 when a signal ended it).
+type Gate<'a> = &'a dyn Fn(&str, &Path, &str) -> Result<i32, String>;
+
+fn gh(args: &[&str]) -> Result<String, String> {
+    let shown = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    let out = Command::new("gh").args(args).output().map_err(|e| format!("gh {shown}: gh could not be started: {e}"))?;
+    if out.status.success() { return Ok(String::from_utf8_lossy(&out.stdout).into_owned()) }
+    Err(format!("gh {shown} failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()))
+}
+
+/// The program runs in `root`, gets the folder as its one argument and the version in `RUSTAM_GATE_VERSION`; its output
+/// goes straight through.
+fn run_gate(root: &Path, program: &str, dir: &Path, version: &str) -> Result<i32, String> {
+    let status = Command::new(program).arg(dir).current_dir(root).env("RUSTAM_GATE_VERSION", version).status().map_err(|e| format!("{program}: {e}"))?;
+    Ok(status.code().unwrap_or(-1))
+}
+
+/// What `xtask publish` is asked for, and what it signs with.
+struct Publish {
+    version: String,
+    /// `OWNER/NAME`
+    repo: String,
+    dir: PathBuf,
+    key: PathBuf,
+    attaches_from: Option<String>,
+    gate: Option<String>,
+    password: String,
+    /// The text of `keys.txt`.
+    keys: String,
+    date: String,
+}
+
+/// A file this command writes into its folder: what `gh release download` brings, and `update.json`.
+fn written_by_publish(name: &str, version: &str) -> bool {
+    name == "update.json" || name.starts_with(&format!("rustam-{version}-"))
+}
+
+/// Makes the folder ready to be downloaded into: not there, or empty, or holding only files this command wrote before
+/// (they are removed: `gh` does not overwrite, and the bytes must all be of this run). Anything else is refused, and
+/// the refusal names what is there.
+fn clear_publish_dir(dir: &Path, version: &str) -> Result<(), String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    let (mut ours, mut foreign) = (Vec::new(), Vec::new());
+    for entry in entries {
+        let path = entry.map_err(|e| format!("{}: {e}", dir.display()))?.path();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let is_file = fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?.is_file();
+        if is_file && written_by_publish(&name, version) { ours.push(path) } else { foreign.push(name) }
+    }
+    if !foreign.is_empty() {
+        foreign.sort();
+        return Err(format!("{} exists and holds what this command does not write ({}): nothing was downloaded; choose another --dir or clear it", dir.display(), foreign.join(", ")));
+    }
+    ours.sort();
+    for path in &ours { fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))? }
+    if !ours.is_empty() { eprintln!("xtask: {} had {} file(s) of an earlier publish; they are removed and downloaded again", dir.display(), ours.len()) }
+    Ok(())
+}
+
+/// The draft is there, is still a draft and has an archive of the version.
+fn check_draft(view: &str, version: &str) -> Result<(), String> {
+    let tag = format!("v{version}");
+    let value: serde_json::Value = serde_json::from_str(view).map_err(|e| format!("gh release view {tag}: its answer is not JSON: {e}"))?;
+    let is_draft = value.get("isDraft").and_then(|v| v.as_bool()).ok_or_else(|| format!("gh release view {tag}: \"isDraft\" is missing"))?;
+    if !is_draft { return Err(format!("{tag} is published already; a published release is never changed")) }
+    let prefix = format!("rustam-{version}-");
+    let has_archive = value.get("assets").and_then(|v| v.as_array()).is_some_and(|assets| {
+        assets.iter().filter_map(|a| a.get("name").and_then(|n| n.as_str())).any(|name| name.starts_with(&prefix) && name.ends_with(".tar.gz"))
+    });
+    if !has_archive { return Err(format!("the draft {tag} has no {prefix}*.tar.gz asset: the release workflow did not finish")) }
+    Ok(())
+}
+
+/// Takes the draft `v<version>` to a published release: sign, gate, upload, publish (see the top of this file). A
+/// failing step stops there, and its error says what is on GitHub.
+fn publish_release(request: &Publish, gh: Gh, gate: Gate) -> Result<(), String> {
+    let (version, repo) = (request.version.as_str(), request.repo.as_str());
+    let tag = format!("v{version}");
+    let dir = request.dir.to_string_lossy().into_owned();
+    // 1. the draft
+    let view = gh(&["release", "view", &tag, "--repo", repo, "--json", "isDraft,assets"]).map_err(|e| format!("there is no release {tag} to publish in {repo}: {e}"))?;
+    check_draft(&view, version)?;
+    // 2. the folder, made anew, and the archives into it
+    clear_publish_dir(&request.dir, version)?;
+    fs::create_dir_all(&request.dir).map_err(|e| format!("{}: {e}", request.dir.display()))?;
+    let pattern = format!("rustam-{version}-*");
+    gh(&["release", "download", &tag, "--repo", repo, "--dir", &dir, "--pattern", &pattern]).map_err(|e| format!("the download of {tag} failed: {e}\nOn GitHub: the draft is as it was; nothing was changed"))?;
+    // 3. sign: from here on the bytes that will be published are final
+    let sign = Request {
+        version: request.version.clone(),
+        dir: request.dir.clone(),
+        key: request.key.clone(),
+        notes_url: format!("https://github.com/{repo}/releases/tag/{tag}"),
+        attaches_from: request.attaches_from.clone(),
+        base_url: format!("https://github.com/{repo}/releases/download/{tag}"),
+    };
+    let (update, listed) = sign_update(&sign, &request.password, &request.keys, &request.date).map_err(|e| format!("signing failed: {e}\nOn GitHub: the draft is as it was; nothing was changed"))?;
+    print_signed(&update, listed);
+    // 4. the gate
+    match &request.gate {
+        Some(program) => match gate(program, &request.dir, version) {
+            Ok(0) => {}
+            Ok(code) => return Err(format!("the gate refused the release (exit {code}): nothing was uploaded")),
+            Err(e) => return Err(format!("the gate could not be run ({e}): nothing was uploaded")),
+        },
+        None => eprintln!("xtask: no --gate: the release goes out without a gate"),
+    }
+    // 5. upload (never over an asset that is there), then publish
+    let update_path = update.to_string_lossy().into_owned();
+    gh(&["release", "upload", &tag, &update_path, "--repo", repo])
+        .map_err(|e| format!("the upload of update.json failed: {e}\nOn GitHub now: the draft {tag} without update.json, still a draft; nothing is published"))?;
+    gh(&["release", "edit", &tag, "--repo", repo, "--draft=false", "--latest"]).map_err(|e| {
+        format!("publishing {tag} failed: {e}\nOn GitHub now: update.json is uploaded and the release is still a draft; publish it by hand: gh release edit {tag} --repo {repo} --draft=false --latest")
+    })?;
+    // 6.
+    println!("https://github.com/{repo}/releases/tag/{tag}");
+    println!("raise the version in Cargo.toml ([workspace.package]) to the next one, so developer builds sort above {version}");
+    Ok(())
+}
+
+/// `xtask publish --version V --key FILE [--gate PROGRAM] [--attaches-from A.B.C] [--repo OWNER/NAME] [--dir DIR]`.
+fn publish(args: &[String]) -> Result<(), String> {
+    let found = flags(args, &["version", "key", "gate", "attaches-from", "repo", "dir"])?;
+    let version = required(&found, "version")?;
+    if version.is_empty() || !version.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
+        return Err(format!("--version {version:?} is not a version (letters, digits, . and - only)"));
+    }
+    let root = source_root()?;
+    let repo = match found.get("repo") {
+        Some(repo) => repo.clone(),
+        None => repository(&root)?.strip_prefix("https://github.com/").map(str::to_string).ok_or("the repository of feed.rs is not on github.com: give --repo")?,
+    };
+    if repo.split('/').count() != 2 || repo.split('/').any(|part| part.is_empty() || part.contains(char::is_whitespace)) {
+        return Err(format!("--repo {repo:?} is not OWNER/NAME"));
+    }
+    let absolute = |p: PathBuf| if p.is_relative() { std::env::current_dir().map(|d| d.join(&p)).map_err(|e| e.to_string()) } else { Ok(p) };
+    let dir = match found.get("dir") {
+        Some(dir) => absolute(PathBuf::from(dir))?,
+        None => root.join("target/publish").join(&version),
+    };
+    let request = Publish {
+        key: absolute(PathBuf::from(required(&found, "key")?))?,
+        attaches_from: found.get("attaches-from").cloned(),
+        gate: found.get("gate").cloned(),
+        password: release_password()?,
+        keys: fs::read_to_string(root.join(KEYS_FILE)).map_err(|e| format!("{KEYS_FILE}: {e}"))?,
+        date: date_of(unix_now()?),
+        version,
+        repo,
+        dir,
+    };
+    publish_release(&request, &gh, &|program, dir, version| run_gate(&root, program, dir, version))
 }
 
 fn main() -> ExitCode {
@@ -522,10 +714,11 @@ fn main() -> ExitCode {
             print!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Some(name @ ("install" | "dist" | "keygen" | "manifest")) => match match name {
+        Some(name @ ("install" | "dist" | "keygen" | "manifest" | "publish")) => match match name {
             "dist" => dist(&args[1..]),
             "keygen" => keygen(&args[1..]),
             "manifest" => manifest(&args[1..]),
+            "publish" => publish(&args[1..]),
             _ => install(&args[1..]),
         } {
             Ok(()) => ExitCode::SUCCESS,
@@ -772,7 +965,12 @@ mod tests {
     /// A folder with one fake archive and its side file per platform; the numbers are the real ones of the bytes.
     fn release_dir(tmp: &Tmp, version: &str, platforms: &[&str]) -> PathBuf {
         let dir = tmp.0.join("release");
-        fs::create_dir_all(&dir).unwrap();
+        write_release(&dir, version, platforms);
+        dir
+    }
+
+    fn write_release(dir: &Path, version: &str, platforms: &[&str]) {
+        fs::create_dir_all(dir).unwrap();
         for platform in platforms {
             let file = format!("rustam-{version}-{platform}.tar.gz");
             fs::write(dir.join(&file), format!("archive bytes of {platform}")).unwrap();
@@ -780,7 +978,6 @@ mod tests {
             let side = serde_json::json!({ "platform": platform, "version": version, "file": file, "size": size, "sha256": sha256, "unpacked": size * 3 });
             fs::write(dir.join(format!("rustam-{version}-{platform}.json")), side.to_string()).unwrap();
         }
-        dir
     }
 
     fn request(dir: &Path, key: &Path) -> Request {
@@ -942,5 +1139,182 @@ mod tests {
         assert!(flags(&args(&["--other", "x"]), &["out"]).is_err());
         assert!(flags(&args(&["--out", "x", "--out", "y"]), &["out"]).is_err());
         assert!(flags(&args(&["x"]), &["out"]).is_err());
+    }
+
+    const DRAFT: &str = r#"{"isDraft":true,"assets":[{"name":"install.sh"},{"name":"rustam-9.9.9-p.tar.gz"},{"name":"rustam-9.9.9-p.json"}]}"#;
+
+    /// A `gh` that records every call and plays the answers; its download writes the release into the folder it is given.
+    struct FakeGh {
+        calls: std::cell::RefCell<Vec<String>>,
+        view: Result<String, String>,
+        upload: Result<String, String>,
+        edit: Result<String, String>,
+    }
+
+    impl FakeGh {
+        fn new() -> Self {
+            FakeGh { calls: Default::default(), view: Ok(DRAFT.into()), upload: Ok(String::new()), edit: Ok(String::new()) }
+        }
+        fn call(&self, args: &[&str]) -> Result<String, String> {
+            self.calls.borrow_mut().push(args.join(" "));
+            match &args[..2] {
+                ["release", "view"] => self.view.clone(),
+                ["release", "download"] => {
+                    let dir = args[args.iter().position(|a| *a == "--dir").unwrap() + 1];
+                    write_release(Path::new(dir), "9.9.9", &["p"]);
+                    Ok(String::new())
+                }
+                ["release", "upload"] => self.upload.clone(),
+                ["release", "edit"] => self.edit.clone(),
+                other => panic!("an unexpected gh call: {other:?}"),
+            }
+        }
+        fn verbs(&self) -> Vec<String> {
+            self.calls.borrow().iter().map(|c| c.split(' ').take(2).collect::<Vec<_>>().join(" ")).collect()
+        }
+    }
+
+    struct Stand {
+        tmp: Tmp,
+        request: Publish,
+    }
+
+    fn stand(tag: &str) -> Stand {
+        let tmp = Tmp::new(tag);
+        let (key, public) = make_key(&tmp.0, "release.key");
+        let request = Publish {
+            version: "9.9.9".into(),
+            repo: "O/R".into(),
+            dir: tmp.0.join("out"),
+            key,
+            attaches_from: Some("0.2.0".into()),
+            gate: None,
+            password: PASSWORD.into(),
+            keys: public,
+            date: "2026-12-01".into(),
+        };
+        Stand { tmp, request }
+    }
+
+    fn no_gate(_: &str, _: &Path, _: &str) -> Result<i32, String> {
+        panic!("no gate was asked for")
+    }
+
+    #[test]
+    fn a_draft_goes_out_signed_through_the_gate_in_this_order() {
+        let mut stand = stand("publish-good");
+        stand.request.gate = Some("./the-gate".into());
+        let dir = stand.request.dir.clone();
+        let fake = FakeGh::new();
+        let gate_calls = std::cell::RefCell::new(Vec::new());
+        publish_release(&stand.request, &|a| fake.call(a), &|program, folder, version| {
+            // the bytes are final by the time the gate looks
+            assert!(folder.join("update.json").exists());
+            gate_calls.borrow_mut().push((program.to_string(), folder.to_path_buf(), version.to_string()));
+            Ok(0)
+        })
+        .unwrap();
+        let d = dir.display();
+        assert_eq!(
+            *fake.calls.borrow(),
+            [
+                "release view v9.9.9 --repo O/R --json isDraft,assets".to_string(),
+                format!("release download v9.9.9 --repo O/R --dir {d} --pattern rustam-9.9.9-*"),
+                format!("release upload v9.9.9 {d}/update.json --repo O/R"),
+                "release edit v9.9.9 --repo O/R --draft=false --latest".to_string(),
+            ]
+        );
+        assert_eq!(*gate_calls.borrow(), [("./the-gate".to_string(), dir.clone(), "9.9.9".to_string())]);
+        let file: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("update.json")).unwrap()).unwrap();
+        let text = file["manifest"].as_str().unwrap();
+        let signature = minisign_verify::Signature::decode(file["signature"].as_str().unwrap()).unwrap();
+        minisign_verify::PublicKey::from_base64(&stand.request.keys).unwrap().verify(text.as_bytes(), &signature, false).unwrap();
+        let manifest: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(manifest["notes_url"], "https://github.com/O/R/releases/tag/v9.9.9");
+        assert_eq!(manifest["artifacts"]["p"]["url"], "https://github.com/O/R/releases/download/v9.9.9/rustam-9.9.9-p.tar.gz");
+        assert_eq!(manifest["attaches_sessions_from"], "0.2.0");
+    }
+
+    #[test]
+    fn a_release_that_is_published_missing_or_without_an_archive_is_refused_before_a_download() {
+        let stand = stand("publish-refused");
+        let run = |fake: &FakeGh| publish_release(&stand.request, &|a| fake.call(a), &no_gate).unwrap_err();
+        let mut fake = FakeGh::new();
+        fake.view = Ok(r#"{"isDraft":false,"assets":[{"name":"rustam-9.9.9-p.tar.gz"}]}"#.into());
+        assert!(run(&fake).contains("v9.9.9 is published already; a published release is never changed"));
+        assert_eq!(fake.verbs(), ["release view"]);
+        let mut fake = FakeGh::new();
+        fake.view = Err("release not found".into());
+        assert!(run(&fake).contains("release not found"));
+        assert_eq!(fake.verbs(), ["release view"]);
+        let mut fake = FakeGh::new();
+        fake.view = Ok(r#"{"isDraft":true,"assets":[{"name":"install.sh"},{"name":"rustam-9.9.8-p.tar.gz"},{"name":"rustam-9.9.9-p.json"}]}"#.into());
+        assert!(run(&fake).contains("no rustam-9.9.9-*.tar.gz asset"));
+        assert_eq!(fake.verbs(), ["release view"]);
+        assert!(!stand.request.dir.exists());
+    }
+
+    #[test]
+    fn a_gate_that_refuses_stops_before_the_upload_and_leaves_the_folder() {
+        let mut stand = stand("publish-gate");
+        stand.request.gate = Some("gate".into());
+        let fake = FakeGh::new();
+        let error = publish_release(&stand.request, &|a| fake.call(a), &|_, _, _| Ok(3)).unwrap_err();
+        assert!(error.contains("the gate refused the release (exit 3): nothing was uploaded"), "{error}");
+        assert_eq!(fake.verbs(), ["release view", "release download"]);
+        assert!(stand.request.dir.join("update.json").exists());
+        // a gate that cannot start is a refusal too
+        let fake = FakeGh::new();
+        let error = publish_release(&stand.request, &|a| fake.call(a), &|_, _, _| Err("no such program".into())).unwrap_err();
+        assert!(error.contains("no such program") && error.contains("nothing was uploaded"), "{error}");
+        assert_eq!(fake.verbs(), ["release view", "release download"]);
+    }
+
+    #[test]
+    fn a_failed_upload_or_publish_says_what_is_on_github() {
+        let stand = stand("publish-late");
+        let mut fake = FakeGh::new();
+        fake.upload = Err("network down".into());
+        let error = publish_release(&stand.request, &|a| fake.call(a), &no_gate).unwrap_err();
+        assert!(error.contains("network down") && error.contains("without update.json, still a draft"), "{error}");
+        assert_eq!(fake.verbs(), ["release view", "release download", "release upload"]);
+        // the folder holds only what the command wrote, so it is ready again
+        let mut fake = FakeGh::new();
+        fake.edit = Err("forbidden".into());
+        let error = publish_release(&stand.request, &|a| fake.call(a), &no_gate).unwrap_err();
+        assert!(error.contains("update.json is uploaded and the release is still a draft") && error.contains("forbidden"), "{error}");
+        assert_eq!(fake.verbs(), ["release view", "release download", "release upload", "release edit"]);
+    }
+
+    #[test]
+    fn a_wrong_key_password_uploads_nothing() {
+        let mut stand = stand("publish-password");
+        stand.request.password = "a wrong password, long enough".into();
+        let fake = FakeGh::new();
+        let error = publish_release(&stand.request, &|a| fake.call(a), &no_gate).unwrap_err();
+        assert!(error.contains("Wrong password"), "{error}");
+        assert_eq!(fake.verbs(), ["release view", "release download"]);
+        assert!(!stand.request.dir.join("update.json").exists());
+    }
+
+    #[test]
+    fn a_folder_with_a_foreign_file_is_refused_and_one_of_this_command_is_made_anew() {
+        let stand = stand("publish-dir");
+        fs::create_dir_all(&stand.request.dir).unwrap();
+        fs::write(stand.request.dir.join("notes.txt"), "mine").unwrap();
+        fs::write(stand.request.dir.join("rustam-9.9.9-old.json"), "{}").unwrap();
+        let fake = FakeGh::new();
+        let error = publish_release(&stand.request, &|a| fake.call(a), &no_gate).unwrap_err();
+        assert!(error.contains("notes.txt") && error.contains("nothing was downloaded"), "{error}");
+        assert_eq!(fake.verbs(), ["release view"]);
+        assert!(stand.request.dir.join("rustam-9.9.9-old.json").exists(), "nothing is removed from a refused folder");
+        // a folder that holds only what an earlier run wrote is cleared and filled again
+        fs::remove_file(stand.request.dir.join("notes.txt")).unwrap();
+        fs::write(stand.request.dir.join("update.json"), "stale").unwrap();
+        let fake = FakeGh::new();
+        publish_release(&stand.request, &|a| fake.call(a), &no_gate).unwrap();
+        assert!(!stand.request.dir.join("rustam-9.9.9-old.json").exists());
+        assert_ne!(fs::read_to_string(stand.request.dir.join("update.json")).unwrap(), "stale");
+        assert_eq!(stand.tmp.0.join("out"), stand.request.dir);
     }
 }
