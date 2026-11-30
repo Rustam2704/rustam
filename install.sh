@@ -65,8 +65,10 @@ MISSING=$(ldd "$WORK/package/rustam" 2>/dev/null | awk '/not found/ { print $1 }
 
 "$WORK/package/rustam-ctl" install "$WORK/package"
 
+# Where the installer linked the programs: $XDG_BIN_HOME when it names a folder, else ~/.local/bin.
+case "${XDG_BIN_HOME:-}" in /*) BIN=$XDG_BIN_HOME ;; *) BIN=$HOME/.local/bin ;; esac
 case ":$PATH:" in
-  *":$HOME/.local/bin:"*) ;;
-  *) say "note: $HOME/.local/bin is not in PATH; the launcher entry works without it, the commands rustam and rustam-ctl need it" ;;
+  *":$BIN:"*) ;;
+  *) say "note: $BIN is not in PATH; the launcher entry works without it, the commands rustam and rustam-ctl need it" ;;
 esac
-say "done: start «rustam» from your application launcher, or run $HOME/.local/bin/rustam"
+say "done: start «rustam» from your application launcher, or run $BIN/rustam"
