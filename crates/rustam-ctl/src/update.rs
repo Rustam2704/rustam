@@ -76,13 +76,20 @@ pub fn check_only(setup: &Setup<'_>, check: &Check, platform: &str, out: &mut im
     0
 }
 
-/// Takes the lock of the update: one at a time, `Ok(None)` when another holds it. Held while the file is open.
-fn one_at_a_time(cache: &Path) -> Result<Option<File>, String> {
+/// The lock of the update while it is held. Let go by saying so and not by closing the file alone (see
+/// `rustam_update::layout::Lock`: a program being started on another thread holds a copy of the descriptor for a moment).
+struct OneAtATime(File);
+impl Drop for OneAtATime {
+    fn drop(&mut self) { let _ = self.0.unlock(); }
+}
+
+/// Takes the lock of the update: one at a time, `Ok(None)` when another holds it.
+fn one_at_a_time(cache: &Path) -> Result<Option<OneAtATime>, String> {
     fs::create_dir_all(cache).map_err(|e| format!("{}: {e}", cache.display()))?;
     let path = cache.join("lock");
     let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(OneAtATime(file))),
         Err(fs::TryLockError::WouldBlock) => Ok(None),
         Err(fs::TryLockError::Error(e)) => Err(format!("{}: locking: {e}", path.display())),
     }

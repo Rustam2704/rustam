@@ -112,7 +112,15 @@ impl Dirs {
 
 /// The lock on the install: held while the file is open.
 #[derive(Debug)]
-pub struct Lock(#[allow(dead_code)] File);
+pub struct Lock(File);
+
+/// The lock is let go by saying so, not by closing the file alone: a `flock` belongs to the open file, and a program
+/// this process is starting on another thread holds a copy of every descriptor between its fork and its exec — closing
+/// ours would leave the lock held for that moment, and whoever asked for it next was told it is taken (two tests that
+/// take a lock right after another let it go failed one run in ten, 30.11).
+impl Drop for Lock {
+    fn drop(&mut self) { let _ = self.0.unlock(); }
+}
 
 impl Lock {
     fn open(dirs: &Dirs) -> io::Result<File> {
@@ -455,10 +463,13 @@ impl Hold {
     /// Removes the hold file while the lock is still held and then lets it go. Only under the layout lock (so nobody
     /// can be taking a hold of the same build in between): for a build that was discarded.
     pub fn forget(self, _lock: &Lock) -> io::Result<()> {
-        fs::remove_file(&self.path).map_err(|e| wrap(&self.path, "removing", e))?;
-        drop(self.file);
-        Ok(())
+        fs::remove_file(&self.path).map_err(|e| wrap(&self.path, "removing", e))
     }
+}
+
+/// Let go by saying so, as [`Lock`] is and for the same reason.
+impl Drop for Hold {
+    fn drop(&mut self) { let _ = self.file.unlock(); }
 }
 
 /// Takes the hold of build `id` (the file is made when missing). Call it under the layout lock and before `add`.
@@ -496,7 +507,7 @@ fn held_ids(versions: &Path) -> io::Result<BTreeSet<String>> {
             Err(e) => return Err(wrap(&path, "opening the hold file", e)),
         };
         match file.try_lock() {
-            Ok(()) => fs::remove_file(&path).map_err(|e| wrap(&path, "removing", e))?,
+            Ok(()) => { fs::remove_file(&path).map_err(|e| wrap(&path, "removing", e))?; let _ = file.unlock(); }
             Err(fs::TryLockError::WouldBlock) => { held.insert(id.to_string()); }
             Err(fs::TryLockError::Error(e)) => return Err(wrap(&path, "locking", e)),
         }
