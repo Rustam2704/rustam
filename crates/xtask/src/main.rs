@@ -172,6 +172,14 @@ fn release_identity(root: &Path) -> Result<Vec<(&'static str, String)>, String> 
     Ok(told)
 }
 
+/// A release's version is three numbers, `a.b.c`, each without a leading zero: what the program accepts in a signed
+/// list (`rustam_update::feed`). Anything else would be signed and then refused by every installed copy.
+fn release_version(version: &str) -> Result<(), String> {
+    let parts: Vec<&str> = version.split('.').collect();
+    let number = |part: &&str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) && (part.len() == 1 || !part.starts_with('0'));
+    if parts.len() == 3 && parts.iter().all(number) { Ok(()) } else { Err(format!("{version:?} is not a release version (three numbers, a.b.c, no leading zeros)")) }
+}
+
 /// `[workspace.package] version` of the root `Cargo.toml`'s text.
 fn workspace_version(manifest: &str) -> Option<String> {
     let table: toml::Table = manifest.parse().ok()?;
@@ -589,6 +597,7 @@ fn print_signed(path: &Path, listed: Vec<Listed>) {
 fn manifest(args: &[String]) -> Result<(), String> {
     let found = flags(args, &["version", "dir", "key", "notes-url", "attaches-from", "base-url"])?;
     let version = required(&found, "version")?;
+    release_version(&version)?;
     let root = source_root()?;
     let request = Request {
         dir: PathBuf::from(required(&found, "dir")?),
@@ -744,6 +753,7 @@ fn publish_release(request: &Publish, gh: Gh, gate: Gate) -> Result<(), String> 
 fn publish(args: &[String]) -> Result<(), String> {
     let found = flags(args, &["version", "key", "gate", "attaches-from", "repo", "dir"])?;
     let version = required(&found, "version")?;
+    release_version(&version)?;
     if version.is_empty() || !version.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-') {
         return Err(format!("--version {version:?} is not a version (letters, digits, . and - only)"));
     }

@@ -59,7 +59,7 @@ pub fn platform() -> &'static str {
 /// One GET. The network implements it in the program; tests implement it in memory.
 pub trait Transport {
     /// Calls `sink` with the body's bytes as they come; more than `limit` bytes is [`Trouble::TooBig`]. The whole call
-    /// (connecting, the answer, every byte of the body) may take `within` and no longer: later is `Offline("timed out")`.
+    /// (connecting, the answer, every byte of the body) may take `within` and no longer: later is `Slow`.
     fn get(&self, url: &str, limit: u64, within: Duration, sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> Result<(), Trouble>;
 }
 
@@ -68,6 +68,8 @@ pub trait Transport {
 pub enum Trouble {
     /// No route, no name, timed out.
     Offline(String),
+    /// The whole call did not finish within its time although bytes kept coming: the line is too slow for it.
+    Slow,
     /// An HTTP status.
     Refused(u16),
     /// The TLS handshake or the certificate.
@@ -81,6 +83,7 @@ impl Trouble {
     pub fn text(&self) -> String {
         match self {
             Trouble::Offline(why) => format!("No connection ({why})"),
+            Trouble::Slow => "The connection is too slow: the answer did not finish in its time".to_string(),
             Trouble::Refused(status) => format!("GitHub answered {status}"),
             Trouble::Untrusted(why) => format!("The connection is not trusted ({why})"),
             Trouble::TooBig => "The update list is larger than it should be".to_string(),
@@ -572,6 +575,7 @@ mod tests {
             Trouble::Refused(404),
             Trouble::Untrusted("certificate".into()),
             Trouble::TooBig,
+            Trouble::Slow,
             Trouble::Other("odd".into()),
         ] {
             let got = check(&Memory(Err(trouble.clone())), HTTPS, &[&key.public], &own("0.2.0"), "p");

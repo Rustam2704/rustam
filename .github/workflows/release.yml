@@ -14,6 +14,7 @@ on:
   push:
     branches: ['release/**']
 
+# The actions are named by commit, not by a tag that can be moved.
 # No job may write to the repository except the last one, which makes the draft. The jobs that compile and test run
 # every dependency's build script: they get a read-only token, and the checkout does not leave it on disk.
 permissions:
@@ -29,7 +30,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: System packages
@@ -59,7 +60,7 @@ jobs:
     steps:
       - name: System packages
         run: apt-get update && apt-get install -y --no-install-recommends $BUILD_PACKAGES
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: The checkout is this job's own (git refuses a folder owned by another user)
@@ -75,7 +76,7 @@ jobs:
           mkdir unpacked && tar -xzf dist-out/*.tar.gz -C unpacked
           ./unpacked/rustam-ctl --version
           ./unpacked/rustam --version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.platform }}
           path: dist-out/*
@@ -89,10 +90,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: out
           merge-multiple: true

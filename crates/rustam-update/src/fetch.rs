@@ -50,9 +50,12 @@ const STREAM_SLACK: u64 = 1 << 20;
 /// The new build's `rustam-ctl --version` must be through within this.
 const START_BOUND: Duration = Duration::from_secs(10);
 /// The whole download may take this much plus the time `size` needs at [`SLOWEST`].
-const DOWNLOAD_BASE: Duration = Duration::from_secs(60);
-/// Bytes per second: a line slower than this does not finish an archive in time.
-const SLOWEST: u64 = 20 * 1024;
+const DOWNLOAD_BASE: Duration = Duration::from_secs(120);
+/// Bytes per second: a line slower than this does not finish an archive in time (32 kbit/s; a 14 MiB archive may
+/// take an hour). The ceiling is there so that a peer who drips bytes cannot hold a download for days; it must not
+/// cut a slow but honest line — at 20 KiB/s a 100 kbit/s line was cut at two thirds every time (second security
+/// critic, 30.11). The rule between two bytes (30 s) stays the transport's.
+const SLOWEST: u64 = 4 * 1024;
 
 /// Where `fetch` is, for a progress bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +97,7 @@ impl FetchError {
             FetchError::Transport(Trouble::TooBig) => "The download is larger than the update list says".to_string(),
             FetchError::Transport(Trouble::Refused(status)) => format!("The download was refused ({status})"),
             FetchError::Transport(Trouble::Other(why)) => format!("The download failed ({why})"),
+            FetchError::Transport(Trouble::Slow) => "The download was too slow to finish in its time; nothing was installed".to_string(),
             FetchError::Transport(trouble) => trouble.text(),
             FetchError::WrongSize { expected, got } => {
                 format!("The download is {got} bytes, the update list says {expected}")
@@ -976,6 +980,7 @@ mod tests {
             FetchError::Transport(Trouble::Refused(404)),
             FetchError::Transport(Trouble::Untrusted("certificate".into())),
             FetchError::Transport(Trouble::TooBig),
+            FetchError::Transport(Trouble::Slow),
             FetchError::Transport(Trouble::Other("odd".into())),
             FetchError::WrongSize { expected: 5, got: 3 },
             FetchError::WrongHash,
@@ -1237,10 +1242,12 @@ mod tests {
     }
 
     #[test]
-    fn the_whole_download_gets_a_minute_and_the_time_the_size_needs_at_20_kib_a_second() {
-        assert_eq!(download_budget(0), Duration::from_secs(60));
-        assert_eq!(download_budget(20 * 1024 * 100), Duration::from_secs(160));
-        assert!(download_budget(14 << 20) < Duration::from_secs(14 * 60));
+    fn the_whole_download_gets_two_minutes_and_the_time_the_size_needs_at_4_kib_a_second() {
+        assert_eq!(download_budget(0), Duration::from_secs(120));
+        assert_eq!(download_budget(4 * 1024 * 100), Duration::from_secs(220));
+        // a 14 MiB archive: a 100 kbit/s line (12 KiB/s, 20 minutes) is inside it, and it ends within about an hour
+        let archive = download_budget(14 << 20);
+        assert!(archive > Duration::from_secs(30 * 60) && archive < Duration::from_secs(65 * 60), "{archive:?}");
         struct Asks(std::cell::Cell<Option<Duration>>);
         impl Transport for Asks {
             fn get(&self, _url: &str, _limit: u64, within: Duration, _sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> {
@@ -1250,11 +1257,11 @@ mod tests {
         }
         let stand = stand("budget");
         let mut release = release_of("0.3.0", &[0; 10], &[]);
-        release.artifact.size = 20 * 1024 * 50;
+        release.artifact.size = 4 * 1024 * 50;
         let asks = Asks(std::cell::Cell::new(None));
         let lock = UpdateLock::acquire(&stand.cache).unwrap();
         let got = fetch(&asks, &release, &stand.dirs, &stand.cache, &lock, &mut |_| {});
         assert!(got.is_err());
-        assert_eq!(asks.0.get(), Some(Duration::from_secs(110)));
+        assert_eq!(asks.0.get(), Some(Duration::from_secs(170)));
     }
 }

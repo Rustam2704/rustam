@@ -93,7 +93,7 @@ fn trouble_of(error: &ureq::Error) -> Trouble {
     use ureq::Error::*;
     match error {
         StatusCode(status) => Trouble::Refused(*status),
-        Timeout(ureq::Timeout::Global) => offline("timed out"),
+        Timeout(ureq::Timeout::Global) => Trouble::Slow,
         Timeout(_)| HostNotFound | ConnectionFailed | BodyStalled => offline(error),
         BodyExceedsLimit(_) => Trouble::TooBig,
         Io(error) => io_trouble(error),
@@ -265,7 +265,7 @@ mod tests {
         let started = std::time::Instant::now();
         let net = plain(READ_GAP).capped(Duration::from_millis(1500));
         let (result, _) = collect(&net, &format!("http://127.0.0.1:{port}/feed"), 65536);
-        assert_eq!(result, Err(Trouble::Offline("timed out".into())));
+        assert_eq!(result, Err(Trouble::Slow));
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
         // and the caller's own budget counts when it is the shorter
         let net = plain(READ_GAP);
@@ -273,7 +273,7 @@ mod tests {
         let started = std::time::Instant::now();
         let mut ignore = |_: &[u8]| Ok(());
         let result = net.get(&format!("http://127.0.0.1:{silent}/"), 10, Duration::from_millis(400), &mut ignore);
-        assert!(matches!(result, Err(Trouble::Offline(_))), "{result:?}");
+        assert!(matches!(result, Err(Trouble::Slow | Trouble::Offline(_))), "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
