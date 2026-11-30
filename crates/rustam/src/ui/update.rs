@@ -183,7 +183,12 @@ impl Update {
         let previous = { let dirs = dirs.clone(); Arc::new(move || {
             let dirs = dirs.as_ref()?;
             let id = layout::previous(dirs)?;
-            let label = layout::build_of(dirs, &id).map_or_else(|| id.clone(), |build| build.label());
+            // Two developer builds of one commit read the same (`0.1.0-dev (abc1234, …)`): the previous one is then told
+            // by its own name, or "Go back to" would name the build that runs.
+            let label = match layout::build_of(dirs, &id).map(|build| build.label()) {
+                Some(label) if label != Build::own().label() => label,
+                _ => id.clone(),
+            };
             Some((id, label))
         }) };
         let check = Arc::new(move || {
