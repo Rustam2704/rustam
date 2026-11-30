@@ -27,6 +27,8 @@ enum Command {
     /// `source` is a file path or `-` (stdin); without `session` the session is `RUSTAM_SESSION`.
     Report { source: String, session: Option<String> },
     PluginDir,
+    /// Prints the platform key of this build (the name an update archive carries).
+    Platform,
     /// Writes `BUILD.json` for the files in `dir`.
     Package { dir: PathBuf },
     /// `dir` is the package (default: the directory of this program); `prefix` replaces the user's own folders.
@@ -88,6 +90,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
         "ask" => source_and_session("ask", rest).map(|(source, session)| Command::Ask { source, session }),
         "report" => source_and_session("report", rest).map(|(source, session)| Command::Report { source, session }),
         "plugin-dir" if rest.is_empty() => Ok(Command::PluginDir),
+        "platform" if rest.is_empty() => Ok(Command::Platform),
         "package" if rest.len() == 1 && !rest[0].is_empty() && !rest[0].starts_with('-') => Ok(Command::Package { dir: rest[0].clone().into() }),
         "install" => {
             let (mut dir, mut prefix) = (None, None);
@@ -163,7 +166,7 @@ pub(crate) mod exit {
 }
 
 fn help_text() -> String {
-    let mut text = format!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n               start a session and attach to it; prints the session id on stdout\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code {} if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  paste ID TEXT   put TEXT into Claude Code's input box of the session (refused when the box is not on screen)\n  ask FILE|- [--session ID]   give the owner a set of questions (JSON from FILE or stdin) in the window;\n                              the session is $RUSTAM_SESSION without --session; prints the set id on stdout\n  report FILE|- [--session ID]   show the owner a report (JSON from FILE or stdin) in the window's Reports panel;\n                                 the session is $RUSTAM_SESSION without --session; prints the report id on stdout\n  update   download the newest release, install it and restart the window on it\n  update --check   only tell whether a newer release exists\n  update --back   make the previous build the running one again\n  plugin-dir   create the Claude Code plugin and print its directory\n  --version, -V   print the version and the commit this program was built from\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n\nExit codes:\n  0      done (attach: also when the session ended or another terminal took the view)\n",
+    let mut text = format!("rustam-ctl — manage Rustam sessions\n\nCommands:\n  run [--name NAME] [--project DIR] [--detach] [--nested] [--plugin-dir DIR]... -- PROGRAM [ARGS...]\n               start a session and attach to it; prints the session id on stdout\n  attach [--resize] [--no-take] [--nested] ID   (--resize: join as the view from a terminal of another size;\n                                                 --no-take: exit with code {} if the view is taken;\n                                                 --nested: allow inside a rustam session)\n  ls [--json]\n  end ID [--all]\n  paste ID TEXT   put TEXT into Claude Code's input box of the session (refused when the box is not on screen)\n  ask FILE|- [--session ID]   give the owner a set of questions (JSON from FILE or stdin) in the window;\n                              the session is $RUSTAM_SESSION without --session; prints the set id on stdout\n  report FILE|- [--session ID]   show the owner a report (JSON from FILE or stdin) in the window's Reports panel;\n                                 the session is $RUSTAM_SESSION without --session; prints the report id on stdout\n  update   download the newest release, install it and restart the window on it\n  update --check   only tell whether a newer release exists\n  update --back   make the previous build the running one again\n  plugin-dir   create the Claude Code plugin and print its directory\n  platform   print the platform name of this build (as in rustam-<version>-<platform>.tar.gz)\n  --version, -V   print the version and the commit this program was built from\n  event NAME   hook handler of the plugin (reads the event JSON on stdin)\n\nExit codes:\n  0      done (attach: also when the session ended or another terminal took the view)\n",
         exit::BUSY);
     for (code, meaning) in exit::LIST { text.push_str(&format!("  {code:<6} {meaning}\n")) }
     text.push_str("  128+N  attach stopped by signal N (SIGHUP and SIGTERM leave the session running and give 0)\n");
@@ -284,6 +287,7 @@ fn execute(command: Command) -> Result<i32, String> {
             ask_command(&source, session, &|key| env::var_os(key), &mut std::io::stdin(), &mut std::io::stdout(), std::time::SystemTime::now()),
         Command::Report { source, session } =>
             report_command(&source, session, &|key| env::var_os(key), &mut std::io::stdin(), &mut std::io::stdout(), std::time::SystemTime::now()),
+        Command::Platform => { println!("{}", rustam_update::feed::platform()); Ok(0) }
         Command::PluginDir => { println!("{}", plugin::plugin_dir()?.display()); Ok(0) }
         Command::Package { dir } => install::package(&dir, &mut std::io::stdout()).map(|()| 0),
         Command::Update(mode) => update::command(mode),
@@ -339,6 +343,9 @@ mod tests {
         assert_eq!(parse(&args(&["ls", "--json"])), Ok(Command::Ls { json: true }));
         assert_eq!(parse(&args(&["end", "abc123def456", "--all"])), Ok(Command::End { id: "abc123def456".into(), all: true }));
         assert_eq!(parse(&args(&["plugin-dir"])), Ok(Command::PluginDir));
+        assert_eq!(parse(&args(&["platform"])), Ok(Command::Platform));
+        assert!(parse(&args(&["platform", "x"])).is_err());
+        assert!(help_text().contains("  platform   print the platform name"));
         assert_eq!(parse(&args(&["package", "/p"])), Ok(Command::Package { dir: "/p".into() }));
         assert!(parse(&args(&["package"])).is_err());
         assert!(parse(&args(&["package", "a", "b"])).is_err());
