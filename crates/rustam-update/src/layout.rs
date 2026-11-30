@@ -30,6 +30,8 @@ use std::path::{Component, Path, PathBuf};
 pub const BINARIES: [&str; 4] = ["rustam", "rustam-ctl", "rustam-session", "rustam-work"];
 
 const MANIFEST: &str = "BUILD.json";
+/// No `BUILD.json` is bigger than this.
+const MANIFEST_LIMIT: u64 = 1 << 20;
 const SCHEMA: u32 = 1;
 const TEMP: &str = ".tmp-";
 
@@ -73,15 +75,23 @@ pub struct Dirs {
 
 impl Dirs {
     /// `$XDG_DATA_HOME` when it is an absolute path, else `$HOME/.local/share`; bin is `$XDG_BIN_HOME` when it is an
-    /// absolute path, else `$HOME/.local/bin`. A stand that gives the window its own data folder gives it its own bin
-    /// folder the same way: without that the stand's window would point the user's own links at the stand's build.
+    /// absolute path, else `$HOME/.local/bin`. A data folder that is not the default one with no bin folder named is
+    /// an error (`Unsupported`): a stand that gives the window its own data folder would otherwise point the user's
+    /// own links at the stand's build.
     pub fn from_env(lookup: &dyn Fn(&str) -> Option<OsString>) -> io::Result<Dirs> {
         let home = lookup("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "HOME is not set to an absolute path, so the install folders cannot be found")
         })?;
-        let data = lookup("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/share"));
-        let bin = lookup("XDG_BIN_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/bin"));
-        Ok(Dirs { data, bin })
+        let default_data = home.join(".local/share");
+        let data = lookup("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| default_data.clone());
+        let bin = lookup("XDG_BIN_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+        // A data folder of its own without a bin folder of its own is a stand (or a user who moved the one and not the
+        // other): the links in `~/.local/bin` are then not this install's to point, and nothing here guesses.
+        if bin.is_none() && data != default_data {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, format!(
+                "XDG_DATA_HOME names {} and XDG_BIN_HOME is not set: the folder of the program links cannot be told (set XDG_BIN_HOME, or install with --prefix)", data.display())));
+        }
+        Ok(Dirs { data, bin: bin.unwrap_or_else(|| home.join(".local/bin")) })
     }
 
     /// `<prefix>/share` and `<prefix>/bin`: tests, `--prefix`.
@@ -209,12 +219,14 @@ pub struct Package {
     pub id: String,
 }
 
-/// A path of a package: one of the programs, or something under `share/`; no empty, `.` or `..` component.
+/// A path of a package: one of the programs, the desktop entry, or an icon of the hicolor theme. Nothing else: what is
+/// under `share/` is copied into the user's data folder (`make_true`), where the install itself (`rustam/current`),
+/// services of the bus and units of systemd also live — a package names none of those.
 fn path_ok(path: &str) -> bool {
-    if path.is_empty() || path.starts_with('/') { return false }
-    let parts: Vec<&str> = path.split('/').collect();
-    if parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") { return false }
-    (parts.len() == 1 && BINARIES.contains(&path)) || (parts.len() > 1 && parts[0] == "share")
+    if BINARIES.contains(&path) || path == "share/applications/rustam.desktop" { return true }
+    let Some(size) = path.strip_prefix("share/icons/hicolor/").and_then(|rest| rest.strip_suffix("/apps/rustam.png")) else { return false };
+    let number = |text: &str| !text.is_empty() && text.len() <= 4 && text.bytes().all(|b| b.is_ascii_digit());
+    size.split_once('x').is_some_and(|(w, h)| number(w) && w == h)
 }
 
 /// Every file (relative path) and directory under `dir`, links and other non-regular things as errors that name them.
@@ -260,6 +272,8 @@ fn check_dirs(dir: &Path, listed: &[&str], found: &BTreeSet<String>) -> io::Resu
 
 fn id_of(build: &Build, files: &[FileEntry]) -> io::Result<String> {
     check_id(&build.version)?;
+    // a release's id is its version: one spelled like a developer id would take that build's directory name
+    if build.version.contains("-dev") { return Err(io::Error::new(io::ErrorKind::InvalidData, format!("the version {:?} is spelled like a developer build's id", build.version))) }
     let id = if build.release {
         build.version.clone()
     } else {
@@ -305,7 +319,7 @@ impl Package {
         let mut previous: Option<&str> = None;
         for file in &manifest.files {
             if !path_ok(&file.path) {
-                return Err(bad(&manifest_path, format!("the path {:?} is not allowed (expected one of the four programs or a relative path under share/)", file.path)));
+                return Err(bad(&manifest_path, format!("the path {:?} is not allowed (expected one of the four programs, share/applications/rustam.desktop or share/icons/hicolor/<N>x<N>/apps/rustam.png)", file.path)));
             }
             if previous.is_some_and(|p| p >= file.path.as_str()) {
                 return Err(bad(&manifest_path, format!("the files are not sorted by path, or {:?} is listed twice", file.path)));
@@ -340,6 +354,8 @@ impl Package {
     fn read_manifest(path: &Path) -> io::Result<Manifest> {
         let meta = fs::symlink_metadata(path).map_err(|e| wrap(path, "reading", e))?;
         if !meta.is_file() { return Err(bad(path, "expected a regular file")) }
+        // the list of a few dozen files; a file far bigger than that is not one
+        if meta.len() > MANIFEST_LIMIT { return Err(bad(path, format!("expected at most {MANIFEST_LIMIT} bytes, found {}", meta.len()))) }
         let text = fs::read(path).map_err(|e| wrap(path, "reading", e))?;
         let manifest: Manifest = serde_json::from_slice(&text).map_err(|e| bad(path, format!("not a valid BUILD.json: {e}")))?;
         if manifest.schema != SCHEMA { return Err(bad(path, format!("expected schema {SCHEMA}, found {}", manifest.schema))) }
@@ -511,6 +527,7 @@ pub fn make_true(dirs: &Dirs, _lock: &Lock) -> io::Result<Vec<Step>> {
         if changed { point(&link, &want)? }
         steps.push(Step { path: link, changed });
     }
+    if steps.iter().any(|step| step.changed) { sync_dir(&dirs.bin)? }
     // (3) the copies of share/
     let bin_text = dirs.bin.to_string_lossy().into_owned();
     for file in package.files.iter().filter(|f| f.path.starts_with("share/")) {

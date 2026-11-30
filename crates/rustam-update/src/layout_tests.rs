@@ -81,6 +81,13 @@ fn open_refuses_a_directory_that_differs_from_its_list() {
     let dir = case("dotdot");
     edit_manifest(&dir, |v| v["files"][4]["path"] = "share/../rustam".into());
     refused(&dir, "share/../rustam");
+    // only the desktop entry and the hicolor icons go out of a package: nothing reaches the install's own links, the
+    // services of the bus or the units of systemd
+    for elsewhere in ["share/rustam/current", "share/dbus-1/services/x.service", "share/systemd/user/x.service", "share/icons/hicolor/48x48/apps/other.png", "share/icons/hicolor/48x32/apps/rustam.png", "share/applications/other.desktop"] {
+        let dir = case(&format!("elsewhere-{}", elsewhere.replace('/', "_")));
+        edit_manifest(&dir, |v| v["files"][4]["path"] = elsewhere.into());
+        refused(&dir, elsewhere);
+    }
     let dir = case("absolute");
     edit_manifest(&dir, |v| v["files"][4]["path"] = "/etc/passwd".into());
     refused(&dir, "/etc/passwd");
@@ -326,8 +333,12 @@ fn the_folders_come_from_the_environment() {
     let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| OsString::from(v));
     let plain = Dirs::from_env(&env(&[("HOME", "/h")])).unwrap();
     assert_eq!((plain.data.as_path(), plain.bin.as_path()), (Path::new("/h/.local/share"), Path::new("/h/.local/bin")));
-    let set = Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_DATA_HOME", "/x")])).unwrap();
-    assert_eq!(set.data, Path::new("/x"));
+    let set = Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_DATA_HOME", "/x"), ("XDG_BIN_HOME", "/b")])).unwrap();
+    assert_eq!((set.data.as_path(), set.bin.as_path()), (Path::new("/x"), Path::new("/b")));
+    // a data folder of its own with no bin folder named: the user's own links are not this install's
+    let stand = Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_DATA_HOME", "/x")])).unwrap_err();
+    assert_eq!(stand.kind(), std::io::ErrorKind::Unsupported, "{stand}");
+    assert!(Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_DATA_HOME", "/h/.local/share")])).is_ok(), "the default spelled out is the default");
     let relative = Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_DATA_HOME", "x")])).unwrap();
     assert_eq!(relative.data, Path::new("/h/.local/share"));
     let own_bin = Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_BIN_HOME", "/b")])).unwrap();

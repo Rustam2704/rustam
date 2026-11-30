@@ -86,11 +86,13 @@ fn ctl(package: &Path, args: &[&std::ffi::OsStr]) -> io::Result<()> {
     if status.success() { Ok(()) } else { Err(io::Error::other(format!("{} {}: {status}", program.display(), args.first().map(|a| a.to_string_lossy()).unwrap_or_default()))) }
 }
 
-/// The folder the programs are linked in: `<prefix>/bin`, else `$HOME/.local/bin` (as `rustam_update` has it).
-fn bin_dir(prefix: Option<&Path>, home: Option<std::ffi::OsString>) -> io::Result<PathBuf> {
+/// The folder the programs are linked in: `<prefix>/bin`, else `$XDG_BIN_HOME` when it is an absolute path, else
+/// `$HOME/.local/bin` (as `rustam_update` has it).
+fn bin_dir(prefix: Option<&Path>, lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> io::Result<PathBuf> {
+    let absolute = |name: &str| lookup(name).map(PathBuf::from).filter(|p| p.is_absolute());
     match prefix {
         Some(prefix) => Ok(prefix.join("bin")),
-        None => home.map(PathBuf::from).filter(|h| h.is_absolute()).map(|h| h.join(".local/bin")).ok_or_else(|| io::Error::other("HOME is not set to an absolute path")),
+        None => absolute("XDG_BIN_HOME").or_else(|| absolute("HOME").map(|h| h.join(".local/bin"))).ok_or_else(|| io::Error::other("HOME is not set to an absolute path")),
     }
 }
 
@@ -111,7 +113,7 @@ fn install(args: &[String]) -> Result<(), String> {
         p => p,
     };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().map_err(fail)?;
-    let bin = bin_dir(prefix.as_deref(), std::env::var_os("HOME")).map_err(fail)?;
+    let bin = bin_dir(prefix.as_deref(), &|name| std::env::var_os(name)).map_err(fail)?;
     build(&root).map_err(fail)?;
     let package = root.join("target/install/package");
     stage(&root.join("target/install/release"), &root.join("dist"), &package).map_err(fail)?;
@@ -277,9 +279,11 @@ mod tests {
 
     #[test]
     fn the_programs_are_linked_in_bin_of_the_prefix_or_of_home() {
-        assert_eq!(bin_dir(Some(Path::new("/p")), Some("/home/u".into())).unwrap(), Path::new("/p/bin"));
-        assert_eq!(bin_dir(None, Some("/home/u".into())).unwrap(), Path::new("/home/u/.local/bin"));
-        assert!(bin_dir(None, Some("rel".into())).is_err());
-        assert!(bin_dir(None, None).is_err());
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(n, _)| *n == name).map(|(_, v)| std::ffi::OsString::from(v));
+        assert_eq!(bin_dir(Some(Path::new("/p")), &env(&[("HOME", "/home/u")])).unwrap(), Path::new("/p/bin"));
+        assert_eq!(bin_dir(None, &env(&[("HOME", "/home/u")])).unwrap(), Path::new("/home/u/.local/bin"));
+        assert_eq!(bin_dir(None, &env(&[("HOME", "/home/u"), ("XDG_BIN_HOME", "/b")])).unwrap(), Path::new("/b"));
+        assert!(bin_dir(None, &env(&[("HOME", "rel")])).is_err());
+        assert!(bin_dir(None, &env(&[])).is_err());
     }
 }

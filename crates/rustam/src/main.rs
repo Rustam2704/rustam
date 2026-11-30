@@ -283,7 +283,12 @@ fn keep_layout_true() {
 
 fn make_layout_true() -> std::io::Result<()> {
     use rustam_update::layout::{self, Dirs, Lock, Origin};
-    let dirs = Dirs::from_env(&|name| std::env::var_os(name))?;
+    // The folders cannot be told from this environment (a stand with a data folder of its own): nothing here is this
+    // window's to keep true.
+    let dirs = match Dirs::from_env(&|name| std::env::var_os(name)) {
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return Ok(()),
+        dirs => dirs?,
+    };
     if layout::origin(&dirs, &std::env::current_exe()?) == Origin::Outside { return Ok(()) }
     let Some(lock) = Lock::try_take(&dirs)? else { return Ok(()) };
     layout::make_true(&dirs, &lock)?;

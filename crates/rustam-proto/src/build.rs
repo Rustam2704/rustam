@@ -9,7 +9,9 @@ use std::cmp::Ordering;
 /// What a binary is: the workspace version plus the commit it was built from, when the build was told.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Build {
-    /// The workspace version, without any suffix.
+    /// The workspace version, without any suffix. Empty from a peer whose build says none: the message it came in
+    /// still reads.
+    #[serde(default)]
     pub version: String,
     /// A published release; false is a developer build.
     #[serde(default)]
@@ -107,12 +109,12 @@ impl Build {
     /// with equal versions a release is newer than a developer build, two developer builds go by their commit time
     /// when both have it and it differs. Otherwise `None` ("cannot tell"), except for equal builds (`Equal`).
     pub fn age(&self, other: &Build) -> Option<Ordering> {
+        if self == other { return Some(Ordering::Equal) }
         let (mine, theirs) = (numbers(&self.version)?, numbers(&other.version)?);
         match mine.cmp(&theirs) {
             Ordering::Equal => {}
             different => return Some(different),
         }
-        if self == other { return Some(Ordering::Equal) }
         if self.release != other.release { return Some(self.release.cmp(&other.release)) }
         if self.release { return None }
         match (self.commit_time, other.commit_time) {
@@ -198,12 +200,16 @@ mod tests {
         assert_eq!(dev("0.2", None).age(&dev("0.2.0", None)), None);
         assert_eq!(dev("0.2.0", None).age(&dev("0.2.0-rc1", None)), None);
         assert_eq!(dev("0.2.0.1", None).age(&dev("0.2.0", None)), None);
+        // …but a build is as old as itself whatever its version looks like
+        assert_eq!(dev("0.2.0-rc.1", Some(10)).age(&dev("0.2.0-rc.1", Some(10))), Some(Ordering::Equal));
     }
 
     #[test]
     fn a_bare_version_reads_with_the_defaults() {
         let got: Build = serde_json::from_str(r#"{"version":"0.1.0"}"#).unwrap();
         assert_eq!(got, build("0.1.0", false, None, None, false));
+        // a build that names no version still reads (the message it came in is not lost for it)
+        assert_eq!(serde_json::from_str::<Build>("{}").unwrap(), build("", false, None, None, false));
         let full = build("0.2.0", true, Some(COMMIT), Some(TIME), true);
         assert_eq!(serde_json::from_str::<Build>(&serde_json::to_string(&full).unwrap()).unwrap(), full);
     }
