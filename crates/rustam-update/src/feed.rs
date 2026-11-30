@@ -261,6 +261,8 @@ fn judge(manifest: &str, address: &str, own: &Build, platform: &str) -> Check {
 /// `platform`. Equal or lower versions are `UpToDate`; so is a version of `own` that is not `a.b.c` (it cannot be
 /// compared, and nothing is offered on a guess).
 pub fn check(transport: &dyn Transport, address: &str, keys: &[&str], own: &Build, platform: &str) -> Check {
+    // A build with no key could trust no answer: it asks nothing (and tells nobody that it runs).
+    if keys.is_empty() { return Check::Failed(Why::NoKeys) }
     let mut body = Vec::new();
     let mut over = false;
     let got = transport.get(address, FEED_LIMIT, &mut |chunk| {
@@ -277,7 +279,6 @@ pub fn check(transport: &dyn Transport, address: &str, keys: &[&str], own: &Buil
         Ok(outer) => outer,
         Err(why) => return Check::Failed(Why::NotAFeed(why.to_string())),
     };
-    if keys.is_empty() { return Check::Failed(Why::NoKeys) }
     if !verified(keys, &outer.signature, outer.manifest.as_bytes()) { return Check::Failed(Why::BadSignature) }
     judge(&outer.manifest, address, own, platform)
 }
@@ -532,8 +533,9 @@ mod tests {
         for body in [&b"not json"[..], b"[]", b"{}", br#"{"manifest": 1, "signature": "x"}"#, br#"{"manifest": "{}"}"#, b""] {
             assert!(matches!(failed(run(body.to_vec(), HTTPS, &[&key.public], "0.2.0")), Why::NotAFeed(_)), "{body:?}");
         }
-        // a feed that is not one is reported before the missing key
-        assert!(matches!(failed(run(b"x".to_vec(), HTTPS, &[], "0.2.0")), Why::NotAFeed(_)));
+        // a build with no key asks nothing: the missing key is told whatever the address would answer
+        assert_eq!(failed(run(b"x".to_vec(), HTTPS, &[], "0.2.0")), Why::NoKeys);
+        assert_eq!(failed(check(&Memory(Err(Trouble::Refused(404))), HTTPS, &[], &own("0.2.0"), "p")), Why::NoKeys);
         for trouble in [
             Trouble::Offline("no name".into()),
             Trouble::Refused(404),
