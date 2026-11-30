@@ -10,6 +10,7 @@ pub mod plugin;
 pub mod portal;
 pub mod sessions;
 pub mod units;
+pub mod window_unit;
 #[cfg(test)]
 mod testbus;
 

@@ -1,0 +1,125 @@
+//! The transient unit a hand-over starts the next window in: its own service, so the old window's end does not take it
+//! down, with one end of a socket pair as its standard input (the hand-over's marks go over it).
+
+use crate::{launch, units};
+use rustam_proto::unit::PropValue;
+use std::{ffi::OsString, os::fd::OwnedFd, path::Path};
+use zbus::zvariant::{Fd, OwnedObjectPath, OwnedValue, Value};
+
+/// How long a window that was asked to stop has before systemd kills it.
+const STOP_TIMEOUT_MICROS: u64 = 5_000_000;
+const STDIN_PROPERTY: &str = "StandardInputFileDescriptor";
+
+/// The transient unit a hand-over starts the next window in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowUnit { pub name: String }
+
+/// Pure: the property list (everything except the descriptor). `env` is this process's environment as `launch::unit_env`
+/// filters it (what systemd told this unit about itself and every `CLAUDE*` variable are dropped; a variable that is not
+/// UTF-8 is dropped and named in the returned notes) plus `extra` (which wins over an inherited variable of the same name).
+pub fn properties(exe: &Path, args: &[&str], env: impl IntoIterator<Item = (OsString, OsString)>, extra: &[(String, String)]) -> (Vec<(String, PropValue)>, Vec<String>) {
+    let inherited = launch::unit_env(env);
+    let mut notes: Vec<String> = inherited.raw.iter()
+        .map(|(key, _)| format!("the variable {key:?} is not UTF-8 and was not passed on to the window"))
+        .collect();
+    let mut command = vec![exe.to_string_lossy().into_owned()];
+    command.extend(args.iter().map(|arg| (*arg).to_owned()));
+    let environment = inherited.utf8.into_iter().map(|(key, value)| format!("{key}={value}")).collect();
+    let mut properties = vec![
+        ("Description".to_owned(), PropValue::String("rustam".into())),
+        ("Slice".to_owned(), PropValue::String("app.slice".into())),
+        ("CollectMode".to_owned(), PropValue::String("inactive-or-failed".into())),
+        ("ExecStart".to_owned(), PropValue::Strings(command)),
+        ("Environment".to_owned(), PropValue::Strings(environment)),
+        ("TimeoutStopUSec".to_owned(), PropValue::Micros(STOP_TIMEOUT_MICROS)),
+    ];
+    if let Err(e) = launch::add_environment(&mut properties, extra) { notes.push(format!("the extra variables were not set: {e}")); }
+    (properties, notes)
+}
+
+/// `StartTransientUnit(name, "fail", properties + StandardInputFileDescriptor, [])` on `connection` (the session bus).
+/// `stdin` is closed here once systemd has answered: the caller keeps no copy of it.
+pub fn start(connection: &zbus::blocking::Connection, name: &str, exe: &Path, args: &[&str], extra: &[(String, String)], stdin: OwnedFd) -> Result<WindowUnit, String> {
+    exe.to_str().ok_or_else(|| format!("{}: path is not UTF-8", exe.display()))?;
+    let (properties, _notes) = properties(exe, args, std::env::vars_os(), extra);
+    let mut properties = units::dbus_properties(properties)?;
+    let descriptor = OwnedValue::try_from(Value::from(Fd::from(&stdin))).map_err(|e| e.to_string())?;
+    properties.push((STDIN_PROPERTY.to_owned(), descriptor));
+    let aux: Vec<(String, Vec<(String, OwnedValue)>)> = Vec::new();
+    let _job: OwnedObjectPath = units::proxy(connection)?
+        .call("StartTransientUnit", &(name, "fail", properties, aux))
+        .map_err(|e| format!("starting {name}: {e}"))?;
+    Ok(WindowUnit { name: name.to_owned() })
+}
+
+/// `StopUnit(name, "replace")`; returns when systemd has taken the request, not when the unit is gone.
+pub fn stop(connection: &zbus::blocking::Connection, name: &str) -> Result<(), String> {
+    units::stop_unit_on(connection, name)
+}
+
+/// `app-rustam-<unix seconds>-<pid>.service`.
+pub fn fresh_name() -> String {
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    format!("app-rustam-{seconds}-{}.service", std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    fn os(text: &str) -> OsString { OsString::from(text) }
+    fn find<'a>(properties: &'a [(String, PropValue)], name: &str) -> &'a PropValue {
+        &properties.iter().find(|(key, _)| key == name).unwrap_or_else(|| panic!("no {name}")).1
+    }
+
+    #[test]
+    fn property_list_for_a_sample_environment() {
+        let env = vec![
+            (os("HOME"), os("/home/u")),
+            (os("CLAUDECODE"), os("1")),
+            (os("CLAUDE_CODE_SESSION_ID"), os("x")),
+            (os("INVOCATION_ID"), os("abc")),
+            (os("LANG"), os("C")),
+            (os("BAD"), OsString::from_vec(vec![0xff, 0xfe])),
+        ];
+        let extra = [("LANG".to_owned(), "ru".to_owned()), ("NEW".to_owned(), "1".to_owned())];
+        let (properties, notes) = properties(Path::new("/v/x/rustam"), &["--take-over"], env, &extra);
+        assert_eq!(find(&properties, "Description"), &PropValue::String("rustam".into()));
+        assert_eq!(find(&properties, "Slice"), &PropValue::String("app.slice".into()));
+        assert_eq!(find(&properties, "CollectMode"), &PropValue::String("inactive-or-failed".into()));
+        assert_eq!(find(&properties, "TimeoutStopUSec"), &PropValue::Micros(5_000_000));
+        assert_eq!(find(&properties, "ExecStart"), &PropValue::Strings(vec!["/v/x/rustam".into(), "--take-over".into()]));
+        assert_eq!(find(&properties, "Environment"), &PropValue::Strings(vec!["HOME=/home/u".into(), "LANG=ru".into(), "NEW=1".into()]));
+        assert_eq!(properties.len(), 6, "nothing else is set: {properties:?}");
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("BAD"), "{notes:?}");
+    }
+
+    #[test]
+    fn exec_start_has_the_shape_systemd_takes() {
+        let (properties, _) = properties(Path::new("/v/x/rustam"), &["--take-over"], Vec::new(), &[]);
+        let converted = units::dbus_properties(properties).unwrap();
+        let signature = |name: &str| converted.iter().find(|(key, _)| key == name).unwrap().1.value_signature().to_string();
+        assert_eq!(signature("ExecStart"), "a(sasb)");
+        assert_eq!(signature("TimeoutStopUSec"), "t");
+        assert_eq!(signature("Environment"), "as");
+    }
+
+    #[test]
+    fn descriptor_property_has_type_h() {
+        let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd: OwnedFd = ours.into();
+        let value = OwnedValue::try_from(Value::from(Fd::from(&fd))).unwrap();
+        assert_eq!(value.value_signature().to_string(), "h");
+    }
+
+    #[test]
+    fn fresh_name_is_app_rustam_seconds_pid() {
+        let name = fresh_name();
+        let middle = name.strip_prefix("app-rustam-").and_then(|rest| rest.strip_suffix(".service")).unwrap_or_else(|| panic!("{name}"));
+        let (seconds, pid) = middle.split_once('-').unwrap_or_else(|| panic!("{name}"));
+        assert!(!seconds.is_empty() && seconds.bytes().all(|b| b.is_ascii_digit()), "{name}");
+        assert_eq!(pid, std::process::id().to_string());
+    }
+}

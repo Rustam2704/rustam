@@ -52,8 +52,8 @@ fn unit_exists(error: &zbus::Error) -> bool { matches!(error, zbus::Error::Metho
 /// only: the variables whose name and value are UTF-8 go in `Environment=` (`utf8`); the others (`raw`) cannot, and
 /// go to the session as `--env-hex` arguments, as bytes. Reading the environment with `env::vars()` would panic on them.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-struct LaunchEnv { utf8: Vec<(String, String)>, raw: Vec<(OsString, OsString)> }
-fn unit_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> LaunchEnv {
+pub(crate) struct LaunchEnv { pub(crate) utf8: Vec<(String, String)>, pub(crate) raw: Vec<(OsString, OsString)> }
+pub(crate) fn unit_env(vars: impl IntoIterator<Item = (OsString, OsString)>) -> LaunchEnv {
     let mut env = LaunchEnv::default();
     for (key, value) in vars {
         // What systemd told the launching unit about itself is not the new unit's (`names::UNIT_ONLY_ENV`), nor what the

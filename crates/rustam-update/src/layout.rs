@@ -479,6 +479,24 @@ pub fn switch(dirs: &Dirs, _lock: &Lock, id: &str) -> io::Result<Switched> {
     Ok(Switched { from, changed: true })
 }
 
+/// Takes back a `switch` to `failed`, a build that did not come up: when `current` names it, `current` goes back to
+/// what `previous` names and the `previous` link is removed (a build that did not start is never the one to go back
+/// to). Returns whether anything changed; `current` naming something else is `Ok(false)`. `current` naming `failed`
+/// with no previous build to return to is an error that says so.
+pub fn undo_switch(dirs: &Dirs, _lock: &Lock, failed: &str) -> io::Result<bool> {
+    check_id(failed)?;
+    if current(dirs).as_deref() != Some(failed) { return Ok(false) }
+    let Some(back) = previous(dirs) else {
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("build {failed} is the installed one and there is no previous build to return to")));
+    };
+    let root = dirs.root();
+    point(&root.join("current"), &Path::new("versions").join(&back))?;
+    let previous_link = root.join("previous");
+    fs::remove_file(&previous_link).map_err(|e| wrap(&previous_link, "removing", e))?;
+    sync_dir(&root)?;
+    Ok(true)
+}
+
 // ---- making the rest true ----
 
 /// One thing `make_true` looked at.
