@@ -127,7 +127,7 @@ impl Lock {
         let root = dirs.root();
         fs::create_dir_all(&root).map_err(|e| wrap(&root, "creating", e))?;
         let path = root.join("lock");
-        OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o644).open(&path).map_err(|e| wrap(&path, "opening the lock file", e))
+        OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&path).map_err(|e| wrap(&path, "opening the lock file", e))
     }
 
     /// Creates the root and the lock file; waits until the lock is free.
@@ -487,7 +487,7 @@ pub fn hold(dirs: &Dirs, _lock: &Lock, id: &str) -> io::Result<Hold> {
     let versions = dirs.versions();
     fs::create_dir_all(&versions).map_err(|e| wrap(&versions, "creating", e))?;
     let path = versions.join(format!("{HOLD}{id}"));
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o644).open(&path).map_err(|e| wrap(&path, "opening the hold file", e))?;
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(&path).map_err(|e| wrap(&path, "opening the hold file", e))?;
     match file.try_lock() {
         Ok(()) => Ok(Hold { file, path }),
         Err(fs::TryLockError::WouldBlock) => Err(io::Error::new(io::ErrorKind::WouldBlock, format!("another install of build {id} is under way ({})", path.display()))),

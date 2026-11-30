@@ -3,13 +3,14 @@
 //!
 //! Trust is the system's certificate store, which follows `SSL_CERT_FILE` and `SSL_CERT_DIR` as `curl` does. When that
 //! store gives no certificate at all, the roots compiled into `ureq` are used instead. The proxy is the environment's
-//! (`ureq`'s default); redirects are `ureq`'s default (GitHub sends a download through two hops). The only clocks are
-//! the connect time and the time without a byte: nothing limits the whole call, an archive on a slow line may take
-//! minutes.
+//! (`ureq`'s default); redirects are followed (GitHub sends a download through two hops), but from an `https://`
+//! address never to `http://`. The clocks are the connect time, the time without a byte, and the budget of the whole
+//! call that the caller names: a peer that drips a byte now and then ends at that budget.
 
 use crate::feed::{Transport, Trouble};
 use std::fs::File;
 use std::io::{self, Read};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::time::Duration;
 use ureq::tls::{Certificate, RootCerts, TlsConfig};
 
@@ -21,6 +22,8 @@ const READ_GAP: Duration = Duration::from_secs(30);
 /// The transport of the program.
 pub struct Net {
     agent: ureq::Agent,
+    /// Shortens every call's budget to this (tests only; the program leaves it empty).
+    cap: Option<Duration>,
 }
 
 impl Default for Net {
@@ -40,7 +43,26 @@ impl Net {
             .timeout_per_read(Some(read_gap))
             .timeout_global(None);
         if !env_proxy { config = config.proxy(None) }
-        Net { agent: config.build().into() }
+        Net { agent: config.build().into(), cap: None }
+    }
+
+    /// The same, with every call's budget cut to `cap` at most: a test does not wait 30 s for a verdict.
+    #[cfg(test)]
+    fn capped(mut self, cap: Duration) -> Net {
+        self.cap = Some(cap);
+        self
+    }
+}
+
+/// A local file for reading: opened without blocking (a pipe nobody writes to would block `open` for ever) and only
+/// when it is a regular file.
+fn open_regular(path: &str) -> Result<File, Trouble> {
+    let other = |error: &dyn std::fmt::Display| Trouble::Other(format!("{path}: {error}"));
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32).open(path).map_err(|e| other(&e))?;
+    let kind = file.metadata().map_err(|e| other(&e))?.file_type();
+    if kind.is_file() { Ok(file) } else {
+        let what = if kind.is_dir() { "a folder" } else if kind.is_fifo() { "a pipe" } else { "not a regular file" };
+        Err(other(&format!("{what}, not a file")))
     }
 }
 
@@ -71,7 +93,8 @@ fn trouble_of(error: &ureq::Error) -> Trouble {
     use ureq::Error::*;
     match error {
         StatusCode(status) => Trouble::Refused(*status),
-        Timeout(_) | HostNotFound | ConnectionFailed | BodyStalled => offline(error),
+        Timeout(ureq::Timeout::Global) => offline("timed out"),
+        Timeout(_)| HostNotFound | ConnectionFailed | BodyStalled => offline(error),
         BodyExceedsLimit(_) => Trouble::TooBig,
         Io(error) => io_trouble(error),
         Rustls(_) => Trouble::Untrusted(error.to_string()),
@@ -107,12 +130,14 @@ fn drain(reader: &mut dyn Read, limit: u64, sink: Sink, on_error: &dyn Fn(&io::E
 }
 
 impl Transport for Net {
-    fn get(&self, url: &str, limit: u64, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> {
+    fn get(&self, url: &str, limit: u64, within: Duration, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> {
         if let Some(path) = url.strip_prefix("file://") {
-            let mut file = File::open(path).map_err(|error| Trouble::Other(format!("{path}: {error}")))?;
+            let mut file = open_regular(path)?;
             return drain(&mut file, limit, sink, &|error| Trouble::Other(error.to_string()));
         }
-        let mut response = self.agent.get(url).call().map_err(|error| trouble_of(&error))?;
+        let within = self.cap.map_or(within, |cap| cap.min(within));
+        let request = self.agent.get(url).config().timeout_global(Some(within)).https_only(url.starts_with("https://")).build();
+        let mut response = request.call().map_err(|error| trouble_of(&error))?;
         let mut reader = response.body_mut().with_config().limit(limit).reader();
         drain(&mut reader, limit, sink, &read_trouble)
     }
@@ -170,7 +195,7 @@ mod tests {
 
     fn collect(net: &Net, url: &str, limit: u64) -> (Result<(), Trouble>, Vec<u8>) {
         let mut got = Vec::new();
-        let result = net.get(url, limit, &mut |chunk| {
+        let result = net.get(url, limit, Duration::from_secs(60), &mut |chunk| {
             got.extend_from_slice(chunk);
             Ok(())
         });
@@ -224,9 +249,52 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_that_drips_a_byte_a_second_ends_at_the_budget() {
+        // P5 of the security review: the gap between bytes is fine, the whole call is not
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            read_request(&mut stream);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n");
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_secs(1));
+                if stream.write_all(b" ").is_err() { return }
+            }
+        });
+        let started = std::time::Instant::now();
+        let net = plain(READ_GAP).capped(Duration::from_millis(1500));
+        let (result, _) = collect(&net, &format!("http://127.0.0.1:{port}/feed"), 65536);
+        assert_eq!(result, Err(Trouble::Offline("timed out".into())));
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        // and the caller's own budget counts when it is the shorter
+        let net = plain(READ_GAP);
+        let silent = serve(1, |_| Reply::Silent(Duration::from_secs(3)));
+        let started = std::time::Instant::now();
+        let mut ignore = |_: &[u8]| Ok(());
+        let result = net.get(&format!("http://127.0.0.1:{silent}/"), 10, Duration::from_millis(400), &mut ignore);
+        assert!(matches!(result, Err(Trouble::Offline(_))), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_pipe_and_a_folder_are_not_files() {
+        let dir = TestDir::new("net", "special");
+        let fifo = dir.join("pipe");
+        rustix::fs::mknodat(rustix::fs::CWD, &fifo, rustix::fs::FileType::Fifo, rustix::fs::Mode::from_raw_mode(0o600), 0).unwrap();
+        let net = plain(READ_GAP);
+        let started = std::time::Instant::now();
+        let (result, _) = collect(&net, &format!("file://{}", fifo.display()), 10);
+        assert!(matches!(result, Err(Trouble::Other(_))), "{result:?}");
+        let (result, _) = collect(&net, &format!("file://{}", dir.path().display()), 10);
+        assert!(matches!(result, Err(Trouble::Other(_))), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
     fn a_failing_sink_is_other() {
         let port = serve(1, |_| Reply::Body(vec![1; 10]));
-        let result = plain(READ_GAP).get(&format!("http://127.0.0.1:{port}/"), 100, &mut |_| Err(io::Error::other("disk full")));
+        let result = plain(READ_GAP).get(&format!("http://127.0.0.1:{port}/"), 100, Duration::from_secs(60), &mut |_| Err(io::Error::other("disk full")));
         assert_eq!(result, Err(Trouble::Other("disk full".into())));
     }
 

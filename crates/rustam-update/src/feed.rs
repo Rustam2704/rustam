@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::ffi::OsString;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 /// Where the feed is, when the environment names nothing else.
 pub const ADDRESS: &str = "https://github.com/Rustam2704/rustam/releases/latest/download/update.json";
@@ -18,6 +19,8 @@ pub const ADDRESS: &str = "https://github.com/Rustam2704/rustam/releases/latest/
 const ADDRESS_VARIABLE: &str = "RUSTAM_UPDATE_FEED";
 /// Bytes of the feed file may not exceed this.
 pub const FEED_LIMIT: u64 = 64 * 1024;
+/// The whole check of the feed may take this long.
+pub const CHECK_WITHIN: Duration = Duration::from_secs(30);
 /// Sizes in a manifest may not exceed this.
 const SIZE_LIMIT: u64 = 1 << 30;
 /// The only manifest format this build reads.
@@ -55,8 +58,9 @@ pub fn platform() -> &'static str {
 
 /// One GET. The network implements it in the program; tests implement it in memory.
 pub trait Transport {
-    /// Calls `sink` with the body's bytes as they come; more than `limit` bytes is [`Trouble::TooBig`].
-    fn get(&self, url: &str, limit: u64, sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> Result<(), Trouble>;
+    /// Calls `sink` with the body's bytes as they come; more than `limit` bytes is [`Trouble::TooBig`]. The whole call
+    /// (connecting, the answer, every byte of the body) may take `within` and no longer: later is `Offline("timed out")`.
+    fn get(&self, url: &str, limit: u64, within: Duration, sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> Result<(), Trouble>;
 }
 
 /// Why a GET failed, as far as the user can act on it.
@@ -161,7 +165,7 @@ fn numbers(version: &str) -> Option<[u64; 3]> {
     let mut found = [0; 3];
     for slot in &mut found {
         let part = parts.next()?;
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) { return None }
+        if part.is_empty() || (part.len() > 1 && part.starts_with('0')) || !part.bytes().all(|b| b.is_ascii_digit()) { return None }
         *slot = part.parse().ok()?;
     }
     parts.next().is_none().then_some(found)
@@ -265,7 +269,7 @@ pub fn check(transport: &dyn Transport, address: &str, keys: &[&str], own: &Buil
     if keys.is_empty() { return Check::Failed(Why::NoKeys) }
     let mut body = Vec::new();
     let mut over = false;
-    let got = transport.get(address, FEED_LIMIT, &mut |chunk| {
+    let got = transport.get(address, FEED_LIMIT, CHECK_WITHIN, &mut |chunk| {
         if (body.len() + chunk.len()) as u64 > FEED_LIMIT {
             over = true;
             return Err(std::io::Error::other("the feed is too big"));
@@ -296,7 +300,7 @@ mod tests {
     struct Memory(Result<Vec<u8>, Trouble>);
 
     impl Transport for Memory {
-        fn get(&self, _url: &str, limit: u64, sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> Result<(), Trouble> {
+        fn get(&self, _url: &str, limit: u64, _within: Duration, sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> Result<(), Trouble> {
             let body = self.0.clone()?;
             if body.len() as u64 > limit { return Err(Trouble::TooBig) }
             for chunk in body.chunks(1000) {
@@ -310,9 +314,33 @@ mod tests {
     struct Careless(usize);
 
     impl Transport for Careless {
-        fn get(&self, _url: &str, _limit: u64, sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> Result<(), Trouble> {
+        fn get(&self, _url: &str, _limit: u64, _within: Duration, sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> Result<(), Trouble> {
             sink(&vec![b' '; self.0]).map_err(|why| Trouble::Other(why.to_string()))
         }
+    }
+
+    #[test]
+    fn version_numbers_are_canonical() {
+        assert_eq!(numbers("0.3.10"), Some([0, 3, 10]));
+        assert_eq!(numbers("10.0.0"), Some([10, 0, 0]));
+        for odd in ["00.3.0", "0.02.0", "0.3.00", "01.0.0", "0.3", "0.3.0.1", "0.3.0+x", "", "0..1"] {
+            assert_eq!(numbers(odd), None, "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn the_check_asks_for_thirty_seconds() {
+        struct Asks(std::cell::Cell<Option<Duration>>);
+        impl Transport for Asks {
+            fn get(&self, _url: &str, _limit: u64, within: Duration, _sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>) -> Result<(), Trouble> {
+                self.0.set(Some(within));
+                Err(Trouble::Offline("stop".into()))
+            }
+        }
+        let asks = Asks(std::cell::Cell::new(None));
+        let own = Build { version: "0.2.0".into(), release: true, commit: None, commit_time: None, dirty: false };
+        let _ = check(&asks, HTTPS, &["key"], &own, "x");
+        assert_eq!(asks.0.get(), Some(Duration::from_secs(30)));
     }
 
     struct Keys {

@@ -6,17 +6,31 @@
 //! and even then it is unpacked entry by entry by this code: only files and directories, only the paths a package may
 //! have, nothing twice, never more than the manifest says, and the modes come from the package rule, not from the
 //! archive.
+//!
+//! One update runs at a time: whoever fetches holds the [`UpdateLock`] of the cache folder for the whole run. The
+//! archive is one open file, created new under a name nobody else uses: it is written, read back through the same
+//! descriptor for its size and hash, and unpacked from that same descriptor. No path of it is ever opened twice.
 
 use crate::feed::{Release, Transport, Trouble};
 use crate::layout::{self, Dirs, Hold, Lock, MANIFEST, Package};
 use flate2::read::GzDecoder;
 use ring::digest;
+use ring::rand::{SecureRandom, SystemRandom};
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::OFlags;
+use rustix::io::Errno;
+use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use rustix::time::Timespec;
+use std::cell::Cell;
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use tar::EntryType;
 
 /// Free space that is left over after the download and the unpacking.
@@ -27,6 +41,18 @@ const REPORT_EVERY: u64 = 64 * 1024;
 const MAX_ENTRIES: usize = 4096;
 /// The longest text of a failed start that is kept.
 const TEXT_LIMIT: usize = 300;
+/// The longest path of an entry: what a file system takes as a name.
+const MAX_PATH: usize = 255;
+/// Characters of a name that an error text carries.
+const NAME_SHOWN: usize = 120;
+/// Room the unpacked stream has above `unpacked`: the headers and the padding of the entries.
+const STREAM_SLACK: u64 = 1 << 20;
+/// The new build's `rustam-ctl --version` must be through within this.
+const START_BOUND: Duration = Duration::from_secs(10);
+/// The whole download may take this much plus the time `size` needs at [`SLOWEST`].
+const DOWNLOAD_BASE: Duration = Duration::from_secs(60);
+/// Bytes per second: a line slower than this does not finish an archive in time.
+const SLOWEST: u64 = 20 * 1024;
 
 /// Where `fetch` is, for a progress bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +67,8 @@ pub enum Stage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchError {
     NoSpace { need: u64, have: u64, at: PathBuf },
+    /// Another update holds the update lock.
+    Busy,
     Transport(Trouble),
     WrongSize { expected: u64, got: u64 },
     WrongHash,
@@ -62,6 +90,7 @@ impl FetchError {
             FetchError::NoSpace { need, have, at } => {
                 format!("Not enough free space in {}: {} MiB needed, {} MiB free", at.display(), mib(*need), have >> 20)
             }
+            FetchError::Busy => "Another update is running".to_string(),
             FetchError::Transport(Trouble::TooBig) => "The download is larger than the update list says".to_string(),
             FetchError::Transport(Trouble::Refused(status)) => format!("The download was refused ({status})"),
             FetchError::Transport(Trouble::Other(why)) => format!("The download failed ({why})"),
@@ -81,6 +110,92 @@ impl FetchError {
 
 fn io_error(doing: &str, path: &Path, error: impl std::fmt::Display) -> FetchError {
     FetchError::Io(format!("{doing} {}: {error}", path.display()))
+}
+
+/// At most [`NAME_SHOWN`] characters of a name that came from an archive.
+fn shown(name: &str) -> String {
+    let mut text: String = name.chars().take(NAME_SHOWN).collect();
+    if text.len() < name.len() { text.push('…') }
+    text
+}
+
+// ---- where the download lives, and the one update at a time ----
+
+/// The folder of the download: `$XDG_CACHE_HOME/rustam/update` when that is an absolute path, else
+/// `$HOME/.cache/rustam/update` with an absolute `HOME`. There is no other place: an error, not a temp folder.
+pub fn cache_dir(lookup: &dyn Fn(&str) -> Option<OsString>) -> io::Result<PathBuf> {
+    let absolute = |name: &str| lookup(name).map(PathBuf::from).filter(|path| path.is_absolute());
+    let base = match absolute("XDG_CACHE_HOME") {
+        Some(cache) => cache,
+        None => absolute("HOME").map(|home| home.join(".cache")).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "neither XDG_CACHE_HOME nor HOME names an absolute folder")
+        })?,
+    };
+    Ok(base.join("rustam").join("update"))
+}
+
+/// The claim on the download folder: held for the whole of one update, by whoever runs it (the window or the command
+/// line), and let go by saying so, as [`Lock`] is. Taking it also clears what an earlier, killed update left behind.
+#[derive(Debug)]
+pub struct UpdateLock {
+    file: File,
+    cache: PathBuf,
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) { let _ = self.file.unlock(); }
+}
+
+impl UpdateLock {
+    /// Makes the folder (0700) and the lock file (0600) when missing. `None` when another update holds the lock.
+    pub fn try_take(cache: &Path) -> io::Result<Option<UpdateLock>> {
+        let wrap = |doing: &str, path: &Path, e: io::Error| io::Error::new(e.kind(), format!("{doing} {}: {e}", path.display()));
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(cache).map_err(|e| wrap("creating", cache, e))?;
+        let path = cache.join("lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(&path)
+            .map_err(|e| wrap("opening the update lock", &path, e))?;
+        match file.try_lock() {
+            Ok(()) => {
+                let lock = UpdateLock { file, cache: cache.to_path_buf() };
+                lock.clear_leftovers();
+                Ok(Some(lock))
+            }
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(wrap("locking", &path, e)),
+        }
+    }
+
+    /// [`UpdateLock::try_take`] with the answers of `fetch`: [`FetchError::Busy`] when another update runs.
+    pub fn acquire(cache: &Path) -> Result<UpdateLock, FetchError> {
+        match UpdateLock::try_take(cache) {
+            Ok(Some(lock)) => Ok(lock),
+            Ok(None) => Err(FetchError::Busy),
+            Err(error) => Err(FetchError::Io(error.to_string())),
+        }
+    }
+
+    /// The folder this lock is for.
+    pub fn cache(&self) -> &Path { &self.cache }
+
+    /// Every entry whose name ends `.part` or `.dir` is what a killed fetch left; each goes by its exact path.
+    fn clear_leftovers(&self) {
+        let Ok(entries) = fs::read_dir(&self.cache) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !(name.ends_with(".part") || name.ends_with(".dir")) { continue }
+            let path = entry.path();
+            let is_folder = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            let _ = if is_folder { fs::remove_dir_all(&path) } else { fs::remove_file(&path) };
+        }
+    }
 }
 
 // ---- space ----
@@ -130,21 +245,39 @@ impl Drop for Cleanup<'_> {
 
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 
-/// Writes the body to `part` (an old file of that name is cut to nothing) and checks size, then hash.
-fn download(transport: &dyn Transport, release: &Release, part: &Path, progress: &mut dyn FnMut(Stage)) -> Result<(), FetchError> {
+/// The whole call may take this long: a minute and the time the archive needs at the slowest line that is let through.
+fn download_budget(size: u64) -> Duration { DOWNLOAD_BASE + Duration::from_secs(size / SLOWEST) }
+
+/// A new file for the archive in `cache`, named for nobody else: version, process, random number. 0600, never a
+/// symbolic link, never an old file.
+fn create_part(cache: &Path, version: &str) -> Result<(File, PathBuf), FetchError> {
+    let mut random = [0u8; 8];
+    SystemRandom::new().fill(&mut random).map_err(|_| FetchError::Io("no random numbers for a file name".into()))?;
+    let part = cache.join(format!("{version}.{}.{}.part", std::process::id(), hex(&random)));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .open(&part)
+        .map_err(|e| io_error("creating", &part, e))?;
+    Ok((file, part))
+}
+
+/// Writes the body to `file` (new and empty), then reads it back from its start through the same descriptor: that
+/// size and that hash are the ones that count, and the descriptor is left for the unpacking.
+fn download(transport: &dyn Transport, release: &Release, file: &mut File, part: &Path, progress: &mut dyn FnMut(Stage)) -> Result<(), FetchError> {
     let artifact = &release.artifact;
-    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(part).map_err(|e| io_error("creating", part, e))?;
-    let mut hash = digest::Context::new(&digest::SHA256);
     let (mut done, mut told) = (0u64, 0u64);
     let mut write_error = None;
     progress(Stage::Downloading { done: 0, total: artifact.size });
-    let got = transport.get(&artifact.url, artifact.size, &mut |chunk| {
+    let got = transport.get(&artifact.url, artifact.size, download_budget(artifact.size), &mut |chunk| {
         if let Err(error) = file.write_all(chunk) {
             let again = io::Error::new(error.kind(), error.to_string());
             write_error = Some(error);
             return Err(again);
         }
-        hash.update(chunk);
         done += chunk.len() as u64;
         if done - told >= REPORT_EVERY {
             told = done;
@@ -156,7 +289,20 @@ fn download(transport: &dyn Transport, release: &Release, part: &Path, progress:
     got.map_err(FetchError::Transport)?;
     progress(Stage::Checking);
     file.flush().map_err(|e| io_error("writing", part, e))?;
-    if done != artifact.size { return Err(FetchError::WrongSize { expected: artifact.size, got: done }) }
+    file.seek(SeekFrom::Start(0)).map_err(|e| io_error("reading", part, e))?;
+    let mut hash = digest::Context::new(&digest::SHA256);
+    let (mut size, mut buffer) = (0u64, vec![0u8; 64 * 1024]);
+    loop {
+        let got = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(got) => got,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_error("reading", part, e)),
+        };
+        hash.update(&buffer[..got]);
+        size += got as u64;
+    }
+    if size != artifact.size { return Err(FetchError::WrongSize { expected: artifact.size, got: size }) }
     if hex(hash.finish().as_ref()) != artifact.sha256 { return Err(FetchError::WrongHash) }
     Ok(())
 }
@@ -166,12 +312,12 @@ fn download(transport: &dyn Transport, release: &Release, part: &Path, progress:
 /// The path of an entry as the package rule reads it: no leading `/`, no `..`, no `.` or empty part (a leading `./`,
 /// as `tar -C dir .` writes it, and a trailing `/` of a directory are taken off first). `None` is the archive's root.
 fn clean(name: &str) -> Result<Option<&str>, String> {
-    if name.starts_with('/') { return Err(format!("{name:?} is an absolute path")) }
+    if name.starts_with('/') { return Err(format!("{:?} is an absolute path", shown(name))) }
     let name = name.strip_prefix("./").unwrap_or(name);
     if name == "." || name.is_empty() { return Ok(None) }
     let name = name.strip_suffix('/').unwrap_or(name);
     if name.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
-        return Err(format!("{name:?} is not a plain relative path"));
+        return Err(format!("{:?} is not a plain relative path", shown(name)));
     }
     Ok(Some(name))
 }
@@ -192,9 +338,9 @@ fn make_dirs(path: &Path) -> io::Result<()> { fs::DirBuilder::new().recursive(tr
 fn placing(name: &str, error: io::Error) -> FetchError {
     match error.kind() {
         io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory | io::ErrorKind::IsADirectory => {
-            FetchError::BadArchive(format!("{name} clashes with another entry"))
+            FetchError::BadArchive(format!("{} clashes with another entry", shown(name)))
         }
-        _ => FetchError::Io(format!("writing {name}: {error}")),
+        _ => FetchError::Io(format!("writing {}: {error}", shown(name))),
     }
 }
 
@@ -204,22 +350,60 @@ fn write_entry(entry: &mut impl Read, to: &Path, name: &str, mode: u32, total: &
     let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(to).map_err(|e| placing(name, e))?;
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
-        let got = entry.read(&mut buffer).map_err(|e| FetchError::BadArchive(format!("reading {name}: {e}")))?;
+        let got = entry.read(&mut buffer).map_err(|e| FetchError::BadArchive(format!("reading {}: {e}", shown(name))))?;
         if got == 0 { break }
         *total += got as u64;
-        if *total > limit { return Err(FetchError::BadArchive(format!("more than the {limit} bytes the update list says (at {name})"))) }
+        if *total > limit { return Err(FetchError::BadArchive(format!("more than the {limit} bytes the update list says (at {})", shown(name)))) }
         file.write_all(&buffer[..got]).map_err(|e| placing(name, e))?;
     }
     // the process's umask must not decide the mode
     file.set_permissions(fs::Permissions::from_mode(mode)).map_err(|e| placing(name, e))
 }
 
-/// Unpacks `archive` into the new folder `into`, entry by entry.
-fn unpack(archive: &Path, into: &Path, limit: u64) -> Result<(), FetchError> {
-    let file = File::open(archive).map_err(|e| io_error("opening", archive, e))?;
+/// The unpacked stream the tar reader sees may not grow past `left` bytes: an entry's declared size and the long
+/// names of an archive are read from this stream, not from the manifest.
+struct Capped<'a, R> {
+    inner: R,
+    left: u64,
+    over: &'a Cell<bool>,
+}
+
+impl<R: Read> Read for Capped<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() { return Ok(0) }
+        if self.left == 0 {
+            // at the cap: the end of the stream is fine, one more byte is not
+            let mut one = [0u8; 1];
+            return match self.inner.read(&mut one)? {
+                0 => Ok(0),
+                _ => {
+                    self.over.set(true);
+                    Err(io::Error::other("larger than the update list says"))
+                }
+            };
+        }
+        let room = usize::try_from(self.left).unwrap_or(usize::MAX).min(buf.len());
+        let got = self.inner.read(&mut buf[..room])?;
+        self.left -= got as u64;
+        Ok(got)
+    }
+}
+
+/// Unpacks `archive` (the descriptor the download was hashed through) into the new folder `into`, entry by entry.
+fn unpack(mut archive: &File, into: &Path, limit: u64) -> Result<(), FetchError> {
+    archive.seek(SeekFrom::Start(0)).map_err(|e| FetchError::Io(format!("reading the download: {e}")))?;
+    let over = Cell::new(false);
+    let capped = Capped { inner: GzDecoder::new(archive), left: limit.saturating_add(STREAM_SLACK), over: &over };
+    match unpack_entries(capped, into, limit) {
+        Err(_) if over.get() => Err(FetchError::BadArchive("larger than the update list says".into())),
+        other => other,
+    }
+}
+
+fn unpack_entries(reader: impl Read, into: &Path, limit: u64) -> Result<(), FetchError> {
     let bad = |why: &dyn std::fmt::Display| FetchError::BadArchive(why.to_string());
     fs::DirBuilder::new().mode(0o755).create(into).map_err(|e| io_error("creating", into, e))?;
-    let mut archive = tar::Archive::new(GzDecoder::new(file));
+    let mut archive = tar::Archive::new(reader);
     let (mut seen, mut total, mut count) = (HashSet::new(), 0u64, 0usize);
     for entry in archive.entries().map_err(|e| bad(&e))? {
         let mut entry = entry.map_err(|e| bad(&e))?;
@@ -227,23 +411,24 @@ fn unpack(archive: &Path, into: &Path, limit: u64) -> Result<(), FetchError> {
         if count > MAX_ENTRIES { return Err(bad(&format!("more than {MAX_ENTRIES} entries"))) }
         // the raw name, before the crate has normalised anything
         let raw = entry.path_bytes().into_owned();
+        if raw.len() > MAX_PATH { return Err(bad(&format!("a name of {} bytes, the longest allowed is {MAX_PATH}", raw.len()))) }
         let name = std::str::from_utf8(&raw).map_err(|_| bad(&"a name that is not text"))?;
         let Some(path) = clean(name).map_err(|why| bad(&why))? else { continue };
-        if !seen.insert(path.to_string()) { return Err(bad(&format!("{path} is in it twice"))) }
+        if !seen.insert(path.to_string()) { return Err(bad(&format!("{} is in it twice", shown(path)))) }
         let kind = entry.header().entry_type();
         match kind {
             EntryType::Directory => make_dirs(&into.join(path)).map_err(|e| placing(path, e))?,
             EntryType::Regular => {
-                if name.ends_with('/') { return Err(bad(&format!("{name:?} is a file named like a directory"))) }
-                if path != MANIFEST && !layout::path_ok(path) { return Err(bad(&format!("{path} is not a part of a package"))) }
+                if name.ends_with('/') { return Err(bad(&format!("{:?} is a file named like a directory", shown(name)))) }
+                if path != MANIFEST && !layout::path_ok(path) { return Err(bad(&format!("{} is not a part of a package", shown(path)))) }
                 // the declared size first, so that a bomb is stopped before a byte of it is written
                 if total.saturating_add(entry.header().size().unwrap_or(u64::MAX)) > limit {
-                    return Err(bad(&format!("more than the {limit} bytes the update list says (at {path})")));
+                    return Err(bad(&format!("more than the {limit} bytes the update list says (at {})", shown(path))));
                 }
                 let mode = if path == MANIFEST { 0o644 } else { layout::mode_of(path) };
                 write_entry(&mut entry, &into.join(path), path, mode, &mut total, limit)?;
             }
-            other => return Err(bad(&format!("{path} is {} (only files and directories are accepted)", kind_name(other)))),
+            other => return Err(bad(&format!("{} is {} (only files and directories are accepted)", shown(path), kind_name(other)))),
         }
     }
     Ok(())
@@ -251,16 +436,77 @@ fn unpack(archive: &Path, into: &Path, limit: u64) -> Result<(), FetchError> {
 
 // ---- the start ----
 
-/// Runs `<dir>/rustam-ctl --version`: exit 0 and one line of output is a build that starts.
-fn starts(dir: &Path) -> Result<(), String> {
-    let output = Command::new(dir.join("rustam-ctl")).arg("--version").stdin(Stdio::null()).output().map_err(|e| format!("it could not be started: {e}"))?;
-    let (out, err) = (String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    let printed: String = format!("{}{}", out.trim(), err.trim()).chars().take(TEXT_LIMIT).collect();
-    if !output.status.success() {
-        return Err(if printed.is_empty() { format!("rustam-ctl --version {}", output.status) } else { printed });
+/// Waits for the process `child` to exit, for at most `bound`: through its pidfd, one `poll`, not through its pipes
+/// (any child of it can hold those open). `false` when the time ran out.
+fn exited_within(child: &std::process::Child, bound: Duration) -> io::Result<bool> {
+    let pid = Pid::from_child(child);
+    let pidfd = pidfd_open(pid, PidfdFlags::empty())?;
+    let end = Instant::now() + bound;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let timeout = Timespec { tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX), tv_nsec: left.subsec_nanos().into() };
+        let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) => return Ok(false),
+            Ok(_) => return Ok(true),
+            // a signal ended the wait early: the same deadline goes on
+            Err(Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
     }
-    let line = out.trim();
-    if line.is_empty() || line.lines().count() != 1 { return Err(format!("rustam-ctl --version printed {printed:?}, expected one line")) }
+}
+
+/// What is in the pipe now, at most 4 KiB; it does not wait for the pipe's end.
+fn pipe_now(stdout: std::process::ChildStdout) -> String {
+    let fd: OwnedFd = stdout.into();
+    let flags = rustix::fs::fcntl_getfl(&fd).unwrap_or(OFlags::empty());
+    let _ = rustix::fs::fcntl_setfl(&fd, flags | OFlags::NONBLOCK);
+    let mut file = File::from(fd);
+    let (mut buffer, mut len) = ([0u8; 4096], 0);
+    while len < buffer.len() {
+        match file.read(&mut buffer[len..]) {
+            Ok(0) => break,
+            Ok(got) => len += got,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&buffer[..len]).into_owned()
+}
+
+/// Runs `<dir>/rustam-ctl --version`: exit 0 and one line of output is a build that starts. It is waited for as a
+/// process, for `bound` at most, then killed; what it printed is read once it has exited.
+fn starts(dir: &Path, bound: Duration) -> Result<(), String> {
+    let mut child = Command::new(dir.join("rustam-ctl"))
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("it could not be started: {e}"))?;
+    let gone = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    match exited_within(&child, bound) {
+        Ok(true) => {}
+        Ok(false) => {
+            gone(&mut child);
+            return Err(format!("did not answer --version within {} s", bound.as_secs()));
+        }
+        Err(error) => {
+            gone(&mut child);
+            return Err(format!("it could not be waited for: {error}"));
+        }
+    }
+    let status = child.wait().map_err(|e| format!("it could not be waited for: {e}"))?;
+    let printed = child.stdout.take().map(pipe_now).unwrap_or_default();
+    let shown_text: String = printed.trim().chars().take(TEXT_LIMIT).collect();
+    if !status.success() {
+        return Err(if shown_text.is_empty() { format!("rustam-ctl --version {status}") } else { shown_text });
+    }
+    let line = printed.trim();
+    if line.is_empty() || line.lines().count() != 1 { return Err(format!("rustam-ctl --version printed {shown_text:?}, expected one line")) }
     Ok(())
 }
 
@@ -274,27 +520,41 @@ pub struct Fetched {
 
 /// Downloads the release's archive, checks it, unpacks it and adds it to the install. Returns the build's id
 /// (the directory under `versions/`) with its hold. Nothing is switched here.
-/// `cache`: the folder of the download (`<XDG cache>/rustam/update`), made when missing.
+/// `cache`: the folder of the download (see [`cache_dir`]); `lock` is the claim on it ([`UpdateLock::try_take`]), held
+/// by the caller for as long as the update goes on.
 pub fn fetch(
     transport: &dyn Transport,
     release: &Release,
     dirs: &Dirs,
     cache: &Path,
+    lock: &UpdateLock,
     progress: &mut dyn FnMut(Stage),
 ) -> Result<Fetched, FetchError> {
+    fetch_bounded(transport, release, dirs, cache, lock, START_BOUND, progress)
+}
+
+fn fetch_bounded(
+    transport: &dyn Transport,
+    release: &Release,
+    dirs: &Dirs,
+    cache: &Path,
+    lock: &UpdateLock,
+    start_bound: Duration,
+    progress: &mut dyn FnMut(Stage),
+) -> Result<Fetched, FetchError> {
+    if lock.cache() != cache { return Err(FetchError::Io(format!("the update lock is for {}, not for {}", lock.cache().display(), cache.display()))) }
     if !layout::valid_id(&release.version) {
         return Err(FetchError::WrongBuild(format!("{:?} cannot name a build", release.version)));
     }
-    fs::create_dir_all(cache).map_err(|e| io_error("creating", cache, e))?;
     check_space(release, dirs, cache)?;
-    let part = cache.join(format!("{}.tar.gz.part", release.version));
     let folder = cache.join(format!("{}.dir", release.version));
+    let (mut file, part) = create_part(cache, &release.version)?;
     let _cleanup = Cleanup { part: &part, dir: &folder };
     let _ = fs::remove_dir_all(&folder);
 
-    download(transport, release, &part, progress)?;
+    download(transport, release, &mut file, &part, progress)?;
     progress(Stage::Unpacking);
-    unpack(&part, &folder, release.artifact.unpacked)?;
+    unpack(&file, &folder, release.artifact.unpacked)?;
 
     progress(Stage::Adding);
     let package = Package::open(&folder).map_err(|e| FetchError::BadPackage(e.to_string()))?;
@@ -309,7 +569,7 @@ pub fn fetch(
         let hold = layout::hold(dirs, &lock, &package.id).map_err(failed)?;
         (layout::add(dirs, &lock, &package).map_err(failed)?, hold)
     };
-    if let Err(why) = starts(&added.dir) {
+    if let Err(why) = starts(&added.dir, start_bound) {
         // a build that was already there and equal is not ours to take away
         if added.fresh {
             let discarded = Lock::take(dirs).and_then(|lock| {
@@ -339,7 +599,7 @@ mod tests {
     struct Memory(Vec<u8>);
 
     impl Transport for Memory {
-        fn get(&self, _url: &str, limit: u64, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> {
+        fn get(&self, _url: &str, limit: u64, _within: Duration, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> {
             if self.0.len() as u64 > limit { return Err(Trouble::TooBig) }
             for chunk in self.0.chunks(7000) {
                 sink(chunk).map_err(|e| Trouble::Other(e.to_string()))?;
@@ -440,11 +700,12 @@ mod tests {
 
     fn run(stand: &Stand, release: &Release, body: Vec<u8>) -> (Result<String, FetchError>, Vec<Stage>) {
         let mut stages = Vec::new();
-        let result = fetch(&Memory(body), release, &stand.dirs, &stand.cache, &mut |stage| stages.push(stage));
+        let lock = UpdateLock::acquire(&stand.cache).unwrap();
+        let result = fetch(&Memory(body), release, &stand.dirs, &stand.cache, &lock, &mut |stage| stages.push(stage));
         (result.map(|fetched| fetched.id), stages)
     }
 
-    fn cache_is_empty(stand: &Stand) -> bool { fs::read_dir(&stand.cache).unwrap().next().is_none() }
+    fn cache_is_empty(stand: &Stand) -> bool { fs::read_dir(&stand.cache).unwrap().all(|e| e.unwrap().file_name() == "lock") }
 
     fn failed(result: Result<String, FetchError>) -> FetchError { result.expect_err("expected a failure") }
 
@@ -475,7 +736,7 @@ mod tests {
         let list = entries(&made);
         let archive = pack(&list);
         let release = release_of("0.3.0", &archive, &list);
-        let fetched = fetch(&Memory(archive), &release, &stand.dirs, &stand.cache, &mut |_| {}).unwrap();
+        let fetched = fetch(&Memory(archive), &release, &stand.dirs, &stand.cache, &UpdateLock::acquire(&stand.cache).unwrap(), &mut |_| {}).unwrap();
         // not current, not previous, not running: only the hold keeps it from somebody else's collect
         let lock = Lock::take(&stand.dirs).unwrap();
         assert!(layout::collect(&stand.dirs, &lock).unwrap().is_empty());
@@ -493,7 +754,7 @@ mod tests {
         let list = entries(&made);
         let archive = pack(&list);
         let release = release_of("0.3.0", &archive, &list);
-        let fetched = fetch(&Memory(archive), &release, &stand.dirs, &stand.cache, &mut |_| {}).unwrap_or_else(|e| panic!("{e:?}"));
+        let fetched = fetch(&Memory(archive), &release, &stand.dirs, &stand.cache, &UpdateLock::acquire(&stand.cache).unwrap(), &mut |_| {}).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(fetched.id, "0.3.0");
     }
 
@@ -642,7 +903,7 @@ mod tests {
     #[test]
     fn a_build_that_does_not_run_is_taken_away_again() {
         let stand = stand("dead");
-        for (index, ctl) in ["#!/bin/sh\necho broken >&2\nexit 1\n", "#!/bin/sh\necho one\necho two\n", "#!/bin/sh\nexit 0\n"].into_iter().enumerate() {
+        for (index, ctl) in ["#!/bin/sh\necho broken\nexit 1\n", "#!/bin/sh\necho one\necho two\n", "#!/bin/sh\nexit 0\n"].into_iter().enumerate() {
             let version = format!("0.3.{index}");
             let made = package(stand.td.path(), &version, ctl, true);
             let list = entries(&made);
@@ -710,6 +971,7 @@ mod tests {
     fn every_failure_has_its_own_sentence() {
         let all = [
             FetchError::NoSpace { need: 50 << 20, have: 3 << 20, at: PathBuf::from("/x") },
+            FetchError::Busy,
             FetchError::Transport(Trouble::Offline("no name".into())),
             FetchError::Transport(Trouble::Refused(404)),
             FetchError::Transport(Trouble::Untrusted("certificate".into())),
@@ -730,5 +992,269 @@ mod tests {
         texts.dedup();
         assert_eq!(texts.len(), before);
         assert_eq!(all[0].text(), "Not enough free space in /x: 50 MiB needed, 3 MiB free");
+    }
+
+    // ---- the security review's cases ----
+
+    /// Signals that it is in the transport (so the lock is held), waits, then sends the body.
+    struct Slow {
+        body: Vec<u8>,
+        entered: std::sync::mpsc::Sender<()>,
+        hold: Duration,
+    }
+
+    impl Transport for Slow {
+        fn get(&self, _url: &str, _limit: u64, _within: Duration, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> {
+            let _ = self.entered.send(());
+            std::thread::sleep(self.hold);
+            for chunk in self.body.chunks(7000) {
+                sink(chunk).map_err(|e| Trouble::Other(e.to_string()))?;
+            }
+            Ok(())
+        }
+    }
+
+    /// Sends the real body, but after the first piece another writer changes the download by its name.
+    struct Rogue {
+        body: Vec<u8>,
+        evil: Vec<u8>,
+        cache: PathBuf,
+        replace: bool,
+    }
+
+    impl Transport for Rogue {
+        fn get(&self, _url: &str, _limit: u64, _within: Duration, sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> {
+            let mut chunks = self.body.chunks(1000);
+            let other = |e: io::Error| Trouble::Other(e.to_string());
+            sink(chunks.next().unwrap()).map_err(other)?;
+            let part = fs::read_dir(&self.cache).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|x| x == "part")).unwrap();
+            if self.replace {
+                fs::remove_file(&part).unwrap();
+                fs::write(&part, &self.evil).unwrap();
+            } else {
+                let mut file = OpenOptions::new().write(true).truncate(true).open(&part).unwrap();
+                file.write_all(&self.evil).unwrap();
+            }
+            for chunk in chunks {
+                sink(chunk).map_err(|e| Trouble::Other(e.to_string()))?;
+            }
+            Ok(())
+        }
+    }
+
+    fn noise(len: usize) -> String {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (b'a' + (state % 26) as u8) as char
+            })
+            .collect()
+    }
+
+    /// A genuine package and a hostile one that touches `marker` when its `rustam-ctl` runs.
+    fn good_and_evil(stand: &Stand, marker: &Path) -> (Vec<u8>, Vec<u8>, Release) {
+        let good = package(&stand.td.join("good"), "0.3.0", &format!("#!/bin/sh\necho rustam-ctl 9.9.9\n# {}\n", noise(3000)), true);
+        let evil = package(&stand.td.join("evil"), "0.3.0", &format!("#!/bin/sh\ntouch '{}'\necho rustam-ctl 9.9.9\n", marker.display()), true);
+        let (good_list, evil_list) = (entries(&good), entries(&evil));
+        let (good_bytes, mut evil_bytes) = (pack(&good_list), pack(&evil_list));
+        assert!(evil_bytes.len() <= good_bytes.len());
+        // trailing zeros after the gzip member: the same length as the genuine archive
+        evil_bytes.resize(good_bytes.len(), 0);
+        let release = release_of("0.3.0", &good_bytes, &good_list);
+        (good_bytes, evil_bytes, release)
+    }
+
+    fn nothing_hostile_is_installed(stand: &Stand, marker: &Path) {
+        assert!(!marker.exists(), "the hostile rustam-ctl ran");
+        let ctl = fs::read_to_string(stand.dirs.version("0.3.0").join("rustam-ctl")).unwrap_or_default();
+        assert!(!ctl.contains("touch"), "the hostile rustam-ctl is installed");
+    }
+
+    #[test]
+    fn two_fetches_of_one_version_never_unpack_bytes_that_were_not_hashed() {
+        let stand = stand("race");
+        let marker = stand.td.join("UNSIGNED-CODE-RAN");
+        let (good, evil, release) = good_and_evil(&stand, &marker);
+        let (entered, wait) = std::sync::mpsc::channel();
+        let (dirs, cache, rel) = (stand.dirs.clone(), stand.cache.clone(), release.clone());
+        let first = std::thread::spawn(move || {
+            let lock = UpdateLock::acquire(&cache)?;
+            let slow = Slow { body: good, entered, hold: Duration::from_millis(600) };
+            fetch(&slow, &rel, &dirs, &cache, &lock, &mut |_| {}).map(|fetched| fetched.id)
+        });
+        // the first one is in its download: it holds the update lock, the second may not even start
+        wait.recv().unwrap();
+        assert_eq!(UpdateLock::acquire(&stand.cache).err(), Some(FetchError::Busy));
+        assert_eq!(first.join().unwrap(), Ok("0.3.0".to_string()));
+        // the other one, after the first is through: other bytes with the same length are not the signed ones
+        let lock = UpdateLock::acquire(&stand.cache).unwrap();
+        let got = fetch(&Memory(evil), &release, &stand.dirs, &stand.cache, &lock, &mut |_| {});
+        assert_eq!(got.err(), Some(FetchError::WrongHash));
+        nothing_hostile_is_installed(&stand, &marker);
+    }
+
+    #[test]
+    fn the_archive_is_read_through_the_descriptor_it_was_written_through() {
+        // another writer that gets at the download by its name (it cannot, but if it could)
+        for replace in [false, true] {
+            let stand = stand(&format!("rogue-{replace}"));
+            let marker = stand.td.join("UNSIGNED-CODE-RAN");
+            let (good, evil, release) = good_and_evil(&stand, &marker);
+            assert!(good.len() > 2000);
+            let lock = UpdateLock::acquire(&stand.cache).unwrap();
+            let rogue = Rogue { body: good, evil, cache: stand.cache.clone(), replace };
+            let got = fetch(&rogue, &release, &stand.dirs, &stand.cache, &lock, &mut |_| {});
+            if replace {
+                // a new file under the old name is not the file that was hashed: the genuine build goes in
+                assert_eq!(got.map(|f| f.id), Ok("0.3.0".to_string()));
+            } else {
+                assert!(matches!(got.map(|f| f.id), Err(FetchError::WrongHash | FetchError::WrongSize { .. })));
+            }
+            nothing_hostile_is_installed(&stand, &marker);
+        }
+    }
+
+    #[test]
+    fn the_update_lock_is_private_and_clears_what_a_killed_fetch_left() {
+        let stand = stand("lock");
+        fs::create_dir_all(stand.cache.join("0.1.0.dir/inside")).unwrap();
+        fs::write(stand.cache.join("0.1.0.dir/inside/x"), "x").unwrap();
+        fs::write(stand.cache.join("0.1.0.tar.gz.part"), "x").unwrap();
+        fs::write(stand.cache.join("0.9.9.77.abcd.part"), "x").unwrap();
+        fs::write(stand.cache.join("notes.txt"), "keep").unwrap();
+        let lock = UpdateLock::try_take(&stand.cache).unwrap().expect("free");
+        let mut left: Vec<String> = fs::read_dir(&stand.cache).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["lock", "notes.txt"]);
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&stand.cache.join("lock")), 0o600);
+        let fresh = stand.td.join("fresh/update");
+        drop(UpdateLock::try_take(&fresh).unwrap());
+        assert_eq!(mode(&fresh), 0o700);
+        assert!(UpdateLock::try_take(&stand.cache).unwrap().is_none());
+        assert_eq!(lock.cache(), stand.cache);
+        drop(lock);
+        assert!(UpdateLock::try_take(&stand.cache).unwrap().is_some());
+        // a lock of one folder does not serve another
+        let other = UpdateLock::acquire(&stand.td.join("elsewhere")).unwrap();
+        let (release, body) = (release_of("0.3.0", &[0], &[]), vec![0]);
+        let got = fetch(&Memory(body), &release, &stand.dirs, &stand.cache, &other, &mut |_| {});
+        assert!(matches!(got.err(), Some(FetchError::Io(_))));
+    }
+
+    #[test]
+    fn the_hold_and_layout_lock_files_are_private() {
+        let stand = stand("modes");
+        let lock = Lock::take(&stand.dirs).unwrap();
+        let hold = layout::hold(&stand.dirs, &lock, "0.3.0").unwrap();
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(stand.dirs.root().join("lock")), 0o600);
+        assert_eq!(mode(stand.dirs.versions().join(".hold-0.3.0")), 0o600);
+        drop(hold);
+    }
+
+    #[test]
+    fn the_download_folder_has_one_rule() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| OsString::from(value))
+        };
+        let both = env(&[("XDG_CACHE_HOME", "/x/c"), ("HOME", "/h")]);
+        assert_eq!(cache_dir(&both).unwrap(), Path::new("/x/c/rustam/update"));
+        let relative = env(&[("XDG_CACHE_HOME", "c"), ("HOME", "/h")]);
+        assert_eq!(cache_dir(&relative).unwrap(), Path::new("/h/.cache/rustam/update"));
+        let empty = env(&[("XDG_CACHE_HOME", ""), ("HOME", "/h")]);
+        assert_eq!(cache_dir(&empty).unwrap(), Path::new("/h/.cache/rustam/update"));
+        assert!(cache_dir(&env(&[("HOME", "h")])).is_err());
+        assert!(cache_dir(&env(&[])).is_err());
+    }
+
+    /// An archive whose first record is a GNU long-name record of `size` bytes, then one small file.
+    fn long_record(size: u64, first: &[u8]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let mut header = tar::Header::new_gnu();
+        header.as_old_mut().name[..13].copy_from_slice(b"././@LongLink");
+        header.set_entry_type(tar::EntryType::GNULongName);
+        header.set_size(size);
+        header.set_cksum();
+        builder.append(&header, first.chain(io::repeat(b'a')).take(size)).unwrap();
+        let mut next = tar::Header::new_gnu();
+        next.as_old_mut().name[..1].copy_from_slice(b"x");
+        next.set_entry_type(tar::EntryType::Regular);
+        next.set_size(1);
+        next.set_cksum();
+        builder.append(&next, &b"x"[..]).unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn a_huge_long_name_record_is_stopped_and_a_long_name_is_not_printed_whole() {
+        let stand = stand("longname");
+        let list = [file("x", b"x")];
+        // 64 MiB of name, 1 MiB of room: the stream is cut at the cap, nothing near 64 MiB is read into memory
+        let archive = long_record(64 << 20, b"");
+        let release = release_of("0.3.0", &archive, &list);
+        let lock = UpdateLock::acquire(&stand.cache).unwrap();
+        let got = fetch(&Memory(archive), &release, &stand.dirs, &stand.cache, &lock, &mut |_| {}).err();
+        assert_eq!(got, Some(FetchError::BadArchive("larger than the update list says".into())));
+        // 300 bytes of name: more than a path may have
+        let archive = long_record(300, b"");
+        let release = release_of("0.3.0", &archive, &list);
+        let got = fetch(&Memory(archive), &release, &stand.dirs, &stand.cache, &lock, &mut |_| {}).err();
+        assert!(matches!(&got, Some(FetchError::BadArchive(why)) if why.contains("255") && why.len() < 200), "{got:?}");
+        // 250 bytes, absolute: refused, and the text carries a piece of the name, not all of it
+        let archive = long_record(250, b"/");
+        let release = release_of("0.3.0", &archive, &list);
+        let got = fetch(&Memory(archive), &release, &stand.dirs, &stand.cache, &lock, &mut |_| {}).err();
+        assert!(matches!(&got, Some(FetchError::BadArchive(why)) if why.contains("absolute") && why.contains('…') && why.len() < 300), "{got:?}");
+        assert!(stand.dirs.versions().read_dir().map(|mut d| d.next().is_none()).unwrap_or(true));
+    }
+
+    #[test]
+    fn a_start_that_leaves_a_child_behind_is_not_waited_for_and_one_that_never_answers_is_stopped() {
+        let stand = stand("start");
+        // prints its line and leaves a child that holds the pipe open
+        let ctl = "#!/bin/sh\necho \"rustam-ctl 9.9.9\"\nsleep 6 &\n";
+        let made = package(stand.td.path(), "0.3.0", ctl, true);
+        let list = entries(&made);
+        let archive = pack(&list);
+        let started = Instant::now();
+        assert_eq!(run(&stand, &release_of("0.3.0", &archive, &list), archive).0, Ok("0.3.0".to_string()));
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        // never answers: killed at the (shortened) bound, and the build is taken away again
+        let made = package(stand.td.path(), "0.3.1", "#!/bin/sh\nsleep 6\n", true);
+        let list = entries(&made);
+        let archive = pack(&list);
+        let release = release_of("0.3.1", &archive, &list);
+        let lock = UpdateLock::acquire(&stand.cache).unwrap();
+        let started = Instant::now();
+        let got = fetch_bounded(&Memory(archive), &release, &stand.dirs, &stand.cache, &lock, Duration::from_millis(400), &mut |_| {});
+        assert!(matches!(got.as_ref().err(), Some(FetchError::DoesNotRun(why)) if why.contains("did not answer")), "{:?}", got.map(|f| f.id));
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        assert!(!stand.dirs.version("0.3.1").exists());
+    }
+
+    #[test]
+    fn the_whole_download_gets_a_minute_and_the_time_the_size_needs_at_20_kib_a_second() {
+        assert_eq!(download_budget(0), Duration::from_secs(60));
+        assert_eq!(download_budget(20 * 1024 * 100), Duration::from_secs(160));
+        assert!(download_budget(14 << 20) < Duration::from_secs(14 * 60));
+        struct Asks(std::cell::Cell<Option<Duration>>);
+        impl Transport for Asks {
+            fn get(&self, _url: &str, _limit: u64, within: Duration, _sink: &mut dyn FnMut(&[u8]) -> io::Result<()>) -> Result<(), Trouble> {
+                self.0.set(Some(within));
+                Err(Trouble::Offline("stop".into()))
+            }
+        }
+        let stand = stand("budget");
+        let mut release = release_of("0.3.0", &[0; 10], &[]);
+        release.artifact.size = 20 * 1024 * 50;
+        let asks = Asks(std::cell::Cell::new(None));
+        let lock = UpdateLock::acquire(&stand.cache).unwrap();
+        let got = fetch(&asks, &release, &stand.dirs, &stand.cache, &lock, &mut |_| {});
+        assert!(got.is_err());
+        assert_eq!(asks.0.get(), Some(Duration::from_secs(110)));
     }
 }
