@@ -119,7 +119,7 @@ fn attempt(plan: &Plan, windows: &mut dyn Windows, exe: &Path, failed: Option<&s
         Mark::Deadline => {
             windows.stop(&started);
             wait_for_end(&mut parent);
-            Err(format!("did not show its window within {} s", secs(plan.deadline)))
+            Err(format!("was not ready within {} s (it shows its window and attaches a session before it takes over)", secs(plan.deadline)))
         }
         Mark::Byte(other) => {
             windows.stop(&started);
@@ -340,7 +340,7 @@ mod tests {
         let dirs = layout_with(&td);
         let r = run(&dirs, vec![Child::Silent, Child::Comes], Duration::from_millis(200));
         let Verdict::Returned { why } = &r.verdict else { panic!("{:?}", r.verdict) };
-        assert!(why.contains("did not show its window within 0.2 s"), "{why}");
+        assert!(why.contains("was not ready within 0.2 s"), "{why}");
         assert_eq!(r.stand.stopped, vec!["stand-in-0".to_owned()]);
         let spent = r.stand.began[1].duration_since(r.stand.began[0]);
         assert!(spent >= Duration::from_millis(200) && spent < Duration::from_millis(2200), "{spent:?}");
