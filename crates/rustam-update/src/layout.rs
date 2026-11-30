@@ -218,7 +218,15 @@ struct Manifest {
     schema: u32,
     build: Build,
     files: Vec<FileEntry>,
+    /// The number of the hand-over contract the build's window speaks when it is started with `--take-over` (the
+    /// socket on standard input, the marks `R`, `C`, `F`): 1. Absent (0) from a build made before the hand-over
+    /// existed: such a build cannot be handed the window, it is only started.
+    #[serde(default)]
+    hand_over: u32,
 }
+
+/// The hand-over contract this code writes into the packages it seals.
+pub const HAND_OVER: u32 = 1;
 
 /// A directory with the four programs, files under `share/` and a `BUILD.json` that tells what is in it.
 #[derive(Debug, Clone)]
@@ -316,7 +324,7 @@ impl Package {
         }
         check_dirs(dir, &found.iter().map(String::as_str).collect::<Vec<_>>(), &found_dirs)?;
         id_of(build, &files)?;
-        let mut text = serde_json::to_string_pretty(&Manifest { schema: SCHEMA, build: build.clone(), files }).map_err(io::Error::other)?;
+        let mut text = serde_json::to_string_pretty(&Manifest { schema: SCHEMA, build: build.clone(), files, hand_over: HAND_OVER }).map_err(io::Error::other)?;
         text.push('\n');
         write_over(&dir.join(MANIFEST), text.as_bytes(), 0o644)?;
         Package::open(dir)
@@ -532,6 +540,14 @@ pub fn current(dirs: &Dirs) -> Option<String> { link_id(dirs, "current") }
 pub fn build_of(dirs: &Dirs, id: &str) -> Option<Build> {
     if !valid_id(id) { return None }
     Package::read_manifest(&dirs.version(id).join(MANIFEST)).ok().map(|manifest| manifest.build)
+}
+
+/// Whether the window of build `id` can be handed the window (`rustam --take-over`): its `BUILD.json` names a hand-over
+/// contract this code speaks. A build sealed before the hand-over existed says none; started with `--take-over` it
+/// would open as an ordinary launch, wait for the name for ever and be stopped at the deadline (seen on the stand,
+/// 30.11: 35 s with no window when going back to such a build).
+pub fn takes_over(dirs: &Dirs, id: &str) -> bool {
+    valid_id(id) && Package::read_manifest(&dirs.version(id).join(MANIFEST)).is_ok_and(|manifest| manifest.hand_over == HAND_OVER)
 }
 
 /// The id `previous` names, when its directory exists and it is not the current one.

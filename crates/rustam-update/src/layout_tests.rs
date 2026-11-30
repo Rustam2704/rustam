@@ -446,3 +446,17 @@ fn build_of_reads_the_recorded_build_and_is_none_when_it_does_not_read() {
     fs::write(dirs.version(&id).join(MANIFEST), "{").unwrap();
     assert_eq!(build_of(&dirs, &id), None, "a BUILD.json that does not read");
 }
+
+#[test]
+fn a_sealed_build_says_it_takes_the_window_over_and_an_older_one_does_not() {
+    let td = TestDir::new("layout", "takes-over");
+    let dirs = Dirs::under(&td.path().join("prefix"));
+    let pkg = package(td.path(), "a", "x", true);
+    let lock = Lock::take(&dirs).unwrap();
+    add(&dirs, &lock, &pkg).unwrap();
+    assert!(takes_over(&dirs, &pkg.id));
+    // a build sealed before the hand-over existed: its BUILD.json has no such line
+    edit_manifest(&dirs.version(&pkg.id), |value| { value.as_object_mut().unwrap().remove("hand_over"); });
+    assert!(!takes_over(&dirs, &pkg.id));
+    assert!(!takes_over(&dirs, "no-such-build") && !takes_over(&dirs, "../x"));
+}
