@@ -1,0 +1,2 @@
+# The public keys a release manifest may be signed with: one base64 minisign public key per line.
+# Empty lines and lines that begin with # are skipped. The release key is added here in a later step.

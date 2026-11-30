@@ -8,9 +8,11 @@ rustam-proto = { path = "../rustam-proto" }
 serde.workspace = true
 serde_json.workspace = true
 ring = "0.17"
+minisign-verify = "0.3"
 
 [dev-dependencies]
 rustam-testdir = { path = "../rustam-testdir" }
+minisign = "0.10"
 
 [lints]
 workspace = true
