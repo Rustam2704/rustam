@@ -1,0 +1,8 @@
+The text module of the owner's panel (sky-panel), as rustam builds it (crate rustam-panel).
+
+  from     sky-panel, src/render/text.rs, src/render/text/fc.rs, src/render/text/ft.rs
+  commit   6c53714684d8cc9aece23d21e7e9b430b57530c2 (2026-11-27)
+  changed  nothing: the three files are byte copies
+
+These files are the panel's: they are changed in the panel's tree and copied here again, never edited here.
+To take a newer state: copy the three files over these and write the panel's commit above.
