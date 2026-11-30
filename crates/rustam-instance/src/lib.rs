@@ -651,8 +651,15 @@ fn send_on(bus: Bus<'_>, instance: Option<&str>, request: &Request) -> Result<Se
                 }
                 return Ok(if quit { Sent::Delivered } else { Sent::NoWindow });
             }
+            // The owner seen before the call was gone when the call came. Another window may have the name by now (the
+            // name went to it between the look and the call): the request is for that one. Nobody has it: no window.
             Err(zbus::Error::MethodError(error, ..)) if matches!(error.as_str(),
-                "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner") => return Ok(Sent::NoWindow),
+                "org.freedesktop.DBus.Error.ServiceUnknown" | "org.freedesktop.DBus.Error.NameHasNoOwner") => {
+                match owner_of(&connection, name.as_str())? {
+                    Some(next) if before.as_deref() != Some(next.as_str()) => {}
+                    _ => return Ok(Sent::NoWindow),
+                }
+            }
             Err(zbus::Error::MethodError(error, ..)) if error.as_str() == "org.freedesktop.DBus.Error.InvalidArgs" => {
                 return Err(OLDER_BUILD.to_owned());
             }
@@ -732,8 +739,13 @@ fn owner_closing(error: &zbus::Error) -> bool {
 /// `Take` instead of `Run` — answered, with the same limit, when the window's loop has the request — and then asks for the
 /// outcome (`Outcome`) on a connection with no limit: the command may wait its turn in the window's queue, and a launch
 /// does not tell of a failure of what the window will do. A window of an older build has no `Take`: `Run`, as before.
-/// `owner`: the unique name of the owner seen before the call.
+/// `owner`: the unique name of the owner seen before the call. EVERY call of the launch goes to that one connection, not
+/// to the well-known name: during a hand-over the name moves between two calls, and a `Take` answered by the new window
+/// followed by an `Outcome` asked of the old one found no such ticket there (seen on the stand 30.11 with two installs at
+/// once: the launch read it as a window of an older build). An owner that is gone answers that it is, and the caller
+/// looks who has the name now.
 fn run_on_owner(connection: &Connection, bus: Bus<'_>, name: &str, owner: Option<&str>, commands: &[WireCommand], token: String, outcome: bool) -> zbus::Result<()> {
+    let name = owner.unwrap_or(name);
     let proxy = Proxy::new(connection, name, OBJECT_PATH, INTERFACE)?;
     let holds = match proxy.call::<_, _, bool>("HoldsCalls", &()) {
         Ok(holds) => holds,
@@ -747,9 +759,8 @@ fn run_on_owner(connection: &Connection, bus: Bus<'_>, name: &str, owner: Option
     match caller.call::<_, _, u64>("Take", &(commands, &token)) {
         Ok(ticket) => {
             let patient = match patient { Some(patient) => patient, None => bus()?.build()? };
-            // The outcome is asked of the owner that took the command (its unique name, `owner`): the window that hands over
-            // may have let the name go to the new build by now, and the ticket is only known to the one that gave it.
-            match Proxy::new(&patient, owner.unwrap_or(name), OBJECT_PATH, INTERFACE)?.call::<_, _, ()>("Outcome", &(ticket,)) {
+            // The outcome is asked of the owner that took the command: the ticket is only known to the one that gave it.
+            match Proxy::new(&patient, name, OBJECT_PATH, INTERFACE)?.call::<_, _, ()>("Outcome", &(ticket,)) {
                 // The window took the command and left before it was asked what came of it (it served it, or it dropped
                 // its queue as it went): taken is all there is to tell.
                 Err(error) if owner_leaving(&error) || no_reply(&error) => Ok(()),
