@@ -13,6 +13,10 @@ use zbus::{
     fdo::{RequestNameFlags, RequestNameReply},
 };
 
+/// How the window's answer to a `HandOver` begins when it does not leave now because the owner is in the middle of
+/// something (a dialog with text, a dictation, a batch): the reason follows. The launch that asked tells this from a
+/// hand-over that failed.
+pub const BUSY: &str = "the window is busy: ";
 const BASE_NAME: &str = "dev.rustam.Hub";
 const OBJECT_PATH: &str = "/dev/rustam/Hub";
 const INTERFACE: &str = "dev.rustam.Hub1";

@@ -91,7 +91,7 @@ pub enum SessionEvent { Added(String, Welcome), Changed(String, SessionInfo), Be
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PausedChild { pub unit: String, pub session: Option<String>, pub command: String }
 
-/// Whether the window is attached to the sessions it found at its start, from the news it takes (`SessionEvent`): the
+/// Whether the window can talk to the sessions it found at its start, from the news it takes (`SessionEvent`): the
 /// first `UnitsReady(Ok(ids))` names the sessions it attaches to, and each of them is settled by its `Added` (attached),
 /// or by `ConnectFailed`, `Removed` or `Disconnected` (not attached) — the first of these that comes counts. Sessions that
 /// appear later are not part of it. News of a listed session may come before the list itself (a failed connection is told
@@ -127,10 +127,13 @@ impl Attaching {
             None => { self.early.entry(id.to_owned()).or_insert(attached); }
         }
     }
-    /// The list came, every session of it is settled, and (when it was not empty) at least one of them is attached.
+    /// The list came and it was empty, or one session of it is attached: the window has shown that it can talk to a
+    /// session. It does not wait for the others: a session that hangs answers nothing for ever and is no fault of the
+    /// window (waiting for every session, a new build was refused for one stopped session and the owner was left with no
+    /// window, 30.11). "Sessions were listed and none is attached" stays not ready, whether they failed or are silent.
     pub fn ready(&self) -> bool {
         let Some(listed) = &self.listed else { return false };
-        listed.is_empty() || (listed.values().all(Option::is_some) && listed.values().any(|state| *state == Some(true)))
+        listed.is_empty() || listed.values().any(|state| *state == Some(true))
     }
 }
 
@@ -156,13 +159,17 @@ mod attaching_tests {
     }
 
     #[test]
-    fn two_sessions_are_ready_after_the_second_is_attached() {
-        assert_eq!(run(vec![list(&["a", "b"]), added("a"), added("b")]), [false, false, true]);
+    fn the_first_attached_session_is_enough_and_a_silent_one_is_not_waited_for() {
+        assert_eq!(run(vec![list(&["a", "b"]), added("a"), added("b")]), [false, true, true]);
+        // "b" hangs and never answers: the window is ready all the same
+        assert_eq!(run(vec![list(&["a", "b"]), added("a")]), [false, true]);
+        // a silent session alone is not a session the window has talked to
+        assert_eq!(run(vec![list(&["a"])]), [false]);
     }
 
     #[test]
     fn one_attached_and_one_failed_is_ready_and_all_failed_never_is() {
-        assert_eq!(run(vec![list(&["a", "b"]), added("a"), failed("b")]), [false, false, true]);
+        assert_eq!(run(vec![list(&["a", "b"]), failed("b"), added("a")]), [false, false, true]);
         assert_eq!(run(vec![list(&["a", "b"]), failed("a"), failed("b")]), [false, false, false]);
     }
 
@@ -170,7 +177,7 @@ mod attaching_tests {
     fn a_session_that_goes_or_drops_before_it_is_attached_is_settled_as_not_attached() {
         let removed = SessionEvent::Removed("b".into(), None);
         let dropped = SessionEvent::Disconnected { id: "a".into(), reason: "x".into(), ending: false };
-        assert_eq!(run(vec![list(&["a", "b"]), added("a"), removed.clone()]), [false, false, true]);
+        assert_eq!(run(vec![list(&["a", "b"]), removed.clone(), added("a")]), [false, false, true]);
         assert_eq!(run(vec![list(&["a", "b"]), dropped.clone(), removed]), [false, false, false]);
         // The first word counts: an attached session that drops later stays attached.
         assert_eq!(run(vec![list(&["a"]), added("a"), dropped]), [false, true, true]);

@@ -24,6 +24,9 @@ use crate::app::HandOverAsk;
 /// measured times (`hand-over: ... ready after N ms` in the journal of the window's unit), and the value is to be set from them.
 pub const READY_DEADLINE: Duration = Duration::from_secs(30);
 
+/// How the outcome of a hand-over begins when the new build has the window and is not the installed one: the launch that
+/// asked tells this case from "it did not come up".
+pub const NOT_INSTALLED: &str = "not installed: ";
 /// The variable the new window reads its activation token from (`take_activation_token` in `main.rs`).
 const TOKEN: &str = "XDG_ACTIVATION_TOKEN";
 /// The variable that tells a window started on the way back which build did not come up.
@@ -71,6 +74,7 @@ pub fn hand_over(ask: HandOverAsk, token: Option<String>, release: &mut dyn FnMu
     let HandOverAsk { id, answer } = ask;
     let outcome = match run(&id, token, release) {
         Ok(Verdict::TookOver) => Ok(()),
+        Ok(Verdict::TookOverNotInstalled) => Err(format!("{NOT_INSTALLED}build {id} has the window, but it could not make itself the installed build (its journal says why); the next start is the build before it")),
         Ok(Verdict::Returned { why }) => Err(why),
         Ok(Verdict::Lost { why }) => {
             eprintln!("rustam: hand-over: no window is left: {why}");

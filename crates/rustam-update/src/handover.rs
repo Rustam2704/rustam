@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 pub const READY: u8 = b'R';
 /// The child has made itself the installed build (`current`).
 pub const COMMITTED: u8 = b'C';
+/// The child has the window but could not make itself the installed build (it says why in its own journal).
+/// The three marks are the whole alphabet of this stream; it is an interface between two different builds and does not
+/// change once a release is out.
+pub const NOT_INSTALLED: u8 = b'F';
 
 /// How the supervisor starts and stops a build's window; the window crate implements it with systemd, tests with
 /// threads.
@@ -45,6 +49,8 @@ pub struct Plan<'a> {
 pub enum Verdict {
     /// The target has the window and is the installed build.
     TookOver,
+    /// The target has the window, but it could not make itself the installed build: the next start is the old build again.
+    TookOverNotInstalled,
     /// The target did not come up; the old build has the window again. `why` is one sentence for the user.
     Returned { why: String },
     /// Neither came up. `why` names both failures.
@@ -86,9 +92,10 @@ fn wait_for_end(stream: &mut UnixStream) {
 
 fn secs(duration: Duration) -> String { format!("{}", duration.as_secs_f64()) }
 
-/// One attempt to hand the window to `exe`. `Err` is the reason it did not come up, one phrase.
+/// One attempt to hand the window to `exe`. `Ok`: it has the window, and whether it made itself the installed build.
+/// `Err` is the reason it did not come up, one phrase.
 fn attempt(plan: &Plan, windows: &mut dyn Windows, exe: &Path, failed: Option<&str>,
-    release: &mut dyn FnMut() -> Result<(), String>, say: &mut dyn FnMut(&str)) -> Result<(), String> {
+    release: &mut dyn FnMut() -> Result<(), String>, say: &mut dyn FnMut(&str)) -> Result<bool, String> {
     let (mut parent, child) = UnixStream::pair().map_err(|e| format!("could not make the socket pair: {e}"))?;
     let began = Instant::now();
     // `start` takes the child's end: the parent keeps no copy of it, or EOF would never come.
@@ -100,7 +107,8 @@ fn attempt(plan: &Plan, windows: &mut dyn Windows, exe: &Path, failed: Option<&s
             say(&format!("{started}: ready after {} ms", ms(began)));
             if let Err(e) = release() { say(&format!("letting the bus name go failed: {e} (it leaves with this process anyway)")) }
             match read_mark(&mut parent, None) {
-                Mark::Byte(COMMITTED) => { say(&format!("{started}: installed after {} ms", ms(began))); Ok(()) }
+                Mark::Byte(COMMITTED) => { say(&format!("{started}: installed after {} ms", ms(began))); Ok(true) }
+                Mark::Byte(NOT_INSTALLED) => { say(&format!("{started}: has the window but did not make itself the installed build (after {} ms)", ms(began))); Ok(false) }
                 Mark::Eof => Err("exited after taking over".into()),
                 Mark::Byte(other) => { windows.stop(&started); wait_for_end(&mut parent); Err(format!("answered with an unknown mark ({other:#04x}) after taking over")) }
                 Mark::Deadline => Err("exited after taking over".into()),
@@ -142,7 +150,8 @@ pub fn supervise(plan: &Plan, windows: &mut dyn Windows, release: &mut dyn FnMut
     // there is to take back.
     let was_current = layout::current(plan.dirs).as_deref() == Some(plan.target);
     let first = match attempt(plan, windows, &target_exe, None, release, say) {
-        Ok(()) => return Verdict::TookOver,
+        Ok(true) => return Verdict::TookOver,
+        Ok(false) => return Verdict::TookOverNotInstalled,
         Err(reason) => reason,
     };
     say(&format!("{}: {first}", plan.target));
@@ -154,7 +163,7 @@ pub fn supervise(plan: &Plan, windows: &mut dyn Windows, release: &mut dyn FnMut
     let own = plan.own_id.map_or_else(|| plan.own_exe.display().to_string(), str::to_owned);
     say(&format!("returning to {own}"));
     match attempt(plan, windows, plan.own_exe, Some(plan.target), release, say) {
-        Ok(()) => Verdict::Returned { why: format!("Build {} {first}; build {own} has the window again.", plan.target) },
+        Ok(_) => Verdict::Returned { why: format!("Build {} {first}; build {own} has the window again.", plan.target) },
         Err(second) => {
             say(&format!("{own}: {second}"));
             Verdict::Lost { why: format!("Build {} {first}, and build {own} {second}.", plan.target) }
