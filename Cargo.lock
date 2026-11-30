@@ -1870,6 +1870,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustam-update"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "rustam-proto",
+ "rustam-testdir",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "rustam-voice"
 version = "0.1.0"
 dependencies = [

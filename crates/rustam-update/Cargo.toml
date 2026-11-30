@@ -1,0 +1,16 @@
+[package]
+name = "rustam-update"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rustam-proto = { path = "../rustam-proto" }
+serde.workspace = true
+serde_json.workspace = true
+ring = "0.17"
+
+[dev-dependencies]
+rustam-testdir = { path = "../rustam-testdir" }
+
+[lints]
+workspace = true

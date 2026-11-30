@@ -1,0 +1,336 @@
+use super::*;
+use rustam_testdir::TestDir;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Command;
+
+fn build(release: bool) -> Build {
+    Build { version: "0.3.0".into(), release, commit: None, commit_time: None, dirty: false }
+}
+
+/// A package folder `name` in `parent`: four small "programs" whose bytes carry `seed`, a desktop entry and an icon.
+fn files(parent: &Path, name: &str, seed: &str) -> PathBuf {
+    let dir = parent.join(name);
+    fs::create_dir_all(dir.join("share/applications")).unwrap();
+    fs::create_dir_all(dir.join("share/icons/hicolor/48x48/apps")).unwrap();
+    for binary in BINARIES { fs::write(dir.join(binary), format!("{seed}-{binary}")).unwrap() }
+    fs::write(dir.join("share/applications/rustam.desktop"), format!("[Desktop Entry]\nExec=@BIN@/rustam # {seed}\n")).unwrap();
+    fs::write(dir.join("share/icons/hicolor/48x48/apps/rustam.png"), format!("png-{seed}")).unwrap();
+    dir
+}
+
+fn package(parent: &Path, name: &str, seed: &str, release: bool) -> Package {
+    Package::seal(&files(parent, name, seed), &build(release)).unwrap()
+}
+
+/// Rewrites BUILD.json of a sealed package through `edit`.
+fn edit_manifest(dir: &Path, edit: impl FnOnce(&mut serde_json::Value)) {
+    let path = dir.join(MANIFEST);
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    edit(&mut value);
+    fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+}
+
+fn refused(dir: &Path, needle: &str) {
+    let error = Package::open(dir).expect_err(needle).to_string();
+    assert!(error.contains(needle), "{error:?} does not mention {needle:?}");
+}
+
+#[test]
+fn a_sealed_package_opens() {
+    let td = TestDir::new("update", "seal");
+    let sealed = package(&td, "p", "a", false);
+    let opened = Package::open(&td.join("p")).unwrap();
+    assert_eq!(opened.files, sealed.files);
+    assert_eq!(opened.build, build(false));
+    assert_eq!(opened.id, sealed.id);
+    let paths: Vec<&str> = opened.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["rustam", "rustam-ctl", "rustam-session", "rustam-work", "share/applications/rustam.desktop", "share/icons/hicolor/48x48/apps/rustam.png"]);
+    assert_eq!(opened.files[0].size, "a-rustam".len() as u64);
+}
+
+#[test]
+fn open_refuses_a_directory_that_differs_from_its_list() {
+    let td = TestDir::new("update", "refuse");
+    let case = |name: &str| {
+        let dir = files(&td, name, "x");
+        Package::seal(&dir, &build(false)).unwrap();
+        dir
+    };
+    let dir = case("missing");
+    fs::remove_file(dir.join("rustam-ctl")).unwrap();
+    refused(&dir, "rustam-ctl");
+    let dir = case("byte");
+    fs::write(dir.join("rustam"), "x-rustan").unwrap();
+    refused(&dir, "sha256");
+    let dir = case("size");
+    fs::write(dir.join("rustam"), "x-rustam!").unwrap();
+    refused(&dir, "bytes");
+    let dir = case("extra");
+    fs::write(dir.join("share/extra.txt"), "x").unwrap();
+    refused(&dir, "extra.txt");
+    let dir = case("extra-binary-place");
+    fs::write(dir.join("surprise"), "x").unwrap();
+    refused(&dir, "surprise");
+    let dir = case("empty-dir");
+    fs::create_dir(dir.join("share/empty")).unwrap();
+    refused(&dir, "empty");
+    let dir = case("link");
+    fs::remove_file(dir.join("rustam-work")).unwrap();
+    symlink(dir.join("rustam"), dir.join("rustam-work")).unwrap();
+    refused(&dir, "rustam-work");
+    let dir = case("dotdot");
+    edit_manifest(&dir, |v| v["files"][4]["path"] = "share/../rustam".into());
+    refused(&dir, "share/../rustam");
+    let dir = case("absolute");
+    edit_manifest(&dir, |v| v["files"][4]["path"] = "/etc/passwd".into());
+    refused(&dir, "/etc/passwd");
+    let dir = case("no-binary");
+    edit_manifest(&dir, |v| { v["files"].as_array_mut().unwrap().remove(1); });
+    refused(&dir, "rustam-ctl");
+    let dir = case("schema");
+    edit_manifest(&dir, |v| v["schema"] = 2.into());
+    refused(&dir, "schema 1");
+    let dir = case("hash");
+    edit_manifest(&dir, |v| v["files"][0]["sha256"] = "ABC".into());
+    refused(&dir, "64 lowercase hex");
+}
+
+#[test]
+fn the_id_follows_the_bytes_and_the_release_flag() {
+    let td = TestDir::new("update", "id");
+    let release = package(&td, "r", "a", true);
+    assert_eq!(release.id, "0.3.0");
+    let dev = package(&td, "d", "a", false);
+    assert!(dev.id.starts_with("0.3.0-dev."), "{}", dev.id);
+    assert_eq!(dev.id.len(), "0.3.0-dev.".len() + 12);
+    assert!(dev.id["0.3.0-dev.".len()..].bytes().all(|b| b.is_ascii_hexdigit()));
+    // the same bytes in another folder
+    let other = TestDir::new("update", "id-other");
+    assert_eq!(package(&other, "elsewhere", "a", false).id, dev.id);
+    // one changed byte anywhere
+    for target in ["rustam-session", "share/icons/hicolor/48x48/apps/rustam.png"] {
+        let dir = files(&td, "changed", "a");
+        let mut bytes = fs::read(dir.join(target)).unwrap();
+        bytes[0] ^= 1;
+        fs::write(dir.join(target), bytes).unwrap();
+        assert_ne!(Package::seal(&dir, &build(false)).unwrap().id, dev.id, "{target}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    assert!(valid_id("0.3.0-dev.0123456789ab") && valid_id("1+x_y") && !valid_id(".tmp-x") && !valid_id("") && !valid_id("a/b") && !valid_id(&"a".repeat(65)));
+}
+
+#[test]
+fn add_copies_once_and_never_overwrites() {
+    let td = TestDir::new("update", "add");
+    let dirs = Dirs::under(&td.join("prefix"));
+    let lock = Lock::take(&dirs).unwrap();
+    let pkg = package(&td, "p", "a", false);
+    let added = add(&dirs, &lock, &pkg).unwrap();
+    assert_eq!((added.fresh, added.id.as_str(), &added.dir), (true, pkg.id.as_str(), &dirs.version(&pkg.id)));
+    let mode = |p: &str| fs::metadata(added.dir.join(p)).unwrap().permissions().mode() & 0o7777;
+    for binary in BINARIES { assert_eq!(mode(binary), 0o755, "{binary}") }
+    assert_eq!(mode("share/applications/rustam.desktop"), 0o644);
+    assert_eq!(mode(MANIFEST), 0o644);
+    assert_eq!(Package::open(&added.dir).unwrap().files, pkg.files);
+    let names: Vec<_> = fs::read_dir(dirs.versions()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, [OsString::from(&pkg.id)], "no .tmp- left");
+    // again: nothing written
+    let before = fs::metadata(&added.dir).unwrap().modified().unwrap();
+    assert!(!add(&dirs, &lock, &pkg).unwrap().fresh);
+    assert_eq!(fs::metadata(&added.dir).unwrap().modified().unwrap(), before);
+    // a different directory under that id, made by hand
+    let other = package(&td, "q", "b", false);
+    let squatted = dirs.version(&other.id);
+    fs::create_dir_all(&squatted).unwrap();
+    fs::write(squatted.join("rustam"), "not a build").unwrap();
+    let error = add(&dirs, &lock, &other).unwrap_err().to_string();
+    assert!(error.contains(&squatted.display().to_string()), "{error}");
+    assert_eq!(fs::read_dir(&squatted).unwrap().count(), 1);
+    assert_eq!(fs::read(squatted.join("rustam")).unwrap(), b"not a build");
+    // the same id with other bytes (a release version used twice)
+    let first = package(&td, "r1", "a", true);
+    let second = package(&td, "r2", "b", true);
+    add(&dirs, &lock, &first).unwrap();
+    let error = add(&dirs, &lock, &second).unwrap_err().to_string();
+    assert!(error.contains(&dirs.version("0.3.0").display().to_string()), "{error}");
+    assert_eq!(Package::open(&dirs.version("0.3.0")).unwrap().files, first.files);
+}
+
+#[test]
+fn switching_keeps_the_one_to_go_back_to() {
+    let td = TestDir::new("update", "switch");
+    let dirs = Dirs::under(&td.join("prefix"));
+    let lock = Lock::take(&dirs).unwrap();
+    let a = add(&dirs, &lock, &package(&td, "a", "a", false)).unwrap().id;
+    let b = add(&dirs, &lock, &package(&td, "b", "b", false)).unwrap().id;
+    let link = |name: &str| fs::read_link(dirs.root().join(name)).ok();
+    assert_eq!(current(&dirs), None);
+    assert_eq!(switch(&dirs, &lock, &a).unwrap(), Switched { from: None, changed: true });
+    assert_eq!((current(&dirs), previous(&dirs), link("previous")), (Some(a.clone()), None, None));
+    assert_eq!(link("current"), Some(PathBuf::from(format!("versions/{a}"))));
+    assert_eq!(switch(&dirs, &lock, &a).unwrap(), Switched { from: None, changed: false });
+    assert_eq!(switch(&dirs, &lock, &b).unwrap(), Switched { from: Some(a.clone()), changed: true });
+    assert_eq!((current(&dirs), previous(&dirs)), (Some(b.clone()), Some(a.clone())));
+    assert_eq!(link("previous"), Some(PathBuf::from(format!("versions/{a}"))));
+    // back to the previous: the two swap
+    assert_eq!(switch(&dirs, &lock, &a).unwrap().from, Some(b.clone()));
+    assert_eq!((current(&dirs), previous(&dirs)), (Some(a.clone()), Some(b.clone())));
+    // an unknown id changes nothing
+    for bad_id in ["9.9.9", "../x", ""] {
+        assert!(switch(&dirs, &lock, bad_id).is_err(), "{bad_id:?}");
+    }
+    assert_eq!((current(&dirs), previous(&dirs)), (Some(a), Some(b)));
+    assert!(switch(&dirs, &lock, "9.9.9").unwrap_err().to_string().contains("9.9.9"));
+}
+
+#[test]
+fn make_true_replaces_the_old_install_and_is_then_idempotent() {
+    let td = TestDir::new("update", "true");
+    let dirs = Dirs::under(&td.join("prefix"));
+    let lock = Lock::take(&dirs).unwrap();
+    let pkg = package(&td, "p", "new", false);
+    // no current build
+    assert!(make_true(&dirs, &lock).is_err());
+    add(&dirs, &lock, &pkg).unwrap();
+    switch(&dirs, &lock, &pkg.id).unwrap();
+    // the old flat install: regular files, one held open
+    fs::create_dir_all(&dirs.bin).unwrap();
+    for binary in BINARIES { fs::write(dirs.bin.join(binary), format!("old-{binary}")).unwrap() }
+    let mut held = File::open(dirs.bin.join("rustam")).unwrap();
+    // and leftovers
+    fs::create_dir_all(dirs.versions().join(".tmp-x")).unwrap();
+    fs::write(dirs.versions().join(".tmp-x/file"), "half").unwrap();
+    symlink("versions/gone", dirs.root().join("previous")).unwrap();
+    let steps = make_true(&dirs, &lock).unwrap();
+    assert!(steps.iter().all(|s| s.changed), "{steps:?}");
+    for binary in BINARIES {
+        let link = dirs.bin.join(binary);
+        assert_eq!(fs::read_link(&link).unwrap(), dirs.root().join("current").join(binary));
+        assert_eq!(fs::read(&link).unwrap(), format!("new-{binary}").into_bytes());
+    }
+    let mut old = String::new();
+    held.read_to_string(&mut old).unwrap();
+    assert_eq!(old, "old-rustam", "a handle opened on the old file still reads the old bytes");
+    assert!(!dirs.versions().join(".tmp-x").exists());
+    assert!(fs::symlink_metadata(dirs.root().join("previous")).is_err());
+    let desktop = dirs.data.join("applications/rustam.desktop");
+    assert_eq!(fs::read_to_string(&desktop).unwrap(), format!("[Desktop Entry]\nExec={}/rustam # new\n", dirs.bin.display()));
+    assert_eq!(fs::metadata(&desktop).unwrap().permissions().mode() & 0o7777, 0o644);
+    assert_eq!(fs::read(dirs.data.join("icons/hicolor/48x48/apps/rustam.png")).unwrap(), b"png-new");
+    // second call: nothing to do
+    let again = make_true(&dirs, &lock).unwrap();
+    assert!(again.iter().all(|s| !s.changed), "{again:?}");
+    assert_eq!(again.len(), 4 + 2 + 1, "four links, two copies, the previous link");
+    // a changed copy and a wrong mode are put right
+    fs::write(&desktop, "mine").unwrap();
+    fs::set_permissions(dirs.data.join("icons/hicolor/48x48/apps/rustam.png"), fs::Permissions::from_mode(0o600)).unwrap();
+    let steps = make_true(&dirs, &lock).unwrap();
+    assert_eq!(steps.iter().filter(|s| s.changed).count(), 2, "{steps:?}");
+    // the previous that names the current build goes
+    symlink(format!("versions/{}", pkg.id), dirs.root().join("previous")).unwrap();
+    assert!(make_true(&dirs, &lock).unwrap().last().unwrap().changed);
+    assert!(fs::symlink_metadata(dirs.root().join("previous")).is_err());
+}
+
+#[test]
+fn make_true_stops_before_any_change_when_a_program_place_is_a_directory() {
+    let td = TestDir::new("update", "true-dir");
+    let dirs = Dirs::under(&td.join("prefix"));
+    let lock = Lock::take(&dirs).unwrap();
+    let pkg = package(&td, "p", "a", false);
+    add(&dirs, &lock, &pkg).unwrap();
+    switch(&dirs, &lock, &pkg.id).unwrap();
+    fs::create_dir_all(dirs.bin.join("rustam-work")).unwrap();
+    fs::write(dirs.bin.join("rustam"), "old").unwrap();
+    fs::create_dir_all(dirs.versions().join(".tmp-x")).unwrap();
+    let error = make_true(&dirs, &lock).unwrap_err().to_string();
+    assert!(error.contains("rustam-work"), "{error}");
+    assert_eq!(fs::read(dirs.bin.join("rustam")).unwrap(), b"old");
+    assert!(dirs.versions().join(".tmp-x").exists());
+    assert!(!dirs.data.join("applications").exists());
+}
+
+/// A package whose `rustam-session` is a real program (`sleep`), added and returned with its id.
+fn with_sleep(td: &Path, dirs: &Dirs, lock: &Lock, name: &str) -> String {
+    let dir = files(td, name, name);
+    fs::write(dir.join("rustam-session"), fs::read("/bin/sleep").unwrap()).unwrap();
+    let pkg = Package::seal(&dir, &build(false)).unwrap();
+    add(dirs, lock, &pkg).unwrap().id
+}
+
+#[test]
+fn a_build_that_runs_is_in_use_and_is_not_collected() {
+    let td = TestDir::new("update", "collect");
+    let dirs = Dirs::under(&td.join("prefix"));
+    let lock = Lock::take(&dirs).unwrap();
+    let running = with_sleep(&td, &dirs, &lock, "run");
+    let idle = package(&td, "idle", "idle", false);
+    let idle = add(&dirs, &lock, &idle).unwrap().id;
+    let old = add(&dirs, &lock, &package(&td, "old", "old", false)).unwrap().id;
+    let new = add(&dirs, &lock, &package(&td, "new", "new", false)).unwrap().id;
+    switch(&dirs, &lock, &old).unwrap();
+    switch(&dirs, &lock, &new).unwrap();
+    assert_eq!((current(&dirs), previous(&dirs)), (Some(new.clone()), Some(old.clone())));
+
+    let mut child = Command::new(dirs.version(&running).join("rustam-session")).arg("30").spawn().unwrap();
+    assert!(in_use(&dirs).unwrap().contains(&running));
+    assert!(!in_use(&dirs).unwrap().contains(&idle));
+    assert_eq!(collect(&dirs, &lock).unwrap(), std::slice::from_ref(&idle));
+    assert!(dirs.version(&running).is_dir(), "it runs, so it stays");
+    assert!(!dirs.version(&idle).exists());
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(!in_use(&dirs).unwrap().contains(&running));
+    assert_eq!(collect(&dirs, &lock).unwrap(), std::slice::from_ref(&running));
+    assert!(!dirs.version(&running).exists());
+    assert!(dirs.version(&old).is_dir() && dirs.version(&new).is_dir(), "current and previous are never removed");
+    assert!(collect(&dirs, &lock).unwrap().is_empty());
+    let names: Vec<_> = fs::read_dir(dirs.versions()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert!(names.iter().all(|n| !n.starts_with(TEMP)), "{names:?}");
+}
+
+#[test]
+fn origin_tells_managed_from_outside() {
+    let td = TestDir::new("update", "origin");
+    let dirs = Dirs::under(&td.join("prefix"));
+    let lock = Lock::take(&dirs).unwrap();
+    let release = package(&td, "r", "r", true);
+    let dev = package(&td, "d", "d", false);
+    add(&dirs, &lock, &release).unwrap();
+    add(&dirs, &lock, &dev).unwrap();
+    switch(&dirs, &lock, "0.3.0").unwrap();
+    make_true(&dirs, &lock).unwrap();
+    assert_eq!(origin(&dirs, &dirs.version("0.3.0").join("rustam")), Origin::Managed { id: "0.3.0".into(), release: true });
+    assert_eq!(origin(&dirs, &dirs.version(&dev.id).join("rustam-work")), Origin::Managed { id: dev.id.clone(), release: false });
+    assert_eq!(origin(&dirs, &dirs.bin.join("rustam-ctl")), Origin::Managed { id: "0.3.0".into(), release: true }, "through the bin link");
+    assert_eq!(origin(&dirs, &td.join("r/rustam")), Origin::Outside);
+    assert_eq!(origin(&dirs, &dirs.version("0.3.0").join("BUILD.json")), Origin::Outside, "not one of the programs");
+    assert_eq!(origin(&dirs, &dirs.version("0.3.0").join("nothing")), Origin::Outside);
+}
+
+#[test]
+fn only_one_lock_at_a_time() {
+    let td = TestDir::new("update", "lock");
+    let dirs = Dirs::under(&td.join("prefix"));
+    let first = Lock::take(&dirs).unwrap();
+    assert!(Lock::try_take(&dirs).unwrap().is_none());
+    drop(first);
+    let second = Lock::try_take(&dirs).unwrap();
+    assert!(second.is_some());
+    assert!(Lock::try_take(&dirs).unwrap().is_none());
+}
+
+#[test]
+fn the_folders_come_from_the_environment() {
+    let env = |pairs: &'static [(&'static str, &'static str)]| move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| OsString::from(v));
+    let plain = Dirs::from_env(&env(&[("HOME", "/h")])).unwrap();
+    assert_eq!((plain.data.as_path(), plain.bin.as_path()), (Path::new("/h/.local/share"), Path::new("/h/.local/bin")));
+    let set = Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_DATA_HOME", "/x")])).unwrap();
+    assert_eq!(set.data, Path::new("/x"));
+    let relative = Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_DATA_HOME", "x")])).unwrap();
+    assert_eq!(relative.data, Path::new("/h/.local/share"));
+    assert!(Dirs::from_env(&env(&[])).is_err());
+    assert!(Dirs::from_env(&env(&[("HOME", "h")])).is_err());
+    assert_eq!(plain.version("a"), Path::new("/h/.local/share/rustam/versions/a"));
+}
