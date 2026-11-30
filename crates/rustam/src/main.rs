@@ -409,7 +409,7 @@ fn start() -> Result<(), Box<dyn Error>> {
             ui.toast_start_failed(id, line, r.why.as_deref(), r.unit.as_deref(), &mut cx);
         } else if let Some(from) = received.as_ref().and_then(|r| r.from.as_ref()) {
             // A window that took over says which build it is now.
-            ui.toast(takeover::arrival_line(from, &rustam_proto::build::Build::own()), &mut cx);
+            ui.toast_long(takeover::arrival_line(from, &rustam_proto::build::Build::own()), &mut cx);
         }
         Box::new(ui)
     };

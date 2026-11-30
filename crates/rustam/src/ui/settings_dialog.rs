@@ -353,6 +353,9 @@ pub fn content(page: &Page) -> Vec<Node> {
         row.size.w = super::widgets::fill(); row.size.h = super::widgets::fixed(32.0);
         row.children.push(back);
         out.push(row);
+    } else if let Some(label) = &page.about.stale_back {
+        let line = format!("The previous build ({label}) is older than restart-in-place: rustam-ctl update --back switches to it for the next start.");
+        out.push(wrapped(key.child_text("about-back-old"), &line, 12.0));
     }
     out
 }
@@ -719,7 +722,7 @@ mod tests {
         click(ui, cx, account::item_key(0));
     }
     fn about(back: bool) -> About {
-        About { own: "rustam 0.2.0 (9fd2ba5, 2026-11-29)".into(), line: "Installed from a release; it updates itself from the account menu.".into(), back: back.then(|| ("abc123".to_owned(), "0.1.0 (1234567, 2026-11-01)".to_owned())) }
+        About { own: "rustam 0.2.0 (9fd2ba5, 2026-11-29)".into(), line: "Installed from a release; it updates itself from the account menu.".into(), back: back.then(|| ("abc123".to_owned(), "0.1.0 (1234567, 2026-11-01)".to_owned())), ..Default::default() }
     }
     fn open_about(ui: &mut Ui, cx: &mut Cx, about: About) {
         let page = Page::open(&ui.trash, &ui.settings, about);
@@ -735,6 +738,9 @@ mod tests {
         assert!(has(&ui, BACK_LABEL));
         open_about(&mut ui, &mut cx, about(false));
         assert!(has(&ui, "rustam 0.2.0 (9fd2ba5, 2026-11-29)") && !has(&ui, BACK_LABEL), "no previous build: no button");
+        // A previous build older than the hand-over: no button, the muted line that says why.
+        open_about(&mut ui, &mut cx, About { stale_back: Some("0.1.0".into()), ..about(false) });
+        assert!(has(&ui, "The previous build (0.1.0) is older than restart-in-place: rustam-ctl update --back switches to it for the next start.") && !has(&ui, "Go back to rustam 0.1.0"));
         // the page that opens from the menu of a window outside the install says so and has no way back
         ui.close_dialog(&mut cx);
         ui.open_settings(&mut cx);

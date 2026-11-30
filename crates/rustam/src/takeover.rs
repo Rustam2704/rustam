@@ -228,13 +228,13 @@ fn dup_socket(fd: RawFd) -> Result<UnixStream, String> {
 
 /// The line the window that came back shows (and prints) when `id` did not come up.
 pub fn failed_line(id: &str) -> String {
-    format!("rustam {id} did not start \u{2014} still on {}", rustam_proto::build::Build::own().label())
+    format!("rustam {id} did not start \u{2014} still on {}", crate::ui::update::name(&rustam_proto::build::Build::own()))
 }
 
 /// The line the window shows once it has come up after a hand-over from the build `from`: newer, older, or the same or
 /// not to be told apart (`Build::age`).
 pub fn arrival_line(from: &rustam_proto::build::Build, own: &rustam_proto::build::Build) -> String {
-    let label = own.label();
+    let label = crate::ui::update::name(own);
     match own.age(from) {
         Some(std::cmp::Ordering::Greater) => format!("Updated to rustam {label}"),
         Some(std::cmp::Ordering::Less) => format!("Went back to rustam {label}"),

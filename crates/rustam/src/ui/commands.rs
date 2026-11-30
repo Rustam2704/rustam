@@ -126,7 +126,7 @@ impl Ui {
             let refusal = if self.commands.iter().any(|c| matches!(c, Command::Quit)) {
                 Some("the window was asked to quit".to_owned())
             } else {
-                self.installed(&id).err().or_else(|| self.busy().map(|why| format!("{}{why}", rustam_instance::BUSY)))
+                self.installed(&id).err().or_else(|| self.can_take_over(&id).err()).or_else(|| self.busy().map(|why| format!("{}{why}", rustam_instance::BUSY)))
             };
             if let Some(why) = refusal {
                 self.commands.remove(place);
@@ -168,6 +168,11 @@ impl Ui {
         let dirs = rustam_update::layout::Dirs::from_env(&*self.env).map_err(|e| e.to_string())?;
         let program = dirs.version(id).join("rustam");
         if rustam_update::layout::valid_id(id) && program.is_file() { Ok(()) } else { Err(format!("build {id} is not installed")) }
+    }
+    /// Whether build `id` can be handed the window: one made before the hand-over existed would open as an ordinary launch
+    /// and leave the screen empty until the deadline. `Err`: the text the launch is told.
+    pub(super) fn can_take_over(&self, id: &str) -> Result<(), String> {
+        if self.update.takes_over(id) { Ok(()) } else { Err(format!("build {id} cannot take the window over (it is older than the hand-over)")) }
     }
     /// True when something changed on screen.
     /// As the old hub's `apply_actions`: `--select` empties the search of projects first, whether the project is known or

@@ -58,7 +58,7 @@ pub(crate) use self::settings::Settings;
 mod settings_dialog;
 pub(crate) mod text;
 mod toast;
-mod update;
+pub mod update;
 mod tooltip;
 #[cfg(test)]
 pub(crate) mod test_dir;
@@ -1147,7 +1147,7 @@ impl Content for Ui {
     }
     fn front(&mut self, front: bool) {
         self.alerts_front(front);
-        if front { self.update.front(Instant::now()); }
+        self.update.set_front(front, Instant::now());
     }
     fn wake(&mut self, cx: &mut Cx) {
         if self.import.is_some() { self.import_wake(cx); return; }

@@ -49,10 +49,10 @@ pub struct ToastButton { pub label: String, pub action: ToastAction }
 
 /// `progress`: a step of a long run (the batch of summaries, "2/7 … /path"): the next step replaces it. `topic`: what
 /// the toast tells about (the reports of one session): a newer toast of the same topic takes its place, shown or waiting.
-struct Entry { text: String, error: bool, button: Option<ToastButton>, progress: bool, topic: Option<String> }
+struct Entry { text: String, error: bool, button: Option<ToastButton>, progress: bool, long: bool, topic: Option<String> }
 impl Entry {
     /// How long it stays once shown.
-    fn life(&self) -> Duration { if self.error || self.button.is_some() { ERROR } else { PLAIN } }
+    fn life(&self) -> Duration { if self.error || self.button.is_some() || self.long { ERROR } else { PLAIN } }
     /// The same message: the same text and kind, and no button (a button's action is its own, never merged).
     fn same(&self, other: &Entry) -> bool { self.button.is_none() && other.button.is_none() && self.error == other.error && self.text == other.text }
 }
@@ -78,17 +78,34 @@ impl Toasts {
     /// A new toast, with a button or without: shown at once when nothing is shown, otherwise it waits. True when the
     /// screen or the shown toast's time changed.
     pub fn push_with(&mut self, text: impl Into<String>, error: bool, button: Option<ToastButton>, now: Instant) -> bool {
-        self.add(Entry { text: text.into(), error, button, progress: false, topic: None }, now)
+        self.add(Entry { text: text.into(), error, button, progress: false, long: false, topic: None }, now)
     }
     /// A toast about `topic`: it takes the place of the one about the same topic, on screen (its time starts again) or in
     /// the queue, so many news of one kind are one toast that says how many. True as `push_with`.
     pub fn push_topic(&mut self, text: impl Into<String>, button: Option<ToastButton>, topic: String, now: Instant) -> bool {
-        self.add(Entry { text: text.into(), error: false, button, progress: false, topic: Some(topic) }, now)
+        self.add(Entry { text: text.into(), error: false, button, progress: false, long: false, topic: Some(topic) }, now)
     }
     /// A step of a long run: it replaces the step before it — on screen when that one is shown and nothing waits,
     /// otherwise in the queue (it goes to the back, after what the run said since). True as `push_with`.
     pub fn push_progress(&mut self, text: impl Into<String>, now: Instant) -> bool {
-        self.add(Entry { text: text.into(), error: false, button: None, progress: true, topic: None }, now)
+        self.add(Entry { text: text.into(), error: false, button: None, progress: true, long: false, topic: None }, now)
+    }
+    /// A step of a run that is slow between its steps (a download): as `push_progress`, and it stays as long as an error
+    /// does, so the gap between two steps is not blank.
+    pub fn push_step(&mut self, text: impl Into<String>, now: Instant) -> bool {
+        self.add(Entry { text: text.into(), error: false, button: None, progress: true, long: true, topic: None }, now)
+    }
+    /// A plain toast that stays as long as an error does: the only sign of what happened (the window that took over).
+    pub fn push_long(&mut self, text: impl Into<String>, now: Instant) -> bool {
+        self.add(Entry { text: text.into(), error: false, button: None, progress: false, long: true, topic: None }, now)
+    }
+    /// The run that told its steps is over: its step goes, on screen and in the queue, and the next toast starts. True
+    /// when the screen changed.
+    pub fn end_progress(&mut self, now: Instant) -> bool {
+        self.queue.retain(|e| !e.progress);
+        if !self.shown.as_ref().is_some_and(|s| s.entry.progress) { return false; }
+        self.show_next(now);
+        true
     }
     /// The one way into the queue. A message equal to one that waits is not queued again; equal to the shown one, it
     /// starts the shown one's time again (or, when others wait, is dropped). The queue keeps at most `WAITING`.
@@ -241,6 +258,18 @@ impl super::Ui {
     /// waiting behind it (`Toasts::push_progress`).
     pub(super) fn toast_progress(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) {
         if self.toasts.push_progress(text, cx.now()) { self.rebuild(cx); }
+    }
+    /// A line that stays as long as an error toast does, without being one.
+    pub fn toast_long(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) {
+        if self.toasts.push_long(text, cx.now()) { self.rebuild(cx); }
+    }
+    /// A step of the download of an update (`Toasts::push_step`).
+    pub(super) fn toast_step(&mut self, text: impl Into<String>, cx: &mut crate::app::Cx) {
+        if self.toasts.push_step(text, cx.now()) { self.rebuild(cx); }
+    }
+    /// The run that told its steps is over.
+    pub(super) fn toast_progress_end(&mut self, cx: &mut crate::app::Cx) {
+        if self.toasts.end_progress(cx.now()) { self.rebuild(cx); }
     }
     /// A problem of the hub's `config.toml` (at the start, and when a new load brings a new one): a toast with "OK", as
     /// the old hub's `config_problem`.

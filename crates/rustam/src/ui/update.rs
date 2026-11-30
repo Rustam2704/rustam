@@ -13,8 +13,8 @@
 //!   begun by three events that happen anyway — the window starts, the account menu opens (the last began over an hour
 //!   ago), the window comes to the front (the last began over a day ago). One check runs at a time;
 //! - the hand-over itself is the window's (`Cx::hand_over`, `takeover.rs`): this file only asks for it, when the owner
-//!   clicked "Restart to update" or when a build was installed and the owner has not touched the window since the click
-//!   on "Update to …" and nothing in it is unsaved (`Ui::busy`);
+//!   clicked "Restart on …" or when a build was installed, the owner has not touched the window since the click on
+//!   "Update to …", it is the one in front and nothing in it is unsaved (`Ui::busy`);
 //! - the build a download added to the install is held (`Hold`) by this window until it ends, so another install's
 //!   clean-up leaves it alone.
 use std::any::Any;
@@ -63,6 +63,14 @@ impl Built {
     pub fn new(id: String, keep: impl Any + Send) -> Self { Self { id, keep: Box::new(keep) } }
 }
 
+/// What the window needs to know of an installed build: the name a user reads and whether it can be handed the window
+/// (`layout::takes_over`: a build made before the hand-over existed cannot).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Known { pub name: String, pub takes_over: bool }
+
+/// The name of a build as a user reads it: a release by its version alone, a developer build by its full label.
+pub fn name(build: &Build) -> String { if build.release { build.version.clone() } else { build.label() } }
+
 /// How far a download is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step { Percent(u8), Installing }
@@ -100,6 +108,8 @@ pub struct Hooks {
     pub fetch: Arc<FetchFn>,
     /// The build the install keeps to go back to: its id and its label (the id again when its `BUILD.json` does not read).
     pub previous: Arc<dyn Fn() -> Option<(String, String)> + Send + Sync>,
+    /// What the install says of the build `id`: its name and whether it can take the window over.
+    pub known: Arc<dyn Fn(&str) -> Known + Send + Sync>,
     /// Makes a build the install's current one (under the install's lock), on a worker.
     pub switch: Arc<SwitchFn>,
     /// Starts a worker.
@@ -117,6 +127,8 @@ pub struct About {
     pub line: String,
     /// The build "Go back" would restart on: its id and its label. Only a window that runs from the install has one.
     pub back: Option<(String, String)>,
+    /// The label of the previous build when it is older than the hand-over: "Go back" cannot be offered for it.
+    pub stale_back: Option<String>,
 }
 
 /// What the window knows of the newest release.
@@ -140,6 +152,8 @@ pub struct Update {
     own_id: Option<String>,
     /// The install's current build as it was at the last opening of the menu.
     current: Option<String>,
+    /// What the install said of `current` at the same opening (when it is not this window's own build).
+    current_known: Option<Known>,
     inbox: Rc<RefCell<VecDeque<Msg>>>,
     mail: Option<Mail>,
     /// When the last check began; a check is under way while `checking`.
@@ -148,8 +162,12 @@ pub struct Update {
     /// Why the last check failed, until a check succeeds.
     failed: Option<String>,
     state: State,
-    /// A key or a pointer button reached the window since the click on "Update to …".
+    /// A key, a pointer button or the wheel reached the window since the click on "Update to …".
     touched: bool,
+    /// The window is the one in front (the compositor's word, `Content::front`).
+    in_front: bool,
+    /// The percent of the download that was last told on the toast.
+    told: u8,
     /// What keeps the builds this window added in the install.
     held: Vec<Box<dyn Any + Send>>,
 }
@@ -157,7 +175,7 @@ pub struct Update {
 impl Default for Update {
     /// A window that is nothing to the install: no rows, no checks.
     fn default() -> Self {
-        Self { hooks: None, mode: Mode::Outside, own: Build::own(), own_id: None, current: None, inbox: Rc::default(), mail: None, began: None, checking: false, failed: None, state: State::Idle, touched: false, held: Vec::new() }
+        Self { hooks: None, mode: Mode::Outside, own: Build::own(), own_id: None, current: None, current_known: None, inbox: Rc::default(), mail: None, began: None, checking: false, failed: None, state: State::Idle, touched: false, in_front: true, told: 0, held: Vec::new() }
     }
 }
 
@@ -189,11 +207,15 @@ impl Update {
             let id = layout::previous(dirs)?;
             // Two developer builds of one commit read the same (`0.1.0-dev (abc1234, …)`): the previous one is then told
             // by its own name, or "Go back to" would name the build that runs.
-            let label = match layout::build_of(dirs, &id).map(|build| build.label()) {
-                Some(label) if label != Build::own().label() => label,
+            let label = match layout::build_of(dirs, &id).map(|build| name(&build)) {
+                Some(label) if label != name(&Build::own()) => label,
                 _ => id.clone(),
             };
             Some((id, label))
+        }) };
+        let known = { let dirs = dirs.clone(); Arc::new(move |id: &str| {
+            let title = dirs.as_ref().and_then(|dirs| layout::build_of(dirs, id)).map_or_else(|| id.to_owned(), |build| name(&build));
+            Known { name: title, takes_over: dirs.as_ref().is_some_and(|dirs| layout::takes_over(dirs, id)) }
         }) };
         let check = Arc::new(move || {
             let net = Net::new();
@@ -217,7 +239,7 @@ impl Update {
             let Some(sessions) = ui.data.as_ref().and_then(|data| data.sessions()) else { return Vec::new() };
             sessions.live_ids().iter().filter_map(|id| sessions.get(id)).map(|info| info.build).collect()
         });
-        Self::with(Hooks { probe, current, previous, check, fetch, switch, spawn, sessions }, Build::own())
+        Self::with(Hooks { probe, current, previous, known, check, fetch, switch, spawn, sessions }, Build::own())
     }
 
     /// Joins the loop: what a worker says comes into the inbox and wakes the window; then `start`.
@@ -237,14 +259,24 @@ impl Update {
         if self.mode == Mode::Updating { self.begin_check(false, now); }
     }
 
-    /// The accent dot on the avatar: a newer release is known and not yet installed.
-    pub fn dot(&self) -> bool { self.mode == Mode::Updating && matches!(self.state, State::Available(_) | State::Downloading(..)) }
+    /// The accent dot on the avatar: a newer release is known and not yet installed, or a restart on another build waits.
+    pub fn dot(&self) -> bool {
+        self.restart_target().is_some() || (self.mode == Mode::Updating && matches!(self.state, State::Available(_) | State::Downloading(..)))
+    }
 
     /// The menu opens: the install's current build is read again, and a check begins when the last is old enough.
     pub fn opened(&mut self, now: Instant) {
         if self.mode == Mode::Outside { return; }
-        if let Some(hooks) = &self.hooks { self.current = (hooks.current)(); }
+        if let Some(hooks) = &self.hooks {
+            self.current = (hooks.current)();
+            self.current_known = self.current.as_deref().filter(|id| Some(*id) != self.own_id.as_deref()).map(|id| (hooks.known)(id));
+        }
         if self.old(MENU_AGE, now) { self.begin_check(false, now); }
+    }
+    /// The compositor says whether the window is the one in front; coming to the front may begin a check.
+    pub fn set_front(&mut self, front: bool, now: Instant) {
+        self.in_front = front;
+        if front { self.front(now); }
     }
     /// The window came to the front.
     pub fn front(&mut self, now: Instant) {
@@ -262,9 +294,9 @@ impl Update {
         (hooks.spawn.clone())(Box::new(move || { let check = (hooks.check)(); mail(Msg::Checked { manual, check }); }));
         true
     }
-    /// A key or a pointer button reached the window.
+    /// A key, a pointer button or the wheel reached the window.
     pub fn input(&mut self, event: &InputEvent) {
-        if matches!(event, InputEvent::Key { pressed: true, .. } | InputEvent::PointerButton { pressed: true, .. }) { self.touched = true; }
+        if matches!(event, InputEvent::Key { pressed: true, .. } | InputEvent::PointerButton { pressed: true, .. } | InputEvent::Wheel { .. }) { self.touched = true; }
     }
 
     /// What the Settings page shows of this window; read once, when the page opens.
@@ -277,37 +309,53 @@ impl Update {
                 format!("Not installed: it runs from {}.", folder.as_deref().unwrap_or("an unknown folder"))
             }
         };
-        let back = if self.mode == Mode::Outside { None } else { self.hooks.as_ref().and_then(|hooks| (hooks.previous)()) };
-        About { own: format!("rustam {}", self.own.label()), line, back }
+        let previous = if self.mode == Mode::Outside { None } else { self.hooks.as_ref().and_then(|hooks| (hooks.previous)().map(|(id, label)| (id.clone(), label, (hooks.known)(&id).takes_over))) };
+        let (back, stale_back) = match previous {
+            Some((id, label, true)) => (Some((id, label)), None),
+            Some((_, label, false)) => (None, Some(label)),
+            None => (None, None),
+        };
+        About { own: format!("rustam {}", name(&self.own)), line, back, stale_back }
     }
 
-    /// The build "Restart to update" would restart on: the one that is ready, or the install's current when it is not
-    /// the build this window runs from.
+    /// The build "Restart on …" would restart on: the one that is ready, or the install's current when it is not the
+    /// build this window runs from and can take the window over.
     pub fn restart_target(&self) -> Option<String> {
         if self.mode == Mode::Outside { return None; }
         if let State::Ready { id, .. } = &self.state { return Some(id.clone()); }
         let current = self.current.as_ref()?;
-        (Some(current) != self.own_id.as_ref()).then(|| current.clone())
+        (Some(current) != self.own_id.as_ref() && self.current_known.as_ref().is_some_and(|known| known.takes_over)).then(|| current.clone())
     }
+
+    /// Whether build `id` can be handed the window; true when the window cannot tell (no hooks).
+    pub fn takes_over(&self, id: &str) -> bool { self.hooks.as_ref().is_none_or(|hooks| (hooks.known)(id).takes_over) }
 
     /// The update rows of the account menu, above "Settings…".
     pub fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
-        if self.restart_target().is_some() { rows.push(Row::new("Restart to update", Act::Restart, "view-refresh-symbolic")); }
+        if let Some(id) = self.restart_target() {
+            let title = match &self.state {
+                State::Ready { version, .. } => version.clone(),
+                _ => self.current_known.as_ref().map_or(id, |known| known.name.clone()),
+            };
+            rows.push(Row::new(format!("Restart on rustam {title}"), Act::Restart, "system-reboot-symbolic"));
+        }
         if self.mode != Mode::Updating { return rows; }
-        let update = |version: &str| Row::new(format!("Update to {version}"), Act::Update, "software-update-available-symbolic");
+        let update = |version: &str| Row::new(format!("Update to {version}"), Act::Update, "folder-download-symbolic");
         let notes = |version: &str| Row::new(format!("What's new in {version}"), Act::Notes, "help-about-symbolic").muted();
         match &self.state {
             State::Idle if self.checking => rows.push(Row::new("Checking for updates…", Act::Check, "view-refresh-symbolic").off(None)),
             State::Idle => {
-                let row = Row::new("Check for updates", Act::Check, "view-refresh-symbolic");
-                rows.push(match &self.failed { Some(why) => Row { tip: Some(format!("The last check failed: {why}")), ..row }, None => row });
+                rows.push(match &self.failed {
+                    Some(why) => Row { tip: Some(format!("The last check failed: {why}")), ..Row::new("Can't check for updates", Act::Check, "view-refresh-symbolic") },
+                    None => Row::new("Check for updates", Act::Check, "view-refresh-symbolic"),
+                });
             }
             State::Available(release) => { rows.push(update(&release.version)); rows.push(notes(&release.version)); }
-            State::NoBuild(version) => rows.push(Row::new(format!("No build of {version} for this system"), Act::Update, "software-update-available-symbolic").off(Some(format!("Platform: {}", feed::platform())))),
+            State::NoBuild(version) => rows.push(Row::new(format!("No build of {version} for this system"), Act::Update, "folder-download-symbolic").off(Some(format!("Platform: {}", feed::platform())))),
             State::Downloading(release, step) => {
                 let label = match step { Step::Percent(n) => format!("Downloading {}… {n} %", release.version), Step::Installing => "Installing…".to_owned() };
-                rows.push(Row::new(label, Act::Update, "software-update-available-symbolic").off(None));
+                rows.push(Row::new(label, Act::Update, "folder-download-symbolic").off(None));
                 rows.push(notes(&release.version));
             }
             State::Ready { .. } => {}
@@ -378,9 +426,10 @@ impl Ui {
     pub(super) fn update_download_now(&mut self, cx: &mut Cx) {
         let State::Available(release) = self.update.state.clone() else { return };
         let (Some(hooks), Some(mail)) = (self.update.hooks.clone(), self.update.mail.clone()) else { return };
-        let _ = cx;
         self.update.touched = false;
+        self.update.told = 0;
         self.update.state = State::Downloading(release.clone(), Step::Percent(0));
+        self.toast_step(format!("Downloading rustam {}\u{2026} 0 %", release.version), cx);
         (hooks.spawn.clone())(Box::new(move || {
             let mut last = None;
             let progress = mail.clone();
@@ -394,7 +443,7 @@ impl Ui {
     /// The toast of a window that came back because build `id` did not come up (`line` is what it says): its button
     /// "Details" opens the reason, the running build and where the failed build's output is (`takeover::failed_details`).
     pub fn toast_start_failed(&mut self, id: &str, line: String, why: Option<&str>, unit: Option<&str>, cx: &mut Cx) {
-        let (title, body) = crate::takeover::failed_details(id, &self.update.own.label(), why, unit);
+        let (title, body) = crate::takeover::failed_details(id, &name(&self.update.own), why, unit);
         let action = move |ui: &mut Ui, cx: &mut Cx| {
             let close = Button { label: "Close".into(), act: DialogAct::Close, danger: false };
             ui.open_dialog(Dialog::alert(title, body, vec![close]), cx);
@@ -438,7 +487,7 @@ impl Ui {
                         return true;
                     }
                     Check::UpToDate => {
-                        if manual { self.toast(format!("rustam {} is up to date", self.update.own.label()), cx); }
+                        if manual { self.toast(format!("rustam {} is up to date", name(&self.update.own)), cx); }
                         State::Idle
                     }
                     Check::Available(release) => State::Available(release),
@@ -448,12 +497,22 @@ impl Ui {
                 if !on_its_way { self.update.state = state; }
                 true
             }
-            Msg::Step(step) => match &mut self.update.state {
-                State::Downloading(_, now) => { *now = step; true }
-                _ => false,
-            },
+            Msg::Step(step) => {
+                let State::Downloading(release, now) = &mut self.update.state else { return false };
+                *now = step;
+                let version = release.version.clone();
+                // The toast says it at once and then once per 5 %, so each line is a real change.
+                let line = match step {
+                    Step::Percent(n) if n >= self.update.told.saturating_add(5) => { self.update.told = n; Some(format!("Downloading rustam {version}\u{2026} {n} %")) }
+                    Step::Percent(_) => None,
+                    Step::Installing => Some(format!("Installing rustam {version}\u{2026}")),
+                };
+                if let Some(line) = line { self.toast_step(line, cx); }
+                true
+            }
             Msg::Fetched(result) => {
                 let State::Downloading(release, _) = self.update.state.clone() else { return false };
+                self.toast_progress_end(cx);
                 let built = match result {
                     Ok(built) => built,
                     Err(error) => {
@@ -464,8 +523,8 @@ impl Ui {
                 };
                 let Built { id, keep } = built;
                 self.update.held.push(keep);
-                // Nothing touched the window since the click and nothing in it is unsaved: it goes at once.
-                let quiet = !self.update.touched && self.busy().is_none();
+                // Nothing reached the window since the click, it is the one in front and nothing in it is unsaved: it goes at once.
+                let quiet = !self.update.touched && self.update.in_front && self.busy().is_none();
                 self.update.state = State::Ready { id: id.clone(), version: release.version.clone() };
                 if quiet {
                     cx.hand_over(HandOverAsk { id, answer: None, rest: Vec::new() });
@@ -476,7 +535,7 @@ impl Ui {
                     (hooks.spawn.clone())(Box::new(move || mail(Msg::Switched((hooks.switch)(&id)))));
                 }
                 let button = ToastButton { label: "Restart now".into(), action: Box::new(|ui, cx| ui.update_restart(cx)) };
-                self.toast_button_with(format!("rustam {} is ready", release.version), false, Some(button), cx);
+                self.toast_button_with(format!("rustam {} is installed \u{2014} restart to use it", release.version), false, Some(button), cx);
                 true
             }
             Msg::Switched(result) => {
@@ -490,10 +549,12 @@ impl Ui {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::path::Path;
     use rustam_update::feed::{Artifact, Trouble, Why};
     use super::*;
     use super::super::model::Model;
+    use super::super::toast::{ERROR, PLAIN, Toasts};
     use super::super::{ScriptAction, UiStats, account};
     use crate::app::{Content, Size};
 
@@ -504,13 +565,13 @@ mod tests {
     }
     /// What the hooks answer and what they were asked, shared with the test.
     #[derive(Default)]
-    struct World { check: Option<Check>, fetch: Option<Result<(), FetchError>>, stages: Vec<Stage>, current: Option<String>, previous: Option<(String, String)>, switched: Vec<String>, switch_fails: bool, jobs: Vec<Job>, mailbox: VecDeque<Msg>, checks: usize, sessions: Vec<Option<Build>>, fetches: usize }
+    struct World { check: Option<Check>, fetch: Option<Result<(), FetchError>>, stages: Vec<Stage>, current: Option<String>, previous: Option<(String, String)>, switched: Vec<String>, switch_fails: bool, jobs: Vec<Job>, mailbox: VecDeque<Msg>, checks: usize, sessions: Vec<Option<Build>>, fetches: usize, known: HashMap<String, (String, bool)> }
     type Shared = Arc<Mutex<World>>;
     struct Rig { ui: Ui, cx: Cx, world: Shared, t0: Instant }
     fn mail_of(world: &Shared) -> Mail { let world = world.clone(); Arc::new(move |msg| world.lock().unwrap().mailbox.push_back(msg)) }
     fn hooks(world: &Shared, mode: Mode, own_id: &str) -> Hooks {
         let (w_check, w_fetch, w_switch, w_current, w_previous, w_spawn, w_sessions) = (world.clone(), world.clone(), world.clone(), world.clone(), world.clone(), world.clone(), world.clone());
-        let id = own_id.to_owned();
+        let (id, w_known) = (own_id.to_owned(), world.clone());
         Hooks {
             probe: Arc::new(move || Probe { mode, id: (mode != Mode::Outside).then(|| id.clone()) }),
             current: Arc::new(move || w_current.lock().unwrap().current.clone()),
@@ -521,6 +582,7 @@ mod tests {
                 for stage in stages { progress(stage); }
                 result.map(|()| Built::new(release.version.clone(), ()))
             }),
+            known: Arc::new(move |id| match w_known.lock().unwrap().known.get(id) { Some((name, takes_over)) => Known { name: name.clone(), takes_over: *takes_over }, None => Known { name: id.to_owned(), takes_over: true } }),
             switch: Arc::new(move |id| { let mut w = w_switch.lock().unwrap(); w.switched.push(id.to_owned()); if w.switch_fails { Err("no lock".into()) } else { Ok(()) } }),
             spawn: Arc::new(move |job| w_spawn.lock().unwrap().jobs.push(job)),
             sessions: Arc::new(move |_| w_sessions.lock().unwrap().sessions.clone()),
@@ -596,6 +658,7 @@ mod tests {
         r.ui.update.state = State::Available(release("0.2.0"));
         assert_eq!(r.labels(), [("Update to 0.2.0".to_owned(), true), ("What's new in 0.2.0".to_owned(), true)]);
         assert!(r.ui.update.rows()[1].muted && r.ui.update.dot());
+        assert_eq!(r.ui.update.rows()[0].icon, "folder-download-symbolic");
         r.ui.update.state = State::Downloading(release("0.2.0"), Step::Percent(42));
         assert_eq!(r.labels(), [("Downloading 0.2.0… 42 %".to_owned(), false), ("What's new in 0.2.0".to_owned(), true)]);
         r.ui.update.state = State::Downloading(release("0.2.0"), Step::Installing);
@@ -605,8 +668,8 @@ mod tests {
         assert!(r.ui.update.rows()[0].tip.as_deref().unwrap().contains(feed::platform()), "the tooltip names the platform");
         assert!(!r.ui.update.dot());
         r.ui.update.state = State::Ready { id: "0.2.0".into(), version: "0.2.0".into() };
-        assert_eq!(r.labels(), [("Restart to update".to_owned(), true)]);
-        assert!(!r.ui.update.dot());
+        assert_eq!(r.labels(), [("Restart on rustam 0.2.0".to_owned(), true)]);
+        assert!(r.ui.update.dot(), "a restart that waits keeps the dot");
         // The progress changes the label as the worker says it.
         r.ui.update.state = State::Downloading(release("0.2.0"), Step::Percent(0));
         assert!(r.ui.update_message(Msg::Step(Step::Percent(7)), &mut r.cx));
@@ -651,7 +714,7 @@ mod tests {
         r.answer(failed(offline()));
         assert!(r.toast().is_none(), "the start's check failed and nobody asked");
         let row = &r.ui.update.rows()[0];
-        assert_eq!(row.label, "Check for updates");
+        assert_eq!(row.label, "Can't check for updates");
         assert_eq!(row.tip.as_deref(), Some("The last check failed: No connection (no route)"));
         r.open(START);
         let k = 0;
@@ -662,7 +725,7 @@ mod tests {
         assert!(r.world.lock().unwrap().jobs.len() == 1, "a running check is not clickable: one worker");
         r.settle();
         assert_eq!(r.toast(), Some(("rustam 0.1.0 is up to date".to_owned(), false)));
-        assert!(r.ui.update.rows()[0].tip.is_none(), "a good check clears the failure");
+        assert!(r.ui.update.rows()[0].tip.is_none() && r.labels()[0].0 == "Check for updates", "a good check clears the failure");
         r.ui.toasts.dismiss(r.at(START));
         r.open(START);
         r.world.lock().unwrap().check = Some(failed(Why::BadSignature));
@@ -749,10 +812,10 @@ mod tests {
         r.ui.update.input(&InputEvent::Key { raw: 30, keysym: 0x61, unshifted: 0x61, base: 0x61, keypad: false, text: None, mods: Default::default(), pressed: true, repeat: false });
         r.settle();
         assert!(r.cx.take_hand_over().is_none());
-        assert_eq!(r.toast(), Some(("rustam 0.2.0 is ready".to_owned(), false)));
+        assert_eq!(r.toast(), Some(("rustam 0.2.0 is installed \u{2014} restart to use it".to_owned(), false)));
         assert_eq!(r.ui.toasts.button(), Some("Restart now"));
         assert_eq!(r.world.lock().unwrap().switched, ["0.2.0"], "the build is made current on a worker");
-        assert_eq!(r.labels()[0], ("Restart to update".to_owned(), true));
+        assert_eq!(r.labels()[0], ("Restart on rustam 0.2.0".to_owned(), true));
         assert!(r.ui.toast_button(&mut r.cx), "the button of the toast");
         assert_eq!(r.cx.take_hand_over().map(|ask| ask.id), Some("0.2.0".to_owned()), "its action asks the hand-over");
         // A pointer button does the same; a release alone does not.
@@ -771,7 +834,7 @@ mod tests {
         r.item(0);
         r.ui.update.input(&InputEvent::PointerButton { x: 1.0, y: 1.0, button: 0x110, pressed: true });
         r.settle();
-        assert!(r.cx.take_hand_over().is_none() && r.labels()[0].0 == "Restart to update");
+        assert!(r.cx.take_hand_over().is_none() && r.labels()[0].0 == "Restart on rustam 0.2.0");
         // Busy: a dictation or typed text.
         let mut r = rig(Mode::Updating, "a");
         available(&mut r);
@@ -781,7 +844,7 @@ mod tests {
         r.item(0);
         r.settle();
         assert!(r.cx.take_hand_over().is_none(), "busy: it stays");
-        assert_eq!(r.toast(), Some(("rustam 0.2.0 is ready".to_owned(), false)), "and says nothing it is not");
+        assert_eq!(r.toast(), Some(("rustam 0.2.0 is installed \u{2014} restart to use it".to_owned(), false)), "and says nothing it is not");
         // A switch that failed is said.
         let mut r = rig(Mode::Updating, "a");
         available(&mut r);
@@ -793,7 +856,7 @@ mod tests {
         r.settle();
         r.ui.toasts.dismiss(r.at(START));
         assert!(r.toast().is_some_and(|(t, e)| e && t.contains("Could not make rustam 0.2.0 the installed build: no lock")));
-        assert_eq!(r.labels()[0].0, "Restart to update", "the build is still the one to restart on");
+        assert_eq!(r.labels()[0].0, "Restart on rustam 0.2.0", "the build is still the one to restart on");
     }
 
     #[test]
@@ -819,7 +882,7 @@ mod tests {
         r.ui.close_chrome();
         r.world.lock().unwrap().current = Some("b".into());
         r.open(START);
-        assert_eq!(r.labels()[0], ("Restart to update".to_owned(), true), "read at the opening");
+        assert_eq!(r.labels()[0], ("Restart on rustam b".to_owned(), true), "read at the opening");
         r.item(0);
         assert_eq!(r.cx.take_hand_over().map(|ask| ask.id), Some("b".to_owned()));
         // Busy: the reason, no hand-over.
@@ -832,7 +895,7 @@ mod tests {
         let mut d = rig(Mode::Developer, "a");
         d.world.lock().unwrap().current = Some("b".into());
         d.open(START);
-        assert_eq!(d.labels(), [("Restart to update".to_owned(), true)]);
+        assert_eq!(d.labels(), [("Restart on rustam b".to_owned(), true)]);
         // A window outside the install never has it.
         let mut o = rig(Mode::Outside, "");
         o.world.lock().unwrap().current = Some("b".into());
@@ -946,6 +1009,140 @@ mod tests {
         r.ui.toast_start_failed("b-2", "x".into(), Some("exited after taking over"), None, &mut r.cx);
         assert!(r.ui.toast_button(&mut r.cx));
         assert_eq!(alert(&r).map(|a| a.1), Some("Exited after taking over.\nStill running rustam 0.1.0.".to_owned()));
+    }
+
+    fn known(r: &Rig, id: &str, name: &str, takes_over: bool) { r.world.lock().unwrap().known.insert(id.into(), (name.into(), takes_over)); }
+    const WHEEL: InputEvent = InputEvent::Wheel { x: 1.0, y: 1.0, horizontal_steps: 0.0, vertical_steps: 1.0, horizontal_pixels: 0.0, vertical_pixels: 0.0 };
+
+    #[test]
+    fn a_build_older_than_the_hand_over_gets_no_button_no_row_and_a_refusal() {
+        // Settings, About: no way back for it, the line that says why takes its place.
+        let r = rig(Mode::Updating, "a");
+        r.world.lock().unwrap().previous = Some(("bbb".into(), "0.0.9".into()));
+        known(&r, "bbb", "0.0.9", false);
+        let about = r.ui.update.about();
+        assert_eq!((about.back, about.stale_back), (None, Some("0.0.9".to_owned())));
+        known(&r, "bbb", "0.0.9", true);
+        let about = r.ui.update.about();
+        assert_eq!((about.back, about.stale_back), (Some(("bbb".to_owned(), "0.0.9".to_owned())), None));
+        // The row "Restart on …" and the dot are not for it either.
+        let mut r = rig(Mode::Updating, "a");
+        r.answer(Check::UpToDate);
+        r.world.lock().unwrap().current = Some("old".into());
+        known(&r, "old", "0.0.9", false);
+        r.open(START);
+        assert!(r.labels().iter().all(|(label, _)| !label.starts_with("Restart")) && !r.ui.update.dot());
+        r.ui.close_chrome();
+        known(&r, "old", "0.1.5", true);
+        r.open(START);
+        assert_eq!(r.labels()[0], ("Restart on rustam 0.1.5".to_owned(), true), "named by the target build");
+        assert_eq!(r.ui.update.rows()[0].icon, "system-reboot-symbolic");
+        assert!(r.ui.update.dot(), "a restart that waits keeps the dot");
+        // A hand-over to it is refused like a build that is not installed.
+        known(&r, "old", "0.0.9", false);
+        assert_eq!(r.ui.can_take_over("old"), Err("build old cannot take the window over (it is older than the hand-over)".to_owned()));
+        assert_eq!(r.ui.can_take_over("new"), Ok(()));
+    }
+
+    #[test]
+    fn the_click_on_update_is_answered_by_a_toast_that_follows_the_download() {
+        let mut r = rig(Mode::Updating, "a");
+        available(&mut r);
+        r.world.lock().unwrap().fetch = Some(Ok(()));
+        r.open(START);
+        r.item(0);
+        assert_eq!(r.toast(), Some(("Downloading rustam 0.2.0\u{2026} 0 %".to_owned(), false)));
+        // Told at most once per 5 %.
+        for (percent, said) in [(3, "0 %"), (5, "5 %"), (9, "5 %"), (10, "10 %"), (14, "10 %")] {
+            assert!(r.ui.update_message(Msg::Step(Step::Percent(percent)), &mut r.cx));
+            assert_eq!(r.toast(), Some((format!("Downloading rustam 0.2.0\u{2026} {said}"), false)), "at {percent} %");
+        }
+        assert_eq!(r.labels()[0].0, "Downloading 0.2.0\u{2026} 14 %", "the row keeps its own label");
+        r.ui.update_message(Msg::Step(Step::Installing), &mut r.cx);
+        assert_eq!(r.toast(), Some(("Installing rustam 0.2.0\u{2026}".to_owned(), false)));
+        assert_eq!(r.labels()[0].0, "Installing\u{2026}");
+        // The run is over: its line goes with the hand-over.
+        r.settle();
+        assert!(r.cx.take_hand_over().is_some() && r.toast().is_none());
+    }
+
+    #[test]
+    fn the_wheel_and_a_window_not_in_front_keep_the_window_and_a_quiet_one_in_front_goes() {
+        let quiet = |touch: &dyn Fn(&mut Rig)| {
+            let mut r = rig(Mode::Updating, "a");
+            available(&mut r);
+            r.world.lock().unwrap().fetch = Some(Ok(()));
+            r.open(START);
+            r.item(0);
+            touch(&mut r);
+            r.settle();
+            r
+        };
+        let mut r = quiet(&|r| r.ui.update.input(&WHEEL));
+        assert!(r.cx.take_hand_over().is_none() && r.labels()[0].0 == "Restart on rustam 0.2.0", "the wheel is the owner's");
+        let mut r = quiet(&|r| Content::front(&mut r.ui, false));
+        assert!(r.cx.take_hand_over().is_none() && !r.ui.update.in_front, "behind another window it stays");
+        assert_eq!(r.toast(), Some(("rustam 0.2.0 is installed \u{2014} restart to use it".to_owned(), false)));
+        assert_eq!(r.ui.toasts.button(), Some("Restart now"));
+        assert!(r.ui.update.dot());
+        let mut r = quiet(&|r| { Content::front(&mut r.ui, false); Content::front(&mut r.ui, true); });
+        assert!(r.cx.take_hand_over().is_some(), "in front again and nothing touched");
+    }
+
+    #[test]
+    fn a_failed_check_is_told_by_the_row_until_a_check_succeeds() {
+        let mut r = rig(Mode::Updating, "a");
+        r.answer(failed(offline()));
+        assert_eq!(r.labels()[0], ("Can't check for updates".to_owned(), true));
+        assert_eq!(r.ui.update.rows()[0].tip.as_deref(), Some("The last check failed: No connection (no route)"));
+        assert_eq!(r.ui.update.rows()[0].icon, "view-refresh-symbolic");
+        r.open(START);
+        r.world.lock().unwrap().check = Some(failed(Why::BadSignature));
+        r.item(0);
+        assert_eq!(r.labels()[0].0, "Checking for updates\u{2026}");
+        r.settle();
+        assert_eq!(r.labels()[0].0, "Can't check for updates", "a failed manual check leaves it too");
+        assert!(r.toast().is_some_and(|(text, error)| error && text.starts_with("Can't check for updates: ")));
+        r.ui.toasts.dismiss(r.at(START));
+        r.open(START);
+        r.world.lock().unwrap().check = Some(Check::UpToDate);
+        r.item(0);
+        r.settle();
+        assert_eq!(r.labels()[0].0, "Check for updates");
+    }
+
+    #[test]
+    fn a_release_is_named_by_its_version_and_a_developer_build_by_its_label_and_the_arrival_stays_8_s() {
+        let released = Build { commit: Some("306a774abc".into()), commit_time: Some(1_764_460_800), ..build("0.2.1", true) };
+        let developer = Build { release: false, ..released.clone() };
+        assert_eq!(name(&released), "0.2.1");
+        assert!(released.label().contains("306a774"), "the label has what the name leaves out");
+        assert_eq!(name(&developer), developer.label());
+        assert!(name(&developer).starts_with("0.2.1-dev (306a774"));
+        let old = build("0.2.0", true);
+        assert_eq!(crate::takeover::arrival_line(&old, &released), "Updated to rustam 0.2.1");
+        assert_eq!(crate::takeover::arrival_line(&released, &old), "Went back to rustam 0.2.0");
+        assert!(crate::takeover::arrival_line(&old, &developer).contains("rustam 0.2.1-dev (306a774"));
+        let mut r = rig(Mode::Updating, "a");
+        r.ui.update.own = released;
+        assert_eq!(r.ui.update.about().own, "rustam 0.2.1");
+        r.answer(Check::UpToDate);
+        r.open(START);
+        r.world.lock().unwrap().check = Some(Check::UpToDate);
+        r.item(0);
+        r.settle();
+        assert_eq!(r.toast(), Some(("rustam 0.2.1 is up to date".to_owned(), false)));
+        // The arrival toast stays as long as an error does.
+        let t0 = Instant::now();
+        let mut toasts = Toasts::default();
+        toasts.push_long("Updated to rustam 0.2.1", t0);
+        assert_eq!(toasts.due(), Some(t0 + ERROR));
+        toasts.dismiss(t0);
+        toasts.push("Plain", false, t0);
+        assert_eq!(toasts.due(), Some(t0 + PLAIN));
+        toasts.dismiss(t0);
+        toasts.push_step("Downloading rustam 0.2.1\u{2026} 5 %", t0);
+        assert_eq!(toasts.due(), Some(t0 + ERROR), "a step of a download stays through the gap to the next");
     }
 
     #[test]
