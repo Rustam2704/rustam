@@ -1,6 +1,9 @@
 # Builds a release and leaves it as a DRAFT on GitHub. Nothing here signs or publishes: the draft's archives are
-# checked and signed on the owner's machine (`cargo run -p xtask -- manifest …`), which uploads update.json and
+# checked and signed on the owner's machine (`cargo run -p xtask -- publish …`), which uploads update.json and
 # publishes the release. The signing key is never on GitHub.
+# What the signature then says: these are the bytes GitHub's runners built from that commit and the owner's machine
+# tried before signing. It does not say more: whoever controls a runner, or a crate the build compiles, controls
+# those bytes — as they would in a build made anywhere else.
 #
 # Run it by hand (Actions → release → Run workflow) on the commit whose Cargo.toml carries the version to release,
 # or push a branch named release/<anything>.
@@ -11,8 +14,10 @@ on:
   push:
     branches: ['release/**']
 
+# No job may write to the repository except the last one, which makes the draft. The jobs that compile and test run
+# every dependency's build script: they get a read-only token, and the checkout does not leave it on disk.
 permissions:
-  contents: write
+  contents: read
 
 env:
   RUST_TOOLCHAIN: 1.100.0
@@ -25,6 +30,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: System packages
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $BUILD_PACKAGES dbus procps fonts-dejavu-core
       - name: Rust
@@ -53,6 +60,8 @@ jobs:
       - name: System packages
         run: apt-get update && apt-get install -y --no-install-recommends $BUILD_PACKAGES
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: The checkout is this job's own (git refuses a folder owned by another user)
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Rust
@@ -77,8 +86,12 @@ jobs:
     needs: [test, build]
     if: ${{ !cancelled() && needs.test.result == 'success' }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           path: out

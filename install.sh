@@ -4,8 +4,11 @@
 #   curl -fsSL https://github.com/Rustam2704/rustam/releases/latest/download/install.sh | sh
 #
 # This script is glue only: it finds the newest release for this machine, downloads and unpacks it, and hands it to
-# the release's own installer (`rustam-ctl install`), which checks every file against the release's list, puts the
-# build under ~/.local/share/rustam/versions/, links the programs into ~/.local/bin and adds the launcher entry.
+# the release's own installer (`rustam-ctl install`), which puts the build under ~/.local/share/rustam/versions/,
+# links the programs into ~/.local/bin and adds the launcher entry.
+# What this first install trusts: GitHub and the TLS connection to it, like any install script. (The installer
+# checks every file against the list inside the same archive — that catches a damaged download, not a forged one.)
+# From then on the program trusts only releases signed with the keys compiled into it.
 # Later updates are the program's own: «Update» in its account menu, or `rustam-ctl update`.
 # Nothing is installed system-wide and nothing needs root.
 set -eu
