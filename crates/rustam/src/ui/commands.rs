@@ -158,7 +158,8 @@ impl Ui {
         let saved = super::settings_dialog::PromptFields::new(&self.settings);
         if self.dialog.as_ref().is_some_and(|dialog| dialog.holds_typed_text(&saved)) { return Some("a dialog with unsent text is open"); }
         if self.questions.dictating() { return Some("a dictation is running"); }
-        if self.batch.is_some() { return Some("summaries are being generated"); }
+        // the batch, or one summary asked for a single project: a generator's answer comes back to this window only
+        if self.batch.is_some() || self.overview.summaries.any_running() { return Some("summaries are being generated"); }
         None
     }
     /// Whether `id` is an installed build: the folder `versions/<id>` of the install holds its `rustam`. `Err`: the text the

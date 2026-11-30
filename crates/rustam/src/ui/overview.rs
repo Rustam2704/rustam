@@ -76,6 +76,10 @@ pub struct Summaries {
     tx: Option<channel::Sender<Generated>>,
     pub start: Starter,
 }
+impl Summaries {
+    /// Whether a generator runs for any folder (its result lives only in this window until it is written).
+    pub fn any_running(&self) -> bool { !self.running.is_empty() }
+}
 impl Default for Summaries {
     fn default() -> Self { Self { running: Vec::new(), inbox: Rc::default(), tx: None, start: Box::new(spawn_generator) } }
 }
