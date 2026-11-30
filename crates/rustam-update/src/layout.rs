@@ -72,13 +72,16 @@ pub struct Dirs {
 }
 
 impl Dirs {
-    /// `$XDG_DATA_HOME` when it is an absolute path, else `$HOME/.local/share`; bin is `$HOME/.local/bin`.
+    /// `$XDG_DATA_HOME` when it is an absolute path, else `$HOME/.local/share`; bin is `$XDG_BIN_HOME` when it is an
+    /// absolute path, else `$HOME/.local/bin`. A stand that gives the window its own data folder gives it its own bin
+    /// folder the same way: without that the stand's window would point the user's own links at the stand's build.
     pub fn from_env(lookup: &dyn Fn(&str) -> Option<OsString>) -> io::Result<Dirs> {
         let home = lookup("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "HOME is not set to an absolute path, so the install folders cannot be found")
         })?;
         let data = lookup("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/share"));
-        Ok(Dirs { data, bin: home.join(".local/bin") })
+        let bin = lookup("XDG_BIN_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/bin"));
+        Ok(Dirs { data, bin })
     }
 
     /// `<prefix>/share` and `<prefix>/bin`: tests, `--prefix`.
@@ -530,7 +533,7 @@ pub fn make_true(dirs: &Dirs, _lock: &Lock) -> io::Result<Vec<Step>> {
     let exists = fs::symlink_metadata(&previous_link).is_ok();
     let useless = exists && previous(dirs).is_none();
     if useless { remove_any(&previous_link)? }
-    steps.push(Step { path: previous_link, changed: useless });
+    if exists { steps.push(Step { path: previous_link, changed: useless }) }
     Ok(steps)
 }
 

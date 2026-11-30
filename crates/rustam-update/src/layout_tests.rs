@@ -220,7 +220,7 @@ fn make_true_replaces_the_old_install_and_is_then_idempotent() {
     // second call: nothing to do
     let again = make_true(&dirs, &lock).unwrap();
     assert!(again.iter().all(|s| !s.changed), "{again:?}");
-    assert_eq!(again.len(), 4 + 2 + 1, "four links, two copies, the previous link");
+    assert_eq!(again.len(), 4 + 2, "four links, two copies; no previous link, so no line of it");
     // a changed copy and a wrong mode are put right
     fs::write(&desktop, "mine").unwrap();
     fs::set_permissions(dirs.data.join("icons/hicolor/48x48/apps/rustam.png"), fs::Permissions::from_mode(0o600)).unwrap();
@@ -330,6 +330,9 @@ fn the_folders_come_from_the_environment() {
     assert_eq!(set.data, Path::new("/x"));
     let relative = Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_DATA_HOME", "x")])).unwrap();
     assert_eq!(relative.data, Path::new("/h/.local/share"));
+    let own_bin = Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_BIN_HOME", "/b")])).unwrap();
+    assert_eq!((own_bin.data.as_path(), own_bin.bin.as_path()), (Path::new("/h/.local/share"), Path::new("/b")));
+    assert_eq!(Dirs::from_env(&env(&[("HOME", "/h"), ("XDG_BIN_HOME", "b")])).unwrap().bin, Path::new("/h/.local/bin"));
     assert!(Dirs::from_env(&env(&[])).is_err());
     assert!(Dirs::from_env(&env(&[("HOME", "h")])).is_err());
     assert_eq!(plain.version("a"), Path::new("/h/.local/share/rustam/versions/a"));
