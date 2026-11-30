@@ -38,11 +38,23 @@ struct Options {
     script: Vec<ui::ScriptAction>,
     attach: Option<String>,
     take: bool,
+    /// `--take-over`: the previous window started this one to take its place (`takeover.rs`, the child's side).
+    take_over: bool,
     instance: Option<String>,
     tray: bool,
     commands: Vec<Command>,
     /// `--ui-font desktop|NAME`; none: `fonts::DEFAULT_UI`.
     ui_font: fonts::UiFont,
+}
+/// The text of `--help`. `--take-over` is how a window starts its successor; it is not for the owner to type, so it
+/// has this one line and no place in the usage line.
+fn help_text() -> String {
+    let mut text = String::from(
+                    "rustam — Wayland window\n\nUsage: rustam [--attach ID [--take]] [--sample] [--freeze-anim] [--ui-font desktop|NAME] [--demo] [--instance NAME] [--tray] [--select DIR] [--open-new DIR] [--open-resume DIR ID] [--quit] [--close-tab ID] [--script ACTIONS] [--exit-after S] [--stats]\n\nOptions:\n  --attach ID       Show one terminal view of the session\n  --take            Take the terminal view from another window\n  --instance NAME   A separate window of its own: its own name on the bus and window-NAME.json instead of window.json (for tests)\n  --tray            Put an icon in the tray that glows while a session works; the main window (no --instance) always has it (not in the --sample, --demo and --attach modes)
+  --select DIR      Show the project of DIR (an open window takes it; so do --open-new and --open-resume)\n  --open-new DIR    Select the project of DIR and start a session in it, as the + button does\n  --open-resume DIR ID  Select the project of DIR and start a session that resumes the Claude conversation ID\n  --quit            Tell the running window to leave (as Ctrl+Q) and return when it is gone; opens no window\n  --close-tab ID    Close the tab of session or conversation ID in the running window, as its close control does; opens no window\n  --sample          Show built-in sample projects instead of the hub data\n  --freeze-anim     Draw status dots as a still first frame; no animation clock\n  --ui-font desktop|NAME  Draw the interface in the desktop's font (desktop) or in NAME; without it: DejaVu Sans\n  --demo           Show the old animation demo\n  --script ACTIONS  Semicolon-separated actions: select-project N;select-session N;scroll-projects DY;hover X,Y;new-session;type TEXT (\\n is Enter);resume-tab;drop-tab;wait MS (N is zero-based)\n  --exit-after S    Exit after S seconds\n  --stats           Print statistics\n  --blink N         Demo animation ticks per second (default: 5)\n  --blink-on-start  Start demo animations immediately\n  --help            Show this help\n  --version, -V     Print the name and the version"
+    );
+    text.push_str("\n  --no-cursor-shape  Do not use wp_cursor_shape_v1 (test of the cursor-theme path)\n  --take-over        (used by rustam itself)\n");
+    text
 }
 /// The options of the old hub (`--select`, `--open-new`, `--open-resume`) and `--instance` are taken by `rustam-instance`;
 /// the rest are the window's own.
@@ -59,6 +71,7 @@ fn parse(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<Option<Op
         script: Vec::new(),
         attach: None,
         take: false,
+        take_over: false,
         instance: None,
         tray: false,
         commands: Vec::new(),
@@ -71,16 +84,13 @@ fn parse(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<Option<Op
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => {
-                println!(
-                    "rustam — Wayland window\n\nUsage: rustam [--attach ID [--take]] [--sample] [--freeze-anim] [--ui-font desktop|NAME] [--demo] [--instance NAME] [--tray] [--select DIR] [--open-new DIR] [--open-resume DIR ID] [--quit] [--close-tab ID] [--script ACTIONS] [--exit-after S] [--stats]\n\nOptions:\n  --attach ID       Show one terminal view of the session\n  --take            Take the terminal view from another window\n  --instance NAME   A separate window of its own: its own name on the bus and window-NAME.json instead of window.json (for tests)\n  --tray            Put an icon in the tray that glows while a session works; the main window (no --instance) always has it (not in the --sample, --demo and --attach modes)
-  --select DIR      Show the project of DIR (an open window takes it; so do --open-new and --open-resume)\n  --open-new DIR    Select the project of DIR and start a session in it, as the + button does\n  --open-resume DIR ID  Select the project of DIR and start a session that resumes the Claude conversation ID\n  --quit            Tell the running window to leave (as Ctrl+Q) and return when it is gone; opens no window\n  --close-tab ID    Close the tab of session or conversation ID in the running window, as its close control does; opens no window\n  --sample          Show built-in sample projects instead of the hub data\n  --freeze-anim     Draw status dots as a still first frame; no animation clock\n  --ui-font desktop|NAME  Draw the interface in the desktop's font (desktop) or in NAME; without it: DejaVu Sans\n  --demo           Show the old animation demo\n  --script ACTIONS  Semicolon-separated actions: select-project N;select-session N;scroll-projects DY;hover X,Y;new-session;type TEXT (\\n is Enter);resume-tab;drop-tab;wait MS (N is zero-based)\n  --exit-after S    Exit after S seconds\n  --stats           Print statistics\n  --blink N         Demo animation ticks per second (default: 5)\n  --blink-on-start  Start demo animations immediately\n  --help            Show this help\n  --version, -V     Print the name and the version"
-                );
-                println!("  --no-cursor-shape  Do not use wp_cursor_shape_v1 (test of the cursor-theme path)");
+                print!("{}", help_text());
                 return Ok(None);
             }
             "--stats" => out.stats = true,
             "--attach" => out.attach = Some(args.next().ok_or("--attach needs ID")?),
             "--take" => out.take = true,
+            "--take-over" => out.take_over = true,
             "--tray" => out.tray = true,
             "--demo" => out.demo = true,
             "--sample" => out.sample = true,
@@ -111,12 +121,20 @@ fn parse(args: impl IntoIterator<Item = String>, cwd: &Path) -> Result<Option<Op
         }
     }
     if out.take && out.attach.is_none() { return Err("--take needs --attach".into()); }
+    // The next window is the main window (or a stand's window with its own name): no other mode, nothing that only talks
+    // to a window that runs.
+    if out.take_over && (out.attach.is_some() || out.demo || out.sample || out.commands.iter().any(Command::is_control)) {
+        return Err("--take-over starts a window and takes no other mode".into());
+    }
     Ok(Some(out))
 }
 /// `--version` or `-V` anywhere among the keys: the name and the version are printed and nothing else is done (as in
 /// the old hub, before any other key is read and before the display is reached).
 fn wants_version(args: &[String]) -> bool { args.iter().any(|arg| arg == "--version" || arg == "-V") }
 fn version() -> String { rustam_proto::build::Build::own().line("rustam") }
+/// `--take-over` anywhere among the keys: this process was started by the window it replaces, and must take its marks
+/// socket off standard input before anything else is done (`takeover::receive`).
+fn wants_take_over(args: &[String]) -> bool { args.iter().any(|arg| arg == "--take-over") }
 /// The token that the launcher gave this process to ask for the focus. It is taken out of the environment, so the
 /// programs that this process starts do not inherit it.
 fn take_activation_token() -> Option<String> {
@@ -137,6 +155,15 @@ fn single_instance(instance: Option<String>, own: Request, inbox: ui::Inbox) -> 
             Claim::First(first) => Some(Box::new(first) as wl::Guard),
             Claim::Forwarded => None,
         })
+    })
+}
+/// `single_instance` for a window that takes over from the one that runs (`--take-over`): it never forwards its launch
+/// (the owner of the name is the window that started it and waits for it) and asks for the name with queueing; the
+/// window's `name_acquired` hears when the bus gives it (`takeover::Child`). Its own request (the token) is served as ever.
+fn queued_instance(instance: Option<String>, own: Request, inbox: ui::Inbox) -> wl::BeforeWindow {
+    Box::new(move |handle| {
+        let queued = rustam_instance::claim_queued(handle, instance.as_deref(), own, move |request, answer| inbox.borrow_mut().push((request, answer)), wl::Win::bus_lost, wl::Win::name_acquired)?;
+        Ok(Some(Box::new(queued.instance) as wl::Guard))
     })
 }
 /// What the import-error window keeps alive: its claim of the bus name, and the `Handover` that holds the calls of the
@@ -218,7 +245,7 @@ fn import_phase(places: &Arc<rustam_data::load::Places>, state: &Path, token: &O
             ui.initial(&mut cx);
             let before = import_instance(Request { commands: Vec::new(), activation_token: token.clone() }, inbox, handover.clone(), end.clone());
             // `--exit-after` ends this window too (a test's window must not wait for an answer for ever).
-            wl::run(Box::new(ui), cx, exit_after, before, ui_font, no_cursor_shape)?;
+            wl::run(Box::new(ui), cx, exit_after, before, ui_font, no_cursor_shape, None)?;
             let Some(outcome) = end.borrow_mut().take() else { return Ok(Import::Quit) };
             (outcome, handover.requests().into_iter().flat_map(|request| request.commands).collect())
         }
@@ -304,6 +331,9 @@ fn start() -> Result<(), Box<dyn Error>> {
         println!("{}", version());
         return Ok(());
     }
+    // Before anything else is done, before any thread exists and before anything is started: the marks socket leaves
+    // standard input, so no program this process starts inherits it (`takeover::receive`).
+    let received = if wants_take_over(&args) { Some(takeover::receive()?) } else { None };
     let token = take_activation_token();
     let cwd = std::env::current_dir()?;
     let Some(mut options) = parse(args, &cwd).map_err(|e| format!("{e}; try --help"))? else {
@@ -337,11 +367,15 @@ fn start() -> Result<(), Box<dyn Error>> {
             // no data load and no import. No window: the start goes on, and the claim of the name in `single_instance`
             // settles who is first. A window that is closing answers only once it has let the name go, which it does after
             // it has written its state (`wl::window::leave`): so the state that `open_state` reads below is the one it left.
-            let request = Request { commands: options.commands.clone(), activation_token: token.clone() };
-            if rustam_instance::send(options.instance.as_deref(), &request)? == Sent::Delivered { return Ok(()); }
+            // A window that takes over never forwards: the owner of the name is the window that started it, and waits for this one.
+            if !options.take_over {
+                let request = Request { commands: options.commands.clone(), activation_token: token.clone() };
+                if rustam_instance::send(options.instance.as_deref(), &request)? == Sent::Delivered { return Ok(()); }
+            }
             // The first start of the owner's own window takes the old hub's data. An error opens a window of its own that
             // shows it (Retry / Quit) before this window is made; nothing is left half done, the next start repeats the move.
-            if options.instance.is_none() {
+            // (The window it replaces has made the move already.)
+            if options.instance.is_none() && !options.take_over {
                 match import_phase(&places, state,&token, &render_stats, &options.ui_font, &mut script, options.exit_after, options.no_cursor_shape)? {
                     Import::Done(carried) => options.commands.extend(carried),
                     Import::Quit => return Ok(()),
@@ -358,17 +392,26 @@ fn start() -> Result<(), Box<dyn Error>> {
         if let Some(state) = state {
             ui.open_state(state);
             ui.live_data(options.instance.is_none());
-            if options.instance.is_none() { keep_layout_true() }
+            // A window that takes over makes the layout true itself once it is the installed build (`takeover::commit_layout`).
+            if options.instance.is_none() && !options.take_over { keep_layout_true() }
             let inbox: ui::Inbox = Rc::new(RefCell::new(Vec::new()));
             ui.set_inbox(inbox.clone());
             // The main window always has its tray icon; a test window (`--instance`) only when asked (`--tray`).
             if options.tray || options.instance.is_none() { ui.want_tray(ui::tray::config(options.instance.as_deref())?); }
-            before = single_instance(options.instance.clone(), Request { commands: options.commands, activation_token: token }, inbox);
+            let own = Request { commands: options.commands, activation_token: token };
+            before = if options.take_over { queued_instance(options.instance.clone(), own, inbox) } else { single_instance(options.instance.clone(), own, inbox) };
         }
         ui.initial(&mut cx);
+        // The window that came back because the build it was asked for did not come up says so.
+        if let Some(id) = received.as_ref().and_then(|r| r.failed.as_deref()) {
+            let line = takeover::failed_line(id);
+            eprintln!("rustam: {line}");
+            ui.toast_error(line, &mut cx);
+        }
         Box::new(ui)
     };
-    let stats = wl::run(content, cx, options.exit_after, before, &options.ui_font, options.no_cursor_shape)?;
+    let child = received.map(takeover::Child::new);
+    let stats = wl::run(content, cx, options.exit_after, before, &options.ui_font, options.no_cursor_shape, child)?;
     if options.stats {
         println!("present_bytes={} stale_outside_bytes={} buffers={}", stats.present_bytes, stats.stale_outside_bytes, stats.buffers);
         if options.attach.is_some() {
@@ -451,6 +494,28 @@ mod tests {
         assert_eq!(parse(args(&["--ui-font", "desktop"]), &cwd).unwrap().unwrap().ui_font, fonts::UiFont::Desktop);
         assert_eq!(parse(args(&["--ui-font", "Noto Sans", "--sample"]), &cwd).unwrap().unwrap().ui_font, fonts::UiFont::Named("Noto Sans".into()));
         assert!(parse(args(&["--ui-font"]), &cwd).is_err() && parse(args(&["--ui-font", " "]), &cwd).is_err());
+    }
+    #[test]
+    fn take_over_is_a_window_key_of_its_own_and_takes_no_other_mode() {
+        let cwd = std::env::temp_dir();
+        assert!(!parse(Vec::new(), &cwd).unwrap().unwrap().take_over);
+        assert!(parse(args(&["--take-over"]), &cwd).unwrap().unwrap().take_over);
+        let with = parse(args(&["--freeze-anim", "--take-over", "--instance", "x", "--select", "a"]), &cwd).unwrap().unwrap();
+        assert!(with.take_over && with.freeze_anim && with.instance.as_deref() == Some("x") && with.commands == vec![Command::Select(cwd.join("a"))]);
+        assert!(wants_take_over(&args(&["--freeze-anim", "--take-over"])) && !wants_take_over(&args(&["--take"])));
+        for other in [["--attach", "s1"], ["--quit", "--tray"], ["--close-tab", "s1"]] {
+            let mut list = vec!["--take-over"];
+            list.extend(other);
+            assert!(parse(args(&list), &cwd).is_err(), "{list:?}");
+        }
+        assert!(parse(args(&["--take-over", "--sample"]), &cwd).is_err() && parse(args(&["--take-over", "--demo"]), &cwd).is_err());
+    }
+    #[test]
+    fn help_names_take_over_in_one_line_and_not_in_the_usage() {
+        let help = help_text();
+        let lines: Vec<&str> = help.lines().filter(|line| line.contains("--take-over")).collect();
+        assert_eq!(lines, ["  --take-over        (used by rustam itself)"]);
+        assert!(help.contains("--no-cursor-shape  Do not use wp_cursor_shape_v1") && help.starts_with("rustam — Wayland window\n\nUsage: rustam [--attach ID"));
     }
     #[test]
     fn the_tray_is_off_unless_the_key_is_given() {

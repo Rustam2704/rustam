@@ -90,6 +90,110 @@ pub enum SessionEvent { Added(String, Welcome), Changed(String, SessionInfo), Be
 /// A child paused before the fence, as `SessionEvent::FencePaused` names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PausedChild { pub unit: String, pub session: Option<String>, pub command: String }
+
+/// Whether the window is attached to the sessions it found at its start, from the news it takes (`SessionEvent`): the
+/// first `UnitsReady(Ok(ids))` names the sessions it attaches to, and each of them is settled by its `Added` (attached),
+/// or by `ConnectFailed`, `Removed` or `Disconnected` (not attached) — the first of these that comes counts. Sessions that
+/// appear later are not part of it. News of a listed session may come before the list itself (a failed connection is told
+/// while the list is compared), so what settled a session before the list is kept until the list comes.
+#[derive(Debug, Default)]
+pub struct Attaching {
+    /// Settled before the list came: session → attached. Kept only until the list (or its failure) comes.
+    early: HashMap<String, bool>,
+    /// The listed sessions: `None` while one is not settled.
+    listed: Option<HashMap<String, Option<bool>>>,
+    /// The bus could not be reached: the window is never ready.
+    failed: bool,
+}
+
+impl Attaching {
+    /// Takes one piece of news.
+    pub fn event(&mut self, event: &SessionEvent) {
+        match event {
+            SessionEvent::UnitsReady(Ok(ids)) if self.listed.is_none() && !self.failed => {
+                let mut early = std::mem::take(&mut self.early);
+                self.listed = Some(ids.iter().map(|id| (id.clone(), early.remove(id))).collect());
+            }
+            SessionEvent::UnitsReady(Err(_)) if self.listed.is_none() => { self.failed = true; self.early.clear(); }
+            SessionEvent::Added(id, _) => self.settle(id, true),
+            SessionEvent::ConnectFailed(id, _) | SessionEvent::Removed(id, _) | SessionEvent::Disconnected { id, .. } => self.settle(id, false),
+            _ => {}
+        }
+    }
+    fn settle(&mut self, id: &str, attached: bool) {
+        match &mut self.listed {
+            Some(listed) => { if let Some(state) = listed.get_mut(id) { state.get_or_insert(attached); } }
+            None if self.failed => {}
+            None => { self.early.entry(id.to_owned()).or_insert(attached); }
+        }
+    }
+    /// The list came, every session of it is settled, and (when it was not empty) at least one of them is attached.
+    pub fn ready(&self) -> bool {
+        let Some(listed) = &self.listed else { return false };
+        listed.is_empty() || (listed.values().all(Option::is_some) && listed.values().any(|state| *state == Some(true)))
+    }
+}
+
+#[cfg(test)]
+mod attaching_tests {
+    use super::*;
+
+    fn added(id: &str) -> SessionEvent {
+        let welcome = Welcome { proto: 1, id: Some(id.to_owned()), program_pid: None, program_name: None, cwd: None, title: None, state: None, claude_session_id: None, agents: Agents::default(), stream_status: None, activity: None, cols: None, rows: None, build: None };
+        SessionEvent::Added(id.to_owned(), welcome)
+    }
+    fn failed(id: &str) -> SessionEvent { SessionEvent::ConnectFailed(id.to_owned(), "no".into()) }
+    fn list(ids: &[&str]) -> SessionEvent { SessionEvent::UnitsReady(Ok(ids.iter().map(|id| (*id).to_owned()).collect())) }
+    fn run(events: Vec<SessionEvent>) -> Vec<bool> {
+        let mut attaching = Attaching::default();
+        events.iter().map(|event| { attaching.event(event); attaching.ready() }).collect()
+    }
+
+    #[test]
+    fn nothing_is_ready_before_the_list_and_an_empty_list_is_ready_at_once() {
+        assert_eq!(run(vec![added("a"), failed("b"), list(&[])]), [false, false, true]);
+        assert!(!Attaching::default().ready());
+    }
+
+    #[test]
+    fn two_sessions_are_ready_after_the_second_is_attached() {
+        assert_eq!(run(vec![list(&["a", "b"]), added("a"), added("b")]), [false, false, true]);
+    }
+
+    #[test]
+    fn one_attached_and_one_failed_is_ready_and_all_failed_never_is() {
+        assert_eq!(run(vec![list(&["a", "b"]), added("a"), failed("b")]), [false, false, true]);
+        assert_eq!(run(vec![list(&["a", "b"]), failed("a"), failed("b")]), [false, false, false]);
+    }
+
+    #[test]
+    fn a_session_that_goes_or_drops_before_it_is_attached_is_settled_as_not_attached() {
+        let removed = SessionEvent::Removed("b".into(), None);
+        let dropped = SessionEvent::Disconnected { id: "a".into(), reason: "x".into(), ending: false };
+        assert_eq!(run(vec![list(&["a", "b"]), added("a"), removed.clone()]), [false, false, true]);
+        assert_eq!(run(vec![list(&["a", "b"]), dropped.clone(), removed]), [false, false, false]);
+        // The first word counts: an attached session that drops later stays attached.
+        assert_eq!(run(vec![list(&["a"]), added("a"), dropped]), [false, true, true]);
+    }
+
+    #[test]
+    fn sessions_that_are_not_in_the_list_change_nothing() {
+        assert_eq!(run(vec![list(&["a"]), added("later"), failed("other"), added("a")]), [false, false, false, true]);
+        assert_eq!(run(vec![list(&["a"]), failed("a"), added("later")]), [false, false, false]);
+    }
+
+    #[test]
+    fn news_that_came_before_the_list_counts_for_the_sessions_the_list_names() {
+        assert_eq!(run(vec![failed("b"), added("a"), list(&["a", "b"])]), [false, false, true]);
+        assert_eq!(run(vec![failed("a"), failed("x"), list(&["a"])]), [false, false, false]);
+    }
+
+    #[test]
+    fn a_bus_that_could_not_be_reached_is_never_ready_and_a_second_list_changes_nothing() {
+        assert_eq!(run(vec![SessionEvent::UnitsReady(Err("no bus".into())), list(&[]), added("a")]), [false, false, false]);
+        assert_eq!(run(vec![list(&["a"]), list(&[]), added("a")]), [false, false, true]);
+    }
+}
 /// The number of a start asked with `Sessions::start`, given back with its answer (`SessionEvent::Started`).
 pub type Ticket = u64;
 /// A blocking call of the window, made on a worker thread (`Sessions` runs each on a thread of its own).

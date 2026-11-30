@@ -5,12 +5,19 @@
 //! standard input: `rustam_update::handover::supervise` owns the marks and the order), lets the name go to it when it says it
 //! is ready (`release`), and gives the outcome to the launch that asked. Nothing here decides how the new window starts
 //! (that is `--take-over`).
-use std::os::fd::OwnedFd;
+//!
+//! The same module holds the new window's side (`receive`, `Child`, `commit_layout`): `rustam --take-over` is started with
+//! the socket as standard input, writes `R` when its window is drawn and its sessions are attached, and, once the bus has
+//! given it the name, makes itself the installed build and writes `C`.
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use rustam_client::window_unit::{self, Bus};
-use rustam_update::handover::{self, Plan, Verdict, Windows};
-use rustam_update::layout::{self, Dirs, Origin};
+use rustam_update::handover::{self, COMMITTED, Plan, READY, Verdict, Windows};
+use rustam_update::layout::{self, Dirs, Lock, Origin};
 use crate::app::HandOverAsk;
 
 /// How long the old window waits for the new one's "ready" mark. It bounds only that wait; the supervisor prints the
@@ -89,6 +96,136 @@ fn run(id: &str, token: Option<String>, release: &mut dyn FnMut() -> Result<(), 
     Ok(handover::supervise(&plan, &mut windows, release, &mut |line| eprintln!("rustam: hand-over: {line}")))
 }
 
+
+/// What `--take-over` is told at its start: the socket of the marks, and the build it replaces when this window is that
+/// build coming back.
+pub struct Received {
+    pub stream: UnixStream,
+    /// `RUSTAM_TAKE_OVER_FAILED`: the build that did not come up.
+    pub failed: Option<String>,
+}
+
+/// The error of a `--take-over` that was not started by a window.
+const NOT_A_COMMAND: &str = "--take-over is how rustam starts its next window; it is not a command";
+
+/// The first thing a `--take-over` start does, before any thread exists and before anything is started: the socket on
+/// standard input moves to a descriptor of its own that no program started later inherits (any helper holding it would keep
+/// the window that waits from seeing the end of this process), `/dev/null` takes its place on descriptor 0, and the
+/// variable of the way back leaves the environment.
+pub fn receive() -> Result<Received, String> {
+    let stream = dup_socket(0)?;
+    let null = std::fs::File::open("/dev/null").map_err(|e| format!("/dev/null: {e}"))?;
+    // SAFETY: plain calls on descriptors this function owns; the file is closed on drop, descriptor 0 stays on /dev/null.
+    if unsafe { libc::dup2(null.as_raw_fd(), 0) } < 0 { return Err(format!("standard input: {}", io::Error::last_os_error())); }
+    let failed = std::env::var(FAILED).ok().filter(|id| !id.is_empty());
+    // SAFETY: called at the start of `start`, before this process has started any thread.
+    unsafe { std::env::remove_var(FAILED) };
+    Ok(Received { stream, failed })
+}
+
+/// A copy of the socket on `fd` with close-on-exec set, on a descriptor above 2. Anything that is not a socket (a
+/// terminal, a pipe, a file: the owner typed the key) is the error that says what the key is for.
+fn dup_socket(fd: RawFd) -> Result<UnixStream, String> {
+    // SAFETY: `stat` is plain data that `fstat` fills; `fcntl` only reads the descriptor and returns a new one that is owned here.
+    unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut stat) < 0 || stat.st_mode & libc::S_IFMT != libc::S_IFSOCK { return Err(NOT_A_COMMAND.into()); }
+        let copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
+        if copy < 0 { return Err(format!("the socket of the old window: {}", io::Error::last_os_error())); }
+        Ok(UnixStream::from(OwnedFd::from_raw_fd(copy)))
+    }
+}
+
+/// The line the window that came back shows (and prints) when `id` did not come up.
+pub fn failed_line(id: &str) -> String {
+    format!("rustam {id} did not start \u{2014} still on {}", rustam_proto::build::Build::own().label())
+}
+
+/// Makes this build the installed one, when it runs from the install (`versions/<id>/`): `current` names it, the links
+/// and the desktop entry are true for it, the builds nothing uses are removed. The lock is taken (it waits for an
+/// install that holds it). A build that runs from elsewhere has nothing to make true.
+pub fn commit_layout() -> Result<(), String> {
+    let dirs = match Dirs::from_env(&|name| std::env::var_os(name)) {
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => return Ok(()),
+        dirs => dirs.map_err(|e| e.to_string())?,
+    };
+    let exe = std::env::current_exe().map_err(|e| format!("this program: {e}"))?;
+    let Origin::Managed { id, .. } = layout::origin(&dirs, &exe) else { return Ok(()) };
+    let lock = Lock::take(&dirs).map_err(|e| format!("the install lock: {e}"))?;
+    layout::switch(&dirs, &lock, &id).map_err(|e| format!("making {id} current: {e}"))?;
+    layout::make_true(&dirs, &lock).map_err(|e| format!("the links: {e}"))?;
+    layout::collect(&dirs, &lock).map_err(|e| format!("removing unused builds: {e}"))?;
+    Ok(())
+}
+
+/// The work of the commit: what `C` waits for. It runs on a thread of its own.
+type Commit = Box<dyn FnOnce() -> Result<(), String> + Send>;
+
+/// The new window's side of the marks. It is told three facts, in any order, each when it becomes true: the first frame is
+/// drawn and committed to the compositor (`frame_drawn`), the content says it is ready (`content_ready`), and the bus gave
+/// this window the name (`name_acquired`). `R` is written once, when the first two hold; the commit starts when `R` is
+/// written and the name is acquired, on a thread named `install`, and `C` follows it whatever the commit's outcome (the
+/// old window waits for `C` or for the end of this process, and the window is up). A peer that is gone (the old window died
+/// first) is not an error: the window goes on alone.
+pub struct Child {
+    /// Both ends of the commit hold it; the socket closes when the thread that wrote `C` is done.
+    stream: Option<Arc<UnixStream>>,
+    commit: Option<Commit>,
+    frame: bool,
+    content: bool,
+    name: bool,
+    ready_sent: bool,
+}
+
+impl Child {
+    /// The window of `--take-over`: `commit_layout` is its commit.
+    pub fn new(received: Received) -> Child { Child::with_commit(received.stream, commit_layout) }
+
+    fn with_commit(stream: UnixStream, commit: impl FnOnce() -> Result<(), String> + Send + 'static) -> Child {
+        Child { stream: Some(Arc::new(stream)), commit: Some(Box::new(commit)), frame: false, content: false, name: false, ready_sent: false }
+    }
+
+    /// The first frame is drawn and committed to the compositor.
+    pub fn frame_drawn(&mut self) { self.frame = true; self.advance(); }
+    /// The content is ready (its sessions are attached).
+    pub fn content_ready(&mut self) { self.content = true; self.advance(); }
+    /// The bus gave this window the name.
+    pub fn name_acquired(&mut self) { self.name = true; self.advance(); }
+    /// Whether the window still has to ask its content (`R` is not written, and the content has not said it yet).
+    pub fn waits_for_content(&self) -> bool { !self.content && !self.ready_sent }
+
+    fn advance(&mut self) {
+        if !self.ready_sent && self.frame && self.content {
+            self.ready_sent = true;
+            if let Some(stream) = &self.stream { write_mark(stream, READY); }
+        }
+        if self.ready_sent && self.name && let Some(commit) = self.commit.take() { self.commit(commit); }
+    }
+
+    fn commit(&mut self, commit: Commit) {
+        let Some(stream) = self.stream.take() else { return };
+        let theirs = stream.clone();
+        let job = move || {
+            if let Err(error) = commit() { eprintln!("rustam: install: {error}"); }
+            write_mark(&theirs, COMMITTED);
+        };
+        // The thread is not waited for: it ends with this process at the latest.
+        if let Err(error) = std::thread::Builder::new().name("install".into()).spawn(job) {
+            eprintln!("rustam: install: {error}");
+            write_mark(&stream, COMMITTED);
+        }
+    }
+}
+
+/// One mark on the socket. A peer that has gone (`EPIPE`, a reset) is the normal end of a hand-over whose old window died.
+fn write_mark(stream: &UnixStream, mark: u8) {
+    match (&*stream).write_all(&[mark]) {
+        Ok(()) => {}
+        Err(error) if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) => {}
+        Err(error) => eprintln!("rustam: hand-over: the mark {}: {error}", mark as char),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,4 +246,121 @@ mod tests {
         assert!(first.starts_with("app-rustam-") && first.ends_with(".service"));
         assert!(back.starts_with("app-rustam-") && back.ends_with("-back1.service"), "{back}");
     }
+
+    use std::io::Read;
+    use std::sync::mpsc;
+
+    /// A child on one end of a pair whose commit reports the name of its thread, in the order it ran.
+    fn pair(commit: Result<(), String>) -> (Child, UnixStream, mpsc::Receiver<Option<String>>) {
+        let (ours, peer) = UnixStream::pair().unwrap();
+        let (told, ran) = mpsc::channel();
+        let child = Child::with_commit(ours, move || { told.send(std::thread::current().name().map(str::to_owned)).unwrap(); commit });
+        (child, peer, ran)
+    }
+    fn available(peer: &mut UnixStream) -> Vec<u8> {
+        peer.set_nonblocking(true).unwrap();
+        let mut got = Vec::new();
+        let mut chunk = [0u8; 8];
+        loop {
+            match peer.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        peer.set_nonblocking(false).unwrap();
+        got
+    }
+
+    #[test]
+    fn ready_is_written_once_when_the_frame_and_the_content_hold_and_the_commit_follows_the_name_in_every_order() {
+        const FACTS: [fn(&mut Child); 3] = [Child::frame_drawn, Child::content_ready, Child::name_acquired];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let (mut child, mut peer, ran) = pair(Ok(()));
+            let mut written = Vec::new();
+            for (step, fact) in order.into_iter().enumerate() {
+                FACTS[fact](&mut child);
+                // After the third fact the commit may be done and `C` written already: only the first two steps are read here.
+                if step == 2 { break; }
+                written.extend(available(&mut peer));
+                let told = &order[..=step];
+                let ready = told.contains(&0) && told.contains(&1);
+                assert_eq!(written, if ready { b"R".to_vec() } else { Vec::new() }, "{order:?} after {step}: R once, and only when the frame and the content hold");
+                assert!(ran.try_recv().is_err(), "{order:?} after {step}: no commit before all three");
+            }
+            // Said again: nothing is written twice.
+            for fact in FACTS { fact(&mut child); }
+            assert_eq!(ran.recv().unwrap().as_deref(), Some("install"), "{order:?}: the commit runs on the install thread");
+            drop(child);
+            peer.read_to_end(&mut written).unwrap();
+            assert_eq!(written, b"RC", "{order:?}: R once, then C after the commit, and the socket closes after it");
+            assert!(ran.try_recv().is_err(), "{order:?}: the commit ran once");
+        }
+    }
+
+    #[test]
+    fn a_failed_commit_still_ends_with_c() {
+        let (mut child, mut peer, ran) = pair(Err("the lock".into()));
+        child.name_acquired();
+        child.content_ready();
+        child.frame_drawn();
+        ran.recv().unwrap();
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"RC");
+    }
+
+    #[test]
+    fn a_peer_that_is_gone_breaks_nothing() {
+        let (mut child, peer, ran) = pair(Ok(()));
+        drop(peer);
+        child.frame_drawn();
+        child.content_ready();
+        child.name_acquired();
+        assert!(ran.recv().is_ok(), "the commit still runs: the window goes on alone");
+        assert!(!child.waits_for_content());
+    }
+
+    #[test]
+    fn the_window_asks_its_content_only_until_ready_is_written() {
+        let (mut child, _peer, _ran) = pair(Ok(()));
+        assert!(child.waits_for_content());
+        child.content_ready();
+        assert!(!child.waits_for_content());
+        let (mut child, _peer, _ran) = pair(Ok(()));
+        child.frame_drawn();
+        child.content_ready();
+        assert!(!child.waits_for_content());
+    }
+
+    #[test]
+    fn a_socket_is_copied_with_close_on_exec_and_nothing_else_is_taken() {
+        let flags = |fd: RawFd| unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        // The original is made inheritable, so the copy's flag is the function's own doing.
+        assert!(unsafe { libc::fcntl(ours.as_raw_fd(), libc::F_SETFD, 0) } >= 0);
+        let copy = dup_socket(ours.as_raw_fd()).unwrap();
+        assert_ne!(copy.as_raw_fd(), ours.as_raw_fd());
+        assert!(copy.as_raw_fd() > 2);
+        assert_ne!(flags(copy.as_raw_fd()) & libc::FD_CLOEXEC, 0);
+        // It is the same socket: what the copy writes comes out at the other end.
+        (&copy).write_all(b"R").unwrap();
+        let mut got = [0u8; 1];
+        theirs.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"R");
+        let (reader, _writer) = io::pipe().unwrap();
+        assert_eq!(dup_socket(reader.as_raw_fd()).err().as_deref(), Some(NOT_A_COMMAND));
+        let file = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(dup_socket(file.as_raw_fd()).err().as_deref(), Some(NOT_A_COMMAND));
+        assert!(dup_socket(-1).is_err());
+    }
+
+    #[test]
+    fn the_line_of_the_way_back_names_the_build_that_did_not_come_up() {
+        let line = failed_line("b-2");
+        assert!(line.starts_with("rustam b-2 did not start \u{2014} still on "), "{line}");
+        assert!(line.ends_with(&rustam_proto::build::Build::own().label()));
+    }
+
 }

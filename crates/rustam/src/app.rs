@@ -230,6 +230,10 @@ pub trait Content {
     fn floating_size(&mut self, _logical: Size, _cx: &mut Cx) {}
     /// Whether the window is the one in front (the compositor's `activated`), told once per change.
     fn front(&mut self, _front: bool) {}
+    /// Whether the content is ready to be shown as the window that took over from another build (`--take-over`): what it
+    /// is attached to is attached. Asked after every pass of the loop until it says yes; it must be a plain read of a fact
+    /// the content learned from an event.
+    fn ready(&self) -> bool { true }
     /// The window is closing (its loop has ended): the last chance to write what the content keeps.
     fn close(&mut self) {}
 }

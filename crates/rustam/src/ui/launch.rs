@@ -1139,6 +1139,7 @@ impl Ui {
     /// first (a session may come and go inside one batch), then the model they were built from, then the selection.
     pub fn session_news(&mut self, model: Option<Model>, events: Vec<SessionEvent>, cx: &mut Cx) {
         let before = self.state.note.clone();
+        for event in &events { self.attaching.event(event); }
         let absorbed: Vec<Absorbed> = events.iter().map(|e| self.absorb(e)).collect();
         match model {
             Some(model) => { self.apply_model(model, cx); }

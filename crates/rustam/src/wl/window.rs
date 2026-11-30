@@ -189,11 +189,26 @@ pub struct Win {
     /// compositor gave for the new window once it came. It is the owner of "the window leaves for a hand-over": `leave`
     /// takes it and runs the hand-over (`takeover::hand_over`).
     hand_over: Option<(HandOverAsk, Option<String>)>,
+    /// The marks of a window that was started to take over from another build (`--take-over`): the owner of "ready" and
+    /// of "the window made itself the installed build" (`takeover::Child`). `None` in every other start.
+    take_over: Option<crate::takeover::Child>,
     error: Option<String>,
     stats: Stats,
 }
 
 impl Win {
+    /// The bus gave this window its name (`claim_queued`'s `on_acquired`): the window that took over is the owner now.
+    pub fn name_acquired(&mut self) {
+        if let Some(child) = &mut self.take_over { child.name_acquired(); }
+    }
+    /// What a window that takes over tells the window it replaces, after the pass has drawn and flushed: the first frame
+    /// is committed to the compositor, and the content says it is ready. Both facts arrive as events that already wake the
+    /// loop and end in a pass, so this is asked after every pass and nothing is polled.
+    fn take_over_progress(&mut self) {
+        let Some(child) = &mut self.take_over else { return };
+        if self.stats.commits > 0 { child.frame_drawn(); }
+        if child.waits_for_content() && self.content.ready() { child.content_ready(); }
+    }
     fn set_scale120(&mut self, scale: u32) {
         if self.scale120 == scale { return; }
         self.scale120 = scale;
@@ -1030,6 +1045,7 @@ pub fn run(
     before_window: BeforeWindow,
     ui_font: &crate::fonts::UiFont,
     no_cursor_shape: bool,
+    take_over: Option<crate::takeover::Child>,
 ) -> Result<Stats, Box<dyn Error>> {
     let mut event_loop: EventLoop<Win> = EventLoop::try_new()?;
     let handle = event_loop.handle();
@@ -1138,6 +1154,7 @@ pub fn run(
         content,
         exit: false,
         hand_over: None,
+        take_over,
         error: None,
         stats: Stats::default(),
     };
@@ -1168,6 +1185,7 @@ pub fn run(
                 win.raise(token);
             }
             conn.flush()?;
+            win.take_over_progress();
         }
         Ok(())
     })();
